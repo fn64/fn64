@@ -11,13 +11,15 @@
 use crate::banks::{
     discover_boot_bank, BootBankDiscovery, BOOT_BANK, BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
 };
-use crate::cfg::{classify_control, region_target, ControlOp};
+use crate::cfg::{classify_control, BlockTerminator, Cfg, ControlOp};
 use crate::facts::{
     function_entry_subject, BankAddr, BankId, CandidateDetector, EvaluatedImageReceiptV1, Fact,
     FactDb, FunctionEntryEvidence, MaterializationEvaluatorV1, MaterializedImageSourceV1,
     ProofState, RomAddressSpace,
 };
 use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1};
+use crate::resolve::build_cfg_value_set_closed;
+use crate::snapshot::derive_boot_authority_roots;
 use crate::NormalizedRom;
 use fn64_cpu_runtime::decoder::{decode, Instruction};
 use fn64_cpu_runtime::{
@@ -30,7 +32,7 @@ use fn64_cpu_runtime::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
 pub const DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET: u32 = 250_000;
@@ -205,6 +207,8 @@ pub enum BootCaptureError {
     RederivationFailed { bank: String, detail: String },
     #[error("captured bank {bank:?} bytes disagree with deterministic ROM re-derivation")]
     RederivationMismatch { bank: String },
+    #[error("boot capture could not derive authoritative boot bank roots (ambiguous osCreateThread or callback analysis error)")]
+    BootAuthorityRootDerivationFailed,
     #[error("fact conclusion failed while admitting captured bank {bank:?}: {detail}")]
     FactAdmission { bank: String, detail: String },
     #[error("live RDRAM slice for {bank:?} has {actual} bytes; expected {expected}")]
@@ -1919,15 +1923,24 @@ fn execute_boot_capture_run_isolated(
         guest_written: &guest_written,
     };
 
-    let banks = extract_captured_banks(
-        &mem,
-        boot_rom_slice,
-        &backing_view,
-        &executed_by_pa,
-        &observed_roots,
-        &observed_boot_roots,
-        &final_translation,
-    )?;
+    // Seed `derive_boot_authority_roots` from the ROM header entry point when it
+    // falls inside the proven boot span, or `boot_va_start` for synthetic/non-standard
+    // boot headers whose entry point lies outside the truncated copy.
+    let boot_entry_for_roots = if boot_va_span.contains(rom.header.entry_point) {
+        rom.header.entry_point
+    } else {
+        boot_va_start
+    };
+    let banks = extract_captured_banks(&CapturedBankExtractionInput {
+        mem: &mem,
+        boot_rom_bytes: boot_rom_slice,
+        boot_entry_point: boot_entry_for_roots,
+        backing_view: &backing_view,
+        executed_by_pa: &executed_by_pa,
+        observed_roots: &observed_roots,
+        observed_boot_roots: &observed_boot_roots,
+        final_translation: &final_translation,
+    })?;
 
     if banks.is_empty() {
         if let Some((fault_pc, detail)) = pending_rsp_launch_fault {
@@ -2049,144 +2062,102 @@ fn translate_va_to_exact_pa(
     }
 }
 
-/// Walk decoded MIPS III direct control flow within one contiguous bank image
-/// `[va_start, va_start + bytes.len())`, returning all direct targets that leave
-/// this bank (`j`, `jal`, or PC-relative branch outside `[va_start, va_end)`).
-/// Stops block traversal on undecodable instructions, `eret`, or control
-/// transfers with prohibited/undecodable delay slots so raw data bytes cannot
-/// synthesize spurious targets.
-fn collect_external_direct_targets(
-    va_start: u32,
-    bytes: &[u8],
-    seeds: impl IntoIterator<Item = u32>,
-    visited: &mut BTreeSet<u32>,
-) -> BTreeSet<u32> {
-    let Some(byte_len) = u32::try_from(bytes.len()).ok() else {
-        return BTreeSet::new();
-    };
-    let Some(va_end) = va_start.checked_add(byte_len) else {
-        return BTreeSet::new();
-    };
-    let read_word = |va: u32| -> Option<u32> {
-        if va < va_start || va >= va_end || !va.is_multiple_of(4) {
-            return None;
-        }
-        let off = (va - va_start) as usize;
-        let slice = bytes.get(off..off + 4)?;
-        Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    };
+/// Minimum uninterrupted trailing zero-word run (`64 KiB`) before trimming a
+/// captured bank's trailing all-zero BSS/framebuffer clear tail. Keeps normal
+/// page-aligned padding intact while preventing multi-megabyte `bzero` loops
+/// from bloating receipts or encroaching on adjacent address ranges.
+const MIN_TRAILING_ZERO_BSS_TRIM_BYTES: u32 = 0x0001_0000;
 
-    let mut queue = VecDeque::new();
-    for seed in seeds {
-        if seed >= va_start && seed < va_end && seed.is_multiple_of(4) && visited.insert(seed) {
-            queue.push_back(seed);
-        }
-    }
-
+/// Collect all authoritative outgoing 4-byte-aligned control-transfer targets
+/// from `cfg` that leave `bank_va`, matching `banks::boot_pi_dma`'s authoritative
+/// transfer extraction (direct calls/tails/branches plus value-set-resolved
+/// indirect calls and jumps).
+fn collect_cfg_external_targets(cfg: &Cfg, bank_va: VirtualSpan) -> BTreeSet<u32> {
     let mut external_targets = BTreeSet::new();
-    let mut record_target = |target: u32, q: &mut VecDeque<u32>, vis: &mut BTreeSet<u32>| {
-        if !target.is_multiple_of(4) {
-            return;
-        }
-        if target >= va_start && target < va_end {
-            if vis.insert(target) {
-                q.push_back(target);
-            }
-        } else {
+    let mut record = |target: u32| {
+        if target.is_multiple_of(4) && !bank_va.contains(target) {
             external_targets.insert(target);
         }
     };
-
-    while let Some(mut pc) = queue.pop_front() {
-        while let Some(word) = read_word(pc) {
-            let op = classify_control(word);
-            match op {
-                ControlOp::Invalid { .. } | ControlOp::Trap => break,
-                ControlOp::Plain => {
-                    if matches!(decode(word), Instruction::Eret) {
-                        break;
-                    }
-                    let Some(next) = pc.checked_add(4) else {
-                        break;
-                    };
-                    if next >= va_end || !visited.insert(next) {
-                        break;
-                    }
-                    pc = next;
-                }
-                ControlOp::J { .. }
-                | ControlOp::Jal { .. }
-                | ControlOp::Jr { .. }
-                | ControlOp::Jalr { .. }
-                | ControlOp::UnconditionalBranch { .. }
-                | ControlOp::Branch { .. }
-                | ControlOp::BranchLikely { .. } => {
-                    let Some(delay_pc) = pc.checked_add(4) else {
-                        break;
-                    };
-                    let Some(delay_word) = read_word(delay_pc) else {
-                        break;
-                    };
-                    let delay_inst = decode(delay_word);
-                    if matches!(delay_inst, Instruction::Unknown { .. })
-                        || delay_inst.is_prohibited_in_delay_slot()
-                    {
-                        break;
-                    }
-                    match op {
-                        ControlOp::J { target } => {
-                            let dest = region_target(pc, target);
-                            record_target(dest, &mut queue, visited);
-                        }
-                        ControlOp::Jal { target } => {
-                            let dest = region_target(pc, target);
-                            record_target(dest, &mut queue, visited);
-                            if let Some(fall) = pc.checked_add(8) {
-                                if fall < va_end && visited.insert(fall) {
-                                    queue.push_back(fall);
-                                }
-                            }
-                        }
-                        ControlOp::Jr { .. } => {}
-                        ControlOp::Jalr { .. } => {
-                            if let Some(fall) = pc.checked_add(8) {
-                                if fall < va_end && visited.insert(fall) {
-                                    queue.push_back(fall);
-                                }
-                            }
-                        }
-                        ControlOp::UnconditionalBranch { target } => {
-                            let dest = pc.wrapping_add(4).wrapping_add(target.wrapping_shl(2));
-                            record_target(dest, &mut queue, visited);
-                        }
-                        ControlOp::Branch { target, .. }
-                        | ControlOp::BranchLikely { target, .. } => {
-                            let dest = pc.wrapping_add(4).wrapping_add(target.wrapping_shl(2));
-                            record_target(dest, &mut queue, visited);
-                            if let Some(fall) = pc.checked_add(8) {
-                                if fall < va_end && visited.insert(fall) {
-                                    queue.push_back(fall);
-                                }
-                            }
-                        }
-                        ControlOp::Plain | ControlOp::Trap | ControlOp::Invalid { .. } => {
-                            unreachable!()
-                        }
-                    }
-                    break;
+    for block in &cfg.blocks {
+        match &block.terminator {
+            BlockTerminator::Call { target, .. }
+            | BlockTerminator::Tail { target }
+            | BlockTerminator::UnconditionalBranch { target }
+            | BlockTerminator::Branch { target, .. }
+            | BlockTerminator::BranchLikely { target, .. } => record(*target),
+            BlockTerminator::ResolvedIndirect { targets, .. } => {
+                for &target in targets {
+                    record(target);
                 }
             }
+            BlockTerminator::Fallthrough { .. }
+            | BlockTerminator::Return
+            | BlockTerminator::Indirect { .. }
+            | BlockTerminator::Trap
+            | BlockTerminator::InvalidInstruction { .. }
+            | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::RanOffEnd
+            | BlockTerminator::DataFence { .. }
+            | BlockTerminator::SelfReferentialBranch { .. } => {}
         }
     }
-
     external_targets
+}
+
+/// Trim trailing all-zero BSS/memset runs (`>= MIN_TRAILING_ZERO_BSS_TRIM_BYTES`)
+/// beyond the last non-zero word, executed word, or seed root (preserving at
+/// least two trailing words so a final branch/jump delay-slot `nop` stays intact).
+fn trim_trailing_zero_bss_tail(
+    geometry: &mut CapturedSpanGeometry,
+    bytes: &mut Vec<u8>,
+    min_required_va_end: u32,
+) {
+    let total_len = bytes.len();
+    let Ok(total_len_u32) = u32::try_from(total_len) else {
+        return;
+    };
+    if total_len_u32 < MIN_TRAILING_ZERO_BSS_TRIM_BYTES {
+        return;
+    }
+    let mut last_nonzero_end = 0usize;
+    for (word_idx, chunk) in bytes.chunks_exact(4).enumerate().rev() {
+        if chunk != [0, 0, 0, 0] {
+            last_nonzero_end = (word_idx + 1) * 4;
+            break;
+        }
+    }
+    let min_end_off = min_required_va_end
+        .saturating_sub(geometry.virtual_span.start)
+        .min(total_len_u32) as usize;
+    let keep_end = last_nonzero_end
+        .saturating_add(8)
+        .max(min_end_off)
+        .min(total_len)
+        & !3;
+    debug_assert!(keep_end > 0);
+    if total_len.saturating_sub(keep_end) < MIN_TRAILING_ZERO_BSS_TRIM_BYTES as usize {
+        return;
+    }
+    let keep_u32 = u32::try_from(keep_end).expect("keep_end <= total_len_u32");
+    bytes.truncate(keep_end);
+    // Invariant: `0 < keep_u32 <= geometry.{physical,virtual_span}.byte_len()`,
+    // so both trimmed spans remain strictly non-empty and free of u32 overflow.
+    geometry.physical =
+        PhysicalSpan::try_new(geometry.physical.start, geometry.physical.start + keep_u32)
+            .expect("trimmed physical span stays valid");
+    geometry.virtual_span = VirtualSpan::try_new(
+        geometry.virtual_span.start,
+        geometry.virtual_span.start + keep_u32,
+    )
+    .expect("trimmed virtual span stays valid");
 }
 
 struct DraftCapturedBank {
     geometry: CapturedSpanGeometry,
     bytes: Vec<u8>,
     seed_roots: BTreeSet<u32>,
-    cfg_visited: BTreeSet<u32>,
+    scanned_seed_count: usize,
 }
 
 /// Verify that a Step-2 CFG-promoted target decodes as executable MIPS III code
@@ -2352,15 +2323,29 @@ fn grow_backed_mapped_span(
     })
 }
 
+struct CapturedBankExtractionInput<'a> {
+    mem: &'a Rdram<'a>,
+    boot_rom_bytes: &'a [u8],
+    boot_entry_point: u32,
+    backing_view: &'a BootBackingView<'a>,
+    executed_by_pa: &'a BTreeMap<u32, ExecutedObservation>,
+    observed_roots: &'a BTreeSet<u32>,
+    observed_boot_roots: &'a BTreeSet<u32>,
+    final_translation: &'a TranslationSnapshot,
+}
+
 fn extract_captured_banks(
-    mem: &Rdram<'_>,
-    boot_rom_bytes: &[u8],
-    backing_view: &BootBackingView<'_>,
-    executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
-    observed_roots: &BTreeSet<u32>,
-    observed_boot_roots: &BTreeSet<u32>,
-    final_translation: &TranslationSnapshot,
+    input: &CapturedBankExtractionInput<'_>,
 ) -> Result<Vec<BootCaptureBankV1>, BootCaptureError> {
+    let mem = input.mem;
+    let boot_rom_bytes = input.boot_rom_bytes;
+    let boot_entry_point = input.boot_entry_point;
+    let backing_view = input.backing_view;
+    let executed_by_pa = input.executed_by_pa;
+    let observed_roots = input.observed_roots;
+    let observed_boot_roots = input.observed_boot_roots;
+    let final_translation = input.final_translation;
+
     let mut drafts: Vec<DraftCapturedBank> = Vec::new();
     let mut claimed_phys: Vec<PhysicalSpan> = Vec::new();
     let mut claimed_va: Vec<VirtualSpan> = vec![backing_view.boot_va];
@@ -2387,7 +2372,7 @@ fn extract_captured_banks(
             });
         }
         let translation_ctx = anchor_obs.translation.to_recomp_context();
-        let Some(geometry) = grow_backed_mapped_span(
+        let Some(mut geometry) = grow_backed_mapped_span(
             anchor_pa,
             anchor_obs.virtual_pc,
             &translation_ctx,
@@ -2401,9 +2386,25 @@ fn extract_captured_banks(
             });
         };
 
+        let mut bytes =
+            mem.copy_physical_bytes(geometry.physical.start, geometry.physical.byte_len());
+        let mut min_required_va_end = anchor_obs.virtual_pc.saturating_add(8);
+        for (&pa, obs) in executed_by_pa.range(geometry.physical.start..geometry.physical.end) {
+            let expected_va = geometry.virtual_span.start + (pa - geometry.physical.start);
+            if obs.virtual_pc == expected_va {
+                min_required_va_end = min_required_va_end.max(expected_va.saturating_add(8));
+            }
+        }
+        if let Some(&last_root) = observed_roots
+            .range(geometry.virtual_span.start..geometry.virtual_span.end)
+            .next_back()
+        {
+            min_required_va_end = min_required_va_end.max(last_root.saturating_add(8));
+        }
+        trim_trailing_zero_bss_tail(&mut geometry, &mut bytes, min_required_va_end);
+
         let va_start = geometry.virtual_span.start;
         let va_end = geometry.virtual_span.end;
-        let bytes = mem.copy_physical_bytes(geometry.physical.start, geometry.physical.byte_len());
         let mut seed_roots: BTreeSet<u32> = observed_roots
             .range(va_start..va_end)
             .copied()
@@ -2418,28 +2419,39 @@ fn extract_captured_banks(
             geometry,
             bytes,
             seed_roots,
-            cfg_visited: BTreeSet::new(),
+            scanned_seed_count: 0,
         });
     }
 
-    // Step 2: Deterministic CFG-reachability promotion over backed & final-TLB-mapped
-    // RDRAM spans. Starting from decoded direct control flow in `boot` (seeded by
-    // `observed_boot_roots`) and all Step-1 captured banks, transitively promote any
-    // written (or boot-phys TLB/KSEG1-aliased) span targeted by a direct jump/call/branch
-    // under `final_translation` — capturing adjacent gap-split sections, secondary
-    // TLB pages, and post-DMA pre-execution code without promoting stack/heap or
-    // zero-filled BSS buffers.
+    // Step 2: Deterministic value-set-closed CFG-reachability promotion over
+    // backed & final-TLB-mapped RDRAM spans. Reuses `derive_boot_authority_roots`
+    // (recovering `osCreateThread` / semantic-callback entries in `boot`) and
+    // `build_cfg_value_set_closed` (resolving direct transfers and switch/indirect
+    // targets) across `boot` and all captured banks to a fixed point.
     let final_ctx = final_translation.to_recomp_context();
-    let mut boot_cfg_visited = BTreeSet::new();
-    let mut pending_targets = collect_external_direct_targets(
-        backing_view.boot_va.start,
+    let mut boot_roots_set: BTreeSet<u32> = observed_boot_roots.clone();
+    let Some(derived_boot_roots) = derive_boot_authority_roots(
         boot_rom_bytes,
-        observed_boot_roots.iter().copied(),
-        &mut boot_cfg_visited,
+        backing_view.boot_va.start,
+        backing_view.boot_va.end,
+        boot_entry_point,
+    ) else {
+        return Err(BootCaptureError::BootAuthorityRootDerivationFailed);
+    };
+    boot_roots_set.extend(derived_boot_roots);
+    let boot_roots_vec: Vec<u32> = boot_roots_set.into_iter().collect();
+    let boot_closure = build_cfg_value_set_closed(
+        BOOT_BANK,
+        boot_rom_bytes,
+        backing_view.boot_va.start,
+        &boot_roots_vec,
     );
+    let mut pending_targets =
+        collect_cfg_external_targets(&boot_closure.cfg, backing_view.boot_va);
 
-    // Seed initial CFG scans for all Step-1 banks (including every executed PC in each bank).
-    for draft in &mut drafts {
+    let scan_draft = |draft: &mut DraftCapturedBank,
+                      executed_by_pa: &BTreeMap<u32, ExecutedObservation>|
+     -> BTreeSet<u32> {
         let mut seeds = draft.seed_roots.clone();
         let phys = draft.geometry.physical;
         let va = draft.geometry.virtual_span;
@@ -2449,97 +2461,113 @@ fn extract_captured_banks(
                 seeds.insert(expected_va);
             }
         }
-        let ext = collect_external_direct_targets(
-            va.start,
-            &draft.bytes,
-            seeds,
-            &mut draft.cfg_visited,
-        );
-        pending_targets.extend(ext);
-    }
+        let seeds_vec: Vec<u32> = seeds.into_iter().collect();
+        let bank_label = format!("boot_capture_{:08x}", va.start);
+        let closure = build_cfg_value_set_closed(&bank_label, &draft.bytes, va.start, &seeds_vec);
+        draft.scanned_seed_count = draft.seed_roots.len();
+        collect_cfg_external_targets(&closure.cfg, va)
+    };
 
+    // Run batched fixed-point rounds so each bank executes `build_cfg_value_set_closed`
+    // at most once per round (never O(N^2) when a bank receives many incoming roots).
+    // Termination is guaranteed because every external target is processed at most once
+    // (`processed_external_targets`), and a subsequent round only runs when at least one
+    // new bank or seed root was admitted.
     let mut processed_external_targets = BTreeSet::new();
-    while let Some(target_va) = pending_targets.pop_first() {
-        if !processed_external_targets.insert(target_va) {
-            continue;
-        }
-        if backing_view.boot_va.contains(target_va) || !target_va.is_multiple_of(4) {
-            continue;
-        }
-        if let Some(existing_idx) = drafts
-            .iter()
-            .position(|d| d.geometry.virtual_span.contains(target_va))
-        {
-            let draft = &mut drafts[existing_idx];
-            draft.seed_roots.insert(target_va);
-            if !draft.cfg_visited.contains(&target_va) {
-                let ext = collect_external_direct_targets(
-                    draft.geometry.virtual_span.start,
-                    &draft.bytes,
-                    std::iter::once(target_va),
-                    &mut draft.cfg_visited,
-                );
-                pending_targets.extend(ext);
+    loop {
+        let mut round_targets = BTreeSet::new();
+        for draft in &mut drafts {
+            if draft.seed_roots.len() > draft.scanned_seed_count {
+                round_targets.extend(scan_draft(draft, executed_by_pa));
             }
-            continue;
+        }
+        pending_targets.extend(round_targets);
+        if pending_targets.is_empty() {
+            break;
         }
 
-        let Ok(translated) = final_ctx.translate_instruction_address_diagnostic_v1(target_va) else {
-            continue;
-        };
-        let Some(target_pa) = RdramPhysAddr::from_word_aligned(translated.get()) else {
-            continue;
-        };
-        if !backing_view.is_backed_for_non_boot_va(target_pa, target_va) {
-            continue;
+        let batch = std::mem::take(&mut pending_targets);
+        let mut added_bank = false;
+        for target_va in batch {
+            if !processed_external_targets.insert(target_va) {
+                continue;
+            }
+            if backing_view.boot_va.contains(target_va) || !target_va.is_multiple_of(4) {
+                continue;
+            }
+            if let Some(existing_idx) = drafts
+                .iter()
+                .position(|d| d.geometry.virtual_span.contains(target_va))
+            {
+                drafts[existing_idx].seed_roots.insert(target_va);
+                continue;
+            }
+
+            let Ok(translated) = final_ctx.translate_instruction_address_diagnostic_v1(target_va)
+            else {
+                continue;
+            };
+            let Some(target_pa) = RdramPhysAddr::from_word_aligned(translated.get()) else {
+                continue;
+            };
+            if !backing_view.is_backed_for_non_boot_va(target_pa, target_va) {
+                continue;
+            }
+            let claimed = ClaimedSpans {
+                phys: &claimed_phys,
+                va: &claimed_va,
+            };
+            let Some(mut geometry) = grow_backed_mapped_span(
+                target_pa,
+                target_va,
+                &final_ctx,
+                backing_view,
+                claimed,
+                executed_by_pa,
+            ) else {
+                continue;
+            };
+
+            let mut bytes =
+                mem.copy_physical_bytes(geometry.physical.start, geometry.physical.byte_len());
+            let mut min_required_va_end = target_va.saturating_add(8);
+            if let Some(&last_root) = observed_roots
+                .range(geometry.virtual_span.start..geometry.virtual_span.end)
+                .next_back()
+            {
+                min_required_va_end = min_required_va_end.max(last_root.saturating_add(8));
+            }
+            trim_trailing_zero_bss_tail(&mut geometry, &mut bytes, min_required_va_end);
+            let va_start = geometry.virtual_span.start;
+            let va_end = geometry.virtual_span.end;
+            // Require the promoted target entry to decode as non-zero valid MIPS III
+            // instructions before admitting a written span as executable code.
+            if !promoted_target_has_nonzero_valid_code(va_start, &bytes, target_va) {
+                continue;
+            }
+
+            let mut seed_roots: BTreeSet<u32> = observed_roots
+                .range(va_start..va_end)
+                .copied()
+                .collect();
+            seed_roots.insert(target_va);
+
+            claimed_phys.push(geometry.physical);
+            claimed_va.push(geometry.virtual_span);
+            drafts.push(DraftCapturedBank {
+                geometry,
+                bytes,
+                seed_roots,
+                scanned_seed_count: 0,
+            });
+            added_bank = true;
         }
-        let claimed = ClaimedSpans {
-            phys: &claimed_phys,
-            va: &claimed_va,
-        };
-        let Some(geometry) = grow_backed_mapped_span(
-            target_pa,
-            target_va,
-            &final_ctx,
-            backing_view,
-            claimed,
-            executed_by_pa,
-        ) else {
-            continue;
-        };
-
-        let va_start = geometry.virtual_span.start;
-        let va_end = geometry.virtual_span.end;
-        let bytes = mem.copy_physical_bytes(geometry.physical.start, geometry.physical.byte_len());
-        // Require the promoted target entry to decode as non-zero valid MIPS III
-        // instructions before admitting a written span as executable code.
-        if !promoted_target_has_nonzero_valid_code(va_start, &bytes, target_va) {
-            continue;
+        let has_unscanned_seeds = drafts
+            .iter()
+            .any(|d| d.seed_roots.len() > d.scanned_seed_count);
+        if !added_bank && !has_unscanned_seeds {
+            break;
         }
-
-        let mut seed_roots: BTreeSet<u32> = observed_roots
-            .range(va_start..va_end)
-            .copied()
-            .collect();
-        seed_roots.insert(target_va);
-
-        let mut cfg_visited = BTreeSet::new();
-        let ext = collect_external_direct_targets(
-            va_start,
-            &bytes,
-            seed_roots.iter().copied(),
-            &mut cfg_visited,
-        );
-        pending_targets.extend(ext);
-
-        claimed_phys.push(geometry.physical);
-        claimed_va.push(geometry.virtual_span);
-        drafts.push(DraftCapturedBank {
-            geometry,
-            bytes,
-            seed_roots,
-            cfg_visited,
-        });
     }
 
     let mut banks: Vec<BootCaptureBankV1> = drafts
@@ -4149,5 +4177,281 @@ mod tests {
         .expect("identical CFG path with non-zero instruction at target must promote");
         assert_eq!(live_receipt.banks.len(), 1);
         assert_eq!(live_receipt.banks[0].bank, "boot_capture_80200000");
+    }
+
+    #[test]
+    fn step2_promotion_follows_value_set_resolved_indirect_call_across_rounds() {
+        // Boot PI-DMAs Bank A (0x8020_0000) and Bank B (0x8020_0200) with an unwritten gap,
+        // never executes either during boot, and reaches Bank A via an untaken value-set-resolved
+        // `lui + ori + jalr $t9`. Bank A in turn reaches Bank B via a second untaken
+        // value-set-resolved `lui + ori + jalr $t9`, exercising batched multi-round Step-2 closure.
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+
+        let bank_a: &[u32] = &[
+            0x2402_0001, // addiu $v0, $zero, 1
+            0x1080_0005, // beq   $a0, $zero, +5 (index 1 -> 7: jr $ra; $a0 is statically unknown)
+            0x0000_0000, // nop
+            0x3c19_8020, // lui   $t9, 0x8020
+            0x3739_0200, // ori   $t9, $t9, 0x0200
+            0x0320_f809, // jalr  $ra, $t9 -> 0x8020_0200 (untaken value-set-resolved call)
+            0x0000_0000, // nop
+            0x03e0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in bank_a.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+        let bank_b: &[u32] = &[
+            0x2402_0077, // addiu $v0, $zero, 0x77
+            0x03e0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in bank_b.iter().enumerate() {
+            put_u32(&mut raw, 0x2200 + i * 4, w);
+        }
+
+        let bank_a_len_m1 = (bank_a.len() * 4 - 1) as u32;
+        let bank_b_len_m1 = (bank_b.len() * 4 - 1) as u32;
+        let boot_words: &[u32] = &[
+            0x3c08_a460,               // lui   $t0, 0xa460 (PI)
+            // PI DMA Bank A -> PA 0x0020_0000
+            0x3c09_0020,               // lui   $t1, 0x0020
+            0xad09_0000,               // sw    $t1, 0x00($t0)
+            0x3c09_1000,               // lui   $t1, 0x1000
+            0x3529_2000,               // ori   $t1, $t1, 0x2000
+            0xad09_0004,               // sw    $t1, 0x04($t0)
+            0x2409_0000 | bank_a_len_m1, // addiu $t1, $zero, bank_a_len - 1
+            0xad09_000c,               // sw    $t1, 0x0c($t0)
+            // PI DMA Bank B -> PA 0x0020_0200
+            0x3c09_0020,               // lui   $t1, 0x0020
+            0x3529_0200,               // ori   $t1, $t1, 0x0200
+            0xad09_0000,               // sw    $t1, 0x00($t0)
+            0x3c09_1000,               // lui   $t1, 0x1000
+            0x3529_2200,               // ori   $t1, $t1, 0x2200
+            0xad09_0004,               // sw    $t1, 0x04($t0)
+            0x2409_0000 | bank_b_len_m1, // addiu $t1, $zero, bank_b_len - 1
+            0xad09_000c,               // sw    $t1, 0x0c($t0)
+            // Conditional untaken value-set-resolved indirect call to Bank A ($a0 == 0 skips at
+            // runtime, while remaining statically unknown for value-set analysis)
+            0x1080_0005,               // beq   $a0, $zero, +5 (index 16 -> 22: jr $ra)
+            0x0000_0000,               // nop
+            0x3c19_8020,               // lui   $t9, 0x8020
+            0x3739_0000,               // ori   $t9, $t9, 0x0000
+            0x0320_f809,               // jalr  $ra, $t9 -> 0x8020_0000
+            0x0000_0000,               // nop
+            0x03e0_0008,               // jr    $ra
+            0x0000_0000,               // nop
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2_048,
+            },
+        )
+        .expect("multi-round value-set-resolved indirect targets must promote deterministically");
+
+        assert_eq!(receipt.banks.len(), 2, "expected both Bank A and Bank B");
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x8020_0024);
+        assert_eq!(receipt.banks[0].seed_roots, vec![0x8020_0000]);
+        assert_eq!(receipt.banks[1].bank, "boot_capture_80200200");
+        assert_eq!(receipt.banks[1].va_start, 0x8020_0200);
+        assert_eq!(receipt.banks[1].va_end, 0x8020_020c);
+        assert_eq!(receipt.banks[1].seed_roots, vec![0x8020_0200]);
+
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        admit_boot_capture_receipt(&rom, &mut facts, &receipt)
+            .expect("promoted indirect-call banks must admit and re-derive");
+
+        let boot_start = BOOT_COPY_ROM_START as usize;
+        let boot_bytes = &rom.bytes[boot_start..boot_start + 0x1000];
+        let inputs = vec![
+            MaterializedBankInput {
+                bank: BOOT_BANK,
+                va_start: 0x8000_0400,
+                bytes: boot_bytes,
+                seed_roots: &[0x8000_0400],
+            },
+            MaterializedBankInput {
+                bank: &receipt.banks[0].bank,
+                va_start: receipt.banks[0].va_start,
+                bytes: &receipt.banks[0].bytes,
+                seed_roots: &receipt.banks[0].seed_roots,
+            },
+            MaterializedBankInput {
+                bank: &receipt.banks[1].bank,
+                va_start: receipt.banks[1].va_start,
+                bytes: &receipt.banks[1].bytes,
+                seed_roots: &receipt.banks[1].seed_roots,
+            },
+        ];
+        let composed = compose_materialized_banks_validated_v2_with_limits(
+            &rom,
+            &facts,
+            &inputs,
+            MultiBankCompositionLimits::default(),
+        )
+        .expect("multi-bank composition must succeed");
+        assert_eq!(
+            scoreboard(composed.snapshots()).unsupported,
+            0,
+            "value-set-promoted Bank A and Bank B must discharge both indirect calls"
+        );
+    }
+
+    #[test]
+    fn trim_trailing_zero_bss_tail_trims_large_zero_run_and_preserves_small_padding() {
+        // Synthetic boot writes 12 bytes of code at 0x8020_0000 (`addiu; jr $ra; nop`),
+        // immediately followed by a contiguous zero-clear loop over [0x8020_000c, 0x8022_0000)
+        // (128 KiB - 12 bytes >= 64 KiB), then jumps to 0x8020_0000.
+        let make_bzero_rom = |clear_end_hi: u16| {
+            let mut raw = vec![0u8; 0x2000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, 0x8000_0400);
+            let boot_words: &[u32] = &[
+                0x3c08_8020,                         // lui   $t0, 0x8020
+                0x3c09_2402,                         // lui   $t1, 0x2402
+                0x3529_0011,                         // ori   $t1, $t1, 0x0011 (addiu $v0,$zero,0x11)
+                0xad09_0000,                         // sw    $t1, 0($t0)
+                0x3c09_03e0,                         // lui   $t1, 0x03e0
+                0x3529_0008,                         // ori   $t1, $t1, 0x0008 (jr $ra)
+                0xad09_0004,                         // sw    $t1, 4($t0)
+                0xad00_0008,                         // sw    $zero, 8($t0) (nop delay slot)
+                // Zero-clear loop from 0x8020_000c to `clear_end_hi << 16`:
+                0x2508_000c,                         // addiu $t0, $t0, 12
+                0x3c0a_0000 | u32::from(clear_end_hi), // lui   $t2, clear_end_hi
+                // loop (index 10):
+                0xad00_0000,                         // sw    $zero, 0($t0)
+                0x2508_0004,                         // addiu $t0, $t0, 4
+                0x150a_fffd,                         // bne   $t0, $t2, loop (12 -> 10: -3)
+                0x0000_0000,                         // nop
+                0x0808_0000,                         // j     0x8020_0000
+                0x0000_0000,                         // nop
+            ];
+            for (i, &w) in boot_words.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + i * 4, w);
+            }
+            normalize(&raw).unwrap()
+        };
+
+        // Case 1: 128 KiB trailing zero BSS (`0x8020_0000..0x8022_0000`) is trimmed to
+        // `last_nonzero_end (0x08) + 8 = 0x10`, keeping `jr $ra` + `nop` delay slot intact.
+        let large_rom = make_bzero_rom(0x8022);
+        let large_receipt = run_deterministic_boot_capture(
+            &large_rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 200_000,
+            },
+        )
+        .expect("large zero-BSS tail capture must succeed");
+        assert_eq!(large_receipt.banks.len(), 1);
+        assert_eq!(large_receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(
+            large_receipt.banks[0].va_end, 0x8020_0010,
+            "128 KiB trailing zero BSS must be trimmed while preserving delay-slot nop"
+        );
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        admit_boot_capture_receipt(&large_rom, &mut facts, &large_receipt)
+            .expect("trimmed receipt must admit and re-derive deterministically");
+
+        // Case 2 (negative control): sub-64 KiB padding (`0x8020_0000..0x8020_8000`, 32 KiB)
+        // must remain completely untouched.
+        let mut small_raw = vec![0u8; 0x2000];
+        put_u32(&mut small_raw, 0x00, 0x8037_1240);
+        put_u32(&mut small_raw, 0x08, 0x8000_0400);
+        let small_boot: &[u32] = &[
+            0x3c08_8020, // lui   $t0, 0x8020
+            0x3c09_2402, // lui   $t1, 0x2402
+            0x3529_0011, // ori   $t1, $t1, 0x0011
+            0xad09_0000, // sw    $t1, 0($t0)
+            0x3c09_03e0, // lui   $t1, 0x03e0
+            0x3529_0008, // ori   $t1, $t1, 0x0008
+            0xad09_0004, // sw    $t1, 4($t0)
+            0xad00_0008, // sw    $zero, 8($t0)
+            0x2508_000c, // addiu $t0, $t0, 12
+            0x3c0a_8020, // lui   $t2, 0x8020
+            0x354a_8000, // ori   $t2, $t2, 0x8000 (32 KiB < 64 KiB threshold)
+            0xad00_0000, // sw    $zero, 0($t0)
+            0x2508_0004, // addiu $t0, $t0, 4
+            0x150a_fffd, // bne   $t0, $t2, -3
+            0x0000_0000, // nop
+            0x0808_0000, // j     0x8020_0000
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in small_boot.iter().enumerate() {
+            put_u32(&mut small_raw, 0x1000 + i * 4, w);
+        }
+        let small_rom = normalize(&small_raw).unwrap();
+        let small_receipt = run_deterministic_boot_capture(
+            &small_rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 100_000,
+            },
+        )
+        .expect("sub-64 KiB padding capture must succeed");
+        assert_eq!(small_receipt.banks.len(), 1);
+        assert_eq!(
+            small_receipt.banks[0].va_end, 0x8020_8000,
+            "sub-64 KiB trailing zero padding must not be trimmed"
+        );
+    }
+
+    #[test]
+    fn trim_trailing_zero_bss_tail_edge_cases() {
+        let mk_geom = |va_start: u32, len: u32| CapturedSpanGeometry {
+            physical: PhysicalSpan::try_new(0x0020_0000, 0x0020_0000 + len).unwrap(),
+            virtual_span: VirtualSpan::try_new(va_start, va_start + len).unwrap(),
+        };
+
+        // 1. Exact threshold: keep_end = 0x10 (code 8B + 8B guard);
+        //    0x1000c bytes total -> 0x0fffc (< 64 KiB) trailing zeros: untouched.
+        let mut geom_under = mk_geom(0x8020_0000, 0x0001_000c);
+        let mut bytes_under = vec![0u8; 0x0001_000c];
+        put_u32(&mut bytes_under, 0x04, 0x03e0_0008);
+        trim_trailing_zero_bss_tail(&mut geom_under, &mut bytes_under, 0x8020_0008);
+        assert_eq!(bytes_under.len(), 0x0001_000c);
+        assert_eq!(geom_under.virtual_span.end, 0x8021_000c);
+
+        // 2. Exact threshold: 0x10010 bytes total -> 0x10000 (== 64 KiB) trailing zeros: trimmed.
+        let mut geom_exact = mk_geom(0x8020_0000, 0x0001_0010);
+        let mut bytes_exact = vec![0u8; 0x0001_0010];
+        put_u32(&mut bytes_exact, 0x04, 0x03e0_0008);
+        trim_trailing_zero_bss_tail(&mut geom_exact, &mut bytes_exact, 0x8020_0008);
+        assert_eq!(bytes_exact.len(), 0x10);
+        assert_eq!(geom_exact.virtual_span.end, 0x8020_0010);
+        assert_eq!(geom_exact.physical.end, 0x0020_0010);
+
+        // 3. Step-2 `min_required_va_end` beyond `last_nonzero_end` preserves the required root.
+        let mut geom_root = mk_geom(0x8020_0000, 0x0002_0000);
+        let mut bytes_root = vec![0u8; 0x0002_0000];
+        put_u32(&mut bytes_root, 0x00, 0x03e0_0008);
+        trim_trailing_zero_bss_tail(&mut geom_root, &mut bytes_root, 0x8020_1008);
+        assert_eq!(bytes_root.len(), 0x1008);
+        assert_eq!(geom_root.virtual_span.end, 0x8020_1008);
+
+        // 4. All-zero buffer shrinks to 8 bytes (subsequently rejected by Step-2 non-zero gate).
+        let mut geom_zero = mk_geom(0x8020_0000, 0x0002_0000);
+        let mut bytes_zero = vec![0u8; 0x0002_0000];
+        trim_trailing_zero_bss_tail(&mut geom_zero, &mut bytes_zero, 0x8020_0008);
+        assert_eq!(bytes_zero.len(), 8);
+        assert_eq!(geom_zero.virtual_span.end, 0x8020_0008);
+
+        // 5. High VA near `u32::MAX` (`0xfffe_0000..0xffff_fffc`) saturates safely without wrap.
+        let mut geom_hi = mk_geom(0xfffe_0000, 0x0001_fffc);
+        let mut bytes_hi = vec![0u8; 0x0001_fffc];
+        put_u32(&mut bytes_hi, 0x04, 0x03e0_0008);
+        trim_trailing_zero_bss_tail(&mut geom_hi, &mut bytes_hi, 0xfffe_0008);
+        assert_eq!(bytes_hi.len(), 0x10);
+        assert_eq!(geom_hi.virtual_span.end, 0xfffe_0010);
     }
 }
