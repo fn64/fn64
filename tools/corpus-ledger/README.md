@@ -14,11 +14,12 @@ the store, `ledger.html` and `regressions.jsonl` live under
 `~/.local/state/pm/fn64-corpus-ledger/`.
 
 - `ledger.py`: the CLI (`record`, `ingest-legacy`, `render`, `diff`, `sig`,
-  `rom`, `funnel`, `issue`, `owner`, `reconcile`)
+  `rom`, `funnel`, `issue`, `owner`, `alias`, `reconcile`)
 - `signature.py`: the failure-signature normalizer, shared with
   `tools/corpus-reel`
 - `normalize.py`: lane outputs to ledger rows
 - `store.py`: schema (append-only)
+- `romkey.py`: ROM keys, the normalized-byte-order sha256 rom.rs computes
 - `views.py` and `dashboard.html`: matrix, diff, signatures, history, funnel
 - `owners.json`: signature-to-owner-lane rules
 - `legacy-sources.json`: outputs from before the ledger, with how each fn64 sha is known

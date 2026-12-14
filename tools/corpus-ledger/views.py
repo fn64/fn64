@@ -21,17 +21,23 @@ METRIC_LABEL = {
     "NU": "non-uniform image",
     "audio": "nonzero audio",
     "D1": "Stage D1+ (input-responsive)",
+    "D": "Stage D tier (D0+ counted)",
 }
 
 
 def metric(row, name: str, kind: str) -> bool | None:
     """True/False/None (not measured). In a runtime run, a crashed row that
     printed no counters counts as not having shown B/C/NU/audio in that run,
-    the convention every sweep report uses."""
+    the convention every sweep report uses. A panic or signal record is a
+    crash even when the row carries no exit code."""
     value = _metric(row, name)
-    if value is None and kind in RUNTIME_KINDS and name in ("B", "C", "NU", "audio") and row["rc"] not in (0, None):
+    if value is None and kind in RUNTIME_KINDS and name in ("B", "C", "NU", "audio") and crashed(row):
         return False
     return value
+
+
+def crashed(row) -> bool:
+    return row["rc"] not in (0, None) or row["signature_class"] in ("panic", "signal")
 
 
 def _metric(row, name: str) -> bool | None:
@@ -54,10 +60,21 @@ def _metric(row, name: str) -> bool | None:
 
 @dataclass
 class State:
+    """`results` is keyed by ROM key: the normalized-byte-order sha256 where
+    rom_alias knows it, else the key the lane wrote. Byte-order twins in one
+    run collapse to one row (the one written under the normalized key, else the
+    lowest raw key). `raw` is the same snapshot uncollapsed, one row per index
+    entry, the way lanes counted before the index was deduplicated."""
     runs: list[sqlite3.Row]
     order: dict[int, tuple]
     results: dict[int, dict[str, sqlite3.Row]]
     sig_meta: dict[str, dict] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+    raw: State | None = None
+    twin_disagreements: list[dict] = field(default_factory=list)
+
+    def key_of(self, rom: str) -> str:
+        return self.aliases.get(rom, rom)
 
     def run(self, run_id: int) -> sqlite3.Row:
         return next(r for r in self.runs if r["run_id"] == run_id)
@@ -67,8 +84,11 @@ class State:
 
 
 def run_order(run) -> tuple:
-    """Main-history order: the commit time of the measured sha, else when the run started."""
-    return (run["commit_time"] or _epoch(run["started_at"]) or 0, run["run_id"])
+    """Main-history order: the commit time of the measured sha, else when the run
+    started; runs at one sha order by start time, so a late upload of an older
+    measurement never supersedes a newer one."""
+    started = _epoch(run["started_at"]) or 0
+    return (run["commit_time"] or started, started, run["run_id"])
 
 
 def _epoch(iso: str | None) -> int | None:
@@ -80,12 +100,51 @@ def _epoch(iso: str | None) -> int | None:
 
 
 def load_state(conn: sqlite3.Connection) -> State:
-    runs = conn.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
-    results: dict[int, dict[str, sqlite3.Row]] = {r["run_id"]: {} for r in runs}
-    for row in conn.execute("SELECT * FROM results"):
-        results[row["run_id"]][row["rom_sha256"]] = row
-    meta = {r["signature"]: dict(r) for r in conn.execute("SELECT * FROM signature_meta")}
-    return State(runs, {r["run_id"]: run_order(r) for r in runs}, results, meta)
+    # One read transaction: a concurrent `record` commits between these SELECTs otherwise,
+    # and results would name a run this snapshot never loaded.
+    conn.execute("BEGIN")
+    try:
+        runs = conn.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+        raw: dict[int, dict[str, sqlite3.Row]] = {r["run_id"]: {} for r in runs}
+        for row in conn.execute("SELECT * FROM results"):
+            raw[row["run_id"]][row["rom_sha256"]] = row
+        meta = {r["signature"]: dict(r) for r in conn.execute("SELECT * FROM signature_meta")}
+        aliases = {r["raw_sha256"]: r["rom_key"] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
+    finally:
+        conn.commit()
+    order = {r["run_id"]: run_order(r) for r in runs}
+    raw_state = State(runs, order, raw, meta)
+    results: dict[int, dict[str, sqlite3.Row]] = {}
+    disagreements = []
+    for run in runs:
+        groups: dict[str, list[sqlite3.Row]] = {}
+        for rom, row in raw[run["run_id"]].items():
+            groups.setdefault(aliases.get(rom, rom), []).append(row)
+        chosen = {}
+        for key, rows in groups.items():
+            rows.sort(key=lambda r: (r["rom_sha256"] != key, r["rom_sha256"]))
+            chosen[key] = rows[0]
+            if len(rows) > 1:
+                differ = [m for m in METRICS if len({metric(r, m, run["kind"]) for r in rows}) > 1]
+                if differ or len({r["signature"] for r in rows}) > 1:
+                    disagreements.append({"run_id": run["run_id"], "rom": key, "metrics": differ,
+                                          "signatures": sorted({r["signature"] or "" for r in rows})})
+        results[run["run_id"]] = chosen
+    return State(runs, order, results, meta, aliases, raw_state, disagreements)
+
+
+def key_titles(state: State, index: list[dict]) -> dict[str, str]:
+    """Display titles by ROM key, from the index file names; a twin pair shows
+    the title of the file already listed under the normalized key."""
+    out: dict[str, str] = {}
+    for e in sorted(index, key=lambda e: state.key_of(e["sha256"]) != e["sha256"]):
+        out.setdefault(state.key_of(e["sha256"]), Path(e.get("path") or "").stem)
+    return out
+
+
+def index_keys(state: State, index: list[dict]) -> list[str]:
+    """The index's ROMs as ROM keys, first occurrence order, twins once."""
+    return list(dict.fromkeys(state.key_of(e["sha256"]) for e in index))
 
 
 def run_name(run) -> str:
@@ -158,6 +217,10 @@ def diff_runs(state: State, a: int, b: int) -> dict[str, dict[str, list[str]]]:
         if measured and printed:
             out[m] = {"up": up, "down": down, "a": sum(bool(x) for x, _ in measured),
                       "b": sum(bool(y) for _, y in measured), "n": len(measured)}
+    tiers = [(rom, ra[rom]["d_tier"], rb[rom]["d_tier"]) for rom in common if ra[rom]["d_tier"] and rb[rom]["d_tier"]]
+    if tiers:
+        out["D"] = {"up": [r for r, x, y in tiers if D_RANK[y] > D_RANK[x]], "down": [r for r, x, y in tiers if D_RANK[y] < D_RANK[x]],
+                    "a": sum(D_RANK[x] > 0 for _, x, _ in tiers), "b": sum(D_RANK[y] > 0 for _, _, y in tiers), "n": len(tiers)}
     return out
 
 
@@ -232,12 +295,12 @@ def signature_table(state: State, matrix: dict[str, dict]) -> list[dict]:
                 now[cell[key]] = now.get(cell[key], 0) + 1
     seen: dict[str, dict] = {}
     for run in sorted(state.runs, key=lambda r: state.order[r["run_id"]]):
-        for row in state.results[run["run_id"]].values():
+        for rom, row in state.results[run["run_id"]].items():
             s = row["signature"]
             if not s:
                 continue
             e = seen.setdefault(s, {"signature": s, "class": row["signature_class"], "roms": set(), "first": run, "last": run})
-            e["roms"].add(row["rom_sha256"])
+            e["roms"].add(rom)
             e["last"] = run
     out = []
     for s, e in seen.items():
@@ -254,8 +317,18 @@ def signature_table(state: State, matrix: dict[str, dict]) -> list[dict]:
 
 # --- HTML ------------------------------------------------------------------------
 
+def funnel_both(state: State, index: list[dict]) -> list[dict]:
+    """Funnel over ROM keys, each entry carrying the same counts over raw index rows."""
+    keyed, rows = funnel(state, len(index_keys(state, index))), funnel(state.raw or state, len(index))
+    assert [f["run_id"] for f in keyed] == [f["run_id"] for f in rows]
+    return [{**k, "rows": {m: r[m] for m in ("total", "A", "B", "C", "NU", "D1", "D2")}} for k, r in zip(keyed, rows)]
+
+
 def render_html(state: State, index: list[dict], titles: dict[str, str], out_path: Path, generated_at: str) -> None:
-    roms = [e["sha256"] for e in index]
+    roms = index_keys(state, index)
+    files: dict[str, int] = {}
+    for e in index:
+        files[state.key_of(e["sha256"])] = files.get(state.key_of(e["sha256"]), 0) + 1
     extra = sorted({rom for res in state.results.values() for rom in res} - set(roms))
     roms += extra
     rom_ix = {rom: i for i, rom in enumerate(roms)}
@@ -288,12 +361,15 @@ def render_html(state: State, index: list[dict], titles: dict[str, str], out_pat
         s_ix(e["signature"])
     data = {
         "generated_at": generated_at,
-        "roms": [{"sha": r, "title": titles.get(r, ""), "in_index": r in titles} for r in roms],
+        "roms": [{"sha": r, "title": titles.get(r, ""), "in_index": r in files, "files": files.get(r, 0)} for r in roms],
+        "rows_total": len(index),
+        "unaliased": sum(e["sha256"] not in state.aliases for e in index),
+        "twin_disagreements": len(state.twin_disagreements),
         "runs": runs_js,
         "results": results_js,
         "sigs": sigs,
         "sig_table": [{**e, "signature": sig_ix[e["signature"]]} for e in sig_rows],
-        "funnel": funnel(state, len(index)),
+        "funnel": funnel_both(state, index),
         "matrix": [
             {"rom": rom_ix[rom], "stages": {k: [v[0], v[1]] for k, v in cell["stages"].items()},
              "sig": s_ix(cell["signature"]), "sig_run": cell["sig_run"],

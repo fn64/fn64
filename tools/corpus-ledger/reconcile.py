@@ -29,11 +29,22 @@ def _cum_a_at(state: views.State, sha: str) -> int | None:
     return rows[-1]["A"] if rows else None
 
 
-def run(state: views.State, total: int, pm_state: Path) -> list[dict]:
+def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
+    """Lanes counted index rows (350, byte-order twins twice), so the checks
+    read the uncollapsed snapshot; the twin checks read the keyed one."""
+    state = keyed.raw or keyed
     out: list[dict] = []
 
     def check(name, claimed, ledger, source):
-        out.append({"check": name, "claimed": claimed, "ledger": ledger, "source": source, "match": claimed == ledger})
+        # Missing evidence on either side is a gap, never a match.
+        out.append({"check": name, "claimed": claimed, "ledger": ledger, "source": source,
+                    "match": claimed is not None and ledger is not None and claimed == ledger})
+
+    rows, keys = len(index), len(views.index_keys(keyed, index))
+    unaliased = sum(e["sha256"] not in keyed.aliases for e in index)
+    check("index rows with a normalized ROM key", rows, rows - unaliased, "rom_alias (ledger.py alias)")
+    check("distinct ROMs by normalized sha256", 341, keys, "Lane 7 index audit (341 of 350)")
+    check("byte-order twins agree within a run", 0, len(keyed.twin_disagreements), "rom_alias + results")
 
     summary_path = pm_state / "fn64-corpus-audit/wave2/latest-summary.json"
     s = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -87,6 +98,7 @@ def run(state: views.State, total: int, pm_state: Path) -> list[dict]:
 
     reel_dir = pm_state / "fn64-corpus-reel/full-b11613ef4c"
     reel = _run(state, "b11613ef", "reel")
+    check("reel source and run present", True, bool(reel_dir.is_dir() and reel) or None, "fn64-corpus-reel/full-b11613ef4c")
     if reel_dir.is_dir() and reel:
         rs = json.loads((reel_dir / "summary.json").read_text(encoding="utf-8"))
         rp = json.loads((reel_dir / "progress.json").read_text(encoding="utf-8"))
@@ -110,6 +122,7 @@ def run(state: views.State, total: int, pm_state: Path) -> list[dict]:
 
     sd_dir = pm_state / "fn64-stage-d/sample"
     sd = next((r for r in state.runs if r["kind"] == "stage-d"), None)
+    check("Stage D source and run present", True, bool(sd_dir.is_dir() and sd) or None, "fn64-stage-d/sample")
     if sd_dir.is_dir() and sd:
         ss = json.loads((sd_dir / "summary.json").read_text(encoding="utf-8"))
         dsrc = "stage-d sample summary.json"

@@ -30,7 +30,9 @@ diff but never in the latest-main matrix or the funnel. Kinds:
 
 `record` prints any ROM that dropped a stage against the latest earlier run of
 the same kind that included it, appends those to `regressions.jsonl`, and
-regenerates `ledger.html`. Recording the same file again is refused.
+regenerates `ledger.html`. Recording the same file again is refused, and so
+is a file that changes while `record` reads it. Every row must name a ROM in
+the index (or the normalized key one aliases to; see "ROM keys").
 
 ## Recording from another host
 
@@ -39,10 +41,14 @@ host, write to the copy, and sync it back: that drops every run the Studio
 recorded in between. A lane on the MacBook ships its results to the Studio and
 records them there:
 
-    ssh <studio> 'mkdir -p -m 700 ~/.local/state/pm/fn64-corpus-ledger-inbox'
-    rsync -a <results> <studio>:.local/state/pm/fn64-corpus-ledger-inbox/
-    ssh <studio> 'cd <fn64 checkout> && git fetch -q origin && python3 tools/corpus-ledger/ledger.py record --kind <kind> --sha <fn64 sha> --host <this host> --lane "<lane>" ~/.local/state/pm/fn64-corpus-ledger-inbox/<results name>'
+    box=.local/state/pm/fn64-corpus-ledger-inbox/<lane>-<fn64 sha>-<UTC time>
+    ssh <studio> "mkdir -p -m 700 ~/.local/state/pm/fn64-corpus-ledger-inbox && mkdir -m 700 ~/$box"
+    rsync -a <results> <studio>:$box/
+    ssh <studio> "cd <fn64 checkout> && git fetch -q origin && python3 tools/corpus-ledger/ledger.py record --kind <kind> --sha <fn64 sha> --host <this host> --lane '<lane>' ~/$box/<results name>"
 
+- Give every upload its own inbox directory, as above. Two lanes writing one
+  path can swap each other's results under the wrong sha; `mkdir` without
+  `-p` fails if the directory exists.
 - `rsync -a` keeps the file times; `record` uses the results file's mtime as
   the run's start time unless you pass `--started-at`.
 - Rows name ROMs by hash, so the MacBook's ROM paths don't matter. The Studio
@@ -50,11 +56,41 @@ records them there:
 - Put the MacBook's name in `--host`. Without it, `record` records the
   Studio as the host.
 - Concurrent `record` calls are safe. Each one takes SQLite's write lock
-  before it checks for a duplicate, waiting up to two minutes for the lock.
-  `ledger.html` is replaced atomically.
+  before it checks for a duplicate, waiting up to two minutes for the lock;
+  reads take one snapshot; `ledger.html` is rendered from a snapshot taken
+  under a lock and replaced atomically, so the newest snapshot lands last.
 
-To read the ledger elsewhere, pull a copy and open it; don't write to it:
-`rsync -a <studio>:.local/state/pm/fn64-corpus-ledger/ledger.html .`
+To read the ledger elsewhere, pull the dashboard into the same private
+directory and open it there. It holds titles and ROM hashes, so never pull it
+into a checkout:
+
+    mkdir -p -m 700 ~/.local/state/pm/fn64-corpus-ledger
+    rsync -a <studio>:.local/state/pm/fn64-corpus-ledger/ledger.html ~/.local/state/pm/fn64-corpus-ledger/
+
+The repo's `.gitignore` also lists the ledger's file names as a backstop.
+
+## ROM keys
+
+The ledger keys a ROM by the sha256 of its image in big-endian (`.z64`) byte
+order, the way `crates/fn64-discover-core/src/rom.rs` normalizes it. The index
+lists 350 rows but 341 distinct ROMs: nine games appear twice, as a `.z64` and
+a byte-swapped dump. Eight more byte-swapped files have no twin and are listed
+under their on-disk hash.
+
+- `ledger.py alias --compute` hashes each index ROM's file the way rom.rs
+  does and records raw key -> ROM key in `rom_alias` (append-only). It only
+  hashes index rows it has not seen; `--recheck` rehashes all of them.
+- `ledger.py alias <map.json>` imports a map another lane wrote (a JSON object
+  of raw sha256 -> normalized sha256, optionally under `"map"`). A raw key the
+  ledger already aliases to a different ROM key refuses the whole map.
+- Results keep the key the lane wrote. Views map it to the ROM key; twins in
+  one run collapse to the row written under the normalized key, else the lowest
+  raw key. `ledger reconcile` checks that twins never disagree within a run.
+- Until the index is fixed, the funnel shows both counts: distinct ROMs, then
+  [index rows]. `diff` adds `[rows: ...]` when the row counts differ.
+  `reconcile` compares lanes' claims (counted over rows) against rows.
+- `record` and `funnel` warn when index rows have no alias yet, and the
+  dashboard shows the same warning.
 
 ## Where things live
 
@@ -62,9 +98,10 @@ To read the ledger elsewhere, pull a copy and open it; don't write to it:
 directory 0700, files 0600:
 
 - `ledger.sqlite`: `runs` (fn64 sha, sha confidence, kind, scope, label, knobs,
-  host, start time, source file) and `results` (run x ROM). Both are
-  append-only; SQLite triggers reject updates and deletes. `signature_meta`
-  holds issue numbers and owner overrides.
+  host, start time, source file), `results` (run x ROM) and `rom_alias`. All
+  three are append-only; SQLite triggers reject updates, deletes and
+  `INSERT OR REPLACE`. `signature_meta` holds issue numbers and owner
+  overrides.
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
   come from the private ROM index's file names.
 - `regressions.jsonl`: one line per dropped stage, for CoS to route.
@@ -78,6 +115,7 @@ directory 0700, files 0600:
     ledger.py funnel
     ledger.py issue '<signature>' <n>     # file an issue number against a signature
     ledger.py owner '<signature>' '<lane>'
+    ledger.py alias --compute | <map.json>
     ledger.py reconcile
 
 `diff` picks the pair of runs of the same kind with the most ROMs in common,
@@ -89,18 +127,28 @@ preferring main-scope runs; name runs as `#<id>` to choose exactly.
 - **B**: `vi_irqs > 0`. **C**: `gfx_tasks > 0`. **NU**: the image is not
   uniform (`non_uniform`, else `blank == false`, else
   `first_nonuniform_field >= 0`). **audio**: nonzero PCM.
-- **D**: the Stage D tier, from `none` up through D0, D1 and D2.
+- **D**: the Stage D tier, from `none` up through D0, D1 and D2. `diff`
+  reports tier moves as `Stage D tier`.
 - A crashed row that printed no counters counts as not having shown B, C, NU
-  or audio in that run, the convention every sweep report has used.
+  or audio in that run, the convention every sweep report has used. A row is
+  crashed if it exited nonzero or carries a panic or signal record, with or
+  without an exit code.
 - The matrix and funnel read A from `aot-gate`, B, C and NU from `sweep-60f`,
   and D from `stage-d`, always from main-scope runs, so a longer or shorter
-  horizon never flips a ROM. The latest result per ROM wins. Every other kind
-  shows in history and diff.
+  horizon never flips a ROM. The latest result per ROM wins: runs order by
+  the measured sha's commit time, then by start time, so a late upload of an
+  older measurement at the same sha does not supersede a newer one. Every
+  other kind shows in history and diff.
 
 ## Failure signatures
 
 `tools/corpus-ledger/signature.py` is the one normalizer; the corpus reel
-imports it, so a panic signature here is the reel's GitHub-issue key.
+imports it, so a panic signature here is the reel's GitHub-issue key. The
+reel's keys are byte-identical to its pre-ledger output (`test_ledger.py`
+checks them against a frozen copy). One difference is ledger-only: sweep
+probes print locations relative to `crates/` (`fn64-abi/src/x.rs:1:2`), which
+the ledger reads as `crates/fn64-abi/...` and the reel, as before, cuts to the
+file name.
 
 | form | meaning |
 |---|---|
@@ -108,7 +156,7 @@ imports it, so a panic signature here is the reel's GitHub-issue key.
 | `signal:<NAME>`, `exit:<n>` | killed or exited without a panic record |
 | `refuse:<reason>` | Stage A refusal |
 | `boot-capture:<reason>`, `discover:<reason>` | earlier pipeline failure |
-| `stall:<class>[ waits:<events>]` | ran with `rc == 0` but stayed uniform |
+| `stall:<class>[ waits:<events>]` | exited with `rc == 0` but stayed uniform (no exit code: no stall signature) |
 | `timeout:<cap>` | a wall or CPU cap ended the run (the reel names its `cap_kind`) |
 | `stage-d:<blocker>` | Stage D blocker with no crash record |
 
@@ -118,6 +166,8 @@ Stall classes follow the Lane 2C census: `no-vi/no-pi`, `no-vi/pi`, `no-pi`,
 libultra event sources feeding the queues that game threads block on.
 Sweep probes cut panic messages short. Such a signature inherits a reel issue
 number only when exactly one filed signature at the same site begins with it.
+Inherited links are recomputed from filed ones on every record, so they never
+seed further links, and they drop when a second filed signature matches.
 
 Owner lanes come from `tools/corpus-ledger/owners.json` (first matching rule).
 `ledger owner` overrides one signature.
@@ -135,7 +185,11 @@ also lists the files it skips and why.
 
 ## Reconciliation at first ingest (2026-12-14)
 
-`ledger reconcile` compared 56 numbers. 47 match. The 9 gaps:
+`ledger reconcile` compares 61 numbers, counted over index rows as the lanes
+counted them. 52 match: all 350 rows have a ROM key, they are 341 distinct
+ROMs, byte-order twins never disagree within a run, and the reel and Stage D
+sources are present. A missing source or a missing claim is a gap, never a
+match. The 9 gaps:
 
 - **Stage A is 5 short at 1372a2de (256 vs 261).** No per-ROM output survives
   for the #721c gate (+6 cold passes, PR #233), so the ledger is 6 short from
@@ -152,7 +206,9 @@ also lists the files it skips and why.
   backstop timeout; the pass's `signatures.json` still lists it under #309.
 
 Lane 1's "vi +7/-2, gfx +4/-0, non-uniform +3/-1, rc0 +2/-2" reproduces
-exactly as `ledger diff e3c34760 a1116f79`. Between the cc5d3579 sweep and
+exactly over index rows as `ledger diff e3c34760 a1116f79`. Over the 341
+distinct ROMs it is vi +7/-1 and rc0 +2/-1 (both files of one twin pair
+dropped), with gfx and non-uniform unchanged. Between the cc5d3579 sweep and
 a1116f79 the moves are vi +30/-6, gfx +17/-0, non-uniform +14/-1 and
 rc0 +17/-3.
 

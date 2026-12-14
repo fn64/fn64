@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import hashlib
 import tempfile
 import threading
 import unittest
@@ -19,6 +20,7 @@ sys.path.insert(0, str(TOOL.parent / "corpus-reel"))
 import full  # noqa: E402  (corpus-reel driver; shares the signature normalizer)
 import ledger  # noqa: E402
 import normalize  # noqa: E402
+import romkey  # noqa: E402
 import signature as sig  # noqa: E402
 import store  # noqa: E402
 import views  # noqa: E402
@@ -31,15 +33,54 @@ def git_sha(rev: str) -> str:
     return subprocess.run(["git", "-C", str(TOOL), "rev-parse", rev], capture_output=True, text=True, check=True).stdout.strip()
 
 
-class SignatureTests(unittest.TestCase):
-    def test_reel_and_ledger_share_one_panic_signature(self):
-        cap = {"crash": {"location": "/Users/a/wt/crates/fn64-abi/src/x.rs:10:5", "message": "bad 0x1c at 12\nmore"}}
-        self.assertEqual(full.crash_signature(cap), sig.panic_signature(cap["crash"]["location"], cap["crash"]["message"]))
-        self.assertEqual(full.crash_signature(cap), "crates/fn64-abi/src/x.rs:10 | bad NxN at N")
+_OLD_ROOTS = re.compile(r"^.*?(?:^|/)((?:crates|tools|vendor|examples)/.*)$|^.*?/\.cargo/registry/src/[^/]+/(.*)$|^.*?/rustc/[0-9a-f]+/(.*)$")
 
-    def test_crate_relative_sweep_location_gets_crates_prefix(self):
-        self.assertEqual(sig.panic_site("fn64-abi/src/task_dispatch/a.rs:969:33"), "crates/fn64-abi/src/task_dispatch/a.rs:969")
-        self.assertEqual(sig.panic_site("/abs/crates/fn64-abi/src/task_dispatch/a.rs:969:33"), "crates/fn64-abi/src/task_dispatch/a.rs:969")
+
+def _old_reel_normalize_location(location: str) -> str:
+    """tools/corpus-reel reel.normalize_location as of f63312ec, before the
+    shared normalizer: the frozen oracle for the reel's issue keys."""
+    loc = (location or "").replace("\\", "/")
+    m = _OLD_ROOTS.match(loc)
+    if m:
+        return next(g for g in m.groups() if g)
+    return loc.rsplit("/", 1)[-1] if "/" in loc else loc
+
+
+def _old_reel_crash_signature(capture: dict) -> str:
+    """tools/corpus-reel full.crash_signature as of f63312ec."""
+    crash = capture["crash"]
+    where = re.sub(r"(:\d+):\d+$", r"\1", _old_reel_normalize_location(crash.get("location") or ""))
+    message = (crash.get("message") or "").splitlines()[0] if crash.get("message") else ""
+    message = re.sub(r"\b[0-9a-f]{32,}\b", "H", message)
+    message = re.sub(r"0x[0-9a-fA-F]+", "0xN", message)
+    message = re.sub(r"\d+", "N", message)
+    return f"{where} | {message[:160]}"
+
+
+class SignatureTests(unittest.TestCase):
+    CRASHES = [
+        {"location": "/Users/a/wt/crates/fn64-abi/src/x.rs:10:5", "message": "bad 0x1c at 12\nmore"},
+        {"location": "fn64-abi/src/task_dispatch/a.rs:969:33", "message": "panic 1"},
+        {"location": "C:\\b\\crates\\fn64-abi\\src\\y.rs:3:1", "message": "h " + "ab" * 20},
+        {"location": "/h/.cargo/registry/src/index-1/wgpu-0.1/src/lib.rs:7:2", "message": ""},
+        {"location": "/rustc/0123abcd/library/core/src/panicking.rs:1:1", "message": "x"},
+        {"location": "", "message": "no location"},
+        {"location": "main.rs:4:4", "message": "y" * 300},
+        {"location": "/abs/elsewhere/z.rs:2:2", "message": None},
+    ]
+
+    def test_reel_issue_keys_are_byte_identical_to_the_pre_ledger_reel(self):
+        for crash in self.CRASHES:
+            cap = {"crash": crash}
+            self.assertEqual(full.crash_signature(cap), _old_reel_crash_signature(cap), crash)
+            self.assertEqual(full.reel.normalize_location(crash["location"]), _old_reel_normalize_location(crash["location"]))
+
+    def test_ledger_reads_crate_relative_sweep_locations_under_crates(self):
+        self.assertEqual(sig.panic_site("fn64-abi/src/task_dispatch/a.rs:969:33", crate_relative=True), "crates/fn64-abi/src/task_dispatch/a.rs:969")
+        self.assertEqual(sig.panic_site("/abs/crates/fn64-abi/src/task_dispatch/a.rs:969:33", crate_relative=True), "crates/fn64-abi/src/task_dispatch/a.rs:969")
+        self.assertEqual(sig.panic_site("fn64-abi/src/task_dispatch/a.rs:969:33"), "a.rs:969")
+        row = normalize.runtime_result(ROMS[0], {"rc": 101, "outcome": "panic:fn64-abi/src/a.rs:1:2"}, "sweep-60f")
+        self.assertTrue(row.signature.startswith("crates/fn64-abi/src/a.rs:1 | "), row.signature)
 
     def test_refusal_and_boot_capture_collapse_numbers_and_banks(self):
         self.assertEqual(sig.refusal_signature("gate_rom_recompile: FAILED: 5 unsupported destination(s) block a full-game gate"),
@@ -241,10 +282,14 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", str(src))[0], 2)
         with self.assertRaises(SystemExit):
             self.cli("record", "--kind", "sweep-61f", "--sha", self.sha_a, str(src))
-        bad = self.sweep("bad.jsonl", [{"sha256": "f" * 64, "rc": 0}, {"rom": "abcd", "rc": 0}])
+        bad = self.sweep("bad.jsonl", [{"sha256": ROMS[0], "rc": 0}, {"rom": "abcd", "rc": 0}])
         rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(bad))
         self.assertEqual(rc, 2)
         self.assertIn("row 2", out)
+        unknown = self.sweep("unknown.jsonl", [{"sha256": "f" * 64, "rc": 0}])
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(unknown))
+        self.assertEqual(rc, 2)
+        self.assertIn("not in the ROM index", out)
 
     def test_truncated_sweep_message_shares_the_reel_issue_when_unique(self):
         conn = store.connect(self.ldir)
@@ -255,6 +300,183 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         rc, out = self.cli("sig", "297")
         self.assertIn("| execute_raw_dpc_task_batch: backend error: texture rectangle\n  issue #297", out)
+
+
+    # --- adversarial-review regressions ---------------------------------------------------
+
+    def run_ids(self):
+        return [r["run_id"] for r in store.runs(store.connect(self.ldir))]
+
+    def test_panic_without_exit_code_is_a_crash_that_drops_stages(self):
+        live = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
+        for i, outcome in enumerate(("panic:fn64-abi/src/a.rs:1:2", "sigbus")):
+            self.ldir = self.root / f"ledger-{i}"
+            self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("l.jsonl", live)))[0], 0)
+            rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep(f"p{i}.jsonl", [{"sha256": ROMS[0], "outcome": outcome}])))
+            self.assertEqual(rc, 0, out)
+            self.assertIn("dropped B, C, NU", out)
+
+    def test_uniform_row_without_exit_code_is_not_a_clean_stall(self):
+        self.assertIsNone(normalize.runtime_result(ROMS[0], {"vi_irqs": 3, "blank": True}, "sweep-60f").signature)
+        self.assertEqual(normalize.runtime_result(ROMS[0], {"rc": 0, "vi_irqs": 3, "blank": True}, "sweep-60f").signature, "stall:vi-no-rsp-task")
+
+    def test_late_upload_of_an_older_measurement_at_one_sha_does_not_win(self):
+        live = self.sweep("new.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "blank": False}])
+        dead = self.sweep("old.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 0, "blank": True}])
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T13:00:00+00:00", str(live))[0], 0)
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T12:00:00+00:00", str(dead))
+        self.assertIn("0 regression", out)
+        state = views.load_state(store.connect(self.ldir))
+        self.assertIs(views.latest_matrix(state, [ROMS[0]])[ROMS[0]]["stages"]["B"][0], True)
+
+    def test_diff_reports_stage_d_tier_drops(self):
+        for name, sha, tier in (("d1", self.sha_a, {"d0": True, "d1": True, "d2": True}), ("d2", self.sha_b, {"d0": True, "d1": True, "d2": False})):
+            d = self.root / name
+            d.mkdir()
+            (d / "verdicts.json").write_text(json.dumps({ROMS[0]: tier}))
+            self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", sha, str(d))[0], 0)
+        rc, out = self.cli("diff", self.sha_a[:8], self.sha_b[:8], "--kind", "stage-d")
+        self.assertRegex(out, r"Stage D tier.*\+0/-1")
+
+    def test_stage_d_refuses_a_file_other_than_verdicts(self):
+        d = self.root / "sd"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({ROMS[0]: {"d0": True}}))
+        (d / "summary.json").write_text("{}")
+        rc, out = self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(d / "summary.json"))
+        self.assertEqual(rc, 2)
+        self.assertIn("not summary.json", out)
+
+    def test_inferred_issue_links_never_chain_and_drop_when_ambiguous(self):
+        conn = store.connect(self.ldir)
+        site = "crates/fn64-abi/src/t.rs:9"
+        store.set_signature_meta(conn, f"{site} | bad state alpha", 1, None, "reel")
+        rows = [{"sha256": ROMS[0], "rc": -6, "panic_loc": f"{site}:1", "panic_msg": "bad state"},
+                {"sha256": ROMS[1], "rc": -6, "panic_loc": f"{site}:1", "panic_msg": "bad state beta"}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("i.jsonl", rows)))[0], 0)
+        meta = lambda s: conn.execute("SELECT issue FROM signature_meta WHERE signature=?", (s,)).fetchone()
+        self.assertEqual(meta(f"{site} | bad state")[0], 1)
+        self.assertIn(meta(f"{site} | bad state beta"), (None, (None,)))
+        store.set_signature_meta(conn, f"{site} | bad state gamma", 2, None, "reel")
+        ledger.link_issue_prefixes(conn)
+        self.assertIsNone(meta(f"{site} | bad state")[0])
+
+    def test_insert_or_replace_cannot_rewrite_history(self):
+        src = self.sweep("a.jsonl", [{"sha256": ROMS[0], "rc": 0}])
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(src))[0], 0)
+        conn = sqlite3.connect(self.ldir / "ledger.sqlite")
+        run_id = conn.execute("SELECT run_id FROM runs").fetchone()[0]
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("INSERT OR REPLACE INTO results(run_id, rom_sha256, rc) VALUES (?,?,9)", (run_id, ROMS[0]))
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("INSERT OR REPLACE INTO runs SELECT * FROM runs")
+        self.assertEqual(conn.execute("SELECT rc FROM results").fetchone()[0], 0)
+
+    def test_malformed_reel_signatures_refuse_before_anything_is_recorded(self):
+        rec = self.root / "full-y/roms/abc/play"
+        rec.mkdir(parents=True)
+        (rec / "record.json").write_text(json.dumps({"rom_sha256": ROMS[0], "fn64_commit": self.sha_a, "capture": {"vi_fields": 10}}))
+        (self.root / "full-y/signatures.json").write_text('{"x": {"issue": 3')
+        rc, out = self.cli("record", "--kind", "reel", str(self.root / "full-y"))
+        self.assertEqual(rc, 2, out)
+        self.assertFalse(self.run_ids())
+        (self.root / "full-y/signatures.json").write_text('{"x | y": {"issue": 3}}')
+        self.assertEqual(self.cli("record", "--kind", "reel", str(self.root / "full-y"))[0], 0)
+
+    def test_source_rewritten_while_read_is_refused(self):
+        src = self.sweep("w.jsonl", [{"sha256": ROMS[0], "rc": 0}])
+        real = normalize.load_source
+
+        def racing(path, kind, resolver):
+            out = real(path, kind, resolver)
+            src.write_text(json.dumps({"sha256": ROMS[1], "rc": 0}) + "\n")
+            return out
+
+        normalize.load_source = racing
+        try:
+            rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(src))
+        finally:
+            normalize.load_source = real
+        self.assertEqual(rc, 2)
+        self.assertIn("changed while it was read", out)
+        self.assertFalse(self.run_ids())
+
+    def test_regression_log_mode_is_repaired(self):
+        self.ldir.mkdir(mode=0o700)
+        log = self.ldir / "regressions.jsonl"
+        log.write_text("")
+        log.chmod(0o644)
+        store.append_private(log, "{}")
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
+    def test_snapshot_never_sees_results_of_a_run_it_did_not_load(self):
+        # Forces: a second writer commits a new run between load_state's runs and results reads.
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("a.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
+        reader = store.connect(self.ldir)
+        writer = sqlite3.connect(self.ldir / "ledger.sqlite", timeout=0.1)
+        run = store.Run(fn64_sha=self.sha_b, sha_confidence="recorded", kind="sweep-60f", scope="main", label="w",
+                        source_file="w", source_digest="e" * 64, recorded_at="t")
+
+        def interleave(sql):
+            if sql.lstrip().startswith("SELECT * FROM results"):
+                reader.set_trace_callback(None)
+                try:
+                    store.insert_run(writer, run, [store.Result(rom_sha256=ROMS[1], rc=0)])
+                except sqlite3.OperationalError:
+                    pass
+
+        reader.set_trace_callback(interleave)
+        state = views.load_state(reader)
+        self.assertTrue(all(rid in state.order for rid in state.results))
+
+    # --- byte-order twins ------------------------------------------------------------------
+
+    def rom_image(self, seed: int) -> bytes:
+        body = bytes((seed * 7 + i) % 251 for i in range(4096 - 4))
+        return (0x80371240).to_bytes(4, "big") + body
+
+    def write_roms(self):
+        z = self.rom_image(1)
+        n64 = bytearray(len(z)); n64[0::4], n64[1::4], n64[2::4], n64[3::4] = z[3::4], z[2::4], z[1::4], z[0::4]
+        lone = self.rom_image(2)
+        v64 = bytearray(len(lone)); v64[0::2], v64[1::2] = lone[1::2], lone[0::2]
+        files = {"Twin A.z64": z, "Twin A.n64": bytes(n64), "Lone B.v64": bytes(v64)}
+        entries = []
+        for name, data in files.items():
+            (self.root / name).write_bytes(data)
+            entries.append({"sha256": hashlib.sha256(data).hexdigest(), "path": str(self.root / name)})
+        self.index.write_text(json.dumps({"entries": entries}))
+        return entries, hashlib.sha256(z).hexdigest(), hashlib.sha256(lone).hexdigest()
+
+    def test_romkey_matches_rom_rs_normalization(self):
+        entries, twin_key, lone_key = self.write_roms()
+        keys = [romkey.normalized_sha256(Path(e["path"]))[0] for e in entries]
+        self.assertEqual(keys, [twin_key, twin_key, lone_key])
+        (self.root / "bad.z64").write_bytes(b"\0" * 64)
+        with self.assertRaises(romkey.RomKeyError):
+            romkey.normalized_sha256(self.root / "bad.z64")
+
+    def test_twins_collapse_to_one_rom_and_both_counts_show(self):
+        entries, twin_key, lone_key = self.write_roms()
+        rows = [{"sha256": e["sha256"], "rc": 0, "vi_irqs": 5, "blank": False} for e in entries]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("t.jsonl", rows)))[0], 0)
+        rc, out = self.cli("alias", "--compute")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("3 rows are 2 distinct ROMs", out)
+        rc, out = self.cli("funnel")
+        self.assertRegex(out, r"distinct ROMs \(of 2\), then \[index rows \(of 3\)\]")
+        self.assertRegex(out, r"\s+0\s+2\s+0\s+2\s+0\s+0\s+\[\s*0\s+3\s+0\s+3\]")
+        later = [{"sha256": lone_key, "rc": 0, "vi_irqs": 0, "blank": True}, {"sha256": entries[1]["sha256"], "rc": 0, "vi_irqs": 0, "blank": True}]
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("u.jsonl", later)))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("REGRESSION"), 2, out)
+        rc, out = self.cli("rom", "Lone")
+        self.assertIn("index files", out)
+        conflict = self.root / "conflict.json"
+        conflict.write_text(json.dumps({entries[2]["sha256"]: twin_key}))
+        rc, out = self.cli("alias", str(conflict))
+        self.assertEqual(rc, 2)
+        self.assertIn("already alias a different ROM key", out)
 
 
 class ManifestAndPrivacyTests(unittest.TestCase):

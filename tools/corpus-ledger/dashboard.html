@@ -23,8 +23,9 @@ tr.reg td{background:color-mix(in srgb,var(--critical) 12%,transparent)} tr.imp 
 .bar{display:flex;align-items:center;gap:.4rem} .bar i{display:block;height:12px;background:var(--series-1);border-radius:0 4px 4px 0;min-width:1px}
 .legend{display:flex;gap:1rem;margin:.3rem 0 .6rem} a{color:var(--series-1);cursor:pointer}
 .count{margin:.2rem 0 .5rem}
+.warn{margin:.4rem 0 0;padding:.3rem .6rem;border-left:3px solid var(--warning);background:var(--surface-2)} .warn:empty{display:none}
 </style></head><body>
-<header><h1>fn64 corpus ledger</h1>
+<header><h1>fn64 corpus ledger</h1><p class="warn" id="warn"></p>
 <div class="dim">Private, local only. Generated <span id="gen"></span>. Stage A = AOT gate pass, B = vi_irqs&gt;0, C = gfx_tasks&gt;0,
 NU = a non-uniform image, D = Stage D tier (docs/STAGE-D.md). The matrix and funnel take A from the latest main aot-gate result,
 B/C/NU from the latest main 60-field sweep, and D from the latest Stage D run; hover a cell for its run. Other run kinds show in history and diff.</div></header>
@@ -41,7 +42,8 @@ B/C/NU from the latest main 60-field sweep, and D from the latest Stage D run; h
 <section id="history"><div class="filters"><input id="h-q" placeholder="title or sha prefix" size="40" list="h-list"><datalist id="h-list"></datalist></div>
 <div id="h-head"></div><table id="h-t"></table></section>
 <section id="funnel"><p class="dim">Cumulative per main sha: each ROM counts with its latest result at or before that sha. Stage counts are measured
-independently (B does not require A), so they are not nested. Bars share one scale (the corpus size).</p><table id="f-t"></table></section>
+independently (B does not require A), so they are not nested. Bars share one scale (the corpus size). Counts are distinct ROMs keyed by
+normalized-byte-order sha256; [bracketed] counts are index rows, which count a .z64/.n64/.v64 twin pair twice, as lanes reported before the index was deduplicated.</p><table id="f-t"></table></section>
 <section id="runs"><div class="filters"><input id="r-q" placeholder="filter kind / label / sha" size="40"></div><table id="r-t"></table></section>
 <script>
 const D=/*DATA*/null;
@@ -49,7 +51,7 @@ const $=id=>document.getElementById(id);
 const el=(tag,attrs={},...kids)=>{const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==='class')e.className=v;else if(k==='text')e.textContent=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else e.setAttribute(k,v)}for(const c of kids)if(c!=null)e.append(c);return e};
 const short=s=>s?s.slice(0,8):'?';
 const runById=Object.fromEntries(D.runs.map(r=>[r.run_id,r]));
-const romName=i=>{const r=D.roms[i];return (r.title||'(not in index)')};
+const romName=i=>{const r=D.roms[i];return (r.title||'(not in index)')+(r.files>1?` (${r.files} index files)`:'')};
 const st=(v,label)=>{if(v===null||v===undefined)return el('span',{class:'st u',text:'– '+(label||'n/a')});
  return v?el('span',{class:'st y',text:'✓ '+(label||'yes')}):el('span',{class:'st n',text:'✗ '+(label||'no')})};
 const runLabel=r=>`#${r.run_id} ${r.kind} @${short(r.fn64_sha)} ${r.label}${r.scope==='candidate'?' [candidate]':''}`;
@@ -57,6 +59,8 @@ const sigEntry=new Map(D.sig_table.map(e=>[D.sigs[e.signature],e]));
 const ownerOf=s=>{const t=sigEntry.get(s);return t?t.owner:null};
 const issueOf=s=>{const t=sigEntry.get(s);return t?t.issue:null};
 $('gen').textContent=D.generated_at;
+$('warn').textContent=[D.unaliased?`⚠ ${D.unaliased} index ROMs have no normalized key, so byte-order twins count twice: run ledger.py alias --compute.`:'',
+ D.twin_disagreements?`⚠ ${D.twin_disagreements} run×ROM results differ between byte-order twins (ledger.py reconcile lists the check).`:''].filter(Boolean).join(' ');
 const TABS=[['matrix','ROM matrix'],['diff','sha-to-sha diff'],['sigs','Signatures'],['history','ROM history'],['funnel','Funnel'],['runs','Runs']];
 for(const[id,name]of TABS)$('tabs').append(el('button',{role:'tab','aria-selected':'false',text:name,onclick:()=>show(id)}));
 function show(id){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));
@@ -135,11 +139,12 @@ function drawHistory(){const q=$('h-q').value.toLowerCase().trim();if(!q){$('h-h
   el('td',{class:'sig mono',text:sigText(x[8])})))}
 $('h-q').addEventListener('input',drawHistory);
 // (e) funnel
-function drawFunnel(){const t=$('f-t');const head=el('tr',{},...['fn64 sha','last run','corpus','A','B','C','NU','D1+','D2'].map(x=>el('th',{text:x})));
- const bar=(n,total,measured)=>el('td',{title:`${n} of ${total} (${measured} measured)`},el('div',{class:'bar'},el('i',{style:`width:${Math.round(160*n/total)}px`}),el('span',{class:'mono',text:n})));
+function drawFunnel(){const t=$('f-t');const head=el('tr',{},...['fn64 sha','last run','ROMs [rows]','A','B','C','NU','D1+','D2'].map(x=>el('th',{text:x})));
+ const bar=(n,total,measured,rows)=>el('td',{title:`${n} of ${total} ROMs (${measured} measured); ${rows} index rows`},el('div',{class:'bar'},
+  el('i',{style:`width:${Math.round(160*n/total)}px`}),el('span',{class:'mono',text:n}),el('span',{class:'mono dim',text:`[${rows}]`})));
  t.replaceChildren(el('thead',{},head),el('tbody',{},...D.funnel.map(f=>el('tr',{},el('td',{},el('code',{text:short(f.sha)})),el('td',{class:'dim',text:`#${f.run_id} ${f.kind} ${f.label}`}),
-  el('td',{class:'num',text:f.total}),bar(f.A,f.total,f.measured.A),bar(f.B,f.total,f.measured.B),bar(f.C,f.total,f.measured.C),bar(f.NU,f.total,f.measured.NU),
-  bar(f.D1,f.total,f.measured.D),bar(f.D2,f.total,f.measured.D)))))}
+  el('td',{class:'num',text:`${f.total} [${f.rows.total}]`}),bar(f.A,f.total,f.measured.A,f.rows.A),bar(f.B,f.total,f.measured.B,f.rows.B),bar(f.C,f.total,f.measured.C,f.rows.C),
+  bar(f.NU,f.total,f.measured.NU,f.rows.NU),bar(f.D1,f.total,f.measured.D,f.rows.D1),bar(f.D2,f.total,f.measured.D,f.rows.D2)))))}
 // runs
 function drawRuns(){const q=$('r-q').value.toLowerCase();const rows=D.runs.filter(r=>!q||runLabel(r).toLowerCase().includes(q)||(r.knobs||'').toLowerCase().includes(q));
  sortable($('r-t'),[['run',r=>r.run_id,1],['fn64 sha',r=>r.fn64_sha||''],['confidence',r=>r.sha_confidence],['kind',r=>r.kind],['scope',r=>r.scope],['label',r=>r.label],

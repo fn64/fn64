@@ -59,3 +59,10 @@ scratch/
 # their nested Cargo outputs are always rebuildable and can exceed 2 GiB.
 /.codex-perf-review/target/
 /.codex-perf-review/crates/fn64-shell/rs/target/
+
+# Corpus ledger private data (docs/CORPUS-LEDGER.md): titles and ROM hashes.
+# It lives under ~/.local/state/pm/; these catch a copy pulled into a checkout.
+ledger.sqlite*
+ledger.html
+regressions.jsonl
+reconciliation.json

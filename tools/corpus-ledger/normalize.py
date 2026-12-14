@@ -28,12 +28,16 @@ RomResolver = Callable[[dict], str]
 
 def make_resolver(index_shas: Iterable[str], idx_map: dict[int, str] | None = None) -> RomResolver:
     """Rows name ROMs by full sha256, a unique hex prefix of one, or (legacy
-    boot-capture lanes only) an index into the 98-ROM list."""
+    boot-capture lanes only) an index into the 98-ROM list. Every name must be
+    a ROM the ledger knows (an index key or the normalized key one aliases to)."""
     shas = sorted(set(index_shas))
+    known = set(shas)
 
     def by_prefix(prefix: str) -> str:
         prefix = prefix.lower()
         if HEX64.match(prefix):
+            if prefix not in known:
+                raise SourceError(f"ROM {prefix[:12]} is not in the ROM index")
             return prefix
         hits = [s for s in shas if s.startswith(prefix)] if len(prefix) >= 8 else []
         if len(hits) != 1:
@@ -157,8 +161,8 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     )
     panic = _panic(row)
     if panic:
-        res.signature = sig.panic_signature(*panic)
-        res.panic_site = sig.panic_site(panic[0])
+        res.signature = sig.panic_signature(*panic, crate_relative=True)
+        res.panic_site = sig.panic_site(panic[0], crate_relative=True)
     elif outcome == "sigbus":
         res.signature = "signal:SIGBUS"
     elif res.timed_out:
@@ -167,7 +171,7 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
         res.signature = sig.signal_signature(rc)
     elif kind == "diag" and _top_spin_pc(row) and not res.vi_irqs:
         res.signature = sig.spin_signature(_top_spin_pc(row))
-    elif res.non_uniform is False and res.vi_irqs is not None:
+    elif rc == 0 and res.non_uniform is False and res.vi_irqs is not None:
         res.signature = sig.stall_class(res.vi_irqs, gfx or 0, audio or 0, d.get("pi_dma"), d.get("rcp_started"))
         waits = blocked_on(row)
         if waits:
@@ -274,8 +278,8 @@ def reel_results(full_dir: Path) -> tuple[list[Result], set[str]]:
             fields_per_sec=round(cap["vi_fields"] / secs, 3) if secs and cap.get("vi_fields") else None,
         )
         if crash:
-            res.signature = sig.panic_signature(crash.get("location") or "", crash.get("message") or "")
-            res.panic_site = sig.panic_site(crash.get("location") or "") or None
+            res.signature = sig.panic_signature(crash.get("location") or "", crash.get("message") or "", crate_relative=True)
+            res.panic_site = sig.panic_site(crash.get("location") or "", crate_relative=True) or None
         elif res.timed_out:
             res.signature = sig.timeout_signature(cap.get("cap_kind") or "unknown")
         res.signature_class = sig.signature_class(res.signature)
@@ -301,8 +305,8 @@ def stage_d_results(verdicts_path: Path) -> list[Result]:
                 res.fields_per_sec = round(run["vi_fields"] / res.cpu_s, 3)
         crash = v.get("crash")
         if crash:
-            res.signature = sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "")
-            res.panic_site = sig.panic_site(crash.get("site") or crash.get("location") or "") or None
+            res.signature = sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "", crate_relative=True)
+            res.panic_site = sig.panic_site(crash.get("site") or crash.get("location") or "", crate_relative=True) or None
         elif v.get("blocker"):
             res.signature = f"stage-d:{v['blocker']}"
         res.signature_class = sig.signature_class(res.signature)

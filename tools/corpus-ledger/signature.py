@@ -24,15 +24,19 @@ _LOCATION_ROOTS = re.compile(
 _CRATE_RELATIVE = re.compile(r"^(fn64-[\w-]+/(?:src|tests|benches)/.*)$")
 
 
-def normalize_location(location: str) -> str:
-    """Repo-relative panic location; never leaves a host path in a record."""
+def normalize_location(location: str, *, crate_relative: bool = False) -> str:
+    """Repo-relative panic location; never leaves a host path in a record.
+    The default is the reel's issue-key behavior, byte for byte: a filed
+    issue's key must not move. `crate_relative` (ledger rows only) reads a
+    sweep's crates/-relative location as `crates/...` instead of its basename."""
     loc = (location or "").replace("\\", "/")
     m = _LOCATION_ROOTS.match(loc)
     if m:
         return next(g for g in m.groups() if g)
-    m = _CRATE_RELATIVE.match(loc)
-    if m:
-        return f"crates/{m.group(1)}"
+    if crate_relative:
+        m = _CRATE_RELATIVE.match(loc)
+        if m:
+            return f"crates/{m.group(1)}"
     return loc.rsplit("/", 1)[-1] if "/" in loc else loc
 
 
@@ -42,16 +46,16 @@ def _normalize_message(message: str) -> str:
     return re.sub(r"\d+", "N", message)
 
 
-def panic_site(location: str) -> str:
+def panic_site(location: str, *, crate_relative: bool = False) -> str:
     """File and line, without column: `crates/x/y.rs:10`."""
-    return re.sub(r"(:\d+):\d+$", r"\1", normalize_location(location or ""))
+    return re.sub(r"(:\d+):\d+$", r"\1", normalize_location(location or "", crate_relative=crate_relative))
 
 
-def panic_signature(location: str, message: str) -> str:
+def panic_signature(location: str, message: str, *, crate_relative: bool = False) -> str:
     """The reel's crash signature: site without column, first message line with
     hashes and numbers collapsed, cut at 160 characters."""
     first = message.splitlines()[0] if message else ""
-    return f"{panic_site(location)} | {_normalize_message(first)[:160]}"
+    return f"{panic_site(location, crate_relative=crate_relative)} | {_normalize_message(first)[:160]}"
 
 
 def _reason(text: str, limit: int = 120) -> str:

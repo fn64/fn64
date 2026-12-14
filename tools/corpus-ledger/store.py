@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass, fields
 from pathlib import Path
+
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 DEFAULT_DIR = Path.home() / ".local/state/pm/fn64-corpus-ledger"
 
@@ -77,6 +80,28 @@ CREATE TABLE IF NOT EXISTS signature_meta (
   owner_lane TEXT,
   source TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rom_alias (
+  raw_sha256 TEXT PRIMARY KEY,
+  rom_key TEXT NOT NULL,
+  source TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS rom_alias_append_only_u BEFORE UPDATE ON rom_alias
+  BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS rom_alias_append_only_d BEFORE DELETE ON rom_alias
+  BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS rom_alias_no_replace BEFORE INSERT ON rom_alias
+  WHEN EXISTS (SELECT 1 FROM rom_alias WHERE raw_sha256 = NEW.raw_sha256)
+  BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END;
+-- INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
+-- recursive_triggers is on, so refuse any insert that would replace one.
+CREATE TRIGGER IF NOT EXISTS runs_no_replace BEFORE INSERT ON runs
+  WHEN EXISTS (SELECT 1 FROM runs WHERE run_id = NEW.run_id
+               OR (source_digest = NEW.source_digest AND kind = NEW.kind AND IFNULL(fn64_sha, '') = IFNULL(NEW.fn64_sha, '')))
+  BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS results_no_replace BEFORE INSERT ON results
+  WHEN EXISTS (SELECT 1 FROM results WHERE run_id = NEW.run_id AND rom_sha256 = NEW.rom_sha256)
+  BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS runs_append_only_u BEFORE UPDATE ON runs
   BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS runs_append_only_d BEFORE DELETE ON runs
@@ -165,6 +190,7 @@ def write_private(path: Path, text: str) -> None:
 
 def append_private(path: Path, line: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
 
@@ -223,9 +249,37 @@ def set_signature_meta(conn: sqlite3.Connection, signature: str, issue: int | No
         conn.execute(
             "INSERT INTO signature_meta(signature,issue,owner_lane,source) VALUES(?,?,?,?) "
             "ON CONFLICT(signature) DO UPDATE SET issue=COALESCE(excluded.issue, issue), "
-            "owner_lane=COALESCE(excluded.owner_lane, owner_lane), source=excluded.source",
+            "owner_lane=COALESCE(excluded.owner_lane, owner_lane), "
+            "source=CASE WHEN excluded.issue IS NOT NULL THEN excluded.source ELSE source END",
             (signature, issue, owner_lane, source),
         )
+
+
+class AliasConflict(Exception):
+    pass
+
+
+def add_aliases(conn: sqlite3.Connection, mapping: dict[str, str], source: str, recorded_at: str) -> tuple[int, int]:
+    """Record raw-key -> normalized-sha256 aliases. Returns (added, already
+    recorded). A raw key already aliased to a different ROM key refuses the
+    whole batch."""
+    bad = [k for pair in mapping.items() for k in pair if not HEX64.match(k)]
+    if bad:
+        raise ValueError(f"{len(bad)} alias keys are not lowercase 64-hex sha256")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        have = {r[0]: r[1] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
+        clash = sorted((raw, have[raw], key) for raw, key in mapping.items() if raw in have and have[raw] != key)
+        if clash:
+            raise AliasConflict(f"{len(clash)} raw keys already alias a different ROM key, e.g. "
+                                f"{clash[0][0][:12]}: recorded {clash[0][1][:12]}, now {clash[0][2][:12]}")
+        new = [(raw, key, source, recorded_at) for raw, key in sorted(mapping.items()) if raw not in have]
+        conn.executemany("INSERT INTO rom_alias(raw_sha256, rom_key, source, recorded_at) VALUES (?,?,?,?)", new)
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+    return len(new), len(mapping) - len(new)
 
 
 def runs(conn: sqlite3.Connection) -> list[sqlite3.Row]:

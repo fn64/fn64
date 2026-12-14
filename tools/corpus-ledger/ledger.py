@@ -20,6 +20,7 @@ here holds a ROM title, hash or path; those come from the private index.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ TOOL_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOL_DIR))
 
 import normalize  # noqa: E402
+import romkey  # noqa: E402
 import store  # noqa: E402
 import views  # noqa: E402
 
@@ -62,9 +64,17 @@ def load_index(path: Path) -> list[dict]:
     return json.loads(path.read_text(encoding="utf-8"))["entries"]
 
 
-def titles_of(index: list[dict]) -> dict[str, str]:
-    """Display titles come from the private index's file names."""
-    return {e["sha256"]: Path(e.get("path") or "").stem for e in index}
+def known_roms(conn, index: list[dict]) -> set[str]:
+    """What a row may name: an index key, or the normalized key one aliases to."""
+    return {e["sha256"] for e in index} | {r[0] for r in conn.execute("SELECT rom_key FROM rom_alias")}
+
+
+def warn_unaliased(conn, index: list[dict]) -> None:
+    have = {r[0] for r in conn.execute("SELECT raw_sha256 FROM rom_alias")}
+    missing = sum(e["sha256"] not in have for e in index)
+    if missing:
+        print(f"WARNING: {missing} index ROMs have no normalized key yet; byte-order twins count twice "
+              f"until you run `ledger.py alias --compute`", file=sys.stderr)
 
 
 # --- git -------------------------------------------------------------------
@@ -92,20 +102,32 @@ def owner_for(signature: str, rules) -> str | None:
     return next((lane for pat, lane in rules if pat.search(signature)), None)
 
 
-def import_reel_signatures(conn, path: Path) -> int:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    n = 0
-    for sig, entry in data.items():
-        if entry.get("issue"):
-            store.set_signature_meta(conn, sig, int(entry["issue"]), None, f"reel:{path.parent.name}")
-            n += 1
-    return n
+def read_reel_issues(path: Path) -> dict[str, int]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {sig: int(entry["issue"]) for sig, entry in data.items() if entry.get("issue")}
+    except (ValueError, TypeError, AttributeError, KeyError) as err:
+        raise LedgerError(f"{path}: unreadable reel signatures ({err}); fix it before recording") from err
+
+
+def import_reel_signatures(conn, path: Path, issues: dict[str, int] | None = None) -> int:
+    issues = read_reel_issues(path) if issues is None else issues
+    for sig, issue in issues.items():
+        store.set_signature_meta(conn, sig, issue, None, f"reel:{path.parent.name}")
+    return len(issues)
+
+
+PREFIX_SOURCE = "prefix-of-filed"
 
 
 def link_issue_prefixes(conn) -> None:
     """A probe that truncates panic messages yields a prefix of the reel's
     signature. Share the issue number only when exactly one filed signature
-    at the same site is compatible."""
+    at the same site extends the truncated message. Inferred links are
+    recomputed from filed ones each time, so they never seed further links
+    and drop out when a second filed signature makes the match ambiguous."""
+    with conn:
+        conn.execute("UPDATE signature_meta SET issue=NULL WHERE source=?", (PREFIX_SOURCE,))
     filed = [(r["signature"], r["issue"]) for r in conn.execute("SELECT signature, issue FROM signature_meta WHERE issue IS NOT NULL")]
     by_site: dict[str, list[tuple[str, str, int]]] = {}
     for sig, issue in filed:
@@ -117,9 +139,9 @@ def link_issue_prefixes(conn) -> None:
         if sig in known or " | " not in sig:
             continue
         site, msg = sig.split(" | ", 1)
-        hits = {issue for _, fmsg, issue in by_site.get(site, []) if fmsg and msg and (fmsg.startswith(msg) or msg.startswith(fmsg))}
+        hits = {issue for _, fmsg, issue in by_site.get(site, []) if msg and fmsg.startswith(msg)}
         if len(hits) == 1:
-            store.set_signature_meta(conn, sig, hits.pop(), None, "prefix-of-filed")
+            store.set_signature_meta(conn, sig, hits.pop(), None, PREFIX_SOURCE)
 
 
 def state_with_owners(conn) -> views.State:
@@ -156,7 +178,11 @@ def started_at_of(path: Path) -> str:
 def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: str, scope: str, label: str,
                knobs: str | None, owner_lane: str | None, host: str | None, started_at: str | None,
                sha_note: str | None, resolver, display_source: str) -> int:
+    digest = source_digest(source)
     results, recorded_commits = normalize.load_source(source, kind, resolver)
+    reel_issues = read_reel_issues(source / "signatures.json") if kind == "reel" and (source / "signatures.json").is_file() else None
+    if source_digest(source) != digest:
+        raise LedgerError(f"{source} changed while it was read; record it again once nothing writes to it")
     full, commit_time = (None, None)
     if sha:
         full, commit_time = resolve_sha(sha)
@@ -173,18 +199,19 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
         raise LedgerError(f"{source} names no fn64 commit; pass --sha")
     run = store.Run(
         fn64_sha=full, sha_confidence=confidence if full else "unknown", kind=kind, scope=scope, label=label,
-        source_file=display_source, source_digest=source_digest(source), recorded_at=now_iso(), sha_note=sha_note,
+        source_file=display_source, source_digest=digest, recorded_at=now_iso(), sha_note=sha_note,
         knobs=knobs, host=host, started_at=started_at or started_at_of(source), owner_lane=owner_lane, commit_time=commit_time,
     )
     run_id = store.insert_run(conn, run, results)
-    if kind == "reel" and (source / "signatures.json").is_file():
-        import_reel_signatures(conn, source / "signatures.json")
+    if reel_issues is not None:
+        import_reel_signatures(conn, source / "signatures.json", reel_issues)
     link_issue_prefixes(conn)
     return run_id
 
 
-def alert(conn, ldir: Path, run_id: int, titles: dict[str, str], write: bool) -> list[dict]:
+def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool) -> list[dict]:
     state = views.load_state(conn)
+    titles = views.key_titles(state, index)
     regs = views.regressions_vs_previous(state, run_id)
     for r in regs:
         line = (f"REGRESSION {r['rom'][:12]} {titles.get(r['rom'], '')!s:.40} dropped {', '.join(r['dropped'])} "
@@ -197,8 +224,16 @@ def alert(conn, ldir: Path, run_id: int, titles: dict[str, str], write: bool) ->
 
 
 def render(conn, ldir: Path, index: list[dict]) -> Path:
+    # Snapshot and write under one lock: two lanes recording at once otherwise
+    # race, and the one holding the older snapshot can write last.
     out = ldir / "ledger.html"
-    views.render_html(state_with_owners(conn), index, titles_of(index), out, now_iso())
+    lock = os.open(ldir / ".render.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = state_with_owners(conn)
+        views.render_html(state, index, views.key_titles(state, index), out, now_iso())
+    finally:
+        os.close(lock)
     return out
 
 
@@ -210,16 +245,19 @@ def cmd_record(args) -> None:
     if args.sha is None and args.kind not in ("reel",):
         raise LedgerError("--sha is required (the fn64 commit the run measured)")
     if args.kind == "stage-d" and src.is_file():
+        if src.name != "verdicts.json":
+            raise LedgerError(f"a stage-d source is its output directory or that directory's verdicts.json, not {src.name}")
         src = src.parent
     run_id = record_run(
         conn, source=src, kind=args.kind, sha=args.sha, confidence="recorded", scope=args.scope,
         label=args.label or src.name, knobs=args.knobs, owner_lane=args.lane, host=args.host or socket.gethostname(),
-        started_at=args.started_at, sha_note=None, resolver=normalize.make_resolver(e["sha256"] for e in index),
+        started_at=args.started_at, sha_note=None, resolver=normalize.make_resolver(known_roms(conn, index)),
         display_source=str(src).replace(str(Path.home()), "~"),
     )
     run = views.load_state(conn).run(run_id)
     print(f"recorded run #{run_id}: {run['kind']} @{run['fn64_sha'][:10]} {run['rom_count']} ROMs ({run['label']})")
-    regs = alert(conn, ldir, run_id, titles_of(index), write=True)
+    regs = alert(conn, ldir, run_id, index, write=True)
+    warn_unaliased(conn, index)
     print(f"{len(regs)} regression(s) vs the previous {args.kind} run" + (f"; logged to {ldir / 'regressions.jsonl'}" if regs else ""))
     if not args.no_html:
         print(f"dashboard: {render(conn, ldir, index)}")
@@ -231,8 +269,8 @@ def cmd_ingest_legacy(args) -> None:
     root = Path(args.root)
     manifest = json.loads(LEGACY.read_text(encoding="utf-8"))
     idx_rows = normalize.read_jsonl(root / manifest["idx_map"])
-    resolver = normalize.make_resolver((e["sha256"] for e in index), {r["idx"]: r["sha256"] for r in idx_rows})
     conn = store.connect(ldir)
+    resolver = normalize.make_resolver(known_roms(conn, index), {r["idx"]: r["sha256"] for r in idx_rows})
     sources = []
     for s in manifest["sources"]:
         path = root / s["path"]
@@ -257,6 +295,7 @@ def cmd_ingest_legacy(args) -> None:
         added += 1
         print(f"run #{run_id:3d} {s['kind']:12s} @{(s.get('sha') or '?'):10s} {s['confidence']:10s} {s['path']}")
     link_issue_prefixes(conn)
+    warn_unaliased(conn, index)
     print(f"{added} runs added, {dup} already present, {len(manifest['skipped'])} sources skipped by the manifest")
     print(f"dashboard: {render(conn, ldir, index)}")
 
@@ -288,12 +327,16 @@ def cmd_diff(args) -> None:
         raise LedgerError("the two shas share no run kind; pass #run ids")
     pref = [p for p in pairs if p[0]["scope"] == p[1]["scope"] == "main"] or pairs
     x, y = max(pref, key=lambda p: len(set(state.results[p[0]["run_id"]]) & set(state.results[p[1]["run_id"]])))
-    titles = titles_of(load_index(Path(args.index))) if args.titles else {}
+    titles = views.key_titles(state, load_index(Path(args.index))) if args.titles else {}
     common = set(state.results[x["run_id"]]) & set(state.results[y["run_id"]])
-    print(f"{views.run_name(x)}  ->  {views.run_name(y)}   ({len(common)} ROMs in both)")
+    rows_common = set(state.raw.results[x["run_id"]]) & set(state.raw.results[y["run_id"]])
+    print(f"{views.run_name(x)}  ->  {views.run_name(y)}   ({len(common)} ROMs in both; {len(rows_common)} index rows)")
+    by_rows = views.diff_runs(state.raw, x["run_id"], y["run_id"])
     for m, d in views.diff_runs(state, x["run_id"], y["run_id"]).items():
         flag = "  REGRESSION" if d["down"] else ""
-        print(f"  {views.METRIC_LABEL[m]:30s} {d['a']:4d} -> {d['b']:4d}   +{len(d['up'])}/-{len(d['down'])}   (of {d['n']}){flag}")
+        r = by_rows.get(m)
+        rows_note = f"   [rows: {r['a']} -> {r['b']} +{len(r['up'])}/-{len(r['down'])}]" if r and (r["a"], r["b"], len(r["up"]), len(r["down"])) != (d["a"], d["b"], len(d["up"]), len(d["down"])) else ""
+        print(f"  {views.METRIC_LABEL[m]:30s} {d['a']:4d} -> {d['b']:4d}   +{len(d['up'])}/-{len(d['down'])}   (of {d['n']}){flag}{rows_note}")
         if args.list:
             for rom in d["down"]:
                 print(f"      - {rom[:12]} {titles.get(rom, '')}")
@@ -325,14 +368,16 @@ def cmd_sig(args) -> None:
 def cmd_rom(args) -> None:
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
-    titles = titles_of(index)
     state = views.load_state(conn)
+    titles = views.key_titles(state, index)
     q = args.query.lower()
-    hits = sorted({e["sha256"] for e in index if e["sha256"].startswith(q) or q in titles[e["sha256"]].lower()})
+    hits = sorted({state.key_of(e["sha256"]) for e in index
+                   if e["sha256"].startswith(q) or state.key_of(e["sha256"]).startswith(q) or q in titles[state.key_of(e["sha256"])].lower()})
     if len(hits) != 1:
         raise LedgerError(f"{len(hits)} ROMs match {args.query!r}" + (": " + " ".join(h[:12] for h in hits[:20]) if hits else ""))
     rom = hits[0]
-    print(f"{rom[:12]}  {titles[rom]}")
+    files = sorted(e["sha256"] for e in index if state.key_of(e["sha256"]) == rom)
+    print(f"{rom[:12]}  {titles[rom]}" + (f"  (index files: {' '.join(f[:12] for f in files)})" if files != [rom] else ""))
     for run in sorted(state.runs, key=lambda r: state.order[r["run_id"]]):
         row = state.results[run["run_id"]].get(rom)
         if row is None:
@@ -340,15 +385,22 @@ def cmd_rom(args) -> None:
         marks = " ".join(f"{m}={'-' if (v := views.metric(row, m, run['kind'])) is None else ('Y' if v else 'n')}" for m in ("rc0", "A", "B", "C", "NU"))
         d = f" D={row['d_tier']}" if row["d_tier"] else ""
         cand = " [candidate]" if run["scope"] == "candidate" else ""
+        cand += f" [as {row['rom_sha256'][:12]}]" if row["rom_sha256"] != rom else ""
         print(f"  #{run['run_id']:<3d} @{(run['fn64_sha'] or '?')[:8]} {run['kind']:12s} {marks}{d}  {row['signature'] or ''}  ({run['label']}{cand})")
 
 
 def cmd_funnel(args) -> None:
     conn = store.connect(ledger_dir(args))
-    total = len(load_index(Path(args.index)))
-    print(f"{'fn64 sha':10s} {'A':>4s} {'B':>4s} {'C':>4s} {'NU':>4s} {'D1+':>4s} {'D2':>3s}  last run (of {total})")
-    for f in views.funnel(views.load_state(conn), total):
-        print(f"{(f['sha'] or '?')[:8]:10s} {f['A']:4d} {f['B']:4d} {f['C']:4d} {f['NU']:4d} {f['D1']:4d} {f['D2']:3d}  #{f['run_id']} {f['kind']} {f['label']}")
+    index = load_index(Path(args.index))
+    funnel = views.funnel_both(views.load_state(conn), index)
+    total = funnel[0]["total"] if funnel else len(index)
+    print(f"distinct ROMs (of {total}), then [index rows (of {len(index)})] while the index lists byte-order twins")
+    print(f"{'fn64 sha':10s} {'A':>4s} {'B':>4s} {'C':>4s} {'NU':>4s} {'D1+':>4s} {'D2':>3s}   {'[A':>4s} {'B':>4s} {'C':>4s} {'NU]':>4s}  last run")
+    for f in funnel:
+        r = f["rows"]
+        print(f"{(f['sha'] or '?')[:8]:10s} {f['A']:4d} {f['B']:4d} {f['C']:4d} {f['NU']:4d} {f['D1']:4d} {f['D2']:3d}   "
+              f"[{r['A']:3d} {r['B']:4d} {r['C']:4d} {r['NU']:3d}]  #{f['run_id']} {f['kind']} {f['label']}")
+    warn_unaliased(conn, index)
 
 
 def cmd_annotate(args) -> None:
@@ -363,12 +415,53 @@ def cmd_annotate(args) -> None:
     print("ok")
 
 
+def cmd_alias(args) -> None:
+    """Key ROMs by their normalized-byte-order sha256 (rom.rs). --compute hashes
+    the index's ROM files; a map file (raw sha256 -> normalized sha256, as
+    another lane writes it) is checked against what is already recorded."""
+    conn = store.connect(ledger_dir(args))
+    index = load_index(Path(args.index))
+    if args.compute == bool(args.map):
+        raise LedgerError("pass exactly one of --compute or a map file")
+    if args.compute:
+        have = {r[0] for r in conn.execute("SELECT raw_sha256 FROM rom_alias")}
+        todo = [e for e in index if e["sha256"] not in have] if not args.recheck else list(index)
+        mapping, orders, unreadable = {}, {}, 0
+        for e in todo:
+            try:
+                key, order = romkey.normalized_sha256(Path(e["path"]))
+            except (OSError, romkey.RomKeyError):
+                unreadable += 1
+                continue
+            mapping[e["sha256"]] = key
+            orders[order] = orders.get(order, 0) + 1
+        if unreadable:
+            raise LedgerError(f"{unreadable} index ROMs could not be read or normalized; nothing recorded")
+        source = "computed:rom.rs byte order"
+        print(f"hashed {len(todo)} index ROMs ({', '.join(f'{n} {o}' for o, n in sorted(orders.items()))})")
+    else:
+        data = json.loads(Path(args.map).read_text(encoding="utf-8"))
+        mapping = data.get("map", data) if isinstance(data, dict) else None
+        if not isinstance(mapping, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in mapping.items()):
+            raise LedgerError(f"{args.map}: expected a JSON object of raw sha256 -> normalized sha256 (optionally under \"map\")")
+        source = f"map:{Path(args.map).name}"
+    try:
+        added, agreed = store.add_aliases(conn, mapping, source, now_iso())
+    except store.AliasConflict as err:
+        raise LedgerError(str(err)) from err
+    aliases = {r[0]: r[1] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
+    keys = {aliases.get(e["sha256"], e["sha256"]) for e in index}
+    print(f"{added} aliases added, {agreed} already recorded; the index's {len(index)} rows are {len(keys)} distinct ROMs")
+    warn_unaliased(conn, index)
+    print(f"dashboard: {render(conn, ledger_dir(args), index)}")
+
+
 def cmd_reconcile(args) -> None:
     import reconcile
 
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
-    rows = reconcile.run(views.load_state(conn), len(index), PM_STATE)
+    rows = reconcile.run(views.load_state(conn), index, PM_STATE)
     bad = [r for r in rows if not r["match"]]
     for r in rows:
         print(f"{'ok ' if r['match'] else 'GAP'} {r['check']:58s} claimed {r['claimed']!s:>7s}  ledger {r['ledger']!s:>7s}  ({r['source']})")
@@ -424,6 +517,12 @@ def main(argv=None) -> int:
         p.add_argument("signature")
         p.add_argument("value")
         p.set_defaults(func=cmd_annotate)
+
+    p = sub.add_parser("alias", help="key ROMs by normalized-byte-order sha256 (collapses .z64/.n64/.v64 twins)")
+    p.add_argument("map", nargs="?", help="JSON map of raw sha256 -> normalized sha256 to import and cross-check")
+    p.add_argument("--compute", action="store_true", help="hash the index's ROM files the way rom.rs normalizes them")
+    p.add_argument("--recheck", action="store_true", help="with --compute, rehash every index ROM, not only new ones")
+    p.set_defaults(func=cmd_alias)
 
     sub.add_parser("reconcile", help="compare ledger counts with latest-summary.json, the reel and Stage D summaries").set_defaults(func=cmd_reconcile)
 
