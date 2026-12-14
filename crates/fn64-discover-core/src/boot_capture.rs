@@ -3086,11 +3086,14 @@ mod tests {
 
     #[test]
     fn post_unpack_sp_status_dpc_start_and_delay_slot_launch_stops() {
-        // Test 3 variants: SP_STATUS clear-halt (after ignoring both-bits no-op 0x3),
-        // DPC_START, and delay-slot SP_MEM_ADDR (`jr $ra; sw $zero, 0($t0)`).
-        let variants: &[(&str, &[u32])] = &[
+        // Test 3 variants: SP_STATUS clear-halt (proving both-bits 0x3 is a
+        // no-op via exact retired_instructions), DPC_START, and delay-slot
+        // SP_MEM_ADDR (`b .; sw $zero, 0($t0)` so failing to stop would spin).
+        // Boot executes 11 instructions before entering payload at 0x8020_0000.
+        let variants: &[(&str, u32, &[u32])] = &[
             (
                 "sp_status_clear_halt",
+                15, // 11 boot + 4 preceding payload instructions (stops on 2nd sw, NOT 1st 0x3 no-op which would retire 13)
                 &[
                     0x3c08_a404, // lui   $t0, 0xa404
                     0x2409_0003, // addiu $t1, $zero, 0x3 (both clear+set halt: no-op)
@@ -3103,6 +3106,7 @@ mod tests {
             ),
             (
                 "dpc_start",
+                13, // 11 boot + 2 preceding payload instructions
                 &[
                     0x2402_0001, // addiu $v0, $zero, 1
                     0x3c08_a410, // lui   $t0, 0xa410
@@ -3113,15 +3117,16 @@ mod tests {
             ),
             (
                 "delay_slot_launch",
+                12, // 11 boot + 1 lui (2-instruction branch+delay-slot unit faults on launch store before retiring)
                 &[
                     0x3c08_a404, // lui   $t0, 0xa404
-                    0x03e0_0008, // jr    $ra
+                    0x1000_ffff, // b     . (would exhaust budget if launch ignored)
                     0xad00_0000, // sw    $zero, 0($t0) (launch in delay slot -> stop)
                 ],
             ),
         ];
 
-        for &(label, payload_words) in variants {
+        for &(label, expected_retired, payload_words) in variants {
             let mut raw = vec![0u8; 0x3000];
             raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
             raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
@@ -3154,10 +3159,9 @@ mod tests {
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: expected clean stop, got {e:?}"));
-            assert!(
-                receipt.retired_instructions < 100,
-                "{label}: expected early stop, retired {}",
-                receipt.retired_instructions
+            assert_eq!(
+                receipt.retired_instructions, expected_retired,
+                "{label}: expected exact stop at {expected_retired} retired instructions"
             );
             assert_eq!(receipt.banks.len(), 1, "{label}: expected 1 captured bank");
             assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
