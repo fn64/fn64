@@ -3058,8 +3058,12 @@ fn plan_collector_snapshots_power_on_registers_for_a_triangle_with_no_state_comm
 /// at the retrieval layer instead of the admission layer.
 #[test]
 fn plan_collector_seeded_resolves_a_triangle_with_no_in_plan_state_of_its_own() {
-    let seed_other_mode = OtherMode::from_wire(0, 0);
-    let seed_combine = CombineParams::from_wire(0, 0);
+    // Nonzero seeds: the all-zero words equal the power-on state, so a
+    // collector that ignored its carry-in would still return them.
+    let seed_other_mode = OtherMode::from_wire(0x0010_0000, 0x0000_0001);
+    let seed_combine = CombineParams::from_wire(0x0012_1824, 0xff33_ffff);
+    assert_ne!(seed_other_mode, OtherMode::POWER_ON);
+    assert_ne!(seed_combine, CombineParams::POWER_ON);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
             other_mode: seed_other_mode,
