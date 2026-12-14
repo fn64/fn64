@@ -492,7 +492,6 @@ impl RdramHiddenCoverage {
         Coverage::from_stored((((visible & 1) as u8) << 2) | hidden)
     }
 
-    #[cfg(test)]
     pub(crate) fn project(&self, key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
         assert_eq!(bytes.len(), key.range().len() as usize);
         let cells: Vec<u8> = match key.format() {

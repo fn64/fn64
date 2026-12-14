@@ -88,6 +88,152 @@ pub struct InterpreterResult {
     pub steps: u64,
 }
 
+/// Byte length of one complete RSP IMEM bank (4 KiB).
+pub const IMEM_BYTES: usize = 4096;
+/// Word count of one complete RSP IMEM bank (1,024 32-bit instructions).
+pub const IMEM_WORDS: usize = 1024;
+
+/// Strongly-typed pre-decoded 4 KiB RSP IMEM image ready for repeated
+/// zero-allocation execution via [`run_cached_imem`].
+#[derive(Clone, Debug)]
+pub struct CachedImemProgram {
+    raw_bytes: Box<[u8; IMEM_BYTES]>,
+    words: Box<[u32; IMEM_WORDS]>,
+    decoded: Box<[Instr; IMEM_WORDS]>,
+    fast_hash: u64,
+}
+
+impl CachedImemProgram {
+    /// Decodes one complete big-endian 4 KiB IMEM image once.
+    pub fn from_be_bytes(imem: &[u8; IMEM_BYTES]) -> Self {
+        let fast_hash = hash_imem_words_fnv64(imem);
+        let mut words = Box::new([0u32; IMEM_WORDS]);
+        for (dst, chunk) in words.iter_mut().zip(imem.chunks_exact(4)) {
+            *dst = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let mut decoded = Box::new([Instr::Nop; IMEM_WORDS]);
+        for (i, (&word, dst)) in words.iter().zip(decoded.iter_mut()).enumerate() {
+            *dst = decode(word, 0x1000 + (i as u32) * 4);
+        }
+        Self {
+            raw_bytes: Box::new(*imem),
+            words,
+            decoded,
+            fast_hash,
+        }
+    }
+
+    /// Number of 32-bit instructions in this IMEM image (`1024`).
+    pub const fn word_count(&self) -> usize {
+        IMEM_WORDS
+    }
+
+    fn matches(&self, imem: &[u8; IMEM_BYTES], fast_hash: u64) -> bool {
+        self.fast_hash == fast_hash && *self.raw_bytes == *imem
+    }
+}
+
+/// Result of looking up a 4 KiB IMEM image in [`ImemProgramCache`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ImemCacheLookup {
+    Hit,
+    Miss,
+}
+
+/// Bounded MRU cache of pre-decoded [`CachedImemProgram`]s keyed by exact 4 KiB
+/// IMEM byte equality (pre-filtered by 64-bit word-wise FNV hash — 100% collision-free).
+#[derive(Debug, Default)]
+pub struct ImemProgramCache {
+    entries: Vec<std::sync::Arc<CachedImemProgram>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl ImemProgramCache {
+    const MAX_ENTRIES: usize = 16;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_compile(
+        &mut self,
+        imem: &[u8; IMEM_BYTES],
+    ) -> std::sync::Arc<CachedImemProgram> {
+        self.get_or_compile_with_status(imem).0
+    }
+
+    pub fn get_or_compile_with_status(
+        &mut self,
+        imem: &[u8; IMEM_BYTES],
+    ) -> (std::sync::Arc<CachedImemProgram>, ImemCacheLookup) {
+        let hash = hash_imem_words_fnv64(imem);
+        if let Some(pos) = self.entries.iter().position(|p| p.matches(imem, hash)) {
+            self.hits = self.hits.saturating_add(1);
+            if pos != 0 {
+                let entry = self.entries.remove(pos);
+                self.entries.insert(0, entry);
+            }
+            return (std::sync::Arc::clone(&self.entries[0]), ImemCacheLookup::Hit);
+        }
+        self.misses = self.misses.saturating_add(1);
+        let program = std::sync::Arc::new(CachedImemProgram::from_be_bytes(imem));
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.pop();
+        }
+        self.entries.insert(0, std::sync::Arc::clone(&program));
+        (program, ImemCacheLookup::Miss)
+    }
+
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub const fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Fast 64-bit word-wise FNV-style hash used solely as a pre-filter before
+/// exact 4 KiB byte comparison in [`CachedImemProgram::matches`].
+fn hash_imem_words_fnv64(bytes: &[u8; IMEM_BYTES]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for chunk in bytes.chunks_exact(8) {
+        let lane = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        hash ^= lane;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Execute one pre-decoded [`CachedImemProgram`] from `pc` until an
+/// architectural exit or `step_budget` is exhausted, with zero IMEM allocations
+/// and zero per-call instruction decoding.
+pub fn run_cached_imem(
+    program: &CachedImemProgram,
+    pc: u32,
+    machine: &mut RspMachine<'_>,
+    step_budget: u64,
+) -> InterpreterResult {
+    run_predecoded_imem(
+        program.words.as_slice(),
+        program.decoded.as_slice(),
+        pc,
+        machine,
+        step_budget,
+    )
+}
+
 /// Execute one complete 4 KiB IMEM image from `pc` until an architectural
 /// exit or the deterministic instruction budget is exhausted.
 pub fn run_imem(
@@ -100,20 +246,28 @@ pub fn run_imem(
         !words.is_empty() && words.len() <= 0x400,
         "RSP IMEM image must contain 1..=1024 words"
     );
+    let decoded = predecode_imem(words);
+    run_predecoded_imem(words, &decoded, pc, machine, step_budget)
+}
+
+fn run_predecoded_imem(
+    words: &[u32],
+    decoded: &[Instr],
+    pc: u32,
+    machine: &mut RspMachine<'_>,
+    step_budget: u64,
+) -> InterpreterResult {
+    assert!(
+        !words.is_empty() && words.len() <= 0x400,
+        "RSP IMEM image must contain 1..=1024 words"
+    );
+    assert_eq!(
+        words.len(),
+        decoded.len(),
+        "predecoded IMEM table length must match word slice length"
+    );
     assert!(pc.is_multiple_of(4), "RSP PC {pc:#x} is not word-aligned");
     assert!(step_budget > 0, "RSP interpreter budget must be nonzero");
-
-    // Predecode the whole IMEM image once per call instead of decoding every
-    // step. Measured motivation (rt64 lane, 30 s in-process self-time sample):
-    // per-step decode() was 2549 self-time samples vs 655 for execute — ~55%
-    // of all RSP-interpreter time — because the loop decoded both the current
-    // word AND its delay slot on every retired step (~128k-214k decode calls
-    // per run_imem entry). This table costs <=1024 decode calls per entry
-    // (~5 entries/field), an expected ~2.5-2.8 ms/field recovery. It is exact
-    // because every pc this loop ever passes to decode is normalized into the
-    // 0x1000..=0x1ffc window, so words[idx] is always decoded at
-    // pc = 0x1000 + 4*idx — precisely the table key (see `predecode_imem`).
-    let decoded = predecode_imem(words);
 
     let mut pc = if machine.ctx.resume_address != 0 {
         let resume = 0x1000 | (machine.ctx.resume_address & 0x0fff);
@@ -738,5 +892,128 @@ mod tests {
         let submissions = machine.take_dp_submissions();
         assert_eq!(submissions.len(), 1);
         assert_eq!(submissions[0].dp_end_step(), Some(RspDpEndStep::new(11)));
+    }
+
+    fn encode_imem_bytes(words: &[u32]) -> [u8; IMEM_BYTES] {
+        let mut imem = [0u8; IMEM_BYTES];
+        for (idx, &word) in words.iter().take(IMEM_WORDS).enumerate() {
+            imem[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        imem
+    }
+
+    #[test]
+    fn cached_imem_program_matches_run_imem_bit_identically() {
+        let mut words = vec![0u32; IMEM_WORDS];
+        // addiu r2,r0,1; addiu r3,r0,10; loop: addiu r2,r2,3; bne r3,r0,-2; addiu r3,r3,-1; break
+        words[0x10] = (0x09 << 26) | (2 << 16) | 1;
+        words[0x11] = (0x09 << 26) | (3 << 16) | 10;
+        words[0x12] = (0x09 << 26) | (2 << 21) | (2 << 16) | 3;
+        words[0x13] = (0x05 << 26) | (3 << 21) | u32::from((-2i16) as u16);
+        words[0x14] = (0x09 << 26) | (3 << 21) | (3 << 16) | u32::from((-1i16) as u16);
+        words[0x15] = 0x0000_000d;
+
+        let imem = encode_imem_bytes(&words);
+        let program = CachedImemProgram::from_be_bytes(&imem);
+        assert_eq!(program.word_count(), IMEM_WORDS);
+
+        let mut rdram_a = vec![0u8; 0x100];
+        let mut rdram_b = vec![0u8; 0x100];
+        let mut machine_a = RspMachine::new(&mut rdram_a);
+        let mut machine_b = RspMachine::new(&mut rdram_b);
+
+        let res_uncached = run_imem(&words, 0x40, &mut machine_a, 100);
+        let res_cached = run_cached_imem(&program, 0x40, &mut machine_b, 100);
+
+        assert_eq!(res_cached, res_uncached);
+        assert_eq!(res_cached.reason, RspExitReason::Broke);
+        for reg in 0..32 {
+            assert_eq!(machine_b.reg(reg), machine_a.reg(reg));
+        }
+    }
+
+    #[test]
+    fn imem_program_cache_hits_exact_image_misses_on_single_byte_change_and_caps_mru() {
+        let mut cache = ImemProgramCache::new();
+        assert!(cache.is_empty());
+
+        let mut img_a = [0u8; IMEM_BYTES];
+        img_a[0..4].copy_from_slice(&0x0000_000du32.to_be_bytes());
+
+        let p1 = cache.get_or_compile(&img_a);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.len(), 1);
+
+        let p2 = cache.get_or_compile(&img_a);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 1);
+        assert!(std::sync::Arc::ptr_eq(&p1, &p2));
+
+        // 1-byte mutation must miss and return a distinct program.
+        let mut img_b = img_a;
+        img_b[IMEM_BYTES - 1] ^= 0x01;
+        let p3 = cache.get_or_compile(&img_b);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 1);
+        assert!(!std::sync::Arc::ptr_eq(&p1, &p3));
+
+        // Filling beyond MAX_ENTRIES (16) evicts LRU without exceeding cap.
+        for i in 0..24u8 {
+            let mut img = [0u8; IMEM_BYTES];
+            img[16] = i;
+            let _ = cache.get_or_compile(&img);
+        }
+        assert_eq!(cache.len(), ImemProgramCache::MAX_ENTRIES);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for cached IMEM LLE vs uncached run_imem"]
+    fn bench_cached_imem_lle_vs_uncached_run_imem() {
+        // Synthetic 1,000-step RSP loop chunked across 5,000 iterations to measure
+        // per-chunk IMEM Vec<u32> allocation + predecode_imem overhead.
+        let mut words = vec![0u32; IMEM_WORDS];
+        // addiu r2,r0,100; loop: bne r2,r0,-1; addiu r2,r2,-1; break
+        words[0] = (0x09 << 26) | (2 << 16) | 100;
+        words[1] = (0x05 << 26) | (2 << 21) | u32::from((-1i16) as u16);
+        words[2] = (0x09 << 26) | (2 << 21) | (2 << 16) | u32::from((-1i16) as u16);
+        words[3] = 0x0000_000d;
+        let imem = encode_imem_bytes(&words);
+
+        let iterations = 5_000usize;
+        let mut rdram = vec![0u8; 0x100];
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let mut machine = RspMachine::new(&mut rdram);
+            let chunk_words: Vec<u32> = imem
+                .chunks_exact(4)
+                .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let res = run_imem(&chunk_words, 0, &mut machine, 1000);
+            assert_eq!(res.reason, RspExitReason::Broke);
+        }
+        let uncached = t0.elapsed();
+
+        let mut cache = ImemProgramCache::new();
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let mut machine = RspMachine::new(&mut rdram);
+            let program = cache.get_or_compile(&imem);
+            let res = run_cached_imem(&program, 0, &mut machine, 1000);
+            assert_eq!(res.reason, RspExitReason::Broke);
+        }
+        let cached = t1.elapsed();
+
+        let speedup = uncached.as_secs_f64() / cached.as_secs_f64().max(1e-9);
+        eprintln!(
+            "RSP LLE IMEM bench ({iterations} chunks): uncached={:.3} ms ({:.2} us/chunk), cached={:.3} ms ({:.2} us/chunk), speedup={speedup:.2}x (hits={}, misses={})",
+            uncached.as_secs_f64() * 1000.0,
+            uncached.as_secs_f64() * 1e6 / iterations as f64,
+            cached.as_secs_f64() * 1000.0,
+            cached.as_secs_f64() * 1e6 / iterations as f64,
+            cache.hits(),
+            cache.misses(),
+        );
     }
 }

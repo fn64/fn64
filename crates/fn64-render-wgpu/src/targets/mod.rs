@@ -1565,6 +1565,14 @@ impl ColorTargetExecutionBatch {
     }
 }
 
+pub(crate) const fn physical_ranges_overlap(a: PhysicalRange, b: PhysicalRange) -> bool {
+    let a_start = a.start().get();
+    let a_end = a_start.saturating_add(a.len());
+    let b_start = b.start().get();
+    let b_end = b_start.saturating_add(b.len());
+    a_start < b_end && b_start < a_end
+}
+
 impl ColorTargetRegistry {
     pub fn try_new(layout: PhysicalMemoryLayout, capacity: usize) -> Result<Self, TargetError> {
         let capacity = NonZeroUsize::new(capacity).ok_or(TargetError::ZeroRegistryCapacity)?;
@@ -1628,6 +1636,27 @@ impl ColorTargetRegistry {
 
     pub fn residents(&self) -> &[ResidentColorTarget] {
         &self.residents
+    }
+
+    /// Commits an HLE-executed target write against this registry: evicts every
+    /// resident color target and depth surface whose RDRAM footprint overlaps
+    /// `range`, and applies the pre-validated [`HiddenCoveragePublication`] so
+    /// RGBA16 hidden coverage never stays stale after an HLE fill.
+    pub(crate) fn commit_hle_target_write(
+        &mut self,
+        range: PhysicalRange,
+        hidden_publication: &HiddenCoveragePublication,
+    ) {
+        self.residents
+            .retain(|resident| !physical_ranges_overlap(resident.key.range(), range));
+        let range_start = range.start().get();
+        let range_end = range_start.saturating_add(range.len());
+        let buffers = Arc::make_mut(&mut self.depth_buffers);
+        buffers.surfaces.retain(|&addr, existing| {
+            let existing_end = addr.saturating_add(existing.extent.pixels().saturating_mul(2));
+            !(addr < range_end && range_start < existing_end)
+        });
+        hidden_publication.apply_ref(Arc::make_mut(&mut self.hidden_coverage));
     }
 
     pub fn begin_candidate(
