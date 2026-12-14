@@ -89,6 +89,15 @@
                 "windows-latest"
               ],
               "issue": 282
+            },
+            {
+              "os": [
+                "local"
+              ],
+              "issue": 306,
+              "tests": [
+                "ten_fresh_macos_arm64_native_processes_satisfy_the_xbus_dpc_matrix_requirement"
+              ]
             }
           ]
         },
