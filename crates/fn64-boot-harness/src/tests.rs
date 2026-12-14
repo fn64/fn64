@@ -103,6 +103,10 @@ fn television_standard_is_explicit_boot_state_not_zero_fill_accident() {
             fn64_runtime::CART_ROM_KSEG1_BASE
         );
         assert_eq!(view.read_u32(fn64_runtime::OS_RESET_TYPE_ADDR), 0);
+        assert_eq!(
+            view.read_u32(fn64_runtime::OS_MEM_SIZE_ADDR),
+            fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32
+        );
         assert_eq!(fn64_abi::configured_tv_type(), tv_type);
         assert_eq!(fn64_abi::vi_field_interval(), None);
     }

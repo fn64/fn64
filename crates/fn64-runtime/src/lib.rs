@@ -38,8 +38,8 @@ pub mod vi;
 pub mod voice;
 
 pub use boot_globals::{
-    IplBootGlobals, IplResetType, CART_ROM_KSEG1_BASE, OS_RESET_TYPE_ADDR, OS_ROM_BASE_ADDR,
-    OS_TV_TYPE_ADDR,
+    IplBootGlobals, IplResetType, CART_ROM_KSEG1_BASE, OS_MEM_SIZE_ADDR, OS_RESET_TYPE_ADDR,
+    OS_ROM_BASE_ADDR, OS_TV_TYPE_ADDR,
 };
 pub use clock::{EmulatedInstant, OsTime};
 pub use device::{

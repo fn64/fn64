@@ -890,8 +890,9 @@ bridge entry points are reached without a linked C game. Which
 sections begin resident and all input/save/render/audio policy remain local
 to each harness because those choices differ by game and host.
 The allocation API requires a typed `TvType` (`Pal`/`Ntsc`/`Mpal`) and installs
-the IPL-owned `osTvType`, `osRomBase`, and `osResetType` globals before thread 0
-runs. New process allocations explicitly select the public cold-reset value;
+the IPL-owned `osTvType`, `osRomBase`, `osResetType`, and `osMemSize` globals
+before thread 0 runs; `osMemSize` reports the 8 MiB `DEFAULT_RDRAM_SIZE` fn64
+populates. New process allocations explicitly select the public cold-reset value;
 `osRomBase` receives the cartridge's canonical KSEG1 base. A zero-filled buffer
 is not valid console boot state: generated initialization reads these globals
 before any ABI shim can repair them.

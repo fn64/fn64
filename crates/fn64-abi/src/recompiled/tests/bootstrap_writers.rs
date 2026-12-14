@@ -18,6 +18,10 @@ fn bootstrap_import_installs_complete_cold_ipl_globals() {
             fn64_runtime::CART_ROM_KSEG1_BASE
         );
         assert_eq!(view.read_u32(fn64_runtime::OS_RESET_TYPE_ADDR), 0);
+        assert_eq!(
+            view.read_u32(fn64_runtime::OS_MEM_SIZE_ADDR),
+            fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32
+        );
     }
 }
 
