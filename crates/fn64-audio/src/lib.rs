@@ -1308,10 +1308,14 @@ impl DrainOutcome {
 }
 
 const PRESENTATION_SLOT_COUNT: usize = 64;
+const START_RECORDED: u8 = 0b01;
+const PLAYBACK_RECORDED: u8 = 0b10;
 
 #[derive(Debug, Default)]
 struct AudioPresentationSlot {
     dma_id: AtomicU64,
+    /// Which halves of the anchor are written (`START_RECORDED`, `PLAYBACK_RECORDED`).
+    halves: AtomicU8,
     start_cycle_plus_one: AtomicU64,
     predicted_playback_ns_plus_one: AtomicU64,
     continuity_generation: AtomicU64,
@@ -1344,15 +1348,26 @@ impl AudioPresentationShared {
         slot.predicted_playback_ns_plus_one
             .store(0, Ordering::Relaxed);
         slot.continuity_generation.store(0, Ordering::Relaxed);
+        slot.halves.store(0, Ordering::Relaxed);
         slot.dma_id.store(id.get(), Ordering::Release);
     }
 
     fn record_start(&self, start: fn64_runtime::AiDmaStart) {
         // Interleaving closed here and in `record_playback`: after `queue`
         // publishes the slot identity, the emulation-thread AI start and the
-        // realtime callback marker may arrive in either order. Neither side
-        // publishes `latest_complete_dma_id` until an Acquire observes the
-        // other side's Release, so readers cannot receive a half-anchor.
+        // realtime callback marker may arrive in either order, and exactly the
+        // later one must publish `latest_complete_dma_id`.
+        //
+        // The earlier shape (store own half, then load the other half) is the
+        // store-buffering pattern: with Release/Acquire both loads may read 0
+        // (a store can sit in the buffer past a later load on x86), so neither
+        // side published and `latest` returned None (#303, seen on Windows).
+        // `fetch_or` on one word is a read-modify-write: the two calls are totally
+        // ordered in that word's modification order, so the second one always sees
+        // the first one's bit, and its Acquire pairs with the first's Release to see
+        // that half's data. This cannot be forced deterministically with real
+        // atomics; `concurrent_start_and_callback_publish_only_complete_anchors`
+        // is the stress check.
         let slot = self.slot(start.id);
         assert_eq!(
             slot.dma_id.load(Ordering::Acquire),
@@ -1364,8 +1379,8 @@ impl AudioPresentationShared {
             .get()
             .checked_add(1)
             .expect("AI DMA start cycle cannot be encoded for host presentation");
-        slot.start_cycle_plus_one.store(encoded, Ordering::Release);
-        if slot.predicted_playback_ns_plus_one.load(Ordering::Acquire) != 0 {
+        slot.start_cycle_plus_one.store(encoded, Ordering::Relaxed);
+        if slot.halves.fetch_or(START_RECORDED, Ordering::AcqRel) & PLAYBACK_RECORDED != 0 {
             self.latest_complete_dma_id
                 .store(start.id.get(), Ordering::Release);
         }
@@ -1381,8 +1396,8 @@ impl AudioPresentationShared {
             Ordering::Relaxed,
         );
         slot.predicted_playback_ns_plus_one
-            .store(encoded_ns, Ordering::Release);
-        if slot.start_cycle_plus_one.load(Ordering::Acquire) != 0 {
+            .store(encoded_ns, Ordering::Relaxed);
+        if slot.halves.fetch_or(PLAYBACK_RECORDED, Ordering::AcqRel) & START_RECORDED != 0 {
             self.latest_complete_dma_id
                 .store(id.get(), Ordering::Release);
         }
@@ -3961,7 +3976,8 @@ mod tests {
 
     #[test]
     fn concurrent_start_and_callback_publish_only_complete_anchors() {
-        for raw_id in 1..=64 {
+        // Stress: the closed interleaving cannot be forced, so many fresh handshakes.
+        for raw_id in 1..=4096 {
             let shared = Arc::new(AudioPresentationShared::new());
             let id = fn64_runtime::AiDmaId::new(raw_id);
             shared.queue(id);
@@ -3988,6 +4004,30 @@ mod tests {
             assert_eq!(anchor.dma_id, id);
             assert_eq!(anchor.emulated_at.get(), 100 + raw_id);
         }
+    }
+
+    #[test]
+    fn an_anchor_publishes_only_once_both_halves_exist_in_either_arrival_order() {
+        let epoch = std::time::Instant::now();
+        let start_first = fn64_runtime::AiDmaId::new(1);
+        let playback_first = fn64_runtime::AiDmaId::new(2);
+        let shared = AudioPresentationShared::new();
+        shared.queue(start_first);
+        shared.record_start(dma_start(start_first, 100));
+        assert!(shared.latest(epoch).is_none(), "a start alone is not an anchor");
+        shared.record_playback(start_first, 501);
+        assert_eq!(shared.latest(epoch).unwrap().dma_id, start_first);
+
+        shared.queue(playback_first);
+        shared.record_playback(playback_first, 777);
+        assert_eq!(
+            shared.latest(epoch).unwrap().dma_id,
+            start_first,
+            "a playback alone must not replace the last complete anchor"
+        );
+        shared.record_start(dma_start(playback_first, 200));
+        let anchor = shared.latest(epoch).unwrap();
+        assert_eq!((anchor.dma_id, anchor.emulated_at.get()), (playback_first, 200));
     }
 
     #[test]

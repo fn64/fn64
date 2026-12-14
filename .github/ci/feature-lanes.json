@@ -869,17 +869,6 @@
             "fn64-rom-intake",
             "-p",
             "fn64-relay-local"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 303,
-              "tests": [
-                "tests::concurrent_start_and_callback_publish_only_complete_anchors"
-              ]
-            }
           ]
         }
       ],
