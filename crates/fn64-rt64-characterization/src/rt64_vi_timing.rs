@@ -490,22 +490,23 @@ mod tests {
         assert_eq!((h_start, h_end), (0, 720));
         assert!(!visible(VI_STATUS_TYPE_16_BIT, h_start));
 
-        // fn64's predicate, re-spelled from
-        // `crates/fn64-render/src/lib.rs:379-385`: `Some` when *either*
-        // 10-bit subfield of each register is nonzero.
+        // fn64's "programmed" predicate, re-spelled from
+        // `ViActiveWindow::try_from_registers`: *either* 10-bit subfield of
+        // each register is nonzero (it additionally requires an ordered,
+        // non-empty interval before reporting `Some`).
         let used = 0x03ffu32 | (0x03ffu32 << 16);
         let fn64_programmed = (h_register & used) != 0;
         assert!(fn64_programmed);
 
         // This is DELIBERATE ON BOTH SIDES, not a defect in either. fn64's own
-        // doc comment (`crates/fn64-render/src/lib.rs:374-378`) states the
+        // doc comment on `ViActiveWindow::try_from_registers` states the
         // reason: register initialization is not atomic, so software may fill
         // V_START while H_START is still zero. RT64 asks "should I present
         // this field?"; fn64 asks "has this interval been programmed at all?".
         // A future card must not harmonize them.
         //
-        // Where the two questions coincide, they agree:
-        for h_start in [1u32, 108, 1023] {
+        // Where the two questions coincide (an ordered H interval), they agree:
+        for h_start in [1u32, 108, 719] {
             let register = (h_start << 16) | 720;
             assert_eq!(
                 visible(VI_STATUS_TYPE_16_BIT, h_start),
@@ -912,10 +913,10 @@ mod tests {
         assert_eq!(snapped, 0);
         assert_eq!(snapped, h);
 
-        // fn64 does NOT admit this input at all: `ViActiveWindow::from_registers`
-        // asserts `vertical_end_half_line > vertical_start_half_line`
-        // (`crates/fn64-render/src/lib.rs:398-401`). RT64's accidental
-        // zero here is benign by overflow, not by design, and this module
-        // reports it rather than proposing it.
+        // fn64 never sizes a framebuffer from this input:
+        // `ViActiveWindow::try_from_registers` classifies a reversed V window
+        // as an inactive image (paraLLEl-RDP `degenerate_y`). RT64's
+        // accidental zero here is benign by overflow, not by design, and
+        // this module reports it rather than proposing it.
     }
 }

@@ -1348,6 +1348,16 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             Some(239),
             "an odd half-line interval truncates; it does not round up"
         );
+
+        // Empty or reversed windows and a single half-line are inactive
+        // images, exactly as `ViActiveWindow::try_from_registers` decodes them.
+        fabric.write_mmio(VI_V_START_REG, (0x25 << 16) | 0x26).unwrap();
+        assert_eq!(fabric.vi_output_height(), None, "single half-line");
+        fabric.write_mmio(VI_V_START_REG, (0x1ff << 16) | 0x25).unwrap();
+        assert_eq!(fabric.vi_output_height(), None, "reversed V");
+        fabric.write_mmio(VI_V_START_REG, 0x0025_01ff).unwrap();
+        fabric.write_mmio(VI_H_START_REG, 0x01ac_01ac).unwrap();
+        assert_eq!(fabric.vi_output_height(), None, "empty H");
     }
 
     #[test]

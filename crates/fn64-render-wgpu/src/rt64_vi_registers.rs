@@ -182,8 +182,9 @@
 //!    H_START.** RT64's `visible()` is
 //!    `(status.type != VI_STATUS_TYPE_BLANK) && (hRegion.hStart > 0)`
 //!    (`rt64_vi.cpp:44-46`); fn64's `ViActiveWindow::try_from_registers`
-//!    returns `Some` whenever *either* 10-bit subfield of *each* of H and V
-//!    is nonzero (`crates/fn64-render/src/lib.rs:379-387`). For
+//!    treats a register as programmed whenever *either* 10-bit subfield of
+//!    *each* of H and V is nonzero, then requires an ordered, non-empty
+//!    interval before returning `Some`. For
 //!    `H_START = 0x2d0` (hStart 0, hEnd 720) RT64 reports not-visible and
 //!    fn64 reports programmed. fn64's own doc comment
 //!    (`crates/fn64-render/src/lib.rs:376-381`) explains the choice --

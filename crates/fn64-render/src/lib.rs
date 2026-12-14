@@ -406,19 +406,23 @@ impl ViActiveWindow {
     /// atomic: software may enable VI after filling V_START while H_START is
     /// still zero, which remains an inactive image until both intervals exist.
     ///
-    /// A single-half-line V interval floors to zero output lines and is also
-    /// an inactive image: paraLLEl-RDP `video_interface.cpp` computes
-    /// `v_res = (v_end - v_start) >> 1` and clears every output line when
-    /// `degenerate_y = v_res <= 0`.
-    /// Nonzero malformed intervals still trap through [`Self::from_registers`].
+    /// An empty or reversed interval on either axis, including a V interval
+    /// shorter than one whole output line, is also an inactive image:
+    /// paraLLEl-RDP `video_interface.cpp` clears every output line when
+    /// `degenerate_y = v_res <= 0` (`v_res = (v_end - v_start) >> 1`) and
+    /// scans out an invalid, black frame when `h_res <= 0`. These are valid
+    /// zero-pixel images, not errors; [`Self::from_registers`] still traps
+    /// when a caller asserts a non-empty window directly.
     pub fn try_from_registers(horizontal: u32, vertical: u32) -> Option<Self> {
         let used = Self::FIELD_MASK | (Self::FIELD_MASK << 16);
         if horizontal & used == 0 || vertical & used == 0 {
             return None;
         }
+        let horizontal_start = (horizontal >> 16) & Self::FIELD_MASK;
+        let horizontal_end = horizontal & Self::FIELD_MASK;
         let vertical_start = (vertical >> 16) & Self::FIELD_MASK;
         let vertical_end = vertical & Self::FIELD_MASK;
-        if vertical_end == vertical_start + 1 {
+        if horizontal_end <= horizontal_start || vertical_end < vertical_start + 2 {
             return None;
         }
         Some(Self::from_registers(horizontal, vertical))
@@ -2468,6 +2472,35 @@ mod tests {
             progressive.active_output_height()
         );
         assert_eq!(ViPresentation::default().active_output_height(), None);
+    }
+
+    /// paraLLEl-RDP scans out an invalid (black) frame for `h_res <= 0` and
+    /// clears every line for `v_res <= 0`: live registers holding an empty
+    /// or reversed window decode as an inactive image, not a trap.
+    #[test]
+    fn vi_active_window_empty_or_reversed_live_window_is_inactive() {
+        for (horizontal, vertical) in [
+            (0x01ac_01ac, 0x0025_01ff),
+            (0x0200_0100, 0x0025_01ff),
+            (0x006c_02ec, 0x0100_0100),
+            (0x006c_02ec, 0x01ff_0025),
+        ] {
+            assert_eq!(
+                ViActiveWindow::try_from_registers(horizontal, vertical),
+                None,
+                "{horizontal:#010x}/{vertical:#010x}"
+            );
+        }
+        let mut words = [0; ViScanoutRegisters::WORD_COUNT];
+        words[9] = 0x01ac_01ac;
+        words[10] = 0x0025_01ff;
+        words[12] = 0x0000_0200;
+        words[13] = 0x0000_0400;
+        assert_eq!(ViScanoutRegisters::from_words(words).active_window(), None);
+        assert_eq!(
+            ViActiveWindow::try_from_registers(0x01ac_01ad, 0x0025_01ff).map(|w| w.output_width()),
+            Some(1)
+        );
     }
 
     #[test]

@@ -1344,7 +1344,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// from VI_V_START (`vi_registers[10]`) exactly as
     /// `fn64_render::ViActiveWindow` decodes it: the half-line interval
     /// `(end - start) / 2`. `None` until both the H and V intervals have been
-    /// programmed, since register initialization is not atomic.
+    /// programmed, since register initialization is not atomic, and `None`
+    /// for an empty or reversed window (an inactive image).
     ///
     /// A presenter must size its surface from this rather than from a fixed
     /// 240: the guest's own output rectangle is the only authority for how
@@ -1358,9 +1359,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if horizontal & used == 0 || vertical & used == 0 {
             return None;
         }
+        let (h_start, h_end) = ((horizontal >> 16) & 0x03ff, horizontal & 0x03ff);
         let start = (vertical >> 16) & 0x03ff;
         let end = vertical & 0x03ff;
-        (end > start).then(|| (end - start) / 2)
+        (h_end > h_start && end >= start + 2).then(|| (end - start) / 2)
     }
 
     /// The physical RDRAM address the video interface is currently scanning
