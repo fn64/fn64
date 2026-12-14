@@ -290,6 +290,10 @@ fn install_panic_hook() {
             }
         }
         if args.diag_census {
+            let file = info.location().map_or_else(String::new, |l| fn64_diag::normalize_location(l.file()));
+            fn64_diag::hit_with(fn64_diag::Kind::Refusal, "panic", || {
+                format!("{file}: {}", fn64_diag::normalize_message(&message))
+            });
             let _ = std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json());
         }
         let wrote = match RUN.try_lock() {
@@ -463,6 +467,7 @@ fn main() {
     ARGS.set(args.clone()).ok().expect("args set once");
     install_panic_hook();
     if args.diag_census {
+        fn64_diag::redact(&args.rom.to_string_lossy());
         fn64_diag::arm();
     }
 
@@ -643,10 +648,6 @@ fn main() {
     }
 
     with_run(|run| write_record(run, &args, None)).expect("write run.json");
-    if args.diag_census {
-        std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json())
-            .expect("write diag-census.json");
-    }
     if args.device_trace {
         let mut cadence = device_cadence(&fn64_abi::copy_device_trace());
         cadence["census_per_second"] = serde_json::Value::Array(census);
@@ -657,4 +658,12 @@ fn main() {
     }
     drop(override_guard);
     let _ = fn64_abi::prepare_process_exit();
+    // After the render worker is joined, so this is the last writer and sees
+    // every worker hit; a worker panic before this exits through the hook.
+    // The census is secondary evidence: a failed write never replaces run.json.
+    if args.diag_census {
+        if let Err(e) = std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json()) {
+            let _ = writeln!(std::io::stderr(), "[stage-d] diag-census.json write failed: {e}");
+        }
+    }
 }

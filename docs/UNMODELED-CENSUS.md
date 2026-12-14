@@ -1,0 +1,109 @@
+# Unmodeled-path census
+
+Most compatibility fixes start the same way: a ROM stalls or crashes on a path
+fn64 does not model, and someone traces it by hand. The census counts those
+paths for every ROM in one sweep, so they can be ranked by how many ROMs reach
+them instead of found one ROM at a time.
+
+## Mechanism
+
+`crates/fn64-diag` is the one opt-in census every probe shares. Its record
+has two sections: the keyed counters described here (`entries`) and the
+per-second timing rates in `timing` ([TIMING-FIDELITY.md](TIMING-FIDELITY.md)).
+The keyed counters are process-wide. A counter key is a
+`Kind`, a stable string id, an optional detail (up to four words, or a
+normalized message), and a `Tag`. Disarmed, every call site costs one relaxed
+atomic load; nothing is formatted and nothing is locked. A probe arms the
+census with `fn64_diag::arm()` and writes `fn64_diag::snapshot_json()`
+(`fn64.diag-census.v1`) into its run record. There is no environment variable:
+the probe that owns the process decides.
+
+Recording never changes a call site's control flow or values. A trap still
+traps, an error is still returned, and a default is still substituted; the
+counter only notes that it happened.
+
+| Kind | Call site | Id |
+|---|---|---|
+| `refusal` | `fn64_runtime::record_unsupported_event` | `unsupported:<operation>` |
+| `refusal` | probe panic hook (guest thread or render worker) | `panic:<crates/... file>: <normalized message>` |
+| `refusal` | `fn64_runtime::MmioSpace` unknown-register traps | `read.mmio_unknown_register:<phys>`, `write.mmio_unknown_register:<phys>` |
+| `unmodeled` | `fn64-abi` `pi/timing.rs` raw-access fallbacks to a default, open bus or a discard | `read.rdram_unpopulated_zero:<1 MiB region>`, `write.rdram_unpopulated_drop:<1 MiB region>`, `read.pi_open_bus.*`, `write.pi_dom1_discard`, `write.pi_dom2_addr2_discard`, `*.absent_n64dd` |
+| `never_written` | `fn64-render-wgpu` CPU-side TMEM byte reads that find no defined value | `tmem.texel_byte`, `tmem.rank_one_*` |
+| `render_mode` | `fn64-render-wgpu` raw-DPC plan of each fill, texrect and triangle | `rdp.draw:<op<<32 \| othermode_hi>:<othermode_lo>:<combine_lo>:<combine_hi>` |
+| `os_call` | `fn64-abi` `call_c`, the one host-shim adapter | the C shim name, e.g. `osRecvMesg_recomp` |
+
+Addresses are physical, so cached and uncached aliases share an id.
+Unpopulated RDRAM is keyed by 1 MiB region, so a guest memory sweep adds a
+few keys, not one per word. Accesses served by `MmioSpace`, the RCP register
+file, are not counted as unmodeled: it stores values, applies MI and DP
+commands, and ignores MI_INTR writes as hardware does. Only its traps on
+registers it does not know are counted, with the register address, because
+the trap message alone would merge every unknown register into one id.
+
+`never_written` counts bytes the TMEM model holds no defined value for. That
+covers bytes no load ever wrote and bytes a later load left undefined. It
+does not prove the guest never wrote them, and bytes a load block marks
+valid from existing storage are not counted.
+
+`fn64_diag::normalize_message` turns a refusal message into an id: the first
+line, cut at 400 characters, with counts, `0x` values, bare hex runs of eight
+or more digits and file paths (quoted ones may contain spaces) replaced by
+placeholders. A probe also registers its ROM path with `fn64_diag::redact`,
+so it becomes `<rom>`. Two ROMs that stop at the same refusal at different
+addresses share one id. A number right after `register`, `reg`, `opcode`,
+`cop` or `channel` is kept, because it names what failed. After `command` or
+`cmd` only a `0x` value is kept (a command word); a decimal there is a stream
+position and becomes `N`. Panic locations keep the repo-relative file and drop the
+line, so an id survives unrelated edits to that file.
+
+Each render mode is tagged by its own draw's plan: `admitted` when the raw-DPC
+planner accepted it, `refused` when that draw's plan returned the error that
+stopped the decode. Admission is a planning verdict, not a fidelity claim.
+The planner admits some known approximations (noise endpoints and ordered
+RGB-dither pass-throughs in `targets/fragment/stages.rs`) without naming
+them. A failure after admission (GPU execution, publication) appears as a
+`refusal` id and tags no mode.
+
+## Probes
+
+- `fn64-k10-probe --diag-census <path>`: an out-of-tree copy of the lane-2 k10
+  probe (`docs/PERF-BASELINE.md`), not in git until the probe moves in-tree.
+  It writes the census at exit and from its panic hook. Its per-field trace
+  is the evidence for behavior neutrality.
+- `tools/corpus-reel`: `fn64-corpus-reel --diag-census` writes `diag-census.json`
+  beside `capture.json` from the panic hook's elected crash owner, or at exit
+  after the render worker is joined.
+  A failed census write is reported on stderr and never replaces the capture
+  or its outcome. `full.py --diag-census` folds it into each `record.json` as
+  `census` with a `census_status` (`collected`, `missing` or `corrupt: …`).
+  A census sweep writes to its own `-census` output directory, so resume and
+  crash signatures never mix census and plain records.
+- `fn64-stage-d --diag-census` (`tools/stage-d`) writes the same record at
+  exit, after the render worker is joined, or from its panic hook.
+  `stage_d.py run` passes it on every driven run.
+
+## Ranking
+
+A sweep records one census per ROM. The ranker (out-of-tree, with the sweep
+driver, beside the corpus audit outputs) gives each id its ROM count and
+the furthest stage those ROMs reach (C: a non-uniform presented frame; B: live
+VI; A: strict AOT gate; else none). Ids of kind `refusal`, `unmodeled`,
+`never_written` and refused render modes form the work queue; render features
+and OS calls are context. Strict AOT gate failures join the queue as
+`refusal` ids named by their gate bucket. ROMs appear only as 12-character
+sha256 prefixes. `snapshot_json` carries no execution-path label; the ranker
+adds it to every output it writes.
+
+## Nonclaims
+
+- The k10 probe runs the dynamic-mapped runtime with the static entry withheld.
+  A census from it describes that path, not AOT-compiled runs; every census
+  output carries this label. Run it again on the AOT field harness once that
+  exists.
+- Uninitialized RDRAM reads are not counted: that needs a shadow bitmap on
+  every guest load.
+- TMEM reads made by GPU shaders are not counted; only CPU-side reads are.
+- `os_call` sees only libultra entry points bound to host shims. Library code
+  that runs as recompiled guest code has no identity to count.
+- A stream decoded once for planning and once exactly counts its draws twice.
+  The census ranks by ROM, not by count.

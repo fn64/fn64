@@ -180,5 +180,34 @@ class Sites(unittest.TestCase):
         self.assertIsNone(stage_d.normalize_site(None))
 
 
+class RunSlotPrefix(unittest.TestCase):
+    def test_wraps_capture_in_the_run_pool(self):
+        prefix = stage_d.run_slot_prefix(candidates=(__file__,), env={})
+        self.assertEqual(prefix[:5], ["node", __file__, "exec", "--pool", "run"])
+        self.assertEqual(prefix[-1], "--")
+
+    def test_opt_out_runs_directly(self):
+        self.assertEqual(stage_d.run_slot_prefix(candidates=(__file__,), env={"FN64_RUN_SLOT": "off"}), [])
+
+    def test_missing_cli_fails_loudly(self):
+        with self.assertRaises(SystemExit):
+            stage_d.run_slot_prefix(candidates=("/nonexistent/build-slot.mjs",), env={})
+
+    def test_cli_override_comes_from_the_given_env(self):
+        prefix = stage_d.run_slot_prefix(env={"FN64_RUN_SLOT_CLI": __file__})
+        self.assertEqual(prefix[1], __file__)
+
+    def test_pool_busy_leaves_no_record_for_resume(self):
+        import argparse
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "driven"
+            args = argparse.Namespace(policy=Path(tmp) / "p.toml", cap_secs=5, nice=10, ffmpeg=None,
+                                      diag_census=False, run_slot=["sh", "-c", f"exit {stage_d.RUN_SLOT_BUSY_EXIT}"])
+            got = stage_d.capture(args, stage_d.Gate(1, 1e9), Path(tmp) / "rom.z64", out_dir, 1.0, None, False)
+            self.assertIsNone(got)
+            self.assertFalse((out_dir / "run.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

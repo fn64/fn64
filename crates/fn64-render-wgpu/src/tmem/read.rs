@@ -868,9 +868,10 @@ fn read_valid_byte<B: RawTmemBytes + ?Sized>(
     state: &B,
     address: u16,
 ) -> Result<u8, PhysicalTexelReadError> {
-    state
-        .valid_byte(address)
-        .ok_or(PhysicalTexelReadError::InvalidTexelByte { address })
+    state.valid_byte(address).ok_or_else(|| {
+        fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.texel_byte");
+        PhysicalTexelReadError::InvalidTexelByte { address }
+    })
 }
 
 /// Reads one TLUT entry: the FIRST quadricated lane, and only that lane.

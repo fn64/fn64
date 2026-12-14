@@ -22,6 +22,7 @@ conformance-runner = []
 rt64-port-characterization = []
 
 [dependencies]
+fn64-diag = { path = "../fn64-diag" }
 fn64-render = { path = "../fn64-render" }
 fn64-render-ir = { path = "../fn64-render-ir" }
 fn64-runtime = { path = "../fn64-runtime" }

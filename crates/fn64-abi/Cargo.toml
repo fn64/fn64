@@ -18,6 +18,7 @@ recomp-rs = ["dep:fn64-cpu-runtime"]
 dynamic-mapped-runtime = ["recomp-rs", "fn64-cpu-runtime/dynamic-mapped-runtime"]
 
 [dependencies]
+fn64-diag = { path = "../fn64-diag" }
 fn64-runtime = { path = "../fn64-runtime" }
 # The RenderBackend trait ONLY (docs/DECOUPLING.md) -- fn64-abi routes the
 # gfx half of osSpTaskYielded_recomp through `dyn RenderBackend`, exactly

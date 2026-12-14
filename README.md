@@ -124,7 +124,7 @@ One workspace, separate crates, each publishable alone:
 | `fn64-audio` | RSP audio ucode execution |
 | `fn64-diff` | The first-divergence comparator (pure; no I/O) |
 | `fn64-timing-trace` | Producer-neutral typed device-timing JSONL and `DeviceFabric` capture adapter |
-| `fn64-diag` | Opt-in diagnostic census shared by probes: one arm gate, one JSON record (`docs/TIMING-FIDELITY.md`) |
+| `fn64-diag` | Opt-in diagnostic census shared by probes: one arm gate, one JSON record. Timing rates (`docs/TIMING-FIDELITY.md`) and keyed unmodeled-path counters (`docs/UNMODELED-CENSUS.md`) |
 | `fn64-discover-core` | ROM discovery library: symbol/section metadata without a decomp |
 | `fn64-discover` | ROM discovery CLI (`fn64-discover` binary); re-exports `fn64-discover-core` |
 | `fn64-inspect` | Agent-accessible headless CLI, library, and MCP/JSON-RPC bridge (`serve`) for display-list/TMEM dumps, interactive RDRAM diffing (`rdram-watch`, `rdram-diff`), call census (`call-census`), and hook/profile discovery (`scan-hooks`) |

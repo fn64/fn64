@@ -74,6 +74,7 @@ struct Args {
     save_type: Option<fn64_runtime::SaveType>,
     timeout_secs: u64,
     ffmpeg: PathBuf,
+    diag_census: bool,
 }
 
 fn parse_args() -> Args {
@@ -84,6 +85,7 @@ fn parse_args() -> Args {
     let mut save_type = None;
     let mut timeout_secs = 120u64;
     let mut ffmpeg = PathBuf::from("ffmpeg");
+    let mut diag_census = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value"));
@@ -96,6 +98,7 @@ fn parse_args() -> Args {
                 timeout_secs = value("--timeout-secs").parse().expect("--timeout-secs integer")
             }
             "--ffmpeg" => ffmpeg = PathBuf::from(value("--ffmpeg")),
+            "--diag-census" => diag_census = true,
             "--save-type" => {
                 save_type = Some(match value("--save-type").as_str() {
                     "sram" => fn64_runtime::SaveType::SramBanked,
@@ -116,6 +119,7 @@ fn parse_args() -> Args {
         save_type,
         timeout_secs,
         ffmpeg,
+        diag_census,
     }
 }
 
@@ -281,6 +285,17 @@ static ARGS: OnceLock<Args> = OnceLock::new();
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
 static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
 
+// The census is secondary evidence: failing to write it is reported and never
+// replaces the capture or the guest's own outcome.
+fn write_census(args: &Args) {
+    if !args.diag_census {
+        return;
+    }
+    if let Err(e) = std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json()) {
+        let _ = writeln!(std::io::stderr(), "[corpus-reel] diag-census.json write failed: {e}");
+    }
+}
+
 fn write_outputs(run: &mut Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Result<()> {
     let mut video_sha256 = None;
     if let Some(sink) = run.sink.take() {
@@ -395,6 +410,13 @@ fn install_panic_hook() {
                 std::thread::park();
             }
         }
+        if args.diag_census {
+            let file = info.location().map_or_else(String::new, |l| fn64_diag::normalize_location(l.file()));
+            fn64_diag::hit_with(fn64_diag::Kind::Refusal, "panic", || {
+                format!("{file}: {}", fn64_diag::normalize_message(&message))
+            });
+            write_census(args);
+        }
         let guard = RUN.try_lock();
         let wrote = match guard {
             Ok(mut slot) => slot.as_mut().map(|run| {
@@ -465,6 +487,10 @@ fn main() {
         budget_used_secs: 0.0,
     });
     ARGS.set(args.clone()).ok().expect("args set once");
+    if args.diag_census {
+        fn64_diag::redact(&args.rom.to_string_lossy());
+        fn64_diag::arm();
+    }
     install_panic_hook();
 
     let info = boot::boot(&args.rom, args.save_type, audio.backend());
@@ -566,4 +592,8 @@ fn main() {
 
     with_run(|run| write_outputs(run, &args, None)).expect("write outputs");
     let _ = fn64_abi::prepare_process_exit();
+    // After the render worker is joined: a worker panic before this point
+    // exits through the hook's census write, so this snapshot is the last
+    // writer and sees every worker hit.
+    write_census(&args);
 }

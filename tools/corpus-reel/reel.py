@@ -41,6 +41,9 @@ INPUT_ATTRACT = TOOL_DIR / "input/attract.toml"
 DEFAULT_OUT = Path.home() / ".local/state/pm/fn64-corpus-reel/poc"
 STRIP_FIELDS = (60, 420, 600, 900, 1380, 1740)
 WALL_TIMEOUT_SECS = 600
+# Set by full.py --diag-census: arm the capture's fn64-diag census and keep its
+# entries in record.json (docs/UNMODELED-CENSUS.md).
+DIAG_CENSUS = False
 NICE_LEVEL = 15
 CAPTURE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1"}
 
@@ -203,7 +206,7 @@ def low_priority_prefix() -> list[str]:
     return [nice, "-n", str(NICE_LEVEL)] if nice and os.name == "posix" else []
 
 
-ARTIFACTS = ("capture.json", "video.mp4", "video.silent.mp4", "poster.png", "strip.jpg", "frame-hashes.json", "audio.s16le", "record.json")
+ARTIFACTS = ("capture.json", "video.mp4", "video.silent.mp4", "poster.png", "strip.jpg", "frame-hashes.json", "audio.s16le", "record.json", "diag-census.json")
 
 
 def clear_artifacts(out_dir: Path) -> None:
@@ -320,6 +323,8 @@ def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info:
     save_retry = save_type
     if cap_secs is not None:
         base += ["--timeout-secs", str(cap_secs)]
+    if DIAG_CENSUS:
+        base.append("--diag-census")
     argv = base + (["--save-type", save_type] if save_type else [])
     clear_artifacts(out_dir)
     rc, wall, err, killed, queued = run_capture(argv, f"corpus-reel-{rom['rom_id']}")
@@ -376,8 +381,29 @@ def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info:
         },
         "capture": capture,
     }
+    if DIAG_CENSUS:
+        record["census_status"], record["census"] = load_census(out_dir / "diag-census.json")
     write_private(out_dir / "record.json", json.dumps(record, indent=2))
     return record
+
+
+DIAG_CENSUS_SCHEMA = "fn64.diag-census.v1"
+
+
+def load_census(path: Path) -> tuple[str, dict | None]:
+    """A missing, unreadable or malformed census is recorded as such; it never
+    costs the capture's own record."""
+    if not path.is_file():
+        return "missing", None
+    try:
+        census = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return f"corrupt: {error}", None
+    if not isinstance(census, dict) or census.get("schema") != DIAG_CENSUS_SCHEMA:
+        return "corrupt: not a fn64.diag-census.v1 object", None
+    if not isinstance(census.get("entries"), list):
+        return "corrupt: entries is not a list", None
+    return "collected", census
 
 
 def load_capture(out_dir: Path) -> dict | None:

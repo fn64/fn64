@@ -96,6 +96,7 @@ impl RankOneCi4Rgba16 {
         let linear = row * 8 + column / 2;
         let source_address = if row & 1 == 0 { linear } else { linear ^ 4 };
         let packed = tmem.valid_byte(source_address).ok_or_else(|| {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.rank_one_texel");
             PointSampleError::from(PhysicalTexelReadError::InvalidTexelByte {
                 address: source_address,
             })
@@ -107,12 +108,14 @@ impl RankOneCi4Rgba16 {
         };
         let palette_address = 0x0800 + u16::from(index) * 8;
         let high = tmem.valid_byte(palette_address).ok_or_else(|| {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.rank_one_palette");
             PointSampleError::from(PhysicalTexelReadError::InvalidTexelByte {
                 address: palette_address,
             })
         })?;
         let low_address = palette_address + 1;
         let low = tmem.valid_byte(low_address).ok_or_else(|| {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.rank_one_palette");
             PointSampleError::from(PhysicalTexelReadError::InvalidTexelByte {
                 address: low_address,
             })

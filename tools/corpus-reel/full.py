@@ -509,10 +509,14 @@ def main() -> None:
     ap.add_argument("--tag", default="", help="suffix for the output directory (e.g. rerun-180)")
     ap.add_argument("--bin-target-dir", help="build the capture bin at the current commit into this cargo target dir (keeps a running driver's binary untouched)")
     ap.add_argument("--limit", type=int, default=0, help="debug: only the first N ROMs of each class")
+    ap.add_argument("--diag-census", action="store_true", help="arm the unmodeled-path census in every capture and keep it in record.json; output goes to its own -census directory")
     args = ap.parse_args()
 
     git = reel.git_info()
-    out = reel.private_dir(Path(args.root) / (f"full-{git['commit'][:10]}" + (f"-{args.tag}" if args.tag else "")))
+    # A census sweep never shares a directory with a plain one, so resume and
+    # crash signatures only ever see records of one kind.
+    suffix = (f"-{args.tag}" if args.tag else "") + ("-census" if args.diag_census else "")
+    out = reel.private_dir(Path(args.root) / (f"full-{git['commit'][:10]}" + suffix))
     reel.private_dir(out / "roms")
     rows = [json.loads(line) for line in Path(args.sweep).read_text().splitlines() if line.strip()]
     index = json.loads(Path(args.index).read_text(encoding="utf-8"))["entries"]
@@ -542,6 +546,7 @@ def main() -> None:
     print(f"{total} ROMs: {dict(collections.Counter(r['selected_as'] for r in roms))}; {len(deferred)} deferred; out={out.name}", flush=True)
 
     reel.NICE_LEVEL = args.nice
+    reel.DIAG_CENSUS = args.diag_census
     reel.WALL_TIMEOUT_SECS = args.cap_secs * WALL_BACKSTOP_FACTOR
     tput = Throughput(out / "parallelism.jsonl")
     sigs = Signatures(out / "signatures.json", not args.no_issues)

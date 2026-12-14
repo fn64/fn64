@@ -16,7 +16,9 @@ This page describes the check that catches that class of bug.
   Structural entries (CP0 Count rate, `osSetTimer` re-arm) name the code that
   enforces them by construction instead of a measured metric.
 - **Census:** `fn64_diag::timing` (crate `crates/fn64-diag`, the one
-  diagnostic census every probe shares) counts events per emulated second
+  diagnostic census every probe shares; its keyed `entries` section is the
+  unmodeled-path census, [UNMODELED-CENSUS.md](UNMODELED-CENSUS.md)) counts
+  events per emulated second
   (93.75 MHz master cycles, never VI fields, so a wrong VI rate cannot hide
   itself). It is off until a probe calls `fn64_diag::arm()`; there is no
   environment knob. Unarmed, each hook costs one relaxed atomic load. Armed,

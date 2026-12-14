@@ -30,6 +30,12 @@ pub(crate) fn pi_open_bus_word(physical: u32) -> u32 {
 /// RDRAM MMIO registers (`0x0080_0000..0x03F0_0000`, public N64brew Memory
 /// Map / ISC ares). Retail `osGetMemSize` and boot stubs probe `0xA080_0000` /
 /// `0x8080_0000`; hardware ignores writes and reads `0`.
+// Unpopulated RDRAM is keyed by physical 1 MiB region, so cached and uncached
+// aliases share an id and a guest memory sweep cannot grow the census per word.
+fn census_rdram_region(vaddr: u64) -> u64 {
+    vaddr & 0x1FFF_FFFF & !0xF_FFFF
+}
+
 fn is_unpopulated_rdram_window(vaddr: u64) -> bool {
     canonical_direct_physical(vaddr)
         .is_some_and(|physical| (0x0080_0000..0x03F0_0000).contains(&physical))
@@ -238,6 +244,11 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
         }
     }
     if is_unpopulated_rdram_window(vaddr) {
+        fn64_diag::hit_words(
+            fn64_diag::Kind::Unmodeled,
+            "read.rdram_unpopulated_zero",
+            &[census_rdram_region(vaddr)],
+        );
         return Some(0);
     }
     if let Some(addr) = RdramChipAddress::from_direct_kseg(vaddr) {
@@ -260,6 +271,7 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
                 // retail SN64 probe at 0x10FF_B000 on 4/8/12 MiB carts): PI
                 // returns AD16 open-bus without faulting. Partial EOF straddles
                 // still route to `read_rom_bytes` and trap loudly.
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.rom_tail");
                 pi_open_bus_word(0x1000_0000u32.wrapping_add(offset))
             } else {
                 let mut bytes = [0u8; 4];
@@ -269,6 +281,7 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
         }));
     }
     if let Some(physical) = pi_dom1_addr3_physical(vaddr) {
+        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom1_addr3");
         return Some(pi_open_bus_word(physical));
     }
     if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
@@ -294,6 +307,7 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
                 return Some(crate::save::flash_mmio_read_word(offset));
             }
             PiDom2Addr2Device::Unpopulated => {
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom2_addr2");
                 return Some(pi_open_bus_word(0x0800_0000u32.wrapping_add(offset)));
             }
         }
@@ -305,6 +319,7 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
         return Some(value);
     }
     if let Some(value) = read_absent_n64dd_asic(vaddr) {
+        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.absent_n64dd");
         return Some(value);
     }
     trap_absent_pi_domain1_device(vaddr);
@@ -323,6 +338,11 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
         return false;
     }
     if is_unpopulated_rdram_window(vaddr) {
+        fn64_diag::hit_words(
+            fn64_diag::Kind::Unmodeled,
+            "write.rdram_unpopulated_drop",
+            &[census_rdram_region(vaddr)],
+        );
         return true;
     }
     if let Some(addr) = RdramChipAddress::from_direct_kseg(vaddr) {
@@ -354,6 +374,7 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
     if pi_dom1_addr3_physical(vaddr).is_some() || cartridge_rom_window_offset(vaddr).is_some() {
         // Retail hardware discards direct CPU writes to absent PI Domain 1
         // Address 3 (IS-Viewer/devkit) and read-only cartridge mask ROM.
+        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom1_discard");
         return true;
     }
     if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
@@ -375,7 +396,9 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
             PiDom2Addr2Device::FlashRam => {
                 crate::save::flash_mmio_write_word(offset, value);
             }
-            PiDom2Addr2Device::Unpopulated => {}
+            PiDom2Addr2Device::Unpopulated => {
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom2_addr2_discard");
+            }
         }
         return true;
     }
@@ -385,6 +408,7 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
             && absent_n64dd_enabled()
         {
             record_absent_n64dd_access();
+            fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.absent_n64dd");
             return true;
         }
     }

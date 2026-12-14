@@ -2006,6 +2006,7 @@ pub(super) fn call_c(ctx: &mut RsContext, mem: &mut Rdram<'_>, name: &'static st
         is_admitted_fr_stable_c_shim(shim),
         "C shim {name} is not in the FR-stable adapter registry"
     );
+    fn64_diag::hit(fn64_diag::Kind::OsCall, name);
     if shim_trace_enabled() {
         eprintln!("[fn64-cpu-runtime-shim] {name}");
     }

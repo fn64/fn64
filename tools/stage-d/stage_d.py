@@ -20,6 +20,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -35,6 +36,32 @@ RUN_SCHEMA = "fn64.stage-d.run.v1"
 DEFAULT_OUT = Path.home() / ".local" / "state" / "pm" / "fn64-stage-d" / "sample"
 BIN = HERE / "target" / "release" / ("fn64-stage-d.exe" if os.name == "nt" else "fn64-stage-d")
 STAGE_C_OUTCOMES = {"live_vi_gfx", "live_vi_gfx_audio"}
+# Every capture holds one Studio `run` slot (FIFO, shared cap, load-gated) for
+# its whole life; the local Gate below only bounds this driver's own fan-out.
+RUN_SLOT_WAIT_SECS = 7200
+# build-slot.mjs exits 75 when it gave up waiting (load admission or a slot)
+# without starting the capture.
+RUN_SLOT_BUSY_EXIT = 75
+RUN_SLOT_CLI_DEFAULTS = (
+    str(Path.home() / ".config" / "pm" / "bin" / "build-slot.mjs"),
+    "/Volumes/External/Code/pm/scripts/build-slot.mjs",
+)
+
+
+def run_slot_prefix(candidates=None, env=os.environ) -> list[str]:
+    """`node build-slot.mjs exec --pool run ... --` on hosts with the Studio
+    slot pool; empty where FN64_RUN_SLOT=off opts out. A host without the CLI
+    fails loudly rather than bypassing the pool. Resolve it on the main thread:
+    SystemExit raised in a worker thread is swallowed."""
+    if env.get("FN64_RUN_SLOT") == "off":
+        return []
+    if candidates is None:
+        candidates = (env.get("FN64_RUN_SLOT_CLI", ""), *RUN_SLOT_CLI_DEFAULTS)
+    cli = next((c for c in candidates if c and Path(c).is_file()), None)
+    if cli is None:
+        raise SystemExit("stage_d: build-slot.mjs not found; set FN64_RUN_SLOT_CLI or FN64_RUN_SLOT=off")
+    return ["node", cli, "exec", "--pool", "run", "--holder", "stage-d",
+            "--wait-sec", str(RUN_SLOT_WAIT_SECS), "--"]
 
 
 def load_criteria(path: Path = HERE / "criteria.toml") -> dict:
@@ -323,14 +350,26 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         cmd += ["--diag-census"]
     if os.name == "posix" and shutil.which("nice"):
         cmd = ["nice", "-n", str(args.nice)] + cmd
+    slot = args.run_slot
+    cmd = slot + cmd
+    # build-slot.mjs may wait --wait-sec for load admission and again for a
+    # slot, so the wall backstop adds both before it can call a capture hung.
+    wall_limit = args.cap_secs * 4 + (2 * RUN_SLOT_WAIT_SECS if slot else 0)
     gate.acquire()
     try:
         with open(out_dir / "stderr.log", "wb") as err:
-            rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=err, timeout=args.cap_secs * 4).returncode
-    except subprocess.TimeoutExpired:
-        rc = "wall_timeout"
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, start_new_session=os.name == "posix")
+            try:
+                rc = proc.wait(timeout=wall_limit)
+            except subprocess.TimeoutExpired:
+                stop_capture(proc)
+                rc = "wall_timeout"
     finally:
         gate.release()
+    if slot and rc == RUN_SLOT_BUSY_EXIT and not record.exists():
+        # The pool never admitted the capture: no record, so resume retries it.
+        print(f"run pool busy; {out_dir} left for resume", file=sys.stderr, flush=True)
+        return None
     run = load_run(record)
     if run is None and rc == "wall_timeout":
         run = {"schema": RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True}
@@ -342,6 +381,27 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         run = {"schema": RUN_SCHEMA, "crash": {"location": f"exit:{rc}", "message": " | ".join(tail), "field": None}}
         write_json(record, run)
     return run
+
+
+def stop_capture(proc: subprocess.Popen) -> None:
+    """SIGTERM the capture's process group (build-slot.mjs forwards it to the
+    capture and releases its slot), then SIGKILL whatever is left."""
+    if os.name != "posix":
+        proc.kill()
+        proc.wait()
+        return
+    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=grace)
+            if sig == signal.SIGTERM:
+                break
+        except subprocess.TimeoutExpired:
+            continue
+    proc.wait()
 
 
 def rom_pipeline(args, gate: Gate, crit: dict, entry: dict) -> None:
@@ -378,6 +438,7 @@ def cmd_run(args) -> None:
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
     gate = Gate(args.max_parallel, args.load_ceiling)
+    args.run_slot = run_slot_prefix()
     threads = []
     pending = list(sel)
     lock = threading.Lock()

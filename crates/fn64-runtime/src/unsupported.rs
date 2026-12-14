@@ -177,6 +177,7 @@ pub fn record_unsupported_event(
     SOURCE.with(|source| {
         let mut source = source.borrow_mut();
         if !source.armed {
+            fn64_diag::hit_with(fn64_diag::Kind::Refusal, "unsupported", || operation.into());
             return;
         }
         let event = UnsupportedEvent {
@@ -187,6 +188,9 @@ pub fn record_unsupported_event(
             guest_cycle,
             disposition,
         };
+        fn64_diag::hit_with(fn64_diag::Kind::Refusal, "unsupported", || {
+            event.operation.clone()
+        });
         let line = encode_event(source.journal_schema, &event);
         if let Some(journal) = source.journal.as_mut() {
             if let Err(error) = journal
@@ -298,6 +302,40 @@ mod tests {
             UnsupportedDisposition::LoudTrap,
         );
         assert!(copy_unsupported_events().is_empty());
+    }
+
+    struct CountedOperation(std::rc::Rc<std::cell::Cell<u32>>);
+
+    impl From<CountedOperation> for String {
+        fn from(operation: CountedOperation) -> String {
+            operation.0.set(operation.0.get() + 1);
+            "runtime.test.counted".to_owned()
+        }
+    }
+
+    #[test]
+    fn operation_is_converted_only_when_an_observer_is_armed() {
+        SOURCE.with(|source| *source.borrow_mut() = UnsupportedSource::default());
+        let conversions = std::rc::Rc::new(std::cell::Cell::new(0));
+        assert!(!fn64_diag::armed());
+        record_unsupported_event(
+            UnsupportedSubsystem::Runtime,
+            CountedOperation(conversions.clone()),
+            "neither journal nor census armed",
+            None,
+            UnsupportedDisposition::LoudTrap,
+        );
+        assert_eq!(conversions.get(), 0);
+        arm_unsupported_events(None).unwrap();
+        record_unsupported_event(
+            UnsupportedSubsystem::Runtime,
+            CountedOperation(conversions.clone()),
+            "journal armed",
+            None,
+            UnsupportedDisposition::LoudTrap,
+        );
+        assert_eq!(conversions.get(), 1);
+        reset_unsupported_events();
     }
 
     #[test]

@@ -406,6 +406,7 @@ dependencies = [
  "corosensei",
  "fn64-audio",
  "fn64-cpu-runtime",
+ "fn64-diag",
  "fn64-render",
  "fn64-runtime",
  "libc",
@@ -525,6 +526,7 @@ version = "0.0.0"
 dependencies = [
  "crc32fast",
  "flate2",
+ "fn64-diag",
  "fn64-render",
  "fn64-render-ir",
  "fn64-runtime",

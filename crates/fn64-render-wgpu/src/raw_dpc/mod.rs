@@ -1215,6 +1215,27 @@ impl FlattenedStream {
     }
 }
 
+/// Unmodeled-path census: the full RDP configuration of one decoded draw,
+/// keyed as `[opcode << 32 | other_mode_high, other_mode_low, combine_low,
+/// combine_high]` and tagged by whether this draw's plan was admitted. A
+/// stream decoded for planning and again exactly counts twice; the census
+/// ranks by ROM, not by count.
+fn census_draw(opcode: u8, state: &RdpState, admitted: bool) {
+    if fn64_diag::armed() {
+        let (other_mode, combine) = (state.other_mode(), state.combine());
+        fn64_diag::render_mode(
+            "rdp.draw",
+            &[
+                (u64::from(opcode) << 32) | u64::from(other_mode.high()),
+                u64::from(other_mode.low()),
+                u64::from(combine.low()),
+                u64::from(combine.high()),
+            ],
+            admitted,
+        );
+    }
+}
+
 fn decode_stream(
     stream: &FlattenedStream,
     layout: fn64_render_ir::PhysicalMemoryLayout,
@@ -1469,7 +1490,7 @@ fn decode_stream(
                         workload: location.workload,
                     }
                 })?;
-                plan_fill(
+                let plan = plan_fill(
                     location,
                     command_index,
                     rectangle,
@@ -1479,7 +1500,9 @@ fn decode_stream(
                     fill_spans,
                     fill_seeds,
                     seeded_targets,
-                )?;
+                );
+                census_draw(FILL_RECTANGLE, state, plan.is_ok());
+                plan?;
                 RawDpcCommandKind::FillRectangle(rectangle)
             }
             LOAD_SYNC | LOAD_TLUT | SET_TILE_SIZE | LOAD_BLOCK | LOAD_TILE | SET_TILE
@@ -1582,7 +1605,7 @@ fn decode_stream(
                         workload: location.workload,
                     }
                 })?;
-                plan_raw_triangle(
+                let plan = plan_raw_triangle(
                     location,
                     command_index,
                     &triangle,
@@ -1592,7 +1615,9 @@ fn decode_stream(
                     fill_spans,
                     fill_seeds,
                     seeded_targets,
-                )?;
+                );
+                census_draw(opcode, state, plan.is_ok());
+                plan?;
                 RawDpcCommandKind::RawTriangle(triangle)
             }
             TEXRECT | TEXRECT_FLIP => {
@@ -1615,7 +1640,7 @@ fn decode_stream(
                         workload: location.workload,
                     }
                 })?;
-                plan_texture_rectangle(
+                let plan = plan_texture_rectangle(
                     location,
                     command_index,
                     rectangle,
@@ -1625,7 +1650,9 @@ fn decode_stream(
                     fill_spans,
                     fill_seeds,
                     seeded_targets,
-                )?;
+                );
+                census_draw(opcode, state, plan.is_ok());
+                plan?;
                 RawDpcCommandKind::TextureRectangle(rectangle)
             }
             _ => {

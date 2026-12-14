@@ -33,8 +33,15 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
 
 `run` keeps at most `--max-parallel` (2) captures going under `nice -n 10`.
 It starts a new one only while the 1-minute load average is under
-`--load-ceiling` (14). `--cap-secs` (900) is a per-run cap on emulation-thread
-CPU time. The control and probe runs happen only when the driven run makes
+`--load-ceiling` (14). Each capture also holds one Studio `run` slot
+(`build-slot.mjs exec --pool run`) for its whole life, so the pool's FIFO
+and shared cap apply. The wall backstop adds twice the slot wait, because the
+pool may wait that long for load admission and again for a slot; a capture
+the pool never admits (exit 75) leaves no `run.json`, so a resumed `run`
+retries it.
+`FN64_RUN_SLOT_CLI` points at another `build-slot.mjs`, and `FN64_RUN_SLOT=off`
+runs without the pool on hosts that have none. `--cap-secs` (900) is a per-run
+cap on emulation-thread CPU time. The control and probe runs happen only when the driven run makes
 them meaningful: no control without delivered input, no probe without D1.
 
 Three more flags on the bin:
@@ -48,9 +55,11 @@ Three more flags on the bin:
   `FN64_EXECUTOR_YIELD_CENSUS=1` it also records per-thread resume and yield
   counts. It is for short diagnostic runs only, because the trace grows
   without bound.
-- `--diag-census` arms `fn64-diag` and writes `diag-census.json`, whose
-  `timing` section holds per-emulated-second event rates in bounded space,
-  also from the panic hook. `run` passes it on
+- `--diag-census` arms `fn64-diag` and writes `diag-census.json` at exit
+  (after the render worker is joined) or from the panic hook. Its `timing`
+  section holds per-emulated-second event rates in bounded space; its
+  `entries` are the unmodeled-path counters (`docs/UNMODELED-CENSUS.md`).
+  `run` passes it on
   driven runs, and `analyze` scores it with
   `scripts/check-timing-invariants.py` (see `docs/TIMING-FIDELITY.md`).
 

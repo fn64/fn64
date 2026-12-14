@@ -14,6 +14,7 @@ resolver = "2"
 fn64-abi = { path = "../../crates/fn64-abi", features = ["recomp-rs", "dynamic-mapped-runtime"] }
 fn64-audio = { path = "../../crates/fn64-audio" }
 fn64-boot-harness = { path = "../../crates/fn64-boot-harness", features = ["recomp-rs"] }
+fn64-diag = { path = "../../crates/fn64-diag" }
 fn64-cpu-runtime = { path = "../../crates/fn64-cpu-runtime", default-features = false, features = ["dynamic-mapped-runtime"] }
 fn64-discover-core = { path = "../../crates/fn64-discover-core", features = ["dynamic-host-binding-adapter"] }
 fn64-render = { path = "../../crates/fn64-render" }

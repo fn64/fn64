@@ -353,6 +353,16 @@ pub fn is_mmio_offset(offset: u32) -> bool {
     (RDRAM_MMIO_WINDOW_START..RDRAM_RCP_MMIO_END).contains(&offset)
 }
 
+// An unknown register traps; the census keeps which one (physical address),
+// since the trap message alone collapses to one id across registers.
+fn census_unknown_register(id: &'static str, window_offset: u32) {
+    fn64_diag::hit_words(
+        fn64_diag::Kind::Refusal,
+        id,
+        &[u64::from(RDRAM_MMIO_WINDOW_START.wrapping_add(window_offset) & 0x1FFF_FFFF)],
+    );
+}
+
 // `base::UNIT | 0x00` below is deliberate, uniform "base + register offset"
 // notation matching every other arm's `base::UNIT | 0xNN` shape (kept
 // consistent rather than special-casing offset 0 as a bare `base::UNIT`) --
@@ -397,13 +407,16 @@ impl MmioSpace {
             o if o == base::MI | 0x0C => self.mi.intr_mask,
             o if o == base::MI | 0x08 => self.mi.intr,
 
-            _ => panic!(
-                "MmioSpace::read_w: unmodeled hardware register at rdram-relative offset \
-                 {window_offset:#010x} (real KSEG1 address {:#010x}) -- add it to this module's \
-                 decode table rather than silently returning 0, per AGENTS.md's \"loud traps, no \
-                 silent shrugs\"",
-                (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000)
-            ),
+            _ => {
+                census_unknown_register("read.mmio_unknown_register", window_offset);
+                panic!(
+                    "MmioSpace::read_w: unmodeled hardware register at rdram-relative offset \
+                     {window_offset:#010x} (real KSEG1 address {:#010x}) -- add it to this module's \
+                     decode table rather than silently returning 0, per AGENTS.md's \"loud traps, no \
+                     silent shrugs\"",
+                    (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000)
+                )
+            }
         }
     }
 
@@ -437,13 +450,16 @@ impl MmioSpace {
             o if o == base::MI | 0x08 => { /* MI_INTR is read-only on real hardware; write is documented as ignored */
             }
 
-            _ => panic!(
-                "MmioSpace::write_w: unmodeled hardware register at rdram-relative offset \
-                 {window_offset:#010x} (real KSEG1 address {:#010x}, value {value:#010x}) -- add \
-                 it to this module's decode table rather than silently dropping the write, per \
-                 AGENTS.md's \"loud traps, no silent shrugs\"",
-                (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000)
-            ),
+            _ => {
+                census_unknown_register("write.mmio_unknown_register", window_offset);
+                panic!(
+                    "MmioSpace::write_w: unmodeled hardware register at rdram-relative offset \
+                     {window_offset:#010x} (real KSEG1 address {:#010x}, value {value:#010x}) -- add \
+                     it to this module's decode table rather than silently dropping the write, per \
+                     AGENTS.md's \"loud traps, no silent shrugs\"",
+                    (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000)
+                )
+            }
         }
     }
 
