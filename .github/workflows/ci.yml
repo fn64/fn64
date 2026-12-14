@@ -172,6 +172,10 @@ jobs:
       # leaf (nothing depends on it), so no literal port can reach a rendered
       # frame. Cargo metadata also verifies its workspace selection.
       - run: python3 scripts/lint-rt64-ports-inert.py
+      # Every workspace crate and feature is tested by a portable lane (Linux +
+      # Windows) or excluded with a reason; see docs/CI.md.
+      - run: python3 scripts/ci-feature-lanes.py --self-test
+      - run: python3 scripts/ci-feature-lanes.py lint
       # play-wm2000.sh's artifact-path and failure-propagation tests (#184).
       - run: python3 scripts/test-play-wm2000-artifact-paths.py
       # benchmark-wm2000 contention guard (foreign GPU processes, 2026-09-06).
