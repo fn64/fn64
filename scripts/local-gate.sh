@@ -37,6 +37,13 @@ if [[ -z "${FN64_BUILD_SLOT_HELD:-}" && "${FN64_BUILD_SLOT:-}" != "off" ]]; then
   exec "$PWD/scripts/pipeline-slot.sh" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
 fi
 
+# A full pass on a clean tree records the same receipt land.sh checks, so gating a branch
+# and then landing it runs the full gate once, not twice. Never write receipts by hand.
+gate_tree=""
+if [[ $fast -eq 0 && -z "$(git status --porcelain --untracked-files=no)" ]]; then
+  gate_tree="$(git rev-parse 'HEAD^{tree}')"
+fi
+
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
@@ -76,3 +83,9 @@ if [[ $fast -eq 0 ]]; then
 fi
 
 printf '\n== local gate PASS at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"
+if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
+      && -z "$(git status --porcelain --untracked-files=no)" ]]; then
+  receipts="$(git rev-parse --git-common-dir)/fn64-gate-receipts"
+  mkdir -p "$receipts" && touch "$receipts/$gate_tree"
+  printf '== receipt recorded for tree %s\n' "$gate_tree"
+fi

@@ -16,6 +16,11 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
    rebases under `ship-lock`, re-runs `--fast` only if `main` moved, then
    fast-forwards `main`.
 
+A full `local-gate.sh` pass on a clean tree records the receipt `land.sh` checks
+(`<git-common-dir>/fn64-gate-receipts/<tree>`), so a branch gated once lands without a
+second full gate. Do not rebase between the gate and `land.sh`: a rebase changes the
+tree and voids the receipt, and `land.sh` already rebases under the lock.
+
 Gates and landings run under `scripts/pipeline-gate-run.py` (own process group, pidfile
 `<git-common-dir>/fn64-gate-runs/<holder>.pid`, a logged line when a signal killed the run). Kill only your
 own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
