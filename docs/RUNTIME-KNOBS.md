@@ -30,7 +30,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 
 ## Environment variables
 
-291 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+292 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -175,6 +175,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-discover | `FN64_REBUILD_DUMP_ASM_DIR` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output directory for disassembly dumps. |
 | fn64-discover | `FN64_REBUILD_OUT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuilt ROM. |
 | fn64-discover | `FN64_REBUILD_REPORT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuild report. |
+| fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile.rs` | 4 | runtime | test-only | Recompile gate: cap on concurrent generated-shard rustc processes; corpus sweeps set it because direct rustc spawns bypass Cargo's job limit. |
 | fn64-discover | `FN64_RECOMPILE_REPORT` | `crates/fn64-discover/src/commands/gate_rom_recompile.rs` | 2 | runtime | test-only | Recompile gate: output path for the recompilation report. |
 | fn64-discover-core | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |
 | fn64-discover-core | `FN64_BLOCK_PROGRAM_SOURCE_SCHEMA` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries. |

@@ -1,10 +1,15 @@
 //! Recompile-time deterministic two-run early-boot capture CLI (`#765`).
 //!
 //! Usage:
-//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>]`
+//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>] [--rsp-tasks stop|model]`
+//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> --ladder`
+//!
+//! `--ladder` tries `BOOT_CAPTURE_LADDER_V1` in order and keeps the first
+//! receipt; `--rsp-tasks model` enables the capture-only RSP task model.
 
 use fn64_discover::boot_capture::{
-    run_deterministic_boot_capture, BootCaptureConfigV1, BootCaptureReceiptV1,
+    run_boot_capture_ladder, run_deterministic_boot_capture, BootCaptureConfigV1,
+    BootCaptureReceiptV1, RspLaunchPolicyV1, BOOT_CAPTURE_LADDER_V1,
     DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
 };
 use fn64_discover::normalize;
@@ -12,14 +17,20 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 const MAX_ROM_BYTES: u64 = 128 * 1024 * 1024;
-const USAGE: &str =
-    "usage: fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>]";
+const USAGE: &str = "usage: fn64-discover boot-capture --rom <path> --output <receipt.json> \
+     ([--max-instructions <N>] [--rsp-tasks stop|model] | --ladder)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureAttempts {
+    Single(BootCaptureConfigV1),
+    Ladder,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BootCaptureCliArgs {
     rom: PathBuf,
     output: PathBuf,
-    max_instructions: u32,
+    attempts: CaptureAttempts,
 }
 
 pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
@@ -69,12 +80,10 @@ fn run_impl(args: Vec<OsString>) -> Result<String, String> {
     ensure_distinct_output_path(&parsed.rom, &parsed.output)?;
     let rom_bytes = read_rom_bounded(&parsed.rom)?;
     let rom = normalize(&rom_bytes).map_err(|error| format!("normalizing ROM: {error:?}"))?;
-    let receipt = run_deterministic_boot_capture(
-        &rom,
-        BootCaptureConfigV1 {
-            instruction_budget: parsed.max_instructions,
-        },
-    )
+    let receipt = match parsed.attempts {
+        CaptureAttempts::Single(config) => run_deterministic_boot_capture(&rom, config),
+        CaptureAttempts::Ladder => run_boot_capture_ladder(&rom, &BOOT_CAPTURE_LADDER_V1),
+    }
     .map_err(|error| error.to_string())?;
 
     let mut serialized = serde_json::to_string_pretty(&receipt)
@@ -91,6 +100,8 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
     let mut rom: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut max_instructions: Option<u32> = None;
+    let mut rsp_tasks: Option<RspLaunchPolicyV1> = None;
+    let mut ladder = false;
 
     while let Some(arg) = iter.next() {
         let flag = arg
@@ -139,6 +150,25 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
                 }
                 max_instructions = Some(parsed);
             }
+            "--rsp-tasks" => {
+                if rsp_tasks.is_some() {
+                    return Err(format!("duplicate --rsp-tasks flag ({USAGE})"));
+                }
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| format!("missing value for --rsp-tasks ({USAGE})"))?;
+                rsp_tasks = Some(match raw_val.to_str() {
+                    Some("stop") => RspLaunchPolicyV1::StopAtFirstLaunch,
+                    Some("model") => RspLaunchPolicyV1::CompleteModeledTasks,
+                    _ => return Err(format!("--rsp-tasks must be stop or model ({USAGE})")),
+                });
+            }
+            "--ladder" => {
+                if ladder {
+                    return Err(format!("duplicate --ladder flag ({USAGE})"));
+                }
+                ladder = true;
+            }
             _ => {
                 return Err(format!("unrecognized argument {flag:?} ({USAGE})"));
             }
@@ -147,10 +177,23 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
 
     let rom = rom.ok_or_else(|| format!("missing required --rom <path> ({USAGE})"))?;
     let output = output.ok_or_else(|| format!("missing required --output <receipt.json> ({USAGE})"))?;
+    let attempts = if ladder {
+        if max_instructions.is_some() || rsp_tasks.is_some() {
+            return Err(format!(
+                "--ladder fixes its own budgets and RSP policy; drop --max-instructions/--rsp-tasks ({USAGE})"
+            ));
+        }
+        CaptureAttempts::Ladder
+    } else {
+        CaptureAttempts::Single(BootCaptureConfigV1 {
+            instruction_budget: max_instructions.unwrap_or(DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET),
+            rsp_launch_policy: rsp_tasks.unwrap_or_default(),
+        })
+    };
     Ok(BootCaptureCliArgs {
         rom,
         output,
-        max_instructions: max_instructions.unwrap_or(DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET),
+        attempts,
     })
 }
 
@@ -177,10 +220,12 @@ fn format_summary(receipt: &BootCaptureReceiptV1) -> String {
     let mut out = String::new();
     writeln!(
         out,
-        "boot-capture: schema={} deterministic_runs={} instruction_budget={} retired_instructions={} captured_banks={}",
+        "boot-capture: schema={} deterministic_runs={} instruction_budget={} rsp_launch_policy={:?} rsp_modeled_tasks={} retired_instructions={} captured_banks={}",
         receipt.schema,
         receipt.deterministic_runs,
         receipt.instruction_budget,
+        receipt.rsp_launch_policy,
+        receipt.rsp_modeled_tasks,
         receipt.retired_instructions,
         receipt.banks.len(),
     )
@@ -272,8 +317,10 @@ mod tests {
         assert_eq!(defaults.rom, PathBuf::from("in.z64"));
         assert_eq!(defaults.output, PathBuf::from("out.json"));
         assert_eq!(
-            defaults.max_instructions,
-            DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET
+            defaults.attempts,
+            CaptureAttempts::Single(BootCaptureConfigV1::stop_at_first_launch(
+                DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET
+            ))
         );
 
         let custom = parse_args(os_args(&[
@@ -285,7 +332,34 @@ mod tests {
             "4096",
         ]))
         .unwrap();
-        assert_eq!(custom.max_instructions, 4096);
+        assert_eq!(
+            custom.attempts,
+            CaptureAttempts::Single(BootCaptureConfigV1::stop_at_first_launch(4096))
+        );
+
+        let model = parse_args(os_args(&[
+            "--rom", "in.z64", "--output", "out.json", "--rsp-tasks", "model",
+        ]))
+        .unwrap();
+        assert_eq!(
+            model.attempts,
+            CaptureAttempts::Single(BootCaptureConfigV1::complete_modeled_tasks(
+                DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET
+            ))
+        );
+        let ladder =
+            parse_args(os_args(&["--rom", "in.z64", "--output", "out.json", "--ladder"])).unwrap();
+        assert_eq!(ladder.attempts, CaptureAttempts::Ladder);
+        for bad in [
+            &["--rsp-tasks", "maybe"][..],
+            &["--ladder", "--max-instructions", "4096"][..],
+            &["--ladder", "--rsp-tasks", "stop"][..],
+            &["--ladder", "--ladder"][..],
+        ] {
+            let mut args = vec!["--rom", "in.z64", "--output", "out.json"];
+            args.extend_from_slice(bad);
+            assert!(parse_args(os_args(&args)).is_err(), "{bad:?} must be rejected");
+        }
 
         assert!(parse_args(os_args(&["--output", "out.json"])).is_err());
         assert!(parse_args(os_args(&["--rom", "in.z64"])).is_err());

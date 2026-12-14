@@ -203,6 +203,11 @@ pub enum MaterializationEvaluatorV1 {
     /// extracting `[physical_start, physical_start + byte_len)` from RDRAM.
     DeterministicBootCaptureV1 {
         instruction_budget: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::boot_capture::RspLaunchPolicyV1::is_stop_at_first_launch"
+        )]
+        rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1,
         physical_start: u32,
         byte_len: u32,
     },
@@ -292,10 +297,15 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget,
+            rsp_launch_policy,
             physical_start,
             byte_len,
         } => {
-            hasher.update([3]);
+            // Stop-at-first-launch evaluators keep their pre-`#765e` identity.
+            hasher.update([match rsp_launch_policy {
+                crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch => 3,
+                crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks => 4,
+            }]);
             hash_u32(&mut hasher, instruction_budget);
             hash_u32(&mut hasher, physical_start);
             hash_u32(&mut hasher, byte_len);

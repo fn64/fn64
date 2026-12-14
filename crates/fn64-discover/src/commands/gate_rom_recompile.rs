@@ -25,6 +25,9 @@
 //! * `FN64_BOOT_CAPTURE_RECEIPT` — optional `BootCaptureReceiptV1` JSON path (`#765`).
 //! * `FN64_CARGO_ARTIFACTS` — JSON messages from the Cargo build of this binary.
 //! * `FN64_RECOMPILE_REPORT` — optional content-free JSON receipt path.
+//! * `FN64_RECOMPILE_JOBS` — optional cap on concurrent shard `rustc`
+//!   processes (default: available parallelism, at most 8). Direct `rustc`
+//!   spawns do not share Cargo's job limit, so corpus sweeps set this.
 
 mod cargo_artifacts;
 
@@ -139,6 +142,9 @@ struct RecompileReportV1 {
     dynamic_mips_destinations: u64,
     unsupported_destinations: u64,
     total_destinations: u64,
+    /// RSP tasks completed by boot capture's capture-only model (`#765e`);
+    /// Stage A reports these ROMs in a separate bucket.
+    boot_capture_rsp_modeled_tasks: u32,
     runner_sha256: String,
     rustc_compiles: bool,
     harness_runs: bool,
@@ -305,6 +311,9 @@ fn run_impl() -> Result<(), String> {
             dynamic_mips_destinations: board.tally(DestinationClass::DynamicMips).destinations,
             unsupported_destinations: board.unsupported,
             total_destinations: board.total_destinations,
+            boot_capture_rsp_modeled_tasks: boot_capture_receipt
+                .as_ref()
+                .map_or(0, |receipt| receipt.rsp_modeled_tasks),
             runner_sha256,
             rustc_compiles: true,
             harness_runs: true,
@@ -1858,11 +1867,7 @@ fn compile_and_run_harness(
     // ROMs (NDYE, NK4E, NYWE) don't serialize `rustc` onto one core. Each unit
     // writes its result into its fixed index slot so `shard_rlibs` order and
     // error reporting remain strictly deterministic.
-    let worker_count = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(units.len().max(1));
+    let worker_count = shard_compile_jobs()?.min(units.len().max(1));
     let next_unit = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
     let results: Vec<std::sync::Mutex<Option<Result<PathBuf, String>>>> = (0..units.len())
@@ -1954,6 +1959,26 @@ fn compile_and_run_harness(
     Ok(String::from_utf8_lossy(&run.stdout).trim().to_owned())
 }
 
+fn shard_compile_jobs() -> Result<usize, String> {
+    match std::env::var("FN64_RECOMPILE_JOBS") {
+        Ok(raw) => parse_recompile_jobs(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .clamp(1, 8)),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("FN64_RECOMPILE_JOBS is not valid UTF-8".to_owned())
+        }
+    }
+}
+
+fn parse_recompile_jobs(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(jobs) if jobs >= 1 => Ok(jobs),
+        _ => Err(format!("FN64_RECOMPILE_JOBS must be a positive integer, got {raw:?}")),
+    }
+}
+
 fn generated_rustc(source_dir: &Path) -> Command {
     // Rust panic locations and rlib metadata would otherwise embed the per-run directory.
     let mut remap = source_dir.as_os_str().to_owned();
@@ -1971,6 +1996,15 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use fn64_discover::block_pack::MaterializedPackedBlock;
+
+    #[test]
+    fn recompile_jobs_accepts_only_positive_integers() {
+        assert_eq!(parse_recompile_jobs("6"), Ok(6));
+        assert_eq!(parse_recompile_jobs("1"), Ok(1));
+        for bad in ["0", "-1", "", " 6", "six", "6.0"] {
+            assert!(parse_recompile_jobs(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 
     #[test]
     fn generated_library_bytes_are_independent_of_temporary_directory() {
@@ -2873,9 +2907,7 @@ mod tests {
         // (b) Two-run deterministic boot capture produces a bit-exact SHA-256 receipt.
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .unwrap();
         assert_eq!(receipt.deterministic_runs, 2);
@@ -2888,6 +2920,8 @@ mod tests {
             normalized_rom_sha256: receipt.normalized_rom_sha256.clone(),
             instruction_budget: receipt.instruction_budget,
             retired_instructions: receipt.retired_instructions,
+            rsp_launch_policy: receipt.rsp_launch_policy,
+            rsp_modeled_tasks: receipt.rsp_modeled_tasks,
             banks: receipt.banks.clone(),
         };
         let mut run2 = run1.clone();

@@ -318,7 +318,8 @@ extern crate self as fn64_discover_core;
 mod candidate_corroboration_receipt_tests;
 
 pub use boot_capture::{
-    admit_boot_capture_receipt, execute_boot_capture_run, run_deterministic_boot_capture,
+    admit_boot_capture_receipt, execute_boot_capture_run, run_boot_capture_ladder,
+    run_deterministic_boot_capture, RspLaunchPolicyV1, BOOT_CAPTURE_LADDER_V1,
     validate_boot_capture_receipt, verify_live_rdram_against_boot_capture_bank,
     verify_two_run_boot_capture, BootCaptureBankV1, BootCaptureConfigV1, BootCaptureError,
     BootCaptureReceiptV1, BootCaptureRunSnapshotV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,

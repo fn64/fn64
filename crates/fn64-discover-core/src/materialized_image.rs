@@ -292,6 +292,7 @@ pub fn evaluate_materialized_image_v1(
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget,
+            rsp_launch_policy,
             physical_start,
             byte_len,
         } => {
@@ -325,7 +326,10 @@ pub fn evaluate_materialized_image_v1(
             }
             let output = crate::boot_capture::rederive_boot_capture_physical_span_v1(
                 rom,
-                *instruction_budget,
+                crate::boot_capture::BootCaptureConfigV1 {
+                    instruction_budget: *instruction_budget,
+                    rsp_launch_policy: *rsp_launch_policy,
+                },
                 *physical_start,
                 *byte_len,
             )

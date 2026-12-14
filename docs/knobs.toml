@@ -789,6 +789,10 @@ note = "Generic ROM recompile gate: Cargo JSON message file from the build of th
 class = "test-only"
 note = "Recompile gate: output path for the recompilation report."
 
+[FN64_RECOMPILE_JOBS]
+class = "test-only"
+note = "Recompile gate: cap on concurrent generated-shard rustc processes; corpus sweeps set it because direct rustc spawns bypass Cargo's job limit."
+
 [FN64_ANGRYLION_ORACLE]
 class = "test-only"
 note = "render-conformance parity runner: path to the angrylion oracle output for comparison."

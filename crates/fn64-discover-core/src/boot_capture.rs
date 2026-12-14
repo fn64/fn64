@@ -21,9 +21,10 @@ use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImag
 use crate::resolve::build_cfg_value_set_closed;
 use crate::snapshot::derive_boot_authority_roots;
 use crate::NormalizedRom;
+use rsp_task_model::{RspModelFault, SpDmaDirection, SpRegisterFile, SpScratchpad};
 use fn64_cpu_runtime::decoder::{decode, Instruction};
 use fn64_cpu_runtime::{
-    notify_pi_dma_write, set_mmio_hooks, set_write_observer, AlignedDirectWordAddress,
+    notify_pi_dma_write, notify_sp_dma_write, set_mmio_hooks, set_write_observer, AlignedDirectWordAddress,
     BankId as RuntimeBankId, BlockExit, CartridgeReadOutcome, CartridgeStoreOutcome,
     CartridgeWordPort, DynamicMappedErrorV1, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc,
     GuestWriteEvent, InstructionBudget, MmioOutcome, MmioPort, Rdram, RecompContext, TlbEntryRaw,
@@ -33,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod rsp_task_model;
 
 pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
 pub const DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET: u32 = 250_000;
@@ -55,15 +58,60 @@ const BITMAP_LEN: usize = RDRAM_WORDS / 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootCaptureConfigV1 {
     pub instruction_budget: u32,
+    pub rsp_launch_policy: RspLaunchPolicyV1,
+}
+
+impl BootCaptureConfigV1 {
+    pub const fn stop_at_first_launch(instruction_budget: u32) -> Self {
+        Self {
+            instruction_budget,
+            rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+        }
+    }
+
+    pub const fn complete_modeled_tasks(instruction_budget: u32) -> Self {
+        Self {
+            instruction_budget,
+            rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
+        }
+    }
 }
 
 impl Default for BootCaptureConfigV1 {
     fn default() -> Self {
-        Self {
-            instruction_budget: DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
-        }
+        Self::stop_at_first_launch(DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET)
     }
 }
+
+/// What boot capture does when the guest launches an RSP task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RspLaunchPolicyV1 {
+    /// SP DMA or a task launch ends capture (or faults loudly when nothing
+    /// outside `boot` has materialized yet).
+    #[default]
+    StopAtFirstLaunch,
+    /// Graphics and audio tasks complete through the capture-only RSP model
+    /// (`#765e`); see `boot_capture/rsp_task_model.rs`.
+    CompleteModeledTasks,
+}
+
+impl RspLaunchPolicyV1 {
+    pub fn is_stop_at_first_launch(&self) -> bool {
+        *self == Self::StopAtFirstLaunch
+    }
+}
+
+/// Capture attempts in preference order. Stopping at the first RSP launch is
+/// tried before the RSP model, and the smaller budget before the larger,
+/// because a longer run can reach a later overwrite or fault that an earlier
+/// stop avoids (measured on the `OutsideAllMappings` set, `#765e`).
+pub const BOOT_CAPTURE_LADDER_V1: [BootCaptureConfigV1; 4] = [
+    BootCaptureConfigV1::stop_at_first_launch(20_000_000),
+    BootCaptureConfigV1::stop_at_first_launch(200_000_000),
+    BootCaptureConfigV1::complete_modeled_tasks(20_000_000),
+    BootCaptureConfigV1::complete_modeled_tasks(200_000_000),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,7 +131,16 @@ pub struct BootCaptureRunSnapshotV1 {
     pub normalized_rom_sha256: String,
     pub instruction_budget: u32,
     pub retired_instructions: u32,
+    #[serde(default, skip_serializing_if = "RspLaunchPolicyV1::is_stop_at_first_launch")]
+    pub rsp_launch_policy: RspLaunchPolicyV1,
+    /// RSP tasks the capture-only model completed without running microcode.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rsp_modeled_tasks: u32,
     pub banks: Vec<BootCaptureBankV1>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +150,12 @@ pub struct BootCaptureReceiptV1 {
     pub normalized_rom_sha256: String,
     pub instruction_budget: u32,
     pub retired_instructions: u32,
+    /// Receipts using the capture-only RSP model are rejected by readers that
+    /// predate these fields.
+    #[serde(default, skip_serializing_if = "RspLaunchPolicyV1::is_stop_at_first_launch")]
+    pub rsp_launch_policy: RspLaunchPolicyV1,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rsp_modeled_tasks: u32,
     pub deterministic_runs: u32,
     pub banks: Vec<BootCaptureBankV1>,
 }
@@ -116,6 +179,15 @@ pub enum BootCaptureError {
     },
     #[error("boot capture materialized zero executable banks outside {BOOT_BANK:?}")]
     NoCapturedBanks,
+    #[error("boot capture RSP task model refused at guest PC 0x{pc:08x}: {detail}")]
+    RspTaskModelRefused { pc: u32, detail: String },
+    #[error("boot-capture receipt claims {rsp_modeled_tasks} modeled RSP task(s) under {policy:?}")]
+    InconsistentRspModelAccounting {
+        policy: RspLaunchPolicyV1,
+        rsp_modeled_tasks: u32,
+    },
+    #[error("every boot-capture ladder attempt failed: {}", attempts.join("; "))]
+    LadderExhausted { attempts: Vec<String> },
     #[error("invalid captured bank name {bank:?}: {reason}")]
     InvalidBankName { bank: String, reason: String },
     #[error("captured bank may not use reserved name {BOOT_BANK:?}")]
@@ -255,6 +327,28 @@ pub fn verify_two_run_boot_capture(
             ),
         });
     }
+    if run1.rsp_launch_policy != run2.rsp_launch_policy {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "rsp_launch_policy differed ({:?} vs {:?})",
+                run1.rsp_launch_policy, run2.rsp_launch_policy
+            ),
+        });
+    }
+    if run1.rsp_launch_policy.is_stop_at_first_launch() && run1.rsp_modeled_tasks != 0 {
+        return Err(BootCaptureError::InconsistentRspModelAccounting {
+            policy: run1.rsp_launch_policy,
+            rsp_modeled_tasks: run1.rsp_modeled_tasks,
+        });
+    }
+    if run1.rsp_modeled_tasks != run2.rsp_modeled_tasks {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "rsp_modeled_tasks differed ({} vs {})",
+                run1.rsp_modeled_tasks, run2.rsp_modeled_tasks
+            ),
+        });
+    }
     if run1.banks.len() != run2.banks.len() {
         return Err(BootCaptureError::NonDeterministicCapture {
             reason: format!(
@@ -318,6 +412,8 @@ pub fn verify_two_run_boot_capture(
         normalized_rom_sha256: run1.normalized_rom_sha256.clone(),
         instruction_budget: run1.instruction_budget,
         retired_instructions: run1.retired_instructions,
+        rsp_launch_policy: run1.rsp_launch_policy,
+        rsp_modeled_tasks: run1.rsp_modeled_tasks,
         deterministic_runs: 2,
         banks: run1.banks.clone(),
     })
@@ -352,6 +448,12 @@ pub fn validate_boot_capture_receipt(
         return Err(BootCaptureError::InvalidInstructionBudget {
             instruction_budget: receipt.instruction_budget,
             retired_instructions: receipt.retired_instructions,
+        });
+    }
+    if receipt.rsp_launch_policy.is_stop_at_first_launch() && receipt.rsp_modeled_tasks != 0 {
+        return Err(BootCaptureError::InconsistentRspModelAccounting {
+            policy: receipt.rsp_launch_policy,
+            rsp_modeled_tasks: receipt.rsp_modeled_tasks,
         });
     }
     validate_captured_banks(&receipt.banks)
@@ -389,9 +491,28 @@ pub fn run_deterministic_boot_capture(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureReceiptV1, BootCaptureError> {
-    let run1 = execute_boot_capture_run(rom, config.instruction_budget)?;
-    let run2 = execute_boot_capture_run(rom, config.instruction_budget)?;
+    let run1 = execute_boot_capture_run(rom, config)?;
+    let run2 = execute_boot_capture_run(rom, config)?;
     verify_two_run_boot_capture(&run1, &run2)
+}
+
+/// Run [`run_deterministic_boot_capture`] for each rung in order and return
+/// the first receipt; every failure is reported if none succeeds.
+pub fn run_boot_capture_ladder(
+    rom: &NormalizedRom,
+    rungs: &[BootCaptureConfigV1],
+) -> Result<BootCaptureReceiptV1, BootCaptureError> {
+    let mut attempts = Vec::with_capacity(rungs.len());
+    for &config in rungs {
+        match run_deterministic_boot_capture(rom, config) {
+            Ok(receipt) => return Ok(receipt),
+            Err(error) => attempts.push(format!(
+                "{:?}@{}: {error}",
+                config.rsp_launch_policy, config.instruction_budget
+            )),
+        }
+    }
+    Err(BootCaptureError::LadderExhausted { attempts })
 }
 
 /// Admit every bank of a validated [`BootCaptureReceiptV1`] into `facts` via
@@ -438,6 +559,7 @@ pub fn admit_boot_capture_receipt(
         rom,
         BootCaptureConfigV1 {
             instruction_budget: receipt.instruction_budget,
+            rsp_launch_policy: receipt.rsp_launch_policy,
         },
     )?;
     if replayed != *receipt {
@@ -464,6 +586,7 @@ pub fn admit_boot_capture_receipt(
         let byte_len = bank.va_end - bank.va_start;
         let evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget: receipt.instruction_budget,
+            rsp_launch_policy: receipt.rsp_launch_policy,
             physical_start: bank.physical_start,
             byte_len,
         };
@@ -553,7 +676,7 @@ pub fn admit_boot_capture_receipt(
 
 pub(crate) fn rederive_boot_capture_physical_span_v1(
     rom: &NormalizedRom,
-    instruction_budget: u32,
+    config: BootCaptureConfigV1,
     physical_start: u32,
     byte_len: u32,
 ) -> Result<Vec<u8>, BootCaptureError> {
@@ -580,7 +703,7 @@ pub(crate) fn rederive_boot_capture_physical_span_v1(
             byte_len,
         });
     }
-    let snapshot = execute_boot_capture_run(rom, instruction_budget)?;
+    let snapshot = execute_boot_capture_run(rom, config)?;
     for bank in snapshot.banks {
         let bank_len = bank.va_end - bank.va_start;
         if bank.physical_start == physical_start && bank_len == byte_len {
@@ -590,7 +713,8 @@ pub(crate) fn rederive_boot_capture_physical_span_v1(
     Err(BootCaptureError::RederivationFailed {
         bank: format!("physical@0x{physical_start:08x}"),
         detail: format!(
-            "deterministic boot capture under budget {instruction_budget} did not materialize exact executable physical bank [0x{physical_start:08x}, 0x{physical_end:08x})"
+            "deterministic boot capture under budget {} ({:?}) did not materialize exact executable physical bank [0x{physical_start:08x}, 0x{physical_end:08x})",
+            config.instruction_budget, config.rsp_launch_policy
         ),
     })
 }
@@ -938,8 +1062,10 @@ struct CaptureThreadState {
     mi_intr_mask: u32,
     vi_current: u32,
     sp_pc: u32,
-    sp_mem: Vec<u32>,
-    sp_mem_written: Vec<bool>,
+    rsp_launch_policy: RspLaunchPolicyV1,
+    sp_regs: SpRegisterFile,
+    sp_scratchpad: SpScratchpad,
+    rsp_model_fault: Option<RspModelFault>,
     pif_ram: [u32; 16],
     hit_rsp_or_rdp_launch: bool,
 }
@@ -1024,9 +1150,9 @@ impl CaptureThreadState {
         }
         if (0x0400_0000..0x0400_2000).contains(&phys) {
             let idx = ((phys - 0x0400_0000) >> 2) as usize;
-            // Only guest-written SP DMEM/IMEM scratchpad words may be read;
-            // initial IPL2/IPL3 DMEM leftovers are unmodeled and fault loudly.
-            return self.sp_mem_written[idx].then_some(self.sp_mem[idx]);
+            // Only CPU-written (or RDRAM->SP DMA) scratchpad words may be read;
+            // IPL2/IPL3 leftovers and RSP-produced words fault loudly.
+            return self.sp_scratchpad.read(idx);
         }
         if (0x1000_0000..0x1fc0_0000).contains(&phys) {
             let rom_offset = phys - 0x1000_0000;
@@ -1051,8 +1177,16 @@ impl CaptureThreadState {
         match phys {
             // RDRAM config registers (0x03f0_0000..=0x03f0_0024)
             0x03f0_0000..=0x03f0_0024 => Some(0),
-            // SP status / DMA status / semaphore / PC (read-only idle/halted; SP DMA faults)
-            0x0404_0010 => Some(0x0000_0001), // SP_STATUS_REG: SP_STATUS_HALT
+            // SP DMA address, status, idle DMA full/busy, semaphore, and PC.
+            // SP_RD_LEN/SP_WR_LEN readback is unmodeled and faults.
+            0x0404_0000 | 0x0404_0004 | 0x0404_0010
+                if self.rsp_launch_policy.is_stop_at_first_launch() =>
+            {
+                (phys == 0x0404_0010).then_some(0x0000_0001)
+            }
+            0x0404_0000 => self.sp_regs.mem_addr(),
+            0x0404_0004 => self.sp_regs.dram_addr(),
+            0x0404_0010 => Some(self.sp_regs.status()),
             0x0404_0014 | 0x0404_0018 | 0x0404_001c => Some(0),
             0x0408_0000 => Some(self.sp_pc),
             // DPC status & read-only idle counters (DPC_STATUS, DPC_CLOCK,
@@ -1079,7 +1213,7 @@ impl CaptureThreadState {
             // SI registers
             0x0480_0000 => Some(self.si_dram_addr),
             0x0480_0018 => Some(0), // SI_STATUS_REG: idle
-            // All other registers (including SP DMA 0x0404_0000..0x0c, PI_RD_LEN,
+            // All other registers (including SP_RD_LEN/SP_WR_LEN, PI_RD_LEN,
             // DPC_START/END) fail loudly rather than returning synthetic zeros.
             _ => None,
         }
@@ -1104,8 +1238,7 @@ impl CaptureThreadState {
         }
         if (0x0400_0000..0x0400_2000).contains(&phys) {
             let idx = ((phys - 0x0400_0000) >> 2) as usize;
-            self.sp_mem[idx] = value;
-            self.sp_mem_written[idx] = true;
+            self.sp_scratchpad.write(idx, value);
             return true;
         }
         if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
@@ -1116,10 +1249,10 @@ impl CaptureThreadState {
         match phys {
             // RDRAM & RI config registers (no RDRAM contents mutated)
             0x03f0_0000..=0x03f0_0024 | 0x0470_0000..=0x0470_001c => true,
-            // SP_STATUS_REG: allow halt/interrupt/signal-bit management, but stop
-            // (or fault if no non-boot bank has executed yet) when guest clears HALT
-            // without also setting HALT (hardware treats both bits set as a no-op).
-            0x0404_0010 => {
+            // StopAtFirstLaunch: SP_STATUS manages only interrupt bits, and a
+            // task launch (clear HALT without set HALT) or any SP DMA register
+            // write marks the RSP launch boundary.
+            0x0404_0010 if self.rsp_launch_policy.is_stop_at_first_launch() => {
                 if (value & 0x03) == 0x01 {
                     self.hit_rsp_or_rdp_launch = true;
                     return false;
@@ -1132,9 +1265,55 @@ impl CaptureThreadState {
                 }
                 true
             }
-            // SP DMA (osSpTaskLoad) & DPC_START/END mark entry into the live RSP/RDP
-            // frame loop once non-boot code has already materialized and executed.
-            0x0404_0000..=0x0404_000c | 0x0410_0000..=0x0410_0004 => {
+            0x0404_0000..=0x0404_000c if self.rsp_launch_policy.is_stop_at_first_launch() => {
+                self.hit_rsp_or_rdp_launch = true;
+                false
+            }
+            // CompleteModeledTasks: SP_STATUS halt/interrupt/signal management; a
+            // task launch is completed by the capture-only RSP model or refused.
+            0x0404_0010 => match self.sp_regs.write_status(value, &mut self.sp_scratchpad) {
+                Ok(effect) => {
+                    if effect.clear_sp_interrupt {
+                        self.mi_intr &= !MI_INTR_SP;
+                    }
+                    if effect.raise_sp_interrupt {
+                        self.mi_intr |= MI_INTR_SP;
+                    }
+                    if effect.raise_dp_interrupt {
+                        self.mi_intr |= MI_INTR_DP;
+                    }
+                    true
+                }
+                Err(fault) => {
+                    self.rsp_model_fault = Some(fault);
+                    false
+                }
+            },
+            0x0404_0000 => {
+                self.sp_regs.set_mem_addr(value);
+                true
+            }
+            0x0404_0004 => {
+                self.sp_regs.set_dram_addr(value);
+                true
+            }
+            0x0404_0008 | 0x0404_000c => {
+                let direction = if phys == 0x0404_0008 {
+                    SpDmaDirection::RdramToSp
+                } else {
+                    SpDmaDirection::SpToRdram
+                };
+                match self.sp_regs.queue_dma(value, direction) {
+                    Ok(()) => true,
+                    Err(fault) => {
+                        self.rsp_model_fault = Some(fault);
+                        false
+                    }
+                }
+            }
+            // CPU-driven DPC_START/END marks entry into the live RDP frame loop
+            // once non-boot code has already materialized and executed.
+            0x0410_0000..=0x0410_0004 => {
                 self.hit_rsp_or_rdp_launch = true;
                 false
             }
@@ -1390,8 +1569,9 @@ struct ExecutedObservation {
 /// `instruction_budget`.
 pub fn execute_boot_capture_run(
     rom: &NormalizedRom,
-    instruction_budget: u32,
+    config: BootCaptureConfigV1,
 ) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
+    let instruction_budget = config.instruction_budget;
     if instruction_budget == 0 {
         return Err(BootCaptureError::InvalidInstructionBudget {
             instruction_budget,
@@ -1400,7 +1580,7 @@ pub fn execute_boot_capture_run(
     }
     std::thread::scope(|scope| {
         match scope
-            .spawn(|| execute_boot_capture_run_isolated(rom, instruction_budget))
+            .spawn(|| execute_boot_capture_run_isolated(rom, config))
             .join()
         {
             Ok(result) => result,
@@ -1474,8 +1654,9 @@ fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32),
 
 fn execute_boot_capture_run_isolated(
     rom: &NormalizedRom,
-    instruction_budget: u32,
+    config: BootCaptureConfigV1,
 ) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
+    let instruction_budget = config.instruction_budget;
     let (boot_va_start, boot_phys_start, boot_copy_len) = resolve_initial_boot_geometry(rom)?;
     let boot_va_end = boot_va_start + boot_copy_len;
     let boot_phys_end = boot_phys_start + boot_copy_len;
@@ -1523,8 +1704,10 @@ fn execute_boot_capture_run_isolated(
         mi_intr_mask: 0,
         vi_current: 0,
         sp_pc: 0,
-        sp_mem: vec![0u32; 2048],
-        sp_mem_written: vec![false; 2048],
+        rsp_launch_policy: config.rsp_launch_policy,
+        sp_regs: SpRegisterFile::new(),
+        sp_scratchpad: SpScratchpad::new(),
+        rsp_model_fault: None,
         pif_ram: [0u32; 16],
         hit_rsp_or_rdp_launch: false,
     });
@@ -1639,6 +1822,7 @@ fn execute_boot_capture_run_isolated(
             if let Some(state) = slot.borrow_mut().as_mut() {
                 state.unit_written_words.clear();
                 state.hit_rsp_or_rdp_launch = false;
+                state.rsp_model_fault = None;
             }
         });
 
@@ -1784,6 +1968,18 @@ fn execute_boot_capture_run_isolated(
                 }
             });
         }
+        let pending_sp = ACTIVE_BOOT_CAPTURE.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .and_then(|state| state.sp_regs.take_pending_dma())
+        });
+        if let Some(sp_dma) = pending_sp {
+            apply_synchronous_sp_dma(&mut mem, sp_dma)
+                .map_err(|fault| BootCaptureError::RspTaskModelRefused {
+                    pc,
+                    detail: fault.to_string(),
+                })?;
+        }
         if let Some(si) = pending_si {
             if si.dram_phys.saturating_add(64) > MAX_BOOT_CAPTURE_RDRAM_BYTES {
                 return Err(BootCaptureError::ExecutionFault {
@@ -1872,6 +2068,14 @@ fn execute_boot_capture_run_isolated(
             }
             BlockExit::ThreadReturn => break,
             BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) => {
+                if let Some(model_fault) = ACTIVE_BOOT_CAPTURE
+                    .with(|slot| slot.borrow().as_ref().and_then(|state| state.rsp_model_fault))
+                {
+                    return Err(BootCaptureError::RspTaskModelRefused {
+                        pc,
+                        detail: model_fault.to_string(),
+                    });
+                }
                 let reached_rsp_launch = ACTIVE_BOOT_CAPTURE.with(|slot| {
                     slot.borrow()
                         .as_ref()
@@ -1951,10 +2155,18 @@ fn execute_boot_capture_run_isolated(
         }
     }
 
+    let rsp_launch_policy = config.rsp_launch_policy;
+    let rsp_modeled_tasks = ACTIVE_BOOT_CAPTURE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(0, |state| state.sp_regs.modeled_tasks())
+    });
     Ok(BootCaptureRunSnapshotV1 {
         normalized_rom_sha256: rom.sha256.clone(),
         instruction_budget,
         retired_instructions,
+        rsp_launch_policy,
+        rsp_modeled_tasks,
         banks,
     })
 }
@@ -2023,6 +2235,46 @@ fn apply_synchronous_pi_dma(
         raw[phys ^ 3] = byte;
     }
     notify_pi_dma_write(dma.dram_phys, dma.len);
+    Ok(())
+}
+
+/// Commit a CPU-initiated SP DMA at the instruction boundary. RDRAM->SP marks
+/// scratchpad words known; SP->RDRAM refuses unknown (RSP-produced) words and
+/// attributes the RDRAM mutation as `WriterChannel::SpDma`.
+fn apply_synchronous_sp_dma(
+    mem: &mut Rdram<'_>,
+    request: rsp_task_model::SpDmaRequest,
+) -> Result<(), RspModelFault> {
+    let words = request.words(MAX_BOOT_CAPTURE_RDRAM_BYTES)?;
+    for word in words {
+        let vaddr = 0xffff_ffff_8000_0000 | u64::from(word.dram_phys);
+        match request.direction() {
+            SpDmaDirection::RdramToSp => {
+                let value = mem.load_w(vaddr) as u32;
+                ACTIVE_BOOT_CAPTURE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.sp_scratchpad.write(word.sp_word_index, value);
+                    }
+                });
+            }
+            SpDmaDirection::SpToRdram => {
+                let value = ACTIVE_BOOT_CAPTURE
+                    .with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .and_then(|state| state.sp_scratchpad.read(word.sp_word_index))
+                    })
+                    .ok_or(RspModelFault::UnknownScratchpadToRdram {
+                        sp_mem_offset: (word.sp_word_index as u32) << 2,
+                    })?;
+                let raw = mem.as_mut_slice();
+                for (byte_idx, byte) in value.to_be_bytes().into_iter().enumerate() {
+                    raw[(word.dram_phys as usize + byte_idx) ^ 3] = byte;
+                }
+                notify_sp_dma_write(word.dram_phys, 4);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2793,9 +3045,7 @@ mod tests {
         //     exact decompressed bytes and excludes stack writes.
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 4_096,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
         )
         .unwrap();
         validate_boot_capture_receipt(&receipt, &rom).unwrap();
@@ -2825,8 +3075,8 @@ mod tests {
 
         // (c) Negative control: mutating 1 byte between Run 1 and Run 2 fails loudly
         //     with `Err(BootCaptureError::NonDeterministicCapture { .. })`.
-        let run1 = execute_boot_capture_run(&rom, 4_096).unwrap();
-        let mut run2_mutated = execute_boot_capture_run(&rom, 4_096).unwrap();
+        let run1 = execute_boot_capture_run(&rom, BootCaptureConfigV1::stop_at_first_launch(4_096)).unwrap();
+        let mut run2_mutated = execute_boot_capture_run(&rom, BootCaptureConfigV1::stop_at_first_launch(4_096)).unwrap();
         run2_mutated.banks[0].bytes[3] ^= 0x80;
         assert!(matches!(
             verify_two_run_boot_capture(&run1, &run2_mutated),
@@ -2950,9 +3200,7 @@ mod tests {
 
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 1_024,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(1_024),
         )
         .unwrap();
         assert_eq!(receipt.banks.len(), 1);
@@ -2979,6 +3227,8 @@ mod tests {
             normalized_rom_sha256: rom.sha256.clone(),
             instruction_budget: 1_024,
             retired_instructions: 100,
+            rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+            rsp_modeled_tasks: 0,
             banks,
         };
 
@@ -3136,9 +3386,7 @@ mod tests {
         let rom = normalize(&raw).expect("normalize synthetic IRQ ROM");
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 20_000,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(20_000),
         )
         .expect("deterministic 2-run capture across PIF, SI DMA, and MI_INTR_PI IRQ");
         assert_eq!(receipt.deterministic_runs, 2);
@@ -3153,9 +3401,7 @@ mod tests {
         let (rom, _payload) = synthetic_compressed_loader_rom();
         let valid = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2048),
         )
         .expect("capture synthetic compressed ROM");
 
@@ -3202,9 +3448,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let err = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 256,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(256),
         )
         .unwrap_err();
         assert_eq!(
@@ -3245,9 +3489,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let err = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 256,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(256),
         )
         .unwrap_err();
         assert_eq!(
@@ -3319,9 +3561,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2048),
         )
         .expect("capture split mapped TLB pages");
         assert_eq!(receipt.banks.len(), 2, "must split around unmapped middle page");
@@ -3395,9 +3635,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2048),
         )
         .expect("TLB refill fetch fault must route to guest handler at 0x8000_0000");
         assert_eq!(receipt.banks.len(), 1);
@@ -3477,9 +3715,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 512,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(512),
         )
         .expect("half-rate Count wrap through Compare == 0 must latch IP7");
         assert_eq!(receipt.banks.len(), 1);
@@ -3505,9 +3741,7 @@ mod tests {
             let rom = normalize(&raw).unwrap();
             let err = run_deterministic_boot_capture(
                 &rom,
-                BootCaptureConfigV1 {
-                    instruction_budget: 128,
-                },
+                BootCaptureConfigV1::stop_at_first_launch(128),
             )
             .unwrap_err();
             assert!(
@@ -3597,9 +3831,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2048),
         )
         .expect("bare-metal MMIO probe windows must capture deterministically");
         assert_eq!(receipt.banks.len(), 1);
@@ -3647,9 +3879,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 100_000,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(100_000),
         )
         .expect("post-unpack RSP task launch must stop boot capture cleanly");
         assert!(
@@ -3680,9 +3910,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let err = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 128,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(128),
         )
         .unwrap_err();
         assert!(
@@ -3761,9 +3989,7 @@ mod tests {
             let rom = normalize(&raw).unwrap();
             let receipt = run_deterministic_boot_capture(
                 &rom,
-                BootCaptureConfigV1 {
-                    instruction_budget: 100_000,
-                },
+                BootCaptureConfigV1::stop_at_first_launch(100_000),
             )
             .unwrap_or_else(|e| panic!("{label}: expected clean stop, got {e:?}"));
             assert_eq!(
@@ -3810,9 +4036,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .expect("KUSEG TLB alias of IPL3 boot physical RDRAM must capture cleanly");
 
@@ -3839,9 +4063,7 @@ mod tests {
         let unwritten_rom = normalize(&unwritten_raw).unwrap();
         let err = run_deterministic_boot_capture(
             &unwritten_rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .unwrap_err();
         assert!(
@@ -3865,9 +4087,7 @@ mod tests {
         let overwrite_rom = normalize(&overwrite_raw).unwrap();
         let err = run_deterministic_boot_capture(
             &overwrite_rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .unwrap_err();
         assert!(
@@ -3949,9 +4169,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .expect("gap-split CFG-reachable written bank must capture deterministically");
 
@@ -4056,9 +4274,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .expect("post-DMA CFG-reachable bank before RSP launch must stop cleanly");
         assert_eq!(receipt.banks.len(), 1);
@@ -4077,9 +4293,7 @@ mod tests {
         let empty_rom = normalize(&empty_launch).unwrap();
         let err = run_deterministic_boot_capture(
             &empty_rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .unwrap_err();
         assert!(
@@ -4107,9 +4321,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .expect("KSEG1 uncached alias of IPL3 boot physical RDRAM must capture cleanly");
         assert_eq!(receipt.banks.len(), 1);
@@ -4149,9 +4361,7 @@ mod tests {
         let bss_rom = normalize(&bss_raw).unwrap();
         let err = run_deterministic_boot_capture(
             &bss_rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .unwrap_err();
         assert!(
@@ -4170,9 +4380,7 @@ mod tests {
         let live_rom = normalize(&live_raw).unwrap();
         let live_receipt = run_deterministic_boot_capture(
             &live_rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .expect("identical CFG path with non-zero instruction at target must promote");
         assert_eq!(live_receipt.banks.len(), 1);
@@ -4251,9 +4459,7 @@ mod tests {
         let rom = normalize(&raw).unwrap();
         let receipt = run_deterministic_boot_capture(
             &rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 2_048,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
         .expect("multi-round value-set-resolved indirect targets must promote deterministically");
 
@@ -4308,6 +4514,237 @@ mod tests {
         );
     }
 
+    /// Boot words that load an `OSTask` header of `task_type` into DMEM, enable
+    /// SP interrupt-on-break, and launch the task (`SP_STATUS` clear HALT|BROKE).
+    fn rsp_task_launch_prefix(task_type: u32) -> Vec<u32> {
+        vec![
+            0x3c08_a400,               // lui   $t0, 0xa400
+            0x3409_0000 | task_type,   // ori   $t1, $zero, task_type
+            0xad09_0fc0,               // sw    $t1, 0x0fc0($t0) (OSTask.type)
+            0x3c0a_a404,               // lui   $t2, 0xa404
+            0x3409_0100,               // ori   $t1, $zero, 0x100 (set INTR_ON_BREAK)
+            0xad49_0010,               // sw    $t1, 0x10($t2)
+            0x3409_0005,               // ori   $t1, $zero, 0x5 (clear HALT|BROKE: launch)
+            0xad49_0010,               // sw    $t1, 0x10($t2)
+        ]
+    }
+
+    fn rom_with_boot_and_payload(boot_words: &[u32], payload_words: &[u32]) -> NormalizedRom {
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        for (i, &w) in payload_words.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+        normalize(&raw).unwrap()
+    }
+
+    #[test]
+    fn rsp_model_completes_graphics_task_and_capture_reaches_post_frame_code() {
+        // After the modeled task, SP_STATUS must read HALT|BROKE|TASKDONE and
+        // MI_INTR must hold SP|DP; otherwise boot returns with no bank.
+        let mut boot = rsp_task_launch_prefix(1);
+        boot.extend_from_slice(&[
+            0x8d4b_0010, // lw    $t3, 0x10($t2) (SP_STATUS)
+            0x316b_0203, // andi  $t3, $t3, 0x203
+            0x340e_0203, // ori   $t6, $zero, 0x203
+            0x156e_0012, // bne   $t3, $t6, fail
+            0x0000_0000, // nop
+            0x3c0c_a430, // lui   $t4, 0xa430
+            0x8d8d_0008, // lw    $t5, 0x8($t4) (MI_INTR)
+            0x31ad_0021, // andi  $t5, $t5, 0x21
+            0x340e_0021, // ori   $t6, $zero, 0x21
+            0x15ae_000c, // bne   $t5, $t6, fail
+            0x0000_0000, // nop
+            // PI DMA ROM 0x2000..0x200c -> PA 0x0020_0000, then enter it.
+            0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+            0x2409_000b, 0xad09_000c, 0x3c08_8020, 0x0100_0008, 0x0000_0000,
+            0x03e0_0008, // fail: jr $ra
+            0x0000_0000, // nop
+        ]);
+        let payload = [0x2402_0001, 0x03e0_0008, 0x0000_0000];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::complete_modeled_tasks(4_096),
+        )
+        .expect("graphics task completion must let capture reach post-frame code");
+        assert_eq!(receipt.rsp_launch_policy, RspLaunchPolicyV1::CompleteModeledTasks);
+        assert_eq!(receipt.rsp_modeled_tasks, 1);
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+        let json = serde_json::to_string(&receipt).unwrap();
+        assert!(json.contains("\"rsp_modeled_tasks\":1"));
+        assert!(json.contains("\"rsp_launch_policy\":\"complete_modeled_tasks\""));
+
+        // The same ROM under StopAtFirstLaunch faults at the launch (nothing
+        // outside `boot` has materialized yet), and the ladder falls through to
+        // the RSP model.
+        let stop = run_deterministic_boot_capture(&rom, BootCaptureConfigV1::stop_at_first_launch(4_096))
+            .unwrap_err();
+        assert!(matches!(stop, BootCaptureError::ExecutionFault { .. }), "got {stop:?}");
+        let laddered = run_boot_capture_ladder(
+            &rom,
+            &[
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+                BootCaptureConfigV1::complete_modeled_tasks(4_096),
+            ],
+        )
+        .unwrap();
+        assert_eq!(laddered, receipt);
+
+        // A stop-policy receipt may not claim modeled tasks.
+        let mut forged = receipt.clone();
+        forged.rsp_launch_policy = RspLaunchPolicyV1::StopAtFirstLaunch;
+        assert_eq!(
+            validate_boot_capture_receipt(&forged, &rom),
+            Err(BootCaptureError::InconsistentRspModelAccounting {
+                policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+                rsp_modeled_tasks: 1,
+            })
+        );
+
+        // Admission replays under the receipt's own policy.
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        let admitted = admit_boot_capture_receipt(&rom, &mut facts, &receipt)
+            .expect("modeled receipt must replay and admit");
+        assert_eq!(admitted.len(), 1);
+    }
+
+    #[test]
+    fn cpu_initiated_sp_dma_round_trips_and_loads_the_task_header() {
+        // CPU writes a routine into DMEM 0x100, SP_WR_LEN copies it to RDRAM
+        // 0x0020_0000, the OSTask header reaches DMEM 0x0fc0 through SP_RD_LEN
+        // (as osSpTaskLoad does), the task launches, and boot jumps to the copy.
+        let boot = [
+            0x3c08_a400, // lui   $t0, 0xa400
+            0x3c09_2402, // lui   $t1, 0x2402
+            0x3529_0001, // ori   $t1, $t1, 0x0001 (addiu $v0, $zero, 1)
+            0xad09_0100, // sw    $t1, 0x100($t0)
+            0x3c09_03e0, // lui   $t1, 0x03e0
+            0x3529_0008, // ori   $t1, $t1, 0x0008 (jr $ra)
+            0xad09_0104, // sw    $t1, 0x104($t0)
+            0xad00_0108, // sw    $zero, 0x108($t0)
+            0xad00_010c, // sw    $zero, 0x10c($t0)
+            0x3c0b_a404, // lui   $t3, 0xa404
+            0x3409_0100, // ori   $t1, $zero, 0x100
+            0xad69_0000, // sw    $t1, 0($t3) (SP_MEM_ADDR)
+            0x3c09_0020, // lui   $t1, 0x0020
+            0xad69_0004, // sw    $t1, 4($t3) (SP_DRAM_ADDR)
+            0x3409_000f, // ori   $t1, $zero, 0xf
+            0xad69_000c, // sw    $t1, 0xc($t3) (SP_WR_LEN: 16 bytes DMEM -> RDRAM)
+            0x3c0a_8030, // lui   $t2, 0x8030
+            0x3409_0001, // ori   $t1, $zero, 1 (M_GFXTASK)
+            0xad49_0000, // sw    $t1, 0($t2)
+            0xad40_0004, // sw    $zero, 4($t2)
+            0x3409_0fc0, // ori   $t1, $zero, 0xfc0
+            0xad69_0000, // sw    $t1, 0($t3) (SP_MEM_ADDR)
+            0x3c09_0030, // lui   $t1, 0x0030
+            0xad69_0004, // sw    $t1, 4($t3) (SP_DRAM_ADDR)
+            0x3409_0007, // ori   $t1, $zero, 7
+            0xad69_0008, // sw    $t1, 8($t3) (SP_RD_LEN: OSTask.type -> DMEM 0x0fc0)
+            0x3409_0005, // ori   $t1, $zero, 5
+            0xad69_0010, // sw    $t1, 0x10($t3) (launch)
+            0x3c08_8020, // lui   $t0, 0x8020
+            0x0100_0008, // jr    $t0
+            0x0000_0000, // nop
+        ];
+        let rom = rom_with_boot_and_payload(&boot, &[]);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::complete_modeled_tasks(4_096),
+        )
+        .expect("SP DMA round trip must capture the copied routine");
+        assert_eq!(receipt.rsp_modeled_tasks, 1);
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+        assert_eq!(
+            receipt.banks[0].bytes[..12],
+            [0x24, 0x02, 0x00, 0x01, 0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0]
+        );
+
+        // Reusing the SP DMA address registers without rewriting them is refused.
+        let mut stale = boot[..16].to_vec();
+        stale.extend_from_slice(&[
+            0x3409_000f, // ori $t1, $zero, 0xf
+            0xad69_000c, // sw  $t1, 0xc($t3) (second SP_WR_LEN, stale addresses)
+            0x03e0_0008, // jr  $ra
+            0x0000_0000, // nop
+        ]);
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&stale, &[]),
+            BootCaptureConfigV1::complete_modeled_tasks(4_096),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BootCaptureError::RspTaskModelRefused { detail, .. } if detail.contains("without rewriting")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn rsp_written_code_and_unmodeled_tasks_fail_closed() {
+        // (1) On hardware a graphics task's microcode could DMA code to
+        //     0x8030_0000. The model writes nothing there, so jumping to it
+        //     must hit the unwritten-RDRAM fault, never execute zeros.
+        let mut boot = rsp_task_launch_prefix(1);
+        boot.extend_from_slice(&[
+            0x3c08_8030, // lui $t0, 0x8030
+            0x0100_0008, // jr  $t0
+            0x0000_0000, // nop
+        ]);
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&boot, &[]),
+            BootCaptureConfigV1::complete_modeled_tasks(1_024),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootCaptureError::ExecutedUnwrittenRdram {
+                pc: 0x8030_0000,
+                physical_address: 0x0030_0000,
+            }
+        );
+
+        // (2) CPU-initiated SP->RDRAM DMA of scratchpad the task produced.
+        let mut boot = rsp_task_launch_prefix(2);
+        boot.extend_from_slice(&[
+            0xad40_0000, // sw  $zero, 0($t2) (SP_MEM_ADDR = DMEM 0)
+            0x3c09_0030, // lui $t1, 0x0030
+            0xad49_0004, // sw  $t1, 4($t2) (SP_DRAM_ADDR)
+            0x3409_0007, // ori $t1, $zero, 7
+            0xad49_000c, // sw  $t1, 0xc($t2) (SP_WR_LEN)
+            0x03e0_0008, // jr  $ra
+            0x0000_0000, // nop
+        ]);
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&boot, &[]),
+            BootCaptureConfigV1::complete_modeled_tasks(1_024),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BootCaptureError::RspTaskModelRefused { detail, .. } if detail.contains("unknown SP memory")),
+            "got {err:?}"
+        );
+
+        // (3) Task types other than graphics/audio are refused at launch.
+        let mut boot = rsp_task_launch_prefix(4);
+        boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&boot, &[]),
+            BootCaptureConfigV1::complete_modeled_tasks(1_024),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BootCaptureError::RspTaskModelRefused { pc: 0x8000_041c, detail } if detail.contains("type 4")),
+            "got {err:?}"
+        );
+    }
+
     #[test]
     fn trim_trailing_zero_bss_tail_trims_large_zero_run_and_preserves_small_padding() {
         // Synthetic boot writes 12 bytes of code at 0x8020_0000 (`addiu; jr $ra; nop`),
@@ -4348,9 +4785,7 @@ mod tests {
         let large_rom = make_bzero_rom(0x8022);
         let large_receipt = run_deterministic_boot_capture(
             &large_rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 200_000,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(200_000),
         )
         .expect("large zero-BSS tail capture must succeed");
         assert_eq!(large_receipt.banks.len(), 1);
@@ -4394,9 +4829,7 @@ mod tests {
         let small_rom = normalize(&small_raw).unwrap();
         let small_receipt = run_deterministic_boot_capture(
             &small_rom,
-            BootCaptureConfigV1 {
-                instruction_budget: 100_000,
-            },
+            BootCaptureConfigV1::stop_at_first_launch(100_000),
         )
         .expect("sub-64 KiB padding capture must succeed");
         assert_eq!(small_receipt.banks.len(), 1);

@@ -1,0 +1,441 @@
+//! Capture-only RSP task model (`#765e`).
+//!
+//! Boot capture executes no RSP microcode. A CPU-launched RSP task is modeled
+//! as completing at the launch instruction boundary with no RDRAM side effects,
+//! so capture can continue into code the guest loads after its first RSP frame.
+//!
+//! This module is private to `boot_capture`, and `fn64-runtime`,
+//! `fn64-cpu-runtime`, and `fn64-abi` cannot depend on `fn64-discover-core`
+//! without a Cargo dependency cycle, so the model cannot reach the live path.
+//!
+//! Soundness rests on three fail-closed rules:
+//! - only `OSTask` types `M_GFXTASK` and `M_AUDTASK` are modeled; any other
+//!   task type (for example RSP-side decompression) is a loud fault;
+//! - RDRAM the RSP would have written stays unwritten, so executing it trips
+//!   `BootCaptureError::ExecutedUnwrittenRdram`;
+//! - SP DMEM/IMEM contents become unknown after every modeled task, so CPU
+//!   reads or SP->RDRAM DMA of RSP-produced scratchpad data fault loudly.
+
+/// `OSTask` header offset in SP DMEM loaded by `osSpTaskLoad` (libultra
+/// manual, "osSpTaskLoad"): the task structure occupies the last 64 bytes.
+const OS_TASK_DMEM_OFFSET: usize = 0x0fc0;
+const M_GFXTASK: u32 = 1;
+const M_AUDTASK: u32 = 2;
+
+pub(super) const SP_MEM_WORDS: usize = 0x2000 / 4;
+
+const SP_STATUS_HALT: u32 = 1 << 0;
+const SP_STATUS_BROKE: u32 = 1 << 1;
+const SP_STATUS_INTR_ON_BREAK: u32 = 1 << 6;
+/// `SP_STATUS` signal 2, which libultra names `SP_STATUS_TASKDONE`.
+const SP_STATUS_TASKDONE: u32 = 1 << 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModeledRspTaskKind {
+    Graphics,
+    Audio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RspModelFault {
+    /// The `OSTask` type word in DMEM was never loaded by the CPU.
+    TaskHeaderUnloaded,
+    /// `OSTask.type` names a task whose RDRAM effects are not modeled.
+    UnsupportedTaskType { raw_type: u32 },
+    /// SP DMA would move RSP-produced (unknown) scratchpad words into RDRAM.
+    UnknownScratchpadToRdram { sp_mem_offset: u32 },
+    /// SP DMA would read or write past 8 MiB RDRAM.
+    DmaOutOfRdram { dram_phys: u32 },
+    /// SP DMA started without rewriting `SP_MEM_ADDR`/`SP_DRAM_ADDR` since
+    /// the previous transfer, whose post-transfer values are not modeled.
+    DmaAddressUnknown,
+}
+
+impl std::fmt::Display for RspModelFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TaskHeaderUnloaded => {
+                write!(f, "RSP task launched before its OSTask header was loaded into DMEM")
+            }
+            Self::UnsupportedTaskType { raw_type } => write!(
+                f,
+                "RSP task type {raw_type} is not modeled (only M_GFXTASK and M_AUDTASK)"
+            ),
+            Self::UnknownScratchpadToRdram { sp_mem_offset } => write!(
+                f,
+                "SP DMA to RDRAM reads unknown SP memory at offset 0x{sp_mem_offset:04x}"
+            ),
+            Self::DmaOutOfRdram { dram_phys } => {
+                write!(f, "SP DMA touches RDRAM 0x{dram_phys:08x} beyond 8 MiB")
+            }
+            Self::DmaAddressUnknown => write!(
+                f,
+                "SP DMA started without rewriting SP_MEM_ADDR/SP_DRAM_ADDR after a previous transfer"
+            ),
+        }
+    }
+}
+
+/// SP DMEM/IMEM as observed by the CPU: a word is `Some` only while the CPU
+/// (directly or by RDRAM->SP DMA) is the last known writer.
+pub(super) struct SpScratchpad {
+    words: Vec<Option<u32>>,
+}
+
+impl SpScratchpad {
+    pub(super) fn new() -> Self {
+        Self {
+            words: vec![None; SP_MEM_WORDS],
+        }
+    }
+
+    pub(super) fn read(&self, word_index: usize) -> Option<u32> {
+        self.words[word_index]
+    }
+
+    pub(super) fn write(&mut self, word_index: usize, value: u32) {
+        self.words[word_index] = Some(value);
+    }
+
+    fn forget_all(&mut self) {
+        self.words.fill(None);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpDmaDirection {
+    RdramToSp,
+    SpToRdram,
+}
+
+/// One CPU-initiated SP DMA, decoded from `SP_RD_LEN`/`SP_WR_LEN` per the
+/// public RSP register documentation: bits 0..12 length-1 (rounded up to
+/// 8 bytes), bits 12..20 count-1, bits 20..32 RDRAM skip between rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SpDmaRequest {
+    sp_mem_addr: u32,
+    dram_addr: u32,
+    row_len: u32,
+    rows: u32,
+    skip: u32,
+    direction: SpDmaDirection,
+}
+
+/// One word moved by an [`SpDmaRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SpDmaWord {
+    pub(super) sp_word_index: usize,
+    pub(super) dram_phys: u32,
+}
+
+impl SpDmaRequest {
+    pub(super) fn direction(&self) -> SpDmaDirection {
+        self.direction
+    }
+
+    pub(super) fn words(&self, rdram_len: u32) -> Result<Vec<SpDmaWord>, RspModelFault> {
+        let bank = self.sp_mem_addr & 0x1000;
+        let mut mem = self.sp_mem_addr & 0x0ff8;
+        let mut dram = self.dram_addr;
+        let mut out = Vec::with_capacity((self.rows * self.row_len / 4) as usize);
+        for _ in 0..self.rows {
+            for offset in (0..self.row_len).step_by(4) {
+                let dram_phys = dram.wrapping_add(offset);
+                if dram_phys.checked_add(4).is_none_or(|end| end > rdram_len) {
+                    return Err(RspModelFault::DmaOutOfRdram { dram_phys });
+                }
+                let sp_offset = bank | ((mem + offset) & 0x0fff);
+                out.push(SpDmaWord {
+                    sp_word_index: (sp_offset >> 2) as usize,
+                    dram_phys,
+                });
+            }
+            mem = (mem + self.row_len) & 0x0fff;
+            dram = dram.wrapping_add(self.row_len).wrapping_add(self.skip);
+        }
+        Ok(out)
+    }
+}
+
+/// What a write to `SP_STATUS` did, for the caller to apply to MI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SpStatusWriteEffect {
+    pub(super) clear_sp_interrupt: bool,
+    pub(super) raise_sp_interrupt: bool,
+    pub(super) raise_dp_interrupt: bool,
+}
+
+/// `SP_MEM_ADDR`/`SP_DRAM_ADDR` are `None` from reset until written and again
+/// after each DMA, because hardware advances them and this model does not.
+pub(super) struct SpRegisterFile {
+    mem_addr: Option<u32>,
+    dram_addr: Option<u32>,
+    status: u32,
+    pending_dma: Option<SpDmaRequest>,
+    modeled_tasks: u32,
+}
+
+impl SpRegisterFile {
+    pub(super) fn new() -> Self {
+        Self {
+            mem_addr: None,
+            dram_addr: None,
+            status: SP_STATUS_HALT,
+            pending_dma: None,
+            modeled_tasks: 0,
+        }
+    }
+
+    pub(super) fn mem_addr(&self) -> Option<u32> {
+        self.mem_addr
+    }
+
+    pub(super) fn dram_addr(&self) -> Option<u32> {
+        self.dram_addr
+    }
+
+    pub(super) fn status(&self) -> u32 {
+        self.status
+    }
+
+    pub(super) fn modeled_tasks(&self) -> u32 {
+        self.modeled_tasks
+    }
+
+    pub(super) fn set_mem_addr(&mut self, value: u32) {
+        self.mem_addr = Some(value & 0x1ff8);
+    }
+
+    pub(super) fn set_dram_addr(&mut self, value: u32) {
+        self.dram_addr = Some(value & 0x00ff_fff8);
+    }
+
+    pub(super) fn queue_dma(
+        &mut self,
+        len_reg: u32,
+        direction: SpDmaDirection,
+    ) -> Result<(), RspModelFault> {
+        let (Some(sp_mem_addr), Some(dram_addr)) = (self.mem_addr.take(), self.dram_addr.take())
+        else {
+            return Err(RspModelFault::DmaAddressUnknown);
+        };
+        self.pending_dma = Some(SpDmaRequest {
+            sp_mem_addr,
+            dram_addr,
+            row_len: ((len_reg & 0x0fff) | 7) + 1,
+            rows: ((len_reg >> 12) & 0xff) + 1,
+            skip: (len_reg >> 20) & 0x0ff8,
+            direction,
+        });
+        Ok(())
+    }
+
+    pub(super) fn take_pending_dma(&mut self) -> Option<SpDmaRequest> {
+        self.pending_dma.take()
+    }
+
+    /// Apply an `SP_STATUS` write. Clearing `HALT` without also setting it
+    /// launches the loaded task, which this model completes immediately:
+    /// `HALT | BROKE | TASKDONE`, the SP interrupt when `INTR_ON_BREAK` is
+    /// set, and the DP interrupt for graphics tasks whose display list the
+    /// RDP would have finished.
+    pub(super) fn write_status(
+        &mut self,
+        value: u32,
+        scratchpad: &mut SpScratchpad,
+    ) -> Result<SpStatusWriteEffect, RspModelFault> {
+        let launch = value & 0x03 == 0x01;
+        let task = if launch {
+            Some(classify_loaded_task(scratchpad)?)
+        } else {
+            None
+        };
+        let mut effect = SpStatusWriteEffect::default();
+        if let Some(halt) = clear_set_pair(value, 0x0001, 0x0002) {
+            if halt {
+                self.status |= SP_STATUS_HALT;
+            }
+        }
+        if value & 0x0004 != 0 {
+            self.status &= !SP_STATUS_BROKE;
+        }
+        match clear_set_pair(value, 0x0008, 0x0010) {
+            Some(true) => effect.raise_sp_interrupt = true,
+            Some(false) => effect.clear_sp_interrupt = true,
+            None => {}
+        }
+        apply_pair(&mut self.status, value, 0x0080, 0x0100, SP_STATUS_INTR_ON_BREAK);
+        for signal in 0..8u32 {
+            apply_pair(
+                &mut self.status,
+                value,
+                1 << (9 + signal * 2),
+                1 << (10 + signal * 2),
+                1 << (7 + signal),
+            );
+        }
+        if let Some(kind) = task {
+            self.status |= SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE;
+            if self.status & SP_STATUS_INTR_ON_BREAK != 0 {
+                effect.raise_sp_interrupt = true;
+            }
+            effect.raise_dp_interrupt = kind == ModeledRspTaskKind::Graphics;
+            scratchpad.forget_all();
+            self.modeled_tasks += 1;
+        }
+        Ok(effect)
+    }
+}
+
+/// `SP_STATUS` clear/set write pairs: `Some(true)` sets, `Some(false)` clears,
+/// and writing both bits (like neither) changes nothing, matching `HALT`.
+fn clear_set_pair(value: u32, clear_bit: u32, set_bit: u32) -> Option<bool> {
+    match (value & clear_bit != 0, value & set_bit != 0) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
+fn apply_pair(status: &mut u32, value: u32, clear_bit: u32, set_bit: u32, status_bit: u32) {
+    match clear_set_pair(value, clear_bit, set_bit) {
+        Some(true) => *status |= status_bit,
+        Some(false) => *status &= !status_bit,
+        None => {}
+    }
+}
+
+fn classify_loaded_task(scratchpad: &SpScratchpad) -> Result<ModeledRspTaskKind, RspModelFault> {
+    match scratchpad.read(OS_TASK_DMEM_OFFSET >> 2) {
+        None => Err(RspModelFault::TaskHeaderUnloaded),
+        Some(M_GFXTASK) => Ok(ModeledRspTaskKind::Graphics),
+        Some(M_AUDTASK) => Ok(ModeledRspTaskKind::Audio),
+        Some(raw_type) => Err(RspModelFault::UnsupportedTaskType { raw_type }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loaded(task_type: u32) -> SpScratchpad {
+        let mut sp = SpScratchpad::new();
+        sp.write(OS_TASK_DMEM_OFFSET >> 2, task_type);
+        sp
+    }
+
+    #[test]
+    fn graphics_task_completes_with_sp_and_dp_interrupts_and_forgets_scratchpad() {
+        let mut regs = SpRegisterFile::new();
+        let mut sp = loaded(M_GFXTASK);
+        sp.write(0, 0x1234_5678);
+        regs.write_status(0x0100, &mut sp).unwrap();
+        let effect = regs.write_status(0x0001 | 0x0004, &mut sp).unwrap();
+        assert!(effect.raise_sp_interrupt && effect.raise_dp_interrupt);
+        assert_eq!(
+            regs.status() & (SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE),
+            SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE
+        );
+        assert_eq!(sp.read(0), None);
+        assert_eq!(regs.modeled_tasks(), 1);
+    }
+
+    #[test]
+    fn audio_task_raises_no_dp_interrupt() {
+        let mut regs = SpRegisterFile::new();
+        let mut sp = loaded(M_AUDTASK);
+        let effect = regs.write_status(0x0001, &mut sp).unwrap();
+        assert!(!effect.raise_dp_interrupt && !effect.raise_sp_interrupt);
+    }
+
+    #[test]
+    fn unmodeled_task_types_and_unloaded_headers_fault() {
+        let mut regs = SpRegisterFile::new();
+        for raw_type in [0, 3, 4, 7, 0xffff_ffff] {
+            let mut sp = loaded(raw_type);
+            assert_eq!(
+                regs.write_status(0x0001, &mut sp),
+                Err(RspModelFault::UnsupportedTaskType { raw_type })
+            );
+        }
+        assert_eq!(
+            regs.write_status(0x0001, &mut SpScratchpad::new()),
+            Err(RspModelFault::TaskHeaderUnloaded)
+        );
+        assert_eq!(regs.modeled_tasks(), 0);
+    }
+
+    #[test]
+    fn clearing_and_setting_halt_together_is_not_a_launch() {
+        let mut regs = SpRegisterFile::new();
+        let mut sp = SpScratchpad::new();
+        assert!(regs.write_status(0x0003, &mut sp).is_ok());
+        assert_eq!(regs.modeled_tasks(), 0);
+    }
+
+    #[test]
+    fn dma_rows_wrap_within_the_selected_bank_and_apply_skip() {
+        let mut regs = SpRegisterFile::new();
+        regs.set_mem_addr(0x1ff8);
+        regs.set_dram_addr(0x0010_0000);
+        regs.queue_dma((1 << 12) | 0x7, SpDmaDirection::RdramToSp).unwrap();
+        let words = regs.take_pending_dma().unwrap().words(0x0080_0000).unwrap();
+        let pairs: Vec<(usize, u32)> = words.iter().map(|w| (w.sp_word_index, w.dram_phys)).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (0x1ff8 >> 2, 0x0010_0000),
+                (0x1ffc >> 2, 0x0010_0004),
+                (0x1000 >> 2, 0x0010_0008),
+                (0x1004 >> 2, 0x0010_000c),
+            ]
+        );
+        regs.set_mem_addr(0);
+        regs.set_dram_addr(0x0020_0000);
+        regs.queue_dma((0x10 << 20) | (1 << 12) | 0x7, SpDmaDirection::SpToRdram).unwrap();
+        let words = regs.take_pending_dma().unwrap().words(0x0080_0000).unwrap();
+        assert_eq!(words[2].dram_phys, 0x0020_0018);
+    }
+
+    #[test]
+    fn dma_without_fresh_addresses_faults_and_addresses_read_unknown_after_transfer() {
+        let mut regs = SpRegisterFile::new();
+        assert_eq!(
+            regs.queue_dma(7, SpDmaDirection::RdramToSp),
+            Err(RspModelFault::DmaAddressUnknown)
+        );
+        regs.set_mem_addr(0x10);
+        regs.set_dram_addr(0x100);
+        regs.queue_dma(7, SpDmaDirection::RdramToSp).unwrap();
+        assert_eq!((regs.mem_addr(), regs.dram_addr()), (None, None));
+        assert_eq!(
+            regs.queue_dma(7, SpDmaDirection::SpToRdram),
+            Err(RspModelFault::DmaAddressUnknown)
+        );
+    }
+
+    #[test]
+    fn status_clear_and_set_together_change_nothing() {
+        let mut regs = SpRegisterFile::new();
+        let mut sp = SpScratchpad::new();
+        regs.write_status(0x0100 | (1 << 10), &mut sp).unwrap();
+        let before = regs.status();
+        let effect = regs
+            .write_status(0x0008 | 0x0010 | 0x0080 | 0x0100 | (1 << 9) | (1 << 10), &mut sp)
+            .unwrap();
+        assert_eq!(regs.status(), before);
+        assert_eq!(effect, SpStatusWriteEffect::default());
+    }
+
+    #[test]
+    fn dma_past_eight_mib_faults() {
+        let mut regs = SpRegisterFile::new();
+        regs.set_mem_addr(0);
+        regs.set_dram_addr(0x007f_fff8);
+        regs.queue_dma(0xf, SpDmaDirection::RdramToSp).unwrap();
+        assert_eq!(
+            regs.take_pending_dma().unwrap().words(0x0080_0000),
+            Err(RspModelFault::DmaOutOfRdram { dram_phys: 0x0080_0000 })
+        );
+    }
+}
