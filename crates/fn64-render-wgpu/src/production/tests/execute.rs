@@ -2798,7 +2798,8 @@ fn the_state_only_fixture_really_carries_no_completable_command() {
         "the packet is exactly two wire commands -- SetOtherMode and SetCombine -- so the              emptiness asserted above is emptiness of COMPLETABLE work, not an empty stream"
     );
     assert!(
-        plan.draw.other_mode.is_some() && plan.draw.combine.is_some(),
+        plan.draw.other_mode == crate::state::OtherMode::from_wire(1 << 20, 0)
+            && plan.draw.combine != crate::CombineParams::POWER_ON,
         "both register writes must have been folded into durable state, or the fixture is              not the shape this test claims"
     );
 }
@@ -2817,16 +2818,17 @@ fn the_state_only_fixture_really_carries_no_completable_command() {
 /// So this drives the two halves of `execute_raw_dpc` directly, in its
 /// own order: `execute_raw_dpc_inner` on a fill-only packet yields a
 /// real token, then `draw_admitted_triangles` is called with a triangle
-/// whose plan state never resolved. Both halves are the production
-/// functions, not stand-ins; only their sequencing is reproduced here.
+/// against a per-triangle TMEM projection list of the wrong length. Both
+/// halves are the production functions, not stand-ins; only their
+/// sequencing is reproduced here.
 ///
-/// The chosen failure is `MissingTriangleDrawState::NoCombine`, not the
-/// review's `TriangleDrawBeforeCreate`: this host has a real Metal
-/// adapter, so `configure_fill_target_height`'s `create_inner` succeeds
-/// and the pipeline IS present. `NoCombine` fails inside the same
-/// function on any host, adapter or not, and is the same
-/// `execute_raw_dpc` error path -- it is `draw_admitted_triangles`
-/// returning `Err` that this test is about, not which `Err`.
+/// The chosen failure is `TmemProjectionCountMismatch`, not the
+/// review's `TriangleDrawBeforeCreate`: on a host with a real adapter
+/// `configure_fill_target_height`'s `create_inner` succeeds and the
+/// pipeline IS present. The count guard fails inside the same function
+/// on any host, adapter or not, and is the same `execute_raw_dpc` error
+/// path -- it is `draw_admitted_triangles` returning `Err` that this
+/// test is about, not which `Err`.
 #[test]
 fn a_failed_triangle_draw_leaves_no_redeemable_fill_token() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
@@ -2863,16 +2865,14 @@ fn a_failed_triangle_draw_leaves_no_redeemable_fill_token() {
 
     // The draw half, on the same backend the fill just staged against.
     let draw = backend.draw_admitted_triangles(
-        vec![Err(MissingTriangleDrawState::NoCombine {
-            triangle_index: 0,
-        })],
-        None,
+        vec![super::half_covering_triangle(0.0, 8.0, 1.0)],
+        Some(Vec::new()),
         true,
     );
     assert!(
         matches!(
             draw,
-            Err(WgpuRawDpcExecutionError::MissingTriangleDrawState(_))
+            Err(WgpuRawDpcExecutionError::TmemProjectionCountMismatch { .. })
         ),
         "expected the draw to fail, got {draw:?}"
     );
@@ -3954,8 +3954,8 @@ fn a_composed_packet_whose_fill_half_is_rejected_publishes_neither_half() {
 fn a_plan_collector_starts_from_the_durable_tile_registers() {
     let unseeded = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -4073,8 +4073,8 @@ fn a_plan_collector_starts_from_the_durable_tile_registers() {
     assert_eq!(neutral_size.high_t, 0x0789, "high_t is w1 bits 11:0");
     let seeded = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -4238,7 +4238,6 @@ fn a_draw_before_its_packets_first_set_tile_carries_the_previous_packets_tile() 
          none, the binding assertion below would be vacuous"
     );
     let draw = view.plan.triangles.into_iter().next().unwrap().draw;
-    let draw = draw.expect("the admitted triangle retrieves its draw state");
     assert_eq!(
         draw.tile_binding.bound, 1,
         "the triangle must resolve a tile at all"
@@ -4381,11 +4380,7 @@ fn a_draw_before_its_packets_first_set_other_mode_carries_the_previous_packets_m
         .expect("the mode-establishing submission plans cleanly");
 
     assert_eq!(
-        backend
-            .rdp_state
-            .other_mode()
-            .expect("packet one set the mode")
-            .texture_lut_mode(),
+        backend.rdp_state.other_mode().texture_lut_mode(),
         crate::TextureLutMode::Disabled,
         "positive control: durable state must really carry the first packet's TLUT-off \
          mode, or this test would pass vacuously against a register that never held it"
@@ -4405,11 +4400,7 @@ fn a_draw_before_its_packets_first_set_other_mode_carries_the_previous_packets_m
     // The discriminator: if the walk seeded from the live registers,
     // the triangle would come back TLUT-enabled.
     assert_eq!(
-        backend
-            .rdp_state
-            .other_mode()
-            .expect("packet two set the mode")
-            .texture_lut_mode(),
+        backend.rdp_state.other_mode().texture_lut_mode(),
         crate::TextureLutMode::Rgba16,
         "positive control: the fold must really have happened, otherwise the walk could \
          read the live registers and still look correct"
@@ -4460,11 +4451,7 @@ fn a_draw_before_its_packets_first_set_other_mode_carries_the_previous_packets_m
         "positive control: the packet must admit its one raw triangle -- if it admitted \
          none, the mode assertion below would be vacuous"
     );
-    let draw = triangles
-        .into_iter()
-        .next()
-        .unwrap()
-        .expect("the admitted triangle retrieves its draw state");
+    let draw = triangles.into_iter().next().unwrap();
     assert_eq!(
         draw.other_mode.texture_lut_mode(),
         crate::TextureLutMode::Disabled,

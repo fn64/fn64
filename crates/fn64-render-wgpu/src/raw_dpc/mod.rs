@@ -22,8 +22,7 @@ pub use texture_rectangle::{
 pub(crate) use triangle::{triangle_word_count, TriangleFlags};
 pub use triangle::{RawTriangle, TriangleDecodeError};
 pub use triangle_draw_data::{
-    bound_tile_index, neutral_vertex_to_raster_vertex, tmem_load_tile_size,
-    MissingTriangleDrawState, RetrievedTriangleDraw,
+    bound_tile_index, neutral_vertex_to_raster_vertex, tmem_load_tile_size, RetrievedTriangleDraw,
 };
 pub use triangle_vertices::{decode_triangle_vertices, TriangleVertex, TriangleVertices};
 
@@ -1688,16 +1687,10 @@ fn plan_fill(
     // because `fill_completed_writes` publishes every declared byte without
     // independently asking which pixels the raster touched.
     //
-    // A `FillRectangle` before any `SetOtherMode` keeps its loud refusal:
-    // there is no wire fact saying which content producer the guest asked
-    // for. Copy cycle is also refused because it has no guaranteed public
-    // result.
-    let Some(other_mode) = state.other_mode() else {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "FillRectangle requires staged OtherMode",
-        });
-    };
+    // A `FillRectangle` before any `SetOtherMode` runs under the register's
+    // power-on value (one-cycle; see `RdpState`'s `other_mode` doc). Copy
+    // cycle is refused because it has no guaranteed public result.
+    let other_mode = state.other_mode();
     match other_mode.cycle_type() {
         CycleType::Copy => {
             return Err(RawDpcDecodeError::InvalidCommand {
@@ -2115,9 +2108,6 @@ fn plan_texture_rectangle(
     fill_seeds: &mut Vec<FillSeedRead>,
     seeded_targets: &mut PacketTargetLedger,
 ) -> Result<(), RawDpcDecodeError> {
-    let Some(other_mode) = state.other_mode() else {
-        return Ok(());
-    };
     // Deliberately NOT gated on cycle type. The destination footprint this
     // planner declares is a function of the wire coordinates and the staged
     // `SetColorImage` only; the cycle type selects how the *content* is
@@ -2127,12 +2117,11 @@ fn plan_texture_rectangle(
     // one-cycle texrects this crate's own fixtures carry, and no measurement
     // in this repo establishes which mode WM2000's title-screen texrects use.
     //
-    // `other_mode` is still required to be staged, because
     // `texture_rectangle_vertices` reads `cycle_type` to decide copy-mode
-    // `dsdx`/`lrx`/`lry` mutation and fill/copy UL rounding -- a texrect
-    // before any `SetOtherMode` has no defined geometry, and the production
-    // adapter already refuses it by name (`TextureRectangleBeforeAnyOtherMode`).
-    let cycle_type = other_mode.cycle_type();
+    // `dsdx`/`lrx`/`lry` mutation and fill/copy UL rounding; before any
+    // `SetOtherMode` that is the power-on register's one-cycle, the same
+    // value the production adapter decodes the texrect's geometry against.
+    let cycle_type = state.other_mode().cycle_type();
     // No staged `SetColorImage` means this texrect has no destination image
     // to write into, so it declares no write access and the stream still
     // decodes. This is NOT a silent no-op: the command is still admitted and
@@ -2279,7 +2268,9 @@ pub mod raw_triangle_drop_stats {
 
     /// The named arms of `plan_raw_triangle`, in source order. Index 0
     /// (`depth_bit_set`) is retained at 0 for backward-compatible index layout
-    /// now that all eight opcodes `0x08..=0x0f` are executable.
+    /// now that all eight opcodes `0x08..=0x0f` are executable; index 1
+    /// (`no_other_mode`) likewise, now that the other-modes register always
+    /// holds a value (its power-on value before any `SetOtherMode`).
     pub const REASONS: [&str; 9] = [
         "depth_bit_set",
         "no_other_mode",
@@ -2448,14 +2439,7 @@ fn plan_raw_triangle(
         raw_triangle_drop_stats::bump(0);
         return Ok(());
     }
-    // A triangle before any `SetOtherMode` has no defined blend or cycle
-    // state and the production adapter already refuses it by name
-    // (`TriangleBeforeAnyOtherMode`); declaring a write for one here would
-    // declare a write for a command that never executes.
-    let Some(other_mode) = state.other_mode() else {
-        raw_triangle_drop_stats::bump(1);
-        return Ok(());
-    };
+    let other_mode = state.other_mode();
     // Fill cycle consults no combiner and no blender at all -- the RDP fills
     // with the fill colour through a path this executor does not implement
     // for triangles. Refused by declaring nothing rather than drawn as an

@@ -75,11 +75,11 @@ use crate::RawDpcDecodeError;
 use crate::{
     AlphaCompare, BlendColorInput, BlendModeState, Color4, ColorImage, ColorTargetExtent,
     ColorTargetFormat, ColorTargetKey, ColorTargetRegistry, CombineParams, CycleType, FillColor,
-    FillExecutionError, FillRectangle, HeadlessBackend, InitializedCandidateColorTarget,
-    MissingTriangleDrawState, OtherMode, PhysicalTmemError, PhysicalTmemPacketTransaction,
-    PhysicalTmemState, PrimColor, RdpState, ResolvedBlendCycle, RetrievedTriangleDraw, TargetError,
-    TmemLoadSourceIdentity, TmemTransferWord, TriangleDrawOutput, TrianglePipelineDeviceOutcome,
-    TrianglePipelineError, TrianglePipelineRenderer, TriangleRasterParams, TriangleTargetExtent,
+    FillExecutionError, FillRectangle, HeadlessBackend, InitializedCandidateColorTarget, OtherMode,
+    PhysicalTmemError, PhysicalTmemPacketTransaction, PhysicalTmemState, PrimColor, RdpState,
+    ResolvedBlendCycle, RetrievedTriangleDraw, TargetError, TmemLoadSourceIdentity,
+    TmemTransferWord, TriangleDrawOutput, TrianglePipelineDeviceOutcome, TrianglePipelineError,
+    TrianglePipelineRenderer, TriangleRasterParams, TriangleTargetExtent,
     UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_OK,
 };
 

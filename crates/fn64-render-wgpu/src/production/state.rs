@@ -22,10 +22,12 @@ use committed_vi::{CommittedVi, ScannedField, WgpuConcurrentViPresenter};
 /// the packet boundary independently.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RdpDrawState {
-    /// `SetOtherMode` current at this stream position.
-    pub(super) other_mode: Option<OtherMode>,
-    /// `SetCombine` current at this stream position.
-    pub(super) combine: Option<CombineParams>,
+    /// `SetOtherMode` current at this stream position, or the register's
+    /// power-on value if none has been issued (see `RdpState`).
+    pub(super) other_mode: OtherMode,
+    /// `SetCombine` current at this stream position, or the register's
+    /// power-on value if none has been issued (see `RdpState`).
+    pub(super) combine: CombineParams,
     /// `G_SETBLENDCOLOR` current at this stream position.
     pub(super) blend_color: Color4,
     /// `G_SETENVCOLOR` current at this stream position.
@@ -106,10 +108,10 @@ impl RdpDrawState {
     pub(super) fn apply(&mut self, state: &RdpStateCommand) {
         match state {
             RdpStateCommand::SetOtherMode { other_mode, .. } => {
-                self.other_mode = Some(OtherMode::from_wire(other_mode.high, other_mode.low));
+                self.other_mode = OtherMode::from_wire(other_mode.high, other_mode.low);
             }
             RdpStateCommand::SetCombine { combine, .. } => {
-                self.combine = Some(CombineParams::from_wire(combine.low, combine.high));
+                self.combine = CombineParams::from_wire(combine.low, combine.high);
             }
             RdpStateCommand::SetBlendColor { color, .. } => {
                 self.blend_color = Color4::from_wire(color.value);
@@ -585,10 +587,7 @@ impl ComputeRasterProbeBuilder {
         tmem: &S,
     ) -> Result<ComputeRasterProbePush, WgpuRawDpcExecutionError> {
         let scheduled = &collector.plan.raw_triangle_commands[index];
-        let draw = collector.plan.triangles[scheduled.triangle_index]
-            .draw
-            .as_ref()
-            .map_err(|missing| WgpuRawDpcExecutionError::MissingTriangleDrawState(*missing))?;
+        let draw = &collector.plan.triangles[scheduled.triangle_index].draw;
         let triangle = decode_scheduled_raw_triangle(collector, index)?;
         let program = match ComputeRasterProgramKey::try_admit(
             candidate.key(),
@@ -2174,8 +2173,7 @@ impl WgpuBackend {
     /// call at a time would re-clear the target between triangles and
     /// silently discard every draw but the last.
     ///
-    /// A pre-submit mapping error (a missing draw's `MissingTriangleDrawState`)
-    /// is surfaced before any fixture reaches the GPU. A batch submission or
+    /// A batch submission or
     /// shader-status error is only detected after submission -- `complete()`
     /// observes real GPU output -- but `self.triangle_draw_output` is still
     /// never touched until every stage (mapping, submission, readback,
@@ -2187,7 +2185,7 @@ impl WgpuBackend {
     /// submission, `last_triangle_draw()` untouched.
     pub(super) fn draw_admitted_triangles(
         &mut self,
-        triangles: Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+        triangles: Vec<RetrievedTriangleDraw>,
         pending_tmem: Option<Vec<TmemGpuProjection>>,
         project_gpu_tmem: bool,
     ) -> Result<(), WgpuRawDpcExecutionError> {
@@ -2319,7 +2317,7 @@ impl WgpuBackend {
     /// presentation geometry is inactive. Never touches guest RDRAM or blocks.
     fn enqueue_native_draws_for_texture_dump(
         pack: &crate::texture_pack::TexturePackControl,
-        triangles: &[Result<RetrievedTriangleDraw, MissingTriangleDrawState>],
+        triangles: &[RetrievedTriangleDraw],
         tmem: Option<&[TmemGpuProjection]>,
         fallback_physical: &crate::PhysicalTmemState,
     ) {
@@ -2329,9 +2327,6 @@ impl WgpuBackend {
         let fallback = tmem.is_none().then(|| project_committed_tmem(fallback_physical));
         let mut last_key: Option<(usize, crate::tmem::TileBindingParams)> = None;
         for (idx, draw) in triangles.iter().enumerate() {
-            let Ok(draw) = draw else {
-                continue;
-            };
             let uses_texture = draw.other_mode.cycle_type() == crate::CycleType::Copy
                 || draw.combine_params.references_texels_in_first_cycle();
             if !uses_texture || draw.tile_binding.bound == 0 {
@@ -2423,7 +2418,7 @@ impl WgpuBackend {
     /// Each projection is the physical TMEM snapshot at that draw's command position.
     /// With no extents, perform renderer-independent admission without constructing GPU resources.
     pub(super) fn collect_geometry_fixtures(
-        triangles: Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+        triangles: Vec<RetrievedTriangleDraw>,
         per_triangle: Option<Vec<TmemGpuProjection>>,
         extents: Option<(TriangleTargetExtent, TriangleTargetExtent)>,
     ) -> Result<Vec<crate::targets::TriangleFixture>, WgpuRawDpcExecutionError> {
@@ -2447,7 +2442,6 @@ impl WgpuBackend {
 
         let mut fixtures = Vec::with_capacity(triangles.len());
         for (triangle_index, draw) in triangles.into_iter().enumerate() {
-            let draw = draw.map_err(WgpuRawDpcExecutionError::MissingTriangleDrawState)?;
             let Some((guest, extent)) = extents else {
                 continue;
             };

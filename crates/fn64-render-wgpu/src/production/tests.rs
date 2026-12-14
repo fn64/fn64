@@ -812,7 +812,6 @@ fn assert_close_rgba8_channels(observed: [u8; 4], expected: [u8; 4], tolerance: 
 /// module doc) rather than a wire-decoded fixture -- this test only
 /// needs two draws with disjoint, independently-checkable pixel
 /// coverage, not a real command-stream decode.
-#[cfg(feature = "host-gpu-tests")]
 fn half_covering_triangle(left: f32, right: f32, shade: f32) -> RetrievedTriangleDraw {
     RetrievedTriangleDraw {
         vertices: [
@@ -1048,8 +1047,8 @@ fn fixture_raw_triangle_naming_tile(tile: u32) -> RdpTriangleCommand {
 fn fixture_raw_triangle_collector() -> PlanCollector {
     PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(OtherMode::from_wire(0, 0)),
-            combine: Some(CombineParams::from_wire(0, 0)),
+            other_mode: OtherMode::from_wire(0, 0),
+            combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -1706,8 +1705,8 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -1725,8 +1724,8 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
-                other_mode: None,
-                combine: None,
+                other_mode: crate::state::OtherMode::POWER_ON,
+                combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
                 env_color: Color4::from_wire(0),
                 prim_color: PrimColor::from_wire(0, 0),
@@ -1768,13 +1767,7 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
     view.plan
         .triangles
         .iter()
-        .filter(|planned| {
-            planned
-                .draw
-                .as_ref()
-                .map(|draw| draw.source == TriangleSource::TextureRectangle)
-                .unwrap_or(false)
-        })
+        .filter(|planned| planned.draw.source == TriangleSource::TextureRectangle)
         .count()
 }
 
@@ -2302,8 +2295,8 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
     let bound = session.finalize_and_submit(planned, capture).unwrap();
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2325,8 +2318,8 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
         submission: bound.submission(),
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
-                other_mode: None,
-                combine: None,
+                other_mode: crate::state::OtherMode::POWER_ON,
+                combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
                 env_color: Color4::from_wire(0),
                 prim_color: PrimColor::from_wire(0, 0),
@@ -2549,7 +2542,8 @@ fn sync_only_words() -> Vec<u32> {
 /// shape `NoCompletedLoads` still refuses.
 fn state_only_words() -> Vec<u32> {
     let mut words = Vec::new();
-    words.extend(set_other_mode(0, 0));
+    // Two-cycle, so the folded value differs from the power-on register.
+    words.extend(set_other_mode(1, 0));
     words.extend(set_combine(0, 0));
     words
 }
@@ -2568,8 +2562,8 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2587,8 +2581,8 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
-                other_mode: None,
-                combine: None,
+                other_mode: crate::state::OtherMode::POWER_ON,
+                combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
                 env_color: Color4::from_wire(0),
                 prim_color: PrimColor::from_wire(0, 0),
@@ -2639,8 +2633,8 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2658,8 +2652,8 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
-                other_mode: None,
-                combine: None,
+                other_mode: crate::state::OtherMode::POWER_ON,
+                combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
                 env_color: Color4::from_wire(0),
                 prim_color: PrimColor::from_wire(0, 0),
@@ -3131,7 +3125,7 @@ fn rsp_memory_with_imem(text: &[u8]) -> fn64_runtime::RspMemory {
 pub(crate) fn collect_test_triangle_draws<P>(
     coordinator: &fn64_render::RawDpcCoordinator<P>,
     bound: &BoundSubmittedRawDpc,
-) -> Result<Vec<RetrievedTriangleDraw>, MissingTriangleDrawState> {
+) -> Vec<RetrievedTriangleDraw> {
     struct TriangleExecutionView;
 
     impl fn64_render::RawDpcExecutionView<PlanCollector> for TriangleExecutionView {
@@ -3145,9 +3139,7 @@ pub(crate) fn collect_test_triangle_draws<P>(
     triangle_draws(plan)
 }
 
-fn triangle_draws(
-    collector: PlanCollector,
-) -> Result<Vec<RetrievedTriangleDraw>, MissingTriangleDrawState> {
+fn triangle_draws(collector: PlanCollector) -> Vec<RetrievedTriangleDraw> {
     collector
         .triangles
         .into_iter()

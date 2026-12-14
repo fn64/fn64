@@ -1340,8 +1340,8 @@ port of the raw RDP TextureRectangle/TextureRectangleFlip command decode
 setup. `production_adapter.rs`'s `push_decoded_raw_dpc` now admits
 `RawDpcCommandKind::TextureRectangle` into the sealed plan: it resolves
 `texture_rectangle_vertices` against the `OtherMode` current at the
-command's own stream position (a `TextureRectangleBeforeAnyOtherMode`
-rejection if none has been established yet), treats a degenerate/empty
+command's own stream position (the register's all-zero power-on value if
+no `SetOtherMode` has been issued yet), treats a degenerate/empty
 rectangle (`texture_rectangle_vertices` returning `None`, matching RT64's
 `FixedRect::isEmpty()` early return) as a valid 0-triangle hardware draw,
 and splits the six returned vertices into two three-vertex
@@ -1446,8 +1446,8 @@ call — one shared render pass, one clear, no reordering — so a rectangle's
 two triangles and any other triangles in the same `execute_raw_dpc` call all
 survive into one `last_triangle_draw()` output; submitting them separately
 would re-clear the target between draws and discard all but the last. A
-pre-submit mapping error (`MissingTriangleDrawState`) surfaces before any
-fixture reaches the GPU; a batch submission or shader-status error is only
+pre-submit mapping refusal (for example `BlendRequiresFramebuffer`) surfaces
+before any fixture reaches the GPU; a batch submission or shader-status error is only
 detected after real GPU submission (`complete()` observes real output), but
 `self.triangle_draw_output` is never touched until every stage succeeds, so
 a failure anywhere leaves the prior successful value in place, unchanged.
@@ -2267,9 +2267,10 @@ fragment-callable RT64 PRNG binding exists in this pipeline, and no
 frame-count concept exists anywhere in this crate to seed one honestly
 (`random.wgsl` stays an unwired `@compute`-only characterization shim,
 `random.rs`'s own module doc already says so). A `Threshold`-mode triangle
-missing a `blend_color` snapshot at its own stream position is a new named
-`MissingTriangleDrawState::NoBlendColor` error, matching the existing
-`NoOtherMode`/`NoCombine` hard-error convention exactly.
+before any `SetBlendColor` compares against the blend register's power-on
+zero; the `NoBlendColor`, `NoOtherMode` and `NoCombine` refusals this
+section once described were all removed for modelling an "unset" register
+state the RDP cannot be in.
 
 **WGSL wiring.** `alpha_compare_fragment_fn.wgsl`'s existing
 `alpha_compare_fragment_fn` callable (landed characterization-only, port
@@ -2496,16 +2497,15 @@ reverse, so the wgpu-crate type cannot be named directly).
 
 **Stream-position `OtherMode` tracking.** `production_adapter.rs` decodes
 each triangle against the `OtherMode` current AT ITS OWN STREAM POSITION,
-never a later or final value: a local `Option<OtherMode>` walked forward
-through the push loop, seeded from `decoded.base_state.other_mode()` (the
-durable RDP state a caller held before this decode) and updated on every
-in-plan `SetOtherMode`. A triangle walked with no `OtherMode` established at
-all — neither carried in from `base_state` nor set earlier in this plan —
-is a loud, typed `TriangleBeforeAnyOtherMode` rejection (new
-`PushDecodedRawDpcError` variant), never a silent `(0, 0)` default: this
-value feeds `texture_perspective()` directly into `decode_triangle_vertices`
-and changes decoded geometry, so a fabricated default would be a real
-correctness risk.
+never a later or final value: a local `OtherMode` walked forward through the
+push loop, seeded from `decoded.base_state.other_mode()` (the durable RDP
+state a caller held before this decode) and updated on every in-plan
+`SetOtherMode`. The other-modes and combiner registers are registers with a
+defined power-on value, all-zero wire words (`OtherMode::POWER_ON`,
+`CombineParams::POWER_ON`; citation on `RdpState` in `src/state.rs`), so a
+triangle before any `SetOtherMode` decodes against that value. An earlier
+revision rejected it as `TriangleBeforeAnyOtherMode`; that modelled an
+"unset" state the RDP cannot be in.
 
 **Variable-width slicer.** A new `triangle_command_raw_words`, keyed off
 `fn64_render::raw_rdp_command_width`, since triangle opcodes `0x08..=0x0f`
@@ -2515,9 +2515,9 @@ span 32..176 bytes depending on their shade/texture/depth coefficient flags
 **Sealed-plan composition.** `raw_dpc/triangle_draw_data.rs` defines the
 `NeutralTriangleVertex` to `RasterVertex` adapter and the per-draw
 `RetrievedTriangleDraw` snapshot. `PlanCollector` takes the snapshot at
-each triangle's position in the sealed plan. `MissingTriangleDrawState`
-names the triangle index and the missing register when the walk has neither
-an in-packet write nor a durable value for `OtherMode` or `CombineParams`.
+each triangle's position in the sealed plan. With neither an in-packet write
+nor a durable value, `OtherMode` and `CombineParams` snapshot their power-on
+values (the earlier `MissingTriangleDrawState` refusal is gone).
 
 **`targets/triangle_pipeline/submit.rs`** gains `TrianglePipelineRenderer::
 submit_admitted_triangle` — a thin function accepting real retrieved
@@ -2575,9 +2575,8 @@ every triangle's command-time position (`PlanCollector.current_blend_color`/
 `AlphaCompare::Threshold` as before — both alpha-compare's threshold gate
 and the new blend-cycle wiring's `BlendColorInput::Blend` selector read the
 same real register value; each consumer validates presence only when its
-own selector/mode requires it (alpha-compare's existing
-`MissingTriangleDrawState::NoBlendColor` panic path is unchanged and still
-fires under `Threshold` with no prior `SetBlendColor`). `G_SETFOGCOLOR` is
+own selector/mode requires it (a `Threshold` compare with no prior
+`SetBlendColor` reads the register's power-on zero). `G_SETFOGCOLOR` is
 threaded the same way as a new field (`current_fog_color`/`fog_color`),
 mirroring `env_color`/`prim_color`'s existing unconditional
 command-time-snapshot pattern exactly — no second register-tracking shape

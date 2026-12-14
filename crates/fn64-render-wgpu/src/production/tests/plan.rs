@@ -1462,9 +1462,9 @@ fn repeated_create_with_a_changed_extent_updates_pipeline_and_extent_together() 
 /// `draw_admitted_triangles` call leaves whatever prior successful
 /// output was already stored completely untouched -- never cleared,
 /// never partially overwritten. Calls `draw_admitted_triangles`
-/// directly with a deliberately failing second triangle so the
-/// failure is deterministic, rather than relying on a real pipeline
-/// error.
+/// directly with a deliberately failing second triangle (a blend cycle
+/// selecting `FramebufferAlpha`, refused while mapping) so the failure
+/// is deterministic, rather than relying on a real pipeline error.
 #[cfg(feature = "host-gpu-tests")]
 #[test]
 fn a_failed_triangle_draw_leaves_the_prior_successful_output_untouched() {
@@ -1494,7 +1494,7 @@ fn a_failed_triangle_draw_leaves_the_prior_successful_output_untouched() {
         prim_depth: None,
     };
     backend
-        .draw_admitted_triangles(vec![Ok(good_triangle)], None, true)
+        .draw_admitted_triangles(vec![good_triangle], None, true)
         .expect("a single valid triangle must draw successfully");
     let first_output_extent = backend
         .last_triangle_draw()
@@ -1502,13 +1502,19 @@ fn a_failed_triangle_draw_leaves_the_prior_successful_output_untouched() {
         .extent;
 
     let failing_triangles = vec![
-        Ok(good_triangle),
-        Err(MissingTriangleDrawState::NoOtherMode { triangle_index: 1 }),
+        good_triangle,
+        RetrievedTriangleDraw {
+            other_mode: OtherMode::from_wire(0, 1 << 18),
+            ..good_triangle
+        },
     ];
     let result = backend.draw_admitted_triangles(failing_triangles, None, true);
     assert!(
-        result.is_err(),
-        "a batch containing a MissingTriangleDrawState entry must fail, not silently skip it"
+        matches!(
+            result,
+            Err(WgpuRawDpcExecutionError::BlendRequiresFramebuffer { triangle_index: 1 })
+        ),
+        "a batch containing a refused entry must fail, not silently skip it; got {result:?}"
     );
 
     let output_after_failure = backend
@@ -1548,7 +1554,7 @@ fn two_ordinary_triangles_in_one_call_both_survive_into_one_output() {
     let left_triangle = half_covering_triangle(0.0, 4.0, 1.0);
     let right_triangle = half_covering_triangle(4.0, 8.0, 1.0);
     backend
-        .draw_admitted_triangles(vec![Ok(left_triangle), Ok(right_triangle)], None, true)
+        .draw_admitted_triangles(vec![left_triangle, right_triangle], None, true)
         .expect("two well-formed triangles in one call must draw successfully");
 
     let output = backend
@@ -1615,7 +1621,7 @@ fn an_invalid_draw_after_two_valid_triangles_preserves_the_prior_output() {
         prim_depth: None,
     };
     backend
-        .draw_admitted_triangles(vec![Ok(good_triangle)], None, true)
+        .draw_admitted_triangles(vec![good_triangle], None, true)
         .expect("a single valid triangle must draw successfully");
     let prior_color = backend
         .last_triangle_draw()
@@ -1624,15 +1630,21 @@ fn an_invalid_draw_after_two_valid_triangles_preserves_the_prior_output() {
         .clone();
 
     let batch_with_trailing_failure = vec![
-        Ok(half_covering_triangle(0.0, 4.0, 1.0)),
-        Ok(half_covering_triangle(4.0, 8.0, 1.0)),
-        Err(MissingTriangleDrawState::NoOtherMode { triangle_index: 2 }),
+        half_covering_triangle(0.0, 4.0, 1.0),
+        half_covering_triangle(4.0, 8.0, 1.0),
+        RetrievedTriangleDraw {
+            other_mode: OtherMode::from_wire(0, 1 << 18),
+            ..good_triangle
+        },
     ];
     let result = backend.draw_admitted_triangles(batch_with_trailing_failure, None, true);
     assert!(
-        result.is_err(),
-        "a batch whose last entry is a MissingTriangleDrawState must fail as a whole, even \
-         though the two preceding entries were individually valid"
+        matches!(
+            result,
+            Err(WgpuRawDpcExecutionError::BlendRequiresFramebuffer { triangle_index: 2 })
+        ),
+        "a batch whose last entry is refused must fail as a whole, even though the two \
+         preceding entries were individually valid; got {result:?}"
     );
 
     let output_after_failure = backend
@@ -2383,8 +2395,8 @@ fn plan_collector_snapshots_distinct_fog_colors_through_a_and_b_triangles() {
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(seed_other_mode),
-            combine: Some(seed_combine),
+            other_mode: seed_other_mode,
+            combine: seed_combine,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2408,8 +2420,8 @@ fn plan_collector_snapshots_distinct_fog_colors_through_a_and_b_triangles() {
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle_b));
 
     assert_eq!(collector.triangles.len(), 2);
-    let first = collector.triangles[0].draw.as_ref().unwrap();
-    let second = collector.triangles[1].draw.as_ref().unwrap();
+    let first = collector.triangles[0].draw;
+    let second = collector.triangles[1].draw;
     assert_eq!(first.fog_color, Color4::from_wire(0x7777_7777));
     assert_eq!(second.fog_color, Color4::from_wire(0x8888_8888));
     assert_ne!(
@@ -2481,8 +2493,8 @@ fn plan_collector_snapshots_scissor_per_triangle() {
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(seed_other_mode),
-            combine: Some(seed_combine),
+            other_mode: seed_other_mode,
+            combine: seed_combine,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2508,14 +2520,10 @@ fn plan_collector_snapshots_scissor_per_triangle() {
     assert_eq!(collector.triangles.len(), 2);
     let first = collector.triangles[0]
         .draw
-        .as_ref()
-        .unwrap()
         .scissor
         .expect("triangle A saw scissor A");
     let second = collector.triangles[1]
         .draw
-        .as_ref()
-        .unwrap()
         .scissor
         .expect("triangle B saw scissor B");
     assert_eq!(
@@ -2557,8 +2565,8 @@ fn plan_collector_carries_a_seeded_scissor_into_a_packet_that_sets_none() {
     let seeded = crate::targets::RdpScissorRect::from_wire_quarter_pixels(2, 40, 44, 48, 52);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(OtherMode::from_wire(0, 0)),
-            combine: Some(CombineParams::from_wire(0, 0)),
+            other_mode: OtherMode::from_wire(0, 0),
+            combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2572,10 +2580,7 @@ fn plan_collector_carries_a_seeded_scissor_into_a_packet_that_sets_none() {
     });
     let triangle = fixture_triangle(0.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
-    assert_eq!(
-        collector.triangles[0].draw.as_ref().unwrap().scissor,
-        Some(seeded)
-    );
+    assert_eq!(collector.triangles[0].draw.scissor, Some(seeded));
 }
 
 #[test]
@@ -2704,8 +2709,8 @@ fn plan_collector_binds_the_tile_a_raw_triangle_s_own_wire_word_names() {
 
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(OtherMode::from_wire(0, 0)),
-            combine: Some(CombineParams::from_wire(0, 0)),
+            other_mode: OtherMode::from_wire(0, 0),
+            combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2725,7 +2730,7 @@ fn plan_collector_binds_the_tile_a_raw_triangle_s_own_wire_word_names() {
     );
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draw = collector.triangles[0].draw.as_ref().unwrap();
+    let draw = collector.triangles[0].draw;
     assert_eq!(
         draw.tile_binding.tmem_word_address,
         u32::from(TILE_FIVE_TMEM),
@@ -2760,8 +2765,8 @@ fn plan_collector_binds_tile_zero_when_a_raw_triangle_s_wire_word_names_it() {
 
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(OtherMode::from_wire(0, 0)),
-            combine: Some(CombineParams::from_wire(0, 0)),
+            other_mode: OtherMode::from_wire(0, 0),
+            combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2782,7 +2787,7 @@ fn plan_collector_binds_tile_zero_when_a_raw_triangle_s_wire_word_names_it() {
     assert_eq!(triangle.raw_words[0], 0x0808_0000);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draw = collector.triangles[0].draw.as_ref().unwrap();
+    let draw = collector.triangles[0].draw;
     assert_eq!(
         draw.tile_binding.tmem_word_address,
         u32::from(TILE_ZERO_TMEM),
@@ -2839,7 +2844,7 @@ fn draw_admitted_triangles_rejects_a_blend_cycle_that_reads_the_framebuffer() {
         prim_depth: None,
     };
     let error = backend
-        .draw_admitted_triangles(vec![Ok(triangle)], None, true)
+        .draw_admitted_triangles(vec![triangle], None, true)
         .expect_err("a framebuffer-alpha-dependent blend cycle must be rejected before submission");
     assert!(
         matches!(
@@ -2916,7 +2921,7 @@ fn draw_admitted_triangles_admits_a_framebuffer_color_only_blend_cycle() {
         prim_depth: None,
     };
     backend
-        .draw_admitted_triangles(vec![Ok(triangle)], None, true)
+        .draw_admitted_triangles(vec![triangle], None, true)
         .expect("a color-only framebuffer blend cycle must be admitted, not rejected");
 }
 
@@ -2929,8 +2934,8 @@ fn plan_collector_snapshots_distinct_env_and_prim_colors_through_a_and_b_triangl
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(seed_other_mode),
-            combine: Some(seed_combine),
+            other_mode: seed_other_mode,
+            combine: seed_combine,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -2958,8 +2963,8 @@ fn plan_collector_snapshots_distinct_env_and_prim_colors_through_a_and_b_triangl
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle_b));
 
     assert_eq!(collector.triangles.len(), 2);
-    let first = collector.triangles[0].draw.as_ref().unwrap();
-    let second = collector.triangles[1].draw.as_ref().unwrap();
+    let first = collector.triangles[0].draw;
+    let second = collector.triangles[1].draw;
     assert_eq!(first.env_color, Color4::from_wire(0x1111_1111));
     assert_eq!(
         first.prim_color,
@@ -2995,8 +3000,8 @@ fn plan_collector_seeded_env_and_prim_color_resolve_a_triangle_with_no_in_plan_s
     let seed_prim_color = PrimColor::from_wire(15 | (7 << 8), 0x6666_6666);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(seed_other_mode),
-            combine: Some(seed_combine),
+            other_mode: seed_other_mode,
+            combine: seed_combine,
             blend_color: Color4::from_wire(0),
             env_color: seed_env_color,
             prim_color: seed_prim_color,
@@ -3011,25 +3016,20 @@ fn plan_collector_seeded_env_and_prim_color_resolve_a_triangle_with_no_in_plan_s
     let triangle = fixture_triangle(1.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
     assert_eq!(collector.triangles.len(), 1);
-    let retrieved = collector.triangles[0]
-        .draw
-        .as_ref()
-        .expect("a triangle with durably-seeded state must resolve, not reject");
+    let retrieved = collector.triangles[0].draw;
     assert_eq!(retrieved.env_color, seed_env_color);
     assert_eq!(retrieved.prim_color, seed_prim_color);
 }
 
-/// A triangle visited with no `SetOtherMode`/`SetCombine` anywhere --
-/// neither seeded nor in-plan -- must be a loud, named rejection, not
-/// a silent default. Proves an `RdpDrawState` seeded with `other_mode`
-/// and `combine` at `None` genuinely leaves `draw.other_mode`/`draw.combine`
-/// at `None` rather than defaulting them.
+/// A triangle visited with no `SetOtherMode`/`SetCombine` anywhere in
+/// the plan snapshots the seeded power-on registers (all-zero wire
+/// words), not a refusal.
 #[test]
-fn plan_collector_rejects_a_triangle_visited_with_no_state_established_at_all() {
+fn plan_collector_snapshots_power_on_registers_for_a_triangle_with_no_state_command() {
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -3044,14 +3044,9 @@ fn plan_collector_rejects_a_triangle_visited_with_no_state_established_at_all() 
     let triangle = fixture_triangle(0.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
     assert_eq!(collector.triangles.len(), 1);
-    assert!(
-        matches!(
-            collector.triangles[0].draw,
-            Err(MissingTriangleDrawState::NoOtherMode { triangle_index: 0 })
-        ),
-        "expected NoOtherMode at triangle_index 0, got {:?}",
-        collector.triangles[0].draw
-    );
+    let retrieved = collector.triangles[0].draw;
+    assert_eq!(retrieved.other_mode, OtherMode::from_wire(0, 0));
+    assert_eq!(retrieved.combine_params, CombineParams::from_wire(0, 0));
 }
 
 /// `PlanCollector::seeded` with a real durable value closes the
@@ -3067,8 +3062,8 @@ fn plan_collector_seeded_resolves_a_triangle_with_no_in_plan_state_of_its_own() 
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(seed_other_mode),
-            combine: Some(seed_combine),
+            other_mode: seed_other_mode,
+            combine: seed_combine,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -3083,10 +3078,7 @@ fn plan_collector_seeded_resolves_a_triangle_with_no_in_plan_state_of_its_own() 
     let triangle = fixture_triangle(1.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
     assert_eq!(collector.triangles.len(), 1);
-    let retrieved = collector.triangles[0]
-        .draw
-        .as_ref()
-        .expect("a triangle with durably-seeded state must resolve, not reject");
+    let retrieved = collector.triangles[0].draw;
     assert_eq!(retrieved.vertices, triangle.vertices);
     assert_eq!(retrieved.other_mode, seed_other_mode);
     assert_eq!(retrieved.combine_params, seed_combine);
@@ -3102,8 +3094,8 @@ fn plan_collector_snapshots_each_triangle_at_its_own_stream_position_not_the_fin
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(seed_other_mode),
-            combine: Some(seed_combine),
+            other_mode: seed_other_mode,
+            combine: seed_combine,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -3126,14 +3118,8 @@ fn plan_collector_snapshots_each_triangle_at_its_own_stream_position_not_the_fin
     collector.command(RawDpcSemanticCommandRef::Triangle(&second_triangle));
 
     assert_eq!(collector.triangles.len(), 2);
-    let first_retrieved = collector.triangles[0]
-        .draw
-        .as_ref()
-        .expect("first triangle resolves against the seeded value");
-    let second_retrieved = collector.triangles[1]
-        .draw
-        .as_ref()
-        .expect("second triangle resolves against the post-SetCombine value");
+    let first_retrieved = collector.triangles[0].draw;
+    let second_retrieved = collector.triangles[1].draw;
     assert_eq!(
         first_retrieved.combine_params, seed_combine,
         "the first triangle must NOT be retroactively affected by a SetCombine that comes \
@@ -3154,8 +3140,8 @@ fn plan_collector_lets_an_in_plan_set_other_mode_override_the_seed() {
     let seed_other_mode = OtherMode::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(seed_other_mode),
-            combine: Some(CombineParams::from_wire(0, 0)),
+            other_mode: seed_other_mode,
+            combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -3174,7 +3160,7 @@ fn plan_collector_lets_an_in_plan_set_other_mode_override_the_seed() {
     let triangle = fixture_triangle(0.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let retrieved = collector.triangles[0].draw.as_ref().unwrap();
+    let retrieved = collector.triangles[0].draw;
     assert_ne!(
         retrieved.other_mode, seed_other_mode,
         "an in-plan SetOtherMode must override the seed, not be shadowed by it"
@@ -3190,8 +3176,8 @@ fn plan_collector_lets_an_in_plan_set_other_mode_override_the_seed() {
 fn plan_collector_walks_a_triangle_only_plan_without_panicking() {
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: Some(OtherMode::from_wire(0, 0)),
-            combine: Some(CombineParams::from_wire(0, 0)),
+            other_mode: OtherMode::from_wire(0, 0),
+            combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),

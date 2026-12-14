@@ -1169,6 +1169,23 @@ fn ci4_samples_quadricated_tlut_at_palette_bank_address() {
 
 
 #[test]
+fn tlut_disabled_ci16_samples_its_two_bytes_as_iaia() {
+    // Expected bytes are the texel's own two bytes in RT64 `sampleTMEMI16`
+    // / paraLLEl-RDP `.xyxy` order, placed by hand.
+    let mut storage = Tmem::default();
+    let tile = Tile {
+        fmt: G_IM_FMT_CI,
+        siz: G_IM_SIZ_16B,
+        line: 1,
+        ..Default::default()
+    };
+    storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x12f0);
+    let texture = TmemTexture::new(std::rc::Rc::new(storage), tile, 0);
+    assert_eq!(texture.sample(0, 0), [0x12, 0xf0, 0x12, 0xf0]);
+}
+
+
+#[test]
 fn tlut_mode_palettizes_eight_bit_texels_regardless_of_tile_format() {
     // EN_TLUT is a pipeline mode, not a tile-format property: WM2000's
     // title scene draws its full-screen CI8 logo image through a render

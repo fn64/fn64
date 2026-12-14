@@ -1337,9 +1337,9 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         fabric.write_mmio(VI_V_START_REG, (0x25 << 16) | 0x205).unwrap();
         assert_eq!(fabric.vi_output_height(), Some(240));
 
-        // An ODD half-line interval must truncate, not round up. Every real
-        // window is an even number of half-lines (`ViActiveWindow` asserts
-        // that), but the arithmetic here must still be the plain halving --
+        // An ODD half-line interval must truncate, not round up: the
+        // unpaired final half-line yields no output line (`ViActiveWindow`
+        // floors it, matching paraLLEl-RDP's `(v_end - v_start) >> 1`).
         // `(end - start + 1) / 2` agrees on every even interval and would
         // otherwise be an invisible substitution.
         fabric.write_mmio(VI_V_START_REG, (0x25 << 16) | 0x204).unwrap();

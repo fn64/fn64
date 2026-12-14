@@ -222,6 +222,10 @@ impl OtherMode {
         Self { high, low }
     }
 
+    /// The other-modes register's power-on content: both wire words zero.
+    /// See `RdpState`'s `other_mode`/`combine` field doc for the citation.
+    pub const POWER_ON: Self = Self::from_wire(0, 0);
+
     pub const fn high(self) -> u32 {
         self.high
     }
@@ -818,9 +822,28 @@ impl SetKeyGbState {
 
 /// Durable renderer state is immutable to the decoder. A caller can publish a
 /// staged result only at a later owner-controlled commit boundary.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RdpState {
-    other_mode: Option<OtherMode>,
+    /// The other-modes and combiner registers are **not** `Option`, for the
+    /// same reason as the constant-color registers below: they are
+    /// registers with a defined power-on value, all-zero wire words
+    /// ([`OtherMode::POWER_ON`], [`CombineParams::POWER_ON`]).
+    ///
+    /// paraLLEl-RDP (MIT) value-initializes the whole register image --
+    /// `parallel-rdp/rdp_device.hpp:237-238` declares
+    /// `StaticRasterizationState static_state = {};` and
+    /// `DepthBlendState depth_blend = {};`, which together hold the
+    /// combiner and other-modes state -- and `op_set_combine`
+    /// (`rdp_device.cpp:661`) and `op_set_other_modes` (`:474`) only
+    /// overwrite it. A DP stream may legally draw before either command
+    /// has been issued; it draws against zero.
+    ///
+    /// Divergence: `fn64-render-reference`'s GBI-side
+    /// `CombinerMode::default()` (`src/gbi/types.rs:352-356`) is a
+    /// TEXEL0*SHADE modulate program kept for its original untextured
+    /// fixture behavior, not a hardware power-on claim, and it is not the
+    /// value modelled here.
+    other_mode: OtherMode,
     color_image: Option<ColorImage>,
     z_image: Option<ZImage>,
     fill_color: Option<FillColor>,
@@ -856,7 +879,8 @@ pub struct RdpState {
     key_r: Option<SetKeyRState>,
     key_gb: Option<SetKeyGbState>,
     prim_depth: Option<PrimDepth>,
-    combine: Option<CombineParams>,
+    /// Power-on value is [`CombineParams::POWER_ON`]; see `other_mode`.
+    combine: CombineParams,
     /// `G_SETSCISSOR`'s latched clip rect, in the quarter-pixel wire units
     /// the scissor command latches. The public libultra macro
     /// `gDPSetScissor` (`ultra64/gbi.h:4794-4837`) shows the wire
@@ -903,6 +927,30 @@ pub struct RdpState {
     /// reads are emitted only once for genuinely non-resident targets. Never
     /// holds two overlapping keys, matching the registry it mirrors.
     known_resident_targets: Vec<crate::targets::ColorTargetKey>,
+}
+
+impl Default for RdpState {
+    fn default() -> Self {
+        Self {
+            other_mode: OtherMode::POWER_ON,
+            color_image: None,
+            z_image: None,
+            fill_color: None,
+            env_color: Color4::default(),
+            prim_color: PrimColor::default(),
+            blend_color: Color4::default(),
+            fog_color: Color4::default(),
+            convert: None,
+            key_r: None,
+            key_gb: None,
+            prim_depth: None,
+            combine: CombineParams::POWER_ON,
+            scissor: None,
+            tmem: TmemState::default(),
+            color_target_height: None,
+            known_resident_targets: Vec::new(),
+        }
+    }
 }
 
 impl RdpState {
@@ -955,7 +1003,7 @@ impl RdpState {
         self.known_resident_targets.contains(key)
     }
 
-    pub const fn other_mode(&self) -> Option<OtherMode> {
+    pub const fn other_mode(&self) -> OtherMode {
         self.other_mode
     }
 
@@ -1010,7 +1058,7 @@ impl RdpState {
         self.prim_depth
     }
 
-    pub const fn combine(&self) -> Option<CombineParams> {
+    pub const fn combine(&self) -> CombineParams {
         self.combine
     }
 
@@ -1052,7 +1100,7 @@ impl RdpState {
 
     pub(crate) fn apply(&mut self, delta: &RdpStateDelta) {
         if let Some(value) = delta.other_mode {
-            self.other_mode = Some(value);
+            self.other_mode = value;
         }
         if let Some(value) = delta.color_image {
             self.color_image = Some(value);
@@ -1088,7 +1136,7 @@ impl RdpState {
             self.prim_depth = Some(value);
         }
         if let Some(value) = delta.combine {
-            self.combine = Some(value);
+            self.combine = value;
         }
         if let Some(value) = delta.scissor {
             self.scissor = Some(value);
@@ -1226,7 +1274,7 @@ pub struct StagedRdpState {
 
 #[cfg(test)]
 impl StagedRdpState {
-    pub const fn other_mode(&self) -> Option<OtherMode> {
+    pub const fn other_mode(&self) -> OtherMode {
         self.state.other_mode()
     }
 
@@ -1262,7 +1310,7 @@ impl StagedRdpState {
         self.state.prim_depth()
     }
 
-    pub const fn combine(&self) -> Option<CombineParams> {
+    pub const fn combine(&self) -> CombineParams {
         self.state.combine()
     }
 

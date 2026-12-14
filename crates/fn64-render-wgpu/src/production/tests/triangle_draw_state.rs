@@ -98,7 +98,7 @@ fn a_triangle_snapshots_the_state_current_at_its_own_stream_position_not_a_later
     collector.command(RawDpcSemanticCommandRef::State(&combine_b));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle_b));
 
-    let draws = triangle_draws(collector).expect("both triangles have state");
+    let draws = triangle_draws(collector);
     assert_eq!(draws.len(), 2);
     assert_eq!(draws[0].vertices, triangle_a.vertices);
     assert_eq!(draws[0].other_mode, OtherMode::from_wire(0, 0));
@@ -113,46 +113,40 @@ fn a_triangle_snapshots_the_state_current_at_its_own_stream_position_not_a_later
     );
 }
 
+/// A triangle before any `SetOtherMode` or `SetCombine` snapshots both
+/// registers' power-on value, all-zero wire words -- not a refusal. The
+/// expected values are spelled as wire literals rather than through
+/// `POWER_ON`, so a change to the constant cannot also move the oracle.
 #[test]
-fn a_triangle_before_any_state_is_a_loud_named_error_naming_that_triangles_index() {
+fn a_triangle_before_any_state_snapshots_the_power_on_registers() {
     let mut collector = PlanCollector::seeded(RawDpcCarryIn::default());
     let triangle = triangle_command([vertex(1.0), vertex(2.0), vertex(3.0)]);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
-    let error = triangle_draws(collector).unwrap_err();
-    assert_eq!(
-        error,
-        MissingTriangleDrawState::NoOtherMode { triangle_index: 0 }
-    );
+    let draws = triangle_draws(collector);
+    assert_eq!(draws.len(), 1);
+    assert_eq!(draws[0].other_mode, OtherMode::from_wire(0, 0));
+    assert_eq!(draws[0].combine_params, CombineParams::from_wire(0, 0));
 }
 
+/// The companion: an in-plan `SetCombine` after a power-on triangle must
+/// reach the next triangle's snapshot, or the assertion above could hold
+/// against a field hardcoded to zero.
 #[test]
-fn a_triangle_with_other_mode_but_no_combine_is_a_loud_named_error() {
+fn a_triangle_with_other_mode_but_no_combine_snapshots_the_power_on_combine() {
     let mut collector = PlanCollector::seeded(RawDpcCarryIn::default());
-    let other_mode = other_mode_command(0, 0, 0);
-    let triangle = triangle_command([vertex(1.0), vertex(2.0), vertex(3.0)]);
+    let other_mode = other_mode_command(0, 0x00c0_0000, 0);
+    let first = triangle_command([vertex(1.0), vertex(2.0), vertex(3.0)]);
+    let combine = combine_command(2, 1, 2);
+    let second = triangle_command([vertex(10.0), vertex(11.0), vertex(12.0)]);
     collector.command(RawDpcSemanticCommandRef::State(&other_mode));
-    collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
-    let error = triangle_draws(collector).unwrap_err();
-    assert_eq!(
-        error,
-        MissingTriangleDrawState::NoCombine { triangle_index: 0 }
-    );
-}
-
-#[test]
-fn missing_state_display_names_the_command_and_the_triangle_index() {
-    assert_eq!(
-        MissingTriangleDrawState::NoOtherMode { triangle_index: 2 }.to_string(),
-        "triangle #2 (plan order) was visited before this plan's own first SetOtherMode \
-         command; a triangle draw cannot retrieve real state that was never admitted at \
-         its own stream position"
-    );
-    assert_eq!(
-        MissingTriangleDrawState::NoCombine { triangle_index: 0 }.to_string(),
-        "triangle #0 (plan order) was visited before this plan's own first SetCombine \
-         command; a triangle draw cannot retrieve real state that was never admitted at \
-         its own stream position"
-    );
+    collector.command(RawDpcSemanticCommandRef::Triangle(&first));
+    collector.command(RawDpcSemanticCommandRef::State(&combine));
+    collector.command(RawDpcSemanticCommandRef::Triangle(&second));
+    let draws = triangle_draws(collector);
+    assert_eq!(draws.len(), 2);
+    assert_eq!(draws[0].other_mode, OtherMode::from_wire(0x00c0_0000, 0));
+    assert_eq!(draws[0].combine_params, CombineParams::from_wire(0, 0));
+    assert_eq!(draws[1].combine_params, CombineParams::from_wire(1, 2));
 }
 
 fn blend_color_command(index: u32, value: u32) -> RdpStateCommand {
@@ -184,7 +178,7 @@ fn a_threshold_triangle_snapshots_blend_color_at_its_own_stream_position() {
     collector.command(RawDpcSemanticCommandRef::State(&blend_color));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draws = triangle_draws(collector).expect("threshold triangle has blend_color");
+    let draws = triangle_draws(collector);
     assert_eq!(draws[0].blend_color, Color4::from_wire(0x1122_3344));
 }
 
@@ -199,7 +193,7 @@ fn a_none_mode_triangle_never_requires_blend_color() {
     collector.command(RawDpcSemanticCommandRef::State(&combine));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draws = triangle_draws(collector).expect("None-mode triangle needs no blend_color at all");
+    let draws = triangle_draws(collector);
     assert_eq!(draws[0].blend_color, Color4::from_wire(0));
 }
 
@@ -225,8 +219,7 @@ fn a_threshold_triangle_before_any_blend_color_reads_the_power_on_zero() {
     collector.command(RawDpcSemanticCommandRef::State(&combine));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draws = triangle_draws(collector)
-        .expect("a Threshold triangle with no SetBlendColor is admissible");
+    let draws = triangle_draws(collector);
     // Derived by hand: an RDP color register powers up holding four
     // zero bytes, so the packed wire word is 0x0000_0000.
     assert_eq!(draws[0].blend_color, Color4::from_wire(0));
@@ -248,7 +241,7 @@ fn a_threshold_triangle_after_a_blend_color_carries_that_written_value() {
     collector.command(RawDpcSemanticCommandRef::State(&written));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draws = triangle_draws(collector).expect("written blend color is admissible");
+    let draws = triangle_draws(collector);
     assert_eq!(draws[0].blend_color, Color4::from_wire(0x1122_3344));
     assert_ne!(
         draws[0].blend_color,
@@ -280,7 +273,7 @@ fn a_and_b_triangles_snapshot_distinct_blend_colors_not_a_collapsed_final_value(
     collector.command(RawDpcSemanticCommandRef::State(&blend_color_y));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle_b));
 
-    let draws = triangle_draws(collector).expect("both triangles have blend_color");
+    let draws = triangle_draws(collector);
     assert_eq!(draws[0].blend_color, Color4::from_wire(0x0000_00AA));
     assert_eq!(draws[1].blend_color, Color4::from_wire(0x0000_00BB));
     assert_ne!(
@@ -385,7 +378,7 @@ fn a_raw_triangle_binds_the_tile_its_own_wire_word_names() {
     }
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draws = triangle_draws(collector).expect("the triangle is admitted");
+    let draws = triangle_draws(collector);
     let draw = draws.into_iter().next().expect("one triangle was staged");
     assert_eq!(
         draw.tile_binding.tmem_word_address, 256,
@@ -410,7 +403,7 @@ fn an_alpha_compare_wire_two_triangle_is_retrieved_as_no_compare() {
     collector.command(RawDpcSemanticCommandRef::State(&combine));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draws = triangle_draws(collector).expect("wire encoding 2 is admitted, not refused");
+    let draws = triangle_draws(collector);
     let draw = draws.into_iter().next().expect("one triangle was staged");
     assert_eq!(draw.other_mode.alpha_compare(), AlphaCompare::None);
     // Distinguishing check: wire 3 still panics, so the retrieval above
@@ -483,7 +476,7 @@ fn a_and_b_triangles_snapshot_distinct_env_and_prim_colors_not_a_collapsed_final
     collector.command(RawDpcSemanticCommandRef::State(&prim_b));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle_b));
 
-    let draws = triangle_draws(collector).expect("both triangles have state");
+    let draws = triangle_draws(collector);
     assert_eq!(draws.len(), 2);
     assert_eq!(draws[0].env_color, Color4::from_wire(0x1111_1111));
     assert_eq!(
@@ -520,7 +513,7 @@ fn a_triangle_before_any_env_or_prim_color_reads_power_on_zero() {
     collector.command(RawDpcSemanticCommandRef::State(&combine));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
 
-    let draws = triangle_draws(collector).expect("no env/prim color needed to resolve");
+    let draws = triangle_draws(collector);
     assert_eq!(draws[0].env_color, Color4::from_wire(0));
     assert_eq!(draws[0].prim_color, PrimColor::from_wire(0, 0));
 }

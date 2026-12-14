@@ -120,69 +120,11 @@ impl core::fmt::Display for UnadmittedRawDpcCommand {
 
 impl std::error::Error for UnadmittedRawDpcCommand {}
 
-/// A `RawTriangle` command was walked with no `OtherMode` established yet
-/// either by an earlier command in this same plan's own command order, or
-/// by durable state carried in from before this capture
-/// (`decoded.base_state`, itself set from `WgpuBackend`'s own durable
-/// `rdp_state` -- see `production_adapter.rs`'s `current_other_mode` doc).
-/// `current_other_mode`'s `texture_perspective()` bit feeds
-/// `decode_triangle_vertices` directly (RT64:
-/// `state->rdp->otherMode.textPersp()`) and changes decoded triangle
-/// geometry, so there is no safe silent default here (AGENTS.md "loud
-/// traps, no silent shrugs") -- unlike `StateIdentityTracker`'s `before`
-/// fields, which stay `None` for a plan's first occurrence of a state
-/// command and never feed a decode computation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TriangleBeforeAnyOtherMode {
-    pub command_index: u32,
-    pub location: crate::RawDpcCommandLocation,
-}
-
-impl core::fmt::Display for TriangleBeforeAnyOtherMode {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            formatter,
-            "raw-DPC triangle command #{} at {} has no SetOtherMode established yet -- neither \
-             earlier in this plan nor carried in from durable state before this capture; \
-             texture_perspective() cannot be decoded from an unstated OtherMode",
-            self.command_index, self.location
-        )
-    }
-}
-
-impl std::error::Error for TriangleBeforeAnyOtherMode {}
-
-/// A `TextureRectangle`/`TextureRectangleFlip` command was walked with no
-/// `OtherMode` established yet, either by an earlier command in this same
-/// plan's own command order or by durable state carried in from before this
-/// capture (mirrors [`TriangleBeforeAnyOtherMode`]'s rationale exactly:
-/// `texture_rectangle_vertices`'s `cycle_type` parameter feeds its copy/fill
-/// rounding branches directly and changes decoded rectangle geometry, so
-/// there is no safe silent default here either).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TextureRectangleBeforeAnyOtherMode {
-    pub command_index: u32,
-    pub location: crate::RawDpcCommandLocation,
-}
-
-impl core::fmt::Display for TextureRectangleBeforeAnyOtherMode {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            formatter,
-            "raw-DPC texture-rectangle command #{} at {} has no SetOtherMode established yet -- \
-             neither earlier in this plan nor carried in from durable state before this capture; \
-             cycle_type cannot be decoded from an unstated OtherMode",
-            self.command_index, self.location
-        )
-    }
-}
-
-impl std::error::Error for TextureRectangleBeforeAnyOtherMode {}
-
-/// [`push_decoded_raw_dpc`]'s complete rejection set: either an unadmitted
-/// command kind, an admitted `RawTriangle` that arrived before this plan's
-/// first `SetOtherMode`, or an admitted `TextureRectangle` that arrived before
-/// this plan's first `SetOtherMode`.
+/// [`push_decoded_raw_dpc`]'s complete rejection set.
+///
+/// A `RawTriangle` or `TextureRectangle` that arrives before any
+/// `SetOtherMode` is not a rejection: it decodes against the other-modes
+/// register's power-on value (see `RdpState`'s `other_mode` doc).
 ///
 /// Empty or reversed `TextureRectangle` commands (`texture_rectangle_vertices`
 /// returning `None`, matching RT64's `FixedRect::isEmpty()` early return and
@@ -191,8 +133,6 @@ impl std::error::Error for TextureRectangleBeforeAnyOtherMode {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushDecodedRawDpcError {
     Unadmitted(UnadmittedRawDpcCommand),
-    TriangleBeforeAnyOtherMode(TriangleBeforeAnyOtherMode),
-    TextureRectangleBeforeAnyOtherMode(TextureRectangleBeforeAnyOtherMode),
     /// An admitted `FillRectangle`'s recorded access span could not be
     /// bound back to the plan's own ordered access list -- the decoder and
     /// the resource plan disagree about what this fill writes.
@@ -225,10 +165,6 @@ impl core::fmt::Display for PushDecodedRawDpcError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Unadmitted(error) => core::fmt::Display::fmt(error, formatter),
-            Self::TriangleBeforeAnyOtherMode(error) => core::fmt::Display::fmt(error, formatter),
-            Self::TextureRectangleBeforeAnyOtherMode(error) => {
-                core::fmt::Display::fmt(error, formatter)
-            }
             Self::FillAccessSpan(error) => core::fmt::Display::fmt(error, formatter),
             Self::TmemLoadBinding(error) => {
                 write!(formatter, "TMEM load could not be bound: ")?;
@@ -243,18 +179,6 @@ impl std::error::Error for PushDecodedRawDpcError {}
 impl From<UnadmittedRawDpcCommand> for PushDecodedRawDpcError {
     fn from(error: UnadmittedRawDpcCommand) -> Self {
         Self::Unadmitted(error)
-    }
-}
-
-impl From<TriangleBeforeAnyOtherMode> for PushDecodedRawDpcError {
-    fn from(error: TriangleBeforeAnyOtherMode) -> Self {
-        Self::TriangleBeforeAnyOtherMode(error)
-    }
-}
-
-impl From<TextureRectangleBeforeAnyOtherMode> for PushDecodedRawDpcError {
-    fn from(error: TextureRectangleBeforeAnyOtherMode) -> Self {
-        Self::TextureRectangleBeforeAnyOtherMode(error)
     }
 }
 
@@ -733,21 +657,15 @@ fn push_decoded_body<D: DecodedPlanningView>(
     // `WgpuBackend` (`production.rs`) already threads across submissions
     // via `rdp_state`/`rdp_state.apply`, read here rather than duplicated.
     //
-    // Still `None` only when this plan's OWN first submission has never had
-    // a `SetOtherMode` at all (a fresh renderer with no prior state) --
-    // deliberately NOT defaulted to wire `(0, 0)` in that case (AGENTS.md
-    // "loud traps, no silent shrugs"): this value feeds
-    // `texture_perspective()` directly into `decode_triangle_vertices`,
-    // changing decoded triangle geometry, so a silent default would be a
-    // real correctness risk, not mere bookkeeping the way
-    // `StateIdentityTracker`'s `before` fields are (they stay `None` for a
-    // plan's first occurrence and never feed a decode computation).
+    // A fresh renderer with no prior `SetOtherMode` carries in the
+    // register's power-on value (`OtherMode::POWER_ON`, cited on
+    // `RdpState`), never an "unset" state the RDP cannot be in.
     // Updated again inside the `SetOtherMode` arm below on every in-plan
     // occurrence, so a triangle at stream position N always sees the most
     // recent `SetOtherMode` at position < N -- either carried in from
     // `base_state` or set later in this same plan -- never a later one and
     // never this plan's final value.
-    let mut current_other_mode: Option<OtherMode> = decoded.base_state().other_mode();
+    let mut current_other_mode: OtherMode = decoded.base_state().other_mode();
 
     // The staged `SetColorImage`/`SetFillColor` *values* (not merely their
     // `RdpStateIdentity`s, which `tracker` already carries) current at the
@@ -878,7 +796,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 let after = RdpStateIdentity::of_other_mode(neutral);
                 let before = tracker.other_mode;
                 tracker.other_mode = Some(after);
-                current_other_mode = Some(value);
+                current_other_mode = value;
                 writer.push_state(RdpStateCommand::SetOtherMode {
                     location,
                     raw_words: raw_words.into_boxed_slice(),
@@ -1013,14 +931,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 });
             }
             RawDpcCommandKind::RawTriangle(triangle) => {
-                let Some(other_mode) = current_other_mode else {
-                    return Err(TriangleBeforeAnyOtherMode {
-                        command_index,
-                        location: old_location,
-                    }
-                    .into());
-                };
-                let decoded = decode_triangle_vertices(&triangle, other_mode.texture_perspective());
+                let decoded =
+                    decode_triangle_vertices(&triangle, current_other_mode.texture_perspective());
                 let vertices =
                     core::array::from_fn(|index| neutral_triangle_vertex(decoded.vertex(index)));
                 // **An executable raw triangle now declares a per-scanline write
@@ -1079,13 +991,6 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 });
             }
             RawDpcCommandKind::TextureRectangle(rectangle) => {
-                let Some(other_mode) = current_other_mode else {
-                    return Err(TextureRectangleBeforeAnyOtherMode {
-                        command_index,
-                        location: old_location,
-                    }
-                    .into());
-                };
                 let texrect_accesses = match resource_plan
                     .bind_span_footprint(command_index)
                     .map_err(PushDecodedRawDpcError::FillAccessSpan)?
@@ -1094,7 +999,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     Some(crate::PrimitiveClip::Empty) => Some(&[][..]),
                     None => None,
                 };
-                let Some(vertices) = texture_rectangle_vertices(rectangle, other_mode.cycle_type())
+                let Some(vertices) =
+                    texture_rectangle_vertices(rectangle, current_other_mode.cycle_type())
                 else {
                     // Valid 0-pixel hardware draw (RT64 `FixedRect::isEmpty()`
                     // early return / `fn64-render-reference/src/raster/draw.rs:460`).
@@ -1265,8 +1171,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 };
                 let neutral_image = neutral_color_image(color_image, layout);
                 let neutral_fill = current_fill_color.map(neutral_fill_color);
-                if current_other_mode
-                    .is_some_and(|mode| mode.cycle_type() == crate::CycleType::Fill)
+                if current_other_mode.cycle_type() == crate::CycleType::Fill
                     && neutral_fill.is_none()
                 {
                     return Err(UnadmittedRawDpcCommand {
@@ -3479,36 +3384,51 @@ mod tests {
         words
     }
 
-    fn push_and_expect_error(words: Vec<u32>, source_range: (u32, u32)) -> PushDecodedRawDpcError {
-        let (decoded, capture, journal) = decode_admitted_capture(words, source_range);
-        let layout = capture.memory_layout();
-        let submission_start = capture.submission().start();
-        let capture_words = capture.submission().command_words();
-        let (session, authority) = new_raw_dpc_roles().unwrap();
-        let request = session.plan_request(capture);
-        let mut writer = authority.begin_plan(request);
-        let outcome = push_decoded_raw_dpc(
-            &mut writer,
-            &decoded,
-            &capture_words,
-            layout,
-            submission_start,
-        );
-        let _ = (session, journal);
-        outcome.expect_err("expected push_decoded_raw_dpc to reject this fixture")
+    /// A raw triangle before any `SetOtherMode` -- in this plan or carried
+    /// in -- decodes against the other-modes register's power-on value:
+    /// texture perspective off (`OtherMode::from_wire(0, 0)`), not a
+    /// rejection.
+    /// A textured (`0x0a`) raw triangle with nonzero S/T/W, so its decoded
+    /// texcoords depend on `texture_perspective()`.
+    fn textured_triangle_words() -> Vec<u32> {
+        let mut words = triangle_base_edge_words(3, 2, 0x1234);
+        words[0] = (words[0] & 0x00ff_ffff) | (0x0a << 24);
+        let mut words = words.to_vec();
+        words.extend(crate::wire_words::coefficient_halves(
+            [0x0040_0000, 0x0020_0000, 0x0001_0000, 0],
+            [0; 4],
+            [0; 4],
+            [0; 4],
+        ));
+        words
     }
 
     #[test]
-    fn raw_triangle_before_any_set_other_mode_is_rejected_loudly_not_defaulted() {
-        // No SetOtherMode anywhere in this fixture: the triangle at index 0
-        // must be rejected, not silently decoded against a fabricated
-        // OtherMode(0, 0).
-        let words = triangle_base_edge_words(3, 2, 0x1234).to_vec();
-        let error = push_and_expect_error(words, (0x214, 0x224));
-        let PushDecodedRawDpcError::TriangleBeforeAnyOtherMode(rejection) = error else {
-            panic!("expected TriangleBeforeAnyOtherMode, got {error:?}");
+    fn raw_triangle_before_any_set_other_mode_decodes_against_the_power_on_other_mode() {
+        let words = textured_triangle_words();
+        let (decoded, capture, journal) = decode_admitted_capture(words, (0x214, 0x224));
+        let RawDpcCommandKind::RawTriangle(source_triangle) = decoded.commands()[0].kind() else {
+            panic!("expected RawTriangle as the only command");
         };
-        assert_eq!(rejection.command_index, 0);
+        let plan = push_and_visit(&decoded, capture, journal);
+        assert_eq!(plan.triangles.len(), 1, "one admitted triangle");
+
+        let power_on = crate::state::OtherMode::from_wire(0, 0);
+        let expected_decoded =
+            decode_triangle_vertices(&source_triangle, power_on.texture_perspective());
+        let expected_vertices: [NeutralTriangleVertex; 3] =
+            core::array::from_fn(|index| neutral_triangle_vertex(expected_decoded.vertex(index)));
+        assert_eq!(plan.triangles[0].vertices, expected_vertices);
+
+        let perspective_decoded = decode_triangle_vertices(&source_triangle, true);
+        let perspective_vertices: [NeutralTriangleVertex; 3] = core::array::from_fn(|index| {
+            neutral_triangle_vertex(perspective_decoded.vertex(index))
+        });
+        assert_ne!(
+            expected_vertices, perspective_vertices,
+            "the fixture must decode differently with perspective on, or this test cannot \
+             tell the power-on mode from any other"
+        );
     }
 
     #[test]
@@ -3655,8 +3575,7 @@ mod tests {
             .finalize_and_submit(planned, reads)
             .expect("captured reads match the plan's own guest-read plan exactly");
 
-        let retrieved = crate::production::collect_test_triangle_draws(&coordinator, &bound)
-            .expect("plan has two triangles with real state at each one's own stream position");
+        let retrieved = crate::production::collect_test_triangle_draws(&coordinator, &bound);
         assert_eq!(retrieved.len(), 2);
 
         assert_eq!(
@@ -3755,19 +3674,25 @@ mod tests {
     #[test]
     fn raw_triangle_is_admitted_using_durable_other_mode_carried_from_a_prior_submission() {
         let mut durable_delta = crate::state::RdpStateDelta::default();
-        durable_delta.set_other_mode(crate::state::OtherMode::from_wire(0, 0));
+        let carried = crate::state::OtherMode::from_wire(1 << 19, 0);
+        durable_delta.set_other_mode(carried);
         let mut durable_state = RdpState::default();
         durable_state.apply(&durable_delta);
         assert_eq!(
             durable_state.other_mode(),
-            Some(crate::state::OtherMode::from_wire(0, 0)),
-            "durable state fixture must actually carry a real OtherMode, or this test proves \
-             nothing"
+            carried,
+            "durable state fixture must actually carry the written OtherMode, or this test \
+             proves nothing"
+        );
+        assert_ne!(
+            carried,
+            crate::state::OtherMode::POWER_ON,
+            "the carried mode must differ from the power-on register"
         );
 
         // No SetOtherMode anywhere in THIS submission's own words -- only
         // the carried-in durable state establishes it.
-        let words = triangle_base_edge_words(3, 2, 0x1234).to_vec();
+        let words = textured_triangle_words();
         let (decoded, capture, journal) =
             decode_admitted_capture_with_state(words, (0x214, 0x224), durable_state);
         let RawDpcCommandKind::RawTriangle(source_triangle) = decoded.commands()[0].kind() else {
@@ -3780,9 +3705,16 @@ mod tests {
             "triangle must be admitted using the carried-in durable OtherMode, not rejected"
         );
 
-        let expected_decoded = decode_triangle_vertices(&source_triangle, false);
+        let expected_decoded = decode_triangle_vertices(&source_triangle, true);
         let expected_vertices: [NeutralTriangleVertex; 3] =
             core::array::from_fn(|index| neutral_triangle_vertex(expected_decoded.vertex(index)));
+        let power_on_decoded = decode_triangle_vertices(&source_triangle, false);
+        let power_on_vertices: [NeutralTriangleVertex; 3] =
+            core::array::from_fn(|index| neutral_triangle_vertex(power_on_decoded.vertex(index)));
+        assert_ne!(
+            expected_vertices, power_on_vertices,
+            "the fixture must decode differently under the power-on mode"
+        );
         assert_eq!(
             plan.triangles[0].vertices, expected_vertices,
             "triangle must decode using the carried-in durable OtherMode's texture_perspective()"
@@ -3889,14 +3821,27 @@ mod tests {
         ]
     }
 
+    /// A texture rectangle before any `SetOtherMode` decodes its geometry
+    /// against the power-on register's cycle type (one-cycle), not a
+    /// rejection.
     #[test]
-    fn texture_rectangle_before_any_set_other_mode_is_rejected_loudly_not_defaulted() {
+    fn texture_rectangle_before_any_set_other_mode_decodes_against_the_power_on_cycle_type() {
         let words = texrect_words(TEXRECT, 0).to_vec();
-        let error = push_and_expect_error(words, (0x214, 0x224));
-        let PushDecodedRawDpcError::TextureRectangleBeforeAnyOtherMode(rejection) = error else {
-            panic!("expected TextureRectangleBeforeAnyOtherMode, got {error:?}");
+        let (decoded, capture, journal) = decode_admitted_capture(words, (0x214, 0x224));
+        let RawDpcCommandKind::TextureRectangle(source_rectangle) = decoded.commands()[0].kind()
+        else {
+            panic!("expected TextureRectangle as the only command");
         };
-        assert_eq!(rejection.command_index, 0);
+        let plan = push_and_visit(&decoded, capture, journal);
+        assert_eq!(plan.triangles.len(), 2);
+        let power_on = crate::state::OtherMode::from_wire(0, 0);
+        assert_eq!(power_on.cycle_type(), CycleType::OneCycle);
+        let expected_vertices = texture_rectangle_vertices(source_rectangle, power_on.cycle_type())
+            .expect("this fixture's rectangle is non-degenerate");
+        let expected_first: [NeutralTriangleVertex; 3] = core::array::from_fn(|index| {
+            neutral_texture_rectangle_vertex(expected_vertices.vertex(index))
+        });
+        assert_eq!(plan.triangles[0].vertices, expected_first);
     }
 
     #[test]
@@ -4097,7 +4042,8 @@ mod tests {
     #[test]
     fn texture_rectangle_is_admitted_using_durable_other_mode_carried_from_a_prior_submission() {
         let mut durable_delta = crate::state::RdpStateDelta::default();
-        durable_delta.set_other_mode(crate::state::OtherMode::from_wire(0, 0));
+        // Copy cycle, so the carried mode is distinguishable from power-on.
+        durable_delta.set_other_mode(crate::state::OtherMode::from_wire(2 << 20, 0));
         let mut durable_state = RdpState::default();
         durable_state.apply(&durable_delta);
 
@@ -4118,11 +4064,18 @@ mod tests {
              rejected"
         );
 
-        let expected_vertices = texture_rectangle_vertices(source_rectangle, CycleType::OneCycle)
-            .expect("non-degenerate");
+        let expected_vertices =
+            texture_rectangle_vertices(source_rectangle, CycleType::Copy).expect("non-degenerate");
         let expected_first: [NeutralTriangleVertex; 3] = core::array::from_fn(|index| {
             neutral_texture_rectangle_vertex(expected_vertices.vertex(index))
         });
+        let one_cycle = texture_rectangle_vertices(source_rectangle, CycleType::OneCycle)
+            .expect("non-degenerate");
+        assert_ne!(
+            expected_vertices.vertex(3).texcoord(),
+            one_cycle.vertex(3).texcoord(),
+            "Copy vs OneCycle must produce different geometry for this fixture"
+        );
         assert_eq!(
             plan.triangles[0].vertices, expected_first,
             "texture rectangle must decode using the carried-in durable OtherMode's cycle_type()"

@@ -191,8 +191,8 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
-            other_mode: None,
-            combine: None,
+            other_mode: crate::state::OtherMode::POWER_ON,
+            combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
             env_color: Color4::from_wire(0),
             prim_color: PrimColor::from_wire(0, 0),
@@ -210,8 +210,8 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
-                other_mode: None,
-                combine: None,
+                other_mode: crate::state::OtherMode::POWER_ON,
+                combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
                 env_color: Color4::from_wire(0),
                 prim_color: PrimColor::from_wire(0, 0),
@@ -255,13 +255,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
         .plan
         .triangles
         .iter()
-        .filter(|planned| {
-            planned
-                .draw
-                .as_ref()
-                .map(|draw| draw.source == TriangleSource::RawTriangle)
-                .unwrap_or(false)
-        })
+        .filter(|planned| planned.draw.source == TriangleSource::RawTriangle)
         .count();
     assert_eq!(
         raw_triangles, 1,
@@ -1081,23 +1075,15 @@ fn a_texture_rectangles_two_triangles_share_one_command_index() {
 ///
 /// One triangle is supplied against zero projections: the draw is
 /// reached only when `triangles` is non-empty, so a zero-length list is
-/// the smallest honest mismatch. The triangle carries an unresolved
-/// draw state, which fails *later* in the same function -- so a guard
-/// that did not fire would surface as
-/// `MissingTriangleDrawState`, and the assertion below distinguishes
-/// the two by name rather than accepting "some error".
+/// the smallest honest mismatch. The assertion names the refusal rather
+/// than accepting "some error".
 #[test]
 fn a_short_per_triangle_projection_list_is_refused_by_name() {
     let (mut backend, _session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
 
-    let refused = backend.draw_admitted_triangles(
-        vec![Err(MissingTriangleDrawState::NoCombine {
-            triangle_index: 0,
-        })],
-        Some(Vec::new()),
-        true,
-    );
+    let triangle = super::half_covering_triangle(0.0, 8.0, 1.0);
+    let refused = backend.draw_admitted_triangles(vec![triangle], Some(Vec::new()), true);
     assert!(
         matches!(
             refused,
@@ -1111,25 +1097,17 @@ fn a_short_per_triangle_projection_list_is_refused_by_name() {
     );
 
     // The control that makes the refusal mean something: the SAME
-    // triangle with a matching-length list gets past the guard and
-    // fails on its own unresolved draw state instead. Without this, the
-    // assertion above could be satisfied by a guard that rejected every
-    // list.
+    // triangle with a matching-length list gets past the guard. Without
+    // this, the assertion above could be satisfied by a guard that
+    // rejected every list.
     let one = crate::project_committed_tmem(backend.physical_tmem());
-    let past = backend.draw_admitted_triangles(
-        vec![Err(MissingTriangleDrawState::NoCombine {
-            triangle_index: 0,
-        })],
-        Some(vec![one]),
-        true,
-    );
+    let past = backend.draw_admitted_triangles(vec![triangle], Some(vec![one]), true);
     assert!(
-        matches!(
+        !matches!(
             past,
-            Err(WgpuRawDpcExecutionError::MissingTriangleDrawState(_))
+            Err(WgpuRawDpcExecutionError::TmemProjectionCountMismatch { .. })
         ),
-        "a matching-length list must pass the count guard and fail on the draw state \
-         instead; got {past:?}"
+        "a matching-length list must pass the count guard; got {past:?}"
     );
 }
 
@@ -3134,8 +3112,8 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
-                other_mode: None,
-                combine: None,
+                other_mode: crate::state::OtherMode::POWER_ON,
+                combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::default(),
                 env_color: Color4::default(),
                 prim_color: PrimColor::default(),
@@ -3186,12 +3164,7 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
         .plan
         .triangles
         .iter()
-        .map(|planned| {
-            planned
-                .draw
-                .as_ref()
-                .expect("each texrect retrieves draw state")
-        })
+        .map(|planned| planned.draw)
         .collect();
     let texel = [32.0 / 255.0, 64.0 / 255.0, 128.0 / 255.0, 1.0];
     for (index, draw) in draws.iter().enumerate() {

@@ -614,9 +614,8 @@ pub(super) fn stage_color_commands(
     }
 
     let wants_depth = collector.plan.triangles.iter().any(|planned| {
-        planned.draw.as_ref().is_ok_and(|draw| {
-            draw.other_mode.depth_compare_enabled() || draw.other_mode.depth_update_enabled()
-        })
+        planned.draw.other_mode.depth_compare_enabled()
+            || planned.draw.other_mode.depth_update_enabled()
     });
     // Track exact 3-bit coverage across every CPU color command (Fill, Texrect,
     // and depth-free or depth-enabled RawTriangle) so `RdramHiddenCoverage`
@@ -1136,13 +1135,9 @@ pub(super) fn stage_color_commands(
                         let scheduled = &collector.plan.raw_triangle_commands[index];
                         let command_index = scheduled.command_index;
                         let triangle_z_addr = scheduled.z_image_address;
-                        let triangle_wants_depth = collector.plan.triangles[scheduled.triangle_index]
-                            .draw
-                            .as_ref()
-                            .is_ok_and(|draw| {
-                                draw.other_mode.depth_compare_enabled()
-                                    || draw.other_mode.depth_update_enabled()
-                            });
+                        let draw = &collector.plan.triangles[scheduled.triangle_index].draw;
+                        let triangle_wants_depth = draw.other_mode.depth_compare_enabled()
+                            || draw.other_mode.depth_update_enabled();
                         let depth_cells = if triangle_wants_depth {
                             let z_addr = triangle_z_addr.ok_or(
                                 WgpuRawDpcExecutionError::DepthDrawWithoutZImage {
@@ -1419,23 +1414,19 @@ pub(super) fn ordered_depth_free_acff_triangle_member(collector: &ExecutionColle
         .raw_triangle_commands
         .iter()
         .all(|scheduled| {
-            collector.plan.triangles[scheduled.triangle_index]
-                .draw
-                .as_ref()
-                .is_ok_and(|draw| {
-                    task_cpu_phase_hot_program(
-                        draw.combine_params,
-                        draw.other_mode,
-                        scheduled
-                            .decoded
-                            .as_ref()
-                            .is_ok_and(|triangle| triangle.flags().shaded()),
-                        scheduled
-                            .decoded
-                            .as_ref()
-                            .is_ok_and(|triangle| triangle.flags().textured()),
-                    )
-                })
+            let draw = &collector.plan.triangles[scheduled.triangle_index].draw;
+            task_cpu_phase_hot_program(
+                draw.combine_params,
+                draw.other_mode,
+                scheduled
+                    .decoded
+                    .as_ref()
+                    .is_ok_and(|triangle| triangle.flags().shaded()),
+                scheduled
+                    .decoded
+                    .as_ref()
+                    .is_ok_and(|triangle| triangle.flags().textured()),
+            )
         })
 }
 
@@ -2205,13 +2196,9 @@ fn stage_prior_target_run(
                 let scheduled = &collector.plan.raw_triangle_commands[index];
                 let command_index = scheduled.command_index;
                 let triangle_z_addr = scheduled.z_image_address;
-                let triangle_wants_depth = collector.plan.triangles[scheduled.triangle_index]
-                    .draw
-                    .as_ref()
-                    .is_ok_and(|draw| {
-                        draw.other_mode.depth_compare_enabled()
-                            || draw.other_mode.depth_update_enabled()
-                    });
+                let draw = &collector.plan.triangles[scheduled.triangle_index].draw;
+                let triangle_wants_depth = draw.other_mode.depth_compare_enabled()
+                    || draw.other_mode.depth_update_enabled();
                 let depth_cells = if triangle_wants_depth {
                     let z_addr = triangle_z_addr.ok_or(
                         WgpuRawDpcExecutionError::DepthDrawWithoutZImage {
@@ -2471,11 +2458,7 @@ fn lower_schedule_for_gpu_rdp_raster(
         match kind {
             ColorCommandKind::Fill(index) => {
                 let (_, fill, fill_other_mode, fill_scissor, ..) = &collector.plan.fills[index];
-                let Some(other_mode) = *fill_other_mode else {
-                    return GpuScheduleLowering::Ineligible(
-                        GpuScheduleIneligibleReason::UnsupportedFillMode,
-                    );
-                };
+                let other_mode = *fill_other_mode;
                 if other_mode.cycle_type() != CycleType::Fill {
                     return GpuScheduleLowering::Ineligible(
                         GpuScheduleIneligibleReason::UnsupportedFillMode,
@@ -2552,11 +2535,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                         GpuScheduleIneligibleReason::MissingDrawOrTileState,
                     );
                 };
-                let Ok(draw_state) = collector.plan.triangles[triangle_index].draw.as_ref() else {
-                    return GpuScheduleLowering::Ineligible(
-                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
-                    );
-                };
+                let draw_state = &collector.plan.triangles[triangle_index].draw;
                 let Some(viewport) = draw_state.viewport else {
                     return GpuScheduleLowering::Ineligible(
                         GpuScheduleIneligibleReason::MissingDrawOrTileState,
@@ -2591,11 +2570,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                 };
                 let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
                 let upper_left = draw_state.vertices[0].texcoord;
-                let Ok(second) = collector.plan.triangles[triangle_index + 1].draw.as_ref() else {
-                    return GpuScheduleLowering::Ineligible(
-                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
-                    );
-                };
+                let second = &collector.plan.triangles[triangle_index + 1].draw;
                 let lower_right = second.vertices[0].texcoord;
                 let Ok(draw) = super::convert::build_scheduled_texrect_draw(
                     viewport,
@@ -2688,11 +2663,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                 let triangle_index = scheduled.triangle_index;
                 let command_index = scheduled.command_index;
                 let triangle_z_addr = scheduled.z_image_address;
-                let Ok(draw_state) = collector.plan.triangles[triangle_index].draw.as_ref() else {
-                    return GpuScheduleLowering::Ineligible(
-                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
-                    );
-                };
+                let draw_state = &collector.plan.triangles[triangle_index].draw;
                 let Ok(triangle) = decode_scheduled_raw_triangle(collector, cmd_idx) else {
                     return GpuScheduleLowering::Ineligible(
                         GpuScheduleIneligibleReason::MissingDrawOrTileState,
