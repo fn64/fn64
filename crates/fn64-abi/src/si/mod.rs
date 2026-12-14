@@ -857,10 +857,12 @@ pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
 /// `rdram`, matching the no-argument guest ABI.
 #[no_mangle]
 pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let status = crate::pi::read_raw_mmio_word(0xffff_ffff_a480_0018)
-        .expect("__osSiDeviceBusy_recomp: SI_STATUS_REG is not mapped");
-    ctx.r2 = u64::from(status & 3 != 0);
+    crate::guest_crash::guest_boundary("__osSiDeviceBusy_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let status = crate::pi::read_raw_mmio_word(0xffff_ffff_a480_0018)
+            .expect("__osSiDeviceBusy_recomp: SI_STATUS_REG is not mapped");
+        ctx.r2 = u64::from(status & 3 != 0);
+    })
 }
 
 /// `__osSiRawStartDma(s32 direction, u8* dramAddr)` -- `a0`=direction
@@ -925,51 +927,53 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let dram_addr = RdramAddr::from_gpr(ctx.r5);
-    if crate::boot_probe_enabled() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        let n = CALLS.fetch_add(1, Ordering::Relaxed);
-        if n < 24 || n.is_multiple_of(512) {
-            eprintln!(
-                "[boot-probe] __osSiRawStartDma #{n} dir={} dram={:#010x}",
-                ctx.r4 as u32,
-                dram_addr.to_kseg0()
-            );
-            let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-            let bytes: Vec<u8> = (0..64)
-                .map(|offset| {
-                    let address = dram_addr
-                        .checked_add(offset)
-                        .expect("SI boot-probe block address overflow");
-                    unsafe { storage.read_u8(address) }
-                })
-                .collect();
-            eprintln!("[boot-probe]   block: {:02x?}", bytes);
+    crate::guest_crash::guest_boundary("__osSiRawStartDma_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let dram_addr = RdramAddr::from_gpr(ctx.r5);
+        if crate::boot_probe_enabled() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static CALLS: AtomicU32 = AtomicU32::new(0);
+            let n = CALLS.fetch_add(1, Ordering::Relaxed);
+            if n < 24 || n.is_multiple_of(512) {
+                eprintln!(
+                    "[boot-probe] __osSiRawStartDma #{n} dir={} dram={:#010x}",
+                    ctx.r4 as u32,
+                    dram_addr.to_kseg0()
+                );
+                let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+                let bytes: Vec<u8> = (0..64)
+                    .map(|offset| {
+                        let address = dram_addr
+                            .checked_add(offset)
+                            .expect("SI boot-probe block address overflow");
+                        unsafe { storage.read_u8(address) }
+                    })
+                    .collect();
+                eprintln!("[boot-probe]   block: {:02x?}", bytes);
+            }
         }
-    }
-    let kind = match ctx.r4 as u32 {
-        0 => fn64_runtime::SiDmaKind::PifToDram,
-        1 => fn64_runtime::SiDmaKind::DramToPif,
-        direction => panic!("__osSiRawStartDma_recomp: invalid direction {direction}"),
-    };
-    let logical_end = dram_addr
-        .offset()
-        .checked_add(64)
-        .expect("SI DMA RDRAM range overflow") as usize;
-    let rdram_len = logical_end
-        .checked_add(3)
-        .expect("SI DMA RDRAM storage extent overflow")
-        & !3;
-    ctx.r2 = match crate::pi::start_live_si_dma(
-        fn64_runtime::SiDmaRequest { kind, dram_addr },
-        PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len },
-    ) {
-        Ok(()) => 0,
-        Err(DeviceFault::SiBusy) => u64::MAX,
-        Err(error) => panic!("__osSiRawStartDma_recomp: {error}"),
-    };
+        let kind = match ctx.r4 as u32 {
+            0 => fn64_runtime::SiDmaKind::PifToDram,
+            1 => fn64_runtime::SiDmaKind::DramToPif,
+            direction => panic!("__osSiRawStartDma_recomp: invalid direction {direction}"),
+        };
+        let logical_end = dram_addr
+            .offset()
+            .checked_add(64)
+            .expect("SI DMA RDRAM range overflow") as usize;
+        let rdram_len = logical_end
+            .checked_add(3)
+            .expect("SI DMA RDRAM storage extent overflow")
+            & !3;
+        ctx.r2 = match crate::pi::start_live_si_dma(
+            fn64_runtime::SiDmaRequest { kind, dram_addr },
+            PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len },
+        ) {
+            Ok(()) => 0,
+            Err(DeviceFault::SiBusy) => u64::MAX,
+            Err(error) => panic!("__osSiRawStartDma_recomp: {error}"),
+        };
+    })
 }
 
 type ControllerReadSource = Box<dyn FnMut(fn64_runtime::ControllerPort) -> fn64_runtime::ContInput>;
@@ -1729,46 +1733,48 @@ fn start_controller_poll(
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osContGetQuery_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let data_addr = RdramAddr::from_gpr(ctx.r4).offset() as usize;
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    for (port, channel) in completed_controller_packet(ControllerPollKind::Query)
-        .into_iter()
-        .enumerate()
-    {
-        let resp = channel.response;
-        let absent = channel.error != 0 || (resp[2] & fn64_runtime::si::CONT_ABSENT) != 0;
-        // `query_response` returns the PIF wire bytes `[typeh, typel,
-        // status]`. `__osContGetInitData` assembles the game-visible
-        // `OSContStatus.type` u16 as `typel << 8 | typeh`
-        // (`controller.c:72`), i.e. `(resp[1] << 8) | resp[0]` -- so a
-        // standard controller (`[0x05, 0x00, ..]`) becomes `0x0005 =
-        // CONT_TYPE_NORMAL`, which is what `PadSetup_Init` compares against.
-        // The 4 logical N64 struct bytes are `type` (u16, big-endian: hi @0,
-        // lo @1), `status` @2, `errno` @3. An absent port reports no-response
-        // in `errno` with type/status left zero (matching the decomp's
-        // `if (data->errno) continue;`, which never writes them on error).
-        let type_u16: u16 = ((resp[1] as u16) << 8) | resp[0] as u16;
-        let entry: [u8; 4] = if absent {
-            [0, 0, 0, CONT_NO_RESPONSE_ERROR]
-        } else {
-            [(type_u16 >> 8) as u8, (type_u16 & 0xFF) as u8, resp[2], 0]
-        };
-        let base = data_addr + port * 4;
-        // Store each logical byte at its `^3`-swizzled host position so the
-        // game's MEM_HU/MEM_BU reads (recomp.h) recover the right values --
-        // see the doc comment above for the byte-order derivation.
-        for (o, &b) in entry.iter().enumerate() {
-            unsafe {
-                storage.write_u8(
-                    RdramAddr::from_offset(
-                        u32::try_from(base + o).expect("OSContStatus RDRAM address exceeds u32"),
-                    ),
-                    b,
-                );
+    crate::guest_crash::guest_boundary("osContGetQuery_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let data_addr = RdramAddr::from_gpr(ctx.r4).offset() as usize;
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        for (port, channel) in completed_controller_packet(ControllerPollKind::Query)
+            .into_iter()
+            .enumerate()
+        {
+            let resp = channel.response;
+            let absent = channel.error != 0 || (resp[2] & fn64_runtime::si::CONT_ABSENT) != 0;
+            // `query_response` returns the PIF wire bytes `[typeh, typel,
+            // status]`. `__osContGetInitData` assembles the game-visible
+            // `OSContStatus.type` u16 as `typel << 8 | typeh`
+            // (`controller.c:72`), i.e. `(resp[1] << 8) | resp[0]` -- so a
+            // standard controller (`[0x05, 0x00, ..]`) becomes `0x0005 =
+            // CONT_TYPE_NORMAL`, which is what `PadSetup_Init` compares against.
+            // The 4 logical N64 struct bytes are `type` (u16, big-endian: hi @0,
+            // lo @1), `status` @2, `errno` @3. An absent port reports no-response
+            // in `errno` with type/status left zero (matching the decomp's
+            // `if (data->errno) continue;`, which never writes them on error).
+            let type_u16: u16 = ((resp[1] as u16) << 8) | resp[0] as u16;
+            let entry: [u8; 4] = if absent {
+                [0, 0, 0, CONT_NO_RESPONSE_ERROR]
+            } else {
+                [(type_u16 >> 8) as u8, (type_u16 & 0xFF) as u8, resp[2], 0]
+            };
+            let base = data_addr + port * 4;
+            // Store each logical byte at its `^3`-swizzled host position so the
+            // game's MEM_HU/MEM_BU reads (recomp.h) recover the right values --
+            // see the doc comment above for the byte-order derivation.
+            for (o, &b) in entry.iter().enumerate() {
+                unsafe {
+                    storage.write_u8(
+                        RdramAddr::from_offset(
+                            u32::try_from(base + o).expect("OSContStatus RDRAM address exceeds u32"),
+                        ),
+                        b,
+                    );
+                }
             }
         }
-    }
+    })
 }
 
 /// `CONT_NO_RESPONSE_ERROR` (`oot-decomp/include/ultra64/controller.h:66`):
@@ -1811,55 +1817,57 @@ const CONT_NO_RESPONSE_ERROR: u8 = 0x08;
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osContGetReadData_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let base_addr = RdramAddr::from_gpr(ctx.r4).offset() as usize;
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let channels = completed_controller_packet(ControllerPollKind::Read);
-    // Diagnostic (opt-in via FN64_TRACE_CONT): proves PadMgr actually polls
-    // input, and echoes what port-0 state the game is about to see -- the
-    // observable evidence a scripted press reaches the game.
-    if controller_trace_enabled() {
-        if let Some(p0) = channels.first() {
-            eprintln!(
-                "[fn64-abi] osContGetReadData(pad@{base_addr:#x}): port0 button={:#06x} stick=({},{})",
-                u16::from_be_bytes([p0.response[0], p0.response[1]]),
-                p0.response[2] as i8,
-                p0.response[3] as i8,
-            );
-        }
-    }
-    for (port, channel) in channels.into_iter().enumerate() {
-        // A present standard controller reports errno == 0 and its live input;
-        // an absent port reports no-response, matching the decomp's
-        // `errno = CHNL_ERR(read)` branch (button/stick left zero here).
-        let absent = channel.error != 0;
-        // `read_data_response` is the `[button_hi, button_lo, stick_x, stick_y]`
-        // PIF wire shape filled from the fed input (idle default).
-        let resp = channel.response;
-        // Assemble the 6-byte OSContPad in LOGICAL struct-offset order:
-        // button hi@0, button lo@1, stick_x@2, stick_y@3, errno@4, pad@5.
-        let (button_hi, button_lo, stick_x, stick_y, errno) = if absent {
-            (0, 0, 0, 0, CONT_NO_RESPONSE_ERROR)
-        } else {
-            (resp[0], resp[1], resp[2], resp[3], 0)
-        };
-        let pad: [u8; 6] = [button_hi, button_lo, stick_x, stick_y, errno, 0];
-        let base = base_addr + port * 6;
-        // Store each logical byte at its `^3`-swizzled host position so the
-        // game's MEM_HU(button)/MEM_BU(stick,errno) reads recover the right
-        // values -- see the doc comment for the byte-order derivation.
-        for (o, &b) in pad.iter().enumerate() {
-            unsafe {
-                storage.write_u8(
-                    RdramAddr::from_offset(
-                        u32::try_from(base + o).expect("OSContPad RDRAM address exceeds u32"),
-                    ),
-                    b,
+    crate::guest_crash::guest_boundary("osContGetReadData_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let base_addr = RdramAddr::from_gpr(ctx.r4).offset() as usize;
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let channels = completed_controller_packet(ControllerPollKind::Read);
+        // Diagnostic (opt-in via FN64_TRACE_CONT): proves PadMgr actually polls
+        // input, and echoes what port-0 state the game is about to see -- the
+        // observable evidence a scripted press reaches the game.
+        if controller_trace_enabled() {
+            if let Some(p0) = channels.first() {
+                eprintln!(
+                    "[fn64-abi] osContGetReadData(pad@{base_addr:#x}): port0 button={:#06x} stick=({},{})",
+                    u16::from_be_bytes([p0.response[0], p0.response[1]]),
+                    p0.response[2] as i8,
+                    p0.response[3] as i8,
                 );
             }
         }
-    }
-    // osContGetReadData returns void; leave $v0 as the decomp does (unset).
+        for (port, channel) in channels.into_iter().enumerate() {
+            // A present standard controller reports errno == 0 and its live input;
+            // an absent port reports no-response, matching the decomp's
+            // `errno = CHNL_ERR(read)` branch (button/stick left zero here).
+            let absent = channel.error != 0;
+            // `read_data_response` is the `[button_hi, button_lo, stick_x, stick_y]`
+            // PIF wire shape filled from the fed input (idle default).
+            let resp = channel.response;
+            // Assemble the 6-byte OSContPad in LOGICAL struct-offset order:
+            // button hi@0, button lo@1, stick_x@2, stick_y@3, errno@4, pad@5.
+            let (button_hi, button_lo, stick_x, stick_y, errno) = if absent {
+                (0, 0, 0, 0, CONT_NO_RESPONSE_ERROR)
+            } else {
+                (resp[0], resp[1], resp[2], resp[3], 0)
+            };
+            let pad: [u8; 6] = [button_hi, button_lo, stick_x, stick_y, errno, 0];
+            let base = base_addr + port * 6;
+            // Store each logical byte at its `^3`-swizzled host position so the
+            // game's MEM_HU(button)/MEM_BU(stick,errno) reads recover the right
+            // values -- see the doc comment for the byte-order derivation.
+            for (o, &b) in pad.iter().enumerate() {
+                unsafe {
+                    storage.write_u8(
+                        RdramAddr::from_offset(
+                            u32::try_from(base + o).expect("OSContPad RDRAM address exceeds u32"),
+                        ),
+                        b,
+                    );
+                }
+            }
+        }
+        // osContGetReadData returns void; leave $v0 as the decomp does (unset).
+    })
 }
 
 fn controller_trace_enabled() -> bool {
@@ -1884,98 +1892,100 @@ fn controller_trace_enabled() -> bool {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osContInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    if with_host(|host| host.controller_manager.initialized) {
-        // The public Controller Manager manual specifies that only the first
-        // call initializes the manager; later calls do not rewrite caller
-        // buffers or reset an `osContSetCh` selection.
-        ctx.r2 = 0;
-        return;
-    }
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let completion_message = controller_completion_message(mq_addr, true, "osContInit_recomp");
-    let bitpattern_addr = RdramAddr::from_gpr(ctx.r5).offset() as usize;
-    let data_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    assert!(
-        with_host(|host| host.controller_manager.initialize()),
-        "osContInit_recomp: Controller Manager initialization raced after queue validation"
-    );
-    match start_controller_poll(mq_addr, ControllerPollKind::Query, MAXCONTROLLERS) {
-        Ok(()) => {}
-        Err(DeviceFault::SiBusy) => {
-            with_host(|host| host.controller_manager = ControllerManagerState::default());
-            ctx.r2 = u64::MAX;
+    crate::guest_crash::guest_boundary("osContInit_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        if with_host(|host| host.controller_manager.initialized) {
+            // The public Controller Manager manual specifies that only the first
+            // call initializes the manager; later calls do not rewrite caller
+            // buffers or reset an `osContSetCh` selection.
+            ctx.r2 = 0;
             return;
         }
-        Err(error) => panic!("osContInit_recomp: SI request failed: {error}"),
-    }
-
-    let delivered = match suspend_active_coroutine(Yield::BlockOnRecv {
-        mq_addr,
-        may_block: true,
-    }) {
-        Resume::Delivered(message) => message,
-        other => panic!("osContInit_recomp: synchronous SI wait resumed with unexpected {other:?}"),
-    };
-    assert_eq!(
-        delivered, completion_message,
-        "osContInit_recomp: private queue delivered a non-SI-transaction message"
-    );
-
-    let channels = completed_controller_packet(ControllerPollKind::Query);
-    assert_eq!(
-        channels.len(),
-        MAXCONTROLLERS,
-        "osContInit_recomp: completed initialization did not probe all four ports"
-    );
-    let mut mask: u8 = 0;
-    for (port, channel) in channels.into_iter().enumerate() {
-        let resp = channel.response;
-        let absent = channel.error != 0 || (resp[2] & fn64_runtime::si::CONT_ABSENT) != 0;
-        if !absent {
-            mask |= 1 << port;
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let completion_message = controller_completion_message(mq_addr, true, "osContInit_recomp");
+        let bitpattern_addr = RdramAddr::from_gpr(ctx.r5).offset() as usize;
+        let data_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        assert!(
+            with_host(|host| host.controller_manager.initialize()),
+            "osContInit_recomp: Controller Manager initialization raced after queue validation"
+        );
+        match start_controller_poll(mq_addr, ControllerPollKind::Query, MAXCONTROLLERS) {
+            Ok(()) => {}
+            Err(DeviceFault::SiBusy) => {
+                with_host(|host| host.controller_manager = ControllerManagerState::default());
+                ctx.r2 = u64::MAX;
+                return;
+            }
+            Err(error) => panic!("osContInit_recomp: SI request failed: {error}"),
         }
-        // Write each OSContStatus entry SWIZZLED (`^3`), exactly like
-        // osContGetQuery_recomp -- the game reads type/status/errno back
-        // via MEM_HU/MEM_BU (recomp.h), so flat stores would transpose
-        // them. type u16 = (resp[1]<<8)|resp[0] (controller.c:72);
-        // absent ports report no-response in errno with type/status 0.
-        let type_u16: u16 = ((resp[1] as u16) << 8) | resp[0] as u16;
-        let entry: [u8; 4] = if absent {
-            [0, 0, 0, CONT_NO_RESPONSE_ERROR]
-        } else {
-            [(type_u16 >> 8) as u8, (type_u16 & 0xFF) as u8, resp[2], 0]
+
+        let delivered = match suspend_active_coroutine(Yield::BlockOnRecv {
+            mq_addr,
+            may_block: true,
+        }) {
+            Resume::Delivered(message) => message,
+            other => panic!("osContInit_recomp: synchronous SI wait resumed with unexpected {other:?}"),
         };
-        let base = data_addr + port * 4;
-        for (o, &b) in entry.iter().enumerate() {
-            unsafe {
-                storage.write_u8(
-                    RdramAddr::from_offset(
-                        u32::try_from(base + o).expect("OSContStatus RDRAM address exceeds u32"),
-                    ),
-                    b,
-                );
+        assert_eq!(
+            delivered, completion_message,
+            "osContInit_recomp: private queue delivered a non-SI-transaction message"
+        );
+
+        let channels = completed_controller_packet(ControllerPollKind::Query);
+        assert_eq!(
+            channels.len(),
+            MAXCONTROLLERS,
+            "osContInit_recomp: completed initialization did not probe all four ports"
+        );
+        let mut mask: u8 = 0;
+        for (port, channel) in channels.into_iter().enumerate() {
+            let resp = channel.response;
+            let absent = channel.error != 0 || (resp[2] & fn64_runtime::si::CONT_ABSENT) != 0;
+            if !absent {
+                mask |= 1 << port;
+            }
+            // Write each OSContStatus entry SWIZZLED (`^3`), exactly like
+            // osContGetQuery_recomp -- the game reads type/status/errno back
+            // via MEM_HU/MEM_BU (recomp.h), so flat stores would transpose
+            // them. type u16 = (resp[1]<<8)|resp[0] (controller.c:72);
+            // absent ports report no-response in errno with type/status 0.
+            let type_u16: u16 = ((resp[1] as u16) << 8) | resp[0] as u16;
+            let entry: [u8; 4] = if absent {
+                [0, 0, 0, CONT_NO_RESPONSE_ERROR]
+            } else {
+                [(type_u16 >> 8) as u8, (type_u16 & 0xFF) as u8, resp[2], 0]
+            };
+            let base = data_addr + port * 4;
+            for (o, &b) in entry.iter().enumerate() {
+                unsafe {
+                    storage.write_u8(
+                        RdramAddr::from_offset(
+                            u32::try_from(base + o).expect("OSContStatus RDRAM address exceeds u32"),
+                        ),
+                        b,
+                    );
+                }
             }
         }
-    }
-    unsafe {
-        // ctlBitfield is a `u8*`: the decomp writes a SINGLE byte
-        // `*ctlBitfield = bits` (controller.c:96), bits<=0x0F. Write one
-        // swizzled byte (^3). A second byte at +1 would (a) be always 0 for a
-        // u16 hi-byte and (b) clobber the adjacent variable -- and the flat
-        // +0 store misses the swizzled sentinel address PadSetup_Init checks
-        // (funcs_55.c 0x800CD414 `bnel $t7,0xFF`), so it would bail and skip
-        // all controller-present stores.
-        storage.write_u8(
-            RdramAddr::from_offset(
-                u32::try_from(bitpattern_addr)
-                    .expect("controller bitpattern RDRAM address exceeds u32"),
-            ),
-            mask,
-        );
-    }
-    ctx.r2 = 0;
+        unsafe {
+            // ctlBitfield is a `u8*`: the decomp writes a SINGLE byte
+            // `*ctlBitfield = bits` (controller.c:96), bits<=0x0F. Write one
+            // swizzled byte (^3). A second byte at +1 would (a) be always 0 for a
+            // u16 hi-byte and (b) clobber the adjacent variable -- and the flat
+            // +0 store misses the swizzled sentinel address PadSetup_Init checks
+            // (funcs_55.c 0x800CD414 `bnel $t7,0xFF`), so it would bail and skip
+            // all controller-present stores.
+            storage.write_u8(
+                RdramAddr::from_offset(
+                    u32::try_from(bitpattern_addr)
+                        .expect("controller bitpattern RDRAM address exceeds u32"),
+                ),
+                mask,
+            );
+        }
+        ctx.r2 = 0;
+    })
 }
 
 /// `osContSetCh(u8 ch) -> s32` -- `a0`=`ctx->r4`. Public libultra manual:
@@ -1994,10 +2004,12 @@ pub unsafe extern "C" fn osContInit_recomp(rdram: *mut u8, ctx: *mut RecompConte
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osContSetCh_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let channels = (ctx.r4 & 0xFF) as u8;
-    with_host(|host| host.controller_manager.set_channels(channels));
-    ctx.r2 = 0;
+    crate::guest_crash::guest_boundary("osContSetCh_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let channels = (ctx.r4 & 0xFF) as u8;
+        with_host(|host| host.controller_manager.set_channels(channels));
+        ctx.r2 = 0;
+    })
 }
 
 /// `osContStartQuery(OSMesgQueue *mq) -> s32` -- `a0`=`ctx->r4`. Public
@@ -2012,20 +2024,22 @@ pub unsafe extern "C" fn osContSetCh_recomp(_rdram: *mut u8, ctx: *mut RecompCon
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osContStartQuery_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let channels = with_host(|host| {
-        assert!(
-            host.controller_manager.initialized,
-            "osContStartQuery_recomp: osContInit must initialize the Controller Manager first"
-        );
-        host.controller_manager.channels()
-    });
-    ctx.r2 = match start_controller_poll(mq_addr, ControllerPollKind::Query, channels) {
-        Ok(()) => 0,
-        Err(DeviceFault::SiBusy) => u64::MAX,
-        Err(error) => panic!("osContStartQuery_recomp: {error}"),
-    };
+    crate::guest_crash::guest_boundary("osContStartQuery_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let channels = with_host(|host| {
+            assert!(
+                host.controller_manager.initialized,
+                "osContStartQuery_recomp: osContInit must initialize the Controller Manager first"
+            );
+            host.controller_manager.channels()
+        });
+        ctx.r2 = match start_controller_poll(mq_addr, ControllerPollKind::Query, channels) {
+            Ok(()) => 0,
+            Err(DeviceFault::SiBusy) => u64::MAX,
+            Err(error) => panic!("osContStartQuery_recomp: {error}"),
+        };
+    })
 }
 
 /// `osContStartReadData(OSMesgQueue *mq) -> s32` -- same shape/reasoning as
@@ -2040,20 +2054,22 @@ pub unsafe extern "C" fn osContStartQuery_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osContStartReadData_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let channels = with_host(|host| {
-        assert!(
-            host.controller_manager.initialized,
-            "osContStartReadData_recomp: osContInit must initialize the Controller Manager first"
-        );
-        host.controller_manager.channels()
-    });
-    ctx.r2 = match start_controller_poll(mq_addr, ControllerPollKind::Read, channels) {
-        Ok(()) => 0,
-        Err(DeviceFault::SiBusy) => u64::MAX,
-        Err(error) => panic!("osContStartReadData_recomp: {error}"),
-    };
+    crate::guest_crash::guest_boundary("osContStartReadData_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let channels = with_host(|host| {
+            assert!(
+                host.controller_manager.initialized,
+                "osContStartReadData_recomp: osContInit must initialize the Controller Manager first"
+            );
+            host.controller_manager.channels()
+        });
+        ctx.r2 = match start_controller_poll(mq_addr, ControllerPollKind::Read, channels) {
+            Ok(()) => 0,
+            Err(DeviceFault::SiBusy) => u64::MAX,
+            Err(error) => panic!("osContStartReadData_recomp: {error}"),
+        };
+    })
 }
 
 const PFS_ERR_NOPACK: u32 = 1;
@@ -2076,31 +2092,33 @@ fn rumble_error_code(error: fn64_runtime::RumbleError) -> u32 {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osMotorInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let queue = ctx.r4 as u32;
-    let pfs = RdramAddr::from_gpr(ctx.r5);
-    let channel = ctx.r6 as usize;
-    let result = with_executor(|exec| exec.set_rumble(channel, false));
-    match result {
-        Ok(()) => {
-            let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-            unsafe {
-                storage.write_u32(pfs, MOTOR_INITIALIZED);
-                storage.write_u32(
-                    pfs.checked_add(4)
-                        .expect("OSPfs queue field address overflow"),
-                    queue,
-                );
-                storage.write_u32(
-                    pfs.checked_add(8)
-                        .expect("OSPfs channel field address overflow"),
-                    channel as u32,
-                );
+    crate::guest_crash::guest_boundary("osMotorInit_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let queue = ctx.r4 as u32;
+        let pfs = RdramAddr::from_gpr(ctx.r5);
+        let channel = ctx.r6 as usize;
+        let result = with_executor(|exec| exec.set_rumble(channel, false));
+        match result {
+            Ok(()) => {
+                let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+                unsafe {
+                    storage.write_u32(pfs, MOTOR_INITIALIZED);
+                    storage.write_u32(
+                        pfs.checked_add(4)
+                            .expect("OSPfs queue field address overflow"),
+                        queue,
+                    );
+                    storage.write_u32(
+                        pfs.checked_add(8)
+                            .expect("OSPfs channel field address overflow"),
+                        channel as u32,
+                    );
+                }
+                ctx.r2 = 0;
             }
-            ctx.r2 = 0;
+            Err(error) => ctx.r2 = rumble_error_code(error) as u64,
         }
-        Err(error) => ctx.r2 = rumble_error_code(error) as u64,
-    }
+    })
 }
 
 fn motor_access(rdram: *mut u8, ctx: &mut RecompContext) {
@@ -2143,8 +2161,10 @@ fn motor_access(rdram: *mut u8, ctx: &mut RecompContext) {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osMotorAccess_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    motor_access(rdram, ctx);
+    crate::guest_crash::guest_boundary("__osMotorAccess_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        motor_access(rdram, ctx);
+    })
 }
 
 /// Callable form of the public `osMotorStart(pfs)` macro.
@@ -2153,9 +2173,11 @@ pub unsafe extern "C" fn __osMotorAccess_recomp(rdram: *mut u8, ctx: *mut Recomp
 /// `rdram` and `ctx` must satisfy the recompiler ABI contract and name a valid `OSPfs`.
 #[no_mangle]
 pub unsafe extern "C" fn osMotorStart_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.r5 = 1;
-    motor_access(rdram, ctx);
+    crate::guest_crash::guest_boundary("osMotorStart_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.r5 = 1;
+        motor_access(rdram, ctx);
+    })
 }
 
 /// Callable form of the public `osMotorStop(pfs)` macro.
@@ -2164,9 +2186,11 @@ pub unsafe extern "C" fn osMotorStart_recomp(rdram: *mut u8, ctx: *mut RecompCon
 /// `rdram` and `ctx` must satisfy the recompiler ABI contract and name a valid `OSPfs`.
 #[no_mangle]
 pub unsafe extern "C" fn osMotorStop_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.r5 = 0;
-    motor_access(rdram, ctx);
+    crate::guest_crash::guest_boundary("osMotorStop_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.r5 = 0;
+        motor_access(rdram, ctx);
+    })
 }
 
 pub(crate) fn with_committed_poll_gate<R>(

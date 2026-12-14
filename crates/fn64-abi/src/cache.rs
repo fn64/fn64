@@ -13,7 +13,9 @@ use super::*;
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn osInvalDCache_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {}
+pub unsafe extern "C" fn osInvalDCache_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
+    crate::guest_crash::guest_boundary("osInvalDCache_recomp", || {})
+}
 
 /// `osInvalICache(void *vaddr, s32 nbytes)` -- instruction-cache
 /// counterpart to `osInvalDCache_recomp`; same no-op reasoning (no
@@ -24,7 +26,9 @@ pub unsafe extern "C" fn osInvalDCache_recomp(_rdram: *mut u8, _ctx: *mut Recomp
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn osInvalICache_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {}
+pub unsafe extern "C" fn osInvalICache_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
+    crate::guest_crash::guest_boundary("osInvalICache_recomp", || {})
+}
 
 /// `osWritebackDCache(void *vaddr, s32 nbytes)` -- writes dirty cache lines
 /// back to RDRAM. Same no-op reasoning as `osInvalDCache_recomp`. Real call
@@ -33,7 +37,9 @@ pub unsafe extern "C" fn osInvalICache_recomp(_rdram: *mut u8, _ctx: *mut Recomp
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn osWritebackDCache_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {}
+pub unsafe extern "C" fn osWritebackDCache_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
+    crate::guest_crash::guest_boundary("osWritebackDCache_recomp", || {})
+}
 
 /// `osWritebackDCacheAll(void)` -- no arguments; writes back the ENTIRE
 /// data cache (vs. `osWritebackDCache_recomp`'s ranged variant, already
@@ -44,7 +50,9 @@ pub unsafe extern "C" fn osWritebackDCache_recomp(_rdram: *mut u8, _ctx: *mut Re
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn osWritebackDCacheAll_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {}
+pub unsafe extern "C" fn osWritebackDCacheAll_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
+    crate::guest_crash::guest_boundary("osWritebackDCacheAll_recomp", || {})
+}
 
 #[cfg(test)]
 mod tests {

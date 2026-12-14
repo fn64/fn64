@@ -341,6 +341,14 @@ impl StoppedQueueWait {
     }
 }
 
+/// Whether a host ABI entry point has crashed this executor's session.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum GuestCrashState {
+    #[default]
+    Running,
+    Crashed { thread: ThreadId },
+}
+
 #[derive(Default)]
 pub struct Executor {
     /// Immutable boot-selected owner of interrupt-to-message delivery.
@@ -457,6 +465,8 @@ pub struct Executor {
     /// At most one interrupt-service adapter operation may own the CPU.
     /// While present, no guest coroutine can acquire a `RunToken`.
     host_kernel_work: Option<HostKernelWorkEvidenceSnapshot>,
+    /// Set once by [`Yield::GuestCrashed`]; never cleared on this executor.
+    guest_crash: GuestCrashState,
     /// Cumulative OS_EVENT_VI ticks `advance_time` has fired since boot.
     /// A COUNT, never a rate: rates need wall-clock, which this crate does not
     /// have by design. `fn64-abi` pairs it with `Instant` (ROADMAP R5 probe 3).
@@ -1285,6 +1295,12 @@ impl Executor {
         rcp_interrupt_mask: SavedRcpInterruptMask,
         body: impl FnOnce(&corosensei::Yielder<Resume, Yield>, Resume) + 'static,
     ) {
+        if let GuestCrashState::Crashed { thread } = self.guest_crash {
+            panic!(
+                "cannot create guest thread {id}: guest thread {thread} crashed this session; \
+                 tear the session down first"
+            );
+        }
         assert!(
             !self.threads.contains_key(&id),
             "osCreateThread: thread id {id} already exists"
@@ -1449,10 +1465,14 @@ impl Executor {
             "Executor::prepare_process_exit cannot run while guest thread {:?} owns the run token",
             self.running
         );
-        self.validate_control_evidence_invariants()
-            .unwrap_or_else(|error| {
-                panic!("Executor::prepare_process_exit found corrupt scheduler state: {error:?}")
-            });
+        // A crashed session may have panicked mid-update; its control
+        // evidence is not expected to hold, and stacks are reclaimed anyway.
+        if self.guest_crash == GuestCrashState::Running {
+            self.validate_control_evidence_invariants()
+                .unwrap_or_else(|error| {
+                    panic!("Executor::prepare_process_exit found corrupt scheduler state: {error:?}")
+                });
+        }
         let threads = u32::try_from(self.threads.len())
             .expect("Executor::prepare_process_exit thread count exceeds u32");
         let detached_coroutines = self
@@ -1482,10 +1502,12 @@ impl Executor {
             "Executor::teardown_and_reset cannot run while guest thread {:?} owns the run token",
             self.running
         );
-        self.validate_control_evidence_invariants()
-            .unwrap_or_else(|error| {
-                panic!("Executor::teardown_and_reset found corrupt scheduler state: {error:?}")
-            });
+        if self.guest_crash == GuestCrashState::Running {
+            self.validate_control_evidence_invariants()
+                .unwrap_or_else(|error| {
+                    panic!("Executor::teardown_and_reset found corrupt scheduler state: {error:?}")
+                });
+        }
     }
 
     /// Tear down all guest threads and reset this executor to a pristine
@@ -2303,7 +2325,15 @@ impl Executor {
     // ---- The run loop ----------------------------------------------------
 
     fn pick_next(&self) -> Option<ThreadId> {
+        if let GuestCrashState::Crashed { .. } = self.guest_crash {
+            return None;
+        }
         self.run_queue.first().copied()
+    }
+
+    /// The thread whose host ABI call panicked, once the session has crashed.
+    pub const fn guest_crash(&self) -> GuestCrashState {
+        self.guest_crash
     }
 
     /// Read-only preview of which `ThreadId` the next `run_one_step` call
@@ -2478,6 +2508,22 @@ impl Executor {
 
     fn handle_yield(&mut self, id: ThreadId, yielded: Yield) {
         match yielded {
+            Yield::GuestCrashed => {
+                // The crashed coroutine is never resumed, and no other thread
+                // may run: guest-visible state may be half-updated. Pending
+                // work that would resume guest code is dropped with it.
+                self.guest_crash = GuestCrashState::Crashed { thread: id };
+                if let Some(thread) = self.threads.get_mut(&id) {
+                    thread.set_state(ThreadState::Stopped);
+                }
+                self.run_queue.clear();
+                self.pending_resume.clear();
+                self.pending_time_target = None;
+                self.host_kernel_work = None;
+                if self.running == Some(id) {
+                    self.running = None;
+                }
+            }
             Yield::PauseSelf => {
                 // Rung 14: a voluntary yield with no blocking condition.
                 // Immediately runnable again next round -- this is the

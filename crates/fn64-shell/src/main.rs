@@ -313,6 +313,8 @@ fn main() {
     // facts that are already fixed (lane, linked game) are printed here so
     // even a run that dies during boot leaves its cell in the log.
     println!("{}", stack::banner(&knobs, None));
+    // A guest crash's report then carries the panic location and backtrace.
+    fn64_abi::install_crash_panic_hook();
     game::run(&knobs);
 }
 
@@ -3897,25 +3899,24 @@ mod game {
         }
 
         fn seal(&mut self) -> Self::Sealed {
-            if !std::thread::panicking() {
+            let crash = fn64_abi::session_crash();
+            if !std::thread::panicking() && crash.is_none() {
                 fn64_abi::settle_flash_at_current_time();
             }
-            let cartridge = fn64_abi::flush_save();
-            let controller_pak = self
-                .controller_pak_file
-                .take()
-                .map_or(Ok(()), |file| file.flush_port_one());
-            let flush_err = match (cartridge, controller_pak) {
-                (Ok(()), Ok(())) => None,
-                (Err(err), Ok(())) => Some(format!("cartridge: {err}")),
-                (Ok(()), Err(err)) => Some(format!("Controller Pak: {err}")),
-                (Err(cart), Err(pak)) => Some(format!("cartridge: {cart}, Controller Pak: {pak}")),
-            };
+            let flush_err = crate::save_file::flush_save_storage_at_exit(crash, || {
+                let cartridge = fn64_abi::flush_save().map_err(|err| err.to_string());
+                let controller_pak = self
+                    .controller_pak_file
+                    .take()
+                    .map_or(Ok(()), |file| file.flush_port_one())
+                    .map_err(|err| err.to_string());
+                (cartridge, controller_pak)
+            });
             if let Some(ref err) = flush_err {
                 use std::io::Write as _;
                 let _ = writeln!(
                     std::io::stderr().lock(),
-                    "[fn64-shell] ERROR: failed to flush save storage on exit: {err}"
+                    "[fn64-shell] ERROR: save storage not flushed on exit: {err}"
                 );
             }
             let exit = fn64_abi::prepare_process_exit();

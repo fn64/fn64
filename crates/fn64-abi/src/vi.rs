@@ -30,7 +30,9 @@ use super::*;
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn osCreateViManager_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {}
+pub unsafe extern "C" fn osCreateViManager_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
+    crate::guest_crash::guest_boundary("osCreateViManager_recomp", || {})
+}
 
 /// `osViSetEvent(OSMesgQueue *mq, OSMesg msg, u32 retraceCount)` -- `a0`=mq
 /// (`ctx->r4`), `a1`=msg (`ctx->r5`), `a2`=retraceCount
@@ -46,11 +48,13 @@ pub unsafe extern "C" fn osCreateViManager_recomp(_rdram: *mut u8, _ctx: *mut Re
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViSetEvent_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let msg: Mesg = ctx.r5 as u32;
-    let retrace_count = ctx.r6 as u32;
-    with_executor(|exec| exec.vi_set_event(mq_addr, msg, retrace_count));
+    crate::guest_crash::guest_boundary("osViSetEvent_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let msg: Mesg = ctx.r5 as u32;
+        let retrace_count = ctx.r6 as u32;
+        with_executor(|exec| exec.vi_set_event(mq_addr, msg, retrace_count));
+    })
 }
 
 /// `osViSetMode(OSViMode *mode)` -- `a0` = `ctx->r4`, the mode-table vram
@@ -64,39 +68,41 @@ pub unsafe extern "C" fn osViSetEvent_recomp(_rdram: *mut u8, ctx: *mut RecompCo
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViSetMode_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let mode_ptr = ctx.r4 as u32;
-    assert!(!rdram.is_null(), "osViSetMode: null RDRAM pointer");
-    let mode = RdramAddr::from_gpr(ctx.r4);
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let read = |offset| unsafe {
-        storage.read_u32(
-            mode.checked_add(offset)
-                .expect("osViSetMode OSViMode field address overflow"),
-        )
-    };
-    let registers = [
-        read(4),  // VI_STATUS <- common.ctrl
-        0,        // VI_ORIGIN <- framebuffer base + selected field.origin
-        read(8),  // VI_WIDTH <- common.width
-        0,        // VI_INTR <- selected field.vIntr
-        0,        // VI_CURRENT is sampled/ack-only, never mode state
-        read(12), // VI_BURST <- common.burst
-        read(16), // VI_V_SYNC <- common.vSync
-        read(20), // VI_H_SYNC <- common.hSync
-        read(24), // VI_LEAP <- common.leap
-        read(28), // VI_H_START <- common.hStart
-        0,        // VI_V_START <- selected field.vStart
-        0,        // VI_V_BURST <- selected field.vBurst
-        read(32), // VI_X_SCALE <- common.xScale
-        0,        // VI_Y_SCALE <- selected field.yScale
-    ];
-    let fields = [
-        [read(40), read(44), read(48), read(52), read(56)],
-        [read(60), read(64), read(68), read(72), read(76)],
-    ];
-    crate::pi::queue_live_vi_mode(registers, fields);
-    with_executor(|exec| exec.vi_set_mode(mode_ptr));
+    crate::guest_crash::guest_boundary("osViSetMode_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let mode_ptr = ctx.r4 as u32;
+        assert!(!rdram.is_null(), "osViSetMode: null RDRAM pointer");
+        let mode = RdramAddr::from_gpr(ctx.r4);
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let read = |offset| unsafe {
+            storage.read_u32(
+                mode.checked_add(offset)
+                    .expect("osViSetMode OSViMode field address overflow"),
+            )
+        };
+        let registers = [
+            read(4),  // VI_STATUS <- common.ctrl
+            0,        // VI_ORIGIN <- framebuffer base + selected field.origin
+            read(8),  // VI_WIDTH <- common.width
+            0,        // VI_INTR <- selected field.vIntr
+            0,        // VI_CURRENT is sampled/ack-only, never mode state
+            read(12), // VI_BURST <- common.burst
+            read(16), // VI_V_SYNC <- common.vSync
+            read(20), // VI_H_SYNC <- common.hSync
+            read(24), // VI_LEAP <- common.leap
+            read(28), // VI_H_START <- common.hStart
+            0,        // VI_V_START <- selected field.vStart
+            0,        // VI_V_BURST <- selected field.vBurst
+            read(32), // VI_X_SCALE <- common.xScale
+            0,        // VI_Y_SCALE <- selected field.yScale
+        ];
+        let fields = [
+            [read(40), read(44), read(48), read(52), read(56)],
+            [read(60), read(64), read(68), read(72), read(76)],
+        ];
+        crate::pi::queue_live_vi_mode(registers, fields);
+        with_executor(|exec| exec.vi_set_mode(mode_ptr));
+    })
 }
 
 /// `osViSetSpecialFeatures(u32 func)` -- `a0` = `ctx->r4` (rung 11:
@@ -109,10 +115,12 @@ pub unsafe extern "C" fn osViSetMode_recomp(rdram: *mut u8, ctx: *mut RecompCont
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViSetSpecialFeatures_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let features = ctx.r4 as u32;
-    crate::pi::queue_live_vi_special_features(features);
-    with_executor(|exec| exec.vi_set_special_features(features));
+    crate::guest_crash::guest_boundary("osViSetSpecialFeatures_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let features = ctx.r4 as u32;
+        crate::pi::queue_live_vi_special_features(features);
+        with_executor(|exec| exec.vi_set_special_features(features));
+    })
 }
 
 /// `osViSetYScale(f32 scale)` -- the o32 float-argument convention passes
@@ -125,10 +133,12 @@ pub unsafe extern "C" fn osViSetSpecialFeatures_recomp(_rdram: *mut u8, ctx: *mu
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViSetYScale_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let scale = unsafe { ctx.f12.halves.0 };
-    crate::pi::queue_live_vi_y_scale(scale);
-    with_executor(|exec| exec.vi_set_y_scale(scale));
+    crate::guest_crash::guest_boundary("osViSetYScale_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let scale = unsafe { ctx.f12.halves.0 };
+        crate::pi::queue_live_vi_y_scale(scale);
+        with_executor(|exec| exec.vi_set_y_scale(scale));
+    })
 }
 
 /// `osViSetXScale(f32 scale)` -- horizontal counterpart to
@@ -141,10 +151,12 @@ pub unsafe extern "C" fn osViSetYScale_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViSetXScale_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let scale = unsafe { ctx.f12.halves.0 };
-    crate::pi::queue_live_vi_x_scale(scale);
-    with_executor(|exec| exec.vi_set_x_scale(scale));
+    crate::guest_crash::guest_boundary("osViSetXScale_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let scale = unsafe { ctx.f12.halves.0 };
+        crate::pi::queue_live_vi_x_scale(scale);
+        with_executor(|exec| exec.vi_set_x_scale(scale));
+    })
 }
 
 /// `osViSwapBuffer(void *frameBufPtr)` -- `a0` = `ctx->r4` (rung 11:
@@ -159,11 +171,13 @@ pub unsafe extern "C" fn osViSetXScale_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViSwapBuffer_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let frame_buf = RdramAddr::from_gpr(ctx.r4);
-    with_executor(|exec| {
-        exec.vi_swap_buffer(frame_buf);
-    });
+    crate::guest_crash::guest_boundary("osViSwapBuffer_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let frame_buf = RdramAddr::from_gpr(ctx.r4);
+        with_executor(|exec| {
+            exec.vi_swap_buffer(frame_buf);
+        });
+    })
 }
 
 /// `osViBlack(u8 active)` -- `a0` = `ctx->r4` (rung 11: `func_800334A0`,
@@ -174,9 +188,11 @@ pub unsafe extern "C" fn osViSwapBuffer_recomp(_rdram: *mut u8, ctx: *mut Recomp
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViBlack_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let active = (ctx.r4 & 0xFF) != 0;
-    with_executor(|exec| exec.vi_set_black(active));
+    crate::guest_crash::guest_boundary("osViBlack_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let active = (ctx.r4 & 0xFF) != 0;
+        with_executor(|exec| exec.vi_set_black(active));
+    })
 }
 
 /// `osViFade(u8 active, u16 factor)` -- public VI-manager scanout effect.
@@ -187,10 +203,12 @@ pub unsafe extern "C" fn osViBlack_recomp(_rdram: *mut u8, ctx: *mut RecompConte
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViFade_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let active = (ctx.r4 & 0xff) != 0;
-    let factor = (ctx.r5 & 0xffff) as u16;
-    with_executor(|exec| exec.vi_set_fade(active, factor));
+    crate::guest_crash::guest_boundary("osViFade_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let active = (ctx.r4 & 0xff) != 0;
+        let factor = (ctx.r5 & 0xffff) as u16;
+        with_executor(|exec| exec.vi_set_fade(active, factor));
+    })
 }
 
 /// `osViRepeatLine(u8 active)` -- repeat the first framebuffer row over the
@@ -200,8 +218,10 @@ pub unsafe extern "C" fn osViFade_recomp(_rdram: *mut u8, ctx: *mut RecompContex
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViRepeatLine_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    with_executor(|exec| exec.vi_set_repeat_line((ctx.r4 & 0xff) != 0));
+    crate::guest_crash::guest_boundary("osViRepeatLine_recomp", || {
+        let ctx = unsafe { &*ctx };
+        with_executor(|exec| exec.vi_set_repeat_line((ctx.r4 & 0xff) != 0));
+    })
 }
 
 /// Read the currently displayed VI framebuffer's RDRAM address, if any --
@@ -589,20 +609,22 @@ pub unsafe extern "C" fn osViGetCurrentFramebuffer_recomp(
     _rdram: *mut u8,
     ctx: *mut RecompContext,
 ) {
-    let ctx = unsafe { &mut *ctx };
-    let fb = with_executor(|exec| exec.vi().current_framebuffer);
-    // Return the SIGN-EXTENDED KSEG0 pointer the game passed to
-    // osViSwapBuffer, NOT the bare physical offset: Sched_HandleRetrace
-    // compares this `$v0` result `==` against `pendingSwapBuf1->swapBuffer`
-    // (funcs_41.c PC 0x800A3288, `bnel $v1, $v0`), and that operand is loaded
-    // via `MEM_W` = `*(int32_t*)` -- SIGN-extended, so a KSEG0 fb like
-    // 0x803B5000 arrives as 0xFFFFFFFF_803B5000. Returning a zero-extended
-    // u32 (0x00000000_803B5000) made `bnel` see them as unequal and the
-    // framebuffer-swap chain that drives every frame-2+ swap never advanced
-    // (curBuf/pendingSwapBuf1 frozen), stalling boot at exactly 1 swap.
-    // `as i32 as u64` reproduces MEM_W's own sign extension. See
-    // `RdramAddr::to_kseg0`.
-    ctx.r2 = fb.map(|a| a.to_kseg0() as i32 as u64).unwrap_or(0);
+    crate::guest_crash::guest_boundary("osViGetCurrentFramebuffer_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let fb = with_executor(|exec| exec.vi().current_framebuffer);
+        // Return the SIGN-EXTENDED KSEG0 pointer the game passed to
+        // osViSwapBuffer, NOT the bare physical offset: Sched_HandleRetrace
+        // compares this `$v0` result `==` against `pendingSwapBuf1->swapBuffer`
+        // (funcs_41.c PC 0x800A3288, `bnel $v1, $v0`), and that operand is loaded
+        // via `MEM_W` = `*(int32_t*)` -- SIGN-extended, so a KSEG0 fb like
+        // 0x803B5000 arrives as 0xFFFFFFFF_803B5000. Returning a zero-extended
+        // u32 (0x00000000_803B5000) made `bnel` see them as unequal and the
+        // framebuffer-swap chain that drives every frame-2+ swap never advanced
+        // (curBuf/pendingSwapBuf1 frozen), stalling boot at exactly 1 swap.
+        // `as i32 as u64` reproduces MEM_W's own sign extension. See
+        // `RdramAddr::to_kseg0`.
+        ctx.r2 = fb.map(|a| a.to_kseg0() as i32 as u64).unwrap_or(0);
+    })
 }
 
 /// `osViGetNextFramebuffer(void) -> void*` -- returns the most recent pending
@@ -613,11 +635,13 @@ pub unsafe extern "C" fn osViGetCurrentFramebuffer_recomp(
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osViGetNextFramebuffer_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let fb = with_executor(|exec| exec.vi().next_framebuffer);
-    // Sign-extended KSEG0 pointer, same reasoning as
-    // osViGetCurrentFramebuffer_recomp (MEM_W-compatible sign extension).
-    ctx.r2 = fb.map(|a| a.to_kseg0() as i32 as u64).unwrap_or(0);
+    crate::guest_crash::guest_boundary("osViGetNextFramebuffer_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let fb = with_executor(|exec| exec.vi().next_framebuffer);
+        // Sign-extended KSEG0 pointer, same reasoning as
+        // osViGetCurrentFramebuffer_recomp (MEM_W-compatible sign extension).
+        ctx.r2 = fb.map(|a| a.to_kseg0() as i32 as u64).unwrap_or(0);
+    })
 }
 
 /// `osViGetCurrentLine(void) -> u32` samples the public VI_CURRENT half-line
@@ -627,11 +651,13 @@ pub unsafe extern "C" fn osViGetNextFramebuffer_recomp(_rdram: *mut u8, ctx: *mu
 /// `ctx` must point to a live writable recompilation context.
 #[no_mangle]
 pub unsafe extern "C" fn osViGetCurrentLine_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.r2 = u64::from(
-        crate::pi::read_live_device_mmio(0xFFFF_FFFF_A440_0010)
-            .expect("VI_CURRENT register is not mapped"),
-    );
+    crate::guest_crash::guest_boundary("osViGetCurrentLine_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.r2 = u64::from(
+            crate::pi::read_live_device_mmio(0xFFFF_FFFF_A440_0010)
+                .expect("VI_CURRENT register is not mapped"),
+        );
+    })
 }
 
 /// `osViGetCurrentField(void) -> u32` returns zero for non-interlaced output
@@ -641,8 +667,10 @@ pub unsafe extern "C" fn osViGetCurrentLine_recomp(_rdram: *mut u8, ctx: *mut Re
 /// `ctx` must point to a live writable recompilation context.
 #[no_mangle]
 pub unsafe extern "C" fn osViGetCurrentField_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.r2 = u64::from(crate::pi::live_vi_field());
+    crate::guest_crash::guest_boundary("osViGetCurrentField_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.r2 = u64::from(crate::pi::live_vi_field());
+    })
 }
 
 /// `osViGetStatus(void) -> u32` reads the live VI status/control register.
@@ -651,11 +679,13 @@ pub unsafe extern "C" fn osViGetCurrentField_recomp(_rdram: *mut u8, ctx: *mut R
 /// `ctx` must point to a live writable recompilation context.
 #[no_mangle]
 pub unsafe extern "C" fn osViGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.r2 = u64::from(
-        crate::pi::read_live_device_mmio(0xFFFF_FFFF_A440_0000)
-            .expect("VI_STATUS register is not mapped"),
-    );
+    crate::guest_crash::guest_boundary("osViGetStatus_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.r2 = u64::from(
+            crate::pi::read_live_device_mmio(0xFFFF_FFFF_A440_0000)
+                .expect("VI_STATUS register is not mapped"),
+        );
+    })
 }
 
 /// `osViGetCurrentMode(void) -> OSViMode*` returns the mode latched at the
@@ -666,9 +696,11 @@ pub unsafe extern "C" fn osViGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// `ctx` must point to a live writable recompilation context.
 #[no_mangle]
 pub unsafe extern "C" fn osViGetCurrentMode_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let mode = with_executor(|exec| exec.vi().mode_ptr);
-    ctx.r2 = mode.map(|pointer| pointer as i32 as u64).unwrap_or(0);
+    crate::guest_crash::guest_boundary("osViGetCurrentMode_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let mode = with_executor(|exec| exec.vi().mode_ptr);
+        ctx.r2 = mode.map(|pointer| pointer as i32 as u64).unwrap_or(0);
+    })
 }
 
 #[cfg(test)]

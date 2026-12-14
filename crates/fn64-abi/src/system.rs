@@ -9,14 +9,16 @@ use super::*;
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSetIntMask_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let new_mask = ctx.r4 as u32;
-    const CPU_INTERRUPT_FIELDS: u32 = 1 | (0xFF << 8);
-    let previous_rcp = crate::replace_active_saved_rcp_interrupt_mask((new_mask >> 16) & 0x3f);
-    let previous = (ctx.status_reg & CPU_INTERRUPT_FIELDS) | (u32::from(previous_rcp.bits()) << 16);
-    ctx.status_reg = (ctx.status_reg & !CPU_INTERRUPT_FIELDS) | (new_mask & CPU_INTERRUPT_FIELDS);
-    ctx.r2 = previous as u64;
-    crate::sample_legacy_c_host_interrupt_boundary();
+    crate::guest_crash::guest_boundary("osSetIntMask_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let new_mask = ctx.r4 as u32;
+        const CPU_INTERRUPT_FIELDS: u32 = 1 | (0xFF << 8);
+        let previous_rcp = crate::replace_active_saved_rcp_interrupt_mask((new_mask >> 16) & 0x3f);
+        let previous = (ctx.status_reg & CPU_INTERRUPT_FIELDS) | (u32::from(previous_rcp.bits()) << 16);
+        ctx.status_reg = (ctx.status_reg & !CPU_INTERRUPT_FIELDS) | (new_mask & CPU_INTERRUPT_FIELDS);
+        ctx.r2 = previous as u64;
+        crate::sample_legacy_c_host_interrupt_boundary();
+    })
 }
 
 thread_local! {
@@ -52,7 +54,9 @@ pub(crate) fn reset_for_session() {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osInitialize_common_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    initialize_common();
+    crate::guest_crash::guest_boundary("__osInitialize_common_recomp", || {
+        initialize_common();
+    })
 }
 
 /// `osInitialize(void)` -- top-level libultra bring-up. The shared observable
@@ -63,8 +67,10 @@ pub unsafe extern "C" fn __osInitialize_common_recomp(_rdram: *mut u8, _ctx: *mu
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osInitialize_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    initialize_common();
-    crate::ai::initialize_ai_control();
+    crate::guest_crash::guest_boundary("osInitialize_recomp", || {
+        initialize_common();
+        crate::ai::initialize_ai_control();
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -89,8 +95,10 @@ pub unsafe extern "C" fn osInitialize_recomp(_rdram: *mut u8, _ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osGetMemSize_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.r2 = fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u64;
+    crate::guest_crash::guest_boundary("osGetMemSize_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.r2 = fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u64;
+    })
 }
 
 /// `__osDisableInt(void) -> u32` -- clear this context's Status.IE and return
@@ -101,10 +109,12 @@ pub unsafe extern "C" fn osGetMemSize_recomp(_rdram: *mut u8, ctx: *mut RecompCo
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osDisableInt_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let previous = ctx.status_reg & 1;
-    ctx.status_reg &= !1;
-    ctx.r2 = previous as u64;
+    crate::guest_crash::guest_boundary("__osDisableInt_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let previous = ctx.status_reg & 1;
+        ctx.status_reg &= !1;
+        ctx.r2 = previous as u64;
+    })
 }
 
 /// `__osRestoreInt(u32 mask)` -- restore Status.IE from the value returned by
@@ -115,9 +125,11 @@ pub unsafe extern "C" fn __osDisableInt_recomp(_rdram: *mut u8, ctx: *mut Recomp
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osRestoreInt_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.status_reg = (ctx.status_reg & !1) | (ctx.r4 as u32 & 1);
-    crate::sample_legacy_c_host_interrupt_boundary();
+    crate::guest_crash::guest_boundary("__osRestoreInt_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.status_reg = (ctx.status_reg & !1) | (ctx.r4 as u32 & 1);
+        crate::sample_legacy_c_host_interrupt_boundary();
+    })
 }
 
 /// `osGetTime(void) -> OSTime` -- no arguments; returns the current system
@@ -132,16 +144,18 @@ pub unsafe extern "C" fn __osRestoreInt_recomp(_rdram: *mut u8, ctx: *mut Recomp
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osGetTime_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    // OSTime is u64 (time.h:6); an o32 64-bit return splits $v0:$v1 =
-    // HIGH:LOW word, matching this crate's own convention (__ll_div_recomp
-    // etc.: `r2 = result>>32; r3 = result & 0xFFFFFFFF`). Callers reconstruct
-    // the u64 from both words (funcs_56.c ~1152 `sw $v0,0x20; sw $v1,0x24`;
-    // funcs_24.c ~5923) -- writing only r2 left r3 stale and corrupted both
-    // halves of the reconstructed timestamp.
-    let t = with_executor(|exec| exec.os_time().get());
-    ctx.r2 = t >> 32;
-    ctx.r3 = t & 0xFFFF_FFFF;
+    crate::guest_crash::guest_boundary("osGetTime_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        // OSTime is u64 (time.h:6); an o32 64-bit return splits $v0:$v1 =
+        // HIGH:LOW word, matching this crate's own convention (__ll_div_recomp
+        // etc.: `r2 = result>>32; r3 = result & 0xFFFFFFFF`). Callers reconstruct
+        // the u64 from both words (funcs_56.c ~1152 `sw $v0,0x20; sw $v1,0x24`;
+        // funcs_24.c ~5923) -- writing only r2 left r3 stale and corrupted both
+        // halves of the reconstructed timestamp.
+        let t = with_executor(|exec| exec.os_time().get());
+        ctx.r2 = t >> 32;
+        ctx.r3 = t & 0xFFFF_FFFF;
+    })
 }
 
 /// `osGetCount(void) -> u32` -- no arguments; real hardware `Count` COP0
@@ -153,16 +167,18 @@ pub unsafe extern "C" fn osGetTime_recomp(_rdram: *mut u8, ctx: *mut RecompConte
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osGetCount_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.r2 = with_executor(|exec| exec.cp0_count()) as u64;
-    if crate::boot_probe_enabled() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        let n = CALLS.fetch_add(1, Ordering::Relaxed);
-        if n < 8 {
-            eprintln!("[boot-probe] osGetCount -> {:#x}", ctx.r2);
+    crate::guest_crash::guest_boundary("osGetCount_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        ctx.r2 = with_executor(|exec| exec.cp0_count()) as u64;
+        if crate::boot_probe_enabled() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static CALLS: AtomicU32 = AtomicU32::new(0);
+            let n = CALLS.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                eprintln!("[boot-probe] osGetCount -> {:#x}", ctx.r2);
+            }
         }
-    }
+    })
 }
 
 /// `osSetCount(u32 count)` -- writes the MIPS CP0 Count register without
@@ -172,8 +188,10 @@ pub unsafe extern "C" fn osGetCount_recomp(_rdram: *mut u8, ctx: *mut RecompCont
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSetCount_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let count = unsafe { &*ctx }.r4 as u32;
-    with_executor(|exec| exec.set_cp0_count(count));
+    crate::guest_crash::guest_boundary("osSetCount_recomp", || {
+        let count = unsafe { &*ctx }.r4 as u32;
+        with_executor(|exec| exec.set_cp0_count(count));
+    })
 }
 
 /// `__osSetFpcCsr(u32 value) -> u32` -- the public internal-routine manual
@@ -187,9 +205,11 @@ pub unsafe extern "C" fn osSetCount_recomp(_rdram: *mut u8, ctx: *mut RecompCont
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osSetFpcCsr_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let previous = FPC_CSR.with(|csr| csr.replace(ctx.r4 as u32));
-    ctx.r2 = previous as u64;
+    crate::guest_crash::guest_boundary("__osSetFpcCsr_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let previous = FPC_CSR.with(|csr| csr.replace(ctx.r4 as u32));
+        ctx.r2 = previous as u64;
+    })
 }
 
 /// `osSetTime(OSTime time)` -- sets the virtual system-time base. `time` is
@@ -202,9 +222,11 @@ pub unsafe extern "C" fn __osSetFpcCsr_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSetTime_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let time = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
-    with_executor(|exec| exec.set_os_time(fn64_runtime::OsTime::new(time)));
+    crate::guest_crash::guest_boundary("osSetTime_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let time = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
+        with_executor(|exec| exec.set_os_time(fn64_runtime::OsTime::new(time)));
+    })
 }
 
 #[cfg(test)]

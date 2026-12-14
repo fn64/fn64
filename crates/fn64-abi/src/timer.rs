@@ -28,48 +28,50 @@ use super::*;
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSetTimer_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let timer_handle = RdramAddr::from_gpr(ctx.r4);
-    let countdown = ((ctx.r6 & 0xFFFF_FFFF) << 32) | (ctx.r7 & 0xFFFF_FFFF);
-    let interval_hi = read_stack_word(rdram, ctx.r29, 0x10) as u64;
-    let interval_lo = read_stack_word(rdram, ctx.r29, 0x14) as u64;
-    let interval = (interval_hi << 32) | interval_lo;
-    let countdown_master = fn64_runtime::OsTime::new(countdown)
-        .checked_duration_as_master_cycles()
-        .unwrap_or_else(|| {
-            panic!("osSetTimer_recomp: countdown {countdown:#x} overflows CPU master cycles")
+    crate::guest_crash::guest_boundary("osSetTimer_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let timer_handle = RdramAddr::from_gpr(ctx.r4);
+        let countdown = ((ctx.r6 & 0xFFFF_FFFF) << 32) | (ctx.r7 & 0xFFFF_FFFF);
+        let interval_hi = read_stack_word(rdram, ctx.r29, 0x10) as u64;
+        let interval_lo = read_stack_word(rdram, ctx.r29, 0x14) as u64;
+        let interval = (interval_hi << 32) | interval_lo;
+        let countdown_master = fn64_runtime::OsTime::new(countdown)
+            .checked_duration_as_master_cycles()
+            .unwrap_or_else(|| {
+                panic!("osSetTimer_recomp: countdown {countdown:#x} overflows CPU master cycles")
+            });
+        let interval_master = fn64_runtime::OsTime::new(interval)
+            .checked_duration_as_master_cycles()
+            .unwrap_or_else(|| {
+                panic!("osSetTimer_recomp: interval {interval:#x} overflows CPU master cycles")
+            });
+        let mq_addr = RdramAddr::from_gpr(read_stack_word(rdram, ctx.r29, 0x18) as u64);
+        let msg = read_stack_word(rdram, ctx.r29, 0x1C) as Mesg;
+        let armed_by = current_thread_id("osSetTimer_recomp");
+        if crate::boot_probe_enabled() {
+            eprintln!(
+                "[boot-probe] osSetTimer(countdown={countdown:#x}, interval={interval:#x}, mq={:#010x}, msg={msg:#x}) by thread {armed_by:#x}",
+                mq_addr.offset() + 0x8000_0000
+            );
+        }
+        let id = with_executor(|exec| {
+            exec.set_timer(
+                countdown_master.get(),
+                interval_master.get(),
+                mq_addr,
+                msg,
+                armed_by,
+            )
         });
-    let interval_master = fn64_runtime::OsTime::new(interval)
-        .checked_duration_as_master_cycles()
-        .unwrap_or_else(|| {
-            panic!("osSetTimer_recomp: interval {interval:#x} overflows CPU master cycles")
+        // Recorded so a later real osStopTimer(t) call (same OSTimer* handle,
+        // per libultra's documented API -- OoT's boot-critical set per
+        // BOOT-PLAN.md's rung-13 note) can look up the TimerWheel-internal id.
+        // See `timer_handles`' doc comment for why this mirrors
+        // `osCreateThread_recomp`'s `thread_handles` pattern exactly.
+        with_host(|host| {
+            host.timer_handles.insert(timer_handle.offset(), id);
         });
-    let mq_addr = RdramAddr::from_gpr(read_stack_word(rdram, ctx.r29, 0x18) as u64);
-    let msg = read_stack_word(rdram, ctx.r29, 0x1C) as Mesg;
-    let armed_by = current_thread_id("osSetTimer_recomp");
-    if crate::boot_probe_enabled() {
-        eprintln!(
-            "[boot-probe] osSetTimer(countdown={countdown:#x}, interval={interval:#x}, mq={:#010x}, msg={msg:#x}) by thread {armed_by:#x}",
-            mq_addr.offset() + 0x8000_0000
-        );
-    }
-    let id = with_executor(|exec| {
-        exec.set_timer(
-            countdown_master.get(),
-            interval_master.get(),
-            mq_addr,
-            msg,
-            armed_by,
-        )
-    });
-    // Recorded so a later real osStopTimer(t) call (same OSTimer* handle,
-    // per libultra's documented API -- OoT's boot-critical set per
-    // BOOT-PLAN.md's rung-13 note) can look up the TimerWheel-internal id.
-    // See `timer_handles`' doc comment for why this mirrors
-    // `osCreateThread_recomp`'s `thread_handles` pattern exactly.
-    with_host(|host| {
-        host.timer_handles.insert(timer_handle.offset(), id);
-    });
+    })
 }
 
 /// `osStopTimer(OSTimer *t) -> s32` -- `a0`=`ctx->r4`, resolved via
@@ -85,19 +87,21 @@ pub unsafe extern "C" fn osSetTimer_recomp(rdram: *mut u8, ctx: *mut RecompConte
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osStopTimer_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let handle = RdramAddr::from_gpr(ctx.r4).offset();
-    let id = with_host(|host| {
-        host.timer_handles.get(&handle).copied().unwrap_or_else(|| {
-            panic!(
-                "osStopTimer_recomp: OSTimer* handle {handle:#010x} was never registered by \
+    crate::guest_crash::guest_boundary("osStopTimer_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let handle = RdramAddr::from_gpr(ctx.r4).offset();
+        let id = with_host(|host| {
+            host.timer_handles.get(&handle).copied().unwrap_or_else(|| {
+                panic!(
+                    "osStopTimer_recomp: OSTimer* handle {handle:#010x} was never registered by \
                  osSetTimer_recomp -- either this handle is garbage, or a timer was armed \
                  through a path this crate doesn't yet model."
-            )
-        })
-    });
-    with_executor(|exec| exec.stop_timer(id));
-    ctx.r2 = 0;
+                )
+            })
+        });
+        with_executor(|exec| exec.stop_timer(id));
+        ctx.r2 = 0;
+    })
 }
 
 #[cfg(test)]

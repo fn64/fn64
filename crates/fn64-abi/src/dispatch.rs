@@ -19,7 +19,9 @@ use super::*;
 /// `Yield::StopSelf`'s doc comment for the full mechanism.
 #[no_mangle]
 pub extern "C" fn pause_self(_rdram: *mut u8) {
-    suspend_active_coroutine(Yield::StopSelf);
+    crate::guest_crash::guest_boundary("pause_self", || {
+        suspend_active_coroutine(Yield::StopSelf);
+    })
 }
 
 /// `switch_error(const char* func, uint32_t vram, uint32_t jtbl)` --
@@ -37,31 +39,35 @@ pub extern "C" fn pause_self(_rdram: *mut u8) {
 /// compiler's own `__func__`.
 #[no_mangle]
 pub unsafe extern "C" fn switch_error(func: *const std::os::raw::c_char, vram: u32, jtbl: u32) {
-    let func_name = if func.is_null() {
-        "<null>".to_string()
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(func) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    panic!(
-        "switch_error: jump-table dispatch in {func_name} found no matching case for vram \
+    crate::guest_crash::guest_boundary("switch_error", || {
+        let func_name = if func.is_null() {
+            "<null>".to_string()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(func) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        panic!(
+            "switch_error: jump-table dispatch in {func_name} found no matching case for vram \
          {vram:#010x} (jump table at {jtbl:#010x}) -- this is N64Recomp's own generated \
          safety net firing, meaning either a genuine bug in the recompiled program or (more \
          likely at this project's stage) this address's target was never correctly resolved. \
          Per AGENTS.md, this is a loud trap by design, never a silently-guessed fallback."
-    );
+        );
+    })
 }
 
 /// `do_break(uint32_t vram)` -- N64Recomp's codegen'd `break`/assert trap
 /// (M1-WORKLIST.md #3, 253 NWXE call sites).
 #[no_mangle]
 pub extern "C" fn do_break(vram: u32) {
-    panic!(
-        "do_break: recompiled MIPS `break`/undefined-instruction trap fired at vram \
+    crate::guest_crash::guest_boundary("do_break", || {
+        panic!(
+            "do_break: recompiled MIPS `break`/undefined-instruction trap fired at vram \
          {vram:#010x} -- this is N64Recomp's own generated safety net, not a silent no-op \
          per AGENTS.md."
-    );
+        );
+    })
 }
 
 /// `get_function(int32_t vram) -> recomp_func_t*` -- the overlay/section
@@ -79,7 +85,9 @@ pub extern "C" fn do_break(vram: u32) {
 /// the first boundary that proves native control actually entered it.
 #[no_mangle]
 pub extern "C" fn get_function(vram: i32) -> *const () {
-    with_host(|host| host.sections.resolve(vram as u32) as *const ())
+    crate::guest_crash::guest_boundary("get_function", || {
+        with_host(|host| host.sections.resolve(vram as u32) as *const ())
+    })
 }
 
 /// Record entry into one prepared N64Recomp-generated native function.
@@ -90,20 +98,22 @@ pub extern "C" fn get_function(vram: i32) -> *const () {
 /// native archive rather than a log of resolution attempts.
 #[no_mangle]
 pub extern "C" fn fn64_c_recompiled_function_enter(function: RecompFunc) {
-    let at = Cycles::new(sim_time());
-    with_host(|host| {
-        let pointer = function as usize;
-        let destination = *host
-            .native_destination_by_pointer
-            .get(&pointer)
-            .unwrap_or_else(|| {
-                panic!(
-                    "fn64_c_recompiled_function_enter: entered native callable {pointer:#x} was not registered in the generated section table"
-                )
-            });
-        host.native_execution_destinations
-            .push(NativeExecutionDestinationEvent { at, destination });
-    });
+    crate::guest_crash::guest_boundary("fn64_c_recompiled_function_enter", || {
+        let at = Cycles::new(sim_time());
+        with_host(|host| {
+            let pointer = function as usize;
+            let destination = *host
+                .native_destination_by_pointer
+                .get(&pointer)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "fn64_c_recompiled_function_enter: entered native callable {pointer:#x} was not registered in the generated section table"
+                    )
+                });
+            host.native_execution_destinations
+                .push(NativeExecutionDestinationEvent { at, destination });
+        });
+    })
 }
 
 /// Copy successfully entered native generated-C destinations in exact entry
@@ -625,7 +635,10 @@ mod tests {
 
     #[test]
     fn get_function_miss_panics_naming_the_vram() {
-        assert_subprocess_aborts("dispatch::tests::__get_function_miss_abort_subprocess_entry");
+        assert_subprocess_aborts(
+            "dispatch::tests::__get_function_miss_abort_subprocess_entry",
+            "get_function",
+        );
     }
 
     #[test]
@@ -638,7 +651,10 @@ mod tests {
 
     #[test]
     fn pause_self_outside_any_coroutine_panics_loudly() {
-        assert_subprocess_aborts("dispatch::tests::__pause_self_no_yielder_abort_subprocess_entry");
+        assert_subprocess_aborts(
+            "dispatch::tests::__pause_self_no_yielder_abort_subprocess_entry",
+            "pause_self",
+        );
     }
 
     #[test]
@@ -651,7 +667,10 @@ mod tests {
 
     #[test]
     fn switch_error_always_aborts() {
-        assert_subprocess_aborts("dispatch::tests::__switch_error_abort_subprocess_entry");
+        assert_subprocess_aborts(
+            "dispatch::tests::__switch_error_abort_subprocess_entry",
+            "switch_error",
+        );
     }
 
     #[test]
@@ -665,7 +684,7 @@ mod tests {
 
     #[test]
     fn do_break_always_aborts() {
-        assert_subprocess_aborts("dispatch::tests::__do_break_abort_subprocess_entry");
+        assert_subprocess_aborts("dispatch::tests::__do_break_abort_subprocess_entry", "do_break");
     }
 
     #[test]

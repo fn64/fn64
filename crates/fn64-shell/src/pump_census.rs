@@ -3216,7 +3216,7 @@ mod tests {
             threads: vec![fn64_runtime::ExecutorThreadYieldCensus {
                 thread: 7,
                 resumes: [1, 2, 3, 4, 5],
-                yields: [1, 0, 2, 0, 0, 3, 0, 4, 0, 5],
+                yields: [1, 0, 2, 0, 0, 3, 0, 4, 0, 5, 0],
                 returns: 1,
                 resume_wall_ns: 20_000,
                 max_resume_wall_ns: 8_000,
@@ -3229,13 +3229,13 @@ mod tests {
                 checkpoint_owner_next_resume_interposed: 1,
                 checkpoint_owner_next_resume_pending: 0,
                 checkpoint_max_interposed_resumes: 3,
-                checkpoint_owner_next_yields: [0, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+                checkpoint_owner_next_yields: [0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0],
                 checkpoint_owner_next_returns: 0,
             }],
             overflow: fn64_runtime::ExecutorYieldCensusOverflow {
                 row_limit_exceeded: true,
                 resumes: [1, 0, 0, 0, 0],
-                yields: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                yields: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 returns: 0,
                 resume_wall_ns: 1_000,
                 max_resume_wall_ns: 1_000,
@@ -3252,7 +3252,7 @@ mod tests {
                     total_resumes: 4,
                     total_resume_wall_ns: 3_000_000,
                     resumes: [1, 2, 1, 0, 0],
-                    yields: [1, 0, 1, 0, 0, 1, 0, 0, 0, 0],
+                    yields: [1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0],
                     ..Default::default()
                 },
             },
@@ -3262,7 +3262,7 @@ mod tests {
                     total_resumes: 5,
                     total_resume_wall_ns: 8_000_000,
                     resumes: [1, 3, 1, 0, 0],
-                    yields: [1, 0, 2, 0, 0, 2, 0, 0, 0, 0],
+                    yields: [1, 0, 2, 0, 0, 2, 0, 0, 0, 0, 0],
                     ..Default::default()
                 },
             },

@@ -173,8 +173,10 @@ pub(crate) fn run_to_idle_with_yielder_plumbing() {
 //      trap did not fire" rather than "the harness pointed at nothing".
 //      Verified: `--exact <nonexistent> --ignored` exits 0.
 // So: require the child to have RUN exactly one test, and to have died by
-// SIGABRT -- the signal a Rust panic across an `extern "C"` boundary raises.
-pub(crate) fn assert_subprocess_aborts(test_name: &str) {
+// SIGABRT. A trap reached from the host thread has no guest coroutine to park,
+// so the export's panic boundary writes its crash report and aborts; the
+// report naming `export` proves the trap, not some earlier fault, fired.
+pub(crate) fn assert_subprocess_aborts(test_name: &str, export: &str) {
     use std::os::unix::process::ExitStatusExt;
 
     let exe = std::env::current_exe().expect("current_exe");
@@ -198,11 +200,17 @@ pub(crate) fn assert_subprocess_aborts(test_name: &str) {
     assert_eq!(
         out.status.signal(),
         Some(SIGABRT),
-        "{test_name} must abort via its loud trap (SIGABRT, i.e. a Rust panic crossing the \
-         `extern \"C\"` boundary). Got status {:?}. A SIGSEGV/SIGBUS here means the child hit \
+        "{test_name} must abort via its loud trap (SIGABRT from the export's panic boundary). \
+         Got status {:?}. A SIGSEGV/SIGBUS here means the child hit \
          undefined behavior BEFORE reaching the trap -- the test would still be green while \
          proving nothing.\nstderr:\n{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report = format!("[fn64-abi] guest crash in {export}: ");
+    assert!(
+        stderr.contains(&report),
+        "{test_name} aborted without the `{report}` crash report.\nstderr:\n{stderr}"
     );
 }

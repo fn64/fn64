@@ -45,22 +45,24 @@ pub(crate) fn initialize_ai_control() {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osAiSetFrequency_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let freq = ctx.r4 as u32;
+    crate::guest_crash::guest_boundary("osAiSetFrequency_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let freq = ctx.r4 as u32;
 
-    let vi_clock = crate::vi_clock_hz();
-    let dac_rate = rounded_ai_dac_divisor(vi_clock, freq);
-    ctx.r2 = if !dac_rate.is_some_and(|rate| (AI_MIN_DAC_RATE..=AI_MAX_DAC_RATE).contains(&rate)) {
-        -1i32 as u32 as u64
-    } else {
-        let dac_rate = dac_rate.expect("validated AI divisor");
-        let true_rate = vi_clock / dac_rate;
-        let bit_rate = (dac_rate / 66).min(AI_MAX_BIT_RATE);
-        crate::pi::set_live_ai_rates(dac_rate - 1, bit_rate - 1)
-            .unwrap_or_else(|error| panic!("osAiSetFrequency_recomp: {error}"));
-        AI_FREQUENCY.with(|cell| cell.set(freq));
-        true_rate as u64
-    };
+        let vi_clock = crate::vi_clock_hz();
+        let dac_rate = rounded_ai_dac_divisor(vi_clock, freq);
+        ctx.r2 = if !dac_rate.is_some_and(|rate| (AI_MIN_DAC_RATE..=AI_MAX_DAC_RATE).contains(&rate)) {
+            -1i32 as u32 as u64
+        } else {
+            let dac_rate = dac_rate.expect("validated AI divisor");
+            let true_rate = vi_clock / dac_rate;
+            let bit_rate = (dac_rate / 66).min(AI_MAX_BIT_RATE);
+            crate::pi::set_live_ai_rates(dac_rate - 1, bit_rate - 1)
+                .unwrap_or_else(|error| panic!("osAiSetFrequency_recomp: {error}"));
+            AI_FREQUENCY.with(|cell| cell.set(freq));
+            true_rate as u64
+        };
+    })
 }
 
 thread_local! {
@@ -112,13 +114,15 @@ pub unsafe fn sync_mmio_into_rdram(rdram: *mut u8) {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osAiGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let status = crate::pi::live_ai_status();
-    AI_STATUS_READS.with(|cell| cell.set(cell.get() + 1));
-    if status & fn64_runtime::AI_STATUS_BUSY != 0 {
-        AI_STATUS_BUSY_RETURNS.with(|cell| cell.set(cell.get() + 1));
-    }
-    ctx.r2 = status as u64;
+    crate::guest_crash::guest_boundary("osAiGetStatus_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let status = crate::pi::live_ai_status();
+        AI_STATUS_READS.with(|cell| cell.set(cell.get() + 1));
+        if status & fn64_runtime::AI_STATUS_BUSY != 0 {
+            AI_STATUS_BUSY_RETURNS.with(|cell| cell.set(cell.get() + 1));
+        }
+        ctx.r2 = status as u64;
+    })
 }
 
 pub fn ai_status_stats() -> (u64, u64) {
@@ -138,11 +142,13 @@ pub fn ai_status_stats() -> (u64, u64) {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osAiGetLength_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let len = crate::pi::live_ai_length();
-    AI_LENGTH_READS.with(|cell| cell.set(cell.get() + 1));
-    AI_LENGTH_LAST.with(|cell| cell.set(len));
-    ctx.r2 = len as u64;
+    crate::guest_crash::guest_boundary("osAiGetLength_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let len = crate::pi::live_ai_length();
+        AI_LENGTH_READS.with(|cell| cell.set(cell.get() + 1));
+        AI_LENGTH_LAST.with(|cell| cell.set(len));
+        ctx.r2 = len as u64;
+    })
 }
 
 pub fn ai_length_stats() -> (u64, u32) {
@@ -180,27 +186,29 @@ pub fn ai_length_stats() -> (u64, u32) {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osAiSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let buf_addr = RdramAddr::from_gpr(ctx.r4).offset();
-    let size = ctx.r5 as u32;
-    if crate::pi::live_ai_status() & fn64_runtime::AI_STATUS_FULL != 0 {
-        ctx.r2 = u64::MAX;
-        return;
-    }
-    assert!(
-        crate::pi::write_raw_mmio_word(AI_CONTROL_REG, AI_CONTROL_DMA_ON),
-        "osAiSetNextBuffer_recomp: authoritative AI_CONTROL register is unmapped"
-    );
-    let accepted = match unsafe { crate::pi::submit_live_ai_dma(rdram, buf_addr, size) } {
-        Ok(()) => true,
-        Err(DeviceFault::AiFull) => false,
-        Err(error) => panic!("osAiSetNextBuffer_recomp: {error}"),
-    };
-    if !accepted {
-        ctx.r2 = u64::MAX;
-        return;
-    }
-    ctx.r2 = 0;
+    crate::guest_crash::guest_boundary("osAiSetNextBuffer_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let buf_addr = RdramAddr::from_gpr(ctx.r4).offset();
+        let size = ctx.r5 as u32;
+        if crate::pi::live_ai_status() & fn64_runtime::AI_STATUS_FULL != 0 {
+            ctx.r2 = u64::MAX;
+            return;
+        }
+        assert!(
+            crate::pi::write_raw_mmio_word(AI_CONTROL_REG, AI_CONTROL_DMA_ON),
+            "osAiSetNextBuffer_recomp: authoritative AI_CONTROL register is unmapped"
+        );
+        let accepted = match unsafe { crate::pi::submit_live_ai_dma(rdram, buf_addr, size) } {
+            Ok(()) => true,
+            Err(DeviceFault::AiFull) => false,
+            Err(error) => panic!("osAiSetNextBuffer_recomp: {error}"),
+        };
+        if !accepted {
+            ctx.r2 = u64::MAX;
+            return;
+        }
+        ctx.r2 = 0;
+    })
 }
 
 #[cfg(test)]

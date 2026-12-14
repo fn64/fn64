@@ -97,7 +97,7 @@ fn run_one_step_records_its_exact_resume_and_yield_boundary() {
     assert_eq!(report.threads.len(), 1);
     assert_eq!(report.threads[0].thread, 7);
     assert_eq!(report.threads[0].resumes, [1, 1, 0, 0, 0]);
-    assert_eq!(report.threads[0].yields, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(report.threads[0].yields, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(report.threads[0].returns, 1);
 }
 
@@ -1427,4 +1427,54 @@ fn orphaned_wait_invariants_reject_corrupt_entries() {
         missing_queue.validate_control_evidence_invariants(),
         Err(ExecutorControlInvariantError::OrphanedWaitUnknownQueue(1, q))
     );
+}
+
+#[test]
+fn a_guest_crash_parks_the_thread_and_schedules_nothing_else() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| {
+        let _ = yielder.suspend(Yield::GuestCrashed);
+        unreachable!("a crashed coroutine is never resumed");
+    });
+    exec.create_thread(2, 5, |yielder, _| loop {
+        let _ = yielder.suspend(Yield::PauseSelf);
+    });
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    assert_eq!(exec.guest_crash(), GuestCrashState::Running);
+    assert!(exec.run_one_step(), "thread 1 runs and crashes");
+    assert_eq!(exec.guest_crash(), GuestCrashState::Crashed { thread: 1 });
+    assert_eq!(exec.peek_next_thread(), None);
+    assert!(
+        !exec.run_one_step(),
+        "runnable thread 2 must not run after the crash"
+    );
+    exec.start_thread(1);
+    assert!(!exec.run_one_step(), "restarting the crashed thread cannot resume it");
+
+    let summary = exec.prepare_process_exit();
+    assert_eq!(summary.threads, 2);
+}
+
+#[test]
+fn a_crashed_executor_refuses_new_guest_threads() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| {
+        let _ = yielder.suspend(Yield::GuestCrashed);
+        unreachable!("a crashed coroutine is never resumed");
+    });
+    exec.start_thread(1);
+    assert!(exec.run_one_step());
+
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exec.create_thread(2, 5, |_, _| {});
+    }))
+    .expect_err("creating a thread on a crashed executor must trap");
+    let message = refused.downcast_ref::<String>().expect("formatted refusal");
+    assert!(
+        message.starts_with("cannot create guest thread 2: guest thread 1 crashed"),
+        "{message}"
+    );
+    assert_eq!(exec.prepare_process_exit().threads, 1);
 }

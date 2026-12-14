@@ -2968,71 +2968,73 @@ pub(crate) fn retire_rsp_task_lineage_after_synchronous_result(
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSpTaskLoad_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let task_addr = RdramAddr::from_gpr(ctx.r4);
-    let o = task_addr.offset() as usize;
-    let header = unsafe { read_os_task_header(rdram, o) };
-    let loaded = loaded_rsp_task_from_header(task_addr, header);
-    // A newly admitted task must not inherit either half of the preceding
-    // task's yield handshake. In particular, stale SIG1 would make the next
-    // `osSpTaskYielded` rewrite a task that actually completed normally.
-    crate::pi::write_live_sp_status(fn64_runtime::SP_CLR_YIELD | fn64_runtime::SP_CLR_YIELDED);
-    let boot_size = aligned_sp_image_size(header.ucode_boot_size).unwrap_or_else(|| {
-        panic!(
-            "osSpTaskLoad_recomp: invalid rspboot size {:#x}",
-            header.ucode_boot_size
-        )
-    }) as usize;
-    let boot_addr = (header.ucode_boot & 0x1fff_ffff) & !7;
-    let memory = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let boot = with_host(|host| {
-        let image = host.rsp_boot_images.entry(boot_addr).or_default();
-        for offset in image.len()..boot_size {
-            image.push(unsafe {
-                memory.read_u8(RdramAddr::from_offset(
-                    boot_addr
-                        .checked_add(offset as u32)
-                        .expect("rspboot cache address overflow"),
-                ))
-            });
-        }
-        image[..boot_size].to_vec()
-    });
-    unsafe { crate::pi::admit_live_sp_task(rdram, task_addr, header, &boot) }
-        .unwrap_or_else(|error| panic!("osSpTaskLoad_recomp: {error}"));
-    retain_loaded_rsp_task(loaded);
-    if crate::diag_env::diag_env_present("RSP_TRACE_TASK") {
+    crate::guest_crash::guest_boundary("osSpTaskLoad_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let task_addr = RdramAddr::from_gpr(ctx.r4);
+        let o = task_addr.offset() as usize;
+        let header = unsafe { read_os_task_header(rdram, o) };
+        let loaded = loaded_rsp_task_from_header(task_addr, header);
+        // A newly admitted task must not inherit either half of the preceding
+        // task's yield handshake. In particular, stale SIG1 would make the next
+        // `osSpTaskYielded` rewrite a task that actually completed normally.
+        crate::pi::write_live_sp_status(fn64_runtime::SP_CLR_YIELD | fn64_runtime::SP_CLR_YIELDED);
+        let boot_size = aligned_sp_image_size(header.ucode_boot_size).unwrap_or_else(|| {
+            panic!(
+                "osSpTaskLoad_recomp: invalid rspboot size {:#x}",
+                header.ucode_boot_size
+            )
+        }) as usize;
+        let boot_addr = (header.ucode_boot & 0x1fff_ffff) & !7;
         let memory = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let boot_word = unsafe {
-            memory.read_u32(fn64_runtime::RdramAddr::from_gpr(u64::from(
-                header.ucode_boot,
-            )))
-        };
-        let ucode_word =
-            unsafe { memory.read_u32(fn64_runtime::RdramAddr::from_gpr(u64::from(header.ucode))) };
-        let imem_words = with_host(|host| {
-            let imem = host
-                .device_fabric
-                .rsp_memory()
-                .bank(fn64_runtime::RspMemoryBank::Imem);
-            [
-                u32::from_be_bytes(imem[0..4].try_into().expect("one IMEM word")),
-                u32::from_be_bytes(imem[4..8].try_into().expect("one IMEM word")),
-            ]
+        let boot = with_host(|host| {
+            let image = host.rsp_boot_images.entry(boot_addr).or_default();
+            for offset in image.len()..boot_size {
+                image.push(unsafe {
+                    memory.read_u8(RdramAddr::from_offset(
+                        boot_addr
+                            .checked_add(offset as u32)
+                            .expect("rspboot cache address overflow"),
+                    ))
+                });
+            }
+            image[..boot_size].to_vec()
         });
-        eprintln!(
-            "[fn64-rsp-task] admit task={:#010x} type={} boot={:#010x}/size={:#x} \
+        unsafe { crate::pi::admit_live_sp_task(rdram, task_addr, header, &boot) }
+            .unwrap_or_else(|error| panic!("osSpTaskLoad_recomp: {error}"));
+        retain_loaded_rsp_task(loaded);
+        if crate::diag_env::diag_env_present("RSP_TRACE_TASK") {
+            let memory = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+            let boot_word = unsafe {
+                memory.read_u32(fn64_runtime::RdramAddr::from_gpr(u64::from(
+                    header.ucode_boot,
+                )))
+            };
+            let ucode_word =
+                unsafe { memory.read_u32(fn64_runtime::RdramAddr::from_gpr(u64::from(header.ucode))) };
+            let imem_words = with_host(|host| {
+                let imem = host
+                    .device_fabric
+                    .rsp_memory()
+                    .bank(fn64_runtime::RspMemoryBank::Imem);
+                [
+                    u32::from_be_bytes(imem[0..4].try_into().expect("one IMEM word")),
+                    u32::from_be_bytes(imem[4..8].try_into().expect("one IMEM word")),
+                ]
+            });
+            eprintln!(
+                "[fn64-rsp-task] admit task={:#010x} type={} boot={:#010x}/size={:#x} \
              word={boot_word:#010x} ucode={:#010x}/size={:#x} word={ucode_word:#010x} \
              IMEM[0..8]={imem_words:08x?}",
-            task_addr.offset(),
-            header.task_type,
-            header.ucode_boot,
-            header.ucode_boot_size,
-            header.ucode,
-            header.ucode_size,
-        );
-    }
-    with_executor(|exec| exec.admit_task(header));
+                task_addr.offset(),
+                header.task_type,
+                header.ucode_boot,
+                header.ucode_boot_size,
+                header.ucode,
+                header.ucode_size,
+            );
+        }
+        with_executor(|exec| exec.admit_task(header));
+    })
 }
 
 /// `osSpTaskStartGo(OSSpTask *sptask)` -- the actual RSP-kickoff half of
@@ -3078,478 +3080,480 @@ pub unsafe extern "C" fn osSpTaskLoad_recomp(rdram: *mut u8, ctx: *mut RecompCon
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let task_addr = RdramAddr::from_gpr(ctx.r4);
-    let loaded = take_loaded_rsp_task(task_addr);
-    let admission_generation = loaded.admission_generation;
-    let o = task_addr.offset() as usize;
-    let header = loaded.header;
-    let is_gfx = header.task_type == M_GFXTASK;
-    if is_gfx && async_lle_render_pending() {
-        // Interleaving closed here: a later graphics task cannot overtake the
-        // prior batch's sole renderer authority. The join pulls that batch's
-        // retirement in to the next cycle so this task's own handoff queues
-        // behind it.
-        let cause = crate::RenderBatchJoinCause::LaterGraphics;
-        // Task 6.2 Step 1 (instrumentation only): record whether this join's
-        // next-task inputs share a byte with the in-flight batch's declared
-        // ranges. Zero cost unless `FN64_RENDER_JOIN_CENSUS=1`.
-        note_render_join_census(&header, cause);
-        join_async_lle_render_task(cause);
-    }
-    // Handoff clears DMA_BUSY for every batch, so an RSP boot polling the
-    // XBUS fetch fence never waits on graphics. A set fence here means a
-    // regression would make audio wait on the renderer: trap instead.
-    assert!(
-        !live_rspboot_waits_for_async_dmem_dpc(),
-        "osSpTaskStartGo_recomp: an RSP boot would wait on an in-flight graphics batch's DMEM fetch"
-    );
-    let audio_policy = (header.task_type == M_AUDTASK)
-        .then(|| require_audio_task_execution_policy(task_addr, &header));
-    if header.task_type == M_AUDTASK {
-        unsafe { maybe_dump_audio_task_input(rdram, o) };
-    }
-    let recognition_header = if header.flags & fn64_runtime::OS_TASK_YIELDED != 0 {
-        with_host(|host| {
-            host.rsp_task_lineages
-                .get(&task_addr.offset())
-                .unwrap_or_else(|| {
-                    panic!(
-                        "osSpTaskStartGo_recomp: yielded RSP task {:#010x} lost its original microcode identity header",
-                        task_addr.offset()
-                    )
-                })
-                .original_header
-        })
-    } else {
-        header
-    };
-    let authoritative_microcode_family = if is_gfx {
-        unsafe { classify_task_microcode_family(rdram, &recognition_header) }
-    } else {
-        None
-    };
-    // Hash fresh task data at the actual kickoff boundary using only the
-    // address/size admitted by Load. A yielded token owns the original
-    // identity directly and never hashes its rewritten yield buffer.
-    let initial_microcode_data = if is_gfx {
-        Some(loaded.resumed_data_identity.unwrap_or_else(|| unsafe {
-            task_microcode_data_identity(
-                rdram,
-                task_addr,
-                header.ucode_data,
-                header.ucode_data_size,
-            )
-        }))
-    } else {
-        None
-    };
-    retain_started_rsp_task_lineage(loaded, initial_microcode_data);
-    let resumed_from_admission_generation = HLE_RENDER_CONTINUATION.with(|cell| {
-        let retained = cell.borrow();
-        retained.as_ref().and_then(|pending| {
-            (header.flags & fn64_runtime::OS_TASK_YIELDED != 0)
-                .then_some(pending.admission_generation.get())
-        })
-    });
-    let task_kind = if is_gfx {
-        crate::GuestTaskKind::Graphics
-    } else if header.task_type == M_AUDTASK {
-        crate::GuestTaskKind::Audio
-    } else {
-        crate::GuestTaskKind::Other
-    };
-    let mut guest_task_observation = crate::render_observation::begin_guest_task(
-        task_addr.offset(),
-        admission_generation.get(),
-        resumed_from_admission_generation,
-        task_kind,
-        crate::emulated_now(),
-    );
-    if header.task_type != M_AUDTASK {
-        with_executor(|exec| exec.start_task(header));
-    }
-
-    // Kicking the RSP is where the selected task effect runs, so the work
-    // happens here -- this is the path OoT uses (Load then
-    // StartGo, never the yield path) for BOTH its gfx and its audio tasks.
-    // Dispatch before scheduling completion so the work is done by the time
-    // the scheduler is woken. A graphics task rasterizes; an audio task
-    // runs its registered ucode + forwards samples (previously dispatched only
-    // from the never-taken yield path -- same latent bug the gfx path hit).
-    let resumes_hle_continuation = HLE_RENDER_CONTINUATION.with(|cell| {
-        let retained = cell.borrow();
-        retained.as_ref().is_some_and(|pending| {
-            assert_eq!(
-                pending.phase,
-                HleRenderContinuationPhase::Suspended,
-                "osSpTaskStartGo_recomp: cannot start while an HLE continuation is running"
-            );
-            assert_eq!(
-                pending.task_addr, task_addr,
-                "osSpTaskStartGo_recomp: task does not own the retained renderer continuation"
-            );
-            true
-        })
-    });
-    let mut hle_entry = if is_gfx || header.task_type == M_AUDTASK {
-        Some(match admitted_task_image_shape(&header) {
-            AdmittedTaskImageShape::BootOverlay => {
-                let boot = unsafe { dispatch_hle_rspboot(rdram, task_addr) };
-                assert_eq!(
-                    boot.task.task_type, header.task_type,
-                    "RSP rspboot changed OSTask type from {} to {}; HLE selection is no longer valid",
-                    header.task_type, boot.task.task_type
-                );
-                AdmittedHleEntry::BootOverlay(Box::new(boot))
-            }
-            // osSpTaskLoad has already installed this complete image at IMEM
-            // zero and reset PC to zero. Executing it as rspboot would consume
-            // the ucode's legitimate terminal BREAK while waiting for an IMEM
-            // DMA generation that this admission shape does not require.
-            AdmittedTaskImageShape::DirectImem => {
-                let lle_machine_state = if resumes_hle_continuation {
-                    resume_direct_hle_phase(task_addr);
-                    None
-                } else {
-                    Some(Box::new(unsafe {
-                        begin_direct_hle_phase(rdram, task_addr)
-                    }))
-                };
-                AdmittedHleEntry::DirectImem {
-                    task: header,
-                    lle_machine_state,
-                }
-            }
-        })
-    } else {
-        None
-    };
-    let hle_header = hle_entry.as_ref().map_or(header, AdmittedHleEntry::task);
-    let hle_compatibility_state = hle_entry
-        .as_ref()
-        .and_then(AdmittedHleEntry::hle_compatibility_state);
-    let graphics_policy = GRAPHICS_TASK_EXECUTION_POLICY.with(Cell::get);
-    let diagnostic_full_sync = is_gfx
-        .then(|| diagnostic_graphics_dp_full_sync(graphics_policy))
-        .flatten();
-    let dp_full_sync = if let Some(full_sync) = diagnostic_full_sync {
-        full_sync
-    } else if is_gfx && graphics_policy == GraphicsTaskExecutionPolicy::LleAccuracy {
-        let entry = hle_entry
-            .take()
-            .expect("gfx accuracy LLE requires an admitted HLE entry");
-        let pre_ucode_steps = entry.pre_ucode_steps();
-        let microcode_data = initial_microcode_data
-            .expect("gfx accuracy LLE requires admitted microcode-data identity");
-        let mut lle = unsafe {
-            dispatch_lle_task(
-                rdram,
-                Some(task_addr),
-                true,
-                entry.into_lle_machine_state(),
-                Some(microcode_data),
-                authoritative_microcode_family,
-                guest_task_observation.take(),
-            )
-        };
-        if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
-            let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
-            crate::pi::start_live_rcp_task_with_latency(
-                fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                sp_steps,
-            )
-            .unwrap_or_else(|error| {
-                panic!("osSpTaskStartGo_recomp threaded gfx SP completion: {error}")
-            });
-            schedule_raw_dpc_task_batch(pending, sp_steps);
-            retire_rsp_task_lineage_after_synchronous_result(
-                task_addr,
-                "threaded gfx RSP completion",
-            );
-            return;
+    crate::guest_crash::guest_boundary("osSpTaskStartGo_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let task_addr = RdramAddr::from_gpr(ctx.r4);
+        let loaded = take_loaded_rsp_task(task_addr);
+        let admission_generation = loaded.admission_generation;
+        let o = task_addr.offset() as usize;
+        let header = loaded.header;
+        let is_gfx = header.task_type == M_GFXTASK;
+        if is_gfx && async_lle_render_pending() {
+            // Interleaving closed here: a later graphics task cannot overtake the
+            // prior batch's sole renderer authority. The join pulls that batch's
+            // retirement in to the next cycle so this task's own handoff queues
+            // behind it.
+            let cause = crate::RenderBatchJoinCause::LaterGraphics;
+            // Task 6.2 Step 1 (instrumentation only): record whether this join's
+            // next-task inputs share a byte with the in-flight batch's declared
+            // ranges. Zero cost unless `FN64_RENDER_JOIN_CENSUS=1`.
+            note_render_join_census(&header, cause);
+            join_async_lle_render_task(cause);
         }
-        crate::pi::start_live_rcp_task_with_latency(
-            rcp_completion_plan(lle.dp_full_sync, "gfx accuracy LLE"),
-            pre_ucode_steps.saturating_add(lle.steps),
-        )
-        .unwrap_or_else(|error| {
-            panic!("osSpTaskStartGo_recomp gfx accuracy LLE completion: {error}")
+        // Handoff clears DMA_BUSY for every batch, so an RSP boot polling the
+        // XBUS fetch fence never waits on graphics. A set fence here means a
+        // regression would make audio wait on the renderer: trap instead.
+        assert!(
+            !live_rspboot_waits_for_async_dmem_dpc(),
+            "osSpTaskStartGo_recomp: an RSP boot would wait on an in-flight graphics batch's DMEM fetch"
+        );
+        let audio_policy = (header.task_type == M_AUDTASK)
+            .then(|| require_audio_task_execution_policy(task_addr, &header));
+        if header.task_type == M_AUDTASK {
+            unsafe { maybe_dump_audio_task_input(rdram, o) };
+        }
+        let recognition_header = if header.flags & fn64_runtime::OS_TASK_YIELDED != 0 {
+            with_host(|host| {
+                host.rsp_task_lineages
+                    .get(&task_addr.offset())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "osSpTaskStartGo_recomp: yielded RSP task {:#010x} lost its original microcode identity header",
+                            task_addr.offset()
+                        )
+                    })
+                    .original_header
+            })
+        } else {
+            header
+        };
+        let authoritative_microcode_family = if is_gfx {
+            unsafe { classify_task_microcode_family(rdram, &recognition_header) }
+        } else {
+            None
+        };
+        // Hash fresh task data at the actual kickoff boundary using only the
+        // address/size admitted by Load. A yielded token owns the original
+        // identity directly and never hashes its rewritten yield buffer.
+        let initial_microcode_data = if is_gfx {
+            Some(loaded.resumed_data_identity.unwrap_or_else(|| unsafe {
+                task_microcode_data_identity(
+                    rdram,
+                    task_addr,
+                    header.ucode_data,
+                    header.ucode_data_size,
+                )
+            }))
+        } else {
+            None
+        };
+        retain_started_rsp_task_lineage(loaded, initial_microcode_data);
+        let resumed_from_admission_generation = HLE_RENDER_CONTINUATION.with(|cell| {
+            let retained = cell.borrow();
+            retained.as_ref().and_then(|pending| {
+                (header.flags & fn64_runtime::OS_TASK_YIELDED != 0)
+                    .then_some(pending.admission_generation.get())
+            })
         });
-        retire_rsp_task_lineage_after_synchronous_result(task_addr, "gfx accuracy LLE");
-        return;
-    } else if is_gfx {
-        let retained = HLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take());
-        let (step, output_addr, prior_full_sync, resumed_internal, resumed_observation) =
-            match retained {
-                Some(mut pending) => {
+        let task_kind = if is_gfx {
+            crate::GuestTaskKind::Graphics
+        } else if header.task_type == M_AUDTASK {
+            crate::GuestTaskKind::Audio
+        } else {
+            crate::GuestTaskKind::Other
+        };
+        let mut guest_task_observation = crate::render_observation::begin_guest_task(
+            task_addr.offset(),
+            admission_generation.get(),
+            resumed_from_admission_generation,
+            task_kind,
+            crate::emulated_now(),
+        );
+        if header.task_type != M_AUDTASK {
+            with_executor(|exec| exec.start_task(header));
+        }
+
+        // Kicking the RSP is where the selected task effect runs, so the work
+        // happens here -- this is the path OoT uses (Load then
+        // StartGo, never the yield path) for BOTH its gfx and its audio tasks.
+        // Dispatch before scheduling completion so the work is done by the time
+        // the scheduler is woken. A graphics task rasterizes; an audio task
+        // runs its registered ucode + forwards samples (previously dispatched only
+        // from the never-taken yield path -- same latent bug the gfx path hit).
+        let resumes_hle_continuation = HLE_RENDER_CONTINUATION.with(|cell| {
+            let retained = cell.borrow();
+            retained.as_ref().is_some_and(|pending| {
+                assert_eq!(
+                    pending.phase,
+                    HleRenderContinuationPhase::Suspended,
+                    "osSpTaskStartGo_recomp: cannot start while an HLE continuation is running"
+                );
+                assert_eq!(
+                    pending.task_addr, task_addr,
+                    "osSpTaskStartGo_recomp: task does not own the retained renderer continuation"
+                );
+                true
+            })
+        });
+        let mut hle_entry = if is_gfx || header.task_type == M_AUDTASK {
+            Some(match admitted_task_image_shape(&header) {
+                AdmittedTaskImageShape::BootOverlay => {
+                    let boot = unsafe { dispatch_hle_rspboot(rdram, task_addr) };
                     assert_eq!(
-                        pending.phase,
-                        HleRenderContinuationPhase::Suspended,
-                        "osSpTaskStartGo_recomp: cannot start while an HLE continuation is running"
+                        boot.task.task_type, header.task_type,
+                        "RSP rspboot changed OSTask type from {} to {}; HLE selection is no longer valid",
+                        header.task_type, boot.task.task_type
                     );
-                    assert_eq!(
-                        pending.task_addr, task_addr,
-                        "osSpTaskStartGo_recomp: yielded task address does not own the retained renderer continuation"
-                    );
-                    assert_ne!(
-                        hle_header.flags & fn64_runtime::OS_TASK_YIELDED,
-                        0,
-                        "osSpTaskStartGo_recomp: retained renderer continuation requires OS_TASK_YIELDED"
-                    );
-                    assert_eq!(
-                        (hle_header.ucode_data, hle_header.ucode_data_size),
-                        (pending.task.yield_data_ptr, pending.task.yield_data_size),
-                        "osSpTaskStartGo_recomp: yielded task buffer does not match retained continuation owner"
-                    );
-                    assert!(
-                        pending.guest_task_observation.is_none(),
-                        "osSpTaskStartGo_recomp: yielded HLE continuation retained its terminal admission observation"
-                    );
-                    assert!(
-                        pending.admission_generation.get() < admission_generation.get(),
-                        "osSpTaskStartGo_recomp: resumed HLE continuation did not advance admission generation"
-                    );
-                    pending.admission_generation = admission_generation;
-                    pending.guest_task_observation = guest_task_observation.take();
-                    (
-                        fn64_render::RenderTaskStep::Resume(pending.token),
-                        pending.output_addr,
-                        pending.dp_full_sync,
-                        true,
-                        pending.guest_task_observation.take(),
-                    )
+                    AdmittedHleEntry::BootOverlay(Box::new(boot))
                 }
-                None => (
-                    fn64_render::RenderTaskStep::Start,
-                    render_output_addr(),
-                    fn64_render::DpFullSyncStatus::NotReached,
-                    false,
-                    guest_task_observation.take(),
-                ),
-            };
-        guest_task_observation = resumed_observation;
-        let chunk_completion_latency = hle_entry
-            .as_ref()
-            .expect("gfx HLE chunk requires an admitted entry")
-            .pre_ucode_steps()
-            .saturating_add(1);
-        let result = unsafe { dispatch_gfx_task_chunk(rdram, &hle_header, step, output_addr) };
-        match result.status {
-            fn64_render::RenderTaskChunkStatus::Complete => {
-                merge_dp_full_sync(prior_full_sync, result.dp_full_sync, "complete HLE task")
-            }
-            fn64_render::RenderTaskChunkStatus::Continue(token) => {
-                crate::pi::begin_live_rcp_task().unwrap_or_else(|error| {
-                    panic!("osSpTaskStartGo_recomp chunked HLE admission: {error}")
-                });
-                retain_running_hle_continuation(
-                    HleRenderContinuation {
-                        phase: HleRenderContinuationPhase::Running,
-                        token,
-                        task_addr,
-                        task: hle_header,
-                        rdram: rdram as usize,
-                        output_addr,
-                        dp_full_sync: prior_full_sync,
-                        completion_latency: chunk_completion_latency,
-                        rspboot_state: hle_compatibility_state.clone(),
-                        admission_generation,
-                        guest_task_observation: guest_task_observation.take(),
-                    },
-                    result,
-                    if resumed_internal {
-                        "resume HLE task"
+                // osSpTaskLoad has already installed this complete image at IMEM
+                // zero and reset PC to zero. Executing it as rspboot would consume
+                // the ucode's legitimate terminal BREAK while waiting for an IMEM
+                // DMA generation that this admission shape does not require.
+                AdmittedTaskImageShape::DirectImem => {
+                    let lle_machine_state = if resumes_hle_continuation {
+                        resume_direct_hle_phase(task_addr);
+                        None
                     } else {
-                        "start HLE task"
-                    },
+                        Some(Box::new(unsafe {
+                            begin_direct_hle_phase(rdram, task_addr)
+                        }))
+                    };
+                    AdmittedHleEntry::DirectImem {
+                        task: header,
+                        lle_machine_state,
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let hle_header = hle_entry.as_ref().map_or(header, AdmittedHleEntry::task);
+        let hle_compatibility_state = hle_entry
+            .as_ref()
+            .and_then(AdmittedHleEntry::hle_compatibility_state);
+        let graphics_policy = GRAPHICS_TASK_EXECUTION_POLICY.with(Cell::get);
+        let diagnostic_full_sync = is_gfx
+            .then(|| diagnostic_graphics_dp_full_sync(graphics_policy))
+            .flatten();
+        let dp_full_sync = if let Some(full_sync) = diagnostic_full_sync {
+            full_sync
+        } else if is_gfx && graphics_policy == GraphicsTaskExecutionPolicy::LleAccuracy {
+            let entry = hle_entry
+                .take()
+                .expect("gfx accuracy LLE requires an admitted HLE entry");
+            let pre_ucode_steps = entry.pre_ucode_steps();
+            let microcode_data = initial_microcode_data
+                .expect("gfx accuracy LLE requires admitted microcode-data identity");
+            let mut lle = unsafe {
+                dispatch_lle_task(
+                    rdram,
+                    Some(task_addr),
+                    true,
+                    entry.into_lle_machine_state(),
+                    Some(microcode_data),
+                    authoritative_microcode_family,
+                    guest_task_observation.take(),
+                )
+            };
+            if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
+                let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
+                crate::pi::start_live_rcp_task_with_latency(
+                    fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+                    sp_steps,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("osSpTaskStartGo_recomp threaded gfx SP completion: {error}")
+                });
+                schedule_raw_dpc_task_batch(pending, sp_steps);
+                retire_rsp_task_lineage_after_synchronous_result(
+                    task_addr,
+                    "threaded gfx RSP completion",
                 );
                 return;
             }
-            fn64_render::RenderTaskChunkStatus::Yielded => {
-                assert_ne!(
-                    result.dp_full_sync,
-                    fn64_render::DpFullSyncStatus::Reached,
-                    "yielded HLE graphics task cannot also report completed DP FullSync"
-                );
-                crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELDED);
-                fn64_render::DpFullSyncStatus::NotReached
-            }
-            fn64_render::RenderTaskChunkStatus::NeedsLle { ucode_sha256 } => {
-                assert!(
-                    !resumed_internal,
-                    "resumed HLE continuation requested LLE after committing an earlier chunk"
-                );
-                let mut digest = String::with_capacity(64);
-                for byte in ucode_sha256 {
-                    use std::fmt::Write as _;
-                    write!(&mut digest, "{byte:02x}").expect("writing to String cannot fail");
-                }
-                fn64_runtime::record_unsupported_event(
-                    fn64_runtime::UnsupportedSubsystem::Render,
-                    "render.hle-ucode.needs-lle",
-                    format!("microcode_sha256={digest}"),
-                    Some(fn64_runtime::Cycles::new(crate::sim_time())),
-                    fn64_runtime::UnsupportedDisposition::NeedsLle,
-                );
-                // The renderer's preflight is transactional, so persistent
-                // state is still exactly the classified ucode entry. Run the
-                // complete phase through LLE with the boot snapshot or the
-                // untouched direct PC-zero state; this is task-entry
-                // continuation, not a fabricated mid-HLE transplant.
-                let entry = hle_entry
-                    .take()
-                    .expect("gfx LLE fallback requires an admitted HLE entry");
-                let pre_ucode_steps = entry.pre_ucode_steps();
-                let microcode_data = initial_microcode_data
-                    .expect("gfx LLE fallback requires admitted microcode-data identity");
-                let mut lle = unsafe {
-                    dispatch_lle_task(
-                        rdram,
-                        Some(task_addr),
-                        true,
-                        entry.into_lle_machine_state(),
-                        Some(microcode_data),
-                        authoritative_microcode_family,
-                        guest_task_observation.take(),
-                    )
-                };
-                if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
-                    let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
-                    crate::pi::start_live_rcp_task_with_latency(
-                        fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                        sp_steps,
-                    )
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "osSpTaskStartGo_recomp threaded gfx fallback SP completion: {error}"
+            crate::pi::start_live_rcp_task_with_latency(
+                rcp_completion_plan(lle.dp_full_sync, "gfx accuracy LLE"),
+                pre_ucode_steps.saturating_add(lle.steps),
+            )
+            .unwrap_or_else(|error| {
+                panic!("osSpTaskStartGo_recomp gfx accuracy LLE completion: {error}")
+            });
+            retire_rsp_task_lineage_after_synchronous_result(task_addr, "gfx accuracy LLE");
+            return;
+        } else if is_gfx {
+            let retained = HLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take());
+            let (step, output_addr, prior_full_sync, resumed_internal, resumed_observation) =
+                match retained {
+                    Some(mut pending) => {
+                        assert_eq!(
+                            pending.phase,
+                            HleRenderContinuationPhase::Suspended,
+                            "osSpTaskStartGo_recomp: cannot start while an HLE continuation is running"
+                        );
+                        assert_eq!(
+                            pending.task_addr, task_addr,
+                            "osSpTaskStartGo_recomp: yielded task address does not own the retained renderer continuation"
+                        );
+                        assert_ne!(
+                            hle_header.flags & fn64_runtime::OS_TASK_YIELDED,
+                            0,
+                            "osSpTaskStartGo_recomp: retained renderer continuation requires OS_TASK_YIELDED"
+                        );
+                        assert_eq!(
+                            (hle_header.ucode_data, hle_header.ucode_data_size),
+                            (pending.task.yield_data_ptr, pending.task.yield_data_size),
+                            "osSpTaskStartGo_recomp: yielded task buffer does not match retained continuation owner"
+                        );
+                        assert!(
+                            pending.guest_task_observation.is_none(),
+                            "osSpTaskStartGo_recomp: yielded HLE continuation retained its terminal admission observation"
+                        );
+                        assert!(
+                            pending.admission_generation.get() < admission_generation.get(),
+                            "osSpTaskStartGo_recomp: resumed HLE continuation did not advance admission generation"
+                        );
+                        pending.admission_generation = admission_generation;
+                        pending.guest_task_observation = guest_task_observation.take();
+                        (
+                            fn64_render::RenderTaskStep::Resume(pending.token),
+                            pending.output_addr,
+                            pending.dp_full_sync,
+                            true,
+                            pending.guest_task_observation.take(),
                         )
+                    }
+                    None => (
+                        fn64_render::RenderTaskStep::Start,
+                        render_output_addr(),
+                        fn64_render::DpFullSyncStatus::NotReached,
+                        false,
+                        guest_task_observation.take(),
+                    ),
+                };
+            guest_task_observation = resumed_observation;
+            let chunk_completion_latency = hle_entry
+                .as_ref()
+                .expect("gfx HLE chunk requires an admitted entry")
+                .pre_ucode_steps()
+                .saturating_add(1);
+            let result = unsafe { dispatch_gfx_task_chunk(rdram, &hle_header, step, output_addr) };
+            match result.status {
+                fn64_render::RenderTaskChunkStatus::Complete => {
+                    merge_dp_full_sync(prior_full_sync, result.dp_full_sync, "complete HLE task")
+                }
+                fn64_render::RenderTaskChunkStatus::Continue(token) => {
+                    crate::pi::begin_live_rcp_task().unwrap_or_else(|error| {
+                        panic!("osSpTaskStartGo_recomp chunked HLE admission: {error}")
                     });
-                    schedule_raw_dpc_task_batch(pending, sp_steps);
-                    retire_rsp_task_lineage_after_synchronous_result(
-                        task_addr,
-                        "threaded gfx fallback RSP completion",
+                    retain_running_hle_continuation(
+                        HleRenderContinuation {
+                            phase: HleRenderContinuationPhase::Running,
+                            token,
+                            task_addr,
+                            task: hle_header,
+                            rdram: rdram as usize,
+                            output_addr,
+                            dp_full_sync: prior_full_sync,
+                            completion_latency: chunk_completion_latency,
+                            rspboot_state: hle_compatibility_state.clone(),
+                            admission_generation,
+                            guest_task_observation: guest_task_observation.take(),
+                        },
+                        result,
+                        if resumed_internal {
+                            "resume HLE task"
+                        } else {
+                            "start HLE task"
+                        },
                     );
                     return;
                 }
-                crate::pi::start_live_rcp_task_with_latency(
-                    rcp_completion_plan(lle.dp_full_sync, "gfx LLE fallback"),
-                    pre_ucode_steps.saturating_add(lle.steps),
-                )
-                .unwrap_or_else(|error| {
-                    panic!("osSpTaskStartGo_recomp gfx LLE completion: {error}")
-                });
-                retire_rsp_task_lineage_after_synchronous_result(task_addr, "gfx LLE fallback");
-                return;
-            }
-        }
-    } else if header.task_type == M_AUDTASK {
-        match audio_policy.expect("audio task must preflight its execution policy") {
-            AudioTaskExecutionPolicy::Unconfigured => {
-                unreachable!("audio execution policy preflight rejects unconfigured tasks")
-            }
-            AudioTaskExecutionPolicy::Translated { .. } => {
-                let callback = AUDIO_UCODE_FN
-                    .with(Cell::get)
-                    .expect("translated audio execution lost its atomically registered callback");
-                unsafe { dispatch_audio_task(rdram, o, &hle_header, callback) };
-                with_executor(|exec| exec.start_task(header));
-                fn64_render::DpFullSyncStatus::NotReached
-            }
-            AudioTaskExecutionPolicy::LleAccuracy => {
-                let entry = hle_entry
-                    .take()
-                    .expect("audio accuracy LLE requires an admitted task entry");
-                let pre_ucode_steps = entry.pre_ucode_steps();
-                let audio_task_index = audio_task_diagnostic_index();
-                unsafe { audio_task_diagnostic_dump(audio_task_index, rdram, header, "pre") };
-                let lle = unsafe {
-                    dispatch_lle_task(
-                        rdram,
-                        Some(task_addr),
-                        false,
-                        entry.into_lle_machine_state(),
-                        None,
-                        None,
-                        guest_task_observation.take(),
+                fn64_render::RenderTaskChunkStatus::Yielded => {
+                    assert_ne!(
+                        result.dp_full_sync,
+                        fn64_render::DpFullSyncStatus::Reached,
+                        "yielded HLE graphics task cannot also report completed DP FullSync"
+                    );
+                    crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELDED);
+                    fn64_render::DpFullSyncStatus::NotReached
+                }
+                fn64_render::RenderTaskChunkStatus::NeedsLle { ucode_sha256 } => {
+                    assert!(
+                        !resumed_internal,
+                        "resumed HLE continuation requested LLE after committing an earlier chunk"
+                    );
+                    let mut digest = String::with_capacity(64);
+                    for byte in ucode_sha256 {
+                        use std::fmt::Write as _;
+                        write!(&mut digest, "{byte:02x}").expect("writing to String cannot fail");
+                    }
+                    fn64_runtime::record_unsupported_event(
+                        fn64_runtime::UnsupportedSubsystem::Render,
+                        "render.hle-ucode.needs-lle",
+                        format!("microcode_sha256={digest}"),
+                        Some(fn64_runtime::Cycles::new(crate::sim_time())),
+                        fn64_runtime::UnsupportedDisposition::NeedsLle,
+                    );
+                    // The renderer's preflight is transactional, so persistent
+                    // state is still exactly the classified ucode entry. Run the
+                    // complete phase through LLE with the boot snapshot or the
+                    // untouched direct PC-zero state; this is task-entry
+                    // continuation, not a fabricated mid-HLE transplant.
+                    let entry = hle_entry
+                        .take()
+                        .expect("gfx LLE fallback requires an admitted HLE entry");
+                    let pre_ucode_steps = entry.pre_ucode_steps();
+                    let microcode_data = initial_microcode_data
+                        .expect("gfx LLE fallback requires admitted microcode-data identity");
+                    let mut lle = unsafe {
+                        dispatch_lle_task(
+                            rdram,
+                            Some(task_addr),
+                            true,
+                            entry.into_lle_machine_state(),
+                            Some(microcode_data),
+                            authoritative_microcode_family,
+                            guest_task_observation.take(),
+                        )
+                    };
+                    if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
+                        let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
+                        crate::pi::start_live_rcp_task_with_latency(
+                            fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+                            sp_steps,
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "osSpTaskStartGo_recomp threaded gfx fallback SP completion: {error}"
+                            )
+                        });
+                        schedule_raw_dpc_task_batch(pending, sp_steps);
+                        retire_rsp_task_lineage_after_synchronous_result(
+                            task_addr,
+                            "threaded gfx fallback RSP completion",
+                        );
+                        return;
+                    }
+                    crate::pi::start_live_rcp_task_with_latency(
+                        rcp_completion_plan(lle.dp_full_sync, "gfx LLE fallback"),
+                        pre_ucode_steps.saturating_add(lle.steps),
                     )
-                };
-                assert!(
-                    lle.pending_raw_dpc_task_batch.is_none(),
-                    "an audio RSP task cannot produce a graphics raw-DPC worker batch"
-                );
-                unsafe { audio_task_diagnostic_dump(audio_task_index, rdram, header, "post") };
-                crate::pi::start_live_rcp_task_with_latency(
-                    rcp_completion_plan(lle.dp_full_sync, "audio accuracy LLE"),
-                    pre_ucode_steps.saturating_add(lle.steps),
-                )
-                .unwrap_or_else(|error| {
-                    panic!("osSpTaskStartGo_recomp audio accuracy LLE completion: {error}")
-                });
-                with_executor(|exec| exec.start_task(header));
-                retire_rsp_task_lineage_after_synchronous_result(task_addr, "audio accuracy LLE");
-                return;
+                    .unwrap_or_else(|error| {
+                        panic!("osSpTaskStartGo_recomp gfx LLE completion: {error}")
+                    });
+                    retire_rsp_task_lineage_after_synchronous_result(task_addr, "gfx LLE fallback");
+                    return;
+                }
             }
-            AudioTaskExecutionPolicy::DiagnosticSkip => fn64_render::DpFullSyncStatus::NotReached,
-        }
-    } else {
-        let lle = unsafe {
-            dispatch_lle_task(
-                rdram,
-                Some(task_addr),
-                false,
-                None,
-                None,
-                None,
-                guest_task_observation.take(),
+        } else if header.task_type == M_AUDTASK {
+            match audio_policy.expect("audio task must preflight its execution policy") {
+                AudioTaskExecutionPolicy::Unconfigured => {
+                    unreachable!("audio execution policy preflight rejects unconfigured tasks")
+                }
+                AudioTaskExecutionPolicy::Translated { .. } => {
+                    let callback = AUDIO_UCODE_FN
+                        .with(Cell::get)
+                        .expect("translated audio execution lost its atomically registered callback");
+                    unsafe { dispatch_audio_task(rdram, o, &hle_header, callback) };
+                    with_executor(|exec| exec.start_task(header));
+                    fn64_render::DpFullSyncStatus::NotReached
+                }
+                AudioTaskExecutionPolicy::LleAccuracy => {
+                    let entry = hle_entry
+                        .take()
+                        .expect("audio accuracy LLE requires an admitted task entry");
+                    let pre_ucode_steps = entry.pre_ucode_steps();
+                    let audio_task_index = audio_task_diagnostic_index();
+                    unsafe { audio_task_diagnostic_dump(audio_task_index, rdram, header, "pre") };
+                    let lle = unsafe {
+                        dispatch_lle_task(
+                            rdram,
+                            Some(task_addr),
+                            false,
+                            entry.into_lle_machine_state(),
+                            None,
+                            None,
+                            guest_task_observation.take(),
+                        )
+                    };
+                    assert!(
+                        lle.pending_raw_dpc_task_batch.is_none(),
+                        "an audio RSP task cannot produce a graphics raw-DPC worker batch"
+                    );
+                    unsafe { audio_task_diagnostic_dump(audio_task_index, rdram, header, "post") };
+                    crate::pi::start_live_rcp_task_with_latency(
+                        rcp_completion_plan(lle.dp_full_sync, "audio accuracy LLE"),
+                        pre_ucode_steps.saturating_add(lle.steps),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("osSpTaskStartGo_recomp audio accuracy LLE completion: {error}")
+                    });
+                    with_executor(|exec| exec.start_task(header));
+                    retire_rsp_task_lineage_after_synchronous_result(task_addr, "audio accuracy LLE");
+                    return;
+                }
+                AudioTaskExecutionPolicy::DiagnosticSkip => fn64_render::DpFullSyncStatus::NotReached,
+            }
+        } else {
+            let lle = unsafe {
+                dispatch_lle_task(
+                    rdram,
+                    Some(task_addr),
+                    false,
+                    None,
+                    None,
+                    None,
+                    guest_task_observation.take(),
+                )
+            };
+            assert!(
+                lle.pending_raw_dpc_task_batch.is_none(),
+                "a custom non-graphics RSP task cannot produce a graphics raw-DPC worker batch"
+            );
+            crate::pi::start_live_rcp_task_with_latency(
+                rcp_completion_plan(lle.dp_full_sync, "custom-task LLE"),
+                lle.steps,
             )
+            .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp LLE completion: {error}"));
+            retire_rsp_task_lineage_after_synchronous_result(task_addr, "custom-task LLE");
+            return;
         };
-        assert!(
-            lle.pending_raw_dpc_task_batch.is_none(),
-            "a custom non-graphics RSP task cannot produce a graphics raw-DPC worker batch"
-        );
-        crate::pi::start_live_rcp_task_with_latency(
-            rcp_completion_plan(lle.dp_full_sync, "custom-task LLE"),
-            lle.steps,
-        )
-        .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp LLE completion: {error}"));
-        retire_rsp_task_lineage_after_synchronous_result(task_addr, "custom-task LLE");
-        return;
-    };
 
-    let pre_ucode_steps = hle_entry
-        .expect("known HLE task must have an admitted entry")
-        .pre_ucode_steps();
-    crate::pi::start_live_rcp_task_with_latency(
-        rcp_completion_plan(dp_full_sync, "known HLE task"),
-        pre_ucode_steps.saturating_add(1),
-    )
-    .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp: {error}"));
-    // LLEAccuracy commits an exact terminal image inside dispatch_lle_task.
-    // Optimized HLE has no post-ucode scalar/VU result, so only a successful
-    // backend + device scheduling path may publish its explicitly labeled
-    // rspboot-entry compatibility image. A backend panic leaves InFlight and
-    // the next task traps rather than disguising a partial renderer effect.
-    commit_rsp_hle_compatibility(task_addr, hle_compatibility_state);
-    retire_rsp_task_lineage_after_synchronous_result(task_addr, "known HLE task");
-    let rsp_dispatch_lane = if diagnostic_full_sync.is_some()
-        || matches!(audio_policy, Some(AudioTaskExecutionPolicy::DiagnosticSkip))
-    {
-        crate::GuestRspDispatchLane::Unavailable
-    } else {
-        crate::GuestRspDispatchLane::Translated
-    };
-    let rdp_execution = if header.task_type == M_AUDTASK {
-        crate::GuestTaskRdpExecution::NotApplicable
-    } else {
-        crate::GuestTaskRdpExecution::Unavailable
-    };
-    complete_emulation_thread_guest_task(
-        guest_task_observation,
-        rsp_dispatch_lane,
-        rdp_execution,
-        guest_task_outcome_from_sp_status(crate::pi::live_sp_status()),
-    );
+        let pre_ucode_steps = hle_entry
+            .expect("known HLE task must have an admitted entry")
+            .pre_ucode_steps();
+        crate::pi::start_live_rcp_task_with_latency(
+            rcp_completion_plan(dp_full_sync, "known HLE task"),
+            pre_ucode_steps.saturating_add(1),
+        )
+        .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp: {error}"));
+        // LLEAccuracy commits an exact terminal image inside dispatch_lle_task.
+        // Optimized HLE has no post-ucode scalar/VU result, so only a successful
+        // backend + device scheduling path may publish its explicitly labeled
+        // rspboot-entry compatibility image. A backend panic leaves InFlight and
+        // the next task traps rather than disguising a partial renderer effect.
+        commit_rsp_hle_compatibility(task_addr, hle_compatibility_state);
+        retire_rsp_task_lineage_after_synchronous_result(task_addr, "known HLE task");
+        let rsp_dispatch_lane = if diagnostic_full_sync.is_some()
+            || matches!(audio_policy, Some(AudioTaskExecutionPolicy::DiagnosticSkip))
+        {
+            crate::GuestRspDispatchLane::Unavailable
+        } else {
+            crate::GuestRspDispatchLane::Translated
+        };
+        let rdp_execution = if header.task_type == M_AUDTASK {
+            crate::GuestTaskRdpExecution::NotApplicable
+        } else {
+            crate::GuestTaskRdpExecution::Unavailable
+        };
+        complete_emulation_thread_guest_task(
+            guest_task_observation,
+            rsp_dispatch_lane,
+            rdp_execution,
+            guest_task_outcome_from_sp_status(crate::pi::live_sp_status()),
+        );
+    })
 }
 
 pub(crate) fn rcp_completion_plan(
@@ -3969,7 +3973,9 @@ pub(crate) fn diagnostic_graphics_dp_full_sync(
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSpTaskYield_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELD);
+    crate::guest_crash::guest_boundary("osSpTaskYield_recomp", || {
+        crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELD);
+    })
 }
 
 /// A guest started the RSP by clearing HALT through raw `SP_STATUS` MMIO

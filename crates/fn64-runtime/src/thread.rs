@@ -201,6 +201,12 @@ pub enum Yield {
         may_block: bool,
         jam: bool,
     },
+    /// A host ABI entry point caught a panic on this coroutine's stack. The
+    /// generated-C frames above it cannot be returned into, so the thread is
+    /// parked for good and the executor schedules nothing else: the session
+    /// is crashed until it is torn down (which reclaims the stack without
+    /// unwinding).
+    GuestCrashed,
 }
 
 /// What the executor resumes a coroutine WITH. `Wake` carries the delivered

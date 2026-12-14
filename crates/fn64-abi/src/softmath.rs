@@ -38,21 +38,23 @@ use super::*;
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __ll_div_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let a = ((ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64)) as i64;
-    let b = ((ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64)) as i64;
-    let result = if b == 0 {
-        // Real hardware/compiler-rt behavior for integer division by zero
-        // is undefined; this crate has no evidence any real OoT boot-path
-        // call site divides by zero (a divide-by-zero here would itself be
-        // a real game-logic bug worth surfacing loudly rather than
-        // silently producing a fabricated quotient).
-        panic!("__ll_div_recomp: division by zero");
-    } else {
-        a.wrapping_div(b)
-    };
-    ctx.r2 = (result >> 32) as u64;
-    ctx.r3 = (result & 0xFFFF_FFFF) as u64;
+    crate::guest_crash::guest_boundary("__ll_div_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let a = ((ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64)) as i64;
+        let b = ((ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64)) as i64;
+        let result = if b == 0 {
+            // Real hardware/compiler-rt behavior for integer division by zero
+            // is undefined; this crate has no evidence any real OoT boot-path
+            // call site divides by zero (a divide-by-zero here would itself be
+            // a real game-logic bug worth surfacing loudly rather than
+            // silently producing a fabricated quotient).
+            panic!("__ll_div_recomp: division by zero");
+        } else {
+            a.wrapping_div(b)
+        };
+        ctx.r2 = (result >> 32) as u64;
+        ctx.r3 = (result & 0xFFFF_FFFF) as u64;
+    })
 }
 
 /// `__ll_mul(s64 a, s64 b) -> s64` -- same r4:r5/r6:r7 -> r2:r3 hi:lo
@@ -66,12 +68,14 @@ pub unsafe extern "C" fn __ll_div_recomp(_rdram: *mut u8, ctx: *mut RecompContex
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __ll_mul_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let a = ((ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64)) as i64;
-    let b = ((ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64)) as i64;
-    let result = a.wrapping_mul(b);
-    ctx.r2 = (result >> 32) as u64;
-    ctx.r3 = (result & 0xFFFF_FFFF) as u64;
+    crate::guest_crash::guest_boundary("__ll_mul_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let a = ((ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64)) as i64;
+        let b = ((ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64)) as i64;
+        let result = a.wrapping_mul(b);
+        ctx.r2 = (result >> 32) as u64;
+        ctx.r3 = (result & 0xFFFF_FFFF) as u64;
+    })
 }
 
 /// `__ull_div(u64 a, u64 b) -> u64` -- unsigned counterpart to
@@ -83,16 +87,18 @@ pub unsafe extern "C" fn __ll_mul_recomp(_rdram: *mut u8, ctx: *mut RecompContex
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __ull_div_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let a = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
-    let b = (ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64);
-    let result = if b == 0 {
-        panic!("__ull_div_recomp: division by zero");
-    } else {
-        a.wrapping_div(b)
-    };
-    ctx.r2 = result >> 32;
-    ctx.r3 = result & 0xFFFF_FFFF;
+    crate::guest_crash::guest_boundary("__ull_div_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let a = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
+        let b = (ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64);
+        let result = if b == 0 {
+            panic!("__ull_div_recomp: division by zero");
+        } else {
+            a.wrapping_div(b)
+        };
+        ctx.r2 = result >> 32;
+        ctx.r3 = result & 0xFFFF_FFFF;
+    })
 }
 
 /// `__ull_rem(u64 a, u64 b) -> u64` -- unsigned remainder counterpart to
@@ -108,13 +114,15 @@ pub unsafe extern "C" fn __ull_div_recomp(_rdram: *mut u8, ctx: *mut RecompConte
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __ull_rem_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let a = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
-    let b = (ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64);
-    assert_ne!(b, 0, "__ull_rem_recomp: division by zero");
-    let result = a % b;
-    ctx.r2 = result >> 32;
-    ctx.r3 = result & 0xFFFF_FFFF;
+    crate::guest_crash::guest_boundary("__ull_rem_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let a = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
+        let b = (ctx.r6 as u32 as u64) << 32 | (ctx.r7 as u32 as u64);
+        assert_ne!(b, 0, "__ull_rem_recomp: division by zero");
+        let result = a % b;
+        ctx.r2 = result >> 32;
+        ctx.r3 = result & 0xFFFF_FFFF;
+    })
 }
 
 /// `__ull_to_d(u64 a) -> f64` -- unsigned 64-bit-to-double conversion,
@@ -127,9 +135,11 @@ pub unsafe extern "C" fn __ull_rem_recomp(_rdram: *mut u8, ctx: *mut RecompConte
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __ull_to_d_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let value = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
-    ctx.f0.d = value as f64;
+    crate::guest_crash::guest_boundary("__ull_to_d_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let value = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
+        ctx.f0.d = value as f64;
+    })
 }
 
 /// `__ull_to_f(u64 a) -> f32` -- unsigned 64-bit-to-float conversion,
@@ -141,9 +151,11 @@ pub unsafe extern "C" fn __ull_to_d_recomp(_rdram: *mut u8, ctx: *mut RecompCont
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __ull_to_f_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let value = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
-    ctx.f0.halves.0 = value as f32;
+    crate::guest_crash::guest_boundary("__ull_to_f_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let value = (ctx.r4 as u32 as u64) << 32 | (ctx.r5 as u32 as u64);
+        ctx.f0.halves.0 = value as f32;
+    })
 }
 
 #[cfg(test)]

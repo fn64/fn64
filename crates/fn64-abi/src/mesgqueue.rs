@@ -12,17 +12,19 @@ use super::*;
 /// `ctx` must be a valid, non-null pointer to a live `RecompContext`.
 #[no_mangle]
 pub unsafe extern "C" fn osCreateMesgQueue_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let count = ctx.r6 as usize;
-    if debug_boot_enabled() {
-        let tid = ACTIVE_THREAD_ID.with(|c| c.get());
-        eprintln!(
-            "[DEBUG osCreateMesgQueue] thread={tid:?} mq={:#x} count={count}",
-            mq_addr.offset()
-        );
-    }
-    with_executor(|exec| exec.create_mesg_queue(mq_addr, count.max(1)));
+    crate::guest_crash::guest_boundary("osCreateMesgQueue_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let count = ctx.r6 as usize;
+        if debug_boot_enabled() {
+            let tid = ACTIVE_THREAD_ID.with(|c| c.get());
+            eprintln!(
+                "[DEBUG osCreateMesgQueue] thread={tid:?} mq={:#x} count={count}",
+                mq_addr.offset()
+            );
+        }
+        with_executor(|exec| exec.create_mesg_queue(mq_addr, count.max(1)));
+    })
 }
 
 /// `osSendMesg(OSMesgQueue *mq, OSMesg msg, s32 flag)`.
@@ -31,73 +33,75 @@ pub unsafe extern "C" fn osCreateMesgQueue_recomp(_rdram: *mut u8, ctx: *mut Rec
 /// Same contract as `osCreateMesgQueue_recomp`.
 #[no_mangle]
 pub unsafe extern "C" fn osSendMesg_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    crate::probe_sp_region("send", ctx);
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let msg: Mesg = ctx.r5 as u32;
-    let may_block = ctx.r6 == OS_MESG_BLOCK;
-    let debug_send = fn64_runtime::debug_send_diagnostics();
-    if debug_send.enabled() {
-        let tid = ACTIVE_THREAD_ID.with(|c| c.get());
-        eprintln!(
-            "[DEBUG osSendMesg_recomp] active_thread={tid:?} mq_offset={:#x} msg={msg:#x} \
+    crate::guest_crash::guest_boundary("osSendMesg_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        crate::probe_sp_region("send", ctx);
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let msg: Mesg = ctx.r5 as u32;
+        let may_block = ctx.r6 == OS_MESG_BLOCK;
+        let debug_send = fn64_runtime::debug_send_diagnostics();
+        if debug_send.enabled() {
+            let tid = ACTIVE_THREAD_ID.with(|c| c.get());
+            eprintln!(
+                "[DEBUG osSendMesg_recomp] active_thread={tid:?} mq_offset={:#x} msg={msg:#x} \
              may_block={may_block} r29(sp)={:#x}",
-            mq_addr.offset(),
-            ctx.r29
-        );
-        if let Some(count) = debug_send.message_words() {
-            let offset = RdramAddr::from_gpr(u64::from(msg)).offset() as usize;
-            let byte_len = count
-                .checked_mul(4)
-                .expect("FN64_DEBUG_SEND_WORDS byte length overflow");
-            let end = offset
-                .checked_add(byte_len)
-                .expect("FN64_DEBUG_SEND_WORDS range overflow");
-            let allocation_len = with_host(|host| host.runtime_rdram_len);
-            // The `end <= allocation_len` guard stays: this is a diagnostic
-            // print of a caller-supplied word count, so an out-of-range
-            // FN64_DEBUG_SEND_WORDS should print nothing rather than abort the
-            // run. `storage_range` would panic, which is right for a
-            // correctness path and wrong for this one.
-            if end <= allocation_len {
-                // SAFETY: the registered process allocation covers
-                // `allocation_len` bytes, and `end` was just proved to lie
-                // inside it; the guard does not outlive this block.
-                let rdram_guard =
-                    unsafe { crate::rdram_view::ProcessRdram::new(rdram, allocation_len) };
-                let bytes = rdram_guard.storage_range(offset, byte_len);
-                let words: Vec<_> = bytes
-                    .chunks_exact(4)
-                    .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four message bytes")))
-                    .collect();
-                eprintln!("[DEBUG osSendMesg_recomp] msg_words={words:08x?}");
+                mq_addr.offset(),
+                ctx.r29
+            );
+            if let Some(count) = debug_send.message_words() {
+                let offset = RdramAddr::from_gpr(u64::from(msg)).offset() as usize;
+                let byte_len = count
+                    .checked_mul(4)
+                    .expect("FN64_DEBUG_SEND_WORDS byte length overflow");
+                let end = offset
+                    .checked_add(byte_len)
+                    .expect("FN64_DEBUG_SEND_WORDS range overflow");
+                let allocation_len = with_host(|host| host.runtime_rdram_len);
+                // The `end <= allocation_len` guard stays: this is a diagnostic
+                // print of a caller-supplied word count, so an out-of-range
+                // FN64_DEBUG_SEND_WORDS should print nothing rather than abort the
+                // run. `storage_range` would panic, which is right for a
+                // correctness path and wrong for this one.
+                if end <= allocation_len {
+                    // SAFETY: the registered process allocation covers
+                    // `allocation_len` bytes, and `end` was just proved to lie
+                    // inside it; the guard does not outlive this block.
+                    let rdram_guard =
+                        unsafe { crate::rdram_view::ProcessRdram::new(rdram, allocation_len) };
+                    let bytes = rdram_guard.storage_range(offset, byte_len);
+                    let words: Vec<_> = bytes
+                        .chunks_exact(4)
+                        .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four message bytes")))
+                        .collect();
+                    eprintln!("[DEBUG osSendMesg_recomp] msg_words={words:08x?}");
+                }
             }
         }
-    }
 
-    let sent = match suspend_active_coroutine_clean_prefix(Yield::BlockOnSend {
-        mq_addr,
-        msg,
-        may_block,
-        jam: false,
-    }) {
-        Resume::SendUnblocked => true,
-        Resume::WouldBlock => false,
-        other => panic!(
-            "osSendMesg_recomp: resumed from a BlockOnSend yield with an unexpected Resume \
+        let sent = match suspend_active_coroutine_clean_prefix(Yield::BlockOnSend {
+            mq_addr,
+            msg,
+            may_block,
+            jam: false,
+        }) {
+            Resume::SendUnblocked => true,
+            Resume::WouldBlock => false,
+            other => panic!(
+                "osSendMesg_recomp: resumed from a BlockOnSend yield with an unexpected Resume \
              variant {other:?}"
-        ),
-    };
-    // Return value in $v0: 0 on enqueue, -1 when a NOBLOCK send found the
-    // queue full (public libultra Function Reference, Message Manager `osSendMesg`,
-    // "Explanation"; see `docs/DESIGN.md` § "`OSMesgQueue` semantics, designed
-    // from the libultra manual + rung evidence" for provenance).
-    // Symmetric with the recv below -- previously never written, same stale-$v0 bug.
-    ctx.r2 = if sent { 0 } else { -1i64 as u64 };
-    #[cfg(feature = "recomp-rs")]
-    crate::recompiled::clean_handoff::declare_audited_host_call_writes(
-        crate::recompiled::clean_handoff::HostWriteBound::Unchanged,
-    );
+            ),
+        };
+        // Return value in $v0: 0 on enqueue, -1 when a NOBLOCK send found the
+        // queue full (public libultra Function Reference, Message Manager `osSendMesg`,
+        // "Explanation"; see `docs/DESIGN.md` § "`OSMesgQueue` semantics, designed
+        // from the libultra manual + rung evidence" for provenance).
+        // Symmetric with the recv below -- previously never written, same stale-$v0 bug.
+        ctx.r2 = if sent { 0 } else { -1i64 as u64 };
+        #[cfg(feature = "recomp-rs")]
+        crate::recompiled::clean_handoff::declare_audited_host_call_writes(
+            crate::recompiled::clean_handoff::HostWriteBound::Unchanged,
+        );
+    })
 }
 
 /// `OS_MESG_NOBLOCK`/`OS_MESG_BLOCK`, per the public libultra manual.
@@ -111,88 +115,90 @@ const OS_MESG_BLOCK: u64 = 1;
 /// `rdram`/`ctx` must be valid per the same contract as every other shim.
 #[no_mangle]
 pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    crate::probe_sp_region("recv", ctx);
-    if crate::boot_probe_enabled() && (ctx.r4 as u32) < 0x8000_0400 {
-        eprintln!(
-            "[boot-probe] osRecvMesg NON-POINTER mq={:#x} thread={:#x} restored_slot={:#010x}",
-            ctx.r4 as u32,
-            crate::current_thread_id("probe"),
-            (ctx.r29 as u32).wrapping_sub(8),
-        );
-    }
-    // Correction (2026-07-14): check the RAW register for null, not the
-    // translated `RdramAddr`. A real `msg == NULL` call (public libultra
-    // manual's documented "pass NULL to just wait, discarding the message"
-    // form -- OoT's own boot path uses exactly this: `DmaMgr_DmaRomToRam`'s
-    // real call site, `games/OOTU/RecompiledFuncs/funcs_0.c:975-980`, is
-    // `osRecvMesg(s6, a1=0, 1)`) has `ctx.r5 == 0`, but
-    // `RdramAddr::from_gpr(0)` computes `0u64.wrapping_sub(0xFFFFFFFF80000000)`,
-    // which is `0x8000_0000`, NOT `0` -- the OLD `msg_out_addr.offset() !=
-    // 0` guard below never actually caught a real null pointer, so this
-    // shim wrote the delivered message to rdram OFFSET 0x8000_0000 (a real
-    // out-of-bounds write for any buffer smaller than that, and a silent
-    // wrong-address write even for large enough buffers) every time a real
-    // ROM legitimately passed NULL. First caught by `examples/oot-boot`'s
-    // real boot run (`osRecvMesg_recomp` SIGSEGV at rdram offset
-    // 0x8000_0000-ish inside `DmaMgr_Init`, thread 1's very first blocking
-    // receive). Fixed by testing the UNTRANSLATED register value for zero.
-    let msg_out_is_null = ctx.r5 == 0;
-    let msg_out_addr = RdramAddr::from_gpr(ctx.r5);
-    let may_block = ctx.r6 == OS_MESG_BLOCK;
+    crate::guest_crash::guest_boundary("osRecvMesg_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        crate::probe_sp_region("recv", ctx);
+        if crate::boot_probe_enabled() && (ctx.r4 as u32) < 0x8000_0400 {
+            eprintln!(
+                "[boot-probe] osRecvMesg NON-POINTER mq={:#x} thread={:#x} restored_slot={:#010x}",
+                ctx.r4 as u32,
+                crate::current_thread_id("probe"),
+                (ctx.r29 as u32).wrapping_sub(8),
+            );
+        }
+        // Correction (2026-07-14): check the RAW register for null, not the
+        // translated `RdramAddr`. A real `msg == NULL` call (public libultra
+        // manual's documented "pass NULL to just wait, discarding the message"
+        // form -- OoT's own boot path uses exactly this: `DmaMgr_DmaRomToRam`'s
+        // real call site, `games/OOTU/RecompiledFuncs/funcs_0.c:975-980`, is
+        // `osRecvMesg(s6, a1=0, 1)`) has `ctx.r5 == 0`, but
+        // `RdramAddr::from_gpr(0)` computes `0u64.wrapping_sub(0xFFFFFFFF80000000)`,
+        // which is `0x8000_0000`, NOT `0` -- the OLD `msg_out_addr.offset() !=
+        // 0` guard below never actually caught a real null pointer, so this
+        // shim wrote the delivered message to rdram OFFSET 0x8000_0000 (a real
+        // out-of-bounds write for any buffer smaller than that, and a silent
+        // wrong-address write even for large enough buffers) every time a real
+        // ROM legitimately passed NULL. First caught by `examples/oot-boot`'s
+        // real boot run (`osRecvMesg_recomp` SIGSEGV at rdram offset
+        // 0x8000_0000-ish inside `DmaMgr_Init`, thread 1's very first blocking
+        // receive). Fixed by testing the UNTRANSLATED register value for zero.
+        let msg_out_is_null = ctx.r5 == 0;
+        let msg_out_addr = RdramAddr::from_gpr(ctx.r5);
+        let may_block = ctx.r6 == OS_MESG_BLOCK;
 
-    let delivered = match suspend_active_coroutine_clean_prefix(Yield::BlockOnRecv {
-        mq_addr,
-        may_block,
-    }) {
-        Resume::Delivered(msg) => Some(msg),
-        Resume::WouldBlock => None,
-        other => panic!(
-            "osRecvMesg_recomp: resumed from a BlockOnRecv yield with an unexpected Resume \
+        let delivered = match suspend_active_coroutine_clean_prefix(Yield::BlockOnRecv {
+            mq_addr,
+            may_block,
+        }) {
+            Resume::Delivered(msg) => Some(msg),
+            Resume::WouldBlock => None,
+            other => panic!(
+                "osRecvMesg_recomp: resumed from a BlockOnRecv yield with an unexpected Resume \
              variant {other:?}"
-        ),
-    };
+            ),
+        };
 
-    #[cfg(feature = "recomp-rs")]
-    let mut write_bound = crate::recompiled::clean_handoff::HostWriteBound::Unchanged;
-    if let Some(msg) = delivered {
-        if !msg_out_is_null {
-            let o = msg_out_addr.offset() as usize;
-            // Native byte order, matching MEM_W's real semantics -- see
-            // `read_stack_word`'s doc comment for the full correction this
-            // wave made (a prior wave's big-endian assumption was wrong).
-            unsafe {
-                std::ptr::copy_nonoverlapping((msg as i32).to_ne_bytes().as_ptr(), rdram.add(o), 4);
-            }
-            #[cfg(feature = "recomp-rs")]
-            {
-                let start = msg_out_addr.offset();
-                write_bound = match start.is_multiple_of(4).then(|| start.checked_add(4)).flatten()
+        #[cfg(feature = "recomp-rs")]
+        let mut write_bound = crate::recompiled::clean_handoff::HostWriteBound::Unchanged;
+        if let Some(msg) = delivered {
+            if !msg_out_is_null {
+                let o = msg_out_addr.offset() as usize;
+                // Native byte order, matching MEM_W's real semantics -- see
+                // `read_stack_word`'s doc comment for the full correction this
+                // wave made (a prior wave's big-endian assumption was wrong).
+                unsafe {
+                    std::ptr::copy_nonoverlapping((msg as i32).to_ne_bytes().as_ptr(), rdram.add(o), 4);
+                }
+                #[cfg(feature = "recomp-rs")]
                 {
-                    Some(end) => {
-                        crate::recompiled::clean_handoff::HostWriteBound::ExactRange(start, end)
-                    }
-                    None => crate::recompiled::clean_handoff::HostWriteBound::Unknown,
-                };
+                    let start = msg_out_addr.offset();
+                    write_bound = match start.is_multiple_of(4).then(|| start.checked_add(4)).flatten()
+                    {
+                        Some(end) => {
+                            crate::recompiled::clean_handoff::HostWriteBound::ExactRange(start, end)
+                        }
+                        None => crate::recompiled::clean_handoff::HostWriteBound::Unknown,
+                    };
+                }
             }
         }
-    }
 
-    // Return value in $v0 (`ctx.r2`): 0 on delivery, -1 when a NOBLOCK recv
-    // found the queue empty (public libultra Function Reference, Message Manager
-    // `osRecvMesg`, "Explanation"; see `docs/DESIGN.md` § "`OSMesgQueue`
-    // semantics, designed from the libultra manual + rung evidence").
-    // NOBLOCK drain loops (e.g. OoT's `Sched_HandleNotification`, asm
-    // 0x800A3180 `beq $v0, -1`) test exactly this to detect an empty queue and
-    // stop. Leaving $v0 stale (the prior omission -- `ctx` was borrowed `&*`,
-    // this write was simply never made) makes that loop never see -1, so the
-    // Scheduler thread spins a NOBLOCK poll forever and virtual time never
-    // advances (examples/oot-boot: sim_time stuck at 0, run_one_step always
-    // returns true). Written last, after all field reads.
-    ctx.r2 = if delivered.is_some() { 0 } else { -1i64 as u64 };
-    #[cfg(feature = "recomp-rs")]
-    crate::recompiled::clean_handoff::declare_audited_host_call_writes(write_bound);
+        // Return value in $v0 (`ctx.r2`): 0 on delivery, -1 when a NOBLOCK recv
+        // found the queue empty (public libultra Function Reference, Message Manager
+        // `osRecvMesg`, "Explanation"; see `docs/DESIGN.md` § "`OSMesgQueue`
+        // semantics, designed from the libultra manual + rung evidence").
+        // NOBLOCK drain loops (e.g. OoT's `Sched_HandleNotification`, asm
+        // 0x800A3180 `beq $v0, -1`) test exactly this to detect an empty queue and
+        // stop. Leaving $v0 stale (the prior omission -- `ctx` was borrowed `&*`,
+        // this write was simply never made) makes that loop never see -1, so the
+        // Scheduler thread spins a NOBLOCK poll forever and virtual time never
+        // advances (examples/oot-boot: sim_time stuck at 0, run_one_step always
+        // returns true). Written last, after all field reads.
+        ctx.r2 = if delivered.is_some() { 0 } else { -1i64 as u64 };
+        #[cfg(feature = "recomp-rs")]
+        crate::recompiled::clean_handoff::declare_audited_host_call_writes(write_bound);
+    })
 }
 
 /// `osSetEventMesg(OSEvent event, OSMesgQueue *mq, OSMesg msg)`.
@@ -201,24 +207,26 @@ pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSetEventMesg_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    if crate::boot_probe_enabled() {
-        eprintln!(
-            "[boot-probe] osSetEventMesg(event={}, mq={:#010x}, msg={:#010x})",
-            ctx.r4 as u32, ctx.r5 as u32, ctx.r6 as u32
-        );
-    }
-    let event = ctx.r4 as u32;
-    let mq_addr = RdramAddr::from_gpr(ctx.r5);
-    let msg: Mesg = ctx.r6 as u32;
-    if debug_boot_enabled() {
-        let tid = ACTIVE_THREAD_ID.with(|c| c.get());
-        eprintln!(
-            "[DEBUG osSetEventMesg] thread={tid:?} event={event} mq={:#x} msg={msg:#x}",
-            mq_addr.offset()
-        );
-    }
-    with_executor(|exec| exec.set_event_mesg(event, mq_addr, msg));
+    crate::guest_crash::guest_boundary("osSetEventMesg_recomp", || {
+        let ctx = unsafe { &*ctx };
+        if crate::boot_probe_enabled() {
+            eprintln!(
+                "[boot-probe] osSetEventMesg(event={}, mq={:#010x}, msg={:#010x})",
+                ctx.r4 as u32, ctx.r5 as u32, ctx.r6 as u32
+            );
+        }
+        let event = ctx.r4 as u32;
+        let mq_addr = RdramAddr::from_gpr(ctx.r5);
+        let msg: Mesg = ctx.r6 as u32;
+        if debug_boot_enabled() {
+            let tid = ACTIVE_THREAD_ID.with(|c| c.get());
+            eprintln!(
+                "[DEBUG osSetEventMesg] thread={tid:?} event={event} mq={:#x} msg={msg:#x}",
+                mq_addr.offset()
+            );
+        }
+        with_executor(|exec| exec.set_event_mesg(event, mq_addr, msg));
+    })
 }
 
 /// `osJamMesg(OSMesgQueue *mq, OSMesg msg, s32 flag) -> s32` -- priority-jump
@@ -236,26 +244,28 @@ pub unsafe extern "C" fn osSetEventMesg_recomp(_rdram: *mut u8, ctx: *mut Recomp
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osJamMesg_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let msg: Mesg = ctx.r5 as u32;
-    let may_block = ctx.r6 == OS_MESG_BLOCK;
+    crate::guest_crash::guest_boundary("osJamMesg_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let msg: Mesg = ctx.r5 as u32;
+        let may_block = ctx.r6 == OS_MESG_BLOCK;
 
-    let jammed = match suspend_active_coroutine(Yield::BlockOnSend {
-        mq_addr,
-        msg,
-        may_block,
-        jam: true,
-    }) {
-        Resume::SendUnblocked => true,
-        Resume::WouldBlock => false,
-        other => panic!(
-            "osJamMesg_recomp: resumed from a BlockOnSend yield with an unexpected Resume \
+        let jammed = match suspend_active_coroutine(Yield::BlockOnSend {
+            mq_addr,
+            msg,
+            may_block,
+            jam: true,
+        }) {
+            Resume::SendUnblocked => true,
+            Resume::WouldBlock => false,
+            other => panic!(
+                "osJamMesg_recomp: resumed from a BlockOnSend yield with an unexpected Resume \
              variant {other:?}"
-        ),
-    };
-    // $v0: 0 on front-insert, -1 when a NOBLOCK jam found the queue full.
-    ctx.r2 = if jammed { 0 } else { -1i64 as u64 };
+            ),
+        };
+        // $v0: 0 on front-insert, -1 when a NOBLOCK jam found the queue full.
+        ctx.r2 = if jammed { 0 } else { -1i64 as u64 };
+    })
 }
 
 #[cfg(test)]

@@ -15,7 +15,14 @@ pub use simulation_digest::{
 /// Host-side entry point for injecting an external (SI/PI/VI-style)
 /// completion into the executor -- not a `_recomp` shim.
 pub fn inject_external_event(event: ExternalEvent) {
+    crate::guest_crash::panic_on_crash(try_inject_external_event(event));
+}
+
+/// [`inject_external_event`], refused once the session has crashed.
+pub fn try_inject_external_event(event: ExternalEvent) -> Result<(), GuestCrashReport> {
+    crate::guest_crash::ensure_running()?;
     with_executor(|exec| exec.inject_event(event));
+    Ok(())
 }
 
 /// Read the bounded, diagnostic-only census owned by the executor's sole
@@ -230,6 +237,13 @@ impl VirtualTimeAdvance {
 /// interval prediction, so callers can distinguish an actual VI edge from an
 /// earlier DMA/RCP deadline.
 pub fn advance_virtual_time(now: u64) -> VirtualTimeAdvance {
+    crate::guest_crash::panic_on_crash(try_advance_virtual_time(now))
+}
+
+/// [`advance_virtual_time`], refused once the session has crashed: device
+/// time must not move past the instant the crash report names.
+pub fn try_advance_virtual_time(now: u64) -> Result<VirtualTimeAdvance, GuestCrashReport> {
+    crate::guest_crash::ensure_running()?;
     // A retry while the held poll's input is still missing is a pure query:
     // it must not step an HLE render chunk or settle anything, or renderer
     // state would depend on how often the host retried. It only records that
@@ -237,10 +251,10 @@ pub fn advance_virtual_time(now: u64) -> VirtualTimeAdvance {
     // held target.
     if let Some(wait) = crate::si::recheck_held_controller_wait() {
         crate::si::hold_controller_input_wait(wait, now);
-        return VirtualTimeAdvance {
+        return Ok(VirtualTimeAdvance {
             vi_retrace_ticks: 0,
             controller_input_wait: Some(wait),
-        };
+        });
     }
     if !crate::si::take_hle_stepped_before_wait() {
         crate::task_dispatch::advance_hle_render_task();
@@ -266,10 +280,10 @@ pub fn advance_virtual_time(now: u64) -> VirtualTimeAdvance {
         crate::frame_census::install();
         crate::frame_census::observe_vi_fields(vi_retrace_ticks, now);
     }
-    VirtualTimeAdvance {
+    Ok(VirtualTimeAdvance {
         vi_retrace_ticks,
         controller_input_wait: crate::si::controller_input_wait(),
-    }
+    })
 }
 
 /// Complete a time target that a prior `run_one_step` held on a missing
@@ -282,31 +296,38 @@ pub fn advance_virtual_time(now: u64) -> VirtualTimeAdvance {
 /// input arrives finishes the exact same `commit_time_target(T)` and leaves
 /// both peers at identical `(T, held_target = None)` before the next guest step.
 pub fn resume_held_controller_time_target() -> VirtualTimeAdvance {
+    crate::guest_crash::panic_on_crash(try_resume_held_controller_time_target())
+}
+
+/// [`resume_held_controller_time_target`], refused once the session has
+/// crashed.
+pub fn try_resume_held_controller_time_target() -> Result<VirtualTimeAdvance, GuestCrashReport> {
+    crate::guest_crash::ensure_running()?;
     if let Some(wait) = crate::si::recheck_held_controller_wait() {
-        return VirtualTimeAdvance {
+        return Ok(VirtualTimeAdvance {
             vi_retrace_ticks: 0,
             controller_input_wait: Some(wait),
-        };
+        });
     }
     let Some(held_target) = crate::si::held_controller_time_target() else {
         assert!(
             crate::si::controller_input_wait().is_none(),
             "controller input wait must own a held time target"
         );
-        return VirtualTimeAdvance {
+        return Ok(VirtualTimeAdvance {
             vi_retrace_ticks: 0,
             controller_input_wait: None,
-        };
+        });
     };
     let hle_stepped = crate::si::take_hle_stepped_before_wait();
     let vi_retrace_ticks = commit_time_target(held_target);
     if hle_stepped && crate::si::controller_input_wait().is_some() {
         crate::si::mark_hle_stepped_before_wait();
     }
-    VirtualTimeAdvance {
+    Ok(VirtualTimeAdvance {
         vi_retrace_ticks,
         controller_input_wait: crate::si::controller_input_wait(),
-    }
+    })
 }
 
 /// Next pending hardware-device or OS-timer deadline, or an immediately
@@ -598,7 +619,19 @@ pub unsafe fn boot_thread0(
 /// below), never a bare `exec.run_one_step()`/`exec.run_to_idle()` inside a
 /// `with_executor` closure, or the re-arm is skipped and the bug this wave
 /// fixed reappears.
+///
+/// Panics with the crash report once an ABI entry point has crashed the
+/// session; hosts that surface the report themselves call
+/// [`try_run_one_step`].
 pub fn run_one_step() -> bool {
+    crate::guest_crash::panic_on_crash(try_run_one_step())
+}
+
+/// [`run_one_step`], returning the session's [`GuestCrashReport`] instead of
+/// stepping once an ABI entry point has crashed it -- including the step whose
+/// resumed thread crashed, before any device time is committed past the crash.
+pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
+    crate::guest_crash::ensure_running()?;
     // Mark the dynamic extent of this function so `present_render_backend` can
     // record which side of the executor seam each VI presentation ran on. See
     // `INSIDE_RUN_ONE_STEP`: this exists to make a reachability claim
@@ -625,7 +658,7 @@ pub fn run_one_step() -> bool {
         // reached, or it would observe an instant a replay never exposes.
         commit_time_target(held_target);
         if crate::si::controller_input_wait().is_some() {
-            return false;
+            return Ok(false);
         }
     }
     if let Some(deadline) = with_executor(|exec| {
@@ -638,7 +671,7 @@ pub fn run_one_step() -> bool {
         // exact HostKernel work before any thread can receive a new RunToken.
         commit_time_target(deadline);
         if crate::si::controller_input_wait().is_some() {
-            return false;
+            return Ok(false);
         }
     }
     // Split `executor_ns`, which has no sub-counters and is 61% of a WM2000
@@ -646,7 +679,7 @@ pub fn run_one_step() -> bool {
     // are inside the hottest loop here; see `EXECUTOR_SPLIT`'s doc comment.
     let split = executor_split_enabled();
     let resume_started = split.then(std::time::Instant::now);
-    let (stepped, now) = with_executor(|exec| {
+    let (stepped, now, crash) = with_executor(|exec| {
         // `peek_next_thread` is a read-only preview of exactly which thread
         // `exec.run_one_step()` is about to resume -- read it BEFORE the
         // resume so the correct thread's context is active for the entire
@@ -699,8 +732,13 @@ pub fn run_one_step() -> bool {
             .take_pending_time_target()
             .map(fn64_runtime::EmulatedInstant::get)
             .unwrap_or_else(|| exec.sim_time());
-        (stepped, target)
+        (stepped, target, exec.guest_crash())
     });
+    if let fn64_runtime::GuestCrashState::Crashed { thread } = crash {
+        return Err(crate::guest_crash::session_crash().unwrap_or_else(|| {
+            panic!("guest thread {thread} parked as crashed without a crash report")
+        }));
+    }
     // Closes over the whole `with_executor` body -- scheduler pick, the
     // mirror boundary, and the coroutine resume. `exec_mirror_ns` is nested
     // inside this, not a peer of it; the census subtracts.
@@ -736,7 +774,7 @@ pub fn run_one_step() -> bool {
     }
     dump_rdram_at_step(stepped);
     heartbeat(stepped, now);
-    stepped
+    Ok(stepped)
 }
 
 struct RdramDumpAtStep {
@@ -899,7 +937,13 @@ pub fn has_started_guest_thread() -> bool {
 /// whole loop would be exactly as wrong as the original bug once a second
 /// thread's turn came up).
 pub fn run_to_idle() {
-    while run_one_step() {}
+    crate::guest_crash::panic_on_crash(try_run_to_idle());
+}
+
+/// [`run_to_idle`], stopping with the crash report if a step crashes.
+pub fn try_run_to_idle() -> Result<(), GuestCrashReport> {
+    while try_run_one_step()? {}
+    Ok(())
 }
 
 /// Seal the process-wide runtime for normal host-process teardown.
@@ -1076,6 +1120,7 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     crate::render_observation::reset_for_session();
     crate::visual_checkpoint_observation::reset_for_session();
     crate::reset_backedge_budget();
+    crate::guest_crash::reset_for_session();
     crate::reset_probe_sp_region_for_session();
     reset_step_probes_for_session();
     #[cfg(feature = "recomp-rs")]

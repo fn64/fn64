@@ -384,6 +384,17 @@ pub extern "C" fn fn64_c_backedge() {
         }
     });
     if over_budget && ACTIVE_YIELDER.with(|cell| cell.get()).is_some() {
+        backedge_checkpoint();
+    }
+}
+
+/// The over-budget half of [`fn64_c_backedge`], behind the panic boundary.
+/// The budget count above runs on every guest backward branch and touches only
+/// a thread-local `Cell`, so it stays outside `catch_unwind`.
+#[cold]
+#[inline(never)]
+fn backedge_checkpoint() {
+    crate::guest_crash::guest_boundary("fn64_c_backedge", || {
         // Charge the back-edges' worth of guest instructions and yield. The
         // thread genuinely executed ~threshold loop iterations since its last
         // checkpoint, so advancing virtual time by that many cycles is the
@@ -396,7 +407,7 @@ pub extern "C" fn fn64_c_backedge() {
         suspend_active_coroutine(Yield::InstructionCheckpoint {
             instructions: C_LANE_BACKEDGE_CHECKPOINT_THRESHOLD,
         });
-    }
+    });
 }
 
 thread_local! {
@@ -448,23 +459,27 @@ pub(crate) fn debug_boot_enabled() -> bool {
 /// only for KSEG1 RCP addresses; ordinary RDRAM accesses stay inline.
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_read_w(vaddr: u64) -> i32 {
-    charge_c_lane_mmio_access();
-    pi::read_raw_mmio_word(vaddr).unwrap_or_else(|| {
-        panic!("generated-C raw MMIO read is outside the modeled RCP window: {vaddr:#018X}")
-    }) as i32
+    crate::guest_crash::guest_boundary("fn64_c_mmio_read_w", || {
+        charge_c_lane_mmio_access();
+        pi::read_raw_mmio_word(vaddr).unwrap_or_else(|| {
+            panic!("generated-C raw MMIO read is outside the modeled RCP window: {vaddr:#018X}")
+        }) as i32
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_write_w(vaddr: u64, value: u32) {
-    charge_c_lane_mmio_access();
-    assert!(
-        pi::write_raw_mmio_word(vaddr, value),
-        "generated-C raw MMIO write is outside the modeled RCP window: {vaddr:#018X}"
-    );
-    if vaddr as u32 == 0xA430_000C {
-        synchronize_active_saved_rcp_interrupt_mask_from_live();
-        sample_legacy_c_host_interrupt_boundary();
-    }
+    crate::guest_crash::guest_boundary("fn64_c_mmio_write_w", || {
+        charge_c_lane_mmio_access();
+        assert!(
+            pi::write_raw_mmio_word(vaddr, value),
+            "generated-C raw MMIO write is outside the modeled RCP window: {vaddr:#018X}"
+        );
+        if vaddr as u32 == 0xA430_000C {
+            synchronize_active_saved_rcp_interrupt_mask_from_live();
+            sample_legacy_c_host_interrupt_boundary();
+        }
+    })
 }
 
 /// Generated-C byte/halfword MMIO reads use one aligned 32-bit RCP SysAD
@@ -474,26 +489,28 @@ pub extern "C" fn fn64_c_mmio_write_w(vaddr: u64, value: u32) {
 /// authority.
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_read_subword(vaddr: u64, width: u32) -> u32 {
-    assert!(
-        matches!(width, 1 | 2),
-        "generated-C MMIO subword read has invalid width {width}"
-    );
-    assert!(
-        width == 1 || vaddr & 1 == 0,
-        "generated-C unaligned MMIO halfword read at {vaddr:#018X}"
-    );
-    charge_c_lane_mmio_access();
-    let word_addr = vaddr & !3;
-    let word = pi::read_raw_mmio_word(word_addr).unwrap_or_else(|| {
-        panic!("generated-C raw MMIO read is outside the modeled RCP window: {vaddr:#018X}")
-    });
-    let shift = if width == 1 {
-        24 - ((vaddr as u32 & 3) * 8)
-    } else {
-        16 - ((vaddr as u32 & 2) * 8)
-    };
-    let mask = if width == 1 { 0xff } else { 0xffff };
-    (word >> shift) & mask
+    crate::guest_crash::guest_boundary("fn64_c_mmio_read_subword", || {
+        assert!(
+            matches!(width, 1 | 2),
+            "generated-C MMIO subword read has invalid width {width}"
+        );
+        assert!(
+            width == 1 || vaddr & 1 == 0,
+            "generated-C unaligned MMIO halfword read at {vaddr:#018X}"
+        );
+        charge_c_lane_mmio_access();
+        let word_addr = vaddr & !3;
+        let word = pi::read_raw_mmio_word(word_addr).unwrap_or_else(|| {
+            panic!("generated-C raw MMIO read is outside the modeled RCP window: {vaddr:#018X}")
+        });
+        let shift = if width == 1 {
+            24 - ((vaddr as u32 & 3) * 8)
+        } else {
+            16 - ((vaddr as u32 & 2) * 8)
+        };
+        let mask = if width == 1 { 0xff } else { 0xffff };
+        (word >> shift) & mask
+    })
 }
 
 /// Generated-C byte/halfword MMIO writes place the value in its addressed
@@ -501,40 +518,44 @@ pub extern "C" fn fn64_c_mmio_read_subword(vaddr: u64, width: u32) -> u32 {
 /// not receive an RDRAM-style read/modify/write.
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_write_subword(vaddr: u64, width: u32, value: u32) {
-    assert!(
-        matches!(width, 1 | 2),
-        "generated-C MMIO subword write has invalid width {width}"
-    );
-    assert!(
-        width == 1 || vaddr & 1 == 0,
-        "generated-C unaligned MMIO halfword write at {vaddr:#018X}"
-    );
-    charge_c_lane_mmio_access();
-    let shift = if width == 1 {
-        24 - ((vaddr as u32 & 3) * 8)
-    } else {
-        16 - ((vaddr as u32 & 2) * 8)
-    };
-    assert!(
-        pi::write_raw_mmio_word(vaddr & !3, value << shift),
-        "generated-C raw MMIO write is outside the modeled RCP window: {vaddr:#018X}"
-    );
+    crate::guest_crash::guest_boundary("fn64_c_mmio_write_subword", || {
+        assert!(
+            matches!(width, 1 | 2),
+            "generated-C MMIO subword write has invalid width {width}"
+        );
+        assert!(
+            width == 1 || vaddr & 1 == 0,
+            "generated-C unaligned MMIO halfword write at {vaddr:#018X}"
+        );
+        charge_c_lane_mmio_access();
+        let shift = if width == 1 {
+            24 - ((vaddr as u32 & 3) * 8)
+        } else {
+            16 - ((vaddr as u32 & 2) * 8)
+        };
+        assert!(
+            pi::write_raw_mmio_word(vaddr & !3, value << shift),
+            "generated-C raw MMIO write is outside the modeled RCP window: {vaddr:#018X}"
+        );
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_bad_width(vaddr: u64, width: u32, is_write: u32) {
-    let operation = if is_write == 0 { "read" } else { "write" };
-    let context = format!(
-        "generated-C raw MMIO {operation} at {vaddr:#018X} used unsupported {width}-byte access; the RCP SysAD boundary models byte, halfword, and word transactions"
-    );
-    fn64_runtime::record_unsupported_event(
-        fn64_runtime::UnsupportedSubsystem::Abi,
-        "abi.generated-c-mmio.bad-width",
-        &context,
-        Some(fn64_runtime::Cycles::new(sim_time())),
-        fn64_runtime::UnsupportedDisposition::LoudTrap,
-    );
-    panic!("{context}");
+    crate::guest_crash::guest_boundary("fn64_c_mmio_bad_width", || {
+        let operation = if is_write == 0 { "read" } else { "write" };
+        let context = format!(
+            "generated-C raw MMIO {operation} at {vaddr:#018X} used unsupported {width}-byte access; the RCP SysAD boundary models byte, halfword, and word transactions"
+        );
+        fn64_runtime::record_unsupported_event(
+            fn64_runtime::UnsupportedSubsystem::Abi,
+            "abi.generated-c-mmio.bad-width",
+            &context,
+            Some(fn64_runtime::Cycles::new(sim_time())),
+            fn64_runtime::UnsupportedDisposition::LoudTrap,
+        );
+        panic!("{context}");
+    })
 }
 
 /// Trap generated-C naturally aligned loads/stores before the host pointer
@@ -542,35 +563,39 @@ pub extern "C" fn fn64_c_mmio_bad_width(vaddr: u64, width: u32, is_write: u32) {
 /// address-error exception for this shape.
 #[no_mangle]
 pub extern "C" fn fn64_c_mem_unaligned(vaddr: u64, width: u32, is_write: u32) {
-    let operation = if is_write == 0 { "load" } else { "store" };
-    let context = format!(
-        "generated-C {width}-byte {operation} at unaligned guest address {vaddr:#018X}; real \
+    crate::guest_crash::guest_boundary("fn64_c_mem_unaligned", || {
+        let operation = if is_write == 0 { "load" } else { "store" };
+        let context = format!(
+            "generated-C {width}-byte {operation} at unaligned guest address {vaddr:#018X}; real \
          hardware raises an address-error exception here (MIPS lw/sw/lh/sh alignment rule)"
-    );
-    fn64_runtime::record_unsupported_event(
-        fn64_runtime::UnsupportedSubsystem::Abi,
-        "abi.generated-c-memory.unaligned",
-        &context,
-        Some(fn64_runtime::Cycles::new(sim_time())),
-        fn64_runtime::UnsupportedDisposition::LoudTrap,
-    );
-    panic!("{context}");
+        );
+        fn64_runtime::record_unsupported_event(
+            fn64_runtime::UnsupportedSubsystem::Abi,
+            "abi.generated-c-memory.unaligned",
+            &context,
+            Some(fn64_runtime::Cycles::new(sim_time())),
+            fn64_runtime::UnsupportedDisposition::LoudTrap,
+        );
+        panic!("{context}");
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fn64_c_bad_direct_address(vaddr: u64, width: u32, is_write: u32) {
-    let operation = if is_write == 0 { "read" } else { "write" };
-    let context = format!(
-        "generated-C direct-device {operation} at {vaddr:#018X} used unsupported mapped address with width {width}; only zero- or sign-extended KSEG0/KSEG1 are modeled"
-    );
-    fn64_runtime::record_unsupported_event(
-        fn64_runtime::UnsupportedSubsystem::Abi,
-        "abi.generated-c-direct-device.bad-address",
-        &context,
-        Some(fn64_runtime::Cycles::new(sim_time())),
-        fn64_runtime::UnsupportedDisposition::LoudTrap,
-    );
-    panic!("{context}");
+    crate::guest_crash::guest_boundary("fn64_c_bad_direct_address", || {
+        let operation = if is_write == 0 { "read" } else { "write" };
+        let context = format!(
+            "generated-C direct-device {operation} at {vaddr:#018X} used unsupported mapped address with width {width}; only zero- or sign-extended KSEG0/KSEG1 are modeled"
+        );
+        fn64_runtime::record_unsupported_event(
+            fn64_runtime::UnsupportedSubsystem::Abi,
+            "abi.generated-c-direct-device.bad-address",
+            &context,
+            Some(fn64_runtime::Cycles::new(sim_time())),
+            fn64_runtime::UnsupportedDisposition::LoudTrap,
+        );
+        panic!("{context}");
+    })
 }
 
 fn generated_c_rdram_physical_offset(vaddr: u64) -> Option<u32> {
@@ -585,28 +610,30 @@ fn generated_c_rdram_physical_offset(vaddr: u64) -> Option<u32> {
 
 #[no_mangle]
 pub extern "C" fn fn64_c_rdram_write(vaddr: u64, width: u32, value: u64) {
-    assert!(
-        matches!(width, 1 | 2 | 4 | 8),
-        "generated-C RDRAM write at {vaddr:#018x} reported invalid width {width}"
-    );
-    let physical_offset = generated_c_rdram_physical_offset(vaddr).unwrap_or_else(|| {
-        panic!(
-            "generated-C RDRAM write at {vaddr:#018x} is outside the modeled zero- or sign-extended KSEG0/KSEG1 physical RDRAM aliases"
-        )
-    });
-    let end = physical_offset.checked_add(width).unwrap_or_else(|| {
-        panic!("generated-C RDRAM write at {vaddr:#018x} width {width} overflows physical address")
-    });
-    assert!(
-        physical_offset.is_multiple_of(width)
-            && end <= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32,
-        "generated-C RDRAM write at {vaddr:#018x} has invalid aligned physical range {physical_offset:#x}..{end:#x} for width {width}"
-    );
-    #[cfg(feature = "recomp-rs")]
-    fn64_cpu_runtime::notify_cpu_instruction_store(physical_offset, width);
-    if width == 2 {
-        task_dispatch::observe_non_rdp_write16(physical_offset, value as u16);
-    }
+    crate::guest_crash::guest_boundary("fn64_c_rdram_write", || {
+        assert!(
+            matches!(width, 1 | 2 | 4 | 8),
+            "generated-C RDRAM write at {vaddr:#018x} reported invalid width {width}"
+        );
+        let physical_offset = generated_c_rdram_physical_offset(vaddr).unwrap_or_else(|| {
+            panic!(
+                "generated-C RDRAM write at {vaddr:#018x} is outside the modeled zero- or sign-extended KSEG0/KSEG1 physical RDRAM aliases"
+            )
+        });
+        let end = physical_offset.checked_add(width).unwrap_or_else(|| {
+            panic!("generated-C RDRAM write at {vaddr:#018x} width {width} overflows physical address")
+        });
+        assert!(
+            physical_offset.is_multiple_of(width)
+                && end <= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32,
+            "generated-C RDRAM write at {vaddr:#018x} has invalid aligned physical range {physical_offset:#x}..{end:#x} for width {width}"
+        );
+        #[cfg(feature = "recomp-rs")]
+        fn64_cpu_runtime::notify_cpu_instruction_store(physical_offset, width);
+        if width == 2 {
+            task_dispatch::observe_non_rdp_write16(physical_offset, value as u16);
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2717,6 +2744,7 @@ pub mod dpc_copy_census;
 /// frame-budget ratio and the wall-versus-virtual ratio are always reported.
 pub mod frame_census;
 mod gbpak;
+mod guest_crash;
 mod guest_read_capture;
 mod host;
 mod mesgqueue;
@@ -2751,6 +2779,7 @@ pub use cache::*;
 pub use debug::*;
 pub use dispatch::*;
 pub use gbpak::*;
+pub use guest_crash::{install_crash_panic_hook, session_crash, GuestCrashReport};
 pub use guest_read_capture::{
     capture_deferred_guest_reads_from_storage, capture_registered_deferred_guest_reads,
 };

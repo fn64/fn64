@@ -22,7 +22,7 @@ pub const EXECUTOR_YIELD_CENSUS_THREAD_LIMIT: usize = 64;
 pub const EXECUTOR_CHECKPOINT_CHARGE_LIMIT: usize = 16;
 
 const RESUME_KINDS: usize = 5;
-const YIELD_KINDS: usize = 10;
+const YIELD_KINDS: usize = 11;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutorYieldCensusSnapshot {
@@ -146,6 +146,7 @@ pub const YIELD_KIND_NAMES: [&str; YIELD_KINDS] = [
     "send_block_jam",
     "send_noblock_tail",
     "send_noblock_jam",
+    "guest_crashed",
 ];
 
 pub(crate) struct ExecutorYieldCensus {
@@ -428,6 +429,7 @@ fn yield_index(yielded: Yield) -> usize {
             jam: true,
             ..
         } => 9,
+        Yield::GuestCrashed => 10,
     }
 }
 
@@ -675,6 +677,7 @@ mod tests {
                     jam: true,
                 },
             ),
+            (Resume::Continue, Yield::GuestCrashed),
         ];
         for (resume, yielded) in cases {
             census.record(
@@ -695,11 +698,11 @@ mod tests {
             panic!("armed census reported unarmed");
         };
         assert!(report.complete_per_thread());
-        assert_eq!(report.total_resumes, 11);
-        assert_eq!(report.total_resume_wall_ns, 35);
+        assert_eq!(report.total_resumes, 12);
+        assert_eq!(report.total_resume_wall_ns, 38);
         assert_eq!(report.max_resume_wall_ns, 5);
         assert_eq!(report.threads.len(), 1);
-        assert_eq!(report.threads[0].resumes, [1, 7, 1, 1, 1]);
+        assert_eq!(report.threads[0].resumes, [1, 8, 1, 1, 1]);
         assert_eq!(report.threads[0].yields, [1; YIELD_KINDS]);
         assert_eq!(report.threads[0].returns, 1);
     }

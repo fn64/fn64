@@ -378,6 +378,24 @@ pub fn prepare_save_path(
     }
 }
 
+/// Persist save storage at exit unless the guest crashed. The crashed export
+/// may have stopped mid-write; persisting its save buffers could replace a
+/// good save with a torn one. Returns why storage was not (fully) persisted.
+pub(crate) fn flush_save_storage_at_exit(
+    crash: Option<fn64_abi::GuestCrashReport>,
+    flush: impl FnOnce() -> (Result<(), String>, Result<(), String>),
+) -> Option<String> {
+    if let Some(crash) = crash {
+        return Some(format!("not written because the guest crashed: {crash}"));
+    }
+    match flush() {
+        (Ok(()), Ok(())) => None,
+        (Err(err), Ok(())) => Some(format!("cartridge: {err}")),
+        (Ok(()), Err(err)) => Some(format!("Controller Pak: {err}")),
+        (Err(cart), Err(pak)) => Some(format!("cartridge: {cart}, Controller Pak: {pak}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +617,42 @@ mod tests {
         assert_eq!(
             legacy_save_path_for_rom(dir, Path::new("/")),
             Path::new("/s/rom.sav")
+        );
+    }
+
+    fn crash() -> fn64_abi::GuestCrashReport {
+        fn64_abi::GuestCrashReport {
+            export: "osEepromWrite_recomp",
+            message: "torn write".to_owned(),
+            location: None,
+            backtrace: None,
+            guest_thread: Some(4),
+            device_time: None,
+            vi_field: None,
+        }
+    }
+
+    #[test]
+    fn a_crashed_guest_leaves_save_storage_unwritten() {
+        let outcome = flush_save_storage_at_exit(Some(crash()), || {
+            panic!("save storage must not be written after a guest crash")
+        });
+        assert_eq!(
+            outcome.as_deref(),
+            Some(
+                "not written because the guest crashed: guest crash in osEepromWrite_recomp: \
+                 torn write (guest thread 4)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_running_guest_flushes_and_reports_each_failure() {
+        assert_eq!(flush_save_storage_at_exit(None, || (Ok(()), Ok(()))), None);
+        assert_eq!(
+            flush_save_storage_at_exit(None, || (Err("disk full".into()), Err("gone".into())))
+                .as_deref(),
+            Some("cartridge: disk full, Controller Pak: gone")
         );
     }
 }

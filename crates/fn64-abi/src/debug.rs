@@ -63,10 +63,12 @@ fn push_packet(packet_type: u32, bytes: Vec<u8>) {
 /// `rdram` and `ctx` must satisfy the process-lifetime recompiler ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn is_proutSyncPrintf_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let bytes = copy_guest_bytes(rdram, ctx.r5, ctx.r6 as u32 as usize);
-    push_packet(1, bytes);
-    ctx.r2 = ctx.r4;
+    crate::guest_crash::guest_boundary("is_proutSyncPrintf_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let bytes = copy_guest_bytes(rdram, ctx.r5, ctx.r6 as u32 as usize);
+        push_packet(1, bytes);
+        ctx.r2 = ctx.r4;
+    })
 }
 
 /// Internal RDB packet sender: buffer, length, and public packet type.
@@ -75,11 +77,13 @@ pub unsafe extern "C" fn is_proutSyncPrintf_recomp(rdram: *mut u8, ctx: *mut Rec
 /// `rdram` and `ctx` must satisfy the process-lifetime recompiler ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn __osRdbSend_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let len = ctx.r5 as u32 as usize;
-    let bytes = copy_guest_bytes(rdram, ctx.r4, len);
-    push_packet(ctx.r6 as u32, bytes);
-    ctx.r2 = len as u64;
+    crate::guest_crash::guest_boundary("__osRdbSend_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let len = ctx.r5 as u32 as usize;
+        let bytes = copy_guest_bytes(rdram, ctx.r4, len);
+        push_packet(ctx.r6 as u32, bytes);
+        ctx.r2 = len as u64;
+    })
 }
 
 fn check_hardware(ctx: *mut RecompContext, expected: DebugHardware) {
@@ -93,7 +97,9 @@ fn check_hardware(ctx: *mut RecompContext, expected: DebugHardware) {
 /// `ctx` must point to a live recompiler context.
 #[no_mangle]
 pub unsafe extern "C" fn __checkHardware_msp_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    check_hardware(ctx, DebugHardware::Msp);
+    crate::guest_crash::guest_boundary("__checkHardware_msp_recomp", || {
+        check_hardware(ctx, DebugHardware::Msp);
+    })
 }
 
 /// Check for the host-selected KMC development-hardware profile.
@@ -102,7 +108,9 @@ pub unsafe extern "C" fn __checkHardware_msp_recomp(_rdram: *mut u8, ctx: *mut R
 /// `ctx` must point to a live recompiler context.
 #[no_mangle]
 pub unsafe extern "C" fn __checkHardware_kmc_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    check_hardware(ctx, DebugHardware::Kmc);
+    crate::guest_crash::guest_boundary("__checkHardware_kmc_recomp", || {
+        check_hardware(ctx, DebugHardware::Kmc);
+    })
 }
 
 /// Check for the host-selected ISV development-hardware profile.
@@ -111,7 +119,9 @@ pub unsafe extern "C" fn __checkHardware_kmc_recomp(_rdram: *mut u8, ctx: *mut R
 /// `ctx` must point to a live recompiler context.
 #[no_mangle]
 pub unsafe extern "C" fn __checkHardware_isv_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    check_hardware(ctx, DebugHardware::Isv);
+    crate::guest_crash::guest_boundary("__checkHardware_isv_recomp", || {
+        check_hardware(ctx, DebugHardware::Isv);
+    })
 }
 
 fn initialize_hardware(hardware: DebugHardware) {
@@ -125,7 +135,9 @@ fn initialize_hardware(hardware: DebugHardware) {
 /// The arguments must satisfy the recompiler ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn __osInitialize_msp_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    initialize_hardware(DebugHardware::Msp);
+    crate::guest_crash::guest_boundary("__osInitialize_msp_recomp", || {
+        initialize_hardware(DebugHardware::Msp);
+    })
 }
 
 /// Initialize common state and select KMC development hardware.
@@ -134,7 +146,9 @@ pub unsafe extern "C" fn __osInitialize_msp_recomp(_rdram: *mut u8, _ctx: *mut R
 /// The arguments must satisfy the recompiler ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn __osInitialize_kmc_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    initialize_hardware(DebugHardware::Kmc);
+    crate::guest_crash::guest_boundary("__osInitialize_kmc_recomp", || {
+        initialize_hardware(DebugHardware::Kmc);
+    })
 }
 
 /// Initialize common state and select ISV development hardware.
@@ -143,7 +157,9 @@ pub unsafe extern "C" fn __osInitialize_kmc_recomp(_rdram: *mut u8, _ctx: *mut R
 /// The arguments must satisfy the recompiler ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn __osInitialize_isv_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    initialize_hardware(DebugHardware::Isv);
+    crate::guest_crash::guest_boundary("__osInitialize_isv_recomp", || {
+        initialize_hardware(DebugHardware::Isv);
+    })
 }
 
 #[cfg(test)]

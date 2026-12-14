@@ -182,31 +182,33 @@ fn registration_data_valid(bytes: &[u8; GB_REGISTRATION_SIZE]) -> bool {
 /// Guest pointers in `ctx` must address complete public ABI objects in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osGbpakInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let channel = ctx.r6 as usize;
-    let result = with_transfer_pak(channel, |pak| {
-        pak.set_power(false);
-        Ok(())
-    });
-    if result.is_ok() {
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let pfs = RdramAddr::from_gpr(ctx.r5);
-        unsafe {
-            storage.write_u32(pfs, PFS_GBPAK_INITIALIZED);
-            storage.write_u32(
-                pfs.checked_add(4)
-                    .expect("OSPfs Transfer Pak queue field address overflow"),
-                ctx.r4 as u32,
-            );
-            storage.write_u32(
-                pfs.checked_add(8)
-                    .expect("OSPfs Transfer Pak channel field address overflow"),
-                channel as u32,
-            );
+    crate::guest_crash::guest_boundary("osGbpakInit_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let channel = ctx.r6 as usize;
+        let result = with_transfer_pak(channel, |pak| {
+            pak.set_power(false);
+            Ok(())
+        });
+        if result.is_ok() {
+            let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+            let pfs = RdramAddr::from_gpr(ctx.r5);
+            unsafe {
+                storage.write_u32(pfs, PFS_GBPAK_INITIALIZED);
+                storage.write_u32(
+                    pfs.checked_add(4)
+                        .expect("OSPfs Transfer Pak queue field address overflow"),
+                    ctx.r4 as u32,
+                );
+                storage.write_u32(
+                    pfs.checked_add(8)
+                        .expect("OSPfs Transfer Pak channel field address overflow"),
+                    channel as u32,
+                );
+            }
+            advance_wait(INIT_WAIT_CYCLES);
         }
-        advance_wait(INIT_WAIT_CYCLES);
-    }
-    set_result(ctx, result);
+        set_result(ctx, result);
+    })
 }
 
 /// `osGbpakPower(OSPfs *pfs, s32 flag) -> s32`.
@@ -215,18 +217,20 @@ pub unsafe extern "C" fn osGbpakInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
 /// `ctx.r4` must point to an initialized `OSPfs` in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osGbpakPower_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = gbpak_channel(storage, ctx.r4).and_then(|channel| match ctx.r5 as u32 {
-        OS_GBPAK_POWER_OFF => power(channel, false).map(|_| ()),
-        OS_GBPAK_POWER_ON => power(channel, true).map(|transitioned| {
-            if transitioned {
-                advance_wait(POWER_ON_WAIT_CYCLES);
-            }
-        }),
-        _ => Err(PFS_ERR_INVALID),
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osGbpakPower_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = gbpak_channel(storage, ctx.r4).and_then(|channel| match ctx.r5 as u32 {
+            OS_GBPAK_POWER_OFF => power(channel, false).map(|_| ()),
+            OS_GBPAK_POWER_ON => power(channel, true).map(|transitioned| {
+                if transitioned {
+                    advance_wait(POWER_ON_WAIT_CYCLES);
+                }
+            }),
+            _ => Err(PFS_ERR_INVALID),
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// `osGbpakGetStatus(OSPfs *pfs, u8 *status) -> s32`.
@@ -235,15 +239,17 @@ pub unsafe extern "C" fn osGbpakPower_recomp(rdram: *mut u8, ctx: *mut RecompCon
 /// Guest pointers in `ctx` must be valid in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osGbpakGetStatus_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
-        observe_status(channel).and_then(|(status, result)| {
-            unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r5), status_byte(status)) };
-            result
-        })
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osGbpakGetStatus_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
+            observe_status(channel).and_then(|(status, result)| {
+                unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r5), status_byte(status)) };
+                result
+            })
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// `osGbpakReadWrite(OSPfs*, u16 flag, u16 address, u8 *buffer, u16 size)`.
@@ -252,53 +258,55 @@ pub unsafe extern "C" fn osGbpakGetStatus_recomp(rdram: *mut u8, ctx: *mut Recom
 /// The guest buffer and o32 argument area must cover `size` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn osGbpakReadWrite_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let address = ctx.r6 as u16;
-    let size = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
-    let valid_range = address.is_multiple_of(GB_BLOCK as u16)
-        && size.is_multiple_of(GB_BLOCK)
-        && usize::from(address).saturating_add(size) <= 0xc000;
-    let mut observed = None;
-    let result = if !valid_range {
-        Err(PFS_ERR_INVALID)
-    } else {
-        gbpak_channel(storage, ctx.r4).and_then(|channel| {
-            with_transfer_pak(channel, |pak| {
-                if !pak.has_cartridge() {
-                    return Err(PFS_ERR_NO_GBCART);
-                }
-                if !pak.enabled() {
-                    return Err(PFS_ERR_CONTRFAIL);
-                }
-                match ctx.r5 as u32 {
-                    OS_READ => {
-                        let bytes = read_bus(pak, address, size);
-                        unsafe { copy_to_guest(storage, ctx.r7, &bytes) };
-                        observed = Some((channel, fn64_runtime::ControllerOperationKind::Read));
-                        Ok(())
+    crate::guest_crash::guest_boundary("osGbpakReadWrite_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let address = ctx.r6 as u16;
+        let size = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
+        let valid_range = address.is_multiple_of(GB_BLOCK as u16)
+            && size.is_multiple_of(GB_BLOCK)
+            && usize::from(address).saturating_add(size) <= 0xc000;
+        let mut observed = None;
+        let result = if !valid_range {
+            Err(PFS_ERR_INVALID)
+        } else {
+            gbpak_channel(storage, ctx.r4).and_then(|channel| {
+                with_transfer_pak(channel, |pak| {
+                    if !pak.has_cartridge() {
+                        return Err(PFS_ERR_NO_GBCART);
                     }
-                    OS_WRITE => {
-                        let bytes = unsafe { copy_from_guest(storage, ctx.r7, size) };
-                        write_bus(pak, address, &bytes);
-                        observed = Some((channel, fn64_runtime::ControllerOperationKind::Write));
-                        Ok(())
+                    if !pak.enabled() {
+                        return Err(PFS_ERR_CONTRFAIL);
                     }
-                    _ => Err(PFS_ERR_INVALID),
-                }
+                    match ctx.r5 as u32 {
+                        OS_READ => {
+                            let bytes = read_bus(pak, address, size);
+                            unsafe { copy_to_guest(storage, ctx.r7, &bytes) };
+                            observed = Some((channel, fn64_runtime::ControllerOperationKind::Read));
+                            Ok(())
+                        }
+                        OS_WRITE => {
+                            let bytes = unsafe { copy_from_guest(storage, ctx.r7, size) };
+                            write_bus(pak, address, &bytes);
+                            observed = Some((channel, fn64_runtime::ControllerOperationKind::Write));
+                            Ok(())
+                        }
+                        _ => Err(PFS_ERR_INVALID),
+                    }
+                })
             })
-        })
-    };
-    if result.is_ok() {
-        let (channel, operation) =
-            observed.expect("successful Transfer Pak transfer lacks typed observation");
-        crate::record_controller_operation(
-            channel,
-            fn64_runtime::ControllerOperationDevice::TransferPak,
-            operation,
-        );
-    }
-    set_result(ctx, result);
+        };
+        if result.is_ok() {
+            let (channel, operation) =
+                observed.expect("successful Transfer Pak transfer lacks typed observation");
+            crate::record_controller_operation(
+                channel,
+                fn64_runtime::ControllerOperationDevice::TransferPak,
+                operation,
+            );
+        }
+        set_result(ctx, result);
+    })
 }
 
 /// `osGbpakReadId(OSPfs *pfs, u8 *id, u8 *status) -> s32`.
@@ -307,31 +315,33 @@ pub unsafe extern "C" fn osGbpakReadWrite_recomp(rdram: *mut u8, ctx: *mut Recom
 /// `id` must cover 80 bytes and `status` one byte in guest RDRAM.
 #[no_mangle]
 pub unsafe extern "C" fn osGbpakReadId_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
-        observe_status(channel).and_then(|(status, status_result)| {
-            unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r6), status_byte(status)) };
-            if status_result == Err(PFS_ERR_NO_GBCART) {
-                return Err(PFS_ERR_NO_GBCART);
-            }
-            let transitioned = power(channel, true)?;
-            if transitioned {
-                advance_wait(POWER_ON_WAIT_CYCLES);
-            }
-            with_transfer_pak(channel, |pak| {
-                let bytes: [u8; GB_REGISTRATION_SIZE] = read_bus(pak, 0x0100, GB_REGISTRATION_SIZE)
-                    .try_into()
-                    .expect("registration read has fixed size");
-                if !registration_data_valid(&bytes) {
-                    return Err(PFS_ERR_CONTRFAIL);
+    crate::guest_crash::guest_boundary("osGbpakReadId_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
+            observe_status(channel).and_then(|(status, status_result)| {
+                unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r6), status_byte(status)) };
+                if status_result == Err(PFS_ERR_NO_GBCART) {
+                    return Err(PFS_ERR_NO_GBCART);
                 }
-                unsafe { copy_to_guest(storage, ctx.r5, &bytes) };
-                Ok(())
+                let transitioned = power(channel, true)?;
+                if transitioned {
+                    advance_wait(POWER_ON_WAIT_CYCLES);
+                }
+                with_transfer_pak(channel, |pak| {
+                    let bytes: [u8; GB_REGISTRATION_SIZE] = read_bus(pak, 0x0100, GB_REGISTRATION_SIZE)
+                        .try_into()
+                        .expect("registration read has fixed size");
+                    if !registration_data_valid(&bytes) {
+                        return Err(PFS_ERR_CONTRFAIL);
+                    }
+                    unsafe { copy_to_guest(storage, ctx.r5, &bytes) };
+                    Ok(())
+                })
             })
-        })
-    });
-    set_result(ctx, result);
+        });
+        set_result(ctx, result);
+    })
 }
 
 fn regions_differ(pak: &mut fn64_runtime::TransferPak, left: u16, right: u16) -> bool {
@@ -344,41 +354,43 @@ fn regions_differ(pak: &mut fn64_runtime::TransferPak, left: u16, right: u16) ->
 /// Guest pointers in `ctx` must be valid in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osGbpakCheckConnector_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
-        observe_status(channel).and_then(|(status, status_result)| {
-            unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r5), status_byte(status)) };
-            if status_result == Err(PFS_ERR_NO_GBCART) {
-                return Err(PFS_ERR_NO_GBCART);
-            }
-            let transitioned = power(channel, true)?;
-            if transitioned {
-                advance_wait(POWER_ON_WAIT_CYCLES);
-            }
-            with_transfer_pak(channel, |pak| {
-                let rom_lines = [
-                    0x0000, 0x0080, 0x0100, 0x0200, 0x0400, 0x0800, 0x1000, 0x2000, 0x4000,
-                ];
-                if rom_lines
-                    .windows(2)
-                    .any(|pair| !regions_differ(pak, pair[0], pair[1]))
-                {
-                    return Err(PFS_ERR_CONTRFAIL);
+    crate::guest_crash::guest_boundary("osGbpakCheckConnector_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
+            observe_status(channel).and_then(|(status, status_result)| {
+                unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r5), status_byte(status)) };
+                if status_result == Err(PFS_ERR_NO_GBCART) {
+                    return Err(PFS_ERR_NO_GBCART);
                 }
-                if pak.cartridge_ram_len().unwrap_or(0) != 0 {
-                    write_bus(pak, 0x0000, &[0x0a; GB_BLOCK]);
-                    let ram_differs = regions_differ(pak, 0x2000, 0xa000);
-                    write_bus(pak, 0x0000, &[0; GB_BLOCK]);
-                    if !ram_differs {
+                let transitioned = power(channel, true)?;
+                if transitioned {
+                    advance_wait(POWER_ON_WAIT_CYCLES);
+                }
+                with_transfer_pak(channel, |pak| {
+                    let rom_lines = [
+                        0x0000, 0x0080, 0x0100, 0x0200, 0x0400, 0x0800, 0x1000, 0x2000, 0x4000,
+                    ];
+                    if rom_lines
+                        .windows(2)
+                        .any(|pair| !regions_differ(pak, pair[0], pair[1]))
+                    {
                         return Err(PFS_ERR_CONTRFAIL);
                     }
-                }
-                Ok(())
+                    if pak.cartridge_ram_len().unwrap_or(0) != 0 {
+                        write_bus(pak, 0x0000, &[0x0a; GB_BLOCK]);
+                        let ram_differs = regions_differ(pak, 0x2000, 0xa000);
+                        write_bus(pak, 0x0000, &[0; GB_BLOCK]);
+                        if !ram_differs {
+                            return Err(PFS_ERR_CONTRFAIL);
+                        }
+                    }
+                    Ok(())
+                })
             })
-        })
-    });
-    set_result(ctx, result);
+        });
+        set_result(ctx, result);
+    })
 }
 
 #[cfg(test)]

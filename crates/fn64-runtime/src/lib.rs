@@ -73,7 +73,7 @@ pub use dpc_schedule::{
 pub use executor::{
     EventRegistrationEvidenceSnapshot, Executor, ExecutorControlEvidenceSnapshot,
     ExecutorControlInvariantError, ExecutorQueueEvidenceSnapshot, ExecutorRunningEvidenceSnapshot,
-    ExternalEvent, GuestKernel, HostKernel, HostKernelAdapterProfile, HostKernelServiceClass,
+    ExternalEvent, GuestCrashState, GuestKernel, HostKernel, HostKernelAdapterProfile, HostKernelServiceClass,
     HostKernelWorkEvidenceSnapshot, KernelAuthority, KernelAuthorityEvidenceSnapshot,
     LogicalThreadSwitch, PendingResumeEvidenceSnapshot, PreparedHostKernelWork, ProcessExitSummary,
     RdramRegistrationEvidenceSnapshot, RecvMesgOutcome, SendMesgOutcome, ServicedHostKernelWork,

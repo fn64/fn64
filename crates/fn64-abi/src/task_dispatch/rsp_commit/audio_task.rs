@@ -241,66 +241,68 @@ pub(crate) unsafe fn maybe_dump_audio_task_input(rdram: *mut u8, task_offset: us
 /// `ctx`/`rdram` must be valid per every other shim's contract in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSpTaskYielded_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let task_addr = RdramAddr::from_gpr(ctx.r4);
-    let o = task_addr.offset() as usize;
-    if crate::pi::live_sp_status() & fn64_runtime::SP_STATUS_YIELDED == 0 {
-        with_host(|host| {
-            let retire = host
-                .rsp_task_lineages
-                .get(&task_addr.offset())
-                .is_some_and(|lineage| lineage.phase == RspTaskLineagePhase::Running);
-            if retire {
-                host.rsp_task_lineages.remove(&task_addr.offset());
-            }
-        });
-        ctx.r2 = 0;
-        return;
-    }
+    crate::guest_crash::guest_boundary("osSpTaskYielded_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let task_addr = RdramAddr::from_gpr(ctx.r4);
+        let o = task_addr.offset() as usize;
+        if crate::pi::live_sp_status() & fn64_runtime::SP_STATUS_YIELDED == 0 {
+            with_host(|host| {
+                let retire = host
+                    .rsp_task_lineages
+                    .get(&task_addr.offset())
+                    .is_some_and(|lineage| lineage.phase == RspTaskLineagePhase::Running);
+                if retire {
+                    host.rsp_task_lineages.remove(&task_addr.offset());
+                }
+            });
+            ctx.r2 = 0;
+            return;
+        }
 
-    let header = unsafe { read_os_task_header(rdram, o) };
-    let lineage = with_host(|host| host.rsp_task_lineages.get(&task_addr.offset()).copied())
-        .unwrap_or_else(|| {
-            panic!(
-                "osSpTaskYielded_recomp: yielded RSP task {:#010x} has no started task lineage",
-                task_addr.offset()
-            )
-        });
-    assert_eq!(
-        lineage.phase,
-        RspTaskLineagePhase::Running,
-        "osSpTaskYielded_recomp: yielded RSP task {:#010x} cannot authorize a resume from phase {:?}",
-        task_addr.offset(),
-        lineage.phase,
-    );
-    let expected = if header.flags & fn64_runtime::OS_TASK_YIELDED != 0 {
-        lineage.yielded_header()
-    } else {
-        lineage.original_header
-    };
-    assert_eq!(
-        header,
-        expected,
-        "osSpTaskYielded_recomp: task {:#010x} changed after its loaded task admission",
-        task_addr.offset()
-    );
-    unsafe {
-        write_os_task_word(rdram, o, 0x04, header.flags | fn64_runtime::OS_TASK_YIELDED);
-        write_os_task_word(rdram, o, 0x18, header.yield_data_ptr);
-        write_os_task_word(rdram, o, 0x1c, header.yield_data_size);
-    }
-    with_host(|host| {
-        let lineage = host
-            .rsp_task_lineages
-            .get_mut(&task_addr.offset())
-            .expect("yielded task lineage was validated above");
+        let header = unsafe { read_os_task_header(rdram, o) };
+        let lineage = with_host(|host| host.rsp_task_lineages.get(&task_addr.offset()).copied())
+            .unwrap_or_else(|| {
+                panic!(
+                    "osSpTaskYielded_recomp: yielded RSP task {:#010x} has no started task lineage",
+                    task_addr.offset()
+                )
+            });
         assert_eq!(
             lineage.phase,
             RspTaskLineagePhase::Running,
-            "osSpTaskYielded_recomp: yielded RSP task {:#010x} changed lineage phase during its public rewrite",
+            "osSpTaskYielded_recomp: yielded RSP task {:#010x} cannot authorize a resume from phase {:?}",
+            task_addr.offset(),
+            lineage.phase,
+        );
+        let expected = if header.flags & fn64_runtime::OS_TASK_YIELDED != 0 {
+            lineage.yielded_header()
+        } else {
+            lineage.original_header
+        };
+        assert_eq!(
+            header,
+            expected,
+            "osSpTaskYielded_recomp: task {:#010x} changed after its loaded task admission",
             task_addr.offset()
         );
-        lineage.phase = RspTaskLineagePhase::ResumeAuthorized;
-    });
-    ctx.r2 = u64::from(fn64_runtime::OS_TASK_YIELDED);
+        unsafe {
+            write_os_task_word(rdram, o, 0x04, header.flags | fn64_runtime::OS_TASK_YIELDED);
+            write_os_task_word(rdram, o, 0x18, header.yield_data_ptr);
+            write_os_task_word(rdram, o, 0x1c, header.yield_data_size);
+        }
+        with_host(|host| {
+            let lineage = host
+                .rsp_task_lineages
+                .get_mut(&task_addr.offset())
+                .expect("yielded task lineage was validated above");
+            assert_eq!(
+                lineage.phase,
+                RspTaskLineagePhase::Running,
+                "osSpTaskYielded_recomp: yielded RSP task {:#010x} changed lineage phase during its public rewrite",
+                task_addr.offset()
+            );
+            lineage.phase = RspTaskLineagePhase::ResumeAuthorized;
+        });
+        ctx.r2 = u64::from(fn64_runtime::OS_TASK_YIELDED);
+    })
 }

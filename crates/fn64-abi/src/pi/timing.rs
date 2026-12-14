@@ -1130,33 +1130,35 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osCartRomInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    with_pi_dma("osCartRomInit_recomp", |_dma| {});
-    let (handle_vram, timing) = with_host(|host| {
-        let handle_vram = host.cart_rom_handle_vram.unwrap_or_else(|| {
-            panic!(
-                "osCartRomInit_recomp: no guest OSPiHandle address registered -- call \
+    crate::guest_crash::guest_boundary("osCartRomInit_recomp", || {
+        with_pi_dma("osCartRomInit_recomp", |_dma| {});
+        let (handle_vram, timing) = with_host(|host| {
+            let handle_vram = host.cart_rom_handle_vram.unwrap_or_else(|| {
+                panic!(
+                    "osCartRomInit_recomp: no guest OSPiHandle address registered -- call \
                  fn64_abi::set_cart_rom_handle_vram with the ROM's aligned __CartRomHandle \
                  BSS address before boot"
+                )
+            });
+            (
+                handle_vram,
+                host.device_fabric
+                    .pi_domain_timing(fn64_runtime::PiDomain::Domain1),
             )
         });
-        (
-            handle_vram,
-            host.device_fabric
-                .pi_domain_timing(fn64_runtime::PiDomain::Domain1),
-        )
-    });
-    unsafe {
-        write_epi_handle(
-            rdram,
-            handle_vram,
-            DEVICE_TYPE_CART,
-            fn64_runtime::PiDomain::Domain1,
-            timing,
-            0xb000_0000,
-        )
-    };
-    let ctx = unsafe { &mut *ctx };
-    ctx.r2 = (handle_vram as i32 as i64) as u64;
+        unsafe {
+            write_epi_handle(
+                rdram,
+                handle_vram,
+                DEVICE_TYPE_CART,
+                fn64_runtime::PiDomain::Domain1,
+                timing,
+                0xb000_0000,
+            )
+        };
+        let ctx = unsafe { &mut *ctx };
+        ctx.r2 = (handle_vram as i32 as i64) as u64;
+    })
 }
 
 /// `osEPiStartDma(OSPiHandle *handle, OSIoMesg *mb, s32 direction)` --
@@ -1204,7 +1206,9 @@ pub unsafe extern "C" fn osCartRomInit_recomp(rdram: *mut u8, ctx: *mut RecompCo
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osEPiStartDma_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    unsafe { epi_start_dma_impl(rdram, ctx, true) }
+    crate::guest_crash::guest_boundary("osEPiStartDma_recomp", || {
+        unsafe { epi_start_dma_impl(rdram, ctx, true) }
+    })
 }
 
 pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext, use_handle: bool) {
@@ -1324,29 +1328,31 @@ pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext,
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osEPiRawStartDma_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let direction = match ctx.r5 as u32 {
-        0 => DmaDirection::ToRdram,
-        1 => DmaDirection::FromRdram,
-        value => panic!("osEPiRawStartDma_recomp: invalid direction {value}"),
-    };
-    let dram_addr = RdramAddr::from_gpr(ctx.r7);
-    let len = unsafe { read_stack_word(rdram, ctx.r29, 0x10) };
-    let device = unsafe {
-        resolve_epi_device_address(rdram, ctx.r4, ctx.r6 as u32, "osEPiRawStartDma_recomp")
-    };
-    ctx.r2 = if start_raw_pi_dma(
-        rdram,
-        direction,
-        dram_addr,
-        device,
-        len,
-        "osEPiRawStartDma_recomp",
-    ) {
-        0
-    } else {
-        u64::MAX
-    };
+    crate::guest_crash::guest_boundary("osEPiRawStartDma_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let direction = match ctx.r5 as u32 {
+            0 => DmaDirection::ToRdram,
+            1 => DmaDirection::FromRdram,
+            value => panic!("osEPiRawStartDma_recomp: invalid direction {value}"),
+        };
+        let dram_addr = RdramAddr::from_gpr(ctx.r7);
+        let len = unsafe { read_stack_word(rdram, ctx.r29, 0x10) };
+        let device = unsafe {
+            resolve_epi_device_address(rdram, ctx.r4, ctx.r6 as u32, "osEPiRawStartDma_recomp")
+        };
+        ctx.r2 = if start_raw_pi_dma(
+            rdram,
+            direction,
+            dram_addr,
+            device,
+            len,
+            "osEPiRawStartDma_recomp",
+        ) {
+            0
+        } else {
+            u64::MAX
+        };
+    })
 }
 
 /// `osVirtualToPhysical(void* vaddr) -> u32` -- KSEG0/1 virtual-to-physical
@@ -1363,9 +1369,11 @@ pub unsafe extern "C" fn osEPiRawStartDma_recomp(rdram: *mut u8, ctx: *mut Recom
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osVirtualToPhysical_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let vaddr = ctx.r4 as u32;
-    ctx.r2 = (vaddr & 0x1FFF_FFFF) as u64;
+    crate::guest_crash::guest_boundary("osVirtualToPhysical_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let vaddr = ctx.r4 as u32;
+        ctx.r2 = (vaddr & 0x1FFF_FFFF) as u64;
+    })
 }
 
 /// `osCreatePiManager(OSPri pri, OSMesgQueue *cmdQ, OSMesg *cmdBuf, s32
@@ -1388,10 +1396,12 @@ pub unsafe extern "C" fn osVirtualToPhysical_recomp(_rdram: *mut u8, ctx: *mut R
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osCreatePiManager_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let cmd_q = RdramAddr::from_gpr(ctx.r5);
-    let cmd_msg_cnt = ctx.r7 as usize;
-    with_executor(|exec| exec.create_mesg_queue(cmd_q, cmd_msg_cnt.max(1)));
+    crate::guest_crash::guest_boundary("osCreatePiManager_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let cmd_q = RdramAddr::from_gpr(ctx.r5);
+        let cmd_msg_cnt = ctx.r7 as usize;
+        with_executor(|exec| exec.create_mesg_queue(cmd_q, cmd_msg_cnt.max(1)));
+    })
 }
 
 /// `__osPiGetAccess(void)` -- no arguments (verified: real call site
@@ -1409,7 +1419,9 @@ pub unsafe extern "C" fn osCreatePiManager_recomp(_rdram: *mut u8, ctx: *mut Rec
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn __osPiGetAccess_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {}
+pub unsafe extern "C" fn __osPiGetAccess_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
+    crate::guest_crash::guest_boundary("__osPiGetAccess_recomp", || {})
+}
 
 /// `__osPiRelAccess(void)` -- no arguments (verified: both real call sites
 /// in `funcs_0.c`, asm 0x80001628 and 0x800017B8, are bare `jal`s with no
@@ -1419,7 +1431,9 @@ pub unsafe extern "C" fn __osPiGetAccess_recomp(_rdram: *mut u8, _ctx: *mut Reco
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn __osPiRelAccess_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {}
+pub unsafe extern "C" fn __osPiRelAccess_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
+    crate::guest_crash::guest_boundary("__osPiRelAccess_recomp", || {})
+}
 
 /// `osEPiReadIo(OSPiHandle *handle, u32 devAddr, void *dramAddr) -> s32` --
 /// `a0`=handle (`ctx->r4`, the common handle/address/timing authority shared
@@ -1436,7 +1450,9 @@ pub unsafe extern "C" fn __osPiRelAccess_recomp(_rdram: *mut u8, _ctx: *mut Reco
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osEPiReadIo_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    unsafe { epi_read_io_impl(rdram, ctx, true) }
+    crate::guest_crash::guest_boundary("osEPiReadIo_recomp", || {
+        unsafe { epi_read_io_impl(rdram, ctx, true) }
+    })
 }
 
 pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, use_handle: bool) {
@@ -1522,12 +1538,14 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osPiReadIo_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let dev_addr = ctx.r4;
-    let data = ctx.r5;
-    ctx.r5 = dev_addr;
-    ctx.r6 = data;
-    unsafe { epi_read_io_impl(rdram, ctx, false) };
+    crate::guest_crash::guest_boundary("osPiReadIo_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let dev_addr = ctx.r4;
+        let data = ctx.r5;
+        ctx.r5 = dev_addr;
+        ctx.r6 = data;
+        unsafe { epi_read_io_impl(rdram, ctx, false) };
+    })
 }
 
 pub(crate) unsafe fn write_io_mesg_word(rdram: *mut u8, mb: RdramAddr, offset: u32, value: u32) {
@@ -1550,35 +1568,37 @@ pub(crate) unsafe fn write_io_mesg_word(rdram: *mut u8, mb: RdramAddr, offset: u
 /// Same raw guest-memory contract as every other DMA shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osPiStartDma_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let mb = RdramAddr::from_gpr(ctx.r4);
-    let priority = ctx.r5 as u8;
-    let direction = ctx.r6;
-    let dev_addr = ctx.r7 as u32;
-    let dram_addr = unsafe { read_stack_word(rdram, ctx.r29, 0x10) };
-    let nbytes = unsafe { read_stack_word(rdram, ctx.r29, 0x14) };
-    let queue = unsafe { read_stack_word(rdram, ctx.r29, 0x18) };
+    crate::guest_crash::guest_boundary("osPiStartDma_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let mb = RdramAddr::from_gpr(ctx.r4);
+        let priority = ctx.r5 as u8;
+        let direction = ctx.r6;
+        let dev_addr = ctx.r7 as u32;
+        let dram_addr = unsafe { read_stack_word(rdram, ctx.r29, 0x10) };
+        let nbytes = unsafe { read_stack_word(rdram, ctx.r29, 0x14) };
+        let queue = unsafe { read_stack_word(rdram, ctx.r29, 0x18) };
 
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    unsafe {
-        storage.write_u8(
-            mb.checked_add(2)
-                .expect("OSIoMesg priority address overflow"),
-            priority,
-        );
-        storage.write_u8(
-            mb.checked_add(3).expect("OSIoMesg status address overflow"),
-            0,
-        );
-        write_io_mesg_word(rdram, mb, 0x4, queue);
-        write_io_mesg_word(rdram, mb, 0x8, dram_addr);
-        write_io_mesg_word(rdram, mb, 0xC, dev_addr);
-        write_io_mesg_word(rdram, mb, 0x10, nbytes);
-    }
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        unsafe {
+            storage.write_u8(
+                mb.checked_add(2)
+                    .expect("OSIoMesg priority address overflow"),
+                priority,
+            );
+            storage.write_u8(
+                mb.checked_add(3).expect("OSIoMesg status address overflow"),
+                0,
+            );
+            write_io_mesg_word(rdram, mb, 0x4, queue);
+            write_io_mesg_word(rdram, mb, 0x8, dram_addr);
+            write_io_mesg_word(rdram, mb, 0xC, dev_addr);
+            write_io_mesg_word(rdram, mb, 0x10, nbytes);
+        }
 
-    ctx.r5 = mb.to_kseg0() as i32 as u64;
-    ctx.r6 = direction;
-    unsafe { epi_start_dma_impl(rdram, ctx, false) };
+        ctx.r5 = mb.to_kseg0() as i32 as u64;
+        ctx.r6 = direction;
+        unsafe { epi_start_dma_impl(rdram, ctx, false) };
+    })
 }
 
 /// `osPiGetStatus(void) -> u32`. Reads the same authoritative PI status used
@@ -1588,8 +1608,10 @@ pub unsafe extern "C" fn osPiStartDma_recomp(rdram: *mut u8, ctx: *mut RecompCon
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osPiGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let status = with_host(|host| host.device_fabric.snapshot().pi_status);
-    unsafe { &mut *ctx }.r2 = status as u64;
+    crate::guest_crash::guest_boundary("osPiGetStatus_recomp", || {
+        let status = with_host(|host| host.device_fabric.snapshot().pi_status);
+        unsafe { &mut *ctx }.r2 = status as u64;
+    })
 }
 
 /// `osEPiWriteIo(OSPiHandle *handle, u32 devAddr, u32 data) -> s32` --
@@ -1603,45 +1625,47 @@ pub unsafe extern "C" fn osPiGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let target =
-        unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
-    match target {
-        fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
-            if with_host(classify_pi_dom2_addr2_device) == PiDom2Addr2Device::FlashRam {
-                crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);
+    crate::guest_crash::guest_boundary("osEPiWriteIo_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let target =
+            unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
+        match target {
+            fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
+                if with_host(classify_pi_dom2_addr2_device) == PiDom2Addr2Device::FlashRam {
+                    crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);
+                    ctx.r2 = 0;
+                    return;
+                }
+                let record_sram = with_pi_dma("osEPiWriteIo_recomp", |dma| {
+                    dma.sram_write_from(offset, &(ctx.r6 as u32).to_be_bytes());
+                    dma.save_len() == Some(fn64_runtime::SaveType::SramBanked.byte_len())
+                });
+                if record_sram {
+                    crate::record_save_operation(
+                        fn64_runtime::SaveType::SramBanked,
+                        fn64_runtime::SaveOperationKind::Write,
+                        offset as usize,
+                        4,
+                    );
+                }
                 ctx.r2 = 0;
-                return;
             }
-            let record_sram = with_pi_dma("osEPiWriteIo_recomp", |dma| {
-                dma.sram_write_from(offset, &(ctx.r6 as u32).to_be_bytes());
-                dma.save_len() == Some(fn64_runtime::SaveType::SramBanked.byte_len())
-            });
-            if record_sram {
-                crate::record_save_operation(
-                    fn64_runtime::SaveType::SramBanked,
-                    fn64_runtime::SaveOperationKind::Write,
-                    offset as usize,
-                    4,
-                );
-            }
-            ctx.r2 = 0;
-        }
-        fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(offset) => {
-            let physical = fn64_runtime::rom::PI_DOM1_ADDR3_BASE + offset;
-            assert!(
-                physical & 3 == 0 && physical <= *PI_DOM1_ADDR3.end() - 3,
-                "osEPiWriteIo_recomp: PI_DOM1_ADDR3 physical address {physical:#010x} must be \
+            fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(offset) => {
+                let physical = fn64_runtime::rom::PI_DOM1_ADDR3_BASE + offset;
+                assert!(
+                    physical & 3 == 0 && physical <= *PI_DOM1_ADDR3.end() - 3,
+                    "osEPiWriteIo_recomp: PI_DOM1_ADDR3 physical address {physical:#010x} must be \
                  4-byte aligned"
-            );
-            // Retail hardware discards programmed-IO writes to absent PI Domain 1
-            // Address 3 (IS-Viewer / devkit), matching direct CPU writes.
-            ctx.r2 = 0;
+                );
+                // Retail hardware discards programmed-IO writes to absent PI Domain 1
+                // Address 3 (IS-Viewer / devkit), matching direct CPU writes.
+                ctx.r2 = 0;
+            }
+            fn64_runtime::PiDeviceAddress::RomOffset(_) => {
+                ctx.r2 = u64::MAX;
+            }
         }
-        fn64_runtime::PiDeviceAddress::RomOffset(_) => {
-            ctx.r2 = u64::MAX;
-        }
-    }
+    })
 }
 
 /// `osLeoDiskInit(void) -> OSPiHandle *` -- constructs the public EPI handle
@@ -1657,29 +1681,31 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osLeoDiskInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let config = with_host(|host| {
-        host.leo_disk.unwrap_or_else(|| {
-            panic!(
-                "osLeoDiskInit_recomp: no 64DD configuration installed -- call \
+    crate::guest_crash::guest_boundary("osLeoDiskInit_recomp", || {
+        let config = with_host(|host| {
+            host.leo_disk.unwrap_or_else(|| {
+                panic!(
+                    "osLeoDiskInit_recomp: no 64DD configuration installed -- call \
                  fn64_abi::configure_leo_disk with guest handle storage and hardware-derived PI \
                  timing before entering a disk-manager path"
+                )
+            })
+        });
+        unsafe {
+            write_epi_handle(
+                rdram,
+                config.handle_vram,
+                DEVICE_TYPE_64DD,
+                fn64_runtime::PiDomain::Domain2,
+                fn64_runtime::PiDomainTiming {
+                    latency: config.latency,
+                    page_size: config.page_size,
+                    release: config.release,
+                    pulse_width: config.pulse_width,
+                },
+                0xa500_0000,
             )
-        })
-    });
-    unsafe {
-        write_epi_handle(
-            rdram,
-            config.handle_vram,
-            DEVICE_TYPE_64DD,
-            fn64_runtime::PiDomain::Domain2,
-            fn64_runtime::PiDomainTiming {
-                latency: config.latency,
-                page_size: config.page_size,
-                release: config.release,
-                pulse_width: config.pulse_width,
-            },
-            0xa500_0000,
-        )
-    }
-    unsafe { &mut *ctx }.r2 = (config.handle_vram as i32 as i64) as u64;
+        }
+        unsafe { &mut *ctx }.r2 = (config.handle_vram as i32 as i64) as u64;
+    })
 }

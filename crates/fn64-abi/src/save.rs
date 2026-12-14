@@ -738,12 +738,14 @@ fn declare_guest_write(addr: RdramAddr, len: u32) {
 /// Same raw guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osEepromProbe_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let now = Cycles::new(crate::sim_time());
-    let kind = with_pi_dma("osEepromProbe_recomp", |dma| {
-        dma.eeprom_status(now)
-            .map_or(0, |status| eeprom_type(status.kind))
-    });
-    set_result(unsafe { &mut *ctx }, kind);
+    crate::guest_crash::guest_boundary("osEepromProbe_recomp", || {
+        let now = Cycles::new(crate::sim_time());
+        let kind = with_pi_dma("osEepromProbe_recomp", |dma| {
+            dma.eeprom_status(now)
+                .map_or(0, |status| eeprom_type(status.kind))
+        });
+        set_result(unsafe { &mut *ctx }, kind);
+    })
 }
 
 fn eeprom_device_len(shim: &str) -> Result<usize, i32> {
@@ -870,12 +872,14 @@ fn eeprom_write(
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osEepromRead_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    eeprom_read(
-        rdram,
-        unsafe { &mut *ctx },
-        EEPROM_BLOCK_SIZE,
-        "osEepromRead_recomp",
-    );
+    crate::guest_crash::guest_boundary("osEepromRead_recomp", || {
+        eeprom_read(
+            rdram,
+            unsafe { &mut *ctx },
+            EEPROM_BLOCK_SIZE,
+            "osEepromRead_recomp",
+        );
+    })
 }
 
 /// `osEepromWrite(OSMesgQueue *mq, u8 address, u8 *buffer) -> s32`.
@@ -884,13 +888,15 @@ pub unsafe extern "C" fn osEepromRead_recomp(rdram: *mut u8, ctx: *mut RecompCon
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osEepromWrite_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    eeprom_write(
-        rdram,
-        unsafe { &mut *ctx },
-        EEPROM_BLOCK_SIZE,
-        false,
-        "osEepromWrite_recomp",
-    );
+    crate::guest_crash::guest_boundary("osEepromWrite_recomp", || {
+        eeprom_write(
+            rdram,
+            unsafe { &mut *ctx },
+            EEPROM_BLOCK_SIZE,
+            false,
+            "osEepromWrite_recomp",
+        );
+    })
 }
 
 /// `osEepromLongRead(OSMesgQueue *mq, u8 address, u8 *buffer, int nbytes)`.
@@ -900,13 +906,15 @@ pub unsafe extern "C" fn osEepromWrite_recomp(rdram: *mut u8, ctx: *mut RecompCo
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osEepromLongRead_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    eeprom_read(
-        rdram,
-        ctx,
-        ctx.r7 as u32 as usize,
-        "osEepromLongRead_recomp",
-    );
+    crate::guest_crash::guest_boundary("osEepromLongRead_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        eeprom_read(
+            rdram,
+            ctx,
+            ctx.r7 as u32 as usize,
+            "osEepromLongRead_recomp",
+        );
+    })
 }
 
 /// `osEepromLongWrite(OSMesgQueue *mq, u8 address, u8 *buffer, int nbytes)`.
@@ -915,14 +923,16 @@ pub unsafe extern "C" fn osEepromLongRead_recomp(rdram: *mut u8, ctx: *mut Recom
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osEepromLongWrite_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    eeprom_write(
-        rdram,
-        ctx,
-        ctx.r7 as u32 as usize,
-        true,
-        "osEepromLongWrite_recomp",
-    );
+    crate::guest_crash::guest_boundary("osEepromLongWrite_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        eeprom_write(
+            rdram,
+            ctx,
+            ctx.r7 as u32 as usize,
+            true,
+            "osEepromLongWrite_recomp",
+        );
+    })
 }
 
 /// Register the guest-owned BSS address used for FlashRAM's OSPiHandle.
@@ -1144,37 +1154,39 @@ fn run_flash_operation(shim: &str, operation: FlashOperation) -> i32 {
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashInit_recomp";
-    const PREFIX_LEN: usize = 16;
-    require_flash_backing(SHIM);
-    let (handle, cart_handle, initialized) = with_host(|host| {
-        let handle = match FlashInitializationPolicy::from_handle_vram(host.flash_handle_vram) {
-            FlashInitializationPolicy::HostShimHandle(vram) => vram,
-            FlashInitializationPolicy::GuestNativeInit => panic!(
-                "osFlashInit_recomp: register the guest Flash OSPiHandle with set_flash_handle_vram"
-            ),
-        };
-        (handle, host.cart_rom_handle_vram, host.flash.initialized)
-    });
-    let base = flash_handle_base(SHIM, handle, cart_handle);
-    if !initialized {
-        assert!(!rdram.is_null(), "{SHIM}: missing guest RDRAM");
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        unsafe {
-            storage.write_u32(base, 0);
-            storage.write_u8(base.checked_add(4).unwrap(), FLASH_DEVICE_TYPE);
-            storage.write_u8(base.checked_add(5).unwrap(), FLASH_PI_LATENCY);
-            storage.write_u8(base.checked_add(6).unwrap(), FLASH_PI_PAGE_SIZE);
-            storage.write_u8(base.checked_add(7).unwrap(), FLASH_PI_RELEASE);
-            storage.write_u8(base.checked_add(8).unwrap(), FLASH_PI_PULSE);
-            storage.write_u8(base.checked_add(9).unwrap(), FLASH_PI_DOMAIN);
-            storage.write_u16(base.checked_add(10).unwrap(), 0);
-            storage.write_u32(base.checked_add(12).unwrap(), FLASH_KSEG1_BASE);
+    crate::guest_crash::guest_boundary("osFlashInit_recomp", || {
+        const SHIM: &str = "osFlashInit_recomp";
+        const PREFIX_LEN: usize = 16;
+        require_flash_backing(SHIM);
+        let (handle, cart_handle, initialized) = with_host(|host| {
+            let handle = match FlashInitializationPolicy::from_handle_vram(host.flash_handle_vram) {
+                FlashInitializationPolicy::HostShimHandle(vram) => vram,
+                FlashInitializationPolicy::GuestNativeInit => panic!(
+                    "osFlashInit_recomp: register the guest Flash OSPiHandle with set_flash_handle_vram"
+                ),
+            };
+            (handle, host.cart_rom_handle_vram, host.flash.initialized)
+        });
+        let base = flash_handle_base(SHIM, handle, cart_handle);
+        if !initialized {
+            assert!(!rdram.is_null(), "{SHIM}: missing guest RDRAM");
+            let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+            unsafe {
+                storage.write_u32(base, 0);
+                storage.write_u8(base.checked_add(4).unwrap(), FLASH_DEVICE_TYPE);
+                storage.write_u8(base.checked_add(5).unwrap(), FLASH_PI_LATENCY);
+                storage.write_u8(base.checked_add(6).unwrap(), FLASH_PI_PAGE_SIZE);
+                storage.write_u8(base.checked_add(7).unwrap(), FLASH_PI_RELEASE);
+                storage.write_u8(base.checked_add(8).unwrap(), FLASH_PI_PULSE);
+                storage.write_u8(base.checked_add(9).unwrap(), FLASH_PI_DOMAIN);
+                storage.write_u16(base.checked_add(10).unwrap(), 0);
+                storage.write_u32(base.checked_add(12).unwrap(), FLASH_KSEG1_BASE);
+            }
+            declare_guest_write(base, PREFIX_LEN as u32);
+            with_host(|host| host.flash.initialized = true);
         }
-        declare_guest_write(base, PREFIX_LEN as u32);
-        with_host(|host| host.flash.initialized = true);
-    }
-    unsafe { &mut *ctx }.r2 = handle as i32 as u64;
+        unsafe { &mut *ctx }.r2 = handle as i32 as u64;
+    })
 }
 
 /// `osFlashReadStatus(u8 *flash_status)` observes the Flash status register.
@@ -1183,12 +1195,14 @@ pub unsafe extern "C" fn osFlashInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashReadStatus_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashReadStatus_recomp";
-    let destination = flash_guest_span(SHIM, unsafe { &*ctx }.r4, 1);
-    let status = poll_flash_status(SHIM);
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    unsafe { storage.write_u8(destination, status) };
-    declare_guest_write(destination, 1);
+    crate::guest_crash::guest_boundary("osFlashReadStatus_recomp", || {
+        const SHIM: &str = "osFlashReadStatus_recomp";
+        let destination = flash_guest_span(SHIM, unsafe { &*ctx }.r4, 1);
+        let status = poll_flash_status(SHIM);
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        unsafe { storage.write_u8(destination, status) };
+        declare_guest_write(destination, 1);
+    })
 }
 
 /// `osFlashReadId(u32 *flash_type, u32 *flash_maker)` returns the configured
@@ -1198,23 +1212,25 @@ pub unsafe extern "C" fn osFlashReadStatus_recomp(rdram: *mut u8, ctx: *mut Reco
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashReadId_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashReadId_recomp";
-    require_flash_ready(SHIM);
-    let ctx = unsafe { &*ctx };
-    assert!(
-        (ctx.r4 | ctx.r5).is_multiple_of(4),
-        "{SHIM}: unaligned ID pointer"
-    );
-    let type_destination = flash_guest_span(SHIM, ctx.r4, 4);
-    let maker_destination = flash_guest_span(SHIM, ctx.r5, 4);
-    let identity = with_host(|host| host.flash.identity);
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    unsafe {
-        storage.write_u32(type_destination, identity.flash_type);
-        storage.write_u32(maker_destination, identity.flash_maker);
-    }
-    declare_guest_write(type_destination, 4);
-    declare_guest_write(maker_destination, 4);
+    crate::guest_crash::guest_boundary("osFlashReadId_recomp", || {
+        const SHIM: &str = "osFlashReadId_recomp";
+        require_flash_ready(SHIM);
+        let ctx = unsafe { &*ctx };
+        assert!(
+            (ctx.r4 | ctx.r5).is_multiple_of(4),
+            "{SHIM}: unaligned ID pointer"
+        );
+        let type_destination = flash_guest_span(SHIM, ctx.r4, 4);
+        let maker_destination = flash_guest_span(SHIM, ctx.r5, 4);
+        let identity = with_host(|host| host.flash.identity);
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        unsafe {
+            storage.write_u32(type_destination, identity.flash_type);
+            storage.write_u32(maker_destination, identity.flash_maker);
+        }
+        declare_guest_write(type_destination, 4);
+        declare_guest_write(maker_destination, 4);
+    })
 }
 
 /// `osFlashClearStatus(void)` restores the chip's idle status.
@@ -1223,8 +1239,10 @@ pub unsafe extern "C" fn osFlashReadId_recomp(rdram: *mut u8, ctx: *mut RecompCo
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashClearStatus_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    require_flash_ready("osFlashClearStatus_recomp");
-    with_host(|host| host.flash.clear_status());
+    crate::guest_crash::guest_boundary("osFlashClearStatus_recomp", || {
+        require_flash_ready("osFlashClearStatus_recomp");
+        with_host(|host| host.flash.clear_status());
+    })
 }
 
 /// `osFlashAllErase(void) -> s32` waits for the complete-chip erase.
@@ -1233,14 +1251,16 @@ pub unsafe extern "C" fn osFlashClearStatus_recomp(_rdram: *mut u8, _ctx: *mut R
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashAllErase_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let result = run_flash_operation(
-        "osFlashAllErase_recomp",
-        FlashOperation::Erase {
-            offset: 0,
-            len: FLASH_LEN,
-        },
-    );
-    set_result(unsafe { &mut *ctx }, result);
+    crate::guest_crash::guest_boundary("osFlashAllErase_recomp", || {
+        let result = run_flash_operation(
+            "osFlashAllErase_recomp",
+            FlashOperation::Erase {
+                offset: 0,
+                len: FLASH_LEN,
+            },
+        );
+        set_result(unsafe { &mut *ctx }, result);
+    })
 }
 
 /// `osFlashAllEraseThrough(void)` starts an erase and returns while busy.
@@ -1249,13 +1269,15 @@ pub unsafe extern "C" fn osFlashAllErase_recomp(_rdram: *mut u8, ctx: *mut Recom
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashAllEraseThrough_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    start_flash_operation(
-        "osFlashAllEraseThrough_recomp",
-        FlashOperation::Erase {
-            offset: 0,
-            len: FLASH_LEN,
-        },
-    );
+    crate::guest_crash::guest_boundary("osFlashAllEraseThrough_recomp", || {
+        start_flash_operation(
+            "osFlashAllEraseThrough_recomp",
+            FlashOperation::Erase {
+                offset: 0,
+                len: FLASH_LEN,
+            },
+        );
+    })
 }
 
 /// `osFlashSectorErase(u32 page_num) -> s32` waits for the containing sector.
@@ -1264,16 +1286,18 @@ pub unsafe extern "C" fn osFlashAllEraseThrough_recomp(_rdram: *mut u8, _ctx: *m
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashSectorErase_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashSectorErase_recomp";
-    let ctx = unsafe { &mut *ctx };
-    let result = flash_sector(ctx.r4 as u32).map_or_else(
-        || {
-            require_flash_ready(SHIM);
-            -1
-        },
-        |operation| run_flash_operation(SHIM, operation),
-    );
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osFlashSectorErase_recomp", || {
+        const SHIM: &str = "osFlashSectorErase_recomp";
+        let ctx = unsafe { &mut *ctx };
+        let result = flash_sector(ctx.r4 as u32).map_or_else(
+            || {
+                require_flash_ready(SHIM);
+                -1
+            },
+            |operation| run_flash_operation(SHIM, operation),
+        );
+        set_result(ctx, result);
+    })
 }
 
 /// `osFlashSectorEraseThrough(u32 page_num)` starts a sector erase and returns.
@@ -1285,10 +1309,12 @@ pub unsafe extern "C" fn osFlashSectorEraseThrough_recomp(
     _rdram: *mut u8,
     ctx: *mut RecompContext,
 ) {
-    const SHIM: &str = "osFlashSectorEraseThrough_recomp";
-    let operation = flash_sector(unsafe { &*ctx }.r4 as u32)
-        .unwrap_or_else(|| panic!("{SHIM}: Flash page is out of range"));
-    start_flash_operation(SHIM, operation);
+    crate::guest_crash::guest_boundary("osFlashSectorEraseThrough_recomp", || {
+        const SHIM: &str = "osFlashSectorEraseThrough_recomp";
+        let operation = flash_sector(unsafe { &*ctx }.r4 as u32)
+            .unwrap_or_else(|| panic!("{SHIM}: Flash page is out of range"));
+        start_flash_operation(SHIM, operation);
+    })
 }
 
 /// `osFlashCheckEraseEnd(void) -> s32` reports busy, success, or failure.
@@ -1297,8 +1323,10 @@ pub unsafe extern "C" fn osFlashSectorEraseThrough_recomp(
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashCheckEraseEnd_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashCheckEraseEnd_recomp";
-    set_result(unsafe { &mut *ctx }, check_flash_erase_end(SHIM));
+    crate::guest_crash::guest_boundary("osFlashCheckEraseEnd_recomp", || {
+        const SHIM: &str = "osFlashCheckEraseEnd_recomp";
+        set_result(unsafe { &mut *ctx }, check_flash_erase_end(SHIM));
+    })
 }
 
 fn check_flash_erase_end(shim: &str) -> i32 {
@@ -1320,16 +1348,18 @@ fn check_flash_erase_end(shim: &str) -> i32 {
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashWriteBuffer_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashWriteBuffer_recomp";
-    require_flash_ready(SHIM);
-    let ctx = unsafe { &mut *ctx };
-    let source = flash_guest_span(SHIM, ctx.r6, FLASH_PAGE_SIZE);
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let bytes = unsafe { copy_from_guest(storage, source, FLASH_PAGE_SIZE) };
-    let page: [u8; FLASH_PAGE_SIZE] = bytes.try_into().expect("fixed Flash page size");
-    with_host(|host| host.flash.write_buffer = Some(page));
-    post_flash_completion(ctx.r7 as u32);
-    set_result(ctx, 0);
+    crate::guest_crash::guest_boundary("osFlashWriteBuffer_recomp", || {
+        const SHIM: &str = "osFlashWriteBuffer_recomp";
+        require_flash_ready(SHIM);
+        let ctx = unsafe { &mut *ctx };
+        let source = flash_guest_span(SHIM, ctx.r6, FLASH_PAGE_SIZE);
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let bytes = unsafe { copy_from_guest(storage, source, FLASH_PAGE_SIZE) };
+        let page: [u8; FLASH_PAGE_SIZE] = bytes.try_into().expect("fixed Flash page size");
+        with_host(|host| host.flash.write_buffer = Some(page));
+        post_flash_completion(ctx.r7 as u32);
+        set_result(ctx, 0);
+    })
 }
 
 /// `osFlashWriteArray(u32 page_num) -> s32` waits for programming the staged page.
@@ -1338,17 +1368,19 @@ pub unsafe extern "C" fn osFlashWriteBuffer_recomp(rdram: *mut u8, ctx: *mut Rec
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashWriteArray_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashWriteArray_recomp";
-    let ctx = unsafe { &mut *ctx };
-    let page = ctx.r4 as u32 as usize;
-    if page >= FLASH_PAGE_COUNT {
-        require_flash_ready(SHIM);
-        set_result(ctx, -1);
-        return;
-    }
-    let offset = page * FLASH_PAGE_SIZE;
-    let result = run_flash_operation(SHIM, FlashOperation::Program { offset });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osFlashWriteArray_recomp", || {
+        const SHIM: &str = "osFlashWriteArray_recomp";
+        let ctx = unsafe { &mut *ctx };
+        let page = ctx.r4 as u32 as usize;
+        if page >= FLASH_PAGE_COUNT {
+            require_flash_ready(SHIM);
+            set_result(ctx, -1);
+            return;
+        }
+        let offset = page * FLASH_PAGE_SIZE;
+        let result = run_flash_operation(SHIM, FlashOperation::Program { offset });
+        set_result(ctx, result);
+    })
 }
 
 /// `osFlashReadArray(OSIoMesg *mb, s32 priority, u32 page_num,
@@ -1360,42 +1392,44 @@ pub unsafe extern "C" fn osFlashWriteArray_recomp(_rdram: *mut u8, ctx: *mut Rec
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashReadArray_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    const SHIM: &str = "osFlashReadArray_recomp";
-    require_flash_ready(SHIM);
-    let ctx = unsafe { &mut *ctx };
-    let first_page = ctx.r6 as u32 as usize;
-    if first_page > FLASH_PAGE_COUNT {
-        set_result(ctx, -1);
-        return;
-    }
-    flash_guest_span(SHIM, ctx.r29, 0x18);
-    assert!(ctx.r29.is_multiple_of(4), "{SHIM}: unaligned stack");
-    let page_count = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
-    let queue = unsafe { read_stack_word(rdram, ctx.r29, 0x14) };
-    if page_count > FLASH_PAGE_COUNT - first_page {
-        set_result(ctx, -1);
-        return;
-    }
-    if page_count == 0 {
+    crate::guest_crash::guest_boundary("osFlashReadArray_recomp", || {
+        const SHIM: &str = "osFlashReadArray_recomp";
+        require_flash_ready(SHIM);
+        let ctx = unsafe { &mut *ctx };
+        let first_page = ctx.r6 as u32 as usize;
+        if first_page > FLASH_PAGE_COUNT {
+            set_result(ctx, -1);
+            return;
+        }
+        flash_guest_span(SHIM, ctx.r29, 0x18);
+        assert!(ctx.r29.is_multiple_of(4), "{SHIM}: unaligned stack");
+        let page_count = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
+        let queue = unsafe { read_stack_word(rdram, ctx.r29, 0x14) };
+        if page_count > FLASH_PAGE_COUNT - first_page {
+            set_result(ctx, -1);
+            return;
+        }
+        if page_count == 0 {
+            post_flash_completion(queue);
+            set_result(ctx, 0);
+            return;
+        }
+        let len = page_count * FLASH_PAGE_SIZE;
+        let offset = first_page * FLASH_PAGE_SIZE;
+        let destination = flash_guest_span(SHIM, ctx.r7, len);
+        let mut bytes = vec![0; len];
+        with_pi_dma(SHIM, |dma| dma.save_read_into(offset, &mut bytes));
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        unsafe { copy_to_guest(storage, destination, &bytes) };
+        crate::record_save_operation(
+            fn64_runtime::SaveType::FlashRam,
+            fn64_runtime::SaveOperationKind::Read,
+            offset,
+            len,
+        );
         post_flash_completion(queue);
         set_result(ctx, 0);
-        return;
-    }
-    let len = page_count * FLASH_PAGE_SIZE;
-    let offset = first_page * FLASH_PAGE_SIZE;
-    let destination = flash_guest_span(SHIM, ctx.r7, len);
-    let mut bytes = vec![0; len];
-    with_pi_dma(SHIM, |dma| dma.save_read_into(offset, &mut bytes));
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    unsafe { copy_to_guest(storage, destination, &bytes) };
-    crate::record_save_operation(
-        fn64_runtime::SaveType::FlashRam,
-        fn64_runtime::SaveOperationKind::Read,
-        offset,
-        len,
-    );
-    post_flash_completion(queue);
-    set_result(ctx, 0);
+    })
 }
 
 /// `osFlashChange(u32 flash_num)` selects the installed chip. The single
@@ -1405,16 +1439,18 @@ pub unsafe extern "C" fn osFlashReadArray_recomp(rdram: *mut u8, ctx: *mut Recom
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashChange_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let flash_num = unsafe { &*ctx }.r4 as u32;
-    assert!(
-        flash_num <= 3,
-        "osFlashChange_recomp: chip selector {flash_num} exceeds 0..=3"
-    );
-    assert_eq!(
-        flash_num, 0,
-        "osFlashChange_recomp: chip {flash_num} is not installed"
-    );
-    require_flash_ready("osFlashChange_recomp");
+    crate::guest_crash::guest_boundary("osFlashChange_recomp", || {
+        let flash_num = unsafe { &*ctx }.r4 as u32;
+        assert!(
+            flash_num <= 3,
+            "osFlashChange_recomp: chip selector {flash_num} exceeds 0..=3"
+        );
+        assert_eq!(
+            flash_num, 0,
+            "osFlashChange_recomp: chip {flash_num} is not installed"
+        );
+        require_flash_ready("osFlashChange_recomp");
+    })
 }
 
 #[cfg(test)]

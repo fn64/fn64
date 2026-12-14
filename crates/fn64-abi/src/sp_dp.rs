@@ -10,13 +10,15 @@ use super::*;
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osSpSetPc_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let pc = unsafe { &*ctx }.r4 as u32;
-    assert_eq!(
-        pc & !0x0FFC,
-        0,
-        "__osSpSetPc_recomp: PC {pc:#x} is outside IMEM"
-    );
-    crate::pi::set_live_sp_pc(pc);
+    crate::guest_crash::guest_boundary("__osSpSetPc_recomp", || {
+        let pc = unsafe { &*ctx }.r4 as u32;
+        assert_eq!(
+            pc & !0x0FFC,
+            0,
+            "__osSpSetPc_recomp: PC {pc:#x} is outside IMEM"
+        );
+        crate::pi::set_live_sp_pc(pc);
+    })
 }
 
 /// `__osSpSetStatus(u32 status)` -- `a0`=`ctx->r4` (verified:
@@ -28,8 +30,10 @@ pub unsafe extern "C" fn __osSpSetPc_recomp(_rdram: *mut u8, ctx: *mut RecompCon
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osSpSetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let command = unsafe { &*ctx }.r4 as u32;
-    crate::pi::write_live_sp_status(command);
+    crate::guest_crash::guest_boundary("__osSpSetStatus_recomp", || {
+        let command = unsafe { &*ctx }.r4 as u32;
+        crate::pi::write_live_sp_status(command);
+    })
 }
 
 /// `osDpSetStatus(u32 status)` -- `a0`=`ctx->r4` (verified: `funcs_55.c:22`,
@@ -44,11 +48,13 @@ pub unsafe extern "C" fn __osSpSetStatus_recomp(_rdram: *mut u8, ctx: *mut Recom
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osDpSetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    assert!(
-        crate::pi::write_live_device_mmio(0xFFFF_FFFF_A410_000C, ctx.r4 as u32),
-        "osDpSetStatus_recomp: DPC_STATUS is not mapped"
-    );
+    crate::guest_crash::guest_boundary("osDpSetStatus_recomp", || {
+        let ctx = unsafe { &*ctx };
+        assert!(
+            crate::pi::write_live_device_mmio(0xFFFF_FFFF_A410_000C, ctx.r4 as u32),
+            "osDpSetStatus_recomp: DPC_STATUS is not mapped"
+        );
+    })
 }
 
 /// `osDpSetNextBuffer(void *bufPtr, u64 size) -> s32`. Under o32 the aligned
@@ -59,44 +65,46 @@ pub unsafe extern "C" fn osDpSetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osDpSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let virtual_start = ctx.r4 as u32;
-    let size = ((ctx.r6 as u32 as u64) << 32) | ctx.r7 as u32 as u64;
-    assert!(
-        virtual_start.is_multiple_of(8),
-        "osDpSetNextBuffer_recomp: buffer {virtual_start:#010x} is not 8-byte aligned"
-    );
-    assert!(
-        size.is_multiple_of(8),
-        "osDpSetNextBuffer_recomp: size {size} is not a whole RDP command word"
-    );
-    let start = virtual_start & 0x1FFF_FFFF;
-    let Ok(size) = u32::try_from(size) else {
-        ctx.r2 = u64::MAX;
-        return;
-    };
-    let Some(end) = start.checked_add(size) else {
-        ctx.r2 = u64::MAX;
-        return;
-    };
-    let submission = match with_host(|host| {
-        host.device_fabric.request_dpc_submission(
-            fn64_runtime::DpcSubmissionSource::Rdram,
-            start,
-            end,
-        )
-    }) {
-        Ok(submission) => submission,
-        Err(DeviceFault::DpBusy) => {
+    crate::guest_crash::guest_boundary("osDpSetNextBuffer_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let virtual_start = ctx.r4 as u32;
+        let size = ((ctx.r6 as u32 as u64) << 32) | ctx.r7 as u32 as u64;
+        assert!(
+            virtual_start.is_multiple_of(8),
+            "osDpSetNextBuffer_recomp: buffer {virtual_start:#010x} is not 8-byte aligned"
+        );
+        assert!(
+            size.is_multiple_of(8),
+            "osDpSetNextBuffer_recomp: size {size} is not a whole RDP command word"
+        );
+        let start = virtual_start & 0x1FFF_FFFF;
+        let Ok(size) = u32::try_from(size) else {
             ctx.r2 = u64::MAX;
             return;
+        };
+        let Some(end) = start.checked_add(size) else {
+            ctx.r2 = u64::MAX;
+            return;
+        };
+        let submission = match with_host(|host| {
+            host.device_fabric.request_dpc_submission(
+                fn64_runtime::DpcSubmissionSource::Rdram,
+                start,
+                end,
+            )
+        }) {
+            Ok(submission) => submission,
+            Err(DeviceFault::DpBusy) => {
+                ctx.r2 = u64::MAX;
+                return;
+            }
+            Err(error) => panic!("osDpSetNextBuffer_recomp: {error}"),
+        };
+        if let Some(submission) = submission {
+            unsafe { crate::task_dispatch::dispatch_dpc_submission(rdram, submission, Vec::new()) };
         }
-        Err(error) => panic!("osDpSetNextBuffer_recomp: {error}"),
-    };
-    if let Some(submission) = submission {
-        unsafe { crate::task_dispatch::dispatch_dpc_submission(rdram, submission, Vec::new()) };
-    }
-    ctx.r2 = 0;
+        ctx.r2 = 0;
+    })
 }
 
 /// `__osSpGetStatus(void) -> u32` -- raw RCP `SP_STATUS_REG` read from the
@@ -106,7 +114,9 @@ pub unsafe extern "C" fn osDpSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut Reco
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn __osSpGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    unsafe { &mut *ctx }.r2 = crate::pi::live_sp_status() as u64;
+    crate::guest_crash::guest_boundary("__osSpGetStatus_recomp", || {
+        unsafe { &mut *ctx }.r2 = crate::pi::live_sp_status() as u64;
+    })
 }
 
 /// `osDpGetStatus(void) -> u32` -- raw RCP `DP_STATUS_REG` read from the
@@ -116,9 +126,11 @@ pub unsafe extern "C" fn __osSpGetStatus_recomp(_rdram: *mut u8, ctx: *mut Recom
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osDpGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    unsafe { &mut *ctx }.r2 = crate::pi::read_raw_mmio_word(0xFFFF_FFFF_A410_000C)
-        .expect("osDpGetStatus_recomp: DPC_STATUS is not mapped")
-        as u64;
+    crate::guest_crash::guest_boundary("osDpGetStatus_recomp", || {
+        unsafe { &mut *ctx }.r2 = crate::pi::read_raw_mmio_word(0xFFFF_FFFF_A410_000C)
+            .expect("osDpGetStatus_recomp: DPC_STATUS is not mapped")
+            as u64;
+    })
 }
 
 #[cfg(test)]

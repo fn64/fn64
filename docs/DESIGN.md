@@ -3869,6 +3869,31 @@ out, recorded here honestly per `AGENTS.md`'s "mark revisions honestly":
   contract and Rust's non-unwind `extern "C"` ABI rule; no reference-runtime
   implementation behavior is used.
 
+- **A panic in an ABI export is a guest crash, not a process abort.** Every
+  `fn64-abi` export's body runs inside `guest_crash::guest_boundary`, which
+  catches the panic before it reaches the export's non-unwind frame, records a
+  `GuestCrashReport` (export, message, guest thread, device time, VI field,
+  plus location and backtrace when the host called
+  `install_crash_panic_hook`), and suspends the coroutine with
+  `Yield::GuestCrashed`. The executor parks that thread for good, drops the
+  run queue and pending time target, and schedules nothing else; the stack is
+  reclaimed by the same `force_reset`/forget paths as any coroutine suspended
+  in a shim. `try_run_one_step`, `try_advance_virtual_time`,
+  `try_resume_held_controller_time_target`, `try_run_to_idle` and
+  `try_inject_external_event` return the report as `Err`, including from the
+  step whose thread crashed, before device time moves past the crash. Their
+  older forms panic with it on the host thread, where unwinding is sound.
+  Creating a guest thread on a crashed executor traps, so a late
+  `boot_thread0*` fails at its call site. The shell neither settles nor
+  persists save storage after a crash.
+  `teardown_and_reset_session` clears the crash. An export called straight from
+  the host thread has no coroutine to park, so it still aborts, after writing
+  the report to stderr. `fn64_c_backedge` counts its budget outside the
+  boundary and enters it only on its cold checkpoint path. `scripts/lint-abi-boundary.py` rejects
+  an export without the wrapper. Provenance: Rust's `catch_unwind` and
+  non-unwind `extern "C"` rules and the public corosensei `Yielder::suspend`
+  contract.
+
 - **`Yield`/`Resume` needed a `may_block` field, not just two "will
   definitely block" variants.** The original sketch modeled
   `BlockOnRecv`/`BlockOnSend` as always-blocking suspend points, with the

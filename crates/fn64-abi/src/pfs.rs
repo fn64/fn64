@@ -190,100 +190,102 @@ fn require_pfs_is_plug_completion_message(mq_addr: RdramAddr) -> Mesg {
 /// `bitpattern` in `ctx.r5` must address one writable guest byte in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsIsPlug_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let mq_addr = RdramAddr::from_gpr(ctx.r4);
-    let thread = current_thread_id("osPfsIsPlug_recomp");
-    let result_addr = RdramAddr::from_gpr(ctx.r5);
-    with_host(|host| {
-        assert_eq!(
-            host.runtime_rdram, rdram,
-            "osPfsIsPlug_recomp: caller RDRAM is not the registered process allocation"
-        );
-        assert!(
-            (result_addr.offset() as usize) < host.runtime_rdram_len,
-            "osPfsIsPlug_recomp: result byte {:#010x} lies outside registered process RDRAM length {:#x}",
-            result_addr.offset(),
-            host.runtime_rdram_len
-        );
-    });
-    let channels = with_host(|host| {
-        assert!(
-            host.controller_manager.initialized,
-            "osPfsIsPlug_recomp: osContInit must initialize the Controller Manager first"
-        );
-        host.controller_manager.channels()
-    });
-    let message = require_pfs_is_plug_completion_message(mq_addr);
+    crate::guest_crash::guest_boundary("osPfsIsPlug_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let mq_addr = RdramAddr::from_gpr(ctx.r4);
+        let thread = current_thread_id("osPfsIsPlug_recomp");
+        let result_addr = RdramAddr::from_gpr(ctx.r5);
+        with_host(|host| {
+            assert_eq!(
+                host.runtime_rdram, rdram,
+                "osPfsIsPlug_recomp: caller RDRAM is not the registered process allocation"
+            );
+            assert!(
+                (result_addr.offset() as usize) < host.runtime_rdram_len,
+                "osPfsIsPlug_recomp: result byte {:#010x} lies outside registered process RDRAM length {:#x}",
+                result_addr.offset(),
+                host.runtime_rdram_len
+            );
+        });
+        let channels = with_host(|host| {
+            assert!(
+                host.controller_manager.initialized,
+                "osPfsIsPlug_recomp: osContInit must initialize the Controller Manager first"
+            );
+            host.controller_manager.channels()
+        });
+        let message = require_pfs_is_plug_completion_message(mq_addr);
 
-    // The compatibility transaction latches the same typed PIF status image
-    // that the request owns. A host hot-plug after SI completion but before
-    // this coroutine is scheduled again must not rewrite an already-finished
-    // query's result.
-    let bitpattern = with_executor(|exec| {
-        (0..channels).fold(0u8, |pattern, port| {
-            let status = exec.pif().query_response(port)[2];
-            if status & fn64_runtime::CONT_CARD_ON != 0 {
-                pattern | (1 << port)
-            } else {
-                pattern
-            }
-        })
-    });
-    let transaction = PfsIsPlugTransaction {
-        thread,
-        queue: mq_addr,
-        message,
-        result_addr,
-        bitpattern,
-    };
-
-    match crate::pi::start_live_si_dma(
-        fn64_runtime::SiDmaRequest {
-            kind: fn64_runtime::SiDmaKind::ControllerQuery,
-            dram_addr: RdramAddr::from_offset(0),
-        },
-        PendingSiCompletionOwner::PfsIsPlug(transaction),
-    ) {
-        Ok(()) => {}
-        // The older public function page specifies 1 for an unsuccessful
-        // call. A later 5.2 page says -1; retain the older ABI's positive
-        // failure value until a title's linked libultra version supplies
-        // stronger authority.
-        Err(DeviceFault::SiBusy) => {
-            ctx.r2 = 1;
-            return;
-        }
-        Err(error) => panic!("osPfsIsPlug_recomp: SI request failed: {error}"),
-    }
-
-    let delivered = match suspend_active_coroutine(Yield::BlockOnRecv {
-        mq_addr,
-        may_block: true,
-    }) {
-        Resume::Delivered(message) => message,
-        other => {
-            panic!("osPfsIsPlug_recomp: synchronous SI wait resumed with unexpected {other:?}")
-        }
-    };
-
-    let completed = with_host(|host| {
-        host.completed_pfs_is_plug
-            .remove(&thread)
-            .unwrap_or_else(|| {
-                panic!(
-                    "osPfsIsPlug_recomp: thread {thread} resumed without its typed SI completion"
-                )
+        // The compatibility transaction latches the same typed PIF status image
+        // that the request owns. A host hot-plug after SI completion but before
+        // this coroutine is scheduled again must not rewrite an already-finished
+        // query's result.
+        let bitpattern = with_executor(|exec| {
+            (0..channels).fold(0u8, |pattern, port| {
+                let status = exec.pif().query_response(port)[2];
+                if status & fn64_runtime::CONT_CARD_ON != 0 {
+                    pattern | (1 << port)
+                } else {
+                    pattern
+                }
             })
-    });
-    assert_eq!(completed, transaction, "osPfsIsPlug transaction drifted");
-    assert_eq!(
-        delivered, completed.message,
-        "osPfsIsPlug_recomp: private queue delivered a non-transaction message"
-    );
+        });
+        let transaction = PfsIsPlugTransaction {
+            thread,
+            queue: mq_addr,
+            message,
+            result_addr,
+            bitpattern,
+        };
 
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    unsafe { storage.write_u8(completed.result_addr, completed.bitpattern) };
-    ctx.r2 = 0;
+        match crate::pi::start_live_si_dma(
+            fn64_runtime::SiDmaRequest {
+                kind: fn64_runtime::SiDmaKind::ControllerQuery,
+                dram_addr: RdramAddr::from_offset(0),
+            },
+            PendingSiCompletionOwner::PfsIsPlug(transaction),
+        ) {
+            Ok(()) => {}
+            // The older public function page specifies 1 for an unsuccessful
+            // call. A later 5.2 page says -1; retain the older ABI's positive
+            // failure value until a title's linked libultra version supplies
+            // stronger authority.
+            Err(DeviceFault::SiBusy) => {
+                ctx.r2 = 1;
+                return;
+            }
+            Err(error) => panic!("osPfsIsPlug_recomp: SI request failed: {error}"),
+        }
+
+        let delivered = match suspend_active_coroutine(Yield::BlockOnRecv {
+            mq_addr,
+            may_block: true,
+        }) {
+            Resume::Delivered(message) => message,
+            other => {
+                panic!("osPfsIsPlug_recomp: synchronous SI wait resumed with unexpected {other:?}")
+            }
+        };
+
+        let completed = with_host(|host| {
+            host.completed_pfs_is_plug
+                .remove(&thread)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "osPfsIsPlug_recomp: thread {thread} resumed without its typed SI completion"
+                    )
+                })
+        });
+        assert_eq!(completed, transaction, "osPfsIsPlug transaction drifted");
+        assert_eq!(
+            delivered, completed.message,
+            "osPfsIsPlug_recomp: private queue delivered a non-transaction message"
+        );
+
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        unsafe { storage.write_u8(completed.result_addr, completed.bitpattern) };
+        ctx.r2 = 0;
+    })
 }
 
 /// `osPfsInitPak(OSMesgQueue *mq, OSPfs *pfs, int controller_no) -> s32`.
@@ -292,27 +294,29 @@ pub unsafe extern "C" fn osPfsIsPlug_recomp(rdram: *mut u8, ctx: *mut RecompCont
 /// Guest pointers in `ctx` must address their complete public ABI objects in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsInitPak_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let channel = ctx.r6 as usize;
-    let result = with_controller_pak(channel, |pak| pak.check_and_repair());
-    if result.is_ok() {
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let pfs = RdramAddr::from_gpr(ctx.r5);
-        unsafe {
-            storage.write_u32(pfs, PFS_INITIALIZED);
-            storage.write_u32(
-                pfs.checked_add(4)
-                    .expect("OSPfs queue field address overflow"),
-                ctx.r4 as u32,
-            );
-            storage.write_u32(
-                pfs.checked_add(8)
-                    .expect("OSPfs channel field address overflow"),
-                channel as u32,
-            );
+    crate::guest_crash::guest_boundary("osPfsInitPak_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let channel = ctx.r6 as usize;
+        let result = with_controller_pak(channel, |pak| pak.check_and_repair());
+        if result.is_ok() {
+            let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+            let pfs = RdramAddr::from_gpr(ctx.r5);
+            unsafe {
+                storage.write_u32(pfs, PFS_INITIALIZED);
+                storage.write_u32(
+                    pfs.checked_add(4)
+                        .expect("OSPfs queue field address overflow"),
+                    ctx.r4 as u32,
+                );
+                storage.write_u32(
+                    pfs.checked_add(8)
+                        .expect("OSPfs channel field address overflow"),
+                    channel as u32,
+                );
+            }
         }
-    }
-    set_result(ctx, result.map(|_| ()));
+        set_result(ctx, result.map(|_| ()));
+    })
 }
 
 /// `osPfsFreeBlocks(OSPfs *pfs, s32 *bytes_not_used) -> s32`.
@@ -321,14 +325,16 @@ pub unsafe extern "C" fn osPfsInitPak_recomp(rdram: *mut u8, ctx: *mut RecompCon
 /// Guest pointers in `ctx` must address their complete public ABI objects in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsFreeBlocks_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
-        with_controller_pak(channel, |pak| pak.free_bytes()).map(|free| unsafe {
-            storage.write_u32(RdramAddr::from_gpr(ctx.r5), free as u32);
-        })
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osPfsFreeBlocks_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
+            with_controller_pak(channel, |pak| pak.free_bytes()).map(|free| unsafe {
+                storage.write_u32(RdramAddr::from_gpr(ctx.r5), free as u32);
+            })
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// `osPfsAllocateFile`, including its three stack-passed o32 arguments.
@@ -337,18 +343,20 @@ pub unsafe extern "C" fn osPfsFreeBlocks_recomp(rdram: *mut u8, ctx: *mut Recomp
 /// Guest pointers and the o32 argument area must be valid in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsAllocateFile_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let ext_name = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as u64;
-    let length = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as usize;
-    let file_no = unsafe { read_stack_word(rdram, ctx.r29, 0x18) } as u64;
-    let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
-    let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
-        with_controller_pak(channel, |pak| pak.allocate(key, length)).map(|slot| unsafe {
-            storage.write_u32(RdramAddr::from_gpr(file_no), slot as u32);
-        })
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osPfsAllocateFile_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let ext_name = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as u64;
+        let length = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as usize;
+        let file_no = unsafe { read_stack_word(rdram, ctx.r29, 0x18) } as u64;
+        let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
+        let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
+            with_controller_pak(channel, |pak| pak.allocate(key, length)).map(|slot| unsafe {
+                storage.write_u32(RdramAddr::from_gpr(file_no), slot as u32);
+            })
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// `osPfsDeleteFile(OSPfs*, u16, u32, u8[16], u8[4]) -> s32`.
@@ -357,13 +365,15 @@ pub unsafe extern "C" fn osPfsAllocateFile_recomp(rdram: *mut u8, ctx: *mut Reco
 /// Guest pointers and the o32 argument area must be valid in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsDeleteFile_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let ext_name = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as u64;
-    let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
-    let result = pfs_channel(storage, ctx.r4)
-        .and_then(|channel| with_controller_pak(channel, |pak| pak.delete(key)));
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osPfsDeleteFile_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let ext_name = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as u64;
+        let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
+        let result = pfs_channel(storage, ctx.r4)
+            .and_then(|channel| with_controller_pak(channel, |pak| pak.delete(key)));
+        set_result(ctx, result);
+    })
 }
 
 /// `osPfsFindFile`, returning the matching directory slot through `file_no`.
@@ -372,17 +382,19 @@ pub unsafe extern "C" fn osPfsDeleteFile_recomp(rdram: *mut u8, ctx: *mut Recomp
 /// Guest pointers and the o32 argument area must be valid in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsFindFile_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let ext_name = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as u64;
-    let file_no = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as u64;
-    let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
-    let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
-        with_controller_pak(channel, |pak| pak.find(key)).map(|slot| unsafe {
-            storage.write_u32(RdramAddr::from_gpr(file_no), slot as u32);
-        })
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osPfsFindFile_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let ext_name = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as u64;
+        let file_no = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as u64;
+        let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
+        let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
+            with_controller_pak(channel, |pak| pak.find(key)).map(|slot| unsafe {
+                storage.write_u32(RdramAddr::from_gpr(file_no), slot as u32);
+            })
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// `osPfsFileState(OSPfs *pfs, s32 file_no, OSPfsState *state) -> s32`.
@@ -391,28 +403,30 @@ pub unsafe extern "C" fn osPfsFindFile_recomp(rdram: *mut u8, ctx: *mut RecompCo
 /// Guest pointers in `ctx` must address their complete public ABI objects in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsFileState_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
-        with_controller_pak(channel, |pak| pak.state(ctx.r5 as usize)).map(|state| {
-            let out = RdramAddr::from_gpr(ctx.r6);
-            unsafe {
-                storage.write_u32(out, state.file_size);
-                storage.write_u32(
-                    out.checked_add(4).expect("OSPfsState game_code overflow"),
-                    state.key.game_code,
-                );
-                storage.write_u16(
-                    out.checked_add(8)
-                        .expect("OSPfsState company_code overflow"),
-                    state.key.company_code,
-                );
-                copy_to_guest(storage, ctx.r6.wrapping_add(10), &state.key.ext_name);
-                copy_to_guest(storage, ctx.r6.wrapping_add(14), &state.key.game_name);
-            }
-        })
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osPfsFileState_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
+            with_controller_pak(channel, |pak| pak.state(ctx.r5 as usize)).map(|state| {
+                let out = RdramAddr::from_gpr(ctx.r6);
+                unsafe {
+                    storage.write_u32(out, state.file_size);
+                    storage.write_u32(
+                        out.checked_add(4).expect("OSPfsState game_code overflow"),
+                        state.key.game_code,
+                    );
+                    storage.write_u16(
+                        out.checked_add(8)
+                            .expect("OSPfsState company_code overflow"),
+                        state.key.company_code,
+                    );
+                    copy_to_guest(storage, ctx.r6.wrapping_add(10), &state.key.ext_name);
+                    copy_to_guest(storage, ctx.r6.wrapping_add(14), &state.key.game_name);
+                }
+            })
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// `osPfsReadWriteFile(OSPfs*, s32, u8, int, int, u8*) -> s32`.
@@ -421,50 +435,52 @@ pub unsafe extern "C" fn osPfsFileState_recomp(rdram: *mut u8, ctx: *mut RecompC
 /// Guest pointers and the o32 argument area must cover the requested transfer in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsReadWriteFile_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let nbytes = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
-    let data = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as u64;
-    let channel = match pfs_channel(storage, ctx.r4) {
-        Ok(channel) => channel,
-        Err(error) => {
-            set_result(ctx, Err(error));
-            return;
+    crate::guest_crash::guest_boundary("osPfsReadWriteFile_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let nbytes = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
+        let data = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as u64;
+        let channel = match pfs_channel(storage, ctx.r4) {
+            Ok(channel) => channel,
+            Err(error) => {
+                set_result(ctx, Err(error));
+                return;
+            }
+        };
+        let operation = match ctx.r6 as u32 {
+            PFS_READ => Some(fn64_runtime::SaveOperationKind::Read),
+            PFS_WRITE => Some(fn64_runtime::SaveOperationKind::Write),
+            _ => None,
+        };
+        let result = match operation {
+            Some(fn64_runtime::SaveOperationKind::Read) => {
+                let mut bytes = vec![0; nbytes];
+                with_controller_pak(channel, |pak| {
+                    pak.read(ctx.r5 as usize, ctx.r7 as usize, &mut bytes)
+                })
+                .map(|_| unsafe { copy_to_guest(storage, data, &bytes) })
+            }
+            Some(fn64_runtime::SaveOperationKind::Write) => {
+                let bytes = unsafe { copy_from_guest(storage, data, nbytes) };
+                with_controller_pak(channel, |pak| {
+                    pak.write(ctx.r5 as usize, ctx.r7 as usize, &bytes)
+                })
+            }
+            Some(fn64_runtime::SaveOperationKind::Erase) => {
+                unreachable!("PFS read/write ABI does not expose erase")
+            }
+            None => Err(PFS_ERR_INVALID),
+        };
+        if result.is_ok() {
+            crate::record_save_operation(
+                fn64_runtime::SaveType::ControllerPak,
+                operation.expect("successful PFS operation has a typed direction"),
+                ctx.r7 as usize,
+                nbytes,
+            );
         }
-    };
-    let operation = match ctx.r6 as u32 {
-        PFS_READ => Some(fn64_runtime::SaveOperationKind::Read),
-        PFS_WRITE => Some(fn64_runtime::SaveOperationKind::Write),
-        _ => None,
-    };
-    let result = match operation {
-        Some(fn64_runtime::SaveOperationKind::Read) => {
-            let mut bytes = vec![0; nbytes];
-            with_controller_pak(channel, |pak| {
-                pak.read(ctx.r5 as usize, ctx.r7 as usize, &mut bytes)
-            })
-            .map(|_| unsafe { copy_to_guest(storage, data, &bytes) })
-        }
-        Some(fn64_runtime::SaveOperationKind::Write) => {
-            let bytes = unsafe { copy_from_guest(storage, data, nbytes) };
-            with_controller_pak(channel, |pak| {
-                pak.write(ctx.r5 as usize, ctx.r7 as usize, &bytes)
-            })
-        }
-        Some(fn64_runtime::SaveOperationKind::Erase) => {
-            unreachable!("PFS read/write ABI does not expose erase")
-        }
-        None => Err(PFS_ERR_INVALID),
-    };
-    if result.is_ok() {
-        crate::record_save_operation(
-            fn64_runtime::SaveType::ControllerPak,
-            operation.expect("successful PFS operation has a typed direction"),
-            ctx.r7 as usize,
-            nbytes,
-        );
-    }
-    set_result(ctx, result);
+        set_result(ctx, result);
+    })
 }
 
 /// Attach a host-loaded physical image to the same Pak used by PFS and Joybus.

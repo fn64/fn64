@@ -1860,7 +1860,10 @@ fn epi_handle_for_unbacked_public_device_space_is_a_loud_typed_trap() {
     assert!(events[0].context.contains("0x05000000"));
     fn64_runtime::complete_unsupported_observation(Cycles::ZERO, &"0".repeat(64));
 
-    assert_subprocess_aborts("pi::tests::__unbacked_epi_handle_abort_subprocess_entry");
+    assert_subprocess_aborts(
+        "pi::tests::__unbacked_epi_handle_abort_subprocess_entry",
+        "osEPiReadIo_recomp",
+    );
 }
 
 #[test]
@@ -1937,7 +1940,10 @@ fn __unbacked_epi_handle_abort_subprocess_entry() {
 
 #[test]
 fn os_epi_start_dma_without_a_loaded_rom_is_a_loud_named_trap() {
-    assert_subprocess_aborts("pi::tests::__os_epi_start_dma_no_rom_abort_subprocess_entry");
+    assert_subprocess_aborts(
+        "pi::tests::__os_epi_start_dma_no_rom_abort_subprocess_entry",
+        "osEPiStartDma_recomp",
+    );
 }
 
 #[test]
@@ -2435,11 +2441,20 @@ fn flashram_deferred_pi_dma_uses_pi_event_commit_time_not_advance_window_end() {
 fn os_pi_read_io_rejects_out_of_window_misaligned_and_partial_eof_offsets() {
     // 1. Aligned out-of-window offset (0x0FC0_0000, first byte past 252 MiB
     // PI_DOM1_ADDR2) aborts loudly.
-    assert_subprocess_aborts("pi::tests::__os_pi_read_io_oob_window_abort_subprocess_entry");
+    assert_subprocess_aborts(
+        "pi::tests::__os_pi_read_io_oob_window_abort_subprocess_entry",
+        "osPiReadIo_recomp",
+    );
     // 2. Misaligned offset (0x00FF_B002) aborts loudly.
-    assert_subprocess_aborts("pi::tests::__os_pi_read_io_misaligned_abort_subprocess_entry");
+    assert_subprocess_aborts(
+        "pi::tests::__os_pi_read_io_misaligned_abort_subprocess_entry",
+        "osPiReadIo_recomp",
+    );
     // 3. Partial EOF straddle via programmed I/O (osPiReadIo_recomp) aborts loudly.
-    assert_subprocess_aborts("pi::tests::__os_pi_read_io_partial_eof_abort_subprocess_entry");
+    assert_subprocess_aborts(
+        "pi::tests::__os_pi_read_io_partial_eof_abort_subprocess_entry",
+        "osPiReadIo_recomp",
+    );
     // 4. Partial EOF straddle via raw MMIO (offset = len - 2 on a 6-byte ROM) traps loudly.
     load_rom(vec![0xaa; 6]);
     let partial = std::panic::catch_unwind(|| read_raw_mmio_word(0xffff_ffff_b000_0004));

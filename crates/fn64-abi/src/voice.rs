@@ -154,42 +154,44 @@ pub fn mark_voice_detected(port: usize) {
 /// Guest pointers in `ctx` must address their complete public ABI objects in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let channel = ctx.r6 as usize;
-    let result = with_voice(
-        channel,
-        fn64_runtime::ControllerOperationKind::Control,
-        |voice| {
-            voice.initialize();
-            Ok(())
-        },
-    );
-    if result.is_ok() {
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let handle = RdramAddr::from_gpr(ctx.r5);
-        unsafe {
-            storage.write_u32(handle, ctx.r4 as u32);
-            storage.write_u32(
-                handle
-                    .checked_add(4)
-                    .expect("OSVoiceHandle channel field overflow"),
-                channel as u32,
-            );
-            storage.write_u32(
-                handle
-                    .checked_add(8)
-                    .expect("OSVoiceHandle mode field overflow"),
-                VOICE_HANDLE_MODE,
-            );
-            storage.write_u8(
-                handle
-                    .checked_add(12)
-                    .expect("OSVoiceHandle status field overflow"),
-                fn64_runtime::voice::VOICE_STATUS_READY,
-            );
+    crate::guest_crash::guest_boundary("osVoiceInit_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let channel = ctx.r6 as usize;
+        let result = with_voice(
+            channel,
+            fn64_runtime::ControllerOperationKind::Control,
+            |voice| {
+                voice.initialize();
+                Ok(())
+            },
+        );
+        if result.is_ok() {
+            let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+            let handle = RdramAddr::from_gpr(ctx.r5);
+            unsafe {
+                storage.write_u32(handle, ctx.r4 as u32);
+                storage.write_u32(
+                    handle
+                        .checked_add(4)
+                        .expect("OSVoiceHandle channel field overflow"),
+                    channel as u32,
+                );
+                storage.write_u32(
+                    handle
+                        .checked_add(8)
+                        .expect("OSVoiceHandle mode field overflow"),
+                    VOICE_HANDLE_MODE,
+                );
+                storage.write_u8(
+                    handle
+                        .checked_add(12)
+                        .expect("OSVoiceHandle status field overflow"),
+                    fn64_runtime::voice::VOICE_STATUS_READY,
+                );
+            }
         }
-    }
-    set_result(ctx, result.map(|_| ()));
+        set_result(ctx, result.map(|_| ()));
+    })
 }
 
 /// Validate one public voice word image.
@@ -198,9 +200,11 @@ pub unsafe extern "C" fn osVoiceInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
 /// The word pointer in `ctx` must address a terminated public word buffer in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceCheckWord_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    ctx.r2 = read_voice_word(storage, ctx.r4).err().unwrap_or(0) as u64;
+    crate::guest_crash::guest_boundary("osVoiceCheckWord_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        ctx.r2 = read_voice_word(storage, ctx.r4).err().unwrap_or(0) as u64;
+    })
 }
 
 /// Clear a dictionary on a previously initialized voice handle.
@@ -209,20 +213,22 @@ pub unsafe extern "C" fn osVoiceCheckWord_recomp(rdram: *mut u8, ctx: *mut Recom
 /// The handle pointer in `ctx` must address a complete `OSVoiceHandle` in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceClearDictionary_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = handle_channel(storage, ctx.r4).and_then(|channel| {
-        let result = with_voice(
-            channel,
-            fn64_runtime::ControllerOperationKind::Control,
-            |voice| voice.clear_dictionary(ctx.r5 as u8),
-        );
-        if result.is_ok() {
-            update_handle_status(storage, ctx.r4, channel);
-        }
-        result
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osVoiceClearDictionary_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = handle_channel(storage, ctx.r4).and_then(|channel| {
+            let result = with_voice(
+                channel,
+                fn64_runtime::ControllerOperationKind::Control,
+                |voice| voice.clear_dictionary(ctx.r5 as u8),
+            );
+            if result.is_ok() {
+                update_handle_status(storage, ctx.r4, channel);
+            }
+            result
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// Add one public word image to the active dictionary.
@@ -231,17 +237,19 @@ pub unsafe extern "C" fn osVoiceClearDictionary_recomp(rdram: *mut u8, ctx: *mut
 /// Handle and word pointers in `ctx` must address complete objects in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceSetWord_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = handle_channel(storage, ctx.r4).and_then(|channel| {
-        let word = read_voice_word(storage, ctx.r5)?;
-        with_voice(
-            channel,
-            fn64_runtime::ControllerOperationKind::Write,
-            |voice| voice.set_word(&word),
-        )
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osVoiceSetWord_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = handle_channel(storage, ctx.r4).and_then(|channel| {
+            let word = read_voice_word(storage, ctx.r5)?;
+            with_voice(
+                channel,
+                fn64_runtime::ControllerOperationKind::Write,
+                |voice| voice.set_word(&word),
+            )
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// Install a dictionary mask from guest memory.
@@ -250,17 +258,19 @@ pub unsafe extern "C" fn osVoiceSetWord_recomp(rdram: *mut u8, ctx: *mut RecompC
 /// Handle and mask ranges in `ctx` must be valid in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceMaskDictionary_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = handle_channel(storage, ctx.r4).and_then(|channel| {
-        let mask = unsafe { copy_from_guest(storage, ctx.r5, ctx.r6 as u32 as usize) };
-        with_voice(
-            channel,
-            fn64_runtime::ControllerOperationKind::Write,
-            |voice| voice.set_mask(&mask),
-        )
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osVoiceMaskDictionary_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = handle_channel(storage, ctx.r4).and_then(|channel| {
+            let mask = unsafe { copy_from_guest(storage, ctx.r5, ctx.r6 as u32 as usize) };
+            with_voice(
+                channel,
+                fn64_runtime::ControllerOperationKind::Write,
+                |voice| voice.set_mask(&mask),
+            )
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// Set the public analog and digital VRU gains.
@@ -269,16 +279,18 @@ pub unsafe extern "C" fn osVoiceMaskDictionary_recomp(rdram: *mut u8, ctx: *mut 
 /// The handle pointer in `ctx` must address a complete `OSVoiceHandle` in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceControlGain_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = handle_channel(storage, ctx.r4).and_then(|channel| {
-        with_voice(
-            channel,
-            fn64_runtime::ControllerOperationKind::Control,
-            |voice| voice.set_gain(ctx.r5 as i32, ctx.r6 as i32),
-        )
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osVoiceControlGain_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = handle_channel(storage, ctx.r4).and_then(|channel| {
+            with_voice(
+                channel,
+                fn64_runtime::ControllerOperationKind::Control,
+                |voice| voice.set_gain(ctx.r5 as i32, ctx.r6 as i32),
+            )
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// Begin recognition using the active dictionary.
@@ -287,20 +299,22 @@ pub unsafe extern "C" fn osVoiceControlGain_recomp(rdram: *mut u8, ctx: *mut Rec
 /// The handle pointer in `ctx` must address a complete `OSVoiceHandle` in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceStartReadData_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = handle_channel(storage, ctx.r4).and_then(|channel| {
-        let result = with_voice(
-            channel,
-            fn64_runtime::ControllerOperationKind::Control,
-            fn64_runtime::VoiceUnit::start,
-        );
-        if result.is_ok() {
-            update_handle_status(storage, ctx.r4, channel);
-        }
-        result
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osVoiceStartReadData_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = handle_channel(storage, ctx.r4).and_then(|channel| {
+            let result = with_voice(
+                channel,
+                fn64_runtime::ControllerOperationKind::Control,
+                fn64_runtime::VoiceUnit::start,
+            );
+            if result.is_ok() {
+                update_handle_status(storage, ctx.r4, channel);
+            }
+            result
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// Stop an active recognition request.
@@ -309,21 +323,23 @@ pub unsafe extern "C" fn osVoiceStartReadData_recomp(rdram: *mut u8, ctx: *mut R
 /// The handle pointer in `ctx` must address a complete `OSVoiceHandle` in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceStopReadData_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = handle_channel(storage, ctx.r4).and_then(|channel| {
-        with_voice(
-            channel,
-            fn64_runtime::ControllerOperationKind::Control,
-            |voice| {
-                voice.stop();
-                Ok(())
-            },
-        )?;
-        update_handle_status(storage, ctx.r4, channel);
-        Ok(())
-    });
-    set_result(ctx, result);
+    crate::guest_crash::guest_boundary("osVoiceStopReadData_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = handle_channel(storage, ctx.r4).and_then(|channel| {
+            with_voice(
+                channel,
+                fn64_runtime::ControllerOperationKind::Control,
+                |voice| {
+                    voice.stop();
+                    Ok(())
+                },
+            )?;
+            update_handle_status(storage, ctx.r4, channel);
+            Ok(())
+        });
+        set_result(ctx, result);
+    })
 }
 
 /// Copy the next recognition result into a public `OSVoiceData`.
@@ -332,38 +348,40 @@ pub unsafe extern "C" fn osVoiceStopReadData_recomp(rdram: *mut u8, ctx: *mut Re
 /// Handle and output pointers in `ctx` must address complete objects in `rdram`.
 #[no_mangle]
 pub unsafe extern "C" fn osVoiceGetReadData_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let result = handle_channel(storage, ctx.r4).and_then(|channel| {
-        let result = with_voice(
-            channel,
-            fn64_runtime::ControllerOperationKind::Read,
-            fn64_runtime::VoiceUnit::take_result,
-        );
-        update_handle_status(storage, ctx.r4, channel);
-        result.map(|data| {
-            let out = RdramAddr::from_gpr(ctx.r5);
-            let mut values = [0u16; 15];
-            values[0] = data.warning;
-            values[1] = data.answer_num;
-            values[2] = data.voice_level;
-            values[3] = data.voice_sn;
-            values[4] = data.voice_time;
-            values[5..10].copy_from_slice(&data.answer);
-            values[10..15].copy_from_slice(&data.distance);
-            for (index, value) in values.into_iter().enumerate() {
-                unsafe {
-                    storage.write_u16(
-                        out.checked_add((index as u32) * 2)
-                            .expect("OSVoiceData field address overflow"),
-                        value,
-                    );
-                }
-            }
+    crate::guest_crash::guest_boundary("osVoiceGetReadData_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let result = handle_channel(storage, ctx.r4).and_then(|channel| {
+            let result = with_voice(
+                channel,
+                fn64_runtime::ControllerOperationKind::Read,
+                fn64_runtime::VoiceUnit::take_result,
+            );
             update_handle_status(storage, ctx.r4, channel);
-        })
-    });
-    set_result(ctx, result);
+            result.map(|data| {
+                let out = RdramAddr::from_gpr(ctx.r5);
+                let mut values = [0u16; 15];
+                values[0] = data.warning;
+                values[1] = data.answer_num;
+                values[2] = data.voice_level;
+                values[3] = data.voice_sn;
+                values[4] = data.voice_time;
+                values[5..10].copy_from_slice(&data.answer);
+                values[10..15].copy_from_slice(&data.distance);
+                for (index, value) in values.into_iter().enumerate() {
+                    unsafe {
+                        storage.write_u16(
+                            out.checked_add((index as u32) * 2)
+                                .expect("OSVoiceData field address overflow"),
+                            value,
+                        );
+                    }
+                }
+                update_handle_status(storage, ctx.r4, channel);
+            })
+        });
+        set_result(ctx, result);
+    })
 }
 
 #[cfg(test)]

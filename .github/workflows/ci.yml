@@ -148,6 +148,10 @@ jobs:
       # self-test runs first so a checker that stopped matching cannot pass.
       - run: python3 scripts/lint-drop-unwind.py --self-test
       - run: python3 scripts/lint-drop-unwind.py
+      # A panic out of an `extern "C"` export aborts at the FFI frame; every
+      # fn64-abi export must sit behind the guest panic boundary.
+      - run: python3 scripts/lint-abi-boundary.py --self-test
+      - run: python3 scripts/lint-abi-boundary.py
       # Task 4.7. Same "check the checker first" reason as above, and for the
       # same reason it matters more here: this one runs in WARN mode against a
       # four-figure backlog, so a checker that silently stopped matching would

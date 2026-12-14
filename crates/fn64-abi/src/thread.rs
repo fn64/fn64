@@ -46,104 +46,106 @@ use super::*;
 /// `ctx`/`rdram` must be valid per every other shim's contract in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osCreateThread_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let thread_handle = RdramAddr::from_gpr(ctx.r4);
-    let requested_osid: u32 = ctx.r5 as u32;
-    let entry_vram = ctx.r6 as u32;
-    let arg = ctx.r7;
-    let sp = read_stack_word(rdram, ctx.r29, 0x10) as u64;
-    let priority = read_stack_word(rdram, ctx.r29, 0x14) as Priority;
-    #[cfg(feature = "recomp-rs")]
-    let initial_recompiled_status = crate::recompiled::take_pending_osthread_status();
+    crate::guest_crash::guest_boundary("osCreateThread_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let thread_handle = RdramAddr::from_gpr(ctx.r4);
+        let requested_osid: u32 = ctx.r5 as u32;
+        let entry_vram = ctx.r6 as u32;
+        let arg = ctx.r7;
+        let sp = read_stack_word(rdram, ctx.r29, 0x10) as u64;
+        let priority = read_stack_word(rdram, ctx.r29, 0x14) as Priority;
+        #[cfg(feature = "recomp-rs")]
+        let initial_recompiled_status = crate::recompiled::take_pending_osthread_status();
 
-    // Libultra's OSId is an informational tag, not a key: thread identity on
-    // real hardware is the OSThread struct pointer, and NWXE's retail boot
-    // legitimately creates two live threads with id 3 once resident `.data`
-    // is faithfully seeded (docs/BOOT-NOTES-WM2000.md, 2026-07-19). The
-    // executor keys threads by number, so a colliding OSId gets a synthetic
-    // internal id; every later thread op resolves through the OSThread*
-    // handle anyway, and `osGetThreadId` reads `thread_guest_ids` so the
-    // guest-visible OSId stays exactly what this call supplied.
-    let id: ThreadId = if with_executor(|exec| exec.thread_exists(requested_osid)) {
+        // Libultra's OSId is an informational tag, not a key: thread identity on
+        // real hardware is the OSThread struct pointer, and NWXE's retail boot
+        // legitimately creates two live threads with id 3 once resident `.data`
+        // is faithfully seeded (docs/BOOT-NOTES-WM2000.md, 2026-07-19). The
+        // executor keys threads by number, so a colliding OSId gets a synthetic
+        // internal id; every later thread op resolves through the OSThread*
+        // handle anyway, and `osGetThreadId` reads `thread_guest_ids` so the
+        // guest-visible OSId stays exactly what this call supplied.
+        let id: ThreadId = if with_executor(|exec| exec.thread_exists(requested_osid)) {
+            with_host(|host| {
+                let id = host.next_synthetic_thread_id;
+                host.next_synthetic_thread_id += 1;
+                id
+            })
+        } else {
+            requested_osid
+        };
+
         with_host(|host| {
-            let id = host.next_synthetic_thread_id;
-            host.next_synthetic_thread_id += 1;
-            id
-        })
-    } else {
-        requested_osid
-    };
+            host.thread_handles.insert(thread_handle.offset(), id);
+            host.thread_handle_vrams.insert(id, ctx.r4 as u32);
+            host.thread_guest_ids.insert(id, requested_osid);
+        });
+        if crate::boot_probe_enabled() {
+            eprintln!(
+                "[boot-probe] osCreateThread(id={requested_osid} -> {id:#x}, entry={entry_vram:#010x}, sp={sp:#010x}, pri={priority})"
+            );
+        }
 
-    with_host(|host| {
-        host.thread_handles.insert(thread_handle.offset(), id);
-        host.thread_handle_vrams.insert(id, ctx.r4 as u32);
-        host.thread_guest_ids.insert(id, requested_osid);
-    });
-    if crate::boot_probe_enabled() {
-        eprintln!(
-            "[boot-probe] osCreateThread(id={requested_osid} -> {id:#x}, entry={entry_vram:#010x}, sp={sp:#010x}, pri={priority})"
-        );
-    }
+        // rdram is one shared allocation for the whole process lifetime
+        // (docs/DESIGN.md section 3) -- capturing its raw pointer in this
+        // 'static closure is sound on that basis; the closure itself only runs
+        // while the process's one Rdram buffer is still alive (the executor and
+        // this pointer share the same lifetime, the whole process).
+        let rdram_addr = rdram as usize;
+        let initial_rcp_interrupt_mask = fn64_runtime::SavedRcpInterruptMask::from_bits(0x3f)
+            .expect("all six RCP interrupt sources fit the saved-mask type");
 
-    // rdram is one shared allocation for the whole process lifetime
-    // (docs/DESIGN.md section 3) -- capturing its raw pointer in this
-    // 'static closure is sound on that basis; the closure itself only runs
-    // while the process's one Rdram buffer is still alive (the executor and
-    // this pointer share the same lifetime, the whole process).
-    let rdram_addr = rdram as usize;
-    let initial_rcp_interrupt_mask = fn64_runtime::SavedRcpInterruptMask::from_bits(0x3f)
-        .expect("all six RCP interrupt sources fit the saved-mask type");
-
-    with_executor(|exec| {
-        exec.create_thread_with_saved_rcp_interrupt_mask(
-            id,
-            priority,
-            initial_rcp_interrupt_mask,
-            move |yielder, first_input| {
-                let rdram_ptr = rdram_addr as *mut u8;
-                with_active_yielder(id, rdram_ptr, yielder, || {
-                    let _ = first_input; // Resume::Start; nothing to hand back at thread entry
-                    #[cfg(feature = "recomp-rs")]
-                    if unsafe {
-                        recompiled::run_registered_entry(
-                            rdram_ptr,
-                            entry_vram,
-                            arg,
-                            sp,
-                            initial_recompiled_status,
-                        )
-                    } {
-                        return;
-                    }
-                    let func_ptr = get_function(entry_vram as i32);
-                    let entry: RecompFunc = unsafe { std::mem::transmute(func_ptr) };
-                    let mut entry_ctx = RecompContext::zeroed();
-                    entry_ctx.arm_fpr_alias();
-                    entry_ctx.r4 = arg;
-                    // r29 ($sp) MUST be the real stack pointer osCreateThread's
-                    // caller supplied (this shim's own `sp` argument, per o32
-                    // ABI/libultra's documented "osCreateThread(t, id, entry,
-                    // arg, sp, pri)" signature) -- a zeroed r29 was a REAL bug,
-                    // first caught by examples/wm2000-boot's actual boot run
-                    // (EXC_BAD_ACCESS at `MEM_W(0x18, ctx->r29)` in the second
-                    // real thread's entry function, func_800004D0, writing to
-                    // address ~0x6_b1ff_fff8 == a near-zero r29 plus a small
-                    // stack-frame offset wrapping through the KSEG0 subtraction
-                    // math). Every real OSThread has its own dedicated stack;
-                    // this crate doesn't allocate/manage that memory region
-                    // itself (the game's own static/heap-allocated stack buffer
-                    // the ROM passed as `sp` IS the real backing store, already
-                    // part of the shared rdram buffer), so using the real `sp`
-                    // value directly is correct, not a placeholder.
-                    entry_ctx.r29 = sp;
-                    let entry_ctx_ptr = &mut entry_ctx as *mut RecompContext;
-                    with_legacy_recomp_context(&mut entry_ctx, || unsafe {
-                        entry(rdram_ptr, entry_ctx_ptr)
+        with_executor(|exec| {
+            exec.create_thread_with_saved_rcp_interrupt_mask(
+                id,
+                priority,
+                initial_rcp_interrupt_mask,
+                move |yielder, first_input| {
+                    let rdram_ptr = rdram_addr as *mut u8;
+                    with_active_yielder(id, rdram_ptr, yielder, || {
+                        let _ = first_input; // Resume::Start; nothing to hand back at thread entry
+                        #[cfg(feature = "recomp-rs")]
+                        if unsafe {
+                            recompiled::run_registered_entry(
+                                rdram_ptr,
+                                entry_vram,
+                                arg,
+                                sp,
+                                initial_recompiled_status,
+                            )
+                        } {
+                            return;
+                        }
+                        let func_ptr = get_function(entry_vram as i32);
+                        let entry: RecompFunc = unsafe { std::mem::transmute(func_ptr) };
+                        let mut entry_ctx = RecompContext::zeroed();
+                        entry_ctx.arm_fpr_alias();
+                        entry_ctx.r4 = arg;
+                        // r29 ($sp) MUST be the real stack pointer osCreateThread's
+                        // caller supplied (this shim's own `sp` argument, per o32
+                        // ABI/libultra's documented "osCreateThread(t, id, entry,
+                        // arg, sp, pri)" signature) -- a zeroed r29 was a REAL bug,
+                        // first caught by examples/wm2000-boot's actual boot run
+                        // (EXC_BAD_ACCESS at `MEM_W(0x18, ctx->r29)` in the second
+                        // real thread's entry function, func_800004D0, writing to
+                        // address ~0x6_b1ff_fff8 == a near-zero r29 plus a small
+                        // stack-frame offset wrapping through the KSEG0 subtraction
+                        // math). Every real OSThread has its own dedicated stack;
+                        // this crate doesn't allocate/manage that memory region
+                        // itself (the game's own static/heap-allocated stack buffer
+                        // the ROM passed as `sp` IS the real backing store, already
+                        // part of the shared rdram buffer), so using the real `sp`
+                        // value directly is correct, not a placeholder.
+                        entry_ctx.r29 = sp;
+                        let entry_ctx_ptr = &mut entry_ctx as *mut RecompContext;
+                        with_legacy_recomp_context(&mut entry_ctx, || unsafe {
+                            entry(rdram_ptr, entry_ctx_ptr)
+                        });
                     });
-                });
-            },
-        );
-    });
+                },
+            );
+        });
+    })
 }
 
 /// `osStartThread(OSThread *t)` -- `a0`=t (`ctx->r4`, the SAME `OSThread*`
@@ -157,22 +159,24 @@ pub unsafe extern "C" fn osCreateThread_recomp(rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osStartThread_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let id = resolve_thread_arg(ctx.r4, "osStartThread_recomp");
-    with_executor(|exec| exec.start_thread(id));
-    if ACTIVE_YIELDER.with(|active| active.get().is_some()) {
-        // Interleaving closed here: caller starts higher-priority B -> caller
-        // returns from the host shim and reaches its next guest instruction
-        // before B runs. The libultra scheduling boundary must return control
-        // to the executor first; its priority queue then chooses B (or chooses
-        // the caller again when B does not outrank it).
-        let resumed = suspend_active_coroutine(Yield::PauseSelf);
-        assert_eq!(
-            resumed,
-            Resume::Continue,
-            "osStartThread_recomp: voluntary scheduling boundary resumed with {resumed:?}"
-        );
-    }
+    crate::guest_crash::guest_boundary("osStartThread_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let id = resolve_thread_arg(ctx.r4, "osStartThread_recomp");
+        with_executor(|exec| exec.start_thread(id));
+        if ACTIVE_YIELDER.with(|active| active.get().is_some()) {
+            // Interleaving closed here: caller starts higher-priority B -> caller
+            // returns from the host shim and reaches its next guest instruction
+            // before B runs. The libultra scheduling boundary must return control
+            // to the executor first; its priority queue then chooses B (or chooses
+            // the caller again when B does not outrank it).
+            let resumed = suspend_active_coroutine(Yield::PauseSelf);
+            assert_eq!(
+                resumed,
+                Resume::Continue,
+                "osStartThread_recomp: voluntary scheduling boundary resumed with {resumed:?}"
+            );
+        }
+    })
 }
 
 /// `osSetThreadPri(OSThread *t, OSPri pri)` -- `a0`=t (`ctx->r4`), `a1`=pri
@@ -190,10 +194,12 @@ pub unsafe extern "C" fn osStartThread_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osSetThreadPri_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let target = resolve_thread_arg(ctx.r4, "osSetThreadPri_recomp");
-    let pri = ctx.r5 as Priority;
-    with_executor(|exec| exec.set_thread_pri(target, pri));
+    crate::guest_crash::guest_boundary("osSetThreadPri_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let target = resolve_thread_arg(ctx.r4, "osSetThreadPri_recomp");
+        let pri = ctx.r5 as Priority;
+        with_executor(|exec| exec.set_thread_pri(target, pri));
+    })
 }
 
 /// `osGetThreadPri(OSThread *t) -> OSPri` -- `a0`=`ctx->r4`, resolved via
@@ -211,10 +217,12 @@ pub unsafe extern "C" fn osSetThreadPri_recomp(_rdram: *mut u8, ctx: *mut Recomp
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osGetThreadPri_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let target = resolve_thread_arg(ctx.r4, "osGetThreadPri_recomp");
-    let pri = with_executor(|exec| exec.thread_pri(target));
-    ctx.r2 = pri as u64;
+    crate::guest_crash::guest_boundary("osGetThreadPri_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let target = resolve_thread_arg(ctx.r4, "osGetThreadPri_recomp");
+        let pri = with_executor(|exec| exec.thread_pri(target));
+        ctx.r2 = pri as u64;
+    })
 }
 
 /// Resolve an `OSThread*` argument (as every real call site in this
@@ -263,10 +271,12 @@ fn resolve_thread_arg(raw: u64, shim: &str) -> ThreadId {
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osGetThreadId_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &mut *ctx };
-    let target = resolve_thread_arg(ctx.r4, "osGetThreadId_recomp");
-    let osid = with_host(|host| host.thread_guest_ids.get(&target).copied()).unwrap_or(target);
-    ctx.r2 = osid as u64;
+    crate::guest_crash::guest_boundary("osGetThreadId_recomp", || {
+        let ctx = unsafe { &mut *ctx };
+        let target = resolve_thread_arg(ctx.r4, "osGetThreadId_recomp");
+        let osid = with_host(|host| host.thread_guest_ids.get(&target).copied()).unwrap_or(target);
+        ctx.r2 = osid as u64;
+    })
 }
 
 /// `osDestroyThread(OSThread *t)` -- `a0`=`ctx->r4`, resolved via
@@ -284,9 +294,11 @@ pub unsafe extern "C" fn osGetThreadId_recomp(_rdram: *mut u8, ctx: *mut RecompC
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osDestroyThread_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let target = resolve_thread_arg(ctx.r4, "osDestroyThread_recomp");
-    with_executor(|exec| exec.destroy_thread(target));
+    crate::guest_crash::guest_boundary("osDestroyThread_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let target = resolve_thread_arg(ctx.r4, "osDestroyThread_recomp");
+        with_executor(|exec| exec.destroy_thread(target));
+    })
 }
 
 /// `osStopThread(OSThread *t)` parks the current coroutine when `t` is NULL
@@ -298,18 +310,20 @@ pub unsafe extern "C" fn osDestroyThread_recomp(_rdram: *mut u8, ctx: *mut Recom
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osStopThread_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let ctx = unsafe { &*ctx };
-    let target = resolve_thread_arg(ctx.r4, "osStopThread_recomp");
-    if ACTIVE_THREAD_ID.with(|active| active.get() == Some(target)) {
-        let resumed = suspend_active_coroutine(Yield::StopSelf);
-        assert_eq!(
-            resumed,
-            Resume::Continue,
-            "osStopThread_recomp: self-stop resumed with {resumed:?}"
-        );
-    } else {
-        with_executor(|exec| exec.stop_thread(target));
-    }
+    crate::guest_crash::guest_boundary("osStopThread_recomp", || {
+        let ctx = unsafe { &*ctx };
+        let target = resolve_thread_arg(ctx.r4, "osStopThread_recomp");
+        if ACTIVE_THREAD_ID.with(|active| active.get() == Some(target)) {
+            let resumed = suspend_active_coroutine(Yield::StopSelf);
+            assert_eq!(
+                resumed,
+                Resume::Continue,
+                "osStopThread_recomp: self-stop resumed with {resumed:?}"
+            );
+        } else {
+            with_executor(|exec| exec.stop_thread(target));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -507,6 +521,7 @@ mod tests {
     fn os_start_thread_with_unregistered_handle_panics_loudly() {
         assert_subprocess_aborts(
             "thread::tests::__os_start_thread_unregistered_handle_abort_subprocess_entry",
+            "osStartThread_recomp",
         );
     }
 
@@ -521,11 +536,13 @@ mod tests {
 
     #[no_mangle]
     unsafe extern "C" fn test_func_entry(rdram: *mut u8, ctx: *mut RecompContext) {
-        let ctx = unsafe { &mut *ctx };
-        // Marker: double the arg and write it back to r2 ($v0) so the test
-        // can observe the real entry point actually ran.
-        ctx.r2 = ctx.r4 * 2;
-        let _ = rdram;
+        crate::guest_crash::guest_boundary("test_func_entry", || {
+            let ctx = unsafe { &mut *ctx };
+            // Marker: double the arg and write it back to r2 ($v0) so the test
+            // can observe the real entry point actually ran.
+            ctx.r2 = ctx.r4 * 2;
+            let _ = rdram;
+        })
     }
 
     /// Real regression test for the `entry_ctx.r29` (stack pointer) bug
@@ -539,16 +556,18 @@ mod tests {
     /// any real thread entry point touched its own stack.
     #[no_mangle]
     unsafe extern "C" fn test_stack_writing_entry(rdram: *mut u8, ctx: *mut RecompContext) {
-        let ctx = unsafe { &mut *ctx };
-        // Mirrors func_800004D0's own first real instruction shape.
-        unsafe {
-            let addr = RdramAddr::from_gpr(ctx.r29.wrapping_add(0x18));
-            std::ptr::copy_nonoverlapping(
-                (0xCAFEu32).to_ne_bytes().as_ptr(),
-                rdram.add(addr.offset() as usize),
-                4,
-            );
-        }
+        crate::guest_crash::guest_boundary("test_stack_writing_entry", || {
+            let ctx = unsafe { &mut *ctx };
+            // Mirrors func_800004D0's own first real instruction shape.
+            unsafe {
+                let addr = RdramAddr::from_gpr(ctx.r29.wrapping_add(0x18));
+                std::ptr::copy_nonoverlapping(
+                    (0xCAFEu32).to_ne_bytes().as_ptr(),
+                    rdram.add(addr.offset() as usize),
+                    4,
+                );
+            }
+        })
     }
 
     #[test]
