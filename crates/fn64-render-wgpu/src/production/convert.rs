@@ -140,11 +140,7 @@ pub(super) fn execute_scheduled_fill(
     // not the walk's running value, which a later `SetOtherMode` (a
     // following texture rectangle switching to Copy cycle, say) would have
     // already overwritten with a mode the fill never ran under.
-    let Some(other_mode) = *fill_other_mode else {
-        return Err(WgpuRawDpcExecutionError::FillExecution(
-            FillExecutionError::NotFillCycle,
-        ));
-    };
+    let other_mode = *fill_other_mode;
 
     // **The same scissor the texrect path already honours, from the same
     // latched state and through the same whole-target fallback.**
@@ -239,9 +235,7 @@ pub(super) fn execute_scheduled_fill(
         CycleType::OneCycle | CycleType::TwoCycle => execute_combined_fill_rectangle_owned(
             candidate,
             other_mode,
-            (*fill_combine).ok_or(FillExecutionError::MissingCombinedState {
-                register: "SetCombine",
-            })?,
+            *fill_combine,
             *fill_env_color,
             *fill_prim_color,
             *fill_blend_color,
@@ -332,10 +326,7 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
 ) -> Result<(CompletedColorTargetWrite, Vec<ResourceAccess>), WgpuRawDpcExecutionError> {
     let scheduled = &collector.plan.raw_triangle_commands[index];
     let triangle_index = scheduled.triangle_index;
-    let draw_state = collector.plan.triangles[triangle_index]
-        .draw
-        .as_ref()
-        .map_err(|missing| WgpuRawDpcExecutionError::MissingTriangleDrawState(*missing))?;
+    let draw_state = &collector.plan.triangles[triangle_index].draw;
 
     // **Decoded once from this command's own authoritative wire words**, then
     // carried exactly rather than reconstructed from the projected
@@ -543,10 +534,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     // specific diagnosis than naming the real cause here.
     let span = span.ok_or(WgpuRawDpcExecutionError::TexrectDeclaredNoWrite { triangle_index })?;
 
-    let draw_state = collector.plan.triangles[triangle_index]
-        .draw
-        .as_ref()
-        .map_err(|missing| WgpuRawDpcExecutionError::MissingTriangleDrawState(*missing))?;
+    let draw_state = &collector.plan.triangles[triangle_index].draw;
     let viewport = draw_state
         .viewport
         .ok_or(WgpuRawDpcExecutionError::TexrectMissingViewport { triangle_index })?;
@@ -589,10 +577,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     // in a row sampled texel 0, and the committed-TMEM oracle disagreed at
     // the first pixel of row 1.
     let upper_left = draw_state.vertices[0].texcoord;
-    let second = collector.plan.triangles[triangle_index + 1]
-        .draw
-        .as_ref()
-        .map_err(|missing| WgpuRawDpcExecutionError::MissingTriangleDrawState(*missing))?;
+    let second = &collector.plan.triangles[triangle_index + 1].draw;
     let lower_right = second.vertices[0].texcoord;
     let draw = build_scheduled_texrect_draw(
         viewport,
@@ -653,12 +638,8 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     // function once per texrect, and each call reads its own snapshot
     // rather than the walk's running final value.
     //
-    // `combine_params` is non-optional on that struct (a triangle with no
-    // `SetCombine` fails retrieval with `MissingTriangleDrawState` before
-    // reaching here); `env_color`/`prim_color` are `Option` because their
-    // registers may genuinely be unset, and the executor refuses only when
-    // the program actually reads the unset one -- and only in one-cycle,
-    // since Copy consults no program at all.
+    // Every one of these registers always holds a value: before the guest
+    // writes one it is the register's power-on content (see `RdpState`).
     let shading = crate::targets::TexrectShading::new(
         draw_state.combine_params,
         draw_state.env_color,

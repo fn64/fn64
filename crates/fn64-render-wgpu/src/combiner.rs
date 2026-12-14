@@ -174,6 +174,10 @@ impl CombineParams {
         Self { low, high }
     }
 
+    /// The combiner register's power-on content: both wire words zero. See
+    /// `RdpState`'s `other_mode`/`combine` field doc for the citation.
+    pub const POWER_ON: Self = Self::from_wire(0, 0);
+
     pub const fn low(self) -> u32 {
         self.low
     }

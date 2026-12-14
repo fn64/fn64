@@ -405,16 +405,30 @@ impl ViActiveWindow {
     /// interval has not been programmed yet. Register initialization is not
     /// atomic: software may enable VI after filling V_START while H_START is
     /// still zero, which remains an inactive image until both intervals exist.
+    ///
+    /// A single-half-line V interval floors to zero output lines and is also
+    /// an inactive image: paraLLEl-RDP `video_interface.cpp` computes
+    /// `v_res = (v_end - v_start) >> 1` and clears every output line when
+    /// `degenerate_y = v_res <= 0`.
     /// Nonzero malformed intervals still trap through [`Self::from_registers`].
     pub fn try_from_registers(horizontal: u32, vertical: u32) -> Option<Self> {
         let used = Self::FIELD_MASK | (Self::FIELD_MASK << 16);
         if horizontal & used == 0 || vertical & used == 0 {
-            None
-        } else {
-            Some(Self::from_registers(horizontal, vertical))
+            return None;
         }
+        let vertical_start = (vertical >> 16) & Self::FIELD_MASK;
+        let vertical_end = vertical & Self::FIELD_MASK;
+        if vertical_end == vertical_start + 1 {
+            return None;
+        }
+        Some(Self::from_registers(horizontal, vertical))
     }
 
+    /// The V interval counts half-lines; an odd count floors to whole output
+    /// lines, matching paraLLEl-RDP `video_interface.cpp`
+    /// (`reg.v_res = (v_end - reg.v_start) >> 1`). ares (`n64/vi/vi.cpp`)
+    /// scans the same interval half-line by half-line, so the unpaired final
+    /// half-line produces no complete output line in either reference.
     pub fn from_registers(horizontal: u32, vertical: u32) -> Self {
         let horizontal_start = ((horizontal >> 16) & Self::FIELD_MASK) as u16;
         let horizontal_end = (horizontal & Self::FIELD_MASK) as u16;
@@ -428,11 +442,10 @@ impl ViActiveWindow {
             vertical_end_half_line > vertical_start_half_line,
             "VI V_START has an empty or reversed active window {vertical_start_half_line}..{vertical_end_half_line}"
         );
-        let vertical_half_lines = vertical_end_half_line - vertical_start_half_line;
-        assert_eq!(
-            vertical_half_lines & 1,
-            0,
-            "VI V_START active extent {vertical_half_lines} is not a whole output line"
+        assert!(
+            vertical_end_half_line - vertical_start_half_line >= 2,
+            "VI V_START window {vertical_start_half_line}..{vertical_end_half_line} spans no whole output line; \
+             try_from_registers classifies it as an inactive image"
         );
         Self {
             horizontal_start,
@@ -2464,9 +2477,33 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "is not a whole output line")]
-    fn vi_active_window_rejects_half_line_output_extent() {
-        let _ = ViActiveWindow::from_registers(0x006c_02ec, 0x0025_0200);
+    fn vi_active_window_floors_an_odd_half_line_extent() {
+        // 0x200 - 0x25 = 475 half-lines: 237 whole lines plus one unpaired
+        // half-line, which yields no output line.
+        let window = ViActiveWindow::from_registers(0x006c_02ec, 0x0025_0200);
+        assert_eq!(window.output_height(), 237);
+        assert_eq!(window.vertical_register(), 0x0025_0200);
+        let even = ViActiveWindow::from_registers(0x006c_02ec, 0x0025_01ff);
+        assert_eq!(even.output_height(), 237);
+        assert_ne!(window, even, "the programmed half-line end is retained");
+    }
+
+    #[test]
+    fn vi_active_window_single_half_line_is_inactive() {
+        assert_eq!(
+            ViActiveWindow::try_from_registers(0x006c_02ec, 0x0025_0026),
+            None
+        );
+        assert_eq!(
+            ViActiveWindow::try_from_registers(0x006c_02ec, 0x0025_0027).map(|w| w.output_height()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "spans no whole output line")]
+    fn vi_active_window_direct_decode_rejects_a_single_half_line() {
+        let _ = ViActiveWindow::from_registers(0x006c_02ec, 0x0025_0026);
     }
 
     #[test]

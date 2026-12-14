@@ -11,8 +11,8 @@ pub use trace::SelectRow as GeometryTraceSelect;
 use super::WgpuBackend;
 use crate::targets::ResidentColorTarget;
 use crate::{
-    ColorTargetKey, MissingTriangleDrawState, RawDpcCommandKind as Cmd, RdpState,
-    RetrievedTriangleDraw, TmemGpuProjection, TriangleTargetExtent,
+    ColorTargetKey, RawDpcCommandKind as Cmd, RdpState, RetrievedTriangleDraw, TmemGpuProjection,
+    TriangleTargetExtent,
 };
 use fn64_render::PresentationGeometryUnavailable as Refusal;
 use fn64_render_ir::{CompletedWrite, ResourceRegion, SubmissionIdentity};
@@ -592,11 +592,11 @@ fn preceding_clear(
     let mut next_y = 0;
     for (index, command) in decoded.commands().iter().enumerate() {
         match command.kind() {
-            Cmd::SetOtherMode(m) => mode = Some(m),
+            Cmd::SetOtherMode(m) => mode = m,
             Cmd::SetFillColor(color) => fill_color = Some(color),
             Cmd::FillRectangle(rect) => {
                 let color = fill_color?;
-                if mode?.cycle_type() != crate::CycleType::Fill
+                if mode.cycle_type() != crate::CycleType::Fill
                     || value.is_some_and(|prior| prior != color)
                 {
                     return None;
@@ -666,7 +666,7 @@ struct PublishedBank {
 }
 
 struct DrawInputs {
-    triangles: Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+    triangles: Vec<RetrievedTriangleDraw>,
     tmem: Vec<TmemGpuProjection>,
 }
 
@@ -746,7 +746,7 @@ impl LiveGeometry {
         &self,
         plan: Option<MemberPlan>,
         submission: SubmissionIdentity,
-        triangles: Cow<'a, [Result<RetrievedTriangleDraw, MissingTriangleDrawState>]>,
+        triangles: Cow<'a, [RetrievedTriangleDraw]>,
         tmem: Option<Cow<'a, [TmemGpuProjection]>>,
     ) -> Option<PreparedMember> {
         let plan = plan?;

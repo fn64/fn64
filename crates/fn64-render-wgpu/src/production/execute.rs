@@ -358,10 +358,6 @@ pub enum WgpuRawDpcExecutionError {
     Physical(PhysicalTmemError),
     Effect(ValidationError),
     Coordinator(ValidationError),
-    /// A triangle's own command-time `OtherMode`/`CombineParams` snapshot
-    /// was never established (`PlanCollector`'s own `MissingTriangleDrawState`)
-    /// -- never silently skipped.
-    MissingTriangleDrawState(MissingTriangleDrawState),
     /// The real GPU triangle-draw pipeline rejected a draw (device
     /// poisoned, submission/readback failure) -- never silently skipped.
     TriangleDraw(TrianglePipelineError),
@@ -688,9 +684,6 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
             Self::Physical(error) => write!(formatter, "physical TMEM staging failed: {error}"),
             Self::Effect(error) => write!(formatter, "backend effect report failed: {error}"),
             Self::Coordinator(error) => write!(formatter, "coordinator execution failed: {error}"),
-            Self::MissingTriangleDrawState(error) => {
-                write!(formatter, "triangle draw state missing: {error}")
-            }
             Self::TriangleDraw(error) => write!(formatter, "triangle draw failed: {error}"),
             Self::GpuRdpRaster(error) => {
                 write!(formatter, "GPU RDP tile rasterizer failed: {error}")
@@ -1199,7 +1192,7 @@ impl PhysicalExecutionCoordinator for RawDpcExecutionBatch<'_, PhysicalTmemState
 pub(super) struct StagedRawDpcMember {
     pub(super) bound: BoundSubmittedRawDpc,
     pub(super) outcome: StagedOutcome,
-    pub(super) triangles: Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+    pub(super) triangles: Vec<RetrievedTriangleDraw>,
     pub(super) draw_tmem: Option<Vec<TmemGpuProjection>>,
     pub(super) compute_probes: Vec<ComputeRasterProbe>,
     pub(super) compute_replacement_receipt: Option<ComputeRasterProbeReceipt>,
@@ -1438,7 +1431,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
 ) -> Result<
     (
         BackendPreparedRawDpc,
-        Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+        Vec<RetrievedTriangleDraw>,
         Option<PendingFillPublication>,
         Option<Vec<TmemGpuProjection>>,
         Vec<ComputeRasterProbe>,
@@ -1589,7 +1582,7 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
 ) -> Result<
     (
         BackendPreparedRawDpc,
-        Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+        Vec<RetrievedTriangleDraw>,
         Option<PendingFillPublication>,
         Option<Vec<TmemGpuProjection>>,
         Vec<ComputeRasterProbe>,
@@ -1639,10 +1632,7 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
 pub(super) struct CompletedDeferredSegmentMember {
     pub(super) prepared: BackendPreparedRawDpc,
     pub(super) pending: PendingFillPublication,
-    pub(super) presentation_draws: Option<(
-        Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
-        Vec<TmemGpuProjection>,
-    )>,
+    pub(super) presentation_draws: Option<(Vec<RetrievedTriangleDraw>, Vec<TmemGpuProjection>)>,
 }
 
 /// Move-only redemption of exactly one device image per requested packet

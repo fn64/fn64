@@ -1578,8 +1578,8 @@ struct SlowCpuMember {
     index: usize,
     ordinal: u64,
     reason: TaskComputeCpuReason,
-    carry_combine: Option<[u32; 2]>,
-    carry_other: Option<[u32; 2]>,
+    carry_combine: [u32; 2],
+    carry_other: [u32; 2],
     ns: u64,
 }
 
@@ -1624,8 +1624,11 @@ impl SlowCpuTaskTrace {
                 index,
                 ordinal,
                 reason,
-                carry_combine: carry_in.draw.combine.map(|s| [s.low(), s.high()]),
-                carry_other: carry_in.draw.other_mode.map(|s| [s.high(), s.low()]),
+                carry_combine: [carry_in.draw.combine.low(), carry_in.draw.combine.high()],
+                carry_other: [
+                    carry_in.draw.other_mode.high(),
+                    carry_in.draw.other_mode.low(),
+                ],
                 ns,
             });
         }
@@ -1645,7 +1648,7 @@ impl SlowCpuTaskTrace {
             usize,
         ) -> (
             fn64_render_ir::SubmissionIdentity,
-            &'a [Result<RetrievedTriangleDraw, MissingTriangleDrawState>],
+            &'a [RetrievedTriangleDraw],
         ),
     ) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1666,7 +1669,7 @@ impl SlowCpuTaskTrace {
         let mut texrect = 0;
         let mut first = None;
         let mut mixed = false;
-        for draw in draws.iter().flatten() {
+        for draw in draws {
             match draw.source {
                 fn64_render::TriangleSource::RawTriangle => raw += 1,
                 fn64_render::TriangleSource::TextureRectangle => texrect += 1,

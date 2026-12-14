@@ -1871,7 +1871,7 @@ fn the_two_lanes_column_narrowings_differ_but_cannot_reach_a_different_byte() {
 ///
 /// `decode_direct_texel` (`tmem/texel.rs:494-511`) admits SEVEN direct
 /// pairs -- RGBA16, RGBA32, IA4, IA8, IA16, I4, I8 -- plus the CI4/CI8
-/// TLUT-disabled alias to I8. `tmem_sample.wgsl`'s disabled arm
+/// TLUT-disabled alias to I8 and the CI16 alias to IAIA. `tmem_sample.wgsl`'s disabled arm
 /// (`sample_committed_rgba16_three_nearest`) admits exactly ONE:
 /// `format == RGBA && size == Bits16`.
 ///
@@ -5433,8 +5433,7 @@ mod host_gpu_tests {
             let mut session = session;
             let bound = session.finalize_and_submit(planned, reads).unwrap();
 
-            let retrieved = crate::production::collect_test_triangle_draws(&coordinator, &bound)
-                .expect("plan has one triangle with real state at its own stream position");
+            let retrieved = crate::production::collect_test_triangle_draws(&coordinator, &bound);
             assert_eq!(retrieved.len(), 1);
             let draw = retrieved[0];
 

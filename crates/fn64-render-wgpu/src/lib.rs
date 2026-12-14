@@ -311,8 +311,8 @@ pub use raw_dpc::{
     decode_triangle_vertices, RawTriangle, TriangleDecodeError, TriangleVertex, TriangleVertices,
 };
 pub(crate) use raw_dpc::{
-    neutral_vertex_to_raster_vertex, DecodedRawDpcCommand, FillRectangle, MissingTriangleDrawState,
-    RawDpcCommandKind, RawDpcCommandLocation, RawDpcResourcePlan, RetrievedTriangleDraw,
+    neutral_vertex_to_raster_vertex, DecodedRawDpcCommand, FillRectangle, RawDpcCommandKind,
+    RawDpcCommandLocation, RawDpcResourcePlan, RetrievedTriangleDraw,
 };
 pub use rgb_dither::{
     dither_pattern_value, DitherNoiseByte, DitherThreshold, DitherThresholdError,

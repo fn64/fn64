@@ -24,10 +24,11 @@
 //! M4.3.3b's TLUT-mode-aware [`resolve_indexed_texel`] path below, while `Yuv`
 //! still requires deferred chroma conversion. The pinned RT64 `sampleTMEM`
 //! dispatch (TextureDecoder.hlsli:149-208) first tests whether a TLUT is
-//! active and, when disabled, aliases CI to intensity. M4.3.3b implements
-//! that branch only for the admitted CI4/CI8 pairs; despite RT64 also
-//! exhibiting disabled CI16/CI32 aliases, this slice rejects CI16/CI32
-//! explicitly rather than broadening its contract.
+//! active and, when disabled, aliases CI to intensity. The disabled branch
+//! is implemented for CI4/CI8 and for CI16, whose IAIA alias both permitted
+//! references agree on (see [`resolve_indexed_texel`]). Disabled CI32 stays
+//! refused: RT64's `sampleTMEMI32` and paraLLEl-RDP's `sample_texel_ci32`
+//! disagree on it.
 //!
 //! Decode formulas are transcribed from the permitted MIT RT64 Rust-port
 //! source pinned at commit `5473732a822a4423b5696e7cb18fecc425a59875`
@@ -292,18 +293,19 @@ impl TlutLookup {
 /// The only two legal outcomes of resolving one CI texel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedIndexedTexel {
-    /// TLUT-disabled CI aliases the normalized eight-bit index to I8.
+    /// TLUT-disabled CI4/CI8 aliases the normalized eight-bit index to I8;
+    /// TLUT-disabled CI16 aliases its two bytes to IAIA.
     Direct(DecodedTexel),
     /// TLUT-enabled CI requires exactly one separately supplied 16-bit entry.
     Tlut(TlutLookup),
 }
 
-/// Why an index value could not be resolved as CI4 or CI8.
+/// Why an index value could not be resolved as CI4, CI8, or CI16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IndexedTexelResolveError {
     #[error("indexed decode requires ColorIndex, not {format:?}")]
     FormatMustBeColorIndex { format: ImageFormat },
-    #[error("indexed decode supports only CI4 and CI8, not {size:?}")]
+    #[error("indexed decode supports only CI4, CI8, and CI16, not {size:?}")]
     UnsupportedIndexSize { size: PixelSize },
 }
 
@@ -313,6 +315,13 @@ pub enum IndexedTexelResolveError {
 /// the palette selector and uses the byte unchanged. With no TLUT, both paths
 /// decode that normalized eight-bit index as I8. With a TLUT, the result is a
 /// lookup authority and cannot be mistaken for a direct color.
+///
+/// TLUT-disabled CI16 decodes its first (high) byte to red/blue and its
+/// second byte to green/alpha. Both permitted references agree: pinned RT64
+/// `TextureDecoder.hlsli` routes `G_IM_FMT_CI` 16-bit to `sampleTMEMI16`
+/// ("observed hardware behavior ... decoding as IA and storing it as IAIA"),
+/// and paraLLEl-RDP `shaders/texture.h` `sample_texel_ci32` returns
+/// `i16x2(word >> 8, word & 0xff).xyxy` for non-TLUT CI at 16 bits.
 pub fn resolve_indexed_texel(
     format: ImageFormat,
     raw_index: RawTexel,
@@ -325,13 +334,18 @@ pub fn resolve_indexed_texel(
     if lut_mode == TextureLutMode::Disabled && format != ImageFormat::ColorIndex {
         return Err(IndexedTexelResolveError::FormatMustBeColorIndex { format });
     }
+    if lut_mode == TextureLutMode::Disabled && raw_index.size() == PixelSize::Bits16 {
+        let [high, low] = (raw_index.value() as u16).to_be_bytes();
+        return Ok(ResolvedIndexedTexel::Direct(DecodedTexel::new(
+            high, low, high, low,
+        )));
+    }
     let index = match raw_index.size() {
         PixelSize::Bits4 => (palette.value() << 4) | raw_index.value() as u8,
         PixelSize::Bits8 => raw_index.value() as u8,
         // Under an enabled TLUT the size selects only which byte becomes the
         // index; the 16-bit texel indexes through its high (unincremented,
-        // big-endian first) byte. With the TLUT disabled there is no CI16
-        // alias to admit, so that case stays refused.
+        // big-endian first) byte. The TLUT-disabled CI16 alias returned above.
         PixelSize::Bits16 if lut_mode != TextureLutMode::Disabled => (raw_index.value() >> 8) as u8,
         size => return Err(IndexedTexelResolveError::UnsupportedIndexSize { size }),
     };
@@ -386,10 +400,8 @@ pub enum DirectTexelDecodeError {
     /// indexed path, not through this module's direct decode. That separate
     /// path is not unconditionally a palette lookup: M4.3.3b resolves CI4/CI8
     /// against the TLUT only while it is active and aliases the normalized
-    /// index to I8 otherwise. The pinned RT64 source also exhibits disabled
-    /// CI16/CI32 intensity aliases, but M4.3.3b deliberately rejects those
-    /// sizes; this direct decoder declares every `ColorIndex` size out of its
-    /// own scope.
+    /// index to I8 otherwise (CI16 to IAIA; CI32 stays refused). This direct
+    /// decoder declares every `ColorIndex` size out of its own scope.
     #[error(
         "color-index texel at {size:?} decodes through a separate TLUT-aware indexed path, not direct decode"
     )]
@@ -1063,19 +1075,47 @@ mod tests {
         }
     }
 
+    /// Expected bytes are the texel's own two bytes placed by hand into the
+    /// RT64 `sampleTMEMI16` / paraLLEl-RDP `.xyxy` layout, not captured.
     #[test]
-    fn disabled_tlut_rejects_ci16_ci32_and_every_non_ci_format() {
-        for size in [PixelSize::Bits16, PixelSize::Bits32] {
-            assert_eq!(
-                resolve_indexed_texel(
-                    ImageFormat::ColorIndex,
-                    raw(size, 0),
-                    palette(0),
-                    TextureLutMode::Disabled,
-                ),
-                Err(IndexedTexelResolveError::UnsupportedIndexSize { size })
-            );
+    fn disabled_tlut_ci16_aliases_its_two_bytes_to_iaia() {
+        for (value, expected) in [
+            (0x0000, [0x00, 0x00, 0x00, 0x00]),
+            (0x12f0, [0x12, 0xf0, 0x12, 0xf0]),
+            (0xff01, [0xff, 0x01, 0xff, 0x01]),
+        ] {
+            for selector in [0, 0xf] {
+                assert_eq!(
+                    resolve_indexed_texel(
+                        ImageFormat::ColorIndex,
+                        raw(PixelSize::Bits16, value),
+                        palette(selector),
+                        TextureLutMode::Disabled,
+                    )
+                    .map(|resolved| match resolved {
+                        ResolvedIndexedTexel::Direct(texel) => texel.rgba8888(),
+                        ResolvedIndexedTexel::Tlut(lookup) => panic!("unexpected {lookup:?}"),
+                    }),
+                    Ok(expected),
+                    "value {value:#06x}, palette {selector}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn disabled_tlut_rejects_ci32_and_every_non_ci_format() {
+        assert_eq!(
+            resolve_indexed_texel(
+                ImageFormat::ColorIndex,
+                raw(PixelSize::Bits32, 0),
+                palette(0),
+                TextureLutMode::Disabled,
+            ),
+            Err(IndexedTexelResolveError::UnsupportedIndexSize {
+                size: PixelSize::Bits32
+            })
+        );
         for format in [
             ImageFormat::Rgba,
             ImageFormat::Yuv,
@@ -1116,9 +1156,13 @@ mod tests {
                             result,
                             Err(IndexedTexelResolveError::UnsupportedIndexSize { size })
                         ),
-                        // Disabled TLUT: only the CI4/CI8 -> I8 alias exists,
-                        // and it genuinely is format-specific.
-                        (false, ImageFormat::ColorIndex, PixelSize::Bits4 | PixelSize::Bits8) => {
+                        // Disabled TLUT: only the CI4/CI8 -> I8 and CI16 ->
+                        // IAIA aliases exist, and they are format-specific.
+                        (
+                            false,
+                            ImageFormat::ColorIndex,
+                            PixelSize::Bits4 | PixelSize::Bits8 | PixelSize::Bits16,
+                        ) => {
                             assert!(result.is_ok(), "{format:?}/{size:?}/{mode:?}: {result:?}");
                         }
                         (false, ImageFormat::ColorIndex, _) => assert_eq!(

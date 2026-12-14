@@ -22,32 +22,6 @@ pub const fn neutral_vertex_to_raster_vertex(vertex: NeutralTriangleVertex) -> R
     }
 }
 
-/// Loud, named absence: a triangle at plan-order index `triangle_index` was
-/// visited before this plan's own first [`fn64_render::RdpStateCommand::SetOtherMode`]
-/// or [`fn64_render::RdpStateCommand::SetCombine`] and neither register had a carry-in value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MissingTriangleDrawState {
-    NoOtherMode { triangle_index: usize },
-    NoCombine { triangle_index: usize },
-}
-
-impl core::fmt::Display for MissingTriangleDrawState {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let (missing, triangle_index) = match self {
-            Self::NoOtherMode { triangle_index } => ("SetOtherMode", *triangle_index),
-            Self::NoCombine { triangle_index } => ("SetCombine", *triangle_index),
-        };
-        write!(
-            formatter,
-            "triangle #{triangle_index} (plan order) was visited before this plan's own first \
-             {missing} command; a triangle draw cannot retrieve real state that was never \
-             admitted at its own stream position"
-        )
-    }
-}
-
-impl std::error::Error for MissingTriangleDrawState {}
-
 /// One admitted triangle's vertices plus the `OtherMode`/`CombineParams`/
 /// tile binding current at ITS OWN stream position in the sealed plan --
 /// never a whole-plan-final value, which would let a later `SetOtherMode`/

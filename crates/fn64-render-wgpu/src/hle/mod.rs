@@ -263,24 +263,23 @@ pub fn lower_display_list(
     rdram: &[u8],
     task: &OsTask,
 ) -> Result<LoweredDisplayList, HleFallbackReason> {
-    lower_display_list_with_carry_in(ucode, rdram, task, None)
+    lower_display_list_with_carry_in(ucode, rdram, task, crate::state::OtherMode::POWER_ON)
 }
 
 /// Same as [`lower_display_list`], seeding `G_SETOTHERMODE_L`/`H` shadow bits
-/// from the backend's durable carry-in `OtherMode` register when present.
+/// from the backend's durable carry-in `OtherMode` register.
 pub(crate) fn lower_display_list_with_carry_in(
     ucode: KnownGraphicsUcode,
     rdram: &[u8],
     task: &OsTask,
-    initial_other_mode: Option<crate::state::OtherMode>,
+    initial_other_mode: crate::state::OtherMode,
 ) -> Result<LoweredDisplayList, HleFallbackReason> {
     let mut pc = task.data_ptr & 0x00ff_ffff;
     let mut segments = SegmentTable::default();
     let mut call_stack: Vec<u32> = Vec::with_capacity(MAX_DL_CALL_DEPTH);
     let mut rdp_words: Vec<u32> = Vec::new();
-    let (mut other_mode_h, mut other_mode_l) = initial_other_mode
-        .map(|mode| (mode.high(), mode.low()))
-        .unwrap_or((0, 0));
+    let (mut other_mode_h, mut other_mode_l) =
+        (initial_other_mode.high(), initial_other_mode.low());
     let mut reached_full_sync = false;
     let mut steps = 0usize;
 

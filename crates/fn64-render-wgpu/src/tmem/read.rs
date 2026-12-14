@@ -1088,13 +1088,19 @@ mod tests {
         // alias's, reached only by a format with no direct decode.
         assert!(read_texel(&source, subject, addressed, TextureLutMode::Disabled).is_ok());
 
-        let ci16 = tile(ImageFormat::ColorIndex, PixelSize::Bits16, 0, 0);
+        let ci32 = tile(ImageFormat::ColorIndex, PixelSize::Bits32, 0, 0);
         assert!(matches!(
-            read_texel(&source, ci16, addressed, TextureLutMode::Disabled),
+            read_texel(&source, ci32, addressed, TextureLutMode::Disabled),
             Err(PhysicalTexelReadError::Indexed(
                 IndexedTexelResolveError::UnsupportedIndexSize { .. }
             ))
         ));
+
+        source.write(1, 0x37);
+        let ci16 = tile(ImageFormat::ColorIndex, PixelSize::Bits16, 0, 0);
+        let decoded = read_texel(&source, ci16, addressed, TextureLutMode::Disabled)
+            .expect("TLUT-disabled CI16 aliases to IAIA");
+        assert_eq!(decoded.texel().rgba8888(), [0x42, 0x37, 0x42, 0x37]);
     }
 
     fn tile(format: ImageFormat, size: PixelSize, tmem: u16, palette: u8) -> TileDescriptor {
@@ -1260,7 +1266,7 @@ mod tests {
         assert!(matches!(
             read_committed_texel(
                 &state,
-                tile(ImageFormat::ColorIndex, PixelSize::Bits16, 0, 0),
+                tile(ImageFormat::ColorIndex, PixelSize::Bits32, 0, 0),
                 addressed,
                 TextureLutMode::Disabled,
             ),

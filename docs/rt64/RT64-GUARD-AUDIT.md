@@ -632,7 +632,7 @@ disagreement between two fn64 components. Representative:
 
 - `production.rs`: `MalformedDestinationAccessRun`, `MissingCapturedSource`,
   `NoCompletedLoads`, `Physical`, `Effect`, `Coordinator`,
-  `MissingTriangleDrawState`, `TriangleDraw`, `TriangleDrawBeforeCreate`,
+  `TriangleDraw`, `TriangleDrawBeforeCreate`,
   `FillAccessRegionKind`, `FillAccessOutsideTarget`, `MergedWriteUnclaimed`,
   `MergedWriteUndeclared`, `TexrectUnboundTile`, `TexrectMissingViewport`,
   `TexrectDeclaredNoWrite`, `RawTriangleDeclaredNoWrite`,

@@ -227,9 +227,7 @@ fn build_hle_rdp_batches(
         .color_image()
         .and_then(|ci| key_from_color_image(ci, configured_extent, rdram_len));
     let mut current_scissor: Option<RdpScissorRect> = working_state.scissor();
-    let mut current_other_mode = working_state
-        .other_mode()
-        .unwrap_or_else(|| OtherMode::from_wire(0, 0));
+    let mut current_other_mode = working_state.other_mode();
     let mut current_fill_color: Option<FillColor> = working_state.fill_color();
 
     let mut runs: Vec<(ColorTargetKey, Option<ZBufferKey>, Vec<RdpDrawCommand>)> = Vec::new();
@@ -301,9 +299,7 @@ fn build_hle_rdp_batches(
                     None
                 };
 
-                let Some(combine) = working_state.combine() else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
-                };
+                let combine = working_state.combine();
                 let shading = TexrectShading::new(
                     combine,
                     working_state.env_color(),
@@ -483,13 +479,7 @@ fn build_hle_rdp_batches(
                 let tmem_snap = cached_tmem_snapshot
                     .get_or_insert_with(|| TmemSnapshot::new(project_tmem(&working_physical_tmem)))
                     .clone();
-                let combine = match working_state.combine() {
-                    Some(c) => c,
-                    None if current_other_mode.cycle_type() == CycleType::Copy => {
-                        CombineParams::from_wire(0, 0)
-                    }
-                    None => return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode }),
-                };
+                let combine = working_state.combine();
                 let shading = TexrectShading::new(
                     combine,
                     working_state.env_color(),

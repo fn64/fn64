@@ -1139,7 +1139,7 @@ fn decoded_fill_rectangle_executes_against_a_real_color_target() {
         .expect("fixture_words contains exactly one FillRectangle");
 
     let color_image = decoded.staged_state().color_image().unwrap();
-    let other_mode = decoded.staged_state().other_mode().unwrap();
+    let other_mode = decoded.staged_state().other_mode();
     let fill_color = decoded.staged_state().fill_color().unwrap();
     assert_eq!(color_image.width(), 2);
 
@@ -1173,10 +1173,13 @@ fn decoded_fill_rectangle_executes_against_a_real_color_target() {
     assert_eq!(completed.rectangle().height(), 2);
 }
 
+/// A `FillRectangle` before any `SetOtherMode` is not an "OtherMode"
+/// refusal: the register holds its power-on one-cycle value, so the first
+/// missing precondition is the colour image.
 #[test]
 fn state_order_table_rejects_each_missing_precondition() {
     let cases = [
-        ("OtherMode", vec![word(0, FILL_RECTANGLE, 0), 0]),
+        ("SetColorImage", vec![word(0, FILL_RECTANGLE, 0), 0]),
         (
             "SetColorImage",
             vec![
@@ -4134,7 +4137,7 @@ fn set_combine_sequential_overwrite_last_command_wins_in_one_packet() {
     let decoded = decode(words).unwrap();
     assert_eq!(decoded.commands().len(), 2);
     assert_eq!(
-        decoded.staged_state().combine().unwrap().high(),
+        decoded.staged_state().combine().high(),
         0x2222_2222,
         "last SetCombine in the packet must win"
     );
@@ -4156,7 +4159,7 @@ fn set_combine_is_retained_as_durable_state_across_a_packet_boundary_with_no_int
     let seed_submitted = queue.submit(DecodedTicket::new(seed_packet)).unwrap();
     let seed = decode_raw_dpc(seed_submitted, &RdpState::default()).unwrap();
     let expected_combine = seed.staged_state().combine();
-    assert!(expected_combine.is_some());
+    assert_eq!(expected_combine.high(), 0xAABB_CCDD);
 
     // Packet N+1 decodes an unrelated command (SetEnvColor) with no
     // SetCombine of its own.

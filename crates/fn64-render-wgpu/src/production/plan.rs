@@ -43,7 +43,7 @@ impl CommandIndex {
 /// makes that parallelism a type-level invariant instead of a convention
 /// documented on each field.
 pub(super) struct PlannedTriangle {
-    pub(super) draw: Result<RetrievedTriangleDraw, MissingTriangleDrawState>,
+    pub(super) draw: RetrievedTriangleDraw,
     pub(super) neutral_tiles: [(
         Option<fn64_render::NeutralTileDescriptor>,
         Option<fn64_render::NeutralTileSize>,
@@ -135,9 +135,9 @@ pub(super) struct PlanCollector {
     pub(super) fills: Vec<(
         u32,
         fn64_render::RdpFillRectangleCommand,
-        Option<OtherMode>,
+        OtherMode,
         Option<crate::targets::RdpScissorRect>,
-        Option<CombineParams>,
+        CombineParams,
         Color4,
         PrimColor,
         Color4,
@@ -224,11 +224,11 @@ pub(super) enum ScheduledRawTriangleDecodeError {
 
 impl PlanCollector {
     /// Seeds the whole [`RdpDrawState`] from `WgpuBackend`'s own durable
-    /// `rdp_state` instead of `None` -- a real constructor parameter, never
-    /// a synthetic plan-stream entry. This is the draw-state-*retrieval*
-    /// half of durable cross-submission carry-in; the admission-time half
-    /// (`push_decoded_raw_dpc`'s own `TriangleBeforeAnyOtherMode` gate)
-    /// already seeds identically from the same `rdp_state`, via
+    /// `rdp_state` -- a real constructor parameter, never a synthetic
+    /// plan-stream entry. This is the draw-state-*retrieval* half of
+    /// durable cross-submission carry-in; the admission-time half
+    /// (`push_decoded_raw_dpc`'s `current_other_mode`) already seeds
+    /// identically from the same `rdp_state`, via
     /// `decode_raw_dpc`'s existing `durable_state` parameter -- see this
     /// card's own design notes for why neither half needed a signature
     /// change to close this gap.
@@ -322,15 +322,9 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     }
                     _ => TileBindingParams::unbound(),
                 };
-                let snapshot = (|| {
-                    let other_mode = self
-                        .draw
-                        .other_mode
-                        .ok_or(MissingTriangleDrawState::NoOtherMode { triangle_index })?;
-                    let combine_params = self
-                        .draw
-                        .combine
-                        .ok_or(MissingTriangleDrawState::NoCombine { triangle_index })?;
+                let snapshot = {
+                    let other_mode = self.draw.other_mode;
+                    let combine_params = self.draw.combine;
                     // Retrieval-time admission gate (card §4a): `Dither` never reaches
                     // `submit_admitted_triangle` -- a loud, named panic here,
                     // not a silent None/Threshold coercion. Wire encoding 2
@@ -356,7 +350,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                         // constant-color field doc for the citations.
                         AlphaCompare::Threshold | AlphaCompare::None => {}
                     };
-                    Ok(RetrievedTriangleDraw {
+                    RetrievedTriangleDraw {
                         vertices: *vertices,
                         source: *source,
                         viewport: *viewport,
@@ -369,8 +363,8 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                         fog_color: self.draw.fog_color,
                         scissor: self.draw.scissor,
                         prim_depth: self.draw.prim_depth,
-                    })
-                })();
+                    }
+                };
                 // The whole tile table as of this command's own stream
                 // position, not just tile 0's entry: a texture rectangle
                 // names its own tile in its wire word and this file cannot
@@ -701,29 +695,24 @@ pub(super) fn validate_geometry_after_clear(
                 None
             }
             Cmd::SetOtherMode(m) => {
-                mode = Some(m);
+                mode = m;
                 None
             }
             Cmd::TextureRectangle(_) | Cmd::RawTriangle(_) if !unclipped => {
                 Some("partial, fractional, or field scissor")
             }
             Cmd::RawTriangle(_)
-                if !mode.is_some_and(|m| {
-                    m.cycle_type() == CycleType::OneCycle
-                        && matches!(
-                            m.texture_filter(),
-                            crate::state::TextureFilter::Point
-                                | crate::state::TextureFilter::Bilinear
-                        )
-                }) =>
+                if !(mode.cycle_type() == CycleType::OneCycle
+                    && matches!(
+                        mode.texture_filter(),
+                        crate::state::TextureFilter::Point | crate::state::TextureFilter::Bilinear
+                    )) =>
             {
                 Some("triangle requires one-cycle point or three-nearest sampling")
             }
             Cmd::TextureRectangle(_)
-                if !mode.is_some_and(|m| {
-                    m.cycle_type() == crate::state::CycleType::OneCycle
-                        && m.texture_filter() == crate::state::TextureFilter::Point
-                }) =>
+                if !(mode.cycle_type() == crate::state::CycleType::OneCycle
+                    && mode.texture_filter() == crate::state::TextureFilter::Point) =>
             {
                 Some("texture rectangle requires one-cycle point sampling")
             }
@@ -738,7 +727,7 @@ pub(super) fn validate_geometry_after_clear(
                 Some("flipped, reversed, or fractional texture rectangle")
             }
             Cmd::TextureRectangle(_) | Cmd::RawTriangle(_)
-                if mode.is_some_and(|m| m.depth_compare_enabled() || m.depth_update_enabled()) =>
+                if mode.depth_compare_enabled() || mode.depth_update_enabled() =>
             {
                 Some("draw requires an unseeded guest depth image")
             }
@@ -796,14 +785,9 @@ pub(super) fn classify_task_execution(
     let mut combine = durable_state.combine();
     for command in commands {
         match command.kind() {
-            crate::RawDpcCommandKind::SetOtherMode(value) => other_mode = Some(value),
-            crate::RawDpcCommandKind::SetCombine(value) => combine = Some(value),
+            crate::RawDpcCommandKind::SetOtherMode(value) => other_mode = value,
+            crate::RawDpcCommandKind::SetCombine(value) => combine = value,
             crate::RawDpcCommandKind::RawTriangle(triangle) => {
-                let (Some(combine), Some(other_mode)) = (combine, other_mode) else {
-                    // Missing state remains a runtime admission concern so its
-                    // existing loud typed refusal is not converted to CPU.
-                    continue;
-                };
                 if let Err(reason) = ComputeRasterProgramKey::try_admit_program(
                     combine,
                     other_mode,
