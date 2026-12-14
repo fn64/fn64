@@ -2327,32 +2327,72 @@ fn os_epi_io_handles_absent_dom1_addr3_is_viewer_open_bus_and_discard() {
 }
 
 #[test]
-fn configure_kernel_authority_requires_fresh_executor_and_allows_pre_boot_switch() {
+fn configure_kernel_authority_preserves_peripherals_and_rejects_active_state() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    // Pre-boot peripheral configuration (controllers, trace) must survive
+    // switching authority before boot.
+    crate::set_controller_state(0, 0x8000, 10, -10);
+    crate::set_trace_enabled(true);
+    let before_peripherals = with_executor(|exec| exec.peripherals_evidence_snapshot());
+
     crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
     assert_eq!(
         executor_control_evidence_snapshot().kernel_authority,
         fn64_runtime::KernelAuthorityEvidenceSnapshot::GuestKernel
     );
+    assert_eq!(
+        with_executor(|exec| exec.peripherals_evidence_snapshot()),
+        before_peripherals,
+        "configure_kernel_authority must preserve pre-boot peripheral configuration"
+    );
+
+    // Incompatible host event registrations must trap loudly under GuestKernel.
+    let event_trap = std::panic::catch_unwind(|| {
+        with_executor(|exec| exec.set_event_mesg(6, RdramAddr::from_offset(0x300), 1));
+    });
+    assert!(
+        event_trap.is_err(),
+        "osSetEventMesg must trap loudly while GuestKernel owns RCP interrupts"
+    );
+    let vi_event_trap = std::panic::catch_unwind(|| {
+        with_executor(|exec| exec.vi_set_event(RdramAddr::from_offset(0x300), 1, 1));
+    });
+    assert!(
+        vi_event_trap.is_err(),
+        "osViSetEvent must trap loudly while GuestKernel owns RCP interrupts"
+    );
+
     crate::configure_kernel_authority(fn64_runtime::KernelAuthority::default());
     assert_eq!(
         executor_control_evidence_snapshot().kernel_authority,
         fn64_runtime::KernelAuthorityEvidenceSnapshot::HostKernel
     );
 
+    // VI retrace registration must block a subsequent authority switch.
+    with_executor(|exec| exec.vi_set_event(RdramAddr::from_offset(0x300), 1, 1));
+    let after_vi_event = std::panic::catch_unwind(|| {
+        crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+    });
+    assert!(
+        after_vi_event.is_err(),
+        "configure_kernel_authority must trap loudly after osViSetEvent"
+    );
+
+    // Queue creation must also block a subsequent authority switch.
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
     with_executor(|exec| exec.create_mesg_queue(RdramAddr::from_offset(0x300), 1));
     let mid_session = std::panic::catch_unwind(|| {
         crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
     });
     assert!(
         mid_session.is_err(),
-        "configure_kernel_authority must trap loudly once executor state is non-fresh"
+        "configure_kernel_authority must trap loudly once executor control state is non-fresh"
     );
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
 }
 
 #[test]
-fn guest_kernel_raw_ai_and_si_dma_raise_mi_without_host_event_delivery() {
+fn guest_kernel_raw_ai_si_sp_and_dp_raise_mi_without_host_event_delivery() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
     crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
     with_host(|host| *host = HostState::default());
@@ -2364,7 +2404,10 @@ fn guest_kernel_raw_ai_and_si_dma_raise_mi_without_host_event_delivery() {
     // Raw AI DMA completion under GuestKernel raises MI_INTR_AI without
     // panicking on HostKernel OsEvent delivery.
     set_mi_interrupt_mask(
-        fn64_runtime::InterruptSource::Ai.bit() | fn64_runtime::InterruptSource::Si.bit(),
+        fn64_runtime::InterruptSource::Ai.bit()
+            | fn64_runtime::InterruptSource::Si.bit()
+            | fn64_runtime::InterruptSource::Sp.bit()
+            | fn64_runtime::InterruptSource::Dp.bit(),
     );
     assert!(write_raw_mmio_word(0xA450_0000, 0x0000_0200)); // AI_DRAM_ADDR
     assert!(write_raw_mmio_word(0xA450_0008, 0x0000_0001)); // AI_CONTROL (DMA enable)
@@ -2392,6 +2435,27 @@ fn guest_kernel_raw_ai_and_si_dma_raise_mi_without_host_event_delivery() {
     );
     assert!(cpu_interrupt_pending());
     assert!(write_raw_mmio_word(0xA480_0018, 1)); // SI_STATUS clear MI_INTR_SI
+
+    // Guest SP and DP task completions under GuestKernel raise MI_INTR_SP and
+    // MI_INTR_DP without injecting HostKernel OsEvent messages.
+    with_host(|host| {
+        host.device_fabric
+            .start_rcp_task(fn64_runtime::RcpTaskCompletionPlan::SpThenDpFullSync)
+            .expect("start SP+DP task");
+    });
+    advance_virtual_time(sim_time() + 100_000);
+    let pending = device_snapshot().mi_pending;
+    assert_ne!(
+        pending & fn64_runtime::InterruptSource::Sp.bit(),
+        0,
+        "SP task completion under GuestKernel must assert MI_INTR_SP"
+    );
+    assert_ne!(
+        pending & fn64_runtime::InterruptSource::Dp.bit(),
+        0,
+        "DP task completion under GuestKernel must assert MI_INTR_DP"
+    );
+    assert!(cpu_interrupt_pending());
 
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
 }

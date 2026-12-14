@@ -1258,21 +1258,12 @@ impl Default for HostState {
     }
 }
 
-/// Select the immutable [`fn64_runtime::KernelAuthority`] on a fresh executor
-/// before any guest thread, queue, event registration, timer, or virtual-time
-/// advance has occurred. Preserves the single-owner RCP interrupt rule
-/// (`docs/DESIGN.md`) by rejecting mid-session authority changes loudly.
+/// Select the immutable [`fn64_runtime::KernelAuthority`] before guest boot,
+/// preserving pre-boot peripheral and trace configuration while rejecting any
+/// non-fresh executor control state or VI retrace event registration loudly
+/// (`docs/DESIGN.md`).
 pub fn configure_kernel_authority(authority: fn64_runtime::KernelAuthority) {
-    with_executor(|exec| {
-        let mut expected = fn64_runtime::Executor::new().control_evidence_snapshot();
-        expected.kernel_authority = exec.kernel_authority_evidence_snapshot();
-        assert_eq!(
-            exec.control_evidence_snapshot(),
-            expected,
-            "configure_kernel_authority must be called on a fresh executor before boot"
-        );
-        *exec = fn64_runtime::Executor::new_with_kernel_authority(authority);
-    });
+    with_executor(|exec| exec.set_kernel_authority_before_boot(authority));
 }
 
 /// Select the IPL television standard for the shared VI/AI clock authority.
