@@ -32,6 +32,30 @@ diff but never in the latest-main matrix or the funnel. Kinds:
 the same kind that included it, appends those to `regressions.jsonl`, and
 regenerates `ledger.html`. Recording the same file again is refused.
 
+## Recording from another host
+
+There is one ledger, on the Studio. Do not copy `ledger.sqlite` to another
+host, write to the copy, and sync it back: that drops every run the Studio
+recorded in between. A lane on the MacBook ships its results to the Studio and
+records them there:
+
+    ssh <studio> 'mkdir -p -m 700 ~/.local/state/pm/fn64-corpus-ledger-inbox'
+    rsync -a <results> <studio>:.local/state/pm/fn64-corpus-ledger-inbox/
+    ssh <studio> 'cd <fn64 checkout> && git fetch -q origin && python3 tools/corpus-ledger/ledger.py record --kind <kind> --sha <fn64 sha> --host <this host> --lane "<lane>" ~/.local/state/pm/fn64-corpus-ledger-inbox/<results name>'
+
+- `rsync -a` keeps the file times; `record` uses the results file's mtime as
+  the run's start time unless you pass `--started-at`.
+- Rows name ROMs by hash, so the MacBook's ROM paths don't matter. The Studio
+  needs the commit: push a branch before you record a candidate run from it.
+- Put the MacBook's name in `--host`. Without it, `record` records the
+  Studio as the host.
+- Concurrent `record` calls are safe. Each one takes SQLite's write lock
+  before it checks for a duplicate, waiting up to two minutes for the lock.
+  `ledger.html` is replaced atomically.
+
+To read the ledger elsewhere, pull a copy and open it; don't write to it:
+`rsync -a <studio>:.local/state/pm/fn64-corpus-ledger/ledger.html .`
+
 ## Where things live
 
 `~/.local/state/pm/fn64-corpus-ledger/` (override with `FN64_LEDGER_DIR`),

@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -109,6 +110,39 @@ class NormalizeTests(unittest.TestCase):
             resolve({"rom": "1" * 12})
         with self.assertRaises(normalize.SourceError):
             resolve({"rc": 0})
+
+
+class ConcurrentRecordTests(unittest.TestCase):
+    def test_second_writer_sees_the_first_writers_run_as_a_duplicate(self):
+        # Forces: writer B starts its duplicate check while writer A's insert of the same
+        # source is uncommitted, then A commits. B must refuse, not insert a second copy.
+        with tempfile.TemporaryDirectory() as tmp:
+            ldir = Path(tmp)
+            run = store.Run(fn64_sha="a" * 40, sha_confidence="recorded", kind="sweep-60f", scope="main",
+                            label="x", source_file="x.jsonl", source_digest="d" * 64, recorded_at="t")
+            results = [store.Result(rom_sha256=ROMS[0], rc=0)]
+            a = store.connect(ldir)
+            a.execute("BEGIN IMMEDIATE")
+            a.execute("INSERT INTO runs (fn64_sha,sha_confidence,kind,scope,label,source_file,source_digest,recorded_at,rom_count)"
+                      " VALUES (?,?,?,?,?,?,?,?,0)", ("a" * 40, "recorded", "sweep-60f", "main", "x", "x.jsonl", "d" * 64, "t"))
+            b_waiting = threading.Event()
+            outcome = []
+
+            def writer_b():
+                b = store.connect(ldir)
+                b.set_trace_callback(lambda sql: b_waiting.set() if sql.lstrip().upper().startswith(("BEGIN IMMEDIATE", "INSERT INTO RUNS")) else None)
+                try:
+                    outcome.append(store.insert_run(b, run, results))
+                except store.DuplicateRun as e:
+                    outcome.append(e)
+
+            t = threading.Thread(target=writer_b)
+            t.start()
+            self.assertTrue(b_waiting.wait(10))
+            a.commit()
+            t.join(30)
+            self.assertIsInstance(outcome[0], store.DuplicateRun)
+            self.assertEqual(a.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 1)
 
 
 class RecordTests(unittest.TestCase):

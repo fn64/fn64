@@ -175,19 +175,13 @@ def connect(ledger_dir: Path) -> sqlite3.Connection:
     if not db.exists():
         os.close(os.open(db, os.O_WRONLY | os.O_CREAT, 0o600))
     os.chmod(db, 0o600)
-    conn = sqlite3.connect(db)
+    conn = sqlite3.connect(db, timeout=120)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     return conn
 
 
 def insert_run(conn: sqlite3.Connection, run: Run, results: list[Result]) -> int:
-    dup = conn.execute(
-        "SELECT run_id FROM runs WHERE source_digest=? AND kind=? AND IFNULL(fn64_sha,'')=IFNULL(?, '')",
-        (run.source_digest, run.kind, run.fn64_sha),
-    ).fetchone()
-    if dup:
-        raise DuplicateRun(dup["run_id"])
     seen: set[str] = set()
     for r in results:
         if r.rom_sha256 in seen:
@@ -195,13 +189,26 @@ def insert_run(conn: sqlite3.Connection, run: Run, results: list[Result]) -> int
         seen.add(r.rom_sha256)
     cols = [f.name for f in fields(Run)] + ["rom_count"]
     vals = [getattr(run, c) for c in cols[:-1]] + [len(results)]
-    with conn:
+    # Two lanes recording one source at once: without the write lock taken before the
+    # duplicate check, B checks while A's insert is uncommitted and then trips runs_source.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        dup = conn.execute(
+            "SELECT run_id FROM runs WHERE source_digest=? AND kind=? AND IFNULL(fn64_sha,'')=IFNULL(?, '')",
+            (run.source_digest, run.kind, run.fn64_sha),
+        ).fetchone()
+        if dup:
+            raise DuplicateRun(dup["run_id"])
         cur = conn.execute(f"INSERT INTO runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
         run_id = cur.lastrowid
         conn.executemany(
             f"INSERT INTO results (run_id,{','.join(RESULT_COLUMNS)}) VALUES (?,{','.join('?' * len(RESULT_COLUMNS))})",
             [(run_id, *[_db(getattr(r, c)) for c in RESULT_COLUMNS]) for r in results],
         )
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
     return run_id
 
 

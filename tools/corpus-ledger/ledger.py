@@ -77,7 +77,7 @@ def git(*argv: str) -> str | None:
 def resolve_sha(prefix: str) -> tuple[str, int]:
     full = git("rev-parse", "--verify", "--quiet", f"{prefix}^{{commit}}")
     if not full:
-        raise LedgerError(f"fn64 sha {prefix!r} is not a commit in {REPO} (fetch it, or pass --sha-unverified)")
+        raise LedgerError(f"fn64 sha {prefix!r} is not a commit in {REPO}; fetch it there and record again")
     return full, int(git("show", "-s", "--format=%ct", full) or 0)
 
 
@@ -209,8 +209,6 @@ def cmd_record(args) -> None:
     src = Path(args.source).resolve()
     if args.sha is None and args.kind not in ("reel",):
         raise LedgerError("--sha is required (the fn64 commit the run measured)")
-    if args.sha_unverified:
-        raise LedgerError("--sha-unverified is not supported yet: fetch the commit so the ledger can order it")
     if args.kind == "stage-d" and src.is_file():
         src = src.parent
     run_id = record_run(
@@ -392,9 +390,8 @@ def main(argv=None) -> int:
     p.add_argument("--label", help="short name for this run (default: the file name)")
     p.add_argument("--knobs", help="fields, timeouts, env, parallelism")
     p.add_argument("--lane", help="lane that produced the run")
-    p.add_argument("--host")
+    p.add_argument("--host", help="host that ran the lane (default: this host)")
     p.add_argument("--started-at", help="ISO time the run started (default: source mtime)")
-    p.add_argument("--sha-unverified", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-html", action="store_true", help="skip regenerating ledger.html")
     p.set_defaults(func=cmd_record)
 

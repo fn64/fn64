@@ -6,6 +6,9 @@ the full reference; the one line every lane runs after a corpus run is:
 
     python3 tools/corpus-ledger/ledger.py record --kind sweep-60f --sha <fn64 sha> results.jsonl
 
+On another host (the MacBook), copy the results to the Studio and record them
+there; see "Recording from another host" in the doc.
+
 Stdlib Python only. Nothing here names a title or holds a ROM hash or path;
 the store, `ledger.html` and `regressions.jsonl` live under
 `~/.local/state/pm/fn64-corpus-ledger/`.
