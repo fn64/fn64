@@ -1,18 +1,21 @@
 //! Deterministic CPU reference implementation of [`RdpRasterBackend`].
 //!
-//! Executes validated [`RdpFillRectOp`] and [`RdpTexRectOp`] batches using the
-//! crate's existing reference-verified `fill`, `tmem`, `combiner`, and
-//! `fragment` stages, serving as the bit-exact pixel-diff oracle for
-//! [`super::gpu::GpuRdpRasterBackend`].
+//! Executes validated [`RdpFillRectOp`], [`RdpTexRectOp`], and
+//! [`RdpRawTriangleOp`] batches using the crate's existing reference-verified
+//! `fill`, `tmem`, `combiner`, `depth_mode`, and `fragment` stages, serving as
+//! the bit-exact pixel-diff oracle for [`super::gpu::GpuRdpRasterBackend`].
 
 use std::collections::HashMap;
 
 use crate::combiner::PreparedCombiner;
 use crate::coverage::Coverage;
+use crate::raw_dpc::triangle_span;
 use crate::targets::fill::{decode_fill_cycle_pixel, FillPixelRectangle};
 use crate::targets::fragment::{
     admitted_cycle_evaluation, PreparedFragmentTerminal, TexrectCombinerEvaluation,
+    TexrectExecutionError,
 };
+use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::clip_texrect_extent;
 use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
 use crate::tmem::{
@@ -22,9 +25,11 @@ use crate::tmem::{
 };
 
 use super::{
-    validate_seed_bytes_and_coverage, BackendInstanceId, ColorDepthSurfaceHandle, RdpDrawBatch,
-    RdpDrawCommand, RdpFillRectOp, RdpRasterBackend, RdpRasterError, RdpTexRectOp, ReadbackFence,
+    materialize_depth_seed, validate_seed_bytes_and_coverage, BackendInstanceId,
+    ColorDepthSurfaceHandle, DepthSource, DepthToggle, RdpDrawBatch, RdpDrawCommand,
+    RdpFillRectOp, RdpRasterBackend, RdpRasterError, RdpRawTriangleOp, RdpTexRectOp, ReadbackFence,
     SurfaceGeneration, SurfaceId, SurfaceReadback, SurfaceResidency, SurfaceSeed,
+    TexturePerspective,
 };
 
 struct ProjectionTmemSource<'a> {
@@ -54,6 +59,7 @@ struct CpuResidentSurface {
     generation: SurfaceGeneration,
     bytes: Vec<u8>,
     coverage: ColorCoverageState,
+    depth: Vec<DepthCell>,
 }
 
 /// Deterministic CPU reference backend implementing [`RdpRasterBackend`].
@@ -121,9 +127,10 @@ impl CpuRdpRasterBackend {
                             decoded.blue,
                             decoded.alpha,
                         ]);
-                        surface
-                            .coverage
-                            .set_exact(pixel_index, Coverage::from_stored(fill_color.rgba32()[3] >> 5));
+                        surface.coverage.set_exact(
+                            pixel_index,
+                            Coverage::from_stored(fill_color.rgba32()[3] >> 5),
+                        );
                     }
                 }
             }
@@ -155,7 +162,7 @@ impl CpuRdpRasterBackend {
             op.lut_mode(),
             op.filter(),
         )
-        .map_err(|source| crate::targets::fragment::TexrectExecutionError::Sample {
+        .map_err(|source| TexrectExecutionError::Sample {
             column: 0,
             row: 0,
             source,
@@ -174,7 +181,7 @@ impl CpuRdpRasterBackend {
                     op.lut_mode(),
                     op.filter(),
                 )
-                .map_err(|source| crate::targets::fragment::TexrectExecutionError::Sample {
+                .map_err(|source| TexrectExecutionError::Sample {
                     column: 0,
                     row: 0,
                     source,
@@ -235,7 +242,7 @@ impl CpuRdpRasterBackend {
                 );
                 let tex0 = bound0
                     .sample(PointSampleRequest::new(coords, parity0))
-                    .map_err(|source| crate::targets::fragment::TexrectExecutionError::Sample {
+                    .map_err(|source| TexrectExecutionError::Sample {
                         column: src_col,
                         row: src_row,
                         source,
@@ -243,12 +250,10 @@ impl CpuRdpRasterBackend {
                 let tex1 = match &mut bound1 {
                     Some((b1, p1)) => b1
                         .sample(PointSampleRequest::new(coords, *p1))
-                        .map_err(|source| {
-                            crate::targets::fragment::TexrectExecutionError::Sample {
-                                column: src_col,
-                                row: src_row,
-                                source,
-                            }
+                        .map_err(|source| TexrectExecutionError::Sample {
+                            column: src_col,
+                            row: src_row,
+                            source,
                         })?,
                     None => [0u8; 4],
                 };
@@ -272,6 +277,225 @@ impl CpuRdpRasterBackend {
         }
         Ok(())
     }
+
+    fn execute_raw_triangle(
+        tmem_identity: PhysicalTmemStateIdentity,
+        surface: &mut CpuResidentSurface,
+        op: &RdpRawTriangleOp,
+    ) -> Result<(), RdpRasterError> {
+        let format = surface.key.format();
+        let extent = surface.key.extent();
+        let bpp = format.bytes_per_pixel() as usize;
+        let width_usize = extent.width() as usize;
+        let tri = op.triangle();
+        let bounds = op.bounds();
+        let evaluation = admitted_cycle_evaluation(op.other_mode().cycle_type())?;
+        let cycles = evaluation
+            .validated_cycles()
+            .ok_or(RdpRasterError::UnsupportedTriangleCycle(
+                op.other_mode().cycle_type(),
+            ))?;
+        let shade_planes = tri.shade().map(triangle_span::shade_planes);
+        let tex_planes = tri.texture().map(triangle_span::texture_planes);
+        let validated = op.combiner().shading().validate_combiner_program_for_tiles(
+            cycles,
+            shade_planes.is_some(),
+            op.texture().is_some(),
+            false,
+        )?;
+        let base_inputs = validated.base_inputs();
+        let prepared_combiner = PreparedCombiner::new(
+            op.combiner().params(),
+            base_inputs,
+            evaluation == TexrectCombinerEvaluation::TwoCycle,
+            shade_planes.is_none(),
+        );
+
+        let blend_state = op.blend_registers().mode_state(op.other_mode());
+        let stages = crate::targets::fragment::TexrectFragmentStages::try_new(
+            op.other_mode(),
+            op.blend_registers().blend_color,
+        )?;
+        let terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
+
+        let tmem_source = op.texture().map(|tex| ProjectionTmemSource {
+            state_identity: tmem_identity,
+            generation: tex.tmem().id().get(),
+            projection: tex.tmem().projection(),
+        });
+        let sampler = match op.texture() {
+            Some(tex) => {
+                let s = PreparedTextureSampler::try_new(
+                    tex.tile().descriptor(),
+                    tex.tile().size(),
+                    tex.lut_mode(),
+                    tex.filter(),
+                )
+                .map_err(|source| TexrectExecutionError::Sample {
+                    column: 0,
+                    row: 0,
+                    source,
+                })?;
+                let parity = if tex.tile().size().low_t().integer() & 1 == 1 {
+                    TmemFirstRowParity::Odd
+                } else {
+                    TmemFirstRowParity::Even
+                };
+                Some((s, parity, tex.perspective() == TexturePerspective::Perspective))
+            }
+            None => None,
+        };
+        let mut bound_sampler = match (&sampler, &tmem_source) {
+            (Some((s, p, persp)), Some(src)) => Some((s.bind(src), *p, *persp)),
+            _ => None,
+        };
+
+        let depth_mode = op.depth_mode();
+        let depth_active = depth_mode.compare() == DepthToggle::Enabled
+            || depth_mode.update() == DepthToggle::Enabled;
+        let depth_pixel_plane = if depth_active && depth_mode.source() == DepthSource::Pixel {
+            let plane = triangle_span::depth_plane(
+                tri.depth().expect("validated triangle carries depth plane"),
+            );
+            let dz = triangle_span::depth_delta_z(plane);
+            Some((plane, dz))
+        } else {
+            None
+        };
+        let depth_prim = if depth_active && depth_mode.source() == DepthSource::Primitive {
+            let prim = op
+                .prim_depth()
+                .expect("validated triangle carries prim depth");
+            Some((u32::from(prim.z() & 0x7fff) << 3, prim.dz()))
+        } else {
+            None
+        };
+
+        let im_rd = op.other_mode().image_read_enabled();
+
+        for y in bounds.y0()..(bounds.y0() + bounds.height()) {
+            let attr_span = triangle_span::AttributeSpanRow::new(tri, y as i32);
+            let cov_sampler = triangle_span::AttributeSampleRow::new(tri, y as i32);
+            let row_base = y as usize * width_usize;
+            for x in bounds.x0()..(bounds.x0() + bounds.width()) {
+                let Some(mask) = cov_sampler.coverage_mask(x as i32) else {
+                    continue;
+                };
+                let prim_cov = mask.coverage();
+                let first_bit = mask.0.trailing_zeros();
+
+                let shade_rgba = match shade_planes {
+                    Some(planes) => [
+                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                            planes[0],
+                            attr_span.interpolate(planes[0], x as i32),
+                            first_bit,
+                        )) / 255.0,
+                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                            planes[1],
+                            attr_span.interpolate(planes[1], x as i32),
+                            first_bit,
+                        )) / 255.0,
+                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                            planes[2],
+                            attr_span.interpolate(planes[2], x as i32),
+                            first_bit,
+                        )) / 255.0,
+                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                            planes[3],
+                            attr_span.interpolate(planes[3], x as i32),
+                            first_bit,
+                        )) / 255.0,
+                    ],
+                    None => [0.0; 4],
+                };
+
+                let texel = match (&mut bound_sampler, tex_planes) {
+                    (Some((bs, parity, perspective)), Some(planes)) => {
+                        let stw = [
+                            attr_span.interpolate(planes[0], x as i32),
+                            attr_span.interpolate(planes[1], x as i32),
+                            attr_span.interpolate(planes[2], x as i32),
+                        ];
+                        let (s, t) = triangle_span::texture_coordinates_s10_5(stw, *perspective);
+                        let coords = PointSampleCoordinates::new(
+                            TextureCoordinateS10_5::from_raw(s),
+                            TextureCoordinateS10_5::from_raw(t),
+                        );
+                        bs.sample(PointSampleRequest::new(coords, *parity))
+                            .map_err(|source| TexrectExecutionError::Sample {
+                                column: x,
+                                row: y,
+                                source,
+                            })?
+                    }
+                    _ => [0u8; 4],
+                };
+
+                let pixel_index = row_base + x as usize;
+                let frag_depth = if let Some((plane, dz)) = depth_pixel_plane {
+                    let span_val = attr_span.interpolate_depth(plane, x as i32);
+                    let wz = triangle_span::AttributeSpanRow::depth_working_z(
+                        plane, span_val, first_bit,
+                    );
+                    Some((wz, dz))
+                } else {
+                    depth_prim
+                };
+
+                if depth_mode.compare() == DepthToggle::Enabled {
+                    let (frag_z, frag_dz) = frag_depth.expect("depth active implies frag_depth");
+                    let (mem_z, mem_dz) = surface.depth[pixel_index];
+                    let rel = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_dz);
+                    let mem_cov = Coverage::new(surface.coverage.cells()[pixel_index]);
+                    let im_rd_wraps = if im_rd {
+                        prim_cov.count() + mem_cov.count() > Coverage::FULL.count()
+                    } else {
+                        false
+                    };
+                    match crate::depth_mode::depth_mode_decision(
+                        depth_mode.surface_mode(),
+                        rel,
+                        im_rd_wraps,
+                    ) {
+                        crate::depth_mode::DepthModeDecision::Pass => {}
+                        crate::depth_mode::DepthModeDecision::Reject => continue,
+                        crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment => {
+                            return Err(RdpRasterError::TexrectValidation(
+                                TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment {
+                                    column: x,
+                                    row: y,
+                                    pixel_coverage: prim_cov.count(),
+                                    memory_coverage: Some(mem_cov.count()),
+                                },
+                            ));
+                        }
+                    }
+                }
+
+                let rgba = prepared_combiner.combine_rgba8_pair(texel, [0; 4], shade_rgba);
+                let offset = pixel_index * bpp;
+                let cells = surface.coverage.cells_mut();
+                let outcome = terminal.execute_exact_coverage_outcome(
+                    &mut surface.bytes[offset..offset + bpp],
+                    rgba,
+                    x,
+                    y,
+                    prim_cov,
+                    Coverage::new(cells[pixel_index]),
+                )?;
+                cells[pixel_index] = outcome.destination.count();
+
+                if outcome.wrote_color && depth_mode.update() == DepthToggle::Enabled {
+                    let (frag_z, frag_dz) = frag_depth.expect("depth active implies frag_depth");
+                    let quantized_z = crate::depth_mode::decode_z(crate::depth_mode::encode_z(frag_z));
+                    let encoded_dz = crate::depth_mode::encode_delta_z(frag_dz);
+                    surface.depth[pixel_index] = (quantized_z, encoded_dz);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl RdpRasterBackend for CpuRdpRasterBackend {
@@ -281,33 +505,45 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
         seed: SurfaceSeed<'_>,
     ) -> Result<ColorDepthSurfaceHandle, RdpRasterError> {
         let expected_pixels = key.extent().pixels() as usize;
-        let (bytes, coverage) = match seed {
-            SurfaceSeed::ZeroedFullCoverage => {
-                let mut cov = ColorCoverageState::unknown(key.extent());
-                for pixel in 0..expected_pixels {
-                    cov.set_exact(pixel, Coverage::FULL);
-                }
-                let bytes = match key.format() {
-                    ColorTargetFormat::Rgba16 => {
-                        let mut b = vec![0u8; expected_pixels * 2];
-                        for chunk in b.chunks_exact_mut(2) {
-                            chunk[1] = 1; // low bit = 1 matches Coverage::FULL
-                        }
-                        b
-                    }
-                    ColorTargetFormat::Rgba32 => {
-                        let mut b = vec![0u8; expected_pixels * 4];
-                        for chunk in b.chunks_exact_mut(4) {
-                            chunk[3] = 0xe0; // top 3 bits = 7 matches Coverage::FULL
-                        }
-                        b
-                    }
-                };
-                (bytes, cov)
+        let zeroed_bytes_and_cov = || {
+            let mut cov = ColorCoverageState::unknown(key.extent());
+            for pixel in 0..expected_pixels {
+                cov.set_exact(pixel, Coverage::FULL);
             }
-            SurfaceSeed::ExistingBytes { bytes, coverage } => {
+            let bytes = match key.format() {
+                ColorTargetFormat::Rgba16 => {
+                    let mut b = vec![0u8; expected_pixels * 2];
+                    for chunk in b.chunks_exact_mut(2) {
+                        chunk[1] = 1;
+                    }
+                    b
+                }
+                ColorTargetFormat::Rgba32 => {
+                    let mut b = vec![0u8; expected_pixels * 4];
+                    for chunk in b.chunks_exact_mut(4) {
+                        chunk[3] = 0xe0;
+                    }
+                    b
+                }
+            };
+            (bytes, cov)
+        };
+        let (bytes, coverage, depth) = match seed {
+            SurfaceSeed::ZeroedFullCoverage { depth } => {
+                let (b, c) = zeroed_bytes_and_cov();
+                (b, c, materialize_depth_seed(key, depth)?)
+            }
+            SurfaceSeed::Existing {
+                bytes,
+                coverage,
+                depth,
+            } => {
                 validate_seed_bytes_and_coverage(key, bytes, coverage)?;
-                (bytes.to_vec(), coverage.clone())
+                (
+                    bytes.to_vec(),
+                    coverage.clone(),
+                    materialize_depth_seed(key, depth)?,
+                )
             }
         };
         let id = SurfaceId::new(self.next_surface_id);
@@ -321,6 +557,7 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
                 generation: handle.generation(),
                 bytes,
                 coverage,
+                depth,
             },
         );
         Ok(handle)
@@ -360,6 +597,9 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
             match cmd {
                 RdpDrawCommand::FillRect(op) => Self::execute_fill(resident, *op),
                 RdpDrawCommand::TexRect(op) => Self::execute_texrect(tmem_identity, resident, op)?,
+                RdpDrawCommand::RawTriangle(op) => {
+                    Self::execute_raw_triangle(tmem_identity, resident, op)?
+                }
             }
         }
         let gen = surface.advance_generation();
@@ -404,6 +644,7 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
             generation: resident.generation,
             bytes: resident.bytes.clone(),
             coverage: resident.coverage.clone(),
+            depth: resident.depth.clone(),
         })
     }
 }
