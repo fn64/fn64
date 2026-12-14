@@ -1093,6 +1093,10 @@ pub(crate) fn recompiled_gap_panic(context: impl Into<String>) -> ! {
     // AotMiss is exactly that case: the question is which PI DMA delivered
     // the executable image, and by the time the harness could report it the
     // process is gone. Dump here, where the evidence still exists.
+    if crate::recompiled::spin_telemetry::spin_telemetry_enabled() {
+        let snap = crate::recompiled::spin_telemetry::copy_spin_telemetry_snapshot();
+        eprintln!("[spin-telemetry] {}", snap.format_compact());
+    }
     if crate::diag_env::diag_env_present("FN64_DEVICE_ADVANCE_CENSUS") {
         crate::pi::DEVICE_ADVANCE_CENSUS.with(|c| {
             let c = c.borrow();

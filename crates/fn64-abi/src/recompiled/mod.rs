@@ -123,6 +123,7 @@ pub(crate) fn reset_for_session() {
     CPU_INSTRUCTION_STORE_TRACE.with(|trace| *trace.borrow_mut() = None);
     RDP_RENDERER_WRITER_TRACE.with(|trace| *trace.borrow_mut() = None);
     runners::reset_for_session();
+    spin_telemetry::reset_for_session();
     snapshots::mprotect_census::reset_for_session();
 
     fn64_cpu_runtime::set_host_lookup(None);
@@ -2052,6 +2053,7 @@ mod live_program;
 mod receipts;
 mod runners;
 mod snapshots;
+pub(crate) mod spin_telemetry;
 mod validation;
 
 // `execution`, `receipts`, `runners`, and `snapshots` carry this module's
@@ -2076,6 +2078,11 @@ pub use host_memory::{declare_guest_physical_write, read_guest_physical, write_g
 pub use receipts::*;
 pub use runners::*;
 pub use snapshots::*;
+pub use spin_telemetry::{
+    copy_spin_telemetry_snapshot, rcp_mmio_register_name, reset_spin_telemetry,
+    set_spin_telemetry_enabled, spin_telemetry_enabled, MmioPollHotspot, MmioPollSample,
+    SpinPcHotspot, SpinTelemetrySnapshot,
+};
 use validation::*;
 
 #[cfg(test)]

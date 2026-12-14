@@ -190,6 +190,13 @@ fn trap_absent_pi_domain1_device(vaddr: u64) {
 }
 
 pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
+    let value = read_raw_mmio_word_inner(vaddr);
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::spin_telemetry::record_mmio_read(vaddr as u32, value);
+    value
+}
+
+fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
     if crate::boot_probe_enabled() {
         let low = vaddr as u32;
         if (0xA480_0000..0xA480_0020).contains(&low) {
