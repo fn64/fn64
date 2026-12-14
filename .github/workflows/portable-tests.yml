@@ -72,10 +72,6 @@ jobs:
           cache-on-failure: true
           prefix-key: v1-portable
           shared-key: ${{ matrix.os }}-${{ matrix.lane }}
-          # shell-rs is its own workspace; its target dir is not under the root.
-          workspaces: |
-            .
-            crates/fn64-shell/rs
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-hack
@@ -112,9 +108,6 @@ jobs:
           prefix-key: v1-portable
           shared-key: ${{ matrix.os }}-${{ matrix.lane }}
           save-if: "false"
-          workspaces: |
-            .
-            crates/fn64-shell/rs
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-hack
