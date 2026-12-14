@@ -75,12 +75,7 @@ struct PathEntry {
 }
 
 pub(crate) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<(), String> {
-    if path.as_os_str().is_empty()
-        || !path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
+    if path.as_os_str().is_empty() || !path.is_absolute() || has_parent_segment(path) {
         return Err(format!(
             "{field} {} must be absolute, nonempty, and contain no '..' component",
             path.display()
@@ -89,6 +84,22 @@ pub(crate) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<()
     #[cfg(windows)]
     validate_windows_prefix(path, field)?;
     Ok(())
+}
+
+/// `Path::components` splits only on backslash for verbatim (`\\?\`) paths, which
+/// is what `canonicalize` returns on Windows, so `\\?\C:\x\a/../b` parses as one
+/// `Normal` component. Windows therefore also checks every `/`- and
+/// backslash-separated segment inside each component.
+fn has_parent_segment(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::ParentDir => true,
+        #[cfg(windows)]
+        Component::Normal(name) => name
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|segment| segment == ".."),
+        _ => false,
+    })
 }
 
 pub(crate) fn same_lexical_path(left: &Path, right: &Path) -> bool {
@@ -759,7 +770,7 @@ mod platform {
     impl OpenedRegular {
         pub(super) fn open(path: &Path, field: &str) -> Result<Self, String> {
             let before_chain = inspect_component_chain(path, false, field)?;
-            let file = open_file(path, GENERIC_READ, false, field)?;
+            let file = open_file(path, GENERIC_READ, true, field)?;
             let before = query_snapshot(&file, field, path)?;
             require_regular(&before, field, path)?;
             let confirmed_chain = inspect_component_chain(path, false, field)?;
@@ -792,7 +803,7 @@ mod platform {
             field: &str,
         ) -> Result<FinishedSnapshot, String> {
             let after = query_snapshot(&self.file, field, &self.path)?;
-            let path_file = open_file(&self.path, GENERIC_READ, false, field)?;
+            let path_file = open_file(&self.path, GENERIC_READ, true, field)?;
             let path_after = query_snapshot(&path_file, field, &self.path)?;
             let after_chain = inspect_component_chain(&self.path, false, field)?;
             if self.before != after
@@ -907,10 +918,15 @@ mod platform {
         Ok(())
     }
 
-    fn open_file(path: &Path, access: u32, directory: bool, field: &str) -> Result<File, String> {
+    fn open_file(
+        path: &Path,
+        access: u32,
+        backup_semantics: bool,
+        field: &str,
+    ) -> Result<File, String> {
         let wide = wide_path(path)?;
         let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-        if directory {
+        if backup_semantics {
             flags |= FILE_FLAG_BACKUP_SEMANTICS;
         }
         // SAFETY: `wide` is NUL-terminated, the optional pointers are null,

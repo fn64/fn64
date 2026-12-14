@@ -431,17 +431,6 @@
               "os": [
                 "windows-latest"
               ],
-              "issue": 293,
-              "tests": [
-                "private_fs::tests::invalid_paths_and_nonregular_leaf_fail_closed",
-                "release_program_build_receipt::tests::materializer_rejects_nonregular_inputs_and_duplicate_archive_labels",
-                "release_program_build_receipt::tests::unknown_fields_nonregular_and_descriptor_drift_are_rejected"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
               "issue": 294,
               "tests": [
                 "tests::committed_vi_boundary_expires_after_a_controller_operation",
@@ -496,17 +485,6 @@
                 "private_input_admission::tests::corpus::typed_characterization_loader_returns_only_stable_captured_raw_windows",
                 "private_release_series::tests::launches_and_reverifies_ten_fresh_child_processes",
                 "release_matrix::tests::part1::exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 293,
-              "tests": [
-                "private_fs::tests::invalid_paths_and_nonregular_leaf_fail_closed",
-                "release_program_build_receipt::tests::materializer_rejects_nonregular_inputs_and_duplicate_archive_labels",
-                "release_program_build_receipt::tests::unknown_fields_nonregular_and_descriptor_drift_are_rejected"
               ]
             },
             {
@@ -568,17 +546,6 @@
                 "private_input_admission::tests::corpus::typed_characterization_loader_returns_only_stable_captured_raw_windows",
                 "private_release_series::tests::launches_and_reverifies_ten_fresh_child_processes",
                 "release_matrix::tests::part1::exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 293,
-              "tests": [
-                "private_fs::tests::invalid_paths_and_nonregular_leaf_fail_closed",
-                "release_program_build_receipt::tests::materializer_rejects_nonregular_inputs_and_duplicate_archive_labels",
-                "release_program_build_receipt::tests::unknown_fields_nonregular_and_descriptor_drift_are_rejected"
               ]
             },
             {
@@ -670,17 +637,6 @@
                 "private_input_admission::tests::corpus::typed_characterization_loader_returns_only_stable_captured_raw_windows",
                 "private_release_series::tests::launches_and_reverifies_ten_fresh_child_processes",
                 "release_matrix::tests::part1::exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 293,
-              "tests": [
-                "private_fs::tests::invalid_paths_and_nonregular_leaf_fail_closed",
-                "release_program_build_receipt::tests::materializer_rejects_nonregular_inputs_and_duplicate_archive_labels",
-                "release_program_build_receipt::tests::unknown_fields_nonregular_and_descriptor_drift_are_rejected"
               ]
             },
             {
