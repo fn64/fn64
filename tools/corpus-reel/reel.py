@@ -349,8 +349,8 @@ def build_gallery(out_root: Path, summary: dict | None) -> Path:
     if summary:
         summary_html = (
             f"<p class='dim'>{summary['roms']} ROMs · mean {summary['mean_wall_secs']:.0f}s wall and "
-            f"{fmt_bytes(int(summary['mean_bytes']))} per capture · est. 350 ROMs: {summary['est_350_hours_serial']:.1f} h serial, "
-            f"{fmt_bytes(int(summary['est_350_bytes']))}</p>"
+            f"{fmt_bytes(int(summary['mean_bytes']))} per capture · est. 350 ROMs (class-weighted): {summary['stratified_350']['hours_serial']:.1f} h serial, "
+            f"{fmt_bytes(int(summary['stratified_350']['bytes']))}</p>"
         )
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>fn64 corpus reel (private POC)</title>
@@ -379,6 +379,31 @@ code{{font-size:.8rem}}
 
 # --- summary --------------------------------------------------------------
 
+# Per-class counts in the 350-ROM stage-4 sweep (live_vi_gfx + live_vi_gfx_audio, live_vi_uniform, panics + sigbus).
+SWEEP_POPULATION = {"C": 96, "B": 230, "crash": 24}
+
+
+def stratified_estimate(recs: list[dict], population: dict[str, int]) -> dict:
+    """Weights each selection class by its population share; the unweighted mean over-represents crashes."""
+    walls = collections.defaultdict(list)
+    sizes = collections.defaultdict(list)
+    for r in recs:
+        walls[r["selected_as"]].append(r["driver_wall_secs"])
+        sizes[r["selected_as"]].append(sum(r["bytes"].values()))
+    total_s = total_b = 0.0
+    for kind, n in population.items():
+        if walls[kind]:
+            total_s += n * sum(walls[kind]) / len(walls[kind])
+            total_b += n * sum(sizes[kind]) / len(sizes[kind])
+    return {
+        "population": population,
+        "samples_per_class": {k: len(v) for k, v in walls.items()},
+        "hours_serial": total_s / 3600,
+        "hours_2_parallel": total_s / 3600 / 2,
+        "bytes": total_b,
+    }
+
+
 def build_summary(out_root: Path, total_roms: int = 350) -> dict:
     recs = [json.loads(p.read_text()) for p in sorted((out_root / "roms").glob("*/play/record.json"))]
     walls = [r["driver_wall_secs"] for r in recs]
@@ -397,9 +422,9 @@ def build_summary(out_root: Path, total_roms: int = 350) -> dict:
         "mean_wall_secs": mean_wall,
         "max_wall_secs": max(walls),
         "mean_bytes": mean_bytes,
-        "est_350_hours_serial": mean_wall * total_roms / 3600,
-        "est_350_hours_2_parallel": mean_wall * total_roms / 3600 / 2,
-        "est_350_bytes": mean_bytes * total_roms,
+        "stratified_350": stratified_estimate(recs, SWEEP_POPULATION),
+        "est_350_hours_serial_unweighted": mean_wall * total_roms / 3600,
+        "est_350_bytes_unweighted": mean_bytes * total_roms,
     }
     write_private(out_root / "summary.json", json.dumps(summary, indent=2))
     return summary
@@ -424,7 +449,7 @@ def cmd_run(args) -> None:
     out = Path(args.out)
     picks = json.loads((out / "selection.json").read_text())
     git = git_info()
-    jobs = [(p, "play") for p in picks]
+    jobs = [] if args.attract_only else [(p, "play") for p in picks]
     if args.attract_for is not None:
         jobs.append((picks[args.attract_for], "attract"))
     private_dir(out / "roms")
@@ -464,6 +489,7 @@ def main() -> None:
     ap.add_argument("--n-crash", type=int, default=2)
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--fields", type=int, default=1800)
+    ap.add_argument("--attract-only", action="store_true", help="run only the attract-only variant (needs --attract-for)")
     ap.add_argument("--attract-for", type=int, default=0, help="selection index that also gets an attract-only run (-1 for none)")
     args = ap.parse_args()
     if args.attract_for is not None and args.attract_for < 0:
