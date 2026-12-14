@@ -2086,13 +2086,15 @@ fn exec_straight(
             9 => {
                 ctx.set_r32(rt, ctx.read_cop0_count_interior(retired_before) as i32);
             }
-            0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 20 | 30 => {
+            0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20
+            | 28 | 29 | 30 => {
                 ctx.set_r32(rt, ctx.read_cop0(cop0d) as i32);
             }
             _ => return Err(unsupported()),
         },
         Mtc0 { rt, cop0d } => match cop0d {
-            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 30 => {
+            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 28 | 29
+            | 30 => {
                 ctx.write_cop0(cop0d, ctx.r_u32(rt));
             }
             _ => return Err(unsupported()),

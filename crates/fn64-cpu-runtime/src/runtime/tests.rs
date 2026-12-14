@@ -110,6 +110,8 @@ fn context_from_evidence_for_test(
         cop0_random_phase: snapshot.cop0_random_phase,
         cop0_watch_lo: snapshot.cop0_watch_lo,
         cop0_watch_hi: snapshot.cop0_watch_hi,
+        cop0_config: super::Vr4300ConfigReg::from_raw(snapshot.cop0_config),
+        cop0_tag_lo: snapshot.cop0_tag_lo,
         os_interrupt_mask: snapshot.os_interrupt_mask,
         thread_return_pc: snapshot.thread_return_pc,
         indirect_transfers: std::collections::VecDeque::new(),
@@ -156,6 +158,8 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_random_phase = 9;
     context.cop0_watch_lo = 0x1234_5678;
     context.cop0_watch_hi = 0x9abc_def0;
+    context.write_cop0(16, 0x0f00_8003);
+    context.cop0_tag_lo = 0x55aa_1234;
     context.os_interrupt_mask = 0x1357_9bdf;
     context.thread_return_pc = Some(0xffff_fffc);
 
@@ -202,6 +206,8 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_random_phase ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_watch_lo ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_watch_hi ^= 1);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_config ^= 1);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_tag_lo ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.os_interrupt_mask ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.thread_return_pc = None);
 

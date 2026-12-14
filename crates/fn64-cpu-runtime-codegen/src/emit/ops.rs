@@ -1344,7 +1344,8 @@ pub(super) fn emit_straight(
                 out,
                 format!("ctx.set_r32({}, ctx.read_cop0(1) as i32);", rt),
             ),
-            0 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 12 | 13 | 14 | 18 | 19 | 20 | 30 => line(
+            0 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 28 | 29
+            | 30 => line(
                 out,
                 format!("ctx.set_r32({}, ctx.read_cop0({}) as i32);", rt, cop0d),
             ),
@@ -1354,7 +1355,8 @@ pub(super) fn emit_straight(
             ),
         },
         Mtc0 { rt, cop0d } => match cop0d {
-            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 30 => line(
+            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 28 | 29
+            | 30 => line(
                 out,
                 format!("ctx.write_cop0({}, {});", cop0d, ru32(rt)),
             ),

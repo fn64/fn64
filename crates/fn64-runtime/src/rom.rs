@@ -380,6 +380,12 @@ impl<R: RomStorage> PiDma<R> {
         std::mem::take(&mut self.save_operations)
     }
 
+    /// Append one committed save operation to the runtime's chronological log
+    /// (used by device-specific Domain-2 DMA controllers such as FlashRAM).
+    pub fn push_save_operation(&mut self, event: SaveOperationEvent) {
+        self.save_operations.push(event);
+    }
+
     pub(crate) fn record_sram_dma_commit(&mut self, at: Cycles, completion: DmaCompletion) {
         let PiDeviceAddress::SramOffset(offset) = completion.device else {
             return;
@@ -646,6 +652,29 @@ impl<R: RomStorage> PiDma<R> {
         device: PiDeviceAddress,
         len: u32,
     ) -> Result<DmaCompletion, PiDmaError> {
+        self.try_start_dma_with_dom2_handler(
+            rdram,
+            direction,
+            dram_addr,
+            device,
+            len,
+            &mut DefaultSramDom2DmaHandler,
+        )
+    }
+
+    /// Typed PI DMA transfer that consults `dom2_handler` for Domain-2
+    /// Address-2 (`0x0800_0000`) transfers so mode-aware devices (such as
+    /// FlashRAM) share one transfer authority across raw MMIO, managed EPI,
+    /// and deferred completions.
+    pub fn try_start_dma_with_dom2_handler<M: DmaMemory + ?Sized, H: PiDom2DmaHandler + ?Sized>(
+        &mut self,
+        rdram: &mut M,
+        direction: DmaDirection,
+        dram_addr: RdramAddr,
+        device: PiDeviceAddress,
+        len: u32,
+        dom2_handler: &mut H,
+    ) -> Result<DmaCompletion, PiDmaError> {
         let base = dram_addr.offset() as usize;
         match (direction, device) {
             // Cartridge-ROM read: big-endian ROM bytes swizzled into rdram's
@@ -655,23 +684,30 @@ impl<R: RomStorage> PiDma<R> {
                 self.rom.read_into(rom_offset, &mut buf);
                 rdram.dma_write_bytes(DmaWriterChannel::Pi, base, &buf);
             }
-            // Domain-2 SRAM READ (device -> RDRAM): flat save bytes swizzled
-            // into rdram the SAME way as a ROM DMA, because the guest reads the
-            // destination via MEM_BU (`^3` XOR) -- see sram_read_into's doc.
+            // Domain-2 Address-2 READ (device -> RDRAM): consult any installed
+            // device-specific handler (e.g. FlashRAM mode sequencer) first,
+            // falling back to flat SRAM storage.
             (DmaDirection::ToRdram, PiDeviceAddress::SramOffset(sram_offset)) => {
-                let mut buf = vec![0u8; len as usize];
-                self.sram_read_into(sram_offset, &mut buf);
-                rdram.dma_write_bytes(DmaWriterChannel::Pi, base, &buf);
+                if dom2_handler.handle_dom2_dma(self, rdram, direction, dram_addr, sram_offset, len)
+                    == PiDom2DmaHandling::DefaultSram
+                {
+                    let mut buf = vec![0u8; len as usize];
+                    self.sram_read_into(sram_offset, &mut buf);
+                    rdram.dma_write_bytes(DmaWriterChannel::Pi, base, &buf);
+                }
             }
-            // Domain-2 SRAM WRITE (RDRAM -> device): rdram holds native-word-
-            // swizzled bytes; un-swizzle back to flat save order (the inverse
-            // of dma_write_bytes) before writing the save chip.
+            // Domain-2 Address-2 WRITE (RDRAM -> device): consult any installed
+            // device-specific handler first, falling back to flat SRAM storage.
             (DmaDirection::FromRdram, PiDeviceAddress::SramOffset(sram_offset)) => {
-                // Un-swizzle native-word rdram back to flat save order via the
-                // per-byte inverse (`flat[k] = rdram[(base+k)^3]`), correct for
-                // any offset/length -- no word-alignment requirement.
-                let flat = rdram.dma_read_bytes_flat(base, len as usize);
-                self.sram_write_from(sram_offset, &flat);
+                if dom2_handler.handle_dom2_dma(self, rdram, direction, dram_addr, sram_offset, len)
+                    == PiDom2DmaHandling::DefaultSram
+                {
+                    // Un-swizzle native-word rdram back to flat save order via the
+                    // per-byte inverse (`flat[k] = rdram[(base+k)^3]`), correct for
+                    // any offset/length -- no word-alignment requirement.
+                    let flat = rdram.dma_read_bytes_flat(base, len as usize);
+                    self.sram_write_from(sram_offset, &flat);
+                }
             }
             (DmaDirection::FromRdram, PiDeviceAddress::RomOffset(_)) => {
                 return Err(PiDmaError::ReadOnlyDevice { device });
@@ -683,6 +719,47 @@ impl<R: RomStorage> PiDma<R> {
             device,
             len,
         })
+    }
+}
+
+/// Outcome returned by [`PiDom2DmaHandler::handle_dom2_dma`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PiDom2DmaHandling {
+    /// The handler executed the transfer directly; skip default flat SRAM I/O.
+    Handled,
+    /// Not handled by this controller; execute standard flat SRAM I/O.
+    DefaultSram,
+}
+
+/// Optional PI Domain-2 Address-2 (`0x0800_0000..=0x0FFF_FFFF`) DMA controller
+/// hook for mode-aware cartridge save hardware (such as FlashRAM).
+pub trait PiDom2DmaHandler {
+    fn handle_dom2_dma<R: RomStorage, M: DmaMemory + ?Sized>(
+        &mut self,
+        pi_dma: &mut PiDma<R>,
+        rdram: &mut M,
+        direction: DmaDirection,
+        dram_addr: RdramAddr,
+        dom2_offset: u32,
+        len: u32,
+    ) -> PiDom2DmaHandling;
+}
+
+/// Default Domain-2 DMA handler that delegates every transfer to flat SRAM.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultSramDom2DmaHandler;
+
+impl PiDom2DmaHandler for DefaultSramDom2DmaHandler {
+    fn handle_dom2_dma<R: RomStorage, M: DmaMemory + ?Sized>(
+        &mut self,
+        _pi_dma: &mut PiDma<R>,
+        _rdram: &mut M,
+        _direction: DmaDirection,
+        _dram_addr: RdramAddr,
+        _dom2_offset: u32,
+        _len: u32,
+    ) -> PiDom2DmaHandling {
+        PiDom2DmaHandling::DefaultSram
     }
 }
 

@@ -64,6 +64,8 @@ pub(super) fn encode_publication_cpu_snapshot(
     push_u32(out, snapshot.cop0_random_phase);
     push_u32(out, snapshot.cop0_watch_lo);
     push_u32(out, snapshot.cop0_watch_hi);
+    push_u32(out, snapshot.cop0_config);
+    push_u32(out, snapshot.cop0_tag_lo);
     push_u32(out, snapshot.os_interrupt_mask);
     push_option_u32(out, snapshot.thread_return_pc);
     Ok(())

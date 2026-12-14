@@ -1021,9 +1021,34 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         requested: crate::EmulatedInstant,
         rdram: &mut M,
         stop_before_unjoined_dpc: bool,
+        execute_pif: impl FnMut(crate::EmulatedInstant, &mut [u8; 64], &mut PiDma<R>),
+        gate_pif: impl FnMut(crate::EmulatedInstant, &[u8; 64]) -> bool,
+        on_pi_complete: impl FnMut(DmaCompletion, &PiDma<R>),
+    ) -> Result<Vec<DeviceNotification>, DeviceFault> {
+        self.advance_to_with_hooks_and_dom2_handler(
+            requested,
+            rdram,
+            stop_before_unjoined_dpc,
+            execute_pif,
+            gate_pif,
+            on_pi_complete,
+            &mut crate::DefaultSramDom2DmaHandler,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_to_with_hooks_and_dom2_handler<
+        M: DmaMemory + ?Sized,
+        H: crate::PiDom2DmaHandler + ?Sized,
+    >(
+        &mut self,
+        requested: crate::EmulatedInstant,
+        rdram: &mut M,
+        stop_before_unjoined_dpc: bool,
         mut execute_pif: impl FnMut(crate::EmulatedInstant, &mut [u8; 64], &mut PiDma<R>),
         mut gate_pif: impl FnMut(crate::EmulatedInstant, &[u8; 64]) -> bool,
         mut on_pi_complete: impl FnMut(DmaCompletion, &PiDma<R>),
+        dom2_handler: &mut H,
     ) -> Result<Vec<DeviceNotification>, DeviceFault> {
         if requested < self.now {
             return Err(DeviceFault::TimeWentBack {
@@ -1126,12 +1151,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         None => {
                             let completion = self
                                 .pi_dma
-                                .try_start_dma(
+                                .try_start_dma_with_dom2_handler(
                                     rdram,
                                     request.direction,
                                     request.dram_addr,
                                     request.device,
                                     request.len,
+                                    dom2_handler,
                                 )
                                 .map_err(DeviceFault::PiTransfer)?;
                             self.pi_dma

@@ -1562,6 +1562,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         &mut self,
         rdram: &mut M,
     ) -> Result<(), DeviceFault> {
+        self.commit_admitted_pi_dma_bytes_with_dom2_handler(
+            rdram,
+            &mut crate::DefaultSramDom2DmaHandler,
+        )
+    }
+
+    pub fn commit_admitted_pi_dma_bytes_with_dom2_handler<
+        M: DmaMemory + ?Sized,
+        H: crate::PiDom2DmaHandler + ?Sized,
+    >(
+        &mut self,
+        rdram: &mut M,
+        dom2_handler: &mut H,
+    ) -> Result<(), DeviceFault> {
         let pending = self
             .pending_pi
             .expect("commit_admitted_pi_dma_bytes: no admitted PI transfer");
@@ -1572,12 +1586,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let request = pending.request;
         let completion = self
             .pi_dma
-            .try_start_dma(
+            .try_start_dma_with_dom2_handler(
                 rdram,
                 request.direction,
                 request.dram_addr,
                 request.device,
                 request.len,
+                dom2_handler,
             )
             .map_err(DeviceFault::PiTransfer)?;
         self.pi_dma
@@ -1601,14 +1616,31 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         rdram: &mut M,
         request: PiDmaRequest,
     ) -> Result<(), DeviceFault> {
+        self.commit_queued_pi_dma_bytes_with_dom2_handler(
+            rdram,
+            request,
+            &mut crate::DefaultSramDom2DmaHandler,
+        )
+    }
+
+    pub fn commit_queued_pi_dma_bytes_with_dom2_handler<
+        M: DmaMemory + ?Sized,
+        H: crate::PiDom2DmaHandler + ?Sized,
+    >(
+        &mut self,
+        rdram: &mut M,
+        request: PiDmaRequest,
+        dom2_handler: &mut H,
+    ) -> Result<(), DeviceFault> {
         let completion = self
             .pi_dma
-            .try_start_dma(
+            .try_start_dma_with_dom2_handler(
                 rdram,
                 request.direction,
                 request.dram_addr,
                 request.device,
                 request.len,
+                dom2_handler,
             )
             .map_err(DeviceFault::PiTransfer)?;
         self.pi_dma

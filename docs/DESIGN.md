@@ -3691,14 +3691,19 @@ without making a renderer or audio callback another source of emulated time.
   backed RDRAM ceiling (`Rdram::may_be_mmio` fast-rejects KSEG0/KSEG1 physical
   `< 8 MiB` and routes higher canonical KSEG0/KSEG1 windows to the MMIO hooks):
   unpopulated RDRAM (`0x0080_0000..0x03F0_0000`, reads return `0`, writes
-  discarded), absent PI Domain 1 Address 3 (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
+  discarded), Rambus RDRAM chip configuration registers (`0x03F0_0000..=0x03FF_FFFF`,
+  4x 2 MiB post-IPL3 chips plus `0x03F8_0000` broadcast write window, per N64brew
+  Memory Map / ISC ares), absent PI Domain 1 Address 3 (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
   IS-Viewer `0x1FF0_0000`, ISC ares AD16 repeated-halfword open-bus reads and
   discarded writes on both direct CPU accesses and `osEPiReadIo`/`osEPiWriteIo`
   while `osEPiStartDma` still traps loudly), completely beyond-ROM 4-byte-aligned programmed I/O reads
   in PI Domain 1 Address 2 (`0x1000_0000..=0x1FBF_FFFF`, AD16 open-bus while
   partial EOF straddles and PI DMA `InMemoryRom::read_into` stay strict), direct
-  PI Domain 2 Address 2 SRAM reads (with save-operation recording) or open-bus
-  when unpopulated (trapping loudly if 128 KiB FlashRAM is installed), and
+  PI Domain 2 Address 2 (`0x0800_0000..=0x0FFF_FFFF`) SRAM reads/writes (with
+  save-operation recording), 128 KiB FlashRAM hardware CIR/status/ID/buffer/array
+  MMIO and mode-aware PI DMA (`DEVICE_TYPE_FLASH = 8` admitted on `PI_DOM2_ADDR2`,
+  unknown CIR opcodes trapping loudly), or open-bus reads / discarded writes
+  when unpopulated, and
   absent 64DD ASIC/IPL windows (`PI_DOM2_ADDR1` AD16 open-bus and `PI_DOM1_ADDR1`
   `0` by default on cartridge-only boots where `configure_leo_disk` has not been
   called, counting accesses via `absent_n64dd_access_count()`, and trapping

@@ -2684,7 +2684,20 @@ mod simulation_digest {
         status,
         identity,
         initialized,
-        pending
+        pending,
+        mode,
+        erase_setup
+    });
+    variants!(FlashMode {
+        0 => ReadArray,
+        1 => Status,
+        2 => SiliconId,
+        3 => LoadBytePage
+    });
+    variants!(FlashEraseSetup {
+        0 => None,
+        1 => Chip,
+        2 => Sector(sector)
     });
     structure!(FlashIdentity {
         flash_type,

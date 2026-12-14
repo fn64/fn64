@@ -2038,13 +2038,216 @@ fn hardware_probe_windows_return_expected_values_and_unmapped_regions_still_reje
 }
 
 #[test]
-#[should_panic(expected = "128 KiB FlashRAM is installed is not modeled")]
-fn direct_cpu_read_of_pi_dom2_addr2_traps_loudly_when_flashram_installed() {
+fn rdram_chip_registers_decode_selected_and_broadcast_windows_and_keep_readonly_fields() {
+    load_rom(vec![0u8; 0x1000]);
+
+    // Chip 0 (KSEG0 & KSEG1): DeviceType and DeviceManufacturer are read-only.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_83f0_0000), Some(0xb419_0010));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a3f0_0000), Some(0xb419_0010));
+    assert!(write_raw_mmio_word(0xffff_ffff_83f0_0000, 0xdead_beef));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_83f0_0000), Some(0xb419_0010));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a3f0_0024), Some(0x0000_0500));
+    assert!(write_raw_mmio_word(0xffff_ffff_a3f0_0024, 0x1234_5678));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a3f0_0024), Some(0x0000_0500));
+
+    // Delay masks writable bits and ORs fixed read bits; Mode XORs 0xC0C0_C0C0 on read.
+    assert!(write_raw_mmio_word(0xffff_ffff_a3f0_0008, 0xffff_ffff));
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a3f0_0008),
+        Some(0x3838_1838 | 0x0303_0203)
+    );
+    assert!(write_raw_mmio_word(0xffff_ffff_a3f0_000c, 0x0e00_0000));
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a3f0_000c),
+        Some(0x0e00_0000 ^ 0xc0c0_c0c0)
+    );
+
+    // Broadcast write (0x03F8_0000) updates all 4 chips; broadcast reads return 0.
+    assert!(write_raw_mmio_word(0xffff_ffff_a3f8_0010, 0x0001_2345));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a3f8_0010), Some(0));
+    for chip in 0u32..4 {
+        let chip_addr = 0xffff_ffff_a3f0_0010u64 | (u64::from(chip * 2) << 10);
+        assert_eq!(read_raw_mmio_word(chip_addr), Some(0x0001_2345));
+    }
+    // Unpopulated chip select (>= 8) reads 0 and discards writes.
+    assert!(write_raw_mmio_word(0xffff_ffff_a3f0_2010, 0x9999_9999));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a3f0_2010), Some(0));
+}
+
+#[test]
+fn pi_dom2_addr2_direct_cpu_writes_route_to_sram_or_discard_when_unpopulated() {
+    load_rom(vec![0u8; 0x1000]);
+    set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::SramBanked,
+    )));
+    let writes_before = crate::copy_save_operations()
+        .into_iter()
+        .filter(|op| {
+            op.device == fn64_runtime::SaveType::SramBanked
+                && op.operation == fn64_runtime::SaveOperationKind::Write
+        })
+        .count();
+    assert!(write_raw_mmio_word(0xffff_ffff_a800_0010, 0x1357_9bdf));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0010), Some(0x1357_9bdf));
+    let writes_after = crate::copy_save_operations()
+        .into_iter()
+        .filter(|op| {
+            op.device == fn64_runtime::SaveType::SramBanked
+                && op.operation == fn64_runtime::SaveOperationKind::Write
+        })
+        .count();
+    assert_eq!(writes_after, writes_before + 1);
+
+    // Without SRAM/FlashRAM installed, direct writes discard cleanly and reads return open-bus.
+    load_rom(vec![0u8; 0x1000]);
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xe100_0000));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0004), Some(0x0004_0004));
+}
+
+#[test]
+fn flashram_hardware_mmio_epi_and_dma_round_trip_silicon_id_status_program_erase_and_read_array() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
     load_rom(vec![0u8; 0x1000]);
     set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
         fn64_runtime::SaveType::FlashRam,
     )));
-    let _ = read_raw_mmio_word(0xffff_ffff_a800_0000);
+
+    // Build a guest-native Flash OSPiHandle (type = DEVICE_TYPE_FLASH = 8,
+    // domain = 1, baseAddress = 0xA800_0000) without calling osFlashInit_recomp.
+    let mut rdram = vec![0u8; 0x2000];
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+    let handle = RdramAddr::from_gpr(0x8000_0100);
+    unsafe {
+        storage.write_u32(handle, 0);
+        storage.write_u8(handle.checked_add(4).unwrap(), crate::pi::DEVICE_TYPE_FLASH);
+        storage.write_u8(handle.checked_add(5).unwrap(), 5);
+        storage.write_u8(handle.checked_add(6).unwrap(), 0x0f);
+        storage.write_u8(handle.checked_add(7).unwrap(), 2);
+        storage.write_u8(handle.checked_add(8).unwrap(), 0x0c);
+        storage.write_u8(handle.checked_add(9).unwrap(), 1);
+        storage.write_u16(handle.checked_add(10).unwrap(), 0);
+        storage.write_u32(handle.checked_add(12).unwrap(), 0xa800_0000);
+    }
+
+    // 1. Silicon ID mode via direct CPU write to 0xA801_0000 + direct reads + 8-byte PI DMA.
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xe100_0000));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x1111_8001));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0004), Some(0x00c2_001e));
+    let mut id_dma_ctx = ctx_zeroed();
+    let mb_addr = 0x8000_0200u32;
+    let id_buf = 0x8000_0300u32;
+    unsafe {
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x04, 0);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x08, id_buf);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x0c, 0);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x10, 8);
+    }
+    id_dma_ctx.r4 = 0x8000_0100;
+    id_dma_ctx.r5 = mb_addr as u64;
+    id_dma_ctx.r6 = 0; // OS_READ
+    unsafe { osEPiStartDma_recomp(rdram.as_mut_ptr(), &mut id_dma_ctx) };
+    assert_eq!(id_dma_ctx.r2, 0);
+    complete_pi_dma();
+    assert_eq!(
+        u32::from_ne_bytes(rdram[0x300..0x304].try_into().unwrap()),
+        0x1111_8001
+    );
+    assert_eq!(
+        u32::from_ne_bytes(rdram[0x304..0x308].try_into().unwrap()),
+        0x00c2_001e
+    );
+
+    // 2. Stage 128-byte page via osEPiWriteIo(0xB400_0000) + OS_WRITE DMA, then ProgramPage(3).
+    let mut write_io = ctx_zeroed();
+    write_io.r4 = 0x8000_0100;
+    write_io.r5 = 0x0001_0000;
+    write_io.r6 = 0xb400_0000;
+    unsafe { osEPiWriteIo_recomp(rdram.as_mut_ptr(), &mut write_io) };
+    assert_eq!(write_io.r2, 0);
+
+    let page_src = 0x8000_0400u32;
+    let expected_page: [u8; 128] = std::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(5));
+    for (i, &byte) in expected_page.iter().enumerate() {
+        rdram[(0x400 + i) ^ 3] = byte;
+    }
+    unsafe {
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x08, page_src);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x0c, 0);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x10, 128);
+    }
+    let mut stage_dma = ctx_zeroed();
+    stage_dma.r4 = 0x8000_0100;
+    stage_dma.r5 = mb_addr as u64;
+    stage_dma.r6 = 1; // OS_WRITE
+    unsafe { osEPiStartDma_recomp(rdram.as_mut_ptr(), &mut stage_dma) };
+    assert_eq!(stage_dma.r2, 0);
+    complete_pi_dma();
+
+    // Execute ProgramPage(3): status becomes busy (bit 0 set, bit 7 clear).
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xa500_0003));
+    let busy_word = read_raw_mmio_word(0xffff_ffff_a800_0000).unwrap();
+    assert_eq!(busy_word & 0x81, 0x01);
+    assert_eq!((busy_word >> 16) & 0x81, 0x01);
+
+    // Advance virtual time past Macronix program deadline (~3.5 ms) and verify settled ready status.
+    crate::advance_virtual_time(crate::sim_time() + 1_000_000);
+    let mut status_io = ctx_zeroed();
+    status_io.r4 = 0x8000_0100;
+    status_io.r5 = 0;
+    status_io.r6 = 0x8000_0500;
+    unsafe { osEPiReadIo_recomp(rdram.as_mut_ptr(), &mut status_io) };
+    assert_eq!(status_io.r2, 0);
+    let ready_word = u32::from_ne_bytes(rdram[0x500..0x504].try_into().unwrap());
+    assert_eq!(ready_word & 0x85, 0x84, "program settled ready + PROGRAM_OK");
+
+    // 3. Enter ReadArray mode (0xF000_0000) and DMA-read page 3 using Macronix halfword offset (3 * 64).
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xf000_0000));
+    let read_dst = 0x8000_0600u32;
+    unsafe {
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x08, read_dst);
+        write_io_mesg_word(
+            rdram.as_mut_ptr(),
+            RdramAddr::from_gpr(mb_addr as u64),
+            0x0c,
+            3 * 64,
+        );
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x10, 128);
+    }
+    let mut read_dma = ctx_zeroed();
+    read_dma.r4 = 0x8000_0100;
+    read_dma.r5 = mb_addr as u64;
+    read_dma.r6 = 0; // OS_READ
+    unsafe { osEPiStartDma_recomp(rdram.as_mut_ptr(), &mut read_dma) };
+    assert_eq!(read_dma.r2, 0);
+    complete_pi_dma();
+    for (i, &expected) in expected_page.iter().enumerate() {
+        assert_eq!(rdram[(0x600 + i) ^ 3], expected, "mismatch at page byte {i}");
+    }
+
+    // 4. Sector erase sector 0 (pages 0..128) via 0x4B00_0000 + 0x7800_0000.
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0x4b00_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0x7800_0000));
+    let erase_busy = read_raw_mmio_word(0xffff_ffff_a800_0000).unwrap();
+    assert_eq!(erase_busy & 0x82, 0x02);
+    crate::advance_virtual_time(crate::sim_time() + 10_000_000);
+    let erase_done = read_raw_mmio_word(0xffff_ffff_a800_0000).unwrap();
+    assert_eq!(erase_done & 0x8a, 0x88);
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xf000_0000));
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a800_0000 + 3 * 64),
+        Some(0xffff_ffff)
+    );
+}
+
+#[test]
+#[should_panic(expected = "unsupported command 0x99000000")]
+fn flashram_cir_unknown_command_traps_loudly() {
+    load_rom(vec![0u8; 0x1000]);
+    set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::FlashRam,
+    )));
+    let _ = write_raw_mmio_word(0xffff_ffff_a801_0000, 0x9900_0000);
 }
 
 #[test]

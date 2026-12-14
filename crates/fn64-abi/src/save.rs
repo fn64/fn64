@@ -33,6 +33,8 @@ const FLASH_PAGE_COUNT: usize = fn64_runtime::SaveType::FlashRam.byte_len() / FL
 
 const FLASH_TYPE_1MBIT: u32 = 0x1111_8001;
 const FLASH_MAKER_MACRONIX_C: u32 = 0x00C2_001E;
+const FLASH_MAKER_MACRONIX_D: u32 = 0x00C2_0000;
+const FLASH_MAKER_MACRONIX_E: u32 = 0x00C2_0001;
 const FLASH_STATUS_READY: u8 = 0x80;
 const FLASH_MAKER_MATSUSHITA: u32 = 0x0032_00F1;
 const FLASH_STATUS_ERASE_OK_BIT: u8 = 0x08;
@@ -43,6 +45,7 @@ const FLASH_CYCLES_PER_MS: u64 = fn64_runtime::tv::CPU_CLOCK_HZ / 1_000;
 const FLASH_STATUS_ERASE_BUSY: i32 = 2;
 const FLASH_STATUS_ERASE_OK: i32 = 0;
 const FLASH_STATUS_ERASE_ERROR: i32 = -1;
+const FLASH_COMMAND_REGISTER_OFFSET: u32 = 0x0001_0000;
 
 const FLASH_DEVICE_TYPE: u8 = 8;
 const FLASH_PI_LATENCY: u8 = 5;
@@ -56,6 +59,98 @@ const FLASH_KSEG1_BASE: u32 = 0xA800_0000;
 pub struct FlashIdentity {
     pub flash_type: u32,
     pub flash_maker: u32,
+}
+
+impl FlashIdentity {
+    /// Whether ReadArray PI offsets are 16-bit halfword-indexed (`offset << 1`,
+    /// Macronix MX29L0000/0001/1100) rather than byte-indexed (MX29L1101 /
+    /// Matsushita MN63F81MPN). Clean-room source: N64brew Flash / ISC ares
+    /// `ares/n64/cartridge/flash.cpp`.
+    pub const fn is_word_indexed(self) -> bool {
+        matches!(
+            self.flash_maker,
+            FLASH_MAKER_MACRONIX_C | FLASH_MAKER_MACRONIX_D | FLASH_MAKER_MACRONIX_E
+        )
+    }
+
+    const fn is_matsushita(self) -> bool {
+        self.flash_maker == FLASH_MAKER_MATSUSHITA
+    }
+}
+
+/// Active bus read/write mode of the 128 KiB FlashRAM command sequencer
+/// (N64brew Flash / ISC ares `ares/n64/cartridge/flash.cpp`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FlashMode {
+    #[default]
+    ReadArray,
+    Status,
+    SiliconId,
+    LoadBytePage,
+}
+
+/// Armed erase setup latched by command `0x3C` (chip) or `0x4B` (sector) ahead
+/// of execute command `0x78`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FlashEraseSetup {
+    #[default]
+    None,
+    Chip,
+    Sector(u8),
+}
+
+/// Decoded 32-bit command written to the FlashRAM Command Internal Register at
+/// physical `0x0801_0000` (offset `0x1_0000` inside `PI_DOM2_ADDR2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlashCommand {
+    ChipEraseSetup,
+    SectorEraseSetup(u8),
+    ExecuteErase,
+    ProgramPage(u16),
+    LoadBytePage,
+    EnterStatusMode,
+    EnterSiliconIdMode,
+    EnterReadArrayMode,
+}
+
+/// Typed decode rejection for an undocumented FlashRAM CIR opcode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UnknownFlashCommand(pub u32);
+
+impl FlashCommand {
+    pub const fn decode(word: u32) -> Result<Self, UnknownFlashCommand> {
+        match (word >> 24) as u8 {
+            0x3C => Ok(Self::ChipEraseSetup),
+            0x4B => Ok(Self::SectorEraseSetup(((word & 0x3FF) >> 7) as u8)),
+            0x78 => Ok(Self::ExecuteErase),
+            0xA5 => Ok(Self::ProgramPage((word & 0x3FF) as u16)),
+            0xB4 => Ok(Self::LoadBytePage),
+            0xD2 => Ok(Self::EnterStatusMode),
+            0xE1 => Ok(Self::EnterSiliconIdMode),
+            0xF0 => Ok(Self::EnterReadArrayMode),
+            _ => Err(UnknownFlashCommand(word)),
+        }
+    }
+}
+
+/// Ownership policy for `osFlashInit` on the current title.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FlashInitializationPolicy {
+    /// Host owns `osFlashInit_recomp` via an explicit guest BSS `OSPiHandle`
+    /// registered with `set_flash_handle_vram`.
+    HostShimHandle(u32),
+    /// Guest owns its own native `osFlashInit` (no host handle VRAM was
+    /// registered); hardware FlashRAM is ready from power-on.
+    GuestNativeInit,
+}
+
+impl FlashInitializationPolicy {
+    const fn from_handle_vram(handle_vram: Option<u32>) -> Self {
+        match handle_vram {
+            Some(vram) => Self::HostShimHandle(vram),
+            None => Self::GuestNativeInit,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -85,6 +180,8 @@ pub struct FlashEvidenceSnapshot {
     pub identity: FlashIdentity,
     pub initialized: bool,
     pub pending: Option<PendingFlashOperation>,
+    pub mode: FlashMode,
+    pub erase_setup: FlashEraseSetup,
 }
 
 pub(crate) struct FlashState {
@@ -94,6 +191,8 @@ pub(crate) struct FlashState {
     identity: FlashIdentity,
     initialized: bool,
     pending: Option<PendingFlashOperation>,
+    mode: FlashMode,
+    erase_setup: FlashEraseSetup,
 }
 
 impl Default for FlashState {
@@ -108,6 +207,8 @@ impl Default for FlashState {
             },
             initialized: false,
             pending: None,
+            mode: FlashMode::ReadArray,
+            erase_setup: FlashEraseSetup::None,
         }
     }
 }
@@ -178,8 +279,344 @@ impl FlashState {
             identity: self.identity,
             initialized: self.initialized,
             pending: self.pending,
+            mode: self.mode,
+            erase_setup: self.erase_setup,
         }
     }
+
+    fn settle_at_with_pi_dma<R: fn64_runtime::RomStorage>(
+        &mut self,
+        now: Cycles,
+        pi_dma: &mut fn64_runtime::PiDma<R>,
+    ) -> Option<fn64_runtime::SaveOperationEvent> {
+        let pending = self.pending.filter(|pending| now >= pending.ready_at)?;
+        let event = match pending.operation {
+            FlashOperation::Erase { offset, len } => {
+                pi_dma.save_erase(offset, len);
+                self.set_erase_status(FlashEraseStatus::Succeeded);
+                fn64_runtime::SaveOperationEvent {
+                    at: now,
+                    device: fn64_runtime::SaveType::FlashRam,
+                    operation: fn64_runtime::SaveOperationKind::Erase,
+                    offset: u32::try_from(offset).expect("Flash erase offset exceeds u32"),
+                    len: u32::try_from(len).expect("Flash erase length exceeds u32"),
+                }
+            }
+            FlashOperation::Program { offset } => {
+                let staged = self.write_buffer.expect("pending Flash page lost");
+                let mut programmed = [0; FLASH_PAGE_SIZE];
+                pi_dma.save_read_into(offset, &mut programmed);
+                for (previous, input) in programmed.iter_mut().zip(staged) {
+                    *previous &= input;
+                }
+                pi_dma.save_write_from(offset, &programmed);
+                self.write_buffer = None;
+                self.status &= !FLASH_STATUS_PROGRAMMING;
+                self.status |= FLASH_STATUS_READY;
+                if programmed == staged {
+                    self.status |= FLASH_STATUS_PROGRAM_OK;
+                }
+                fn64_runtime::SaveOperationEvent {
+                    at: now,
+                    device: fn64_runtime::SaveType::FlashRam,
+                    operation: fn64_runtime::SaveOperationKind::Write,
+                    offset: u32::try_from(offset).expect("Flash program offset exceeds u32"),
+                    len: FLASH_PAGE_SIZE as u32,
+                }
+            }
+        };
+        self.pending = None;
+        Some(event)
+    }
+
+    fn silicon_id_bytes(&self) -> [u8; 8] {
+        let mut bytes = [0u8; 8];
+        bytes[0..4].copy_from_slice(&self.identity.flash_type.to_be_bytes());
+        bytes[4..8].copy_from_slice(&self.identity.flash_maker.to_be_bytes());
+        bytes
+    }
+
+    fn array_byte_offset(&self, pi_offset: u32) -> u32 {
+        if self.identity.is_word_indexed() {
+            pi_offset.wrapping_shl(1)
+        } else {
+            pi_offset
+        }
+    }
+
+    fn stage_page_bytes(&mut self, offset: u32, data: &[u8]) {
+        let buf = self.write_buffer.get_or_insert([0xFF; FLASH_PAGE_SIZE]);
+        let matsushita = self.identity.is_matsushita();
+        for (i, &byte) in data.iter().enumerate() {
+            let slot = ((offset as usize).wrapping_add(i)) & (FLASH_PAGE_SIZE - 1);
+            if matsushita {
+                buf[slot] &= byte;
+            } else {
+                buf[slot] = byte;
+            }
+        }
+    }
+
+    fn apply_hardware_command(&mut self, now: Cycles, command: FlashCommand) {
+        if self.pending.is_some() {
+            // Hardware ignores new CIR commands while an erase/program is busy
+            // (ISC ares `ares/n64/cartridge/flash.cpp`).
+            return;
+        }
+        match command {
+            FlashCommand::ChipEraseSetup => {
+                self.erase_setup = FlashEraseSetup::Chip;
+            }
+            FlashCommand::SectorEraseSetup(sector) => {
+                self.erase_setup = FlashEraseSetup::Sector(sector);
+            }
+            FlashCommand::ExecuteErase => {
+                let operation = match self.erase_setup {
+                    FlashEraseSetup::None => return,
+                    FlashEraseSetup::Chip => FlashOperation::Erase {
+                        offset: 0,
+                        len: FLASH_LEN,
+                    },
+                    FlashEraseSetup::Sector(sector) => FlashOperation::Erase {
+                        offset: usize::from(sector) * FLASH_SECTOR_SIZE,
+                        len: FLASH_SECTOR_SIZE,
+                    },
+                };
+                self.erase_setup = FlashEraseSetup::None;
+                let ready_at = now
+                    .checked_add(self.duration(operation))
+                    .expect("FlashRAM erase deadline overflow");
+                self.set_erase_status(FlashEraseStatus::Busy);
+                self.mode = FlashMode::Status;
+                self.pending = Some(PendingFlashOperation {
+                    operation,
+                    ready_at,
+                });
+            }
+            FlashCommand::ProgramPage(page) => {
+                let offset = usize::from(page) * FLASH_PAGE_SIZE;
+                let operation = FlashOperation::Program { offset };
+                let ready_at = now
+                    .checked_add(self.duration(operation))
+                    .expect("FlashRAM program deadline overflow");
+                self.write_buffer.get_or_insert([0xFF; FLASH_PAGE_SIZE]);
+                self.status &= !(FLASH_STATUS_READY | FLASH_STATUS_PROGRAM_OK);
+                self.status |= FLASH_STATUS_PROGRAMMING;
+                self.mode = FlashMode::Status;
+                self.pending = Some(PendingFlashOperation {
+                    operation,
+                    ready_at,
+                });
+            }
+            FlashCommand::LoadBytePage => {
+                self.mode = FlashMode::LoadBytePage;
+                self.write_buffer = Some([0xFF; FLASH_PAGE_SIZE]);
+            }
+            FlashCommand::EnterStatusMode => {
+                self.mode = FlashMode::Status;
+            }
+            FlashCommand::EnterSiliconIdMode => {
+                self.mode = FlashMode::SiliconId;
+            }
+            FlashCommand::EnterReadArrayMode => {
+                self.mode = FlashMode::ReadArray;
+            }
+        }
+    }
+}
+
+/// Domain-2 Address-2 PI DMA controller bound to the host's authoritative
+/// [`FlashState`], sharing one command/mode/buffer engine across direct CPU
+/// MMIO, `osEPi*`, raw PI DMA, and `osFlash*` shims.
+pub(crate) struct FlashDom2DmaHandler<'a> {
+    flash: &'a mut FlashState,
+    now: Cycles,
+}
+
+impl<'a> FlashDom2DmaHandler<'a> {
+    pub(crate) fn new(flash: &'a mut FlashState, now: Cycles) -> Self {
+        Self { flash, now }
+    }
+}
+
+impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
+    fn handle_dom2_dma<R: fn64_runtime::RomStorage, M: fn64_runtime::DmaMemory + ?Sized>(
+        &mut self,
+        pi_dma: &mut fn64_runtime::PiDma<R>,
+        rdram: &mut M,
+        direction: fn64_runtime::DmaDirection,
+        dram_addr: RdramAddr,
+        dom2_offset: u32,
+        len: u32,
+    ) -> fn64_runtime::PiDom2DmaHandling {
+        if pi_dma.save_len() != Some(FLASH_LEN) {
+            return fn64_runtime::PiDom2DmaHandling::DefaultSram;
+        }
+        if let Some(event) = self.flash.settle_at_with_pi_dma(self.now, pi_dma) {
+            pi_dma.push_save_operation(event);
+        }
+        let base = dram_addr.offset() as usize;
+        let byte_len = len as usize;
+        match direction {
+            fn64_runtime::DmaDirection::ToRdram => match self.flash.mode {
+                FlashMode::SiliconId => {
+                    let id = self.flash.silicon_id_bytes();
+                    let matsushita = self.flash.identity.is_matsushita();
+                    let mut buf = vec![0u8; byte_len];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        let byte_index = (dom2_offset as usize).wrapping_add(i);
+                        *slot = if byte_index < 8 {
+                            id[byte_index]
+                        } else if matsushita {
+                            id[6 + (byte_index & 1)]
+                        } else {
+                            id[byte_index & 7]
+                        };
+                    }
+                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                }
+                FlashMode::Status => {
+                    let status = self.flash.status;
+                    let mut buf = vec![0u8; byte_len];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        let byte_index = (dom2_offset as usize).wrapping_add(i);
+                        *slot = if byte_index & 1 == 0 { 0 } else { status };
+                    }
+                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                }
+                FlashMode::LoadBytePage => {
+                    let page = self.flash.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
+                    let mut buf = vec![0u8; byte_len];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        *slot = page[((dom2_offset as usize).wrapping_add(i)) & (FLASH_PAGE_SIZE - 1)];
+                    }
+                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                }
+                FlashMode::ReadArray => {
+                    let array_offset = self.flash.array_byte_offset(dom2_offset);
+                    let mut buf = vec![0u8; byte_len];
+                    pi_dma.sram_read_into(array_offset, &mut buf);
+                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                    pi_dma.push_save_operation(fn64_runtime::SaveOperationEvent {
+                        at: self.now,
+                        device: fn64_runtime::SaveType::FlashRam,
+                        operation: fn64_runtime::SaveOperationKind::Read,
+                        offset: array_offset & (FLASH_LEN as u32 - 1),
+                        len,
+                    });
+                }
+            },
+            fn64_runtime::DmaDirection::FromRdram => {
+                let flat = rdram.dma_read_bytes_flat(base, byte_len);
+                match self.flash.mode {
+                    FlashMode::LoadBytePage => {
+                        self.flash.stage_page_bytes(dom2_offset, &flat);
+                    }
+                    FlashMode::Status => {
+                        if self.flash.identity.is_matsushita() {
+                            self.flash.status &=
+                                !(FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK);
+                        } else if dom2_offset == 0 && flat.len() >= 2 && flat[0] == 0 && flat[1] == 0
+                        {
+                            self.flash.clear_status();
+                        }
+                    }
+                    FlashMode::ReadArray | FlashMode::SiliconId => {}
+                }
+            }
+        }
+        fn64_runtime::PiDom2DmaHandling::Handled
+    }
+}
+
+/// Direct CPU / `osEPiReadIo` 32-bit word read of `PI_DOM2_ADDR2` while 128 KiB
+/// FlashRAM is installed.
+pub(crate) fn flash_mmio_read_word(offset: u32) -> u32 {
+    settle_flash_at_current_time();
+    let (word, read_array_offset) = with_host(|host| {
+        let flash = &host.flash;
+        match flash.mode {
+            FlashMode::Status => {
+                let status = u32::from(flash.status);
+                ((status << 16) | status, None)
+            }
+            FlashMode::SiliconId => {
+                let word = if (offset & 4) == 0 {
+                    flash.identity.flash_type
+                } else {
+                    flash.identity.flash_maker
+                };
+                (word, None)
+            }
+            FlashMode::LoadBytePage => {
+                let page = flash.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
+                let base = (offset as usize) & (FLASH_PAGE_SIZE - 4);
+                let bytes: [u8; 4] = page[base..base + 4]
+                    .try_into()
+                    .expect("aligned 4-byte page buffer slice");
+                (u32::from_be_bytes(bytes), None)
+            }
+            FlashMode::ReadArray => {
+                let array_offset = flash.array_byte_offset(offset);
+                let mut bytes = [0u8; 4];
+                host.device_fabric
+                    .pi_dma_mut()
+                    .sram_read_into(array_offset, &mut bytes);
+                (
+                    u32::from_be_bytes(bytes),
+                    Some(array_offset & (FLASH_LEN as u32 - 1)),
+                )
+            }
+        }
+    });
+    if let Some(array_offset) = read_array_offset {
+        crate::record_save_operation(
+            fn64_runtime::SaveType::FlashRam,
+            fn64_runtime::SaveOperationKind::Read,
+            array_offset as usize,
+            4,
+        );
+    }
+    word
+}
+
+/// Direct CPU / `osEPiWriteIo` 32-bit word write to `PI_DOM2_ADDR2` while
+/// 128 KiB FlashRAM is installed.
+pub(crate) fn flash_mmio_write_word(offset: u32, value: u32) {
+    settle_flash_at_current_time();
+    let now = Cycles::new(crate::sim_time());
+    with_host(|host| {
+        if offset == FLASH_COMMAND_REGISTER_OFFSET {
+            let command = FlashCommand::decode(value).unwrap_or_else(|UnknownFlashCommand(raw)| {
+                let message = format!(
+                    "FlashRAM CIR write at PI_DOM2_ADDR2+{offset:#x}: unsupported command {raw:#010x}"
+                );
+                fn64_runtime::record_unsupported_event(
+                    fn64_runtime::UnsupportedSubsystem::Abi,
+                    "abi.save.flash.unknown-cir-command",
+                    &message,
+                    Some(now),
+                    fn64_runtime::UnsupportedDisposition::LoudTrap,
+                );
+                panic!("{message}");
+            });
+            host.flash.apply_hardware_command(now, command);
+            return;
+        }
+        match host.flash.mode {
+            FlashMode::Status => {
+                if host.flash.identity.is_matsushita() {
+                    host.flash.status &= !(FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK);
+                } else if offset == 0 && value == 0 {
+                    host.flash.clear_status();
+                }
+            }
+            FlashMode::LoadBytePage => {
+                host.flash.stage_page_bytes(offset, &value.to_be_bytes());
+            }
+            FlashMode::ReadArray | FlashMode::SiliconId => {}
+        }
+    });
 }
 
 /// Snapshot the complete ABI-owned FlashRAM command state without mutating it.
@@ -503,10 +940,21 @@ fn require_flash_backing(shim: &str) {
 
 fn require_flash_initialized(shim: &str) {
     require_flash_backing(shim);
-    assert!(
-        with_host(|host| host.flash.initialized),
-        "{shim}: osFlashInit has not run"
-    );
+    let (policy, initialized) = with_host(|host| {
+        (
+            FlashInitializationPolicy::from_handle_vram(host.flash_handle_vram),
+            host.flash.initialized,
+        )
+    });
+    match policy {
+        FlashInitializationPolicy::HostShimHandle(_) => {
+            assert!(initialized, "{shim}: osFlashInit has not run");
+        }
+        FlashInitializationPolicy::GuestNativeInit => {
+            // Guest owns its own native `osFlashInit` (no host handle VRAM was
+            // registered); the physical FlashRAM chip is powered on and ready.
+        }
+    }
 }
 
 fn flash_guest_span(shim: &str, raw: u64, len: usize) -> RdramAddr {
@@ -545,49 +993,29 @@ fn post_flash_completion(queue: u32) {
 /// The shell also calls this before flushing the cartridge on clean exit.
 pub fn settle_flash_at_current_time() {
     let now = Cycles::new(crate::sim_time());
-    let Some(pending) =
-        with_host(|host| host.flash.pending.filter(|pending| now >= pending.ready_at))
-    else {
-        return;
-    };
-    use fn64_runtime::{SaveOperationKind, SaveType};
-    match pending.operation {
-        FlashOperation::Erase { offset, len } => {
-            with_pi_dma("FlashRAM erase completion", |dma| {
-                dma.save_erase(offset, len)
-            });
-            with_host(|host| host.flash.set_erase_status(FlashEraseStatus::Succeeded));
-            crate::record_save_operation(SaveType::FlashRam, SaveOperationKind::Erase, offset, len);
+    let settled = with_host(|host| {
+        if host
+            .flash
+            .pending
+            .is_none_or(|pending| now < pending.ready_at)
+        {
+            return None;
         }
-        FlashOperation::Program { offset } => {
-            let staged =
-                with_host(|host| host.flash.write_buffer.expect("pending Flash page lost"));
-            let programmed = with_pi_dma("FlashRAM program completion", |dma| {
-                let mut programmed = [0; FLASH_PAGE_SIZE];
-                dma.save_read_into(offset, &mut programmed);
-                for (previous, input) in programmed.iter_mut().zip(staged) {
-                    *previous &= input;
-                }
-                dma.save_write_from(offset, &programmed);
-                programmed
-            });
-            with_host(|host| {
-                host.flash.write_buffer = None;
-                host.flash.status &= !FLASH_STATUS_PROGRAMMING;
-                host.flash.status |= FLASH_STATUS_READY;
-                if programmed == staged {
-                    host.flash.status |= FLASH_STATUS_PROGRAM_OK;
-                }
-            });
-            crate::record_save_operation(
-                SaveType::FlashRam,
-                SaveOperationKind::Write,
-                offset,
-                FLASH_PAGE_SIZE,
-            );
-        }
+        assert!(
+            host.rom_installed,
+            "FlashRAM completion requires load_rom first"
+        );
+        host.flash
+            .settle_at_with_pi_dma(now, host.device_fabric.pi_dma_mut())
+    });
+    if let Some(event) = settled {
+        crate::record_save_operation(
+            event.device,
+            event.operation,
+            event.offset as usize,
+            event.len as usize,
+        );
     }
-    with_host(|host| host.flash.pending = None);
 }
 
 fn require_flash_ready(shim: &str) {
@@ -691,9 +1119,12 @@ pub unsafe extern "C" fn osFlashInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
     const PREFIX_LEN: usize = 16;
     require_flash_backing(SHIM);
     let (handle, cart_handle, initialized) = with_host(|host| {
-        let handle = host.flash_handle_vram.expect(
-            "osFlashInit_recomp: register the guest Flash OSPiHandle with set_flash_handle_vram",
-        );
+        let handle = match FlashInitializationPolicy::from_handle_vram(host.flash_handle_vram) {
+            FlashInitializationPolicy::HostShimHandle(vram) => vram,
+            FlashInitializationPolicy::GuestNativeInit => panic!(
+                "osFlashInit_recomp: register the guest Flash OSPiHandle with set_flash_handle_vram"
+            ),
+        };
         (handle, host.cart_rom_handle_vram, host.flash.initialized)
     });
     let base = flash_handle_base(SHIM, handle, cart_handle);
@@ -1128,6 +1559,8 @@ mod tests {
                     flash_type: FLASH_TYPE_1MBIT,
                     flash_maker: FLASH_MAKER_MACRONIX_C,
                 },
+                mode: FlashMode::ReadArray,
+                erase_setup: FlashEraseSetup::None,
             }
         );
 
@@ -1208,6 +1641,30 @@ mod tests {
             flash_evidence_snapshot(),
             FlashEvidenceSnapshot {
                 pending: Some(pending),
+                ..baseline.clone()
+            }
+        );
+
+        with_host(|host| {
+            host.flash = FlashState::default();
+            host.flash.mode = FlashMode::SiliconId;
+        });
+        assert_eq!(
+            flash_evidence_snapshot(),
+            FlashEvidenceSnapshot {
+                mode: FlashMode::SiliconId,
+                ..baseline.clone()
+            }
+        );
+
+        with_host(|host| {
+            host.flash = FlashState::default();
+            host.flash.erase_setup = FlashEraseSetup::Sector(3);
+        });
+        assert_eq!(
+            flash_evidence_snapshot(),
+            FlashEvidenceSnapshot {
+                erase_setup: FlashEraseSetup::Sector(3),
                 ..baseline
             }
         );
@@ -1774,5 +2231,41 @@ mod tests {
         let mut change = ctx_zeroed();
         change.r4 = 0;
         unsafe { osFlashChange_recomp(std::ptr::null_mut(), &mut change) };
+    }
+
+    #[test]
+    fn flash_guest_native_init_policy_allows_read_id_while_backing_stays_mandatory() {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        with_host(|host| *host = HostState::default());
+        load_rom(vec![0; 0x100]);
+        set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::FlashRam,
+        )));
+        // No `set_flash_handle_vram`: guest owns native `osFlashInit`, so
+        // `osFlashReadId_recomp` succeeds against the installed 128 KiB store.
+        let mut rdram = vec![0u8; 0x100];
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x8000_0040;
+        ctx.r5 = 0x8000_0044;
+        unsafe { osFlashReadId_recomp(rdram.as_mut_ptr(), &mut ctx) };
+        assert_eq!(
+            u32::from_ne_bytes(rdram[0x40..0x44].try_into().unwrap()),
+            FLASH_TYPE_1MBIT
+        );
+        assert_eq!(
+            u32::from_ne_bytes(rdram[0x44..0x48].try_into().unwrap()),
+            FLASH_MAKER_MACRONIX_C
+        );
+
+        // Negative control: without 128 KiB FlashRAM backing installed,
+        // `require_flash_initialized` still traps loudly.
+        load_rom(vec![0; 0x100]);
+        let missing_backing = std::panic::catch_unwind(|| {
+            require_flash_initialized("osFlashReadId_recomp");
+        });
+        assert!(
+            missing_backing.is_err(),
+            "require_flash_initialized must trap loudly when 128 KiB FlashRAM backing is absent"
+        );
     }
 }

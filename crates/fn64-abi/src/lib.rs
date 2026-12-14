@@ -1098,6 +1098,9 @@ struct HostState {
     /// Stateful FlashRAM command sequencing (write buffer and through-erase
     /// completion) lives beside the one save backing store it controls.
     flash: save::FlashState,
+    /// Rambus RDRAM chip configuration registers (`0x03F0_0000..=0x03FF_FFFF`),
+    /// initialized to the post-IPL3 8 MiB Expansion Pak chip map.
+    rdram_regs: pi::RdramChipRegisterFile,
     /// Host-selected development-hardware profile used by the clean-room
     /// `__checkHardware_*` shims. A retail/default host reports none rather
     /// than pretending an unavailable debug transport exists.
@@ -1231,6 +1234,7 @@ impl Default for HostState {
             leo_disk: None,
             absent_n64dd_accesses: 0,
             flash: save::FlashState::default(),
+            rdram_regs: pi::RdramChipRegisterFile::post_ipl3_8mib(),
             debug_hardware: debug::DebugHardware::default(),
             debug_packets: Vec::new(),
             save_operations: Vec::new(),
@@ -1476,6 +1480,9 @@ fn classify_host_evidence_fields(host: &HostState) {
         // Diagnostic probe counter; cannot change a later ABI result.
         absent_n64dd_accesses: _,
         flash: _,
+        // Hardware RDRAM chip register bank (`0x03F0_0000..=0x03FF_FFFF`),
+        // reset on `load_rom` alongside legacy MMIO space.
+        rdram_regs: _,
         debug_hardware: _,
         // Append-only evidence/diagnostic outputs cannot affect a later ABI
         // result and are tested not to enter the snapshot.

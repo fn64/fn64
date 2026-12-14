@@ -1071,6 +1071,11 @@ fn encode_abi_host_wire(
         identity,
         initialized,
         pending,
+        // DeviceState v21 (schema v35) pins the existing 8,902-byte wire
+        // layout; FlashMode / FlashEraseSetup are bound in live
+        // `fn64_abi::host` simulation digests and await a v36 wire bump.
+        mode: _,
+        erase_setup: _,
     } = snapshot.flash;
     match write_buffer {
         Some(bytes) => {
