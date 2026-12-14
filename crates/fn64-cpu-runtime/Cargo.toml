@@ -32,3 +32,12 @@ fn64-recomp = { path = "../fn64-recomp" }
 fn64-cpu-runtime-codegen = { path = "../fn64-cpu-runtime-codegen" }
 serde_json = "1"
 proptest.workspace = true
+
+# These drive `fallback` / `run_bank`, which exist only with the interpreter.
+[[test]]
+name = "executor_drive"
+required-features = ["dev-interpreter"]
+
+[[test]]
+name = "cop0"
+required-features = ["dev-interpreter"]

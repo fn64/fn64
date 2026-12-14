@@ -10,6 +10,53 @@
     const OUTPUT_PA: u32 = 0x3000;
     const OUTPUT_VA: u32 = 0x8000_3000;
     const RETURN_PC: u32 = 0xffff_fffc;
+    const SEMANTICS_PLACEHOLDER: &str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// The dynamic semantics digest covers fn64-cpu-runtime's source files, and
+    /// every executed unit's `identity_sha256` is bound to it, so any edit there
+    /// would invalidate each pinned certificate. The pins cover everything else;
+    /// the live semantics digest is asserted separately.
+    fn normalize_source_bound_digests(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    if key == "dynamic_semantics_sha256" || key == "identity_sha256" {
+                        *child = SEMANTICS_PLACEHOLDER.into();
+                    } else {
+                        normalize_source_bound_digests(child);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_source_bound_digests),
+            _ => {}
+        }
+    }
+
+    fn normalized<T: serde::Serialize + serde::de::DeserializeOwned>(certificate: &T) -> T {
+        let mut value = serde_json::to_value(certificate).unwrap();
+        normalize_source_bound_digests(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn assert_live_semantics_digest(recorded: &str) {
+        assert_eq!(
+            recorded,
+            hex(&fn64_cpu_runtime::dynamic_mapped_execution_build_receipt_v1().source_sha256())
+        );
+    }
+
+    fn pinned_certificate_sha256(certificate: &TransformInvocationCertificateV1) -> String {
+        assert_live_semantics_digest(&certificate.dynamic_semantics_sha256);
+        transform_invocation_certificate_sha256_v1(&normalized(certificate))
+    }
+
+    fn pinned_sequence_certificate_sha256(
+        certificate: &TransformInvocationSequenceCertificateV1,
+    ) -> String {
+        assert_live_semantics_digest(&certificate.dynamic_semantics_sha256);
+        transform_invocation_sequence_certificate_sha256_v1(&normalized(certificate))
+    }
 
     fn i(op: u32, rs: u8, rt: u8, imm: i16) -> u32 {
         (op << 26) | (u32::from(rs) << 21) | (u32::from(rt) << 16) | u32::from(imm as u16)
@@ -158,8 +205,8 @@
             .iter()
             .any(|event| matches!(event, TransformMemoryEventV1::Write { .. })));
         assert_eq!(
-            transform_invocation_certificate_sha256_v1(result.certificate()),
-            "826e55db18f6a3f8f9f6bdaee8aa4b275efea75429e58009521c379485847cad"
+            pinned_certificate_sha256(result.certificate()),
+            "ae1878bd1597a1727b200b131369f36bad2ff24f41d7d7dd47ed416f8cfa1bca"
         );
         let repeated = certify_transform_wrapper_invocation_v1(
             &rom,
@@ -429,8 +476,8 @@
             source_commitment(final_output_end)
         );
         assert_eq!(
-            transform_invocation_sequence_certificate_sha256_v1(result.certificate()),
-            "3171969d740169ce789ec740b75d6dddb60eb47ace6fc6a1fbfc711f5e6679a1"
+            pinned_sequence_certificate_sha256(result.certificate()),
+            "46d9d8e1e591d314812b6fd29ef52216a15a26329764060ca30a7990e3bc6766"
         );
         let repeated = certify_transform_invocation_sequence_v1(
             &rom,

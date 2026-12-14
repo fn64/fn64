@@ -129,16 +129,6 @@
             "-p",
             "fn64-cpu-runtime",
             "--no-default-features"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "windows-latest",
-                "local"
-              ],
-              "issue": 281
-            }
           ]
         },
         {
@@ -150,16 +140,6 @@
             "--no-default-features",
             "--features",
             "aot-runtime"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "windows-latest",
-                "local"
-              ],
-              "issue": 281
-            }
           ]
         },
         {
@@ -171,16 +151,6 @@
             "--no-default-features",
             "--features",
             "production-aot"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "windows-latest",
-                "local"
-              ],
-              "issue": 281
-            }
           ]
         },
         {
@@ -192,16 +162,6 @@
             "--no-default-features",
             "--features",
             "dynamic-mapped-runtime"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "windows-latest",
-                "local"
-              ],
-              "issue": 281
-            }
           ]
         },
         {
@@ -233,16 +193,6 @@
             "--no-default-features",
             "--features",
             "production-aot,cop1-fast-receipt,diagnostic-targeted-checkpoint"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "windows-latest",
-                "local"
-              ],
-              "issue": 281
-            }
           ]
         },
         {
@@ -488,19 +438,6 @@
             "-p",
             "fn64-discover",
             "--all-features"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 288,
-              "tests": [
-                "transform_invocation::tests::exact_stored_deflate_payload_copy_binds_receipt_and_transcript",
-                "transform_invocation::tests::ordered_sequence_binds_shared_pointer_evolution_and_aggregate_output"
-              ]
-            }
           ]
         }
       ],
@@ -597,17 +534,7 @@
             "--exclude-features",
             "rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner"
           ],
-          "only_shard": 1,
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "windows-latest",
-                "local"
-              ],
-              "issue": 281
-            }
-          ]
+          "only_shard": 1
         },
         {
           "args": [
