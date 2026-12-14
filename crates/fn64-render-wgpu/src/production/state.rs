@@ -1595,8 +1595,14 @@ impl WgpuBackend {
         let raster = pipeline
             .draw_presentation_resident_with_options(fixtures, msaa, texture_pack, append)
             .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
-        if let Some(failure) = raster.first_failure {
-            Self::report_geometry_status(fixtures, failure.status)?;
+        match raster.status {
+            crate::targets::PresentationStatusCheck::Checked(Some(failure)) => {
+                Self::report_geometry_status(fixtures, failure.status)?;
+            }
+            crate::targets::PresentationStatusCheck::Checked(None) => {}
+            crate::targets::PresentationStatusCheck::Unchecked => {
+                unreachable!("draw_presentation_resident_with_options always checks TMEM status");
+            }
         }
         Ok(raster.color)
     }

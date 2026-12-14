@@ -605,6 +605,11 @@ impl TrianglePipelineRenderer {
             compute_hot_color_chain_status_readback: None,
             compute_hot_color_plan_scratch: ComputeHotColorPlanScratch::default(),
             compute_hot_color_resource_generations: 0,
+            compute_hot_color_chain_groups: Vec::new(),
+            compute_hot_color_chain_groups_generation: u64::MAX,
+            readback_pool: None,
+            sync_wait_count: 0,
+            vi_scanout_pass: None,
         }))
     }
 
@@ -623,6 +628,12 @@ impl TrianglePipelineRenderer {
 
     pub(crate) const fn poll_timeout(&self) -> std::time::Duration {
         self.gpu.poll_timeout()
+    }
+
+    /// Total synchronous `device.poll(Wait)` stalls issued by this renderer.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) const fn sync_wait_count(&self) -> u64 {
+        self.sync_wait_count
     }
 
     /// Uncaptured device errors recorded since construction, with the first message.

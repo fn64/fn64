@@ -11,6 +11,7 @@ use super::{
 
 pub(super) const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
 pub(super) fn wait_for_submission_with<F>(
     timeout: Duration,
     poll_fn: F,
@@ -23,6 +24,7 @@ where
         .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))
 }
 
+#[cfg(all(test, feature = "host-gpu-tests"))]
 pub(super) fn wait_for_submission(
     device: &wgpu::Device,
     submission: wgpu::SubmissionIndex,
@@ -34,6 +36,74 @@ pub(super) fn wait_for_submission(
             timeout: Some(budget),
         })
     })
+}
+
+pub(super) struct ReadbackResourcePool {
+    extent: TriangleTargetExtent,
+    status_texture: wgpu::Texture,
+    status_view: wgpu::TextureView,
+    color_readback: wgpu::Buffer,
+    depth_readback: wgpu::Buffer,
+    status_readback: wgpu::Buffer,
+    snapshot: wgpu::Buffer,
+}
+
+impl ReadbackResourcePool {
+    fn new(
+        device: &wgpu::Device,
+        extent: TriangleTargetExtent,
+        padded_bytes_per_row: u32,
+    ) -> Self {
+        let byte_size = u64::from(padded_bytes_per_row) * u64::from(extent.height);
+        let status_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64-triangle-pipeline-tmem-sample-status"),
+            size: wgpu::Extent3d {
+                width: extent.width,
+                height: extent.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: STATUS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let status_view = status_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let color_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-triangle-pipeline-color-readback"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let depth_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-triangle-pipeline-depth-readback"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let status_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-triangle-pipeline-tmem-sample-status-readback"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let snapshot = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-triangle-pipeline-framebuffer-color-snapshot"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            extent,
+            status_texture,
+            status_view,
+            color_readback,
+            depth_readback,
+            status_readback,
+            snapshot,
+        }
+    }
 }
 
 pub(super) enum TriangleReadbackMode {
@@ -55,7 +125,6 @@ pub struct InFlightTriangleDraw<'renderer> {
     color_readback: wgpu::Buffer,
     depth_readback: Option<wgpu::Buffer>,
     status_readback: wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
     callback_receiver: mpsc::Receiver<()>,
 }
 
@@ -90,23 +159,33 @@ impl InFlightTriangleDraw<'_> {
 
     fn read_attachments(self) -> Result<TriangleAttachmentReadback, TrianglePipelineError> {
         let poll_timeout = self.renderer.gpu.poll_timeout();
-        wait_for_submission(&self.renderer.gpu.device, self.submission, poll_timeout)?;
-        self.callback_receiver
-            .recv_timeout(CALLBACK_TIMEOUT)
-            .map_err(|_| TrianglePipelineError::CompletionCallbackNotObserved)?;
+        // Batch all readback buffer maps into one single device.poll(Wait)
+        // instead of four sequential stalls (wait_for_submission + 3 map_and_read).
+        let mut buffers: Vec<(&wgpu::Buffer, u64)> = Vec::with_capacity(3);
+        buffers.push((&self.color_readback, self.color_readback.size()));
+        if let Some(depth_buf) = &self.depth_readback {
+            buffers.push((depth_buf, depth_buf.size()));
+        }
+        buffers.push((&self.status_readback, self.status_readback.size()));
+        self.renderer.sync_wait_count += 1;
+        let mut mapped = match map_and_read_prefixes(&self.renderer.gpu.device, &buffers, poll_timeout)
+        {
+            Ok(mapped) => mapped,
+            Err(err) => {
+                // Drop the readback pool on error so a still-mapped or pending
+                // buffer can never poison a subsequent draw.
+                self.renderer.readback_pool = None;
+                return Err(err);
+            }
+        };
+        if self.callback_receiver.recv_timeout(CALLBACK_TIMEOUT).is_err() {
+            self.renderer.readback_pool = None;
+            return Err(TrianglePipelineError::CompletionCallbackNotObserved);
+        }
 
-        let color_padded =
-            map_and_read(&self.renderer.gpu.device, &self.color_readback, poll_timeout)?;
-        let depth_padded = self
-            .depth_readback
-            .as_ref()
-            .map(|buffer| map_and_read(&self.renderer.gpu.device, buffer, poll_timeout))
-            .transpose()?;
-        let status_padded = map_and_read(
-            &self.renderer.gpu.device,
-            &self.status_readback,
-            poll_timeout,
-        )?;
+        let color_padded = mapped.remove(0);
+        let depth_padded = self.depth_readback.as_ref().map(|_| mapped.remove(0));
+        let status_padded = mapped.remove(0);
 
         if let Some(poisoned) = self.renderer.poisoned() {
             return Err(poisoned);
@@ -218,22 +297,40 @@ pub(super) fn map_and_read_prefixes(
             });
         receivers.push(receiver);
     }
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(poll_timeout),
-        })
-        .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?;
+    if let Err(error) = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(poll_timeout),
+    }) {
+        for &(buffer, _) in buffers {
+            buffer.unmap();
+        }
+        return Err(TrianglePipelineError::Readback(error.to_string()));
+    }
     let mut outputs = Vec::with_capacity(buffers.len());
-    for ((buffer, bytes), receiver) in buffers.iter().zip(receivers) {
-        receiver
-            .recv_timeout(CALLBACK_TIMEOUT)
-            .map_err(|_| TrianglePipelineError::Readback("map callback timeout".into()))?
-            .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?;
+    for (idx, ((buffer, bytes), receiver)) in buffers.iter().zip(receivers).enumerate() {
+        let map_res = match receiver.recv_timeout(CALLBACK_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(TrianglePipelineError::Readback(error.to_string())),
+            Err(_) => Err(TrianglePipelineError::Readback(
+                "map callback timeout".into(),
+            )),
+        };
+        if let Err(err) = map_res {
+            for &(rem, _) in &buffers[idx..] {
+                rem.unmap();
+            }
+            return Err(err);
+        }
         let slice = buffer.slice(..*bytes);
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?;
+        let mapped = match slice.get_mapped_range() {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                for &(rem, _) in &buffers[idx..] {
+                    rem.unmap();
+                }
+                return Err(TrianglePipelineError::Readback(error.to_string()));
+            }
+        };
         outputs.push(mapped.to_vec());
         drop(mapped);
         buffer.unmap();
@@ -290,9 +387,6 @@ impl TrianglePipelineRenderer {
             .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let row_stride_words = padded_bytes_per_row / 4;
-        let color_bytes = u64::from(padded_bytes_per_row) * u64::from(extent.height);
-        let depth_bytes = u64::from(padded_bytes_per_row) * u64::from(extent.height);
-        let snapshot_bytes = color_bytes;
 
         let layout = FixtureLayout::new(&self.gpu.device.limits());
         self.fixture_upload
@@ -327,45 +421,31 @@ impl TrianglePipelineRenderer {
         };
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let status_texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("fn64-triangle-pipeline-tmem-sample-status"),
-            size: wgpu::Extent3d {
-                width: extent.width,
-                height: extent.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: STATUS_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let status_view = status_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let color_readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fn64-triangle-pipeline-color-readback"),
-            size: color_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let depth_readback = matches!(readback, TriangleReadbackMode::Full).then(|| {
-            self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("fn64-triangle-pipeline-depth-readback"),
-                size: depth_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
-        });
-        // `Rgba8Unorm` is 4 bytes/texel, same as color/depth -- reuses the same
-        // padded-row-stride math.
-        let status_bytes = u64::from(padded_bytes_per_row) * u64::from(extent.height);
-        let status_readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fn64-triangle-pipeline-tmem-sample-status-readback"),
-            size: status_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let needs_pool = self
+            .readback_pool
+            .as_ref()
+            .is_none_or(|pool| pool.extent != extent);
+        if needs_pool {
+            self.readback_pool = Some(ReadbackResourcePool::new(
+                &self.gpu.device,
+                extent,
+                padded_bytes_per_row,
+            ));
+        }
+        let pool = self
+            .readback_pool
+            .as_ref()
+            .expect("readback pool was just ensured");
+        let status_texture = pool.status_texture.clone();
+        let status_view = pool.status_view.clone();
+        let color_readback = pool.color_readback.clone();
+        let depth_readback = matches!(readback, TriangleReadbackMode::Full)
+            .then(|| pool.depth_readback.clone());
+        let status_readback = pool.status_readback.clone();
+        let snapshot = fixtures
+            .iter()
+            .any(|draw| draw.blend_params.reads_framebuffer_color)
+            .then(|| pool.snapshot.clone());
 
         let mut encoder = self
             .gpu
@@ -388,17 +468,6 @@ impl TrianglePipelineRenderer {
         // back.
         // Copies and reading passes are encoded in order. Each pass finishes
         // reading the scratch buffer before the following copy may overwrite it.
-        let snapshot = fixtures
-            .iter()
-            .any(|draw| draw.blend_params.reads_framebuffer_color)
-            .then(|| {
-                self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("fn64-triangle-pipeline-framebuffer-color-snapshot"),
-                    size: snapshot_bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            });
         self.encode_pending_span_clear(&mut encoder, &color_view);
         // Kept alive until `encoder.finish()`.
         let _bind_groups = self.encode_fixture_runs(
@@ -489,7 +558,7 @@ impl TrianglePipelineRenderer {
         encoder.on_submitted_work_done(move || {
             let _ = callback_sender.try_send(());
         });
-        let submission = self.gpu.queue.submit([encoder.finish()]);
+        let _submission = self.gpu.queue.submit([encoder.finish()]);
 
         if let Some(span) = &mut self.geometry_span {
             span.draws += fixtures.len();
@@ -501,7 +570,6 @@ impl TrianglePipelineRenderer {
             color_readback,
             depth_readback,
             status_readback,
-            submission,
             callback_receiver,
         })
     }

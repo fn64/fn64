@@ -50,6 +50,11 @@ pub const POST_PRESENT_WGSL: &str = include_str!("shaders/post_present.wgsl");
 pub const POST_CRT_WGSL: &str = include_str!("shaders/post_crt.wgsl");
 pub const POST_HDR_OVERLAY_WGSL: &str = include_str!("shaders/post_hdr_overlay.wgsl");
 
+/// Zero-readback GPU VI scanout compute shader implementing the six VI stages
+/// (decode, dither restore, silhouette AA, divot median, separable U2.10
+/// bilinear/replicate resampling, and gamma/gamma-dither) in exact integer math.
+pub const VI_SCANOUT_WGSL: &str = include_str!("shaders/vi_scanout.wgsl");
+
 /// Exact compute-raster module assembly. Compute-owned resources live in
 /// bind group 1. The compute-only TMEM variant retains the proven sampler
 /// arithmetic while widening group 0 into immutable per-dispatch state

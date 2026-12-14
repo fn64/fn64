@@ -62,7 +62,7 @@ pub(crate) use texrect::{clip_texrect_pixel_bounds, execute_texture_rectangle_ow
 pub use texrect::{RdpScissorRect, TexrectDraw};
 pub(crate) use triangle_pipeline::{
     admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,
-    ResolvedFragmentBlendParams,
+    PresentationStatusCheck, ResolvedFragmentBlendParams,
 };
 pub use triangle_pipeline::{
     ComputeCoverageTriangle, RasterVertex, TriangleDrawOutput, TriangleFixture,

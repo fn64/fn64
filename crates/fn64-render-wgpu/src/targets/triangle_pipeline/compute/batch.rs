@@ -1,5 +1,5 @@
 use super::super::params::validate_triangle_extent;
-use super::super::readback::{map_and_read_prefix, wait_for_submission};
+use super::super::readback::map_and_read_prefixes;
 use super::super::{TrianglePipelineError, TrianglePipelineRenderer, TMEM_SAMPLE_STATUS_OK};
 #[cfg(all(test, feature = "host-gpu-tests"))]
 use super::{ComputeCoverageTriangle, TriangleTargetExtent};
@@ -245,17 +245,24 @@ impl TrianglePipelineRenderer {
             );
         }
         let poll_timeout = self.gpu.poll_timeout();
-        let submission = self.gpu.queue.submit([encoder.finish()]);
-        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
-        let mut outputs = Vec::with_capacity(prepared.len());
+        let _submission = self.gpu.queue.submit([encoder.finish()]);
+        let mut readbacks = Vec::with_capacity(prepared.len() * 2);
         for (index, batch) in prepared.iter().enumerate() {
             let buffers = &self.compute_hot_color_buffers[index];
-            let statuses = map_and_read_prefix(
-                &self.gpu.device,
-                &buffers.status_readback,
-                batch.status_bytes,
-                poll_timeout,
-            )?;
+            readbacks.push((&buffers.status_readback, batch.status_bytes));
+            readbacks.push((&buffers.target_readback, batch.target_bytes));
+        }
+        self.sync_wait_count += 1;
+        let mut mapped = map_and_read_prefixes(&self.gpu.device, &readbacks, poll_timeout)?;
+        let mut outputs = Vec::with_capacity(prepared.len());
+        let mut drained = mapped.drain(..);
+        for (index, batch) in prepared.iter().enumerate() {
+            let statuses = drained
+                .next()
+                .expect("batched status readback accompanies each batch");
+            let mut bytes = drained
+                .next()
+                .expect("batched target readback accompanies each batch");
             if let Some((pixel, status)) = statuses
                 .chunks_exact(4)
                 .map(|word| u32::from_le_bytes(word.try_into().expect("four status bytes")))
@@ -268,12 +275,6 @@ impl TrianglePipelineRenderer {
                     status: status & 0xff,
                 });
             }
-            let mut bytes = map_and_read_prefix(
-                &self.gpu.device,
-                &buffers.target_readback,
-                batch.target_bytes,
-                poll_timeout,
-            )?;
             bytes.truncate(batch.expected_bytes);
             outputs.push(bytes);
         }
