@@ -60,7 +60,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-abi | `FN64_DUMP_AUDIO_TASK` | `crates/fn64-abi/src/task_dispatch/rsp_commit/audio_task.rs` | 5 | runtime | diagnostic | Dumps decoded audio-task structures. |
 | fn64-abi | `FN64_DUMP_AUDIO_TASK_INDEX` | `crates/fn64-abi/src/task_dispatch/rsp_commit/audio_task.rs` | 3 | runtime | diagnostic | Selects which audio task index to dump. |
 | fn64-abi | `FN64_EXECUTOR_SPLIT` | `crates/fn64-abi/src/counter_tree.rs` | 32 | runtime | diagnostic | Enables the coroutine-executor split instrumentation/Cell used by task_dispatch lifecycle timing. |
-| fn64-abi | `FN64_FAST_MUTATION_JOURNAL` | `crates/fn64-abi/src/recompiled/live_program.rs` | 3 | runtime | diagnostic | Enables the fast mutation-journal instrumentation path. |
+| fn64-abi | `FN64_FAST_MUTATION_JOURNAL` | `crates/fn64-abi/src/recompiled/live_program.rs` | 4 | runtime | diagnostic | Controls the fast write-attribution mutation-journal path (on by default in play mode; set to 0/false/off/empty to force continuous snapshot checks). |
 | fn64-abi | `FN64_FRAME_CENSUS` | `crates/fn64-abi/src/frame_census/mod.rs` | 12 | unknown | diagnostic | Top-level frame census gate; see also FN64_PROFILE. |
 | fn64-abi | `FN64_FRAME_CENSUS_POPULATIONS` | `crates/fn64-abi/src/frame_census/mod.rs` | 11 | unknown | diagnostic | Population breakdown for the frame census. |
 | fn64-abi | `FN64_FRAME_CENSUS_SEQUENCE` | `crates/fn64-abi/src/frame_census/mod.rs` | 11 | runtime | diagnostic | Per-sequence detail for the frame census. |
@@ -70,7 +70,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-abi | `FN64_HEAP_RDRAM` | `crates/fn64-abi/src/write_barrier.rs` | 2 | unknown | diagnostic | Write-barrier heap/rdram range diagnostic control. |
 | fn64-abi | `FN64_HEARTBEAT` | `crates/fn64-abi/src/host.rs` | 3 | runtime | diagnostic | Host heartbeat/liveness logging interval. |
 | fn64-abi | `FN64_MIRROR_RECONCILE_CENSUS` | `crates/fn64-abi/src/recompiled/live_program.rs` | 2 | runtime | diagnostic | Census of live-program mirror reconciliation events. |
-| fn64-abi | `FN64_MPROTECT_BARRIER` | `crates/fn64-abi/src/write_barrier.rs` | 5 | unknown | diagnostic | Arms the mprotect write-barrier mechanism (off by default); an internal mechanism toggle, not a player setting. |
+| fn64-abi | `FN64_MPROTECT_BARRIER` | `crates/fn64-abi/src/write_barrier.rs` | 8 | runtime | diagnostic | Controls the mprotect write-barrier mechanism (on by default in play mode; set to 0/false/off/empty to force full memcmp scan). |
 | fn64-abi | `FN64_MPROTECT_BARRIER_STATS` | `crates/fn64-abi/src/frame_census/mod.rs` | 5 | unknown | diagnostic | Enables mprotect-barrier statistics counting. |
 | fn64-abi | `FN64_MPROTECT_BARRIER_SYSCALLS` | `crates/fn64-abi/src/write_barrier.rs` | 1 | unknown | diagnostic | Counts mprotect-barrier syscalls for measurement, guarding against unverified-inference regressions. |
 | fn64-abi | `FN64_MPROTECT_CENSUS` | `crates/fn64-abi/src/recompiled/snapshots.rs` | 2 | runtime | diagnostic | Census of mprotect-barrier snapshot activity. |

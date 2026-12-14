@@ -1353,6 +1353,39 @@ impl Instruction {
         )
     }
 
+    /// Whether this instruction must terminate a dynamically-stepped basic
+    /// block (control transfers with delay slots, `ERET`, exceptions/traps,
+    /// COP0/TLB/cache mutations, or unknown opcodes).
+    pub fn terminates_dynamic_basic_block(&self) -> bool {
+        use Instruction::*;
+        self.has_delay_slot()
+            || matches!(
+                self,
+                Eret | Syscall { .. }
+                    | Break { .. }
+                    | Tge { .. }
+                    | Tgeu { .. }
+                    | Tlt { .. }
+                    | Tltu { .. }
+                    | Teq { .. }
+                    | Tne { .. }
+                    | Tgei { .. }
+                    | Tgeiu { .. }
+                    | Tlti { .. }
+                    | Tltiu { .. }
+                    | Teqi { .. }
+                    | Tnei { .. }
+                    | Mtc0 { .. }
+                    | Dmtc0 { .. }
+                    | Tlbwi
+                    | Tlbwr
+                    | Tlbr
+                    | Tlbp
+                    | Cache { .. }
+                    | Unknown { .. }
+            )
+    }
+
     /// Whether placing this instruction in a branch or jump delay slot is
     /// architecturally UNPREDICTABLE on VR4300: any branch/jump with a delay
     /// slot, plus `ERET` (a control transfer that has no delay slot of its

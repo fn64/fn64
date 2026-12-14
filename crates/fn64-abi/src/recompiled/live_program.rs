@@ -168,35 +168,64 @@ pub(crate) mod clean_handoff {
     }
 }
 
+/// Active executable-mutation journal policy at dispatch boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MutationJournalMode {
+    /// Rely on write attribution + per-generation activation digests without
+    /// re-scanning watched executable memory on every dispatch (default in
+    /// play mode).
+    FastAttribution,
+    /// Run the continuous baseline comparison at every dispatch boundary
+    /// (default in unit tests; explicit opt-in in play mode via
+    /// `FN64_FAST_MUTATION_JOURNAL=0|false|no|off`).
+    ContinuousSnapshot,
+}
+
+impl MutationJournalMode {
+    pub(super) fn resolve(env_value: Option<&str>, default_mode: Self) -> Self {
+        match env_value {
+            None => default_mode,
+            Some(raw) => {
+                if matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ) {
+                    Self::FastAttribution
+                } else {
+                    Self::ContinuousSnapshot
+                }
+            }
+        }
+    }
+}
+
+const fn default_mutation_journal_mode() -> MutationJournalMode {
+    #[cfg(not(test))]
+    {
+        MutationJournalMode::FastAttribution
+    }
+    #[cfg(test)]
+    {
+        MutationJournalMode::ContinuousSnapshot
+    }
+}
+
 /// Whether the continuous executable-memory snapshot runs at every dispatch.
 ///
-/// The snapshot re-reads and re-compares the whole watched region -- 1 MiB on
-/// WM2000 -- at every dispatch boundary, and boundaries are per block
-/// transfer, per host-ABI call and per thread selection. It measured as ~95%
-/// of execution time, which is most of why the certified lane runs 23.5x
-/// slower than realtime.
-///
-/// What it checks is that executable bytes did not change without a writer
-/// declaring the change. That is a property WRITE ATTRIBUTION already
-/// provides: every write path routes through
-/// `record_executable_and_renderer_write` and lands in one of eight fixed
-/// `WriterChannel`s. Measured over WM2000's full route -- 505,140 journal
-/// entries -- ZERO changed ranges lacked a covering declaration.
-///
-/// So the snapshot guards against fn64 failing to attribute its own writes,
-/// not against anything the guest does. That is worth asserting continuously
-/// in gates and CI, and not worth paying for in a lane meant to be played.
-///
-/// Default ON. `FN64_FAST_MUTATION_JOURNAL=1` turns it off, and the
-/// per-generation digest at activation plus write attribution both keep
-/// running either way -- those are what receipts assert.
+/// Defaults to [`MutationJournalMode::FastAttribution`] (continuous snapshot
+/// off) in play mode (`#[cfg(not(test))]`) so write attribution + per-generation
+/// activation digests run without paying whole-region `memcmp` scans at every
+/// dispatch boundary. Set `FN64_FAST_MUTATION_JOURNAL=0` to force continuous
+/// snapshot verification in play mode.
 ///
 /// Latched once: a run must not change verification strength midway.
 fn continuous_snapshot_enabled() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !crate::diag_env::diag_env("FN64_FAST_MUTATION_JOURNAL").is_some_and(|value| value == "1")
+        let raw = crate::diag_env::diag_env("FN64_FAST_MUTATION_JOURNAL");
+        MutationJournalMode::resolve(raw.as_deref(), default_mutation_journal_mode())
+            == MutationJournalMode::ContinuousSnapshot
     })
 }
 
@@ -651,12 +680,21 @@ impl CanonicalExecutableMutationStateV1 {
         // passes `None` for "scan". See
         // `WatchedExecutableBytesV1::matches_storage_within` for why the
         // restricted comparison decides the same predicate.
-        crate::write_barrier::guard::with_dirty_spans(|spans| match spans {
-            Some(spans) => self
-                .watched
-                .iter()
-                .all(|range| range.matches_storage_within(view, spans)),
-            None => self.watched.iter().all(|range| range.matches_storage(view)),
+        use crate::write_barrier::{DirtyCheckOutcome, WriteTracker};
+        crate::write_barrier::active_write_tracker().with_dirty_spans(|outcome| match outcome {
+            DirtyCheckOutcome::DirtySpans(spans) => {
+                let mut raw = [(0u32, 0u32); crate::write_barrier::MAX_DIRTY_PAGES];
+                let len = spans.len();
+                for (dst, span) in raw[..len].iter_mut().zip(spans.iter()) {
+                    *dst = span.as_tuple();
+                }
+                self.watched
+                    .iter()
+                    .all(|range| range.matches_storage_within(view, &raw[..len]))
+            }
+            DirtyCheckOutcome::FullScanRequired => {
+                self.watched.iter().all(|range| range.matches_storage(view))
+            }
         })
     }
 
@@ -746,17 +784,23 @@ impl CanonicalExecutableMutationStateV1 {
         // the full scan names over the region, which
         // `barrier_restricted_changed_ranges_match_the_full_scan` asserts over
         // randomized contents.
-        crate::write_barrier::guard::with_dirty_spans(|spans| {
+        use crate::write_barrier::{DirtyCheckOutcome, WriteTracker};
+        crate::write_barrier::active_write_tracker().with_dirty_spans(|outcome| {
             let mut changed = Vec::new();
-            match spans {
-                Some(spans) => {
+            match outcome {
+                DirtyCheckOutcome::DirtySpans(spans) => {
+                    let mut raw = [(0u32, 0u32); crate::write_barrier::MAX_DIRTY_PAGES];
+                    let len = spans.len();
+                    for (dst, span) in raw[..len].iter_mut().zip(spans.iter()) {
+                        *dst = span.as_tuple();
+                    }
                     for range in &self.watched {
-                        if !range.changed_ranges_within(view, spans, &mut changed) {
+                        if !range.changed_ranges_within(view, &raw[..len], &mut changed) {
                             return None;
                         }
                     }
                 }
-                None => {
+                DirtyCheckOutcome::FullScanRequired => {
                     for range in &self.watched {
                         if !range.changed_ranges_into(view, &mut changed) {
                             return None;
@@ -1568,7 +1612,7 @@ impl CanonicalLiveBlockProgramV1 {
         }
     }
 
-    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[cfg(all(test, feature = "dynamic-mapped-runtime"))]
     pub(super) fn record_dynamic_execution_fast(
         &self,
         attempted_entry: ExecutionKey,
@@ -1576,6 +1620,25 @@ impl CanonicalLiveBlockProgramV1 {
     ) {
         self.record_dynamic_execution_slot(
             run.unit_id as usize,
+            attempted_entry,
+            run.identity,
+            run.entry,
+            run.instruction_slice(),
+            run.run,
+        );
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn record_dynamic_block_execution_fast(
+        &self,
+        attempted_entry: ExecutionKey,
+        run: &fn64_cpu_runtime::DynamicMappedBlockRunV1,
+    ) {
+        let Some(unit_index) = run.unit_index else {
+            return;
+        };
+        self.record_dynamic_execution_slot(
+            unit_index.as_usize(),
             attempted_entry,
             run.identity,
             run.entry,
@@ -3394,4 +3457,33 @@ pub(super) fn resident_backing_intersects_catalog(
     physical_end: u32,
 ) -> bool {
     catalog.any_active_digested_image_intersects(physical_start, physical_end)
+}
+
+#[cfg(test)]
+mod mutation_journal_mode_tests {
+    use super::MutationJournalMode;
+
+    #[test]
+    fn mutation_journal_mode_resolve_honors_defaults_and_overrides() {
+        assert_eq!(
+            MutationJournalMode::resolve(None, MutationJournalMode::FastAttribution),
+            MutationJournalMode::FastAttribution
+        );
+        for off in ["", "0", "false", "FALSE", "no", "off", "  "] {
+            assert_eq!(
+                MutationJournalMode::resolve(Some(off), MutationJournalMode::FastAttribution),
+                MutationJournalMode::ContinuousSnapshot
+            );
+        }
+        for on in ["1", "true", "TRUE", "Yes", "on", " 1 "] {
+            assert_eq!(
+                MutationJournalMode::resolve(Some(on), MutationJournalMode::ContinuousSnapshot),
+                MutationJournalMode::FastAttribution
+            );
+        }
+        assert_eq!(
+            MutationJournalMode::resolve(None, MutationJournalMode::ContinuousSnapshot),
+            MutationJournalMode::ContinuousSnapshot
+        );
+    }
 }

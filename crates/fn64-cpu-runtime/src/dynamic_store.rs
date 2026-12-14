@@ -1,0 +1,335 @@
+//! Strongly-typed `DynamicUnitStore` seam and flat-slab basic-block storage
+//! (`SlabDynamicUnitStore`) for dynamic mapped execution.
+//!
+//! All boundary parameters use semantic newtypes (`GuestVAddr`,
+//! `PhysicalWordAddr`, `BlockKey64`, `UnitIndex`, `AdmissionDisposition`) so
+//! virtual addresses, physical word addresses, hash domains, and slab indices
+//! cannot be accidentally swapped.
+
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+
+use crate::decoder::Instruction;
+use crate::execution::{BankId, GuestPc};
+use crate::fetch::DynamicMappedUnitIdentityV1;
+
+/// Maximum instructions packed into one dynamically-stepped basic block.
+pub const MAX_DYNAMIC_BLOCK_INSTRUCTIONS: usize = 64;
+
+/// Direct-mapped L1 slot count for physical-address dynamic block lookup.
+pub(crate) const DYNAMIC_BLOCK_L1_SLOTS: usize = 16_384;
+
+/// Strongly-typed 32-bit guest virtual address at the dynamic-stepping seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GuestVAddr(u32);
+
+impl GuestVAddr {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn from_guest_pc(pc: GuestPc) -> Self {
+        Self(pc.get())
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub const fn to_guest_pc(self) -> GuestPc {
+        GuestPc::new(self.0)
+    }
+
+    pub const fn wrapping_add_bytes(self, bytes: u32) -> Self {
+        Self(self.0.wrapping_add(bytes))
+    }
+
+    pub const fn page_offset(self) -> u32 {
+        self.0 & 0x0fff
+    }
+}
+
+/// Strongly-typed word-aligned physical address of a fetched MIPS instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysicalWordAddr(u32);
+
+impl PhysicalWordAddr {
+    pub const fn try_new(raw: u32) -> Option<Self> {
+        if raw & 3 == 0 {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) const fn l1_slot(self) -> usize {
+        ((self.0 >> 2) as usize) & (DYNAMIC_BLOCK_L1_SLOTS - 1)
+    }
+}
+
+/// Fast deterministic non-cryptographic 64-bit hash key identifying one exact
+/// `(semantics_identity, [(pa, word), ...])` dynamic unit or basic block.
+///
+/// Replaces per-miss `Sha256` on the dynamic execution hot path while
+/// preserving full 100% live-word verification on every cache hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockKey64(u64);
+
+impl BlockKey64 {
+    const DOMAIN_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    /// Computes a deterministic 64-bit block key from the linked semantics
+    /// identity and the sequence of `(PhysicalWordAddr, word)` instructions.
+    pub fn from_words(semantics_identity: &[u8; 32], words: &[(PhysicalWordAddr, u32)]) -> Self {
+        let mut h = Self::DOMAIN_SEED ^ (words.len() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        for chunk in semantics_identity.chunks_exact(8) {
+            let lane = u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = mix64(h ^ lane);
+        }
+        for &(pa, word) in words {
+            let pair = (u64::from(pa.get()) << 32) | u64::from(word);
+            h = mix64(h ^ pair);
+        }
+        Self(mix64(h))
+    }
+
+    /// Expands this 64-bit key into a deterministic 256-bit
+    /// [`DynamicMappedUnitIdentityV1`] using four independent splitmix64 lanes.
+    pub fn into_unit_identity(self) -> DynamicMappedUnitIdentityV1 {
+        let l0 = mix64(self.0 ^ 0x243f_6a88_85a3_08d3);
+        let l1 = mix64(self.0.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ 0x1319_8a2e_0370_7344);
+        let l2 = mix64(self.0.wrapping_add(0x3c6e_f372_fe94_f82a) ^ 0xa409_3822_299f_31d0);
+        let l3 = mix64(self.0.wrapping_add(0xda46_6d2c_7d3f_743f) ^ 0x082e_fa98_ec4e_6c89);
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&l0.to_be_bytes());
+        out[8..16].copy_from_slice(&l1.to_be_bytes());
+        out[16..24].copy_from_slice(&l2.to_be_bytes());
+        out[24..32].copy_from_slice(&l3.to_be_bytes());
+        DynamicMappedUnitIdentityV1(out)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Strongly-typed dense slab index into a [`DynamicUnitStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnitIndex(u32);
+
+impl UnitIndex {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Whether a dynamic unit/block lookup admitted a brand-new slab entry,
+/// reused an existing one, or checkpointed before admission (e.g. a 1-instruction
+/// budget encountering an unmapped delay slot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionDisposition {
+    NewlyAdmitted,
+    Reused,
+    UnadmittedCheckpoint,
+}
+
+impl AdmissionDisposition {
+    pub const fn is_newly_admitted(self) -> bool {
+        matches!(self, Self::NewlyAdmitted)
+    }
+}
+
+/// Whether a decoded basic block terminates with a 2-instruction control
+/// transfer + delay-slot pair or straight-line instructions only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockTerminatorKind {
+    StraightOnly,
+    BranchWithDelaySlot,
+}
+
+/// One pre-decoded instruction stored contiguously inside [`SlabDynamicUnitStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedDynamicInstr {
+    pub pa: PhysicalWordAddr,
+    pub word: u32,
+    pub instr: Instruction,
+}
+
+/// Zero-copy view of one admitted basic block in a [`DynamicUnitStore`].
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicBasicBlockRef<'a> {
+    pub index: UnitIndex,
+    pub key: BlockKey64,
+    pub bank: BankId,
+    pub identity: DynamicMappedUnitIdentityV1,
+    pub instrs: &'a [DecodedDynamicInstr],
+    pub terminator: BlockTerminatorKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SlabBlockHeader {
+    key: BlockKey64,
+    bank: BankId,
+    identity: DynamicMappedUnitIdentityV1,
+    slab_offset: u32,
+    len: u8,
+    terminator: BlockTerminatorKind,
+}
+
+/// Strongly-typed storage seam for decoded dynamic basic blocks.
+pub trait DynamicUnitStore {
+    /// Direct-mapped L1 probe by entry physical word address.
+    fn lookup_l1(&self, pa0: PhysicalWordAddr) -> Option<UnitIndex>;
+
+    /// Updates the L1 cache slot for `pa0` to point to `index`.
+    fn promote_l1(&mut self, pa0: PhysicalWordAddr, index: UnitIndex);
+
+    /// L2 probe by exact 64-bit block key.
+    fn lookup_by_key(&self, key: BlockKey64) -> Option<UnitIndex>;
+
+    /// Zero-copy fetch of the decoded block at `index`.
+    fn get(&self, index: UnitIndex) -> Option<DynamicBasicBlockRef<'_>>;
+
+    /// Inserts one new decoded basic block into flat slab storage.
+    fn insert(
+        &mut self,
+        key: BlockKey64,
+        bank: BankId,
+        identity: DynamicMappedUnitIdentityV1,
+        instrs: &[DecodedDynamicInstr],
+        terminator: BlockTerminatorKind,
+    ) -> Option<UnitIndex>;
+
+    /// Number of stored basic blocks.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Maximum stored basic block capacity.
+    fn capacity(&self) -> usize;
+}
+
+/// Flat-slab [`DynamicUnitStore`] storing all decoded instructions in one
+/// contiguous `Vec<DecodedDynamicInstr>` with a direct-mapped L1 index and
+/// `BlockKey64` L2 map.
+pub struct SlabDynamicUnitStore {
+    instr_slab: Vec<DecodedDynamicInstr>,
+    headers: Vec<SlabBlockHeader>,
+    l1_by_pa0: Box<[Option<UnitIndex>; DYNAMIC_BLOCK_L1_SLOTS]>,
+    l2_by_key: HashMap<BlockKey64, UnitIndex>,
+    capacity: NonZeroUsize,
+}
+
+impl SlabDynamicUnitStore {
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            instr_slab: Vec::new(),
+            headers: Vec::new(),
+            l1_by_pa0: vec![None; DYNAMIC_BLOCK_L1_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("dynamic block L1 slot table length"),
+            l2_by_key: HashMap::new(),
+            capacity,
+        }
+    }
+
+    /// Total pre-decoded instructions stored across all basic blocks in the slab.
+    pub fn slab_instruction_len(&self) -> usize {
+        self.instr_slab.len()
+    }
+}
+
+impl DynamicUnitStore for SlabDynamicUnitStore {
+    #[inline]
+    fn lookup_l1(&self, pa0: PhysicalWordAddr) -> Option<UnitIndex> {
+        self.l1_by_pa0[pa0.l1_slot()]
+    }
+
+    #[inline]
+    fn promote_l1(&mut self, pa0: PhysicalWordAddr, index: UnitIndex) {
+        self.l1_by_pa0[pa0.l1_slot()] = Some(index);
+    }
+
+    #[inline]
+    fn lookup_by_key(&self, key: BlockKey64) -> Option<UnitIndex> {
+        self.l2_by_key.get(&key).copied()
+    }
+
+    #[inline]
+    fn get(&self, index: UnitIndex) -> Option<DynamicBasicBlockRef<'_>> {
+        let header = *self.headers.get(index.as_usize())?;
+        let start = header.slab_offset as usize;
+        let end = start + header.len as usize;
+        Some(DynamicBasicBlockRef {
+            index,
+            key: header.key,
+            bank: header.bank,
+            identity: header.identity,
+            instrs: &self.instr_slab[start..end],
+            terminator: header.terminator,
+        })
+    }
+
+    fn insert(
+        &mut self,
+        key: BlockKey64,
+        bank: BankId,
+        identity: DynamicMappedUnitIdentityV1,
+        instrs: &[DecodedDynamicInstr],
+        terminator: BlockTerminatorKind,
+    ) -> Option<UnitIndex> {
+        if instrs.is_empty() || instrs.len() > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+            return None;
+        }
+        if self.headers.len() >= self.capacity.get() {
+            return None;
+        }
+        let slab_offset = u32::try_from(self.instr_slab.len()).ok()?;
+        let index = UnitIndex::new(u32::try_from(self.headers.len()).ok()?);
+        self.instr_slab.extend_from_slice(instrs);
+        self.headers.push(SlabBlockHeader {
+            key,
+            bank,
+            identity,
+            slab_offset,
+            len: instrs.len() as u8,
+            terminator,
+        });
+        self.l2_by_key.insert(key, index);
+        self.l1_by_pa0[instrs[0].pa.l1_slot()] = Some(index);
+        Some(index)
+    }
+
+    fn len(&self) -> usize {
+        self.headers.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity.get()
+    }
+}

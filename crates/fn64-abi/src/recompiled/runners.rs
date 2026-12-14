@@ -728,9 +728,19 @@ pub(super) fn dispatch_unified_catalog_slice(
                     let catalog = dynamic.as_mut().expect(
                         "unified dynamic target exists without an installed dynamic catalog",
                     );
-                    catalog.activate_and_run_fast(attempted, turn_budget, ctx, mem, |bank| {
-                        live.reserves_bank(bank)
-                    })
+                    catalog.activate_and_run_basic_block_fast(
+                        attempted,
+                        turn_budget,
+                        ctx,
+                        mem,
+                        |va| {
+                            !matches!(
+                                live.resolve_transfer(source_bank, va.to_guest_pc()),
+                                Err(fault) if dynamic_fallback_eligible(fault)
+                            )
+                        },
+                        |bank| live.reserves_bank(bank),
+                    )
                 };
                 match result {
                     Ok(dynamic) => {
@@ -765,7 +775,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                                 .to_string(),
                             ));
                         }
-                        live.record_dynamic_execution_fast(attempted, &dynamic);
+                        live.record_dynamic_block_execution_fast(attempted, &dynamic);
                         if dynamic.run.instructions > 0
                             && live.dynamic_withheld_static_key.get() == Some(attempted)
                         {
