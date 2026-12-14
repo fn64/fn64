@@ -45,11 +45,16 @@ def load(path: Path = DATA) -> dict:
     return json.loads(path.read_text())
 
 
-def entry_filter(entry: dict) -> str | None:
+def entry_tests(entry: dict) -> list[str] | None:
+    """Exact test names a tracked entry covers, or None for a whole-command entry."""
     if "tests_file" in entry:
-        names = [n for n in (ROOT / entry["tests_file"]).read_text().split() if n]
-        return " | ".join(f"test(={n})" for n in names)
-    return entry.get("filter")
+        return [n for n in (ROOT / entry["tests_file"]).read_text().split() if n]
+    return entry.get("tests")
+
+
+def entry_filter(entry: dict) -> str | None:
+    names = entry_tests(entry)
+    return " | ".join(f"test(={n})" for n in names) if names else None
 
 
 def tracked_for(command: dict, os_name: str) -> list[dict]:
@@ -70,7 +75,7 @@ def effective_shards(lane: dict, os_name: str, tracked: bool) -> int:
     if not tracked:
         return lane_shards(lane)
     heavy = any(
-        "filter" not in t
+        entry_tests(t) is None or "tests_file" in t
         for c in lane["commands"]
         for t in tracked_for(c, os_name)
     )
@@ -98,9 +103,9 @@ def plan_command(command: dict, os_name: str, tracked: bool, shard: str) -> list
     args = list(command["args"])
     runs: list[list[str]] = []
     index, count = shard.split("/")
-    if "only_shard" in command and int(index) != command["only_shard"]:
+    if "only_shard" in command and int(count) > 1 and int(index) != command["only_shard"]:
         return []
-    whole = [t for t in entries if "filter" not in t and "tests_file" not in t]
+    whole = [t for t in entries if entry_tests(t) is None]
     filters = [f for f in (entry_filter(t) for t in entries) if f]
     if tracked:
         if whole:
@@ -136,16 +141,23 @@ def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool
                 text=True, errors="replace",
             )
             assert proc.stdout is not None
-            for line in proc.stdout:
-                print(line, end="", flush=True)
-                m = SUMMARY_RE.match(line)
-                if m:
-                    summary = m.group(1).strip()
-            watchdog = threading.Timer(COMMAND_TIMEOUT_S, lambda: (print(
-                f"::error::TIMEOUT after {COMMAND_TIMEOUT_S}s: {' '.join(cmd)}", flush=True), proc.kill()))
+            watchdog = threading.Timer(
+                COMMAND_TIMEOUT_S,
+                lambda: (
+                    print(f"::error::TIMEOUT after {COMMAND_TIMEOUT_S}s: {' '.join(cmd[:6])} ...", flush=True),
+                    proc.kill(),
+                ),
+            )
             watchdog.start()
-            code = proc.wait()
-            watchdog.cancel()
+            try:
+                for line in proc.stdout:
+                    print(line, end="", flush=True)
+                    m = SUMMARY_RE.match(line)
+                    if m:
+                        summary = m.group(1).strip()
+                code = proc.wait()
+            finally:
+                watchdog.cancel()
             print("::endgroup::", flush=True)
             results.append((" ".join(cmd[1:]), code, time.monotonic() - start, summary))
     rows = ["| result | seconds | command | nextest summary |", "|---|---|---|---|"]
@@ -245,8 +257,14 @@ def lint(data: dict, metadata: dict) -> list[str]:
             for t in command.get("tracked", []):
                 if not isinstance(t.get("issue"), int):
                     problems.append(f"{lane['name']}: tracked entry without an issue number: {t}")
+                if "filter" in t:
+                    problems.append(f"{lane['name']}: tracked entry for #{t.get('issue')} uses a free-form filter; list exact `tests`")
+                if "tests" in t and "tests_file" in t:
+                    problems.append(f"{lane['name']}: tracked entry for #{t.get('issue')} has both tests and tests_file")
                 if "tests_file" in t and not (ROOT / t["tests_file"]).is_file():
                     problems.append(f"{lane['name']}: tracked tests_file {t['tests_file']} is missing")
+                elif ("tests" in t or "tests_file" in t) and not entry_tests(t):
+                    problems.append(f"{lane['name']}: tracked entry for #{t.get('issue')} lists no tests (would silently track nothing)")
                 for o in t["os"] if isinstance(t["os"], list) else [t["os"]]:
                     if o not in data["oses"] + ["local"]:
                         problems.append(f"{lane['name']}: tracked entry for unknown os {o}")
@@ -281,6 +299,13 @@ def lint(data: dict, metadata: dict) -> list[str]:
             for p, on in enabled.items():
                 tested_features |= {(p, f) for f in feature_closure(members[p], on)}
 
+    for lane in data["lanes"]:
+        for command in lane["commands"]:
+            for os_name in data["oses"]:
+                for tracked in (False, True):
+                    for argv in plan_command(command, os_name, tracked, "1/1"):
+                        if sum(len(a) + 1 for a in ["cargo", *argv]) > 28000:
+                            problems.append(f"{lane['name']}: command line exceeds 28000 chars on {os_name} (Windows limit is 32767); move tests into a smaller tracked group")
     excluded = {(e["package"], f): e for e in data["excluded"] for f in e["features"]}
     for e in data["excluded"]:
         if not e.get("reason"):
@@ -322,7 +347,7 @@ def self_test() -> int:
                     {
                         "args": ["nextest", "run", "-p", "q"],
                         "tracked": [
-                            {"os": "b", "issue": 1, "filter": "test(t1)"},
+                            {"os": "b", "issue": 1, "tests": ["t1"]},
                         ],
                     },
                     {
@@ -346,9 +371,9 @@ def self_test() -> int:
     ]
     assert plan_command(cmds[0], "b", True, "1/1") == []
     required_q = plan_command(cmds[1], "b", False, "1/1")
-    assert required_q == [["nextest", "run", "--profile", "ci", "-p", "q", "-E", "not ((test(t1)))"]], required_q
+    assert required_q == [["nextest", "run", "--profile", "ci", "-p", "q", "-E", "not ((test(=t1)))"]], required_q
     tracked_q = plan_command(cmds[1], "b", True, "1/1")
-    assert tracked_q == [["nextest", "run", "--profile", "ci", "-p", "q", "-E", "(test(t1))"]], tracked_q
+    assert tracked_q == [["nextest", "run", "--profile", "ci", "-p", "q", "-E", "(test(=t1))"]], tracked_q
     assert plan_command(cmds[1], "a", False, "1/1")[0][-1] == "q"
     assert plan_command(cmds[2], "b", False, "1/1") == []
     assert plan_command(cmds[2], "b", True, "1/1") == [["nextest", "run", "--profile", "ci", "-p", "r"]]

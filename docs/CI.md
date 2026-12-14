@@ -38,8 +38,9 @@ The nextest `ci` profile has no retries. A hung test is killed after five minute
 A failing configuration goes in the command's `tracked` list with a GitHub issue number
 (the lint rejects an entry without one). The required job then runs everything else, and the
 `known-failing (tracked)` job runs exactly the tracked part and stays red until the bug is fixed.
-An entry with a `filter` tracks a few tests; one with a `tests_file` tracks a list; one with neither
-tracks the whole command on that OS. `os: "local"` also drops the part from `local-gate.sh` when the
+An entry with `tests` (exact names) tracks a few tests; one with a `tests_file` tracks a long list;
+one with neither tracks the whole command on that OS. Free-form filters are rejected by the lint,
+because a substring could move a new, unrelated failing test out of the required job. `os: "local"` also drops the part from `local-gate.sh` when the
 bug reproduces on macOS, so a known bug cannot block every landing. Fix the bug, delete the entry.
 
 Do not add `#[ignore]`, `continue-on-error`, or a test filter to make a lane pass. Open an issue
@@ -60,7 +61,7 @@ labelled `cross-platform` plus `linux` or `windows`, then add the tracked entry.
 
 | Class | Count | Where | Disposition |
 |---|---:|---|---|
-| Private ROM or capture input | 21 | `fn64-discover` tests (12) and `gate_d1_oot_overlays`, `fn64-discover-core` (4), `fn64-cpu-runtime` `corpus_decode_sweep`, `lane_authority`, `fn64-audio` (2), `fn64-recomp` `load.rs` | keep ignored; they need files that cannot be in git |
+| Private ROM or capture input | 21 | `fn64-discover` (12, including `gate_d1_oot_overlays`), `fn64-discover-core` (4), `fn64-cpu-runtime` `corpus_decode_sweep`, `lane_authority`, `fn64-audio` (2), `fn64-recomp` `load.rs` | keep ignored; they need files that cannot be in git |
 | Subprocess entry, run by a parent test | 14 | `fn64-abi` dispatch, thread, `pi/tests.rs` (10), `fn64-relay-local`, `fn64-shell` flight recorder (1) and `main.rs` (2, driven by `scripts/test-cold-shell-link.py`) | keep; the parent test is the gate |
 | Benchmark or timing kill gate | 18 | `fn64-render-wgpu` (13), `fn64-cpu-runtime` `fetch.rs` and two `fpu.rs` speed gates, `fn64-audio` interpreter, `fn64-shell` framebuffer | keep ignored: timing on a shared runner is noise, and they are not correctness checks |
 | Slow exact differential | 2 | `fn64-cpu-runtime` `fpu.rs`, three-million-pair float and double | nightly `ignored-slow`, release mode |
@@ -86,7 +87,7 @@ gated. Linux and Windows columns say what the other platforms need.
 | `fn64-abi` `lifecycle.rs`, `fn64-shell` `emulation_session.rs`, `fn64-render-wgpu` `band_pool.rs`: QoS class | bound (scheduler) | `sched`/nice or nothing | `SetThreadPriority`/MMCSS; nothing today is a valid no-op |
 | `fn64-abi` `tests/session_teardown.rs`, `fn64-shell` `library.rs`: thread census, virtual size | gated test helper | `/proc/self/status` | `GetProcessMemoryInfo`, Toolhelp (issue 283) |
 | `fn64-abi` `tests/c_smoke.rs` link-line fallback | gated test helper | present | MSVC library list |
-| `fn64-abi` `examples/raw_worker_state.rs` | bound dev tool (Mach thread info) | none | none |
+| `crates/fn64-abi/examples/raw_worker_state.rs` | bound dev tool (Mach thread info) | none | none |
 | `fn64-shell` `app_identity.rs` Dock icon (objc2) | bound (AppKit) | none: winit window icon | none: winit window icon |
 | `fn64-shell` `present.rs`, `present/acquisition.rs` worker presentation | bound to Metal's non-blocking acquire | Vulkan: acquire off the main thread | DX12: same |
 | `fn64-shell` `game/window.rs` `initially_occluded` | bound (NSView) | Wayland/X11 visibility | `IsIconic`/DWM cloaking |
