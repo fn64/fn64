@@ -1,0 +1,128 @@
+# CI: what runs where
+
+fn64 is not a macOS program. Only Metal, CoreAudio and AppKit code is macOS-bound, and
+`ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux and Windows.
+fn64 lands from local branches (`scripts/land.sh`); GitHub CI is the post-push signal on `main`
+and the only Linux and Windows coverage. Read it with `scripts/ci-main-status.sh`.
+
+## Workflows
+
+| Workflow | Runs on | What it proves |
+|---|---|---|
+| `ci.yml` `cargo nextest (workspace)` | Linux | default features, whole workspace |
+| `ci.yml` `clippy`, `doc-drift lint` | Linux | lints; `doc-drift lint` also runs the lane coverage lint below |
+| `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio | macOS-bound code only (see the macOS audit) |
+| `portable-tests.yml` | Linux and Windows | every portable crate x feature configuration, built and tested |
+| `portable-nightly.yml` | Linux and Windows | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
+| `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family |
+
+## Lanes are data
+
+`.github/ci/feature-lanes.json` lists every lane, the cargo command lines in it, and the operating
+systems it runs on. `scripts/ci-feature-lanes.py` runs a lane, emits the workflow matrix, and lints
+coverage: every workspace crate must be in a test command, and every non-default feature must be
+tested or listed under `excluded` with a reason. Adding a feature to a crate without a lane fails
+`doc-drift lint`. `scripts/local-gate.sh` runs the same lanes on the local host (`local --fast` is
+the cheap subset: the feature-configuration lanes).
+
+Lanes: `render-wgpu` (4 shards, `host-gpu-tests` under Lavapipe on Linux and WARP on Windows),
+`render-rest`, `rt64-characterization`, `cpu-runtime` (every feature configuration), `abi`,
+`harness`, `discover`, `shell-ui`, `build` (`cargo build --workspace --all-targets`) and
+`feature-build` (`cargo hack check --each-feature --all-targets`).
+
+The nextest `ci` profile has no retries. A hung test is killed after five minutes
+(`slow-timeout`) and the runner kills a command after 25 minutes, so a hang fails with its log.
+
+### Known failures are tracked, not hidden
+
+A failing configuration goes in the command's `tracked` list with a GitHub issue number
+(the lint rejects an entry without one). The required job then runs everything else, and the
+`known-failing (tracked)` job runs exactly the tracked part and stays red until the bug is fixed.
+An entry with a `filter` tracks a few tests; one with a `tests_file` tracks a list; one with neither
+tracks the whole command on that OS. `os: "local"` also drops the part from `local-gate.sh` when the
+bug reproduces on macOS, so a known bug cannot block every landing. Fix the bug, delete the entry.
+
+Do not add `#[ignore]`, `continue-on-error`, or a test filter to make a lane pass. Open an issue
+labelled `cross-platform` plus `linux` or `windows`, then add the tracked entry.
+
+## Not covered, and why
+
+* `rt64` and the `*-evidence` features of `fn64-render-rt64`, `fn64-certification`, `fn64-shell`,
+  and the `parity-runner` / `rt64-deferred-history-runner` features of `fn64-render-conformance`:
+  they link a C++ RT64 build from a sibling checkout. `rt64-oracle.yml` builds and runs them on
+  Linux. Nothing builds them on Windows.
+* `crates/fn64-shell/rs`: a separate workspace whose `recompiled` path dependency is generated game
+  output. `doc-drift lint` checks its manifest only (`scripts/lint-rs-lane-manifest.py`).
+* `fn64-cpu-runtime --all-features` is rejected by design (`production-aot` and `dev-interpreter`
+  are mutually exclusive), so no lane uses it.
+
+## `#[ignore]` audit (63 attributes in `crates/`)
+
+| Class | Count | Where | Disposition |
+|---|---:|---|---|
+| Private ROM or capture input | 21 | `fn64-discover` tests (12) and `gate_d1_oot_overlays`, `fn64-discover-core` (4), `fn64-cpu-runtime` `corpus_decode_sweep`, `lane_authority`, `fn64-audio` (2), `fn64-recomp` `load.rs` | keep ignored; they need files that cannot be in git |
+| Subprocess entry, run by a parent test | 14 | `fn64-abi` dispatch, thread, `pi/tests.rs` (10), `fn64-relay-local`, `fn64-shell` flight recorder (1) and `main.rs` (2, driven by `scripts/test-cold-shell-link.py`) | keep; the parent test is the gate |
+| Benchmark or timing kill gate | 18 | `fn64-render-wgpu` (13), `fn64-cpu-runtime` `fetch.rs` and two `fpu.rs` speed gates, `fn64-audio` interpreter, `fn64-shell` framebuffer | keep ignored: timing on a shared runner is noise, and they are not correctness checks |
+| Slow exact differential | 2 | `fn64-cpu-runtime` `fpu.rs`, three-million-pair float and double | nightly `ignored-slow`, release mode |
+| Needs a host graphics adapter | 5 | `fn64-shell` `zoom_fill.rs` (4 plus the manual `fxaa_export_samples`) | nightly `ignored-gpu` runs the four; if they pass under Lavapipe and WARP the `#[ignore]` is stale |
+| Manual digest printers | 2 | `fn64-render-wgpu` `shader_manifest.rs` | keep; they are freeze helpers |
+| Placeholder that always panics | 1 | `fn64-render-rt64` `private_release_runner.rs`, "no reviewed exact fingerprint for this target" | stale on purpose: it records the missing golden; the owner decides whether it should be a compile-time gate instead |
+
+(a) private input: 21. (b) slow: the 2 differentials plus the GPU group above, moved to nightly.
+(c) stale or broken: none found, except the always-panicking placeholder and the possibly stale
+`zoom_fill` ignores, which the nightly run decides. No crate logic was touched.
+
+## macOS-specific audit
+
+Every `cfg(target_os = "macos")` site, and macOS-only dependency, in `crates/`.
+"Bound" means it cannot exist without the platform; "gated" means portable code that happens to be
+gated. Linux and Windows columns say what the other platforms need.
+
+| Site | Verdict | Linux needs | Windows needs |
+|---|---|---|---|
+| `fn64-abi` `write_barrier.rs` (no cfg, Darwin constants) | gated by accident: Darwin ABI assumed everywhere (issue 282) | `MAP_ANONYMOUS`, Linux `sigaction` | `VirtualAlloc`/`VirtualProtect` and a vectored exception handler |
+| `fn64-abi` `profile.rs` ctor section | bound to object format | `.init_array` (already) | `.CRT$XCU` |
+| `fn64-abi` `slow_batch_probe.rs` raw clock and thread id | gated diagnostic | `clock_gettime(CLOCK_MONOTONIC_RAW)`, `gettid` | `QueryPerformanceCounter`, `GetCurrentThreadId` |
+| `fn64-abi` `lifecycle.rs`, `fn64-shell` `emulation_session.rs`, `fn64-render-wgpu` `band_pool.rs`: QoS class | bound (scheduler) | `sched`/nice or nothing | `SetThreadPriority`/MMCSS; nothing today is a valid no-op |
+| `fn64-abi` `tests/session_teardown.rs`, `fn64-shell` `library.rs`: thread census, virtual size | gated test helper | `/proc/self/status` | `GetProcessMemoryInfo`, Toolhelp (issue 283) |
+| `fn64-abi` `tests/c_smoke.rs` link-line fallback | gated test helper | present | MSVC library list |
+| `fn64-abi` `examples/raw_worker_state.rs` | bound dev tool (Mach thread info) | none | none |
+| `fn64-shell` `app_identity.rs` Dock icon (objc2) | bound (AppKit) | none: winit window icon | none: winit window icon |
+| `fn64-shell` `present.rs`, `present/acquisition.rs` worker presentation | bound to Metal's non-blocking acquire | Vulkan: acquire off the main thread | DX12: same |
+| `fn64-shell` `game/window.rs` `initially_occluded` | bound (NSView) | Wayland/X11 visibility | `IsIconic`/DWM cloaking |
+| `fn64-shell` `save_file.rs` `renamex_np(RENAME_EXCL)` | gated | `renameat2` (present) | `MoveFileEx` without replace |
+| `fn64-shell` `pump_census.rs` raw-clock anchor | gated diagnostic | `clock_gettime` | `QueryPerformanceCounter` |
+| `fn64-shell` `tests/netplay_two_process_soak.rs` UDP pre-connect | gated | present | needs a Windows variant |
+| `fn64-ui` `winit_input.rs` Cmd key | convention, already three-way | none | none |
+| `fn64-release-harness` `lib.rs`, `release_matrix` tests | already three-way platform enum | none | none |
+| `fn64-render-rt64` `backend_impl.rs`, conformance `backends.rs` graphics API | already three-way | none | none |
+| `fn64-render-rt64` `private_release_runner.rs` aarch64-darwin golden | gated: one reviewed golden | a reviewed golden per target | same |
+| `fn64-render-conformance` `rt64-deferred-history-runner.rs` (`#![cfg(macos)]`) | gated whole bin | port the libc calls | same |
+| `fn64-shell` objc2 dependencies, `fn64-render-wgpu` libc (QoS) | bound | none | none |
+| `scripts/package-macos-game.py`, `scripts/macos-game-launcher.m` | bound packaging (`.app`) | AppImage or tarball | zip or MSIX; `scripts/fn64-pack.py` is already cross-platform |
+
+### Refactors that would shrink the macOS-specific surface
+
+Proposals only; none is in this PR.
+
+1. One `fn64-platform` crate holding the raw clock, thread id, QoS, thread census and no-clobber
+   rename behind a trait, so six call sites stop carrying their own `cfg`.
+2. Replace the hand-declared libc surface in `write_barrier.rs` with `libc`/`windows-sys`, and make
+   a failed `mmap` an error instead of a silent heap fallback.
+3. Gate the Metal-asserting GPU test on `cfg(target_os = "macos")` and add equivalent Vulkan and
+   DX12 qualification tests.
+4. Move the macOS test helpers (`os_thread_count`, `os_virtual_size_bytes`) into shared test support
+   with Linux and Windows backends.
+
+## Cross-platform gap list, ranked by effort
+
+1. Trivial: separator and absolute-path fixtures in tests; `required-features` on the cpu-runtime
+   test targets; gate the Metal assertion.
+2. Small: Windows verbatim-prefix handling in `private_fs`; the stale `emit.rs` path; MSVC link of
+   the C bridge in the shell.
+3. Medium: `fn64-abi` write barrier on Linux and Windows; DX12 shader compile
+   (`fn64-compute-triangle-hot-color`, issue 285); Server SKUs in the release harness.
+4. Large: Vulkan and DX12 presentation parity with Metal's worker-thread present; QoS and scheduler
+   equivalents; RT64 oracle on Windows; per-target release goldens; Linux and Windows packaging.
+
+Open issues are the `cross-platform` label: `scripts/ci-main-status.sh --issues`.
