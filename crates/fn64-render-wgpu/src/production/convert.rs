@@ -371,15 +371,7 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     // G_CC_PRIMITIVE), and stale SetTile/SetTileSize state may still linger in
     // the tile table pointing at unloaded TMEM. Gate tile binding and TMEM reads
     // strictly on the tile slots the active combiner actually references.
-    let tile_usage = match draw_state.other_mode.cycle_type() {
-        crate::CycleType::OneCycle => {
-            shading.tile_usage(crate::targets::CombinerProgramCycles::OnlySecondSlice)
-        }
-        crate::CycleType::TwoCycle => {
-            shading.tile_usage(crate::targets::CombinerProgramCycles::BothSlices)
-        }
-        _ => crate::targets::CombinerTileUsage::None,
-    };
+    let tile_usage = shading.tile_usage_for_combined_cycle(draw_state.other_mode.cycle_type());
     let texture = if triangle.flags().textured() && tile_usage.needs_any() {
         let tile_index = usize::from(triangle.tile().get());
         match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {

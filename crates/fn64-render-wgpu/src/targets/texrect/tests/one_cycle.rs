@@ -1702,4 +1702,72 @@ fn combiner_tile_usage_classifies_none_tile0_tile1_and_both_across_cycles() {
         shading(both_tiles).tile_usage(CombinerProgramCycles::BothSlices),
         CombinerTileUsage::BothTiles
     );
+
+    // 2-cycle: cycle 0 = TEXEL1 only, cycle 1 = PASS2 -> Tile1Only
+    let cycle0_texel1_only = merge_cycles(
+        pack_first_cycle([15, 15, 31, 2], [7, 7, 7, 2]),
+        pack_second_cycle([15, 15, 31, 0], [7, 7, 7, 0]),
+    );
+    assert_eq!(
+        shading(cycle0_texel1_only).tile_usage(CombinerProgramCycles::BothSlices),
+        CombinerTileUsage::Tile1Only
+    );
+
+    // 2-cycle: cycle 0 = SHADE, cycle 1 = wire TEXEL1 (swaps to tile0 AND marks tile1 per reference)
+    let cycle1_texel1 = merge_cycles(
+        pack_first_cycle([15, 15, 31, 4], [7, 7, 7, 4]),
+        pack_second_cycle([15, 15, 31, 2], [7, 7, 7, 0]),
+    );
+    assert_eq!(
+        shading(cycle1_texel1).tile_usage(CombinerProgramCycles::BothSlices),
+        CombinerTileUsage::BothTiles
+    );
+
+    // 2-cycle alpha-slot swaps in cycle 1:
+    // - AlphaInput::Texel0 in D slot -> swapped to tile1 (Tile1Only)
+    // - AlphaInput::Texel1 in D slot -> BothTiles
+    let cycle1_alpha_texel0 = merge_cycles(
+        pack_first_cycle([15, 15, 31, 3], [7, 7, 7, 3]),
+        pack_second_cycle([15, 15, 31, 0], [7, 7, 7, 1]),
+    );
+    assert_eq!(
+        shading(cycle1_alpha_texel0).tile_usage(CombinerProgramCycles::BothSlices),
+        CombinerTileUsage::Tile1Only
+    );
+    let cycle1_alpha_texel1 = merge_cycles(
+        pack_first_cycle([15, 15, 31, 3], [7, 7, 7, 3]),
+        pack_second_cycle([15, 15, 31, 0], [7, 7, 7, 2]),
+    );
+    assert_eq!(
+        shading(cycle1_alpha_texel1).tile_usage(CombinerProgramCycles::BothSlices),
+        CombinerTileUsage::BothTiles
+    );
+
+    // Dead multiplier (A == B with TEXEL0 in C):
+    // - In OneCycle / FirstOfTwoCycles: intentionally over-requires Tile0Only (matching
+    //   validate_combiner_program_for_tiles).
+    // - In SecondOfTwoCycles: wire TEXEL0 in dead C slot does NOT trigger tile1.
+    let one_cycle_dead_c = pack_second_cycle([15, 15, 1, 3], [7, 7, 7, 3]);
+    assert_eq!(
+        shading(one_cycle_dead_c).tile_usage(CombinerProgramCycles::OnlySecondSlice),
+        CombinerTileUsage::Tile0Only
+    );
+    let two_cycle_dead_c_in_cycle1 = merge_cycles(
+        pack_first_cycle([15, 15, 31, 3], [7, 7, 7, 3]),
+        pack_second_cycle([15, 15, 1, 0], [7, 7, 1, 0]),
+    );
+    assert_eq!(
+        shading(two_cycle_dead_c_in_cycle1).tile_usage(CombinerProgramCycles::BothSlices),
+        CombinerTileUsage::None
+    );
+
+    // CycleType helper returns None for Copy/Fill (Copy TexRect separately requires tile0).
+    assert_eq!(
+        shading(g_cc_decal).tile_usage_for_combined_cycle(CycleType::Copy),
+        CombinerTileUsage::None
+    );
+    assert_eq!(
+        shading(g_cc_decal).tile_usage_for_combined_cycle(CycleType::Fill),
+        CombinerTileUsage::None
+    );
 }

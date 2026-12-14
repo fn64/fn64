@@ -535,9 +535,14 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   non-LOD dual-tile `TEXEL1` (`G_TC_FILT` only) on the CPU production path via
   `execute_raw_triangle_with_tile1` / `execute_raw_triangle_with_coverage_and_tile1`,
   while `RdpRasterBackend` refuses any triangle combiner where
-  `references_tile1(cycles)` is true (explicit `TEXEL1`/`TEXEL1_ALPHA` via
-  `TexrectValidation`, and 2-cycle second-pass `TEXEL0` swaps via
-  `UnsupportedTriangleTexel1`). Combined
+  `tile_usage(cycles).needs_tile1()` is true (explicit `TEXEL1`/`TEXEL1_ALPHA`
+  via `TexrectValidation`, and 2-cycle second-pass `TEXEL0` swaps via
+  `UnsupportedTriangleTexel1`). Both `TextureRectangle` and `RawTriangle` gate
+  tile-descriptor lookup and TMEM sampling strictly on `CombinerTileUsage`
+  (`None`, `Tile0Only`, `Tile1Only`, `BothTiles`), so untextured combiners
+  (`G_CC_PRIMITIVE`, `G_CC_SHADE`) skip unbound or stale tiles without reading
+  unloaded TMEM while `Copy` and `TEXEL0`/`TEXEL1`-referencing combiners
+  continue to trap loudly. Combined
   `FillRectangle` remains single-tile and refuses `Texel1`/`Texel1Alpha` by name;
   the diagnostic GPU `triangle_pipeline` fragment shader binds a single texture
   sample to both inputs.
@@ -1388,10 +1393,16 @@ gated behind an unresolved authority question or another row's refusal.
 These were audited and are **not** divergences — both lanes decline, for the
 same stated reason. Listed so a later lane does not re-audit them.
 
-- **`UnsupportedBlendShadeAlpha`** (`targets/texrect.rs:481`) — still a
-  genuine refusal. The blender's shade alpha is `shade_color.a + adseed`, a
-  **dithered** quantity (angrylion `combiner.c:283-285`), and this crate has
-  no dither-seed authority, so it cannot reproduce it exactly.
+- **`UnsupportedBlendShadeAlpha`** (`targets/fragment/stages.rs`) — still a
+  genuine refusal on primitives without a vertex shade plane
+  (`TextureRectangle`, combined `FillRectangle`, and unshaded `RawTriangle`,
+  enforced via `BlendShadeAlphaSource::Unavailable`). Shaded `RawTriangle`
+  draws (`triangle.flags().shaded() == true`) carry an interpolated vertex
+  shade-alpha plane (`shade[3]`, N64 Programming Manual §15.5.2, e.g.
+  `G_RM_FOG_SHADE_A`) and are now admitted via
+  `BlendShadeAlphaSource::InterpolatedVertexShade`, threading `shade_alpha: u8`
+  into `PreparedFragmentTerminal` and matching `fn64-render-reference`
+  byte-for-byte.
 
 - **`UnsupportedColorInput{Shade}` on a texrect — OVERTURNED (measured).**
   Both lanes did refuse, and both were wrong about *why*. A rectangle's shade

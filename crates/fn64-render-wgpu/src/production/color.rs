@@ -2655,15 +2655,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                     draw_state.env_color,
                     draw_state.prim_color,
                 );
-                let tile_usage = match other_mode.cycle_type() {
-                    CycleType::OneCycle => {
-                        shading.tile_usage(crate::targets::CombinerProgramCycles::OnlySecondSlice)
-                    }
-                    CycleType::TwoCycle => {
-                        shading.tile_usage(crate::targets::CombinerProgramCycles::BothSlices)
-                    }
-                    _ => crate::targets::CombinerTileUsage::None,
-                };
+                let tile_usage = shading.tile_usage_for_combined_cycle(other_mode.cycle_type());
                 let texture = if triangle.flags().textured() && tile_usage.needs_tile0() {
                     let tile_index = usize::from(triangle.tile().get());
                     match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {

@@ -994,7 +994,11 @@ impl RdpRawTriangleOp {
             .ok_or(RdpRasterError::UnsupportedTriangleCycle(
                 other_mode.cycle_type(),
             ))?;
-        let texture = if shading.tile_usage(cycles).needs_tile0() {
+        let tile_usage = shading.tile_usage(cycles);
+        if tile_usage.needs_tile1() {
+            return Err(RdpRasterError::UnsupportedTriangleTexel1);
+        }
+        let texture = if tile_usage.needs_tile0() {
             texture
         } else {
             None

@@ -173,6 +173,10 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                 row: 0,
                 source,
             })?;
+            // First-row parity must match the TMEM writer's `LoadTile` XOR4 bank-exchange
+            // rule (`tmem/types.rs`: `(low_t.integer() + row) & 1` vs `tmem/read.rs`:
+            // `first_is_odd ^ (row & 1)`). A frozen `Even` inverts every row when `low_t`
+            // is odd and causes edge pixels to read unwritten TMEM bytes.
             let parity = if tile.size().low_t().integer() & 1 == 1 {
                 TmemFirstRowParity::Odd
             } else {

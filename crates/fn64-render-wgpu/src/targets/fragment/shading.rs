@@ -278,6 +278,16 @@ pub enum CombinerProgramCycles {
 }
 
 impl CombinerProgramCycles {
+    /// Maps an RDP [`CycleType`] onto the evaluated combiner slices, returning
+    /// `None` for bypass modes (`Copy` and `Fill`).
+    pub(crate) const fn from_cycle_type(cycle_type: CycleType) -> Option<Self> {
+        match cycle_type {
+            CycleType::OneCycle => Some(Self::OnlySecondSlice),
+            CycleType::TwoCycle => Some(Self::BothSlices),
+            CycleType::Copy | CycleType::Fill => None,
+        }
+    }
+
     /// The slices this mode evaluates, in evaluation order.
     fn evaluated_slices(self) -> &'static [CombinerProgramSlice] {
         match self {
@@ -630,12 +640,16 @@ impl TexrectShading {
     ///
     /// - In `OneCycle` mode and cycle 0 of `TwoCycle` mode, wire `Texel0` /
     ///   `Texel0Alpha` reads `tile0` and wire `Texel1` / `Texel1Alpha` reads
-    ///   `tile1`.
+    ///   `tile1`. All four slots (A, B, C, D) are checked without dead-multiplier
+    ///   elision, matching [`Self::validate_combiner_program_for_tiles`] and
+    ///   `fn64-render-reference`'s `uses_texel1`.
     /// - In cycle 1 of `TwoCycle` mode, hardware and RT64 swap `Texel0` <->
-    ///   `Texel1`: wire `Texel0` / `Texel0Alpha` (when active) reads `tile1`,
-    ///   while wire `Texel1` / `Texel1Alpha` reads `tile0` (and also marks
-    ///   `tile1` required to match `fn64-render-reference`'s `uses_texel1` and
-    ///   `validate_rectangle_{color,alpha}_source` contract).
+    ///   `Texel1`: wire `Texel0` / `Texel0Alpha` reads `tile1` (excluding the
+    ///   dead `(a - a) * TEXEL0` C-slot pattern so `G_CC_PASS2`-style combiners
+    ///   do not spuriously require `tile1`), while wire `Texel1` / `Texel1Alpha`
+    ///   in any slot reads `tile0` and also marks `tile1` required to match
+    ///   `fn64-render-reference`'s `uses_texel1` and
+    ///   `validate_rectangle_{color,alpha}_source` contract.
     pub(crate) fn tile_usage(self, cycles: CombinerProgramCycles) -> CombinerTileUsage {
         let mut needs_tile0 = false;
         let mut needs_tile1 = false;
@@ -692,6 +706,17 @@ impl TexrectShading {
             }
         }
         CombinerTileUsage::from_slots(needs_tile0, needs_tile1)
+    }
+
+    /// Tile usage for a combined (`OneCycle`/`TwoCycle`) primitive; returns
+    /// [`CombinerTileUsage::None`] for bypass cycle types (`Copy`/`Fill`).
+    /// Note that `Copy`-cycle `TextureRectangle` separately requires `tile0`
+    /// unconditionally at its executor seam.
+    pub(crate) fn tile_usage_for_combined_cycle(self, cycle_type: CycleType) -> CombinerTileUsage {
+        match CombinerProgramCycles::from_cycle_type(cycle_type) {
+            Some(cycles) => self.tile_usage(cycles),
+            None => CombinerTileUsage::None,
+        }
     }
 
     /// Whether `cycles` requires sampling the adjacent tile `(tile_index + 1) & 7`.

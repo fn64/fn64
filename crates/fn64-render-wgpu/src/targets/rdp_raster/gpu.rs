@@ -467,7 +467,10 @@ impl GpuRdpRasterBackend {
         Ok(())
     }
 
-    fn validate_gpu_texrect(key: ColorTargetKey, op: &RdpTexRectOp) -> Result<(), RdpRasterError> {
+    fn validate_gpu_texrect(
+        key: ColorTargetKey,
+        op: &RdpTexRectOp,
+    ) -> Result<crate::targets::TexrectTileBinding, RdpRasterError> {
         if op.tile1().is_some() {
             return Err(RdpRasterError::GpuUnsupported(
                 "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
@@ -475,7 +478,7 @@ impl GpuRdpRasterBackend {
         }
         let Some(tile0) = op.tile() else {
             return Err(RdpRasterError::GpuUnsupported(
-                "untextured TextureRectangle is not yet admitted on GPU compute".into(),
+                "TextureRectangle without tile0 binding is not yet admitted on GPU compute".into(),
             ));
         };
         Self::validate_tile_for_gpu(tile0.descriptor(), op.lut_mode(), op.filter())?;
@@ -505,7 +508,7 @@ impl GpuRdpRasterBackend {
                 ));
             }
         }
-        Ok(())
+        Ok(tile0)
     }
 
     fn validate_gpu_raw_triangle(op: &RdpRawTriangleOp) -> Result<(), RdpRasterError> {
@@ -1188,10 +1191,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     });
                 }
                 RdpDrawCommand::TexRect(op) => {
-                    Self::validate_gpu_texrect(resident_key, op)?;
-                    let tile0 = op
-                        .tile()
-                        .expect("validated GPU TextureRectangle carries tile0");
+                    let tile0 = Self::validate_gpu_texrect(resident_key, op)?;
                     let tile_bytes =
                         TileBindingParams::bound(tile0.descriptor(), tile0.size())
                             .with_lut_mode(op.lut_mode())
