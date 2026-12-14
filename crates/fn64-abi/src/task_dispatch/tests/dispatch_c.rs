@@ -2308,3 +2308,185 @@ fn degenerate_submission_lists_coalesce_without_special_cases() {
         (0x0ba8, 0x0bb0, 2)
     );
 }
+
+// --- Incomplete coalesced-run classification -----------------------
+//
+// Within one task the coalescer only splits at a fresh START (or source
+// switch), so a run ending inside a command is either the task's last run
+// or precedes a run opened at a new START. Both still trap: no single-range
+// capture can hold a command whose bytes come from two ranges.
+
+/// Texture Rectangle (0x24) is 16 bytes. These are its four words.
+const TEXRECT: [u32; 4] = [0xe400_0000, 0x0000_0000, 0x0000_0000, 0x0400_0400];
+/// Sync Pipe (0x27), one whole 8-byte command.
+const SYNC_PIPE: [u32; 2] = [0xe700_0000, 0];
+
+fn be_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_be_bytes()).collect()
+}
+
+fn incomplete_run_panic_message(runs: &[CoalescedDpRun], index: usize) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        require_complete_coalesced_run(runs, index)
+    }))
+    .expect_err("an incomplete coalesced run must trap");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .expect("the trap carries a formatted message")
+}
+
+/// Case A on the real producer: the RSP writes the first half of a 16-byte
+/// command at the end of an XBUS DMEM ring, ends there, wraps START to the
+/// ring base and writes the second half. The CP0 `DP_END` handler captures
+/// both halves byte-exactly, the coalescer splits at the wrap, and bridging
+/// the tail onto the next run reconstructs exactly the command written.
+#[test]
+fn an_rdp_command_split_across_an_xbus_ring_wrap_is_classified_and_traps() {
+    let mut rdram = vec![0u8; 0x400];
+    let mut machine = fn64_audio::rsp::runtime::RspMachine::new(&mut rdram);
+    let mut dmem = machine.dmem_logical();
+    dmem[0x0f10..0x0f18].copy_from_slice(&be_bytes(&TEXRECT[..2]));
+    dmem[0x0ba8..0x0bb0].copy_from_slice(&be_bytes(&TEXRECT[2..]));
+    dmem[0x0bb0..0x0bb8].copy_from_slice(&be_bytes(&SYNC_PIPE));
+    machine.load_dmem_logical(&dmem);
+    machine.write_cp0(11, 1 << 1); // set XBUS DMEM DMA
+    machine.write_cp0(8, 0x0f10);
+    machine.write_cp0(9, 0x0f18);
+    machine.write_cp0(8, 0x0ba8); // ring wrap: fresh START at the base
+    machine.write_cp0(9, 0x0bb8);
+    let runs = coalesce_dp_submissions(machine.take_dp_submissions());
+
+    assert_eq!(runs.len(), 2, "the wrap is a fresh START");
+    assert!(runs.iter().all(|run| run.xbus));
+    let bridged = [runs[0].words.as_slice(), &runs[1].words[..2]].concat();
+    assert_eq!(bridged, TEXRECT, "tail ++ head is exactly the written command");
+
+    let incomplete = scan_coalesced_run(&runs, 0).expect_err("the ring tail is half a command");
+    assert_eq!(
+        incomplete,
+        IncompleteCoalescedRun {
+            run_index: 0,
+            run_count: 2,
+            start: 0x0f10,
+            end: 0x0f18,
+            xbus: true,
+            command_start: 0x0f10,
+            opcode: 0x24,
+            bytes_required: 16,
+            bytes_available: 8,
+            continuation: IncompleteRunContinuation::FreshStart {
+                next_start: 0x0ba8,
+                next_xbus: true,
+                // The head words happen to decode as two No Operations,
+                // which is why a per-run scan alone cannot detect a split.
+                next_alone: RunDecode::Whole,
+                bridged: RunDecode::Whole,
+            },
+        }
+    );
+    let whole = scan_coalesced_run(&runs, 1).expect("the post-wrap run decodes from its START");
+    assert_eq!(whole.command_count(), 2);
+
+    let message = incomplete_run_panic_message(&runs, 0);
+    assert!(message.contains("run 1/2 [0x00000f10, 0x00000f18) (xbus=true)"), "{message}");
+    assert!(message.contains("fresh START 0x00000ba8"), "{message}");
+    assert!(message.contains("bridged after this tail it is Whole"), "{message}");
+}
+
+/// The RDRAM half of Case A: one rule for both sources.
+#[test]
+fn an_rdp_command_split_across_an_rdram_start_rewrite_is_classified_and_traps() {
+    let runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x1ff0,
+            0x2000,
+            [SYNC_PIPE.as_slice(), &TEXRECT[..2]].concat(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x1000,
+            0x1008,
+            TEXRECT[2..].to_vec(),
+        ),
+    ]);
+    assert_eq!(runs.len(), 2);
+    let incomplete = scan_coalesced_run(&runs, 0).expect_err("the FIFO tail is half a command");
+    assert_eq!(incomplete.command_start, 0x1ff8);
+    assert_eq!((incomplete.bytes_available, incomplete.bytes_required), (8, 16));
+    assert_eq!(
+        incomplete.continuation,
+        IncompleteRunContinuation::FreshStart {
+            next_start: 0x1000,
+            next_xbus: false,
+            next_alone: RunDecode::Whole,
+            bridged: RunDecode::Whole,
+        }
+    );
+    let message = incomplete_run_panic_message(&runs, 0);
+    assert!(message.contains("(xbus=false)"), "{message}");
+    assert!(message.contains("command 0x24 at 0x00001ff8"), "{message}");
+}
+
+/// Case B and the negative control: a task whose last run stops inside a
+/// command has no continuation on this path and still traps loudly.
+#[test]
+fn a_task_final_truncated_command_still_traps() {
+    let runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x100,
+            0x110,
+            [SYNC_PIPE.as_slice(), &TEXRECT[..2]].concat(),
+        ),
+    ]);
+    let incomplete = scan_coalesced_run(&runs, 0).expect_err("truncated tail");
+    assert_eq!(incomplete.continuation, IncompleteRunContinuation::TaskFinal);
+    assert_eq!(incomplete.command_start, 0x108);
+    let message = incomplete_run_panic_message(&runs, 0);
+    assert!(message.contains("task's final run"), "{message}");
+}
+
+/// A tail whose following run does not continue it as a decodable stream is
+/// reported as such, and traps: classification never turns garbage into a
+/// dispatchable run.
+#[test]
+fn an_undecodable_continuation_is_reported_malformed_and_traps() {
+    let runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x100,
+            0x108,
+            TEXRECT[..2].to_vec(),
+        ),
+        // 0x10 has no accepted command width.
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x400,
+            0x410,
+            vec![0x1000_0000, 0, 0x1000_0000, 0],
+        ),
+    ]);
+    let incomplete = scan_coalesced_run(&runs, 0).expect_err("truncated tail");
+    assert_eq!(
+        incomplete.continuation,
+        IncompleteRunContinuation::FreshStart {
+            next_start: 0x400,
+            next_xbus: false,
+            next_alone: RunDecode::Malformed,
+            bridged: RunDecode::Malformed,
+        }
+    );
+    incomplete_run_panic_message(&runs, 0);
+}
+
+/// Positive control: whole runs pass through with their structural workload.
+#[test]
+fn whole_coalesced_runs_pass_the_closed_stream_contract() {
+    let runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x100,
+            0x118,
+            [TEXRECT.as_slice(), &SYNC_PIPE].concat(),
+        ),
+    ]);
+    let workload = require_complete_coalesced_run(&runs, 0);
+    assert_eq!(workload.command_count(), 2);
+    assert_eq!(workload.wire_bytes(), 24);
+}
