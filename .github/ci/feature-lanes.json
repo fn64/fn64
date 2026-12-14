@@ -879,6 +879,15 @@
               "tests": [
                 "tests::concurrent_start_and_callback_publish_only_complete_anchors"
               ]
+            },
+            {
+              "os": [
+                "local"
+              ],
+              "issue": 308,
+              "tests": [
+                "pump_census::tests::live_clock_anchor_brackets_instant_and_passes_its_rate_check"
+              ]
             }
           ]
         }
