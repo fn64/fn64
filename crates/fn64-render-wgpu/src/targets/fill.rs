@@ -66,7 +66,7 @@
 use crate::state::{CycleType, FillColor, OtherMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, combine_one_texel,
+    admitted_cycle_evaluation, combine_one_texel, require_blendable_mode_with_coverage,
     PreparedFragmentTerminal, TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages,
     TexrectShading,
 };
@@ -384,11 +384,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     let base_inputs = shading.base_inputs();
     let blend_registers = TexrectBlendRegisters::new(blend_color, fog_color);
     let blend_state = blend_registers.mode_state(other_mode);
-    crate::targets::fragment::require_blendable_mode_with_options(
-        blend_state,
-        coverage.is_some(),
-        true,
-    )?;
+    require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
     let stages = TexrectFragmentStages::try_new(other_mode, blend_color)?;
 
     let super::PrimitiveClip::Visible(decoded) = resolve_fill_pixel_rectangle(

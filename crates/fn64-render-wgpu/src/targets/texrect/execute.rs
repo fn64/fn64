@@ -136,11 +136,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // target rather than a half-drawn one. Copy cycle passes through with
     // `cycle_count() == 0`, which is the RDP's own blender bypass.
     let blend_state = blend_registers.mode_state(other_mode);
-    crate::targets::fragment::require_blendable_mode_with_options(
-        blend_state,
-        coverage.is_some(),
-        true,
-    )?;
+    require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
     // The other three post-combiner stages, admitted at the same point and
     // for the same reason: a mode this executor cannot evaluate exactly
     // refuses with an untouched target rather than a half-drawn one.

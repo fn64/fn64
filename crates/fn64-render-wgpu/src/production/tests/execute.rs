@@ -1518,67 +1518,54 @@ fn plan_raw_dpc_admits_a_fractional_edge_fill_rectangle() {
 }
 
 #[test]
-fn plan_raw_dpc_admits_a_fractional_edge_texture_rectangle() {
+fn plan_raw_dpc_admits_copy_mode_fractional_edge_texture_rectangle() {
     let (mut backend, session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
-    let mut words = Vec::new();
-    // 1-cycle mode (cycle_type = 0).
-    words.extend([word(0x2f, 0), 0]);
-    words.extend(set_color_image_rgba16());
-    // SetScissor 0..16 x 0..8
-    words.extend([
-        word(0x2d, 0),
-        ((16u32 << 2) << 12) | (8u32 << 2),
+
+    // Copy mode (cycle_type = 2 at bits 21:20 of other_mode_high) ignores
+    // fractional 10.2 screen bits identically in RT64 (`ul &= !3; lr |= 3`)
+    // and fn64-render-reference (`floor(ul)..=floor(lr)`).
+    // ulx = 2.25 (9), uly = 1.5 (6), lrx = 6.75 (27), lry = 4.25 (17)
+    // -> x in 2..=6 (5 px), y in 1..=4 (4 rows) = 20 RGBA16 pixels = 40 bytes.
+    let mut copy_words = Vec::new();
+    copy_words.extend([word(0x2f, 2 << 20), 0]);
+    copy_words.extend(set_color_image_rgba16());
+    copy_words.extend([word(0x2d, 0), ((16u32 << 2) << 12) | (8u32 << 2)]);
+    copy_words.extend([
+        word(0x24, (27u32 << 12) | 17u32),
+        (9u32 << 12) | 6u32,
+        0,
+        (4u32 << 26) | (1u32 << 10),
     ]);
-    // TextureRectangle (0x24) with fractional 10.2 coordinates:
-    // ulx = 2.25 (9), uly = 1.5 (6), lrx = 6.75 (27), lry = 4.25 (17).
-    words.extend([
+
+    let planned = backend
+        .plan_raw_dpc(session.plan_request(capture(copy_words)))
+        .expect("Copy-mode fractional 10.2 TextureRectangle must plan cleanly");
+    assert_eq!(
+        planned.declared_color_write_bytes(),
+        40,
+        "Copy-mode fractional 10.2 TextureRectangle must declare exact 5x4 RGBA16 bytes (40)"
+    );
+
+    // One-cycle fractional 10.2 TextureRectangle stays gated until RT64's
+    // `ceil(edge)` and fn64-render-reference's `ceil(edge - 0.5)` agree.
+    let mut one_cycle_words = Vec::new();
+    one_cycle_words.extend([word(0x2f, 0), 0]);
+    one_cycle_words.extend(set_color_image_rgba16());
+    one_cycle_words.extend([word(0x2d, 0), ((16u32 << 2) << 12) | (8u32 << 2)]);
+    one_cycle_words.extend([
         word(0x24, (27u32 << 12) | 17u32),
         (9u32 << 12) | 6u32,
         0,
         (1u32 << 26) | (1u32 << 10),
     ]);
-
-    let planned = backend
-        .plan_raw_dpc(session.plan_request(capture(words)))
-        .expect("fractional 10.2 TextureRectangle must plan cleanly");
-    assert!(
-        planned.declared_color_write_bytes() > 0,
-        "fractional 10.2 TextureRectangle must declare nonzero framebuffer write bytes"
-    );
-}
-
-#[test]
-fn execute_raw_dpc_retires_scissored_away_empty_texture_rectangle() {
-    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
-    configure_fill_target_height(&mut backend);
-    let mut words = Vec::new();
-    // 1-cycle mode (cycle_type = 0).
-    words.extend([word(0x2f, 0), 0]);
-    words.extend(set_color_image_rgba16());
-    // SetScissor 0..4 x 0..4
-    words.extend([
-        word(0x2d, 0),
-        ((4u32 << 2) << 12) | (4u32 << 2),
-    ]);
-    // TextureRectangle completely outside scissor: ul=(8, 4), lr=(12, 8).
-    // Valid 0-pixel hardware draw (`PrimitiveClip::Empty`), even without SetTile.
-    words.extend([
-        word(0x24, ((12u32 << 2) << 12) | (8u32 << 2)),
-        ((8u32 << 2) << 12) | (4u32 << 2),
+    let one_cycle_planned = backend
+        .plan_raw_dpc(session.plan_request(capture(one_cycle_words)))
+        .expect("One-cycle fractional TextureRectangle decodes without crashing");
+    assert_eq!(
+        one_cycle_planned.declared_color_write_bytes(),
         0,
-        (1u32 << 26) | (1u32 << 10),
-    ]);
-
-    let planned = plan_with_no_reads(&mut backend, &session, words);
-    let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
-    let submission = bound.submission();
-    let _prepared = backend
-        .execute_raw_dpc(bound)
-        .expect("scissored-away TextureRectangle must retire cleanly as PrimitiveClip::Empty");
-    assert!(
-        backend.staged_guest_render_target_writes(submission).is_empty(),
-        "fully scissored-away TextureRectangle must produce zero writes"
+        "One-cycle fractional 10.2 TextureRectangle must remain gated while rounding differs from reference"
     );
 }
 

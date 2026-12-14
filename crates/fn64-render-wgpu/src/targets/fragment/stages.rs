@@ -261,17 +261,6 @@ pub(in crate::targets) fn require_blendable_mode_with_coverage(
     state: BlendModeState,
     has_exact_coverage: bool,
 ) -> Result<(), TexrectExecutionError> {
-    require_blendable_mode_with_options(state, has_exact_coverage, false)
-}
-
-/// Like [`require_blendable_mode_with_coverage`], also admitting `A = Shade`
-/// when the primitive defines hardware shade alpha as `0` (`TextureRectangle`
-/// and `FillRectangle`, matching `fn64-render-reference/src/raster/draw.rs`).
-pub(in crate::targets) fn require_blendable_mode_with_options(
-    state: BlendModeState,
-    has_exact_coverage: bool,
-    shade_alpha_known: bool,
-) -> Result<(), TexrectExecutionError> {
     let cycle_count = state.cycle_count();
     if cycle_count == 0 {
         return Ok(());
@@ -286,7 +275,7 @@ pub(in crate::targets) fn require_blendable_mode_with_options(
     }
     for cycle_index in 0..cycle_count {
         let cycle = state.cycle(cycle_index);
-        if !shade_alpha_known && matches!(cycle.a, crate::blend::BlendAlphaInput::Shade) {
+        if matches!(cycle.a, crate::blend::BlendAlphaInput::Shade) {
             return Err(TexrectExecutionError::UnsupportedBlendShadeAlpha);
         }
         if !has_exact_coverage && cycle.requires_framebuffer_alpha() {

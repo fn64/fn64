@@ -527,11 +527,6 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
         require_blendable_mode_with_coverage(state, true),
         Err(TexrectExecutionError::UnsupportedBlendShadeAlpha)
     );
-    assert_eq!(
-        crate::targets::fragment::require_blendable_mode_with_options(state, true, true),
-        Ok(()),
-        "TextureRectangle/FillRectangle define hardware shade alpha as 0 (fn64-render-reference)"
-    );
 
     // B = FramebufferAlpha: cycle 1's alpha_b is bits 18:19, encoding 1.
     let fba_low = (WM2000_OTHER_MODE_LOW & !(0x3 << 18)) | (0x1 << 18);
