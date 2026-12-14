@@ -356,7 +356,7 @@ fn standard_controller_read_ports(
     pif_ram: &[u8; 64],
     port_state: impl Fn(usize) -> fn64_runtime::PortState,
 ) -> fn64_runtime::ControllerPortSet {
-    if pif_ram[PIF_CONTROLLER_CONTROL] == PIF_CONTROL_CIC6105_CHALLENGE {
+    if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
         return fn64_runtime::ControllerPortSet::empty();
     }
     let mut reads = fn64_runtime::ControllerPortSet::empty();
@@ -405,7 +405,13 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     observations: &mut PifExecutionObservations,
 ) {
     executor.advance_transfer_paks_to(now);
-    if pif_ram[PIF_CONTROLLER_CONTROL] == PIF_CONTROL_CIC6105_CHALLENGE {
+    if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
+        assert_eq!(
+            pif_ram[PIF_CONTROLLER_CONTROL],
+            PIF_CONTROL_CIC6105_CHALLENGE,
+            "combined PIF control byte {:#04x} with CIC-NUS-6105 bit 0x02 is not implemented",
+            pif_ram[PIF_CONTROLLER_CONTROL]
+        );
         let challenge: [u8; 15] = pif_ram[0x30..0x3f]
             .try_into()
             .expect("15-byte CIC-6105 challenge slice");

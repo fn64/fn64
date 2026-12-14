@@ -2131,20 +2131,37 @@ fn pif_control_0x02_executes_cic_nus_6105_challenge_response_without_joybus_walk
         "PIF command 0x02 must not request live controller input"
     );
 
-    let expected = cic_nus_6105_challenge_response(&challenge);
-    assert_eq!(
-        cic_nus_6105_challenge_response(&[0u8; 15])[0],
-        0xBF,
-        "first two nibbles of all-zero CIC-6105 challenge must be 0xB, 0xF"
-    );
+    // Full 15-byte expected response derived independently from the public
+    // N64brew / ISC ares CIC-NUS-6105 lut0/lut1 nibble state machine; this
+    // vector exercises LUT0, LUT1, the (1|9 -> LUT1) override, and the
+    // (B|E -> LUT0) override across all 30 nibbles.
+    const EXPECTED: [u8; 15] = [
+        0xBF, 0xE0, 0x3B, 0xE4, 0x1F, 0x60, 0xB1, 0x82, 0x55, 0xAD, 0xDD, 0x29, 0xD7, 0xA1, 0x53,
+    ];
+    const EXPECTED_ZERO: [u8; 15] = [
+        0xBF, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F, 0x9F,
+    ];
+    assert_eq!(cic_nus_6105_challenge_response(&[0u8; 15]), EXPECTED_ZERO);
 
     crate::pi::with_pi_dma("pif cic6105 challenge test", |pi_dma| {
         execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
     });
     assert_eq!(&packet[..0x2e], &[0xFFu8; 0x2e]);
     assert_eq!(&packet[0x2e..0x30], &[0x00, 0x00]);
-    assert_eq!(&packet[0x30..0x3f], &expected);
+    assert_eq!(&packet[0x30..0x3f], &EXPECTED);
     assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0);
+}
+
+#[test]
+#[should_panic(expected = "combined PIF control byte 0x03 with CIC-NUS-6105 bit 0x02")]
+fn pif_control_0x03_with_cic6105_bit_traps_loudly() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x100]);
+    let mut packet = [0xFFu8; 64];
+    packet[PIF_CONTROLLER_CONTROL] = 0x03;
+    crate::pi::with_pi_dma("pif combined 0x03 trap", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+    });
 }
 
 #[test]
