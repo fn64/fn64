@@ -32,6 +32,20 @@ pub struct GpuComposedImage {
 }
 
 impl GpuComposedImage {
+    pub(crate) fn from_parts(
+        texture: wgpu::Texture,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        readback_timeout: Duration,
+    ) -> Self {
+        Self {
+            texture,
+            device,
+            queue,
+            readback_timeout,
+        }
+    }
+
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }

@@ -250,7 +250,8 @@ pub(super) fn replay_fresh(recipe: &StructuralTaskRecipe) -> TaskReplayReceipt {
             ),
             color_generation: resident.map(|resident| resident.generation().get()),
             color_sha256: resident
-                .map(|resident| sha256(resident.device_bytes().device_bytes().iter().copied())),
+                .and_then(|resident| resident.try_device_bytes())
+                .map(|bytes| sha256(bytes.device_bytes().iter().copied())),
         });
     }
     let postimage_sha256 = sha256(guest.iter().copied());

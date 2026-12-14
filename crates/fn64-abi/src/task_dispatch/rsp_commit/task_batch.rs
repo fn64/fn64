@@ -548,6 +548,16 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             ))
         },
     );
+    if super::session_dispatch::has_gpu_resident_ranges() {
+        for member in &planned {
+            for read in member.guest_read_plan().reads() {
+                super::session_dispatch::sync_gpu_resident_range_if_overlapping(
+                    real,
+                    read.range(),
+                );
+            }
+        }
+    }
     let use_guest_read_arena = task_guest_read_arena_enabled();
     let mut guest_read_arena = TaskGuestReadCaptureArena::new(real, deferred_dpc_history);
     let planned_with_reads =

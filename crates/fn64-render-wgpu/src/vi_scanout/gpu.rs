@@ -7,7 +7,7 @@
 //! Intermediate planes, staging buffers, and bind groups are pooled across
 //! frames and only reallocated when source or output dimensions grow.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use fn64_render::RenderError;
@@ -34,6 +34,7 @@ pub(super) const FLAG_HAS_EXTERNAL_COV: u32 = 1 << 9;
 #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
 const UNIFORM_BYTES: u64 = 48; // 12 x u32
 const READBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const RESIDENT_TEXTURE_POOL_SLOTS: usize = 4;
 
 #[derive(Copy, Clone)]
 struct ViScanoutUniformWords([u32; 12]);
@@ -148,6 +149,7 @@ pub(crate) struct GpuViScanoutPass {
     resample_buf_bgl: wgpu::BindGroupLayout,
     resample_tex_bgl: wgpu::BindGroupLayout,
     decode_rdram_pipeline: wgpu::ComputePipeline,
+    decode_rdp_color_cov_pipeline: wgpu::ComputePipeline,
     decode_tex_pipeline: wgpu::ComputePipeline,
     filter_dither_aa_pipeline: wgpu::ComputePipeline,
     filter_divot_pipeline: wgpu::ComputePipeline,
@@ -160,6 +162,7 @@ pub(crate) struct GpuViScanoutPass {
     cpu_upload: Option<PooledCpuUploadResources>,
     cpu_rdram_scratch: Vec<u8>,
     cpu_cov_bytes_scratch: Vec<u8>,
+    resident_output_pool: Vec<Arc<crate::GpuComposedImage>>,
     sync_wait_total: u64,
 }
 
@@ -268,6 +271,11 @@ impl GpuViScanoutPass {
 
         let decode_rdram_pipeline =
             make_pipeline("fn64-vi-decode-rdram", "decode_packed_rdram", &decode_rdram_bgl);
+        let decode_rdp_color_cov_pipeline = make_pipeline(
+            "fn64-vi-decode-rdp-color-cov",
+            "decode_rdp_color_cov",
+            &decode_rdram_bgl,
+        );
         let decode_tex_pipeline =
             make_pipeline("fn64-vi-decode-rgba8-tex", "decode_rgba8_texture", &decode_tex_bgl);
         let filter_dither_aa_pipeline =
@@ -312,6 +320,7 @@ impl GpuViScanoutPass {
             resample_buf_bgl,
             resample_tex_bgl,
             decode_rdram_pipeline,
+            decode_rdp_color_cov_pipeline,
             decode_tex_pipeline,
             filter_dither_aa_pipeline,
             filter_divot_pipeline,
@@ -324,8 +333,80 @@ impl GpuViScanoutPass {
             cpu_upload: None,
             cpu_rdram_scratch: Vec::new(),
             cpu_cov_bytes_scratch: Vec::new(),
+            resident_output_pool: Vec::new(),
             sync_wait_total: 0,
         }
+    }
+
+    fn acquire_resident_output(&mut self, dims: ViDimensions) -> Arc<crate::GpuComposedImage> {
+        let (width, height) = (dims.width(), dims.height());
+        if let Some(existing) = self.resident_output_pool.iter().find(|img| {
+            Arc::strong_count(img) == 1
+                && img.texture().width() == width
+                && img.texture().height() == height
+        }) {
+            return Arc::clone(existing);
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64-vi-scanout-resident-output"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let image = Arc::new(crate::GpuComposedImage::from_parts(
+            texture,
+            self.device.clone(),
+            self.queue.clone(),
+            READBACK_TIMEOUT,
+        ));
+        self.resident_output_pool
+            .retain(|img| img.texture().width() == width && img.texture().height() == height);
+        if self.resident_output_pool.len() < RESIDENT_TEXTURE_POOL_SLOTS {
+            self.resident_output_pool.push(Arc::clone(&image));
+        }
+        image
+    }
+
+    /// Execute a zero-readback GPU VI scanout into a pooled `Rgba8Unorm`
+    /// [`crate::GpuComposedImage`] with **0** `device.poll(Wait)` stalls.
+    pub(crate) fn scan_out_to_resident_image(
+        &mut self,
+        request: ViScanoutRequest<'_>,
+    ) -> Result<(Arc<crate::GpuComposedImage>, ViScanoutReceipt), RenderError> {
+        let image = self.acquire_resident_output(request.output_dimensions);
+        let view = image
+            .texture()
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let target = PresentTarget::GpuTexture {
+            view: &view,
+            dimensions: request.output_dimensions,
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-vi-scanout-resident-encoder"),
+            });
+        let copied_to_staging = self.encode_into_encoder(&mut encoder, &request, &target)?;
+        debug_assert!(!copied_to_staging);
+        self.queue.submit([encoder.finish()]);
+        Ok((
+            image,
+            ViScanoutReceipt {
+                output_dimensions: request.output_dimensions,
+                backend: ViScanoutBackendKind::GpuZeroReadback,
+                sync_wait_count: 0,
+            },
+        ))
     }
 
     /// Total synchronous `device.poll(Wait)` calls issued by this pass.
@@ -605,6 +686,9 @@ impl GpuViScanoutPass {
                         coverage,
                         ..
                     } => (origin_offset.byte_offset(), coverage.is_some()),
+                    GpuFramebufferBacking::RdpColorCovBuffer { pixel_offset, .. } => {
+                        (pixel_offset.get(), false)
+                    }
                 };
                 (
                     handle.source_dimensions(),
@@ -731,6 +815,38 @@ impl GpuViScanoutPass {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.decode_rdram_pipeline);
+                    pass.set_bind_group(0, &self.uniform_bg, &[]);
+                    pass.set_bind_group(1, &bg, &[]);
+                    pass.dispatch_workgroups(src_wg_x, src_wg_y, 1);
+                }
+                GpuFramebufferBacking::RdpColorCovBuffer { buffer, .. } => {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("fn64-vi-decode-rdp-color-cov-bg"),
+                        layout: &self.decode_rdram_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: self.dummy_cov_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: planes.plane_a.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: planes.cov_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("fn64-vi-decode-rdp-color-cov"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.decode_rdp_color_cov_pipeline);
                     pass.set_bind_group(0, &self.uniform_bg, &[]);
                     pass.set_bind_group(1, &bg, &[]);
                     pass.dispatch_workgroups(src_wg_x, src_wg_y, 1);

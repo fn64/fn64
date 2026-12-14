@@ -28,7 +28,7 @@
 mod raw_dpc;
 mod settings;
 
-pub use raw_dpc::RawDpcBackend;
+pub use raw_dpc::{GpuRangeSyncOutcome, RawDpcBackend};
 pub use settings::SettingsSink;
 
 use super::*;

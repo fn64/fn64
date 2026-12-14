@@ -77,11 +77,93 @@ pub(super) struct ExecutionCollector<'coord> {
     /// adapterless hosts or when explicit A/B compute replacement/probing is active.
     pub(super) rdp_raster_session:
         Option<&'coord mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
+    /// Strongly-typed readback policy (`MaterializeHostDigest` vs `DeferredGpuResident`).
+    pub(super) dpc_readback_mode: crate::DpcReadbackMode,
+    /// Intra-batch GPU-resident coherence tracker for multi-member
+    /// `execute_raw_dpc_task_batch` execution without mutating durable
+    /// `committed` state before `publish_raw_dpc`.
+    pub(super) task_gpu_coherence: Option<&'coord mut TaskBatchGpuCoherence>,
     /// Publications staged by earlier members of the same task batch, in
     /// member order. Their guest writes reach RDRAM only after the batch, so
     /// every captured color seed predates them and must be overlaid with
     /// them (see `resolve_transaction_seed_bytes`).
     pub(super) earlier_task_writes: Option<&'coord VecDeque<PendingFillPublication>>,
+}
+
+/// Task-batch-local GPU residency coherence map allowing consecutive packets in
+/// one `execute_raw_dpc_task_batch` to chain GPU-resident color and depth
+/// surfaces with 0 sync waits while keeping durable `committed` state untouched
+/// if the batch aborts prior to `publish_raw_dpc`.
+#[derive(Default)]
+pub(super) struct TaskBatchGpuCoherence {
+    color: HashMap<
+        ColorTargetKey,
+        (
+            crate::targets::TargetGeneration,
+            crate::targets::rdp_raster::SurfaceGeneration,
+        ),
+    >,
+    depth: HashMap<
+        crate::targets::rdp_raster::ZBufferKey,
+        crate::targets::rdp_raster::SurfaceGeneration,
+    >,
+}
+
+impl TaskBatchGpuCoherence {
+    pub(super) fn is_color_coherent(
+        &self,
+        key: ColorTargetKey,
+        predecessor: Option<crate::targets::TargetGeneration>,
+        current_surface_gen: Option<crate::targets::rdp_raster::SurfaceGeneration>,
+    ) -> bool {
+        let (Some(pred), Some(cur)) = (predecessor, current_surface_gen) else {
+            return false;
+        };
+        self.color.get(&key).copied() == Some((pred, cur))
+    }
+
+    pub(super) fn is_z_coherent(
+        &self,
+        z_key: crate::targets::rdp_raster::ZBufferKey,
+        current_surface_gen: Option<crate::targets::rdp_raster::SurfaceGeneration>,
+    ) -> bool {
+        let Some(cur) = current_surface_gen else {
+            return false;
+        };
+        self.depth.get(&z_key).copied() == Some(cur)
+    }
+
+    pub(super) fn record_color(
+        &mut self,
+        key: ColorTargetKey,
+        generation: crate::targets::TargetGeneration,
+        surface_gen: crate::targets::rdp_raster::SurfaceGeneration,
+    ) {
+        self.color.retain(|existing, _| {
+            *existing == key
+                || !crate::targets::physical_ranges_overlap(existing.range(), key.range())
+        });
+        self.depth
+            .retain(|z_key, _| !z_key.overlaps_range(key.range()));
+        self.color.insert(key, (generation, surface_gen));
+    }
+
+    pub(super) fn record_z(
+        &mut self,
+        z_key: crate::targets::rdp_raster::ZBufferKey,
+        surface_gen: crate::targets::rdp_raster::SurfaceGeneration,
+    ) {
+        self.depth
+            .retain(|existing, _| *existing == z_key || !existing.overlaps_range(z_key.range()));
+        self.depth.insert(z_key, surface_gen);
+    }
+
+    pub(super) fn invalidate_overlapping(&mut self, range: fn64_render_ir::PhysicalRange) {
+        self.color
+            .retain(|existing, _| !crate::targets::physical_ranges_overlap(existing.range(), range));
+        self.depth
+            .retain(|z_key, _| !z_key.overlaps_range(range));
+    }
 }
 
 /// What `stage_and_report` found for one sealed plan, structurally
@@ -180,7 +262,7 @@ pub(super) struct StagedFill {
     pub(super) prior_targets: Vec<InitializedCandidateColorTarget>,
     pub(super) prior_target_write_counts: Vec<usize>,
     pub(super) staged_depths: Vec<crate::targets::StagedDepthSurface>,
-    pub(super) initialized: InitializedCandidateColorTarget,
+    pub(super) color: PendingColorPublication,
     pub(super) guest_writes: Vec<CompletedWrite>,
     pub(super) prepared_sparse_checkpoint: Option<SparseInitializedColorCheckpoint>,
     pub(super) cpu_phase_attributed: bool,
@@ -1225,6 +1307,8 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     defer_compute_replacement: bool,
     task_guest_read_pool: Option<&mut TaskGuestReadCapturePool>,
     rdp_raster_session: Option<&mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
+    dpc_readback_mode: crate::DpcReadbackMode,
+    task_gpu_coherence: Option<&mut TaskBatchGpuCoherence>,
     earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
 ) -> Result<StagedRawDpcMember, StagedRawDpcFailure> {
     let observe_task_envelope = task_cpu_phase_census.is_some();
@@ -1253,6 +1337,8 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
         defer_compute_replacement,
         deferred_compute: None,
         rdp_raster_session,
+        dpc_readback_mode,
+        task_gpu_coherence,
         earlier_task_writes,
     };
     let (_, execution_view_gross_ns) = raw_dpc_execute_census::timed_observed(
@@ -1313,6 +1399,8 @@ pub(super) fn admit_task_compute_member<C: PhysicalExecutionCoordinator>(
         None,
         true,
         Some(task_guest_read_pool),
+        None,
+        crate::DpcReadbackMode::MaterializeHostDigest,
         None,
         Some(earlier_task_writes),
     ) {
@@ -1417,7 +1505,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         prior_targets: staged.prior_targets,
                         prior_target_write_counts: staged.prior_target_write_counts,
                         staged_depths: staged.staged_depths,
-                        color: PendingColorPublication::Full(staged.initialized),
+                        color: staged.color,
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
                         cpu_phase_attributed: staged.cpu_phase_attributed,
@@ -1450,7 +1538,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         prior_targets: staged.prior_targets,
                         prior_target_write_counts: staged.prior_target_write_counts,
                         staged_depths: staged.staged_depths,
-                        color: PendingColorPublication::Full(staged.initialized),
+                        color: staged.color,
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
                         cpu_phase_attributed: staged.cpu_phase_attributed,
@@ -1495,6 +1583,8 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
     ordered_cpu_color_batch: Option<&mut OrderedCpuColorBatch>,
     mut task_cpu_phase_census: Option<&mut task_cpu_phase_census::Task>,
     rdp_raster_session: Option<&mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
+    dpc_readback_mode: crate::DpcReadbackMode,
+    task_gpu_coherence: Option<&mut TaskBatchGpuCoherence>,
     earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
 ) -> Result<
     (
@@ -1524,6 +1614,8 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
         false,
         task_guest_read_pool,
         rdp_raster_session,
+        dpc_readback_mode,
+        task_gpu_coherence,
         earlier_task_writes,
     )
     .map_err(|failure| failure.error)?;
@@ -1835,7 +1927,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                     prior_targets: Vec::new(),
                     prior_target_write_counts: Vec::new(),
                     staged_depths: Vec::new(),
-                    initialized,
+                    color: PendingColorPublication::Full(initialized),
                     guest_writes,
                     prepared_sparse_checkpoint: None,
                     cpu_phase_attributed: false,
@@ -1849,7 +1941,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                     prior_targets: Vec::new(),
                     prior_target_write_counts: Vec::new(),
                     staged_depths: Vec::new(),
-                    initialized,
+                    color: PendingColorPublication::Full(initialized),
                     guest_writes,
                     prepared_sparse_checkpoint: None,
                     cpu_phase_attributed: false,

@@ -654,6 +654,22 @@ pub(crate) fn start_timed_pi_dma(
             request.len
         );
     }
+    if request.len > 0 && crate::has_gpu_resident_ranges() {
+        let start = request.dram_addr.offset();
+        let end = start
+            .checked_add(request.len)
+            .expect("PI DMA RDRAM range end overflow");
+        let range = fn64_render::ir::PhysicalRange::try_new(start, end)
+            .expect("validated nonzero PI DMA RDRAM span must form a valid PhysicalRange");
+        match request.direction {
+            DmaDirection::FromRdram => {
+                let _ = crate::sync_gpu_resident_rdram_range(range);
+            }
+            DmaDirection::ToRdram => {
+                crate::sync_and_invalidate_gpu_resident_rdram_range(range);
+            }
+        }
+    }
     let result = with_host(|host| {
         if matches!(
             (request.direction, request.device),

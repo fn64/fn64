@@ -607,6 +607,22 @@ pub struct FileDiagnostics {
 /// hardcoded default here would have made seven documented variables silently
 /// do nothing -- a silent fallback, which is the failure mode this whole task
 /// exists to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileDpcReadbackMode {
+    MaterializeHostDigest,
+    DeferredGpuResident,
+}
+
+impl From<FileDpcReadbackMode> for fn64_render_wgpu::DpcReadbackMode {
+    fn from(mode: FileDpcReadbackMode) -> Self {
+        match mode {
+            FileDpcReadbackMode::MaterializeHostDigest => Self::MaterializeHostDigest,
+            FileDpcReadbackMode::DeferredGpuResident => Self::DeferredGpuResident,
+        }
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct FileWgpu {
@@ -624,6 +640,8 @@ pub struct FileWgpu {
     pub raw_dpc_task_compute: Option<bool>,
     #[serde(default)]
     pub raw_dpc_task_cpu_color_batch: Option<bool>,
+    #[serde(default)]
+    pub dpc_readback_mode: Option<FileDpcReadbackMode>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1405,6 +1423,10 @@ impl Knobs {
                 other => panic!("{name} must be exactly 0 or 1, got {other:?}"),
             })
         };
+        let dpc_readback_override = file
+            .wgpu
+            .dpc_readback_mode
+            .map(fn64_render_wgpu::DpcReadbackMode::from);
         let wgpu_default = fn64_render_wgpu::WgpuKnobs::default();
         let wgpu = fn64_render_wgpu::WgpuKnobs {
             gpu_triangle_draw: file
@@ -1446,6 +1468,7 @@ impl Knobs {
                 .raw_dpc_task_cpu_color_batch
                 .or_else(|| wgpu_exact_one("FN64_RAW_DPC_TASK_CPU_COLOR_BATCH"))
                 .unwrap_or(wgpu_default.raw_dpc_task_cpu_color_batch),
+            dpc_readback_mode: dpc_readback_override.unwrap_or(wgpu_default.dpc_readback_mode),
         };
 
         let mut games = file.game;
@@ -3014,6 +3037,22 @@ mod tests {
         assert!(
             !wgpu_knobs_with("FN64_RAW_DPC_TASK_CPU_COLOR_BATCH", "0").raw_dpc_task_cpu_color_batch,
             "the default-ON knob must be switchable OFF from its variable"
+        );
+        assert_eq!(
+            d.dpc_readback_mode,
+            fn64_render_wgpu::DpcReadbackMode::MaterializeHostDigest
+        );
+    }
+
+    #[test]
+    fn dpc_readback_mode_resolves_from_wgpu_toml_table() {
+        let file: FileConfig =
+            toml::from_str("[wgpu]\ndpc-readback-mode = \"deferred-gpu-resident\"\n")
+                .expect("parse [wgpu].dpc-readback-mode");
+        let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(
+            knobs.render.wgpu.dpc_readback_mode,
+            fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident
         );
     }
 

@@ -7,6 +7,19 @@
 
 use super::super::*;
 
+/// Result of requesting lazy fence-guarded CPU synchronization of a physical
+/// RDRAM range against GPU-resident render targets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpuRangeSyncOutcome {
+    /// No dirty GPU-resident surface overlapped the requested range (0 sync waits).
+    AlreadyCoherent,
+    /// Materialized one or more dirty GPU-resident surfaces into host RDRAM.
+    Synchronized {
+        color_targets_synced: u32,
+        z_buffers_synced: u32,
+    },
+}
+
 /// Raw-DPC command execution and the production plan/execute/publish seam.
 ///
 /// A backend that implements none of this still implements the trait (every
@@ -355,6 +368,36 @@ pub trait RawDpcBackend {
             fn64_runtime::UnsupportedDisposition::ReturnedError,
         );
         Err(RawDpcVisualTargetSnapshotRefusal::Unsupported)
+    }
+
+    /// Lazily materialize any dirty GPU-resident color or depth surfaces
+    /// overlapping `range` into `rdram` using fence-guarded readbacks.
+    ///
+    /// Returns [`GpuRangeSyncOutcome::AlreadyCoherent`] with 0 stalls when no
+    /// dirty GPU surface overlaps `range`.
+    fn sync_gpu_resident_rdram_range(
+        &mut self,
+        range: fn64_render_ir::PhysicalRange,
+        rdram: &mut [u8],
+    ) -> Result<GpuRangeSyncOutcome, RenderError> {
+        let _ = (range, rdram);
+        Ok(GpuRangeSyncOutcome::AlreadyCoherent)
+    }
+
+    /// Invalidate any GPU-resident color/depth surfaces overlapping `range`
+    /// after an external guest write (such as PI or RSP DMA into RDRAM) has
+    /// overwritten those physical bytes.
+    ///
+    /// Callers that overwrite only part of a framebuffer must call
+    /// [`Self::sync_gpu_resident_rdram_range`] before writing into `rdram` and
+    /// then invoke this method so subsequent GPU draws and VI scanouts re-seed
+    /// from the newly written RDRAM.
+    fn invalidate_gpu_resident_rdram_range(
+        &mut self,
+        range: fn64_render_ir::PhysicalRange,
+    ) -> usize {
+        let _ = range;
+        0
     }
 
     /// Jointly publish `publication`'s fabric commit, this backend's own

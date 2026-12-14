@@ -747,6 +747,54 @@ impl ImemDmaSpan {
 ///
 /// `rdram` is borrowed for the lifetime of a single ucode run so the DMA
 /// engine can move bytes between main memory and DMEM. It is `&mut [u8]`
+/// Direction of an RSP SP DMA access to physical RDRAM, delivered to
+/// [`RspRdramCoherenceHook`] immediately before the transfer touches RDRAM.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RspDmaAccessKind {
+    ReadFromRdram,
+    WriteToRdram,
+}
+
+/// Validated half-open physical RDRAM byte span `[start, end)` touched by one
+/// RSP SP DMA transfer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RspRdramDmaSpan {
+    start: usize,
+    end: usize,
+}
+
+impl RspRdramDmaSpan {
+    pub(crate) fn from_transfer(dram: usize, line_len: usize, lines: usize, skip: usize) -> Self {
+        let total = if lines == 0 {
+            0
+        } else {
+            lines
+                .saturating_sub(1)
+                .checked_mul(line_len.checked_add(skip).expect("RSP DMA stride overflow"))
+                .and_then(|s| s.checked_add(line_len))
+                .expect("RSP DMA span length overflow")
+        };
+        let end = dram.checked_add(total).expect("RSP DMA end overflow");
+        Self { start: dram, end }
+    }
+
+    pub const fn start(self) -> usize {
+        self.start
+    }
+
+    pub const fn end(self) -> usize {
+        self.end
+    }
+}
+
+/// Coherence hook invoked immediately before RSP SP DMA reads from or writes
+/// to physical RDRAM (e.g., to lazily flush and invalidate GPU-resident
+/// deferred render targets before an RSP task reads or partially overwrites
+/// them).
+pub trait RspRdramCoherenceHook {
+    fn before_dma(&mut self, access: RspDmaAccessKind, span: RspRdramDmaSpan, rdram: &mut [u8]);
+}
+
 /// (a checked slice) — never a raw pointer inside this type — so every DMA
 /// access is bounds-checked.
 pub struct RspMachine<'a> {
@@ -784,6 +832,7 @@ pub struct RspMachine<'a> {
     /// this log lets callers commit only bytes the RSP could have changed.
     rdram_writes: Vec<(usize, usize)>,
     dma_journal: Vec<RspDmaJournalEntry>,
+    rdram_coherence_hook: Option<Box<dyn RspRdramCoherenceHook + 'a>>,
 }
 
 impl<'a> RspMachine<'a> {
@@ -819,7 +868,14 @@ impl<'a> RspMachine<'a> {
             rdram_before_image_bytes: 0,
             rdram_writes: Vec::new(),
             dma_journal: Vec::new(),
+            rdram_coherence_hook: None,
         }
+    }
+
+    /// Install a coherence hook invoked immediately before any SP DMA read or
+    /// write accesses physical RDRAM.
+    pub fn set_rdram_coherence_hook(&mut self, hook: Box<dyn RspRdramCoherenceHook + 'a>) {
+        self.rdram_coherence_hook = Some(hook);
     }
 
     /// Capture every future-visible non-memory register and pending DPC
@@ -1555,6 +1611,12 @@ impl<'a> RspMachine<'a> {
                 skip,
             },
         );
+        if let Some(hook) = self.rdram_coherence_hook.as_deref_mut() {
+            let span = RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip);
+            if span.end() > span.start() {
+                hook.before_dma(RspDmaAccessKind::ReadFromRdram, span, self.rdram);
+            }
+        }
         self.dma_journal.push(RspDmaJournalEntry {
             direction: RspDmaDirection::Read,
             effective_dram_address: dram as u32,
@@ -1635,6 +1697,12 @@ impl<'a> RspMachine<'a> {
                 skip,
             },
         );
+        if let Some(hook) = self.rdram_coherence_hook.as_deref_mut() {
+            let span = RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip);
+            if span.end() > span.start() {
+                hook.before_dma(RspDmaAccessKind::ReadFromRdram, span, self.rdram);
+            }
+        }
         let mut backing = [0u8; DMEM_SIZE];
         for logical in 0..DMEM_SIZE {
             backing[logical ^ 3] = imem[logical];
@@ -1671,6 +1739,12 @@ impl<'a> RspMachine<'a> {
                 skip,
             },
         );
+        if let Some(hook) = self.rdram_coherence_hook.as_deref_mut() {
+            let span = RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip);
+            if span.end() > span.start() {
+                hook.before_dma(RspDmaAccessKind::WriteToRdram, span, self.rdram);
+            }
+        }
         self.dma_journal.push(RspDmaJournalEntry {
             direction: RspDmaDirection::Write,
             effective_dram_address: dram as u32,

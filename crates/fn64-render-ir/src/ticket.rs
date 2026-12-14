@@ -895,6 +895,12 @@ fn hash_effects(domain: &[u8], writes: &[CompletedWrite]) -> EffectIdentity {
                 buf[4..20].copy_from_slice(&digest.as_bytes());
                 hash.update(buf);
             }
+            WriteContentDigest::DeferredGpuResident(token) => {
+                let mut buf = [0u8; 20];
+                buf[0..4].copy_from_slice(b"gpud");
+                buf[4..20].copy_from_slice(&token.as_bytes());
+                hash.update(buf);
+            }
         }
     }
     EffectIdentity::new(ContentDigest::from_bytes(hash.finalize().into()))
@@ -1256,5 +1262,62 @@ mod tests {
             }
         );
         assert!(GuestCommitEffectReport::try_new(&complete, guest_writes).is_ok());
+    }
+
+    #[test]
+    fn deferred_gpu_write_token_is_domain_separated_and_enforced_in_reports() {
+        let pkt = packet(0x36, 1);
+        let access = pkt
+            .journal()
+            .write_accesses()
+            .next()
+            .expect("fixture packet has a write");
+        let len = access.region().declared_bytes();
+        let token = crate::DeferredGpuWriteToken::derive(b"test.deferred.v1\0", &[b"surf-1"]);
+        let digest = WriteContentDigest::from(token);
+        assert!(digest.is_deferred_gpu_resident());
+        assert_eq!(digest.as_sha256(), None);
+        assert_ne!(
+            digest,
+            WriteContentDigest::FastXxh3(FastContentDigest::hash(
+                b"test.deferred.v1\0",
+                &[b"surf-1"]
+            ))
+        );
+        let mut canon = Vec::new();
+        digest.extend_canonical_bytes(&mut canon);
+        assert_eq!(&canon[..4], b"gpud");
+        assert_eq!(canon.len(), 20);
+
+        let deferred_writes: Vec<CompletedWrite> = pkt
+            .journal()
+            .write_accesses()
+            .map(|a| CompletedWrite::try_new(a, a.region().declared_bytes(), token).unwrap())
+            .collect();
+        let (mut queue, mut backend, _) = TicketAuthoritySet::try_new().unwrap().into_roles();
+        let submitted = queue.submit(DecodedTicket::new(pkt)).unwrap();
+        let report =
+            BackendEffectReport::try_new(submitted.packet(), deferred_writes.clone()).unwrap();
+        let receipt = backend.issue(&submitted, report).unwrap();
+        let complete = submitted.gpu_complete(receipt).unwrap();
+
+        let wrong_token = crate::DeferredGpuWriteToken::derive(b"test.deferred.v1\0", &[b"surf-2"]);
+        let bad_guest: Vec<CompletedWrite> = complete
+            .backend_writes()
+            .iter()
+            .filter(|w| w.access().region().is_guest_visible())
+            .map(|w| CompletedWrite::try_new(w.access(), w.byte_count(), wrong_token).unwrap())
+            .collect();
+        if !bad_guest.is_empty() {
+            assert!(GuestCommitEffectReport::try_new(&complete, bad_guest).is_err());
+        }
+        let good_guest: Vec<CompletedWrite> = complete
+            .backend_writes()
+            .iter()
+            .copied()
+            .filter(|w| w.access().region().is_guest_visible())
+            .collect();
+        assert!(GuestCommitEffectReport::try_new(&complete, good_guest).is_ok());
+        assert_eq!(len, access.region().declared_bytes());
     }
 }

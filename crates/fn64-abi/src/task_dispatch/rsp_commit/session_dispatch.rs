@@ -248,6 +248,11 @@ fn dispatch_owned_raw_dpc_capture_via_session(
             })
         });
 
+    if has_gpu_resident_ranges() {
+        for read in planned.guest_read_plan().reads() {
+            sync_gpu_resident_range_if_overlapping(real, read.range());
+        }
+    }
     let guest_capture = if let Some((history, boundaries)) = temporal_guest_reads {
         TaskGuestReadCaptureArena::new(real, history).capture(planned.guest_read_plan(), boundaries)
     } else {
@@ -533,6 +538,156 @@ struct ValidatedGuestCopyback<'a> {
     bytes: &'a [u8],
 }
 
+thread_local! {
+    /// Active physical RDRAM ranges whose authoritative bytes currently live on
+    /// the GPU under `DpcReadbackMode::DeferredGpuResident`.
+    static GPU_RESIDENT_RANGES: std::cell::RefCell<Vec<fn64_render::ir::PhysicalRange>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(in crate::task_dispatch) fn clear_gpu_resident_ranges() {
+    GPU_RESIDENT_RANGES.with(|cell| cell.borrow_mut().clear());
+}
+
+pub(crate) fn has_gpu_resident_ranges() -> bool {
+    GPU_RESIDENT_RANGES.with(|cell| !cell.borrow().is_empty())
+}
+
+fn ranges_overlap_physical(
+    a: fn64_render::ir::PhysicalRange,
+    b_start: u32,
+    b_end: u32,
+) -> bool {
+    a.start().get() < b_end && b_start < a.end()
+}
+
+fn record_gpu_resident_range(range: fn64_render::ir::PhysicalRange) {
+    GPU_RESIDENT_RANGES.with(|cell| {
+        let mut ranges = cell.borrow_mut();
+        if !ranges.contains(&range) {
+            ranges.push(range);
+        }
+    });
+}
+
+fn remove_gpu_resident_overlapping(start: u32, end: u32) {
+    GPU_RESIDENT_RANGES.with(|cell| {
+        cell.borrow_mut()
+            .retain(|existing| !ranges_overlap_physical(*existing, start, end));
+    });
+}
+
+fn remove_gpu_resident_fully_covered(start: u32, end: u32) {
+    GPU_RESIDENT_RANGES.with(|cell| {
+        cell.borrow_mut().retain(|existing| {
+            !(start <= existing.start().get() && existing.end() <= end)
+        });
+    });
+}
+
+/// Lazily synchronizes any GPU-resident framebuffer/depth surface overlapping
+/// `range` into `real` via fence-guarded backend readback.
+///
+/// Issues **0** backend calls and **0** GPU sync waits when no active
+/// GPU-resident range overlaps `range`.
+pub(super) fn sync_gpu_resident_range_if_overlapping(
+    real: &mut [u8],
+    range: fn64_render::ir::PhysicalRange,
+) -> fn64_render::GpuRangeSyncOutcome {
+    let overlaps = GPU_RESIDENT_RANGES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|existing| ranges_overlap_physical(*existing, range.start().get(), range.end()))
+    });
+    if !overlaps {
+        return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
+    }
+    let outcome = RENDER_BACKEND.with(|cell| {
+        let mut backend = cell.borrow_mut();
+        let Some(backend) = backend.as_mut() else {
+            return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
+        };
+        backend
+            .backend_mut("sync_gpu_resident_rdram_range")
+            .sync_gpu_resident_rdram_range(range, real)
+            .unwrap_or_else(|error| panic!("sync_gpu_resident_rdram_range: {error}"))
+    });
+    remove_gpu_resident_overlapping(range.start().get(), range.end());
+    outcome
+}
+
+/// Lazily synchronizes any active GPU-resident framebuffer/depth surface
+/// overlapping `range` into live process RDRAM when guest CPU code reads back
+/// an active framebuffer range.
+pub fn sync_gpu_resident_rdram_range(
+    range: fn64_render::ir::PhysicalRange,
+) -> fn64_render::GpuRangeSyncOutcome {
+    if !has_gpu_resident_ranges() {
+        return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
+    }
+    let (rdram, len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    if rdram.is_null() || len == 0 {
+        return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
+    }
+    // SAFETY: called on the emulation thread outside guest coroutine execution
+    // against the single live process RDRAM allocation.
+    let real = unsafe { std::slice::from_raw_parts_mut(rdram, len) };
+    sync_gpu_resident_range_if_overlapping(real, range)
+}
+
+/// Synchronizes any overlapping GPU-resident surfaces into `real` and then
+/// invalidates GPU residency for `range` before an external DMA write
+/// overwrites those RDRAM bytes, preserving surrounding GPU pixels while
+/// ensuring subsequent DPC draws and VI scanouts observe the DMA write.
+pub(super) fn sync_and_invalidate_gpu_resident_range_on_slice(
+    real: &mut [u8],
+    range: fn64_render::ir::PhysicalRange,
+) {
+    if !has_gpu_resident_ranges() {
+        return;
+    }
+    let overlaps = GPU_RESIDENT_RANGES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|existing| ranges_overlap_physical(*existing, range.start().get(), range.end()))
+    });
+    if !overlaps {
+        return;
+    }
+    let _ = sync_gpu_resident_range_if_overlapping(real, range);
+    RENDER_BACKEND.with(|cell| {
+        let mut backend = cell.borrow_mut();
+        if let Some(backend) = backend.as_mut() {
+            let _ = backend
+                .backend_mut("invalidate_gpu_resident_rdram_range")
+                .invalidate_gpu_resident_rdram_range(range);
+        }
+    });
+    remove_gpu_resident_overlapping(range.start().get(), range.end());
+}
+
+/// Synchronizes any overlapping GPU-resident surfaces into live process RDRAM
+/// and then invalidates GPU residency for `range` before an external DMA write
+/// overwrites those RDRAM bytes, preserving surrounding GPU pixels while
+/// ensuring subsequent DPC draws and VI scanouts observe the DMA write.
+pub(crate) fn sync_and_invalidate_gpu_resident_rdram_range(
+    range: fn64_render::ir::PhysicalRange,
+) {
+    if !has_gpu_resident_ranges() {
+        return;
+    }
+    let (rdram, len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    assert!(
+        !rdram.is_null() && len != 0,
+        "sync_and_invalidate_gpu_resident_rdram_range: live runtime RDRAM must be registered \
+         while GPU-resident deferred ranges are active"
+    );
+    // SAFETY: called on the emulation thread outside guest coroutine execution
+    // against the single live process RDRAM allocation.
+    let real = unsafe { std::slice::from_raw_parts_mut(rdram, len) };
+    sync_and_invalidate_gpu_resident_range_on_slice(real, range);
+}
+
 pub(super) fn copy_committed_guest_writes(
     real: &mut [u8],
     submission: fn64_render::ir::SubmissionIdentity,
@@ -549,15 +704,40 @@ pub(super) fn copy_committed_guest_writes(
             .committed_guest_render_target_bytes(submission)
     });
 
+    let mut materialized_writes = Vec::new();
+    let mut deferred_ranges = Vec::new();
+    for write in writes {
+        if write.content().is_deferred_gpu_resident() {
+            let fn64_render::ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+            else {
+                panic!(
+                    "a deferred GPU-resident write must name an RDRAM region; \
+                     commit_guest_render_target_writes admitted a write that does not"
+                );
+            };
+            deferred_ranges.push(range);
+        } else {
+            materialized_writes.push(*write);
+        }
+    }
+
     assert_eq!(
         payloads.len(),
-        writes.len(),
-        "the backend committed {} guest render-target write(s) but produced bytes for {} -- \
-         a committed write with no bytes behind it is a backend defect, never a reason to \
-         copy a partial rectangle",
-        writes.len(),
+        materialized_writes.len(),
+        "the backend committed {} materialized guest render-target write(s) (plus {} deferred) \
+         but produced bytes for {} -- a committed write with mismatched payload transport is a \
+         backend defect, never a reason to copy a partial rectangle",
+        materialized_writes.len(),
+        deferred_ranges.len(),
         payloads.len()
     );
+
+    if materialized_writes.is_empty() {
+        for range in deferred_ranges {
+            record_gpu_resident_range(range);
+        }
+        return;
+    }
 
     // Convert the host allocation length once at the boundary where the
     // renderer's typed physical layout is matched to this concrete storage.
@@ -572,19 +752,7 @@ pub(super) fn copy_committed_guest_writes(
     // first byte is copied, so a mismatch in the last write cannot leave the
     // earlier ones already applied. The collected type is the proof consumed
     // by the mutation transaction below.
-    //
-    // The digest assertion below is deliberately kept even though deleting
-    // it leaves every test's FINAL RDRAM state unchanged -- measured, by
-    // mutation, not assumed. Corrupting one halfword in the backend's byte
-    // transport (`committed_guest_render_target_bytes`) trips this assertion
-    // and no guest byte is written. Delete the assertion and the same
-    // corruption reaches guest memory, where it is caught only afterwards by
-    // a test's own pixel comparison. The two mutants are equivalent in
-    // outcome and NOT equivalent in blast radius: one is a loud trap before
-    // the write, the other is silent guest-memory corruption that happens to
-    // be observed downstream. AGENTS.md's loud-trap rule decides that
-    // tie -- this is the guard, not a redundant check.
-    let prepared = writes
+    let prepared = materialized_writes
         .iter()
         .zip(payloads.iter())
         .enumerate()
@@ -653,6 +821,14 @@ pub(super) fn copy_committed_guest_writes(
                     .write_logical_bytes(write.addr, write.bytes);
             });
         }
+    }
+    for write in &prepared {
+        let start = write.addr.offset();
+        let end = start.saturating_add(u32::try_from(write.bytes.len()).unwrap_or(u32::MAX));
+        remove_gpu_resident_fully_covered(start, end);
+    }
+    for range in deferred_ranges {
+        record_gpu_resident_range(range);
     }
     renderer_copyback_census::record(
         census_started,

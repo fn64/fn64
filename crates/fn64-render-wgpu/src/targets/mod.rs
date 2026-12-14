@@ -779,18 +779,74 @@ impl<'registry> ResidentPublication<'registry> {
             key,
             generation: self.initialized.candidate.generation,
             initialized: self.initialized.proof,
-            device_bytes: self.initialized.device_bytes,
-            coverage: self.initialized.coverage,
+            storage: ResidentColorStorage::HostMaterialized {
+                device_bytes: self.initialized.device_bytes,
+                coverage: self.initialized.coverage,
+            },
         };
         let rect = self.initialized.rectangle;
         self.hidden
             .apply(Arc::make_mut(&mut self.registry.hidden_coverage));
         let index = self.registry.install_resident_index(next);
         if !self.registry.depth_buffers.surfaces.is_empty() {
-            let bytes = self.registry.residents[index].device_bytes.device_bytes();
-            Arc::make_mut(&mut self.registry.depth_buffers)
-                .sync_on_color_write_rect(key, bytes, rect);
+            if let Some(device_bytes) = self.registry.residents[index].try_device_bytes() {
+                let bytes = device_bytes.device_bytes();
+                Arc::make_mut(&mut self.registry.depth_buffers)
+                    .sync_on_color_write_rect(key, bytes, rect);
+            }
         }
+        &self.registry.residents[index]
+    }
+}
+
+/// Move-only staged GPU-resident color-target publication produced under
+/// [`crate::DpcReadbackMode::DeferredGpuResident`] with 0 `device.poll(Wait)`
+/// stalls. Redeemed in `publish_raw_dpc` via
+/// [`ColorTargetRegistry::prepare_deferred_gpu_publication`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeferredGpuTargetPublication {
+    pub(crate) candidate: CandidateColorTarget,
+    pub(crate) rectangle: TargetRectangle,
+    pub(crate) surface_generation: crate::targets::rdp_raster::SurfaceGeneration,
+}
+
+impl DeferredGpuTargetPublication {
+    pub(crate) const fn key(&self) -> ColorTargetKey {
+        self.candidate.key
+    }
+
+    pub(crate) const fn generation(&self) -> TargetGeneration {
+        self.candidate.generation
+    }
+}
+
+/// Prevalidated, move-only publication token installing a GPU-resident
+/// deferred target without host-byte materialization.
+pub(crate) struct DeferredGpuResidentPublication<'registry> {
+    registry: &'registry mut ColorTargetRegistry,
+    deferred: DeferredGpuTargetPublication,
+}
+
+impl<'registry> DeferredGpuResidentPublication<'registry> {
+    pub(crate) fn publish(self) -> &'registry ResidentColorTarget {
+        let key = self.deferred.candidate.key;
+        let generation = self.deferred.candidate.generation;
+        let rect = self.deferred.rectangle;
+        let next = ResidentColorTarget {
+            key,
+            generation,
+            initialized: InitializedRegionProof {
+                range: key.range(),
+                rows: rect.height(),
+                covered: rect,
+                generation,
+            },
+            storage: ResidentColorStorage::GpuResidentDeferred {
+                surface_generation: self.deferred.surface_generation,
+                claimed_rectangle: rect,
+            },
+        };
+        let index = self.registry.install_resident_index(next);
         &self.registry.residents[index]
     }
 }
@@ -1105,13 +1161,29 @@ impl SparseInitializedColorCheckpoint {
     }
 }
 
+/// Explicit storage residency for one [`ResidentColorTarget`].
+///
+/// Separates host-materialized color+coverage bytes from GPU-resident targets
+/// published under [`crate::DpcReadbackMode::DeferredGpuResident`] so stale or
+/// zeroed placeholder host bytes are unrepresentable at the type level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResidentColorStorage {
+    HostMaterialized {
+        device_bytes: DeviceColorBytes,
+        coverage: ColorCoverageState,
+    },
+    GpuResidentDeferred {
+        surface_generation: crate::targets::rdp_raster::SurfaceGeneration,
+        claimed_rectangle: TargetRectangle,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentColorTarget {
     key: ColorTargetKey,
     generation: TargetGeneration,
     initialized: InitializedRegionProof,
-    device_bytes: DeviceColorBytes,
-    coverage: ColorCoverageState,
+    storage: ResidentColorStorage,
 }
 
 impl ResidentColorTarget {
@@ -1127,12 +1199,57 @@ impl ResidentColorTarget {
         self.initialized
     }
 
-    pub const fn device_bytes(&self) -> &DeviceColorBytes {
-        &self.device_bytes
+    /// Returns host-materialized device bytes when available, or `None` if
+    /// this resident is still GPU-resident (`DeferredGpuResident`).
+    pub const fn try_device_bytes(&self) -> Option<&DeviceColorBytes> {
+        match &self.storage {
+            ResidentColorStorage::HostMaterialized { device_bytes, .. } => Some(device_bytes),
+            ResidentColorStorage::GpuResidentDeferred { .. } => None,
+        }
     }
 
+    /// Returns host-materialized coverage state when available, or `None` if
+    /// this resident is still GPU-resident (`DeferredGpuResident`).
+    pub(crate) const fn try_coverage(&self) -> Option<&ColorCoverageState> {
+        match &self.storage {
+            ResidentColorStorage::HostMaterialized { coverage, .. } => Some(coverage),
+            ResidentColorStorage::GpuResidentDeferred { .. } => None,
+        }
+    }
+
+    /// Returns the authoritative GPU surface generation when this resident is
+    /// still GPU-resident (`DeferredGpuResident`), or `None` if host-materialized.
+    pub(crate) const fn deferred_surface_generation(
+        &self,
+    ) -> Option<crate::targets::rdp_raster::SurfaceGeneration> {
+        match &self.storage {
+            ResidentColorStorage::HostMaterialized { .. } => None,
+            ResidentColorStorage::GpuResidentDeferred {
+                surface_generation, ..
+            } => Some(*surface_generation),
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn device_bytes(&self) -> &DeviceColorBytes {
+        match &self.storage {
+            ResidentColorStorage::HostMaterialized { device_bytes, .. } => device_bytes,
+            ResidentColorStorage::GpuResidentDeferred { .. } => panic!(
+                "ResidentColorTarget::device_bytes called on an unmaterialized GPU-resident target; \
+                 materialize via GpuRdpRasterSession first"
+            ),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) const fn coverage(&self) -> &ColorCoverageState {
-        &self.coverage
+        match &self.storage {
+            ResidentColorStorage::HostMaterialized { coverage, .. } => coverage,
+            ResidentColorStorage::GpuResidentDeferred { .. } => panic!(
+                "ResidentColorTarget::coverage called on an unmaterialized GPU-resident target; \
+                 materialize via GpuRdpRasterSession first"
+            ),
+        }
     }
 
     pub(crate) fn visual_snapshot(
@@ -1146,14 +1263,23 @@ impl ResidentColorTarget {
             ColorTargetFormat::Rgba16 => fn64_render::RawDpcVisualTargetFormatV1::Rgba16,
             ColorTargetFormat::Rgba32 => fn64_render::RawDpcVisualTargetFormatV1::Rgba32,
         };
+        let (device_bytes, coverage) = match &self.storage {
+            ResidentColorStorage::HostMaterialized {
+                device_bytes,
+                coverage,
+            } => (device_bytes, coverage),
+            ResidentColorStorage::GpuResidentDeferred { .. } => {
+                return Err(fn64_render::RawDpcVisualTargetSnapshotRefusal::Unsupported);
+            }
+        };
         fn64_render::RawDpcVisualTargetSnapshotV1::try_new(
             submission,
             self.key.address().get(),
             self.key.extent().width(),
             self.key.extent().height(),
             format,
-            self.device_bytes.device_bytes().to_vec(),
-            self.coverage.cells().to_vec(),
+            device_bytes.device_bytes().to_vec(),
+            coverage.cells().to_vec(),
         )
     }
 }
@@ -1796,11 +1922,14 @@ impl ColorTargetRegistry {
         {
             return;
         }
+        let Some(device_bytes) = evicted.try_device_bytes() else {
+            return;
+        };
         Arc::make_mut(&mut self.depth_buffers).surfaces.insert(
             evicted.key.address.get(),
             DepthSurface {
                 extent: evicted.key.extent,
-                cells: Arc::new(unpack_fill_depth_bytes(evicted.device_bytes.device_bytes())),
+                cells: Arc::new(unpack_fill_depth_bytes(device_bytes.device_bytes())),
             },
         );
     }
@@ -1980,14 +2109,47 @@ impl ColorTargetRegistry {
             key,
             generation: initialized.candidate.generation,
             initialized: initialized.proof,
-            device_bytes: initialized.device_bytes.clone(),
-            coverage: initialized.coverage.clone(),
+            storage: ResidentColorStorage::HostMaterialized {
+                device_bytes: initialized.device_bytes.clone(),
+                coverage: initialized.coverage.clone(),
+            },
         };
         let index = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
-            let bytes = self.residents[index].device_bytes.device_bytes();
-            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(key, bytes, rect);
+            if let Some(device_bytes) = self.residents[index].try_device_bytes() {
+                let bytes = device_bytes.device_bytes();
+                Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(key, bytes, rect);
+            }
         }
+        Ok(&self.residents[index])
+    }
+
+    /// Installs a deferred GPU-resident color target into a task-private shadow
+    /// registry so subsequent members of the same task batch chain generations
+    /// accurately with 0 host-byte allocations.
+    pub(crate) fn commit_task_shadow_deferred(
+        &mut self,
+        deferred: &DeferredGpuTargetPublication,
+    ) -> Result<&ResidentColorTarget, TargetError> {
+        let key = deferred.candidate.key;
+        let generation = deferred.candidate.generation;
+        self.validate_install(key, generation, deferred.candidate.predecessor)?;
+        let rect = deferred.rectangle;
+        let next = ResidentColorTarget {
+            key,
+            generation,
+            initialized: InitializedRegionProof {
+                range: key.range(),
+                rows: rect.height(),
+                covered: rect,
+                generation,
+            },
+            storage: ResidentColorStorage::GpuResidentDeferred {
+                surface_generation: deferred.surface_generation,
+                claimed_rectangle: rect,
+            },
+        };
+        let index = self.install_resident_index(next);
         Ok(&self.residents[index])
     }
 
@@ -2018,8 +2180,10 @@ impl ColorTargetRegistry {
             key,
             generation: initialized.candidate.generation,
             initialized: initialized.proof,
-            device_bytes: initialized.device_bytes,
-            coverage: initialized.coverage,
+            storage: ResidentColorStorage::HostMaterialized {
+                device_bytes: initialized.device_bytes,
+                coverage: initialized.coverage,
+            },
         };
         Ok(PreparedOwnedTaskShadowInstall {
             expected_resident: actual,
@@ -2043,10 +2207,12 @@ impl ColorTargetRegistry {
         );
         let index = self.install_resident_index(prepared.next);
         if !self.depth_buffers.surfaces.is_empty() {
-            let bytes = self.residents[index].device_bytes.device_bytes();
-            let depth_buffers = Arc::make_mut(&mut self.depth_buffers);
-            for rect in prepared.written_rects {
-                depth_buffers.sync_on_color_write_rect(key, bytes, rect);
+            if let Some(device_bytes) = self.residents[index].try_device_bytes() {
+                let bytes = device_bytes.device_bytes();
+                let depth_buffers = Arc::make_mut(&mut self.depth_buffers);
+                for rect in prepared.written_rects {
+                    depth_buffers.sync_on_color_write_rect(key, bytes, rect);
+                }
             }
         }
         &self.residents[index]
@@ -2068,10 +2234,18 @@ impl ColorTargetRegistry {
             .position(|resident| resident.key == key);
 
         let (mut bytes, mut coverage) = match index {
-            Some(index) => (
-                core::mem::take(&mut self.residents[index].device_bytes.bytes).into_vec(),
-                self.residents[index].coverage.take_plane(),
-            ),
+            Some(index) => match &mut self.residents[index].storage {
+                ResidentColorStorage::HostMaterialized {
+                    device_bytes,
+                    coverage,
+                } => (
+                    core::mem::take(&mut device_bytes.bytes).into_vec(),
+                    coverage.take_plane(),
+                ),
+                ResidentColorStorage::GpuResidentDeferred { .. } => panic!(
+                    "commit_sparse_checkpoint requires a host-materialized predecessor for {key:?}"
+                ),
+            },
             // Only the test-only row-bin sealer builds a first generation
             // without its executed image.
             None => checkpoint.first_generation_base.take().map_or_else(
@@ -2103,13 +2277,15 @@ impl ColorTargetRegistry {
             key,
             generation: checkpoint.generation,
             initialized: checkpoint.proof,
-            device_bytes: DeviceColorBytes {
-                key,
-                generation: checkpoint.generation,
-                format: key.format(),
-                bytes: bytes.into_boxed_slice(),
+            storage: ResidentColorStorage::HostMaterialized {
+                device_bytes: DeviceColorBytes {
+                    key,
+                    generation: checkpoint.generation,
+                    format: key.format(),
+                    bytes: bytes.into_boxed_slice(),
+                },
+                coverage,
             },
-            coverage,
         };
         let installed = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
@@ -2139,6 +2315,95 @@ impl ColorTargetRegistry {
             hidden,
         })
     }
+
+    /// Prevalidates publication of a deferred GPU-resident color target with
+    /// 0 host-byte allocations.
+    pub(crate) fn prepare_deferred_gpu_publication(
+        &mut self,
+        deferred: DeferredGpuTargetPublication,
+    ) -> Result<DeferredGpuResidentPublication<'_>, TargetError> {
+        self.validate_install(
+            deferred.candidate.key,
+            deferred.candidate.generation,
+            deferred.candidate.predecessor,
+        )?;
+        Ok(DeferredGpuResidentPublication {
+            registry: self,
+            deferred,
+        })
+    }
+
+    /// Transitions an existing `GpuResidentDeferred` resident for `key` to
+    /// Upgrades a [`ResidentColorStorage::GpuResidentDeferred`] resident to
+    /// `HostMaterialized` in place after a lazy fence-guarded readback from
+    /// `GpuRdpRasterSession`, preserving its exact `TargetGeneration` and
+    /// updating `RdramHiddenCoverage` and `RdramDepthBuffers`.
+    ///
+    /// Fails loudly with [`TargetError::DeferredSurfaceGenerationMismatch`] if
+    /// the resident is deferred with a different surface generation.
+    pub(crate) fn materialize_deferred_resident(
+        &mut self,
+        key: ColorTargetKey,
+        expected_surface_gen: crate::targets::rdp_raster::SurfaceGeneration,
+        bytes: Vec<u8>,
+        coverage: ColorCoverageState,
+    ) -> Result<DeferredMaterializeOutcome, TargetError> {
+        let Some(index) = self
+            .residents
+            .iter()
+            .position(|resident| resident.key == key)
+        else {
+            return Ok(DeferredMaterializeOutcome::NotResident);
+        };
+        let ResidentColorStorage::GpuResidentDeferred {
+            surface_generation,
+            claimed_rectangle,
+        } = self.residents[index].storage
+        else {
+            return Ok(DeferredMaterializeOutcome::AlreadyHostMaterialized);
+        };
+        if surface_generation != expected_surface_gen {
+            return Err(TargetError::DeferredSurfaceGenerationMismatch {
+                key,
+                expected: expected_surface_gen.as_u64(),
+                actual: surface_generation.as_u64(),
+            });
+        }
+        let generation = self.residents[index].generation;
+        let device_bytes = DeviceColorBytes::new_for_fill(key, generation, key.format(), bytes)?;
+        let hidden =
+            HiddenCoveragePublication::try_new(key, device_bytes.device_bytes(), &coverage)?;
+        hidden.apply(Arc::make_mut(&mut self.hidden_coverage));
+        if !self.depth_buffers.surfaces.is_empty() {
+            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(
+                key,
+                device_bytes.device_bytes(),
+                claimed_rectangle,
+            );
+        }
+        self.residents[index].storage = ResidentColorStorage::HostMaterialized {
+            device_bytes,
+            coverage,
+        };
+        Ok(DeferredMaterializeOutcome::Materialized)
+    }
+
+    /// Evicts any resident color target whose physical RDRAM range overlaps
+    /// `range` (e.g., after an external DMA write overwrote RDRAM bytes).
+    pub(crate) fn invalidate_overlapping_range(&mut self, range: PhysicalRange) -> usize {
+        let before = self.residents.len();
+        self.residents
+            .retain(|resident| !ranges_overlap(resident.key.range(), range));
+        before - self.residents.len()
+    }
+}
+
+/// Strongly-typed outcome of [`ColorTargetRegistry::materialize_deferred_resident`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredMaterializeOutcome {
+    Materialized,
+    AlreadyHostMaterialized,
+    NotResident,
 }
 
 fn fresh_generation_above(
@@ -2214,6 +2479,14 @@ pub enum TargetError {
     },
     #[error("color-target registry capacity is zero")]
     ZeroRegistryCapacity,
+    #[error(
+        "deferred GPU surface generation mismatch for {key:?}: expected {expected}, resident has {actual}"
+    )]
+    DeferredSurfaceGenerationMismatch {
+        key: ColorTargetKey,
+        expected: u64,
+        actual: u64,
+    },
     #[error("color-target registry is full at {capacity} residents; candidate={candidate:?}")]
     RegistryFull {
         capacity: usize,
@@ -2566,10 +2839,10 @@ mod sparse_checkpoint_tests {
         .unwrap();
         let resident = registry.commit_sparse_checkpoint(checkpoint).unwrap();
         assert_eq!(
-            resident.coverage.cells(),
+            resident.coverage().cells(),
             [0, 2, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
-        assert_eq!(resident.coverage.unknown_cells(), 13);
+        assert_eq!(resident.coverage().unknown_cells(), 13);
         assert_eq!(&resident.device_bytes().device_bytes()[24..28], &single);
     }
 
@@ -2608,8 +2881,8 @@ mod sparse_checkpoint_tests {
         assert_eq!(snapshot.coverage.as_ref(), [2, 0, 4, 3, 0, 0, 4, 1]);
         initialized.coverage.set_exact(1, crate::Coverage::new(3));
         let resident = registry.commit_sparse_checkpoint(snapshot).unwrap();
-        assert_eq!(resident.coverage.cells(), cells);
-        assert_eq!(resident.coverage.unknown_cells(), 12);
+        assert_eq!(resident.coverage().cells(), cells);
+        assert_eq!(resident.coverage().unknown_cells(), 12);
 
         let candidate = registry.begin_candidate(key).unwrap();
         let (successor, _) = SparseInitializedColorCheckpoint::from_row_bin_execution(
@@ -2626,10 +2899,10 @@ mod sparse_checkpoint_tests {
         assert_eq!(successor.coverage.as_ref(), [3, 4, 1, 0, 2, 0, 2, 4]);
         let resident = registry.commit_sparse_checkpoint(successor).unwrap();
         assert_eq!(
-            resident.coverage.cells(),
+            resident.coverage().cells(),
             [3, 0, 2, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]
         );
-        assert_eq!(resident.coverage.unknown_cells(), 12);
+        assert_eq!(resident.coverage().unknown_cells(), 12);
     }
 
     #[test]
