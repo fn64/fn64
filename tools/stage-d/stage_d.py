@@ -319,6 +319,8 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         cmd += ["--stop-on-divergence-from", str(stop_on_divergence_from)]
     if snaps and args.ffmpeg:
         cmd += ["--snap-every-s", "30", "--ffmpeg", args.ffmpeg]
+    if snaps and getattr(args, "diag_census", True):
+        cmd += ["--diag-census"]
     if os.name == "posix" and shutil.which("nice"):
         cmd = ["nice", "-n", str(args.nice)] + cmd
     gate.acquire()
@@ -398,6 +400,31 @@ def cmd_run(args) -> None:
     cmd_analyze(args)
 
 
+def timing_check(run_dirs: list[Path], out: Path) -> dict:
+    """Score driven runs against docs/timing-invariants.toml
+    (docs/TIMING-FIDELITY.md); every verdict goes to timing-verdicts.jsonl."""
+    dirs = [d for d in run_dirs if (d / "diag-census.json").exists()]
+    missing = len(run_dirs) - len(dirs)
+    if not dirs:
+        return {"roms": 0, "missing_census": missing}
+    checker = HERE.parent.parent / "scripts" / "check-timing-invariants.py"
+    jsonl = out / "timing-verdicts.jsonl"
+    rc = subprocess.run([sys.executable, str(checker), *map(str, dirs), "--jsonl", str(jsonl)],
+                        stdout=subprocess.DEVNULL).returncode
+    if rc not in (0, 1):
+        return {"roms": len(dirs), "missing_census": missing, "error": f"checker exit {rc}"}
+    rows = [json.loads(line) for line in jsonl.read_text().splitlines() if line.strip()]
+    # A record whose timing section is null (the panic hook found the
+    # census mid-update) scores `no_census`: evidence missing, not passing.
+    null_records = sum(1 for r in rows if r["status"] == "no_census")
+    failing: dict[str, int] = {}
+    for r in rows:
+        if r["status"] == "fail":
+            failing[r["invariant"]] = failing.get(r["invariant"], 0) + 1
+    return {"roms": len(dirs) - null_records, "missing_census": missing + null_records,
+            "failing_roms_by_invariant": dict(sorted(failing.items()))}
+
+
 def cmd_analyze(args) -> None:
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
@@ -411,7 +438,8 @@ def cmd_analyze(args) -> None:
             crit,
         )
     write_json(args.out / "verdicts.json", verdicts)
-    summary = summarize(verdicts) | {"criteria": crit, "policy": str(args.policy.name)}
+    timing = timing_check([args.out / "runs" / e["sha256"][:12] / "driven" for e in sel], args.out)
+    summary = summarize(verdicts) | {"criteria": crit, "policy": str(args.policy.name), "timing": timing}
     write_json(args.out / "summary.json", summary)
     print(json.dumps({k: v for k, v in summary.items() if k != "criteria"}, indent=1))
 
@@ -452,6 +480,8 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--nice", type=int, default=10)
     r.add_argument("--cap-secs", type=int, default=900, help="emulation-thread CPU seconds per run")
     r.add_argument("--ffmpeg", default=os.environ.get("FN64_STAGE_D_FFMPEG") or shutil.which("ffmpeg"))
+    r.add_argument("--no-diag-census", dest="diag_census", action="store_false",
+                   help="skip the per-second timing census on driven runs (docs/TIMING-FIDELITY.md)")
     a = sub.add_parser("analyze")
     a.add_argument("--policy", type=Path, default=HERE / "policy" / "explore.toml")
     b = sub.add_parser("scoreboard")

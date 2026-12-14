@@ -110,6 +110,13 @@ parameters come from a policy file (`tools/stage-d/policy/explore.toml`):
 Every hold is recorded with its reason and how many reads saw it, so a reader
 can audit each decision.
 
+## Timing census
+
+Driven runs also pass `--diag-census` (opt out with `run --no-diag-census`).
+`analyze` scores them against `docs/timing-invariants.toml`, writes every
+verdict to `timing-verdicts.jsonl`, and puts per-invariant failing-ROM counts
+under `timing` in `summary.json`. See [TIMING-FIDELITY.md](TIMING-FIDELITY.md).
+
 ## Nonclaims
 
 - D2 is a heuristic. A responsive menu with a moving background passes every

@@ -982,6 +982,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-diag"
+version = "0.0.0"
+
+[[package]]
 name = "fn64-diff"
 version = "0.0.0"
 
@@ -1199,6 +1203,7 @@ version = "0.0.0"
 dependencies = [
  "corosensei",
  "fn64-cpu-runtime",
+ "fn64-diag",
  "sha2",
  "static_assertions",
  "thiserror 2.0.18",

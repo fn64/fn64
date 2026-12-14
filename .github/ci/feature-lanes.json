@@ -272,6 +272,8 @@
             "nextest",
             "run",
             "-p",
+            "fn64-diag",
+            "-p",
             "fn64-runtime",
             "-p",
             "fn64-abi"

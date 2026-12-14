@@ -81,11 +81,12 @@ struct Args {
     /// Frame hashes of an earlier run; stop after the first field that differs.
     stop_on_divergence_from: Option<Vec<String>>,
     device_trace: bool,
+    diag_census: bool,
 }
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash] \
-[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace]";
+[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census]";
 
 fn parse_args() -> Args {
     let mut rom = None;
@@ -99,6 +100,7 @@ fn parse_args() -> Args {
     let mut ffmpeg = None;
     let mut stop_on_divergence_from = None;
     let mut device_trace = false;
+    let mut diag_census = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
@@ -112,6 +114,7 @@ fn parse_args() -> Args {
             "--snap-every-s" => snap_every_s = value("--snap-every-s").parse().expect("--snap-every-s number"),
             "--ffmpeg" => ffmpeg = Some(PathBuf::from(value("--ffmpeg"))),
             "--device-trace" => device_trace = true,
+            "--diag-census" => diag_census = true,
             "--stop-on-divergence-from" => {
                 let path = value("--stop-on-divergence-from");
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
@@ -157,6 +160,7 @@ fn parse_args() -> Args {
         ffmpeg,
         stop_on_divergence_from,
         device_trace,
+        diag_census,
     }
 }
 
@@ -284,6 +288,9 @@ fn install_panic_hook() {
             loop {
                 std::thread::park();
             }
+        }
+        if args.diag_census {
+            let _ = std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json());
         }
         let wrote = match RUN.try_lock() {
             Ok(slot) => slot.as_ref().map(|run| {
@@ -455,6 +462,9 @@ fn main() {
     });
     ARGS.set(args.clone()).ok().expect("args set once");
     install_panic_hook();
+    if args.diag_census {
+        fn64_diag::arm();
+    }
 
     let audio = capture::AudioCapture::default();
     let info = boot::boot(&args.rom, args.save_type, audio.backend());
@@ -633,6 +643,10 @@ fn main() {
     }
 
     with_run(|run| write_record(run, &args, None)).expect("write run.json");
+    if args.diag_census {
+        std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json())
+            .expect("write diag-census.json");
+    }
     if args.device_trace {
         let mut cadence = device_cadence(&fn64_abi::copy_device_trace());
         cadence["census_per_second"] = serde_json::Value::Array(census);

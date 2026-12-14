@@ -1113,6 +1113,7 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     crate::vi::reset_for_session();
     crate::system::reset_for_session();
     crate::pi::reset_device_advance_census_for_session();
+    fn64_runtime::timing_census::reset_for_session();
     crate::render_observation::reset_for_session();
     crate::visual_checkpoint_observation::reset_for_session();
     crate::reset_backedge_budget();

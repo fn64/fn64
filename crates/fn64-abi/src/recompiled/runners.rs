@@ -124,7 +124,19 @@ fn sample_authorized_pending_interrupt(ctx: &mut RsContext, resume_pc: GuestPc) 
     // owns RCP-to-message delivery, so only GuestKernel may expose MI/IP2 to
     // guest exception code. Timer/IP7 remains architectural CPU state.
     let guest_owns_rcp = latch_authorized_interrupt_lines(ctx);
+    let census_lines = fn64_runtime::timing_census::armed().then(|| {
+        let admitted = |line: CpuInterruptLine| {
+            ctx.cop0_cause & line.cause_bit() != 0 && line.enabled_by_status(ctx)
+        };
+        (
+            admitted(CpuInterruptLine::TIMER),
+            admitted(CpuInterruptLine::RCP),
+        )
+    });
     let guest_vector = enter_pending_interrupt(ctx, resume_pc);
+    if let (Some(_), Some(lines)) = (guest_vector, census_lines) {
+        note_guest_interrupt(lines);
+    }
     if guest_vector.is_some() || guest_owns_rcp {
         return guest_vector;
     }
@@ -136,6 +148,19 @@ fn sample_authorized_pending_interrupt(ctx: &mut RsContext, resume_pc: GuestPc) 
         });
     }
     None
+}
+
+/// Census only: which asserted lines the guest exception entry just took.
+fn note_guest_interrupt((timer, rcp): (bool, bool)) {
+    use fn64_runtime::timing_census::TimingEvent;
+    let at = with_executor(|executor| fn64_runtime::EmulatedInstant::new(executor.sim_time()));
+    fn64_runtime::timing_census::note_lines(
+        at,
+        [
+            timer.then_some(TimingEvent::GuestInterruptTimer),
+            rcp.then_some(TimingEvent::GuestInterruptRcp),
+        ],
+    );
 }
 
 /// Whether [`sample_authorized_pending_interrupt`] would act at the next loop

@@ -37,7 +37,7 @@ It starts a new one only while the 1-minute load average is under
 CPU time. The control and probe runs happen only when the driven run makes
 them meaningful: no control without delivered input, no probe without D1.
 
-Two more flags on the bin:
+Three more flags on the bin:
 
 - `--stop-on-divergence-from RUN.json` ends the run at the first field whose
   frame differs from that earlier run. `run` uses it for the no-input
@@ -48,6 +48,11 @@ Two more flags on the bin:
   `FN64_EXECUTOR_YIELD_CENSUS=1` it also records per-thread resume and yield
   counts. It is for short diagnostic runs only, because the trace grows
   without bound.
+- `--diag-census` arms `fn64-diag` and writes `diag-census.json`, whose
+  `timing` section holds per-emulated-second event rates in bounded space,
+  also from the panic hook. `run` passes it on
+  driven runs, and `analyze` scores it with
+  `scripts/check-timing-invariants.py` (see `docs/TIMING-FIDELITY.md`).
 
 One capture by hand:
 

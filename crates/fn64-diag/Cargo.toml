@@ -1,0 +1,9 @@
+[package]
+name = "fn64-diag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in diagnostic census shared by fn64 probes: one arm gate, one JSON record."
+
+[dependencies]

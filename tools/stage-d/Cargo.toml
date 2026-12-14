@@ -11,6 +11,7 @@ description = "Stage D probe: adaptive title-agnostic input and per-field eviden
 resolver = "2"
 
 [dependencies]
+fn64-diag = { path = "../../crates/fn64-diag" }
 fn64-abi = { path = "../../crates/fn64-abi", features = ["recomp-rs", "dynamic-mapped-runtime"] }
 fn64-audio = { path = "../../crates/fn64-audio" }
 fn64-boot-harness = { path = "../../crates/fn64-boot-harness", features = ["recomp-rs"] }

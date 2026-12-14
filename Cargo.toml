@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/fn64-diag",
     "crates/fn64-runtime",
     "crates/fn64-abi",
     "crates/fn64-boot-harness",
@@ -34,6 +35,7 @@ members = [
 # CI and explicit `--workspace` / `-p fn64-rt64-characterization` checks still
 # include it.
 default-members = [
+    "crates/fn64-diag",
     "crates/fn64-runtime",
     "crates/fn64-abi",
     "crates/fn64-boot-harness",

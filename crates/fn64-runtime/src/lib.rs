@@ -30,6 +30,7 @@ pub mod save;
 pub mod si;
 pub mod thread;
 pub mod timer;
+pub mod timing_census;
 pub mod trace;
 pub mod transfer_pak;
 pub mod tv;

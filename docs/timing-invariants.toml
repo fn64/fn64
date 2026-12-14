@@ -1,0 +1,267 @@
+# Expected event rates and invariants on real N64 hardware under libultra.
+#
+# `scripts/check-timing-invariants.py` evaluates each measured `[[invariant]]`
+# against the `timing` section of a `diag-census.json` (written by
+# `fn64-stage-d --diag-census`; schema `fn64.timing-census.v1`, module
+# `fn64_diag::timing`, runtime hooks in `fn64_runtime::timing_census`).
+# Every bound cites the public source it came from (docs/CLEAN-ROOM.md).
+# `confidence = "heuristic"` marks a plausibility envelope, not a datasheet
+# value: a violation is a lead to investigate, not proof of a bug.
+#
+# Fields:
+#   id          stable name, used in reports and issues
+#   kind        "measured" (default), "structural" (enforced by construction;
+#               names `enforced_by`), or "open" (expectation not yet settled
+#               from an allowed source; names `question`). Only measured
+#               entries are checked.
+#   metric      a metric the checker computes per emulated second (METRICS in
+#               the checker)
+#   min / max   inclusive bounds on that metric (either may be omitted)
+#   bands       alternative to min/max: the value must fall in one [lo, hi]
+#   applies     per-second precondition (APPLIES in the checker)
+#   warmup_s    leading emulated seconds ignored (boot, mode set)
+#   min_fraction  fraction of applicable seconds that must pass (default 1.0)
+#   confidence  "datasheet" (number from a cited document) or "heuristic"
+#   owner       lane that owns a fix: lane4 devices/boot, lane2 scheduler,
+#               lane1 renderer/RSP/RDP
+#   source / quote  provenance; quotes are 25 words or fewer
+#
+# Review: independent cross-family check of every entry (Gemini 4 Neon,
+# 2026-12-14); its adjustments are applied here.
+
+schema = "fn64.timing-invariants.v1"
+master_clock_hz = 93_750_000
+
+# ---- Clocks ---------------------------------------------------------------
+
+[[invariant]]
+id = "cp0.count_rate"
+kind = "structural"
+statement = "CP0 Count increments once per two master cycles: 46.875 MHz."
+enforced_by = "crates/fn64-runtime/src/executor/mod.rs Executor::advance_clock_to (exact integer division with a carried phase)"
+confidence = "datasheet"
+owner = "lane2"
+source = "libultra manual, osGetCount (ultra64.ca n64man/os/osGetCount.html)"
+quote = "a free running counter that increments at half the CPU clock speed"
+
+[[invariant]]
+id = "cp0.compare_interrupt_taken"
+metric = "timer_interrupts_per_compare_match"
+applies = "guest_kernel_compare"
+min = 0.9
+max = 1.1
+min_fraction = 0.9
+confidence = "heuristic"
+owner = "lane2"
+statement = "Under GuestKernel, each Count==Compare match raises IP7 and the guest, which keeps IP7 enabled, takes one timer exception per match. Masked IP7 defers it."
+source = "NEC VR4300 User's Manual sections 6.2-6.3, as cited by fn64's CpuInterruptLine::enabled_by_status (crates/fn64-cpu-runtime/src/execution/mod.rs)"
+quote = "VR4300 User's Manual sections 6.2-6.3 require global IE, clear EXL/ERL, and the line's Status.IM bit."
+
+[[invariant]]
+id = "os.timer_rate"
+kind = "structural"
+statement = "HostKernel osSetTimer: countdown and interval are Count ticks, converted to master cycles once at the ABI boundary. A repeating timer fires once per interval. Whether libultra reloads from the prior deadline or from the current time is not settled from public docs."
+enforced_by = "crates/fn64-runtime/src/timer.rs TimerWheel::advance (re-arms from the prior deadline); OSTime conversion in fn64-abi; census column os_timer_fired. GuestKernel runs the guest's own timer code and is not covered."
+confidence = "heuristic"
+owner = "lane2"
+source = "libultra manual, osSetTimer (ultra64.ca n64man/os/osSetTimer.html)"
+quote = "Both countdown and interval are expressed in CPU Count register cycles. This counter increments at 46.875 Mhz"
+
+# ---- VI -------------------------------------------------------------------
+
+[[invariant]]
+id = "vi.interrupt_rate"
+metric = "vi_interrupts"
+applies = "vi_started"
+warmup_s = 2
+bands = [[59, 60], [49, 50]]
+min_fraction = 0.95
+confidence = "datasheet"
+owner = "lane4"
+statement = "One VI interrupt per field: 59.83-59.94 Hz NTSC/MPAL, 49.92-50.0 Hz PAL, so a whole emulated second counts 59-60 or 49-50."
+source = "n64brew.dev Video_Interface (VI_H_TOTAL, VI_V_TOTAL, VI_V_INTR)"
+quote = "NTSC has 227.5 chroma periods per scanline. NTSC N64 has 13.6 VI clocks per chroma period. 227.5 × 13.6 = 3094"
+
+[[invariant]]
+id = "vi.field_period_min"
+metric = "vi_field_min_ms"
+applies = "vi_fields"
+warmup_s = 2
+bands = [[16.6, 16.75], [19.95, 20.05]]
+min_fraction = 0.95
+confidence = "datasheet"
+owner = "lane4"
+statement = "No field is shorter than its mode: NTSC 262-263 lines of 3094 clocks at 48.681812 MHz (16.65-16.72 ms), MPAL 3089-3090 clocks at 48.628316 MHz (16.64-16.71 ms), PAL 312-313 lines of 3178 clocks at 49.656530 MHz (19.97-20.03 ms)."
+source = "n64brew.dev Video_Interface (VI_H_TOTAL, VI_V_TOTAL; even field one line longer when interlaced)"
+quote = "The even field will be one line longer in case the active vertical display area is odd."
+
+[[invariant]]
+id = "vi.field_period_max"
+metric = "vi_field_max_ms"
+applies = "vi_fields"
+warmup_s = 2
+bands = [[16.6, 16.75], [19.95, 20.05]]
+min_fraction = 0.95
+confidence = "datasheet"
+owner = "lane4"
+statement = "No field is longer than its mode: a stalled or dropped VI interrupt shows as a long field."
+source = "n64brew.dev Video_Interface (VI_V_INTR: one interrupt per field while VI_CTRL.TYPE != 0)"
+quote = "When the VI is turned off (VI_CTRL.TYPE is 0), no VI interrupt is ever generated."
+
+[[invariant]]
+id = "vi.retrace_event_delivered"
+metric = "vi_event_delivery_per_interrupt"
+applies = "os_event_vi_registered"
+warmup_s = 2
+min = 0.95
+max = 1.05
+min_fraction = 0.95
+confidence = "datasheet"
+owner = "lane4"
+statement = "HostKernel: once OS_EVENT_VI is registered, every VI interrupt posts it once (delivered, or dropped by a full queue)."
+source = "N64 Programming Manual 7.8 'Events' and 7.9 'Event and Interrupt Functions' (ultra64.ca pro-man/pro07)"
+quote = "osSetEventMesg This function call specifies a message queue and message to be sent in response to a system event."
+
+[[invariant]]
+id = "vi.manager_cadence"
+kind = "open"
+question = "Measure the VI-manager message rate against fields/retraceCount. That needs the census to record the retraceCount the guest passed to osViSetEvent. Fitting a divisor per second, the first version, accepted any rate from 1 to 10 Hz."
+confidence = "datasheet"
+owner = "lane4"
+source = "libultra manual, osViSetEvent (ultra64.ca n64man/os/osViSetEvent.html)"
+quote = "while the cycle is 60Hz when this is set to 1, it becomes a low speed 30Hz when it is set to 2"
+
+# ---- SI / PIF ---------------------------------------------------------------
+
+[[invariant]]
+id = "si.read_fresh"
+metric = "si_read_fresh_fraction"
+applies = "si_reads"
+min = 0.99
+min_fraction = 0.95
+confidence = "datasheet"
+owner = "lane4"
+statement = "Every SI DMA read from PIF RAM executes the stored Joybus handshakes first, so each read returns fresh pad state. Limits: a walk on a write counts as fresh for the next read, and a non-Joybus read (CIC challenge) counts as stale."
+source = "n64brew.dev PIF-NUS, 'Joybus frame execution'"
+quote = "Every time a SI DMA read is performed, new data is potentially returned, as reading actually does trigger execution of the handshakes."
+
+[[invariant]]
+id = "si.read_latency"
+metric = "si_read_mean_us"
+applies = "si_reads"
+min = 150.0
+max = 3000.0
+min_fraction = 0.95
+confidence = "heuristic"
+owner = "lane4"
+statement = "A PIF read DMA first runs the Joybus handshakes. At 4 us per bit plus stop bit and gaps, one present pad's 0x01 exchange is ~174 us on the wire; an absent port times out after ~100 us. A 0xFD reset can exceed 3 ms."
+source = "n64brew.dev Serial_Interface (RD64B), Joybus_Protocol; libultra manual osContStartReadData"
+quote = "the 64-byte DMA read is usually much slower than expected because it does not just transfer the bytes"
+
+# ---- AI -------------------------------------------------------------------
+
+[[invariant]]
+id = "ai.consumption_rate"
+metric = "ai_programmed_seconds_per_second"
+applies = "ai_steady"
+warmup_s = 3
+min = 0.95
+max = 1.05
+min_fraction = 0.9
+confidence = "datasheet"
+owner = "lane4"
+statement = "While audio plays continuously the AI consumes one second of samples per second at the libultra-quantized rate (VI clock / (AI_DACRATE+1)). The bounds allow for buffer-edge quantization at 30+ buffers per second."
+source = "n64brew.dev Audio_Interface, AI_DACRATE"
+quote = "The sample rate is the Video clock, divided by one more than this number."
+
+[[invariant]]
+id = "ai.no_underrun"
+metric = "ai_fifo_drains"
+applies = "ai_steady"
+warmup_s = 3
+max = 0
+min_fraction = 0.95
+confidence = "heuristic"
+owner = "lane4"
+statement = "A double-buffering game keeps a second buffer queued, so the FIFO drains only on underrun. A game that single-buffers on VI pacing can drain briefly."
+source = "n64brew.dev Audio_Interface (double-buffered DMA)"
+quote = "as soon as a buffer is finished, a second is hopefully ready for playback so that the audio is uninterrupted"
+
+[[invariant]]
+id = "ai.interrupt_at_start"
+kind = "open"
+question = "n64brew says the AI IRQ fires when a DMA starts. fn64 follows ares (ISC) and also raises AI when a lone nonzero buffer completes with nothing queued. Settle with n64-systemtest or a hardware trace before measuring. Note that a count ratio cannot tell start from end, and HostKernel latches MI levels, so mi_raised_ai is not a per-buffer count."
+confidence = "datasheet"
+owner = "lane4"
+source = "n64brew.dev Audio_Interface"
+quote = "the AI IRQ is triggered when a DMA transfer starts, not when it ends"
+
+# ---- PI -------------------------------------------------------------------
+
+[[invariant]]
+id = "pi.dma_throughput"
+metric = "pi_mbytes_per_s"
+applies = "pi_bulk"
+min = 4.0
+max = 6.5
+min_fraction = 0.9
+confidence = "datasheet"
+owner = "lane4"
+statement = "Domain-1 cartridge DMA with the official timing (LAT 64, PWD 18, PGS 7, RLS 3; 16 ns RCP cycles) moves ~5.36 MB/s. Seconds with under 1 KiB are skipped, because per-DMA latency dominates them."
+source = "n64brew.dev Peripheral_Interface, PI_BSD_DOM1_* registers"
+quote = "All official ROMs set PWD = 18 (meaning (18+1)*16 = 304ns)."
+
+# ---- RSP / RDP ------------------------------------------------------------
+
+[[invariant]]
+id = "rcp.task_turnaround"
+metric = "rcp_task_mean_us"
+applies = "rcp_tasks"
+min = 20.0
+max = 100000.0
+min_fraction = 0.9
+confidence = "heuristic"
+owner = "lane1"
+statement = "An RSP task runs microcode on the 62.5 MHz RSP before BREAK raises SP, so a task completing in under 20 us is not hardware behavior. Heavy scenes with RDP backpressure can take tens of ms."
+source = "n64brew.dev Reality_Signal_Processor/Interface (INTBREAK), Reality_Display_Processor/Interface (62.5 MHz RCP clock)"
+quote = "When this flag is enabled, running a BREAK opcode will generate a RSP MI interrupt, in addition to halting the RSP."
+
+[[invariant]]
+id = "rcp.rdp_tail"
+metric = "rdp_tail_mean_us"
+applies = "rdp_tails"
+min = 5.0
+min_fraction = 0.9
+confidence = "heuristic"
+owner = "lane1"
+statement = "For a graphics task (M_GFXTASK), DP full-sync completes only after the RDP drains the commands the RSP queued, which takes time after SP completion. One master cycle is not hardware behavior."
+source = "n64brew.dev Reality_Display_Processor/Interface (62.5 MHz RCP clock; command FIFO from RSP/XBUS)"
+quote = "a read-only 24-bit clock that runs at the RCP frequency (which is 62.5 Mhz on standard N64, and 96 Mhz on iQue)"
+
+# ---- Interrupt delivery ---------------------------------------------------
+
+[[invariant]]
+id = "os.event_not_dropped"
+metric = "os_event_drop_fraction"
+applies = "os_events"
+warmup_s = 2
+max = 0
+min_fraction = 0.95
+confidence = "heuristic"
+owner = "lane2"
+statement = "HostKernel: libultra device managers keep their event queues drained, so SI, PI, SP and DP completions are not lost to a full queue."
+source = "N64 Programming Manual 7.4 'Thread State' and 7.8 'Events' (ultra64.ca pro-man/pro07)"
+quote = "Arrival of a message returns a waiting thread to runnable or running state."
+
+# ---- Scheduling -----------------------------------------------------------
+
+[[invariant]]
+id = "sched.no_equal_priority_timeslice"
+metric = "checkpoint_equal_priority_handoffs"
+applies = "checkpoints"
+max = 0
+confidence = "datasheet"
+owner = "lane2"
+statement = "There is no time slicing. A running thread keeps the CPU until it blocks or yields, or a higher-priority thread preempts it."
+source = "N64 Programming Manual 6.2 and 7.5 'Scheduling and Preemption' (ultra64.ca pro-man/pro06, pro07)"
+quote = "two or more threads that run at the same priority level do not alternate in use of the CPU"

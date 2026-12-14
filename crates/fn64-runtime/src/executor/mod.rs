@@ -449,6 +449,9 @@ pub struct Executor {
     /// Explicitly-gated host diagnostic at this executor's sole coroutine
     /// resume/yield boundary. Its wall clock never participates in emulation.
     yield_census: ExecutorYieldCensus,
+    /// Timing census only: the thread whose `InstructionCheckpoint` yield
+    /// is pending resolution at the next resume. Set only while armed.
+    census_checkpoint_yielder: Option<ThreadId>,
     /// MIPS CP0 Count register. It advances by the same deterministic guest
     /// cycle delta as `sim_time`, but `osSetTime` does not rewrite it: the OS
     /// time base and the hardware free-running Count register are distinct
@@ -1653,6 +1656,22 @@ impl Executor {
         }
     }
 
+    /// Census only: the resume after `yielder`'s checkpoint went to `next`.
+    /// A handoff is an equal-priority thread taking the CPU while `yielder`
+    /// is still runnable, observed after every intervening event committed.
+    fn note_checkpoint_handoff(&self, yielder: ThreadId, next: ThreadId) {
+        use crate::timing_census::{note, TimingEvent};
+        let Some(y) = self.threads.get(&yielder) else {
+            return;
+        };
+        let handoff = next != yielder
+            && y.state() == ThreadState::Runnable
+            && self.threads[&next].priority == y.priority;
+        if handoff {
+            note(self.sim_time, TimingEvent::CheckpointEqualPriorityHandoff);
+        }
+    }
+
     fn sort_run_queue(&mut self) {
         let threads = &self.threads;
         // Descending priority; stable sort preserves FIFO order among
@@ -1837,10 +1856,22 @@ impl Executor {
             .checked_add(elapsed)
             .expect("CP0 Count phase overflow");
         let increments = total_cycles / 2;
+        let prior_phase = self.cp0_count_phase;
         self.cp0_count_phase = (total_cycles & 1) as u8;
         if increments != 0 {
-            if increments >= self.cp0_increments_to_compare_match() {
+            let to_first_match = self.cp0_increments_to_compare_match();
+            if increments >= to_first_match {
                 self.cp0_timer_pending = true;
+                if crate::timing_census::armed() {
+                    // The first match lies within this advance, so it is
+                    // at most `now` and cannot overflow.
+                    let first = self.sim_time.get() + (2 * to_first_match - u64::from(prior_phase));
+                    crate::timing_census::note_compare_matches(
+                        crate::EmulatedInstant::new(first),
+                        to_first_match,
+                        increments,
+                    );
+                }
             }
             self.cp0_count = self.cp0_count.wrapping_add(increments as u32);
         }
@@ -2254,6 +2285,16 @@ impl Executor {
                 SendResult::WouldBlock => DeliveryOutcome::Full,
             }
         };
+        crate::timing_census::note_delivery(
+            self.sim_time,
+            match source {
+                DeliverySource::OsEvent(code) => crate::timing_census::DeliveryClass::OsEvent(code),
+                DeliverySource::ViManager => crate::timing_census::DeliveryClass::ViManager,
+                DeliverySource::Timer(_) => crate::timing_census::DeliveryClass::Timer,
+                DeliverySource::DirectPost => crate::timing_census::DeliveryClass::Direct,
+            },
+            outcome == DeliveryOutcome::Full,
+        );
         self.mirror_queue_to_rdram(queue_addr);
         if crate::debug_send_diagnostics().enabled() {
             eprintln!(
@@ -2466,6 +2507,9 @@ impl Executor {
         let Some(id) = self.pick_next() else {
             return false;
         };
+        if let Some(yielder) = self.census_checkpoint_yielder.take() {
+            self.note_checkpoint_handoff(yielder, id);
+        }
         self.run_queue.retain(|t| *t != id);
 
         let resume_with = self.pending_resume.remove(&id).unwrap_or(Resume::Continue);
@@ -2617,6 +2661,10 @@ impl Executor {
                 }
                 self.run_queue.push(id);
                 self.sort_run_queue();
+                if crate::timing_census::armed() {
+                    crate::timing_census::note(now, crate::timing_census::TimingEvent::CheckpointYield);
+                    self.census_checkpoint_yielder = Some(id);
+                }
                 if self.running == Some(id) {
                     self.running = None;
                 }

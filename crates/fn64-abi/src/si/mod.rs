@@ -828,6 +828,10 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     // can poll that byte to confirm completion, and leaving the guest's 0x01
     // in place reads as "PIF still busy" forever.
     pif_ram[PIF_CONTROLLER_CONTROL] = 0;
+    fn64_runtime::timing_census::note_pif_walk(
+        fn64_runtime::EmulatedInstant::new(now.get()),
+        u64::from(executed_reads.bits().count_ones()),
+    );
     commit_authoritative_poll(executed_reads, now);
 }
 
