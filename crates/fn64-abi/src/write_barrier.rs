@@ -407,6 +407,40 @@ impl DirtyPageSpan {
     }
 }
 
+/// A borrowed dirty span list whose every span was checked to be a valid
+/// [`DirtyPageSpan`]. Construction guarantees only that; ascending, disjoint
+/// order comes from the guard normalizing its buffer before lending it.
+///
+/// Dispatch boundaries average under one dirty page, so this borrows rather
+/// than copying into a `MAX_DIRTY_PAGES` array, which wrote 4 KiB per
+/// boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtySpanSet<'a>(&'a [(u32, u32)]);
+
+impl<'a> DirtySpanSet<'a> {
+    pub fn try_new(raw: &'a [(u32, u32)]) -> Option<Self> {
+        raw.iter()
+            .all(|&(start, end)| DirtyPageSpan::try_new(start, end).is_some())
+            .then_some(Self(raw))
+    }
+
+    pub fn as_tuples(self) -> &'a [(u32, u32)] {
+        self.0
+    }
+
+    pub fn len(self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = DirtyPageSpan> + 'a {
+        self.0.iter().map(|&(start, end)| DirtyPageSpan { start, end })
+    }
+}
+
 /// Active dirty-range tracking policy at executable-mutation boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarrierMode {
@@ -447,7 +481,7 @@ impl BarrierMode {
 pub enum DirtyCheckOutcome<'a> {
     /// Only bytes inside these ascending, disjoint dirty spans may have changed
     /// since the barrier was armed.
-    DirtySpans(&'a [DirtyPageSpan]),
+    DirtySpans(DirtySpanSet<'a>),
     /// Caller must scan the full watched region against the sealed baseline.
     FullScanRequired,
 }
@@ -493,16 +527,10 @@ impl WriteTracker for MprotectTracker {
     fn with_dirty_spans<R>(&self, f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R {
         guard::with_dirty_spans(|spans| match spans {
             Some(raw_spans) if raw_spans.len() <= MAX_DIRTY_PAGES => {
-                let mut typed = [DirtyPageSpan { start: 0, end: 1 }; MAX_DIRTY_PAGES];
-                let mut len = 0usize;
-                for &(start, end) in raw_spans {
-                    let Some(span) = DirtyPageSpan::try_new(start, end) else {
-                        return f(DirtyCheckOutcome::FullScanRequired);
-                    };
-                    typed[len] = span;
-                    len += 1;
+                match DirtySpanSet::try_new(raw_spans) {
+                    Some(set) => f(DirtyCheckOutcome::DirtySpans(set)),
+                    None => f(DirtyCheckOutcome::FullScanRequired),
                 }
-                f(DirtyCheckOutcome::DirtySpans(&typed[..len]))
             }
             _ => f(DirtyCheckOutcome::FullScanRequired),
         })
@@ -2367,6 +2395,21 @@ mod tests {
             memcmp.with_dirty_spans(|outcome| matches!(outcome, DirtyCheckOutcome::FullScanRequired)),
             true
         );
+    }
+
+    #[test]
+    fn dirty_span_set_borrows_valid_spans_and_rejects_empty_or_reversed_ones() {
+        let raw = [(0x1000, 0x2000), (0x4000, 0x4010)];
+        let set = DirtySpanSet::try_new(&raw).expect("valid spans");
+        assert!(std::ptr::eq(set.as_tuples(), &raw[..]));
+        assert_eq!(set.len(), 2);
+        assert_eq!(
+            set.iter().map(DirtyPageSpan::as_tuple).collect::<Vec<_>>(),
+            raw.to_vec()
+        );
+        assert!(DirtySpanSet::try_new(&[]).is_some_and(DirtySpanSet::is_empty));
+        assert_eq!(DirtySpanSet::try_new(&[(0x1000, 0x2000), (0x3000, 0x3000)]), None);
+        assert_eq!(DirtySpanSet::try_new(&[(0x2000, 0x1000)]), None);
     }
 
     #[test]

@@ -682,16 +682,10 @@ impl CanonicalExecutableMutationStateV1 {
         // restricted comparison decides the same predicate.
         use crate::write_barrier::{DirtyCheckOutcome, WriteTracker};
         crate::write_barrier::active_write_tracker().with_dirty_spans(|outcome| match outcome {
-            DirtyCheckOutcome::DirtySpans(spans) => {
-                let mut raw = [(0u32, 0u32); crate::write_barrier::MAX_DIRTY_PAGES];
-                let len = spans.len();
-                for (dst, span) in raw[..len].iter_mut().zip(spans.iter()) {
-                    *dst = span.as_tuple();
-                }
-                self.watched
-                    .iter()
-                    .all(|range| range.matches_storage_within(view, &raw[..len]))
-            }
+            DirtyCheckOutcome::DirtySpans(spans) => self
+                .watched
+                .iter()
+                .all(|range| range.matches_storage_within(view, spans.as_tuples())),
             DirtyCheckOutcome::FullScanRequired => {
                 self.watched.iter().all(|range| range.matches_storage(view))
             }
@@ -789,13 +783,8 @@ impl CanonicalExecutableMutationStateV1 {
             let mut changed = Vec::new();
             match outcome {
                 DirtyCheckOutcome::DirtySpans(spans) => {
-                    let mut raw = [(0u32, 0u32); crate::write_barrier::MAX_DIRTY_PAGES];
-                    let len = spans.len();
-                    for (dst, span) in raw[..len].iter_mut().zip(spans.iter()) {
-                        *dst = span.as_tuple();
-                    }
                     for range in &self.watched {
-                        if !range.changed_ranges_within(view, &raw[..len], &mut changed) {
+                        if !range.changed_ranges_within(view, spans.as_tuples(), &mut changed) {
                             return None;
                         }
                     }
