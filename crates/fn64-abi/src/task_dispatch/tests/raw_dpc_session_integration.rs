@@ -6379,6 +6379,214 @@ fn deferred_gpu_resident_session_skips_rdram_copyback_and_lazy_syncs_on_read() {
     teardown();
 }
 
+#[test]
+fn deferred_gpu_resident_raw_pi_dma_partial_write_syncs_and_preserves_surrounding_gpu_pixels() {
+    // Prepare a synthetic ROM whose first 16 bytes carry distinct green RGBA5551
+    // halfwords (0x07C1) so a partial raw PI DMA onto a red GPU-resident
+    // framebuffer must preserve surrounding red pixels AND land green bytes.
+    let mut rom = vec![0u8; 0x2000];
+    for chunk in rom[0x1000..0x1010].chunks_exact_mut(2) {
+        chunk.copy_from_slice(&0x07C1u16.to_be_bytes());
+    }
+    crate::load_rom(rom);
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let width = 32u32;
+    let height = 24u32;
+    let cfb_addr = 0x0010_0000u32;
+
+    let knobs = fn64_render_wgpu::WgpuKnobs {
+        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
+        ..fn64_render_wgpu::WgpuKnobs::default()
+    };
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    if backend
+        .create(&fn64_render::RenderConfig {
+            width,
+            height,
+            tv_type: fn64_runtime::TvType::default(),
+        })
+        .is_err()
+    {
+        teardown();
+        return;
+    }
+    set_render_backend(Box::new(backend), rdram.len());
+    set_raw_dpc_session(session);
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+
+    let words = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    dispatch_words(&mut rdram, &words);
+    assert!(crate::has_gpu_resident_ranges());
+
+    // Execute a raw PI DMA (same path as `osEPiRawStartDma_recomp`) overwriting
+    // only 16 bytes at `cfb_addr + 0x20` inside the deferred red framebuffer.
+    let ok = crate::pi::start_raw_pi_dma(
+        rdram.as_mut_ptr(),
+        fn64_runtime::DmaDirection::ToRdram,
+        fn64_runtime::RdramAddr::from_offset(cfb_addr + 0x20),
+        fn64_runtime::PiDeviceAddress::RomOffset(0x1000),
+        16,
+        "test_raw_pi_dma_deferred_coherence",
+    );
+    assert!(ok, "raw PI DMA into deferred framebuffer must succeed");
+    assert!(
+        !crate::has_gpu_resident_ranges(),
+        "overlapping GPU-resident range must be synced and invalidated by PI DMA write"
+    );
+
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr)),
+        0xF801,
+        "untouched pixel before PI DMA chunk must retain deferred GPU red"
+    );
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr + 0x20)),
+        0x07C1,
+        "pixel overwritten by raw PI DMA must hold green ROM bytes"
+    );
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr + 0x40)),
+        0xF801,
+        "untouched pixel after PI DMA chunk must retain deferred GPU red"
+    );
+    teardown();
+}
+
+#[test]
+fn deferred_gpu_resident_rsp_dma_read_and_partial_write_sync_before_access() {
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let width = 32u32;
+    let height = 24u32;
+    let cfb_addr = 0x0010_0000u32;
+
+    let knobs = fn64_render_wgpu::WgpuKnobs {
+        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
+        ..fn64_render_wgpu::WgpuKnobs::default()
+    };
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    if backend
+        .create(&fn64_render::RenderConfig {
+            width,
+            height,
+            tv_type: fn64_runtime::TvType::default(),
+        })
+        .is_err()
+    {
+        teardown();
+        return;
+    }
+    set_render_backend(Box::new(backend), rdram.len());
+    set_raw_dpc_session(session);
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+
+    let fill_words = |color: u32| -> Vec<u32> {
+        vec![
+            (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+            cfb_addr,
+            0x2du32 << 24,
+            ((width * 4) << 12) | (height * 4),
+            (0x2fu32 << 24) | (3u32 << 20),
+            0,
+            0x37u32 << 24,
+            color,
+            (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+            0,
+        ]
+    };
+
+    // Part A: RSP DMA READ from an active deferred GPU framebuffer must sync
+    // BEFORE reading so DMEM receives exact GPU-rendered red (0xF801).
+    dispatch_words(&mut rdram, &fill_words(0xF801_F801));
+    assert!(crate::has_gpu_resident_ranges());
+    {
+        let mut machine = fn64_audio::rsp::runtime::RspMachine::new(&mut rdram);
+        machine.set_rdram_coherence_hook(Box::new(
+            crate::task_dispatch::rsp_commit::GpuResidentRspCoherenceHook,
+        ));
+        // First read an unrelated region -> must NOT flush the framebuffer.
+        machine.set_dma_mem(0x0000);
+        machine.set_dma_dram(0x0020_0000);
+        assert!(machine.dma_read(7).is_none());
+        assert!(
+            crate::has_gpu_resident_ranges(),
+            "unrelated RSP DMA read must not flush GPU-resident framebuffer"
+        );
+        // Now read 8 bytes from the framebuffer -> must lazily sync GPU->RDRAM first.
+        machine.set_dma_mem(0x0000);
+        machine.set_dma_dram(cfb_addr);
+        assert!(machine.dma_read(7).is_none());
+        let dmem = machine.dmem_logical();
+        let pixel0 = u16::from_be_bytes([dmem[0], dmem[1]]);
+        assert_eq!(
+            pixel0, 0xF801,
+            "RSP DMA read from deferred framebuffer must observe GPU-rendered red"
+        );
+    }
+
+    // Part B: RSP partial DMA WRITE into a fresh unsynced deferred GPU blue
+    // framebuffer (0x003F) must sync untouched GPU blue pixels BEFORE writing
+    // green (0x07C1) at `cfb_addr + 0x20`, preserving surrounding blue pixels.
+    rdram[cfb_addr as usize..(cfb_addr + width * height * 2) as usize].fill(0);
+    dispatch_words(&mut rdram, &fill_words(0x003F_003F));
+    assert!(crate::has_gpu_resident_ranges());
+    {
+        let mut machine = fn64_audio::rsp::runtime::RspMachine::new(&mut rdram);
+        machine.set_rdram_coherence_hook(Box::new(
+            crate::task_dispatch::rsp_commit::GpuResidentRspCoherenceHook,
+        ));
+        let mut dmem = [0u8; fn64_runtime::RSP_MEMORY_BANK_SIZE];
+        for chunk in dmem[0..16].chunks_exact_mut(2) {
+            chunk.copy_from_slice(&0x07C1u16.to_be_bytes());
+        }
+        machine.load_dmem_logical(&dmem);
+        machine.set_dma_mem(0x0000);
+        machine.set_dma_dram(cfb_addr + 0x20);
+        machine.dma_write(15);
+    }
+    assert!(
+        !crate::has_gpu_resident_ranges(),
+        "partial RSP DMA write must sync and invalidate overlapping GPU-resident target"
+    );
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr)),
+        0x003F,
+        "pixel before partial RSP DMA write must retain deferred GPU blue"
+    );
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr + 0x20)),
+        0x07C1,
+        "pixel overwritten by partial RSP DMA write must hold green DMEM bytes"
+    );
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr + 0x40)),
+        0x003F,
+        "pixel after partial RSP DMA write must retain deferred GPU blue"
+    );
+    teardown();
+}
+
 mod audio_priority_join;
 mod committed_observations;
 mod netplay_shared_deadline;

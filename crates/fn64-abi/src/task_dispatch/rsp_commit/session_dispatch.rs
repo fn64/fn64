@@ -635,23 +635,12 @@ pub fn sync_gpu_resident_rdram_range(
     sync_gpu_resident_range_if_overlapping(real, range)
 }
 
-/// Synchronizes any overlapping GPU-resident surfaces into live process RDRAM
-/// and then invalidates GPU residency for `range` before an external DMA write
+/// Synchronizes any overlapping GPU-resident surfaces into `real` and then
+/// invalidates GPU residency for `range` before an external DMA write
 /// overwrites those RDRAM bytes, preserving surrounding GPU pixels while
 /// ensuring subsequent DPC draws and VI scanouts observe the DMA write.
-pub(crate) fn sync_and_invalidate_gpu_resident_rdram_range(
-    range: fn64_render::ir::PhysicalRange,
-) {
-    if !has_gpu_resident_ranges() {
-        return;
-    }
-    let _ = sync_gpu_resident_rdram_range(range);
-    invalidate_gpu_resident_rdram_range_after_write(range);
-}
-
-/// Invalidates any overlapping GPU-resident surfaces after an external writer
-/// (such as RSP DMA) has already written new bytes into RDRAM.
-pub(crate) fn invalidate_gpu_resident_rdram_range_after_write(
+pub(super) fn sync_and_invalidate_gpu_resident_range_on_slice(
+    real: &mut [u8],
     range: fn64_render::ir::PhysicalRange,
 ) {
     if !has_gpu_resident_ranges() {
@@ -665,6 +654,7 @@ pub(crate) fn invalidate_gpu_resident_rdram_range_after_write(
     if !overlaps {
         return;
     }
+    let _ = sync_gpu_resident_range_if_overlapping(real, range);
     RENDER_BACKEND.with(|cell| {
         let mut backend = cell.borrow_mut();
         if let Some(backend) = backend.as_mut() {
@@ -674,6 +664,28 @@ pub(crate) fn invalidate_gpu_resident_rdram_range_after_write(
         }
     });
     remove_gpu_resident_overlapping(range.start().get(), range.end());
+}
+
+/// Synchronizes any overlapping GPU-resident surfaces into live process RDRAM
+/// and then invalidates GPU residency for `range` before an external DMA write
+/// overwrites those RDRAM bytes, preserving surrounding GPU pixels while
+/// ensuring subsequent DPC draws and VI scanouts observe the DMA write.
+pub(crate) fn sync_and_invalidate_gpu_resident_rdram_range(
+    range: fn64_render::ir::PhysicalRange,
+) {
+    if !has_gpu_resident_ranges() {
+        return;
+    }
+    let (rdram, len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    assert!(
+        !rdram.is_null() && len != 0,
+        "sync_and_invalidate_gpu_resident_rdram_range: live runtime RDRAM must be registered \
+         while GPU-resident deferred ranges are active"
+    );
+    // SAFETY: called on the emulation thread outside guest coroutine execution
+    // against the single live process RDRAM allocation.
+    let real = unsafe { std::slice::from_raw_parts_mut(rdram, len) };
+    sync_and_invalidate_gpu_resident_range_on_slice(real, range);
 }
 
 pub(super) fn copy_committed_guest_writes(

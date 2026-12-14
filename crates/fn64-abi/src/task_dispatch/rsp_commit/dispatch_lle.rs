@@ -21,6 +21,37 @@ fn cached_imem_program(
     })
 }
 
+/// Coherence hook installed on `RspMachine` whenever deferred GPU-resident
+/// ranges are active: lazily flushes overlapping GPU surfaces into `rdram`
+/// BEFORE SP DMA reads, and flushes+invalidates BEFORE SP DMA writes so
+/// partial RSP writes preserve untouched GPU pixels and never strand stale GPU
+/// buffers.
+pub(crate) struct GpuResidentRspCoherenceHook;
+
+impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherenceHook {
+    fn before_dma(
+        &mut self,
+        access: fn64_audio::rsp::runtime::RspDmaAccessKind,
+        span: fn64_audio::rsp::runtime::RspRdramDmaSpan,
+        rdram: &mut [u8],
+    ) {
+        let start = u32::try_from(span.start())
+            .expect("RSP DMA RDRAM span start exceeds physical 32-bit range");
+        let end = u32::try_from(span.end())
+            .expect("RSP DMA RDRAM span end exceeds physical 32-bit range");
+        let range = fn64_render::ir::PhysicalRange::try_new(start, end)
+            .expect("validated nonzero RSP DMA RDRAM span must form a valid PhysicalRange");
+        match access {
+            fn64_audio::rsp::runtime::RspDmaAccessKind::ReadFromRdram => {
+                let _ = sync_gpu_resident_range_if_overlapping(rdram, range);
+            }
+            fn64_audio::rsp::runtime::RspDmaAccessKind::WriteToRdram => {
+                sync_and_invalidate_gpu_resident_range_on_slice(rdram, range);
+            }
+        }
+    }
+}
+
 /// Run the persistent RSP state from its admitted PC through BREAK, resolving
 /// every IMEM overlay generation and forwarding DPC work to the renderer.
 /// This is the universal clean-room path for custom/unknown task types.
@@ -89,6 +120,9 @@ pub(crate) unsafe fn dispatch_lle_task(
     let rdram_slice = unsafe { std::slice::from_raw_parts_mut(rdram, rdram_len) };
     let mut machine = fn64_audio::rsp::runtime::RspMachine::new(rdram_slice);
     machine.set_dma_rdram_ranges(dma_ranges);
+    if has_gpu_resident_ranges() {
+        machine.set_rdram_coherence_hook(Box::new(GpuResidentRspCoherenceHook));
+    }
     machine.load_dmem_logical(&dmem);
     if let Some(state) = machine_state {
         continue_rsp_interpreter_phase(owner, &mut machine, state);
@@ -607,6 +641,9 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
     let rdram_slice = unsafe { std::slice::from_raw_parts_mut(rdram, rdram_len) };
     let mut machine = fn64_audio::rsp::runtime::RspMachine::new(rdram_slice);
     machine.set_dma_rdram_ranges(dma_ranges);
+    if has_gpu_resident_ranges() {
+        machine.set_rdram_coherence_hook(Box::new(GpuResidentRspCoherenceHook));
+    }
     machine.load_dmem_logical(&dmem);
     begin_rsp_interpreter_phase(task_interpreter_owner(task_addr), &mut machine);
     let mut total_steps = 0u64;
