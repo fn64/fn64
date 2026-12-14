@@ -3685,7 +3685,8 @@ without making a renderer or audio callback another source of emulated time.
   unpopulated RDRAM (`0x0080_0000..0x03F0_0000`, reads return `0`, writes
   discarded), absent PI Domain 1 Address 3 (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
   IS-Viewer `0x1FF0_0000`, ISC ares AD16 repeated-halfword open-bus reads and
-  discarded writes), completely beyond-ROM 4-byte-aligned programmed I/O reads
+  discarded writes on both direct CPU accesses and `osEPiReadIo`/`osEPiWriteIo`
+  while `osEPiStartDma` still traps loudly), completely beyond-ROM 4-byte-aligned programmed I/O reads
   in PI Domain 1 Address 2 (`0x1000_0000..=0x1FBF_FFFF`, AD16 open-bus while
   partial EOF straddles and PI DMA `InMemoryRom::read_into` stay strict), direct
   PI Domain 2 Address 2 SRAM reads (with save-operation recording) or open-bus

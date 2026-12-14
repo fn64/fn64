@@ -71,7 +71,9 @@ pub use external_reference::{
     discover_wm_block_runtime_host_bindings_with_external_reference, ExternalSymbolTable,
     ResolutionProvenance, ResolvedHostBinding,
 };
-pub use flash::{discover_flash_host_bindings, discover_programmed_io_host_bindings};
+pub use flash::{
+    discover_flash_host_bindings, discover_programmed_io_host_bindings, extract_flash_handle_vram,
+};
 pub use io::{
     discover_drive_rom_init_host_binding, discover_os_create_thread_host_binding,
     discover_overlay_loader_host_bindings, discover_pi_start_dma_host_binding,

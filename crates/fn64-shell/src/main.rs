@@ -1160,11 +1160,30 @@ mod game {
             let digest = title_settings.simulation_digest();
             let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             println!("[fn64-shell] simulation settings digest: {digest_hex}");
+            #[cfg(fn64_cold_host_lookup)]
+            let discovered_flash_ram = crate::host_lookup::DISCOVERED_FLASH_RAM;
+            #[cfg(not(fn64_cold_host_lookup))]
+            let discovered_flash_ram = false;
+            #[cfg(fn64_cold_host_lookup)]
+            let discovered_flash_handle_vram = crate::host_lookup::DISCOVERED_FLASH_HANDLE_VRAM;
+            #[cfg(not(fn64_cold_host_lookup))]
+            let discovered_flash_handle_vram: Option<u32> = None;
             let tv_type = manifest.map_or(fn64_boot_harness::TvType::Ntsc, |m| m.tv_standard);
-            let save_chip = manifest
-                .map_or(fn64_boot_harness::CartridgeSaveChip::SramBanked, |m| {
-                    m.save_chip
-                });
+            let save_chip = manifest.map_or_else(
+                || {
+                    if discovered_flash_ram {
+                        fn64_boot_harness::CartridgeSaveChip::FlashRam
+                    } else {
+                        fn64_boot_harness::CartridgeSaveChip::SramBanked
+                    }
+                },
+                |m| m.save_chip,
+            );
+            let effective_flash_handle_vram = flash_handle_setting.or_else(|| {
+                (save_chip == fn64_boot_harness::CartridgeSaveChip::FlashRam)
+                    .then_some(discovered_flash_handle_vram)
+                    .flatten()
+            });
             let mut netplay_boot_policy = Vec::new();
             if knobs.netplay.is_some() {
                 netplay_boot_policy.extend(
@@ -1176,13 +1195,17 @@ mod game {
                 netplay_boot_policy.extend(
                     (knobs.boot.effective_resident_sections(manifest) as u64).to_le_bytes(),
                 );
-                netplay_boot_policy.extend(flash_handle_setting.unwrap_or_default().to_le_bytes());
+                netplay_boot_policy.extend(
+                    effective_flash_handle_vram.unwrap_or_default().to_le_bytes(),
+                );
             }
             let mut rdram = fn64_boot_harness::new_rdram(tv_type);
             fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
             fn64_abi::load_rom(rom_bytes.clone());
             if let Some(handle) = flash_handle {
                 handle.register(save_chip);
+            } else if let Some(vram) = effective_flash_handle_vram {
+                fn64_abi::set_flash_handle_vram(vram);
             }
 
             // The game's aligned __CartRomHandle BSS address: declared manifest

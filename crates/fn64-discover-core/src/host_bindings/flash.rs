@@ -297,6 +297,188 @@ fn is_flash_init(words: &[u32]) -> bool {
     body.iter().any(|word| op(*word) == 4)
 }
 
+/// Extract the aligned KSEG0 guest BSS address of the static FlashRAM
+/// `OSPiHandle` built and returned by a discovered `osFlashInit` routine.
+///
+/// Public `<PR/os_flash.h>` fixes the seven fields written by `osFlashInit`:
+/// `type=8` (`+4`), `latency=5` (`+5`), `pageSize=0x0f` (`+6`),
+/// `relDuration=2` (`+7`), `pulse=0x0c` (`+8`), `domain=1` (`+9`), and
+/// `baseAddress=0xa800_0000` (`+12`). Tracks constant address expressions
+/// through the routine body (including the `jr $ra` delay slot, clobbering
+/// caller-saved registers across calls) and returns `Some(vram)` only when at
+/// least four distinct handle-field stores agree on one aligned KSEG0 address
+/// (`0x8000_0000..0xa000_0000`) and any statically known `$v0` return value
+/// matches that exact address. Fails closed (`None`) on any ambiguity.
+pub fn extract_flash_handle_vram(
+    words: &[u32],
+    va_start: u32,
+    flash_init_vram: u32,
+) -> Option<u32> {
+    if !va_start.is_multiple_of(4) || !flash_init_vram.is_multiple_of(4) {
+        return None;
+    }
+    let rel = flash_init_vram.checked_sub(va_start)?;
+    let start_idx = (rel / 4) as usize;
+    if start_idx >= words.len() {
+        return None;
+    }
+    let max_words = FLASH_INIT_WINDOW_WORDS + FLASH_MAX_PRE_FRAME_WORDS;
+    let window = &words[start_idx..(start_idx + max_words).min(words.len())];
+    let jr_idx = (4..window.len()).find(|&idx| is_jr_ra(window[idx]))?;
+    let end_idx = jr_idx.checked_add(1)?;
+    if end_idx >= window.len() {
+        return None;
+    }
+    let body = &window[..=end_idx];
+
+    let mut regs: [Option<u32>; 32] = [None; 32];
+    regs[0] = Some(0);
+    let mut field_bases: [(u32, u32); 7] = [(0, 0); 7];
+    let mut field_seen_mask: u8 = 0;
+    let mut unique_base: Option<u32> = None;
+    let mut conflict = false;
+    let mut pending_call_clobber = false;
+
+    let mut record_field = |slot: usize, offset: u32, store_addr: u32| {
+        let base = store_addr.wrapping_sub(offset);
+        if let Some(prev) = unique_base {
+            if prev != base {
+                conflict = true;
+                return;
+            }
+        } else {
+            unique_base = Some(base);
+        }
+        field_bases[slot] = (offset, base);
+        field_seen_mask |= 1u8 << slot;
+    };
+
+    for &word in body {
+        let apply_clobber_after = pending_call_clobber;
+        pending_call_clobber = false;
+
+        let opcode = op(word);
+        let r_rs = rs(word) as usize;
+        let r_rt = rt(word) as usize;
+        let r_rd = ((word >> 11) & 0x1f) as usize;
+        let funct = word & 0x3f;
+
+        match opcode {
+            // SPECIAL
+            0x00 => match funct {
+                // addu / add
+                0x20 | 0x21 => {
+                    if r_rd != 0 {
+                        regs[r_rd] = match (regs[r_rs], regs[r_rt]) {
+                            (Some(a), Some(b)) => Some(a.wrapping_add(b)),
+                            _ => None,
+                        };
+                    }
+                }
+                // or
+                0x25 => {
+                    if r_rd != 0 {
+                        regs[r_rd] = match (regs[r_rs], regs[r_rt]) {
+                            (Some(a), Some(b)) => Some(a | b),
+                            _ => None,
+                        };
+                    }
+                }
+                // jr
+                0x08 => {}
+                // jalr
+                0x09 => {
+                    if r_rd != 0 {
+                        regs[r_rd] = None;
+                    }
+                    pending_call_clobber = true;
+                }
+                // Other SPECIAL ops: invalidate rd if nonzero (nop writes rd=0).
+                _ => {
+                    if r_rd != 0 {
+                        regs[r_rd] = None;
+                    }
+                }
+            },
+            // jal
+            0x03 => {
+                pending_call_clobber = true;
+            }
+            // addiu / addi
+            0x08 | 0x09 => {
+                if r_rt != 0 {
+                    regs[r_rt] = regs[r_rs].map(|v| v.wrapping_add(imm(word) as u32));
+                }
+            }
+            // ori
+            0x0d => {
+                if r_rt != 0 {
+                    regs[r_rt] = regs[r_rs].map(|v| v | u32::from(word as u16));
+                }
+            }
+            // lui
+            0x0f => {
+                if r_rt != 0 {
+                    regs[r_rt] = Some(u32::from(word as u16) << 16);
+                }
+            }
+            // sb rt, imm(rs)
+            0x28 => {
+                if let (Some(base_reg), Some(val)) = (regs[r_rs], regs[r_rt]) {
+                    let addr = base_reg.wrapping_add(imm(word) as u32);
+                    match val {
+                        8 => record_field(0, 4, addr),
+                        5 => record_field(1, 5, addr),
+                        0x0f => record_field(2, 6, addr),
+                        2 => record_field(3, 7, addr),
+                        0x0c => record_field(4, 8, addr),
+                        1 => record_field(5, 9, addr),
+                        _ => {}
+                    }
+                }
+            }
+            // sw rt, imm(rs)
+            0x2b => {
+                if let (Some(base_reg), Some(0xa800_0000)) = (regs[r_rs], regs[r_rt]) {
+                    let addr = base_reg.wrapping_add(imm(word) as u32);
+                    record_field(6, 12, addr);
+                }
+            }
+            // Branches, jumps, stores, cache, COP1/2 stores don't write a GPR rt.
+            0x01 | 0x02 | 0x04..=0x07 | 0x14..=0x17 | 0x29 | 0x2a | 0x2c..=0x2f | 0x31 | 0x35
+            | 0x39 | 0x3d | 0x3f => {}
+            // Loads & remaining I-type ALU ops overwrite rt.
+            _ => {
+                if r_rt != 0 {
+                    regs[r_rt] = None;
+                }
+            }
+        }
+
+        if apply_clobber_after {
+            for r in (1..=15).chain(24..=25).chain(std::iter::once(31)) {
+                regs[r] = None;
+            }
+        }
+        regs[0] = Some(0);
+    }
+
+    if conflict || field_seen_mask.count_ones() < 4 {
+        return None;
+    }
+    let handle_vram = unique_base?;
+    let _ = field_bases;
+    if !(0x8000_0000..0xa000_0000).contains(&handle_vram) || !handle_vram.is_multiple_of(4) {
+        return None;
+    }
+    if let Some(returned_v0) = regs[2] {
+        if returned_v0 != handle_vram {
+            return None;
+        }
+    }
+    Some(handle_vram)
+}
+
 /// The instruction range from a routine's frame setup to its first `jr $ra`.
 fn flash_body_to_return(words: &[u32]) -> Option<&[u32]> {
     (4..words.len())

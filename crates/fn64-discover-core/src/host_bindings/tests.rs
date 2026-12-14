@@ -2691,6 +2691,76 @@ mod per_symbol_probe_agrees_with_the_chain {
             );
         }
 
+        #[test]
+        fn extract_flash_handle_vram_recovers_ido_and_gcc_layouts_and_rejects_conflicts() {
+            // IDO-style: lui $at, 0x800a; sb $v0, -0x7bb4($at) -> base = 0x8009_8448.
+            let ido_body = vec![
+                0x27bd_ffe0, // addiu $sp, $sp, -32
+                0xafbf_001c, // sw    $ra, 28($sp)
+                lui(1, 0x800a),
+                lui(3, 0xa800),
+                0x1043_0010, // beq   $v0, $v1, done
+                li(2, 8),
+                0xa022_844c, // sb $v0, -0x7bb4($at) -> 0x8009_8448 + 4
+                li(2, 5),
+                0xa022_844d, // + 5
+                li(2, 0x0f),
+                0xa022_844e, // + 6
+                li(2, 2),
+                0xa022_844f, // + 7
+                li(2, 0x0c),
+                0xa022_8450, // + 8
+                li(2, 1),
+                0xa022_8451, // + 9
+                0xac23_8454, // sw $v1, -0x7bac($at) -> + 12 (0xa800_0000)
+                0x03e0_0008, // jr $ra
+                0x2422_8448, // addiu $v0, $at, -0x7bb8 -> 0x8009_8448
+            ];
+            assert_eq!(
+                extract_flash_handle_vram(&ido_body, BASE, BASE),
+                Some(0x8009_8448)
+            );
+
+            // GCC-style: materialize handle pointer in $t0, store fields, move $v0, $t0.
+            let gcc_body = vec![
+                0x27bd_ffe0,
+                lui(8, 0x8012),
+                0x2508_3400, // addiu $t0, $t0, 0x3400 -> 0x8012_3400
+                lui(9, 0xa800),
+                0x1049_0010,
+                li(10, 8),
+                0xa10a_0004, // sb $t2, 4($t0)
+                li(10, 5),
+                0xa10a_0005, // sb $t2, 5($t0)
+                li(10, 0x0f),
+                0xa10a_0006, // sb $t2, 6($t0)
+                li(10, 2),
+                0xa10a_0007, // sb $t2, 7($t0)
+                0xad09_000c, // sw $t1, 12($t0)
+                0x03e0_0008, // jr $ra
+                0x0100_1025, // or $v0, $t0, $zero
+            ];
+            assert_eq!(
+                extract_flash_handle_vram(&gcc_body, BASE, BASE),
+                Some(0x8012_3400)
+            );
+
+            // Conflicting $v0 return value fails closed.
+            let mut wrong_ret = gcc_body.clone();
+            *wrong_ret.last_mut().unwrap() = 0x2502_0004; // addiu $v0, $t0, 4
+            assert_eq!(extract_flash_handle_vram(&wrong_ret, BASE, BASE), None);
+
+            // Conflicting field base fails closed.
+            let mut bad_field = gcc_body.clone();
+            bad_field[13] = 0xad09_0010; // baseAddress at +16 instead of +12
+            assert_eq!(extract_flash_handle_vram(&bad_field, BASE, BASE), None);
+
+            // Unaligned handle fails closed.
+            let mut unaligned = gcc_body;
+            unaligned[2] = 0x2508_3402;
+            assert_eq!(extract_flash_handle_vram(&unaligned, BASE, BASE), None);
+        }
+
         /// Older libultra `osFlashWriteArray` issues only 0xA5 (no 0xB4) and
         /// starts directly at `addiu $sp, $sp, -N`.
         #[test]

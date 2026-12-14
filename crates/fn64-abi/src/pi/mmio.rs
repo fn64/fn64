@@ -297,12 +297,23 @@ pub(crate) fn epi_physical_base(shim: &str, base_address: u32) -> u32 {
 /// # Safety
 /// `rdram` must point at guest storage containing the complete handle named by
 /// `handle_gpr`.
-pub(crate) unsafe fn resolve_epi_device_address(
+/// Resolved target for synchronous programmed-IO EPI operations (`osEPiReadIo`
+/// / `osEPiWriteIo`). Shares the exact handle validation and bus-timing
+/// publication of [`resolve_epi_device_address`], while also admitting absent
+/// `PI_DOM1_ADDR3` (IS-Viewer / devkit `0x1fd0_0000..=0x1fff_ffff`) so retail
+/// probes match direct CPU open-bus reads and discarded writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EpiIoTarget {
+    Backed(fn64_runtime::PiDeviceAddress),
+    AbsentDom1Addr3(u32),
+}
+
+pub(crate) unsafe fn resolve_epi_io_target(
     rdram: *mut u8,
     handle_gpr: u64,
     dev_addr: u32,
     shim: &str,
-) -> fn64_runtime::PiDeviceAddress {
+) -> EpiIoTarget {
     let upper = handle_gpr >> 32;
     let handle_vram = handle_gpr as u32;
     if (upper != 0 && upper != u32::MAX as u64)
@@ -398,7 +409,9 @@ pub(crate) unsafe fn resolve_epi_device_address(
                 ),
             );
         }
-        fn64_runtime::PiDeviceAddress::RomOffset(physical - 0x1000_0000)
+        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::RomOffset(
+            physical - 0x1000_0000,
+        ))
     } else if PI_DOM2_ADDR2.contains(&physical) {
         if handle.device_type != DEVICE_TYPE_SRAM {
             trap_epi_handle(
@@ -409,7 +422,20 @@ pub(crate) unsafe fn resolve_epi_device_address(
                 ),
             );
         }
-        fn64_runtime::PiDeviceAddress::SramOffset(physical - 0x0800_0000)
+        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(
+            physical - 0x0800_0000,
+        ))
+    } else if PI_DOM1_ADDR3.contains(&physical) {
+        if handle.device_type != DEVICE_TYPE_CART {
+            trap_epi_handle(
+                shim,
+                format_args!(
+                    "OSPiHandle type {} cannot use PI domain-1 address 3 space",
+                    handle.device_type
+                ),
+            );
+        }
+        EpiIoTarget::AbsentDom1Addr3(physical)
     } else {
         trap_epi_handle(
             shim,
@@ -417,6 +443,23 @@ pub(crate) unsafe fn resolve_epi_device_address(
                 "OSPiHandle selects documented PI device space {physical:#010x}, but no backing device is attached for that space"
             ),
         )
+    }
+}
+
+pub(crate) unsafe fn resolve_epi_device_address(
+    rdram: *mut u8,
+    handle_gpr: u64,
+    dev_addr: u32,
+    shim: &str,
+) -> fn64_runtime::PiDeviceAddress {
+    match unsafe { resolve_epi_io_target(rdram, handle_gpr, dev_addr, shim) } {
+        EpiIoTarget::Backed(address) => address,
+        EpiIoTarget::AbsentDom1Addr3(physical) => trap_epi_handle(
+            shim,
+            format_args!(
+                "OSPiHandle selects documented PI device space {physical:#010x}, but no backing device is attached for that space"
+            ),
+        ),
     }
 }
 
