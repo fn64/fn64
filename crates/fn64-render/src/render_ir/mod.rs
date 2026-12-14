@@ -13,7 +13,7 @@ use fn64_render_ir::{
     WorkloadPacketPreflight, WorkloadRecord, XbusCommandChunk, XbusCommandStream,
 };
 
-use crate::{OwnedRawDpcSubmission, RawDpcSource};
+use crate::{OwnedRawDpcCapture, OwnedRawDpcSubmission, RawDpcChunkTimeline, RawDpcSource};
 
 pub use production::{
     new_raw_dpc_roles, BackendPreparedRawDpc, BoundSubmittedRawDpc, CommittedRawDpcOutcome,
@@ -82,6 +82,40 @@ impl IrRawDpcPacketPreflight {
     }
 }
 
+/// Decode and own command bytes from one complete [`OwnedRawDpcCapture`]
+/// (single-segment or ring-wrapped), deriving the exact renderer-neutral guest
+/// read plan without retaining or reading guest memory.
+pub fn preflight_owned_raw_dpc_capture(
+    capture: &OwnedRawDpcCapture,
+    journal: ResourceJournal,
+) -> Result<IrRawDpcPacketPreflight, ValidationError> {
+    preflight_raw_dpc_capture_with_timelines_impl(
+        capture.memory_layout(),
+        capture.transaction_sequence(),
+        capture.submission(),
+        capture.chunk_timelines(),
+        capture.full_sync_boundaries(),
+        journal,
+        None,
+    )
+}
+
+pub(crate) fn preflight_owned_raw_dpc_capture_with_guest_read_command_moments(
+    capture: &OwnedRawDpcCapture,
+    journal: ResourceJournal,
+    moments: &[GuestReadCommandMoment],
+) -> Result<IrRawDpcPacketPreflight, ValidationError> {
+    preflight_raw_dpc_capture_with_timelines_impl(
+        capture.memory_layout(),
+        capture.transaction_sequence(),
+        capture.submission(),
+        capture.chunk_timelines(),
+        capture.full_sync_boundaries(),
+        journal,
+        Some(moments),
+    )
+}
+
 /// Decode and own command bytes, then derive the exact renderer-neutral guest
 /// read plan without retaining or reading guest memory.
 pub fn preflight_raw_dpc_capture(
@@ -92,68 +126,92 @@ pub fn preflight_raw_dpc_capture(
     full_sync_boundaries: Vec<FullSyncBoundary>,
     journal: ResourceJournal,
 ) -> Result<IrRawDpcPacketPreflight, ValidationError> {
-    preflight_raw_dpc_capture_impl(
+    assert!(
+        !capture.is_ring_wrapped(),
+        "ring-wrapped submissions must be preflighted via preflight_owned_raw_dpc_capture"
+    );
+    let timelines = [RawDpcChunkTimeline::new(cmd_end, full_sync_boundaries.len())];
+    preflight_raw_dpc_capture_with_timelines_impl(
         memory_layout,
         transaction_sequence,
-        capture,
-        cmd_end,
-        full_sync_boundaries,
+        &capture,
+        &timelines,
+        &full_sync_boundaries,
         journal,
         None,
     )
 }
 
-fn preflight_raw_dpc_capture_with_guest_read_command_moments(
+fn preflight_raw_dpc_capture_with_timelines_impl(
     memory_layout: fn64_render_ir::PhysicalMemoryLayout,
     transaction_sequence: u64,
-    capture: OwnedRawDpcSubmission,
-    cmd_end: TemporalBoundary,
-    full_sync_boundaries: Vec<FullSyncBoundary>,
-    journal: ResourceJournal,
-    moments: &[GuestReadCommandMoment],
-) -> Result<IrRawDpcPacketPreflight, ValidationError> {
-    preflight_raw_dpc_capture_impl(
-        memory_layout,
-        transaction_sequence,
-        capture,
-        cmd_end,
-        full_sync_boundaries,
-        journal,
-        Some(moments),
-    )
-}
-
-fn preflight_raw_dpc_capture_impl(
-    memory_layout: fn64_render_ir::PhysicalMemoryLayout,
-    transaction_sequence: u64,
-    capture: OwnedRawDpcSubmission,
-    cmd_end: TemporalBoundary,
-    full_sync_boundaries: Vec<FullSyncBoundary>,
+    submission: &OwnedRawDpcSubmission,
+    chunk_timelines: &[RawDpcChunkTimeline],
+    full_sync_boundaries: &[FullSyncBoundary],
     journal: ResourceJournal,
     moments: Option<&[GuestReadCommandMoment]>,
 ) -> Result<IrRawDpcPacketPreflight, ValidationError> {
-    let start = capture.start();
-    let end = capture.end();
-    let stream = match capture.source() {
-        RawDpcSource::Rdram => RawCommandStream::Dram(DramCommandStream::try_new(vec![
-            DramCommandChunk::try_new(
-                memory_layout.range(start, end)?,
-                capture.command_words(),
-                cmd_end,
-                full_sync_boundaries,
-            )?,
-        ])?),
-        RawDpcSource::XbusDmem => RawCommandStream::Xbus(XbusCommandStream::try_new(vec![
-            XbusCommandChunk::try_new(
-                DmemRange::try_new(start, end)?,
-                capture
-                    .xbus_payload()
-                    .expect("validated XBUS capture owns its sole byte image")
-                    .to_vec(),
-                cmd_end,
-                full_sync_boundaries,
-            )?,
-        ])?),
+    let segments = submission.segments();
+    assert_eq!(
+        segments.len(),
+        chunk_timelines.len(),
+        "chunk timeline count must match submission segment count"
+    );
+    let stream = match submission.source() {
+        RawDpcSource::Rdram => {
+            let all_words = submission.command_words();
+            let mut word_cursor = 0usize;
+            let mut sync_cursor = 0usize;
+            let mut chunks = Vec::with_capacity(segments.len());
+            for (segment, timeline) in segments.iter().zip(chunk_timelines) {
+                let word_len = segment.byte_len() as usize / size_of::<u32>();
+                let chunk_words = all_words[word_cursor..word_cursor + word_len].to_vec();
+                word_cursor += word_len;
+                let sync_end = sync_cursor + timeline.full_sync_count();
+                let chunk_syncs = full_sync_boundaries[sync_cursor..sync_end].to_vec();
+                sync_cursor = sync_end;
+                chunks.push(DramCommandChunk::try_new(
+                    memory_layout.range(segment.start(), segment.end())?,
+                    chunk_words,
+                    timeline.cmd_end(),
+                    chunk_syncs,
+                )?);
+            }
+            let built = if submission.is_ring_wrapped() {
+                DramCommandStream::try_new_ring_wrapped(chunks)?
+            } else {
+                DramCommandStream::try_new(chunks)?
+            };
+            RawCommandStream::Dram(built)
+        }
+        RawDpcSource::XbusDmem => {
+            let all_bytes = submission
+                .xbus_payload()
+                .expect("validated XBUS capture owns its sole byte image");
+            let mut byte_cursor = 0usize;
+            let mut sync_cursor = 0usize;
+            let mut chunks = Vec::with_capacity(segments.len());
+            for (segment, timeline) in segments.iter().zip(chunk_timelines) {
+                let byte_len = segment.byte_len() as usize;
+                let chunk_bytes = all_bytes[byte_cursor..byte_cursor + byte_len].to_vec();
+                byte_cursor += byte_len;
+                let sync_end = sync_cursor + timeline.full_sync_count();
+                let chunk_syncs = full_sync_boundaries[sync_cursor..sync_end].to_vec();
+                sync_cursor = sync_end;
+                chunks.push(XbusCommandChunk::try_new(
+                    DmemRange::try_new(segment.start(), segment.end())?,
+                    chunk_bytes,
+                    timeline.cmd_end(),
+                    chunk_syncs,
+                )?);
+            }
+            let built = if submission.is_ring_wrapped() {
+                XbusCommandStream::try_new_ring_wrapped(chunks)?
+            } else {
+                XbusCommandStream::try_new(chunks)?
+            };
+            RawCommandStream::Xbus(built)
+        }
     };
     let admission = WorkloadAdmission::RawDpc {
         transaction_sequence,

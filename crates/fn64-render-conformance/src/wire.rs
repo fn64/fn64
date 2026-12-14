@@ -6,8 +6,9 @@
 
 use fn64_render_ir::{
     BackendEffectReport, CompletedWrite, ContentDigest, DmemRange, DramCommandChunk,
-    DramCommandStream, FullSyncBoundary, RawCommandStream, RawStreamKind, ResourceAccess,
-    TemporalBoundary, WorkloadPacket, WorkloadRecord, XbusCommandChunk, XbusCommandStream,
+    DramCommandStream, FullSyncBoundary, RawCommandStream, RawStreamContinuity, RawStreamKind,
+    ResourceAccess, TemporalBoundary, WorkloadPacket, WorkloadRecord, XbusCommandChunk,
+    XbusCommandStream,
 };
 use serde::{Deserialize, Serialize};
 
@@ -246,15 +247,16 @@ fn reconstruct_streams(
             if payload.len() != stream.byte_len() as usize {
                 return Err(WireError::PayloadLength);
             }
-            let mut prior = stream.start();
+            let chunk_ranges = stream.chunk_ranges();
+            let mut cursor = 0usize;
             match stream.kind() {
                 RawStreamKind::Dram => {
                     let layout = record.memory_layout();
                     let mut chunks = Vec::new();
-                    for boundary in stream.cmd_end_occurrences() {
-                        let start = (prior - stream.start()) as usize;
-                        let end = (boundary.source_address - stream.start()) as usize;
-                        let bytes = &payload[start..end];
+                    for (range, boundary) in chunk_ranges.iter().zip(stream.cmd_end_occurrences()) {
+                        let chunk_len = range.byte_len() as usize;
+                        let bytes = &payload[cursor..cursor + chunk_len];
+                        cursor += chunk_len;
                         if bytes.len() % 4 != 0 {
                             return Err(WireError::PayloadAlignment);
                         }
@@ -276,20 +278,26 @@ fn reconstruct_streams(
                             })
                             .collect();
                         chunks.push(DramCommandChunk::try_new(
-                            layout.range(prior, boundary.source_address)?,
+                            layout.range(range.start(), range.end())?,
                             words,
                             TemporalBoundary::new(boundary.sequence, boundary.interrupt),
                             full_syncs,
                         )?);
-                        prior = boundary.source_address;
                     }
-                    Ok(RawCommandStream::Dram(DramCommandStream::try_new(chunks)?))
+                    let built = match stream.continuity() {
+                        RawStreamContinuity::Contiguous => DramCommandStream::try_new(chunks)?,
+                        RawStreamContinuity::RingWrapped => {
+                            DramCommandStream::try_new_ring_wrapped(chunks)?
+                        }
+                    };
+                    Ok(RawCommandStream::Dram(built))
                 }
                 RawStreamKind::Xbus => {
                     let mut chunks = Vec::new();
-                    for boundary in stream.cmd_end_occurrences() {
-                        let start = (prior - stream.start()) as usize;
-                        let end = (boundary.source_address - stream.start()) as usize;
+                    for (range, boundary) in chunk_ranges.iter().zip(stream.cmd_end_occurrences()) {
+                        let chunk_len = range.byte_len() as usize;
+                        let bytes = payload[cursor..cursor + chunk_len].to_vec();
+                        cursor += chunk_len;
                         let full_syncs = stream
                             .full_sync_occurrences()
                             .iter()
@@ -304,14 +312,19 @@ fn reconstruct_streams(
                             })
                             .collect();
                         chunks.push(XbusCommandChunk::try_new(
-                            DmemRange::try_new(prior, boundary.source_address)?,
-                            payload[start..end].to_vec(),
+                            DmemRange::try_new(range.start(), range.end())?,
+                            bytes,
                             TemporalBoundary::new(boundary.sequence, boundary.interrupt),
                             full_syncs,
                         )?);
-                        prior = boundary.source_address;
                     }
-                    Ok(RawCommandStream::Xbus(XbusCommandStream::try_new(chunks)?))
+                    let built = match stream.continuity() {
+                        RawStreamContinuity::Contiguous => XbusCommandStream::try_new(chunks)?,
+                        RawStreamContinuity::RingWrapped => {
+                            XbusCommandStream::try_new_ring_wrapped(chunks)?
+                        }
+                    };
+                    Ok(RawCommandStream::Xbus(built))
                 }
             }
         })

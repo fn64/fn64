@@ -122,9 +122,14 @@ impl ReferenceIrRawDpcAdapter {
                     "the first reference IR adapter does not stage XBUS streams",
                 ));
             };
-            // `DramCommandStream::try_new` rejects
-            // `DiscontiguousCommandChunks`, so this combined range contains
-            // only owned chunk bytes and cannot execute a guest-memory gap.
+            if stream.continuity() != fn64_render::ir::RawStreamContinuity::Contiguous {
+                return Err(adapter_error(
+                    "the first reference IR adapter does not stage ring-wrapped command streams",
+                ));
+            }
+            // `Contiguous` continuity guarantees every chunk abuts the next,
+            // so this combined range contains only owned chunk bytes and cannot
+            // execute a guest-memory gap.
             debug_assert!(stream
                 .chunks()
                 .windows(2)

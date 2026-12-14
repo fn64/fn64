@@ -197,6 +197,21 @@ pub fn raw_dpc_visual_task_batch_identity_v1(
         hash.update(capture.memory_layout().bytes().to_be_bytes());
         hash.update(capture.transaction_sequence().to_be_bytes());
         hash.update(capture.cmd_end().sequence().to_be_bytes());
+        if capture.submission().is_ring_wrapped() {
+            hash.update(b"ring-wrapped\0");
+            hash.update((capture.chunk_timelines().len() as u32).to_be_bytes());
+            for (segment, timeline) in capture
+                .submission()
+                .segments()
+                .iter()
+                .zip(capture.chunk_timelines())
+            {
+                hash.update(segment.start().to_be_bytes());
+                hash.update(segment.end().to_be_bytes());
+                hash.update(timeline.cmd_end().sequence().to_be_bytes());
+                hash.update((timeline.full_sync_count() as u32).to_be_bytes());
+            }
+        }
     }
     Ok(hash.finalize().into())
 }

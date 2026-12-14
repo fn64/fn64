@@ -5162,3 +5162,164 @@ fn clipped_away_fill_only_xbus_packet_retires_with_zero_writes_while_state_only_
         "expected NoCompletedLoads on state-only XBUS packet, got: {msg}"
     );
 }
+
+#[test]
+fn ring_wrapped_split_texture_rectangle_matches_contiguous_stream_byte_for_byte() {
+    let tex_addr = 0x2000u32;
+    let mut full_words = Vec::new();
+    full_words.extend(set_color_image_rgba16());
+    // SetScissor: [0,0]..[FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT] (10.2)
+    full_words.extend([
+        word(0x2d, 0),
+        ((FILL_TARGET_WIDTH * 4) << 12) | (FILL_TARGET_HEIGHT * 4),
+    ]);
+    // SetTextureImage: RGBA16, width=4, addr=tex_addr
+    full_words.extend([word(0x3d, (2 << 19) | 3), tex_addr]);
+    // SetTile: tile 0, RGBA16, line=1, tmem=0
+    full_words.extend([word(0x35, (2 << 19) | (1 << 9)), 0]);
+    // SetTileSize: tile 0, 0..3x3 (10.2)
+    full_words.extend([word(0x32, 0), (12 << 12) | 12]);
+    // LoadSync + LoadTile: tile 0, 0..3x3 (10.2)
+    full_words.extend([word(0x26, 0), 0]);
+    full_words.extend([word(0x34, 0), (12 << 12) | 12]);
+    // SetOtherMode: COPY cycle (cycle_type = 2 at hi bits 21:20) + SetCombine (TEXEL0)
+    full_words.extend([word(SET_OTHER_MODE, 2 << 20), 0]);
+    full_words.extend([word(0x3c, 0x0012_7fff), 0xffff_f3f8]);
+    let texrect_offset_words = full_words.len();
+    // TextureRectangle (0x24): [0,0]..[3,3] inclusive in Copy mode (4x4 texels)
+    full_words.extend([
+        word(0x24, (12 << 12) | 12),
+        0,
+        0,
+        (4u32 << 26) | (1u32 << 10),
+    ]);
+    // FullSync (0x29)
+    full_words.extend([word(0x29, 0), 0]);
+
+    let texels: Vec<u8> = (0..16u16)
+        .map(|i| ((i & 0x1f) << 11) | (((i * 2) & 0x1f) << 6) | (((i * 3) & 0x1f) << 1) | 1)
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let capture_reads = |plan: &fn64_render_ir::DeferredGuestReadPlan| {
+        DeferredGuestReadCapture::new(
+            plan.reads()
+                .iter()
+                .map(|read| {
+                    let len = read.range().len() as usize;
+                    let bytes = if read.range().start().get() == tex_addr && len <= texels.len() {
+                        texels[..len].to_vec()
+                    } else {
+                        vec![0u8; len]
+                    };
+                    CapturedGuestRead::try_new(*read, bytes).unwrap()
+                })
+                .collect(),
+        )
+    };
+
+    // Baseline: single contiguous RDRAM stream.
+    let (mut ref_backend, mut ref_session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut ref_backend);
+    let ref_capture = full_sync_capture(full_words.clone());
+    let ref_planned = ref_backend
+        .plan_raw_dpc(ref_session.plan_request(ref_capture))
+        .expect("contiguous texrect plans");
+    let ref_reads = capture_reads(ref_planned.guest_read_plan());
+    let ref_bound = ref_session.finalize_and_submit(ref_planned, ref_reads).unwrap();
+    let ref_sub = ref_bound.submission();
+    let ref_prepared = ref_backend.execute_raw_dpc(ref_bound).unwrap();
+    let ref_writes = ref_backend.staged_guest_render_target_writes(ref_sub);
+    assert!(!ref_writes.is_empty());
+    let ref_bytes: Vec<Vec<u8>> = ref_backend
+        .committed_guest_render_target_bytes(ref_sub)
+        .into_iter()
+        .map(|arc| arc.to_vec())
+        .collect();
+    let _ = ref_prepared;
+
+    // Split 8+8 right across the 16-byte TextureRectangle (2 words before wrap,
+    // 2 words + FullSync after wrap back to ring base) for BOTH RDRAM and XBUS.
+    let split_word = texrect_offset_words + 2;
+    let part0 = full_words[..split_word].to_vec();
+    let part1 = full_words[split_word..].to_vec();
+    let part0_bytes = (part0.len() * 4) as u32;
+    let part1_bytes = (part1.len() * 4) as u32;
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0040_0000).unwrap();
+
+    for is_xbus in [false, true] {
+        let submission = if is_xbus {
+            let seg0 = fn64_render::RawDpcXbusSegment::try_new(
+                0x0de0 - part0_bytes,
+                0x0de0,
+                part0.iter().flat_map(|w| w.to_be_bytes()).collect(),
+            )
+            .unwrap();
+            let seg1 = fn64_render::RawDpcXbusSegment::try_new(
+                0x09e0,
+                0x09e0 + part1_bytes,
+                part1.iter().flat_map(|w| w.to_be_bytes()).collect(),
+            )
+            .unwrap();
+            OwnedRawDpcSubmission::from_ring_wrapped_xbus(vec![seg0, seg1]).unwrap()
+        } else {
+            let seg0 = fn64_render::RawDpcRdramSegment::try_new(
+                0x2000 - part0_bytes,
+                0x2000,
+                part0.clone(),
+            )
+            .unwrap();
+            let seg1 = fn64_render::RawDpcRdramSegment::try_new(
+                0x1000,
+                0x1000 + part1_bytes,
+                part1.clone(),
+            )
+            .unwrap();
+            OwnedRawDpcSubmission::from_ring_wrapped_rdram(vec![seg0, seg1]).unwrap()
+        };
+        let capture = fn64_render::OwnedRawDpcCapture::try_with_chunk_timelines(
+            submission,
+            layout,
+            100,
+            vec![
+                fn64_render::RawDpcChunkTimeline::new(
+                    TemporalBoundary::new(100, DpInterruptState::Clear),
+                    0,
+                ),
+                fn64_render::RawDpcChunkTimeline::new(
+                    TemporalBoundary::new(101, DpInterruptState::Clear),
+                    1,
+                ),
+            ],
+            vec![fn64_render_ir::FullSyncBoundary::new(
+                102,
+                103,
+                DpInterruptState::Clear,
+                DpInterruptState::Clear,
+            )],
+        )
+        .unwrap();
+
+        let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_fill_target_height(&mut backend);
+        let planned = backend
+            .plan_raw_dpc(session.plan_request(capture))
+            .unwrap_or_else(|e| panic!("ring-wrapped (xbus={is_xbus}) plan failed: {e}"));
+        let reads = capture_reads(planned.guest_read_plan());
+        let bound = session.finalize_and_submit(planned, reads).unwrap();
+        let sub = bound.submission();
+        let _prepared = backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("ring-wrapped (xbus={is_xbus}) execute failed: {e}"));
+        let writes = backend.staged_guest_render_target_writes(sub);
+        assert_eq!(writes.len(), ref_writes.len());
+        let bytes: Vec<Vec<u8>> = backend
+            .committed_guest_render_target_bytes(sub)
+            .into_iter()
+            .map(|arc| arc.to_vec())
+            .collect();
+        assert_eq!(
+            bytes, ref_bytes,
+            "ring-wrapped (xbus={is_xbus}) split TextureRectangle must match contiguous stream byte-for-byte"
+        );
+    }
+}

@@ -2554,3 +2554,262 @@ fn contiguous_source_switch_and_divergent_bridged_decode_are_classified_accurate
         "{message}"
     );
 }
+
+// --- Case A ring-wrap assembly & end-to-end raw-DPC task-batch tests ---
+
+#[test]
+fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
+    // 1. RDRAM FIFO 8+8 split TextureRectangle + FullSync after wrap.
+    let full_sync: [u32; 2] = [0xe900_0000, 0];
+    let rdram_runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x274ca0,
+            0x274cb0,
+            [SYNC_PIPE.as_slice(), &TEXRECT[..2]].concat(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x272cb0,
+            0x272cc0,
+            [&TEXRECT[2..], full_sync.as_slice()].concat(),
+        ),
+    ]);
+    let closed = assemble_closed_dp_streams(rdram_runs).expect("RDRAM Case A bridges cleanly");
+    assert_eq!(closed.len(), 1);
+    let stream = &closed[0];
+    assert_eq!(stream.source, fn64_render::RawDpcSource::Rdram);
+    assert_eq!(stream.segments.len(), 2);
+    assert_eq!((stream.segments[0].start, stream.segments[0].end, stream.segments[0].full_sync_sites), (0x274ca0, 0x274cb0, 0));
+    assert_eq!((stream.segments[1].start, stream.segments[1].end, stream.segments[1].full_sync_sites), (0x272cb0, 0x272cc0, 1));
+    assert_eq!(stream.final_segment_range(), (0x272cb0, 0x272cc0));
+    assert_eq!(stream.temporal_span(), 4); // 2 segments + 2 * 1 FullSync
+    assert_eq!(
+        stream
+            .read_epoch_boundaries
+            .iter()
+            .map(|b| b.command_end_byte_offset)
+            .collect::<Vec<_>>(),
+        vec![16, 32]
+    );
+
+    // 2. XBUS DMEM ring wrap from real RspMachine.
+    let mut rdram = vec![0u8; 0x400];
+    let mut machine = fn64_audio::rsp::runtime::RspMachine::new(&mut rdram);
+    let mut dmem = machine.dmem_logical();
+    dmem[0x0dd8..0x0de0].copy_from_slice(&be_bytes(&TEXRECT[..2]));
+    dmem[0x09e0..0x09e8].copy_from_slice(&be_bytes(&TEXRECT[2..]));
+    dmem[0x09e8..0x09f0].copy_from_slice(&be_bytes(&SYNC_PIPE));
+    machine.load_dmem_logical(&dmem);
+    machine.write_cp0(11, 1 << 1); // set XBUS DMEM DMA
+    machine.write_cp0(8, 0x0dd8);
+    machine.write_cp0(9, 0x0de0);
+    machine.write_cp0(8, 0x09e0);
+    machine.write_cp0(9, 0x09f0);
+    let xbus_runs = coalesce_dp_submissions(machine.take_dp_submissions());
+    let xbus_closed = assemble_closed_dp_streams(xbus_runs).expect("XBUS Case A bridges cleanly");
+    assert_eq!(xbus_closed.len(), 1);
+    assert_eq!(xbus_closed[0].source, fn64_render::RawDpcSource::XbusDmem);
+    assert_eq!(xbus_closed[0].segments.len(), 2);
+    assert_eq!(xbus_closed[0].final_segment_range(), (0x09e0, 0x09f0));
+    assert_eq!(xbus_closed[0].temporal_span(), 2);
+
+    // 3. Chained 3-segment wrap (two back-to-back splits).
+    let chained_runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x2ff8,
+            0x3000,
+            TEXRECT[..2].to_vec(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x2000,
+            0x2010,
+            [&TEXRECT[2..], &TEXRECT[..2]].concat(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x1000,
+            0x1008,
+            TEXRECT[2..].to_vec(),
+        ),
+    ]);
+    let chained = assemble_closed_dp_streams(chained_runs).expect("chained wrap bridges cleanly");
+    assert_eq!(chained.len(), 1);
+    assert_eq!(chained[0].segments.len(), 3);
+    assert_eq!(chained[0].workload.command_count(), 2);
+    assert_eq!(chained[0].final_segment_range(), (0x1000, 0x1008));
+
+    // 4. Negative controls: TaskFinal, cross-source switch, and malformed
+    // continuation MUST still fail loudly.
+    let task_final = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x100,
+            0x108,
+            TEXRECT[..2].to_vec(),
+        ),
+    ]);
+    assert_eq!(
+        assemble_closed_dp_streams(task_final)
+            .err()
+            .expect("TaskFinal must fail")
+            .continuation,
+        IncompleteRunContinuation::TaskFinal
+    );
+
+    let source_switch = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x100,
+            0x108,
+            TEXRECT[..2].to_vec(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_xbus_bytes(
+            0x108,
+            0x110,
+            be_bytes(&TEXRECT[2..]),
+        ),
+    ]);
+    let switch_err = assemble_closed_dp_streams(source_switch)
+        .err()
+        .expect("source switch must fail loudly");
+    assert!(matches!(
+        switch_err.continuation,
+        IncompleteRunContinuation::FreshStart {
+            next_xbus: true,
+            ..
+        }
+    ));
+
+    let malformed = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x100,
+            0x108,
+            TEXRECT[..2].to_vec(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x400,
+            0x410,
+            vec![0x1000_0000, 0, 0x1000_0000, 0],
+        ),
+    ]);
+    let malformed_err = assemble_closed_dp_streams(malformed)
+        .err()
+        .expect("malformed continuation must fail loudly");
+    assert!(matches!(
+        malformed_err.continuation,
+        IncompleteRunContinuation::FreshStart {
+            bridged: RunDecode::Malformed,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn task_batch_executes_ring_wrapped_texrect_and_advances_dpc_registers_to_post_wrap_end() {
+    crate::load_rom(vec![0u8; 0x1000]);
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let tex_addr = 0x2000u32;
+    let fb_addr = 0x10000u32;
+    let width = 8u32;
+    let height = 4u32;
+    let texels: Vec<u8> = (0..16u16)
+        .map(|i| (((i + 1) & 0x1f) << 11) | (((i * 2 + 1) & 0x1f) << 6) | 1)
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    fn64_runtime::RdramViewMut::from_storage(&mut rdram).write_logical_bytes(
+        fn64_runtime::RdramAddr::from_offset(tex_addr),
+        &texels,
+    );
+
+    let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
+    let _ = fn64_render::RenderBackend::create(
+        &mut backend,
+        &fn64_render::RenderConfig {
+            width,
+            height,
+            tv_type: fn64_runtime::TvType::default(),
+        },
+    );
+    set_render_backend(Box::new(backend), rdram.len());
+    set_raw_dpc_session(session);
+
+    let mut full_words = Vec::new();
+    // SetColorImage: RGBA16, width=8, addr=fb_addr
+    full_words.extend([(0x3fu32 << 24) | (2 << 19) | (width - 1), fb_addr]);
+    // SetScissor: [0,0]..[width*4, height*4]
+    full_words.extend([(0x2du32 << 24), ((width * 4) << 12) | (height * 4)]);
+    // SetTextureImage: RGBA16, width=4, addr=tex_addr
+    full_words.extend([(0x3du32 << 24) | (2 << 19) | 3, tex_addr]);
+    // SetTile: tile 0, RGBA16, line=1, tmem=0
+    full_words.extend([(0x35u32 << 24) | (2 << 19) | (1 << 9), 0]);
+    // SetTileSize: tile 0, 0..3x3 (10.2)
+    full_words.extend([(0x32u32 << 24), (12 << 12) | 12]);
+    // LoadSync
+    full_words.extend([0x26u32 << 24, 0]);
+    // LoadTile: tile 0, 0..3x3 (10.2)
+    full_words.extend([(0x34u32 << 24), (12 << 12) | 12]);
+    // SetOtherMode: COPY cycle (cycle_type = 2 at bits 53:52 -> hi bit 21) + SetCombine (TEXEL0)
+    full_words.extend([(0x2fu32 << 24) | (2 << 20), 0]);
+    full_words.extend([(0x3cu32 << 24) | 0x0012_7fff, 0xffff_f3f8]);
+    let split_word = full_words.len() + 2;
+    // TextureRectangle (0x24): [0,0]..[3,3] inclusive in Copy mode (4x4 texels)
+    full_words.extend([
+        (0x24u32 << 24) | ((3 * 4) << 12) | (3 * 4),
+        0,
+        0,
+        (4u32 << 26) | (1u32 << 10),
+    ]);
+    // FullSync
+    full_words.extend([0x29u32 << 24, 0]);
+
+    let part0 = full_words[..split_word].to_vec();
+    let part1 = full_words[split_word..].to_vec();
+    let seg0_start = 0x8000 - (part0.len() * 4) as u32;
+    let seg0_end = 0x8000u32;
+    let seg1_start = 0x6000u32;
+    let seg1_end = seg1_start + (part1.len() * 4) as u32;
+
+    let mut scratch = vec![0u8; 0x100];
+    let history = fn64_audio::rsp::runtime::RspMachine::new(&mut scratch)
+        .take_deferred_dpc_history();
+    let runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(seg0_start, seg0_end, part0),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(seg1_start, seg1_end, part1),
+    ]);
+    let dispatch = dispatch_raw_dpc_task_batch_via_session(
+        rdram.as_mut_ptr(),
+        runs,
+        &history,
+        None,
+    );
+    let (full_sync, observations) = match dispatch {
+        RawDpcTaskBatchDispatch::Complete(sync, obs, _, _) => (sync, obs),
+        RawDpcTaskBatchDispatch::Pending(pending) => {
+            let (sync, _) = poll_pending_raw_dpc_task_batch(pending, true)
+                .err()
+                .expect("blocking wait must complete task batch");
+            (sync, Vec::new())
+        }
+    };
+    assert_eq!(full_sync, fn64_render::DpFullSyncStatus::Reached);
+    assert_eq!(observations.len(), 2);
+
+    // Post-wrap hardware DPC registers must reflect the final segment [seg1_start, seg1_end).
+    let (dpc_start, dpc_end, dpc_current) = with_host(|host| {
+        let f = &mut host.device_fabric;
+        (
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0000)).unwrap(),
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0004)).unwrap(),
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0008)).unwrap(),
+        )
+    });
+    assert_eq!((dpc_start, dpc_end, dpc_current), (seg1_start, seg1_end, seg1_end));
+
+    // Verify real non-zero RGBA16 texels reached guest RDRAM at fb_addr.
+    let row0 = fn64_runtime::RdramView::from_storage(&rdram)
+        .read_logical_bytes(fn64_runtime::RdramAddr::from_offset(fb_addr), 8);
+    assert_eq!(row0, &texels[..8]);
+
+    clear_raw_dpc_session();
+    RENDER_BACKEND.with(|cell| {
+        cell.borrow_mut().take();
+    });
+    RDRAM_LEN.with(|cell| cell.set(0));
+}

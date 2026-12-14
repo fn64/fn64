@@ -1054,21 +1054,24 @@ fn decode_derivation(
 
     let mut planned = Vec::new();
     for stream in packet.streams() {
-        let (start, end) = stream.source_bounds();
-        let region = match stream {
-            RawCommandStream::Dram(_) => ResourceRegion::Rdram {
-                resource: RdramResource::RawCommands,
-                range: packet.memory_layout().range(start, end)?,
-            },
-            RawCommandStream::Xbus(_) => ResourceRegion::RspDmem(DmemRange::try_new(start, end)?),
-        };
-        push_access(
-            workload,
-            &mut planned,
-            AccessMode::Read,
-            AccessPurpose::CommandDecode,
-            region,
-        )?;
+        for range in stream.contiguous_source_ranges() {
+            let region = match stream {
+                RawCommandStream::Dram(_) => ResourceRegion::Rdram {
+                    resource: RdramResource::RawCommands,
+                    range: packet.memory_layout().range(range.start(), range.end())?,
+                },
+                RawCommandStream::Xbus(_) => {
+                    ResourceRegion::RspDmem(DmemRange::try_new(range.start(), range.end())?)
+                }
+            };
+            push_access(
+                workload,
+                &mut planned,
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                region,
+            )?;
+        }
     }
 
     let mut delta = RdpStateDelta::default();

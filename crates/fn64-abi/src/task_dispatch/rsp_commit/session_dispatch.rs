@@ -43,7 +43,7 @@ use super::*;
 pub(super) fn try_dispatch_raw_dpc_via_session(
     rdram: *mut u8,
     source: SessionRawDpcSource,
-    mut transaction: LiveDpcTransaction,
+    transaction: LiveDpcTransaction,
     ack: DpcAckGuard,
     temporal_guest_reads: Option<(
         &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
@@ -180,6 +180,52 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
     };
 
     let observation = dpc_observation(xbus, observation_start, observation_end, &observation_words);
+    let full_sync = dispatch_owned_raw_dpc_capture_via_session(
+        real,
+        capture,
+        full_sync_sites,
+        transaction,
+        ack,
+        temporal_guest_reads,
+    );
+    Some((full_sync, observation))
+}
+
+pub(super) fn dispatch_closed_dp_stream_via_session(
+    rdram: *mut u8,
+    mut stream: ClosedDpStream,
+    transaction: LiveDpcTransaction,
+    ack: DpcAckGuard,
+    deferred_dpc_history: &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
+) -> (fn64_render::DpFullSyncStatus, Vec<RspRdpObservationKind>) {
+    let real = unsafe { renderer_rdram_slice(rdram) };
+    let token = transaction
+        .token
+        .expect("dispatch_closed_dp_stream_via_session: transaction committed twice");
+    let boundaries = core::mem::take(&mut stream.read_epoch_boundaries);
+    let (capture, observations, full_sync_sites) = build_task_batch_capture(real, stream, token);
+    let full_sync = dispatch_owned_raw_dpc_capture_via_session(
+        real,
+        capture,
+        full_sync_sites,
+        transaction,
+        ack,
+        Some((deferred_dpc_history, &boundaries)),
+    );
+    (full_sync, observations)
+}
+
+fn dispatch_owned_raw_dpc_capture_via_session(
+    real: &mut [u8],
+    capture: fn64_render::OwnedRawDpcCapture,
+    full_sync_sites: usize,
+    mut transaction: LiveDpcTransaction,
+    ack: DpcAckGuard,
+    temporal_guest_reads: Option<(
+        &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
+        &[CommandReadEpochBoundary],
+    )>,
+) -> fn64_render::DpFullSyncStatus {
 
     crate::session_phase_census::note_submission();
     let planned =
@@ -406,12 +452,11 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
     // claim lives only in a `FullSyncBoundary` whose `interrupt_after` is
     // `Asserted`, and this path supplies `Clear` -- see the honesty boundary
     // comment where the boundaries are built.
-    let full_sync = if full_sync_sites == 0 {
+    if full_sync_sites == 0 {
         fn64_render::DpFullSyncStatus::NotReached
     } else {
         fn64_render::DpFullSyncStatus::Reached
-    };
-    Some((full_sync, observation))
+    }
 }
 
 /// Copy one already-committed submission's guest render-target writes into

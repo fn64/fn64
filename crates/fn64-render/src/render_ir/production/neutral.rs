@@ -153,13 +153,14 @@ pub struct NeutralTmemTransferWord {
 /// Exact location of the raw command word(s) one semantic command was
 /// decoded from: its ordinal position within the plan
 /// (`command_index`), which stream/chunk it came from, the exact
-/// physical/DMEM source address the command bytes were read from
+/// physical/DMEM source address the command's first word was read from
 /// (`source_address` -- distinct from `source_byte_offset`, which is
-/// relative to the owning chunk, not the address space), the source's
-/// byte offset/length within that chunk, and the wire opcode byte. T3
-/// needs every field here to bind a physical effect back to the exact
-/// command that caused it, in its exact decode-order position, without
-/// rereading the owning `ExactValidatedRawDpcPlan`'s source bytes.
+/// relative to the flattened stream so command-completion moments stay
+/// monotonic across ring-wrapped chunks), the command's byte length, and
+/// the wire opcode byte. T3 needs every field here to bind a physical
+/// effect back to the exact command that caused it, in its exact
+/// decode-order position, without rereading the owning
+/// `ExactValidatedRawDpcPlan`'s source bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RawDpcCommandLocation {
     pub command_index: u32,

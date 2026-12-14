@@ -557,25 +557,12 @@ fn neutral_location(
     layout: PhysicalMemoryLayout,
     source_byte_len: u32,
 ) -> NeutralRawDpcCommandLocation {
-    // The neutral field is documented as chunk-relative (`render_ir.rs`:
-    // "relative to the owning chunk, not the address space"), but the old
-    // decoder type has no chunk-relative accessor -- only
-    // `stream_byte_offset` (relative to the whole flattened stream) and
-    // `source_byte_offset` (absolute address-space offset, used for
-    // `source_address` below). `stream_byte_offset` only equals the
-    // chunk-relative offset when this command's chunk is the stream's
-    // first chunk (its own `stream_start` is 0), which is always true for
-    // every capture this seam's production entry point
-    // (`OwnedRawDpcCapture`/`preflight_raw_dpc_capture`) can build: they
-    // construct exactly one chunk per stream. Assert that invariant here
-    // rather than silently relying on it, so a future multi-chunk capture
-    // fails loudly instead of mis-populating this field.
-    assert_eq!(
-        old.chunk_index(),
-        0,
-        "T1's production entry point only ever builds single-chunk streams; \
-         stream_byte_offset is chunk-relative only for chunk 0"
-    );
+    // `source_byte_offset` is stream-relative (`old.stream_byte_offset()`),
+    // matching `ExactRawDpcPlanWriter::finish` which derives
+    // `CommandCompletionMoment` by adding `source_byte_offset + source_byte_len`
+    // in flattened-stream byte coordinates across both single-chunk and
+    // ring-wrapped multi-chunk streams. `source_address` preserves the exact
+    // physical/DMEM start address in the owning chunk (`old.chunk_index()`).
     NeutralRawDpcCommandLocation {
         command_index,
         stream_index: old.stream_index(),
@@ -589,8 +576,8 @@ fn neutral_location(
     }
 }
 
-/// Slice this command's own raw wire words out of the capture's full word
-/// stream. Every TMEM/state opcode this seam admits (`SetTextureImage`,
+/// Slice this command's own raw wire words out of the capture's full flattened
+/// word stream. Every TMEM/state opcode this seam admits (`SetTextureImage`,
 /// `SetTile`, `SetTileSize`, `LoadSync`, `LoadBlock`, `LoadTile`,
 /// `LoadTlut`) is a fixed 8-byte/2-word command --
 /// `crate::raw_dpc::decode_stream` always reads exactly `w0`/`w1` for every
@@ -599,42 +586,39 @@ fn neutral_location(
 /// that fixed shape holds.
 fn tmem_command_raw_words(
     capture_words: &[u32],
-    submission_start: u32,
     old: crate::RawDpcCommandLocation,
 ) -> Vec<u32> {
-    let start = ((old.source_byte_offset() - submission_start) / 4) as usize;
+    assert_eq!(
+        old.stream_byte_offset() % 4,
+        0,
+        "decoded command stream offset must be 4-byte aligned"
+    );
+    let start = (old.stream_byte_offset() / 4) as usize;
     let words = capture_words
         .get(start..start + 2)
         .expect("every admitted TMEM/state command is a checked-in-bounds 2-word command");
     words.to_vec()
 }
 
-/// Slices one command's own raw wire words out of the capture's full word
-/// stream, sized by the command's own declared width rather than any fixed
-/// assumption. Unlike [`tmem_command_raw_words`]'s fixed 2-word assumption,
-/// every command routed through this function is wider than 2 words -- a
-/// `RawTriangle` is variable-width (32..=176 bytes, per its opcode's
-/// optional shade/texture/depth coefficient blocks) and a `TextureRectangle`/
-/// `TextureRectangleFlip` is a fixed 16 bytes / 4 words
-/// (`TEXTURE_RECTANGLE_COMMAND_BYTES`) -- so this keys the read off
-/// [`fn64_render::raw_rdp_command_width`] -- the same function
-/// `decode_stream` (`mod.rs:890`) already uses to size every wide command's
-/// own read, rather than reimplementing that stride table here. This
-/// width-driven design is deliberate: any future command kind wider than 2
-/// words can route through this same slicer by width alone, with no new
-/// per-kind branch and no risk of the kind of silent truncation
-/// [`tmem_command_raw_words`]'s fixed-2-word reader would cause if misapplied
-/// to a wider command (e.g. a texture rectangle's 4-word payload truncated to
-/// 2 words).
+/// Slices one command's own raw wire words out of the capture's full flattened
+/// word stream, sized by the command's own declared width rather than any fixed
+/// assumption. Works identically across single-chunk and ring-wrapped
+/// multi-chunk streams (including commands split across a ring wrap) because
+/// `capture_words` and `old.stream_byte_offset()` share flattened-stream
+/// coordinates.
 fn width_keyed_command_raw_words(
     capture_words: &[u32],
-    submission_start: u32,
     old: crate::RawDpcCommandLocation,
 ) -> Vec<u32> {
     let width_bytes = fn64_render::raw_rdp_command_width(old.wire_opcode())
         .expect("decode_stream already proved this opcode has a known width");
     let width_words = (width_bytes / 4) as usize;
-    let start = ((old.source_byte_offset() - submission_start) / 4) as usize;
+    assert_eq!(
+        old.stream_byte_offset() % 4,
+        0,
+        "decoded command stream offset must be 4-byte aligned"
+    );
+    let start = (old.stream_byte_offset() / 4) as usize;
     let words = capture_words
         .get(start..start + width_words)
         .expect("decode_stream already proved this command's bytes are in-bounds");
@@ -729,7 +713,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
     decoded: &D,
     capture_words: &[u32],
     layout: PhysicalMemoryLayout,
-    submission_start: u32,
+    _submission_start: u32,
 ) -> Result<(), PushDecodedRawDpcError> {
     let resource_plan: &RawDpcResourcePlan = decoded.resource_plan();
     let mut tracker = StateIdentityTracker::default();
@@ -818,9 +802,9 @@ fn push_decoded_body<D: DecodedPlanningView>(
             command.kind(),
             RawDpcCommandKind::RawTriangle(_) | RawDpcCommandKind::TextureRectangle(_)
         ) {
-            width_keyed_command_raw_words(capture_words, submission_start, old_location)
+            width_keyed_command_raw_words(capture_words, old_location)
         } else {
-            tmem_command_raw_words(capture_words, submission_start, old_location)
+            tmem_command_raw_words(capture_words, old_location)
         };
         let location = neutral_location(
             command_index,

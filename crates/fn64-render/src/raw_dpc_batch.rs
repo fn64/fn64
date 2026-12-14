@@ -25,6 +25,7 @@ pub enum RawDpcSource {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawDpcSubmissionError {
+    EmptySegments,
     EmptyOrReversedRange {
         start: u32,
         end: u32,
@@ -50,6 +51,119 @@ pub enum RawDpcSubmissionError {
     },
 }
 
+/// One validated physical `[start, end)` range of raw RDP command bytes on a
+/// single memory interface (`Rdram` or `XbusDmem`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RawDpcSourceSegment {
+    start: u32,
+    end: u32,
+}
+
+impl RawDpcSourceSegment {
+    pub fn try_new(
+        source: RawDpcSource,
+        start: u32,
+        end: u32,
+    ) -> Result<Self, RawDpcSubmissionError> {
+        OwnedRawDpcSubmission::validate_range(source, start, end)?;
+        Ok(Self { start, end })
+    }
+
+    pub const fn start(self) -> u32 {
+        self.start
+    }
+
+    pub const fn end(self) -> u32 {
+        self.end
+    }
+
+    pub const fn byte_len(self) -> u32 {
+        self.end - self.start
+    }
+}
+
+/// One validated RDRAM command segment paired with its exact word payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawDpcRdramSegment {
+    range: RawDpcSourceSegment,
+    words: Box<[u32]>,
+}
+
+impl RawDpcRdramSegment {
+    pub fn try_new(
+        start: u32,
+        end: u32,
+        words: Vec<u32>,
+    ) -> Result<Self, RawDpcSubmissionError> {
+        let range = RawDpcSourceSegment::try_new(RawDpcSource::Rdram, start, end)?;
+        let expected = range.byte_len() as usize / size_of::<u32>();
+        if words.len() != expected {
+            return Err(RawDpcSubmissionError::CommandWordCount {
+                expected,
+                actual: words.len(),
+            });
+        }
+        Ok(Self {
+            range,
+            words: words.into_boxed_slice(),
+        })
+    }
+
+    pub const fn range(&self) -> RawDpcSourceSegment {
+        self.range
+    }
+
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+}
+
+/// One validated XBUS DMEM command segment paired with its exact big-endian
+/// byte payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawDpcXbusSegment {
+    range: RawDpcSourceSegment,
+    payload: Box<[u8]>,
+}
+
+impl RawDpcXbusSegment {
+    pub fn try_new(
+        start: u32,
+        end: u32,
+        payload: Vec<u8>,
+    ) -> Result<Self, RawDpcSubmissionError> {
+        let range = RawDpcSourceSegment::try_new(RawDpcSource::XbusDmem, start, end)?;
+        let expected = range.byte_len() as usize;
+        if payload.len() != expected {
+            return Err(RawDpcSubmissionError::XbusPayloadLength {
+                expected,
+                actual: payload.len(),
+            });
+        }
+        Ok(Self {
+            range,
+            payload: payload.into_boxed_slice(),
+        })
+    }
+
+    pub const fn range(&self) -> RawDpcSourceSegment {
+        self.range
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RawDpcSegments {
+    Single(RawDpcSourceSegment),
+    /// Two or more physical segments on the same memory interface where at
+    /// least one boundary restarts at a fresh `DP_START` (e.g. a FIFO or XBUS
+    /// ring-buffer wrap mid-command).
+    RingWrapped(Box<[RawDpcSourceSegment]>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RawDpcCommands {
     Rdram(Box<[u32]>),
@@ -64,8 +178,7 @@ enum RawDpcCommands {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedRawDpcSubmission {
     source: RawDpcSource,
-    start: u32,
-    end: u32,
+    segments: RawDpcSegments,
     commands: RawDpcCommands,
 }
 
@@ -115,8 +228,7 @@ impl OwnedRawDpcSubmission {
         }
         Ok(Self {
             source: RawDpcSource::Rdram,
-            start,
-            end,
+            segments: RawDpcSegments::Single(RawDpcSourceSegment { start, end }),
             commands: RawDpcCommands::Rdram(words.into_boxed_slice()),
         })
     }
@@ -135,8 +247,67 @@ impl OwnedRawDpcSubmission {
         }
         Ok(Self {
             source: RawDpcSource::XbusDmem,
-            start,
-            end,
+            segments: RawDpcSegments::Single(RawDpcSourceSegment { start, end }),
+            commands: RawDpcCommands::XbusDmem(payload.into_boxed_slice()),
+        })
+    }
+
+    /// Construct a ring-wrapped RDRAM submission spanning one or more
+    /// same-source `DP_START..DP_END` segments.
+    pub fn from_ring_wrapped_rdram(
+        segments: Vec<RawDpcRdramSegment>,
+    ) -> Result<Self, RawDpcSubmissionError> {
+        if segments.is_empty() {
+            return Err(RawDpcSubmissionError::EmptySegments);
+        }
+        if segments.len() == 1 {
+            let segment = segments.into_iter().next().expect("nonempty");
+            return Ok(Self {
+                source: RawDpcSource::Rdram,
+                segments: RawDpcSegments::Single(segment.range),
+                commands: RawDpcCommands::Rdram(segment.words),
+            });
+        }
+        let total_words = segments.iter().map(|segment| segment.words.len()).sum();
+        let mut ranges = Vec::with_capacity(segments.len());
+        let mut words = Vec::with_capacity(total_words);
+        for segment in segments {
+            ranges.push(segment.range);
+            words.extend_from_slice(&segment.words);
+        }
+        Ok(Self {
+            source: RawDpcSource::Rdram,
+            segments: RawDpcSegments::RingWrapped(ranges.into_boxed_slice()),
+            commands: RawDpcCommands::Rdram(words.into_boxed_slice()),
+        })
+    }
+
+    /// Construct a ring-wrapped XBUS DMEM submission spanning one or more
+    /// same-source `DP_START..DP_END` segments.
+    pub fn from_ring_wrapped_xbus(
+        segments: Vec<RawDpcXbusSegment>,
+    ) -> Result<Self, RawDpcSubmissionError> {
+        if segments.is_empty() {
+            return Err(RawDpcSubmissionError::EmptySegments);
+        }
+        if segments.len() == 1 {
+            let segment = segments.into_iter().next().expect("nonempty");
+            return Ok(Self {
+                source: RawDpcSource::XbusDmem,
+                segments: RawDpcSegments::Single(segment.range),
+                commands: RawDpcCommands::XbusDmem(segment.payload),
+            });
+        }
+        let total_bytes = segments.iter().map(|segment| segment.payload.len()).sum();
+        let mut ranges = Vec::with_capacity(segments.len());
+        let mut payload = Vec::with_capacity(total_bytes);
+        for segment in segments {
+            ranges.push(segment.range);
+            payload.extend_from_slice(&segment.payload);
+        }
+        Ok(Self {
+            source: RawDpcSource::XbusDmem,
+            segments: RawDpcSegments::RingWrapped(ranges.into_boxed_slice()),
             commands: RawDpcCommands::XbusDmem(payload.into_boxed_slice()),
         })
     }
@@ -145,12 +316,57 @@ impl OwnedRawDpcSubmission {
         self.source
     }
 
+    pub fn segments(&self) -> &[RawDpcSourceSegment] {
+        match &self.segments {
+            RawDpcSegments::Single(segment) => core::slice::from_ref(segment),
+            RawDpcSegments::RingWrapped(segments) => segments,
+        }
+    }
+
+    pub fn contiguous_source_ranges(&self) -> Vec<RawDpcSourceSegment> {
+        let mut coalesced: Vec<RawDpcSourceSegment> = Vec::new();
+        for &segment in self.segments() {
+            if let Some(last) = coalesced.last_mut() {
+                if last.end == segment.start {
+                    last.end = segment.end;
+                    continue;
+                }
+            }
+            coalesced.push(segment);
+        }
+        coalesced
+    }
+
+    pub const fn is_ring_wrapped(&self) -> bool {
+        matches!(self.segments, RawDpcSegments::RingWrapped(_))
+    }
+
     pub const fn start(&self) -> u32 {
-        self.start
+        match &self.segments {
+            RawDpcSegments::Single(segment) => segment.start,
+            RawDpcSegments::RingWrapped(segments) => segments[0].start,
+        }
     }
 
     pub const fn end(&self) -> u32 {
-        self.end
+        match &self.segments {
+            RawDpcSegments::Single(segment) => segment.end,
+            RawDpcSegments::RingWrapped(segments) => segments[segments.len() - 1].end,
+        }
+    }
+
+    pub const fn final_segment(&self) -> RawDpcSourceSegment {
+        match &self.segments {
+            RawDpcSegments::Single(segment) => *segment,
+            RawDpcSegments::RingWrapped(segments) => segments[segments.len() - 1],
+        }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        match &self.commands {
+            RawDpcCommands::Rdram(words) => words.len() * size_of::<u32>(),
+            RawDpcCommands::XbusDmem(payload) => payload.len(),
+        }
     }
 
     pub fn xbus_payload(&self) -> Option<&[u8]> {
@@ -172,6 +388,14 @@ impl OwnedRawDpcSubmission {
 
     pub fn identity(&self) -> RawDpcSubmissionIdentity {
         let mut hasher = Sha256::new();
+        if let RawDpcSegments::RingWrapped(segments) = &self.segments {
+            hasher.update(b"fn64.raw-dpc-submission.ring-wrapped.v1\0");
+            hasher.update((segments.len() as u32).to_be_bytes());
+            for segment in segments {
+                hasher.update(segment.start.to_be_bytes());
+                hasher.update(segment.end.to_be_bytes());
+            }
+        }
         match &self.commands {
             RawDpcCommands::Rdram(words) => {
                 for word in words {
@@ -182,8 +406,8 @@ impl OwnedRawDpcSubmission {
         }
         RawDpcSubmissionIdentity {
             source: self.source,
-            start: self.start,
-            end: self.end,
+            start: self.start(),
+            end: self.end(),
             command_sha256: hasher.finalize().into(),
         }
     }
@@ -221,12 +445,49 @@ pub struct RawDpcSubmissionIdentity {
 /// [`Self::with_full_sync_boundaries`] for what a producer must be able to
 /// prove before it may set `interrupt_after` to
 /// [`fn64_render_ir::DpInterruptState::Asserted`].
+/// Per-segment temporal metadata for one chunk of an [`OwnedRawDpcCapture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RawDpcChunkTimeline {
+    cmd_end: TemporalBoundary,
+    full_sync_count: usize,
+}
+
+impl RawDpcChunkTimeline {
+    pub const fn new(cmd_end: TemporalBoundary, full_sync_count: usize) -> Self {
+        Self {
+            cmd_end,
+            full_sync_count,
+        }
+    }
+
+    pub const fn cmd_end(self) -> TemporalBoundary {
+        self.cmd_end
+    }
+
+    pub const fn full_sync_count(self) -> usize {
+        self.full_sync_count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawDpcCaptureError {
+    ChunkTimelineCountMismatch {
+        segments: usize,
+        timelines: usize,
+    },
+    FullSyncCountMismatch {
+        timeline_total: usize,
+        boundaries: usize,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedRawDpcCapture {
     submission: OwnedRawDpcSubmission,
     memory_layout: PhysicalMemoryLayout,
     transaction_sequence: u64,
     cmd_end: TemporalBoundary,
+    chunk_timelines: Box<[RawDpcChunkTimeline]>,
     full_sync_boundaries: Box<[FullSyncBoundary]>,
 }
 
@@ -246,11 +507,16 @@ impl OwnedRawDpcCapture {
         transaction_sequence: u64,
         cmd_end: TemporalBoundary,
     ) -> Self {
+        assert!(
+            !submission.is_ring_wrapped(),
+            "ring-wrapped submissions must be captured via OwnedRawDpcCapture::try_with_chunk_timelines"
+        );
         Self {
             submission,
             memory_layout,
             transaction_sequence,
             cmd_end,
+            chunk_timelines: Box::new([RawDpcChunkTimeline::new(cmd_end, 0)]),
             full_sync_boundaries: Box::default(),
         }
     }
@@ -284,13 +550,57 @@ impl OwnedRawDpcCapture {
         cmd_end: TemporalBoundary,
         full_sync_boundaries: Vec<FullSyncBoundary>,
     ) -> Self {
+        assert!(
+            !submission.is_ring_wrapped(),
+            "ring-wrapped submissions must be captured via OwnedRawDpcCapture::try_with_chunk_timelines"
+        );
+        let full_sync_count = full_sync_boundaries.len();
         Self {
             submission,
             memory_layout,
             transaction_sequence,
             cmd_end,
+            chunk_timelines: Box::new([RawDpcChunkTimeline::new(cmd_end, full_sync_count)]),
             full_sync_boundaries: full_sync_boundaries.into_boxed_slice(),
         }
+    }
+
+    /// Build a capture with explicit per-segment temporal boundaries, required
+    /// for ring-wrapped submissions spanning multiple `DP_START..DP_END`
+    /// segments.
+    pub fn try_with_chunk_timelines(
+        submission: OwnedRawDpcSubmission,
+        memory_layout: PhysicalMemoryLayout,
+        transaction_sequence: u64,
+        chunk_timelines: Vec<RawDpcChunkTimeline>,
+        full_sync_boundaries: Vec<FullSyncBoundary>,
+    ) -> Result<Self, RawDpcCaptureError> {
+        let segments = submission.segments().len();
+        if chunk_timelines.len() != segments {
+            return Err(RawDpcCaptureError::ChunkTimelineCountMismatch {
+                segments,
+                timelines: chunk_timelines.len(),
+            });
+        }
+        let timeline_total: usize = chunk_timelines
+            .iter()
+            .map(|timeline| timeline.full_sync_count)
+            .sum();
+        if timeline_total != full_sync_boundaries.len() {
+            return Err(RawDpcCaptureError::FullSyncCountMismatch {
+                timeline_total,
+                boundaries: full_sync_boundaries.len(),
+            });
+        }
+        let cmd_end = chunk_timelines[0].cmd_end;
+        Ok(Self {
+            submission,
+            memory_layout,
+            transaction_sequence,
+            cmd_end,
+            chunk_timelines: chunk_timelines.into_boxed_slice(),
+            full_sync_boundaries: full_sync_boundaries.into_boxed_slice(),
+        })
     }
 
     pub const fn submission(&self) -> &OwnedRawDpcSubmission {
@@ -307,6 +617,10 @@ impl OwnedRawDpcCapture {
 
     pub const fn cmd_end(&self) -> TemporalBoundary {
         self.cmd_end
+    }
+
+    pub fn chunk_timelines(&self) -> &[RawDpcChunkTimeline] {
+        &self.chunk_timelines
     }
 
     /// The capture-time FullSync boundary records, in stream order. Empty for
@@ -377,7 +691,7 @@ impl RawDpcBatch {
             .ok_or(RawDpcBatchPreflightError::StagingAddressOverflow)?;
         let staging_bytes = self.0.iter().try_fold(0usize, |total, submission| {
             total
-                .checked_add((submission.end - submission.start) as usize)
+                .checked_add(submission.total_bytes())
                 .ok_or(RawDpcBatchPreflightError::StagingAddressOverflow)
         })?;
         let staged_end = staging_start
@@ -402,17 +716,19 @@ impl RawDpcBatch {
         let mut groups = Vec::new();
         let mut first_submission = 0usize;
         let mut group_start = 0usize;
-        let mut prior_end = self.0[0].end;
+        let mut prior_end = self.0[0].end();
         for index in 1..=self.0.len() {
             // This is a conservative diagnostic transport heuristic, not a
             // reconstruction of silicon START/END state. Without a captured
             // continuation marker, only an explicitly contiguous range from
             // the same source may be concatenated.
             let continues = index < self.0.len()
+                && !self.0[index - 1].is_ring_wrapped()
+                && !self.0[index].is_ring_wrapped()
                 && self.0[index].source == self.0[index - 1].source
-                && self.0[index].start == prior_end;
+                && self.0[index].start() == prior_end;
             if continues {
-                prior_end = self.0[index].end;
+                prior_end = self.0[index].end();
                 continue;
             }
             let group_end = submission_ends[index - 1];
@@ -444,7 +760,7 @@ impl RawDpcBatch {
             if index < self.0.len() {
                 first_submission = index;
                 group_start = group_end;
-                prior_end = self.0[index].end;
+                prior_end = self.0[index].end();
             }
         }
         let identities = self.0.iter().map(OwnedRawDpcSubmission::identity).collect();
@@ -882,5 +1198,98 @@ mod tests {
                 .preflight(RDP_ADDRESS_BYTES),
             Err(RawDpcBatchPreflightError::StagingAddressSpaceExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn ring_wrapped_submissions_validate_segments_timelines_and_identity() {
+        assert_eq!(
+            OwnedRawDpcSubmission::from_ring_wrapped_rdram(Vec::new()).unwrap_err(),
+            RawDpcSubmissionError::EmptySegments
+        );
+        let seg0 = RawDpcRdramSegment::try_new(0x1ff8, 0x2000, vec![0xe400_0000, 0]).unwrap();
+        let seg1 =
+            RawDpcRdramSegment::try_new(0x1000, 0x1010, vec![0, 0x0400_0400, 0xe900_0000, 0])
+                .unwrap();
+        let wrapped = OwnedRawDpcSubmission::from_ring_wrapped_rdram(vec![seg0, seg1]).unwrap();
+        assert!(wrapped.is_ring_wrapped());
+        assert_eq!(wrapped.total_bytes(), 24);
+        assert_eq!(wrapped.segments().len(), 2);
+        assert_eq!(wrapped.final_segment().start(), 0x1000);
+        assert_eq!(wrapped.final_segment().end(), 0x1010);
+
+        let layout = PhysicalMemoryLayout::try_new(0x4000).unwrap();
+        let wrong_count = OwnedRawDpcCapture::try_with_chunk_timelines(
+            wrapped.clone(),
+            layout,
+            10,
+            vec![RawDpcChunkTimeline::new(
+                TemporalBoundary::new(10, fn64_render_ir::DpInterruptState::Clear),
+                1,
+            )],
+            vec![FullSyncBoundary::new(
+                11,
+                12,
+                fn64_render_ir::DpInterruptState::Clear,
+                fn64_render_ir::DpInterruptState::Clear,
+            )],
+        )
+        .unwrap_err();
+        assert_eq!(
+            wrong_count,
+            RawDpcCaptureError::ChunkTimelineCountMismatch {
+                segments: 2,
+                timelines: 1
+            }
+        );
+
+        let wrong_syncs = OwnedRawDpcCapture::try_with_chunk_timelines(
+            wrapped.clone(),
+            layout,
+            10,
+            vec![
+                RawDpcChunkTimeline::new(
+                    TemporalBoundary::new(10, fn64_render_ir::DpInterruptState::Clear),
+                    0,
+                ),
+                RawDpcChunkTimeline::new(
+                    TemporalBoundary::new(11, fn64_render_ir::DpInterruptState::Clear),
+                    1,
+                ),
+            ],
+            vec![],
+        )
+        .unwrap_err();
+        assert_eq!(
+            wrong_syncs,
+            RawDpcCaptureError::FullSyncCountMismatch {
+                timeline_total: 1,
+                boundaries: 0
+            }
+        );
+
+        let capture = OwnedRawDpcCapture::try_with_chunk_timelines(
+            wrapped,
+            layout,
+            10,
+            vec![
+                RawDpcChunkTimeline::new(
+                    TemporalBoundary::new(10, fn64_render_ir::DpInterruptState::Clear),
+                    0,
+                ),
+                RawDpcChunkTimeline::new(
+                    TemporalBoundary::new(11, fn64_render_ir::DpInterruptState::Clear),
+                    1,
+                ),
+            ],
+            vec![FullSyncBoundary::new(
+                12,
+                13,
+                fn64_render_ir::DpInterruptState::Clear,
+                fn64_render_ir::DpInterruptState::Clear,
+            )],
+        )
+        .unwrap();
+        assert_eq!(capture.chunk_timelines().len(), 2);
+        assert_eq!(capture.full_sync_boundaries().len(), 1);
     }
 }

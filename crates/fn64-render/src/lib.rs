@@ -77,8 +77,9 @@ pub use microcode_identity::{
 };
 pub use raw_dpc_batch::{
     OwnedRawDpcCapture, OwnedRawDpcSubmission, PreflightedRawDpcBatch, RawDpcBatch,
-    RawDpcBatchCapability, RawDpcBatchOutcome, RawDpcBatchPreflightError, RawDpcSource,
-    RawDpcStreamGroup, RawDpcSubmissionError, RawDpcSubmissionIdentity,
+    RawDpcBatchCapability, RawDpcBatchOutcome, RawDpcBatchPreflightError, RawDpcCaptureError,
+    RawDpcChunkTimeline, RawDpcRdramSegment, RawDpcSource, RawDpcSourceSegment, RawDpcStreamGroup,
+    RawDpcSubmissionError, RawDpcSubmissionIdentity, RawDpcXbusSegment,
 };
 pub use rdp_completion::{
     count_raw_rdp_full_sync_sites, inspect_raw_rdp_full_sync, inspect_raw_rdp_structural_workload,
@@ -90,8 +91,8 @@ pub use rdp_retirement_estimate::{
     RdpRetirementPolicyId,
 };
 pub use render_ir::{
-    decode_raw_dpc_capture, ir_effect_content_digest, new_raw_dpc_roles, preflight_raw_dpc_capture,
-    BackendPreparedRawDpc, BoundSubmittedRawDpc, CommittedRawDpcOutcome,
+    decode_raw_dpc_capture, ir_effect_content_digest, new_raw_dpc_roles,
+    preflight_owned_raw_dpc_capture, preflight_raw_dpc_capture, BackendPreparedRawDpc, BoundSubmittedRawDpc, CommittedRawDpcOutcome,
     CommittedSemanticWorkloadRecord, ExactRawDpcPlanVisitor, ExactRawDpcPlanWriter,
     ExactValidatedRawDpcPlan, GuestCommittedRawDpc, IrGuestMemoryPreimage, IrGuestMemorySnapshot,
     IrRawDpcBackendCompletion, IrRawDpcPacketPreflight, NeutralColor4, NeutralColorImage,

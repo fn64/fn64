@@ -7,9 +7,10 @@ use crate::{
     guest_read::CapturedGuestReadRecordContent, AccessMode, AccessPurpose, CmdEndOccurrence,
     ContentDigest, DmemRange, DpInterruptState, FullSyncOccurrence, GuestReadPlanIdentity,
     GuestReadSetIdentity, HostResource, JournalIdentity, MicrocodeAdmissionIdentity, OperationId,
-    PhysicalMemoryLayout, RawCommandStream, RawStreamIdentity, RawStreamKind, RdramResource,
-    RecordIdentity, ResourceAccess, ResourceJournal, ResourceJournalLimits, ResourceRegion,
-    TmemRange, ValidationError, WorkloadAdmission, WorkloadIdentity, WorkloadPacket,
+    PhysicalMemoryLayout, RawCommandStream, RawStreamContinuity, RawStreamIdentity, RawStreamKind,
+    RawStreamSourceRange, RecordIdentity, ResourceAccess, ResourceJournal, ResourceJournalLimits,
+    ResourceRegion, TmemRange, ValidationError, WorkloadAdmission, WorkloadIdentity,
+    WorkloadPacket, RdramResource,
 };
 
 pub const WORKLOAD_RECORD_SCHEMA: &str = "fn64.render-ir.record.v3";
@@ -18,18 +19,45 @@ const MAGIC: &[u8; 8] = b"F64RIR03";
 const VERSION: u16 = 3;
 const INTEGRITY_BYTES: usize = 32;
 const CMD_END_RECORD_BYTES: usize = 4 + 8 + 4 + 1;
+const RING_WRAPPED_CMD_END_RECORD_BYTES: usize = 4 + CMD_END_RECORD_BYTES;
 const FULL_SYNC_RECORD_BYTES: usize = 5 * 4 + 2 * 8 + 2;
 const MIN_RAW_STREAM_RECORD_BYTES: usize = 1 + 32 + 3 * 4 + 4 + CMD_END_RECORD_BYTES + 4;
+
+fn encode_stream_kind_and_continuity(kind: RawStreamKind, continuity: RawStreamContinuity) -> u8 {
+    match (kind, continuity) {
+        (RawStreamKind::Dram, RawStreamContinuity::Contiguous) => 1,
+        (RawStreamKind::Xbus, RawStreamContinuity::Contiguous) => 2,
+        (RawStreamKind::Dram, RawStreamContinuity::RingWrapped) => 3,
+        (RawStreamKind::Xbus, RawStreamContinuity::RingWrapped) => 4,
+    }
+}
+
+fn decode_stream_kind_and_continuity(
+    tag: u8,
+) -> Result<(RawStreamKind, RawStreamContinuity), ValidationError> {
+    match tag {
+        1 => Ok((RawStreamKind::Dram, RawStreamContinuity::Contiguous)),
+        2 => Ok((RawStreamKind::Xbus, RawStreamContinuity::Contiguous)),
+        3 => Ok((RawStreamKind::Dram, RawStreamContinuity::RingWrapped)),
+        4 => Ok((RawStreamKind::Xbus, RawStreamContinuity::RingWrapped)),
+        _ => Err(ValidationError::RecordInvalidTag {
+            field: "raw stream kind",
+            tag,
+        }),
+    }
+}
 
 /// Content-silent metadata for one raw stream. Payload bytes are represented
 /// solely by `identity` and must be supplied separately to replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawStreamRecord {
     kind: RawStreamKind,
+    continuity: RawStreamContinuity,
     identity: RawStreamIdentity,
     start: u32,
     end: u32,
     byte_len: u32,
+    chunk_starts: Box<[u32]>,
     cmd_ends: Box<[CmdEndOccurrence]>,
     full_syncs: Box<[FullSyncOccurrence]>,
 }
@@ -37,12 +65,19 @@ pub struct RawStreamRecord {
 impl RawStreamRecord {
     fn from_stream(stream: &RawCommandStream) -> Self {
         let (start, end) = stream.source_bounds();
+        let chunk_starts: Box<[u32]> = stream
+            .chunk_source_ranges()
+            .into_iter()
+            .map(RawStreamSourceRange::start)
+            .collect();
         Self {
             kind: stream.kind(),
+            continuity: stream.continuity(),
             identity: stream.identity(),
             start,
             end,
             byte_len: stream.byte_len(),
+            chunk_starts,
             cmd_ends: stream.cmd_end_occurrences().into(),
             full_syncs: stream.full_sync_occurrences().into(),
         }
@@ -50,6 +85,10 @@ impl RawStreamRecord {
 
     pub const fn kind(&self) -> RawStreamKind {
         self.kind
+    }
+
+    pub const fn continuity(&self) -> RawStreamContinuity {
+        self.continuity
     }
 
     pub const fn identity(&self) -> RawStreamIdentity {
@@ -68,6 +107,15 @@ impl RawStreamRecord {
         self.byte_len
     }
 
+    pub fn chunk_ranges(&self) -> Vec<RawStreamSourceRange> {
+        self.chunk_starts
+            .iter()
+            .copied()
+            .zip(self.cmd_ends.iter())
+            .map(|(start, boundary)| RawStreamSourceRange::new(start, boundary.source_address))
+            .collect()
+    }
+
     pub fn cmd_end_occurrences(&self) -> &[CmdEndOccurrence] {
         &self.cmd_ends
     }
@@ -78,64 +126,169 @@ impl RawStreamRecord {
 
     fn matches(&self, stream: &RawCommandStream) -> bool {
         self.kind == stream.kind()
+            && self.continuity == stream.continuity()
             && self.identity == stream.identity()
             && (self.start, self.end) == stream.source_bounds()
             && self.byte_len == stream.byte_len()
+            && self.chunk_ranges() == stream.chunk_source_ranges()
             && self.cmd_ends.as_ref() == stream.cmd_end_occurrences()
             && self.full_syncs.as_ref() == stream.full_sync_occurrences()
     }
 
     fn validate(&self, memory_layout: PhysicalMemoryLayout) -> Result<(), ValidationError> {
-        if self.start >= self.end || self.end - self.start != self.byte_len {
-            return Err(invalid(
-                "raw stream bounds",
-                format!(
-                    "[{:#x}, {:#x}) does not describe {} bytes",
-                    self.start, self.end, self.byte_len
-                ),
-            ));
-        }
-        match self.kind {
-            RawStreamKind::Dram => {
-                memory_layout
-                    .range(self.start, self.end)?
-                    .require_alignment(8)?;
-            }
-            RawStreamKind::Xbus => {
-                DmemRange::try_new(self.start, self.end)?.require_alignment(8)?;
-            }
-        }
         if self.cmd_ends.is_empty() {
             return Err(invalid("raw stream CMD_END list", "list is empty"));
         }
-        for (index, boundary) in self.cmd_ends.iter().enumerate() {
+        if self.chunk_starts.len() != self.cmd_ends.len() {
+            return Err(invalid(
+                "raw stream chunk starts",
+                "chunk start count does not match CMD_END count",
+            ));
+        }
+        match self.continuity {
+            RawStreamContinuity::Contiguous => {
+                if self.start >= self.end || self.end - self.start != self.byte_len {
+                    return Err(invalid(
+                        "raw stream bounds",
+                        format!(
+                            "[{:#x}, {:#x}) does not describe {} bytes",
+                            self.start, self.end, self.byte_len
+                        ),
+                    ));
+                }
+                match self.kind {
+                    RawStreamKind::Dram => {
+                        memory_layout
+                            .range(self.start, self.end)?
+                            .require_alignment(8)?;
+                    }
+                    RawStreamKind::Xbus => {
+                        DmemRange::try_new(self.start, self.end)?.require_alignment(8)?;
+                    }
+                }
+            }
+            RawStreamContinuity::RingWrapped => {
+                if self.byte_len == 0
+                    || !self.byte_len.is_multiple_of(8)
+                    || self.byte_len as usize > crate::MAX_RAW_STREAM_BYTES
+                {
+                    return Err(invalid(
+                        "raw stream length",
+                        format!("ring-wrapped stream byte length {} is invalid", self.byte_len),
+                    ));
+                }
+            }
+        }
+        let mut chunk_stream_starts = Vec::with_capacity(self.cmd_ends.len());
+        let mut total_chunk_bytes = 0_u32;
+        let mut has_wrap = false;
+        for (index, (&chunk_start, boundary)) in self
+            .chunk_starts
+            .iter()
+            .zip(self.cmd_ends.iter())
+            .enumerate()
+        {
             if boundary.chunk_index as usize != index {
                 return Err(invalid(
                     "raw stream CMD_END index",
                     format!("entry {index} names chunk {}", boundary.chunk_index),
                 ));
             }
-            if boundary.source_address <= self.start || boundary.source_address > self.end {
+            if chunk_start >= boundary.source_address {
                 return Err(invalid(
-                    "raw stream CMD_END address",
-                    format!("{:#x} is outside recorded stream", boundary.source_address),
+                    "raw stream chunk bounds",
+                    format!(
+                        "chunk {index} [{:#x}, {:#x}) is empty or reversed",
+                        chunk_start, boundary.source_address
+                    ),
                 ));
             }
-            if let Some(prior) = index.checked_sub(1).map(|prior| self.cmd_ends[prior]) {
-                if boundary.sequence <= prior.sequence
-                    || boundary.source_address <= prior.source_address
-                {
-                    return Err(invalid(
-                        "raw stream CMD_END order",
-                        "sequence and source address must be strictly increasing",
-                    ));
+            match self.kind {
+                RawStreamKind::Dram => {
+                    memory_layout
+                        .range(chunk_start, boundary.source_address)?
+                        .require_alignment(8)?;
+                }
+                RawStreamKind::Xbus => {
+                    DmemRange::try_new(chunk_start, boundary.source_address)?
+                        .require_alignment(8)?;
                 }
             }
+            let chunk_len = boundary.source_address - chunk_start;
+            chunk_stream_starts.push(total_chunk_bytes);
+            total_chunk_bytes = total_chunk_bytes
+                .checked_add(chunk_len)
+                .ok_or_else(|| invalid("raw stream length", "chunk lengths overflowed u32"))?;
+            match self.continuity {
+                RawStreamContinuity::Contiguous => {
+                    if boundary.source_address <= self.start || boundary.source_address > self.end {
+                        return Err(invalid(
+                            "raw stream CMD_END address",
+                            format!("{:#x} is outside recorded stream", boundary.source_address),
+                        ));
+                    }
+                    let expected_start = if index == 0 {
+                        self.start
+                    } else {
+                        self.cmd_ends[index - 1].source_address
+                    };
+                    if chunk_start != expected_start {
+                        return Err(invalid(
+                            "raw stream CMD_END order",
+                            "contiguous chunk start does not equal prior chunk end",
+                        ));
+                    }
+                    if let Some(prior) = index.checked_sub(1).map(|prior| self.cmd_ends[prior]) {
+                        if boundary.sequence <= prior.sequence
+                            || boundary.source_address <= prior.source_address
+                        {
+                            return Err(invalid(
+                                "raw stream CMD_END order",
+                                "sequence and source address must be strictly increasing",
+                            ));
+                        }
+                    }
+                }
+                RawStreamContinuity::RingWrapped => {
+                    if let Some(prior) = index.checked_sub(1).map(|prior| self.cmd_ends[prior]) {
+                        if boundary.sequence <= prior.sequence {
+                            return Err(invalid(
+                                "raw stream CMD_END order",
+                                "sequence must be strictly increasing",
+                            ));
+                        }
+                        if chunk_start != prior.source_address {
+                            has_wrap = true;
+                        }
+                    }
+                }
+            }
+        }
+        if self.chunk_starts[0] != self.start {
+            return Err(invalid(
+                "raw stream initial chunk",
+                "first chunk start does not equal stream start",
+            ));
         }
         if self.cmd_ends.last().expect("nonempty").source_address != self.end {
             return Err(invalid(
                 "raw stream final CMD_END",
                 "final boundary does not equal stream end",
+            ));
+        }
+        if total_chunk_bytes != self.byte_len {
+            return Err(invalid(
+                "raw stream length",
+                format!(
+                    "chunk lengths sum to {total_chunk_bytes}, expected {}",
+                    self.byte_len
+                ),
+            ));
+        }
+        if self.continuity == RawStreamContinuity::RingWrapped && !has_wrap {
+            return Err(invalid(
+                "raw stream continuity",
+                "ring-wrapped stream has no discontiguous chunk boundary",
             ));
         }
         for (index, sync) in self.full_syncs.iter().enumerate() {
@@ -145,18 +298,16 @@ impl RawStreamRecord {
                     format!("entry {index} names absent chunk {}", sync.chunk_index),
                 ));
             }
-            let chunk_start = if sync.chunk_index == 0 {
-                self.start
-            } else {
-                self.cmd_ends[sync.chunk_index as usize - 1].source_address
-            };
-            let chunk_end = self.cmd_ends[sync.chunk_index as usize].source_address;
+            let chunk_idx = sync.chunk_index as usize;
+            let chunk_start = self.chunk_starts[chunk_idx];
+            let chunk_end = self.cmd_ends[chunk_idx].source_address;
+            let chunk_stream_start = chunk_stream_starts[chunk_idx];
             if sync.ordinal as usize != index
                 || sync.stream_byte_offset >= self.byte_len
-                || sync.source_address != self.start + sync.stream_byte_offset
                 || sync.source_address < chunk_start
                 || sync.source_address + 8 > chunk_end
                 || sync.chunk_byte_offset != sync.source_address - chunk_start
+                || sync.stream_byte_offset != chunk_stream_start + sync.chunk_byte_offset
                 || !sync.stream_byte_offset.is_multiple_of(8)
             {
                 return Err(invalid(
@@ -357,13 +508,19 @@ impl WorkloadRecord {
         encode_admission(&mut body, self.admission);
         put_u32(&mut body, self.streams.len() as u32);
         for stream in &self.streams {
-            body.push(stream.kind.tag());
+            body.push(encode_stream_kind_and_continuity(
+                stream.kind,
+                stream.continuity,
+            ));
             body.extend_from_slice(&stream.identity.as_bytes());
             put_u32(&mut body, stream.start);
             put_u32(&mut body, stream.end);
             put_u32(&mut body, stream.byte_len);
             put_u32(&mut body, stream.cmd_ends.len() as u32);
-            for boundary in &stream.cmd_ends {
+            for (&chunk_start, boundary) in stream.chunk_starts.iter().zip(stream.cmd_ends.iter()) {
+                if stream.continuity == RawStreamContinuity::RingWrapped {
+                    put_u32(&mut body, chunk_start);
+                }
                 put_u32(&mut body, boundary.chunk_index);
                 put_u64(&mut body, boundary.sequence);
                 put_u32(&mut body, boundary.source_address);
@@ -446,14 +603,30 @@ impl WorkloadRecord {
         let mut aggregate_events = 0_usize;
         let mut prior_stream_last_sequence = None;
         for _ in 0..stream_count {
-            let kind = RawStreamKind::from_tag(reader.u8("raw stream kind")?)?;
+            let (kind, continuity) =
+                decode_stream_kind_and_continuity(reader.u8("raw stream kind")?)?;
             let identity = RawStreamIdentity::new(ContentDigest::from_bytes(
                 reader.array("raw stream identity")?,
             ));
             let start = reader.u32("raw stream start")?;
             let end = reader.u32("raw stream end")?;
             let byte_len = reader.u32("raw stream length")?;
-            validate_stream_geometry(kind, start, end, byte_len, memory_layout)?;
+            match continuity {
+                RawStreamContinuity::Contiguous => {
+                    validate_stream_geometry(kind, start, end, byte_len, memory_layout)?;
+                }
+                RawStreamContinuity::RingWrapped => {
+                    if byte_len == 0
+                        || !byte_len.is_multiple_of(8)
+                        || byte_len as usize > crate::MAX_RAW_STREAM_BYTES
+                    {
+                        return Err(invalid(
+                            "raw stream length",
+                            format!("ring-wrapped stream byte length {byte_len} is invalid"),
+                        ));
+                    }
+                }
+            }
             aggregate_bytes = checked_record_total(
                 "aggregate command bytes",
                 aggregate_bytes,
@@ -461,10 +634,14 @@ impl WorkloadRecord {
                 crate::MAX_PACKET_COMMAND_BYTES,
             )?;
             let geometry_event_maximum = byte_len as usize / 8;
+            let cmd_end_entry_bytes = match continuity {
+                RawStreamContinuity::Contiguous => CMD_END_RECORD_BYTES,
+                RawStreamContinuity::RingWrapped => RING_WRAPPED_CMD_END_RECORD_BYTES,
+            };
             let boundary_count = reader.count_sized(
                 "CMD_END count",
                 crate::MAX_COMMAND_CHUNKS.min(geometry_event_maximum),
-                CMD_END_RECORD_BYTES,
+                cmd_end_entry_bytes,
             )?;
             aggregate_chunks = checked_record_total(
                 "aggregate command chunks",
@@ -472,14 +649,23 @@ impl WorkloadRecord {
                 boundary_count,
                 crate::MAX_PACKET_COMMAND_CHUNKS,
             )?;
+            let mut chunk_starts = Vec::with_capacity(boundary_count);
             let mut cmd_ends = Vec::with_capacity(boundary_count);
+            let mut prior_end = start;
             for _ in 0..boundary_count {
-                cmd_ends.push(CmdEndOccurrence {
+                let chunk_start = match continuity {
+                    RawStreamContinuity::Contiguous => prior_end,
+                    RawStreamContinuity::RingWrapped => reader.u32("CMD_END chunk start")?,
+                };
+                let boundary = CmdEndOccurrence {
                     chunk_index: reader.u32("CMD_END chunk index")?,
                     sequence: reader.u64("CMD_END sequence")?,
                     source_address: reader.u32("CMD_END source address")?,
                     interrupt: DpInterruptState::from_tag(reader.u8("DP interrupt state")?)?,
-                });
+                };
+                prior_end = boundary.source_address;
+                chunk_starts.push(chunk_start);
+                cmd_ends.push(boundary);
             }
             let sync_count = reader.count_sized(
                 "FullSync count",
@@ -512,10 +698,12 @@ impl WorkloadRecord {
             }
             let stream = RawStreamRecord {
                 kind,
+                continuity,
                 identity,
                 start,
                 end,
                 byte_len,
+                chunk_starts: chunk_starts.into_boxed_slice(),
                 cmd_ends: cmd_ends.into_boxed_slice(),
                 full_syncs: full_syncs.into_boxed_slice(),
             };
@@ -1133,5 +1321,168 @@ mod tests {
         let body_len = encoded.len() - INTEGRITY_BYTES;
         let integrity = record_digest(&encoded[..body_len]).as_bytes();
         encoded[body_len..].copy_from_slice(&integrity);
+    }
+
+    #[test]
+    fn ring_wrapped_dram_and_xbus_streams_decode_split_commands_and_roundtrip_records() {
+        let layout = PhysicalMemoryLayout::try_new(0x8000).unwrap();
+        let texrect_hi = vec![0xe400_0000, 0x0000_0000];
+        let texrect_lo_and_sync = vec![0x0000_0000, 0x0400_0400, 0xe900_0000, 0x0000_0000];
+
+        // Standard contiguous try_new MUST still reject discontiguous chunks.
+        let dram_c0 = crate::DramCommandChunk::try_new(
+            layout.range(0x1ff8, 0x2000).unwrap(),
+            texrect_hi.clone(),
+            crate::TemporalBoundary::new(10, DpInterruptState::Clear),
+            vec![],
+        )
+        .unwrap();
+        let dram_c1 = crate::DramCommandChunk::try_new(
+            layout.range(0x1000, 0x1010).unwrap(),
+            texrect_lo_and_sync.clone(),
+            crate::TemporalBoundary::new(11, DpInterruptState::Clear),
+            vec![crate::FullSyncBoundary::new(
+                12,
+                13,
+                DpInterruptState::Clear,
+                DpInterruptState::Clear,
+            )],
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::DramCommandStream::try_new(vec![dram_c0.clone(), dram_c1.clone()]),
+            Err(ValidationError::DiscontiguousCommandChunks {
+                prior_end: 0x2000,
+                next_start: 0x1000
+            })
+        ));
+
+        let dram_stream = RawCommandStream::Dram(
+            crate::DramCommandStream::try_new_ring_wrapped(vec![dram_c0, dram_c1]).unwrap(),
+        );
+        assert_eq!(dram_stream.continuity(), RawStreamContinuity::RingWrapped);
+        assert_eq!(dram_stream.byte_len(), 24);
+        assert_eq!(dram_stream.contiguous_source_ranges().len(), 2);
+        assert_eq!(dram_stream.full_sync_occurrences().len(), 1);
+        assert_eq!(dram_stream.full_sync_occurrences()[0].chunk_index, 1);
+        assert_eq!(dram_stream.full_sync_occurrences()[0].source_address, 0x1008);
+        assert_eq!(dram_stream.full_sync_occurrences()[0].stream_byte_offset, 16);
+
+        let accesses = vec![
+            ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::Rdram {
+                    resource: RdramResource::RawCommands,
+                    range: layout.range(0x1ff8, 0x2000).unwrap(),
+                },
+            )
+            .unwrap(),
+            ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::Rdram {
+                    resource: RdramResource::RawCommands,
+                    range: layout.range(0x1000, 0x1010).unwrap(),
+                },
+            )
+            .unwrap(),
+        ];
+        let journal =
+            ResourceJournal::try_new(ResourceJournalLimits::try_new(8, 24).unwrap(), accesses)
+                .unwrap();
+        let packet = crate::WorkloadPacketPreflight::try_new(
+            layout,
+            WorkloadAdmission::RawDpc {
+                transaction_sequence: 10,
+            },
+            vec![dram_stream],
+            journal,
+        )
+        .unwrap()
+        .finalize(crate::DeferredGuestReadCapture::empty())
+        .unwrap();
+        let record = WorkloadRecord::from_packet(&packet);
+        let encoded = record.encode();
+        let decoded = WorkloadRecord::decode(&encoded).unwrap();
+        assert_eq!(decoded, record);
+        assert_eq!(
+            decoded.streams()[0].continuity(),
+            RawStreamContinuity::RingWrapped
+        );
+        let replayed = decoded.replay(packet.streams().to_vec()).unwrap();
+        assert_eq!(replayed.identity(), packet.identity());
+
+        // XBUS DMEM ring wrap (e.g. [0x0dd8, 0x0de0) -> [0x09e0, 0x09f0)).
+        let xbus_c0 = crate::XbusCommandChunk::try_new(
+            DmemRange::try_new(0x0dd8, 0x0de0).unwrap(),
+            texrect_hi.iter().flat_map(|w| w.to_be_bytes()).collect(),
+            crate::TemporalBoundary::new(20, DpInterruptState::Clear),
+            vec![],
+        )
+        .unwrap();
+        let xbus_c1 = crate::XbusCommandChunk::try_new(
+            DmemRange::try_new(0x09e0, 0x09f0).unwrap(),
+            texrect_lo_and_sync
+                .iter()
+                .flat_map(|w| w.to_be_bytes())
+                .collect(),
+            crate::TemporalBoundary::new(21, DpInterruptState::Clear),
+            vec![crate::FullSyncBoundary::new(
+                22,
+                23,
+                DpInterruptState::Clear,
+                DpInterruptState::Clear,
+            )],
+        )
+        .unwrap();
+        let xbus_stream = RawCommandStream::Xbus(
+            crate::XbusCommandStream::try_new_ring_wrapped(vec![xbus_c0, xbus_c1]).unwrap(),
+        );
+        assert_eq!(xbus_stream.continuity(), RawStreamContinuity::RingWrapped);
+        let xbus_accesses = vec![
+            ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::RspDmem(DmemRange::try_new(0x0dd8, 0x0de0).unwrap()),
+            )
+            .unwrap(),
+            ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::RspDmem(DmemRange::try_new(0x09e0, 0x09f0).unwrap()),
+            )
+            .unwrap(),
+        ];
+        let xbus_journal = ResourceJournal::try_new(
+            ResourceJournalLimits::try_new(8, 24).unwrap(),
+            xbus_accesses,
+        )
+        .unwrap();
+        let xbus_packet = crate::WorkloadPacketPreflight::try_new(
+            layout,
+            WorkloadAdmission::RawDpc {
+                transaction_sequence: 20,
+            },
+            vec![xbus_stream],
+            xbus_journal,
+        )
+        .unwrap()
+        .finalize(crate::DeferredGuestReadCapture::empty())
+        .unwrap();
+        let xbus_record = WorkloadRecord::from_packet(&xbus_packet);
+        let xbus_decoded = WorkloadRecord::decode(&xbus_record.encode()).unwrap();
+        assert_eq!(xbus_decoded, xbus_record);
+        assert_eq!(
+            xbus_decoded
+                .replay(xbus_packet.streams().to_vec())
+                .unwrap()
+                .identity(),
+            xbus_packet.identity()
+        );
     }
 }

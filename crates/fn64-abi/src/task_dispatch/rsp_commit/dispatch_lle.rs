@@ -386,13 +386,65 @@ pub(crate) unsafe fn dispatch_lle_task(
                 pending_raw_dpc_task_batch = Some(pending);
             }
         }
+    } else if RAW_DPC_SESSION.with(|cell| cell.borrow().is_some()) {
+        let closed_streams = assemble_closed_dp_streams(coalesced_dp_runs)
+            .unwrap_or_else(|incomplete| panic!("{incomplete}"));
+        for stream in closed_streams {
+            if let Some(limit) = trace_limit {
+                for segment in &stream.segments {
+                    let traced = &segment.words[..segment.words.len().min(limit)];
+                    eprintln!(
+                        "[fn64-rsp-dpc] range [{:#010x}, {:#010x}) xbus={} words={traced:08x?}",
+                        segment.start,
+                        segment.end,
+                        stream.source == fn64_render::RawDpcSource::XbusDmem,
+                    );
+                }
+            }
+            let (start, end) = stream.final_segment_range();
+            let submission = if stream.segments.len() == 1 {
+                with_host(|host| {
+                    host.device_fabric
+                        .request_dpc_submission(stream.dpc_source(), start, end)
+                })
+            } else {
+                let request = [(stream.dpc_source(), start, end, stream.temporal_span())];
+                with_host(|host| {
+                    let mut reservation = host
+                        .device_fabric
+                        .reserve_dpc_submission_batch_with_temporal_spans(&request)?;
+                    host.device_fabric
+                        .activate_reserved_dpc_submission(&mut reservation)
+                })
+            }
+            .unwrap_or_else(|error| panic!("RSP DPC submission rejected: {error}"));
+            let Some(submission) = submission else {
+                continue;
+            };
+            let rdp_started = gfx_started.map(|_| std::time::Instant::now());
+            let (transaction, ack) = LiveDpcTransaction::new(submission);
+            let (full_sync, stream_observations) = dispatch_closed_dp_stream_via_session(
+                rdram,
+                stream,
+                transaction,
+                ack,
+                &deferred_dpc_history,
+            );
+            if let Some(started) = rdp_started {
+                raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
+            }
+            dpc_observations.extend(stream_observations);
+            if full_sync == fn64_render::DpFullSyncStatus::Reached {
+                dp_full_sync = fn64_render::DpFullSyncStatus::Reached;
+            }
+        }
     } else {
         for CoalescedDpRun {
             start,
             end,
             xbus,
             words,
-            read_epoch_boundaries,
+            read_epoch_boundaries: _,
         } in coalesced_dp_runs
         {
             if let Some(limit) = trace_limit {
@@ -415,54 +467,6 @@ pub(crate) unsafe fn dispatch_lle_task(
                 continue;
             };
             let rdp_started = gfx_started.map(|_| std::time::Instant::now());
-
-            // T4: the real RSP-driven producer (this loop, not a Dmem-arm
-            // surrogate). Same routing decision as `dispatch_dpc_submission`'s
-            // top-level guard, made BEFORE `LiveDpcTransaction::new` -- see
-            // that function's own comment for why (constructing then dropping
-            // a `LiveDpcTransaction` cancels a still-wanted fabric submission).
-            // `WgpuBackend`'s raw-DPC seam is a synchronous, non-GPU CPU-side
-            // coordinator with no async completion concept, so the "always
-            // defer the GPU-completion wait" rationale below (specific to
-            // RT64's real async GPU queue) does not apply here: routing
-            // through `with_ready_commit` (an immediate, synchronous publish)
-            // costs nothing extra this loop did not already pay by calling
-            // `dispatch_captured_raw_rdp` with `wait_for_completion: false`
-            // against a backend that has no deferred completion to defer.
-            let session_registered = RAW_DPC_SESSION.with(|cell| cell.borrow().is_some());
-            if session_registered {
-                let owned_submission = if xbus {
-                    fn64_render::OwnedRawDpcSubmission::from_xbus_payload(
-                        start,
-                        end,
-                        words.iter().flat_map(|word| word.to_be_bytes()).collect(),
-                    )
-                } else {
-                    fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words.clone())
-                }
-                .unwrap_or_else(|error| {
-                    panic!("RSP DPC submission does not admit a T4 capture: {error:?}")
-                });
-                let (transaction, ack) = LiveDpcTransaction::new(submission);
-                let (full_sync, observation) = try_dispatch_raw_dpc_via_session(
-                    rdram,
-                    SessionRawDpcSource {
-                        submission: owned_submission,
-                    },
-                    transaction,
-                    ack,
-                    Some((&deferred_dpc_history, &read_epoch_boundaries)),
-                )
-                .expect("session_registered was already checked true under the same borrow");
-                if let Some(started) = rdp_started {
-                    raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
-                }
-                dpc_observations.push(observation);
-                if full_sync == fn64_render::DpFullSyncStatus::Reached {
-                    dp_full_sync = fn64_render::DpFullSyncStatus::Reached;
-                }
-                continue;
-            }
 
             let (mut transaction, ack) = LiveDpcTransaction::new(submission);
             // Always defer the GPU-completion wait here. RT64's queue is a
