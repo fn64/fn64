@@ -55,7 +55,8 @@ pub(in crate::targets) use stages::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
 };
 pub(in crate::targets) use stages::{
-    require_blendable_mode_with_coverage, PreparedFragmentTerminal, TexrectFragmentStages,
+    require_blendable_mode_with_coverage, require_blendable_mode_with_options,
+    PreparedFragmentTerminal, TexrectFragmentStages,
     NOISE_DITHER_THRESHOLD,
 };
 

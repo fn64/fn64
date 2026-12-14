@@ -224,7 +224,7 @@ use crate::tmem::{
 use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, require_blendable_mode_with_coverage, TexrectBlendRegisters,
+    admitted_cycle_evaluation, TexrectBlendRegisters,
     TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
     TexrectTileBinding,
 };

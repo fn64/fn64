@@ -2075,17 +2075,6 @@ fn plan_texture_rectangle(
         // The executor reports ZeroExtent when it derives the color target key.
         return Ok(());
     }
-    if [
-        rectangle.ulx(),
-        rectangle.uly(),
-        rectangle.lrx(),
-        rectangle.lry(),
-    ]
-    .iter()
-    .any(|coordinate| coordinate & 0x3 != 0)
-    {
-        return Ok(());
-    }
     // The destination footprint is read off the SAME geometry the executor
     // will raster -- `texture_rectangle_vertices`, which is this crate's
     // ported RT64 `drawTexRect`/`drawRect` -- never re-derived here. A second

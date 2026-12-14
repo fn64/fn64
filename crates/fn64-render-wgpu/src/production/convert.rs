@@ -484,6 +484,13 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     // would then reject as `MergedWriteUndeclared` -- a correct but less
     // specific diagnosis than naming the real cause here.
     let span = span.ok_or(WgpuRawDpcExecutionError::TexrectDeclaredNoWrite { triangle_index })?;
+    // A zero-count span is a proven 0-pixel draw (fully scissored away or empty
+    // after clipping, recorded by `plan_texture_rectangle` and preserved by
+    // `production_adapter`); retire it cleanly as `PrimitiveClip::Empty`
+    // matching `fn64-render-reference` and `FillRectangle`.
+    if span.access_count == 0 {
+        return Ok(crate::PrimitiveClip::Empty);
+    }
 
     let draw_state = collector.plan.triangles[triangle_index]
         .draw

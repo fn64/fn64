@@ -1517,6 +1517,71 @@ fn plan_raw_dpc_admits_a_fractional_edge_fill_rectangle() {
     );
 }
 
+#[test]
+fn plan_raw_dpc_admits_a_fractional_edge_texture_rectangle() {
+    let (mut backend, session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+    let mut words = Vec::new();
+    // 1-cycle mode (cycle_type = 0).
+    words.extend([word(0x2f, 0), 0]);
+    words.extend(set_color_image_rgba16());
+    // SetScissor 0..16 x 0..8
+    words.extend([
+        word(0x2d, 0),
+        ((16u32 << 2) << 12) | (8u32 << 2),
+    ]);
+    // TextureRectangle (0x24) with fractional 10.2 coordinates:
+    // ulx = 2.25 (9), uly = 1.5 (6), lrx = 6.75 (27), lry = 4.25 (17).
+    words.extend([
+        word(0x24, (27u32 << 12) | 17u32),
+        (9u32 << 12) | 6u32,
+        0,
+        (1u32 << 26) | (1u32 << 10),
+    ]);
+
+    let planned = backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .expect("fractional 10.2 TextureRectangle must plan cleanly");
+    assert!(
+        planned.declared_color_write_bytes() > 0,
+        "fractional 10.2 TextureRectangle must declare nonzero framebuffer write bytes"
+    );
+}
+
+#[test]
+fn execute_raw_dpc_retires_scissored_away_empty_texture_rectangle() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+    let mut words = Vec::new();
+    // 1-cycle mode (cycle_type = 0).
+    words.extend([word(0x2f, 0), 0]);
+    words.extend(set_color_image_rgba16());
+    // SetScissor 0..4 x 0..4
+    words.extend([
+        word(0x2d, 0),
+        ((4u32 << 2) << 12) | (4u32 << 2),
+    ]);
+    // TextureRectangle completely outside scissor: ul=(8, 4), lr=(12, 8).
+    // Valid 0-pixel hardware draw (`PrimitiveClip::Empty`), even without SetTile.
+    words.extend([
+        word(0x24, ((12u32 << 2) << 12) | (8u32 << 2)),
+        ((8u32 << 2) << 12) | (4u32 << 2),
+        0,
+        (1u32 << 26) | (1u32 << 10),
+    ]);
+
+    let planned = plan_with_no_reads(&mut backend, &session, words);
+    let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+    let submission = bound.submission();
+    let _prepared = backend
+        .execute_raw_dpc(bound)
+        .expect("scissored-away TextureRectangle must retire cleanly as PrimitiveClip::Empty");
+    assert!(
+        backend.staged_guest_render_target_writes(submission).is_empty(),
+        "fully scissored-away TextureRectangle must produce zero writes"
+    );
+}
+
 /// **RETARGET.** This was
 /// `execute_raw_dpc_rejects_a_mixed_fill_and_triangle_packet`, which
 /// asserted `MixedFillAndTrianglePacket` for a packet carrying an
