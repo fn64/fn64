@@ -185,7 +185,7 @@ def run_local(data: dict, fast: bool) -> int:
             continue
         for command in lane["commands"]:
             if command["args"][0] == "hack" and shutil.which("cargo-hack") is None:
-                print(f"\n== SKIPPED (cargo-hack not installed; CI runs it): cargo {' '.join(command['args'])}", flush=True)
+                failed.append(f"{lane['name']}: cargo-hack is not installed (cargo install cargo-hack --locked): cargo {' '.join(command['args'])}")
                 continue
             for argv in plan_command(command, "local", False, "1/1"):
                 cmd = ["cargo", *argv]
