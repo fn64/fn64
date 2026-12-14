@@ -833,10 +833,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 Ok(())
             }
             PI_DRAM_ADDR_REG => {
-                // Public N64 PI hardware: PI_DRAM_ADDR stores a 24-bit RDRAM
-                // physical offset (bits 23:0, matching SP_DRAM_ADDR / SI_DRAM_ADDR
-                // / VI_ORIGIN; ISC ares / n64brew).
-                self.pi_dram_addr = RdramAddr::from_offset(value & 0x00ff_ffff);
+                // Public N64 PI hardware: PI_DRAM_ADDR stores a 24-bit,
+                // halfword-aligned RDRAM physical offset (bits 23:1, bit 0
+                // forced 0; ISC ares `ares/n64/pi/io.cpp` & n64brew).
+                self.pi_dram_addr = RdramAddr::from_offset(value & 0x00ff_fffe);
                 Ok(())
             }
             PI_CART_ADDR_REG => {

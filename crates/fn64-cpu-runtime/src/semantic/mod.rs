@@ -53,9 +53,11 @@
 //! disabled COP1 use becomes a typed Coprocessor Unusable fault. Their register
 //! accesses use the physical-FGR model: FR=0 singles address each physical low
 //! word, FR=0 doubles require an even register and join adjacent low words, and
-//! FR=1 exposes each full 64-bit FGR. Explicitly OUT are COP2,
-//! `SYSCALL`/`BREAK`, conditional traps, 64-bit instruction admission, typed
-//! integer-overflow exceptions, and the remaining privileged-CPU surface.
+//! FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
+//! (`ADDI`/`ADD`/`SUB`/`DADDI`/`DADD`/`DSUB`) raises a typed
+//! [`CpuException::IntegerOverflow`] without modifying the destination
+//! register. Explicitly OUT are COP2, `SYSCALL`/`BREAK`, conditional traps,
+//! 64-bit instruction admission, and the remaining privileged-CPU surface.
 //! Unsupported decoded instructions remain loud [`StepFault::Unsupported`]s.
 //! Canonical 32-bit instruction translation is supplied by the one-unit
 //! [`crate::fetch::run_mapped_bank`] wrapper, which fetches by physical identity

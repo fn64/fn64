@@ -1751,7 +1751,7 @@ use super::*;
 
     #[test]
     fn pi_dram_addr_masks_to_24_bit_physical_rdram_offset() {
-        for written in [0x8002_d500u32, 0xa002_d500, 0xff02_d500] {
+        for written in [0x8002_d500u32, 0xa002_d500, 0xff02_d500, 0x8002_d501] {
             let mut fabric = fabric();
             fabric.write_mmio(PI_DRAM_ADDR_REG, written).unwrap();
             assert_eq!(fabric.read_mmio(PI_DRAM_ADDR_REG).unwrap(), 0x0002_d500);
