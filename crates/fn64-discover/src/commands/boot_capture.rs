@@ -37,13 +37,28 @@ fn ensure_distinct_output_path(rom: &Path, output: &Path) -> Result<(), String> 
             rom.display()
         ));
     }
-    if let (Ok(rom_canon), Ok(out_canon)) = (std::fs::canonicalize(rom), std::fs::canonicalize(output)) {
+    if let (Ok(rom_canon), Ok(out_canon)) =
+        (std::fs::canonicalize(rom), std::fs::canonicalize(output))
+    {
         if rom_canon == out_canon {
             return Err(format!(
                 "--output {} resolves to --rom {}",
                 output.display(),
                 rom.display()
             ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(rom_meta), Ok(out_meta)) = (std::fs::metadata(rom), std::fs::metadata(output)) {
+            if rom_meta.dev() == out_meta.dev() && rom_meta.ino() == out_meta.ino() {
+                return Err(format!(
+                    "--output {} refers to the same file as --rom {}",
+                    output.display(),
+                    rom.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -344,6 +359,21 @@ mod tests {
         .unwrap_err();
         assert!(alias_err.contains("must not alias") || alias_err.contains("resolves to"));
         assert_eq!(std::fs::read(&rom_path).unwrap(), raw_rom);
+
+        #[cfg(unix)]
+        {
+            let hardlink_path = dir.join("synthetic-hardlink.z64");
+            std::fs::hard_link(&rom_path, &hardlink_path).unwrap();
+            let hardlink_err = run_impl(vec![
+                OsString::from("--rom"),
+                rom_path.as_os_str().to_os_string(),
+                OsString::from("--output"),
+                hardlink_path.as_os_str().to_os_string(),
+            ])
+            .unwrap_err();
+            assert!(hardlink_err.contains("same file"));
+            assert_eq!(std::fs::read(&rom_path).unwrap(), raw_rom);
+        }
         assert!(
             !summary.contains(&dir.to_string_lossy().as_ref()),
             "CLI summary must stay path-free"

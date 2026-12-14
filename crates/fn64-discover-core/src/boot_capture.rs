@@ -790,6 +790,7 @@ struct CaptureThreadState {
     boot_phys_end: u32,
     written_non_boot: WordBitmap,
     executed_non_boot: WordBitmap,
+    written_low_mem_words: [bool; (LOW_MEM_EXCEPTION_PAGE_END / 4) as usize],
     unit_written_words: Vec<u32>,
     overwrite_fault: Option<u32>,
     pi_dram_addr: u32,
@@ -829,9 +830,11 @@ impl CaptureThreadState {
         let last_word = (last_byte >> 2) as usize;
         for word_idx in first_word..=last_word {
             let phys = (word_idx as u32) * 4;
-            if phys < LOW_MEM_EXCEPTION_PAGE_END
-                || (phys >= self.boot_phys_start && phys < self.boot_phys_end)
-            {
+            if phys < LOW_MEM_EXCEPTION_PAGE_END {
+                self.written_low_mem_words[word_idx] = true;
+                continue;
+            }
+            if phys >= self.boot_phys_start && phys < self.boot_phys_end {
                 continue;
             }
             if self.executed_non_boot.get(word_idx) && self.overwrite_fault.is_none() {
@@ -1274,6 +1277,7 @@ fn execute_boot_capture_run_isolated(
         boot_phys_end,
         written_non_boot: WordBitmap::new(),
         executed_non_boot: WordBitmap::new(),
+        written_low_mem_words: [false; (LOW_MEM_EXCEPTION_PAGE_END / 4) as usize],
         unit_written_words: Vec::new(),
         overwrite_fault: None,
         pi_dram_addr: 0,
@@ -1315,6 +1319,18 @@ fn execute_boot_capture_run_isolated(
     const STATUS_ERL: u32 = 1 << 2;
     const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
 
+    let vector_installed = |vec_pc: u32| -> bool {
+        if !(0x8000_0000..0x8000_0400).contains(&vec_pc) || !vec_pc.is_multiple_of(4) {
+            return false;
+        }
+        let word_idx = ((vec_pc - 0x8000_0000) >> 2) as usize;
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|state| state.written_low_mem_words[word_idx])
+        })
+    };
+
     let advance_deterministic_clocks =
         |ctx: &mut RecompContext,
          retired: &mut u32,
@@ -1323,21 +1339,23 @@ fn execute_boot_capture_run_isolated(
          count_written: bool| {
             let prev_retired = *retired;
             *retired = prev_retired.saturating_add(step_instructions);
+            // Match `fn64-abi/src/recompiled/runners.rs` (`set_cp0_count` then
+            // `InstructionCheckpoint` advance): commit an MTC0 Count write
+            // (resetting half-rate phase to 0) BEFORE charging the unit's
+            // retired instructions.
             if count_written {
                 *phase = 0;
-                ctx.synchronize_cop0_timing(ctx.cop0_count, 0, ctx.cop0_compare);
-            } else {
-                let prev_count = ctx.cop0_count;
-                let total = u32::from(*phase).saturating_add(step_instructions);
-                let count_delta = total / 2;
-                *phase = (total & 1) as u8;
-                let next_count = prev_count.wrapping_add(count_delta);
-                ctx.synchronize_cop0_timing(next_count, *phase, ctx.cop0_compare);
-                if count_delta > 0
-                    && ctx.cop0_compare.wrapping_sub(prev_count.wrapping_add(1)) < count_delta
-                {
-                    ctx.cop0_cause |= CAUSE_IP7;
-                }
+            }
+            let prev_count = ctx.cop0_count;
+            let total = u32::from(*phase).saturating_add(step_instructions);
+            let count_delta = total / 2;
+            *phase = (total & 1) as u8;
+            let next_count = prev_count.wrapping_add(count_delta);
+            ctx.synchronize_cop0_timing(next_count, *phase, ctx.cop0_compare);
+            if count_delta > 0
+                && ctx.cop0_compare.wrapping_sub(prev_count.wrapping_add(1)) < count_delta
+            {
+                ctx.cop0_cause |= CAUSE_IP7;
             }
             let vi_line = ((*retired / 64) % 525) & !1;
             let vi_field_crossed = (prev_retired / INSTRUCTIONS_PER_VI_FIELD)
@@ -1368,7 +1386,7 @@ fn execute_boot_capture_run_isolated(
         let pending_masked_ip = ctx.cop0_cause & ctx.cop0_status & 0x0000_ff00;
         if pending_masked_ip != 0
             && (ctx.cop0_status & (STATUS_IE | STATUS_EXL | STATUS_ERL)) == STATUS_IE
-            && mem.load_w(0xffff_ffff_8000_0180) != 0
+            && vector_installed(0x8000_0180)
         {
             ctx.cop0_epc = pc;
             ctx.cop0_cause &= !((1u32 << 31) | (0x1fu32 << 2));
@@ -1383,6 +1401,7 @@ fn execute_boot_capture_run_isolated(
             }
         });
 
+        let pre_exec_translation = TranslationSnapshot::capture(&ctx);
         let remaining = instruction_budget - retired_instructions;
         let step_budget = InstructionBudget::new(remaining.min(2)).expect("nonzero step budget");
         let fast_run = {
@@ -1403,9 +1422,7 @@ fn execute_boot_capture_run_isolated(
                     let mut probe_ctx = ctx.clone();
                     if let Some(vector) = fault.enter_exception(&mut probe_ctx) {
                         let vec_pc = vector.get();
-                        if (0x8000_0000..0x8000_0400).contains(&vec_pc)
-                            && mem.load_w(0xffff_ffff_0000_0000 | u64::from(vec_pc)) != 0
-                        {
+                        if vector_installed(vec_pc) {
                             ctx = probe_ctx;
                             let step = attempted_instructions.max(1).min(remaining);
                             advance_deterministic_clocks(
@@ -1452,7 +1469,6 @@ fn execute_boot_capture_run_isolated(
         // Reconcile every executed non-boot instruction word against:
         // 1. Writes committed during this very unit (catches first-entry self-overwrites).
         // 2. Prior writes to non-boot RDRAM (rejects executing untouched zero RDRAM).
-        let translation = TranslationSnapshot::capture(&ctx);
         for (slot_idx, fetched_word) in fetched.iter().enumerate() {
             let word_pc = pc.wrapping_add((slot_idx as u32) * 4);
             let word_pa = fetched_word.physical_address;
@@ -1483,7 +1499,7 @@ fn execute_boot_capture_run_isolated(
                     physical_address: word_pa,
                 });
             }
-            record_executed_word(word_pc, word_pa, &translation, &mut executed_by_pa)?;
+            record_executed_word(word_pc, word_pa, &pre_exec_translation, &mut executed_by_pa)?;
         }
 
         if !in_boot {
@@ -1602,9 +1618,7 @@ fn execute_boot_capture_run_isolated(
                 let mut probe_ctx = ctx.clone();
                 if let Some(vector) = fault.enter_exception(&mut probe_ctx) {
                     let vec_pc = vector.get();
-                    if (0x8000_0000..0x8000_0400).contains(&vec_pc)
-                        && mem.load_w(0xffff_ffff_0000_0000 | u64::from(vec_pc)) != 0
-                    {
+                    if vector_installed(vec_pc) {
                         ctx = probe_ctx;
                         last_was_call = false;
                         pc = vec_pc;
@@ -2612,15 +2626,23 @@ mod tests {
         put_u32(&mut raw, rom_off + 4, 0x03e0_0008); // jr $ra
         put_u32(&mut raw, rom_off + 8, 0x0000_0000);
 
-        // TLB refill handler at 0x8000_0000: installs VA 0x0010_0000 -> PA 0x0020_0000 and `eret`.
+        // TLB refill handler at 0x8000_0000 starting with a legal MIPS `NOP`
+        // (proving vector installation is tracked by writes, not non-zero opcode),
+        // installing VA 0x0010_0000 -> PA 0x0020_0000 (ASID 0, G=0) and `eret`.
         let refill_handler = [
+            0x0000_0000u32, // nop (legal first instruction!)
             0x4080_2800u32, // mtc0 $zero, PageMask
-            0x341a_8017u32, // ori $k0, $zero, 0x8017 (PA 0x20_0000, V=1, D=1, G=1)
+            0x341a_8016u32, // ori $k0, $zero, 0x8016 (PA 0x20_0000, V=1, D=1, G=0)
             0x409a_1000u32, // mtc0 $k0, EntryLo0
             0x4080_1800u32, // mtc0 $zero, EntryLo1
             0x4200_0006u32, // tlbwr
             ERET,
         ];
+        // Make payload at 0x0010_0000 change EntryHi.ASID to 1 in `jr $ra`'s
+        // delay slot — proving pre-execution translation state is preserved!
+        put_u32(&mut raw, rom_off, 0x240a_0001); // addiu $t2, $zero, 1
+        put_u32(&mut raw, rom_off + 4, 0x03e0_0008); // jr $ra
+        put_u32(&mut raw, rom_off + 8, 0x408a_5000); // mtc0 $t2, EntryHi ($10) (delay slot: ASID=1!)
         let mut boot = Vec::<u32>::new();
         // Copy refill handler to 0x8000_0000
         boot.push(0x3c08_8000);
@@ -2693,10 +2715,26 @@ mod tests {
             0x3529_0008,
             0xad09_0000,
             0xad00_0004,
-            // Compare = 0, Count = 0xFFFF_FFFE, Status = CU0|CU1|FR|IM7|IE (0x3400_8001)
+            // Compare = 0, Count = 0xFFFF_FFFE, Status = CU0|CU1|FR|IM7|IE (0x3400_8001).
+            // Per `fn64-abi/src/recompiled/runners.rs`, `mtc0 Count` commits phase=0
+            // BEFORE charging its own 1 instruction (`phase -> 1`); one subsequent
+            // instruction (`mfc0 $s0, Count`) retires with total=2 -> Count advances
+            // to 0xFFFF_FFFF, and one more `mfc0` after 1 NOP sees 0xFFFF_FFFF
+            // (verifying exact half-rate Count-write phase alignment!).
             0x4080_5800, // mtc0 $zero, Compare ($11) = 0
             0x2408_fffe, // addiu $t0, $zero, -2 (0xFFFF_FFFE)
-            0x4088_4800, // mtc0 $t0, Count ($9)
+            0x4088_4800, // mtc0 $t0, Count ($9) -> committed then +1 instr (phase=1, Count=0xFFFF_FFFE)
+            0x4010_4800, // mfc0 $s0, Count ($9) -> reads 0xFFFF_FFFE, retires +1 instr (phase=0, Count=0xFFFF_FFFF)
+            0x4011_4800, // mfc0 $s1, Count ($9) -> reads 0xFFFF_FFFF!
+            // Verify $s0 == 0xFFFF_FFFE and $s1 == 0xFFFF_FFFF; trap via unsupported MMIO if phase diverged!
+            0x1608_0005, // bne $s0, $t0, +5 (mismatch -> fault at i+6)
+            0x2409_ffff, // addiu $t1, $zero, -1 (0xFFFF_FFFF) (delay)
+            0x1629_0003, // bne $s1, $t1, +3 (mismatch -> fault at i+6)
+            0x0000_0000, // nop
+            0x1000_0003, // beq $zero, $zero, +3 (phase matched -> i+8)
+            0x0000_0000, // nop
+            0x3c08_a460, // lui $t0, 0xa460 (fault path at i+6)
+            0xad00_0008, // sw $zero, PI_RD_LEN($t0) -> loud fault on phase mismatch!
             0x3c08_3400,
             0x3508_8001, // Status: IE | IM7
             0x4088_6000, // mtc0 $t0, Status ($12)
