@@ -208,6 +208,14 @@
             "fn64-runtime",
             "-p",
             "fn64-abi"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 331
+            }
           ]
         },
         {
@@ -218,6 +226,14 @@
             "fn64-abi",
             "--features",
             "recomp-rs"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 331
+            }
           ]
         },
         {
@@ -228,6 +244,14 @@
             "fn64-abi",
             "--features",
             "dynamic-mapped-runtime"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 331
+            }
           ]
         }
       ],
