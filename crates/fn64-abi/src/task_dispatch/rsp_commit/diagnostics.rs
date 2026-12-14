@@ -476,29 +476,49 @@ impl std::fmt::Display for IncompleteCoalescedRun {
                 next_xbus,
                 next_alone,
                 bridged,
-            } => write!(
-                f,
-                "the next run opens at a fresh START {next_start:#010x} (xbus={next_xbus}); \
-                 decoded alone it is {next_alone:?}, bridged after this tail it is {bridged:?}. \
-                 A single-range raw-DPC capture cannot carry a command split across START"
-            ),
+            } => {
+                if next_xbus != self.xbus && next_start == self.end {
+                    write!(
+                        f,
+                        "the next run switches DPC source (xbus={next_xbus}) at contiguous \
+                         {next_start:#010x}; decoded alone it is {next_alone:?}, bridged after \
+                         this tail it is {bridged:?}. A single-source raw-DPC capture cannot \
+                         carry a command split across a source switch"
+                    )
+                } else if next_xbus != self.xbus {
+                    write!(
+                        f,
+                        "the next run switches DPC source (xbus={next_xbus}) at a fresh START \
+                         {next_start:#010x}; decoded alone it is {next_alone:?}, bridged after \
+                         this tail it is {bridged:?}. A single-range raw-DPC capture cannot \
+                         carry a command split across START and source switch"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the next run opens at a fresh START {next_start:#010x} (xbus={next_xbus}); \
+                         decoded alone it is {next_alone:?}, bridged after this tail it is {bridged:?}. \
+                         A single-range raw-DPC capture cannot carry a command split across START"
+                    )
+                }
+            }
         }
     }
 }
 
-/// Scan run `index` once: its structural workload when whole, its typed
-/// incomplete-tail geometry when not. A malformed opcode still panics, exactly
-/// as the structural scan always has.
+/// Scan run `index` once: `None` if `index` is out of bounds, `Some(Ok(workload))`
+/// when whole, `Some(Err(incomplete))` when ending inside a command. A malformed
+/// opcode still panics, exactly as the structural scan always has.
 pub(crate) fn scan_coalesced_run(
     runs: &[CoalescedDpRun],
     index: usize,
-) -> Result<fn64_render::RawRdpStructuralWorkload, IncompleteCoalescedRun> {
-    let run = &runs[index];
+) -> Option<Result<fn64_render::RawRdpStructuralWorkload, IncompleteCoalescedRun>> {
+    let run = runs.get(index)?;
     let (command_start, bytes_required, bytes_available) =
         match fn64_render::inspect_raw_rdp_structural_workload(&run.words)
             .unwrap_or_else(|error| panic!("task-batch structural scan: {error}"))
         {
-            fn64_render::RawRdpScan::Complete(workload) => return Ok(workload),
+            fn64_render::RawRdpScan::Complete(workload) => return Some(Ok(workload)),
             fn64_render::RawRdpScan::Incomplete {
                 command_start,
                 bytes_required,
@@ -516,7 +536,7 @@ pub(crate) fn scan_coalesced_run(
             bridged: RunDecode::of(&[tail, next.words.as_slice()].concat()),
         },
     );
-    Err(IncompleteCoalescedRun {
+    Some(Err(IncompleteCoalescedRun {
         run_index: index,
         run_count: runs.len(),
         start: run.start,
@@ -530,7 +550,7 @@ pub(crate) fn scan_coalesced_run(
         bytes_required,
         bytes_available,
         continuation,
-    })
+    }))
 }
 
 /// The closed-stream contract every task-batch member must meet.
@@ -538,5 +558,12 @@ pub(crate) fn require_complete_coalesced_run(
     runs: &[CoalescedDpRun],
     index: usize,
 ) -> fn64_render::RawRdpStructuralWorkload {
-    scan_coalesced_run(runs, index).unwrap_or_else(|incomplete| panic!("{incomplete}"))
+    scan_coalesced_run(runs, index)
+        .unwrap_or_else(|| {
+            panic!(
+                "coalesced DPC run index {index} out of bounds for batch of {} runs",
+                runs.len()
+            )
+        })
+        .unwrap_or_else(|incomplete| panic!("{incomplete}"))
 }

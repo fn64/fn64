@@ -2362,7 +2362,9 @@ fn an_rdp_command_split_across_an_xbus_ring_wrap_is_classified_and_traps() {
     let bridged = [runs[0].words.as_slice(), &runs[1].words[..2]].concat();
     assert_eq!(bridged, TEXRECT, "tail ++ head is exactly the written command");
 
-    let incomplete = scan_coalesced_run(&runs, 0).expect_err("the ring tail is half a command");
+    let incomplete = scan_coalesced_run(&runs, 0)
+        .expect("run 0 exists")
+        .expect_err("the ring tail is half a command");
     assert_eq!(
         incomplete,
         IncompleteCoalescedRun {
@@ -2378,14 +2380,17 @@ fn an_rdp_command_split_across_an_xbus_ring_wrap_is_classified_and_traps() {
             continuation: IncompleteRunContinuation::FreshStart {
                 next_start: 0x0ba8,
                 next_xbus: true,
-                // The head words happen to decode as two No Operations,
-                // which is why a per-run scan alone cannot detect a split.
+                // The head words happen to decode as a No Operation followed
+                // by Sync Pipe, which is why a per-run scan alone cannot
+                // detect a split.
                 next_alone: RunDecode::Whole,
                 bridged: RunDecode::Whole,
             },
         }
     );
-    let whole = scan_coalesced_run(&runs, 1).expect("the post-wrap run decodes from its START");
+    let whole = scan_coalesced_run(&runs, 1)
+        .expect("run 1 exists")
+        .expect("the post-wrap run decodes from its START");
     assert_eq!(whole.command_count(), 2);
 
     let message = incomplete_run_panic_message(&runs, 0);
@@ -2410,7 +2415,9 @@ fn an_rdp_command_split_across_an_rdram_start_rewrite_is_classified_and_traps() 
         ),
     ]);
     assert_eq!(runs.len(), 2);
-    let incomplete = scan_coalesced_run(&runs, 0).expect_err("the FIFO tail is half a command");
+    let incomplete = scan_coalesced_run(&runs, 0)
+        .expect("run 0 exists")
+        .expect_err("the FIFO tail is half a command");
     assert_eq!(incomplete.command_start, 0x1ff8);
     assert_eq!((incomplete.bytes_available, incomplete.bytes_required), (8, 16));
     assert_eq!(
@@ -2438,7 +2445,9 @@ fn a_task_final_truncated_command_still_traps() {
             [SYNC_PIPE.as_slice(), &TEXRECT[..2]].concat(),
         ),
     ]);
-    let incomplete = scan_coalesced_run(&runs, 0).expect_err("truncated tail");
+    let incomplete = scan_coalesced_run(&runs, 0)
+        .expect("run 0 exists")
+        .expect_err("truncated tail");
     assert_eq!(incomplete.continuation, IncompleteRunContinuation::TaskFinal);
     assert_eq!(incomplete.command_start, 0x108);
     let message = incomplete_run_panic_message(&runs, 0);
@@ -2463,7 +2472,9 @@ fn an_undecodable_continuation_is_reported_malformed_and_traps() {
             vec![0x1000_0000, 0, 0x1000_0000, 0],
         ),
     ]);
-    let incomplete = scan_coalesced_run(&runs, 0).expect_err("truncated tail");
+    let incomplete = scan_coalesced_run(&runs, 0)
+        .expect("run 0 exists")
+        .expect_err("truncated tail");
     assert_eq!(
         incomplete.continuation,
         IncompleteRunContinuation::FreshStart {
@@ -2489,4 +2500,57 @@ fn whole_coalesced_runs_pass_the_closed_stream_contract() {
     let workload = require_complete_coalesced_run(&runs, 0);
     assert_eq!(workload.command_count(), 2);
     assert_eq!(workload.wire_bytes(), 24);
+    // Out-of-bounds / empty slices return None rather than panicking.
+    assert!(scan_coalesced_run(&[], 0).is_none());
+    assert!(scan_coalesced_run(&runs, 1).is_none());
+}
+
+/// Contiguous DPC source switch (RDRAM -> XBUS without rewriting START) and
+/// divergent standalone vs. bridged classification (next alone is
+/// EndsInsideCommand, while bridged with the prior tail is Whole).
+#[test]
+fn contiguous_source_switch_and_divergent_bridged_decode_are_classified_accurately() {
+    // Second half of a 16-byte TEXRECT whose first word happens to start with
+    // opcode 0x24 (16-byte TextureRectangle) so decoded standalone it is
+    // EndsInsideCommand (8 of 16 bytes), while bridged after TEXRECT[..2] it
+    // completes the 16-byte command cleanly (Whole).
+    let tail_continuation = [0x2400_0000u32, 0x0000_0000];
+    let xbus_bytes: Vec<u8> = tail_continuation
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+    let runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x0100,
+            0x0108,
+            TEXRECT[..2].to_vec(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_xbus_bytes(0x0108, 0x0110, xbus_bytes),
+    ]);
+    assert_eq!(runs.len(), 2);
+    let incomplete = scan_coalesced_run(&runs, 0)
+        .expect("run 0 exists")
+        .expect_err("truncated tail");
+    assert_eq!(
+        incomplete.continuation,
+        IncompleteRunContinuation::FreshStart {
+            next_start: 0x0108,
+            next_xbus: true,
+            next_alone: RunDecode::EndsInsideCommand,
+            bridged: RunDecode::Whole,
+        }
+    );
+    let message = incomplete_run_panic_message(&runs, 0);
+    assert!(
+        message.contains("switches DPC source (xbus=true) at contiguous 0x00000108"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("fresh START"),
+        "contiguous source switch must not claim a fresh START: {message}"
+    );
+    assert!(
+        message.contains("decoded alone it is EndsInsideCommand, bridged after this tail it is Whole"),
+        "{message}"
+    );
 }
