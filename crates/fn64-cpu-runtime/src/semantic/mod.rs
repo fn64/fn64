@@ -626,6 +626,214 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
     }
 }
 
+/// Execute one pre-decoded dynamic basic block (straight-line instructions plus
+/// an optional terminating branch+delay-slot pair) directly from flat slab
+/// storage, with zero heap allocation and full SMC/budget/fault parity with
+/// single-unit stepping.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_predecoded_basic_block_with_memory_port(
+    bank: BankId,
+    entry: GuestPc,
+    instrs: &[crate::dynamic_store::DecodedDynamicInstr],
+    terminator: crate::dynamic_store::BlockTerminatorKind,
+    budget: InstructionBudget,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    port: &mut MemoryPort<'_>,
+) -> Result<BlockRun, UnsupportedOp> {
+    if !entry.is_instruction_aligned() {
+        return Ok(BlockRun::new(
+            BlockExit::Fault(CpuFault {
+                at: ExecutionKey::new(bank, entry),
+                kind: CpuFaultKind::UnalignedPc,
+            }),
+            0,
+        ));
+    }
+    struct DynamicBlockInstructionSource;
+    impl InstructionSource for DynamicBlockInstructionSource {
+        fn resolve(&self, key: ExecutionKey) -> Result<u32, CpuFault> {
+            Err(CpuFault {
+                at: key,
+                kind: CpuFaultKind::UnmappedPc {
+                    bank_start: key.pc.get(),
+                    bank_end: key.pc.get(),
+                },
+            })
+        }
+    }
+    let instructions = DynamicBlockInstructionSource;
+    let interp = Interp {
+        instructions: &instructions,
+        bank,
+    };
+    let straight_count = match terminator {
+        crate::dynamic_store::BlockTerminatorKind::StraightOnly => instrs.len(),
+        crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot => {
+            assert!(
+                instrs.len() >= 2,
+                "BranchWithDelaySlot dynamic block must contain at least 2 instructions"
+            );
+            instrs.len() - 2
+        }
+    };
+
+    let mut pc = entry.get();
+    let mut retired: u32 = 0;
+
+    for i in 0..straight_count {
+        if retired >= budget.get() {
+            return Ok(BlockRun::new(
+                BlockExit::Checkpoint(interp.key(pc)),
+                retired,
+            ));
+        }
+        let item = instrs[i];
+        let write_epoch_before = crate::runtime::guest_write_epoch();
+        match interp.straight(
+            FaultSite {
+                pc,
+                epc: pc,
+                branch_delay: false,
+            },
+            item.word,
+            item.instr,
+            ctx,
+            mem,
+            port,
+            retired,
+        ) {
+            Ok(Step::Fallthrough {
+                next,
+                retired: step_retired,
+            }) => {
+                retired = retired.saturating_add(step_retired);
+                pc = next;
+                if crate::runtime::take_executable_write_boundary() {
+                    return Ok(BlockRun::new(
+                        BlockExit::ExecutableWrite {
+                            source_bank: bank,
+                            resume: interp.key(pc),
+                        },
+                        retired,
+                    ));
+                }
+                // SMC guard: if this straight instruction wrote guest memory,
+                // revalidate the ENTIRE remaining suffix of this block (including
+                // PC+8 and any trailing delay slot) against live RDRAM before
+                // continuing.
+                if crate::runtime::guest_write_epoch() != write_epoch_before
+                    && i + 1 < instrs.len()
+                {
+                    let suffix_intact = instrs[i + 1..]
+                        .iter()
+                        .all(|rem| mem.try_load_physical_w(rem.pa.get()) == Some(rem.word));
+                    if !suffix_intact {
+                        return Ok(BlockRun::new(
+                            BlockExit::ResolveTransfer {
+                                source_bank: bank,
+                                target_pc: GuestPc::new(pc),
+                            },
+                            retired,
+                        ));
+                    }
+                }
+            }
+            Ok(Step::Exit {
+                exit,
+                retired: step_retired,
+            }) => {
+                return Ok(BlockRun::new(
+                    crate::execution::finalize_executable_write_exit(bank, exit),
+                    retired.saturating_add(step_retired),
+                ));
+            }
+            Err(StepFault::Cpu { fault, attempted }) => {
+                report_memory_fault(ctx, fault, item.instr, None);
+                return Ok(BlockRun::new(
+                    BlockExit::Fault(fault),
+                    retired.saturating_add(attempted),
+                ));
+            }
+            Err(StepFault::Unsupported(op)) => {
+                return if retired > 0 {
+                    Ok(BlockRun::new(
+                        BlockExit::Fault(op.into_cpu_fault()),
+                        retired,
+                    ))
+                } else {
+                    Err(op)
+                };
+            }
+        }
+    }
+
+    if terminator == crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot {
+        if !budget.can_fit(retired, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
+            return Ok(BlockRun::new(
+                BlockExit::Checkpoint(interp.key(pc)),
+                retired,
+            ));
+        }
+        let branch = instrs[straight_count];
+        let delay = instrs[straight_count + 1];
+        let delay_pc = pc.wrapping_add(4);
+        let attempt_runtime_fetch = retired.saturating_add(2) < budget.get();
+        return match interp.control_transfer(
+            pc,
+            branch.instr,
+            delay_pc,
+            delay.word,
+            delay.instr,
+            attempt_runtime_fetch,
+            ctx,
+            mem,
+            port,
+            retired,
+        ) {
+            Ok(Step::Exit {
+                exit,
+                retired: step_retired,
+            }) => Ok(BlockRun::new(
+                crate::execution::finalize_executable_write_exit(bank, exit),
+                retired.saturating_add(step_retired),
+            )),
+            Ok(Step::Fallthrough { .. }) => {
+                unreachable!("a control transfer never falls through")
+            }
+            Err(StepFault::Cpu { fault, attempted }) => {
+                report_memory_fault(ctx, fault, delay.instr, Some(pc));
+                Ok(BlockRun::new(
+                    crate::execution::finalize_executable_write_exit(
+                        bank,
+                        BlockExit::Fault(fault),
+                    ),
+                    retired.saturating_add(attempted),
+                ))
+            }
+            Err(StepFault::Unsupported(op)) => {
+                if retired > 0 {
+                    Ok(BlockRun::new(
+                        BlockExit::Fault(op.into_cpu_fault()),
+                        retired,
+                    ))
+                } else {
+                    Err(op)
+                }
+            }
+        };
+    }
+
+    Ok(BlockRun::new(
+        BlockExit::ResolveTransfer {
+            source_bank: bank,
+            target_pc: GuestPc::new(pc),
+        },
+        retired,
+    ))
+}
+
 /// The interpreter bound to one immutable instruction source.
 struct Interp<'a> {
     instructions: &'a dyn InstructionSource,

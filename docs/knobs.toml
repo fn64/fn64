@@ -147,7 +147,7 @@ note = "Enables the coroutine-executor split instrumentation/Cell used by task_d
 
 [FN64_FAST_MUTATION_JOURNAL]
 class = "diagnostic"
-note = "Enables the fast mutation-journal instrumentation path."
+note = "Controls the fast write-attribution mutation-journal path (on by default in play mode; set to 0/false/off/empty to force continuous snapshot checks)."
 
 [FN64_FRAME_CENSUS]
 class = "diagnostic"
@@ -195,7 +195,7 @@ note = "Census of live-program mirror reconciliation events."
 
 [FN64_MPROTECT_BARRIER]
 class = "diagnostic"
-note = "Arms the mprotect write-barrier mechanism (off by default); an internal mechanism toggle, not a player setting."
+note = "Controls the mprotect write-barrier mechanism (on by default in play mode; set to 0/false/off/empty to force full memcmp scan)."
 
 [FN64_MPROTECT_BARRIER_STATS]
 class = "diagnostic"

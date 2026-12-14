@@ -14,12 +14,14 @@ use std::collections::HashMap;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use std::num::NonZeroUsize;
 
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-use sha2::{Digest, Sha256};
-
 use crate::decode;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::decoder::Instruction;
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::dynamic_store::{
+    AdmissionDisposition, BlockKey64, BlockTerminatorKind, DecodedDynamicInstr, DynamicUnitStore,
+    GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore, UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+};
 use crate::execution::{
     BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
     GeneratedBankRunner, GuestPc, InstructionBudget, InstructionWordIdentity,
@@ -28,7 +30,9 @@ use crate::execution::{
 #[cfg(feature = "dev-interpreter")]
 use crate::interp::run_instruction_unit_with_memory_port;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-use crate::interp::run_predecoded_instruction_unit_with_memory_port;
+use crate::semantic::run_predecoded_basic_block_with_memory_port;
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::semantic::run_predecoded_instruction_unit_with_memory_port;
 #[cfg(feature = "dev-interpreter")]
 use crate::interp::UnsupportedOp;
 use crate::runtime::{DataAccessError, Rdram, RecompContext, TlbFaultKind};
@@ -298,15 +302,12 @@ pub struct FetchedInstruction {
     pub word: u32,
 }
 
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-const DYNAMIC_MAPPED_UNIT_IDENTITY_DOMAIN_V1: &[u8] = b"fn64.dynamic-mapped-unit.identity.v1\0";
-
 /// Full identity of one execution-local unit snapshotted from live RDRAM.
 /// The digest, rather than its [`BankId`] projection, remains collision
 /// authority.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DynamicMappedUnitIdentityV1([u8; 32]);
+pub struct DynamicMappedUnitIdentityV1(pub(crate) [u8; 32]);
 
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 impl DynamicMappedUnitIdentityV1 {
@@ -356,6 +357,29 @@ impl DynamicMappedFastRunV1 {
             newly_admitted: self.newly_admitted,
             run: self.run,
         }
+    }
+}
+
+/// Zero-allocation fast-path result of executing one decoded dynamic basic
+/// block stored in [`SlabDynamicUnitStore`].
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicMappedBlockRunV1 {
+    pub unit_index: Option<UnitIndex>,
+    pub block_key: BlockKey64,
+    pub entry: ExecutionKey,
+    pub identity: DynamicMappedUnitIdentityV1,
+    pub instructions: [InstructionWordIdentity; MAX_DYNAMIC_BLOCK_INSTRUCTIONS],
+    pub instruction_len: u8,
+    pub disposition: AdmissionDisposition,
+    pub run: BlockRun,
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl DynamicMappedBlockRunV1 {
+    #[inline]
+    pub fn instruction_slice(&self) -> &[InstructionWordIdentity] {
+        &self.instructions[..usize::from(self.instruction_len)]
     }
 }
 
@@ -427,6 +451,7 @@ pub struct DynamicMappedUnitCatalogV1 {
     units: Vec<AdmittedDynamicUnit>,
     l1_by_pa0: Box<[u32; DYNAMIC_UNIT_L1_SLOTS]>,
     l2_by_key: HashMap<RawDynamicUnitKey, u32>,
+    block_store: SlabDynamicUnitStore,
     capacity: NonZeroUsize,
 }
 
@@ -476,6 +501,7 @@ impl DynamicMappedUnitCatalogV1 {
                 .try_into()
                 .expect("dynamic unit L1 slot table length"),
             l2_by_key: HashMap::new(),
+            block_store: SlabDynamicUnitStore::new(capacity),
             capacity,
         })
     }
@@ -672,6 +698,383 @@ impl DynamicMappedUnitCatalogV1 {
             newly_admitted,
             run,
         })
+    }
+
+    /// Snapshot (or reuse from flat slab [`SlabDynamicUnitStore`]) and execute
+    /// one decoded basic block (up to [`MAX_DYNAMIC_BLOCK_INSTRUCTIONS`]
+    /// straight-line instructions plus an optional branch+delay-slot pair) with
+    /// zero heap allocation and full live-word SMC verification.
+    pub fn activate_and_run_basic_block_fast(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        stop_before_pc: impl FnMut(GuestVAddr) -> bool,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedBlockRunV1, DynamicMappedErrorV1> {
+        let mut no_mmio = NoMmio;
+        let mut port = MemoryPort::mmio_only(&mut no_mmio);
+        self.activate_and_run_basic_block_fast_with_memory_port(
+            attempted_entry,
+            budget,
+            ctx,
+            mem,
+            &mut port,
+            stop_before_pc,
+            reserved_by_static_program,
+        )
+    }
+
+    /// Basic-block fast path with an explicit [`MemoryPort`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_and_run_basic_block_fast_with_memory_port(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        port: &mut MemoryPort<'_>,
+        mut stop_before_pc: impl FnMut(GuestVAddr) -> bool,
+        mut reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedBlockRunV1, DynamicMappedErrorV1> {
+        let entry_va = GuestVAddr::from_guest_pc(attempted_entry.pc);
+        let primary = snapshot_live_instruction(
+            ctx,
+            mem,
+            attempted_entry.bank,
+            InstructionFetchSite::primary(attempted_entry.pc),
+        )?;
+        let pa0 = PhysicalWordAddr::try_new(primary.physical_address)
+            .expect("translated primary instruction PA is word-aligned");
+
+        // Fast L1 probe: verify same-page geometry, `stop_before_pc` boundaries,
+        // live physical words, and (for cross-page delay slots at page offset
+        // 0xffc) live TLB translation before reusing flat-slab decoded instructions.
+        let mut l1_hit: Option<(UnitIndex, AdmissionDisposition)> = None;
+        if let Some(cached_idx) = self.block_store.lookup_l1(pa0) {
+            let candidate = self.block_store.get(cached_idx).and_then(|block| {
+                if block.instrs[0].pa != pa0 || block.instrs[0].word != primary.word {
+                    return None;
+                }
+                let non_delay_len = match block.terminator {
+                    BlockTerminatorKind::StraightOnly => block.instrs.len(),
+                    BlockTerminatorKind::BranchWithDelaySlot => block.instrs.len() - 1,
+                };
+                // Every non-delay instruction must remain on entry_va's 4 KiB page.
+                if entry_va.page_offset() + ((non_delay_len as u32 - 1) * 4) >= 0x1000 {
+                    return None;
+                }
+                // Check static-entry boundaries on every interior instruction.
+                for k in 1..non_delay_len {
+                    if stop_before_pc(entry_va.wrapping_add_bytes((k * 4) as u32)) {
+                        return None;
+                    }
+                }
+                // Verify all non-delay physical words in the same page.
+                for item in &block.instrs[1..non_delay_len] {
+                    if mem.try_load_physical_w(item.pa.get()) != Some(item.word) {
+                        return None;
+                    }
+                }
+                let needs_tlb_delay_check =
+                    if block.terminator == BlockTerminatorKind::BranchWithDelaySlot {
+                        let branch_va =
+                            entry_va.wrapping_add_bytes(((non_delay_len - 1) * 4) as u32);
+                        let delay_item = block.instrs[non_delay_len];
+                        if branch_va.page_offset() == 0xffc {
+                            Some((branch_va, delay_item.pa, delay_item.word))
+                        } else {
+                            if mem.try_load_physical_w(delay_item.pa.get()) != Some(delay_item.word)
+                            {
+                                return None;
+                            }
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                Some((
+                    block.bank,
+                    block.identity,
+                    block.terminator,
+                    block.instrs.len(),
+                    needs_tlb_delay_check,
+                ))
+            });
+
+            if let Some((bank, identity, _terminator, _len, maybe_tlb_delay)) = candidate {
+                let delay_ok = if let Some((branch_va, expected_pa, expected_word)) =
+                    maybe_tlb_delay
+                {
+                    // Cross-page delay slot: re-translate through live TLB!
+                    match snapshot_live_instruction(
+                        ctx,
+                        mem,
+                        attempted_entry.bank,
+                        InstructionFetchSite::delay_slot(branch_va.to_guest_pc()),
+                    ) {
+                        Ok(delay) => {
+                            delay.physical_address == expected_pa.get()
+                                && delay.word == expected_word
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    true
+                };
+                if delay_ok {
+                    if reserved_by_static_program(bank) {
+                        return Err(DynamicMappedErrorV1::BankCollision {
+                            bank,
+                            identity,
+                            registered_identity: Some(identity),
+                            reserved_by_static_program: true,
+                        });
+                    }
+                    l1_hit = Some((cached_idx, AdmissionDisposition::Reused));
+                }
+            }
+        }
+
+        let (unit_index, disposition) = match l1_hit {
+            Some(hit) => hit,
+            None => {
+                let primary_instr = decode(primary.word);
+                match self.resolve_or_admit_basic_block_slow(
+                    entry_va,
+                    primary,
+                    primary_instr,
+                    attempted_entry,
+                    ctx,
+                    mem,
+                    &mut stop_before_pc,
+                    &mut reserved_by_static_program,
+                ) {
+                    Ok(admitted) => admitted,
+                    Err(DynamicMappedErrorV1::Fetch { .. })
+                        if primary_instr.has_delay_slot()
+                            && !budget
+                                .can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) =>
+                    {
+                        // A 1-instruction budget cannot afford a 2-instruction branch+delay
+                        // pair, so a faulting delay fetch checkpoints explicitly without
+                        // admitting or fabricating a slab slot.
+                        let key_words = [(pa0, primary.word)];
+                        let block_key =
+                            BlockKey64::from_words(&self.semantics_identity, &key_words);
+                        let identity = block_key.into_unit_identity();
+                        let dummy_id =
+                            InstructionWordIdentity::new(attempted_entry.bank, pa0.get());
+                        return Ok(DynamicMappedBlockRunV1 {
+                            unit_index: None,
+                            block_key,
+                            entry: attempted_entry,
+                            identity,
+                            instructions: [dummy_id; MAX_DYNAMIC_BLOCK_INSTRUCTIONS],
+                            instruction_len: 0,
+                            disposition: AdmissionDisposition::UnadmittedCheckpoint,
+                            run: BlockRun::new(BlockExit::Checkpoint(attempted_entry), 0),
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+
+        let block = self
+            .block_store
+            .get(unit_index)
+            .expect("admitted basic block index is valid");
+        let bank = block.bank;
+        let block_key = block.key;
+        let identity = block.identity;
+        let entry = ExecutionKey::new(bank, attempted_entry.pc);
+        let dummy_id = InstructionWordIdentity::new(bank, pa0.get());
+        let mut word_identities = [dummy_id; MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
+        let instruction_len = block.instrs.len() as u8;
+        for (dst, item) in word_identities.iter_mut().zip(block.instrs.iter()) {
+            *dst = InstructionWordIdentity::new(bank, item.pa.get());
+        }
+
+        ctx.provenance = Default::default();
+        crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
+        let run = run_predecoded_basic_block_with_memory_port(
+            bank,
+            attempted_entry.pc,
+            block.instrs,
+            block.terminator,
+            budget,
+            ctx,
+            mem,
+            port,
+        )
+        .unwrap_or_else(|unsupported| {
+            BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
+        });
+
+        Ok(DynamicMappedBlockRunV1 {
+            unit_index: Some(unit_index),
+            block_key,
+            entry,
+            identity,
+            instructions: word_identities,
+            instruction_len,
+            disposition,
+            run,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_or_admit_basic_block_slow(
+        &mut self,
+        entry_va: GuestVAddr,
+        primary: LiveFetchedInstruction,
+        primary_instr: Instruction,
+        attempted_entry: ExecutionKey,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+        stop_before_pc: &mut impl FnMut(GuestVAddr) -> bool,
+        reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
+    ) -> Result<(UnitIndex, AdmissionDisposition), DynamicMappedErrorV1> {
+        let mut decoded = [DecodedDynamicInstr {
+            pa: PhysicalWordAddr::try_new(primary.physical_address).unwrap(),
+            word: primary.word,
+            instr: primary_instr,
+        }; MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
+        let mut key_words =
+            [(PhysicalWordAddr::try_new(primary.physical_address).unwrap(), primary.word);
+                MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
+        let mut len = 1usize;
+        let mut terminator = BlockTerminatorKind::StraightOnly;
+
+        if decoded[0].instr.has_delay_slot() {
+            let delay = snapshot_live_instruction(
+                ctx,
+                mem,
+                attempted_entry.bank,
+                InstructionFetchSite::delay_slot(attempted_entry.pc),
+            )?;
+            let delay_pa = PhysicalWordAddr::try_new(delay.physical_address)
+                .expect("translated delay slot PA is word-aligned");
+            decoded[1] = DecodedDynamicInstr {
+                pa: delay_pa,
+                word: delay.word,
+                instr: crate::decode(delay.word),
+            };
+            key_words[1] = (delay_pa, delay.word);
+            len = 2;
+            terminator = BlockTerminatorKind::BranchWithDelaySlot;
+        } else if !decoded[0].instr.terminates_dynamic_basic_block() {
+            // Walk straight-line instructions within the same 4 KiB page up to
+            // MAX_DYNAMIC_BLOCK_INSTRUCTIONS (reserving room for a trailing
+            // 2-instruction branch+delay pair if encountered).
+            let mut cur_va = entry_va.wrapping_add_bytes(4);
+            while len < MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+                // Never cross a 4 KiB page boundary or swallow a static entry.
+                if cur_va.page_offset() == 0 || stop_before_pc(cur_va) {
+                    break;
+                }
+                let Ok(next_live) = snapshot_live_instruction(
+                    ctx,
+                    mem,
+                    attempted_entry.bank,
+                    InstructionFetchSite::primary(cur_va.to_guest_pc()),
+                ) else {
+                    break;
+                };
+                let next_pa = PhysicalWordAddr::try_new(next_live.physical_address)
+                    .expect("translated instruction PA is word-aligned");
+                let next_instr = crate::decode(next_live.word);
+                if next_instr.has_delay_slot() {
+                    // Only include a trailing branch+delay pair if both fit.
+                    if len + 2 > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+                        break;
+                    }
+                    let Ok(delay_live) = snapshot_live_instruction(
+                        ctx,
+                        mem,
+                        attempted_entry.bank,
+                        InstructionFetchSite::delay_slot(cur_va.to_guest_pc()),
+                    ) else {
+                        break;
+                    };
+                    let delay_pa = PhysicalWordAddr::try_new(delay_live.physical_address)
+                        .expect("translated delay slot PA is word-aligned");
+                    decoded[len] = DecodedDynamicInstr {
+                        pa: next_pa,
+                        word: next_live.word,
+                        instr: next_instr,
+                    };
+                    key_words[len] = (next_pa, next_live.word);
+                    decoded[len + 1] = DecodedDynamicInstr {
+                        pa: delay_pa,
+                        word: delay_live.word,
+                        instr: crate::decode(delay_live.word),
+                    };
+                    key_words[len + 1] = (delay_pa, delay_live.word);
+                    len += 2;
+                    terminator = BlockTerminatorKind::BranchWithDelaySlot;
+                    break;
+                }
+                decoded[len] = DecodedDynamicInstr {
+                    pa: next_pa,
+                    word: next_live.word,
+                    instr: next_instr,
+                };
+                key_words[len] = (next_pa, next_live.word);
+                len += 1;
+                if next_instr.terminates_dynamic_basic_block() {
+                    break;
+                }
+                cur_va = cur_va.wrapping_add_bytes(4);
+            }
+        }
+
+        let block_key = BlockKey64::from_words(&self.semantics_identity, &key_words[..len]);
+        let pa0 = decoded[0].pa;
+        if let Some(existing_idx) = self.block_store.lookup_by_key(block_key) {
+            if let Some(existing) = self.block_store.get(existing_idx) {
+                if existing.terminator == terminator
+                    && existing.instrs.len() == len
+                    && existing
+                        .instrs
+                        .iter()
+                        .zip(&decoded[..len])
+                        .all(|(a, b)| a.pa == b.pa && a.word == b.word)
+                {
+                    if reserved_by_static_program(existing.bank) {
+                        return Err(DynamicMappedErrorV1::BankCollision {
+                            bank: existing.bank,
+                            identity: existing.identity,
+                            registered_identity: Some(existing.identity),
+                            reserved_by_static_program: true,
+                        });
+                    }
+                    self.block_store.promote_l1(pa0, existing_idx);
+                    return Ok((existing_idx, AdmissionDisposition::Reused));
+                }
+            }
+        }
+
+        // Atomic admission: verify slab capacity BEFORE mutating `identities_by_bank`.
+        if self.block_store.len() >= self.block_store.capacity() {
+            return Err(DynamicMappedErrorV1::CatalogCapacityExceeded {
+                capacity: self.capacity.get(),
+            });
+        }
+        let identity = block_key.into_unit_identity();
+        let (bank, newly_admitted) = self.admit_identity(identity, reserved_by_static_program)?;
+        let unit_index = self
+            .block_store
+            .insert(block_key, bank, identity, &decoded[..len], terminator)
+            .expect("slab capacity was pre-checked before admit_identity");
+        let disposition = if newly_admitted {
+            AdmissionDisposition::NewlyAdmitted
+        } else {
+            AdmissionDisposition::Reused
+        };
+        Ok((unit_index, disposition))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -886,15 +1289,16 @@ fn dynamic_mapped_unit_identity(
     semantics_identity: [u8; 32],
     fetched: &[LiveFetchedInstruction],
 ) -> DynamicMappedUnitIdentityV1 {
-    let mut hasher = Sha256::new();
-    hasher.update(DYNAMIC_MAPPED_UNIT_IDENTITY_DOMAIN_V1);
-    hasher.update(semantics_identity);
-    hasher.update((fetched.len() as u64).to_be_bytes());
-    for instruction in fetched {
-        hasher.update(instruction.physical_address.to_be_bytes());
-        hasher.update(instruction.word.to_be_bytes());
+    let mut pairs = [(PhysicalWordAddr::try_new(0).unwrap(), 0u32); 2];
+    let len = fetched.len().min(2);
+    for (dst, instruction) in pairs[..len].iter_mut().zip(fetched.iter()) {
+        *dst = (
+            PhysicalWordAddr::try_new(instruction.physical_address)
+                .expect("fetched instruction PA is word-aligned"),
+            instruction.word,
+        );
     }
-    DynamicMappedUnitIdentityV1(hasher.finalize().into())
+    BlockKey64::from_words(&semantics_identity, &pairs[..len]).into_unit_identity()
 }
 
 /// Translate and fetch through one immutable physical-code catalog.
@@ -2196,5 +2600,479 @@ mod dynamic_mapped_tests {
         assert!(!second_a.newly_admitted);
         assert_eq!(second_a.unit_id, first_a.unit_id);
         assert_eq!(ctx.r(2), 4);
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    fn basic_block_stepping_matches_single_instruction_stepping_bit_identically() {
+        // 8-instruction straight-line + loop program in KSEG0 0x8000_2000:
+        //   0x00: addiu r2, r0, 0
+        //   0x04: addiu r3, r0, 20
+        //   0x08: addiu r4, r0, 5
+        // loop (0x0c):
+        //   0x0c: addu  r2, r2, r4
+        //   0x10: addiu r4, r4, 1
+        //   0x14: addiu r3, r3, -1
+        //   0x18: bne   r3, r0, -4   (branch back to 0x0c)
+        //   0x1c: nop                (delay slot)
+        //   0x20: addiu r5, r2, 7
+        let program: &[u32] = &[
+            0x2402_0000, // addiu r2, r0, 0
+            0x2403_0014, // addiu r3, r0, 20
+            0x2404_0005, // addiu r4, r0, 5
+            0x0044_1021, // addu  r2, r2, r4
+            0x2484_0001, // addiu r4, r4, 1
+            0x2463_ffff, // addiu r3, r3, -1
+            0x1460_fffc, // bne   r3, r0, -4 -> 0x0c
+            0x0000_0000, // nop
+            0x2445_0007, // addiu r5, r2, 7
+        ];
+
+        let mut storage_single = vec![0u8; 0x8000];
+        let mut storage_bb = vec![0u8; 0x8000];
+        {
+            let mut m1 = Rdram::new(&mut storage_single);
+            let mut m2 = Rdram::new(&mut storage_bb);
+            for (i, &w) in program.iter().enumerate() {
+                let va = 0xffff_ffff_8000_2000u64 + (i as u64) * 4;
+                m1.store_w(va, w);
+                m2.store_w(va, w);
+            }
+        }
+
+        let mut mem_single = Rdram::new(&mut storage_single);
+        let mut mem_bb = Rdram::new(&mut storage_bb);
+        let mut ctx_single = RecompContext::default();
+        let mut ctx_bb = RecompContext::default();
+        let mut cat_single = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut cat_bb = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+
+        let start_pc = GuestPc::new(0x8000_2000);
+        let end_pc = GuestPc::new(0x8000_2024);
+        let budget = InstructionBudget::new(64).unwrap();
+
+        // 1-instruction reference run.
+        let mut pc1 = start_pc;
+        let mut turns_single = 0usize;
+        let mut total_single = 0u32;
+        while pc1 != end_pc {
+            let run = cat_single
+                .activate_and_run_fast(
+                    ExecutionKey::new(BankId::new(1), pc1),
+                    budget,
+                    &mut ctx_single,
+                    &mut mem_single,
+                    |_| false,
+                )
+                .unwrap();
+            turns_single += 1;
+            total_single += run.run.instructions;
+            pc1 = match run.run.exit {
+                BlockExit::ResolveTransfer { target_pc, .. } => target_pc,
+                BlockExit::Transfer(key) => key.pc,
+                other => panic!("unexpected single-step exit: {other:?}"),
+            };
+        }
+
+        // Basic-block run.
+        let mut pc2 = start_pc;
+        let mut turns_bb = 0usize;
+        let mut total_bb = 0u32;
+        while pc2 != end_pc {
+            let run = cat_bb
+                .activate_and_run_basic_block_fast(
+                    ExecutionKey::new(BankId::new(1), pc2),
+                    budget,
+                    &mut ctx_bb,
+                    &mut mem_bb,
+                    |va| va == GuestVAddr::from_guest_pc(end_pc),
+                    |_| false,
+                )
+                .unwrap();
+            turns_bb += 1;
+            total_bb += run.run.instructions;
+            pc2 = match run.run.exit {
+                BlockExit::ResolveTransfer { target_pc, .. } => target_pc,
+                BlockExit::Transfer(key) => key.pc,
+                other => panic!("unexpected basic-block exit: {other:?}"),
+            };
+        }
+
+        assert_eq!(total_bb, total_single);
+        assert!(
+            turns_bb * 3 <= turns_single,
+            "basic-block stepping must drastically cut dispatch turns ({turns_bb} vs {turns_single})"
+        );
+        for reg in 0..32 {
+            assert_eq!(ctx_bb.r(reg), ctx_single.r(reg), "GPR r{reg} mismatch");
+        }
+        assert_eq!(storage_bb, storage_single);
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    fn basic_block_stepping_detects_in_block_smc_and_respects_stop_before_pc() {
+        // Self-modifying block at 0x8000_2000:
+        //   0x00: sw r3, 0(r4)    (overwrites instruction at 0x04 with `addiu r2, r0, 99`!)
+        //   0x04: addiu r2, r0, 1 (original word; must NOT execute after sw overwrote it!)
+        let orig_next = 0x2402_0001u32; // addiu r2, r0, 1
+        let patched_next = 0x2402_0063u32; // addiu r2, r0, 99
+        let sw_r3_0_r4 = 0xac83_0000u32;
+
+        let mut storage = vec![0u8; 0x8000];
+        {
+            let mut m = Rdram::new(&mut storage);
+            m.store_w(0xffff_ffff_8000_2000, sw_r3_0_r4);
+            m.store_w(0xffff_ffff_8000_2004, orig_next);
+        }
+        let mut mem = Rdram::new(&mut storage);
+        let mut ctx = RecompContext::default();
+        ctx.set_r(3, u64::from(patched_next));
+        ctx.set_r(4, 0xffff_ffff_8000_2004u64);
+
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let budget = InstructionBudget::new(16).unwrap();
+
+        // First turn executes sw (1 instruction), detects SMC on 0x04, and exits to 0x8000_2004.
+        let r1 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2000)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(r1.run.instructions, 1);
+        assert_eq!(
+            r1.run.exit,
+            BlockExit::ResolveTransfer {
+                source_bank: r1.entry.bank,
+                target_pc: GuestPc::new(0x8000_2004),
+            }
+        );
+
+        // Second turn executes the newly written instruction at 0x8000_2004 -> r2 == 99!
+        let r2 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2004)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0x8000_2008),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(r2.run.instructions, 1);
+        assert_eq!(ctx.r(2), 99);
+
+        // `stop_before_pc` must prevent a block from swallowing a static entry at 0x8000_3004.
+        mem.store_w(0xffff_ffff_8000_3000, 0x2405_0001); // addiu r5, r0, 1
+        mem.store_w(0xffff_ffff_8000_3004, 0x2405_0002); // addiu r5, r0, 2
+        let r3 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_3000)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0x8000_3004),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(r3.run.instructions, 1);
+        assert_eq!(ctx.r(5), 1);
+
+        // Warm L1 `stop_before_pc` check: warm a 2-instruction block at 0x8000_3100,
+        // then activate a static boundary at 0x8000_3104; L1 reuse must truncate!
+        mem.store_w(0xffff_ffff_8000_3100, 0x2406_0001); // addiu r6, r0, 1
+        mem.store_w(0xffff_ffff_8000_3104, 0x2406_0002); // addiu r6, r0, 2
+        let warm = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_3100)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0x8000_3108),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(warm.run.instructions, 2);
+        assert_eq!(ctx.r(6), 2);
+        ctx.set_r(6, 0);
+        let truncated = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_3100)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0x8000_3104),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(truncated.run.instructions, 1);
+        assert_eq!(ctx.r(6), 1);
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    fn basic_block_detects_pc_plus_8_and_nonadjacent_delay_slot_smc() {
+        let mut storage = vec![0u8; 0x8000];
+        let mut mem = Rdram::new(&mut storage);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let budget = InstructionBudget::new(16).unwrap();
+
+        // Case 1: PC+8 SMC (sw r3, 0(r4) -> nop -> addiu r2, r0, 1 patched to 77).
+        let patched = 0x2402_004du32; // addiu r2, r0, 77
+        mem.store_w(0xffff_ffff_8000_2000, 0xac83_0000); // sw r3, 0(r4)
+        mem.store_w(0xffff_ffff_8000_2004, 0x0000_0000); // nop
+        mem.store_w(0xffff_ffff_8000_2008, 0x2402_0001); // addiu r2, r0, 1 (stale)
+        let mut ctx = RecompContext::default();
+        ctx.set_r(3, u64::from(patched));
+        ctx.set_r(4, 0xffff_ffff_8000_2008u64);
+        let r1 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2000)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0x8000_200c),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(r1.run.instructions, 1);
+        let r2 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2004)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0x8000_200c),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(r2.run.instructions, 2);
+        assert_eq!(ctx.r(2), 77);
+
+        // Case 2: Non-adjacent delay-slot SMC (sw -> beq r0,r0,+1 -> delay patched to 88).
+        let patched_delay = 0x2405_0058u32; // addiu r5, r0, 88
+        mem.store_w(0xffff_ffff_8000_2100, 0xac83_0000); // sw r3, 0(r4)
+        mem.store_w(0xffff_ffff_8000_2104, 0x1000_0001); // beq r0, r0, +1 -> 0x210c
+        mem.store_w(0xffff_ffff_8000_2108, 0x2405_0001); // delay slot (stale)
+        let mut ctx2 = RecompContext::default();
+        ctx2.set_r(3, u64::from(patched_delay));
+        ctx2.set_r(4, 0xffff_ffff_8000_2108u64);
+        let s1 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2100)),
+                budget,
+                &mut ctx2,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(s1.run.instructions, 1);
+        let s2 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2104)),
+                budget,
+                &mut ctx2,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(s2.run.instructions, 2);
+        assert_eq!(ctx2.r(5), 88);
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    fn basic_block_kseg0_kseg1_aliases_share_one_slab_entry_and_one_instr_budget_checkpoints() {
+        let mut storage = vec![0u8; 0x8000];
+        let mut mem = Rdram::new(&mut storage);
+        mem.store_w(0xffff_ffff_8000_2000, 0x2402_000a); // addiu r2, r0, 10
+        mem.store_w(0xffff_ffff_8000_2004, 0x2442_0005); // addiu r2, r2, 5
+
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let budget = InstructionBudget::new(16).unwrap();
+        let mut ctx = RecompContext::default();
+
+        // Execute via KSEG0 (0x8000_2000), then KSEG1 (0xA000_2000) of the SAME physical bytes.
+        let r0 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2000)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0x8000_2008),
+                |_| false,
+            )
+            .unwrap();
+        let r1 = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0xa000_2000)),
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| va == GuestVAddr::new(0xa000_2008),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(r0.unit_index, r1.unit_index);
+        assert_eq!(catalog.block_store.len(), 1);
+        assert_eq!(ctx.r(2), 15);
+
+        // One-instruction budget on a leading branch at end of mapped RDRAM (unmapped delay slot
+        // at 0x8000_8000) must return Checkpoint(0) BEFORE attempting an over-budget delay fetch!
+        mem.store_w(0xffff_ffff_8000_7ffc, 0x1000_ffff); // beq r0, r0, -1 (delay at unmapped 0x8000)
+        let one_budget = InstructionBudget::new(1).unwrap();
+        let cp = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_7ffc)),
+                one_budget,
+                &mut ctx,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .expect("1-instruction budget must checkpoint before unmapped delay fetch");
+        assert_eq!(cp.run.instructions, 0);
+        assert_eq!(cp.unit_index, None);
+        assert_eq!(cp.disposition, AdmissionDisposition::UnadmittedCheckpoint);
+        assert_eq!(
+            cp.run.exit,
+            BlockExit::Checkpoint(ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_7ffc)))
+        );
+
+        // Warm a cross-page TLB branch at 0x0000_2ffc (delay slot on page 0x3000),
+        // then invalidate the delay page's TLB entry and re-run with budget=1:
+        // warm L1 must NOT return the stale cached bank/slot; it must yield UnadmittedCheckpoint.
+        let mut tlb_ctx = RecompContext::default();
+        tlb_ctx.initialize_invalid_tlb_entries();
+        // Map VPN 0x0000_2000 -> PA 0x2000 (even) and 0x0000_3000 -> PA 0x3000 (odd), both valid.
+        tlb_ctx.tlb_entries[0] = crate::runtime::TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: 0x0000_2000,
+            entry_lo0: ((0x2000u32 >> 12) << 6) | 0b11, // V=1, G=1
+            entry_lo1: ((0x3000u32 >> 12) << 6) | 0b11, // V=1, G=1
+        };
+        mem.store_w(0xffff_ffff_8000_2ffc, 0x1000_ffff); // beq r0, r0, -1 (delay at 0x3000)
+        mem.store_w(0xffff_ffff_8000_3000, 0x0000_0000); // nop
+        let warmed = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x0000_2ffc)),
+                budget,
+                &mut tlb_ctx,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert!(warmed.unit_index.is_some());
+        assert_eq!(warmed.run.instructions, 2);
+
+        // Now invalidate odd page (0x3000 -> V=0) and run with budget=1!
+        tlb_ctx.tlb_entries[0].entry_lo1 &= !(1 << 1);
+        let invalidated = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x0000_2ffc)),
+                one_budget,
+                &mut tlb_ctx,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .expect("invalidated cross-page delay under budget=1 must checkpoint cleanly");
+        assert_eq!(invalidated.unit_index, None);
+        assert_eq!(
+            invalidated.disposition,
+            AdmissionDisposition::UnadmittedCheckpoint
+        );
+        assert_eq!(invalidated.run.instructions, 0);
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    #[ignore = "manual release benchmark comparing 1-instruction vs basic-block dynamic stepping"]
+    fn bench_dynamic_single_step_vs_basic_block() {
+        // 16-instruction hot loop body (14 straight + bne + nop) run 5,000 iterations.
+        let mut program = Vec::new();
+        for _ in 0..13 {
+            program.push(0x2442_0001u32); // addiu r2, r2, 1
+        }
+        program.push(0x2463_ffffu32); // addiu r3, r3, -1
+        program.push(0x1460_fff1u32); // bne r3, r0, -15 -> 0x00
+        program.push(0x0000_0000u32); // nop
+
+        let mut storage = vec![0u8; 0x8000];
+        {
+            let mut m = Rdram::new(&mut storage);
+            for (i, &w) in program.iter().enumerate() {
+                m.store_w(0xffff_ffff_8000_2000u64 + (i as u64) * 4, w);
+            }
+        }
+        let mut mem = Rdram::new(&mut storage);
+        let start_pc = GuestPc::new(0x8000_2000);
+        let end_pc = GuestPc::new(0x8000_2000 + (program.len() as u32) * 4);
+        let budget = InstructionBudget::new(64).unwrap();
+
+        // 1-instruction stepping
+        let mut ctx1 = RecompContext::default();
+        ctx1.set_r(3, 5_000);
+        let mut cat1 = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let t0 = std::time::Instant::now();
+        let mut pc = start_pc;
+        while pc != end_pc {
+            let run = cat1
+                .activate_and_run_fast(
+                    ExecutionKey::new(BankId::new(1), pc),
+                    budget,
+                    &mut ctx1,
+                    &mut mem,
+                    |_| false,
+                )
+                .unwrap();
+            pc = match run.run.exit {
+                BlockExit::ResolveTransfer { target_pc, .. } => target_pc,
+                BlockExit::Transfer(k) => k.pc,
+                other => panic!("{other:?}"),
+            };
+        }
+        let d_single = t0.elapsed();
+
+        // Basic-block stepping
+        let mut ctx2 = RecompContext::default();
+        ctx2.set_r(3, 5_000);
+        let mut cat2 = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let t1 = std::time::Instant::now();
+        let mut pc = start_pc;
+        while pc != end_pc {
+            let run = cat2
+                .activate_and_run_basic_block_fast(
+                    ExecutionKey::new(BankId::new(1), pc),
+                    budget,
+                    &mut ctx2,
+                    &mut mem,
+                    |va| va == GuestVAddr::from_guest_pc(end_pc),
+                    |_| false,
+                )
+                .unwrap();
+            pc = match run.run.exit {
+                BlockExit::ResolveTransfer { target_pc, .. } => target_pc,
+                BlockExit::Transfer(k) => k.pc,
+                other => panic!("{other:?}"),
+            };
+        }
+        let d_bb = t1.elapsed();
+
+        assert_eq!(ctx1.r(2), ctx2.r(2));
+        let speedup = d_single.as_secs_f64() / d_bb.as_secs_f64().max(1e-9);
+        eprintln!(
+            "Dynamic stepping bench (5000x16 instrs = 80k instrs): single={:.3} ms, basic_block={:.3} ms, speedup={speedup:.2}x",
+            d_single.as_secs_f64() * 1000.0,
+            d_bb.as_secs_f64() * 1000.0,
+        );
     }
 }

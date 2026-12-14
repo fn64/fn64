@@ -9,4 +9,3 @@ pub use crate::semantic::{
 
 #[cfg(any(test, feature = "dev-interpreter"))]
 pub(crate) use crate::semantic::run_instruction_unit_with_memory_port;
-pub(crate) use crate::semantic::run_predecoded_instruction_unit_with_memory_port;

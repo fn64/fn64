@@ -344,26 +344,239 @@ fn env_flag(name: &'static str) -> bool {
     })
 }
 
-/// Whether the barrier is requested by the environment.
+/// Strongly-typed half-open physical RDRAM byte range (`start < end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RdramRange {
+    start: u32,
+    end: u32,
+}
+
+impl RdramRange {
+    pub const fn try_new(start: u32, end: u32) -> Option<Self> {
+        if start < end {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+
+    pub const fn start(self) -> u32 {
+        self.start
+    }
+
+    pub const fn end(self) -> u32 {
+        self.end
+    }
+
+    pub const fn len(self) -> u32 {
+        self.end - self.start
+    }
+
+    pub const fn as_tuple(self) -> (u32, u32) {
+        (self.start, self.end)
+    }
+}
+
+/// Strongly-typed half-open dirty physical byte span reported by a
+/// [`WriteTracker`] (`start < end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DirtyPageSpan {
+    start: u32,
+    end: u32,
+}
+
+impl DirtyPageSpan {
+    pub const fn try_new(start: u32, end: u32) -> Option<Self> {
+        if start < end {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+
+    pub const fn start(self) -> u32 {
+        self.start
+    }
+
+    pub const fn end(self) -> u32 {
+        self.end
+    }
+
+    pub const fn as_tuple(self) -> (u32, u32) {
+        (self.start, self.end)
+    }
+}
+
+/// Active dirty-range tracking policy at executable-mutation boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierMode {
+    /// Hardware `mprotect(PROT_READ)` write-protection with fault-driven dirty
+    /// page tracking (default in play mode).
+    Mprotect,
+    /// Full-region `memcmp` baseline scan (explicit opt-out via
+    /// `FN64_MPROTECT_BARRIER=0|false|no|off|""`, or fallback when `mprotect`
+    /// is unavailable).
+    MemcmpScan,
+}
+
+impl BarrierMode {
+    /// Pure resolution of an optional `FN64_MPROTECT_BARRIER` value against
+    /// `default_mode`. Explicit empty or falsy spellings (`""`, `"0"`,
+    /// `"false"`, `"no"`, `"off"`) always select [`Self::MemcmpScan`]; explicit
+    /// affirmatives (`"1"`, `"true"`, `"yes"`, `"on"`) always select
+    /// [`Self::Mprotect`]; `None` selects `default_mode`.
+    pub fn resolve(env_value: Option<&str>, default_mode: Self) -> Self {
+        match env_value {
+            None => default_mode,
+            Some(raw) => {
+                if matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ) {
+                    Self::Mprotect
+                } else {
+                    Self::MemcmpScan
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of querying a [`WriteTracker`] at a dispatch or commit boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirtyCheckOutcome<'a> {
+    /// Only bytes inside these ascending, disjoint dirty spans may have changed
+    /// since the barrier was armed.
+    DirtySpans(&'a [DirtyPageSpan]),
+    /// Caller must scan the full watched region against the sealed baseline.
+    FullScanRequired,
+}
+
+/// Strongly-typed seam for executable-memory dirty-range detection.
+pub trait WriteTracker {
+    fn mode(&self) -> BarrierMode;
+
+    fn with_dirty_spans<R>(&self, f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R;
+}
+
+/// Full-scan [`WriteTracker`] implementation (always requests a full `memcmp`
+/// over watched executable ranges).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemcmpTracker;
+
+impl WriteTracker for MemcmpTracker {
+    #[inline]
+    fn mode(&self) -> BarrierMode {
+        BarrierMode::MemcmpScan
+    }
+
+    #[inline]
+    fn with_dirty_spans<R>(&self, f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R {
+        f(DirtyCheckOutcome::FullScanRequired)
+    }
+}
+
+/// Hardware `mprotect`-backed [`WriteTracker`] implementation backed by the
+/// process [`guard`] barrier, falling back cleanly to
+/// [`DirtyCheckOutcome::FullScanRequired`] whenever the barrier is inactive or
+/// overflowed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MprotectTracker;
+
+impl WriteTracker for MprotectTracker {
+    #[inline]
+    fn mode(&self) -> BarrierMode {
+        BarrierMode::Mprotect
+    }
+
+    #[inline]
+    fn with_dirty_spans<R>(&self, f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R {
+        guard::with_dirty_spans(|spans| match spans {
+            Some(raw_spans) if raw_spans.len() <= MAX_DIRTY_PAGES => {
+                let mut typed = [DirtyPageSpan { start: 0, end: 1 }; MAX_DIRTY_PAGES];
+                let mut len = 0usize;
+                for &(start, end) in raw_spans {
+                    let Some(span) = DirtyPageSpan::try_new(start, end) else {
+                        return f(DirtyCheckOutcome::FullScanRequired);
+                    };
+                    typed[len] = span;
+                    len += 1;
+                }
+                f(DirtyCheckOutcome::DirtySpans(&typed[..len]))
+            }
+            _ => f(DirtyCheckOutcome::FullScanRequired),
+        })
+    }
+}
+
+/// Concrete dispatch enum over the active [`WriteTracker`] implementation.
+#[derive(Clone, Copy, Debug)]
+pub enum ActiveWriteTracker {
+    Mprotect(MprotectTracker),
+    Memcmp(MemcmpTracker),
+}
+
+impl WriteTracker for ActiveWriteTracker {
+    #[inline]
+    fn mode(&self) -> BarrierMode {
+        match self {
+            Self::Mprotect(t) => t.mode(),
+            Self::Memcmp(t) => t.mode(),
+        }
+    }
+
+    #[inline]
+    fn with_dirty_spans<R>(&self, f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R {
+        match self {
+            Self::Mprotect(t) => t.with_dirty_spans(f),
+            Self::Memcmp(t) => t.with_dirty_spans(f),
+        }
+    }
+}
+
+/// Default [`BarrierMode`] when `FN64_MPROTECT_BARRIER` is unset.
 ///
-/// `FN64_MPROTECT_BARRIER=1` arms it. Off by default, so both lanes exist in
-/// one binary and the A/B is a single environment variable rather than a
-/// rebuild -- which is what makes "byte-identical output" a claim about the
-/// same program rather than two programs.
+/// Play mode (`#[cfg(not(test))]`) defaults to [`BarrierMode::Mprotect`] so
+/// whole-region `memcmp` scans are eliminated by default; `fn64-abi`'s own
+/// parallel unit-test binary defaults to [`BarrierMode::MemcmpScan`] unless
+/// `FN64_MPROTECT_BARRIER=1` is explicitly set so parallel test threads do not
+/// race on the single process-wide `SIGSEGV` handler.
+pub const fn default_barrier_mode() -> BarrierMode {
+    #[cfg(not(test))]
+    {
+        BarrierMode::Mprotect
+    }
+    #[cfg(test)]
+    {
+        BarrierMode::MemcmpScan
+    }
+}
+
+/// Active [`BarrierMode`] resolved once per process from
+/// `FN64_MPROTECT_BARRIER` and [`default_barrier_mode`].
+pub fn active_barrier_mode() -> BarrierMode {
+    static MODE: std::sync::OnceLock<BarrierMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = crate::diag_env::diag_env("FN64_MPROTECT_BARRIER");
+        BarrierMode::resolve(raw.as_deref(), default_barrier_mode())
+    })
+}
+
+/// Returns the active [`WriteTracker`] for this process.
+#[inline]
+pub fn active_write_tracker() -> ActiveWriteTracker {
+    match active_barrier_mode() {
+        BarrierMode::Mprotect => ActiveWriteTracker::Mprotect(MprotectTracker),
+        BarrierMode::MemcmpScan => ActiveWriteTracker::Memcmp(MemcmpTracker),
+    }
+}
+
+/// Whether the hardware `mprotect` barrier is active for this process.
 ///
-/// AN EMPTY VALUE IS OFF, and that is not a detail. `FN64_MPROTECT_BARRIER=`
-/// is how a shell writes "the off lane" in an inline `env` assignment, and the
-/// first version of this used `var_os(..).is_some_and(|v| v != "0")`, under
-/// which an empty-but-set variable read as ON. Both lanes of an A/B run with
-/// `FN64_MPROTECT_BARRIER=` and `=1` were therefore the SAME lane, which
-/// produced a fabricated 4.9x: the real comparison was against a binary from
-/// before an unrelated renderer optimisation, not against the scan.
-///
-/// Treating only `1`/`true`/`yes`/`on` as on means an empty value, `0`, and an
-/// absent variable all agree, so no spelling of "off" can silently mean "on".
+/// Defaults to **on** in play mode (`#[cfg(not(test))]`), and can be explicitly
+/// disabled for A/B comparison with `FN64_MPROTECT_BARRIER=0` (or `""`/`false`/`no`/`off`).
 pub fn requested() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("FN64_MPROTECT_BARRIER"))
+    active_barrier_mode() == BarrierMode::Mprotect
 }
 
 /// Count of `mprotect` calls and nanoseconds spent inside them, by call site.
@@ -510,7 +723,7 @@ unsafe fn timed_mprotect(site: &syscalls::Site, addr: *mut u8, len: usize, prot:
 /// measured distribution -- mean 0.68 pages per boundary, 98.7% at four or
 /// fewer, and the fault/scan break-even is 9 -- so overflowing is both rare and
 /// harmless: it costs the scan that would have run anyway.
-const MAX_DIRTY_PAGES: usize = 512;
+pub(crate) const MAX_DIRTY_PAGES: usize = 512;
 
 /// Largest number of disjoint protected spans the barrier tracks at once.
 ///
@@ -2107,6 +2320,53 @@ mod tests {
         for on in ["1", "true", "TRUE", "Yes", "on", " 1 "] {
             assert!(decide(on), "{on:?} must enable the flag");
         }
+    }
+
+    #[test]
+    fn barrier_mode_resolve_defaults_on_in_play_mode_and_honors_explicit_overrides() {
+        // Play mode default: unset -> Mprotect; explicit empty/falsy -> MemcmpScan.
+        assert_eq!(
+            BarrierMode::resolve(None, BarrierMode::Mprotect),
+            BarrierMode::Mprotect
+        );
+        for off in ["", "0", "false", "FALSE", "no", "off", "  "] {
+            assert_eq!(
+                BarrierMode::resolve(Some(off), BarrierMode::Mprotect),
+                BarrierMode::MemcmpScan,
+                "{off:?} must disable mprotect barrier even when default is Mprotect"
+            );
+        }
+        for on in ["1", "true", "TRUE", "Yes", "on", " 1 "] {
+            assert_eq!(
+                BarrierMode::resolve(Some(on), BarrierMode::MemcmpScan),
+                BarrierMode::Mprotect,
+                "{on:?} must enable mprotect barrier even when default is MemcmpScan"
+            );
+        }
+        assert_eq!(
+            BarrierMode::resolve(None, BarrierMode::MemcmpScan),
+            BarrierMode::MemcmpScan
+        );
+    }
+
+    #[test]
+    fn write_tracker_types_reject_inverted_or_empty_ranges_and_memcmp_requests_full_scan() {
+        assert_eq!(RdramRange::try_new(0x100, 0x100), None);
+        assert_eq!(RdramRange::try_new(0x200, 0x100), None);
+        let r = RdramRange::try_new(0x100, 0x300).unwrap();
+        assert_eq!((r.start(), r.end(), r.len()), (0x100, 0x300, 0x200));
+
+        assert_eq!(DirtyPageSpan::try_new(0x4000, 0x4000), None);
+        assert_eq!(DirtyPageSpan::try_new(0x8000, 0x4000), None);
+        let s = DirtyPageSpan::try_new(0x4000, 0x8000).unwrap();
+        assert_eq!(s.as_tuple(), (0x4000, 0x8000));
+
+        let memcmp = MemcmpTracker;
+        assert_eq!(memcmp.mode(), BarrierMode::MemcmpScan);
+        assert_eq!(
+            memcmp.with_dirty_spans(|outcome| matches!(outcome, DirtyCheckOutcome::FullScanRequired)),
+            true
+        );
     }
 
     #[test]

@@ -102,6 +102,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
         include_bytes!("dev_interpreter_artifact.rs"),
     ),
     ("src/drive.rs", include_bytes!("drive.rs")),
+    ("src/dynamic_store.rs", include_bytes!("dynamic_store.rs")),
     (
         "src/execution/catalog_v1.rs",
         include_bytes!("execution/catalog_v1.rs"),
@@ -327,6 +328,8 @@ mod static_execution_build_receipt_tests {
 pub mod boot;
 pub mod decoder;
 pub mod drive;
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub mod dynamic_store;
 pub mod execution;
 #[cfg(feature = "dev-interpreter")]
 pub mod fallback;
@@ -388,9 +391,15 @@ pub use fetch::{
 #[cfg(feature = "dev-interpreter")]
 pub use fetch::{run_mapped_bank, run_mapped_bank_with_memory_port};
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub use dynamic_store::{
+    AdmissionDisposition, BlockKey64, BlockTerminatorKind, DecodedDynamicInstr,
+    DynamicBasicBlockRef, DynamicUnitStore, GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore,
+    UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+};
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub use fetch::{
-    DynamicMappedErrorV1, DynamicMappedFastRunV1, DynamicMappedRunV1, DynamicMappedUnitCatalogV1,
-    DynamicMappedUnitIdentityV1,
+    DynamicMappedBlockRunV1, DynamicMappedErrorV1, DynamicMappedFastRunV1, DynamicMappedRunV1,
+    DynamicMappedUnitCatalogV1, DynamicMappedUnitIdentityV1,
 };
 pub use generation::{
     set_backed_generation_activation_observer_v1, ActiveGenerationSegment, BackedExecutableSpanV1,
