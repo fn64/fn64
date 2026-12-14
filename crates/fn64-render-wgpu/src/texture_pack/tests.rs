@@ -819,7 +819,10 @@ fn presentation_gpu_hd_texture_dump_and_override_round_trip() {
             })
             .expect("presentation draw");
         pipe.reset_geometry_span();
-        assert_eq!(raster.first_failure, None);
+        assert_eq!(
+            raster.status,
+            crate::targets::PresentationStatusCheck::Checked(None)
+        );
 
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);

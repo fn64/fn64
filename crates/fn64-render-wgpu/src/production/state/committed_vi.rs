@@ -23,6 +23,7 @@ pub(in crate::production) struct CommittedViState {
     pub(in crate::production) geometry: CommittedGeometry,
     hidden_coverage: Option<Arc<RdramHiddenCoverage>>,
     scanout_cache: crate::vi_scanout::ViScanoutCache,
+    scanout_pass: crate::vi_scanout::CpuViScanoutPass,
 }
 
 /// One retrace's output, before it is routed to the idle backend's
@@ -73,13 +74,14 @@ impl CommittedViState {
                 crate::vi_scanout::scan_out_rgba5551_source_field(vi, &memory)?,
             ),
             PresentedFieldDelivery::PostVi => {
-                let vi_deblur = self.geometry.vi_deblur();
-                let field = crate::vi_scanout::scan_out_guest_rdram_cached_with_deblur(
+                let deblur = crate::vi_scanout::ViDeblurMode::from_flag(self.geometry.vi_deblur());
+                let field = crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
+                    &mut self.scanout_pass,
                     vi,
                     &memory,
                     self.hidden_coverage.as_ref(),
                     &mut self.scanout_cache,
-                    vi_deblur,
+                    deblur,
                 )?;
                 let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
                     field.presentation,
@@ -96,12 +98,13 @@ impl CommittedViState {
                 // Diagnostic delivery always preserves reference VI filter
                 // semantics; presentation-only VI de-blur applies only to live
                 // PostVi presentation delivery.
-                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_cached_with_deblur(
+                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
+                    &mut self.scanout_pass,
                     vi,
                     &memory,
                     self.hidden_coverage.as_ref(),
                     &mut self.scanout_cache,
-                    false,
+                    crate::vi_scanout::ViDeblurMode::Reference,
                 )?)
             }
         })
@@ -119,6 +122,7 @@ impl CommittedVi {
             geometry,
             hidden_coverage: None,
             scanout_cache: crate::vi_scanout::ViScanoutCache::default(),
+            scanout_pass: crate::vi_scanout::CpuViScanoutPass,
         })))
     }
 

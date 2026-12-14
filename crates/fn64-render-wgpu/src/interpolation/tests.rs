@@ -1146,7 +1146,10 @@ fn required_host_gpu_interpolated_triangle_renders_smooth_midpoint_pixels() {
                 );
             })
             .expect("presentation raster");
-        assert_eq!(raster.first_failure, None);
+        assert_eq!(
+            raster.status,
+            crate::targets::PresentationStatusCheck::Checked(None)
+        );
         pipe.reset_geometry_span();
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);

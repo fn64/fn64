@@ -58,11 +58,17 @@ use fn64_render::{
         restore_rgba16_component_bounded_v1, restore_rgba16_rgb5_bounded_v1,
         restore_rgba16_rgb_bounded_v1, restore_rgba16_rgba8_interior_bounded_v1, Rgba16Rgb5,
     },
-    RenderError, ViFilterControl, ViPixelType, ViPresentation, ViResampleControl, ViScaleAxis,
-    ViScanoutRegisters,
+    RenderError, ViFilterControl, ViPixelType, ViPresentation, ViScaleAxis, ViScanoutRegisters,
 };
 use rayon::prelude::*;
 use std::sync::OnceLock;
+
+pub(crate) mod gpu;
+pub(crate) mod pass;
+pub(crate) use pass::{
+    CpuFramebufferSlice, CpuViScanoutPass, PresentTarget, ViDeblurMode, ViFilterConfig,
+    ViScanoutPass, ViScanoutRequest, ViScanoutSource,
+};
 
 /// A VI feature this scanout genuinely does not implement, named
 /// individually so a rejection says *which* filter was programmed rather
@@ -157,7 +163,7 @@ impl PresentedField {
 /// rectangle, before a single pixel is read -- rather than relying on each
 /// per-pixel read's own panic.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct SourceGeometry {
+pub(super) struct SourceGeometry {
     origin: u32,
     stride_pixels: u32,
     /// Source rows the programmed vertical coordinates actually reach.
@@ -552,7 +558,7 @@ struct ViScanoutCacheEntry {
     fade: Option<u16>,
     repeat_line: bool,
     scanout: fn64_render::ViScanoutState,
-    deblur: bool,
+    deblur: ViDeblurMode,
     hidden_coverage: Option<std::sync::Arc<RdramHiddenCoverage>>,
     storage_start: usize,
     raw_storage: Vec<u8>,
@@ -675,6 +681,7 @@ pub(crate) fn scan_out_guest_rdram_cached(
     scan_out_guest_rdram_cached_with_deblur(vi, memory, hidden_coverage, cache, false)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_out_guest_rdram_cached_with_deblur(
     vi: ViPresentation,
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
@@ -682,8 +689,29 @@ pub(crate) fn scan_out_guest_rdram_cached_with_deblur(
     cache: &mut ViScanoutCache,
     deblur: bool,
 ) -> Result<PresentedField, RenderError> {
+    let mut pass = CpuViScanoutPass;
+    scan_out_guest_rdram_cached_with_pass(
+        &mut pass,
+        vi,
+        memory,
+        hidden_coverage,
+        cache,
+        ViDeblurMode::from_flag(deblur),
+    )
+}
+
+pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
+    pass: &mut P,
+    vi: ViPresentation,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    hidden_coverage: Option<&std::sync::Arc<RdramHiddenCoverage>>,
+    cache: &mut ViScanoutCache,
+    deblur: ViDeblurMode,
+) -> Result<PresentedField, RenderError> {
+    let deblur_flag = deblur.is_crisp();
     let Some(registers) = vi.scanout.registers() else {
-        return scan_out_guest_rdram_with_options(
+        return scan_out_guest_rdram_with_pass(
+            pass,
             vi,
             memory,
             hidden_coverage.map(std::sync::Arc::as_ref),
@@ -694,7 +722,8 @@ pub(crate) fn scan_out_guest_rdram_cached_with_deblur(
     let filters = vi.scanout.filters();
     if filters.gamma_dither {
         cache.entry = None;
-        return scan_out_guest_rdram_with_options(
+        return scan_out_guest_rdram_with_pass(
+            pass,
             vi,
             memory,
             hidden_coverage.map(std::sync::Arc::as_ref),
@@ -703,7 +732,8 @@ pub(crate) fn scan_out_guest_rdram_cached_with_deblur(
     }
     let Some((geometry, output_width, output_height)) = SourceGeometry::derive(vi, registers)?
     else {
-        return scan_out_guest_rdram_with_options(
+        return scan_out_guest_rdram_with_pass(
+            pass,
             vi,
             memory,
             hidden_coverage.map(std::sync::Arc::as_ref),
@@ -732,12 +762,13 @@ pub(crate) fn scan_out_guest_rdram_cached_with_deblur(
                 rgba8: entry.rgba8.clone(),
                 presentation: vi,
             };
-            report_field(&field, filters, deblur);
+            report_field(&field, filters, deblur_flag);
             return Ok(field);
         }
     }
 
-    let field = scan_out_guest_rdram_with_options(
+    let field = scan_out_guest_rdram_with_pass(
+        pass,
         vi,
         memory,
         hidden_coverage.map(std::sync::Arc::as_ref),
@@ -774,11 +805,29 @@ pub(crate) fn scan_out_guest_rdram_with_hidden_coverage(
     scan_out_guest_rdram_with_options(vi, memory, hidden_coverage, false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan_out_guest_rdram_with_options(
     vi: ViPresentation,
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
     hidden_coverage: Option<&RdramHiddenCoverage>,
     deblur: bool,
+) -> Result<PresentedField, RenderError> {
+    let mut pass = CpuViScanoutPass;
+    scan_out_guest_rdram_with_pass(
+        &mut pass,
+        vi,
+        memory,
+        hidden_coverage,
+        ViDeblurMode::from_flag(deblur),
+    )
+}
+
+pub(crate) fn scan_out_guest_rdram_with_pass<P: ViScanoutPass>(
+    pass: &mut P,
+    vi: ViPresentation,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    hidden_coverage: Option<&RdramHiddenCoverage>,
+    deblur: ViDeblurMode,
 ) -> Result<PresentedField, RenderError> {
     let Some(registers) = vi.scanout.registers() else {
         return Err(RenderError::Backend {
@@ -788,9 +837,8 @@ pub(crate) fn scan_out_guest_rdram_with_options(
                 .to_string(),
         });
     };
-    admitted_filters(vi).map_err(ViScanoutRefusal::into_error)?;
-
-    let Some((geometry, output_width, output_height)) = SourceGeometry::derive(vi, registers)?
+    let Some((cpu_source, output_dimensions)) =
+        CpuFramebufferSlice::validate(vi, registers, memory, hidden_coverage)?
     else {
         // A blanked or not-yet-programmed field is black at the programmed
         // output rectangle, and empty when there is no rectangle at all.
@@ -814,73 +862,23 @@ pub(crate) fn scan_out_guest_rdram_with_options(
         return Ok(field);
     };
 
-    geometry.validate(memory.len())?;
-
-    let ViResampleControl { x, y, field } = registers.resample();
-    let filters = vi.scanout.filters();
-    let silhouette_aa = !deblur && filters.antialias_mode.silhouette_aa_enabled();
-    let mut plane = SourcePlane::load(geometry, memory, hidden_coverage);
-    let row_stream = !deblur
-        && vi_row_stream_enabled()
-        && grouped_vi_dither_enabled()
-        && typed_vi_dither_enabled()
-        && filters.dither_filter
-        && filters.antialias_mode.resampling_enabled()
-        && !silhouette_aa
-        && !filters.divot;
-    if !deblur {
-        if silhouette_aa {
-            let original = plane.rgba8.clone();
-            if filters.dither_filter {
-                plane.restore_dither_from_snapshot(
-                    &original,
-                    parallel_vi_dither_enabled(),
-                    grouped_vi_dither_enabled(),
-                );
-            }
-            plane.apply_silhouette_aa_from_snapshot(&original, field.interlaced());
-        } else if filters.dither_filter && !row_stream {
-            // `admitted_filters` proved `pixel_type == Rgba16` before this point;
-            // bit 16 over any other source is refused by
-            // `DitherRestorationNonRgba16`.
-            plane.restore_dither();
-        }
-        if filters.divot {
-            plane.apply_divot();
-        }
-    }
-    let mut rgba8 = if deblur {
-        // Presentation-only VI de-blur: skip horizontal/vertical VI bilinear
-        // resampling and softening filters, presenting crisp source pixels.
-        replicate(&plane, x, y, output_width, output_height)
-    } else if row_stream {
-        resample_bilinear_restored_row_stream_with_parallel(
-            &plane,
-            x,
-            y,
-            output_width,
-            output_height,
-            parallel_vi_dither_enabled(),
-        )
-    } else if filters.antialias_mode.resampling_enabled() {
-        resample_bilinear(&plane, x, y, output_width, output_height)
-    } else {
-        replicate(&plane, x, y, output_width, output_height)
+    let filter_config =
+        ViFilterConfig::from_presentation(vi, registers, cpu_source.format, deblur)?;
+    let mut rgba8 = Vec::new();
+    let request = ViScanoutRequest {
+        source: ViScanoutSource::Cpu(cpu_source),
+        output_dimensions,
+        filters: filter_config,
     };
-    if filters.gamma {
-        apply_gamma(&mut rgba8);
-    }
-    if filters.gamma_dither {
-        apply_gamma_dither(&mut rgba8, vi.noise_seed);
-    }
+    pass.execute(request, PresentTarget::CpuRgba8(&mut rgba8))?;
 
     let field = PresentedField {
-        width: output_width,
-        height: output_height,
+        width: output_dimensions.width(),
+        height: output_dimensions.height(),
         rgba8,
         presentation: vi,
     };
-    report_field(&field, filters, deblur);
+    report_field(&field, vi.scanout.filters(), deblur.is_crisp());
     Ok(field)
 }
 

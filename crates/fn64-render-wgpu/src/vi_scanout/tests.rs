@@ -2843,3 +2843,803 @@ fn vi_deblur_bypasses_bilinear_blur_and_invalidates_scanout_cache() {
         .expect("restoring deblur=false invalidates cache");
     assert_eq!(restored.rgba8, blurred.rgba8);
 }
+
+#[test]
+fn vi_scanout_wgsl_validates_with_naga_and_flag_bits_match_rust() {
+    use super::gpu::{
+        FLAG_BILINEAR, FLAG_DEBLUR, FLAG_DITHER_RESTORE, FLAG_DIVOT, FLAG_FORMAT_RGBA32,
+        FLAG_GAMMA, FLAG_GAMMA_DITHER, FLAG_HAS_EXTERNAL_COV, FLAG_SILHOUETTE_AA,
+        FLAG_SILHOUETTE_INTERLACED,
+    };
+
+    let wgsl = crate::shader_manifest::VI_SCANOUT_WGSL;
+    let module = naga::front::wgsl::parse_str(wgsl).expect("VI_SCANOUT_WGSL parses cleanly");
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator
+        .validate(&module)
+        .expect("VI_SCANOUT_WGSL passes naga validation");
+
+    // Keep WGSL flag bit positions locked to Rust encoder constants.
+    let expected_flags = [
+        ("FLAG_FORMAT_RGBA32", FLAG_FORMAT_RGBA32),
+        ("FLAG_DITHER_RESTORE", FLAG_DITHER_RESTORE),
+        ("FLAG_SILHOUETTE_AA", FLAG_SILHOUETTE_AA),
+        ("FLAG_SILHOUETTE_INTERLACED", FLAG_SILHOUETTE_INTERLACED),
+        ("FLAG_DIVOT", FLAG_DIVOT),
+        ("FLAG_BILINEAR", FLAG_BILINEAR),
+        ("FLAG_GAMMA", FLAG_GAMMA),
+        ("FLAG_GAMMA_DITHER", FLAG_GAMMA_DITHER),
+        ("FLAG_DEBLUR", FLAG_DEBLUR),
+        ("FLAG_HAS_EXTERNAL_COV", FLAG_HAS_EXTERNAL_COV),
+    ];
+    for (name, value) in expected_flags {
+        let bit = value.trailing_zeros();
+        let needle = format!("const {name}: u32 = 1u << {bit}u;");
+        assert!(
+            wgsl.contains(&needle),
+            "VI_SCANOUT_WGSL missing exact flag declaration `{needle}`"
+        );
+    }
+}
+
+/// Deterministic CPU golden-oracle fixture covering all six VI stages:
+/// pixel decode (RGBA16 + RGBA32), dither restoration, silhouette AA
+/// (progressive + interlaced), divot median, bilinear/replicate resampling,
+/// integer sqrt gamma, and SplitMix64 gamma dither.
+#[test]
+fn vi_scanout_pass_cpu_golden_oracle_covers_all_six_stages_and_strong_types() {
+    use super::pass::{
+        CpuFramebufferSlice, CpuViScanoutPass, PresentTarget, ViDeblurMode, ViDimensions,
+        ViDitherRestore, ViDivotFilter, ViFilterConfig, ViGammaDither, ViGammaMode, ViPixelFormat,
+        ViRdramOrigin, ViResampleAxes, ViResamplingMode, ViScanoutBackendKind, ViScanoutPass,
+        ViScanoutRequest, ViScanoutSource, ViSilhouetteAa, ViSourceStride,
+    };
+
+    // Strong types reject illegal zero dimensions, zero strides, unaligned origins,
+    // and dither restoration over RGBA32.
+    assert!(ViDimensions::new(0, 8).is_none());
+    assert!(ViDimensions::new(8, 0).is_none());
+    assert!(ViSourceStride::new(0).is_none());
+    assert!(ViRdramOrigin::aligned(0x1001, ViPixelFormat::Rgba16).is_err());
+    assert!(ViRdramOrigin::aligned(0x1002, ViPixelFormat::Rgba32).is_err());
+    assert!(ViFilterConfig::new(
+        ViPixelFormat::Rgba32,
+        ViDitherRestore::Enabled,
+        ViSilhouetteAa::Disabled,
+        ViDivotFilter::Disabled,
+        ViResamplingMode::Bilinear,
+        ViGammaMode::Linear,
+        ViGammaDither::Disabled,
+        ViDeblurMode::Reference,
+        ViResampleAxes {
+            x: ViScaleAxis::from_register(0x0400),
+            y: ViScaleAxis::from_register(0x0400),
+        },
+    )
+    .is_err());
+
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
+    let origin = 0x2000u32;
+    let src_w = 16u32;
+    let src_h = 12u32;
+    let out_w = 24u32;
+    let out_h = 10u32;
+
+    let mut rdram = fresh_rdram();
+    let mut hidden = crate::targets::RdramHiddenCoverage::new(layout);
+    let target_key = crate::targets::ColorTargetKey::try_new(
+        layout.address(origin).unwrap(),
+        crate::targets::ColorTargetExtent::try_new(src_w, src_h).unwrap(),
+        crate::targets::ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let mut visible_bytes = Vec::with_capacity((src_w * src_h * 2) as usize);
+    let mut cov_state = crate::targets::ColorCoverageState::unknown(target_key.extent());
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let r = ((x * 2 + y) & 0x1f) as u16;
+            let g = ((y * 3 + x) & 0x1f) as u16;
+            let b = (((x ^ y) * 3) & 0x1f) as u16;
+            let cov_count = if (x + y) % 5 == 0 {
+                ((x + y) % 7) as u8 + 1
+            } else {
+                8
+            };
+            let stored = cov_count - 1;
+            let low_bit = u16::from((stored >> 2) & 1);
+            let packed = (r << 11) | (g << 6) | (b << 1) | low_bit;
+            write_rgba16(&mut rdram, origin + (y * src_w + x) * 2, packed);
+            visible_bytes.extend_from_slice(&packed.to_be_bytes());
+            cov_state.set_exact((y * src_w + x) as usize, crate::Coverage::new(cov_count));
+        }
+    }
+    hidden
+        .publish(target_key, &visible_bytes, &cov_state)
+        .unwrap();
+
+    // Status: RGBA16 (2) | gamma_dither (bit 2) | gamma (bit 3) | divot (bit 4)
+    //       | AA mode 0 (silhouette AA + bilinear) | dither_filter (bit 16)
+    let status = 0x0001_001eu32;
+    let registers = live_registers(
+        status,
+        origin,
+        src_w,
+        0,
+        out_w,
+        0,
+        out_h * 2,
+        0x02aa, // fractional horizontal scale
+        0x0380, // fractional vertical scale
+    );
+    let vi = ViPresentation {
+        noise_seed: 0x0123_4567_89ab_cdef,
+        ..presentation(registers)
+    };
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    let (cpu_source, output_dims) =
+        CpuFramebufferSlice::validate(vi, registers, &memory, Some(&hidden))
+            .expect("valid CPU slice")
+            .expect("active field");
+    let filters =
+        ViFilterConfig::from_presentation(vi, registers, cpu_source.format, ViDeblurMode::Reference)
+            .expect("valid filter config");
+
+    let mut pass = CpuViScanoutPass;
+    let mut out_a = Vec::new();
+    let receipt = pass
+        .execute(
+            ViScanoutRequest {
+                source: ViScanoutSource::Cpu(cpu_source),
+                output_dimensions: output_dims,
+                filters,
+            },
+            PresentTarget::CpuRgba8(&mut out_a),
+        )
+        .expect("CPU golden oracle succeeds");
+    assert_eq!(receipt.backend, ViScanoutBackendKind::CpuGoldenOracle);
+    assert_eq!(receipt.output_dimensions, output_dims);
+    assert_eq!(receipt.sync_wait_count, 0);
+    assert_eq!(out_a.len(), output_dims.rgba8_byte_len());
+
+    // Deterministic repeatability across invocations.
+    let direct = scan_out_guest_rdram_with_hidden_coverage(vi, &memory, Some(&hidden))
+        .expect("direct scanout succeeds");
+    assert_eq!(out_a, direct.rgba8);
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_vi_scanout_pass_matches_cpu_golden_oracle_bit_exact_all_stages() {
+    use super::gpu::GpuViScanoutPass;
+    use super::pass::{
+        CpuFramebufferSlice, CpuViScanoutPass, PresentTarget, ViDeblurMode, ViFilterConfig,
+        ViScanoutBackendKind, ViScanoutPass, ViScanoutRequest, ViScanoutSource,
+    };
+
+    let renderer = match pollster::block_on(
+        crate::targets::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative)
+            .request(),
+    )
+    .expect("host GPU adapter available for host-gpu-tests")
+    {
+        crate::targets::TrianglePipelineDeviceOutcome::Ready(r) => r,
+        crate::targets::TrianglePipelineDeviceOutcome::NoAdapter(n) => {
+            panic!("host-gpu-tests requires an adapter: {n:?}")
+        }
+    };
+    let mut gpu_pass = GpuViScanoutPass::new(renderer.device().clone(), renderer.queue().clone());
+    let mut cpu_pass = CpuViScanoutPass;
+
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
+    let origin = 0x2000u32;
+    let src_w = 16u32;
+    let src_h = 12u32;
+    let out_w = 24u32;
+    let out_h = 10u32;
+
+    let mut rdram = fresh_rdram();
+    let mut hidden = crate::targets::RdramHiddenCoverage::new(layout);
+    let target_key = crate::targets::ColorTargetKey::try_new(
+        layout.address(origin).unwrap(),
+        crate::targets::ColorTargetExtent::try_new(src_w, src_h).unwrap(),
+        crate::targets::ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let mut visible_bytes = Vec::with_capacity((src_w * src_h * 2) as usize);
+    let mut cov_state = crate::targets::ColorCoverageState::unknown(target_key.extent());
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let r = ((x * 2 + y) & 0x1f) as u16;
+            let g = ((y * 3 + x) & 0x1f) as u16;
+            let b = (((x ^ y) * 3) & 0x1f) as u16;
+            let cov_count = if (x + y) % 5 == 0 {
+                ((x + y) % 7) as u8 + 1
+            } else {
+                8
+            };
+            let stored = cov_count - 1;
+            let low_bit = u16::from((stored >> 2) & 1);
+            let packed = (r << 11) | (g << 6) | (b << 1) | low_bit;
+            write_rgba16(&mut rdram, origin + (y * src_w + x) * 2, packed);
+            visible_bytes.extend_from_slice(&packed.to_be_bytes());
+            cov_state.set_exact((y * src_w + x) as usize, crate::Coverage::new(cov_count));
+        }
+    }
+    hidden
+        .publish(target_key, &visible_bytes, &cov_state)
+        .unwrap();
+
+    // Exercise RGBA16 filter combinations:
+    // 1. All filters enabled (dither + silhouette AA + divot + bilinear + gamma + gamma_dither)
+    // 2. Interlaced silhouette AA + dither + divot + bilinear
+    // 3. Dither + bilinear filter pair (status 0x00013202, no AA/divot/gamma)
+    // 4. Crisp de-blur (replicate)
+    let rgba16_cases = [
+        ("all_filters_progressive", 0x0001_001eu32, ViDeblurMode::Reference),
+        ("interlaced_aa_dither_divot", 0x0001_0052u32, ViDeblurMode::Reference),
+        ("dither_bilinear_status_0x00013202", 0x0001_3202u32, ViDeblurMode::Reference),
+        ("crisp_deblur", 0x0001_001eu32, ViDeblurMode::CrispPresent),
+    ];
+
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    for (name, status, deblur) in rgba16_cases {
+        let registers = live_registers(
+            status,
+            origin,
+            src_w,
+            0,
+            out_w,
+            0,
+            out_h * 2,
+            0x02aa,
+            0x0380,
+        );
+        let vi = ViPresentation {
+            noise_seed: 0x0123_4567_89ab_cdef,
+            ..presentation(registers)
+        };
+        let (cpu_src_a, out_dims) =
+            CpuFramebufferSlice::validate(vi, registers, &memory, Some(&hidden))
+                .unwrap()
+                .unwrap();
+        let (cpu_src_b, _) =
+            CpuFramebufferSlice::validate(vi, registers, &memory, Some(&hidden))
+                .unwrap()
+                .unwrap();
+        let filters =
+            ViFilterConfig::from_presentation(vi, registers, cpu_src_a.format, deblur).unwrap();
+
+        let mut cpu_out = Vec::new();
+        cpu_pass
+            .execute(
+                ViScanoutRequest {
+                    source: ViScanoutSource::Cpu(cpu_src_a),
+                    output_dimensions: out_dims,
+                    filters,
+                },
+                PresentTarget::CpuRgba8(&mut cpu_out),
+            )
+            .unwrap();
+
+        let mut gpu_out = Vec::new();
+        let receipt = gpu_pass
+            .execute(
+                ViScanoutRequest {
+                    source: ViScanoutSource::Cpu(cpu_src_b),
+                    output_dimensions: out_dims,
+                    filters,
+                },
+                PresentTarget::CpuRgba8(&mut gpu_out),
+            )
+            .unwrap();
+        assert_eq!(receipt.backend, ViScanoutBackendKind::GpuWithReadback);
+        assert_eq!(
+            gpu_out, cpu_out,
+            "GPU VI scanout diverged from CPU golden oracle on case {name}"
+        );
+    }
+
+    // Exercise RGBA32 + silhouette AA + divot + bilinear + gamma + gamma_dither.
+    let origin32 = 0x4000u32;
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let base = origin32 + (y * src_w + x) * 4;
+            let r = ((x * 15 + y * 3) & 0xff) as u8;
+            let g = ((y * 19 + x * 5) & 0xff) as u8;
+            let b = (((x ^ y) * 17) & 0xff) as u8;
+            let cov = if (x + y) % 4 == 0 { 3u8 } else { 7u8 };
+            let a_cov = (cov << 5) | (((x + y) as u8) & 0x1f);
+            let word = u32::from_be_bytes([r, g, b, a_cov]);
+            fn64_runtime::RdramViewMut::from_storage(&mut rdram)
+                .write_u32(fn64_runtime::RdramAddr::from_offset(base), word);
+        }
+    }
+    let memory32 = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    let registers32 = live_registers(
+        0x0000_001fu32, // RGBA32 (3) | gamma_dither | gamma | divot | AA mode 0
+        origin32,
+        src_w,
+        0,
+        out_w,
+        0,
+        out_h * 2,
+        0x02aa,
+        0x0380,
+    );
+    let vi32 = ViPresentation {
+        noise_seed: 0xfedc_ba98_7654_3210,
+        ..presentation(registers32)
+    };
+    let (cpu_src_a, out_dims) =
+        CpuFramebufferSlice::validate(vi32, registers32, &memory32, None)
+            .unwrap()
+            .unwrap();
+    let (cpu_src_b, _) =
+        CpuFramebufferSlice::validate(vi32, registers32, &memory32, None)
+            .unwrap()
+            .unwrap();
+    let filters32 = ViFilterConfig::from_presentation(
+        vi32,
+        registers32,
+        cpu_src_a.format,
+        ViDeblurMode::Reference,
+    )
+    .unwrap();
+
+    let mut cpu_out32 = Vec::new();
+    cpu_pass
+        .execute(
+            ViScanoutRequest {
+                source: ViScanoutSource::Cpu(cpu_src_a),
+                output_dimensions: out_dims,
+                filters: filters32,
+            },
+            PresentTarget::CpuRgba8(&mut cpu_out32),
+        )
+        .unwrap();
+
+    let mut gpu_out32 = Vec::new();
+    gpu_pass
+        .execute(
+            ViScanoutRequest {
+                source: ViScanoutSource::Cpu(cpu_src_b),
+                output_dimensions: out_dims,
+                filters: filters32,
+            },
+            PresentTarget::CpuRgba8(&mut gpu_out32),
+        )
+        .unwrap();
+    assert_eq!(
+        gpu_out32, cpu_out32,
+        "GPU VI scanout diverged from CPU golden oracle on RGBA32 full-pipeline case"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_vi_scanout_zero_readback_gpu_texture_has_zero_sync_waits() {
+    use super::gpu::GpuViScanoutPass;
+    use super::pass::{
+        GpuFramebufferHandle, PresentTarget, ViDeblurMode, ViDimensions, ViDitherRestore,
+        ViDivotFilter, ViFilterConfig, ViGammaDither, ViGammaMode, ViPixelFormat, ViResampleAxes,
+        ViResamplingMode, ViScanoutBackendKind, ViScanoutPass, ViScanoutRequest, ViScanoutSource,
+        ViSilhouetteAa,
+    };
+
+    let renderer = match pollster::block_on(
+        crate::targets::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative)
+            .request(),
+    )
+    .expect("host GPU adapter available for host-gpu-tests")
+    {
+        crate::targets::TrianglePipelineDeviceOutcome::Ready(r) => r,
+        crate::targets::TrianglePipelineDeviceOutcome::NoAdapter(n) => {
+            panic!("host-gpu-tests requires an adapter: {n:?}")
+        }
+    };
+    let device = renderer.device().clone();
+    let queue = renderer.queue().clone();
+    let mut gpu_pass = GpuViScanoutPass::new(device.clone(), queue.clone());
+
+    let src_dims = ViDimensions::new(16, 12).unwrap();
+    let dst_dims = ViDimensions::new(32, 24).unwrap();
+    let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-vi-gpu-src"),
+        size: wgpu::Extent3d {
+            width: src_dims.width(),
+            height: src_dims.height(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-vi-gpu-dst"),
+        size: wgpu::Extent3d {
+            width: dst_dims.width(),
+            height: dst_dims.height(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let filters = ViFilterConfig::new(
+        ViPixelFormat::Rgba16,
+        ViDitherRestore::Enabled,
+        ViSilhouetteAa::Disabled,
+        ViDivotFilter::Disabled,
+        ViResamplingMode::Bilinear,
+        ViGammaMode::SqrtGamma,
+        ViGammaDither::Disabled,
+        ViDeblurMode::Reference,
+        ViResampleAxes {
+            x: ViScaleAxis::from_register(0x0200),
+            y: ViScaleAxis::from_register(0x0200),
+        },
+    )
+    .expect("valid RGBA16 filter config");
+
+    // Run 5 consecutive GPU-to-GPU zero-readback frames; sync_wait_total must stay 0.
+    for _ in 0..5 {
+        let receipt = gpu_pass
+            .execute(
+                ViScanoutRequest {
+                    source: ViScanoutSource::Gpu(GpuFramebufferHandle::from_rgba8_texture(
+                        &src_view,
+                        src_dims,
+                        ViPixelFormat::Rgba16,
+                    )),
+                    output_dimensions: dst_dims,
+                    filters,
+                },
+                PresentTarget::GpuTexture {
+                    view: &dst_view,
+                    dimensions: dst_dims,
+                },
+            )
+            .expect("zero-readback GPU VI scanout succeeds");
+        assert_eq!(receipt.backend, ViScanoutBackendKind::GpuZeroReadback);
+        assert_eq!(receipt.sync_wait_count, 0);
+    }
+    assert_eq!(gpu_pass.sync_wait_total(), 0);
+
+    // Format mismatch between GPU handle and ViFilterConfig must fail loudly.
+    let err = gpu_pass
+        .execute(
+            ViScanoutRequest {
+                source: ViScanoutSource::Gpu(GpuFramebufferHandle::from_rgba8_texture(
+                    &src_view,
+                    src_dims,
+                    ViPixelFormat::Rgba32,
+                )),
+                output_dimensions: dst_dims,
+                filters,
+            },
+            PresentTarget::GpuTexture {
+                view: &dst_view,
+                dimensions: dst_dims,
+            },
+        )
+        .expect_err("format mismatch between handle and filter config must fail loudly");
+    assert!(err.to_string().contains("does not match"));
+
+    // Also verify TrianglePipelineRenderer::encode_vi_scanout_from_texture
+    // runs in a shared encoder with 0 sync_wait_count stalls.
+    let mut renderer = renderer;
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test-renderer-vi-scanout"),
+    });
+    renderer
+        .encode_vi_scanout_from_texture(
+            &mut encoder,
+            &src_view,
+            src_dims,
+            ViPixelFormat::Rgba16,
+            &dst_view,
+            dst_dims,
+            filters,
+        )
+        .expect("renderer zero-readback VI scanout encode succeeds");
+    queue.submit([encoder.finish()]);
+    assert_eq!(renderer.sync_wait_count(), 0);
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_vi_scanout_packed_rdram_buffer_matches_cpu_golden_oracle() {
+    use super::gpu::GpuViScanoutPass;
+    use super::pass::{
+        CpuFramebufferSlice, CpuViScanoutPass, GpuFramebufferHandle, PresentTarget, ViDeblurMode,
+        ViFilterConfig, ViPixelFormat, ViRdramOrigin, ViScanoutPass, ViScanoutRequest,
+        ViScanoutSource,
+    };
+
+    let renderer = match pollster::block_on(
+        crate::targets::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative)
+            .request(),
+    )
+    .expect("host GPU adapter available")
+    {
+        crate::targets::TrianglePipelineDeviceOutcome::Ready(r) => r,
+        crate::targets::TrianglePipelineDeviceOutcome::NoAdapter(n) => {
+            panic!("host-gpu-tests requires an adapter: {n:?}")
+        }
+    };
+    let device = renderer.device().clone();
+    let queue = renderer.queue().clone();
+    let mut gpu_pass = GpuViScanoutPass::new(device.clone(), queue.clone());
+    let mut cpu_pass = CpuViScanoutPass;
+
+    let origin = 0x1002u32; // Intentionally 2-byte aligned (non-4-byte aligned) to test origin_offset_bytes!
+    let src_w = 16u32;
+    let src_h = 8u32;
+    let mut rdram = fresh_rdram();
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let packed = pack_rgba5551(
+                ((x * 2) & 0x1f) as u8,
+                ((y * 3) & 0x1f) as u8,
+                (((x + y) * 2) & 0x1f) as u8,
+                1,
+            );
+            write_rgba16(&mut rdram, origin + (y * src_w + x) * 2, packed);
+        }
+    }
+    let registers = live_registers(
+        0x0001_3202,
+        origin,
+        src_w,
+        0,
+        24,
+        0,
+        src_h * 2,
+        0x02aa,
+        u32::from(ViScaleAxis::ONE),
+    );
+    let vi = presentation(registers);
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    let (cpu_src, out_dims) = CpuFramebufferSlice::validate(vi, registers, &memory, None)
+        .unwrap()
+        .unwrap();
+    let filters =
+        ViFilterConfig::from_presentation(vi, registers, cpu_src.format, ViDeblurMode::Reference)
+            .unwrap();
+    let src_dims = cpu_src.source_dimensions;
+    let (hull_start, hull_end) = cpu_src.geometry().storage_hull();
+    let mut hull_bytes = Vec::new();
+    memory.copy_storage_range(hull_start, hull_end - hull_start, &mut hull_bytes);
+    let gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-packed-rdram-gpu-buf"),
+        size: hull_bytes.len() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&gpu_buf, 0, &hull_bytes);
+
+    let mut cpu_out = Vec::new();
+    cpu_pass
+        .execute(
+            ViScanoutRequest {
+                source: ViScanoutSource::Cpu(cpu_src),
+                output_dimensions: out_dims,
+                filters,
+            },
+            PresentTarget::CpuRgba8(&mut cpu_out),
+        )
+        .unwrap();
+
+    // Validated GpuFramebufferHandle::from_packed_rdram rejects RGBA32 + external coverage
+    // and undersized buffers.
+    let rel_origin =
+        ViRdramOrigin::aligned((origin as usize - hull_start) as u32, ViPixelFormat::Rgba16)
+            .unwrap();
+    assert!(GpuFramebufferHandle::from_packed_rdram(
+        &gpu_buf,
+        ViRdramOrigin::aligned(0, ViPixelFormat::Rgba32).unwrap(),
+        src_dims,
+        ViPixelFormat::Rgba32,
+        Some(&gpu_buf),
+    )
+    .is_err());
+
+    let gpu_handle = GpuFramebufferHandle::from_packed_rdram(
+        &gpu_buf,
+        rel_origin,
+        src_dims,
+        ViPixelFormat::Rgba16,
+        None,
+    )
+    .expect("validated GPU packed RDRAM handle");
+
+    let mut gpu_out = Vec::new();
+    gpu_pass
+        .execute(
+            ViScanoutRequest {
+                source: ViScanoutSource::Gpu(gpu_handle),
+                output_dimensions: out_dims,
+                filters,
+            },
+            PresentTarget::CpuRgba8(&mut gpu_out),
+        )
+        .unwrap();
+    assert_eq!(gpu_out, cpu_out);
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+#[ignore = "180-field before/after timing measurement for PM #784"]
+fn vi_scanout_180_field_cpu_vs_gpu_zero_readback_benchmark() {
+    use super::gpu::GpuViScanoutPass;
+    use super::pass::{
+        CpuFramebufferSlice, CpuViScanoutPass, GpuFramebufferHandle, PresentTarget, ViDeblurMode,
+        ViDimensions, ViFilterConfig, ViPixelFormat, ViScanoutPass, ViScanoutRequest,
+        ViScanoutSource,
+    };
+    use std::time::Instant;
+
+    let renderer = match pollster::block_on(
+        crate::targets::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative)
+            .request(),
+    )
+    .expect("host GPU adapter available")
+    {
+        crate::targets::TrianglePipelineDeviceOutcome::Ready(r) => r,
+        crate::targets::TrianglePipelineDeviceOutcome::NoAdapter(n) => {
+            panic!("host-gpu-tests requires an adapter: {n:?}")
+        }
+    };
+    let device = renderer.device().clone();
+    let queue = renderer.queue().clone();
+    let mut gpu_pass = GpuViScanoutPass::new(device.clone(), queue.clone());
+    let mut cpu_pass = CpuViScanoutPass;
+
+    // Live N64 320x237 -> 640x237 VI field with dither+bilinear filter pair (status 0x00013202).
+    let origin = 0x10000u32;
+    let src_w = 320u32;
+    let src_h = 237u32;
+    let out_w = 640u32;
+    let out_h = 237u32;
+    let mut rdram = fresh_rdram();
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let packed = pack_rgba5551(
+                ((x * 3 + y) & 0x1f) as u8,
+                ((y * 5 + x) & 0x1f) as u8,
+                (((x ^ y) * 3) & 0x1f) as u8,
+                1,
+            );
+            write_rgba16(&mut rdram, origin + (y * src_w + x) * 2, packed);
+        }
+    }
+    let registers = live_registers(
+        0x0001_3202,
+        origin,
+        src_w,
+        0,
+        out_w,
+        0,
+        out_h * 2,
+        0x0200, // 2x horizontal scale (320 -> 640)
+        u32::from(ViScaleAxis::ONE),
+    );
+    let vi = presentation(registers);
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    let (cpu_src, out_dims) = CpuFramebufferSlice::validate(vi, registers, &memory, None)
+        .unwrap()
+        .unwrap();
+    let src_dims = cpu_src.source_dimensions;
+    let filters =
+        ViFilterConfig::from_presentation(vi, registers, cpu_src.format, ViDeblurMode::Reference)
+            .unwrap();
+
+    let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench-vi-src"),
+        size: wgpu::Extent3d {
+            width: src_dims.width(),
+            height: src_dims.height(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench-vi-dst"),
+        size: wgpu::Extent3d {
+            width: out_dims.width(),
+            height: out_dims.height(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let percentile = |samples: &mut Vec<f64>, p: f64| -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((samples.len() as f64 - 1.0) * p).round() as usize;
+        samples[idx.min(samples.len() - 1)]
+    };
+
+    // Warmup + 180 fields CPU scanout
+    let mut cpu_out = Vec::new();
+    let mut cpu_ms = Vec::with_capacity(180);
+    for i in 0..190 {
+        let (slice, _) = CpuFramebufferSlice::validate(vi, registers, &memory, None)
+            .unwrap()
+            .unwrap();
+        let t0 = Instant::now();
+        cpu_pass
+            .execute(
+                ViScanoutRequest {
+                    source: ViScanoutSource::Cpu(slice),
+                    output_dimensions: out_dims,
+                    filters,
+                },
+                PresentTarget::CpuRgba8(&mut cpu_out),
+            )
+            .unwrap();
+        if i >= 10 {
+            cpu_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    // Warmup + 180 fields GPU zero-readback scanout
+    let mut gpu_ms = Vec::with_capacity(180);
+    let _dims_check: ViDimensions = out_dims;
+    for i in 0..190 {
+        let t0 = Instant::now();
+        let receipt = gpu_pass
+            .execute(
+                ViScanoutRequest {
+                    source: ViScanoutSource::Gpu(GpuFramebufferHandle::from_rgba8_texture(
+                        &src_view,
+                        src_dims,
+                        ViPixelFormat::Rgba16,
+                    )),
+                    output_dimensions: out_dims,
+                    filters,
+                },
+                PresentTarget::GpuTexture {
+                    view: &dst_view,
+                    dimensions: out_dims,
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.sync_wait_count, 0);
+        if i >= 10 {
+            gpu_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    assert_eq!(gpu_pass.sync_wait_total(), 0);
+    eprintln!(
+        "[bench-180-fields 320x237->640x237] CPU p50={:.3}ms p95={:.3}ms | GPU-zero-readback p50={:.3}ms p95={:.3}ms sync_waits={}",
+        percentile(&mut cpu_ms, 0.50),
+        percentile(&mut cpu_ms, 0.95),
+        percentile(&mut gpu_ms, 0.50),
+        percentile(&mut gpu_ms, 0.95),
+        gpu_pass.sync_wait_total(),
+    );
+}

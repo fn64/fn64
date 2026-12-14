@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::super::params::validate_triangle_extent;
-use super::super::readback::{map_and_read_prefix, map_and_read_prefixes, wait_for_submission};
+use super::super::readback::map_and_read_prefixes;
 use super::super::{
     TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent, TMEM_SAMPLE_STATUS_OK,
 };
@@ -573,46 +573,57 @@ impl TrianglePipelineRenderer {
         // One invocation retains exclusive ownership of its packed word for
         // the whole semantic chain. Explicit events preserve state and packet
         // order without cross-invocation target races.
-        let shared_target = &self.compute_hot_color_buffers[0].target;
-        let layout = self
-            .compute_triangle_color_pipeline
-            .get_bind_group_layout(1);
-        let mut chain_groups = Vec::with_capacity(prepared.len());
-        for buffers in &self.compute_hot_color_buffers[..prepared.len()] {
-            chain_groups.push(
-                self.gpu
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("fn64-compute-hot-color-chain-state-group"),
-                        layout: &layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: buffers.triangle.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: buffers.params.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: shared_target.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: buffers.status.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: buffers.work_items.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 6,
-                                resource: buffers.work_triangle_indices.as_entire_binding(),
-                            },
-                        ],
-                    }),
-            );
+        // Pool chain bind groups across frames, rebuilding only when underlying
+        // buffer allocations change or the chain grows past the cached length.
+        if self.compute_hot_color_chain_groups_generation
+            != self.compute_hot_color_resource_generations
+            || self.compute_hot_color_chain_groups.len() < prepared.len()
+        {
+            let shared_target = &self.compute_hot_color_buffers[0].target;
+            let layout = self
+                .compute_triangle_color_pipeline
+                .get_bind_group_layout(1);
+            self.compute_hot_color_chain_groups.clear();
+            self.compute_hot_color_chain_groups
+                .reserve(self.compute_hot_color_buffers.len());
+            for buffers in &self.compute_hot_color_buffers {
+                self.compute_hot_color_chain_groups.push(
+                    self.gpu
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("fn64-compute-hot-color-chain-state-group"),
+                            layout: &layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: buffers.triangle.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: buffers.params.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: shared_target.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: buffers.status.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: buffers.work_items.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 6,
+                                    resource: buffers.work_triangle_indices.as_entire_binding(),
+                                },
+                            ],
+                        }),
+                );
+            }
+            self.compute_hot_color_chain_groups_generation =
+                self.compute_hot_color_resource_generations;
         }
         let timing_bind_groups = compute_chain_timing_lap(&mut timing_mark);
 
@@ -668,7 +679,7 @@ impl TrianglePipelineRenderer {
                 let buffers = &self.compute_hot_color_buffers[index];
                 pass.set_pipeline(&self.compute_triangle_color_pipeline);
                 pass.set_bind_group(0, &buffers.tmem_group, &[]);
-                pass.set_bind_group(1, &chain_groups[index], &[]);
+                pass.set_bind_group(1, &self.compute_hot_color_chain_groups[index], &[]);
                 pass.dispatch_workgroups(batch.workgroups, 1, 1);
             }
         }
@@ -703,13 +714,25 @@ impl TrianglePipelineRenderer {
         let command_buffer = encoder.finish();
         let timing_encode = compute_chain_timing_lap(&mut timing_mark);
         let poll_timeout = self.gpu.poll_timeout();
-        let submission = self.gpu.queue.submit([command_buffer]);
+        let _submission = self.gpu.queue.submit([command_buffer]);
         let timing_submit = compute_chain_timing_lap(&mut timing_mark);
-        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
-        let timing_wait = compute_chain_timing_lap(&mut timing_mark);
+        // Batch all required readbacks (status, checkpoint output, and optional
+        // GPU timestamp queries) into one single map_and_read_prefixes poll,
+        // removing the redundant wait_for_submission + separate timestamp polls.
+        let mut readbacks = Vec::with_capacity(3);
+        readbacks.push((chain_status_readback, chain_status_bytes));
+        readbacks.push((
+            &self.compute_hot_color_buffers[0].target_readback,
+            checkpoint_output_bytes,
+        ));
         if let Some((_, _, readback)) = &gpu_queries {
-            let bytes =
-                map_and_read_prefix(&self.gpu.device, readback, gpu_query_bytes, poll_timeout)?;
+            readbacks.push((readback, gpu_query_bytes));
+        }
+        self.sync_wait_count += 1;
+        let mut mapped = map_and_read_prefixes(&self.gpu.device, &readbacks, poll_timeout)?;
+        let timing_wait = compute_chain_timing_lap(&mut timing_mark);
+        if gpu_queries.is_some() {
+            let bytes = mapped.remove(2);
             let resolved_timestamps = bytes
                 .chunks_exact(wgpu::QUERY_SIZE as usize)
                 .map(|word| u64::from_le_bytes(word.try_into().expect("eight timestamp bytes")))
@@ -754,13 +777,6 @@ impl TrianglePipelineRenderer {
             );
         }
         let timing_gpu_map = compute_chain_timing_lap(&mut timing_mark);
-        let mut readbacks = Vec::with_capacity(2);
-        readbacks.push((chain_status_readback, chain_status_bytes));
-        readbacks.push((
-            &self.compute_hot_color_buffers[0].target_readback,
-            checkpoint_output_bytes,
-        ));
-        let mut mapped = map_and_read_prefixes(&self.gpu.device, &readbacks, poll_timeout)?;
         let statuses = mapped.remove(0);
         let mut status_offset = 0usize;
         for batch in &prepared {

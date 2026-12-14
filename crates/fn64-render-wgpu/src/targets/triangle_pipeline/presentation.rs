@@ -1,18 +1,26 @@
+use std::sync::mpsc;
+
 use super::device::create_triangle_pipelines;
 use super::fixture_upload::FixtureLayout;
 use super::hd_textures::HdTextureGpuCache;
 use super::params::validate_triangle_extent;
-use super::readback::{map_and_read, wait_for_submission};
+use super::readback::{map_and_read, CALLBACK_TIMEOUT};
 use super::submit::{FixturePipelineKind, FixtureRunTargets};
 use super::{
-    PresentationRaster, PresentationStatusFailure, TriangleFixture, TrianglePipelineError,
-    TrianglePipelineRenderer, TriangleTargetExtent, COLOR_FORMAT, DEPTH_FORMAT,
+    PresentationRaster, PresentationStatusCheck, PresentationStatusFailure, TriangleFixture,
+    TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent, COLOR_FORMAT,
+    DEPTH_FORMAT,
 };
 use crate::shader_manifest::{
     presentation_triangle_fragment_wgsl, PRESENTATION_MSAA_SEED_WGSL, TRIANGLE_PIPELINE_VERTEX_WGSL,
 };
 use crate::targets::ColorTargetKey;
 use crate::texture_pack::TexturePackControl;
+use crate::vi_scanout::gpu::GpuViScanoutPass;
+use crate::vi_scanout::pass::{
+    GpuFramebufferHandle, PresentTarget, ReadbackPolicy, ViDimensions, ViFilterConfig,
+    ViPixelFormat, ViScanoutRequest, ViScanoutSource,
+};
 
 /// Presentation rasters resolve multisampled silhouettes into the
 /// single-sample geometry color. Guest-memory draws stay single-sampled.
@@ -139,11 +147,255 @@ pub(crate) enum GeometrySpanSeed<'a> {
 }
 
 /// Span attachments retained across spans of one extent, so a steady stream
-/// of same-sized presentation rasters allocates no textures.
+/// of same-sized presentation rasters allocates no textures or seed bind groups.
+/// `color_view` is stored alongside `color` so `seed_bind_group` is structurally
+/// bound to this exact texture.
 pub(super) struct RetainedSpanTargets {
     extent: TriangleTargetExtent,
     color: wgpu::Texture,
+    color_view: wgpu::TextureView,
     depth: wgpu::Texture,
+    seed_bind_group: Option<wgpu::BindGroup>,
+}
+
+const PRESENTATION_STATUS_RING_SLOTS: usize = 3;
+
+enum StatusReadbackSlotState {
+    Idle,
+    Pending(mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>),
+}
+
+struct StatusReadbackSlot {
+    buffer: wgpu::Buffer,
+    state: StatusReadbackSlotState,
+}
+
+/// Pooled ring of 4-byte status readback buffers enabling zero-stall
+/// `ReadbackPolicy::AsyncDeferred` presentation submits.
+struct StatusReadbackRing {
+    slots: [StatusReadbackSlot; PRESENTATION_STATUS_RING_SLOTS],
+    next_slot: usize,
+}
+
+impl StatusReadbackRing {
+    fn new(device: &wgpu::Device) -> Self {
+        let slots = std::array::from_fn(|i| StatusReadbackSlot {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("fn64-presentation-status-ring-{i}")),
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            state: StatusReadbackSlotState::Idle,
+        });
+        Self {
+            slots,
+            next_slot: 0,
+        }
+    }
+
+    /// Non-blocking poll and drain of any completed ring slots. Returns the
+    /// first non-OK failure observed among completed slots, if any.
+    fn drain_ready(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<Option<PresentationStatusFailure>, TrianglePipelineError> {
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut first_failure = None;
+        for slot in &mut self.slots {
+            let ready = match &slot.state {
+                StatusReadbackSlotState::Idle => None,
+                StatusReadbackSlotState::Pending(rx) => match rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        slot.state = StatusReadbackSlotState::Idle;
+                        slot.buffer.unmap();
+                        if first_failure.is_some() {
+                            return Ok(first_failure);
+                        }
+                        return Err(TrianglePipelineError::Readback(
+                            "deferred presentation status callback disconnected".into(),
+                        ));
+                    }
+                },
+            };
+            if let Some(map_res) = ready {
+                slot.state = StatusReadbackSlotState::Idle;
+                if let Err(err) = map_res {
+                    slot.buffer.unmap();
+                    if first_failure.is_some() {
+                        return Ok(first_failure);
+                    }
+                    return Err(TrianglePipelineError::Readback(err.to_string()));
+                }
+                let packed = {
+                    let slice = slot.buffer.slice(..4);
+                    let mapped = match slice.get_mapped_range() {
+                        Ok(mapped) => mapped,
+                        Err(err) => {
+                            slot.buffer.unmap();
+                            return Err(TrianglePipelineError::Readback(err.to_string()));
+                        }
+                    };
+                    u32::from_le_bytes(mapped[..4].try_into().expect("four status bytes"))
+                };
+                slot.buffer.unmap();
+                if first_failure.is_none() && packed != PRESENTATION_STATUS_ALL_OK {
+                    first_failure = Some(PresentationStatusFailure {
+                        pixel: (packed >> 8) as usize,
+                        status: packed & 0xff,
+                    });
+                }
+            }
+        }
+        Ok(first_failure)
+    }
+
+    /// Blocking drain of all pending ring slots before replacing or retiring
+    /// presentation resources so no in-flight failure is ever discarded.
+    fn drain_all_blocking(
+        &mut self,
+        device: &wgpu::Device,
+        poll_timeout: std::time::Duration,
+        sync_wait_count: &mut u64,
+    ) -> Result<Option<PresentationStatusFailure>, TrianglePipelineError> {
+        let has_pending = self
+            .slots
+            .iter()
+            .any(|slot| matches!(slot.state, StatusReadbackSlotState::Pending(_)));
+        if !has_pending {
+            return Ok(None);
+        }
+        *sync_wait_count += 1;
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(poll_timeout),
+            })
+            .map_err(|err| TrianglePipelineError::Readback(err.to_string()))?;
+        let mut first_failure = None;
+        for idx in 0..PRESENTATION_STATUS_RING_SLOTS {
+            let slot = &mut self.slots[idx];
+            let prev = std::mem::replace(&mut slot.state, StatusReadbackSlotState::Idle);
+            if let StatusReadbackSlotState::Pending(rx) = prev {
+                let map_res = match rx.recv_timeout(CALLBACK_TIMEOUT) {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(TrianglePipelineError::Readback(err.to_string())),
+                    Err(_) => Err(TrianglePipelineError::Readback(
+                        "status ring drain timeout".into(),
+                    )),
+                };
+                if let Err(err) = map_res {
+                    for rem in &mut self.slots[idx..] {
+                        rem.state = StatusReadbackSlotState::Idle;
+                        rem.buffer.unmap();
+                    }
+                    return Err(err);
+                }
+                let packed = {
+                    let slice = slot.buffer.slice(..4);
+                    let mapped = match slice.get_mapped_range() {
+                        Ok(mapped) => mapped,
+                        Err(err) => {
+                            for rem in &mut self.slots[idx..] {
+                                rem.state = StatusReadbackSlotState::Idle;
+                                rem.buffer.unmap();
+                            }
+                            return Err(TrianglePipelineError::Readback(err.to_string()));
+                        }
+                    };
+                    u32::from_le_bytes(mapped[..4].try_into().expect("four status bytes"))
+                };
+                slot.buffer.unmap();
+                if first_failure.is_none() && packed != PRESENTATION_STATUS_ALL_OK {
+                    first_failure = Some(PresentationStatusFailure {
+                        pixel: (packed >> 8) as usize,
+                        status: packed & 0xff,
+                    });
+                }
+            }
+        }
+        Ok(first_failure)
+    }
+
+    /// Pick an idle slot without blocking when one is free. If all slots are
+    /// still in flight, waits once for the oldest slot to complete and drains it.
+    fn acquire_slot(
+        &mut self,
+        device: &wgpu::Device,
+        poll_timeout: std::time::Duration,
+        sync_wait_count: &mut u64,
+    ) -> Result<(usize, wgpu::Buffer, Option<PresentationStatusFailure>), TrianglePipelineError> {
+        let mut deferred_failure = self.drain_ready(device)?;
+        for offset in 0..PRESENTATION_STATUS_RING_SLOTS {
+            let idx = (self.next_slot + offset) % PRESENTATION_STATUS_RING_SLOTS;
+            if matches!(self.slots[idx].state, StatusReadbackSlotState::Idle) {
+                self.next_slot = (idx + 1) % PRESENTATION_STATUS_RING_SLOTS;
+                return Ok((idx, self.slots[idx].buffer.clone(), deferred_failure));
+            }
+        }
+        // All ring slots are still in flight (e.g. back-to-back unpaced bursts
+        // deeper than PRESENTATION_STATUS_RING_SLOTS); wait once for the oldest slot.
+        let idx = self.next_slot;
+        self.next_slot = (idx + 1) % PRESENTATION_STATUS_RING_SLOTS;
+        *sync_wait_count += 1;
+        if let Err(err) = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(poll_timeout),
+        }) {
+            for slot in &mut self.slots {
+                slot.state = StatusReadbackSlotState::Idle;
+                slot.buffer.unmap();
+            }
+            return Err(TrianglePipelineError::Readback(err.to_string()));
+        }
+        let slot = &mut self.slots[idx];
+        let prev = std::mem::replace(&mut slot.state, StatusReadbackSlotState::Idle);
+        if let StatusReadbackSlotState::Pending(rx) = prev {
+            let map_res = match rx.recv_timeout(CALLBACK_TIMEOUT) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(TrianglePipelineError::Readback(err.to_string())),
+                Err(_) => Err(TrianglePipelineError::Readback(
+                    "status ring map timeout".into(),
+                )),
+            };
+            if let Err(err) = map_res {
+                slot.buffer.unmap();
+                return Err(err);
+            }
+            let packed = {
+                let slice = slot.buffer.slice(..4);
+                let mapped = match slice.get_mapped_range() {
+                    Ok(mapped) => mapped,
+                    Err(err) => {
+                        slot.buffer.unmap();
+                        return Err(TrianglePipelineError::Readback(err.to_string()));
+                    }
+                };
+                u32::from_le_bytes(mapped[..4].try_into().expect("four status bytes"))
+            };
+            slot.buffer.unmap();
+            if deferred_failure.is_none() && packed != PRESENTATION_STATUS_ALL_OK {
+                deferred_failure = Some(PresentationStatusFailure {
+                    pixel: (packed >> 8) as usize,
+                    status: packed & 0xff,
+                });
+            }
+        }
+        Ok((idx, self.slots[idx].buffer.clone(), deferred_failure))
+    }
+
+    fn arm_pending(&mut self, idx: usize) {
+        let slot = &mut self.slots[idx];
+        let (tx, rx) = mpsc::sync_channel(1);
+        slot.buffer
+            .slice(..4)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.try_send(res);
+            });
+        slot.state = StatusReadbackSlotState::Pending(rx);
+    }
 }
 
 /// Presentation-raster resources retained for one `(extent, msaa)` pair:
@@ -158,6 +410,7 @@ pub(super) struct PresentationRasterResources {
     snapshot: wgpu::Buffer,
     first_failure: wgpu::Buffer,
     first_failure_readback: wgpu::Buffer,
+    status_ring: StatusReadbackRing,
     reduce_bind_group: wgpu::BindGroup,
 }
 
@@ -231,11 +484,14 @@ impl TrianglePipelineRenderer {
                         | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
+                let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
                 let depth = self.triangle_attachment(extent, DEPTH_FORMAT, false);
                 self.retained_span_targets = Some(RetainedSpanTargets {
                     extent,
                     color: color.clone(),
+                    color_view,
                     depth: depth.clone(),
+                    seed_bind_group: None,
                 });
                 (color, depth)
             }
@@ -309,10 +565,11 @@ impl TrianglePipelineRenderer {
         fixtures: &[TriangleFixture],
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
-        self.draw_presentation_resident_with_options(
+        self.draw_presentation_resident_with_policy(
             fixtures,
             crate::PresentationMsaa::X4,
             None,
+            ReadbackPolicy::SyncDiagnostic,
             append,
         )
     }
@@ -324,7 +581,52 @@ impl TrianglePipelineRenderer {
         msaa: crate::PresentationMsaa,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
-        self.draw_presentation_resident_with_options(fixtures, msaa, None, append)
+        self.draw_presentation_resident_with_policy(
+            fixtures,
+            msaa,
+            None,
+            ReadbackPolicy::SyncDiagnostic,
+            append,
+        )
+    }
+
+    /// Encode a zero-readback GPU VI scanout pass reading directly from a
+    /// resident GPU RGBA8 texture into `target_view` inside `encoder`.
+    /// Issues 0 `device.poll(Wait)` stalls and performs 0 CPU readbacks.
+    ///
+    /// **Single-scanout-per-submit invariant:** callers must submit `encoder`
+    /// before calling this method a second time on the same renderer.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn encode_vi_scanout_from_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        source_view: &wgpu::TextureView,
+        source_dimensions: ViDimensions,
+        source_format: ViPixelFormat,
+        target_view: &wgpu::TextureView,
+        output_dimensions: ViDimensions,
+        filters: ViFilterConfig,
+    ) -> Result<(), fn64_render::RenderError> {
+        let device = self.gpu.device.clone();
+        let queue = self.gpu.queue.clone();
+        let pass = self
+            .vi_scanout_pass
+            .get_or_insert_with(|| GpuViScanoutPass::new(device, queue));
+        let request = ViScanoutRequest {
+            source: ViScanoutSource::Gpu(GpuFramebufferHandle::from_rgba8_texture(
+                source_view,
+                source_dimensions,
+                source_format,
+            )),
+            output_dimensions,
+            filters,
+        };
+        let target = PresentTarget::GpuTexture {
+            view: target_view,
+            dimensions: output_dimensions,
+        };
+        let _ = pass.encode_into_encoder(encoder, &request, &target)?;
+        Ok(())
     }
 
     pub(crate) fn draw_presentation_resident_with_options(
@@ -332,6 +634,27 @@ impl TrianglePipelineRenderer {
         fixtures: &[TriangleFixture],
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
+        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Result<PresentationRaster, TrianglePipelineError> {
+        // Production presentation keeps SyncDiagnostic (single-poll, removing
+        // the prior double-poll wait_for_submission + map_and_read) so every
+        // draw's TMEM failure is attributed to its exact fixtures before pixels
+        // are published.
+        self.draw_presentation_resident_with_policy(
+            fixtures,
+            msaa,
+            texture_pack,
+            ReadbackPolicy::SyncDiagnostic,
+            append,
+        )
+    }
+
+    pub(crate) fn draw_presentation_resident_with_policy(
+        &mut self,
+        fixtures: &[TriangleFixture],
+        msaa: crate::PresentationMsaa,
+        texture_pack: Option<&TexturePackControl>,
+        readback_policy: ReadbackPolicy,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         assert!(
@@ -382,7 +705,8 @@ impl TrianglePipelineRenderer {
         let layout = FixtureLayout::new(&self.gpu.device.limits());
         self.fixture_upload
             .upload(&layout, &self.gpu, fixtures, padded_bytes_per_row / 4, true);
-        self.ensure_presentation_resources(extent, msaa, padded_bytes_per_row);
+        let drained_on_realloc =
+            self.ensure_presentation_resources(extent, msaa, padded_bytes_per_row)?;
         let hd_bind_groups: Vec<wgpu::BindGroup> = {
             let hd_cache = &mut self
                 .presentation_pipelines
@@ -499,29 +823,81 @@ impl TrianglePipelineRenderer {
             pass.set_bind_group(0, &reduce_bind_group, &[]);
             pass.dispatch_workgroups(extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
         }
-        encoder.copy_buffer_to_buffer(&first_failure, 0, &first_failure_readback, 0, 4);
+        let poll_timeout = self.gpu.poll_timeout();
+        let async_slot = match readback_policy {
+            ReadbackPolicy::AsyncDeferred => {
+                let acquired = self
+                    .presentation_resources
+                    .as_mut()
+                    .expect("presentation resources were just ensured")
+                    .status_ring
+                    .acquire_slot(&self.gpu.device, poll_timeout, &mut self.sync_wait_count);
+                let (slot_idx, slot_buf, deferred_failure) = match acquired {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        self.presentation_resources = None;
+                        return Err(err);
+                    }
+                };
+                encoder.copy_buffer_to_buffer(&first_failure, 0, &slot_buf, 0, 4);
+                Some((slot_idx, drained_on_realloc.or(deferred_failure)))
+            }
+            ReadbackPolicy::SyncDiagnostic => {
+                encoder.copy_buffer_to_buffer(&first_failure, 0, &first_failure_readback, 0, 4);
+                None
+            }
+            ReadbackPolicy::ZeroReadback => None,
+        };
         append(&mut encoder, &color_texture);
-        let submission = self.gpu.queue.submit([encoder.finish()]);
+        let _submission = self.gpu.queue.submit([encoder.finish()]);
         if let Some(span) = &mut self.geometry_span {
             span.draws += fixtures.len();
             span.presentation = true;
             span.multisampled = want_msaa;
         }
-        let poll_timeout = self.gpu.poll_timeout();
-        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
-        let packed = map_and_read(&self.gpu.device, &first_failure_readback, poll_timeout)?;
+        let status = match readback_policy {
+            ReadbackPolicy::ZeroReadback => match drained_on_realloc {
+                Some(failure) => PresentationStatusCheck::Checked(Some(failure)),
+                None => PresentationStatusCheck::Unchecked,
+            },
+            ReadbackPolicy::AsyncDeferred => {
+                let (slot_idx, deferred_failure) =
+                    async_slot.expect("AsyncDeferred acquired a status ring slot");
+                self.presentation_resources
+                    .as_mut()
+                    .expect("presentation resources exist")
+                    .status_ring
+                    .arm_pending(slot_idx);
+                // Non-blocking poll lets the GPU start work without stalling.
+                let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                PresentationStatusCheck::Checked(deferred_failure)
+            }
+            ReadbackPolicy::SyncDiagnostic => {
+                self.sync_wait_count += 1;
+                let packed = match map_and_read(&self.gpu.device, &first_failure_readback, poll_timeout) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        first_failure_readback.unmap();
+                        self.presentation_resources = None;
+                        return Err(err);
+                    }
+                };
+                let packed =
+                    u32::from_le_bytes(packed[..4].try_into().expect("four status bytes"));
+                let sync_failure =
+                    (packed != PRESENTATION_STATUS_ALL_OK).then(|| PresentationStatusFailure {
+                        pixel: (packed >> 8) as usize,
+                        status: packed & 0xff,
+                    });
+                PresentationStatusCheck::Checked(drained_on_realloc.or(sync_failure))
+            }
+        };
         if let Some(poisoned) = self.poisoned() {
             return Err(poisoned);
         }
-        let packed = u32::from_le_bytes(packed[..4].try_into().expect("four status bytes"));
         Ok(PresentationRaster {
             color: color_texture,
-            first_failure: (packed != PRESENTATION_STATUS_ALL_OK).then(|| {
-                PresentationStatusFailure {
-                    pixel: (packed >> 8) as usize,
-                    status: packed & 0xff,
-                }
-            }),
+            status,
         })
     }
 
@@ -654,17 +1030,35 @@ impl TrianglePipelineRenderer {
             .as_ref()
             .expect("presentation pipelines precede their seed")
             .seed;
-        let bind_group = self
-            .gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fn64-presentation-multisample-seed"),
-                layout: &seed.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(color_view),
-                }],
-            });
+        let bind_group = if let Some(retained) = self.retained_span_targets.as_mut() {
+            let retained_view = &retained.color_view;
+            retained
+                .seed_bind_group
+                .get_or_insert_with(|| {
+                    self.gpu
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("fn64-presentation-multisample-seed"),
+                            layout: &seed.get_bind_group_layout(0),
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(retained_view),
+                            }],
+                        })
+                })
+                .clone()
+        } else {
+            self.gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("fn64-presentation-multisample-seed"),
+                    layout: &seed.get_bind_group_layout(0),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(color_view),
+                    }],
+                })
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fn64-presentation-multisample-seed"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -691,7 +1085,7 @@ impl TrianglePipelineRenderer {
         extent: TriangleTargetExtent,
         msaa: crate::PresentationMsaa,
         padded_bytes_per_row: u32,
-    ) {
+    ) -> Result<Option<PresentationStatusFailure>, TrianglePipelineError> {
         if self.presentation_pipelines.is_none() {
             self.presentation_pipelines = Some(self.create_presentation_pipelines());
         }
@@ -700,8 +1094,27 @@ impl TrianglePipelineRenderer {
             .as_ref()
             .is_some_and(|resources| resources.extent == extent && resources.msaa == msaa)
         {
-            return;
+            return Ok(None);
         }
+        // Drain any pending async status ring slots before replacing resources
+        // and propagate any observed failure so an extent or MSAA change never
+        // discards in-flight failure statuses.
+        let drained_failure = if let Some(old) = self.presentation_resources.as_mut() {
+            let poll_timeout = self.gpu.poll_timeout();
+            match old.status_ring.drain_all_blocking(
+                &self.gpu.device,
+                poll_timeout,
+                &mut self.sync_wait_count,
+            ) {
+                Ok(failure) => failure,
+                Err(err) => {
+                    self.presentation_resources = None;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         let sample_count = msaa.sample_count();
         let make_attachment = |label, format, usage| {
             self.gpu
@@ -785,6 +1198,7 @@ impl TrianglePipelineRenderer {
                     },
                 ],
             });
+        let status_ring = StatusReadbackRing::new(&self.gpu.device);
         self.presentation_resources = Some(PresentationRasterResources {
             extent,
             msaa,
@@ -794,7 +1208,9 @@ impl TrianglePipelineRenderer {
             snapshot,
             first_failure,
             first_failure_readback,
+            status_ring,
             reduce_bind_group,
         });
+        Ok(drained_failure)
     }
 }

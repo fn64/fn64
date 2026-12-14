@@ -138,6 +138,7 @@ use fixture_upload::FixtureUpload;
 use presentation::{
     GeometrySpanTargets, PresentationPipelines, PresentationRasterResources, RetainedSpanTargets,
 };
+use readback::ReadbackResourcePool;
 
 pub use compute::ComputeCoverageTriangle;
 #[cfg(all(test, feature = "host-gpu-tests"))]
@@ -171,11 +172,21 @@ pub const TMEM_SAMPLE_STATUS_INVALID_BYTE: u32 = 2;
 #[cfg(all(test, feature = "host-gpu-tests"))]
 pub const TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT: u32 = 4;
 
+/// Explicit outcome of the presentation TMEM-sample status check, so
+/// `ReadbackPolicy::ZeroReadback` (`Unchecked`) can never be mistaken for a
+/// verified clean draw (`Checked(None)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+pub(crate) enum PresentationStatusCheck {
+    Checked(Option<PresentationStatusFailure>),
+    Unchecked,
+}
+
 /// The GPU-resident result of one presentation raster.
 pub(crate) struct PresentationRaster {
     pub color: wgpu::Texture,
-    /// The first non-OK `tmem_sample.wgsl` status in row-major pixel order.
-    pub first_failure: Option<PresentationStatusFailure>,
+    /// Explicit status-check result (`Checked(first_failure)` vs `Unchecked`).
+    pub status: PresentationStatusCheck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,4 +241,17 @@ pub struct TrianglePipelineRenderer {
     /// churn without retaining dispatch, TMEM, or checkpoint ownership.
     compute_hot_color_plan_scratch: ComputeHotColorPlanScratch,
     compute_hot_color_resource_generations: u64,
+    /// Cached bind groups for `compute_triangle_hot_color_chain_checkpoints`,
+    /// invalidated only when `compute_hot_color_resource_generations` advances.
+    compute_hot_color_chain_groups: Vec<wgpu::BindGroup>,
+    compute_hot_color_chain_groups_generation: u64,
+    /// Pooled readback textures/buffers reused across `submit_with_readback`
+    /// calls of the same extent.
+    readback_pool: Option<ReadbackResourcePool>,
+    /// Observable count of synchronous `device.poll(Wait)` calls issued by
+    /// this renderer (0 on steady-state zero-readback / async-deferred paths).
+    sync_wait_count: u64,
+    /// Lazily-created pooled zero-readback GPU VI scanout pass.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    vi_scanout_pass: Option<crate::vi_scanout::gpu::GpuViScanoutPass>,
 }

@@ -3889,6 +3889,76 @@ mod host_gpu_tests {
     }
 
     #[test]
+    fn presentation_readback_policies_preserve_checked_vs_unchecked_and_zero_stalls() {
+        let mut renderer = tlut_renderer();
+        let fixture = uniform_yellow_at(0.75);
+        let extent = fixture.extent;
+        let key = crate::ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(0x2000).unwrap(),
+            crate::ColorTargetExtent::try_new(extent.width, extent.height).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+
+        // ZeroReadback returns Unchecked with 0 sync_wait_count stalls.
+        let waits_before = renderer.sync_wait_count();
+        renderer.begin_geometry_span(key, extent, super::GeometrySpanSeed::Uniform([0; 4]));
+        let raster = renderer
+            .draw_presentation_resident_with_policy(
+                &[fixture.clone()],
+                crate::PresentationMsaa::X4,
+                None,
+                crate::vi_scanout::pass::ReadbackPolicy::ZeroReadback,
+                |_, _| {},
+            )
+            .unwrap();
+        renderer.reset_geometry_span();
+        assert_eq!(
+            raster.status,
+            crate::targets::PresentationStatusCheck::Unchecked
+        );
+        assert_eq!(renderer.sync_wait_count(), waits_before);
+
+        // AsyncDeferred uses the 3-slot ring with 0 sync_wait_count stalls across 3 draws.
+        for _ in 0..3 {
+            renderer.begin_geometry_span(key, extent, super::GeometrySpanSeed::Uniform([0; 4]));
+            let raster = renderer
+                .draw_presentation_resident_with_policy(
+                    &[fixture.clone()],
+                    crate::PresentationMsaa::X4,
+                    None,
+                    crate::vi_scanout::pass::ReadbackPolicy::AsyncDeferred,
+                    |_, _| {},
+                )
+                .unwrap();
+            renderer.reset_geometry_span();
+            assert_eq!(
+                raster.status,
+                crate::targets::PresentationStatusCheck::Checked(None)
+            );
+        }
+        assert_eq!(renderer.sync_wait_count(), waits_before);
+
+        // Switching MSAA mode while AsyncDeferred slots are pending drains the
+        // old ring cleanly before reallocating presentation resources.
+        renderer.begin_geometry_span(key, extent, super::GeometrySpanSeed::Uniform([0; 4]));
+        let raster_1x = renderer
+            .draw_presentation_resident_with_policy(
+                &[fixture],
+                crate::PresentationMsaa::Off,
+                None,
+                crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
+                |_, _| {},
+            )
+            .unwrap();
+        renderer.reset_geometry_span();
+        assert_eq!(
+            raster_1x.status,
+            crate::targets::PresentationStatusCheck::Checked(None)
+        );
+    }
+
+    #[test]
     fn required_host_presentation_readback_matches_full_depth_tested_color_and_status() {
         let mut renderer = tlut_renderer();
         let near = covering_triangle_fixture();
@@ -3939,7 +4009,11 @@ mod host_gpu_tests {
                 .iter()
                 .position(|&status| status != TMEM_SAMPLE_STATUS_OK);
             assert_eq!(first.is_some(), expected_status != TMEM_SAMPLE_STATUS_OK);
-            match (raster.first_failure, first) {
+            let crate::targets::PresentationStatusCheck::Checked(first_failure) = raster.status
+            else {
+                panic!("SyncDiagnostic presentation draw must return Checked status");
+            };
+            match (first_failure, first) {
                 (None, None) => {}
                 (Some(failure), Some(pixel)) => {
                     assert!(failure.pixel <= pixel, "{failure:?} after pixel {pixel}");
@@ -4020,7 +4094,11 @@ mod host_gpu_tests {
                 .tmem_sample_status
                 .iter()
                 .position(|&status| status != TMEM_SAMPLE_STATUS_OK);
-            match (raster_1x.first_failure, first) {
+            let crate::targets::PresentationStatusCheck::Checked(first_failure) = raster_1x.status
+            else {
+                panic!("SyncDiagnostic presentation draw must return Checked status");
+            };
+            match (first_failure, first) {
                 (None, None) => {}
                 (Some(failure), Some(pixel)) => {
                     assert_eq!(failure.pixel, pixel);
@@ -5615,7 +5693,10 @@ mod host_gpu_tests {
                     .draw_presentation_resident(fixtures, |_, _| {})
                     .unwrap();
                 renderer.reset_geometry_span();
-                assert_eq!(raster.first_failure, None);
+                assert_eq!(
+                    raster.status,
+                    crate::targets::PresentationStatusCheck::Checked(None)
+                );
                 read_texture_rgba8(renderer, &raster.color)
             };
 
