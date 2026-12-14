@@ -82,73 +82,80 @@ pub(crate) fn cartridge_rom_window_offset(vaddr: u64) -> Option<u32> {
     .then(|| physical - 0x1000_0000)
 }
 
-/// Name an access to PI domain-1 address 1 instead of letting it fall through
-/// as an anonymous unbacked-memory fault.
+/// Model an absent N64DD ASIC/IPL on cartridge-only hosts (`host.leo_disk` is
+/// `None`) by default, or trap loudly when `FN64_ABSENT_N64DD=0` is set or a
+/// 64DD handle is configured via `configure_leo_disk`.
 ///
-/// `epi_domain_for_address` accepts `PI_DOM1_ADDR1` (0x0600_0000..=0x07ff_ffff,
-/// the N64DD window) for `osPiHandle` operations, but
-/// `cartridge_rom_window_offset` accepts only `PI_DOM1_ADDR2`, the cartridge
-/// ROM. So a direct CPU read there matched no window, was not backed RDRAM,
-/// and surfaced as `MemoryFault { addr: 0xffffffffa6000000 }` -- a message
-/// that says nothing about which device is missing.
+/// `epi_domain_for_address` accepts `PI_DOM1_ADDR1` (`0x0600_0000..=0x07ff_ffff`,
+/// 64DD IPL ROM) and `PI_DOM2_ADDR1` (`0x0500_0000..=0x05ff_ffff`, 64DD ASIC
+/// registers) for `osPiHandle` operations, while `cartridge_rom_window_offset`
+/// accepts only `PI_DOM1_ADDR2` (cartridge ROM). Retail cartridge games probe
+/// both windows at boot to detect whether a 64DD is attached:
 ///
-/// WM2000 hits this: it configures the BSD domain-1 registers at
-/// 0xA4600018/0x20 and then probes the device at 0x8002_2620.
+/// - **`PI_DOM1_ADDR1`** (e.g. WM2000's probe at `0x8002_2620`): reads return
+///   `0`, encoding all-zero BCD version nibbles ("no drive revision").
+/// - **`PI_DOM2_ADDR1`** (e.g. `ASIC_STATUS` at `0x0500_0508`): reads return
+///   the AD16 repeated-halfword open-bus word (`pi_open_bus_word(physical)`,
+///   e.g. `0x0508_0508`) so bits 23:16 remain nonzero and retail 64DD probes
+///   conclude no drive is attached rather than mistaking `0` for a ready ASIC.
 ///
-/// This deliberately traps rather than returning a value. Real hardware
-/// returns open-bus for an absent device, but the exact value is a
-/// MEASUREMENT question, and inventing one would fabricate hardware behaviour
-/// -- the same reason the U5 frontier leaves device timing open rather than
-/// guessing. Naming the device costs nothing and turns an anonymous fault into
-/// an actionable one.
-/// Model an ABSENT N64DD ASIC, opt-in via `FN64_ABSENT_N64DD=1`.
-///
-/// Disassembling WM2000's probe settles what this read is for, which the
-/// mupen-vs-Ares disagreement about open-bus never could:
-///
-/// ```text
-/// 0x80022550  lui  $14,0x8004 ; lw $14,0x7f10($14)   load guard
-/// 0x80022560  bne  $14,$0,+6                          guard!=0 -> 0x8002257c
-/// 0x8002257c  sw   $0,0x7f10($1)                      CLEAR the guard
-/// 0x80022584  lui  $24,0xa600                         DD base as a VALUE
-/// 0x80022590  sw   $24,0xc($16)                       store it in a struct
-/// 0x80022614  lw   $14,0xc($16)                       load it back
-/// 0x80022618  lui  $1,0xa000 ; or $15,$14,$1          force uncached
-/// 0x80022620  lw   $2,0x0($15)                        <-- THE TRAPPING READ
-/// 0x80022624  srl  $25,$2,16  ; andi $12,$25,0xf      version nibble
-/// 0x80022628  srl  $13,$2,20  ; andi $14,$13,0xf      version nibble
-/// 0x80022634  srl  $24,$2,8
-/// 0x80022638  sb   $12,0x6($16) .. sb $2,0x5($16)     store 4 derived bytes
-/// ```
-///
-/// The word is consumed ONLY as packed BCD version nibbles written into a
-/// device descriptor. No branch anywhere in this routine tests them, so no
-/// control-flow decision depends on which value an absent device returns --
-/// which is exactly why mupen (`(addr & 0xFFFF) | ((addr & 0xFFFF) << 16)`)
-/// and Ares (freeze, 0) can disagree and both boot cartridge games.
-///
-/// Zero is the honest encoding of "no ASIC answered": every version nibble
-/// reads back 0, i.e. no drive revision. It is not a measurement of open-bus
-/// on real silicon and does not claim to be -- `trap_absent_pi_domain1_device`
-/// still fires by default, and this only takes effect when a caller asserts
-/// the cartridge-only configuration it names.
+/// Every modeled absent-64DD read or discarded write increments
+/// [`crate::absent_n64dd_access_count`] so diagnostic telemetry still observes
+/// the probe without misclassifying a cartridge-only bus response as an
+/// unsupported event. Set `FN64_ABSENT_N64DD=0` to disable this model and
+/// trigger the loud `trap_absent_pi_domain1_device` traps instead.
 fn read_absent_n64dd_asic(vaddr: u64) -> Option<u32> {
     let physical = canonical_direct_physical(vaddr)?;
     if crate::pi::mmio::PI_DOM1_ADDR1.contains(&physical) {
-        return absent_n64dd_enabled().then_some(0);
+        if absent_n64dd_enabled() {
+            record_absent_n64dd_access();
+            return Some(0);
+        }
+        return None;
     }
-    // PI_DOM2_ADDR1 (0x0500_0000..=0x05ff_ffff) hosts the 64DD ASIC registers
-    // (e.g. ASIC_STATUS at 0x0500_0508). Returning AD16 open-bus (0x0508_0508)
-    // leaves bits 23:16 nonzero so retail 64DD probes conclude no drive is
-    // attached instead of misinterpreting 0 as a ready ASIC.
     if crate::pi::mmio::PI_DOM2_ADDR1.contains(&physical) {
-        return absent_n64dd_enabled().then(|| pi_open_bus_word(physical));
+        if absent_n64dd_enabled() {
+            record_absent_n64dd_access();
+            return Some(pi_open_bus_word(physical));
+        }
+        return None;
     }
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbsentN64ddMode {
+    /// Unset: model an absent N64DD only on cartridge-only hosts (`leo_disk.is_none()`).
+    CartridgeDefault,
+    /// `FN64_ABSENT_N64DD=1`: explicitly model an absent N64DD.
+    ForceAbsent,
+    /// `FN64_ABSENT_N64DD=0`: disable the absent-N64DD model and trap loudly.
+    ForceTrap,
+}
+
+fn absent_n64dd_mode() -> AbsentN64ddMode {
+    match crate::diag_env::diag_env("FN64_ABSENT_N64DD").as_deref() {
+        None => AbsentN64ddMode::CartridgeDefault,
+        Some("1") => AbsentN64ddMode::ForceAbsent,
+        Some("0") => AbsentN64ddMode::ForceTrap,
+        Some(other) => {
+            panic!("FN64_ABSENT_N64DD must be \"0\" or \"1\" when set (got {other:?})")
+        }
+    }
+}
+
 fn absent_n64dd_enabled() -> bool {
-    crate::diag_env::diag_env("FN64_ABSENT_N64DD").is_some_and(|value| value == "1")
+    match absent_n64dd_mode() {
+        AbsentN64ddMode::CartridgeDefault => with_host(|host| host.leo_disk.is_none()),
+        AbsentN64ddMode::ForceAbsent => true,
+        AbsentN64ddMode::ForceTrap => false,
+    }
+}
+
+fn record_absent_n64dd_access() {
+    with_host(|host| {
+        host.absent_n64dd_accesses = host.absent_n64dd_accesses.saturating_add(1);
+    });
 }
 
 fn trap_absent_pi_domain1_device(vaddr: u64) {
@@ -160,7 +167,9 @@ fn trap_absent_pi_domain1_device(vaddr: u64) {
             host.device_fabric.now().get()
         })));
         let message = format!(
-            "CPU read of PI domain-1 address 1 at {vaddr:#018x} (physical          {physical:#010x}): this window is the N64DD, which no cartridge-only          ROM provides. Reads here have no modelled device; open-bus behaviour          is unmeasured and is not invented here."
+            "CPU read of PI domain-1 address 1 at {vaddr:#018x} (physical {physical:#010x}): \
+             this window is the N64DD IPL ROM, which has no modeled device here (cartridge-only \
+             absent-64DD modeling is disabled by FN64_ABSENT_N64DD=0 or a configured 64DD handle)."
         );
         fn64_runtime::record_unsupported_event(
             fn64_runtime::UnsupportedSubsystem::Abi,
@@ -176,7 +185,9 @@ fn trap_absent_pi_domain1_device(vaddr: u64) {
             host.device_fabric.now().get()
         })));
         let message = format!(
-            "CPU read of PI domain-2 address 1 at {vaddr:#018x} (physical          {physical:#010x}): this window is the N64DD ASIC, which no cartridge-only          ROM provides. Reads here have no modelled device; open-bus behaviour          is unmeasured and is not invented here."
+            "CPU read of PI domain-2 address 1 at {vaddr:#018x} (physical {physical:#010x}): \
+             this window is the N64DD ASIC, which has no modeled device here (cartridge-only \
+             absent-64DD modeling is disabled by FN64_ABSENT_N64DD=0 or a configured 64DD handle)."
         );
         fn64_runtime::record_unsupported_event(
             fn64_runtime::UnsupportedSubsystem::Abi,
@@ -327,6 +338,7 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
             || crate::pi::mmio::PI_DOM2_ADDR1.contains(&physical))
             && absent_n64dd_enabled()
         {
+            record_absent_n64dd_access();
             return true;
         }
     }

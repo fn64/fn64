@@ -149,7 +149,10 @@ pub use si::{
     ContInput, PifEvidenceSnapshot, PifModel, PortState, RumbleError, CONT_ABSENT, CONT_CARD_ON,
     CONT_TYPE_STANDARD,
 };
-pub use thread::{GameThread, Priority, Resume, RunToken, ThreadState, Yield, OS_PRIORITY_IDLE};
+pub use thread::{
+    is_idle_drain_priority, GameThread, Priority, Resume, RunToken, ThreadState, Yield,
+    BOOTSTRAP_THREAD_PRIORITY, OS_PRIORITY_IDLE,
+};
 pub use thread::{SavedRcpInterruptMask, ThreadRcpInterruptMaskEvidenceSnapshot};
 pub use timer::{TimerEvidenceSnapshot, TimerId, TimerWheel, TimerWheelEvidenceSnapshot};
 pub use trace::{

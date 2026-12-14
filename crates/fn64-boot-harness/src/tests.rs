@@ -146,17 +146,40 @@ fn resident_section_seeding_obeys_registered_geometry() {
 fn guest_drain_uses_idle_quiescence_not_a_resume_count() {
     let mut drain = GuestDrain::default();
 
-    for _ in 0..250 {
-        assert_eq!(drain.before_step(Some(10)), DrainDecision::Step);
-        drain.record_step(10);
+    // Multi-checkpoint pre-scheduler boot work at BOOTSTRAP_THREAD_PRIORITY
+    // keeps stepping before any guest OSThread has started.
+    for _ in 0..8 {
+        assert_eq!(
+            drain.before_step(Some(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY), false),
+            DrainDecision::Step
+        );
+        drain.record_step(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY, false);
     }
-    assert_eq!(drain.before_step(Some(0)), DrainDecision::Step);
-    drain.record_step(0);
-    assert_eq!(drain.before_step(Some(0)), DrainDecision::AdvanceField);
+
+    for _ in 0..250 {
+        assert_eq!(drain.before_step(Some(10), true), DrainDecision::Step);
+        drain.record_step(10, true);
+    }
+    assert_eq!(drain.before_step(Some(0), true), DrainDecision::Step);
+    drain.record_step(0, true);
+    assert_eq!(drain.before_step(Some(0), true), DrainDecision::AdvanceField);
 
     drain.begin_field();
-    assert_eq!(drain.before_step(Some(0)), DrainDecision::Step);
-    assert_eq!(drain.before_step(None), DrainDecision::AdvanceField);
+    // Once a guest OSThread has started, a resurfacing post-osStartThread
+    // bootstrap spin gets one observable turn before advancing the field.
+    assert_eq!(
+        drain.before_step(Some(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY), true),
+        DrainDecision::Step
+    );
+    drain.record_step(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY, true);
+    assert_eq!(
+        drain.before_step(Some(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY), true),
+        DrainDecision::AdvanceField
+    );
+
+    drain.begin_field();
+    assert_eq!(drain.before_step(Some(0), true), DrainDecision::Step);
+    assert_eq!(drain.before_step(None, true), DrainDecision::AdvanceField);
 }
 
 #[test]

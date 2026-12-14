@@ -3664,7 +3664,15 @@ without making a renderer or audio callback another source of emulated time.
   inside one generated function; tight timed-device polling still requires
   block-lane checkpoints. Both boot lanes pass the allocation length with its
   pointer through the public `register_process_rdram` seam (also invoked by
-  `boot_thread0`); the executor, timed DMA
+  `boot_thread0`), and real ROM hosts (`fn64-shell`, `wm2000-census`) launch
+  thread 0 at `fn64_runtime::BOOTSTRAP_THREAD_PRIORITY` (`-1`, an fn64-internal
+  sentinel strictly below `OS_PRIORITY_IDLE = 0`) so `osStartThread` on the
+  first created `OSThread` immediately preempts `boot()` instead of letting a
+  post-`osStartThread` spin loop starve it; host retrace drains (`GuestDrain`
+  and `RetraceDrain`) let pre-scheduler `boot()` run across checkpoints until a
+  guest `OSThread` at or above `OS_PRIORITY_IDLE` has been started, then apply
+  idle-level quiescence if a post-handoff bootstrap spin ever resurfaces. The
+  executor, timed DMA
   paths, and RSP HLE/LLE task runners therefore share one explicit bounds
   authority. Re-registering the identical pointer/length is idempotent;
   replacing a live allocation traps because retained device/task authority may
@@ -3683,7 +3691,10 @@ without making a renderer or audio callback another source of emulated time.
   PI Domain 2 Address 2 SRAM reads (with save-operation recording) or open-bus
   when unpopulated (trapping loudly if 128 KiB FlashRAM is installed), and
   absent 64DD ASIC/IPL windows (`PI_DOM2_ADDR1` AD16 open-bus and `PI_DOM1_ADDR1`
-  `0` when `FN64_ABSENT_N64DD=1`, trapping loudly on reads when unset). The C proxy and
+  `0` by default on cartridge-only boots where `configure_leo_disk` has not been
+  called, counting accesses via `absent_n64dd_access_count()`, and trapping
+  loudly on reads when `FN64_ABSENT_N64DD=0` is explicitly set or a 64DD handle
+  is configured; any value other than `0`/`1` traps loudly). The C proxy and
   typed Rust lane share one classifier: physical RDRAM aliases use the common
   8 MiB prefix, while other canonical KSEG0/KSEG1 addresses use N64Recomp's
   sparse `low32(address) - 0x80000000` offset and succeed only when the host

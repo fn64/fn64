@@ -46,8 +46,8 @@
 #    manifest's path to the SAME REAL path this repo is checked out at, which
 #    is what the bounded manifest rewrite below does.
 #
-# 2. FN64_ABSENT_N64DD=1 IS NOT OPTIONAL. It is part of osDriveRomInit's
-#    disposition; without it the 64DD probe read is a loud trap BY DESIGN.
+# 2. FN64_ABSENT_N64DD=1 is now the cartridge-only default in fn64-abi (kept
+#    explicit below for clarity; set FN64_ABSENT_N64DD=0 to force loud traps).
 set -euo pipefail
 
 INVOCATION_DIR=${PWD:A}

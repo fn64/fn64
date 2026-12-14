@@ -212,19 +212,26 @@ impl RetraceDrain {
         }
     }
 
-    pub fn before_step(&self, next_priority: Option<fn64_runtime::Priority>) -> DrainDecision {
+    pub fn before_step(
+        &self,
+        next_priority: Option<fn64_runtime::Priority>,
+        guest_thread_started: bool,
+    ) -> DrainDecision {
         match next_priority {
             None => DrainDecision::Quiescent,
-            Some(fn64_runtime::OS_PRIORITY_IDLE) if self.ran_idle_thread => {
+            Some(priority)
+                if fn64_runtime::is_idle_drain_priority(priority, guest_thread_started)
+                    && self.ran_idle_thread =>
+            {
                 DrainDecision::Quiescent
             }
             Some(_) => DrainDecision::Step,
         }
     }
 
-    pub fn record_step(&mut self, priority: fn64_runtime::Priority) {
+    pub fn record_step(&mut self, priority: fn64_runtime::Priority, guest_thread_started: bool) {
         self.steps += 1;
-        if priority == fn64_runtime::OS_PRIORITY_IDLE {
+        if fn64_runtime::is_idle_drain_priority(priority, guest_thread_started) {
             self.ran_idle_thread = true;
         }
     }
@@ -499,18 +506,18 @@ mod tests {
     fn framebuffer_swap_is_observed_without_ending_the_retrace_drain() {
         let mut drain = RetraceDrain::new(10);
 
-        assert_eq!(drain.before_step(Some(20)), DrainDecision::Step);
-        drain.record_step(20); // this step produced swap 11
+        assert_eq!(drain.before_step(Some(20), true), DrainDecision::Step);
+        drain.record_step(20, true); // this step produced swap 11
 
         assert_eq!(
-            drain.before_step(Some(10)),
+            drain.before_step(Some(10), true),
             DrainDecision::Step,
             "same-retrace work after a swap must run before time advances"
         );
-        drain.record_step(10);
-        assert_eq!(drain.before_step(Some(0)), DrainDecision::Step);
-        drain.record_step(0);
-        assert_eq!(drain.before_step(Some(0)), DrainDecision::Quiescent);
+        drain.record_step(10, true);
+        assert_eq!(drain.before_step(Some(0), true), DrainDecision::Step);
+        drain.record_step(0, true);
+        assert_eq!(drain.before_step(Some(0), true), DrainDecision::Quiescent);
 
         assert_eq!(
             drain.finish(11),
@@ -518,6 +525,31 @@ mod tests {
                 swapped: true,
                 steps: 3,
             }
+        );
+    }
+
+    #[test]
+    fn retrace_drain_quiesces_bootstrap_spin_after_guest_thread_handoff() {
+        let mut boot_drain = RetraceDrain::new(0);
+        for _ in 0..4 {
+            assert_eq!(
+                boot_drain.before_step(Some(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY), false),
+                DrainDecision::Step,
+                "active pre-scheduler boot() must not quiesce across checkpoints"
+            );
+            boot_drain.record_step(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY, false);
+        }
+
+        let mut post_handoff = RetraceDrain::new(0);
+        assert_eq!(
+            post_handoff.before_step(Some(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY), true),
+            DrainDecision::Step
+        );
+        post_handoff.record_step(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY, true);
+        assert_eq!(
+            post_handoff.before_step(Some(fn64_runtime::BOOTSTRAP_THREAD_PRIORITY), true),
+            DrainDecision::Quiescent,
+            "resurfaced post-osStartThread bootstrap spin must quiesce after one turn"
         );
     }
 

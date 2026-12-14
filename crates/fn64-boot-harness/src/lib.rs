@@ -64,18 +64,25 @@ pub struct GuestDrain {
 }
 
 impl GuestDrain {
-    pub fn before_step(&self, next_priority: Option<fn64_runtime::Priority>) -> DrainDecision {
+    pub fn before_step(
+        &self,
+        next_priority: Option<fn64_runtime::Priority>,
+        guest_thread_started: bool,
+    ) -> DrainDecision {
         match next_priority {
             None => DrainDecision::AdvanceField,
-            Some(fn64_runtime::OS_PRIORITY_IDLE) if self.ran_idle_thread => {
+            Some(priority)
+                if fn64_runtime::is_idle_drain_priority(priority, guest_thread_started)
+                    && self.ran_idle_thread =>
+            {
                 DrainDecision::AdvanceField
             }
             Some(_) => DrainDecision::Step,
         }
     }
 
-    pub fn record_step(&mut self, priority: fn64_runtime::Priority) {
-        if priority == fn64_runtime::OS_PRIORITY_IDLE {
+    pub fn record_step(&mut self, priority: fn64_runtime::Priority, guest_thread_started: bool) {
+        if fn64_runtime::is_idle_drain_priority(priority, guest_thread_started) {
             self.ran_idle_thread = true;
         }
     }
@@ -94,7 +101,10 @@ impl GuestDrain {
     /// edge rather than a prediction from elapsed time.
     pub fn advance_to_next_device_event(&mut self) -> DeviceAdvance {
         assert_eq!(
-            self.before_step(fn64_abi::next_runnable_priority()),
+            self.before_step(
+                fn64_abi::next_runnable_priority(),
+                fn64_abi::has_started_guest_thread(),
+            ),
             DrainDecision::AdvanceField,
             "GuestDrain::advance_to_next_device_event requires a quiescent guest"
         );

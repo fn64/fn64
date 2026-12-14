@@ -1090,6 +1090,11 @@ struct HostState {
     /// are optional runtime inputs, so retail cartridge boots leave this
     /// absent and a real 64DD caller must configure it explicitly.
     leo_disk: Option<pi::LeoDiskConfig>,
+    /// Count of direct CPU reads/writes satisfied by the cartridge-only
+    /// absent-N64DD model (`PI_DOM1_ADDR1` / `PI_DOM2_ADDR1`), keeping those
+    /// probes observable in diagnostic telemetry without emitting an
+    /// unsupported-event fault.
+    absent_n64dd_accesses: u64,
     /// Stateful FlashRAM command sequencing (write buffer and through-erase
     /// completion) lives beside the one save backing store it controls.
     flash: save::FlashState,
@@ -1224,6 +1229,7 @@ impl Default for HostState {
             cart_rom_handle_vram: None,
             flash_handle_vram: None,
             leo_disk: None,
+            absent_n64dd_accesses: 0,
             flash: save::FlashState::default(),
             debug_hardware: debug::DebugHardware::default(),
             debug_packets: Vec::new(),
@@ -1459,6 +1465,8 @@ fn classify_host_evidence_fields(host: &HostState) {
         cart_rom_handle_vram: _,
         flash_handle_vram: _,
         leo_disk: _,
+        // Diagnostic probe counter; cannot change a later ABI result.
+        absent_n64dd_accesses: _,
         flash: _,
         debug_hardware: _,
         // Append-only evidence/diagnostic outputs cannot affect a later ABI
@@ -1745,6 +1753,13 @@ pub fn rsp_rdp_observation_retention() -> RspRdpObservationRetention {
 /// `total_observations == ordered.len()`, and a count cannot stand in for that.
 pub fn rsp_rdp_observation_count() -> usize {
     with_host(|host| host.rsp_rdp_observation_count)
+}
+
+/// Number of direct CPU reads and writes handled by the cartridge-only
+/// absent-N64DD ASIC/IPL model (`PI_DOM1_ADDR1` and `PI_DOM2_ADDR1`) during
+/// the current ROM lifetime.
+pub fn absent_n64dd_access_count() -> u64 {
+    with_host(|host| host.absent_n64dd_accesses)
 }
 
 pub(crate) fn record_rsp_rdp_observations(kinds: Vec<RspRdpObservationKind>) {

@@ -884,6 +884,14 @@ pub fn next_runnable_priority() -> Option<Priority> {
     with_executor(|exec| exec.peek_next_priority())
 }
 
+/// Whether any guest `OSThread` at or above `OS_PRIORITY_IDLE` has been
+/// started on the live executor. Paired with [`next_runnable_priority`] so
+/// host drains let pre-scheduler `boot()` run to completion while quiescing a
+/// post-`osStartThread` bootstrap spin loop once higher-priority threads block.
+pub fn has_started_guest_thread() -> bool {
+    with_executor(|exec| exec.has_started_guest_thread())
+}
+
 /// Run until the run queue is idle (every thread finished or blocked). See
 /// `run_one_step`'s doc comment -- this loops it rather than calling
 /// `Executor::run_to_idle` directly, so every individual resume inside the
