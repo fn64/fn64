@@ -1326,8 +1326,8 @@ pub(super) fn emit_straight(
         // The typed context owns the modeled COP0 state. Unsupported
         // registers remain loud; the block lane separately expresses ERET as
         // a typed arbitrary-PC transfer.
-        Mfc0 { rt, cop0d } => match cop0d {
-            9 => match mem_fault {
+        Mfc0 { rt, cop0d } => match fn64_cpu_runtime::runtime::Cop0ReadSupport::classify(cop0d) {
+            fn64_cpu_runtime::runtime::Cop0ReadSupport::Count => match mem_fault {
                 MemFault::Panic => {
                     line(out, format!("ctx.set_r32({}, ctx.cop0_count as i32);", rt))
                 }
@@ -1339,30 +1339,41 @@ pub(super) fn emit_straight(
                     ),
                 ),
             },
-            11 => line(out, format!("ctx.set_r32({}, ctx.cop0_compare as i32);", rt)),
-            1 if matches!(mem_fault, MemFault::Fault { .. }) => line(
+            fn64_cpu_runtime::runtime::Cop0ReadSupport::Random
+                if matches!(mem_fault, MemFault::Fault { .. }) =>
+            {
+                line(
+                    out,
+                    format!("ctx.set_r32({}, ctx.read_cop0(1) as i32);", rt),
+                )
+            }
+            fn64_cpu_runtime::runtime::Cop0ReadSupport::Direct => {
+                if cop0d == 11 {
+                    line(
+                        out,
+                        format!("ctx.set_r32({}, ctx.cop0_compare as i32);", rt),
+                    )
+                } else {
+                    line(
+                        out,
+                        format!("ctx.set_r32({}, ctx.read_cop0({}) as i32);", rt, cop0d),
+                    )
+                }
+            }
+            fn64_cpu_runtime::runtime::Cop0ReadSupport::Random
+            | fn64_cpu_runtime::runtime::Cop0ReadSupport::Unsupported => unsupported(
                 out,
-                format!("ctx.set_r32({}, ctx.read_cop0(1) as i32);", rt),
-            ),
-            0 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 28 | 29
-            | 30 => line(
-                out,
-                format!("ctx.set_r32({}, ctx.read_cop0({}) as i32);", rt, cop0d),
-            ),
-            other => unsupported(
-                out,
-                format!("unsupported mfc0 from COP0 register {other}"),
+                format!("unsupported mfc0 from COP0 register {cop0d}"),
             ),
         },
-        Mtc0 { rt, cop0d } => match cop0d {
-            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 28 | 29
-            | 30 => line(
+        Mtc0 { rt, cop0d } => match fn64_cpu_runtime::runtime::Cop0WriteSupport::classify(cop0d) {
+            fn64_cpu_runtime::runtime::Cop0WriteSupport::Direct => line(
                 out,
                 format!("ctx.write_cop0({}, {});", cop0d, ru32(rt)),
             ),
-            other => unsupported(
+            fn64_cpu_runtime::runtime::Cop0WriteSupport::Unsupported => unsupported(
                 out,
-                format!("unsupported mtc0 to COP0 register {other}"),
+                format!("unsupported mtc0 to COP0 register {cop0d}"),
             ),
         },
         Dmfc0 { rt, cop0d }

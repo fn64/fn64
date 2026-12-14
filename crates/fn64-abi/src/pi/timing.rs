@@ -10,7 +10,7 @@ pub(crate) fn require_no_mmio_write_effect(
     }
 }
 
-fn canonical_direct_physical(vaddr: u64) -> Option<u32> {
+pub(super) fn canonical_direct_physical(vaddr: u64) -> Option<u32> {
     let upper = vaddr >> 32;
     let low = vaddr as u32;
     ((upper == 0 || upper == u32::MAX as u64) && (0x8000_0000..0xC000_0000).contains(&low))
@@ -792,8 +792,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
             let mut view = unsafe {
                 fn64_runtime::ProcessDmaMemory::from_raw_parts(rdram, rdram_len, &mut committed)
             };
-            let mut dom2_handler =
-                crate::save::FlashDom2DmaHandler::new(&mut host.flash, Cycles::new(now));
+            let mut dom2_handler = crate::save::FlashDom2DmaHandler::new(&mut host.flash);
             fabric
                 .advance_to_with_hooks_and_dom2_handler(
                     fn64_runtime::EmulatedInstant::new(now),

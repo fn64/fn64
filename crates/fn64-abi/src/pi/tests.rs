@@ -2063,7 +2063,13 @@ fn rdram_chip_registers_decode_selected_and_broadcast_windows_and_keep_readonly_
     );
 
     // Broadcast write (0x03F8_0000) updates all 4 chips; broadcast reads return 0.
+    let snapshot_before = crate::host_evidence_snapshot();
     assert!(write_raw_mmio_word(0xffff_ffff_a3f8_0010, 0x0001_2345));
+    assert_ne!(
+        crate::host_evidence_snapshot().rdram_regs,
+        snapshot_before.rdram_regs,
+        "RDRAM chip register writes must be reflected in host evidence snapshots"
+    );
     assert_eq!(read_raw_mmio_word(0xffff_ffff_a3f8_0010), Some(0));
     for chip in 0u32..4 {
         let chip_addr = 0xffff_ffff_a3f0_0010u64 | (u64::from(chip * 2) << 10);
@@ -2248,6 +2254,181 @@ fn flashram_cir_unknown_command_traps_loudly() {
         fn64_runtime::SaveType::FlashRam,
     )));
     let _ = write_raw_mmio_word(0xffff_ffff_a801_0000, 0x9900_0000);
+}
+
+#[test]
+fn flashram_matsushita_silicon_id_byte_indexed_read_busy_ignore_and_sector_chip_erase() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::FlashRam,
+    )));
+    crate::set_flash_identity(crate::FlashIdentity {
+        flash_type: 0x1111_8001,
+        flash_maker: 0x0032_00f1,
+    });
+
+    let mut rdram = vec![0u8; 0x2000];
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+    let handle = RdramAddr::from_gpr(0x8000_0100);
+    unsafe {
+        storage.write_u32(handle, 0);
+        storage.write_u8(handle.checked_add(4).unwrap(), crate::pi::DEVICE_TYPE_FLASH);
+        storage.write_u8(handle.checked_add(5).unwrap(), 5);
+        storage.write_u8(handle.checked_add(6).unwrap(), 0x0f);
+        storage.write_u8(handle.checked_add(7).unwrap(), 2);
+        storage.write_u8(handle.checked_add(8).unwrap(), 0x0c);
+        storage.write_u8(handle.checked_add(9).unwrap(), 1);
+        storage.write_u16(handle.checked_add(10).unwrap(), 0);
+        storage.write_u32(handle.checked_add(12).unwrap(), 0xa800_0000);
+    }
+
+    // 1. Matsushita Silicon ID at offsets 0, 4, 8, 12 agrees between MMIO and PI DMA.
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xe100_0000));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x1111_8001));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0004), Some(0x0032_00f1));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0008), Some(0x00f1_00f1));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_000c), Some(0x00f1_00f1));
+
+    let mb_addr = 0x8000_0200u32;
+    let id_dst = 0x8000_0300u32;
+    unsafe {
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x04, 0);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x08, id_dst);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x0c, 0);
+        write_io_mesg_word(rdram.as_mut_ptr(), RdramAddr::from_gpr(mb_addr as u64), 0x10, 16);
+    }
+    let mut id_dma = ctx_zeroed();
+    id_dma.r4 = 0x8000_0100;
+    id_dma.r5 = mb_addr as u64;
+    id_dma.r6 = 0; // OS_READ
+    unsafe { osEPiStartDma_recomp(rdram.as_mut_ptr(), &mut id_dma) };
+    complete_pi_dma();
+    assert_eq!(u32::from_ne_bytes(rdram[0x300..0x304].try_into().unwrap()), 0x1111_8001);
+    assert_eq!(u32::from_ne_bytes(rdram[0x304..0x308].try_into().unwrap()), 0x0032_00f1);
+    assert_eq!(u32::from_ne_bytes(rdram[0x308..0x30c].try_into().unwrap()), 0x00f1_00f1);
+    assert_eq!(u32::from_ne_bytes(rdram[0x30c..0x310].try_into().unwrap()), 0x00f1_00f1);
+
+    // 2. LoadBytePage readback + Matsushita AND semantics + ProgramPage(3) & ProgramPage(384).
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xb400_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a800_0000, 0xaa55_f00f));
+    assert!(write_raw_mmio_word(0xffff_ffff_a800_0000, 0xff00_0f0f));
+    // Matsushita ANDs page-buffer writes: (0xAA55_F00F & 0xFF00_0F0F) == 0xAA00_000F.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0xaa00_000f));
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xa500_0003));
+    // Busy-ignore: issuing SiliconId while programming must be ignored (mode stays Status).
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xe100_0000));
+    assert_eq!(crate::flash_evidence_snapshot().mode, crate::FlashMode::Status);
+    crate::advance_virtual_time(crate::sim_time() + 100_000);
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000).unwrap() & 0x84, 0x84);
+    // Matsushita status write clears ok bits.
+    assert!(write_raw_mmio_word(0xffff_ffff_a800_0000, 0x1234_5678));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000).unwrap() & 0x0c, 0x00);
+
+    // Program page 384 (sector 3, offset 384 * 128 = 0xC000).
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xb400_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a800_0000, 0x1234_5678));
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xa500_0180));
+    crate::advance_virtual_time(crate::sim_time() + 100_000);
+
+    // Byte-indexed ReadArray: page 3 is at 3 * 128, page 384 is at 384 * 128.
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xf000_0000));
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a800_0000 + 3 * 128),
+        Some(0xaa00_000f)
+    );
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a800_0000 + 384 * 128),
+        Some(0x1234_5678)
+    );
+
+    // 3. SectorEraseSetup(sector 3 = 0x4B00_0180) erases page 384 while leaving page 3 intact.
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0x4b00_0180));
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0x7800_0000));
+    crate::advance_virtual_time(crate::sim_time() + 30_000_000);
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xf000_0000));
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a800_0000 + 3 * 128),
+        Some(0xaa00_000f)
+    );
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a800_0000 + 384 * 128),
+        Some(0xffff_ffff)
+    );
+
+    // 4. ChipEraseSetup (0x3C) + ExecuteErase (0x78) erases page 3 as well.
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0x3c00_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0x7800_0000));
+    crate::advance_virtual_time(crate::sim_time() + 35_000_000);
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xf000_0000));
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a800_0000 + 3 * 128),
+        Some(0xffff_ffff)
+    );
+}
+
+#[test]
+fn flashram_deferred_pi_dma_uses_pi_event_commit_time_not_advance_window_end() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::FlashRam,
+    )));
+    let mut rdram = vec![0u8; 0x2000];
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+
+    // Stage page 0 with 0x1122_3344 and start a raw PI MMIO ReadArray DMA from page 0.
+    // Then arm a pending Flash program whose ready_at lies strictly BETWEEN the PI
+    // event deadline and our advance window target.
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xf000_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x0000_0400)); // PI_DRAM_ADDR
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x0800_0000)); // PI_CART_ADDR (Flash page 0)
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7)); // PI_WR_LEN: 8 bytes ToRdram
+
+    let pi_deadline = with_host(|host| {
+        host.device_fabric
+            .next_deadline()
+            .expect("pending raw PI DMA deadline")
+            .get()
+    });
+    let flash_ready_at = pi_deadline + 100;
+    let window_end = pi_deadline + 500;
+
+    // Schedule a pending page-0 program maturing at `flash_ready_at` while keeping
+    // mode = ReadArray so the deferred PI DMA executes ReadArray at `pi_deadline`.
+    with_host(|host| {
+        let mut page = [0xFFu8; 128];
+        page[0..4].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        host.flash.test_install_pending_program_at(0, page, Cycles::new(flash_ready_at));
+    });
+
+    crate::advance_virtual_time(window_end);
+
+    // At `pi_deadline < flash_ready_at`, the program had NOT matured yet, so the DMA
+    // must have read erased 0xFFFF_FFFF bytes and stamped the Read op at `pi_deadline`.
+    assert_eq!(
+        u32::from_ne_bytes(rdram[0x400..0x404].try_into().unwrap()),
+        0xffff_ffff,
+        "deferred Flash DMA must not prematurely settle a program maturing after pi_deadline"
+    );
+    let read_ops: Vec<_> = crate::copy_save_operations()
+        .into_iter()
+        .filter(|op| {
+            op.device == fn64_runtime::SaveType::FlashRam
+                && op.operation == fn64_runtime::SaveOperationKind::Read
+        })
+        .collect();
+    assert_eq!(read_ops.len(), 1);
+    assert_eq!(
+        read_ops[0].at.get(),
+        pi_deadline,
+        "deferred Flash DMA save op must be stamped at PI event commit time, not advance window end"
+    );
+
+    // After settling at `window_end >= flash_ready_at`, page 0 holds the programmed word.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x1122_3344));
 }
 
 #[test]

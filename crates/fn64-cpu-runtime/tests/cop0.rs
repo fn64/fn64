@@ -1016,4 +1016,15 @@ fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen(
     );
     assert_eq!(ctx.r_u32(10), 0x1234_5678, "TagLo round-trips 32-bit value");
     assert_eq!(ctx.r_u32(11), 0, "TagHi is hardwired zero on VR4300");
+
+    // Verify the single shared COP0 classification table matches every modeled slot.
+    use fn64_cpu_runtime::runtime::{Cop0ReadSupport, Cop0WriteSupport};
+    for reg in [15u8, 16, 20, 28, 29] {
+        assert_eq!(Cop0ReadSupport::classify(reg), Cop0ReadSupport::Direct);
+    }
+    for reg in [15u8, 16, 28, 29] {
+        assert_eq!(Cop0WriteSupport::classify(reg), Cop0WriteSupport::Direct);
+    }
+    assert_eq!(Cop0ReadSupport::classify(7), Cop0ReadSupport::Unsupported);
+    assert_eq!(Cop0WriteSupport::classify(7), Cop0WriteSupport::Unsupported);
 }

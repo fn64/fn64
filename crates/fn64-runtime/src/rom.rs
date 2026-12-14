@@ -653,6 +653,7 @@ impl<R: RomStorage> PiDma<R> {
         len: u32,
     ) -> Result<DmaCompletion, PiDmaError> {
         self.try_start_dma_with_dom2_handler(
+            Cycles::ZERO,
             rdram,
             direction,
             dram_addr,
@@ -663,11 +664,13 @@ impl<R: RomStorage> PiDma<R> {
     }
 
     /// Typed PI DMA transfer that consults `dom2_handler` for Domain-2
-    /// Address-2 (`0x0800_0000`) transfers so mode-aware devices (such as
-    /// FlashRAM) share one transfer authority across raw MMIO, managed EPI,
-    /// and deferred completions.
+    /// Address-2 (`0x0800_0000`) transfers at the exact commit timestamp `at`,
+    /// so mode-aware devices (such as FlashRAM) share one transfer authority
+    /// across raw MMIO, managed EPI, and deferred completions.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_start_dma_with_dom2_handler<M: DmaMemory + ?Sized, H: PiDom2DmaHandler + ?Sized>(
         &mut self,
+        at: Cycles,
         rdram: &mut M,
         direction: DmaDirection,
         dram_addr: RdramAddr,
@@ -688,7 +691,8 @@ impl<R: RomStorage> PiDma<R> {
             // device-specific handler (e.g. FlashRAM mode sequencer) first,
             // falling back to flat SRAM storage.
             (DmaDirection::ToRdram, PiDeviceAddress::SramOffset(sram_offset)) => {
-                if dom2_handler.handle_dom2_dma(self, rdram, direction, dram_addr, sram_offset, len)
+                if dom2_handler
+                    .handle_dom2_dma(at, self, rdram, direction, dram_addr, sram_offset, len)
                     == PiDom2DmaHandling::DefaultSram
                 {
                     let mut buf = vec![0u8; len as usize];
@@ -699,7 +703,8 @@ impl<R: RomStorage> PiDma<R> {
             // Domain-2 Address-2 WRITE (RDRAM -> device): consult any installed
             // device-specific handler first, falling back to flat SRAM storage.
             (DmaDirection::FromRdram, PiDeviceAddress::SramOffset(sram_offset)) => {
-                if dom2_handler.handle_dom2_dma(self, rdram, direction, dram_addr, sram_offset, len)
+                if dom2_handler
+                    .handle_dom2_dma(at, self, rdram, direction, dram_addr, sram_offset, len)
                     == PiDom2DmaHandling::DefaultSram
                 {
                     // Un-swizzle native-word rdram back to flat save order via the
@@ -734,8 +739,10 @@ pub enum PiDom2DmaHandling {
 /// Optional PI Domain-2 Address-2 (`0x0800_0000..=0x0FFF_FFFF`) DMA controller
 /// hook for mode-aware cartridge save hardware (such as FlashRAM).
 pub trait PiDom2DmaHandler {
+    #[allow(clippy::too_many_arguments)]
     fn handle_dom2_dma<R: RomStorage, M: DmaMemory + ?Sized>(
         &mut self,
+        at: Cycles,
         pi_dma: &mut PiDma<R>,
         rdram: &mut M,
         direction: DmaDirection,
@@ -752,6 +759,7 @@ pub struct DefaultSramDom2DmaHandler;
 impl PiDom2DmaHandler for DefaultSramDom2DmaHandler {
     fn handle_dom2_dma<R: RomStorage, M: DmaMemory + ?Sized>(
         &mut self,
+        _at: Cycles,
         _pi_dma: &mut PiDma<R>,
         _rdram: &mut M,
         _direction: DmaDirection,

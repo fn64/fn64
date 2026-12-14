@@ -448,10 +448,61 @@ impl SingleFpuCause {
 /// §5.3.12 / ISC ares): implementation `0x0B`, revision `0x22`. Read-only.
 pub const VR4300_PRID: u32 = 0x0000_0B22;
 
+/// Single authoritative classification for 32-bit `MFC0` register support,
+/// shared by the interpreter (`semantic/mod.rs`), codegen emitter
+/// (`emit/ops.rs`), and AOT trap classifier (`recompile_rom.rs`) so their
+/// register tables cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cop0ReadSupport {
+    /// Modeled register read directly via `RecompContext::read_cop0`.
+    Direct,
+    /// COP0 Count (register 9), requiring interior retired-instruction offset
+    /// when executing inside a faultable block.
+    Count,
+    /// COP0 Random (register 1), requiring an instruction clock.
+    Random,
+    /// Unimplemented / reserved COP0 register slot.
+    Unsupported,
+}
+
+impl Cop0ReadSupport {
+    #[inline]
+    pub const fn classify(cop0d: u8) -> Self {
+        match cop0d {
+            9 => Self::Count,
+            1 => Self::Random,
+            0 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 28
+            | 29 | 30 => Self::Direct,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+/// Single authoritative classification for 32-bit `MTC0` register support,
+/// shared by the interpreter, codegen emitter, and AOT trap classifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cop0WriteSupport {
+    /// Modeled register written via `RecompContext::write_cop0`.
+    Direct,
+    /// Unimplemented / read-only-trapped COP0 register slot.
+    Unsupported,
+}
+
+impl Cop0WriteSupport {
+    #[inline]
+    pub const fn classify(cop0d: u8) -> Self {
+        match cop0d {
+            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 28 | 29
+            | 30 => Self::Direct,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
 /// VR4300 COP0 Config register (register 16, User's Manual §5.3.13 / ISC ares).
 /// Fixed read-only bits (`0x7006_6460`: `EC=7`, `IB=0`, `DB=0`, `DC=1`, `IC=1`,
 /// `EW=0`, etc.) are always preserved across `MTC0`; only `EP` (27:24), `BE`
-/// (15), `CU` (3:2), and `K0` (1:0) are writable.
+/// (15), `CU` (3), and `K0` (2:0) are writable (`0x0F00_800F`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Vr4300ConfigReg(u32);
 
@@ -461,6 +512,7 @@ impl Vr4300ConfigReg {
     /// Standard N64 VR4300 post-reset Config (`BE=1`, `K0=3` writeback).
     pub(crate) const DEFAULT_RAW: u32 = Self::FIXED_BITS | 0x0000_8003;
 
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn from_raw(raw: u32) -> Self {
         Self(raw)
@@ -761,7 +813,7 @@ impl RecompContext {
         self.cop0_epc = cp0[14] as u32;
         self.cop0_cond = self.cop0_status & (1 << 18) != 0;
         if cp0[16] != 0 {
-            self.cop0_config = Vr4300ConfigReg::from_raw(cp0[16] as u32);
+            self.cop0_config = Vr4300ConfigReg::from_mtc0(cp0[16] as u32);
         } else {
             self.cop0_config = Vr4300ConfigReg::default();
         }

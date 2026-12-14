@@ -254,7 +254,7 @@ impl FlashState {
     fn duration(&self, operation: FlashOperation) -> Cycles {
         // Nominal MX29L1100 observations and documented upper bounds for
         // MN63F8MPN. Other identities use the default device timing.
-        let matsushita = self.identity.flash_maker == FLASH_MAKER_MATSUSHITA;
+        let matsushita = self.identity.is_matsushita();
         let cycles = match operation {
             FlashOperation::Erase { len, .. } if matsushita => {
                 let ms = if len == FLASH_PAGE_COUNT * FLASH_PAGE_SIZE {
@@ -269,6 +269,22 @@ impl FlashState {
             FlashOperation::Program { .. } => 7 * FLASH_CYCLES_PER_MS / 2,
         };
         Cycles::new(cycles)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_install_pending_program_at(
+        &mut self,
+        offset: usize,
+        page: [u8; FLASH_PAGE_SIZE],
+        ready_at: Cycles,
+    ) {
+        self.write_buffer = Some(page);
+        self.status &= !(FLASH_STATUS_READY | FLASH_STATUS_PROGRAM_OK);
+        self.status |= FLASH_STATUS_PROGRAMMING;
+        self.pending = Some(PendingFlashOperation {
+            operation: FlashOperation::Program { offset },
+            ready_at,
+        });
     }
 
     pub(crate) fn evidence_snapshot(&self) -> FlashEvidenceSnapshot {
@@ -334,6 +350,25 @@ impl FlashState {
         bytes[0..4].copy_from_slice(&self.identity.flash_type.to_be_bytes());
         bytes[4..8].copy_from_slice(&self.identity.flash_maker.to_be_bytes());
         bytes
+    }
+
+    fn silicon_id_byte_at(&self, byte_index: usize) -> u8 {
+        let id = self.silicon_id_bytes();
+        if byte_index < 8 {
+            id[byte_index]
+        } else if self.identity.is_matsushita() {
+            id[6 + (byte_index & 1)]
+        } else {
+            id[byte_index & 7]
+        }
+    }
+
+    fn apply_status_write(&mut self, offset: u32, first_halfword: u16) {
+        if self.identity.is_matsushita() {
+            self.status &= !(FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK);
+        } else if offset == 0 && first_halfword == 0 {
+            self.clear_status();
+        }
     }
 
     fn array_byte_offset(&self, pi_offset: u32) -> u32 {
@@ -430,18 +465,18 @@ impl FlashState {
 /// MMIO, `osEPi*`, raw PI DMA, and `osFlash*` shims.
 pub(crate) struct FlashDom2DmaHandler<'a> {
     flash: &'a mut FlashState,
-    now: Cycles,
 }
 
 impl<'a> FlashDom2DmaHandler<'a> {
-    pub(crate) fn new(flash: &'a mut FlashState, now: Cycles) -> Self {
-        Self { flash, now }
+    pub(crate) fn new(flash: &'a mut FlashState) -> Self {
+        Self { flash }
     }
 }
 
 impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
     fn handle_dom2_dma<R: fn64_runtime::RomStorage, M: fn64_runtime::DmaMemory + ?Sized>(
         &mut self,
+        at: Cycles,
         pi_dma: &mut fn64_runtime::PiDma<R>,
         rdram: &mut M,
         direction: fn64_runtime::DmaDirection,
@@ -452,7 +487,7 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
         if pi_dma.save_len() != Some(FLASH_LEN) {
             return fn64_runtime::PiDom2DmaHandling::DefaultSram;
         }
-        if let Some(event) = self.flash.settle_at_with_pi_dma(self.now, pi_dma) {
+        if let Some(event) = self.flash.settle_at_with_pi_dma(at, pi_dma) {
             pi_dma.push_save_operation(event);
         }
         let base = dram_addr.offset() as usize;
@@ -460,18 +495,11 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
         match direction {
             fn64_runtime::DmaDirection::ToRdram => match self.flash.mode {
                 FlashMode::SiliconId => {
-                    let id = self.flash.silicon_id_bytes();
-                    let matsushita = self.flash.identity.is_matsushita();
                     let mut buf = vec![0u8; byte_len];
                     for (i, slot) in buf.iter_mut().enumerate() {
-                        let byte_index = (dom2_offset as usize).wrapping_add(i);
-                        *slot = if byte_index < 8 {
-                            id[byte_index]
-                        } else if matsushita {
-                            id[6 + (byte_index & 1)]
-                        } else {
-                            id[byte_index & 7]
-                        };
+                        *slot = self
+                            .flash
+                            .silicon_id_byte_at((dom2_offset as usize).wrapping_add(i));
                     }
                     rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
                 }
@@ -498,7 +526,7 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
                     pi_dma.sram_read_into(array_offset, &mut buf);
                     rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
                     pi_dma.push_save_operation(fn64_runtime::SaveOperationEvent {
-                        at: self.now,
+                        at,
                         device: fn64_runtime::SaveType::FlashRam,
                         operation: fn64_runtime::SaveOperationKind::Read,
                         offset: array_offset & (FLASH_LEN as u32 - 1),
@@ -513,14 +541,12 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
                         self.flash.stage_page_bytes(dom2_offset, &flat);
                     }
                     FlashMode::Status => {
-                        if self.flash.identity.is_matsushita() {
-                            self.flash.status &=
-                                !(FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK);
-                        } else if dom2_offset == 0 && flat.len() >= 2 && flat[0] == 0 && flat[1] == 0
-                        {
-                            self.flash.clear_status();
+                        if flat.len() >= 2 {
+                            let first_halfword = u16::from_be_bytes([flat[0], flat[1]]);
+                            self.flash.apply_status_write(dom2_offset, first_halfword);
                         }
                     }
+                    // Hardware ignores writes in read-only Flash modes (ISC ares flash.cpp).
                     FlashMode::ReadArray | FlashMode::SiliconId => {}
                 }
             }
@@ -541,12 +567,14 @@ pub(crate) fn flash_mmio_read_word(offset: u32) -> u32 {
                 ((status << 16) | status, None)
             }
             FlashMode::SiliconId => {
-                let word = if (offset & 4) == 0 {
-                    flash.identity.flash_type
-                } else {
-                    flash.identity.flash_maker
-                };
-                (word, None)
+                let base = offset as usize;
+                let bytes = [
+                    flash.silicon_id_byte_at(base),
+                    flash.silicon_id_byte_at(base.wrapping_add(1)),
+                    flash.silicon_id_byte_at(base.wrapping_add(2)),
+                    flash.silicon_id_byte_at(base.wrapping_add(3)),
+                ];
+                (u32::from_be_bytes(bytes), None)
             }
             FlashMode::LoadBytePage => {
                 let page = flash.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
@@ -605,15 +633,13 @@ pub(crate) fn flash_mmio_write_word(offset: u32, value: u32) {
         }
         match host.flash.mode {
             FlashMode::Status => {
-                if host.flash.identity.is_matsushita() {
-                    host.flash.status &= !(FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK);
-                } else if offset == 0 && value == 0 {
-                    host.flash.clear_status();
-                }
+                host.flash
+                    .apply_status_write(offset, (value >> 16) as u16);
             }
             FlashMode::LoadBytePage => {
                 host.flash.stage_page_bytes(offset, &value.to_be_bytes());
             }
+            // Hardware ignores writes in read-only Flash modes (ISC ares flash.cpp).
             FlashMode::ReadArray | FlashMode::SiliconId => {}
         }
     });
@@ -914,12 +940,15 @@ pub fn set_flash_handle_vram(vram: u32) {
     });
 }
 
-/// Override the physical ID before Flash initialization.
+/// Override the physical ID before Flash initialization or hardware commands.
 pub fn set_flash_identity(identity: FlashIdentity) {
     with_host(|host| {
         assert!(
-            !host.flash.initialized,
-            "FlashRAM identity cannot change after osFlashInit"
+            !host.flash.initialized
+                && host.flash.pending.is_none()
+                && host.flash.mode == FlashMode::ReadArray
+                && host.flash.erase_setup == FlashEraseSetup::None,
+            "FlashRAM identity cannot change after osFlashInit or Flash hardware commands"
         );
         host.flash.identity = identity;
         host.flash.clear_status();
@@ -2266,6 +2295,46 @@ mod tests {
         assert!(
             missing_backing.is_err(),
             "require_flash_initialized must trap loudly when 128 KiB FlashRAM backing is absent"
+        );
+    }
+
+    #[test]
+    fn flash_command_decode_covers_all_eight_opcodes_and_rejects_unknown() {
+        assert_eq!(
+            FlashCommand::decode(0x3c00_0000),
+            Ok(FlashCommand::ChipEraseSetup)
+        );
+        assert_eq!(
+            FlashCommand::decode(0x4b00_0180),
+            Ok(FlashCommand::SectorEraseSetup(3))
+        );
+        assert_eq!(
+            FlashCommand::decode(0x7800_0000),
+            Ok(FlashCommand::ExecuteErase)
+        );
+        assert_eq!(
+            FlashCommand::decode(0xa500_03ff),
+            Ok(FlashCommand::ProgramPage(0x3ff))
+        );
+        assert_eq!(
+            FlashCommand::decode(0xb400_0000),
+            Ok(FlashCommand::LoadBytePage)
+        );
+        assert_eq!(
+            FlashCommand::decode(0xd200_0000),
+            Ok(FlashCommand::EnterStatusMode)
+        );
+        assert_eq!(
+            FlashCommand::decode(0xe100_0000),
+            Ok(FlashCommand::EnterSiliconIdMode)
+        );
+        assert_eq!(
+            FlashCommand::decode(0xf000_0000),
+            Ok(FlashCommand::EnterReadArrayMode)
+        );
+        assert_eq!(
+            FlashCommand::decode(0x9900_0000),
+            Err(UnknownFlashCommand(0x9900_0000))
         );
     }
 }

@@ -7,6 +7,7 @@ mod timing;
 
 pub use mmio::*;
 pub(crate) use rdram_regs::{RdramChipAddress, RdramChipRegisterFile};
+pub use rdram_regs::{RdramChipEvidenceSnapshot, RdramChipRegisterFileEvidenceSnapshot};
 pub use timing::*;
 
 #[cfg(test)]

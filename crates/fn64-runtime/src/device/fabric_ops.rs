@@ -1152,6 +1152,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                             let completion = self
                                 .pi_dma
                                 .try_start_dma_with_dom2_handler(
+                                    Cycles::new(self.now.get()),
                                     rdram,
                                     request.direction,
                                     request.dram_addr,

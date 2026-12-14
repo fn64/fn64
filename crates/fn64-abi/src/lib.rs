@@ -959,6 +959,7 @@ pub struct AbiHostEvidenceSnapshot {
     pub runtime_peripherals: RuntimePeripheralEvidenceSnapshot,
     pub controller_manager: ControllerManagerEvidenceSnapshot,
     pub flash: save::FlashEvidenceSnapshot,
+    pub rdram_regs: pi::RdramChipRegisterFileEvidenceSnapshot,
     pub sections: fn64_runtime::SectionRegistryEvidenceSnapshot,
     pub rsp_boot_images: Vec<RspBootImageEvidenceSnapshot>,
     pub loaded_rsp_task: Option<LoadedRspTaskEvidenceSnapshot>,
@@ -1480,8 +1481,6 @@ fn classify_host_evidence_fields(host: &HostState) {
         // Diagnostic probe counter; cannot change a later ABI result.
         absent_n64dd_accesses: _,
         flash: _,
-        // Hardware RDRAM chip register bank (`0x03F0_0000..=0x03FF_FFFF`),
-        // reset on `load_rom` alongside legacy MMIO space.
         rdram_regs: _,
         debug_hardware: _,
         // Append-only evidence/diagnostic outputs cannot affect a later ABI
@@ -1617,6 +1616,7 @@ pub fn host_evidence_snapshot() -> AbiHostEvidenceSnapshot {
             runtime_peripherals: runtime_peripherals_from_host(host, peripherals),
             controller_manager: host.controller_manager.evidence_snapshot(),
             flash: host.flash.evidence_snapshot(),
+            rdram_regs: host.rdram_regs.evidence_snapshot(),
             sections: host.sections.evidence_snapshot(),
             rsp_boot_images,
             loaded_rsp_task,

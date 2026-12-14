@@ -2079,25 +2079,23 @@ fn exec_straight(
         }
 
         // --- Modeled COP0/TLB management ---
-        Mfc0 { rt, cop0d } => match cop0d {
+        Mfc0 { rt, cop0d } => match crate::runtime::Cop0ReadSupport::classify(cop0d) {
             // Count (9): interior visibility — see
             // `RecompContext::read_cop0_count_interior`'s doc comment for
             // the exact boundary-sync contract this must not violate.
-            9 => {
+            crate::runtime::Cop0ReadSupport::Count => {
                 ctx.set_r32(rt, ctx.read_cop0_count_interior(retired_before) as i32);
             }
-            0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20
-            | 28 | 29 | 30 => {
+            crate::runtime::Cop0ReadSupport::Random | crate::runtime::Cop0ReadSupport::Direct => {
                 ctx.set_r32(rt, ctx.read_cop0(cop0d) as i32);
             }
-            _ => return Err(unsupported()),
+            crate::runtime::Cop0ReadSupport::Unsupported => return Err(unsupported()),
         },
-        Mtc0 { rt, cop0d } => match cop0d {
-            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 28 | 29
-            | 30 => {
+        Mtc0 { rt, cop0d } => match crate::runtime::Cop0WriteSupport::classify(cop0d) {
+            crate::runtime::Cop0WriteSupport::Direct => {
                 ctx.write_cop0(cop0d, ctx.r_u32(rt));
             }
-            _ => return Err(unsupported()),
+            crate::runtime::Cop0WriteSupport::Unsupported => return Err(unsupported()),
         },
         Dmfc0 { rt, cop0d } if matches!(cop0d, 8 | 10 | 20) => {
             ctx.set_r(rt, ctx.read_cop0_64(cop0d));

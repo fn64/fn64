@@ -725,8 +725,7 @@ pub(crate) fn start_timed_pi_dma(
         let mut view = unsafe {
             fn64_runtime::ProcessDmaMemory::from_raw_parts(rdram, rdram_len, &mut committed)
         };
-        let now = Cycles::new(host.device_fabric.now().get());
-        let mut dom2_handler = crate::save::FlashDom2DmaHandler::new(&mut host.flash, now);
+        let mut dom2_handler = crate::save::FlashDom2DmaHandler::new(&mut host.flash);
         if head_of_queue {
             host.device_fabric
                 .commit_admitted_pi_dma_bytes_with_dom2_handler(&mut view, &mut dom2_handler)?;

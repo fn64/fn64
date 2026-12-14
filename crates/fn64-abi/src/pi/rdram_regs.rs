@@ -15,8 +15,9 @@ pub(crate) const RDRAM_REG_PHYSICAL_END: u32 = 0x03FF_FFFF;
 const RDRAM_CHIP_COUNT: usize = 4;
 const RDRAM_DEVICE_TYPE_18MBIT: u32 = 0xB419_0010;
 const RDRAM_MANUFACTURER_NEC: u32 = 0x0000_0500;
-/// Post-IPL3 Delay value (`WriteDelay = 1` so direct CPU register writes land).
-const RDRAM_DELAY_POST_IPL3: u32 = 0x1808_2838;
+/// Post-IPL3 Delay value (`WriteDelay = 1` within `RDRAM_DELAY_WRITE_MASK` so
+/// direct CPU register writes land and survive round-trips).
+const RDRAM_DELAY_POST_IPL3: u32 = 0x1808_1808;
 const RDRAM_DELAY_READ_FIXED_BITS: u32 = (3 << 24) | (3 << 16) | (2 << 8) | 3;
 const RDRAM_DELAY_WRITE_MASK: u32 = 0x3838_1838;
 /// Post-IPL3 Mode value with `Enable` (bit 25) active.
@@ -62,13 +63,7 @@ impl RdramChipAddress {
     /// Decode a canonical KSEG0/KSEG1 virtual address inside the RDRAM chip
     /// register window (`0x03F0_0000..=0x03FF_FFFF`).
     pub(crate) fn from_direct_kseg(vaddr: u64) -> Option<Self> {
-        let upper = vaddr >> 32;
-        let low = vaddr as u32;
-        if (upper != 0 && upper != u32::MAX as u64) || !(0x8000_0000..0xC000_0000).contains(&low) {
-            return None;
-        }
-        let physical = low & 0x1FFF_FFFF;
-        Self::from_physical(physical)
+        super::canonical_direct_physical(vaddr).and_then(Self::from_physical)
     }
 
     pub(crate) fn from_physical(physical: u32) -> Option<Self> {
@@ -197,6 +192,29 @@ impl RdramChip {
     }
 }
 
+/// Owned evidence snapshot of one Rambus RDRAM chip's guest-observable registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdramChipEvidenceSnapshot {
+    pub device_type: u32,
+    pub device_id_reg: u32,
+    pub device_id: u16,
+    pub delay: u32,
+    pub mode: u32,
+    pub refresh_interval: u32,
+    pub refresh_row: u32,
+    pub ras_interval: u32,
+    pub min_interval: u32,
+    pub address_select: u32,
+    pub device_manufacturer: u32,
+    pub row: u32,
+}
+
+/// Owned evidence snapshot of all four RDRAM chips (`0x03F0_0000..=0x03FF_FFFF`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdramChipRegisterFileEvidenceSnapshot {
+    pub chips: [RdramChipEvidenceSnapshot; RDRAM_CHIP_COUNT],
+}
+
 /// Register bank for the 4x 2 MiB (8 MiB Expansion Pak) RDRAM chips.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RdramChipRegisterFile {
@@ -213,6 +231,25 @@ impl RdramChipRegisterFile {
     pub(crate) fn post_ipl3_8mib() -> Self {
         Self {
             chips: std::array::from_fn(RdramChip::post_ipl3),
+        }
+    }
+
+    pub(crate) fn evidence_snapshot(&self) -> RdramChipRegisterFileEvidenceSnapshot {
+        RdramChipRegisterFileEvidenceSnapshot {
+            chips: self.chips.map(|chip| RdramChipEvidenceSnapshot {
+                device_type: chip.device_type,
+                device_id_reg: chip.device_id_reg,
+                device_id: chip.device_id,
+                delay: chip.delay,
+                mode: chip.mode,
+                refresh_interval: chip.refresh_interval,
+                refresh_row: chip.refresh_row,
+                ras_interval: chip.ras_interval,
+                min_interval: chip.min_interval,
+                address_select: chip.address_select,
+                device_manufacturer: chip.device_manufacturer,
+                row: chip.row,
+            }),
         }
     }
 
