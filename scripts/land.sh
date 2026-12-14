@@ -6,6 +6,7 @@
 # GitHub CI still runs on the push as a Linux/Windows signal; nothing waits on it.
 #
 # Usage: scripts/land.sh [--holder NAME] [--skip-full-gate]
+#   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
 #   --skip-full-gate  the full gate already passed on this exact tree (recorded below)
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
@@ -20,6 +21,13 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+# Own process group + pidfile for the whole landing (gate included); see pipeline-gate-run.py.
+if [[ -z "${FN64_GATE_RUN:-}" ]]; then
+  relaunch=(--holder "$holder")
+  [[ $skip_full -eq 1 ]] && relaunch+=(--skip-full-gate)
+  exec python3 "$root/scripts/pipeline-gate-run.py" --holder "$holder" -- "$root/scripts/land.sh" "${relaunch[@]}"
+fi
 
 ship_lock="${FN64_SHIP_LOCK:-/Volumes/External/Code/pm/scripts/ship-lock.mjs}"
 receipts="$(git rev-parse --git-common-dir)/fn64-gate-receipts"

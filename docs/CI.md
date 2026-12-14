@@ -46,6 +46,26 @@ bug reproduces on macOS, so a known bug cannot block every landing. Fix the bug,
 Do not add `#[ignore]`, `continue-on-error`, or a test filter to make a lane pass. Open an issue
 labelled `cross-platform` plus `linux` or `windows`, then add the tracked entry.
 
+## Stopping a gate, and telling a kill from a failure
+
+Lanes share one host. `pkill -f scripts/local-gate.sh` (or `land.sh`, `cargo`, `nextest`) kills
+every lane's process with that name, which is how one lane's gate got a SIGTERM from another.
+Kill only your own PIDs or process group.
+
+`scripts/pipeline-gate-run.py` wraps every `local-gate.sh` and `land.sh` run:
+
+* The gate runs in its own process group. `<git-common-dir>/fn64-gate-runs/<holder>.pid` holds
+  the group id on its first line (then the supervisor pid, start time and command). Stop exactly
+  your gate with `kill -TERM -- -"$(head -1 "$(git rev-parse --git-common-dir)/fn64-gate-runs/<holder>.pid")"`.
+  The holder is `--holder` (land.sh) or `--holder` / `$FN64_LANE` / the branch name (local-gate.sh).
+* On a signal stop it prints one `[gate-run]` line and exits 128+N: either "delivered to the gate
+  supervisor" (someone ran kill/pkill or pressed Ctrl-C), or "killed by SIGNAL sent directly to it"
+  (the gate was signalled without going through the supervisor: an external kill, OOM, timeout), or
+  "exited 128+N" (a process inside the gate was killed). None of these is a test failure.
+* Leftover children of a killed gate are SIGKILLed; the pidfile is removed on exit.
+
+Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
+
 ## Not covered, and why
 
 * `rt64` and the `*-evidence` features of `fn64-render-rt64`, `fn64-certification`, `fn64-shell`,

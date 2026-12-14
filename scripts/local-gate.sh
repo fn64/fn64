@@ -7,18 +7,34 @@
 # check added to CI runs here without editing this file. Order: python lints
 # and cargo deny (cheap, fail fast), clippy, workspace nextest, desktop tests.
 #
-# Usage: scripts/local-gate.sh [--fast]
+# Usage: scripts/local-gate.sh [--fast] [--holder NAME]
+#   --holder  name for the gate's pidfile (default $FN64_LANE, else the branch); the gate
+#          runs in its own process group, see scripts/pipeline-gate-run.py
 #   --fast  skip the full workspace nextest and the Metal GPU suite (python lints + clippy +
 #          desktop tests + the fast feature lanes)
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 fast=0
-[[ "${1:-}" == "--fast" ]] && fast=1
+holder="${FN64_LANE:-$(git rev-parse --abbrev-ref HEAD)}"
+args=("$@")
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --fast) fast=1; shift ;;
+    --holder) holder="$2"; shift 2 ;;
+    *) echo "local-gate: unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+# Own process group + <git-common-dir>/fn64-gate-runs/<holder>.pid; stop only your own gate
+# with `kill -TERM -- -"$(head -1 <pidfile>)"`, never `pkill -f local-gate.sh`.
+if [[ -z "${FN64_GATE_RUN:-}" ]]; then
+  exec python3 "$PWD/scripts/pipeline-gate-run.py" --holder "$holder" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
+fi
 
 # One Studio build slot for the whole gate (see scripts/pipeline-slot.sh).
 if [[ -z "${FN64_BUILD_SLOT_HELD:-}" && "${FN64_BUILD_SLOT:-}" != "off" ]]; then
-  exec "$PWD/scripts/pipeline-slot.sh" -- "$PWD/scripts/local-gate.sh" "$@"
+  exec "$PWD/scripts/pipeline-slot.sh" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
 fi
 
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
@@ -26,6 +42,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
 
 python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
+python3 scripts/pipeline-gate-run.py --self-test >/dev/null
 if [[ $fast -eq 1 ]]; then listing=$(python3 scripts/pipeline-ci-steps.py --skip test --skip full)
 else listing=$(python3 scripts/pipeline-ci-steps.py); fi
 [[ -n "$listing" ]] || { echo "local-gate: no steps parsed from ci.yml" >&2; exit 1; }

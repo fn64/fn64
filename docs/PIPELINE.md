@@ -16,6 +16,10 @@ post-push signal (it is the only Linux and Windows coverage); nothing blocks on 
    rebases under `ship-lock`, re-runs `--fast` only if `main` moved, then
    fast-forwards `main`.
 
+Gates and landings run under `scripts/pipeline-gate-run.py` (own process group, pidfile
+`<git-common-dir>/fn64-gate-runs/<holder>.pid`, a logged line when a signal killed the run). Kill only your
+own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
+
 ## Build slots (the Studio CPU cap)
 
 `CARGO_BUILD_JOBS` is per invocation, so independent cargo/nextest runs add up:
