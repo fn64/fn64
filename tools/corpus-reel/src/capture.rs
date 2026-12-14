@@ -86,17 +86,20 @@ impl AudioBackend for CaptureBackend {
     }
 
     fn queue_samples(&mut self, pcm: GuestPcm16<'_>) -> Result<(), AudioError> {
-        let mut inner = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
-        let rate_hz = if inner.rate_hz == 0 {
-            DEFAULT_GUEST_RATE_HZ
-        } else {
-            inner.rate_hz
-        };
+        // Convert (and possibly panic) before taking the lock: the panic hook
+        // locks this mutex to render audio on the same thread, so a panic with
+        // the guard held would deadlock it.
         let samples = pcm.samples();
         let stereo = match pcm.channels().as_usize() {
             2 => samples.to_vec(),
             1 => samples.iter().flat_map(|&s| [s, s]).collect(),
             n => panic!("corpus-reel captures mono/stereo guest PCM, got {n} channels"),
+        };
+        let mut inner = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        let rate_hz = if inner.rate_hz == 0 {
+            DEFAULT_GUEST_RATE_HZ
+        } else {
+            inner.rate_hz
         };
         inner.segments.push(Segment { rate_hz, stereo });
         Ok(())
@@ -139,6 +142,9 @@ pub fn is_uniform_rgba(rgba: &[u8]) -> bool {
 
 /// At least 1% of pixels have a channel at or above 16/255.
 pub fn is_non_black(rgba: &[u8]) -> bool {
+    if rgba.len() < 4 {
+        return false;
+    }
     let lit = rgba
         .as_chunks::<4>()
         .0
@@ -204,7 +210,7 @@ pub fn mux_audio(
         .args(["-f", "s16le", "-ar", &AUDIO_OUT_RATE_HZ.to_string(), "-ac", "2", "-i"])
         .arg(pcm)
         .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
-        .args(["-c:a", "aac", "-b:a", "128k"])
+        .args(["-c:a", "aac", "-b:a", "128k", "-threads", "1"])
         .args(["-t", &format!("{seconds:.6}")])
         .args(["-fflags", "+bitexact", "-flags:a", "+bitexact", "-map_metadata", "-1"])
         .args(["-movflags", "+faststart"])
@@ -223,6 +229,7 @@ pub fn write_png(ffmpeg: &Path, rgba: &[u8], out: &Path) -> std::io::Result<()> 
         .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
         .args(["-s:v", &format!("{OUT_WIDTH}x{OUT_HEIGHT}"), "-i", "pipe:0"])
         .args(["-frames:v", "1", "-map_metadata", "-1"])
+        .args(["-fflags", "+bitexact", "-flags:v", "+bitexact"])
         .arg(out)
         .stdin(Stdio::piped())
         .spawn()?;
@@ -302,6 +309,31 @@ mod tests {
             px[i * 4 + 1] = 100;
         }
         assert!(is_non_black(&px));
+    }
+
+    #[test]
+    fn empty_and_tiny_fields_are_not_non_black() {
+        assert!(!is_non_black(&[]));
+        assert!(!is_non_black(&[255, 255, 255]));
+    }
+
+    #[test]
+    fn mono_pcm_is_duplicated_to_stereo_and_rate_change_applies() {
+        let cap = AudioCapture::default();
+        let mut b = cap.backend();
+        b.create(&AudioConfig::new(32_000, 2)).unwrap();
+        b.set_frequency(GuestSampleRateHz::new(32_000));
+        b.queue_samples(GuestPcm16::new(&[7, 9], fn64_audio::ChannelCount::MONO)).unwrap();
+        let out = cap.render(1);
+        assert_eq!(&out[..4], &[7, 7, 9, 9]);
+    }
+
+    #[test]
+    fn scale_with_zero_dimensions_yields_black() {
+        let mut dst = Vec::new();
+        scale_to_output(&[], 0, 0, &mut dst);
+        assert_eq!(dst.len(), OUT_WIDTH * OUT_HEIGHT * 4);
+        assert!(dst.iter().all(|&b| b == 0));
     }
 
     #[test]

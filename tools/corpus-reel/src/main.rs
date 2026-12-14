@@ -12,14 +12,55 @@ use capture::{
 use script::{InputScript, PadState};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
 const POSTER_CUTOFF_SECS: u64 = 10;
 const SCHEMA: &str = "fn64.corpus-reel.capture.v1";
+
+/// CPU seconds consumed by the calling thread, or `None` where the platform
+/// has no per-thread CPU clock here (the cap then falls back to wall time).
+#[cfg(unix)]
+fn thread_cpu_secs() -> Option<f64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid out-pointer for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    (rc == 0).then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9)
+}
+
+#[cfg(not(unix))]
+fn thread_cpu_secs() -> Option<f64> {
+    None
+}
+
+/// Budget clock for `--timeout-secs`. Emulation runs on one thread, so its CPU
+/// time measures emulated progress independent of host load: a capture that is
+/// merely descheduled does not burn budget and is not scored as a timeout.
+struct Budget {
+    wall_start: Instant,
+    cpu_start: Option<f64>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self { wall_start: Instant::now(), cpu_start: thread_cpu_secs() }
+    }
+
+    fn used_secs(&self) -> f64 {
+        match (self.cpu_start, thread_cpu_secs()) {
+            (Some(start), Some(now)) => now - start,
+            _ => self.wall_start.elapsed().as_secs_f64(),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.cpu_start.is_some() { "thread_cpu" } else { "wall" }
+    }
+}
 
 #[derive(Clone)]
 struct Args {
@@ -38,7 +79,7 @@ fn parse_args() -> Args {
     let mut fields = 1800u64;
     let mut input = None;
     let mut save_type = None;
-    let mut timeout_secs = 300u64;
+    let mut timeout_secs = 120u64;
     let mut ffmpeg = PathBuf::from("ffmpeg");
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -89,6 +130,7 @@ struct InputRecord {
     name: String,
     sha256: String,
     nonneutral_fields: u64,
+    first_nonneutral_field: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -119,6 +161,9 @@ struct Record {
     video_sha256: Option<String>,
     poster_sha256: Option<String>,
     timed_out: bool,
+    cap_kind: &'static str,
+    cap_secs: u64,
+    emulation_secs_used: f64,
     crash: Option<CrashInfo>,
     last_frame_before_crash: Option<u64>,
     input: InputRecord,
@@ -158,6 +203,8 @@ struct Run {
     last_src_hash: u64,
     frame_hashes: Vec<u64>,
     timed_out: bool,
+    cap_kind: &'static str,
+    budget_used_secs: f64,
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -229,7 +276,7 @@ fn sha256_file(path: &Path) -> Option<String> {
 
 static ARGS: OnceLock<Args> = OnceLock::new();
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
-static FINALIZING: AtomicBool = AtomicBool::new(false);
+static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
 
 fn write_outputs(run: &mut Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Result<()> {
     let mut video_sha256 = None;
@@ -297,12 +344,16 @@ fn write_outputs(run: &mut Run, args: &Args, crash: Option<CrashInfo>) -> std::i
         video_sha256,
         poster_sha256,
         timed_out: run.timed_out,
+        cap_kind: run.cap_kind,
+        cap_secs: args.timeout_secs,
+        emulation_secs_used: run.budget_used_secs,
         last_frame_before_crash: crash.as_ref().and(last_field),
         crash,
         input: InputRecord {
             name: run.script.name.clone(),
             sha256: run.script.sha256_hex.clone(),
             nonneutral_fields: run.script.nonneutral_fields_within(run.vi_fields),
+            first_nonneutral_field: run.script.first_nonneutral_field(),
         },
         wall_secs: run.started.elapsed().as_secs_f64(),
     };
@@ -329,10 +380,17 @@ fn install_panic_hook() {
             .map(|s| (*s).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-string panic payload".to_string());
-        eprintln!("[corpus-reel] panic at {location}: {message}");
+        // `eprintln!` itself panics on a closed pipe, and a panic inside a hook aborts.
+        let _ = writeln!(std::io::stderr(), "[corpus-reel] panic at {location}: {message}");
         let Some(args) = ARGS.get() else { return };
-        if FINALIZING.swap(true, Ordering::SeqCst) {
-            return;
+        // Exact interleaving closed: thread A panics and is finalizing (ffmpeg
+        // running) while thread B panics too. B returning from the hook would
+        // unwind into the destructor double-panic abort and kill A mid-write, so
+        // every later panicking thread parks until A exits the process.
+        if CRASH_OWNER.swap(true, Ordering::SeqCst) {
+            loop {
+                std::thread::park();
+            }
         }
         let guard = RUN.try_lock();
         let wrote = match guard {
@@ -350,7 +408,7 @@ fn install_panic_hook() {
         match wrote {
             Some(Ok(())) => std::process::exit(3),
             Some(Err(e)) => {
-                eprintln!("[corpus-reel] finalize after panic failed: {e}");
+                let _ = writeln!(std::io::stderr(), "[corpus-reel] finalize after panic failed: {e}");
                 std::process::exit(4)
             }
             None => {
@@ -400,6 +458,8 @@ fn main() {
         last_src_hash: 0,
         frame_hashes: Vec::new(),
         timed_out: false,
+        cap_kind: "thread_cpu",
+        budget_used_secs: 0.0,
     });
     ARGS.set(args.clone()).ok().expect("args set once");
     install_panic_hook();
@@ -411,15 +471,16 @@ fn main() {
         run.sink = Some(VideoSink::spawn(&args.ffmpeg, &silent).expect("spawn ffmpeg"));
     });
 
-    let started = Instant::now();
-    let deadline = Duration::from_secs(args.timeout_secs);
+    let budget = Budget::new();
+    let deadline = args.timeout_secs as f64;
+    with_run(|run| run.cap_kind = budget.kind());
     let mut drain = fn64_boot_harness::GuestDrain::default();
     let mut applied = PadState::NEUTRAL;
     fn64_abi::set_controller_state(0, 0, 0, 0);
     let mut vi_fields = 0u64;
 
     while vi_fields < args.fields {
-        if started.elapsed() >= deadline {
+        if budget.used_secs() >= deadline {
             with_run(|run| run.timed_out = true);
             break;
         }
@@ -432,9 +493,11 @@ fn main() {
         let start_vi = fn64_abi::device_trace_summary().vi_interrupts;
         let mut device_advances = 0u32;
         let mut inner_steps = 0u32;
+        let mut over_budget = false;
         loop {
             inner_steps = inner_steps.wrapping_add(1);
-            if (inner_steps & 0x3ff) == 0 && started.elapsed() >= deadline {
+            if (inner_steps & 0x3ff) == 0 && budget.used_secs() >= deadline {
+                over_budget = true;
                 break;
             }
             let next_priority = fn64_abi::next_runnable_priority();
@@ -474,6 +537,10 @@ fn main() {
                 }
             }
         }
+        if over_budget {
+            with_run(|run| run.timed_out = true);
+            break;
+        }
         let delta = fn64_abi::device_trace_summary()
             .vi_interrupts
             .saturating_sub(start_vi)
@@ -481,6 +548,7 @@ fn main() {
             .min(args.fields - vi_fields);
         with_run(|run| {
             run.sample_abi();
+            run.budget_used_secs = budget.used_secs();
             run.drain_presented();
             for _ in 0..delta {
                 run.emit_frame();
@@ -489,14 +557,10 @@ fn main() {
         });
         vi_fields += delta;
         if vi_fields.is_multiple_of(300) {
-            eprintln!(
-                "[corpus-reel] field {vi_fields} elapsed {:.1}s",
-                started.elapsed().as_secs_f64()
-            );
+            eprintln!("[corpus-reel] field {vi_fields} emulation {:.1}s", budget.used_secs());
         }
     }
 
-    FINALIZING.store(true, Ordering::SeqCst);
     with_run(|run| write_outputs(run, &args, None)).expect("write outputs");
     let _ = fn64_abi::prepare_process_exit();
 }

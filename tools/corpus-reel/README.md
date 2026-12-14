@@ -36,7 +36,7 @@ own workspace to keep `dynamic-mapped-runtime` out of root feature unification.
 ## Portability
 
 No platform APIs: `std::path`/`pathlib` throughout, `ffmpeg`/`ffprobe` found on
-PATH (`--ffmpeg` overrides), `nice` and process-group kill only on POSIX. The
+PATH (`--ffmpeg` on the capture bin, `FN64_REEL_FFMPEG` / `FN64_REEL_FFPROBE` for the driver), `nice` and process-group kill only on POSIX. The
 capture bin depends on the dynamic-mapped runtime and `FN64_MPROTECT_BARRIER`,
 so it runs only where that runtime does; Linux is untested here, Windows is
 unknown. `--out` should be given explicitly on Windows.
@@ -49,6 +49,22 @@ and the process aborts with nothing written. The hook records the first panic
 message, location, and the field in progress; the last frame written is the
 one before. The abort-on-unwind is itself a runtime bug and is reported, not
 fixed here.
+
+## Full run
+
+`full.py` runs every ROM in the index: Stage C candidates first, then an
+attract-only baseline for each survivor, then Stage B, then crashers. Output is
+`<root>/full-<commit>/`; the run is resumable (a ROM with a `record.json` is
+skipped) and rewrites `index.html`, `summary.json`, and `progress.json` after
+every ROM. It starts a capture only while the 1-minute load average is under
+`--load-ceiling` (default 14), up to `--max-parallel` (6), one start per 5 s
+tick, and always keeps `--min-parallel` (1) running. Running captures are never
+killed for load. The per-ROM cap is `--cap-secs` (120) of the emulation
+thread's CPU time, so a ROM starved by host load is not scored as a timeout.
+Where there is no per-thread CPU clock (non-Unix) the cap falls back to wall
+time and the driver uses `--fixed-parallel`. A new distinct crash signature
+(normalized panic site plus message) is filed as a GitHub issue; use
+`--no-issues` to disable.
 
 ## Stages
 

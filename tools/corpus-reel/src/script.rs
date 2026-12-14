@@ -30,6 +30,7 @@ pub enum ScriptError {
     Schema(String),
     UnknownButton(String),
     EmptyWindow { from_s: String, to_s: String },
+    BadTime(String),
     Overlap { first_ends: u64, second_starts: u64 },
 }
 
@@ -39,6 +40,7 @@ impl std::fmt::Display for ScriptError {
             Self::Parse(e) => write!(f, "input script TOML: {e}"),
             Self::Schema(s) => write!(f, "input script schema `{s}` is not `{SCRIPT_SCHEMA}`"),
             Self::UnknownButton(b) => write!(f, "unknown button `{b}`"),
+            Self::BadTime(t) => write!(f, "hold time {t}s must be finite and not negative"),
             Self::EmptyWindow { from_s, to_s } => {
                 write!(f, "hold window {from_s}s..{to_s}s contains no field")
             }
@@ -119,6 +121,11 @@ impl InputScript {
         }
         let mut holds = Vec::with_capacity(raw.holds.len());
         for h in &raw.holds {
+            for t in [h.from_s, h.to_s] {
+                if !t.is_finite() || t < 0.0 {
+                    return Err(ScriptError::BadTime(t.to_string()));
+                }
+            }
             let from_field = seconds_to_field(h.from_s);
             let to_field = seconds_to_field(h.to_s);
             if to_field <= from_field {
@@ -171,8 +178,14 @@ impl InputScript {
     pub fn nonneutral_fields_within(&self, total_fields: u64) -> u64 {
         self.holds
             .iter()
+            .filter(|h| h.pad != PadState::NEUTRAL)
             .map(|h| h.to_field.min(total_fields).saturating_sub(h.from_field))
             .sum()
+    }
+
+    /// First field with a non-neutral pad, if the script ever presses anything.
+    pub fn first_nonneutral_field(&self) -> Option<u64> {
+        self.holds.iter().find(|h| h.pad != PadState::NEUTRAL).map(|h| h.from_field)
     }
 }
 
@@ -210,6 +223,7 @@ stick = [70, -70]
         );
         assert_eq!(s.nonneutral_fields_within(1800), 60 + 30);
         assert_eq!(s.nonneutral_fields_within(90), 30);
+        assert_eq!(s.first_nonneutral_field(), Some(60));
     }
 
     #[test]
@@ -229,6 +243,10 @@ stick = [70, -70]
             InputScript::parse(&schema),
             Err(ScriptError::Schema(_))
         ));
+        for bad in ["-2.0", "nan", "inf"] {
+            let text = TWO.replace("from_s = 1.0", &format!("from_s = {bad}"));
+            assert!(matches!(InputScript::parse(&text), Err(ScriptError::BadTime(_))), "{bad}");
+        }
         let empty = TWO.replace("to_s = 2.0", "to_s = 1.0");
         assert!(matches!(
             InputScript::parse(&empty),

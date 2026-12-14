@@ -71,6 +71,52 @@ class GalleryTests(unittest.TestCase):
             self.assertIn("no frames captured", page)
 
 
+class PrivacyAndRobustnessTests(unittest.TestCase):
+    def test_normalize_location_strips_host_paths(self):
+        cases = {
+            "/Users/x/wt/crates/a/b.rs:1:2": "crates/a/b.rs:1:2",
+            "C:\\Users\\x\\wt\\crates\\a\\b.rs:3:4": "crates/a/b.rs:3:4",
+            "/Users/x/wt/tools/corpus-reel/src/boot.rs:9:1": "tools/corpus-reel/src/boot.rs:9:1",
+            "/Users/x/.cargo/registry/src/index.crates.io-abc/foo-1.0/src/lib.rs:5:5": "foo-1.0/src/lib.rs:5:5",
+            "/Users/x/wt/vendor/wgpu-hal-30.0.0/src/a.rs:1:1": "vendor/wgpu-hal-30.0.0/src/a.rs:1:1",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(reel.normalize_location(raw), want)
+
+    def test_empty_run_builds_summary_and_attract_only_gallery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "roms").mkdir()
+            self.assertEqual(reel.build_summary(out)["roms"], 0)
+            d = out / "roms/abc/attract"
+            d.mkdir(parents=True)
+            rec = {
+                "rom_id": "abc", "cart_id": "X", "selected_as": "C", "sweep_outcome": "o", "variant": "attract",
+                "fn64_commit": "0" * 40, "stage": "C", "stage_label": reel.STAGE_LABEL["C"], "has_audio": False,
+                "vi_fields": 1, "frames_captured": 1, "crash_reason": None, "last_frame_before_crash": None,
+                "driver_wall_secs": 1.0, "bytes": {}, "capture": {},
+            }
+            (d / "record.json").write_text(json.dumps(rec))
+            self.assertIn("attract", reel.build_gallery(out, None).read_text(encoding="utf-8"))
+
+    def test_clear_artifacts_removes_stale_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name in ("capture.json", "video.mp4", "poster.png", "keep.txt"):
+                (d / name).write_text("x")
+            reel.clear_artifacts(d)
+            self.assertEqual(sorted(p.name for p in d.iterdir()), ["keep.txt"])
+
+    def test_stratified_estimate_weights_by_population(self):
+        recs = [
+            {"selected_as": "C", "driver_wall_secs": 10.0, "bytes": {"a": 100}},
+            {"selected_as": "B", "driver_wall_secs": 100.0, "bytes": {"a": 10}},
+        ]
+        est = reel.stratified_estimate(recs, {"C": 2, "B": 3})
+        self.assertAlmostEqual(est["hours_serial"], (2 * 10 + 3 * 100) / 3600)
+        self.assertEqual(est["bytes"], 2 * 100 + 3 * 10)
+
+
 class CompareTests(unittest.TestCase):
     def test_first_divergent_field(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,8 +125,9 @@ class CompareTests(unittest.TestCase):
                 d = out / "roms/r" / variant
                 d.mkdir(parents=True)
                 (d / "frame-hashes.json").write_text(json.dumps(hashes))
+                (d / "capture.json").write_text(json.dumps({"input": {"first_nonneutral_field": 2}}))
             c = reel.compare_variants(out, "r")
-            self.assertEqual((c["first_divergent_field"], c["divergent_fields"]), (2, 1))
+            self.assertEqual((c["first_divergent_field"], c["divergent_fields"], c["input_first_nonneutral_field"]), (2, 1, 2))
 
 
 if __name__ == "__main__":

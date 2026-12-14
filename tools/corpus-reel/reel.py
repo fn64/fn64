@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -28,7 +29,9 @@ os.umask(0o077)
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO = TOOL_DIR.parent.parent
-BIN = TOOL_DIR / "target/release/fn64-corpus-reel"
+BIN = TOOL_DIR / "target/release" / ("fn64-corpus-reel.exe" if os.name == "nt" else "fn64-corpus-reel")
+FFMPEG = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("FN64_REEL_FFPROBE", "ffprobe")
 INPUT_STANDARD = TOOL_DIR / "input/standard.toml"
 INPUT_ATTRACT = TOOL_DIR / "input/attract.toml"
 DEFAULT_OUT = Path.home() / ".local/state/pm/fn64-corpus-reel/poc"
@@ -51,9 +54,12 @@ def private_dir(path: Path) -> Path:
 
 def write_private(path: Path, data: str | bytes) -> None:
     mode = "wb" if isinstance(data, bytes) else "w"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, mode) as handle:
+    kwargs = {} if isinstance(data, bytes) else {"encoding": "utf-8"}
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, mode, **kwargs) as handle:
         handle.write(data)
+    os.replace(tmp, path)
 
 
 def run_text(argv, cwd=None) -> str:
@@ -70,16 +76,28 @@ def classify_stage(capture: dict) -> str:
     return "A"
 
 
+_LOCATION_ROOTS = re.compile(r"^.*?(?:^|/)((?:crates|tools|vendor|examples)/.*)$|^.*?/\.cargo/registry/src/[^/]+/(.*)$|^.*?/rustc/[0-9a-f]+/(.*)$")
+
+
+def normalize_location(location: str) -> str:
+    """Repo-relative panic location; never leaves a host path in a record."""
+    loc = (location or "").replace("\\", "/")
+    m = _LOCATION_ROOTS.match(loc)
+    if m:
+        return next(g for g in m.groups() if g)
+    return loc.rsplit("/", 1)[-1] if "/" in loc else loc
+
+
 def crash_summary(capture: dict) -> str | None:
     crash = capture.get("crash")
     if crash:
-        where = crash.get("location") or "unknown location"
-        where = re.sub(r"^.*?/(crates/)", r"\1", where)
+        where = normalize_location(crash.get("location") or "") or "unknown location"
         field = crash.get("field")
         at = f" (field {field})" if field is not None else ""
         return f"{crash.get('phase', 'run')} panic at {where}{at}: {crash.get('message', '')}".strip()
     if capture.get("timed_out"):
-        return "wall-clock timeout before the target field count"
+        kind = {"thread_cpu": "emulation-thread CPU", "wall": "wall-clock"}.get(capture.get("cap_kind"), "time")
+        return f"{kind} cap of {capture.get('cap_secs', '?')} s reached at field {capture.get('vi_fields', '?')} of {capture.get('target_fields', '?')}"
     return None
 
 
@@ -140,7 +158,7 @@ def select_roms(sweep_rows: list[dict], index_entries: list[dict], n_c: int, n_b
 def ffprobe_media(video: Path) -> dict | None:
     if not video.is_file():
         return None
-    out = run_text(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(video)])
+    out = run_text([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(video)])
     data = json.loads(out)
     media = {"duration_s": float(data["format"]["duration"]), "bytes": int(data["format"]["size"])}
     for s in data["streams"]:
@@ -157,7 +175,7 @@ def make_strip(video: Path, out: Path, frames: int) -> None:
         return
     expr = "+".join(f"eq(n\\,{f})" for f in picks)
     subprocess.run(
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(video),
+        [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video),
          "-vf", f"select='{expr}',scale=160:120,tile={len(picks)}x1", "-frames:v", "1", "-fps_mode", "passthrough", str(out)],
         check=True,
     )
@@ -166,6 +184,14 @@ def make_strip(video: Path, out: Path, frames: int) -> None:
 def low_priority_prefix() -> list[str]:
     nice = shutil.which("nice")
     return [nice, "-n", "10"] if nice and os.name == "posix" else []
+
+
+ARTIFACTS = ("capture.json", "video.mp4", "video.silent.mp4", "poster.png", "strip.jpg", "frame-hashes.json", "audio.s16le", "record.json")
+
+
+def clear_artifacts(out_dir: Path) -> None:
+    for name in ARTIFACTS:
+        (out_dir / name).unlink(missing_ok=True)
 
 
 def run_capture(argv: list[str]) -> tuple[int, float, str]:
@@ -187,13 +213,43 @@ def run_capture(argv: list[str]) -> tuple[int, float, str]:
     return proc.returncode, time.monotonic() - started, err
 
 
-def capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info: dict) -> dict:
+RUNNING_LOCK = threading.Lock()
+RUNNING_CAPTURES = 0
+
+
+def load1() -> float | None:
+    try:
+        return round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        return None
+
+
+def capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info: dict, cap_secs: int | None = None) -> dict:
+    global RUNNING_CAPTURES
+    with RUNNING_LOCK:
+        RUNNING_CAPTURES += 1
+        parallel_at_start = RUNNING_CAPTURES
+    load_start = load1()
+    try:
+        record = _capture_one(rom, variant, out_root, fields, git_info, cap_secs)
+    finally:
+        with RUNNING_LOCK:
+            RUNNING_CAPTURES -= 1
+    record["load"] = {"load1_start": load_start, "load1_end": load1(), "parallel_at_start": parallel_at_start}
+    write_private(out_root / "roms" / rom["rom_id"] / variant / "record.json", json.dumps(record, indent=2))
+    return record
+
+
+def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info: dict, cap_secs: int | None) -> dict:
     out_dir = private_dir(out_root / "roms" / rom["rom_id"] / variant)
     script = INPUT_STANDARD if variant == "play" else INPUT_ATTRACT
-    base = [str(BIN), "--rom", rom["path"], "--out-dir", str(out_dir), "--fields", str(fields), "--input", str(script)]
+    base = [str(BIN), "--ffmpeg", FFMPEG, "--rom", rom["path"], "--out-dir", str(out_dir), "--fields", str(fields), "--input", str(script)]
     save_type = rom.get("save_retry")
     save_retry = save_type
+    if cap_secs is not None:
+        base += ["--timeout-secs", str(cap_secs)]
     argv = base + (["--save-type", save_type] if save_type else [])
+    clear_artifacts(out_dir)
     rc, wall, err = run_capture(argv)
     capture = load_capture(out_dir)
     msg = (capture or {}).get("crash", {}) or {}
@@ -201,6 +257,7 @@ def capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info: 
     retry = "flash" if "osFlashInit_recomp" in text else "eeprom16k" if ("osEeprom" in text and "backing" in text) else None
     if retry and retry != save_type:
         save_retry = retry
+        clear_artifacts(out_dir)
         rc, wall, err = run_capture(base + ["--save-type", retry])
         capture = load_capture(out_dir)
     if capture is None:
@@ -251,7 +308,7 @@ def load_capture(out_dir: Path) -> dict | None:
     path = out_dir / "capture.json"
     if not path.is_file():
         return None
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def git_info() -> dict:
@@ -266,8 +323,9 @@ def compare_variants(out_root: Path, rom_id: str) -> dict | None:
     attract = out_root / "roms" / rom_id / "attract"
     if not (play / "frame-hashes.json").is_file() or not (attract / "frame-hashes.json").is_file():
         return None
-    a = json.loads((attract / "frame-hashes.json").read_text())
-    p = json.loads((play / "frame-hashes.json").read_text())
+    a = json.loads((attract / "frame-hashes.json").read_text(encoding="utf-8"))
+    p = json.loads((play / "frame-hashes.json").read_text(encoding="utf-8"))
+    play_cap = json.loads((play / "capture.json").read_text(encoding="utf-8"))
     n = min(len(a), len(p))
     diff = [i for i in range(n) if a[i] != p[i]]
     return {
@@ -275,7 +333,7 @@ def compare_variants(out_root: Path, rom_id: str) -> dict | None:
         "frames_compared": n,
         "first_divergent_field": diff[0] if diff else None,
         "divergent_fields": len(diff),
-        "input_first_nonneutral_field": 480,
+        "input_first_nonneutral_field": play_cap.get("input", {}).get("first_nonneutral_field"),
     }
 
 
@@ -323,12 +381,15 @@ def render_variant(rec: dict, rom_dir_rel: str) -> str:
 def build_gallery(out_root: Path, summary: dict | None) -> Path:
     records: dict[str, dict[str, dict]] = collections.OrderedDict()
     for rec_path in sorted((out_root / "roms").glob("*/*/record.json")):
-        rec = json.loads(rec_path.read_text())
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
         records.setdefault(rec["rom_id"], {})[rec["variant"]] = rec
     order = {"C": 0, "B": 1, "crash": 2}
     cards = []
-    for rom_id, variants in sorted(records.items(), key=lambda kv: (order.get(kv[1]["play"]["selected_as"], 9), kv[0])):
-        head = variants["play"]
+    def head_of(variants):
+        return variants.get("play") or next(iter(variants.values()))
+
+    for rom_id, variants in sorted(records.items(), key=lambda kv: (order.get(head_of(kv[1])["selected_as"], 9), kv[0])):
+        head = head_of(variants)
         stage = head["stage"]
         extra = ""
         if head["crash_reason"]:
@@ -405,7 +466,10 @@ def stratified_estimate(recs: list[dict], population: dict[str, int]) -> dict:
 
 
 def build_summary(out_root: Path, total_roms: int = 350) -> dict:
-    recs = [json.loads(p.read_text()) for p in sorted((out_root / "roms").glob("*/play/record.json"))]
+    recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((out_root / "roms").glob("*/play/record.json"))]
+    if not recs:
+        return {"roms": 0, "by_stage": {}, "per_rom": [], "mean_wall_secs": 0.0, "max_wall_secs": 0.0, "mean_bytes": 0.0,
+                "stratified_350": stratified_estimate([], SWEEP_POPULATION)}
     walls = [r["driver_wall_secs"] for r in recs]
     sizes = [sum(r["bytes"].values()) for r in recs]
     mean_wall = sum(walls) / len(walls)
@@ -438,8 +502,8 @@ def cmd_build(_args) -> None:
 
 def cmd_select(args) -> None:
     out = private_dir(Path(args.out))
-    rows = [json.loads(line) for line in Path(args.sweep).read_text().splitlines() if line.strip()]
-    index = json.loads(Path(args.index).read_text())["entries"]
+    rows = [json.loads(line) for line in Path(args.sweep).read_text(encoding="utf-8").splitlines() if line.strip()]
+    index = json.loads(Path(args.index).read_text(encoding="utf-8"))["entries"]
     picks = select_roms(rows, index, args.n_c, args.n_b, args.n_crash)
     write_private(out / "selection.json", json.dumps(picks, indent=2))
     print(f"selected {len(picks)} ROMs: {dict(collections.Counter(p['selected_as'] for p in picks))}")
@@ -447,7 +511,7 @@ def cmd_select(args) -> None:
 
 def cmd_run(args) -> None:
     out = Path(args.out)
-    picks = json.loads((out / "selection.json").read_text())
+    picks = json.loads((out / "selection.json").read_text(encoding="utf-8"))
     git = git_info()
     jobs = [] if args.attract_only else [(p, "play") for p in picks]
     if args.attract_for is not None:
@@ -467,7 +531,7 @@ def cmd_run(args) -> None:
 def cmd_gallery(args) -> None:
     out = Path(args.out)
     summary = build_summary(out)
-    comparisons = [c for c in (compare_variants(out, p.parent.parent.name) for p in (out / "roms").glob("*/attract/record.json")) if c]
+    comparisons = [c for c in (compare_variants(out, p.parent.parent.name) for p in sorted((out / "roms").glob("*/attract/record.json"))) if c]
     write_private(out / "attract-vs-play.json", json.dumps(comparisons, indent=2))
     print(f"gallery: {build_gallery(out, summary)}")
 
