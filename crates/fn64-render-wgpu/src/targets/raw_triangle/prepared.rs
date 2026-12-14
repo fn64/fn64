@@ -523,6 +523,7 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
             super::span_programs::enabled(),
             self.prepared_sampler,
             None,
+            None,
             Some(coverage),
             depth,
             base_y,

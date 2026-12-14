@@ -67,7 +67,11 @@
 //! `LodFraction`, `Noise`, chroma key -- and `G_TL_LOD` `Texel1` draws are
 //! refused **by name** at [`TexrectShading::validate_combiner_program`] or
 //! before rasterization, so a title that needs one gets a loud error rather
-//! than pixels combined against a zero or wrong tile.
+//! than pixels combined against a zero or wrong tile. Raw triangles admit
+//! `LodFraction` and `G_TL_LOD` `Texel1` through their per-pixel LOD stage
+//! (`raw_triangle::lod`); texture rectangles have no such stage yet, and the
+//! refusal names the primitive (`CombinerPrimitive`) so a triangle's
+//! refusal never reads as a texture rectangle's.
 //! `Combined` is admitted in exactly one place, a two-cycle program's
 //! second slice, where a first-cycle result exists for it to read.
 //!

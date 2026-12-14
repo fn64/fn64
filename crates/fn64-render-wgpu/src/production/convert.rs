@@ -363,42 +363,71 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     // the tile table pointing at unloaded TMEM. Gate tile binding and TMEM reads
     // strictly on the tile slots the active combiner actually references.
     let tile_usage = shading.tile_usage_for_combined_cycle(draw_state.other_mode.cycle_type());
-    let texture = if triangle.flags().textured() && tile_usage.needs_any() {
-        let tile_index = usize::from(triangle.tile().get());
-        match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {
-            (Some(descriptor), Some(size)) => {
-                let tile = crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
-                    .map_err(|_| WgpuRawDpcExecutionError::TexrectUnboundTile {
+    // A program reading `LOD_FRACTION` and no texel still needs the S/T/W
+    // planes and a texel source for the LOD stage.
+    let runs_lod_stage =
+        crate::targets::triangle_runs_lod_stage(draw_state.other_mode, &triangle, shading);
+    let texels = if triangle.flags().textured() && (tile_usage.needs_any() || runs_lod_stage) {
+        // A non-LOD draw samples its base tile at every pixel, so an unbound
+        // or unconvertible one is refused here. Under the LOD stage the base
+        // tile is one chain entry like the rest: refused only if a pixel
+        // selects it (`TexrectExecutionError::UnboundLodTile`).
+        if !runs_lod_stage {
+            let tile_index = usize::from(triangle.tile().get());
+            match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {
+                (Some(descriptor), Some(size)) => {
+                    crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
+                        .map_err(|_| WgpuRawDpcExecutionError::TexrectUnboundTile {
+                            triangle_index: triangle_index.get(),
+                        })?;
+                }
+                _ => {
+                    return Err(WgpuRawDpcExecutionError::TexrectUnboundTile {
                         triangle_index: triangle_index.get(),
-                    })?;
-                let lut_mode = draw_state.other_mode.texture_lut_mode();
-                verify_tmem_identity(tmem, expect_proposed, triangle_index.get())?;
-                Some(crate::targets::RawTriangleTexture {
-                    tile,
-                    tmem,
-                    lut_mode,
-                })
-            }
-            _ => {
-                return Err(WgpuRawDpcExecutionError::TexrectUnboundTile {
-                    triangle_index: triangle_index.get(),
-                });
+                    });
+                }
             }
         }
+        verify_tmem_identity(tmem, expect_proposed, triangle_index.get())?;
+        Some(crate::targets::RawTriangleTexels {
+            tmem,
+            lut_mode: draw_state.other_mode.texture_lut_mode(),
+        })
     } else {
         None
     };
 
-    let tile1 = if triangle.flags().textured() && tile_usage.needs_tile1() {
-        let tile1_index = (usize::from(triangle.tile().get()) + 1) & 7;
-        match collector.plan.triangles[triangle_index].neutral_tiles[tile1_index] {
-            (Some(descriptor1), Some(size1)) => {
-                crate::targets::TexrectTileBinding::try_from_neutral(descriptor1, size1).ok()
-            }
-            _ => None,
-        }
+    // **Every tile descriptor at this triangle's stream position**, because
+    // `TEXEL1` reads `(tile + 1) & 7` and the per-pixel LOD stage selects
+    // from `tile ..= tile + max_level` (`+ 1` under detail). A descriptor
+    // that does not convert is left absent: the executor refuses it by name
+    // only when its path reads it -- per selecting pixel under the LOD stage.
+    let tiles = if triangle.flags().textured() {
+        collector.plan.triangles[triangle_index]
+            .neutral_tiles
+            .iter()
+            .enumerate()
+            .fold(
+                crate::targets::TriangleTileTable::default(),
+                |table, (index, slot)| match slot {
+                    (Some(descriptor), Some(size)) => {
+                        match crate::targets::TexrectTileBinding::try_from_neutral(
+                            *descriptor,
+                            *size,
+                        ) {
+                            Ok(binding) => table.with(
+                                crate::TileIndex::try_new(index as u8)
+                                    .expect("neutral_tiles has eight slots"),
+                                binding,
+                            ),
+                            Err(_) => table,
+                        }
+                    }
+                    _ => table,
+                },
+            )
     } else {
-        None
+        crate::targets::TriangleTileTable::default()
     };
 
     let blend_registers =
@@ -417,44 +446,19 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
         source_is_primitive: draw_state.other_mode.primitive_depth_source(),
         prim_depth: draw_state.prim_depth,
     });
-    let completed = match (coverage, tile1) {
-        (Some(coverage), tile1) => crate::targets::execute_raw_triangle_with_coverage_and_tile1(
-            candidate,
-            draw_state.other_mode,
-            &triangle,
-            shading,
-            blend_registers,
-            resident_bytes,
-            &accesses,
-            texture,
-            tile1,
-            depth,
-            coverage,
-        )?,
-        (None, Some(tile1)) => crate::targets::execute_raw_triangle_with_tile1(
-            candidate,
-            draw_state.other_mode,
-            &triangle,
-            shading,
-            blend_registers,
-            resident_bytes,
-            &accesses,
-            texture,
-            Some(tile1),
-            depth,
-        )?,
-        (None, None) => crate::targets::execute_raw_triangle(
-            candidate,
-            draw_state.other_mode,
-            &triangle,
-            shading,
-            blend_registers,
-            resident_bytes,
-            &accesses,
-            texture,
-            depth,
-        )?,
-    };
+    let completed = crate::targets::execute_raw_triangle_with_tile_table(
+        candidate,
+        draw_state.other_mode,
+        &triangle,
+        shading,
+        blend_registers,
+        resident_bytes,
+        &accesses,
+        texels,
+        tiles,
+        depth,
+        coverage,
+    )?;
     Ok((completed, accesses))
 }
 

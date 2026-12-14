@@ -1,5 +1,6 @@
 use super::stages::TexrectNoiseStage;
 use super::*;
+use crate::tmem::TileIndex;
 
 /// Why an admitted `TextureRectangle` could not be executed against a color
 /// target. Every variant is a loud rejection; none mutates the target.
@@ -87,18 +88,33 @@ pub enum TexrectExecutionError {
     UnsupportedCycleType {
         cycle_type: CycleType,
     },
-    /// A one-cycle program selected a color input this executor does not
-    /// evaluate. Named rather than substituted: `Shade` combined against a
-    /// zero this executor invented would draw plausible-looking wrong
-    /// pixels, which is the failure mode this refusal exists to prevent.
+    /// A combiner program selected a color input `primitive`'s executor
+    /// does not evaluate. Named rather than substituted: `Shade` combined
+    /// against a zero this executor invented would draw plausible-looking
+    /// wrong pixels, which is the failure mode this refusal exists to
+    /// prevent.
     UnsupportedColorInput {
+        primitive: CombinerPrimitive,
         slot: ColorInputSlot,
         input: ColorInput,
     },
     /// [`Self::UnsupportedColorInput`]'s alpha counterpart.
     UnsupportedAlphaInput {
+        primitive: CombinerPrimitive,
         slot: AlphaInputSlot,
         input: AlphaInput,
+    },
+    /// A raw triangle that runs the per-pixel LOD stage selects
+    /// texture-detail encoding 3, sharpen and detail together, which the
+    /// Programming Manual reserves.
+    ReservedTextureDetail,
+    /// The per-pixel LOD stage selected `tile` for this pixel, and no
+    /// `SetTile`/`SetTileSize` pair was staged for it at the triangle's own
+    /// stream position.
+    UnboundLodTile {
+        tile: TileIndex,
+        column: u32,
+        row: u32,
     },
     /// A texrect declares no journal write when its destination is not
     /// provable at decode time; reaching the executor with no declared row
@@ -352,17 +368,37 @@ impl core::fmt::Display for TexrectExecutionError {
                 "execute_texture_rectangle admits Copy cycle (direct blit), OneCycle and \
                  TwoCycle (both combiner-evaluated); got {cycle_type:?}"
             ),
-            Self::UnsupportedColorInput { slot, input } => write!(
+            Self::UnsupportedColorInput {
+                primitive,
+                slot,
+                input,
+            } => write!(
                 formatter,
-                "execute_texture_rectangle evaluates only TEXEL0/TEXEL1/PRIMITIVE/ENVIRONMENT/\
-                 SHADE/ONE/ZERO color inputs (plus *_ALPHA, PRIM_LOD_FRAC, and COMBINED outside \
-                 a two-cycle program's first cycle); slot {slot:?} selects {input:?}"
-            ),
-            Self::UnsupportedAlphaInput { slot, input } => write!(
-                formatter,
-                "execute_texture_rectangle evaluates only TEXEL0/TEXEL1/PRIMITIVE/ENVIRONMENT/\
-                 SHADE/PRIM_LOD_FRAC/ONE/ZERO alpha inputs (plus COMBINED outside a two-cycle \
+                "{primitive} combiner admission evaluates only TEXEL0/TEXEL1/PRIMITIVE/\
+                 ENVIRONMENT/SHADE/ONE/ZERO color inputs (plus *_ALPHA, PRIM_LOD_FRAC, \
+                 LOD_FRACTION where a per-pixel LOD stage runs, and COMBINED outside a two-cycle \
                  program's first cycle); slot {slot:?} selects {input:?}"
+            ),
+            Self::UnsupportedAlphaInput {
+                primitive,
+                slot,
+                input,
+            } => write!(
+                formatter,
+                "{primitive} combiner admission evaluates only TEXEL0/TEXEL1/PRIMITIVE/\
+                 ENVIRONMENT/SHADE/PRIM_LOD_FRAC/ONE/ZERO alpha inputs (plus LOD_FRACTION where \
+                 a per-pixel LOD stage runs, and COMBINED outside a two-cycle program's first \
+                 cycle); slot {slot:?} selects {input:?}"
+            ),
+            Self::ReservedTextureDetail => formatter.write_str(
+                "raw triangle LOD stage refuses the reserved texture-detail encoding 3 (sharpen \
+                 and detail both set)",
+            ),
+            Self::UnboundLodTile { tile, column, row } => write!(
+                formatter,
+                "raw triangle LOD stage selected tile {} at pixel ({column}, {row}), and no \
+                 SetTile and SetTileSize were staged for it at the triangle's stream position",
+                tile.get()
             ),
             Self::NoDeclaredRows => formatter.write_str(
                 "execute_texture_rectangle was given no declared destination rows; a texrect \

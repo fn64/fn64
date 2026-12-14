@@ -30,8 +30,9 @@ use crate::state::{
 use crate::targets::fill::{FillExecutionError, FillPixelRectangle};
 use crate::targets::fragment::{
     admitted_cycle_evaluation, require_blendable_mode_for, BlendCoverageAvailability,
-    BlendShadeAlphaSource, CombinerTileUsage, TexrectBlendRegisters, TexrectExecutionError,
-    TexrectFragmentStages, TexrectShading, TexrectTileBinding, TexrectTileBindings,
+    BlendShadeAlphaSource, CombinerPrimitive, CombinerTileUsage, LodFractionSource,
+    TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    TexrectTileBinding, TexrectTileBindings,
 };
 use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::TexrectDraw;
@@ -633,7 +634,14 @@ impl CombinerProgram {
             return Err(RdpRasterError::UnsupportedTriangleCycle(cycle_type));
         };
         let validated = shading
-            .validate_combiner_program_for_tiles(cycles, shade_available, texel0_available, false)
+            .validate_combiner_program_for_tiles(
+                CombinerPrimitive::Triangle,
+                cycles,
+                shade_available,
+                texel0_available,
+                false,
+                LodFractionSource::Unavailable,
+            )
             .map_err(RdpRasterError::TexrectValidation)?;
         if validated.references_tile1(cycles) {
             return Err(RdpRasterError::UnsupportedTriangleTexel1);

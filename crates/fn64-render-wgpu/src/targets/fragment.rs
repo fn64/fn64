@@ -27,7 +27,7 @@ use crate::combiner::{
 #[cfg(test)]
 use crate::coverage::apply_coverage_alpha;
 use crate::coverage::{coverage_result, Coverage, CoverageModeBits};
-use crate::state::{AlphaCompare, AlphaDither, Color4, PrimColor, RgbDither};
+use crate::state::{AlphaCompare, AlphaDither, Color4, PrimColor, PrimLod, RgbDither};
 use crate::targets::{ColorTargetFormat, ColorTargetKey, TargetError, TargetRectangle};
 use crate::tmem::{
     TextureSampleError, TileAddressMode, TileCoordinate, TileDescriptor, TileSize, TmemWordAddress,
@@ -43,8 +43,8 @@ mod stages;
 pub use combine::TexrectBlendRegisters;
 pub use errors::TexrectExecutionError;
 pub use shading::{
-    CombinerProgramCycles, CombinerTileUsage, TexrectShading, TexrectTileBinding,
-    TexrectTileBindings,
+    CombinerPrimitive, CombinerProgramCycles, CombinerTileUsage, LodFractionSource,
+    TexrectShading, TexrectTileBinding, TexrectTileBindings,
 };
 #[cfg(test)]
 pub(in crate::targets) use shading::{ADMITTED_ALPHA_INPUTS, ADMITTED_COLOR_INPUTS};

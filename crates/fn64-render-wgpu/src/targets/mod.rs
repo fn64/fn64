@@ -58,9 +58,10 @@ pub(crate) use hidden_coverage::{
 pub(crate) use oracle::{pack_device_pixels, unpack_device_pixels};
 pub use oracle::{DeviceColorBytes, Rgba8};
 pub(crate) use raw_triangle::{
-    execute_raw_triangle_with_coverage_and_tile1, execute_raw_triangle_with_tile1,
+    execute_raw_triangle_with_tile_table, triangle_runs_lod_stage, RawTriangleTexels,
+    TriangleTileTable,
 };
-pub use raw_triangle::{execute_raw_triangle, DepthCell, RawTriangleDepth, RawTriangleTexture};
+pub use raw_triangle::{DepthCell, RawTriangleDepth};
 pub(crate) use texrect::{
     clip_texrect_pixel_bounds_for_cycle, execute_texture_rectangle_owned,
 };

@@ -12,8 +12,8 @@ use crate::coverage::Coverage;
 use crate::raw_dpc::triangle_span;
 use crate::targets::fill::{decode_fill_cycle_pixel, FillPixelRectangle};
 use crate::targets::fragment::{
-    admitted_cycle_evaluation, PreparedFragmentTerminal, TexrectCombinerEvaluation,
-    TexrectExecutionError,
+    admitted_cycle_evaluation, CombinerPrimitive, LodFractionSource, PreparedFragmentTerminal,
+    TexrectCombinerEvaluation, TexrectExecutionError,
 };
 use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::clip_texrect_extent_for_cycle;
@@ -324,10 +324,12 @@ impl CpuRdpRasterBackend {
         let shade_planes = tri.shade().map(triangle_span::shade_planes);
         let tex_planes = tri.texture().map(triangle_span::texture_planes);
         let validated = op.combiner().shading().validate_combiner_program_for_tiles(
+            CombinerPrimitive::Triangle,
             cycles,
             shade_planes.is_some(),
             op.texture().is_some(),
             false,
+            LodFractionSource::Unavailable,
         )?;
         let base_inputs = validated.base_inputs();
         let prepared_combiner = PreparedCombiner::new(

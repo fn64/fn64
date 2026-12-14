@@ -80,6 +80,7 @@ pub use sample::{
     PointSampleCoordinates, PointSampleError, PointSampleRequest, PreparedTextureSampler,
     TextureCoordinateS10_5, TextureSampleError,
 };
+pub(crate) use sample::BoundPreparedTextureSampler;
 #[cfg(all(test, feature = "host-gpu-tests"))]
 pub use sample::{TextureCellCorner, TextureCellSampleError};
 pub use state::TmemState;

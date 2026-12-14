@@ -11,6 +11,7 @@ mod census;
 mod color;
 mod execute;
 mod plan;
+mod raw_triangle_lod;
 mod triangle_draw_state;
 
 fn completed_cpu_accumulator(

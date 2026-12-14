@@ -378,9 +378,10 @@
         { "kind": "doc", "path": "docs/RDP-SILICON-VECTORS.md", "needle": "## Texture derivative and LOD boundaries" }
       ],
       "blockers": [
-        { "kind": "hardware_trace", "detail": "Reciprocal-to-S10.5 rounding, derivative/LOD quantization, average/filter output ties, and silicon filter accumulator width remain open. The strict reciprocal, three-nearest diagonal, average-output-tie, and 18-point derivative/LOD intent/analyzers have no reviewed repeated hardware bundles." }
+        { "kind": "hardware_trace", "detail": "Reciprocal-to-S10.5 rounding, derivative/LOD quantization, average/filter output ties, and silicon filter accumulator width remain open. The strict reciprocal, three-nearest diagonal, average-output-tie, and 18-point derivative/LOD intent/analyzers have no reviewed repeated hardware bundles." },
+        { "kind": "implementation", "detail": "The reference lane's float texel-derivative LOD selection diverges from paraLLEl-RDP `compute_lod_2cycle`'s integer max_d, magnify/distant fractions, and min_lod use (fn64/fn64#321). fn64-render-wgpu's raw-triangle LOD stage follows paraLLEl; on a synthetic two-cycle trilinear raw-DPC triangle the two lanes differ on 60 of 128 pixels, all on mid-chain rows." }
       ],
-      "next_action": "Run reviewed reciprocal-to-S10.5, three-nearest diagonal, average-output-tie, and 18-point mip/detail/sharpen derivative-boundary producers from reset on hardware, retain cycle divergence, and pass repeated-capture consensus; separately capture wider accumulator boundaries before replacing bounded arithmetic."
+      "next_action": "Run reviewed reciprocal-to-S10.5, three-nearest diagonal, average-output-tie, and 18-point mip/detail/sharpen derivative-boundary producers from reset on hardware, retain cycle divergence, and pass repeated-capture consensus; separately capture wider accumulator boundaries before replacing bounded arithmetic. Resolve fn64/fn64#321 by porting paraLLEl's integer LOD path into the reference lane or recording the float policy as a bounded divergence."
     },
     {
       "id": "framebuffer-layout-hidden-bits",

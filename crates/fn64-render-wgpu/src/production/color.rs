@@ -2355,6 +2355,7 @@ enum GpuScheduleIneligibleReason {
     UnsupportedFillMode,
     UnsupportedTexrectMode,
     UnsupportedTriangleMode,
+    TriangleLodStage,
     MissingDrawOrTileState,
     MultipleZImagesInPacket,
     InterpenetratingImageReadGap,
@@ -2716,6 +2717,13 @@ fn lower_schedule_for_gpu_rdp_raster(
                     draw_state.env_color,
                     draw_state.prim_color,
                 );
+                // The GPU raster has no per-pixel LOD stage; drawing such a
+                // triangle from its base tile would be a silent substitution.
+                if crate::targets::triangle_runs_lod_stage(other_mode, &triangle, shading) {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::TriangleLodStage,
+                    );
+                }
                 let tile_usage = shading.tile_usage_for_combined_cycle(other_mode.cycle_type());
                 let texture = if triangle.flags().textured() && tile_usage.needs_tile0() {
                     let tile_index = usize::from(triangle.tile().get());

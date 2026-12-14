@@ -2012,7 +2012,7 @@ fn execute_standalone_reversed_and_equal_bounds_texrect_retires_cleanly() {
 }
 
 #[test]
-fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_unbound() {
+fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_unbound() {
     use crate::rdp_harness::Tri;
     use fn64_render::RenderConfig;
     use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
@@ -2149,9 +2149,13 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
     // 1. Differential parity against ReferenceBackend across:
     //    - (a) tile 0 -> tile 1, even tile1 origin
     //    - (b) tile 7 -> tile 0 wraparound, odd tile1 ult origin (1 texel = 1 << 2)
-    for (label, base_tile, tile1_ult_10_2) in [
-        ("tile0_to_1", 0u8, 0u32),
-        ("tile7_wrap_odd_ult", 7u8, 1 << 2),
+    //    - (c) G_TL_LOD with a max-level-0 triangle: paraLLEl `compute_lod_2cycle`
+    //      marks every pixel distant (`mip_base >= max_level`), so TEXEL0 and TEXEL1
+    //      both sample the base tile with LOD_FRACTION 0xff.
+    for (label, base_tile, tile1_ult_10_2, enable_lod) in [
+        ("tile0_to_1", 0u8, 0u32, false),
+        ("tile7_wrap_odd_ult", 7u8, 1 << 2, false),
+        ("lod_max_level0_base_tile", 0u8, 0u32, true),
     ] {
         let mut ref_storage = vec![0u8; 0x0004_0000];
         RdramViewMut::from_storage(&mut ref_storage)
@@ -2162,7 +2166,7 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
             .write_logical_bytes(RdramAddr::from_offset(TEX1_ADDR), &tex1_logical);
         let mut wgpu_storage = ref_storage.clone();
 
-        let words = build_words(base_tile, tile1_ult_10_2, true, false, 6);
+        let words = build_words(base_tile, tile1_ult_10_2, true, enable_lod, 6);
         for (i, &w) in words.iter().enumerate() {
             let off = COMMAND_START as usize + i * 4;
             ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
@@ -2256,40 +2260,7 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
     RdramViewMut::from_storage(&mut ref_storage)
         .write_logical_bytes(RdramAddr::from_offset(TEX1_ADDR), &tex1_logical);
 
-    // 2. Loud trap when texture_lod() is enabled alongside TEXEL1.
-    let (mut lod_backend, mut lod_session) = WgpuBackend::try_new().unwrap();
-    configure_fill_target_height(&mut lod_backend);
-    let lod_planned = lod_backend
-        .plan_raw_dpc(lod_session.plan_request(capture(build_words(0, 0, true, true, 6))))
-        .unwrap();
-    let lod_reads = DeferredGuestReadCapture::new(
-        lod_planned
-            .guest_read_plan()
-            .reads()
-            .iter()
-            .map(|read| {
-                let mut bytes = vec![0u8; read.range().len() as usize];
-                RdramView::from_storage(&ref_storage).copy_logical_bytes(
-                    RdramAddr::from_offset(read.range().start().get()),
-                    &mut bytes,
-                );
-                CapturedGuestRead::try_new(*read, bytes).unwrap()
-            })
-            .collect(),
-    );
-    let lod_bound = lod_session
-        .finalize_and_submit(lod_planned, lod_reads)
-        .unwrap();
-    let lod_err = lod_backend
-        .execute_raw_dpc(lod_bound)
-        .expect_err("TEXEL1 with texture_lod enabled must fail loudly")
-        .to_string();
-    assert!(
-        lod_err.contains(&crate::targets::TexrectExecutionError::UnsupportedLodTexel1.to_string()),
-        "expected UnsupportedLodTexel1, got: {lod_err}"
-    );
-
-    // 3. Loud trap when tile1 has no staged SetTileSize.
+    // 2. Loud trap when tile1 has no staged SetTileSize.
     let (mut unbound_backend, mut unbound_session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut unbound_backend);
     let unbound_planned = unbound_backend
@@ -2322,7 +2293,7 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
         "expected UnboundTile, got: {unbound_err}"
     );
 
-    // 4. Loud trap when texture_convert != G_TC_FILT (6) on a dual-tile draw.
+    // 3. Loud trap when texture_convert != G_TC_FILT (6) on a dual-tile draw.
     for conv_mode in [0u32, 5u32, 7u32] {
         let (mut conv_backend, mut conv_session) = WgpuBackend::try_new().unwrap();
         configure_fill_target_height(&mut conv_backend);

@@ -24,6 +24,12 @@ impl TileIndex {
     pub(crate) const fn array_index(self) -> usize {
         self.0 as usize
     }
+
+    /// The tile `offset` slots later, wrapping within the eight slots as
+    /// the RDP's three-bit tile arithmetic does.
+    pub(crate) const fn wrapping_add(self, offset: u8) -> Self {
+        Self(self.0.wrapping_add(offset) & 7)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

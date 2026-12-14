@@ -1,4 +1,4 @@
-use super::super::fragment::{ADMITTED_ALPHA_INPUTS, ADMITTED_COLOR_INPUTS};
+use super::super::fragment::{CombinerPrimitive, ADMITTED_ALPHA_INPUTS, ADMITTED_COLOR_INPUTS};
 use super::*;
 
 /// The two combiner programs `docs/rt64/RT64-WM2000-CYCLE-MODES.md` §2
@@ -753,6 +753,7 @@ fn an_unshaded_raw_triangle_still_refuses_shade() {
         )
         .validate_combiner_program_with_shade(CombinerProgramCycles::OnlySecondSlice, false,),
         Err(TexrectExecutionError::UnsupportedColorInput {
+            primitive: CombinerPrimitive::Triangle,
             slot: ColorInputSlot::A,
             input: ColorInput::Shade,
         }),
@@ -886,6 +887,7 @@ fn every_unmeasured_selector_is_refused() {
             assert_eq!(
                 result,
                 Err(TexrectExecutionError::UnsupportedColorInput {
+                    primitive: CombinerPrimitive::TextureRectangle,
                     slot: ColorInputSlot::A,
                     input,
                 }),
@@ -916,6 +918,7 @@ fn every_unmeasured_selector_is_refused() {
             assert_eq!(
                 result,
                 Err(TexrectExecutionError::UnsupportedAlphaInput {
+                    primitive: CombinerPrimitive::TextureRectangle,
                     slot: AlphaInputSlot::A,
                     input,
                 }),
@@ -1065,6 +1068,7 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
         assert_eq!(
             shading(params),
             Err(TexrectExecutionError::UnsupportedColorInput {
+                primitive: CombinerPrimitive::TextureRectangle,
                 slot,
                 input: target,
             }),
@@ -1428,6 +1432,7 @@ fn the_alpha_and_combined_alpha_selectors_share_the_slice_gate() {
     assert_eq!(
         shading.validate_combiner_program(CombinerProgramCycles::BothSlices),
         Err(TexrectExecutionError::UnsupportedAlphaInput {
+            primitive: CombinerPrimitive::TextureRectangle,
             slot: AlphaInputSlot::A,
             input: AlphaInput::Combined,
         }),
@@ -1450,6 +1455,7 @@ fn the_alpha_and_combined_alpha_selectors_share_the_slice_gate() {
     assert_eq!(
         shading.validate_combiner_program(CombinerProgramCycles::BothSlices),
         Err(TexrectExecutionError::UnsupportedColorInput {
+            primitive: CombinerPrimitive::TextureRectangle,
             slot: ColorInputSlot::C,
             input: ColorInput::CombinedAlpha,
         }),
@@ -1498,6 +1504,7 @@ fn combined_in_the_first_slice_of_two_cycles_is_still_refused() {
     assert_eq!(
         shading.validate_combiner_program(CombinerProgramCycles::BothSlices),
         Err(TexrectExecutionError::UnsupportedColorInput {
+            primitive: CombinerPrimitive::TextureRectangle,
             slot: ColorInputSlot::A,
             input: ColorInput::Combined,
         }),
@@ -1541,6 +1548,7 @@ fn texel1_is_admitted_for_texrect_with_tile1_gate_and_refused_for_single_tile_pr
         assert_eq!(
             shading.validate_combiner_program_for(CombinerProgramCycles::BothSlices, true, true),
             Err(TexrectExecutionError::UnsupportedColorInput {
+                primitive: CombinerPrimitive::Triangle,
                 slot: ColorInputSlot::A,
                 input: ColorInput::Texel1,
             }),

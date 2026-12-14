@@ -1,5 +1,33 @@
 use super::*;
 
+/// Which primitive a combiner admission is gating, named in every refusal
+/// so a triangle's refusal never reads as a texture rectangle's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombinerPrimitive {
+    TextureRectangle,
+    Triangle,
+    FillRectangle,
+}
+
+impl core::fmt::Display for CombinerPrimitive {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::TextureRectangle => "texture rectangle",
+            Self::Triangle => "triangle",
+            Self::FillRectangle => "combined fill rectangle",
+        })
+    }
+}
+
+/// Where a combiner's `LOD_FRACTION` selector would read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LodFractionSource {
+    /// No LOD stage runs for this primitive, so the selector is refused.
+    Unavailable,
+    /// The raw-triangle LOD stage supplies a per-pixel value.
+    PerPixelLodStage,
+}
+
 /// The complete tile state one texrect samples through -- the typed
 /// counterpart of `PlanCollector`'s neutral `SetTile`/`SetTileSize`
 /// snapshot, converted once at the executor boundary.
@@ -218,18 +246,24 @@ pub struct TexrectShading {
 ///
 /// `docs/rt64/RT64-LANE-DIVERGENCES.md` D4/D30: `Texel1` and `Texel1Alpha`
 /// (plus `AlphaInput::Texel1`) are admitted on `TextureRectangle` and textured
-/// `RawTriangle` (`texel1_available = true`, gated on `!other_mode.texture_lod()`),
-/// where the executor binds and samples `tile1 = (tile_index + 1) & 7` when
+/// `RawTriangle` (`texel1_available = true`; a texture rectangle is gated on
+/// `!other_mode.texture_lod()`, while a raw triangle under the per-pixel LOD
+/// stage samples the pair that stage selects), where a non-LOD executor binds
+/// and samples `tile1 = (tile_index + 1) & 7` when
 /// referenced (failing loudly with `UnboundTile` / `TexrectUnboundTile` if
 /// `tile1` has no staged `SetTile`/`SetTileSize`, matching
 /// `fn64-render-reference/src/backend/validate.rs:479-483,509-513`). Single-tile
 /// and untextured primitives (combined `FillRectangle`, untextured `RawTriangle`)
 /// pass `texel1_available = false` and continue to refuse `Texel1`/`Texel1Alpha`.
-/// `LodFraction`, `Noise`, `K4`, `K5`, `KeyCenter` and `KeyScale` still read
-/// fields [`TexrectShading::base_inputs`] leaves at zero (the conversion and
-/// keying registers are latched in durable RDP state without fragment wiring,
-/// and there is no LOD stage or noise authority), so admitting them would
-/// combine against an invented zero.
+/// `Noise`, `K4`, `K5`, `KeyCenter` and `KeyScale` still read fields
+/// [`TexrectShading::base_inputs`] leaves at zero (the conversion and keying
+/// registers are latched in durable RDP state without fragment wiring, and
+/// there is no noise authority), so admitting them would combine against an
+/// invented zero. `LodFraction` is admitted only where the caller passes
+/// [`LodFractionSource::PerPixelLodStage`]: a textured raw triangle the
+/// per-pixel LOD stage runs for (`targets::raw_triangle::lod`). Texture
+/// rectangles, fills, and one-cycle triangles without `G_TL_LOD` pass
+/// [`LodFractionSource::Unavailable`] and refuse it by name.
 pub(in crate::targets) const ADMITTED_COLOR_INPUTS: [ColorInput; 11] = [
     ColorInput::Texel0,
     ColorInput::Texel1,
@@ -379,7 +413,11 @@ impl CombinerProgramSlice {
         shade_available: bool,
         texel0_available: bool,
         texel1_available: bool,
+        lod_fraction: LodFractionSource,
     ) -> bool {
+        if matches!(input, ColorInput::LodFraction) {
+            return lod_fraction == LodFractionSource::PerPixelLodStage;
+        }
         if matches!(input, ColorInput::Combined | ColorInput::CombinedAlpha) {
             return self.resolves_the_combined_selector();
         }
@@ -409,7 +447,11 @@ impl CombinerProgramSlice {
         shade_available: bool,
         texel0_available: bool,
         texel1_available: bool,
+        lod_fraction: LodFractionSource,
     ) -> bool {
+        if matches!(input, AlphaInput::LodFraction) {
+            return lod_fraction == LodFractionSource::PerPixelLodStage;
+        }
         if matches!(input, AlphaInput::Combined) {
             return self.resolves_the_combined_selector();
         }
@@ -490,7 +532,14 @@ impl TexrectShading {
         // combiner references `Texel1` / `Texel1Alpha` (or cycle-1 swapped
         // `Texel0`), `tile1 = (tile_index + 1) & 7`, refusing with
         // `UnboundTile` / `TexrectUnboundTile` if `tile1` is unbound.
-        self.validate_combiner_program_for_tiles(cycles, true, true, true)
+        self.validate_combiner_program_for_tiles(
+            CombinerPrimitive::TextureRectangle,
+            cycles,
+            true,
+            true,
+            true,
+            LodFractionSource::Unavailable,
+        )
     }
 
     /// [`Self::validate_combiner_program`] for a raw triangle, told whether
@@ -520,17 +569,27 @@ impl TexrectShading {
         shade_available: bool,
         texel_available: bool,
     ) -> Result<Self, TexrectExecutionError> {
-        self.validate_combiner_program_for_tiles(cycles, shade_available, texel_available, false)
+        self.validate_combiner_program_for_tiles(
+            CombinerPrimitive::Triangle,
+            cycles,
+            shade_available,
+            texel_available,
+            false,
+            LodFractionSource::Unavailable,
+        )
     }
 
     /// [`Self::validate_combiner_program_for`] with explicit `texel0` and
-    /// `texel1` availability flags.
+    /// `texel1` availability, the `LOD_FRACTION` source, and the primitive
+    /// every refusal names.
     pub fn validate_combiner_program_for_tiles(
         self,
+        primitive: CombinerPrimitive,
         cycles: CombinerProgramCycles,
         shade_available: bool,
         texel0_available: bool,
         texel1_available: bool,
+        lod_fraction: LodFractionSource,
     ) -> Result<Self, TexrectExecutionError> {
         let Self {
             combine,
@@ -548,8 +607,18 @@ impl TexrectShading {
                 ColorInputSlot::D,
             ] {
                 let input = combine.decode_color(slot, second_cycle);
-                if !slice.admits_color(input, shade_available, texel0_available, texel1_available) {
-                    return Err(TexrectExecutionError::UnsupportedColorInput { slot, input });
+                if !slice.admits_color(
+                    input,
+                    shade_available,
+                    texel0_available,
+                    texel1_available,
+                    lod_fraction,
+                ) {
+                    return Err(TexrectExecutionError::UnsupportedColorInput {
+                        primitive,
+                        slot,
+                        input,
+                    });
                 }
                 // **Every selector that reads the register, not only the
                 // one named after it.** `EnvAlpha` is `env_color[3]`, and
@@ -574,8 +643,18 @@ impl TexrectShading {
                 AlphaInputSlot::D,
             ] {
                 let input = combine.decode_alpha(slot, second_cycle);
-                if !slice.admits_alpha(input, shade_available, texel0_available, texel1_available) {
-                    return Err(TexrectExecutionError::UnsupportedAlphaInput { slot, input });
+                if !slice.admits_alpha(
+                    input,
+                    shade_available,
+                    texel0_available,
+                    texel1_available,
+                    lod_fraction,
+                ) {
+                    return Err(TexrectExecutionError::UnsupportedAlphaInput {
+                        primitive,
+                        slot,
+                        input,
+                    });
                 }
                 reads_env |= matches!(input, AlphaInput::Environment);
                 reads_prim |= matches!(input, AlphaInput::Primitive | AlphaInput::PrimLodFrac);
@@ -719,6 +798,22 @@ impl TexrectShading {
         }
     }
 
+    /// Whether any slot of an evaluated slice selects `LOD_FRACTION`
+    /// (paraLLEl `combiner_accesses_lod_frac`: only the colour and alpha C
+    /// slots can, and the decode only yields it there).
+    pub(crate) fn reads_lod_fraction(self, cycles: CombinerProgramCycles) -> bool {
+        cycles.evaluated_slices().iter().any(|slice| {
+            let second_cycle = slice.reads_second_bitfield_slice();
+            matches!(
+                self.combine.decode_color(ColorInputSlot::C, second_cycle),
+                ColorInput::LodFraction
+            ) || matches!(
+                self.combine.decode_alpha(AlphaInputSlot::C, second_cycle),
+                AlphaInput::LodFraction
+            )
+        })
+    }
+
     /// Whether `cycles` requires sampling the adjacent tile `(tile_index + 1) & 7`.
     pub(crate) fn references_tile1(self, cycles: CombinerProgramCycles) -> bool {
         self.tile_usage(cycles).needs_tile1()
@@ -734,6 +829,10 @@ impl TexrectShading {
 
     pub(in crate::targets) const fn prim_color_rgba8(self) -> [u8; 4] {
         self.prim_color.color().rgba8()
+    }
+
+    pub(in crate::targets) const fn prim_lod(self) -> PrimLod {
+        self.prim_color.lod()
     }
 
     pub(in crate::targets) fn prim_lod_frac_normalized(self) -> f32 {

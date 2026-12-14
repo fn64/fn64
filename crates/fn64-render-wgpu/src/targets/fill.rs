@@ -67,8 +67,9 @@ use crate::state::{CycleType, FillColor, OtherMode};
 
 use super::fragment::{
     admitted_cycle_evaluation, combine_one_texel, require_blendable_mode_for,
-    BlendCoverageAvailability, BlendShadeAlphaSource, PreparedFragmentTerminal,
-    TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    BlendCoverageAvailability, BlendShadeAlphaSource, CombinerPrimitive, LodFractionSource,
+    PreparedFragmentTerminal, TexrectBlendRegisters, TexrectExecutionError,
+    TexrectFragmentStages, TexrectShading,
 };
 use super::{
     CandidateColorTarget, ColorTargetFormat, ColorTargetKey, CompletedColorTargetWrite,
@@ -380,7 +381,14 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         .validated_cycles()
         .expect("one- and two-cycle modes always evaluate a combiner program");
     let shading = TexrectShading::new(combine, env_color, prim_color)
-        .validate_combiner_program_for_tiles(cycles, true, true, false)?;
+        .validate_combiner_program_for_tiles(
+            CombinerPrimitive::FillRectangle,
+            cycles,
+            true,
+            true,
+            false,
+            LodFractionSource::Unavailable,
+        )?;
     let base_inputs = shading.base_inputs();
     let blend_registers = TexrectBlendRegisters::new(blend_color, fog_color);
     let blend_state = blend_registers.mode_state(other_mode);
