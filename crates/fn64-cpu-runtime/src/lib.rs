@@ -400,8 +400,8 @@ pub use dynamic_store::{
 };
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub use fetch::{
-    DynamicMappedBlockRunV1, DynamicMappedErrorV1, DynamicMappedFastRunV1, DynamicMappedRunV1,
-    DynamicMappedUnitCatalogV1, DynamicMappedUnitIdentityV1,
+    DynamicMappedBlockRunV1, DynamicMappedBlockViewV1, DynamicMappedErrorV1, DynamicMappedFastRunV1,
+    DynamicMappedRunV1, DynamicMappedUnitCatalogV1, DynamicMappedUnitIdentityV1,
 };
 pub use generation::{
     set_backed_generation_activation_observer_v1, ActiveGenerationSegment, BackedExecutableSpanV1,

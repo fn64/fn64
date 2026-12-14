@@ -383,6 +383,49 @@ impl DynamicMappedBlockRunV1 {
     }
 }
 
+/// The current block's evidence borrows the catalog until the next activation.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Debug)]
+pub struct DynamicMappedBlockViewV1<'a> {
+    pub unit_index: Option<UnitIndex>,
+    pub entry: ExecutionKey,
+    pub identity: DynamicMappedUnitIdentityV1,
+    pub run: BlockRun,
+    block_key: BlockKey64,
+    disposition: AdmissionDisposition,
+    first_pa: PhysicalWordAddr,
+    instrs: &'a [DecodedDynamicInstr],
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl DynamicMappedBlockViewV1<'_> {
+    pub fn instruction_identities(
+        &self,
+    ) -> impl ExactSizeIterator<Item = InstructionWordIdentity> + Clone + '_ {
+        self.instrs
+            .iter()
+            .map(|item| InstructionWordIdentity::new(self.entry.bank, item.pa.get()))
+    }
+
+    fn into_owned(self) -> DynamicMappedBlockRunV1 {
+        let padding = InstructionWordIdentity::new(self.entry.bank, self.first_pa.get());
+        let mut instructions = [padding; MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
+        for (dst, word) in instructions.iter_mut().zip(self.instruction_identities()) {
+            *dst = word;
+        }
+        DynamicMappedBlockRunV1 {
+            unit_index: self.unit_index,
+            block_key: self.block_key,
+            entry: self.entry,
+            identity: self.identity,
+            instructions,
+            instruction_len: self.instrs.len() as u8,
+            disposition: self.disposition,
+            run: self.run,
+        }
+    }
+}
+
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DynamicMappedErrorV1 {
@@ -713,9 +756,30 @@ impl DynamicMappedUnitCatalogV1 {
         stop_before_pc: impl FnMut(GuestVAddr) -> bool,
         reserved_by_static_program: impl FnMut(BankId) -> bool,
     ) -> Result<DynamicMappedBlockRunV1, DynamicMappedErrorV1> {
+        self.activate_and_run_basic_block_view(
+            attempted_entry,
+            budget,
+            ctx,
+            mem,
+            stop_before_pc,
+            reserved_by_static_program,
+        )
+        .map(DynamicMappedBlockViewV1::into_owned)
+    }
+
+    /// Execute a block and read its admitted physical words directly from the slab.
+    pub fn activate_and_run_basic_block_view(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        stop_before_pc: impl FnMut(GuestVAddr) -> bool,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
         let mut no_mmio = NoMmio;
         let mut port = MemoryPort::mmio_only(&mut no_mmio);
-        self.activate_and_run_basic_block_fast_with_memory_port(
+        self.activate_and_run_basic_block_view_with_memory_port(
             attempted_entry,
             budget,
             ctx,
@@ -735,9 +799,32 @@ impl DynamicMappedUnitCatalogV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
         port: &mut MemoryPort<'_>,
+        stop_before_pc: impl FnMut(GuestVAddr) -> bool,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedBlockRunV1, DynamicMappedErrorV1> {
+        self.activate_and_run_basic_block_view_with_memory_port(
+            attempted_entry,
+            budget,
+            ctx,
+            mem,
+            port,
+            stop_before_pc,
+            reserved_by_static_program,
+        )
+        .map(DynamicMappedBlockViewV1::into_owned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_and_run_basic_block_view_with_memory_port(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        port: &mut MemoryPort<'_>,
         mut stop_before_pc: impl FnMut(GuestVAddr) -> bool,
         mut reserved_by_static_program: impl FnMut(BankId) -> bool,
-    ) -> Result<DynamicMappedBlockRunV1, DynamicMappedErrorV1> {
+    ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
         let entry_va = GuestVAddr::from_guest_pc(attempted_entry.pc);
         let primary = snapshot_live_instruction(
             ctx,
@@ -864,15 +951,13 @@ impl DynamicMappedUnitCatalogV1 {
                         let block_key =
                             BlockKey64::from_words(&self.semantics_identity, &key_words);
                         let identity = block_key.into_unit_identity();
-                        let dummy_id =
-                            InstructionWordIdentity::new(attempted_entry.bank, pa0.get());
-                        return Ok(DynamicMappedBlockRunV1 {
+                        return Ok(DynamicMappedBlockViewV1 {
                             unit_index: None,
                             block_key,
                             entry: attempted_entry,
                             identity,
-                            instructions: [dummy_id; MAX_DYNAMIC_BLOCK_INSTRUCTIONS],
-                            instruction_len: 0,
+                            first_pa: pa0,
+                            instrs: &[],
                             disposition: AdmissionDisposition::UnadmittedCheckpoint,
                             run: BlockRun::new(BlockExit::Checkpoint(attempted_entry), 0),
                         });
@@ -890,12 +975,6 @@ impl DynamicMappedUnitCatalogV1 {
         let block_key = block.key;
         let identity = block.identity;
         let entry = ExecutionKey::new(bank, attempted_entry.pc);
-        let dummy_id = InstructionWordIdentity::new(bank, pa0.get());
-        let mut word_identities = [dummy_id; MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
-        let instruction_len = block.instrs.len() as u8;
-        for (dst, item) in word_identities.iter_mut().zip(block.instrs.iter()) {
-            *dst = InstructionWordIdentity::new(bank, item.pa.get());
-        }
 
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
@@ -913,13 +992,13 @@ impl DynamicMappedUnitCatalogV1 {
             BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
         });
 
-        Ok(DynamicMappedBlockRunV1 {
+        Ok(DynamicMappedBlockViewV1 {
             unit_index: Some(unit_index),
             block_key,
             entry,
             identity,
-            instructions: word_identities,
-            instruction_len,
+            first_pa: pa0,
+            instrs: block.instrs,
             disposition,
             run,
         })
@@ -2885,6 +2964,41 @@ mod dynamic_mapped_tests {
             .unwrap();
         assert_eq!(s2.run.instructions, 2);
         assert_eq!(ctx2.r(5), 88);
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    fn dynamic_dispatch_result_does_not_carry_a_full_identity_array() {
+        let mut storage = vec![0u8; 0x8000];
+        let mut mem = Rdram::new(&mut storage);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut ctx = RecompContext::default();
+        let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2000));
+        for len in [MAX_DYNAMIC_BLOCK_INSTRUCTIONS, 2, 1] {
+            let result = catalog
+                .activate_and_run_basic_block_view(
+                    entry,
+                    InstructionBudget::new(128).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    |va| va.get() == 0x8000_2000 + 4 * len as u32,
+                    |_| false,
+                )
+                .unwrap();
+            assert_eq!(result.run.instructions, len as u32);
+            let expected = (0..len)
+                .map(|i| InstructionWordIdentity::new(result.entry.bank, 0x2000 + 4 * i as u32));
+            assert!(result.instruction_identities().eq(expected));
+            let owned = result.into_owned();
+            assert_eq!(owned.instruction_slice().len(), len);
+            assert!(owned.instructions[len..]
+                .iter()
+                .all(|word| *word == owned.instructions[0]));
+            assert!(
+                std::mem::size_of::<DynamicMappedBlockViewV1<'_>>()
+                    < std::mem::size_of_val(&owned.instructions)
+            );
+        }
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]

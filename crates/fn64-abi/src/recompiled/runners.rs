@@ -766,30 +766,26 @@ pub(super) fn dispatch_unified_catalog_slice(
                 target_pc,
             } => {
                 let attempted = ExecutionKey::new(source_bank, target_pc);
-                let result = {
-                    // The exact-unit catalog mutates only its identity map.
-                    // Its RefMut may span this one non-suspending interpreter
-                    // turn because guest-write/MMIO observers cannot re-enter
-                    // catalog dispatch; it is dropped before reconciliation,
-                    // host calls, or coroutine suspension.
-                    let mut dynamic = live.dynamic_units.borrow_mut();
-                    let catalog = dynamic.as_mut().expect(
-                        "unified dynamic target exists without an installed dynamic catalog",
-                    );
-                    catalog.activate_and_run_basic_block_fast(
-                        attempted,
-                        turn_budget,
-                        ctx,
-                        mem,
-                        |va| {
-                            !matches!(
-                                live.resolve_transfer(source_bank, va.to_guest_pc()),
-                                Err(fault) if dynamic_fallback_eligible(fault)
-                            )
-                        },
-                        |bank| live.reserves_bank(bank),
-                    )
-                };
+                // Guest-write/MMIO observers cannot re-enter dispatch. The slab
+                // borrow spans execution and evidence collection and ends
+                // before reconciliation, host calls or coroutine suspension.
+                let mut units = live.dynamic_units.borrow_mut();
+                let catalog = units
+                    .as_mut()
+                    .expect("unified dynamic target exists without an installed dynamic catalog");
+                let result = catalog.activate_and_run_basic_block_view(
+                    attempted,
+                    turn_budget,
+                    ctx,
+                    mem,
+                    |va| {
+                        !matches!(
+                            live.resolve_transfer(source_bank, va.to_guest_pc()),
+                            Err(fault) if dynamic_fallback_eligible(fault)
+                        )
+                    },
+                    |bank| live.reserves_bank(bank),
+                );
                 match result {
                     Ok(dynamic) => {
                         if dynamic.run.instructions > remaining {

@@ -1623,7 +1623,7 @@ impl CanonicalLiveBlockProgramV1 {
             attempted_entry,
             run.identity,
             run.entry,
-            run.instruction_slice(),
+            run.instruction_slice().iter().copied(),
             run.run,
         );
     }
@@ -1632,7 +1632,7 @@ impl CanonicalLiveBlockProgramV1 {
     pub(super) fn record_dynamic_block_execution_fast(
         &self,
         attempted_entry: ExecutionKey,
-        run: &fn64_cpu_runtime::DynamicMappedBlockRunV1,
+        run: &fn64_cpu_runtime::DynamicMappedBlockViewV1<'_>,
     ) {
         let Some(unit_index) = run.unit_index else {
             return;
@@ -1642,7 +1642,7 @@ impl CanonicalLiveBlockProgramV1 {
             attempted_entry,
             run.identity,
             run.entry,
-            run.instruction_slice(),
+            run.instruction_identities(),
             run.run,
         );
     }
@@ -1672,7 +1672,7 @@ impl CanonicalLiveBlockProgramV1 {
             attempted_entry,
             run.identity,
             run.entry,
-            &run.instructions,
+            run.instructions.iter().copied(),
             run.run,
         );
     }
@@ -1684,7 +1684,7 @@ impl CanonicalLiveBlockProgramV1 {
         attempted_entry: ExecutionKey,
         identity: fn64_cpu_runtime::DynamicMappedUnitIdentityV1,
         admitted_entry: ExecutionKey,
-        instructions: &[fn64_cpu_runtime::InstructionWordIdentity],
+        instructions: impl Iterator<Item = fn64_cpu_runtime::InstructionWordIdentity> + Clone,
         block_run: fn64_cpu_runtime::BlockRun,
     ) {
         let charged_instructions = u64::from(block_run.instructions);
@@ -1730,7 +1730,7 @@ impl CanonicalLiveBlockProgramV1 {
             aggregates.by_unit_id[slot] = Some(DynamicMappedExecutionAggregateV1 {
                 identity,
                 admitted_entry,
-                instructions: instructions.to_vec(),
+                instructions: instructions.clone().collect(),
                 attempted_entries: Vec::new(),
                 activations: 0,
                 charged_instructions: 0,
@@ -1752,10 +1752,15 @@ impl CanonicalLiveBlockProgramV1 {
             aggregate.admitted_entry.bank, admitted_entry.bank,
             "dynamic identity changed its content-derived bank"
         );
-        assert_eq!(
-            aggregate.instructions.as_slice(),
-            instructions,
-            "dynamic identity changed its physical instruction set"
+        assert!(
+            aggregate
+                .instructions
+                .iter()
+                .copied()
+                .eq(instructions.clone()),
+            "dynamic identity changed its physical instruction set: {:?} -> {:?}",
+            aggregate.instructions,
+            instructions.collect::<Vec<_>>()
         );
         if aggregate.attempted_entries.len() == 1
             && aggregate.attempted_entries[0].attempted_entry == attempted_entry

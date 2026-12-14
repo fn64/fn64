@@ -50,6 +50,53 @@ fn record_mutation(live: &CanonicalLiveBlockProgramV1, byte: u8) {
 }
 
 #[test]
+fn borrowed_block_preserves_physical_evidence_across_virtual_aliases() {
+    let live = collector();
+    let mut catalog = DynamicMappedUnitCatalogV1::new([1; 32]).unwrap();
+    let mut storage = vec![0; 0x8000];
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RsContext::new();
+    for pc in [0x8000_2000, 0xa000_2000] {
+        let attempted = ExecutionKey::new(INSTALL_BANK, GuestPc::new(pc));
+        let view = catalog
+            .activate_and_run_basic_block_view(
+                attempted,
+                InstructionBudget::new(16).unwrap(),
+                &mut ctx,
+                &mut mem,
+                |va| va.get() == pc + 8,
+                |_| false,
+            )
+            .unwrap();
+        live.record_dynamic_block_execution_fast(attempted, &view);
+    }
+    let evidence = copy_dynamic_mapped_execution_telemetry_v1();
+    let [block] = evidence.aggregates.as_slice() else {
+        panic!("expected one shared physical block");
+    };
+    assert_eq!(block.attempted_entries.len(), 2);
+    assert_eq!(block.activations, 2);
+    assert_eq!(block.charged_instructions, 4);
+    assert_eq!(
+        block.instructions,
+        [0x2000, 0x2004].map(|pa| {
+            fn64_cpu_runtime::InstructionWordIdentity::new(block.admitted_entry.bank, pa)
+        })
+    );
+}
+
+#[test]
+#[should_panic(expected = "dynamic identity changed its physical instruction set")]
+fn repeated_dynamic_identity_rejects_different_physical_words() {
+    let live = collector();
+    let mut run = synthetic_runs(1).pop().unwrap();
+    let attempted = ExecutionKey::new(INSTALL_BANK, run.entry.pc);
+    live.record_dynamic_execution(attempted, &run);
+    run.instructions[0].physical_address += 4;
+    live.record_dynamic_execution(attempted, &run);
+}
+
+#[test]
 fn identity_capacity_rejects_only_new_units_and_keeps_full_hit_evidence() {
     let live = collector();
     live.mutation_state

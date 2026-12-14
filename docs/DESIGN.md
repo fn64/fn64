@@ -1726,6 +1726,15 @@ target-only model. A caller-supplied function pointer or effect
 label cannot manufacture that authority. This is a prerequisite for, not a
 claim of, SI or any other non-bootstrap writer-channel completion.
 
+During dynamic dispatch, `DynamicMappedUnitCatalogV1::activate_and_run_basic_block_view`
+borrows the decoded instructions from the catalog slab for one turn. The ABI
+records each admitted physical word and bank on the first activation of a
+slot and checks the same sequence on reuse. The borrow ends before write
+reconciliation or suspension. The owned `DynamicMappedBlockRunV1` APIs still
+materialize the fixed array for callers that retain the result. Both paths
+share live-word checks, delay-slot translation and execution. Sources:
+`fn64-cpu-runtime/src/fetch.rs` and `fn64-abi/src/recompiled/{runners,live_program}.rs`.
+
 #### Post-DMA / post-decompression dynamic host-binding recognition (`dynamic-mapped-runtime`)
 
 Compressed-code titles whose 1 MiB IPL3 boot bank contains only a loader and
