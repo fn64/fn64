@@ -493,6 +493,25 @@ fn replace_path(source: &Path, destination: &Path) {
     std::fs::rename(source, destination).expect("replace corpus path");
 }
 
+/// Windows reports a directory as PermissionDenied (not IsADirectory) from
+/// `remove_file`, and a directory symlink needs `remove_dir`, so dispatch on the
+/// object's own type instead of the error.
+fn remove_disposable(path: &Path) {
+    let file_type = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.file_type(),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return,
+        Err(source) => panic!("inspect disposable corpus path: {source}"),
+    };
+    let removed = if file_type.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else if file_type.is_symlink() {
+        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.unwrap_or_else(|source| panic!("remove disposable corpus path: {source}"));
+}
+
 #[cfg(unix)]
 fn symlink_file_for_corpus(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
@@ -797,15 +816,7 @@ impl CorpusHarness {
         std::fs::write(&self.receipt_path, &self.receipt_bytes).expect("restore corpus receipt");
         std::fs::write(&self.contract_path, &self.contract_bytes).expect("restore corpus contract");
         for path in self.disposable_paths() {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-                // Windows reports a directory as PermissionDenied, not IsADirectory.
-                Err(_) if path.is_dir() && !path.is_symlink() => {
-                    std::fs::remove_dir_all(&path).expect("remove disposable directory");
-                }
-                Err(source) => panic!("remove disposable corpus path: {source}"),
-            }
+            remove_disposable(&path);
         }
     }
 
