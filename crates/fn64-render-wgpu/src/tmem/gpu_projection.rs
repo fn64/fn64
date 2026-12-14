@@ -26,12 +26,9 @@
 
 use fn64_render_ir::TMEM_BYTES;
 
-#[cfg(test)]
 use crate::state::{ImageFormat, PixelSize};
 
-use super::{PhysicalTmemState, TmemByteSource};
-#[cfg(test)]
-use super::{TileDescriptor, TileSize};
+use super::{PhysicalTmemState, TileDescriptor, TileSize, TmemByteSource};
 
 const TMEM_LEN: usize = TMEM_BYTES as usize;
 /// `TMEM_LEN` bits, packed 32 bits per word: `4096 / 32 == 128`.
@@ -48,7 +45,6 @@ pub const TMEM_VALIDITY_WORDS: usize = TMEM_LEN / 32;
 pub const IMAGE_FORMAT_RGBA_CODE: u32 = 0;
 pub const PIXEL_SIZE_BITS16_CODE: u32 = 2;
 
-#[cfg(test)]
 const fn format_code(format: ImageFormat) -> u32 {
     match format {
         ImageFormat::Rgba => 0,
@@ -59,7 +55,6 @@ const fn format_code(format: ImageFormat) -> u32 {
     }
 }
 
-#[cfg(test)]
 const fn size_code(size: PixelSize) -> u32 {
     match size {
         PixelSize::Bits4 => 0,
@@ -203,8 +198,7 @@ impl TileBindingParams {
     /// shape -- a pure field-by-field readout through each type's own
     /// public accessors, no addressing/filtering arithmetic (that stays in
     /// WGSL per §3).
-    #[cfg(test)]
-    pub fn bound(descriptor: TileDescriptor, size: TileSize) -> Self {
+    pub(crate) fn bound(descriptor: TileDescriptor, size: TileSize) -> Self {
         Self {
             tmem_word_address: u32::from(descriptor.tmem().get()),
             line_words: u32::from(descriptor.line_words()),

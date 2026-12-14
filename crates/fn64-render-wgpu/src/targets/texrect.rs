@@ -246,6 +246,7 @@ mod rank_one;
 #[cfg(test)]
 pub(crate) use execute::execute_texture_rectangle;
 pub(crate) use execute::execute_texture_rectangle_owned;
+pub(in crate::targets) use geometry::clip_texrect_extent;
 pub(crate) use geometry::clip_texrect_pixel_bounds;
 pub use geometry::{RdpScissorRect, TexrectAxis, TexrectDraw};
 

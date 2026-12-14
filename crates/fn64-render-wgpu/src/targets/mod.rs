@@ -27,6 +27,7 @@ mod fragment;
 mod hidden_coverage;
 mod oracle;
 mod raw_triangle;
+pub(crate) mod rdp_raster;
 mod texrect;
 mod triangle_pipeline;
 

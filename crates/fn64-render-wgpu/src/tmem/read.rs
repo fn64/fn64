@@ -217,6 +217,14 @@ impl TmemSnapshotIdentity {
     pub const fn is_committed(self) -> bool {
         matches!(self, Self::Committed(_))
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn committed_from_parts(
+        state: PhysicalTmemStateIdentity,
+        generation: u64,
+    ) -> Self {
+        Self::Committed(PhysicalTmemSnapshotIdentity::new(state, generation))
+    }
 }
 
 /// A real `Proposed` snapshot identity, for a test that must hand a

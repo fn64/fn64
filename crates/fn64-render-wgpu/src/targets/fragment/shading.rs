@@ -616,6 +616,10 @@ impl TexrectShading {
         self.prim_color.color().rgba8()
     }
 
+    pub(in crate::targets) fn prim_lod_frac_normalized(self) -> f32 {
+        self.prim_color.lod().lod_frac_normalized()
+    }
+
     /// The per-rectangle half of [`CombinerInputs`], with `tex_val0` still
     /// zeroed -- the sampling loop overwrites it per texel.
     ///
