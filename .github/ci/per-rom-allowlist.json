@@ -1,0 +1,16 @@
+{
+  "_doc": "Allowlist for scripts/lint-per-rom.py. The only per-image digest table product code may hold is the IPL3 boot-chip table (a handful of CIC variants). Any other 64-hex digest used as a match arm or comparison operand, and any ROM header field compared to a literal, fails the lint. docs/CI.md and docs/CLEAN-ROOM.md explain the rule.",
+  "ipl3_digests": [
+    "61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e",
+    "bf3620d30817007091ebe9bddd1b88c23b8a0052170b3309cde5b6b4238e45e7",
+    "04b7bc6717a9f0eb724cf927e74ad3876c381cbb280d841736fc5e55580b756b",
+    "36adc40148af56f0d78cd505eb6a90117d1fd6f11c6309e52ed36bc4c6ba340e",
+    "16e062ba8f190c7a712a6bdb34620207299d9be676174cd81d764403df661ad0"
+  ],
+  "ipl3_modules": [
+    {
+      "path": "crates/fn64-runtime/src/boot_globals.rs",
+      "reason": "The single IPL3 boot-chip digest table: hardware-class (CIC variant) identification, not ROM identity."
+    }
+  ]
+}

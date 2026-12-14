@@ -65,6 +65,29 @@ Record each project used this way in `docs/DISCOVER-PLAN.md` "Research
 intake" with the date and what was taken. An observation still needs a
 citation like any other design claim.
 
+## Generic behavior only
+
+Every fn64 improvement models hardware or OS behavior that applies to all ROMs. Product code
+never branches on which ROM is loaded: no per-title special case, no per-ROM patch, no tuning
+keyed on a ROM's identity. If one game misbehaves, the model of the hardware or of libultra is
+wrong or incomplete, and that is what gets fixed.
+
+`scripts/lint-per-rom.py` (CI docs job and `local-gate.sh`) fails non-test Rust code that:
+
+- matches on, or compares against, a 64-hex SHA-256 literal (`"<hex>" =>`, `== "<hex>"`);
+- compares a ROM header field (game code, internal name, CRC1/CRC2, cart id, title id) to a nonzero
+  literal, matches on it, or applies a string predicate such as `starts_with` to it;
+- holds an IPL3 boot-chip digest outside the allowlisted module.
+
+The failure message is "per-ROM behavior is not allowed; fix the hardware/OS model generically (see
+docs/CLEAN-ROOM.md)". Verification, receipts and identity plumbing are fine, for example
+`rom_sha256 != expected` against a recorded value, and so are digest tables that are plain data.
+Tests, examples and `evidence/` are out of scope.
+
+The one allowlisted exception is the IPL3 boot-chip digest table. It identifies a hardware class
+(a handful of CIC variants), not a ROM. It is listed in `.github/ci/per-rom-allowlist.json` and
+lives in a single module (`fn64-runtime` `boot_globals.rs`); a second copy anywhere else fails the lint.
+
 ## Excluded tools
 
 - **m2c is excluded from this toolchain:** do not install, invoke, vendor,

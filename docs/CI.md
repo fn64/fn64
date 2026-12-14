@@ -17,6 +17,17 @@ and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
 | `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
 
+## Generic behavior only (per-ROM lint)
+
+`ci.yml`'s `doc-drift lint` job and the local gate run `scripts/lint-per-rom.py`. It fails non-test
+Rust that branches on ROM identity: a 64-hex SHA-256 literal as a match arm or comparison operand,
+a ROM header field (game code, name, CRC1/CRC2, cart id, title id) compared to a nonzero literal or
+matched on, or an IPL3 digest outside the allowlisted module. The message is "per-ROM behavior is
+not allowed; fix the hardware/OS model generically (see docs/CLEAN-ROOM.md)". Verification such as
+`rom_sha256 != expected` is not flagged. The only allowlist is the IPL3 boot-chip digest table in
+`.github/ci/per-rom-allowlist.json`; do not add another entry to get a change through. The rule and
+its reasoning are in `docs/CLEAN-ROOM.md#generic-behavior-only`.
+
 ## Windows CI
 
 Windows CI paused (Jeremy 2026-12-14); Windows runs only in the local Studio VM until ready, then re-enabled on the fn64-studio-win runner.
