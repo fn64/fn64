@@ -151,6 +151,7 @@ pub(super) fn run_block_program(
                     ))
                 })
         };
+        spin_telemetry::record_pc_turn(entry.pc.get(), dispatched.instructions, false);
         process_executable_writes(live, |offset| {
             mem.load_b(0xFFFF_FFFF_8000_0000u64 + u64::from(offset)) as u8
         });
@@ -196,8 +197,13 @@ pub(super) fn run_block_program(
                     dispatched.exit
                 );
                 let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
-                    recompiled_gap_panic(format!(
-                        "live BlockProgram executable-write boundary retained a non-architectural fault: {fault:?}"
+                    let destinations = live.program.borrow().copy_execution_destinations();
+                    recompiled_gap_panic(format_non_architectural_fault_telemetry(
+                        format!(
+                            "live BlockProgram executable-write boundary retained a non-architectural fault: {fault:?}"
+                        ),
+                        &destinations,
+                        ctx,
                     ))
                 });
                 Some(
@@ -352,22 +358,12 @@ pub(super) fn run_block_program(
                 let fault_bank = fault.at.bank;
                 let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
                     let destinations = live.program.borrow().copy_execution_destinations();
-                    let recent_start = destinations.len().saturating_sub(16);
-                    // Read the Copy CP0 fields before taking `ctx`'s mutable
-                    // borrow for `indirect_transfer_observations()` below --
-                    // that borrow (needed to make the ring buffer's tail
-                    // contiguous) would otherwise conflict with reading them
-                    // inside the same `format!`.
-                    let cop0_status = ctx.cop0_status;
-                    let cop0_cause = ctx.cop0_cause;
-                    let cop0_epc = ctx.cop0_epc;
-                    let cop0_badvaddr = ctx.cop0_badvaddr;
-                    let indirect = ctx.indirect_transfer_observations();
-                    let indirect_start = indirect.len().saturating_sub(8);
-                    recompiled_gap_panic(format!(
-                        "live BlockProgram stopped on non-architectural guest fault: {fault:?}; current CP0 status={cop0_status:#010x} cause={cop0_cause:#010x} epc={cop0_epc:#010x} badvaddr={cop0_badvaddr:#018x}; recent entered destinations={:?}; recent indirect transfers={:?}",
-                        &destinations[recent_start..],
-                        &indirect[indirect_start..],
+                    recompiled_gap_panic(format_non_architectural_fault_telemetry(
+                        format!(
+                            "live BlockProgram stopped on non-architectural guest fault: {fault:?}"
+                        ),
+                        &destinations,
+                        ctx,
                     ))
                 });
                 entry = live.resolve_transfer(fault_bank, vector).unwrap_or_else(|mapping_fault| {
@@ -714,6 +710,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                     dispatched.instructions,
                     dispatched.blocks,
                 )?;
+                spin_telemetry::record_pc_turn(entry.pc.get(), dispatched.instructions, false);
                 fn64_cpu_runtime::BlockRun::new(dispatched.exit, dispatched.instructions)
             }
             UnifiedCatalogTargetV1::Dynamic {
@@ -780,6 +777,11 @@ pub(super) fn dispatch_unified_catalog_slice(
                             dynamic.run.instructions,
                             1,
                         )?;
+                        spin_telemetry::record_pc_turn(
+                            attempted.pc.get(),
+                            dynamic.run.instructions,
+                            true,
+                        );
                         dynamic.run
                     }
                     Err(fn64_cpu_runtime::DynamicMappedErrorV1::Fetch {
@@ -1184,9 +1186,14 @@ fn run_catalog_block_program_dynamic(
                     unreachable!("parking a faulted host-scheduled thread does not return")
                 }
                 let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
-                    recompiled_gap_panic(format!(
-                        "unified catalog stopped on non-architectural guest fault after {} instructions: {fault:?}",
-                        dispatched.instructions
+                    let destinations = live.install.copy_execution_destinations();
+                    recompiled_gap_panic(format_non_architectural_fault_telemetry(
+                        format!(
+                            "unified catalog stopped on non-architectural guest fault after {} instructions: {fault:?}",
+                            dispatched.instructions
+                        ),
+                        &destinations,
+                        ctx,
                     ))
                 });
                 assert!(
@@ -1198,8 +1205,13 @@ fn run_catalog_block_program_dynamic(
             }
             BlockExit::ExecutableWriteFault(fault) => {
                 let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
-                    recompiled_gap_panic(format!(
-                        "unified executable-write boundary retained a non-architectural fault: {fault:?}"
+                    let destinations = live.install.copy_execution_destinations();
+                    recompiled_gap_panic(format_non_architectural_fault_telemetry(
+                        format!(
+                            "unified executable-write boundary retained a non-architectural fault: {fault:?}"
+                        ),
+                        &destinations,
+                        ctx,
                     ))
                 });
                 target = resolve_unified_catalog_target(live, fault.at.bank, vector, mem)
@@ -1318,6 +1330,7 @@ pub(super) fn run_catalog_block_program(
             &crate::task_dispatch::RESUME_DISPATCH_NS,
             Some(&crate::task_dispatch::RESUME_DISPATCH_CALLS),
         );
+        spin_telemetry::record_pc_turn(entry.pc.get(), dispatched.instructions, false);
         if dispatch_census::enabled() {
             dispatch_census::record_slice(&dispatched);
             // Re-open the clock so a census run does not charge its own
@@ -1477,8 +1490,13 @@ pub(super) fn run_catalog_block_program(
                 }
                 let fault_bank = fault.at.bank;
                 let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
-                    recompiled_gap_panic(format!(
-                        "canonical catalog stopped on non-architectural guest fault: {fault:?}"
+                    let destinations = live.install.copy_execution_destinations();
+                    recompiled_gap_panic(format_non_architectural_fault_telemetry(
+                        format!(
+                            "canonical catalog stopped on non-architectural guest fault: {fault:?}"
+                        ),
+                        &destinations,
+                        ctx,
                     ))
                 });
                 entry = resolve_catalog_transfer_with_activation(live, fault_bank, vector, mem)
@@ -2263,4 +2281,74 @@ pub fn os_get_int_mask(ctx: &mut RsContext, _mem: &mut Rdram<'_>) {
         "typed OSThread interrupt-mask mirror diverged from executor authority"
     );
     ctx.set_r(2, ctx.os_interrupt_mask() as u64);
+}
+
+fn format_non_architectural_fault_telemetry(
+    headline: String,
+    destinations: &[ExecutionDestinationObservation],
+    ctx: &mut RsContext,
+) -> String {
+    let recent_start = destinations.len().saturating_sub(16);
+    // Read the Copy CP0 fields before taking `ctx`'s mutable borrow for
+    // `indirect_transfer_observations()` below (needed to make its ring tail
+    // contiguous).
+    let cop0_status = ctx.cop0_status;
+    let cop0_cause = ctx.cop0_cause;
+    let cop0_epc = ctx.cop0_epc;
+    let cop0_badvaddr = ctx.cop0_badvaddr;
+    let indirect = ctx.indirect_transfer_observations();
+    let indirect_start = indirect.len().saturating_sub(8);
+    let mut out = format!(
+        "{headline}; current CP0 status={cop0_status:#010x} cause={cop0_cause:#010x} epc={cop0_epc:#010x} badvaddr={cop0_badvaddr:#018x}; recent entered destinations={:?}; recent indirect transfers={:?}",
+        &destinations[recent_start..],
+        &indirect[indirect_start..],
+    );
+    if spin_telemetry::spin_telemetry_enabled() {
+        let snap = spin_telemetry::copy_spin_telemetry_snapshot();
+        out.push_str("; spin_telemetry=");
+        out.push_str(&snap.format_compact());
+    }
+    out
+}
+
+#[cfg(test)]
+mod fault_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn non_architectural_fault_telemetry_preserves_cop0_destinations_indirect_and_spin() {
+        spin_telemetry::reset_for_session();
+        let mut ctx = RsContext::default();
+        ctx.cop0_status = 0x2400_FF01;
+        ctx.cop0_cause = 0x0000_0010;
+        ctx.cop0_epc = 0x8004_1234;
+        ctx.cop0_badvaddr = 0xFFFF_FFFF_8404_0000;
+
+        let msg_no_spin = format_non_architectural_fault_telemetry(
+            "unified catalog stopped on non-architectural guest fault after 42 instructions: sample"
+                .to_string(),
+            &[],
+            &mut ctx,
+        );
+        assert!(msg_no_spin.contains("current CP0 status=0x2400ff01"), "{msg_no_spin}");
+        assert!(msg_no_spin.contains("cause=0x00000010"), "{msg_no_spin}");
+        assert!(msg_no_spin.contains("epc=0x80041234"), "{msg_no_spin}");
+        assert!(msg_no_spin.contains("badvaddr=0xffffffff84040000"), "{msg_no_spin}");
+        assert!(msg_no_spin.contains("recent entered destinations=[]"), "{msg_no_spin}");
+        assert!(msg_no_spin.contains("recent indirect transfers=[]"), "{msg_no_spin}");
+        assert!(!msg_no_spin.contains("spin_telemetry="), "{msg_no_spin}");
+
+        spin_telemetry::set_spin_telemetry_enabled(true);
+        spin_telemetry::record_pc_turn(0x8004_1230, 16, true);
+        spin_telemetry::record_mmio_read(0xA404_0010, Some(0x1));
+        let msg_with_spin = format_non_architectural_fault_telemetry(
+            "canonical catalog stopped on non-architectural guest fault: sample".to_string(),
+            &[],
+            &mut ctx,
+        );
+        assert!(msg_with_spin.contains("spin_telemetry="), "{msg_with_spin}");
+        assert!(msg_with_spin.contains("0x80041230:dyn:1x(16i)"), "{msg_with_spin}");
+        assert!(msg_with_spin.contains("SP_STATUS_REG(0xa4040010):1x=0x1"), "{msg_with_spin}");
+        spin_telemetry::reset_for_session();
+    }
 }
