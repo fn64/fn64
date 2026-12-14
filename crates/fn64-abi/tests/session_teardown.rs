@@ -237,6 +237,41 @@ fn os_thread_count() -> usize {
         .count()
 }
 
+/// Exact OS thread count of the current process, by Toolhelp thread snapshot.
+#[cfg(windows)]
+fn os_thread_count() -> usize {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            },
+            Threading::GetCurrentProcessId,
+        },
+    };
+
+    // SAFETY: the snapshot handle is checked, closed exactly once, and the
+    // entry structure is initialized with its size as the API requires.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        assert_ne!(snapshot, INVALID_HANDLE_VALUE, "Toolhelp thread snapshot failed");
+        let pid = GetCurrentProcessId();
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut count = 0usize;
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                count += 1;
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        count
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn os_thread_names() -> Vec<String> {
     const PROC_PIDLISTTHREADS: libc::c_int = 6;

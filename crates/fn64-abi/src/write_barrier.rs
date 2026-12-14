@@ -88,39 +88,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-// The `mprotect` and `mmap` surface, declared rather than pulled in as a
-// dependency. `fn64-abi` links no libc crate today and this is four symbols.
-const PROT_READ: i32 = 0x1;
-const PROT_WRITE: i32 = 0x2;
-const MAP_PRIVATE: i32 = 0x0002;
-const MAP_ANON: i32 = 0x1000;
-const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
+mod sys;
 
-const SIGSEGV: i32 = 11;
-const SIGBUS: i32 = 10;
-const SA_SIGINFO: i32 = 0x0040;
-const SA_ONSTACK: i32 = 0x0001;
-
-extern "C" {
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-    fn munmap(addr: *mut u8, len: usize) -> i32;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-    fn sigaction(signal: i32, action: *const SigAction, old: *mut SigAction) -> i32;
-    fn getpagesize() -> i32;
-}
-
-/// Darwin's `struct sigaction`, in the layout `sigaction(2)` expects.
-///
-/// Declared here rather than taken from a libc crate because the barrier needs
-/// exactly this one structure. The field order is `__sigaction_u` (the handler
-/// union), `sa_mask`, `sa_flags` -- `/usr/include/sys/signal.h`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SigAction {
-    handler: usize,
-    mask: u32,
-    flags: i32,
-}
+use sys::{install_fault_handler, mprotect, PROT_READ, PROT_WRITE};
 
 /// A process RDRAM allocation that owns whole pages.
 ///
@@ -156,20 +126,7 @@ impl PageAlignedRdram {
         assert!(len > 0, "process RDRAM allocation must be nonempty");
         let page = page_size();
         let mapped = len.div_ceil(page) * page;
-        // SAFETY: a fresh anonymous private mapping; no fixed address, no file.
-        let base = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                mapped,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if base.is_null() || base == MAP_FAILED {
-            return None;
-        }
+        let base = sys::map_anonymous(mapped)?;
         debug_assert_eq!(base as usize % page, 0, "mmap returned an unaligned page");
         Some(Self { base, len, mapped })
     }
@@ -213,7 +170,7 @@ impl Drop for PageAlignedRdram {
         // SAFETY: our own mapping, whole length.
         unsafe {
             mprotect(self.base, self.mapped, PROT_READ | PROT_WRITE);
-            munmap(self.base, self.mapped);
+            sys::unmap(self.base, self.mapped);
         }
     }
 }
@@ -307,8 +264,7 @@ pub fn page_size() -> usize {
     if cached != 0 {
         return cached;
     }
-    // SAFETY: no arguments, no state.
-    let size = unsafe { getpagesize() } as usize;
+    let size = sys::page_size();
     assert!(
         size.is_power_of_two(),
         "host page size is not a power of two"
@@ -781,61 +737,16 @@ static STATE: BarrierState = BarrierState {
     poisoned: AtomicBool::new(false),
 };
 
-/// The previously installed handlers, so a fault we do not own is forwarded to
-/// whatever would have received it -- ordinarily the Rust runtime's, which
-/// prints a segfault diagnosis. Swallowing an unrelated SIGSEGV would turn a
-/// crash with a message into a silent infinite loop.
-static PREVIOUS_SEGV: AtomicUsize = AtomicUsize::new(0);
-static PREVIOUS_BUS: AtomicUsize = AtomicUsize::new(0);
-
-/// `siginfo_t` prefix, far enough to reach `si_addr`.
-///
-/// Darwin's layout is `si_signo, si_errno, si_code, si_pid, si_uid, si_status,
-/// si_addr, ...` -- six `int`/`id` words then the faulting address
-/// (`/usr/include/sys/signal.h`). Only `si_addr` is read.
-#[repr(C)]
-struct SigInfo {
-    signo: i32,
-    errno: i32,
-    code: i32,
-    pid: i32,
-    uid: u32,
-    status: i32,
-    addr: *mut u8,
-}
-
-/// The write-fault handler.
-///
-/// ASYNC-SIGNAL-SAFE BY CONSTRUCTION. Reads atomics, writes atomics, calls
-/// `mprotect`. No allocation, no `RefCell`, no lock, no formatting, no libc
-/// beyond the one syscall. Do not add anything here that could allocate or
-/// take a lock: it runs on the guest store path with the runtime's state
-/// arbitrarily borrowed.
-extern "C" fn fault_handler(signal: i32, info: *mut SigInfo, context: *mut u8) {
-    let handled = handle_fault(info);
-    if handled {
-        return;
-    }
-    // Not ours. Restore whatever was installed before and let it run, so an
-    // ordinary segfault still produces its ordinary diagnosis rather than
-    // spinning here forever on a fault we will never clear.
-    forward(signal, info, context);
-}
-
 /// Record and re-arm, or report that this fault is not the barrier's.
 ///
+/// Called from the platform fault handler in [`sys`] with the faulting address.
 /// Split out so the "is it ours" decision reads as one expression and the
-/// forwarding path stays out of the fast path.
-fn handle_fault(info: *mut SigInfo) -> bool {
+/// forwarding path stays out of the fast path. Async-signal-safe: atomics and
+/// one `mprotect`, no allocation, no `RefCell`, no lock.
+fn handle_fault(addr: usize) -> bool {
     if !STATE.armed.load(Ordering::Relaxed) {
         return false;
     }
-    if info.is_null() {
-        return false;
-    }
-    // SAFETY: the kernel hands a valid `siginfo_t` with `SA_SIGINFO`, and only
-    // the `si_addr` prefix is read.
-    let addr = unsafe { (*info).addr } as usize;
     let page = page_size();
     // The fault is owned by the span containing it. A fault in a gap between
     // spans is not owned -- gaps are deliberately unprotected -- and is
@@ -901,56 +812,12 @@ fn handle_fault(info: *mut SigInfo) -> bool {
     true
 }
 
-/// Restore the pre-barrier handler for `signal` and re-raise into it.
-///
-/// Reinstalling rather than calling directly: the previous handler may be
-/// `SIG_DFL`, which is not a callable address. Returning after reinstalling
-/// re-executes the faulting instruction, which faults again and is then
-/// delivered to the restored handler.
-fn forward(signal: i32, _info: *mut SigInfo, _context: *mut u8) {
-    let slot = match signal {
-        SIGBUS => &PREVIOUS_BUS,
-        _ => &PREVIOUS_SEGV,
-    };
-    let previous = slot.load(Ordering::Relaxed);
-    let action = SigAction {
-        handler: previous,
-        mask: 0,
-        flags: SA_SIGINFO | SA_ONSTACK,
-    };
-    // SAFETY: `sigaction` with a valid action and no old-action out-pointer.
-    unsafe { sigaction(signal, &action, std::ptr::null_mut()) };
-}
-
 /// Install the fault handler exactly once for the process.
 ///
 /// Returns whether the barrier can be used at all.
 fn install_handler() -> bool {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INSTALLED.get_or_init(|| {
-        let action = SigAction {
-            handler: fault_handler as *const () as usize,
-            mask: 0,
-            // SA_ONSTACK so a fault taken on a nearly-exhausted coroutine stack
-            // still has somewhere to run. `corosensei` stacks are 8 MiB and the
-            // handler uses a few words, but the flag costs nothing and its
-            // absence is the failure mode with no diagnosis.
-            flags: SA_SIGINFO | SA_ONSTACK,
-        };
-        for (signal, slot) in [(SIGSEGV, &PREVIOUS_SEGV), (SIGBUS, &PREVIOUS_BUS)] {
-            let mut previous = SigAction {
-                handler: 0,
-                mask: 0,
-                flags: 0,
-            };
-            // SAFETY: valid action and out-pointer.
-            if unsafe { sigaction(signal, &action, &mut previous) } != 0 {
-                return false;
-            }
-            slot.store(previous.handler, Ordering::Relaxed);
-        }
-        true
-    })
+    *INSTALLED.get_or_init(install_fault_handler)
 }
 
 /// Boundaries over which per-page fault counts are accumulated before a page

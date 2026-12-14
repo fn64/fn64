@@ -84,14 +84,6 @@
             "fn64-render-rt64",
             "--features",
             "synthetic-native-archive-evidence"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            }
           ]
         },
         {
@@ -275,20 +267,6 @@
             "fn64-runtime",
             "-p",
             "fn64-abi"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 283
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            }
           ]
         },
         {
@@ -299,31 +277,6 @@
             "fn64-abi",
             "--features",
             "recomp-rs"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 283
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            },
-            {
-              "os": [
-                "ubuntu-latest"
-              ],
-              "issue": 282,
-              "tests": [
-                "write_barrier::tests::page_aligned_rdram_round_trips_bytes_like_a_boxed_slice",
-                "write_barrier::tests::page_aligned_rdram_starts_on_a_page_and_reads_back_zero",
-                "recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest"
-              ]
-            }
           ]
         },
         {
@@ -334,31 +287,6 @@
             "fn64-abi",
             "--features",
             "dynamic-mapped-runtime"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 283
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            },
-            {
-              "os": [
-                "ubuntu-latest"
-              ],
-              "issue": 282,
-              "tests": [
-                "write_barrier::tests::page_aligned_rdram_round_trips_bytes_like_a_boxed_slice",
-                "write_barrier::tests::page_aligned_rdram_starts_on_a_page_and_reads_back_zero",
-                "recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest"
-              ]
-            }
           ]
         }
       ],
@@ -377,12 +305,6 @@
             "fn64-release-harness"
           ],
           "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            },
             {
               "os": [
                 "windows-latest"
@@ -415,12 +337,6 @@
               "os": [
                 "windows-latest"
               ],
-              "issue": 282
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
               "issue": 294,
               "tests": [
                 "tests::committed_vi_boundary_expires_after_a_controller_operation",
@@ -446,12 +362,6 @@
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
           ],
           "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            },
             {
               "os": [
                 "windows-latest"
@@ -501,12 +411,6 @@
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
           ],
           "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            },
             {
               "os": [
                 "windows-latest"
@@ -573,14 +477,6 @@
             "fn64-diff",
             "-p",
             "fn64-timing-trace"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            }
           ]
         },
         {
@@ -594,12 +490,6 @@
             "--all-features"
           ],
           "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            },
             {
               "os": [
                 "ubuntu-latest",
@@ -692,18 +582,6 @@
               "os": [
                 "windows-latest"
               ],
-              "issue": 283
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 282
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
               "issue": 284
             }
           ]
@@ -751,15 +629,7 @@
             "--exclude-features",
             "rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner"
           ],
-          "only_shard": 1,
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 283
-            }
-          ]
+          "only_shard": 1
         },
         {
           "args": [

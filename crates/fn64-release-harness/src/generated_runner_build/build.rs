@@ -1418,6 +1418,7 @@ pub(super) fn hash_directory_descriptor(
 ) -> Result<(), GeneratedRunnerBuildError> {
     let before =
         crate::private_fs::check_directory_nofollow(path, "prepared directory").map_err(error)?;
+    #[cfg_attr(windows, allow(unused_variables))]
     let metadata = fs::symlink_metadata(path)
         .map_err(|source| error(format!("inspect prepared directory: {source}")))?;
     let after =
