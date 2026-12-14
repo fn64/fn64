@@ -2271,6 +2271,7 @@ mod simulation_digest {
         run_queue,
         pending_resumes,
         stopped_waits,
+        orphaned_waits,
         queues,
         timers,
         event_table,

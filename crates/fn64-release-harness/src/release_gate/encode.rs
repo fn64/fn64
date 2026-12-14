@@ -730,6 +730,11 @@ fn encode_executor_control_body(
         "release-gate schema v35 does not encode non-empty stopped_waits; \
          bump DeviceState/report schema before certifying runs with suspended osStopThread waits"
     );
+    assert!(
+        snapshot.orphaned_waits.is_empty(),
+        "release-gate schema v35 does not encode non-empty orphaned_waits; \
+         bump DeviceState/report schema before certifying runs with orphaned queue waits"
+    );
     push_u64(out, snapshot.queues.len() as u64);
     for queue in snapshot.queues {
         push_u32(out, queue.address.offset());
