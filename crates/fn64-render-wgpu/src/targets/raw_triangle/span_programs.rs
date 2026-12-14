@@ -128,6 +128,8 @@ impl ShadeReads {
 trait SpanProgram: Copy {
     const SHADE: ShadeReads;
 
+    const SAMPLES_TEXEL: bool = true;
+
     fn write_plain(
         self,
         dest: &mut [u8],
@@ -467,6 +469,7 @@ struct ShadePassthroughSpan {
 
 impl SpanProgram for ShadePassthroughSpan {
     const SHADE: ShadeReads = ShadeReads::of(ShadePassthroughProgram::COMBINER.shade_reads());
+    const SAMPLES_TEXEL: bool = false;
 
     #[inline(always)]
     fn write_plain(
@@ -500,18 +503,23 @@ impl SpanProgram for ShadePassthroughSpan {
     }
 }
 
-/// Everything one textured draw's walk needs besides its program.
+/// Texture sampling state carried by a textured [`SpanDraw`].
+pub(super) struct SpanTexture<'a, S: TmemByteSource + ?Sized> {
+    pub(super) planes: [triangle_span::AttributePlane; 3],
+    pub(super) perspective: bool,
+    pub(super) sampler: PreparedTextureSampler,
+    pub(super) tmem: &'a S,
+    pub(super) first_row_parity: TmemFirstRowParity,
+}
+
+/// Everything one draw's span walk needs besides its program.
 pub(super) struct SpanDraw<'a, S: TmemByteSource + ?Sized> {
     pub(super) width: u32,
     pub(super) triangle: &'a RawTriangle,
     pub(super) rows: &'a [triangle_span::CoveredRow],
     pub(super) base_y: u32,
     pub(super) shade: Option<[triangle_span::AttributePlane; 4]>,
-    pub(super) texture_planes: [triangle_span::AttributePlane; 3],
-    pub(super) perspective: bool,
-    pub(super) sampler: PreparedTextureSampler,
-    pub(super) tmem: &'a S,
-    pub(super) first_row_parity: TmemFirstRowParity,
+    pub(super) texture: Option<SpanTexture<'a, S>>,
 }
 
 /// Rasterizes `draw` through its program's specialized walk, or returns
@@ -622,6 +630,9 @@ fn walk<S: TmemByteSource + ?Sized, P: SpanProgram>(
         (_, Some(planes)) => planes,
         (_, None) => return None,
     };
+    if P::SAMPLES_TEXEL && draw.texture.is_none() {
+        return None;
+    }
     Some(match coverage {
         Some(coverage) => walk_rows::<S, P, true>(draw, shade, bytes, coverage, program),
         None => walk_rows::<S, P, false>(draw, shade, bytes, &mut [], program),
@@ -657,7 +668,7 @@ impl<P: SpanProgram> RowContext<'_, P> {
         run: &mut Run,
         x: u32,
         mask: CoverageMask,
-    ) -> ([f32; 4], PointSampleRequest) {
+    ) -> ([f32; 4], Option<PointSampleRequest>) {
         if run.live {
             match P::SHADE {
                 ShadeReads::None => {}
@@ -674,11 +685,13 @@ impl<P: SpanProgram> RowContext<'_, P> {
                     }
                 }
             }
-            for component in 0..3 {
-                run.texture[component] = triangle_span::AttributeSpanRow::step(
-                    self.texture[component],
-                    run.texture[component],
-                );
+            if P::SAMPLES_TEXEL {
+                for component in 0..3 {
+                    run.texture[component] = triangle_span::AttributeSpanRow::step(
+                        self.texture[component],
+                        run.texture[component],
+                    );
+                }
             }
         } else {
             match P::SHADE {
@@ -693,8 +706,11 @@ impl<P: SpanProgram> RowContext<'_, P> {
                     }
                 }
             }
-            for component in 0..3 {
-                run.texture[component] = self.span.interpolate(self.texture[component], x as i32);
+            if P::SAMPLES_TEXEL {
+                for component in 0..3 {
+                    run.texture[component] =
+                        self.span.interpolate(self.texture[component], x as i32);
+                }
             }
             run.live = true;
         }
@@ -715,14 +731,18 @@ impl<P: SpanProgram> RowContext<'_, P> {
                 shade_value(3),
             ],
         };
-        let (s, t) = triangle_span::texture_coordinates_s10_5(run.texture, self.perspective);
-        let request = PointSampleRequest::new(
-            PointSampleCoordinates::new(
-                TextureCoordinateS10_5::from_raw(s),
-                TextureCoordinateS10_5::from_raw(t),
-            ),
-            self.parity,
-        );
+        let request = if P::SAMPLES_TEXEL {
+            let (s, t) = triangle_span::texture_coordinates_s10_5(run.texture, self.perspective);
+            Some(PointSampleRequest::new(
+                PointSampleCoordinates::new(
+                    TextureCoordinateS10_5::from_raw(s),
+                    TextureCoordinateS10_5::from_raw(t),
+                ),
+                self.parity,
+            ))
+        } else {
+            None
+        };
         (shade, request)
     }
 }
@@ -734,17 +754,31 @@ fn walk_rows<S: TmemByteSource + ?Sized, P: SpanProgram, const TRACK: bool>(
     coverage: &mut [u8],
     program: P,
 ) -> Result<(), TexrectExecutionError> {
-    let mut sampler = draw.sampler.bind(draw.tmem);
+    let (texture_planes, perspective, parity, mut sampler) = match (P::SAMPLES_TEXEL, draw.texture)
+    {
+        (true, Some(tex)) => (
+            tex.planes,
+            tex.perspective,
+            tex.first_row_parity,
+            Some(tex.sampler.bind(tex.tmem)),
+        ),
+        _ => (
+            [triangle_span::AttributePlane::default(); 3],
+            false,
+            TmemFirstRowParity::Even,
+            None,
+        ),
+    };
     let width = draw.width as usize;
     for row in draw.rows {
         let samples = triangle_span::AttributeSampleRow::new(draw.triangle, row.y as i32);
         let context = RowContext {
             program,
             shade,
-            texture: draw.texture_planes,
+            texture: texture_planes,
             span: triangle_span::AttributeSpanRow::new(draw.triangle, row.y as i32),
-            perspective: draw.perspective,
-            parity: draw.first_row_parity,
+            perspective,
+            parity,
             y: row.y,
             _marker: core::marker::PhantomData,
         };
@@ -776,14 +810,18 @@ fn walk_rows<S: TmemByteSource + ?Sized, P: SpanProgram, const TRACK: bool>(
             ($x:expr, $mask:expr) => {{
                 let x: u32 = $x;
                 let (shade, request) = context.fragment(&mut run, x, $mask);
-                let texel =
-                    sampler
-                        .sample(request)
-                        .map_err(|source| TexrectExecutionError::Sample {
-                            column: x,
-                            row: context.y,
-                            source,
-                        })?;
+                let texel = match (sampler.as_mut(), request) {
+                    (Some(sampler), Some(request)) => {
+                        sampler
+                            .sample(request)
+                            .map_err(|source| TexrectExecutionError::Sample {
+                                column: x,
+                                row: context.y,
+                                source,
+                            })?
+                    }
+                    _ => [0; 4],
+                };
                 (x, shade, texel)
             }};
         }

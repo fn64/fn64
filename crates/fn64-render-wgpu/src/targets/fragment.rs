@@ -42,7 +42,10 @@ mod stages;
 
 pub use combine::TexrectBlendRegisters;
 pub use errors::TexrectExecutionError;
-pub use shading::{CombinerProgramCycles, TexrectShading, TexrectTileBinding};
+pub use shading::{
+    CombinerProgramCycles, CombinerTileUsage, TexrectShading, TexrectTileBinding,
+    TexrectTileBindings,
+};
 #[cfg(test)]
 pub(in crate::targets) use shading::{ADMITTED_ALPHA_INPUTS, ADMITTED_COLOR_INPUTS};
 
@@ -53,10 +56,11 @@ pub(in crate::targets) use combine::{
 #[cfg(test)]
 pub(in crate::targets) use stages::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
+    require_blendable_mode_with_coverage,
 };
 pub(in crate::targets) use stages::{
-    require_blendable_mode_with_coverage, PreparedFragmentTerminal, TexrectFragmentStages,
-    NOISE_DITHER_THRESHOLD,
+    blend_state_reads_shade_alpha, require_blendable_mode_for, BlendCoverageAvailability,
+    BlendShadeAlphaSource, PreparedFragmentTerminal, TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
 };
 
 /// The blender stage this executor runs, checked against hand-derived

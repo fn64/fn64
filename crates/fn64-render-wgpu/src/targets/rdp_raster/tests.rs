@@ -602,8 +602,7 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         let copy_texrect = RdpTexRectOp::try_new(
             OtherMode::from_wire(2 << 20, 1), // Copy + AlphaCompare::Threshold
             copy_draw,
-            tile0,
-            None,
+            crate::targets::TexrectTileBindings::single(tile0),
             tmem0.clone(),
             TextureLutMode::Disabled,
             TexrectShading::new(
@@ -635,8 +634,7 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         let one_texrect = RdpTexRectOp::try_new(
             one_cycle_bilerp_other_mode(),
             one_draw,
-            tile1,
-            None,
+            crate::targets::TexrectTileBindings::single(tile1),
             tmem1.clone(), // distinct TmemSnapshot -> exercises tmem_state_index > 0!
             TextureLutMode::Disabled,
             TexrectShading::new(
@@ -670,8 +668,7 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         let two_cycle_texrect = RdpTexRectOp::try_new(
             two_cycle_mode,
             flipped_draw,
-            tile_ci8,
-            None,
+            crate::targets::TexrectTileBindings::single(tile_ci8),
             tmem_ci8.clone(), // 3rd distinct TMEM snapshot (TLUT)
             TextureLutMode::Rgba16,
             TexrectShading::new(
@@ -817,8 +814,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
                     let op = RdpTexRectOp::try_new(
                         mode,
                         draw,
-                        tile,
-                        None,
+                        crate::targets::TexrectTileBindings::single(tile),
                         tmem.clone(),
                         TextureLutMode::Disabled,
                         TexrectShading::new(
@@ -885,8 +881,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let avg_op = RdpTexRectOp::try_new(
         OtherMode::from_wire((3u32 << 12) | (3u32 << 4), 2 << 8),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -913,8 +908,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let aa_blend_op = RdpTexRectOp::try_new(
         OtherMode::from_wire(3u32 << 4, aa_blend_low),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -967,8 +961,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let ia16_op = RdpTexRectOp::try_new(
         one_cycle_point_other_mode(),
         small_draw,
-        ia16_tile,
-        None,
+        crate::targets::TexrectTileBindings::single(ia16_tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -998,8 +991,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let bad_tmem_op = RdpTexRectOp::try_new(
         one_cycle_point_other_mode(),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         invalid_tmem,
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -1727,8 +1719,7 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_a
     let avg_op = RdpTexRectOp::try_new(
         OtherMode::from_wire((3u32 << 12) | (3u32 << 4), 2 << 8),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -2046,8 +2037,7 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
         let op = RdpTexRectOp::try_new(
             one_cycle_point_other_mode(),
             draw,
-            tile,
-            None,
+            crate::targets::TexrectTileBindings::single(tile),
             tmem.clone(),
             TextureLutMode::Disabled,
             TexrectShading::new(
@@ -2120,5 +2110,105 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
         percentile(&mut gpu_submit_ms, 0.50),
         percentile(&mut gpu_submit_ms, 0.95),
         total_with_drain_ms / 190.0,
+    );
+}
+
+#[test]
+fn rdp_raw_triangle_op_refuses_cycle1_swapped_texel0_loudly() {
+    use super::{RdpRawTriangleOp, RdpTriangleTexture, TmemSnapshot};
+    use crate::combiner::CombineParams;
+    use crate::raw_dpc::RawTriangle;
+    use crate::state::{Color4, PrimColor};
+    use crate::targets::fragment::{TexrectBlendRegisters, TexrectShading, TexrectTileBinding};
+    use crate::tmem::{TmemGpuProjection, TMEM_VALIDITY_WORDS};
+    use fn64_render::{
+        NeutralImageFormat, NeutralPixelSize, NeutralTileAddressMode, NeutralTileDescriptor,
+        NeutralTileSize,
+    };
+
+    let key = test_key(16, 16, ColorTargetFormat::Rgba16);
+    let scissor = full_scissor(16, 16);
+    // Textured flat triangle (0x0a) covering [2..10) x [2..10).
+    let mut words = vec![
+        (0x0au32 << 24) | (1 << 23) | (10 * 4),
+        ((10 * 4) << 16) | (2 * 4),
+        10 << 16,
+        0,
+        2 << 16,
+        0,
+        10 << 16,
+        0,
+    ];
+    words.extend([0u32; 16]);
+    let mut raw_bytes = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        raw_bytes.extend_from_slice(&w.to_be_bytes());
+    }
+    let tri = RawTriangle::decode(0x0a, &raw_bytes).unwrap();
+
+    // 2-cycle combiner: cycle 0 = TEXEL0, cycle 1 = wire TEXEL0 (swapped -> tile1).
+    let combine = CombineParams::from_wire(
+        (15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31,
+        (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (1 << 15)
+            | (7 << 12)
+            | (1 << 9)
+            | (1 << 6)
+            | (7 << 3)
+            | 1,
+    );
+    let shading = TexrectShading::new(combine, Color4::from_wire(0), PrimColor::from_wire(0, 0));
+    let other_mode = OtherMode::from_wire((1u32 << 20) | (3 << 6) | (3 << 4), 0x0f0a_4000);
+    let tile = TexrectTileBinding::try_from_neutral(
+        NeutralTileDescriptor {
+            format: NeutralImageFormat::Rgba,
+            size: NeutralPixelSize::Bits16,
+            line_words: 1,
+            tmem_word_address: 0,
+            palette: 0,
+            t_mode: NeutralTileAddressMode {
+                mirror: false,
+                clamp: false,
+            },
+            mask_t: 0,
+            shift_t: 0,
+            s_mode: NeutralTileAddressMode {
+                mirror: false,
+                clamp: false,
+            },
+            mask_s: 0,
+            shift_s: 0,
+        },
+        NeutralTileSize {
+            low_s: 0,
+            low_t: 0,
+            high_s: 3 * 4,
+            high_t: 3 * 4,
+        },
+    )
+    .unwrap();
+    let tmem = TmemSnapshot::new(TmemGpuProjection {
+        bytes: [0u8; 4096],
+        validity_words: [0u32; TMEM_VALIDITY_WORDS],
+    });
+    let texture = Some(RdpTriangleTexture::new(tile, tmem, other_mode));
+
+    let err = RdpRawTriangleOp::try_new(
+        key,
+        other_mode,
+        tri,
+        shading,
+        TexrectBlendRegisters::default(),
+        texture,
+        None,
+        scissor,
+    )
+    .expect_err("RdpRawTriangleOp must refuse cycle-1 swapped TEXEL0 (needs_tile1) loudly");
+    assert!(
+        matches!(err, RdpRasterError::UnsupportedTriangleTexel1),
+        "expected UnsupportedTriangleTexel1, got: {err:?}"
     );
 }

@@ -49,7 +49,7 @@ pub(crate) use fill::execute_fill_rectangle;
 pub(crate) use fill::{execute_combined_fill_rectangle_owned, execute_fill_rectangle_owned};
 pub use fragment::{
     CombinerProgramCycles, TexrectBlendRegisters, TexrectExecutionError, TexrectShading,
-    TexrectTileBinding,
+    TexrectTileBinding, TexrectTileBindings,
 };
 pub(crate) use hidden_coverage::{
     ColorCoverageState, HiddenCoveragePublication, RdramHiddenCoverage,

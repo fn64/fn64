@@ -366,7 +366,13 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
         draw_state.env_color,
         draw_state.prim_color,
     );
-    let texture = if triangle.flags().textured() {
+    // RSP microcode (Fast3D/F3DEX) emits textured triangle opcodes whenever
+    // G_TEXTURE is enabled, even for non-textured combiners (e.g. G_CC_SHADE or
+    // G_CC_PRIMITIVE), and stale SetTile/SetTileSize state may still linger in
+    // the tile table pointing at unloaded TMEM. Gate tile binding and TMEM reads
+    // strictly on the tile slots the active combiner actually references.
+    let tile_usage = shading.tile_usage_for_combined_cycle(draw_state.other_mode.cycle_type());
+    let texture = if triangle.flags().textured() && tile_usage.needs_any() {
         let tile_index = usize::from(triangle.tile().get());
         match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {
             (Some(descriptor), Some(size)) => {
@@ -383,39 +389,16 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
                 })
             }
             _ => {
-                // RSP microcode (Fast3D/F3DEX) emits textured triangle opcodes whenever
-                // G_TEXTURE is enabled, even for non-textured combiners (e.g. SHADE or
-                // PRIMITIVE). On hardware and in fn64-render-reference, TMEM and tile
-                // descriptors are never read unless the combiner actually references
-                // TEX0/TEX1. Only refuse TexrectUnboundTile when the combiner needs a texel.
-                let cycles = match draw_state.other_mode.cycle_type() {
-                    crate::CycleType::OneCycle => {
-                        Some(crate::targets::CombinerProgramCycles::OnlySecondSlice)
-                    }
-                    crate::CycleType::TwoCycle => {
-                        Some(crate::targets::CombinerProgramCycles::BothSlices)
-                    }
-                    _ => None,
-                };
-                let combiner_ignores_texture = cycles.is_some_and(|c| {
-                    shading
-                        .validate_combiner_program_for(c, triangle.flags().shaded(), false)
-                        .is_ok()
+                return Err(WgpuRawDpcExecutionError::TexrectUnboundTile {
+                    triangle_index: triangle_index.get(),
                 });
-                if combiner_ignores_texture {
-                    None
-                } else {
-                    return Err(WgpuRawDpcExecutionError::TexrectUnboundTile {
-                        triangle_index: triangle_index.get(),
-                    });
-                }
             }
         }
     } else {
         None
     };
 
-    let tile1 = if triangle.flags().textured() {
+    let tile1 = if triangle.flags().textured() && tile_usage.needs_tile1() {
         let tile1_index = (usize::from(triangle.tile().get()) + 1) & 7;
         match collector.plan.triangles[triangle_index].neutral_tiles[tile1_index] {
             (Some(descriptor1), Some(size1)) => {
@@ -569,19 +552,19 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         .ok_or(WgpuRawDpcExecutionError::TexrectMissingViewport { triangle_index })?;
     let other_mode = draw_state.other_mode;
 
-    // The complete neutral tile pair, not the GPU `TileBindingParams`,
-    // because the CPU reader's indexed path needs `palette` and that
-    // uniform layout has no such field. Absent means no `SetTile`/
-    // `SetTileSize` was staged at this texrect's own stream position --
-    // refused by name, never defaulted to a zeroed tile that would
-    // silently sample TMEM word zero.
-    let (Some(descriptor), Some(size)) =
-        collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile_index)]
-    else {
-        return Err(WgpuRawDpcExecutionError::TexrectUnboundTile { triangle_index });
+    // Snapshot candidate tile bindings for `tile0` and `tile1 = (tile + 1) & 7`.
+    // The executor gates binding requirements and TMEM fetches strictly on
+    // `CombinerTileUsage` (Copy always requires `tile0`; 1/2-cycle only requires
+    // slots actually referenced by the active combiner), so untextured
+    // combiners (e.g. `G_CC_PRIMITIVE`) succeed without `SetTile`/`SetTileSize`
+    // or valid TMEM while texture-reading combiners still refuse unbound tiles.
+    let tile0 = match collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile_index)]
+    {
+        (Some(descriptor), Some(size)) => {
+            crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size).ok()
+        }
+        _ => None,
     };
-    let tile = crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
-        .map_err(|_| WgpuRawDpcExecutionError::TexrectUnboundTile { triangle_index })?;
     let tile1_index = (tile_index + 1) & 7;
     let tile1 = match collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile1_index)]
     {
@@ -590,6 +573,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         }
         _ => None,
     };
+    let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
 
     // The two opposite texcoord corners `texture_rectangle_vertices`
     // produced. Its six-vertex texcoord order is
@@ -700,8 +684,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         candidate,
         other_mode,
         draw,
-        tile,
-        tile1,
+        tiles,
         tmem,
         lut_mode,
         shading,

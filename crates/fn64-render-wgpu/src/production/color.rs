@@ -2571,18 +2571,13 @@ fn lower_schedule_for_gpu_rdp_raster(
                         GpuScheduleIneligibleReason::UnsupportedTexrectMode,
                     );
                 }
-                let (Some(descriptor), Some(size)) =
-                    collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile_index)]
-                else {
-                    return GpuScheduleLowering::Ineligible(
-                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
-                    );
-                };
-                let Ok(tile) = crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
-                else {
-                    return GpuScheduleLowering::Ineligible(
-                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
-                    );
+                let tile0 = match collector.plan.triangles[triangle_index].neutral_tiles
+                    [usize::from(tile_index)]
+                {
+                    (Some(descriptor), Some(size)) => {
+                        crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size).ok()
+                    }
+                    _ => None,
                 };
                 let tile1_index = (tile_index + 1) & 7;
                 let tile1 = match collector.plan.triangles[triangle_index].neutral_tiles
@@ -2594,6 +2589,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                     }
                     _ => None,
                 };
+                let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
                 let upper_left = draw_state.vertices[0].texcoord;
                 let Ok(second) = collector.plan.triangles[triangle_index + 1].draw.as_ref() else {
                     return GpuScheduleLowering::Ineligible(
@@ -2665,8 +2661,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                 let Ok(op) = RdpTexRectOp::try_new(
                     other_mode,
                     draw,
-                    tile,
-                    tile1,
+                    tiles,
                     tmem_snap,
                     other_mode.texture_lut_mode(),
                     shading,
@@ -2750,7 +2745,8 @@ fn lower_schedule_for_gpu_rdp_raster(
                     draw_state.env_color,
                     draw_state.prim_color,
                 );
-                let texture = if triangle.flags().textured() {
+                let tile_usage = shading.tile_usage_for_combined_cycle(other_mode.cycle_type());
+                let texture = if triangle.flags().textured() && tile_usage.needs_tile0() {
                     let tile_index = usize::from(triangle.tile().get());
                     match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {
                         (Some(descriptor), Some(size)) => {
@@ -2771,31 +2767,9 @@ fn lower_schedule_for_gpu_rdp_raster(
                             Some(RdpTriangleTexture::new(tile, tmem_snap, other_mode))
                         }
                         _ => {
-                            let cycles = match other_mode.cycle_type() {
-                                CycleType::OneCycle => {
-                                    Some(crate::targets::CombinerProgramCycles::OnlySecondSlice)
-                                }
-                                CycleType::TwoCycle => {
-                                    Some(crate::targets::CombinerProgramCycles::BothSlices)
-                                }
-                                _ => None,
-                            };
-                            let combiner_ignores_texture = cycles.is_some_and(|c| {
-                                shading
-                                    .validate_combiner_program_for(
-                                        c,
-                                        triangle.flags().shaded(),
-                                        false,
-                                    )
-                                    .is_ok()
-                            });
-                            if combiner_ignores_texture {
-                                None
-                            } else {
-                                return GpuScheduleLowering::Ineligible(
-                                    GpuScheduleIneligibleReason::MissingDrawOrTileState,
-                                );
-                            }
+                            return GpuScheduleLowering::Ineligible(
+                                GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                            );
                         }
                     }
                 } else {

@@ -224,9 +224,10 @@ use crate::tmem::{
 use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, require_blendable_mode_with_coverage, TexrectBlendRegisters,
-    TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
-    TexrectTileBinding,
+    admitted_cycle_evaluation, require_blendable_mode_for, BlendCoverageAvailability,
+    BlendShadeAlphaSource, CombinerTileUsage, TexrectBlendRegisters, TexrectCombinerEvaluation,
+    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
+    TexrectTileBindings,
 };
 use fn64_render::RectViewportPixels;
 #[cfg(test)]

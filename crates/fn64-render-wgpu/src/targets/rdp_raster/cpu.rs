@@ -167,21 +167,27 @@ impl CpuRdpRasterBackend {
             return Ok(());
         };
 
-        let sampler0 = PreparedTextureSampler::try_new(
-            op.tile().descriptor(),
-            op.tile().size(),
-            op.lut_mode(),
-            op.filter(),
-        )
-        .map_err(|source| TexrectExecutionError::Sample {
-            column: 0,
-            row: 0,
-            source,
-        })?;
-        let parity0 = if op.tile().size().low_t().integer() & 1 == 1 {
-            TmemFirstRowParity::Odd
-        } else {
-            TmemFirstRowParity::Even
+        let sampler0 = match op.tile() {
+            Some(tile0) => {
+                let s0 = PreparedTextureSampler::try_new(
+                    tile0.descriptor(),
+                    tile0.size(),
+                    op.lut_mode(),
+                    op.filter(),
+                )
+                .map_err(|source| TexrectExecutionError::Sample {
+                    column: 0,
+                    row: 0,
+                    source,
+                })?;
+                let p0 = if tile0.size().low_t().integer() & 1 == 1 {
+                    TmemFirstRowParity::Odd
+                } else {
+                    TmemFirstRowParity::Even
+                };
+                Some((s0, p0))
+            }
+            None => None,
         };
 
         let sampler1 = match op.tile1() {
@@ -212,7 +218,7 @@ impl CpuRdpRasterBackend {
             generation: op.tmem().id().get(),
             projection: op.tmem().projection(),
         };
-        let mut bound0 = sampler0.bind(&tmem_source);
+        let mut bound0 = sampler0.as_ref().map(|(s, p)| (s.bind(&tmem_source), *p));
         let mut bound1 = sampler1.as_ref().map(|(s, p)| (s.bind(&tmem_source), *p));
 
         let blend_state = op.blend_registers().mode_state(op.other_mode());
@@ -246,27 +252,35 @@ impl CpuRdpRasterBackend {
             let row_base = dst_y as usize * width_usize;
             for src_col in clipped.first_column()..clipped.column_limit() {
                 let dst_x = draw.left() + src_col;
-                let (s_raw, t_raw) = draw.coordinates_at(src_col, src_row);
-                let coords = PointSampleCoordinates::new(
-                    TextureCoordinateS10_5::from_raw(s_raw),
-                    TextureCoordinateS10_5::from_raw(t_raw),
-                );
-                let tex0 = bound0
-                    .sample(PointSampleRequest::new(coords, parity0))
-                    .map_err(|source| TexrectExecutionError::Sample {
-                        column: src_col,
-                        row: src_row,
-                        source,
-                    })?;
-                let tex1 = match &mut bound1 {
-                    Some((b1, p1)) => b1
-                        .sample(PointSampleRequest::new(coords, *p1))
-                        .map_err(|source| TexrectExecutionError::Sample {
-                            column: src_col,
-                            row: src_row,
-                            source,
-                        })?,
-                    None => [0u8; 4],
+                let (tex0, tex1) = if bound0.is_some() || bound1.is_some() {
+                    let (s_raw, t_raw) = draw.coordinates_at(src_col, src_row);
+                    let coords = PointSampleCoordinates::new(
+                        TextureCoordinateS10_5::from_raw(s_raw),
+                        TextureCoordinateS10_5::from_raw(t_raw),
+                    );
+                    let tex0 = match &mut bound0 {
+                        Some((b0, p0)) => b0
+                            .sample(PointSampleRequest::new(coords, *p0))
+                            .map_err(|source| TexrectExecutionError::Sample {
+                                column: src_col,
+                                row: src_row,
+                                source,
+                            })?,
+                        None => [0u8; 4],
+                    };
+                    let tex1 = match &mut bound1 {
+                        Some((b1, p1)) => b1
+                            .sample(PointSampleRequest::new(coords, *p1))
+                            .map_err(|source| TexrectExecutionError::Sample {
+                                column: src_col,
+                                row: src_row,
+                                source,
+                            })?,
+                        None => [0u8; 4],
+                    };
+                    (tex0, tex1)
+                } else {
+                    ([0u8; 4], [0u8; 4])
                 };
                 let rgba = match &prepared_combiner {
                     Some(combiner) => combiner.combine_rgba8_pair(tex0, tex1, [0.0; 4]),
@@ -396,30 +410,36 @@ impl CpuRdpRasterBackend {
                 let prim_cov = mask.coverage();
                 let first_bit = mask.0.trailing_zeros();
 
-                let shade_rgba = match shade_planes {
-                    Some(planes) => [
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[0],
-                            attr_span.interpolate(planes[0], x as i32),
-                            first_bit,
-                        )) / 255.0,
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[1],
-                            attr_span.interpolate(planes[1], x as i32),
-                            first_bit,
-                        )) / 255.0,
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[2],
-                            attr_span.interpolate(planes[2], x as i32),
-                            first_bit,
-                        )) / 255.0,
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                let (shade_rgba, shade_alpha_u8) = match shade_planes {
+                    Some(planes) => {
+                        let shade_alpha_u8 = triangle_span::AttributeSpanRow::shade_component(
                             planes[3],
                             attr_span.interpolate(planes[3], x as i32),
                             first_bit,
-                        )) / 255.0,
-                    ],
-                    None => [0.0; 4],
+                        );
+                        (
+                            [
+                                f32::from(triangle_span::AttributeSpanRow::shade_component(
+                                    planes[0],
+                                    attr_span.interpolate(planes[0], x as i32),
+                                    first_bit,
+                                )) / 255.0,
+                                f32::from(triangle_span::AttributeSpanRow::shade_component(
+                                    planes[1],
+                                    attr_span.interpolate(planes[1], x as i32),
+                                    first_bit,
+                                )) / 255.0,
+                                f32::from(triangle_span::AttributeSpanRow::shade_component(
+                                    planes[2],
+                                    attr_span.interpolate(planes[2], x as i32),
+                                    first_bit,
+                                )) / 255.0,
+                                f32::from(shade_alpha_u8) / 255.0,
+                            ],
+                            shade_alpha_u8,
+                        )
+                    }
+                    None => ([0.0; 4], 0),
                 };
 
                 let texel = match (&mut bound_sampler, tex_planes) {
@@ -491,13 +511,14 @@ impl CpuRdpRasterBackend {
                 let rgba = prepared_combiner.combine_rgba8_pair(texel, [0; 4], shade_rgba);
                 let offset = pixel_index * bpp;
                 let cells = surface.coverage.cells_mut();
-                let outcome = terminal.execute_exact_coverage_outcome(
+                let outcome = terminal.execute_exact_coverage_outcome_with_shade_alpha(
                     &mut surface.bytes[offset..offset + bpp],
                     rgba,
                     x,
                     y,
                     prim_cov,
                     Coverage::new(cells[pixel_index]),
+                    shade_alpha_u8,
                 )?;
                 cells[pixel_index] = outcome.destination.count();
 

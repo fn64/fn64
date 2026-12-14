@@ -458,10 +458,10 @@ fn build_hle_rdp_batches(
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
                 let tile_state = working_tmem_state.tile(tile_idx);
-                let (Some(desc), Some(size)) = (tile_state.descriptor(), tile_state.size()) else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                let tile = match (tile_state.descriptor(), tile_state.size()) {
+                    (Some(desc), Some(size)) => Some(TexrectTileBinding::new(desc, size)),
+                    _ => None,
                 };
-                let tile = TexrectTileBinding::new(desc, size);
 
                 let tile1_idx = TileIndex::try_new((raw_rect.tile() + 1) & 7)
                     .expect("masked 3-bit tile index is always valid");
@@ -493,8 +493,7 @@ fn build_hle_rdp_batches(
                 let Ok(op) = RdpTexRectOp::try_new(
                     current_other_mode,
                     draw,
-                    tile,
-                    tile1,
+                    crate::targets::TexrectTileBindings::new(tile, tile1),
                     tmem_snap,
                     current_other_mode.texture_lut_mode(),
                     shading,
