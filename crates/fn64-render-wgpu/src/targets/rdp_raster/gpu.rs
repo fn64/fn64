@@ -1,20 +1,24 @@
 //! GPU-resident `wgpu` Compute RDP Tile Rasterizer & Lazy RDRAM Readback.
 //!
 //! Implements [`RdpRasterBackend`] over device-resident `u32`-packed
-//! color+coverage storage buffers (`color_cov_buf`):
+//! color+coverage storage buffers (`color_cov_buf`) and depth storage buffers
+//! (`depth_buf`):
 //! - `Rgba16` (`pixels` words): bits `[0..16)` = native 16-bit RGBA5551 pixel,
 //!   bits `[16..20)` = exact 3-bit coverage count (`1..=8`).
 //! - `Rgba32` (`2 * pixels` words): `[0..pixels)` = big-endian 32-bit
 //!   `R<<24 | G<<16 | B<<8 | A`, `[pixels..2*pixels)` = exact coverage (`1..=8`).
+//! - `depth_buf` (`pixels` words): bits `[0..18)` = 18-bit working Z,
+//!   bits `[18..22)` = 4-bit encoded DeltaZ exponent.
 //!
-//! `submit_batch` encodes all `FillRectangle` and `TextureRectangle` ops in
-//! one `CommandEncoder` and one `ComputePass` using dynamic uniform offsets
-//! (zero per-frame bind-group allocations, zero shared-uniform hazards) and
-//! submits with **0** `device.poll(Wait)` stalls. Each surface owns its own
-//! sticky `status_buf` so TMEM sampling failures can never be overwritten by a
-//! subsequent clean batch or bleed across surfaces. Host RDRAM bytes are only
-//! read back lazily when [`RdpRasterBackend::readback_surface`] is called with
-//! a valid [`ReadbackFence`], and are cached per `(SurfaceId, SurfaceGeneration)`.
+//! `submit_batch` encodes all `FillRectangle`, `TextureRectangle`, and
+//! `RawTriangle` ops in one `CommandEncoder` and one `ComputePass` using
+//! dynamic uniform offsets (zero per-frame bind-group allocations, zero
+//! shared-uniform hazards) and submits with **0** `device.poll(Wait)` stalls.
+//! Each surface owns its own sticky `status_buf` so TMEM or depth errors can
+//! never be overwritten by a subsequent clean batch or bleed across surfaces.
+//! Host RDRAM bytes and depth cells are only read back lazily when
+//! [`RdpRasterBackend::readback_surface`] is called with a valid
+//! [`ReadbackFence`], and are cached per `(SurfaceId, SurfaceGeneration)`.
 
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -22,8 +26,10 @@ use std::time::Duration;
 
 use crate::blend::PreparedBlendPlan;
 use crate::coverage::Coverage;
+use crate::raw_dpc::triangle_span;
 use crate::shader_manifest::rdp_tile_raster_wgsl;
-use crate::state::{AlphaCompare, AlphaDither, CycleType};
+use crate::state::{AlphaCompare, AlphaDither, CycleType, DepthMode as StateDepthMode};
+use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::clip_texrect_extent;
 use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
 use crate::tmem::{
@@ -32,15 +38,17 @@ use crate::tmem::{
 use crate::{ImageFormat, PixelSize, TextureFilter, TextureLutMode};
 
 use super::{
-    validate_seed_bytes_and_coverage, BackendInstanceId, ColorDepthSurfaceHandle,
-    CoverageDestination, CoverageToggle, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp,
-    RdpRasterBackend, RdpRasterError, RdpTexRectOp, ReadbackFence, SurfaceGeneration, SurfaceId,
-    SurfaceReadback, SurfaceResidency, SurfaceSeed, TmemSnapshotId,
+    materialize_depth_seed, validate_seed_bytes_and_coverage, BackendInstanceId,
+    ColorDepthSurfaceHandle, CoverageDestination, CoverageToggle, DepthSeed, DepthSource,
+    DepthToggle, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp, RdpRasterBackend, RdpRasterError,
+    RdpRawTriangleOp, RdpTexRectOp, ReadbackFence, SurfaceGeneration, SurfaceId, SurfaceReadback,
+    SurfaceResidency, SurfaceSeed, TexturePerspective, TmemSnapshotId,
 };
 
 const READBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const FILL_OP_BYTES: usize = 32; // 8 x u32
-const TEXRECT_OP_BYTES: usize = 128; // 32 x u32/f32 (aligned to 16)
+const TEXRECT_OP_BYTES: usize = 128; // 32 x u32/f32
+const TRI_OP_BYTES: usize = 256; // 64 x u32/i32/f32
 const STATUS_ALL_OK: u32 = u32::MAX;
 
 pub(super) const TEXRECT_FLAG_FLIPPED: u32 = 1 << 0;
@@ -55,24 +63,43 @@ pub(super) const TEXRECT_FLAG_FORCE_BLEND: u32 = 1 << 10;
 pub(super) const TEXRECT_FLAG_AA_EN: u32 = 1 << 11;
 pub(super) const TEXRECT_FLAG_COLOR_ON_CVG: u32 = 1 << 12;
 
+pub(super) const TRI_FLAG_LEFT_MAJOR: u32 = 1 << 0;
+pub(super) const TRI_FLAG_BILERP: u32 = 1 << 1;
+pub(super) const TRI_FLAG_CYCLE_SHIFT: u32 = 2;
+pub(super) const TRI_FLAG_ALPHA_COMPARE_THRESHOLD: u32 = 1 << 4;
+pub(super) const TRI_FLAG_ALPHA_CVG_SEL: u32 = 1 << 5;
+pub(super) const TRI_FLAG_CVG_X_ALPHA: u32 = 1 << 6;
+pub(super) const TRI_FLAG_CVG_DST_SHIFT: u32 = 7;
+pub(super) const TRI_FLAG_IMAGE_READ_EN: u32 = 1 << 9;
+pub(super) const TRI_FLAG_FORCE_BLEND: u32 = 1 << 10;
+pub(super) const TRI_FLAG_AA_EN: u32 = 1 << 11;
+pub(super) const TRI_FLAG_COLOR_ON_CVG: u32 = 1 << 12;
+pub(super) const TRI_FLAG_HAS_SHADE: u32 = 1 << 13;
+pub(super) const TRI_FLAG_HAS_TEX: u32 = 1 << 14;
+pub(super) const TRI_FLAG_PERSPECTIVE: u32 = 1 << 15;
+pub(super) const TRI_FLAG_Z_CMP: u32 = 1 << 16;
+pub(super) const TRI_FLAG_Z_UPD: u32 = 1 << 17;
+pub(super) const TRI_FLAG_Z_SRC_PRIM: u32 = 1 << 18;
+pub(super) const TRI_FLAG_Z_MODE_SHIFT: u32 = 19;
+
 struct GpuResidentSurface {
     key: ColorTargetKey,
     generation: SurfaceGeneration,
     color_cov_buf: wgpu::Buffer,
+    depth_buf: wgpu::Buffer,
     status_buf: wgpu::Buffer,
     status_staging: Option<wgpu::Buffer>,
     staging_buf: Option<wgpu::Buffer>,
+    depth_staging: Option<wgpu::Buffer>,
     cached_raster_bg: Option<(u64, wgpu::BindGroup)>,
     cached_readback: Option<SurfaceReadback>,
 }
 
 struct BatchBuffers {
-    fill_cap: usize,
-    texrect_cap: usize,
+    ops_bytes_cap: usize,
     tmem_cap: usize,
     dispatch_cap: usize,
-    fill_buf: wgpu::Buffer,
-    texrect_buf: wgpu::Buffer,
+    ops_buf: wgpu::Buffer,
     tmem_bytes_buf: wgpu::Buffer,
     tmem_validity_buf: wgpu::Buffer,
     tile_buf: wgpu::Buffer,
@@ -93,6 +120,7 @@ pub(crate) struct GpuRdpRasterBackend {
     dispatch_bgl: wgpu::BindGroupLayout,
     fill_pipeline: wgpu::ComputePipeline,
     texrect_pipeline: wgpu::ComputePipeline,
+    tri_pipeline: wgpu::ComputePipeline,
     batch_buffers: Option<BatchBuffers>,
     batch_buffers_gen: u64,
     next_surface_id: u64,
@@ -131,7 +159,7 @@ impl GpuRdpRasterBackend {
             label: Some("fn64-rdp-raster-bgl"),
             entries: &[
                 storage_entry(0, false),
-                storage_entry(1, true),
+                storage_entry(1, false),
                 storage_entry(2, true),
                 storage_entry(3, false),
             ],
@@ -175,6 +203,15 @@ impl GpuRdpRasterBackend {
             cache: None,
         });
 
+        let tri_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fn64-rdp-raw-triangle-u32"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("rdp_raw_triangle_u32"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         Self {
             backend_id: BackendInstanceId::mint(),
             device,
@@ -184,6 +221,7 @@ impl GpuRdpRasterBackend {
             dispatch_bgl,
             fill_pipeline,
             texrect_pipeline,
+            tri_pipeline,
             batch_buffers: None,
             batch_buffers_gen: 0,
             next_surface_id: 0,
@@ -219,41 +257,31 @@ impl GpuRdpRasterBackend {
 
     fn ensure_batch_buffers(
         &mut self,
-        fill_need: usize,
-        texrect_need: usize,
+        ops_bytes_need: usize,
         tmem_need: usize,
         dispatch_need: usize,
     ) {
-        let fill_need = fill_need.max(1);
-        let texrect_need = texrect_need.max(1);
+        let ops_bytes_need = ops_bytes_need.max(256);
         let tmem_need = tmem_need.max(1);
         let dispatch_need = dispatch_need.max(1);
         if let Some(bb) = &self.batch_buffers {
-            if bb.fill_cap >= fill_need
-                && bb.texrect_cap >= texrect_need
+            if bb.ops_bytes_cap >= ops_bytes_need
                 && bb.tmem_cap >= tmem_need
                 && bb.dispatch_cap >= dispatch_need
             {
                 return;
             }
         }
-        let fill_cap = fill_need.next_power_of_two().max(16);
-        let texrect_cap = texrect_need.next_power_of_two().max(16);
+        let ops_bytes_cap = ops_bytes_need.next_power_of_two().max(4096);
         let tmem_cap = tmem_need.next_power_of_two().max(8);
         let dispatch_cap = dispatch_need.next_power_of_two().max(32);
 
         let align = self.device.limits().min_uniform_buffer_offset_alignment.max(16);
         let dispatch_stride = 16u32.div_ceil(align) * align;
 
-        let fill_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fn64-rdp-fill-ops"),
-            size: (fill_cap * FILL_OP_BYTES) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let texrect_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fn64-rdp-texrect-ops"),
-            size: (texrect_cap * TEXRECT_OP_BYTES) as u64,
+        let ops_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-ops"),
+            size: ops_bytes_cap as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -314,12 +342,10 @@ impl GpuRdpRasterBackend {
 
         self.batch_buffers_gen = self.batch_buffers_gen.wrapping_add(1);
         self.batch_buffers = Some(BatchBuffers {
-            fill_cap,
-            texrect_cap,
+            ops_bytes_cap,
             tmem_cap,
             dispatch_cap,
-            fill_buf,
-            texrect_buf,
+            ops_buf,
             tmem_bytes_buf,
             tmem_validity_buf,
             tile_buf,
@@ -330,21 +356,17 @@ impl GpuRdpRasterBackend {
         });
     }
 
-    fn validate_gpu_texrect(key: ColorTargetKey, op: &RdpTexRectOp) -> Result<(), RdpRasterError> {
-        if op.tile1().is_some() {
-            return Err(RdpRasterError::GpuUnsupported(
-                "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
-            ));
-        }
-        if op.filter() == TextureFilter::Average {
+    fn validate_tile_for_gpu(
+        desc: crate::tmem::TileDescriptor,
+        lut_mode: TextureLutMode,
+        filter: TextureFilter,
+    ) -> Result<(), RdpRasterError> {
+        if filter == TextureFilter::Average {
             return Err(RdpRasterError::GpuUnsupported(
                 "TextureFilter::Average is not yet admitted on GPU compute".into(),
             ));
         }
-        // Upfront tile format/TLUT admission matching `tmem_sample.wgsl` so unsupported
-        // tile formats fail loudly at submit rather than waiting for lazy readback.
-        let desc = op.tile().descriptor();
-        match op.lut_mode() {
+        match lut_mode {
             TextureLutMode::Disabled => {
                 if desc.format() != ImageFormat::Rgba || desc.size() != PixelSize::Bits16 {
                     return Err(RdpRasterError::GpuUnsupported(format!(
@@ -362,42 +384,61 @@ impl GpuRdpRasterBackend {
                 }
             }
         }
-        // Blender admission matching `stages.rs::execute_exact_coverage_outcome_general`:
-        // - `image_read_enabled == true`: `blend_enabled = force_blend || (aa_en && !wraps)`
-        // - `image_read_enabled == false`: `blend_enabled = non_exact_blend_enabled = force_blend || aa_en`
-        let blend_state = op.blend_registers().mode_state(op.other_mode());
+        Ok(())
+    }
+
+    fn validate_passthrough_blender_and_dither(
+        other_mode: crate::state::OtherMode,
+        blend_registers: crate::targets::fragment::TexrectBlendRegisters,
+        cycle_type: CycleType,
+    ) -> Result<(), RdpRasterError> {
+        let blend_state = blend_registers.mode_state(other_mode);
         let is_passthrough = |plan: PreparedBlendPlan| {
             matches!(
                 plan,
                 PreparedBlendPlan::CopySrc | PreparedBlendPlan::PassSrcOpaque
             )
         };
-        let force_blend = op.other_mode().force_blend();
-        let aa_en = op.other_mode().antialias_enabled();
-        let image_read_en = op.other_mode().image_read_enabled();
+        let force_blend = other_mode.force_blend();
+        let aa_en = other_mode.antialias_enabled();
+        let image_read_en = other_mode.image_read_enabled();
         let may_blend_true = force_blend || aa_en;
         let may_blend_false = !force_blend && (image_read_en || !aa_en);
         if (may_blend_true && !is_passthrough(PreparedBlendPlan::compile(blend_state, true)))
             || (may_blend_false && !is_passthrough(PreparedBlendPlan::compile(blend_state, false)))
         {
             return Err(RdpRasterError::GpuUnsupported(
-                "non-passthrough blender mode on TextureRectangle is not yet admitted on GPU compute"
-                    .into(),
+                "non-passthrough blender mode is not yet admitted on GPU compute".into(),
             ));
         }
-        if op.other_mode().alpha_compare() == AlphaCompare::Dither {
+        if other_mode.alpha_compare() == AlphaCompare::Dither {
             return Err(RdpRasterError::GpuUnsupported(
                 "AlphaCompare::Dither is not yet admitted on GPU compute".into(),
             ));
         }
-        if op.combiner().cycle_type() != CycleType::Copy
-            && op.other_mode().alpha_dither() != AlphaDither::Disabled
-            && op.other_mode().alpha_dither() != AlphaDither::Noise
+        if cycle_type != CycleType::Copy
+            && other_mode.alpha_dither() != AlphaDither::Disabled
+            && other_mode.alpha_dither() != AlphaDither::Noise
         {
             return Err(RdpRasterError::GpuUnsupported(
-                "ordered AlphaDither on TextureRectangle is not yet admitted on GPU compute".into(),
+                "ordered AlphaDither is not yet admitted on GPU compute".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn validate_gpu_texrect(key: ColorTargetKey, op: &RdpTexRectOp) -> Result<(), RdpRasterError> {
+        if op.tile1().is_some() {
+            return Err(RdpRasterError::GpuUnsupported(
+                "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
+            ));
+        }
+        Self::validate_tile_for_gpu(op.tile().descriptor(), op.lut_mode(), op.filter())?;
+        Self::validate_passthrough_blender_and_dither(
+            op.other_mode(),
+            op.blend_registers(),
+            op.combiner().cycle_type(),
+        )?;
         // Guard against i32 overflow in WGSL `s_delta * s_idx` / `t_delta * t_idx`.
         if let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
             op.draw(),
@@ -418,6 +459,18 @@ impl GpuRdpRasterBackend {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn validate_gpu_raw_triangle(op: &RdpRawTriangleOp) -> Result<(), RdpRasterError> {
+        if let Some(tex) = op.texture() {
+            Self::validate_tile_for_gpu(tex.tile().descriptor(), tex.lut_mode(), tex.filter())?;
+        }
+        Self::validate_passthrough_blender_and_dither(
+            op.other_mode(),
+            op.blend_registers(),
+            op.combiner().cycle_type(),
+        )?;
         Ok(())
     }
 
@@ -570,25 +623,219 @@ impl GpuRdpRasterBackend {
         Some((clipped_width, clipped_height, out))
     }
 
+    fn encode_raw_triangle_op(
+        key: ColorTargetKey,
+        op: &RdpRawTriangleOp,
+        tmem_state_idx: u32,
+    ) -> [u8; TRI_OP_BYTES] {
+        let tri = op.triangle();
+        let bounds = op.bounds();
+        let format_code = match key.format() {
+            ColorTargetFormat::Rgba16 => 0u32,
+            ColorTargetFormat::Rgba32 => 1u32,
+        };
+        let cycle_code = match op.combiner().cycle_type() {
+            CycleType::OneCycle => 1u32,
+            CycleType::TwoCycle => 2u32,
+            CycleType::Copy | CycleType::Fill => {
+                unreachable!("validated triangle excludes Copy/Fill")
+            }
+        };
+        let mut flags = 0u32;
+        if triangle_span::left_major(tri) {
+            flags |= TRI_FLAG_LEFT_MAJOR;
+        }
+        if op.texture().is_some_and(|t| t.filter() == TextureFilter::Bilinear) {
+            flags |= TRI_FLAG_BILERP;
+        }
+        flags |= (cycle_code & 3) << TRI_FLAG_CYCLE_SHIFT;
+        if op.other_mode().alpha_compare() == AlphaCompare::Threshold {
+            flags |= TRI_FLAG_ALPHA_COMPARE_THRESHOLD;
+        }
+        if op.coverage_mode().alpha_cvg_sel() == CoverageToggle::Enabled {
+            flags |= TRI_FLAG_ALPHA_CVG_SEL;
+        }
+        if op.coverage_mode().cvg_x_alpha() == CoverageToggle::Enabled {
+            flags |= TRI_FLAG_CVG_X_ALPHA;
+        }
+        let cvg_dst_code = match op.coverage_mode().destination() {
+            CoverageDestination::Clamp => 0u32,
+            CoverageDestination::Wrap => 1u32,
+            CoverageDestination::Full => 2u32,
+            CoverageDestination::Save => 3u32,
+        };
+        flags |= (cvg_dst_code & 3) << TRI_FLAG_CVG_DST_SHIFT;
+        if op.other_mode().image_read_enabled() {
+            flags |= TRI_FLAG_IMAGE_READ_EN;
+        }
+        if op.other_mode().force_blend() {
+            flags |= TRI_FLAG_FORCE_BLEND;
+        }
+        if op.other_mode().antialias_enabled() {
+            flags |= TRI_FLAG_AA_EN;
+        }
+        if op.other_mode().clear_on_coverage() {
+            flags |= TRI_FLAG_COLOR_ON_CVG;
+        }
+        if tri.shade().is_some() {
+            flags |= TRI_FLAG_HAS_SHADE;
+        }
+        if let Some(tex) = op.texture() {
+            flags |= TRI_FLAG_HAS_TEX;
+            if tex.perspective() == TexturePerspective::Perspective {
+                flags |= TRI_FLAG_PERSPECTIVE;
+            }
+        }
+        let dm = op.depth_mode();
+        if dm.compare() == DepthToggle::Enabled {
+            flags |= TRI_FLAG_Z_CMP;
+        }
+        if dm.update() == DepthToggle::Enabled {
+            flags |= TRI_FLAG_Z_UPD;
+        }
+        if dm.source() == DepthSource::Primitive {
+            flags |= TRI_FLAG_Z_SRC_PRIM;
+        }
+        let z_mode_code = match dm.surface_mode() {
+            StateDepthMode::Opaque => 0u32,
+            StateDepthMode::Interpenetrating => 1u32,
+            StateDepthMode::Translucent => 2u32,
+            StateDepthMode::Decal => 3u32,
+        };
+        flags |= (z_mode_code & 3) << TRI_FLAG_Z_MODE_SHIFT;
+
+        let zero_plane = triangle_span::AttributePlane {
+            base: 0,
+            dx: 0,
+            de: 0,
+            dy: 0,
+        };
+        let shade_planes = tri
+            .shade()
+            .map(triangle_span::shade_planes)
+            .unwrap_or([zero_plane; 4]);
+        let tex_planes = tri
+            .texture()
+            .map(triangle_span::texture_planes)
+            .unwrap_or([zero_plane; 3]);
+        let (depth_plane, depth_delta_z, prim_z_working) =
+            if dm.compare() == DepthToggle::Enabled || dm.update() == DepthToggle::Enabled {
+                match dm.source() {
+                    DepthSource::Pixel => {
+                        let p = triangle_span::depth_plane(
+                            tri.depth().expect("validated triangle carries depth"),
+                        );
+                        let dz = u32::from(triangle_span::depth_delta_z(p));
+                        (p, dz, 0u32)
+                    }
+                    DepthSource::Primitive => {
+                        let prim = op.prim_depth().expect("validated triangle carries prim depth");
+                        (
+                            zero_plane,
+                            u32::from(prim.dz()),
+                            u32::from(prim.z() & 0x7fff) << 3,
+                        )
+                    }
+                }
+            } else {
+                (zero_plane, 0u32, 0u32)
+            };
+
+        let blend_alpha_threshold = u32::from(op.blend_registers().blend_color.rgba8()[3]);
+        let combine = op.combiner().params();
+        let shading = op.combiner().shading();
+        let prim_u8 = shading.prim_color_rgba8();
+        let prim = [
+            f32::from(prim_u8[0]) / 255.0,
+            f32::from(prim_u8[1]) / 255.0,
+            f32::from(prim_u8[2]) / 255.0,
+            f32::from(prim_u8[3]) / 255.0,
+        ];
+        let prim_lod_frac = shading.prim_lod_frac_normalized();
+        let env_u8 = shading.env_color_rgba8();
+        let env = [
+            f32::from(env_u8[0]) / 255.0,
+            f32::from(env_u8[1]) / 255.0,
+            f32::from(env_u8[2]) / 255.0,
+            f32::from(env_u8[3]) / 255.0,
+        ];
+
+        let mut words = [0u32; TRI_OP_BYTES / 4];
+        words[0] = key.extent().width();
+        words[1] = format_code;
+        words[2] = bounds.x0();
+        words[3] = bounds.y0();
+        words[4] = bounds.width();
+        words[5] = bounds.height();
+        words[6] = key.extent().pixels();
+        words[7] = flags;
+        words[8] = tri.yl() as u32;
+        words[9] = tri.ym() as u32;
+        words[10] = tri.yh() as u32;
+        words[11] = tri.xl() as u32;
+        words[12] = tri.xh() as u32;
+        words[13] = tri.xm() as u32;
+        words[14] = tri.dxldy() as u32;
+        words[15] = tri.dxhdy() as u32;
+        words[16] = tri.dxmdy() as u32;
+        words[17] = tmem_state_idx;
+        words[18] = blend_alpha_threshold;
+        words[19] = combine.low();
+        words[20] = combine.high();
+        words[21] = prim_lod_frac.to_bits();
+        words[22] = prim_z_working;
+        words[23] = depth_delta_z;
+        words[24] = prim[0].to_bits();
+        words[25] = prim[1].to_bits();
+        words[26] = prim[2].to_bits();
+        words[27] = prim[3].to_bits();
+        words[28] = env[0].to_bits();
+        words[29] = env[1].to_bits();
+        words[30] = env[2].to_bits();
+        words[31] = env[3].to_bits();
+
+        let all_planes = [
+            shade_planes[0],
+            shade_planes[1],
+            shade_planes[2],
+            shade_planes[3],
+            tex_planes[0],
+            tex_planes[1],
+            tex_planes[2],
+            depth_plane,
+        ];
+        for (i, plane) in all_planes.iter().enumerate() {
+            let base = 32 + i * 4;
+            words[base] = plane.base as u32;
+            words[base + 1] = plane.dx as u32;
+            words[base + 2] = plane.de as u32;
+            words[base + 3] = plane.dy as u32;
+        }
+
+        let mut out = [0u8; TRI_OP_BYTES];
+        for (slot, word) in words.iter().enumerate() {
+            out[slot * 4..slot * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
     fn pack_seed_to_u32(
         key: ColorTargetKey,
         seed: SurfaceSeed<'_>,
-    ) -> Result<Vec<u32>, RdpRasterError> {
+    ) -> Result<(Vec<u32>, Vec<u32>), RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
-        match seed {
-            SurfaceSeed::ZeroedFullCoverage => match key.format() {
-                ColorTargetFormat::Rgba16 => {
-                    // Low bit = 1 + coverage = 8 matches `Coverage::FULL`.
-                    Ok(vec![0x0001u32 | ((u32::from(Coverage::FULL.count())) << 16); pixels])
-                }
-                ColorTargetFormat::Rgba32 => {
-                    // Alpha top 3 bits = 0xe0 + coverage = 8 matches `Coverage::FULL`.
-                    let mut words = vec![0x0000_00e0u32; pixels * 2];
-                    words[pixels..].fill(u32::from(Coverage::FULL.count()));
-                    Ok(words)
-                }
-            },
-            SurfaceSeed::ExistingBytes { bytes, coverage } => {
+        let zeroed_color = || match key.format() {
+            ColorTargetFormat::Rgba16 => {
+                vec![0x0001u32 | ((u32::from(Coverage::FULL.count())) << 16); pixels]
+            }
+            ColorTargetFormat::Rgba32 => {
+                let mut words = vec![0x0000_00e0u32; pixels * 2];
+                words[pixels..].fill(u32::from(Coverage::FULL.count()));
+                words
+            }
+        };
+        let pack_existing_color =
+            |bytes: &[u8], coverage: &ColorCoverageState| -> Result<Vec<u32>, RdpRasterError> {
                 validate_seed_bytes_and_coverage(key, bytes, coverage)?;
                 match key.format() {
                     ColorTargetFormat::Rgba16 => {
@@ -613,20 +860,36 @@ impl GpuRdpRasterBackend {
                         Ok(words)
                     }
                 }
-            }
+            };
+        let pack_depth = |depth_seed: DepthSeed<'_>| -> Result<Vec<u32>, RdpRasterError> {
+            let cells = materialize_depth_seed(key, depth_seed)?;
+            Ok(cells
+                .into_iter()
+                .map(|(z, dz)| (z & 0x3ffff) | ((u32::from(dz) & 0xf) << 18))
+                .collect())
+        };
+
+        match seed {
+            SurfaceSeed::ZeroedFullCoverage { depth } => Ok((zeroed_color(), pack_depth(depth)?)),
+            SurfaceSeed::Existing {
+                bytes,
+                coverage,
+                depth,
+            } => Ok((pack_existing_color(bytes, coverage)?, pack_depth(depth)?)),
         }
     }
 
     fn unpack_u32_to_host(
         key: ColorTargetKey,
-        raw_bytes: &[u8],
-    ) -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
+        raw_color: &[u8],
+        raw_depth: &[u8],
+    ) -> Result<(Vec<u8>, ColorCoverageState, Vec<DepthCell>), RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
         let mut cov = ColorCoverageState::unknown(key.extent());
-        match key.format() {
+        let bytes = match key.format() {
             ColorTargetFormat::Rgba16 => {
                 let mut bytes = Vec::with_capacity(pixels * 2);
-                for (i, chunk) in raw_bytes.chunks_exact(4).take(pixels).enumerate() {
+                for (i, chunk) in raw_color.chunks_exact(4).take(pixels).enumerate() {
                     let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     let hw = (word & 0xffff) as u16;
                     let cov_raw = (word >> 16) & 0xf;
@@ -638,15 +901,15 @@ impl GpuRdpRasterBackend {
                     bytes.extend_from_slice(&hw.to_be_bytes());
                     cov.set_exact(i, Coverage::new(cov_raw as u8));
                 }
-                Ok((bytes, cov))
+                bytes
             }
             ColorTargetFormat::Rgba32 => {
                 let mut bytes = Vec::with_capacity(pixels * 4);
-                for chunk in raw_bytes.chunks_exact(4).take(pixels) {
+                for chunk in raw_color.chunks_exact(4).take(pixels) {
                     let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     bytes.extend_from_slice(&word.to_be_bytes());
                 }
-                for (i, chunk) in raw_bytes
+                for (i, chunk) in raw_color
                     .chunks_exact(4)
                     .skip(pixels)
                     .take(pixels)
@@ -660,9 +923,15 @@ impl GpuRdpRasterBackend {
                     }
                     cov.set_exact(i, Coverage::new(word as u8));
                 }
-                Ok((bytes, cov))
+                bytes
             }
+        };
+        let mut depth = Vec::with_capacity(pixels);
+        for chunk in raw_depth.chunks_exact(4).take(pixels) {
+            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            depth.push((word & 0x3ffff, ((word >> 18) & 0xf) as u8));
         }
+        Ok((bytes, cov, depth))
     }
 }
 
@@ -672,11 +941,20 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         key: ColorTargetKey,
         seed: SurfaceSeed<'_>,
     ) -> Result<ColorDepthSurfaceHandle, RdpRasterError> {
-        let words = Self::pack_seed_to_u32(key, seed)?;
-        let byte_size = (words.len() * 4) as u64;
+        let (color_words, depth_words) = Self::pack_seed_to_u32(key, seed)?;
+        let color_byte_size = (color_words.len() * 4) as u64;
+        let depth_byte_size = (depth_words.len() * 4) as u64;
         let color_cov_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64-rdp-surface-color-cov"),
-            size: byte_size.max(4),
+            size: color_byte_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let depth_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-surface-depth"),
+            size: depth_byte_size.max(4),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -690,8 +968,10 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let seed_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        self.queue.write_buffer(&color_cov_buf, 0, &seed_bytes);
+        let color_bytes: Vec<u8> = color_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let depth_bytes: Vec<u8> = depth_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.queue.write_buffer(&color_cov_buf, 0, &color_bytes);
+        self.queue.write_buffer(&depth_buf, 0, &depth_bytes);
         self.queue
             .write_buffer(&status_buf, 0, &STATUS_ALL_OK.to_le_bytes());
 
@@ -705,9 +985,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 key,
                 generation: handle.generation(),
                 color_cov_buf,
+                depth_buf,
                 status_buf,
                 status_staging: None,
                 staging_buf: None,
+                depth_staging: None,
                 cached_raster_bg: None,
                 cached_readback: None,
             },
@@ -715,6 +997,15 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         Ok(handle)
     }
 
+    /// Submits a validated [`RdpDrawBatch`] asynchronously with **0**
+    /// `device.poll(Wait)` stalls.
+    ///
+    /// Note on error timing vs. [`super::cpu::CpuRdpRasterBackend`]: static
+    /// validation failures are rejected synchronously here before GPU work is
+    /// enqueued, whereas per-pixel runtime traps detected in WGSL (unwritten
+    /// TMEM reads or `Interpenetrating` + `IM_RD` wrap) latch into the surface's
+    /// sticky GPU status word and are surfaced loudly on the next
+    /// [`Self::readback_surface`] call so `submit_batch` stays stall-free.
     fn submit_batch(
         &mut self,
         surface: &mut ColorDepthSurfaceHandle,
@@ -749,87 +1040,106 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         };
 
         // Validate all commands up front before touching GPU state.
-        let mut fill_ops_bytes = Vec::new();
-        let mut texrect_ops_bytes = Vec::new();
+        let mut ops_bytes = Vec::new();
         let mut tmem_bytes_all = Vec::new();
         let mut tmem_validity_all = Vec::new();
         let mut tile_params_all = Vec::new();
         let mut tmem_dedup: Vec<(TmemSnapshotId, [u8; TILE_BINDING_PARAMS_BYTES as usize])> =
             Vec::new();
 
+        let mut register_tmem = |tmem_id: TmemSnapshotId,
+                                 proj: &crate::tmem::TmemGpuProjection,
+                                 tile_bytes: [u8; TILE_BINDING_PARAMS_BYTES as usize]|
+         -> u32 {
+            let key = (tmem_id, tile_bytes);
+            if let Some(pos) = tmem_dedup.iter().position(|k| *k == key) {
+                pos as u32
+            } else {
+                let idx = tmem_dedup.len() as u32;
+                tmem_bytes_all.extend_from_slice(&proj.bytes);
+                for word in proj.validity_words {
+                    tmem_validity_all.extend_from_slice(&word.to_le_bytes());
+                }
+                tile_params_all.extend_from_slice(&tile_bytes);
+                tmem_dedup.push(key);
+                idx
+            }
+        };
+
         enum EncodedDispatch {
-            Fill { op_idx: u32, wg_x: u32, wg_y: u32 },
-            TexRect { op_idx: u32, wg_x: u32, wg_y: u32 },
+            Fill { word_offset: u32, wg_x: u32, wg_y: u32 },
+            TexRect { word_offset: u32, wg_x: u32, wg_y: u32 },
+            RawTriangle { word_offset: u32, wg_x: u32, wg_y: u32 },
         }
         let mut dispatches = Vec::with_capacity(batch.commands().len());
-        let mut fill_count = 0u32;
-        let mut texrect_count = 0u32;
 
         for cmd in batch.commands() {
             match cmd {
                 RdpDrawCommand::FillRect(op) => {
                     let r = op.rect();
-                    fill_ops_bytes.extend_from_slice(&Self::encode_fill_op(resident_key, *op));
+                    let word_offset = (ops_bytes.len() / 4) as u32;
+                    ops_bytes.extend_from_slice(&Self::encode_fill_op(resident_key, *op));
                     dispatches.push(EncodedDispatch::Fill {
-                        op_idx: fill_count,
+                        word_offset,
                         wg_x: r.width().div_ceil(8),
                         wg_y: r.height().div_ceil(8),
                     });
-                    fill_count += 1;
                 }
                 RdpDrawCommand::TexRect(op) => {
                     Self::validate_gpu_texrect(resident_key, op)?;
-                    let tile_bytes = TileBindingParams::bound(
-                        op.tile().descriptor(),
-                        op.tile().size(),
-                    )
-                    .with_lut_mode(op.lut_mode())
-                    .to_bytes();
-                    let tmem_key = (op.tmem().id(), tile_bytes);
-                    let tmem_idx = if let Some(pos) = tmem_dedup.iter().position(|k| *k == tmem_key)
-                    {
-                        pos as u32
-                    } else {
-                        let idx = tmem_dedup.len() as u32;
-                        let proj = op.tmem().projection();
-                        tmem_bytes_all.extend_from_slice(&proj.bytes);
-                        for word in proj.validity_words {
-                            tmem_validity_all.extend_from_slice(&word.to_le_bytes());
-                        }
-                        tile_params_all.extend_from_slice(&tile_bytes);
-                        tmem_dedup.push(tmem_key);
-                        idx
-                    };
+                    let tile_bytes =
+                        TileBindingParams::bound(op.tile().descriptor(), op.tile().size())
+                            .with_lut_mode(op.lut_mode())
+                            .to_bytes();
+                    let tmem_idx =
+                        register_tmem(op.tmem().id(), op.tmem().projection(), tile_bytes);
                     if let Some((w, h, encoded)) =
                         Self::encode_texrect_op(resident_key, op, tmem_idx)
                     {
-                        texrect_ops_bytes.extend_from_slice(&encoded);
+                        let word_offset = (ops_bytes.len() / 4) as u32;
+                        ops_bytes.extend_from_slice(&encoded);
                         dispatches.push(EncodedDispatch::TexRect {
-                            op_idx: texrect_count,
+                            word_offset,
                             wg_x: w.div_ceil(8),
                             wg_y: h.div_ceil(8),
                         });
-                        texrect_count += 1;
                     }
+                }
+                RdpDrawCommand::RawTriangle(op) => {
+                    Self::validate_gpu_raw_triangle(op)?;
+                    let tmem_idx = match op.texture() {
+                        Some(tex) => {
+                            let tile_bytes = TileBindingParams::bound(
+                                tex.tile().descriptor(),
+                                tex.tile().size(),
+                            )
+                            .with_lut_mode(tex.lut_mode())
+                            .to_bytes();
+                            register_tmem(tex.tmem().id(), tex.tmem().projection(), tile_bytes)
+                        }
+                        None => 0u32,
+                    };
+                    let encoded = Self::encode_raw_triangle_op(resident_key, op, tmem_idx);
+                    let b = op.bounds();
+                    let word_offset = (ops_bytes.len() / 4) as u32;
+                    ops_bytes.extend_from_slice(&encoded);
+                    dispatches.push(EncodedDispatch::RawTriangle {
+                        word_offset,
+                        wg_x: b.width().div_ceil(8),
+                        wg_y: b.height().div_ceil(8),
+                    });
                 }
             }
         }
 
-        self.ensure_batch_buffers(
-            fill_count as usize,
-            texrect_count as usize,
-            tmem_dedup.len(),
-            dispatches.len(),
-        );
+        self.ensure_batch_buffers(ops_bytes.len(), tmem_dedup.len(), dispatches.len());
         let bb_gen = self.batch_buffers_gen;
         let bb = self.batch_buffers.as_ref().expect("batch buffers ensured");
 
-        if !fill_ops_bytes.is_empty() {
-            self.queue.write_buffer(&bb.fill_buf, 0, &fill_ops_bytes);
+        if !ops_bytes.is_empty() {
+            self.queue.write_buffer(&bb.ops_buf, 0, &ops_bytes);
         }
-        if !texrect_ops_bytes.is_empty() {
-            self.queue
-                .write_buffer(&bb.texrect_buf, 0, &texrect_ops_bytes);
+        if !tmem_bytes_all.is_empty() {
             self.queue
                 .write_buffer(&bb.tmem_bytes_buf, 0, &tmem_bytes_all);
             self.queue
@@ -837,21 +1147,19 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             self.queue.write_buffer(&bb.tile_buf, 0, &tile_params_all);
         }
 
-        // Write dynamic uniform dispatch indices (one aligned slot per command).
+        // Write dynamic uniform dispatch word offsets (one aligned slot per command).
         let stride = bb.dispatch_stride as usize;
         let mut dispatch_data = vec![0u8; stride * dispatches.len().max(1)];
         for (i, d) in dispatches.iter().enumerate() {
-            let op_idx = match *d {
-                EncodedDispatch::Fill { op_idx, .. } | EncodedDispatch::TexRect { op_idx, .. } => {
-                    op_idx
-                }
+            let word_offset = match *d {
+                EncodedDispatch::Fill { word_offset, .. }
+                | EncodedDispatch::TexRect { word_offset, .. }
+                | EncodedDispatch::RawTriangle { word_offset, .. } => word_offset,
             };
-            dispatch_data[i * stride..i * stride + 4].copy_from_slice(&op_idx.to_le_bytes());
+            dispatch_data[i * stride..i * stride + 4].copy_from_slice(&word_offset.to_le_bytes());
         }
         self.queue.write_buffer(&bb.dispatch_buf, 0, &dispatch_data);
 
-        // NOTE: `resident.status_buf` is intentionally NOT reset here — it is sticky
-        // per-surface so a TMEM error in an earlier batch is never masked by a later clean batch.
         let resident = self
             .surfaces
             .get_mut(&surface.id())
@@ -871,11 +1179,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: bb.fill_buf.as_entire_binding(),
+                        resource: resident.depth_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: bb.texrect_buf.as_entire_binding(),
+                        resource: bb.ops_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -913,6 +1221,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     }
                     EncodedDispatch::TexRect { wg_x, wg_y, .. } => {
                         pass.set_pipeline(&self.texrect_pipeline);
+                        pass.set_bind_group(2, &bb.dispatch_bg, &[dyn_offset]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    EncodedDispatch::RawTriangle { wg_x, wg_y, .. } => {
+                        pass.set_pipeline(&self.tri_pipeline);
                         pass.set_bind_group(2, &bb.dispatch_bg, &[dyn_offset]);
                         pass.dispatch_workgroups(wg_x, wg_y, 1);
                     }
@@ -968,13 +1281,25 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             ColorTargetFormat::Rgba16 => 1,
             ColorTargetFormat::Rgba32 => 2,
         };
-        let copy_bytes = (resident.key.extent().pixels() as u64) * 4 * words_per_pixel;
+        let copy_color_bytes = (resident.key.extent().pixels() as u64) * 4 * words_per_pixel;
+        let copy_depth_bytes = (resident.key.extent().pixels() as u64) * 4;
         let staging = resident
             .staging_buf
             .get_or_insert_with(|| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("fn64-rdp-surface-staging"),
-                    size: copy_bytes.max(4),
+                    size: copy_color_bytes.max(4),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        let depth_staging = resident
+            .depth_staging
+            .get_or_insert_with(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-rdp-surface-depth-staging"),
+                    size: copy_depth_bytes.max(4),
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 })
@@ -997,16 +1322,23 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-rdp-lazy-readback"),
             });
-        encoder.copy_buffer_to_buffer(&resident.color_cov_buf, 0, &staging, 0, copy_bytes);
+        encoder.copy_buffer_to_buffer(&resident.color_cov_buf, 0, &staging, 0, copy_color_bytes);
+        encoder.copy_buffer_to_buffer(&resident.depth_buf, 0, &depth_staging, 0, copy_depth_bytes);
         encoder.copy_buffer_to_buffer(&resident.status_buf, 0, &status_staging, 0, 4);
         self.queue.submit([encoder.finish()]);
 
         let (tx_color, rx_color) = mpsc::channel();
+        let (tx_depth, rx_depth) = mpsc::channel();
         let (tx_status, rx_status) = mpsc::channel();
         staging
-            .slice(0..copy_bytes)
+            .slice(0..copy_color_bytes)
             .map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx_color.send(res);
+            });
+        depth_staging
+            .slice(0..copy_depth_bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_depth.send(res);
             });
         status_staging
             .slice(0..4)
@@ -1020,8 +1352,9 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         });
 
         let color_res = rx_color.recv_timeout(READBACK_TIMEOUT);
+        let depth_res = rx_depth.recv_timeout(READBACK_TIMEOUT);
         let status_res = rx_status.recv_timeout(READBACK_TIMEOUT);
-        let result = (|| -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
+        let result = (|| -> Result<(Vec<u8>, ColorCoverageState, Vec<DepthCell>), RdpRasterError> {
             match color_res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
@@ -1032,6 +1365,19 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 Err(_) => {
                     return Err(RdpRasterError::GpuReadback(
                         "color staging map callback timed out".into(),
+                    ));
+                }
+            }
+            match depth_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(RdpRasterError::GpuReadback(format!(
+                        "depth staging map failed: {e:?}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(RdpRasterError::GpuReadback(
+                        "depth staging map callback timed out".into(),
                     ));
                 }
             }
@@ -1061,26 +1407,33 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             drop(status_view);
             if status_word != STATUS_ALL_OK {
                 return Err(RdpRasterError::GpuReadback(format!(
-                    "GPU TMEM sampler reported error status code {status_word}"
+                    "GPU RDP rasterizer reported error status code {status_word:#x}"
                 )));
             }
             let color_view = staging
-                .slice(0..copy_bytes)
+                .slice(0..copy_color_bytes)
                 .get_mapped_range()
                 .map_err(|e| RdpRasterError::GpuReadback(format!("color map range: {e:?}")))?;
-            let unpacked = Self::unpack_u32_to_host(resident.key, &color_view)?;
+            let depth_view = depth_staging
+                .slice(0..copy_depth_bytes)
+                .get_mapped_range()
+                .map_err(|e| RdpRasterError::GpuReadback(format!("depth map range: {e:?}")))?;
+            let unpacked = Self::unpack_u32_to_host(resident.key, &color_view, &depth_view)?;
+            drop(depth_view);
             drop(color_view);
             Ok(unpacked)
         })();
 
-        // Always unmap both staging buffers; on error drop them so no pending/mapped
+        // Always unmap all staging buffers; on error drop them so no pending/mapped
         // buffer can poison subsequent draws.
         staging.unmap();
+        depth_staging.unmap();
         status_staging.unmap();
-        let (bytes, coverage) = match result {
-            Ok(pair) => pair,
+        let (bytes, coverage, depth) = match result {
+            Ok(triple) => triple,
             Err(err) => {
                 resident.staging_buf = None;
+                resident.depth_staging = None;
                 resident.status_staging = None;
                 return Err(err);
             }
@@ -1091,6 +1444,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             generation: resident.generation,
             bytes,
             coverage,
+            depth,
         };
         resident.cached_readback = Some(readback.clone());
         Ok(readback)

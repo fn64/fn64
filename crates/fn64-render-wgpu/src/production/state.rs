@@ -291,6 +291,11 @@ pub struct WgpuBackend {
     /// never populates it. Always `Some` together with
     /// `triangle_target_extent`, never one without the other.
     pub(super) triangle_pipeline: Option<Box<TrianglePipelineRenderer>>,
+    /// Lazily initialized GPU-resident RDP compute tile rasterizer session
+    /// seam, sharing `triangle_pipeline`'s `wgpu::Device`/`wgpu::Queue` once
+    /// first invoked. Live `execute_raw_dpc` draw routing remains on the
+    /// authoritative CPU path until `SetZImage` address keying is wired.
+    pub(super) rdp_raster_session: Option<crate::targets::rdp_raster::session::GpuRdpRasterSession>,
     /// The render-target extent for triangle draws, sized from `create`'s
     /// own `RenderConfig`. Always `Some` together with `triangle_pipeline`,
     /// never one without the other; replaced atomically with it on every
@@ -964,6 +969,7 @@ impl WgpuBackend {
                 raw_dpc_carry_in_before_last_plan: None,
                 pending_raw_dpc_task_batch: None,
                 triangle_pipeline: None,
+                rdp_raster_session: None,
                 triangle_target_extent: None,
                 triangle_draw_output: None,
                 #[cfg(feature = "host-gpu-tests")]
@@ -1169,21 +1175,6 @@ impl WgpuBackend {
             || !self.task_batch_pending_fill_publications.is_empty()
     }
 
-    /// `RenderBackend::create`'s body: block once, synchronously, on
-    /// `UninitializedTrianglePipeline::request()`, storing the resulting
-    /// renderer or reporting a richly-typed failure. Tests call this to assert
-    /// on the exact `WgpuCreateError` variant -- specifically
-    /// distinguishing a genuine `NoAdapter` from any other failure --
-    /// which `RenderBackend::create`'s own `Result<(), RenderError>`
-    /// signature cannot preserve once converted (`RenderError::Backend`'s
-    /// `reason` is a plain `String`).
-    ///
-    /// Also derives and stores `triangle_target_extent` from `cfg`
-    /// (§1e: `TriangleTargetExtent { width: cfg.width, height:
-    /// cfg.height }`, an identity mapping -- no RDP viewport/scissor
-    /// concept exists to derive anything narrower from), so a later
-    /// triangle draw knows what render-target size to use without `cfg`
-    /// being threaded through every call.
     /// Whether `create_inner` recorded the host-configured framebuffer extent.
     ///
     /// Exposed for the adapterless harness, which asserts the extent survived
@@ -1217,6 +1208,21 @@ impl WgpuBackend {
         self.probes.project_gpu_tmem = false;
     }
 
+    /// `RenderBackend::create`'s body: block once, synchronously, on
+    /// `UninitializedTrianglePipeline::request()`, storing the resulting
+    /// renderer or reporting a richly-typed failure. Tests call this to assert
+    /// on the exact `WgpuCreateError` variant -- specifically
+    /// distinguishing a genuine `NoAdapter` from any other failure --
+    /// which `RenderBackend::create`'s own `Result<(), RenderError>`
+    /// signature cannot preserve once converted (`RenderError::Backend`'s
+    /// `reason` is a plain `String`).
+    ///
+    /// Also derives and stores `triangle_target_extent` from `cfg`
+    /// (§1e: `TriangleTargetExtent { width: cfg.width, height:
+    /// cfg.height }`, an identity mapping -- no RDP viewport/scissor
+    /// concept exists to derive anything narrower from), so a later
+    /// triangle draw knows what render-target size to use without `cfg`
+    /// being threaded through every call.
     pub(crate) fn create_inner(&mut self, cfg: &RenderConfig) -> Result<(), WgpuCreateError> {
         // Recorded before the device request, unlike `triangle_target_extent`
         // below: an admitted `FillRectangle` is executed entirely CPU-side
@@ -1243,6 +1249,9 @@ impl WgpuBackend {
         match outcome {
             TrianglePipelineDeviceOutcome::Ready(renderer) => {
                 self.triangle_pipeline = Some(renderer);
+                // Reset any prior session tied to an older `wgpu::Device`; the
+                // new session is created lazily on first `submit_gpu_rdp_batch`.
+                self.rdp_raster_session = None;
                 self.triangle_target_extent = Some(TriangleTargetExtent {
                     width: cfg.width,
                     height: cfg.height,
@@ -1253,6 +1262,108 @@ impl WgpuBackend {
                 Err(WgpuCreateError::NoAdapter(no_adapter))
             }
         }
+    }
+
+    /// Ensures the lazily initialized [`crate::targets::rdp_raster::session::GpuRdpRasterSession`]
+    /// seam exists on this backend, sharing `triangle_pipeline`'s device/queue.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    fn ensure_rdp_raster_session(
+        &mut self,
+    ) -> Result<
+        &mut crate::targets::rdp_raster::session::GpuRdpRasterSession,
+        crate::targets::rdp_raster::RdpRasterError,
+    > {
+        if self.rdp_raster_session.is_none() {
+            let renderer = self.triangle_pipeline.as_ref().ok_or_else(|| {
+                crate::targets::rdp_raster::RdpRasterError::GpuUnsupported(
+                    "GPU RDP raster session requires WgpuBackend::create()".into(),
+                )
+            })?;
+            self.rdp_raster_session = Some(
+                crate::targets::rdp_raster::session::GpuRdpRasterSession::new(
+                    renderer.device().clone(),
+                    renderer.queue().clone(),
+                ),
+            );
+        }
+        Ok(self
+            .rdp_raster_session
+            .as_mut()
+            .expect("session initialized immediately above"))
+    }
+
+    /// Production seam: submits an eligible
+    /// [`crate::targets::rdp_raster::RdpDrawBatch`] onto the GPU-resident RDP
+    /// tile rasterizer with **0** synchronous `device.poll(Wait)` stalls,
+    /// returning a [`crate::targets::rdp_raster::ReadbackFence`].
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn submit_gpu_rdp_batch(
+        &mut self,
+        seed_if_missing: crate::targets::rdp_raster::SurfaceSeed<'_>,
+        batch: &crate::targets::rdp_raster::RdpDrawBatch,
+    ) -> Result<
+        crate::targets::rdp_raster::ReadbackFence,
+        crate::targets::rdp_raster::RdpRasterError,
+    > {
+        self.ensure_rdp_raster_session()?
+            .submit_batch(seed_if_missing, batch)
+    }
+
+    /// Production seam: lazily materializes host bytes, coverage, and depth for
+    /// `key` if and only if the GPU-resident surface has un-readback mutations.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn materialize_gpu_rdp_surface_lazy(
+        &mut self,
+        key: ColorTargetKey,
+    ) -> Result<
+        Option<crate::targets::rdp_raster::SurfaceReadback>,
+        crate::targets::rdp_raster::RdpRasterError,
+    > {
+        let Some(session) = self.rdp_raster_session.as_mut() else {
+            return Ok(None);
+        };
+        session.materialize_lazy(key)
+    }
+
+    /// Production seam: invalidates any cached GPU-resident surface for `key`
+    /// so a subsequent batch re-seeds from host state.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn invalidate_gpu_rdp_surface(&mut self, key: ColorTargetKey) -> bool {
+        self.rdp_raster_session
+            .as_mut()
+            .is_some_and(|session| session.invalidate(key))
+    }
+
+    /// Production seam: exposes the device-resident `u32`-packed color+coverage
+    /// storage buffer for zero-readback downstream GPU consumption (e.g. VI scanout).
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn gpu_rdp_surface_buffer(
+        &self,
+        key: ColorTargetKey,
+    ) -> Result<Option<&wgpu::Buffer>, crate::targets::rdp_raster::RdpRasterError> {
+        let Some(session) = self.rdp_raster_session.as_ref() else {
+            return Ok(None);
+        };
+        session.gpu_color_cov_buffer(key)
+    }
+
+    /// Production seam: current host-synchronization state of the GPU-resident
+    /// surface for `key`.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn gpu_rdp_host_sync_state(
+        &self,
+        key: ColorTargetKey,
+    ) -> Option<crate::targets::rdp_raster::session::GpuHostSyncState> {
+        self.rdp_raster_session.as_ref()?.host_sync_state(key)
+    }
+
+    /// Production seam: cumulative synchronous `device.poll(Wait)` count on the
+    /// GPU RDP session (or `None` if the session has not been initialized yet).
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn gpu_rdp_sync_wait_total(&self) -> Option<u64> {
+        self.rdp_raster_session
+            .as_ref()
+            .map(|session| session.sync_wait_total())
     }
 
     /// The most recent triangle draw's real GPU-observed color/depth

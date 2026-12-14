@@ -7,16 +7,18 @@ use fn64_render_ir::PhysicalMemoryLayout;
 
 use super::cpu::CpuRdpRasterBackend;
 use super::{
-    ColorDepthSurfaceHandle, DepthToggle, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp,
+    ColorDepthSurfaceHandle, DepthSeed, DepthToggle, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp,
     RdpRasterBackend, RdpRasterError, ReadbackFence, SurfaceResidency, SurfaceSeed,
 };
 #[cfg(feature = "host-gpu-tests")]
-use super::{RdpTexRectOp, TmemSnapshot};
+use super::{RdpRawTriangleOp, RdpTexRectOp, RdpTriangleTexture, TmemSnapshot};
 #[cfg(feature = "host-gpu-tests")]
 use crate::combiner::CombineParams;
+#[cfg(feature = "host-gpu-tests")]
+use crate::raw_dpc::RawTriangle;
 use crate::state::{CoverageDestination, DepthMode as StateDepthMode, FillColor, OtherMode};
 #[cfg(feature = "host-gpu-tests")]
-use crate::state::{Color4, PrimColor};
+use crate::state::{Color4, PrimColor, PrimDepth};
 #[cfg(feature = "host-gpu-tests")]
 use crate::targets::fragment::{TexrectBlendRegisters, TexrectShading, TexrectTileBinding};
 #[cfg(feature = "host-gpu-tests")]
@@ -280,6 +282,14 @@ fn rdp_tile_raster_wgsl_validates_with_naga_and_flag_bits_match_rust() {
             gpu::TEXRECT_FLAG_COLOR_ON_CVG,
             1u32 << 12,
         ),
+        ("TRI_FLAG_LEFT_MAJOR", "1u << 0u", gpu::TRI_FLAG_LEFT_MAJOR, 1u32 << 0),
+        ("TRI_FLAG_HAS_SHADE", "1u << 13u", gpu::TRI_FLAG_HAS_SHADE, 1u32 << 13),
+        ("TRI_FLAG_HAS_TEX", "1u << 14u", gpu::TRI_FLAG_HAS_TEX, 1u32 << 14),
+        ("TRI_FLAG_PERSPECTIVE", "1u << 15u", gpu::TRI_FLAG_PERSPECTIVE, 1u32 << 15),
+        ("TRI_FLAG_Z_CMP", "1u << 16u", gpu::TRI_FLAG_Z_CMP, 1u32 << 16),
+        ("TRI_FLAG_Z_UPD", "1u << 17u", gpu::TRI_FLAG_Z_UPD, 1u32 << 17),
+        ("TRI_FLAG_Z_SRC_PRIM", "1u << 18u", gpu::TRI_FLAG_Z_SRC_PRIM, 1u32 << 18),
+        ("TRI_FLAG_Z_MODE_SHIFT", "19u", gpu::TRI_FLAG_Z_MODE_SHIFT, 19u32),
     ];
     for (name, wgsl_expr, rust_val, expected_val) in expected_defs {
         assert_eq!(rust_val, expected_val, "Rust flag constant {name} drifted");
@@ -338,7 +348,12 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
     let mut cpu_a = CpuRdpRasterBackend::new();
     let mut cpu_b = CpuRdpRasterBackend::new();
     let mut surf: ColorDepthSurfaceHandle = cpu_a
-        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::Zeroed,
+            },
+        )
         .unwrap();
     assert_eq!(surf.residency(), SurfaceResidency::CpuResident);
     let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(fill_op)]).unwrap();
@@ -364,9 +379,10 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
     assert!(matches!(
         cpu_a.create_surface(
             key,
-            SurfaceSeed::ExistingBytes {
+            SurfaceSeed::Existing {
                 bytes: &rb.bytes,
                 coverage: &unreconciled,
+                depth: DepthSeed::Zeroed,
             },
         ),
         Err(RdpRasterError::UnreconciledSeedCoverage)
@@ -376,13 +392,45 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
     assert!(matches!(
         cpu_a.create_surface(
             key,
-            SurfaceSeed::ExistingBytes {
+            SurfaceSeed::Existing {
                 bytes: &bad_bytes,
                 coverage: &rb.coverage,
+                depth: DepthSeed::Zeroed,
             },
         ),
         Err(RdpRasterError::InconsistentSeedCoverage { pixel: 0 })
     ));
+
+    // Empty / fully scissored-away RawTriangle returns Ok(None) even with Fill
+    // cycle or missing depth source (valid 0-pixel hardware no-op).
+    let empty_tri_words: [u32; 8] = [
+        (1u32 << 23) | (10 * 4), // yl = 10
+        ((6 * 4) << 16) | (2 * 4), // ym = 6, yh = 2
+        (2 << 16) as u32,
+        0,
+        (2 << 16) as u32,
+        0,
+        (8 << 16) as u32,
+        0,
+    ];
+    let tri = crate::raw_dpc::RawTriangle::decode_u32_words(0x08, &empty_tri_words).unwrap();
+    let empty_scissor = RdpScissorRect::from_wire_quarter_pixels(0, 12 * 4, 12 * 4, 15 * 4, 15 * 4);
+    assert!(super::RdpRawTriangleOp::try_new(
+        key,
+        OtherMode::from_wire(3 << 20, 0x0010), // Fill cycle + Z_CMP with no depth coeffs
+        tri.clone(),
+        crate::targets::fragment::TexrectShading::new(
+            crate::combiner::CombineParams::from_wire(0, 0),
+            crate::state::Color4::from_wire(0),
+            crate::state::PrimColor::from_wire(0, 0),
+        ),
+        crate::targets::fragment::TexrectBlendRegisters::default(),
+        None,
+        None,
+        empty_scissor,
+    )
+    .unwrap()
+    .is_none());
 }
 
 #[cfg(feature = "host-gpu-tests")]
@@ -424,10 +472,20 @@ fn gpu_and_cpu_fill_match_production_execute_fill_rectangle_bit_exact() {
         let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(fill_op)]).unwrap();
 
         let mut cpu_surf = cpu
-            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .create_surface(
+                key,
+                SurfaceSeed::ZeroedFullCoverage {
+                    depth: DepthSeed::Zeroed,
+                },
+            )
             .unwrap();
         let mut gpu_surf = gpu
-            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .create_surface(
+                key,
+                SurfaceSeed::ZeroedFullCoverage {
+                    depth: DepthSeed::Zeroed,
+                },
+            )
             .unwrap();
         let cpu_f = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
         let gpu_f = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
@@ -473,10 +531,20 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
     for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
         let key = test_key(32, 24, format);
         let mut cpu_surf = cpu
-            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .create_surface(
+                key,
+                SurfaceSeed::ZeroedFullCoverage {
+                    depth: DepthSeed::Zeroed,
+                },
+            )
             .unwrap();
         let mut gpu_surf = gpu
-            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .create_surface(
+                key,
+                SurfaceSeed::ZeroedFullCoverage {
+                    depth: DepthSeed::Zeroed,
+                },
+            )
             .unwrap();
         assert_eq!(gpu_surf.residency(), SurfaceResidency::GpuResident);
 
@@ -682,18 +750,20 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
                 let mut cpu_surf = cpu
                     .create_surface(
                         key,
-                        SurfaceSeed::ExistingBytes {
+                        SurfaceSeed::Existing {
                             bytes: &seed_bytes,
                             coverage: &seed_cov,
+                            depth: DepthSeed::Zeroed,
                         },
                     )
                     .unwrap();
                 let mut gpu_surf = gpu
                     .create_surface(
                         key,
-                        SurfaceSeed::ExistingBytes {
+                        SurfaceSeed::Existing {
                             bytes: &seed_bytes,
                             coverage: &seed_cov,
+                            depth: DepthSeed::Zeroed,
                         },
                     )
                     .unwrap();
@@ -767,7 +837,12 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     // Loud GPU refusals:
     let key = test_key(16, 16, ColorTargetFormat::Rgba16);
     let mut gpu_surf = gpu
-        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::Zeroed,
+            },
+        )
         .unwrap();
     let small_draw = TexrectDraw::try_from_viewport_and_texcoords(
         RectViewportPixels {
@@ -918,7 +993,12 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     .unwrap()
     .unwrap();
     let mut clean_surf = gpu
-        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::Zeroed,
+            },
+        )
         .unwrap();
     let _bad_f1 = gpu
         .submit_batch(
@@ -948,6 +1028,728 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
 }
 
 #[cfg(feature = "host-gpu-tests")]
+fn make_test_raw_triangle(
+    opcode: u8,
+    left_major: bool,
+    yh_px: i16,
+    ym_px: i16,
+    yl_px: i16,
+    xh_px: i32,
+    xm_px: i32,
+    xl_px: i32,
+    dxhdy: i32,
+    dxmdy: i32,
+    dxldy: i32,
+    shade_rgba_q16: Option<[i32; 4]>,
+    tex_stw_q16: Option<([i32; 3], [i32; 3], [i32; 3])>, // (base, dx, de)
+    depth_q16: Option<[i32; 4]>,                        // [z, dzdx, dzde, dzdy]
+) -> RawTriangle {
+    let mut words: Vec<u32> = Vec::new();
+    let yh = (yh_px * 4) as u16;
+    let ym = (ym_px * 4) as u16;
+    let yl = (yl_px * 4) as u16;
+    words.push((u32::from(left_major) << 23) | u32::from(yl));
+    words.push((u32::from(ym) << 16) | u32::from(yh));
+    words.push((xl_px << 16) as u32);
+    words.push(dxldy as u32);
+    words.push((xh_px << 16) as u32);
+    words.push(dxhdy as u32);
+    words.push((xm_px << 16) as u32);
+    words.push(dxmdy as u32);
+
+    let push_coeff_block = |words: &mut Vec<u32>, base: [i32; 4], dx: [i32; 4], de: [i32; 4], dy: [i32; 4]| {
+        let pack_hi = |a: i32, b: i32| (((a >> 16) as u16 as u32) << 16) | ((b >> 16) as u16 as u32);
+        let pack_lo = |a: i32, b: i32| ((a as u16 as u32) << 16) | (b as u16 as u32);
+        // base int, dx int, base frac, dx frac
+        words.push(pack_hi(base[0], base[1]));
+        words.push(pack_hi(base[2], base[3]));
+        words.push(pack_hi(dx[0], dx[1]));
+        words.push(pack_hi(dx[2], dx[3]));
+        words.push(pack_lo(base[0], base[1]));
+        words.push(pack_lo(base[2], base[3]));
+        words.push(pack_lo(dx[0], dx[1]));
+        words.push(pack_lo(dx[2], dx[3]));
+        // de int, dy int, de frac, dy frac
+        words.push(pack_hi(de[0], de[1]));
+        words.push(pack_hi(de[2], de[3]));
+        words.push(pack_hi(dy[0], dy[1]));
+        words.push(pack_hi(dy[2], dy[3]));
+        words.push(pack_lo(de[0], de[1]));
+        words.push(pack_lo(de[2], de[3]));
+        words.push(pack_lo(dy[0], dy[1]));
+        words.push(pack_lo(dy[2], dy[3]));
+    };
+
+    if let Some(rgba) = shade_rgba_q16 {
+        push_coeff_block(
+            &mut words,
+            rgba,
+            [0x0002_0000, -0x0001_0000, 0x0001_0000, 0],
+            [0x0001_0000, 0x0002_0000, -0x0001_0000, 0],
+            [0x0001_0000, 0x0002_0000, -0x0001_0000, 0],
+        );
+    }
+    if let Some((base, dx, de)) = tex_stw_q16 {
+        push_coeff_block(
+            &mut words,
+            [base[0], base[1], base[2], 0],
+            [dx[0], dx[1], dx[2], 0],
+            [de[0], de[1], de[2], 0],
+            [de[0], de[1], de[2], 0],
+        );
+    }
+    if let Some([z, dzdx, dzde, dzdy]) = depth_q16 {
+        words.push(z as u32);
+        words.push(dzdx as u32);
+        words.push(dzde as u32);
+        words.push(dzdy as u32);
+    }
+    RawTriangle::decode_u32_words(opcode, &words).expect("test raw triangle decodes")
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_shaded_textured_and_depth_bit_exact() {
+    use super::gpu::GpuRdpRasterBackend;
+
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let (tmem, tile) = make_rgba16_tmem_snapshot(8, 8, 5);
+
+    // Combine: OneCycle SHADE (4) for flat/shaded untextured:
+    //   Color: (SHADE - ZERO) * ONE + ZERO -> A=4, B=15, C=6? Actually (0 - 0)*0 + SHADE => A=15, B=15, C=31, D=4
+    //   Alpha: (0 - 0)*0 + SHADE => A=7, B=7, C=7, D=4
+    let combine_shade = CombineParams::from_wire(
+        (15u32 << 5) | 31u32,
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32,
+    );
+    // Combine: OneCycle TEXEL0 * SHADE:
+    //   Color: (TEXEL0(1) - ZERO(15)) * SHADE(4) + ZERO(7)
+    //   Alpha: (TEXEL0(1) - ZERO(7)) * SHADE(4) + ZERO(7)
+    let combine_tex0_x_shade = CombineParams::from_wire(
+        (1u32 << 5) | 4u32,
+        (15u32 << 24) | (1u32 << 21) | (4u32 << 18) | (7u32 << 12) | (7u32 << 6) | 7u32,
+    );
+
+    for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
+        let key = test_key(32, 24, format);
+        let mut cpu_surf = cpu
+            .create_surface(
+                key,
+                SurfaceSeed::ZeroedFullCoverage {
+                    depth: DepthSeed::MaxDepth,
+                },
+            )
+            .unwrap();
+        let mut gpu_surf = gpu
+            .create_surface(
+                key,
+                SurfaceSeed::ZeroedFullCoverage {
+                    depth: DepthSeed::MaxDepth,
+                },
+            )
+            .unwrap();
+
+        // 1. Background FillRectangle
+        let bg_fill = RdpFillRectOp::try_new(
+            key,
+            fill_other_mode(),
+            FillColor::from_wire(0x0001_0001),
+            crate::FillRectangle::from_wire_fields(0, 0, 31 * 4, 23 * 4),
+            full_scissor(32, 24),
+        )
+        .unwrap()
+        .unwrap();
+
+        // 2. Shaded + Z-buffered (Z_CMP + Z_UPD, Opaque, Pixel Z) far triangle at Z = 0x2000_0000
+        let tri_far = make_test_raw_triangle(
+            0x0d, // shade + zbuffer
+            true,
+            2,
+            12,
+            20,
+            4,
+            24,
+            24,
+            0x0000_4000,
+            0x0000_0000,
+            -0x0000_8000,
+            Some([180 << 16, 40 << 16, 40 << 16, 255 << 16]),
+            None,
+            Some([0x2000_0000, 0x0001_0000, 0x0000_8000, 0x0000_8000]),
+        );
+        // OneCycle, AlphaDither=Disabled(3<<4), Z_CMP(0x10), Z_UPD(0x20), ZMODE_OPA(0), CVG_DST_FULL(2<<8)
+        let z_opa_mode = OtherMode::from_wire(3u32 << 4, 0x0010 | 0x0020 | (2u32 << 8));
+        let op_far = RdpRawTriangleOp::try_new(
+            key,
+            z_opa_mode,
+            tri_far,
+            TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+            TexrectBlendRegisters::default(),
+            None,
+            None,
+            full_scissor(32, 24),
+        )
+        .unwrap()
+        .unwrap();
+
+        // 3. Textured + Shaded + Z-buffered (nearer Z = 0x1000_0000, perspective) overlapping tri_far
+        let tri_near = make_test_raw_triangle(
+            0x0f, // shade + texture + zbuffer
+            true,
+            4,
+            12,
+            18,
+            6,
+            26,
+            26,
+            0x0000_2000,
+            0x0000_0000,
+            -0x0000_6000,
+            Some([220 << 16, 200 << 16, 180 << 16, 255 << 16]),
+            Some((
+                [0, 0, 0x4000_0000],
+                [0x0100_0000, 0, 0],
+                [0, 0x0100_0000, 0],
+            )),
+            Some([0x1000_0000, 0x0000_8000, 0x0000_4000, 0x0000_4000]),
+        );
+        // OneCycle, TEXTURE_PERSP(1<<19), Bilerp(2<<12), AlphaDither=Disabled(3<<4), Z_CMP|Z_UPD|CVG_DST_FULL
+        let z_tex_mode = OtherMode::from_wire(
+            (1u32 << 19) | (2u32 << 12) | (3u32 << 4),
+            0x0010 | 0x0020 | (2u32 << 8),
+        );
+        let tri_tex = RdpTriangleTexture::new(tile, tmem.clone(), z_tex_mode);
+        let op_near = RdpRawTriangleOp::try_new(
+            key,
+            z_tex_mode,
+            tri_near,
+            TexrectShading::new(
+                combine_tex0_x_shade,
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0),
+            ),
+            TexrectBlendRegisters::default(),
+            Some(tri_tex),
+            None,
+            full_scissor(32, 24),
+        )
+        .unwrap()
+        .unwrap();
+
+        // 4. Behind triangle with G_ZS_PRIM (Z=0x7000 -> 0x38000, behind both) — must be Z-rejected where overlapped!
+        let tri_behind = make_test_raw_triangle(
+            0x0c, // shade only (uses G_ZS_PRIM!)
+            true,
+            6,
+            14,
+            22,
+            2,
+            28,
+            28,
+            0x0000_1000,
+            0x0000_0000,
+            -0x0000_2000,
+            Some([40 << 16, 240 << 16, 40 << 16, 255 << 16]),
+            None,
+            None,
+        );
+        // Z_CMP(0x10), Z_UPD(0x20), Z_SRC_PRIM(1<<2), ZMODE_XLU(2<<10), CVG_DST_FULL(2<<8)
+        let z_prim_mode =
+            OtherMode::from_wire(3u32 << 4, 0x0004 | 0x0010 | 0x0020 | (2u32 << 10) | (2u32 << 8));
+        let op_behind = RdpRawTriangleOp::try_new(
+            key,
+            z_prim_mode,
+            tri_behind,
+            TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+            TexrectBlendRegisters::default(),
+            None,
+            Some(PrimDepth::from_wire(0x7000 << 16)),
+            full_scissor(32, 24),
+        )
+        .unwrap()
+        .unwrap();
+
+        let batch = RdpDrawBatch::try_new(
+            key,
+            vec![
+                RdpDrawCommand::FillRect(bg_fill),
+                RdpDrawCommand::RawTriangle(op_far),
+                RdpDrawCommand::RawTriangle(op_near),
+                RdpDrawCommand::RawTriangle(op_behind),
+            ],
+        )
+        .unwrap();
+
+        let waits_before = gpu.sync_wait_total();
+        let cpu_f = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
+        let gpu_f = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
+        assert_eq!(gpu.sync_wait_total(), waits_before);
+
+        let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f).unwrap();
+        let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f).unwrap();
+        assert_eq!(gpu_rb.bytes, cpu_rb.bytes, "RawTriangle bytes diverged for {format:?}");
+        assert_eq!(
+            gpu_rb.coverage.cells(),
+            cpu_rb.coverage.cells(),
+            "RawTriangle coverage diverged for {format:?}"
+        );
+        assert_eq!(gpu_rb.depth, cpu_rb.depth, "RawTriangle depth diverged for {format:?}");
+    }
+
+    // Production `WgpuBackend` lazy GPU-resident session + lazy readback integration test:
+    let (mut backend, _session) = crate::production::WgpuBackend::try_new().unwrap();
+    backend
+        .create_inner(&fn64_render::RenderConfig::ntsc(32, 24))
+        .expect("host GPU create_inner succeeds");
+    // Session is lazily initialized on first submit (no shader compile cost on create_inner).
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), None);
+
+    let key = test_key(32, 24, ColorTargetFormat::Rgba16);
+    let bg_fill = RdpFillRectOp::try_new(
+        key,
+        fill_other_mode(),
+        FillColor::from_wire(0x0001_0001),
+        crate::FillRectangle::from_wire_fields(0, 0, 31 * 4, 23 * 4),
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+    let tri = make_test_raw_triangle(
+        0x0d,
+        true,
+        2,
+        12,
+        20,
+        4,
+        24,
+        24,
+        0x0000_4000,
+        0x0000_0000,
+        -0x0000_8000,
+        Some([180 << 16, 40 << 16, 40 << 16, 255 << 16]),
+        None,
+        Some([0x2000_0000, 0x0001_0000, 0x0000_8000, 0x0000_8000]),
+    );
+    let z_opa_mode = OtherMode::from_wire(3u32 << 4, 0x0010 | 0x0020 | (2u32 << 8));
+    let tri_op = RdpRawTriangleOp::try_new(
+        key,
+        z_opa_mode,
+        tri,
+        TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+        TexrectBlendRegisters::default(),
+        None,
+        None,
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+    let batch1 = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(bg_fill)]).unwrap();
+    let batch2 = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(tri_op)]).unwrap();
+
+    // Back-to-back batches stay GPU-resident with 0 synchronous polls.
+    let _f1 = backend
+        .submit_gpu_rdp_batch(
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+            &batch1,
+        )
+        .unwrap();
+    let f2 = backend
+        .submit_gpu_rdp_batch(
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+            &batch2,
+        )
+        .unwrap();
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(0));
+    assert_eq!(
+        backend.gpu_rdp_host_sync_state(key),
+        Some(super::session::GpuHostSyncState::DirtyOnGpu(f2))
+    );
+    assert!(backend.gpu_rdp_surface_buffer(key).unwrap().is_some());
+
+    // Lazy materialization runs exactly 1 readback, matches CPU oracle bit-for-bit, and marks Clean.
+    let mut cpu_surf = cpu
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+        )
+        .unwrap();
+    let _ = cpu.submit_batch(&mut cpu_surf, &batch1).unwrap();
+    let cpu_f2 = cpu.submit_batch(&mut cpu_surf, &batch2).unwrap();
+    let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f2).unwrap();
+
+    let prod_rb = backend
+        .materialize_gpu_rdp_surface_lazy(key)
+        .unwrap()
+        .expect("dirty GPU surface materializes on demand");
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(1));
+    assert_eq!(
+        backend.gpu_rdp_host_sync_state(key),
+        Some(super::session::GpuHostSyncState::Clean)
+    );
+    // Repeat lazy materialize is a 0-poll no-op.
+    assert!(backend.materialize_gpu_rdp_surface_lazy(key).unwrap().is_none());
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(1));
+    assert_eq!(prod_rb.bytes, cpu_rb.bytes);
+    assert_eq!(prod_rb.coverage.cells(), cpu_rb.coverage.cells());
+    assert_eq!(prod_rb.depth, cpu_rb.depth);
+
+    // Invalidating the surface evicts it cleanly.
+    assert!(backend.invalidate_gpu_rdp_surface(key));
+    assert_eq!(backend.gpu_rdp_host_sync_state(key), None);
+    assert!(backend.gpu_rdp_surface_buffer(key).unwrap().is_none());
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_and_session_errors() {
+    use super::gpu::GpuRdpRasterBackend;
+
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let (tmem, tile) = make_rgba16_tmem_snapshot(8, 8, 9);
+
+    let combine_shade = CombineParams::from_wire(
+        (15u32 << 5) | 31u32,
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32,
+    );
+    let combine_tex0_x_shade = CombineParams::from_wire(
+        (1u32 << 5) | 4u32,
+        (15u32 << 24) | (1u32 << 21) | (4u32 << 18) | (7u32 << 12) | (7u32 << 6) | 7u32,
+    );
+
+    let key = test_key(32, 24, ColorTargetFormat::Rgba16);
+
+    // 1. Boundary guard (m6): supplying RdpTriangleTexture on an untextured RawTriangle fails loudly.
+    let untextured_tri = make_test_raw_triangle(
+        0x0c,
+        true,
+        2,
+        10,
+        18,
+        4,
+        20,
+        20,
+        0x0000_4000,
+        0,
+        -0x0000_4000,
+        Some([200 << 16, 100 << 16, 50 << 16, 255 << 16]),
+        None,
+        None,
+    );
+    let affine_mode = OtherMode::from_wire(3u32 << 4, 2u32 << 8); // TEXTURE_PERSP = 0
+    assert!(matches!(
+        RdpRawTriangleOp::try_new(
+            key,
+            affine_mode,
+            untextured_tri,
+            TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+            TexrectBlendRegisters::default(),
+            Some(RdpTriangleTexture::new(tile, tmem.clone(), affine_mode)),
+            None,
+            full_scissor(32, 24),
+        ),
+        Err(RdpRasterError::UnexpectedTextureOnUntexturedTriangle)
+    ));
+
+    // 2. Affine (G_TP_NONE) textured triangle + TwoCycle + Z_UPD-only + Z_CMP-only + Decal +
+    //    Interpenetrating (non-wrapping) + partial edge coverage with Clamp/Wrap/Save & im_rd ON/OFF.
+    let mut cpu_surf = cpu
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+        )
+        .unwrap();
+    let mut gpu_surf = gpu
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+        )
+        .unwrap();
+
+    // 2a. Affine textured triangle (G_TP_NONE: step s/t by 1 texel = 32 * 65536 = 0x0020_0000 per px)
+    let tri_affine = make_test_raw_triangle(
+        0x0f,
+        true,
+        2,
+        10,
+        18,
+        2,
+        16,
+        16,
+        0x0000_4000,
+        0,
+        -0x0000_4000,
+        Some([255 << 16, 255 << 16, 255 << 16, 255 << 16]),
+        Some(([0, 0, 0], [0x0020_0000, 0, 0], [0, 0x0020_0000, 0])),
+        Some([0x1800_0000, 0x0000_4000, 0x0000_4000, 0x0000_4000]),
+    );
+    // Z_UPD only (no Z_CMP), affine (TEXTURE_PERSP=0), point-sampled
+    let z_upd_only_affine = OtherMode::from_wire(3u32 << 4, 0x0020 | (2u32 << 8));
+    let op_affine = RdpRawTriangleOp::try_new(
+        key,
+        z_upd_only_affine,
+        tri_affine,
+        TexrectShading::new(
+            combine_tex0_x_shade,
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0),
+        ),
+        TexrectBlendRegisters::default(),
+        Some(RdpTriangleTexture::new(tile, tmem.clone(), z_upd_only_affine)),
+        None,
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+
+    // 2b. Z_CMP-only + DepthMode::Decal (3 << 10) + TwoCycle
+    let tri_decal = make_test_raw_triangle(
+        0x0f,
+        true,
+        4,
+        12,
+        20,
+        4,
+        18,
+        18,
+        0x0000_4000,
+        0,
+        -0x0000_4000,
+        Some([180 << 16, 220 << 16, 120 << 16, 255 << 16]),
+        Some(([0, 0, 0], [0x0020_0000, 0, 0], [0, 0x0020_0000, 0])),
+        Some([0x1800_0000, 0x0000_4000, 0x0000_4000, 0x0000_4000]),
+    );
+    let decal_two_cycle = OtherMode::from_wire(
+        (1u32 << 20) | (3u32 << 4),
+        0x0010 | (3u32 << 10) | (2u32 << 8),
+    );
+    let op_decal = RdpRawTriangleOp::try_new(
+        key,
+        decal_two_cycle,
+        tri_decal,
+        TexrectShading::new(
+            combine_two_cycle_tex0_prim_env(),
+            Color4::from_wire(0x80a0_c0ff),
+            PrimColor::from_wire(0, 0xe0c0_a0ff),
+        ),
+        TexrectBlendRegisters::default(),
+        Some(RdpTriangleTexture::new(tile, tmem.clone(), decal_two_cycle)),
+        None,
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+
+    // 2c. DepthMode::Interpenetrating (1 << 10) with image_read OFF (no wrap -> passes cleanly)
+    let tri_inter = make_test_raw_triangle(
+        0x0d,
+        true,
+        6,
+        14,
+        22,
+        10,
+        28,
+        28,
+        0x0000_6000,
+        0,
+        -0x0000_6000,
+        Some([90 << 16, 140 << 16, 240 << 16, 200 << 16]),
+        None,
+        Some([0x1600_0000, 0x0000_2000, 0x0000_2000, 0x0000_2000]),
+    );
+    let inter_mode = OtherMode::from_wire(3u32 << 4, 0x0010 | 0x0020 | (1u32 << 10) | (2u32 << 8));
+    let op_inter = RdpRawTriangleOp::try_new(
+        key,
+        inter_mode,
+        tri_inter,
+        TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+        TexrectBlendRegisters::default(),
+        None,
+        None,
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+
+    // 2d. Sloped-edge partial coverage across Clamp(0), Wrap(1), Save(3) with
+    //     cvg_x_alpha(1<<12), alpha_cvg_sel(1<<13), and image_read ON(1<<6) / OFF(0).
+    let mut cmds = vec![
+        RdpDrawCommand::RawTriangle(op_affine),
+        RdpDrawCommand::RawTriangle(op_decal),
+        RdpDrawCommand::RawTriangle(op_inter),
+    ];
+    for (idx, (cvg_dst_bits, im_rd_bit)) in [
+        (0u32, 0u32),
+        (0u32, 1u32 << 6),
+        (1u32, 1u32 << 6),
+        (3u32, 1u32 << 6),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x_off = (idx as i32) * 4;
+        let sloped = make_test_raw_triangle(
+            0x0c,
+            true,
+            2,
+            10,
+            18,
+            4 + x_off,
+            14 + x_off,
+            14 + x_off,
+            0x0000_5555,
+            0x0000_2222,
+            -0x0000_7777,
+            Some([200 << 16, 120 << 16, 80 << 16, 160 << 16]),
+            None,
+            None,
+        );
+        let low = im_rd_bit | (cvg_dst_bits << 8) | (1u32 << 12) | (1u32 << 13);
+        let op = RdpRawTriangleOp::try_new(
+            key,
+            OtherMode::from_wire(3u32 << 4, low),
+            sloped,
+            TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+            TexrectBlendRegisters::default(),
+            None,
+            None,
+            full_scissor(32, 24),
+        )
+        .unwrap()
+        .unwrap();
+        cmds.push(RdpDrawCommand::RawTriangle(op));
+    }
+
+    let batch = RdpDrawBatch::try_new(key, cmds).unwrap();
+    let cpu_f = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
+    let gpu_f = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
+    let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f).unwrap();
+    let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f).unwrap();
+    assert_eq!(gpu_rb.bytes, cpu_rb.bytes, "affine/depth/coverage bytes diverged");
+    assert_eq!(
+        gpu_rb.coverage.cells(),
+        cpu_rb.coverage.cells(),
+        "affine/depth/coverage cells diverged"
+    );
+    assert_eq!(gpu_rb.depth, cpu_rb.depth, "affine/depth/coverage depth diverged");
+
+    // 3. Loud GPU trap when DepthMode::Interpenetrating + IM_RD=1 wraps coverage (> 8),
+    //    plus `GpuRdpRasterSession` error-state preservation:
+    //    - Failed `submit_batch` does NOT create/corrupt surface sync state.
+    //    - Failed `materialize_lazy` (sticky GPU trap) keeps `DirtyOnGpu`.
+    let (mut backend, _session) = crate::production::WgpuBackend::try_new().unwrap();
+    backend
+        .create_inner(&fn64_render::RenderConfig::ntsc(32, 24))
+        .expect("host GPU create_inner succeeds");
+
+    // Failed submit on a fresh key (TextureFilter::Average is rejected upfront) must not leave a surface.
+    let small_draw = TexrectDraw::try_from_viewport_and_texcoords(
+        RectViewportPixels {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        },
+        [0.0, 0.0],
+        [4.0, 4.0],
+    )
+    .unwrap();
+    let avg_op = RdpTexRectOp::try_new(
+        OtherMode::from_wire((3u32 << 12) | (3u32 << 4), 2 << 8),
+        small_draw,
+        tile,
+        None,
+        tmem.clone(),
+        TextureLutMode::Disabled,
+        TexrectShading::new(
+            combine_tex0_x_prim_one_cycle(),
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0xffff_ffff),
+        ),
+        TexrectBlendRegisters::default(),
+        Some(full_scissor(32, 24)),
+    )
+    .unwrap();
+    let bad_submit_batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(avg_op)]).unwrap();
+    assert!(matches!(
+        backend.submit_gpu_rdp_batch(
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+            &bad_submit_batch,
+        ),
+        Err(RdpRasterError::GpuUnsupported(_))
+    ));
+    assert_eq!(backend.gpu_rdp_host_sync_state(key), None);
+
+    // Interpenetrating + IM_RD=1 on full existing coverage (8) + incoming coverage (8) => wraps -> sticky trap!
+    let tri_inter_wrap = make_test_raw_triangle(
+        0x0d,
+        true,
+        4,
+        10,
+        16,
+        4,
+        20,
+        20,
+        0,
+        0,
+        0,
+        Some([255 << 16, 0, 0, 255 << 16]),
+        None,
+        Some([0x1000_0000, 0, 0, 0]),
+    );
+    let inter_im_rd_mode = OtherMode::from_wire(
+        3u32 << 4,
+        0x0010 | 0x0020 | (1u32 << 6) | (1u32 << 10) | (2u32 << 8),
+    );
+    let op_inter_wrap = RdpRawTriangleOp::try_new(
+        key,
+        inter_im_rd_mode,
+        tri_inter_wrap,
+        TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+        TexrectBlendRegisters::default(),
+        None,
+        None,
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+    let trap_batch =
+        RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op_inter_wrap)]).unwrap();
+    let trap_fence = backend
+        .submit_gpu_rdp_batch(
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+            &trap_batch,
+        )
+        .unwrap();
+    assert!(matches!(
+        backend.materialize_gpu_rdp_surface_lazy(key),
+        Err(RdpRasterError::GpuReadback(_))
+    ));
+    // Failed readback must keep the surface `DirtyOnGpu(trap_fence)` rather than marking `Clean`.
+    assert_eq!(
+        backend.gpu_rdp_host_sync_state(key),
+        Some(super::session::GpuHostSyncState::DirtyOnGpu(trap_fence))
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
 #[test]
 #[ignore = "180-frame before/after Metal benchmark for PM #785 Slice 1"]
 fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
@@ -960,10 +1762,20 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
 
     let key = test_key(320, 240, ColorTargetFormat::Rgba16);
     let mut cpu_surf = cpu
-        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+        )
         .unwrap();
     let mut gpu_surf = gpu
-        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .create_surface(
+            key,
+            SurfaceSeed::ZeroedFullCoverage {
+                depth: DepthSeed::MaxDepth,
+            },
+        )
         .unwrap();
 
     let (tmem, tile) = make_rgba16_tmem_snapshot(16, 16, 7);
@@ -978,6 +1790,53 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
     .unwrap();
 
     let mut commands = vec![RdpDrawCommand::FillRect(bg_fill)];
+    let combine_tex0_x_shade = CombineParams::from_wire(
+        (1u32 << 5) | 4u32,
+        (15u32 << 24) | (1u32 << 21) | (4u32 << 18) | (7u32 << 12) | (7u32 << 6) | 7u32,
+    );
+    let z_tex_mode = OtherMode::from_wire(
+        (1u32 << 19) | (2u32 << 12) | (3u32 << 4),
+        0x0010 | 0x0020 | (2u32 << 8),
+    );
+    let tri_tex = RdpTriangleTexture::new(tile, tmem.clone(), z_tex_mode);
+    // 8 shaded + perspective-textured + Z-buffered triangles (64x64 each)
+    for i in 0..8u32 {
+        let x0 = ((i % 4) * 76 + 10) as i32;
+        let y0 = ((i / 4) * 110 + 10) as i16;
+        let tri = make_test_raw_triangle(
+            0x0f,
+            true,
+            y0,
+            y0 + 32,
+            y0 + 64,
+            x0,
+            x0 + 64,
+            x0 + 64,
+            0x0000_2000,
+            0,
+            -0x0000_4000,
+            Some([220 << 16, 200 << 16, 180 << 16, 255 << 16]),
+            Some(([0, 0, 0x4000_0000], [0x0080_0000, 0, 0], [0, 0x0080_0000, 0])),
+            Some([0x1800_0000 - (i as i32) * 0x0100_0000, 0x0000_4000, 0x0000_2000, 0x0000_2000]),
+        );
+        let op = RdpRawTriangleOp::try_new(
+            key,
+            z_tex_mode,
+            tri,
+            TexrectShading::new(
+                combine_tex0_x_shade,
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0),
+            ),
+            TexrectBlendRegisters::default(),
+            Some(tri_tex.clone()),
+            None,
+            full_scissor(320, 240),
+        )
+        .unwrap()
+        .unwrap();
+        commands.push(RdpDrawCommand::RawTriangle(op));
+    }
     for i in 0..16u32 {
         let x0 = (i % 4) * 76 + 8;
         let y0 = (i / 4) * 56 + 8;
@@ -1050,9 +1909,10 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
     let total_with_drain_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(gpu_rb.bytes, cpu_rb.bytes);
     assert_eq!(gpu_rb.coverage.cells(), cpu_rb.coverage.cells());
+    assert_eq!(gpu_rb.depth, cpu_rb.depth);
 
     eprintln!(
-        "[bench-180-frames 320x240 FillRect+16xTexRect] CPU p50={:.3}ms p95={:.3}ms | GPU-resident submit p50={:.3}ms p95={:.3}ms amortized_with_gpu_drain={:.3}ms/frame submit_sync_waits=0",
+        "[bench-180-frames 320x240 FillRect+8xRawTri(Z+Tex+Shade)+16xTexRect] CPU p50={:.3}ms p95={:.3}ms | GPU-resident submit p50={:.3}ms p95={:.3}ms amortized_with_gpu_drain={:.3}ms/frame submit_sync_waits=0",
         percentile(&mut cpu_ms, 0.50),
         percentile(&mut cpu_ms, 0.95),
         percentile(&mut gpu_submit_ms, 0.50),

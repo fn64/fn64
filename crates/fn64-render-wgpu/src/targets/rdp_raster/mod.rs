@@ -23,14 +23,16 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::combiner::CombineParams;
+use crate::raw_dpc::{triangle_span, RawTriangle};
 use crate::state::{
-    CoverageDestination, CycleType, DepthMode as StateDepthMode, FillColor, OtherMode,
+    CoverageDestination, CycleType, DepthMode as StateDepthMode, FillColor, OtherMode, PrimDepth,
 };
 use crate::targets::fill::{FillExecutionError, FillPixelRectangle};
 use crate::targets::fragment::{
     admitted_cycle_evaluation, require_blendable_mode_with_coverage, TexrectBlendRegisters,
     TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
 };
+use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::TexrectDraw;
 use crate::targets::{ColorCoverageState, ColorTargetKey, RdpScissorRect, TargetError};
 use crate::tmem::TmemGpuProjection;
@@ -38,6 +40,7 @@ use crate::{TextureFilter, TextureLutMode};
 
 pub(crate) mod cpu;
 pub(crate) mod gpu;
+pub(crate) mod session;
 #[cfg(test)]
 mod tests;
 
@@ -179,17 +182,36 @@ impl ReadbackFence {
     }
 }
 
-/// Initial pixel seed when creating a resident color+depth surface.
+/// Initial depth-plane seed for a resident color+depth surface.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum DepthSeed<'a> {
+    /// Zeroed depth plane `(z=0, dz=0)`, matching `raw_triangle.rs`'s default
+    /// when no prior RDP target has written the Z address.
+    Zeroed,
+    /// Cleared far-plane depth `(z=0x3fffc, dz=0)` (standard N64 Z-clear).
+    MaxDepth,
+    /// Explicit per-pixel `(18-bit Z, 4-bit encoded DeltaZ)` cells.
+    #[allow(dead_code)]
+    ExistingCells(&'a [DepthCell]),
+}
+
+/// Initial pixel+coverage+depth seed when creating a resident color+depth surface.
+///
+/// Depth seeding is always explicit (`depth: DepthSeed<'_>`) so callers cannot
+/// silently default to `DepthSeed::Zeroed` (`mem_z = 0`, nearest) and corrupt
+/// subsequent `Z_CMP` draws.
 pub(crate) enum SurfaceSeed<'a> {
     /// Zeroed color with full coverage (`8`) on every pixel, with visible
     /// coverage bits consistent with `Coverage::FULL` (RGBA16 low bit = `1`,
-    /// RGBA32 alpha top 3 bits = `0xe0`).
-    ZeroedFullCoverage,
+    /// RGBA32 alpha top 3 bits = `0xe0`) and an explicit [`DepthSeed`].
+    ZeroedFullCoverage { depth: DepthSeed<'a> },
     /// Explicit guest-endian device bytes + exact per-pixel coverage state
-    /// (every cell in `1..=8`, with visible coverage bits matching `bytes`).
-    ExistingBytes {
+    /// (every cell in `1..=8`, with visible coverage bits matching `bytes`)
+    /// and an explicit [`DepthSeed`].
+    Existing {
         bytes: &'a [u8],
         coverage: &'a ColorCoverageState,
+        depth: DepthSeed<'a>,
     },
 }
 
@@ -201,6 +223,7 @@ pub(crate) struct SurfaceReadback {
     pub(crate) generation: SurfaceGeneration,
     pub(crate) bytes: Vec<u8>,
     pub(crate) coverage: ColorCoverageState,
+    pub(crate) depth: Vec<DepthCell>,
 }
 
 /// Allocator-minted unique identity of an immutable [`TmemSnapshot`].
@@ -295,12 +318,20 @@ pub(crate) enum DepthToggle {
     Enabled,
 }
 
+/// Typed depth source selector (`G_ZS_PIXEL` vs `G_ZS_PRIM`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DepthSource {
+    Pixel,
+    Primitive,
+}
+
 /// Strongly-typed depth configuration projected from [`OtherMode`]'s typed getters.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DepthMode {
     surface_mode: StateDepthMode,
     compare: DepthToggle,
     update: DepthToggle,
+    source: DepthSource,
 }
 
 impl DepthMode {
@@ -315,10 +346,16 @@ impl DepthMode {
         } else {
             DepthToggle::Disabled
         };
+        let source = if other_mode.primitive_depth_source() {
+            DepthSource::Primitive
+        } else {
+            DepthSource::Pixel
+        };
         Self {
             surface_mode: other_mode.depth_mode(),
             compare,
             update,
+            source,
         }
     }
 
@@ -333,6 +370,17 @@ impl DepthMode {
     pub(crate) const fn update(self) -> DepthToggle {
         self.update
     }
+
+    pub(crate) const fn source(self) -> DepthSource {
+        self.source
+    }
+}
+
+/// Typed texture coordinate perspective mode for `RawTriangle`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TexturePerspective {
+    Affine,
+    Perspective,
 }
 
 /// Validated RDP combiner program + constant color registers.
@@ -355,6 +403,27 @@ impl CombinerProgram {
                 .validate_combiner_program(cycles)
                 .map_err(RdpRasterError::TexrectValidation)?;
         }
+        Ok(Self {
+            cycle_type,
+            shading,
+        })
+    }
+
+    pub(crate) fn try_new_for_triangle(
+        other_mode: OtherMode,
+        shading: TexrectShading,
+        shade_available: bool,
+        texel0_available: bool,
+    ) -> Result<Self, RdpRasterError> {
+        let cycle_type = other_mode.cycle_type();
+        let evaluation = admitted_cycle_evaluation(cycle_type)
+            .map_err(RdpRasterError::TexrectValidation)?;
+        let Some(cycles) = evaluation.validated_cycles() else {
+            return Err(RdpRasterError::UnsupportedTriangleCycle(cycle_type));
+        };
+        let _ = shading
+            .validate_combiner_program_for_tiles(cycles, shade_available, texel0_available, false)
+            .map_err(RdpRasterError::TexrectValidation)?;
         Ok(Self {
             cycle_type,
             shading,
@@ -438,7 +507,7 @@ impl RdpFillRectOp {
 }
 
 /// Validated `TextureRectangle` operation carrying its own immutable
-/// [`TmemSnapshot`], [`CombinerProgram`], [`CoverageMode`], and [`DepthMode`].
+/// [`TmemSnapshot`], [`CombinerProgram`], and [`CoverageMode`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RdpTexRectOp {
     draw: TexrectDraw,
@@ -561,16 +630,250 @@ impl RdpTexRectOp {
     }
 }
 
+/// Strongly-typed texture binding for a textured [`RdpRawTriangleOp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RdpTriangleTexture {
+    tile: TexrectTileBinding,
+    tmem: TmemSnapshot,
+    lut_mode: TextureLutMode,
+    filter: TextureFilter,
+    perspective: TexturePerspective,
+}
+
+impl RdpTriangleTexture {
+    pub(crate) fn new(
+        tile: TexrectTileBinding,
+        tmem: TmemSnapshot,
+        other_mode: OtherMode,
+    ) -> Self {
+        let lut_mode = other_mode.texture_lut_mode();
+        let perspective = if other_mode.texture_perspective() {
+            TexturePerspective::Perspective
+        } else {
+            TexturePerspective::Affine
+        };
+        Self {
+            tile,
+            tmem,
+            lut_mode,
+            filter: other_mode.texture_filter(),
+            perspective,
+        }
+    }
+
+    pub(crate) const fn tile(&self) -> TexrectTileBinding {
+        self.tile
+    }
+
+    pub(crate) fn tmem(&self) -> &TmemSnapshot {
+        &self.tmem
+    }
+
+    pub(crate) const fn lut_mode(&self) -> TextureLutMode {
+        self.lut_mode
+    }
+
+    pub(crate) const fn filter(&self) -> TextureFilter {
+        self.filter
+    }
+
+    pub(crate) const fn perspective(&self) -> TexturePerspective {
+        self.perspective
+    }
+}
+
+/// Non-empty clipped screen-pixel bounding box for a [`RdpRawTriangleOp`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrianglePixelBounds {
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+}
+
+impl TrianglePixelBounds {
+    pub(crate) const fn x0(self) -> u32 {
+        self.x0
+    }
+
+    pub(crate) const fn y0(self) -> u32 {
+        self.y0
+    }
+
+    pub(crate) const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub(crate) const fn height(self) -> u32 {
+        self.height
+    }
+}
+
+/// Validated `RawTriangle` operation tied to its target [`ColorTargetKey`],
+/// carrying edge/attribute coefficients, [`CombinerProgram`], [`CoverageMode`],
+/// [`DepthMode`], optional [`RdpTriangleTexture`], and clipped [`TrianglePixelBounds`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RdpRawTriangleOp {
+    target_key: ColorTargetKey,
+    triangle: RawTriangle,
+    bounds: TrianglePixelBounds,
+    other_mode: OtherMode,
+    combiner: CombinerProgram,
+    blend_registers: TexrectBlendRegisters,
+    coverage_mode: CoverageMode,
+    depth_mode: DepthMode,
+    prim_depth: Option<PrimDepth>,
+    texture: Option<RdpTriangleTexture>,
+}
+
+impl RdpRawTriangleOp {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new(
+        key: ColorTargetKey,
+        other_mode: OtherMode,
+        triangle: RawTriangle,
+        shading: TexrectShading,
+        blend_registers: TexrectBlendRegisters,
+        texture: Option<RdpTriangleTexture>,
+        prim_depth: Option<PrimDepth>,
+        scissor: RdpScissorRect,
+    ) -> Result<Option<Self>, RdpRasterError> {
+        // Compute scissored pixel bounds FIRST: empty or fully scissored-away
+        // RDP triangles are valid 0-pixel hardware no-ops (`Ok(None)`), never
+        // `Err`, even if other registers carry unsupported modes.
+        let extent = key.extent();
+        let rows = triangle_span::covered_rows(&triangle, extent.width(), extent.height());
+        let sc_x0 = scissor.first_column();
+        let sc_x1 = scissor.column_limit().min(extent.width());
+        let sc_y0 = scissor.first_row();
+        let sc_y1 = scissor.row_limit().min(extent.height());
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        for row in rows {
+            if row.y < sc_y0 || row.y >= sc_y1 {
+                continue;
+            }
+            let x0 = row.x0.max(sc_x0);
+            let x1 = row.x1.min(sc_x1);
+            if x0 >= x1 {
+                continue;
+            }
+            min_x = min_x.min(x0);
+            max_x = max_x.max(x1);
+            min_y = min_y.min(row.y);
+            max_y = max_y.max(row.y + 1);
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return Ok(None);
+        }
+
+        if texture.is_some() && triangle.texture().is_none() {
+            return Err(RdpRasterError::UnexpectedTextureOnUntexturedTriangle);
+        }
+        let texel0_available = texture.is_some();
+        let combiner = CombinerProgram::try_new_for_triangle(
+            other_mode,
+            shading,
+            triangle.shade().is_some(),
+            texel0_available,
+        )?;
+        let blend_state = blend_registers.mode_state(other_mode);
+        require_blendable_mode_with_coverage(blend_state, true)
+            .map_err(RdpRasterError::TexrectValidation)?;
+        let _stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color)
+            .map_err(RdpRasterError::TexrectValidation)?;
+
+        let depth_mode = DepthMode::from_other_mode(other_mode);
+        let depth_active =
+            depth_mode.compare() == DepthToggle::Enabled || depth_mode.update() == DepthToggle::Enabled;
+        if depth_active {
+            match depth_mode.source() {
+                DepthSource::Pixel => {
+                    if triangle.depth().is_none() {
+                        return Err(RdpRasterError::MissingTriangleDepthSource);
+                    }
+                }
+                DepthSource::Primitive => {
+                    if prim_depth.is_none() {
+                        return Err(RdpRasterError::MissingTriangleDepthSource);
+                    }
+                }
+            }
+        }
+
+        Ok(Some(Self {
+            target_key: key,
+            triangle,
+            bounds: TrianglePixelBounds {
+                x0: min_x,
+                y0: min_y,
+                width: max_x - min_x,
+                height: max_y - min_y,
+            },
+            other_mode,
+            combiner,
+            blend_registers,
+            coverage_mode: CoverageMode::from_other_mode(other_mode),
+            depth_mode,
+            prim_depth,
+            texture,
+        }))
+    }
+
+    pub(crate) const fn target_key(&self) -> ColorTargetKey {
+        self.target_key
+    }
+
+    pub(crate) const fn triangle(&self) -> &RawTriangle {
+        &self.triangle
+    }
+
+    pub(crate) const fn bounds(&self) -> TrianglePixelBounds {
+        self.bounds
+    }
+
+    pub(crate) const fn other_mode(&self) -> OtherMode {
+        self.other_mode
+    }
+
+    pub(crate) const fn combiner(&self) -> CombinerProgram {
+        self.combiner
+    }
+
+    pub(crate) const fn blend_registers(&self) -> TexrectBlendRegisters {
+        self.blend_registers
+    }
+
+    pub(crate) const fn coverage_mode(&self) -> CoverageMode {
+        self.coverage_mode
+    }
+
+    pub(crate) const fn depth_mode(&self) -> DepthMode {
+        self.depth_mode
+    }
+
+    pub(crate) const fn prim_depth(&self) -> Option<PrimDepth> {
+        self.prim_depth
+    }
+
+    pub(crate) fn texture(&self) -> Option<&RdpTriangleTexture> {
+        self.texture.as_ref()
+    }
+}
+
 /// One validated RDP draw command admitted by [`RdpRasterBackend`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RdpDrawCommand {
     FillRect(RdpFillRectOp),
     TexRect(RdpTexRectOp),
+    RawTriangle(RdpRawTriangleOp),
 }
 
 /// Ordered batch of validated RDP draw commands targeting one color+depth
-/// surface. Every `FillRect` command is guaranteed to have been clipped against
-/// `target_key`.
+/// surface. Every `FillRect` and `RawTriangle` command is guaranteed to have
+/// been clipped against `target_key`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RdpDrawBatch {
     target_key: ColorTargetKey,
@@ -583,13 +886,20 @@ impl RdpDrawBatch {
         commands: Vec<RdpDrawCommand>,
     ) -> Result<Self, RdpRasterError> {
         for cmd in &commands {
-            if let RdpDrawCommand::FillRect(op) = cmd {
-                if op.target_key() != target_key {
+            match cmd {
+                RdpDrawCommand::FillRect(op) if op.target_key() != target_key => {
                     return Err(RdpRasterError::TargetKeyMismatch {
                         surface: target_key,
                         batch: op.target_key(),
                     });
                 }
+                RdpDrawCommand::RawTriangle(op) if op.target_key() != target_key => {
+                    return Err(RdpRasterError::TargetKeyMismatch {
+                        surface: target_key,
+                        batch: op.target_key(),
+                    });
+                }
+                _ => {}
             }
         }
         Ok(Self {
@@ -645,6 +955,32 @@ pub(super) fn validate_seed_bytes_and_coverage(
     Ok(())
 }
 
+/// Validates and expands a [`DepthSeed`] into `pixels` `DepthCell`s.
+pub(super) fn materialize_depth_seed(
+    key: ColorTargetKey,
+    depth: DepthSeed<'_>,
+) -> Result<Vec<DepthCell>, RdpRasterError> {
+    let expected_pixels = key.extent().pixels() as usize;
+    match depth {
+        DepthSeed::Zeroed => Ok(vec![(0u32, 0u8); expected_pixels]),
+        DepthSeed::MaxDepth => Ok(vec![(0x3fffcu32, 0u8); expected_pixels]),
+        DepthSeed::ExistingCells(cells) => {
+            if cells.len() != expected_pixels {
+                return Err(RdpRasterError::SeedDepthLengthMismatch {
+                    expected: expected_pixels,
+                    actual: cells.len(),
+                });
+            }
+            for (i, &(z, dz)) in cells.iter().enumerate() {
+                if z > 0x3ffff || dz > 15 {
+                    return Err(RdpRasterError::InvalidSeedDepthCell { pixel: i, z, dz });
+                }
+            }
+            Ok(cells.to_vec())
+        }
+    }
+}
+
 /// Loud error surface for [`RdpRasterBackend`].
 #[derive(Debug, Error)]
 pub(crate) enum RdpRasterError {
@@ -673,6 +1009,10 @@ pub(crate) enum RdpRasterError {
     SeedByteLengthMismatch { expected: usize, actual: usize },
     #[error("surface seed coverage length {actual} does not match target pixel count {expected}")]
     SeedCoverageLengthMismatch { expected: usize, actual: usize },
+    #[error("surface seed depth length {actual} does not match target pixel count {expected}")]
+    SeedDepthLengthMismatch { expected: usize, actual: usize },
+    #[error("surface seed depth cell at pixel {pixel} out of range (z={z:#x}, dz={dz})")]
+    InvalidSeedDepthCell { pixel: usize, z: u32, dz: u8 },
     #[error("surface seed coverage contains unreconciled or out-of-range cell (must be 1..=8)")]
     UnreconciledSeedCoverage,
     #[error("surface seed visible coverage bit at pixel {pixel} disagrees with coverage plane")]
@@ -681,6 +1021,20 @@ pub(crate) enum RdpRasterError {
     UnsafeFillCycleBypass,
     #[error("TextureRectangle with Z_CMP or Z_UPD enabled is not admitted by RdpRasterBackend")]
     UnsupportedDepthOnTexRect,
+    /// Temporary lane gap: `RdpRasterBackend` admits only 1-cycle and 2-cycle
+    /// triangles (Copy/Fill triangles are not yet ported to the compute tile
+    /// backend; `fn64-render-reference` handles Fill-cycle triangles).
+    #[error("RawTriangle is not admitted in cycle type {0:?}")]
+    UnsupportedTriangleCycle(CycleType),
+    /// Temporary lane gap matching `targets/raw_triangle.rs`: `Z_CMP`/`Z_UPD`
+    /// with `DepthSource::Pixel` requires Z-coefficient words on `RawTriangle`,
+    /// and `DepthSource::Primitive` requires `SetPrimDepth`.
+    #[error("RawTriangle with Z_CMP or Z_UPD enabled is missing its required depth source")]
+    MissingTriangleDepthSource,
+    /// Strong-type boundary guard: a caller supplied `Some(RdpTriangleTexture)`
+    /// for a `RawTriangle` whose wire command carries no texture coefficients.
+    #[error("RdpTriangleTexture supplied for a RawTriangle without texture coefficients")]
+    UnexpectedTextureOnUntexturedTriangle,
     #[error("fill validation failed: {0}")]
     FillValidation(#[from] FillExecutionError),
     #[error("texrect validation failed: {0}")]
