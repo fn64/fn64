@@ -2782,7 +2782,7 @@ mod per_symbol_probe_agrees_with_the_chain {
 
             // Fewer than 4 agreeing fields fails closed.
             let mut too_few = gcc_body.clone();
-            too_few[11] = 0; // drop +7 store
+            too_few[12] = 0; // drop +7 store
             too_few[13] = 0; // drop +12 store
             assert_eq!(extract_flash_handle_vram(&too_few, BASE, BASE), None);
 

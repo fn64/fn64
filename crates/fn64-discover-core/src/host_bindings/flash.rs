@@ -304,9 +304,9 @@ fn is_flash_init(words: &[u32]) -> bool {
 /// `type=8` (`+4`), `latency=5` (`+5`), `pageSize=0x0f` (`+6`),
 /// `relDuration=2` (`+7`), `pulse=0x0c` (`+8`), `domain=1` (`+9`), and
 /// `baseAddress=0xa800_0000` (`+12`). Tracks constant address expressions
-/// linearly through the routine body (ignoring branch targets, including the
-/// `jr $ra` delay slot, and clobbering caller-saved registers across
-/// `jal`/`jalr`/`bltzal`/`bgezal` calls). Returns `Some(vram)` only when at
+/// linearly (ignoring branch targets) through the routine body and `jr $ra`
+/// delay slot, clobbering caller-saved registers across
+/// `jal`/`jalr`/`bltzal`/`bgezal` calls. Returns `Some(vram)` only when at
 /// least four distinct handle-field stores agree on one aligned KSEG0 address
 /// whose full 116-byte `OSPiHandle` span fits inside 8 MiB RDRAM
 /// (`0x8000_0000..=0x807f_ff8c`) and any statically known `$v0` return value

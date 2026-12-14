@@ -286,17 +286,6 @@ pub(crate) fn epi_physical_base(shim: &str, base_address: u32) -> u32 {
     base_address & 0x1fff_ffff
 }
 
-/// Decode one public `OSPiHandle` and apply its bus parameters to the same
-/// domain registers exposed through raw PI MMIO. Chapter 27 defines this as
-/// the common authority for managed and raw EPI calls: a handle switch updates
-/// the bus before the operation. The public SRAM example stores
-/// `PHYS_TO_K1(device_start)` in `baseAddress`; the decoder applies the
-/// documented `baseAddress | devAddr` operation in that public address form,
-/// then removes the uncached CPU segment tag at the PI boundary.
-///
-/// # Safety
-/// `rdram` must point at guest storage containing the complete handle named by
-/// `handle_gpr`.
 /// Resolved target for synchronous programmed-IO EPI operations (`osEPiReadIo`
 /// / `osEPiWriteIo`). Shares the exact handle validation and bus-timing
 /// publication of [`resolve_epi_device_address`], while also admitting absent
@@ -308,6 +297,17 @@ pub(crate) enum EpiIoTarget {
     AbsentDom1Addr3(u32),
 }
 
+/// Decode one public `OSPiHandle` and apply its bus parameters to the same
+/// domain registers exposed through raw PI MMIO. Chapter 27 defines this as
+/// the common authority for managed and raw EPI calls: a handle switch updates
+/// the bus before the operation. The public SRAM example stores
+/// `PHYS_TO_K1(device_start)` in `baseAddress`; the decoder applies the
+/// documented `baseAddress | devAddr` operation in that public address form,
+/// then removes the uncached CPU segment tag at the PI boundary.
+///
+/// # Safety
+/// `rdram` must point at guest storage containing the complete handle named by
+/// `handle_gpr`.
 pub(crate) unsafe fn resolve_epi_io_target(
     rdram: *mut u8,
     handle_gpr: u64,
