@@ -303,6 +303,51 @@ fn preflight_command_shape_valid(
     }
 }
 
+/// PIF control byte `0x02` invokes the CIC-NUS-6105 challenge-response
+/// protocol over `pif_ram[0x30..0x3f]` (public N64brew PIF-NUS Command `0x02`
+/// specification; nibble state machine from ISC `ares/n64/pif`).
+const PIF_CONTROL_CIC6105_CHALLENGE: u8 = 0x02;
+
+/// Compute the 15-byte (30-nibble) CIC-NUS-6105 challenge response from the
+/// 15-byte challenge placed at `pif_ram[0x30..0x3f]`.
+///
+/// Provenance: public N64brew PIF-NUS Command `0x02` documentation and ISC
+/// `ares` CIC-NUS-6105 `lut0`/`lut1` nibble state machine.
+fn cic_nus_6105_challenge_response(challenge: &[u8; 15]) -> [u8; 15] {
+    const LUT0: [u8; 16] = [
+        0x4, 0x7, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0xF, 0x8, 0xF, 0x6, 0x3, 0x6, 0x9,
+    ];
+    const LUT1: [u8; 16] = [
+        0x4, 0x1, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0x9, 0x8, 0x5, 0x6, 0x3, 0xC, 0x9,
+    ];
+
+    let mut key: u8 = 0xB;
+    let mut use_lut1 = false;
+    let mut response = [0u8; 15];
+    for (dst, &byte) in response.iter_mut().zip(challenge.iter()) {
+        let mut out_byte = 0u8;
+        for shift in [4u8, 0u8] {
+            let chl = (byte >> shift) & 0xF;
+            let rsp = key.wrapping_add(5u8.wrapping_mul(chl)) & 0xF;
+            let lut = if use_lut1 { &LUT1 } else { &LUT0 };
+            key = lut[usize::from(rsp)];
+            let sgn = (rsp >> 3) & 0x1;
+            let mag = (if sgn == 1 { !rsp } else { rsp }) & 0x7;
+            let mut next_lut1 = if mag % 3 == 1 { sgn == 1 } else { sgn == 0 };
+            if use_lut1 && (rsp == 0x1 || rsp == 0x9) {
+                next_lut1 = true;
+            }
+            if use_lut1 && (rsp == 0xB || rsp == 0xE) {
+                next_lut1 = false;
+            }
+            use_lut1 = next_lut1;
+            out_byte |= rsp << shift;
+        }
+        *dst = out_byte;
+    }
+    response
+}
+
 /// Physical ports whose standard-controller read command (`0x01`) the PIF
 /// block will answer with live input. Mirrors [`execute_pif_commands`] over
 /// the same decoder. A malformed channel returns an empty set so execution
@@ -311,6 +356,9 @@ fn standard_controller_read_ports(
     pif_ram: &[u8; 64],
     port_state: impl Fn(usize) -> fn64_runtime::PortState,
 ) -> fn64_runtime::ControllerPortSet {
+    if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
+        return fn64_runtime::ControllerPortSet::empty();
+    }
     let mut reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
     let mut cursor = 0usize;
@@ -357,6 +405,23 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     observations: &mut PifExecutionObservations,
 ) {
     executor.advance_transfer_paks_to(now);
+    if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
+        assert_eq!(
+            pif_ram[PIF_CONTROLLER_CONTROL],
+            PIF_CONTROL_CIC6105_CHALLENGE,
+            "combined PIF control byte {:#04x} with CIC-NUS-6105 bit 0x02 is not implemented",
+            pif_ram[PIF_CONTROLLER_CONTROL]
+        );
+        let challenge: [u8; 15] = pif_ram[0x30..0x3f]
+            .try_into()
+            .expect("15-byte CIC-6105 challenge slice");
+        let response = cic_nus_6105_challenge_response(&challenge);
+        pif_ram[0x2e] = 0;
+        pif_ram[0x2f] = 0;
+        pif_ram[0x30..0x3f].copy_from_slice(&response);
+        pif_ram[PIF_CONTROLLER_CONTROL] = 0;
+        return;
+    }
     let mut executed_reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
     let mut cursor = 0usize;
