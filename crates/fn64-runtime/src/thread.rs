@@ -55,14 +55,29 @@ pub type Priority = i32;
 /// threads run only when nothing else is runnable.
 pub const OS_PRIORITY_IDLE: Priority = 0;
 
-/// Bootstrap execution priority strictly below `OS_PRIORITY_IDLE` (`-1`).
+/// fn64-internal bootstrap priority (`-1`) strictly below `OS_PRIORITY_IDLE` (`0`).
 ///
-/// Per public libultra Thread Manager semantics (`osInitialize` / `osStartThread`),
-/// `boot()` runs in a bootstrap sentinel context ranked below every created
-/// `OSThread` (including `OS_PRIORITY_IDLE = 0` and common priority-10 idle/init
-/// threads), so `osStartThread` on the first created thread preempts `boot()`
-/// immediately rather than letting a post-`osStartThread` spin loop starve it.
-pub const OS_PRIORITY_BOOT: Priority = -1;
+/// Not a libultra constant: per the public N64 Programming Manual's Thread
+/// Manager section, `boot()` executes outside the thread scheduler until it
+/// calls `osStartThread` on the first created `OSThread`. Because fn64 hosts
+/// `boot()` inside coroutine thread 0, ranking it below `OS_PRIORITY_IDLE`
+/// ensures `osStartThread` immediately preempts `boot()` for every valid
+/// libultra priority (`>= 0`) instead of letting a post-`osStartThread` spin
+/// loop starve the created thread.
+pub const BOOTSTRAP_THREAD_PRIORITY: Priority = -1;
+
+/// Whether `priority` represents an idle-level scheduling turn for a host
+/// retrace drain.
+///
+/// `OS_PRIORITY_IDLE` (`0`) is always an idle turn. Priorities below
+/// `OS_PRIORITY_IDLE` (specifically [`BOOTSTRAP_THREAD_PRIORITY`]) represent
+/// active pre-scheduler initialization until a guest `OSThread` at or above
+/// `OS_PRIORITY_IDLE` has been started; once handoff has occurred, any
+/// resurfacing bootstrap spin quiesces under the same one-turn-per-drain rule
+/// as `OS_PRIORITY_IDLE`.
+pub const fn is_idle_drain_priority(priority: Priority, guest_thread_started: bool) -> bool {
+    priority == OS_PRIORITY_IDLE || (guest_thread_started && priority < OS_PRIORITY_IDLE)
+}
 
 /// The six RCP interrupt-enable bits saved with one live HostKernel thread.
 ///

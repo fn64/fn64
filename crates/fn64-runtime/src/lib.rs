@@ -150,7 +150,8 @@ pub use si::{
     CONT_TYPE_STANDARD,
 };
 pub use thread::{
-    GameThread, Priority, Resume, RunToken, ThreadState, Yield, OS_PRIORITY_BOOT, OS_PRIORITY_IDLE,
+    is_idle_drain_priority, GameThread, Priority, Resume, RunToken, ThreadState, Yield,
+    BOOTSTRAP_THREAD_PRIORITY, OS_PRIORITY_IDLE,
 };
 pub use thread::{SavedRcpInterruptMask, ThreadRcpInterruptMaskEvidenceSnapshot};
 pub use timer::{TimerEvidenceSnapshot, TimerId, TimerWheel, TimerWheelEvidenceSnapshot};

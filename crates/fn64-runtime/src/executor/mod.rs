@@ -2198,6 +2198,20 @@ impl Executor {
         )
     }
 
+    /// Whether any `OSThread` at or above `OS_PRIORITY_IDLE` has been started
+    /// on this executor.
+    ///
+    /// Idle-quiescence drains use this to distinguish active pre-scheduler
+    /// `boot()` work (running alone at [`crate::BOOTSTRAP_THREAD_PRIORITY`])
+    /// from a post-`osStartThread` bootstrap spin resurfacing after every
+    /// higher-priority thread has blocked.
+    pub fn has_started_guest_thread(&self) -> bool {
+        self.threads.values().any(|thread| {
+            thread.priority >= crate::OS_PRIORITY_IDLE
+                && (thread.has_started() || thread.state() != ThreadState::Stopped)
+        })
+    }
+
     /// Run exactly one scheduling step: pick the highest-priority runnable
     /// thread and resume it until it yields or finishes, handling the
     /// yield's semantics (pause_self / blocking send / blocking recv)

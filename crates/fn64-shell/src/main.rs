@@ -579,8 +579,21 @@ mod heartbeat {
             assert_eq!(cadence.take(None), None, "an undue frame never prints");
             assert!(cadence.due(180));
         }
+
+        #[test]
+        fn shell_boot_thread_priority_ranks_below_os_priority_idle() {
+            assert_eq!(
+                crate::SHELL_BOOT_THREAD_PRIORITY,
+                fn64_runtime::BOOTSTRAP_THREAD_PRIORITY
+            );
+            assert!(crate::SHELL_BOOT_THREAD_PRIORITY < fn64_runtime::OS_PRIORITY_IDLE);
+        }
     }
 }
+
+/// Shared bootstrap priority for both the C and typed-Rust boot lanes.
+#[cfg_attr(not(any(fn64_game_linked, test)), allow(dead_code))]
+const SHELL_BOOT_THREAD_PRIORITY: fn64_runtime::Priority = fn64_runtime::BOOTSTRAP_THREAD_PRIORITY;
 
 /// Everything that requires the linked game symbols lives here, gated on the
 /// `fn64_game_linked` cfg `build.rs` sets only when it compiled the
@@ -1686,7 +1699,7 @@ mod game {
                     rdram.len(),
                     crate::c_bridge::c_recomp_entrypoint(),
                     0,
-                    fn64_runtime::OS_PRIORITY_BOOT,
+                    crate::SHELL_BOOT_THREAD_PRIORITY,
                 );
             }
 
@@ -2029,7 +2042,12 @@ mod game {
                 }
 
                 let next_priority = fn64_abi::next_runnable_priority();
-                if field.drain.before_step(next_priority) == DrainDecision::Quiescent {
+                let guest_thread_started = fn64_abi::has_started_guest_thread();
+                if field
+                    .drain
+                    .before_step(next_priority, guest_thread_started)
+                    == DrainDecision::Quiescent
+                {
                     // Work awakened by VI can in turn schedule a sub-field
                     // device completion. Keep the next VI edge wall-paced.
                     if let Some(target) = subfield() {
@@ -2073,7 +2091,7 @@ mod game {
                 };
                 let priority = next_priority.expect("drain authorized a step without work");
                 if stepped || fn64_abi::controller_input_wait().is_none() {
-                    field.drain.record_step(priority);
+                    field.drain.record_step(priority, guest_thread_started);
                 }
                 if self.after_advance()? == AdvanceDisposition::Stalled {
                     self.in_flight_field = Some(field);
@@ -4383,7 +4401,7 @@ mod game {
                 recompiled::lookup,
                 boot_context,
                 0,
-                fn64_runtime::OS_PRIORITY_BOOT,
+                crate::SHELL_BOOT_THREAD_PRIORITY,
             );
         }
         #[cfg(fn64_cold_host_lookup)]

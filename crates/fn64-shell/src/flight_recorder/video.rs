@@ -1584,7 +1584,8 @@ pub fn drive_offline_flight_replay(
         let mut ran_non_idle_step = false;
         loop {
             let next_priority = fn64_abi::next_runnable_priority();
-            if drain.before_step(next_priority) == DrainDecision::Quiescent {
+            let guest_thread_started = fn64_abi::has_started_guest_thread();
+            if drain.before_step(next_priority, guest_thread_started) == DrainDecision::Quiescent {
                 break;
             }
             if drain.steps() >= config.stop_policy.max_steps_per_drain {
@@ -1597,8 +1598,8 @@ pub fn drive_offline_flight_replay(
                 break;
             }
             if let Some(priority) = next_priority {
-                drain.record_step(priority);
-                if priority != fn64_runtime::OS_PRIORITY_IDLE {
+                drain.record_step(priority, guest_thread_started);
+                if !fn64_runtime::is_idle_drain_priority(priority, guest_thread_started) {
                     ran_non_idle_step = true;
                 }
             }
@@ -2537,14 +2538,15 @@ mod tests {
                 let mut drain = RetraceDrain::new(fn64_abi::vi_swap_count());
                 loop {
                     let prio = fn64_abi::next_runnable_priority();
-                    if drain.before_step(prio) == DrainDecision::Quiescent {
+                    let started = fn64_abi::has_started_guest_thread();
+                    if drain.before_step(prio, started) == DrainDecision::Quiescent {
                         break;
                     }
                     if !run_one_step() {
                         break;
                     }
                     if let Some(p) = prio {
-                        drain.record_step(p);
+                        drain.record_step(p, started);
                     }
                 }
                 let done = AV_SYNTH_DONE.get();
@@ -2567,15 +2569,17 @@ mod tests {
                             );
                         }
                         let mut final_drain = RetraceDrain::new(fn64_abi::vi_swap_count());
-                        while final_drain.before_step(fn64_abi::next_runnable_priority())
-                            == DrainDecision::Step
-                        {
+                        loop {
                             let prio = fn64_abi::next_runnable_priority();
+                            let started = fn64_abi::has_started_guest_thread();
+                            if final_drain.before_step(prio, started) != DrainDecision::Step {
+                                break;
+                            }
                             if !run_one_step() {
                                 break;
                             }
                             if let Some(p) = prio {
-                                final_drain.record_step(p);
+                                final_drain.record_step(p, started);
                             }
                         }
                         break;

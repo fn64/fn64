@@ -678,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_thread_at_os_priority_boot_is_preempted_by_os_start_thread() {
+    fn boot_thread_at_bootstrap_priority_is_preempted_by_os_start_thread() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static SPAWNED_RAN_BEFORE_BOOT_RESUMED: AtomicBool = AtomicBool::new(false);
         static SPAWNED_RAN: AtomicBool = AtomicBool::new(false);
@@ -691,9 +691,15 @@ mod tests {
         let idx = unsafe { register_section(0, 0x8024_0000, 0x10, &[(0x0, 4, func_ptr)]) };
         set_section_loaded(idx);
 
-        for (case_idx, child_pri) in [
-            (0u32, fn64_runtime::OS_PRIORITY_IDLE),
-            (1u32, 10),
+        // Both `OS_PRIORITY_IDLE` (0) and a mid-priority child (5) strictly
+        // outrank `BOOTSTRAP_THREAD_PRIORITY` (-1) and must preempt `boot()`.
+        // The control case (`boot_pri = 10`, `child_pri = 5`) verifies that
+        // the legacy priority-10 boot thread would NOT have been preempted by
+        // `child_pri = 5`.
+        for (case_idx, boot_pri, child_pri, expect_preempt) in [
+            (0u32, fn64_runtime::BOOTSTRAP_THREAD_PRIORITY, fn64_runtime::OS_PRIORITY_IDLE, true),
+            (1u32, fn64_runtime::BOOTSTRAP_THREAD_PRIORITY, 5, true),
+            (2u32, 10, 5, false),
         ] {
             SPAWNED_RAN.store(false, Ordering::SeqCst);
             SPAWNED_RAN_BEFORE_BOOT_RESUMED.store(false, Ordering::SeqCst);
@@ -701,7 +707,7 @@ mod tests {
             let child_id = boot_id + 1;
             let handle_vram = 0x8007_0000u64 + u64::from(case_idx) * 0x200;
 
-            spawn_test_thread(boot_id, fn64_runtime::OS_PRIORITY_BOOT, move || {
+            spawn_test_thread(boot_id, boot_pri, move || {
                 let mut rdram = vec![0u8; 128];
                 let mut create_ctx = ctx_zeroed();
                 create_ctx.r4 = handle_vram;
@@ -720,16 +726,18 @@ mod tests {
                 unsafe {
                     osStartThread_recomp(rdram.as_mut_ptr(), &mut start_ctx as *mut _);
                 }
-                // `osStartThread_recomp` yields at `PauseSelf`; because `child_pri`
-                // strictly outranks `OS_PRIORITY_BOOT` (-1), the child must execute
-                // BEFORE `boot()` ever resumes its post-`osStartThread` tail.
                 SPAWNED_RAN_BEFORE_BOOT_RESUMED.store(SPAWNED_RAN.load(Ordering::SeqCst), Ordering::SeqCst);
             });
 
             run_to_idle();
-            assert!(
+            assert_eq!(
                 SPAWNED_RAN_BEFORE_BOOT_RESUMED.load(Ordering::SeqCst),
-                "child priority {child_pri} must preempt OS_PRIORITY_BOOT before boot() resumes"
+                expect_preempt,
+                "boot_pri={boot_pri}, child_pri={child_pri}: expected preempt={expect_preempt}"
+            );
+            assert!(
+                SPAWNED_RAN.load(Ordering::SeqCst),
+                "spawned thread must still run to completion"
             );
         }
 

@@ -47,6 +47,37 @@ fn peek_next_priority_distinguishes_work_from_the_idle_thread() {
 }
 
 #[test]
+fn has_started_guest_thread_tracks_bootstrap_handoff() {
+    let mut exec = Executor::new();
+    exec.create_thread(0, crate::BOOTSTRAP_THREAD_PRIORITY, |yielder, _| {
+        yielder.suspend(Yield::PauseSelf);
+    });
+    exec.start_thread(0);
+    assert!(
+        !exec.has_started_guest_thread(),
+        "bootstrap thread alone must not count as a started guest OSThread"
+    );
+    assert!(!crate::is_idle_drain_priority(
+        crate::BOOTSTRAP_THREAD_PRIORITY,
+        exec.has_started_guest_thread(),
+    ));
+
+    // Creating a stopped thread does not count as handoff until osStartThread.
+    exec.create_thread(1, crate::OS_PRIORITY_IDLE, |_yielder, _resume| {});
+    assert!(!exec.has_started_guest_thread());
+
+    exec.start_thread(1);
+    assert!(
+        exec.has_started_guest_thread(),
+        "starting a thread at >= OS_PRIORITY_IDLE marks bootstrap handoff"
+    );
+    assert!(crate::is_idle_drain_priority(
+        crate::BOOTSTRAP_THREAD_PRIORITY,
+        exec.has_started_guest_thread(),
+    ));
+}
+
+#[test]
 fn run_one_step_records_its_exact_resume_and_yield_boundary() {
     let mut exec = Executor::new();
     exec.arm_yield_census_for_test();

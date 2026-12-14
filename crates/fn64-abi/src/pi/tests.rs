@@ -2137,7 +2137,10 @@ fn absent_n64dd_asic_dom2_addr1_returns_nonzero_open_bus_by_default_and_when_ena
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let prev = crate::diag_env::diag_env("FN64_ABSENT_N64DD");
     let result = std::panic::catch_unwind(|| {
-        for setting in [None, Some("1")] {
+        with_host(|host| host.leo_disk = None);
+        load_rom(vec![0u8; 0x1000]);
+        assert_eq!(crate::absent_n64dd_access_count(), 0);
+        for (idx, setting) in [None, Some("1")].into_iter().enumerate() {
             match setting {
                 Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),
                 None => std::env::remove_var("FN64_ABSENT_N64DD"),
@@ -2148,6 +2151,7 @@ fn absent_n64dd_asic_dom2_addr1_returns_nonzero_open_bus_by_default_and_when_ena
             assert!(write_raw_mmio_word(0xffff_ffff_a500_0508, 0));
             // Existing PI_DOM1_ADDR1 contract remains 0.
             assert_eq!(read_raw_mmio_word(0xffff_ffff_a600_0000), Some(0));
+            assert_eq!(crate::absent_n64dd_access_count(), (idx as u64 + 1) * 3);
         }
     });
     match prev {
@@ -2156,5 +2160,70 @@ fn absent_n64dd_asic_dom2_addr1_returns_nonzero_open_bus_by_default_and_when_ena
     }
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+fn absent_n64dd_default_does_not_mask_configured_leo_disk() {
+    let _guard = ABSENT_N64DD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = crate::diag_env::diag_env("FN64_ABSENT_N64DD");
+    std::env::remove_var("FN64_ABSENT_N64DD");
+    let prev_leo = with_host(|host| host.leo_disk);
+    configure_leo_disk(LeoDiskConfig {
+        handle_vram: 0x8000_0700,
+        latency: 0x12,
+        page_size: 0x0d,
+        release: 0x02,
+        pulse_width: 0x34,
+    });
+    let read_res = std::panic::catch_unwind(|| read_raw_mmio_word(0xffff_ffff_a500_0508));
+    let write_handled = write_raw_mmio_word(0xffff_ffff_a500_0508, 0);
+    with_host(|host| host.leo_disk = prev_leo);
+    match prev {
+        Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),
+        None => std::env::remove_var("FN64_ABSENT_N64DD"),
+    }
+    let payload = read_res
+        .expect_err("configured 64DD must trap on unset FN64_ABSENT_N64DD instead of reading absent");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains("PI domain-2 address 1"),
+        "unexpected panic message: {message}"
+    );
+    assert!(
+        !write_handled,
+        "configured 64DD must not silently discard PI_DOM2_ADDR1 writes"
+    );
+}
+
+#[test]
+fn absent_n64dd_rejects_invalid_env_values() {
+    let _guard = ABSENT_N64DD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = crate::diag_env::diag_env("FN64_ABSENT_N64DD");
+    for bad in ["false", "off", ""] {
+        std::env::set_var("FN64_ABSENT_N64DD", bad);
+        let res = std::panic::catch_unwind(|| read_raw_mmio_word(0xffff_ffff_a500_0508));
+        let payload = res.expect_err("invalid FN64_ABSENT_N64DD value must trap loudly");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            message.contains("FN64_ABSENT_N64DD must be \"0\" or \"1\""),
+            "unexpected panic message for {bad:?}: {message}"
+        );
+    }
+    match prev {
+        Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),
+        None => std::env::remove_var("FN64_ABSENT_N64DD"),
     }
 }

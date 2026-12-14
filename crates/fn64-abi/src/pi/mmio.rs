@@ -170,6 +170,7 @@ fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
         host.controller_operations.clear();
         host.rsp_rdp_observations.clear();
         host.rsp_rdp_observation_count = 0;
+        host.absent_n64dd_accesses = 0;
         host.rsp_rdp_observation_retention = crate::RspRdpObservationRetention::CompleteEvidence;
         host.rsp_boot_images.clear();
         host.loaded_rsp_task = None;

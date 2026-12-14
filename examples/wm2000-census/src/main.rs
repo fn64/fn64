@@ -324,7 +324,7 @@ fn main() {
             fn64_boot_harness::rdram_len(),
             fn64_boot_harness::c_recomp_entrypoint(),
             0,
-            10,
+            fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
         );
     }
 

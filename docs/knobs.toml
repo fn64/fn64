@@ -39,7 +39,7 @@ note = "Test/harness-only abort-mode instrumentation for ABI run(); toggled by t
 
 [FN64_ABSENT_N64DD]
 class = "diagnostic"
-note = "Cartridge-only absent-64DD open-bus model (enabled by default; set to 0 to force loud absent-domain traps)."
+note = "Cartridge-only absent-64DD open-bus model (enabled by default when no 64DD handle is configured; set to 0 to force loud absent-domain traps, 1 to force absent; other values trap)."
 
 [FN64_ACTIVATION_CENSUS]
 class = "diagnostic"
