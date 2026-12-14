@@ -96,6 +96,16 @@ mod tests {
             .expect_err("changed vector word must fail closed");
         let image_miss = verify_precompiled_image(bank, start, 16, expected, &mem)
             .expect_err("the full-image gate must see the same changed bytes");
-        assert_eq!(word_miss, image_miss);
+        // The word seam holds both images and reports the diverging word; the
+        // digest-only image gate cannot, so everything else must agree.
+        assert_eq!(word_miss.first_diff_offset, Some(8));
+        assert_eq!(image_miss.first_diff_offset, None);
+        assert_eq!(
+            AotMiss {
+                first_diff_offset: None,
+                ..word_miss
+            },
+            image_miss
+        );
     }
 }

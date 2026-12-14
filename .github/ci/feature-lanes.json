@@ -280,16 +280,6 @@
           "tracked": [
             {
               "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 290,
-              "tests": [
-                "precompiled_admission::tests::word_admission_matches_full_image_miss_evidence"
-              ]
-            },
-            {
-              "os": [
                 "ubuntu-latest"
               ],
               "issue": 302,
@@ -312,16 +302,6 @@
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
           ],
           "tracked": [
-            {
-              "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 290,
-              "tests": [
-                "precompiled_admission::tests::word_admission_matches_full_image_miss_evidence"
-              ]
-            },
             {
               "os": [
                 "ubuntu-latest"
