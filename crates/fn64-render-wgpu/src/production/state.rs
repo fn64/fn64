@@ -291,12 +291,23 @@ pub struct WgpuBackend {
     /// never populates it. Always `Some` together with
     /// `triangle_target_extent`, never one without the other.
     pub(super) triangle_pipeline: Option<Box<TrianglePipelineRenderer>>,
+    /// Exact-digest Graphics HLE admission catalog (`Fast3D`/`F3DEX`/`F3DEX2`/`S2DEX`).
+    pub(super) hle_catalog: crate::hle::GraphicsHleCatalog,
+    /// Most recent `process_task` HLE disposition (`Executed` or `FallbackToLle`).
+    pub(super) last_hle_outcome: Option<crate::hle::GraphicsHleOutcome>,
+    /// DP FullSync status observed by the most recent HLE-executed `process_task`.
+    pub(super) last_dp_full_sync: fn64_render::DpFullSyncStatus,
     /// Lazily initialized GPU-resident RDP compute tile rasterizer session,
     /// sharing `triangle_pipeline`'s `wgpu::Device`/`wgpu::Queue` once first
     /// invoked. Live `execute_raw_dpc` draw routing uses this session by
     /// default whenever a GPU adapter is present, with shared `SetZImage`
     /// (`ZBufferKey`) residency and lazy fence-guarded RDRAM readbacks.
     pub(super) rdp_raster_session: Option<crate::targets::rdp_raster::session::GpuRdpRasterSession>,
+    /// Isolated GPU RDP rasterizer session reserved for speculative HLE
+    /// execution in [`RenderBackend::process_task`], keeping live raw-DPC
+    /// residency in `rdp_raster_session` completely untouched until an HLE
+    /// task commits atomically.
+    pub(super) hle_raster_session: Option<crate::targets::rdp_raster::session::GpuRdpRasterSession>,
     /// The render-target extent for triangle draws, sized from `create`'s
     /// own `RenderConfig`. Always `Some` together with `triangle_pipeline`,
     /// never one without the other; replaced atomically with it on every
@@ -971,7 +982,11 @@ impl WgpuBackend {
                 raw_dpc_carry_in_before_last_plan: None,
                 pending_raw_dpc_task_batch: None,
                 triangle_pipeline: None,
+                hle_catalog: crate::hle::GraphicsHleCatalog::new(),
+                last_hle_outcome: None,
+                last_dp_full_sync: fn64_render::DpFullSyncStatus::Unidentified,
                 rdp_raster_session: None,
+                hle_raster_session: None,
                 triangle_target_extent: None,
                 triangle_draw_output: None,
                 #[cfg(feature = "host-gpu-tests")]
@@ -995,6 +1010,32 @@ impl WgpuBackend {
             },
             session,
         ))
+    }
+
+    /// Admits one exact 4 KiB IMEM SHA-256 digest for Graphics HLE execution
+    /// behind `GraphicsTaskExecutionPolicy::HleOptimized`.
+    pub fn admit_hle_ucode(
+        &mut self,
+        digest: crate::hle::UcodeDigest,
+        ucode: crate::hle::KnownGraphicsUcode,
+    ) {
+        self.hle_catalog.admit_digest(digest, ucode);
+    }
+
+    /// Computes and admits the exact SHA-256 digest of a complete 4 KiB IMEM
+    /// bank for Graphics HLE execution behind
+    /// `GraphicsTaskExecutionPolicy::HleOptimized`.
+    pub fn admit_hle_imem_text(
+        &mut self,
+        imem: &[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
+        ucode: crate::hle::KnownGraphicsUcode,
+    ) -> crate::hle::UcodeDigest {
+        self.hle_catalog.admit_imem_text(imem, ucode)
+    }
+
+    /// Most recent `process_task` Graphics HLE disposition, if any.
+    pub fn last_hle_outcome(&self) -> Option<&crate::hle::GraphicsHleOutcome> {
+        self.last_hle_outcome.as_ref()
     }
 
     /// The most recently presented VI field, or `None` before the first
@@ -1254,6 +1295,7 @@ impl WgpuBackend {
                 // Reset any prior session tied to an older `wgpu::Device`; the
                 // new session is created lazily on first `submit_gpu_rdp_batch`.
                 self.rdp_raster_session = None;
+                self.hle_raster_session = None;
                 self.triangle_target_extent = Some(TriangleTargetExtent {
                     width: cfg.width,
                     height: cfg.height,
@@ -1291,6 +1333,189 @@ impl WgpuBackend {
             .rdp_raster_session
             .as_mut()
             .expect("session initialized immediately above"))
+    }
+
+    /// Ensures the isolated HLE [`crate::targets::rdp_raster::session::GpuRdpRasterSession`]
+    /// exists on this backend, sharing `triangle_pipeline`'s device/queue while
+    /// keeping live raw-DPC residency untouched during speculative HLE runs.
+    fn ensure_hle_raster_session(
+        &mut self,
+    ) -> Result<
+        &mut crate::targets::rdp_raster::session::GpuRdpRasterSession,
+        crate::targets::rdp_raster::RdpRasterError,
+    > {
+        if self.hle_raster_session.is_none() {
+            let renderer = self.triangle_pipeline.as_ref().ok_or_else(|| {
+                crate::targets::rdp_raster::RdpRasterError::GpuUnsupported(
+                    "GPU HLE raster session requires WgpuBackend::create()".into(),
+                )
+            })?;
+            self.hle_raster_session = Some(
+                crate::targets::rdp_raster::session::GpuRdpRasterSession::new(
+                    renderer.device().clone(),
+                    renderer.queue().clone(),
+                ),
+            );
+        }
+        Ok(self
+            .hle_raster_session
+            .as_mut()
+            .expect("session initialized immediately above"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_task_with_injected_run_failure(
+        &mut self,
+        rdram: &mut [u8],
+        rsp_memory: &mut fn64_runtime::RspMemory,
+        task: &fn64_render::OsTask,
+        fail_on_run_index: Option<usize>,
+    ) -> Result<fn64_render::FrameStatus, RenderError> {
+        self.process_task_inner(
+            rdram,
+            rsp_memory,
+            task,
+            fail_on_run_index,
+            crate::hle::execute::MAX_HLE_STAGED_BYTES,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_task_with_staging_budget(
+        &mut self,
+        rdram: &mut [u8],
+        rsp_memory: &mut fn64_runtime::RspMemory,
+        task: &fn64_render::OsTask,
+        max_staged_bytes: usize,
+    ) -> Result<fn64_render::FrameStatus, RenderError> {
+        self.process_task_inner(rdram, rsp_memory, task, None, max_staged_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn color_targets_ref(&self) -> Option<&ColorTargetRegistry> {
+        self.color_targets.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn color_targets_mut(&mut self) -> Option<&mut ColorTargetRegistry> {
+        self.color_targets.as_mut()
+    }
+
+    fn process_task_inner(
+        &mut self,
+        rdram: &mut [u8],
+        rsp_memory: &mut fn64_runtime::RspMemory,
+        task: &fn64_render::OsTask,
+        fail_on_run_index: Option<usize>,
+        max_staged_bytes: usize,
+    ) -> Result<fn64_render::FrameStatus, RenderError> {
+        self.last_dp_full_sync = fn64_render::DpFullSyncStatus::NotReached;
+        self.last_hle_outcome = None;
+        if task.task_type != fn64_render::M_GFXTASK {
+            return Err(RenderError::Backend {
+                backend: "render-wgpu",
+                reason: format!(
+                    "graphics task dispatch received task type {}; only M_GFXTASK ({}) reaches \
+                     this seam",
+                    task.task_type,
+                    fn64_render::M_GFXTASK
+                ),
+            });
+        }
+        let imem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem);
+        let (digest, maybe_ucode) = self.hle_catalog.identify_imem(imem);
+        let Some(ucode) = maybe_ucode else {
+            self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
+                digest,
+                reason: crate::hle::HleFallbackReason::UnadmittedDigest,
+            });
+            return Ok(fn64_render::FrameStatus::NeedsLle {
+                ucode_sha256: digest.as_bytes(),
+            });
+        };
+        let Some(configured_extent) = self.configured_target_extent else {
+            self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
+                digest,
+                reason: crate::hle::HleFallbackReason::UnconfiguredTargetExtent,
+            });
+            return Ok(fn64_render::FrameStatus::NeedsLle {
+                ucode_sha256: digest.as_bytes(),
+            });
+        };
+        let lowered = match crate::hle::lower_display_list_with_carry_in(
+            ucode,
+            rdram,
+            task,
+            self.rdp_state.other_mode(),
+        ) {
+            Ok(lowered) => lowered,
+            Err(reason) => {
+                self.last_hle_outcome =
+                    Some(crate::hle::GraphicsHleOutcome::FallbackToLle { digest, reason });
+                return Ok(fn64_render::FrameStatus::NeedsLle {
+                    ucode_sha256: digest.as_bytes(),
+                });
+            }
+        };
+        if self.triangle_pipeline.is_some() {
+            self.ensure_hle_raster_session()
+                .expect("triangle_pipeline.is_some() guarantees GPU HLE session creation");
+        }
+        let hidden_coverage = self
+            .color_targets
+            .as_ref()
+            .map(|registry| registry.hidden_coverage_ref());
+        match crate::hle::execute::execute_lowered_display_list_inner(
+            &lowered,
+            rdram,
+            &self.rdp_state,
+            hidden_coverage,
+            configured_extent,
+            self.hle_raster_session.as_mut(),
+            fail_on_run_index,
+            max_staged_bytes,
+        ) {
+            Ok(committed) => {
+                // Atomic commit phase (infallible): write staged target bytes
+                // to RDRAM, publish updated durable RDP registers, update
+                // hidden coverage, and evict any overlapping resident
+                // color/depth state so subsequent raw-DPC packets observe
+                // authoritative RDRAM + coverage + registers.
+                let mut rdram_mut = fn64_runtime::RdramViewMut::from_storage(rdram);
+                for write in &committed.staged_writes {
+                    rdram_mut.write_logical_bytes(
+                        fn64_runtime::RdramAddr::from_offset(write.key.address().get()),
+                        &write.bytes,
+                    );
+                }
+                self.rdp_state = committed.rdp_state;
+                for write in &committed.staged_writes {
+                    let range = write.key.range();
+                    self.rdp_state.evict_resident_targets_overlapping(range);
+                    if let Some(registry) = self.color_targets.as_mut() {
+                        registry.commit_hle_target_write(range, &write.hidden_publication);
+                    }
+                    if let Some(session) = self.rdp_raster_session.as_mut() {
+                        session.invalidate_overlapping_range(range);
+                    }
+                }
+                let dp_full_sync = lowered.dp_full_sync();
+                self.last_dp_full_sync = dp_full_sync;
+                self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::Executed {
+                    ucode,
+                    rdp_words_emitted: lowered.rdp_words().len(),
+                    dp_full_sync,
+                });
+                Ok(fn64_render::FrameStatus::Complete)
+            }
+            Err(reason) => {
+                self.last_hle_outcome =
+                    Some(crate::hle::GraphicsHleOutcome::FallbackToLle { digest, reason });
+                Ok(fn64_render::FrameStatus::NeedsLle {
+                    ucode_sha256: digest.as_bytes(),
+                })
+            }
+        }
     }
 
     /// Production seam: submits an eligible
@@ -2108,55 +2333,35 @@ impl RenderBackend for WgpuBackend {
         Some(fn64_render::NonRdpWrite16Disposition::NoRustHiddenSidecar)
     }
 
-    /// This backend has no HLE display-list front end: it holds no geometry
-    /// microcode catalog, no segment/matrix/vertex state, and no GBI command
-    /// decoder. Its whole graphics surface is the raw-DPC seam
-    /// (`process_rdp_commands` / `plan_raw_dpc` / `execute_raw_dpc` /
-    /// `publish_raw_dpc`), which consumes RDP command words, not `Gfx` words.
+    /// Exact-digest Graphics HLE (`Fast3D`/`F3DEX`/`F3DEX2`/`S2DEX`/`S2DEX2`)
+    /// behind `GraphicsTaskExecutionPolicy::HleOptimized`, with atomic
+    /// transactional fallback to [`FrameStatus::NeedsLle`] (cached-IMEM LLE)
+    /// for any unadmitted 4 KiB IMEM digest or unsupported GBI/RDP command.
     ///
-    /// So the only truthful answer to "execute this graphics task" is the
-    /// trait's existing one for a microcode this backend cannot high-level
-    /// emulate: [`FrameStatus::NeedsLle`], carrying the live IMEM digest.
-    /// `fn64-abi`'s `osSpTaskStartGo_recomp` then runs the task's microcode
-    /// on the RSP interpreter (`dispatch_lle_task`), and the RDP commands
-    /// that microcode writes into DMEM arrive back here through the XBUS
-    /// raw-DPC path this backend does implement. That is the same disposition
-    /// `ReferenceBackend` reaches for this title -- measured on WM2000
-    /// (NWXE), whose every graphics task carries a well-formed F3DEX2 display
-    /// list under IMEM digest
-    /// `c50d2949c23baae24e706e8e1a5abf2dd315d00aff4cfdd567a03fe81807d1be`,
-    /// which is in no catalog, so `ReferenceBackend::process_task` returns
-    /// `NeedsLle` for all of them. It is a *disposition*, not a silent no-op:
-    /// the task is executed, by the RSP, and `fn64-abi` records a
-    /// `render.hle-ucode.needs-lle` unsupported event naming the digest.
-    ///
-    /// The digest is read from live IMEM, the same authority
-    /// `GeometryUcodeCatalog::require_text` and `ReferenceBackend` use, so
-    /// the reported microcode identity cannot disagree with theirs. A task
-    /// that is not `M_GFXTASK` is still a routing bug rather than a
-    /// microcode this backend declines, and stays a loud named error.
+    /// On `Complete`, guest RDRAM, durable `RdpState`, RGBA16 hidden coverage,
+    /// and overlapping live color/depth residency invalidations commit
+    /// atomically. On `NeedsLle` (for example, an unadmitted IMEM digest such
+    /// as `c50d2949c23baae24e706e8e1a5abf2dd315d00aff4cfdd567a03fe81807d1be`),
+    /// guest RDRAM, durable `RdpState`, `ColorTargetRegistry`, and live
+    /// `rdp_raster_session` residency are left untouched.
     fn process_task(
         &mut self,
-        _rdram: &mut [u8],
+        rdram: &mut [u8],
         rsp_memory: &mut fn64_runtime::RspMemory,
         task: &fn64_render::OsTask,
         _output_addr: u32,
     ) -> Result<fn64_render::FrameStatus, RenderError> {
-        if task.task_type != fn64_render::M_GFXTASK {
-            return Err(RenderError::Backend {
-                backend: "render-wgpu",
-                reason: format!(
-                    "graphics task dispatch received task type {}; only M_GFXTASK ({}) reaches \
-                     this seam",
-                    task.task_type,
-                    fn64_render::M_GFXTASK
-                ),
-            });
-        }
-        let ucode_sha256 =
-            fn64_render::UcodeDigest::from_text(rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem))
-                .as_bytes();
-        Ok(fn64_render::FrameStatus::NeedsLle { ucode_sha256 })
+        self.process_task_inner(
+            rdram,
+            rsp_memory,
+            task,
+            None,
+            crate::hle::execute::MAX_HLE_STAGED_BYTES,
+        )
+    }
+
+    fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
+        self.last_dp_full_sync
     }
 
     fn enable_presented_post_vi_field_delivery(&mut self) -> Result<(), RenderError> {

@@ -1,5 +1,26 @@
 use super::*;
 
+thread_local! {
+    /// Per-thread bounded cache of pre-decoded 4 KiB RSP IMEM images, eliminating
+    /// per-chunk `Vec<u32>` allocations and redundant `predecode_imem` passes
+    /// across LLE task chunks and repeated graphics/audio tasks.
+    static IMEM_PROGRAM_CACHE: std::cell::RefCell<fn64_audio::rsp::ImemProgramCache> =
+        std::cell::RefCell::new(fn64_audio::rsp::ImemProgramCache::new());
+}
+
+fn cached_imem_program(
+    imem: &[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
+) -> (std::sync::Arc<fn64_audio::rsp::CachedImemProgram>, u64) {
+    IMEM_PROGRAM_CACHE.with(|cache| {
+        let (program, status) = cache.borrow_mut().get_or_compile_with_status(imem);
+        let rebuilt_words = match status {
+            fn64_audio::rsp::ImemCacheLookup::Hit => 0,
+            fn64_audio::rsp::ImemCacheLookup::Miss => program.word_count() as u64,
+        };
+        (program, rebuilt_words)
+    })
+}
+
 /// Run the persistent RSP state from its admitted PC through BREAK, resolving
 /// every IMEM overlay generation and forwarding DPC work to the renderer.
 /// This is the universal clean-room path for custom/unknown task types.
@@ -84,11 +105,8 @@ pub(crate) unsafe fn dispatch_lle_task(
     let debug_initial = debug_dir.as_ref().map(|_| (dmem, imem, pc));
     let mut debug_pc_ring = std::collections::VecDeque::with_capacity(DEBUG_PC_RING);
     trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
+    let (mut cached_program, mut pending_rebuilt_words) = cached_imem_program(&imem);
     loop {
-        let words: Vec<u32> = imem
-            .chunks_exact(4)
-            .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four IMEM bytes")))
-            .collect();
         let chunk = if debug_dir.is_some() {
             let tail_start = MAX_TASK_STEPS - DEBUG_TAIL_STEPS;
             if total_steps >= tail_start {
@@ -115,7 +133,7 @@ pub(crate) unsafe fn dispatch_lle_task(
         // unset run still takes no clock read.
         let rsp_started =
             (gfx_started.is_some() || non_gfx_started.is_some()).then(std::time::Instant::now);
-        let result = fn64_audio::rsp::run_imem(&words, pc, &mut machine, chunk);
+        let result = fn64_audio::rsp::run_cached_imem(&cached_program, pc, &mut machine, chunk);
         if let Some(started) = rsp_started {
             rsp_execution_ns = rsp_execution_ns.saturating_add(started.elapsed().as_nanos() as u64);
         }
@@ -129,7 +147,7 @@ pub(crate) unsafe fn dispatch_lle_task(
         crate::dpc_copy_census::note_rsp_chunk(
             recognize_graphics_microcode,
             result.steps,
-            words.len() as u64,
+            std::mem::take(&mut pending_rebuilt_words),
         );
         total_steps = total_steps
             .checked_add(result.steps)
@@ -167,6 +185,9 @@ pub(crate) unsafe fn dispatch_lle_task(
             fn64_audio::rsp::RspExitReason::Broke => break,
             fn64_audio::rsp::RspExitReason::SwapOverlay => {
                 machine.complete_imem_dma(&mut imem);
+                let (next_program, rebuilt_words) = cached_imem_program(&imem);
+                cached_program = next_program;
+                pending_rebuilt_words = pending_rebuilt_words.saturating_add(rebuilt_words);
                 overlays = overlays
                     .checked_add(1)
                     .expect("RSP IMEM overlay generation counter overflow");

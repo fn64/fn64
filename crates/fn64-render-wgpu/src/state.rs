@@ -936,6 +936,14 @@ impl RdpState {
         self.known_resident_targets.clear();
     }
 
+    pub(crate) fn evict_resident_targets_overlapping(
+        &mut self,
+        range: fn64_render_ir::PhysicalRange,
+    ) {
+        self.known_resident_targets
+            .retain(|key| !crate::targets::physical_ranges_overlap(key.range(), range));
+    }
+
     pub(crate) fn is_known_resident_target(&self, key: &crate::targets::ColorTargetKey) -> bool {
         self.known_resident_targets.contains(key)
     }

@@ -215,6 +215,24 @@ impl GpuRdpRasterSession {
         count
     }
 
+    /// Evicts every cached GPU-resident color surface AND depth buffer whose
+    /// RDRAM footprint overlaps `range`, releasing their underlying GPU buffers.
+    pub(crate) fn invalidate_overlapping_range(&mut self, range: PhysicalRange) -> usize {
+        let doomed_color: Vec<ColorTargetKey> = self
+            .color_targets
+            .keys()
+            .copied()
+            .filter(|key| crate::targets::physical_ranges_overlap(key.range(), range))
+            .collect();
+        let mut count = 0usize;
+        for key in doomed_color {
+            if self.invalidate(key) {
+                count += 1;
+            }
+        }
+        count + self.invalidate_z_overlapping_range_except(range, None)
+    }
+
     /// Submits one validated [`RdpDrawBatch`] to the GPU-resident color surface
     /// for `batch.target_key()` and optional shared `SetZImage` depth buffer,
     /// creating and seeding either surface only on first touch.

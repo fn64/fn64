@@ -156,6 +156,7 @@ mod knobs;
 pub mod post_process;
 mod production;
 mod raw_dpc;
+pub mod hle;
 #[cfg(test)]
 mod rdp_harness;
 mod rgb_dither;
