@@ -1382,20 +1382,20 @@ pub unsafe extern "C" fn osEPiReadIo_recomp(rdram: *mut u8, ctx: *mut RecompCont
 
 pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, use_handle: bool) {
     let ctx = unsafe { &mut *ctx };
-    let device = if use_handle {
-        unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiReadIo_recomp") }
+    let target = if use_handle {
+        unsafe { resolve_epi_io_target(rdram, ctx.r4, ctx.r5 as u32, "osEPiReadIo_recomp") }
     } else {
-        fn64_runtime::PiDeviceAddress::RomOffset(ctx.r5 as u32)
+        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::RomOffset(ctx.r5 as u32))
     };
     let dram_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
     let record_sram = with_pi_dma("osEPiReadIo_recomp", |dma| {
         let mut buf = [0u8; 4];
-        let record_sram = match device {
-            fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
+        let record_sram = match target {
+            EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(offset)) => {
                 dma.sram_read_into(offset, &mut buf);
                 dma.save_len() == Some(fn64_runtime::SaveType::SramBanked.byte_len())
             }
-            fn64_runtime::PiDeviceAddress::RomOffset(offset) => {
+            EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::RomOffset(offset)) => {
                 let max_word_offset = (*PI_DOM1_ADDR2.end() - *PI_DOM1_ADDR2.start()) - 3;
                 assert!(
                     offset & 3 == 0 && offset <= max_word_offset,
@@ -1409,6 +1409,15 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
                 }
                 false
             }
+            EpiIoTarget::AbsentDom1Addr3(physical) => {
+                assert!(
+                    physical & 3 == 0 && physical <= *PI_DOM1_ADDR3.end() - 3,
+                    "osEPiReadIo_recomp: PI_DOM1_ADDR3 physical address {physical:#010x} must be \
+                     4-byte aligned"
+                );
+                buf = pi_open_bus_word(physical).to_be_bytes();
+                false
+            }
         };
         // Same word-swizzle as PiDma::start_dma / Rdram::write_bytes: rdram is
         // native-endian-WORD storage, so a big-endian cartridge word must be
@@ -1420,7 +1429,9 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
         }
         record_sram
     });
-    if let (true, fn64_runtime::PiDeviceAddress::SramOffset(offset)) = (record_sram, device) {
+    if let (true, EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(offset))) =
+        (record_sram, target)
+    {
         crate::record_save_operation(
             fn64_runtime::SaveType::SramBanked,
             fn64_runtime::SaveOperationKind::Read,
@@ -1522,24 +1533,37 @@ pub unsafe extern "C" fn osPiGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompC
 #[no_mangle]
 pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     let ctx = unsafe { &mut *ctx };
-    let device =
-        unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
-    if let fn64_runtime::PiDeviceAddress::SramOffset(offset) = device {
-        let record_sram = with_pi_dma("osEPiWriteIo_recomp", |dma| {
-            dma.sram_write_from(offset, &(ctx.r6 as u32).to_be_bytes());
-            dma.save_len() == Some(fn64_runtime::SaveType::SramBanked.byte_len())
-        });
-        if record_sram {
-            crate::record_save_operation(
-                fn64_runtime::SaveType::SramBanked,
-                fn64_runtime::SaveOperationKind::Write,
-                offset as usize,
-                4,
-            );
+    let target =
+        unsafe { resolve_epi_io_target(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
+    match target {
+        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(offset)) => {
+            let record_sram = with_pi_dma("osEPiWriteIo_recomp", |dma| {
+                dma.sram_write_from(offset, &(ctx.r6 as u32).to_be_bytes());
+                dma.save_len() == Some(fn64_runtime::SaveType::SramBanked.byte_len())
+            });
+            if record_sram {
+                crate::record_save_operation(
+                    fn64_runtime::SaveType::SramBanked,
+                    fn64_runtime::SaveOperationKind::Write,
+                    offset as usize,
+                    4,
+                );
+            }
+            ctx.r2 = 0;
         }
-        ctx.r2 = 0;
-    } else {
-        ctx.r2 = u64::MAX;
+        EpiIoTarget::AbsentDom1Addr3(physical) => {
+            assert!(
+                physical & 3 == 0 && physical <= *PI_DOM1_ADDR3.end() - 3,
+                "osEPiWriteIo_recomp: PI_DOM1_ADDR3 physical address {physical:#010x} must be \
+                 4-byte aligned"
+            );
+            // Retail hardware discards programmed-IO writes to absent PI Domain 1
+            // Address 3 (IS-Viewer / devkit), matching direct CPU writes.
+            ctx.r2 = 0;
+        }
+        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::RomOffset(_)) => {
+            ctx.r2 = u64::MAX;
+        }
     }
 }
 

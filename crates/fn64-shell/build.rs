@@ -456,20 +456,36 @@ fn emit_linked_title_manifest(
         .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
 
     let save_chip_expr = match env::var("FN64_SAVE_TYPE")
-        .unwrap_or_else(|_| "sram".to_owned())
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .as_deref()
     {
-        "none" | "no-save" | "nosave" => "fn64_boot_harness::CartridgeSaveChip::None",
-        "eeprom4k" | "eeprom-4k" | "eep4k" => "fn64_boot_harness::CartridgeSaveChip::Eeprom4k",
-        "eeprom16k" | "eeprom-16k" | "eep16k" => "fn64_boot_harness::CartridgeSaveChip::Eeprom16k",
-        "sram" | "sram-banked" | "sram_banked" => "fn64_boot_harness::CartridgeSaveChip::SramBanked",
-        "flash" | "flashram" | "flash-ram" => "fn64_boot_harness::CartridgeSaveChip::FlashRam",
-        other => panic!(
+        Some("none" | "no-save" | "nosave") => "fn64_boot_harness::CartridgeSaveChip::None",
+        Some("eeprom4k" | "eeprom-4k" | "eep4k") => {
+            "fn64_boot_harness::CartridgeSaveChip::Eeprom4k"
+        }
+        Some("eeprom16k" | "eeprom-16k" | "eep16k") => {
+            "fn64_boot_harness::CartridgeSaveChip::Eeprom16k"
+        }
+        Some("sram" | "sram-banked" | "sram_banked") => {
+            "fn64_boot_harness::CartridgeSaveChip::SramBanked"
+        }
+        Some("flash" | "flashram" | "flash-ram") => {
+            "fn64_boot_harness::CartridgeSaveChip::FlashRam"
+        }
+        Some(other) => panic!(
             "fn64-shell build.rs: invalid FN64_SAVE_TYPE={other:?} \
              (expected none, eeprom4k, eeprom16k, sram, or flash; Controller Pak is SI/PIF, not cartridge save)"
         ),
+        None if cold.is_some() => {
+            "if crate::host_lookup::DISCOVERED_FLASH_RAM { \
+                 fn64_boot_harness::CartridgeSaveChip::FlashRam \
+             } else { \
+                 fn64_boot_harness::CartridgeSaveChip::SramBanked \
+             }"
+        }
+        None => "fn64_boot_harness::CartridgeSaveChip::SramBanked",
     };
 
     let tv = env::var("FN64_TV_STANDARD")

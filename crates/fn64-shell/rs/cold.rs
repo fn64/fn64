@@ -5,8 +5,9 @@ use fn64_cpu_runtime_codegen::cold_shell;
 use fn64_discover_core::banks::{BOOT_COPY_ROM_START, BOOT_COPY_SIZE};
 use fn64_discover_core::host_bindings::{
     discover_guest_thread_globals, discover_os_create_thread_host_binding,
-    host_binding_symbol_to_abi_shim, recognize_dynamic_code_generation_host_bindings,
-    DynamicCodeGenerationImage, GuestThreadGlobals, HostBindingDiscoveryError, HostBindingSymbol,
+    extract_flash_handle_vram, host_binding_symbol_to_abi_shim,
+    recognize_dynamic_code_generation_host_bindings, DynamicCodeGenerationImage,
+    GuestThreadGlobals, HostBindingDiscoveryError, HostBindingSymbol, FLASH_HOST_SYMBOLS,
 };
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -185,6 +186,15 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
             "cold shell: missing host evidence for omitted function {target:#010x}"
         );
     }
+    let discovered_flash_ram = scan
+        .bindings
+        .iter()
+        .any(|b| FLASH_HOST_SYMBOLS.contains(&b.symbol));
+    let discovered_flash_handle_vram = scan
+        .bindings
+        .iter()
+        .find(|b| b.symbol == HostBindingSymbol::OsFlashInit)
+        .and_then(|b| extract_flash_handle_vram(&words, base, b.vram));
     let mut source = String::from(
         "use fn64_abi::recompiled::{abi_host_shim_callable, AbiHostShimV1};\n\
         pub fn recompiled_or_host_lookup(vram: u32) -> Option<fn64_cpu_runtime::RecompFunc> {\n\
@@ -198,6 +208,10 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
     source.push_str("_ => return None,\n};\nSome(abi_host_shim_callable(shim))\n}\n");
     let global_expr = match running_thread_global {
         Some(vram) => format!("Some(VerifiedRunningThreadGlobal({vram:#010x}))"),
+        None => String::from("None"),
+    };
+    let flash_handle_expr = match discovered_flash_handle_vram {
+        Some(vram) => format!("Some({vram:#010x})"),
         None => String::from("None"),
     };
     writeln!(
@@ -214,7 +228,11 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
         }}\n\
         \n\
         #[allow(dead_code)]\n\
-        pub const GUEST_RUNNING_THREAD_GLOBAL: Option<VerifiedRunningThreadGlobal> = {global_expr};"
+        pub const GUEST_RUNNING_THREAD_GLOBAL: Option<VerifiedRunningThreadGlobal> = {global_expr};\n\
+        #[allow(dead_code)]\n\
+        pub const DISCOVERED_FLASH_RAM: bool = {discovered_flash_ram};\n\
+        #[allow(dead_code)]\n\
+        pub const DISCOVERED_FLASH_HANDLE_VRAM: Option<u32> = {flash_handle_expr};"
     )
     .unwrap();
     source
