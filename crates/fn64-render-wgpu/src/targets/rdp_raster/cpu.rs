@@ -26,10 +26,11 @@ use crate::tmem::{
 
 use super::{
     materialize_depth_seed, validate_seed_bytes_and_coverage, BackendInstanceId,
-    ColorDepthSurfaceHandle, DepthSource, DepthToggle, RdpDrawBatch, RdpDrawCommand,
-    RdpFillRectOp, RdpRasterBackend, RdpRasterError, RdpRawTriangleOp, RdpTexRectOp, ReadbackFence,
-    SurfaceGeneration, SurfaceId, SurfaceReadback, SurfaceResidency, SurfaceSeed,
-    TexturePerspective,
+    BatchSubmitFences, ColorDepthSurfaceHandle, DepthSeed, DepthSource, DepthToggle,
+    RdpBatchDepthAttachment, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp, RdpRasterBackend,
+    RdpRasterError, RdpRawTriangleOp, RdpTexRectOp, ReadbackFence, SurfaceGeneration, SurfaceId,
+    SurfaceReadback, SurfaceResidency, SurfaceSeed, TexturePerspective, ZBufferHandle, ZBufferId,
+    ZBufferKey, ZBufferReadback, ZBufferReadbackFence,
 };
 
 struct ProjectionTmemSource<'a> {
@@ -59,15 +60,22 @@ struct CpuResidentSurface {
     generation: SurfaceGeneration,
     bytes: Vec<u8>,
     coverage: ColorCoverageState,
-    depth: Vec<DepthCell>,
+}
+
+struct CpuResidentZBuffer {
+    key: ZBufferKey,
+    generation: SurfaceGeneration,
+    cells: Vec<DepthCell>,
 }
 
 /// Deterministic CPU reference backend implementing [`RdpRasterBackend`].
 pub(crate) struct CpuRdpRasterBackend {
     backend_id: BackendInstanceId,
     next_surface_id: u64,
+    next_z_buffer_id: u64,
     tmem_identity: PhysicalTmemStateIdentity,
     surfaces: HashMap<SurfaceId, CpuResidentSurface>,
+    z_buffers: HashMap<ZBufferId, CpuResidentZBuffer>,
 }
 
 impl CpuRdpRasterBackend {
@@ -78,8 +86,10 @@ impl CpuRdpRasterBackend {
         Self {
             backend_id: BackendInstanceId::mint(),
             next_surface_id: 0,
+            next_z_buffer_id: 0,
             tmem_identity,
             surfaces: HashMap::new(),
+            z_buffers: HashMap::new(),
         }
     }
 }
@@ -281,6 +291,7 @@ impl CpuRdpRasterBackend {
     fn execute_raw_triangle(
         tmem_identity: PhysicalTmemStateIdentity,
         surface: &mut CpuResidentSurface,
+        mut depth_cells: Option<&mut [DepthCell]>,
         op: &RdpRawTriangleOp,
     ) -> Result<(), RdpRasterError> {
         let format = surface.key.format();
@@ -445,7 +456,10 @@ impl CpuRdpRasterBackend {
 
                 if depth_mode.compare() == DepthToggle::Enabled {
                     let (frag_z, frag_dz) = frag_depth.expect("depth active implies frag_depth");
-                    let (mem_z, mem_dz) = surface.depth[pixel_index];
+                    let cells_ref = depth_cells
+                        .as_deref()
+                        .ok_or(RdpRasterError::MissingDepthAttachment)?;
+                    let (mem_z, mem_dz) = cells_ref[pixel_index];
                     let rel = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_dz);
                     let mem_cov = Coverage::new(surface.coverage.cells()[pixel_index]);
                     let im_rd_wraps = if im_rd {
@@ -490,7 +504,10 @@ impl CpuRdpRasterBackend {
                     let (frag_z, frag_dz) = frag_depth.expect("depth active implies frag_depth");
                     let quantized_z = crate::depth_mode::decode_z(crate::depth_mode::encode_z(frag_z));
                     let encoded_dz = crate::depth_mode::encode_delta_z(frag_dz);
-                    surface.depth[pixel_index] = (quantized_z, encoded_dz);
+                    let cells_mut = depth_cells
+                        .as_deref_mut()
+                        .ok_or(RdpRasterError::MissingDepthAttachment)?;
+                    cells_mut[pixel_index] = (quantized_z, encoded_dz);
                 }
             }
         }
@@ -528,22 +545,11 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
             };
             (bytes, cov)
         };
-        let (bytes, coverage, depth) = match seed {
-            SurfaceSeed::ZeroedFullCoverage { depth } => {
-                let (b, c) = zeroed_bytes_and_cov();
-                (b, c, materialize_depth_seed(key, depth)?)
-            }
-            SurfaceSeed::Existing {
-                bytes,
-                coverage,
-                depth,
-            } => {
+        let (bytes, coverage) = match seed {
+            SurfaceSeed::ZeroedFullCoverage => zeroed_bytes_and_cov(),
+            SurfaceSeed::Existing { bytes, coverage } => {
                 validate_seed_bytes_and_coverage(key, bytes, coverage)?;
-                (
-                    bytes.to_vec(),
-                    coverage.clone(),
-                    materialize_depth_seed(key, depth)?,
-                )
+                (bytes.to_vec(), coverage.clone())
             }
         };
         let id = SurfaceId::new(self.next_surface_id);
@@ -557,7 +563,26 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
                 generation: handle.generation(),
                 bytes,
                 coverage,
-                depth,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn create_z_buffer(
+        &mut self,
+        key: ZBufferKey,
+        seed: DepthSeed<'_>,
+    ) -> Result<ZBufferHandle, RdpRasterError> {
+        let cells = materialize_depth_seed(key.extent(), seed)?;
+        let id = ZBufferId::new(self.next_z_buffer_id);
+        self.next_z_buffer_id += 1;
+        let handle = ZBufferHandle::new(self.backend_id, id, key, SurfaceResidency::CpuResident);
+        self.z_buffers.insert(
+            id,
+            CpuResidentZBuffer {
+                key,
+                generation: handle.generation(),
+                cells,
             },
         );
         Ok(handle)
@@ -566,8 +591,9 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
     fn submit_batch(
         &mut self,
         surface: &mut ColorDepthSurfaceHandle,
+        mut depth: RdpBatchDepthAttachment<'_>,
         batch: &RdpDrawBatch,
-    ) -> Result<ReadbackFence, RdpRasterError> {
+    ) -> Result<BatchSubmitFences, RdpRasterError> {
         if surface.backend_id() != self.backend_id {
             return Err(RdpRasterError::BackendMismatch {
                 expected: self.backend_id,
@@ -593,18 +619,76 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
                 fence_gen: surface.generation(),
             });
         }
+        if batch.requires_depth() && matches!(depth, RdpBatchDepthAttachment::None) {
+            return Err(RdpRasterError::MissingDepthAttachment);
+        }
+        let resident_z = match &mut depth {
+            RdpBatchDepthAttachment::None => None,
+            RdpBatchDepthAttachment::Bound(z_handle) => {
+                if z_handle.backend_id() != self.backend_id {
+                    return Err(RdpRasterError::BackendMismatch {
+                        expected: self.backend_id,
+                        handle: z_handle.backend_id(),
+                    });
+                }
+                let rz = self
+                    .z_buffers
+                    .get_mut(&z_handle.id())
+                    .ok_or(RdpRasterError::UnknownZBuffer(z_handle.id()))?;
+                if rz.key.extent() != resident.key.extent() {
+                    return Err(RdpRasterError::DepthExtentMismatch {
+                        color: resident.key.extent(),
+                        depth: rz.key.extent(),
+                    });
+                }
+                if z_handle.generation() != rz.generation {
+                    return Err(RdpRasterError::InvalidZReadbackFence {
+                        z_buffer: z_handle.id(),
+                        z_gen: rz.generation,
+                        fence_z: z_handle.id(),
+                        fence_gen: z_handle.generation(),
+                    });
+                }
+                Some(rz)
+            }
+        };
+        let mut depth_cells = resident_z.map(|rz| rz.cells.as_mut_slice());
         for cmd in batch.commands() {
             match cmd {
                 RdpDrawCommand::FillRect(op) => Self::execute_fill(resident, *op),
                 RdpDrawCommand::TexRect(op) => Self::execute_texrect(tmem_identity, resident, op)?,
                 RdpDrawCommand::RawTriangle(op) => {
-                    Self::execute_raw_triangle(tmem_identity, resident, op)?
+                    Self::execute_raw_triangle(tmem_identity, resident, depth_cells.as_deref_mut(), op)?
                 }
             }
         }
         let gen = surface.advance_generation();
         resident.generation = gen;
-        Ok(ReadbackFence::new(self.backend_id, surface.id(), gen))
+        let color_fence = ReadbackFence::new(self.backend_id, surface.id(), gen);
+        let depth_fence = match depth {
+            RdpBatchDepthAttachment::None => None,
+            RdpBatchDepthAttachment::Bound(z_handle) => {
+                if batch.updates_depth() {
+                    let z_gen = z_handle.advance_generation();
+                    self.z_buffers
+                        .get_mut(&z_handle.id())
+                        .expect("validated above")
+                        .generation = z_gen;
+                    Some(ZBufferReadbackFence::new(
+                        self.backend_id,
+                        z_handle.id(),
+                        z_gen,
+                    ))
+                } else {
+                    Some(ZBufferReadbackFence::new(
+                        self.backend_id,
+                        z_handle.id(),
+                        z_handle.generation(),
+                    ))
+                }
+            }
+        };
+        Ok(BatchSubmitFences::new(color_fence, depth_fence))
     }
 
     fn readback_surface(
@@ -644,7 +728,71 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
             generation: resident.generation,
             bytes: resident.bytes.clone(),
             coverage: resident.coverage.clone(),
-            depth: resident.depth.clone(),
         })
+    }
+
+    fn readback_z_buffer(
+        &mut self,
+        z_buffer: &ZBufferHandle,
+        fence: ZBufferReadbackFence,
+    ) -> Result<ZBufferReadback, RdpRasterError> {
+        if z_buffer.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: z_buffer.backend_id(),
+            });
+        }
+        if fence.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: fence.backend_id(),
+            });
+        }
+        let resident = self
+            .z_buffers
+            .get(&z_buffer.id())
+            .ok_or(RdpRasterError::UnknownZBuffer(z_buffer.id()))?;
+        if fence.z_buffer_id() != z_buffer.id()
+            || fence.generation() != resident.generation
+            || z_buffer.generation() != resident.generation
+        {
+            return Err(RdpRasterError::InvalidZReadbackFence {
+                z_buffer: z_buffer.id(),
+                z_gen: resident.generation,
+                fence_z: fence.z_buffer_id(),
+                fence_gen: fence.generation(),
+            });
+        }
+        Ok(ZBufferReadback {
+            key: resident.key,
+            generation: resident.generation,
+            cells: resident.cells.clone(),
+        })
+    }
+
+    fn release_surface(&mut self, surface: ColorDepthSurfaceHandle) -> Result<(), RdpRasterError> {
+        if surface.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: surface.backend_id(),
+            });
+        }
+        self.surfaces
+            .remove(&surface.id())
+            .ok_or(RdpRasterError::UnknownSurface(surface.id()))?;
+        Ok(())
+    }
+
+    fn release_z_buffer(&mut self, z_buffer: ZBufferHandle) -> Result<(), RdpRasterError> {
+        if z_buffer.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: z_buffer.backend_id(),
+            });
+        }
+        self.z_buffers
+            .remove(&z_buffer.id())
+            .ok_or(RdpRasterError::UnknownZBuffer(z_buffer.id()))?;
+        Ok(())
     }
 }

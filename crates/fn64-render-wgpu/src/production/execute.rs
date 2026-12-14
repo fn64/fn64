@@ -72,6 +72,11 @@ pub(super) struct ExecutionCollector<'coord> {
     /// retained below and completed after the task's single GPU submission.
     pub(super) defer_compute_replacement: bool,
     pub(super) deferred_compute: Option<DeferredComputeColor>,
+    /// Production GPU-resident RDP compute tile rasterizer session borrowed
+    /// from [`WgpuBackend`] for live `execute_raw_dpc` draw routing. `None` on
+    /// adapterless hosts or when explicit A/B compute replacement/probing is active.
+    pub(super) rdp_raster_session:
+        Option<&'coord mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
 }
 
 /// What `stage_and_report` found for one sealed plan, structurally
@@ -155,6 +160,13 @@ pub(super) struct DeferredComputeColor {
     pub(super) initial_bytes: Option<Vec<u8>>,
 }
 
+/// Which execution backend produced a [`StagedFill`]'s color+coverage bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ColorExecutionBackend {
+    Cpu,
+    GpuRdpRaster(crate::targets::rdp_raster::session::GpuRdpCommitToken),
+}
+
 /// One fill's execution result, staged inside `stage_and_report` and moved
 /// out through [`StagedOutcome::GuestWritesOnly`]. Becomes a
 /// [`PendingFillPublication`] once `execute_raw_dpc_inner` knows which
@@ -167,6 +179,7 @@ pub(super) struct StagedFill {
     pub(super) guest_writes: Vec<CompletedWrite>,
     pub(super) prepared_sparse_checkpoint: Option<SparseInitializedColorCheckpoint>,
     pub(super) cpu_phase_attributed: bool,
+    pub(super) execution_backend: ColorExecutionBackend,
 }
 
 impl RawDpcExecutionView<PlanCollector> for ExecutionCollector<'_> {
@@ -265,6 +278,7 @@ pub enum WgpuRawDpcExecutionError {
     /// The real GPU triangle-draw pipeline rejected a draw (device
     /// poisoned, submission/readback failure) -- never silently skipped.
     TriangleDraw(TrianglePipelineError),
+    GpuRdpRaster(String),
     /// The explicitly-enabled game-derived probe produced a different byte
     /// from the existing CPU executor's complete target.
     ComputeRasterProbeMismatch {
@@ -591,6 +605,9 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 write!(formatter, "triangle draw state missing: {error}")
             }
             Self::TriangleDraw(error) => write!(formatter, "triangle draw failed: {error}"),
+            Self::GpuRdpRaster(error) => {
+                write!(formatter, "GPU RDP tile rasterizer failed: {error}")
+            }
             Self::ComputeRasterProbeMismatch {
                 ordinal,
                 first_program,
@@ -1202,6 +1219,7 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     task_cpu_phase_census: Option<&mut task_cpu_phase_census::Task>,
     defer_compute_replacement: bool,
     task_guest_read_pool: Option<&mut TaskGuestReadCapturePool>,
+    rdp_raster_session: Option<&mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
 ) -> Result<StagedRawDpcMember, StagedRawDpcFailure> {
     let observe_task_envelope = task_cpu_phase_census.is_some();
     let mut plan_visitor = PlanCollector::seeded(carry_in);
@@ -1228,6 +1246,7 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
         task_cpu_phase_census,
         defer_compute_replacement,
         deferred_compute: None,
+        rdp_raster_session,
     };
     let (_, execution_view_gross_ns) = raw_dpc_execute_census::timed_observed(
         raw_dpc_execute_census::Phase::View,
@@ -1286,6 +1305,7 @@ pub(super) fn admit_task_compute_member<C: PhysicalExecutionCoordinator>(
         None,
         true,
         Some(task_guest_read_pool),
+        None,
     ) {
         Ok(staged)
             if matches!(
@@ -1393,6 +1413,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         guest_writes: staged.guest_writes,
                         cpu_phase_attributed: staged.cpu_phase_attributed,
                         exact_physical_coverage,
+                        execution_backend: staged.execution_backend,
                     });
                     prepared
                 }
@@ -1425,6 +1446,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         guest_writes: staged.guest_writes,
                         cpu_phase_attributed: staged.cpu_phase_attributed,
                         exact_physical_coverage,
+                        execution_backend: staged.execution_backend,
                     });
                     prepared
                 }
@@ -1463,6 +1485,7 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
     task_guest_read_pool: Option<&mut TaskGuestReadCapturePool>,
     ordered_cpu_color_batch: Option<&mut OrderedCpuColorBatch>,
     mut task_cpu_phase_census: Option<&mut task_cpu_phase_census::Task>,
+    rdp_raster_session: Option<&mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
 ) -> Result<
     (
         BackendPreparedRawDpc,
@@ -1490,6 +1513,7 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
         task_cpu_phase_census.as_deref_mut(),
         false,
         task_guest_read_pool,
+        rdp_raster_session,
     )
     .map_err(|failure| failure.error)?;
     let exact_physical_coverage = staged.compute_replacement_receipt.is_none();
@@ -1804,6 +1828,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                     guest_writes,
                     prepared_sparse_checkpoint: None,
                     cpu_phase_attributed: false,
+                    execution_backend: ColorExecutionBackend::Cpu,
                 },
             )
         } else {
@@ -1817,6 +1842,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                     guest_writes,
                     prepared_sparse_checkpoint: None,
                     cpu_phase_attributed: false,
+                    execution_backend: ColorExecutionBackend::Cpu,
                 },
             )
         };

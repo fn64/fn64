@@ -291,10 +291,11 @@ pub struct WgpuBackend {
     /// never populates it. Always `Some` together with
     /// `triangle_target_extent`, never one without the other.
     pub(super) triangle_pipeline: Option<Box<TrianglePipelineRenderer>>,
-    /// Lazily initialized GPU-resident RDP compute tile rasterizer session
-    /// seam, sharing `triangle_pipeline`'s `wgpu::Device`/`wgpu::Queue` once
-    /// first invoked. Live `execute_raw_dpc` draw routing remains on the
-    /// authoritative CPU path until `SetZImage` address keying is wired.
+    /// Lazily initialized GPU-resident RDP compute tile rasterizer session,
+    /// sharing `triangle_pipeline`'s `wgpu::Device`/`wgpu::Queue` once first
+    /// invoked. Live `execute_raw_dpc` draw routing uses this session by
+    /// default whenever a GPU adapter is present, with shared `SetZImage`
+    /// (`ZBufferKey`) residency and lazy fence-guarded RDRAM readbacks.
     pub(super) rdp_raster_session: Option<crate::targets::rdp_raster::session::GpuRdpRasterSession>,
     /// The render-target extent for triangle draws, sized from `create`'s
     /// own `RenderConfig`. Always `Some` together with `triangle_pipeline`,
@@ -784,6 +785,7 @@ pub(super) struct PendingFillPublication {
     pub(super) guest_writes: Vec<CompletedWrite>,
     pub(super) cpu_phase_attributed: bool,
     pub(super) exact_physical_coverage: bool,
+    pub(super) execution_backend: ColorExecutionBackend,
 }
 
 #[derive(Clone, Copy)]
@@ -1265,8 +1267,7 @@ impl WgpuBackend {
     }
 
     /// Ensures the lazily initialized [`crate::targets::rdp_raster::session::GpuRdpRasterSession`]
-    /// seam exists on this backend, sharing `triangle_pipeline`'s device/queue.
-    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    /// exists on this backend, sharing `triangle_pipeline`'s device/queue.
     fn ensure_rdp_raster_session(
         &mut self,
     ) -> Result<
@@ -1295,22 +1296,23 @@ impl WgpuBackend {
     /// Production seam: submits an eligible
     /// [`crate::targets::rdp_raster::RdpDrawBatch`] onto the GPU-resident RDP
     /// tile rasterizer with **0** synchronous `device.poll(Wait)` stalls,
-    /// returning a [`crate::targets::rdp_raster::ReadbackFence`].
+    /// returning typed [`crate::targets::rdp_raster::BatchSubmitFences`].
     #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
     pub(crate) fn submit_gpu_rdp_batch(
         &mut self,
         seed_if_missing: crate::targets::rdp_raster::SurfaceSeed<'_>,
+        depth_attachment: crate::targets::rdp_raster::session::DepthAttachmentSeed<'_>,
         batch: &crate::targets::rdp_raster::RdpDrawBatch,
     ) -> Result<
-        crate::targets::rdp_raster::ReadbackFence,
+        crate::targets::rdp_raster::BatchSubmitFences,
         crate::targets::rdp_raster::RdpRasterError,
     > {
         self.ensure_rdp_raster_session()?
-            .submit_batch(seed_if_missing, batch)
+            .submit_batch(seed_if_missing, depth_attachment, batch)
     }
 
-    /// Production seam: lazily materializes host bytes, coverage, and depth for
-    /// `key` if and only if the GPU-resident surface has un-readback mutations.
+    /// Production seam: lazily materializes host bytes and coverage for
+    /// `key` if and only if the GPU-resident color surface has un-readback mutations.
     #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
     pub(crate) fn materialize_gpu_rdp_surface_lazy(
         &mut self,
@@ -1323,6 +1325,22 @@ impl WgpuBackend {
             return Ok(None);
         };
         session.materialize_lazy(key)
+    }
+
+    /// Production seam: lazily materializes host depth cells for `z_key` if
+    /// and only if the shared GPU-resident `SetZImage` buffer is dirty.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn materialize_gpu_rdp_z_lazy(
+        &mut self,
+        z_key: crate::targets::rdp_raster::ZBufferKey,
+    ) -> Result<
+        Option<crate::targets::rdp_raster::ZBufferReadback>,
+        crate::targets::rdp_raster::RdpRasterError,
+    > {
+        let Some(session) = self.rdp_raster_session.as_mut() else {
+            return Ok(None);
+        };
+        session.materialize_z_lazy(z_key)
     }
 
     /// Production seam: invalidates any cached GPU-resident surface for `key`
@@ -1347,14 +1365,37 @@ impl WgpuBackend {
         session.gpu_color_cov_buffer(key)
     }
 
+    /// Production seam: exposes the device-resident `u32`-packed shared depth
+    /// storage buffer for `z_key`.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn gpu_rdp_z_buffer(
+        &self,
+        z_key: crate::targets::rdp_raster::ZBufferKey,
+    ) -> Result<Option<&wgpu::Buffer>, crate::targets::rdp_raster::RdpRasterError> {
+        let Some(session) = self.rdp_raster_session.as_ref() else {
+            return Ok(None);
+        };
+        session.gpu_z_buffer(z_key)
+    }
+
     /// Production seam: current host-synchronization state of the GPU-resident
-    /// surface for `key`.
+    /// color surface for `key`.
     #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
     pub(crate) fn gpu_rdp_host_sync_state(
         &self,
         key: ColorTargetKey,
     ) -> Option<crate::targets::rdp_raster::session::GpuHostSyncState> {
         self.rdp_raster_session.as_ref()?.host_sync_state(key)
+    }
+
+    /// Production seam: current host-synchronization state of the GPU-resident
+    /// `SetZImage` depth buffer for `z_key`.
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn gpu_rdp_z_host_sync_state(
+        &self,
+        z_key: crate::targets::rdp_raster::ZBufferKey,
+    ) -> Option<crate::targets::rdp_raster::session::GpuZHostSyncState> {
+        self.rdp_raster_session.as_ref()?.z_host_sync_state(z_key)
     }
 
     /// Production seam: cumulative synchronous `device.poll(Wait)` count on the
@@ -1364,6 +1405,26 @@ impl WgpuBackend {
         self.rdp_raster_session
             .as_ref()
             .map(|session| session.sync_wait_total())
+    }
+
+    /// Test/diagnostic helper: whether `key` is committed on GPU at `gen`.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn gpu_rdp_is_color_committed(
+        &self,
+        key: ColorTargetKey,
+        gen: crate::targets::TargetGeneration,
+    ) -> bool {
+        self.rdp_raster_session
+            .as_ref()
+            .is_some_and(|session| session.is_color_coherent_with(key, Some(gen)))
+    }
+
+    /// Test/diagnostic helper: whether `z_key` holds a committed GPU depth generation.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn gpu_rdp_is_z_committed(&self, z_key: crate::targets::rdp_raster::ZBufferKey) -> bool {
+        self.rdp_raster_session
+            .as_ref()
+            .is_some_and(|session| session.is_z_coherent_committed(z_key))
     }
 
     /// The most recent triangle draw's real GPU-observed color/depth
@@ -2397,8 +2458,20 @@ impl RawDpcBackend for WgpuBackend {
         let project_geometry = geometry.is_some_and(|plan| plan.draws());
         let dump_native_textures =
             !project_geometry && self.geometry.control().texture_dump_enabled();
+        let use_gpu_rdp_raster = self.triangle_pipeline.is_some()
+            && !self.probes.compute_raster_replace_enabled
+            && !self.probes.compute_raster_probe_enabled;
+        if use_gpu_rdp_raster {
+            self.ensure_rdp_raster_session()
+                .expect("triangle_pipeline.is_some() guarantees GPU RDP session creation");
+        }
         let replacement_pipeline = if self.probes.compute_raster_replace_enabled {
             self.triangle_pipeline.as_deref_mut()
+        } else {
+            None
+        };
+        let rdp_raster_session = if use_gpu_rdp_raster {
+            self.rdp_raster_session.as_mut()
         } else {
             None
         };
@@ -2417,6 +2490,7 @@ impl RawDpcBackend for WgpuBackend {
                 None,
                 None,
                 None,
+                rdp_raster_session,
             )
             .map_err(RenderError::from)?;
 
@@ -2674,6 +2748,14 @@ impl RawDpcBackend for WgpuBackend {
         let mut compute_members = 0usize;
         let mut cpu_members = 0usize;
         {
+            let use_gpu_rdp_raster = self.triangle_pipeline.is_some()
+                && !self.probes.compute_raster_replace_enabled
+                && !self.probes.compute_raster_probe_enabled
+                && !self.probes.task_cpu_color_batch_enabled;
+            if use_gpu_rdp_raster {
+                self.ensure_rdp_raster_session()
+                    .expect("triangle_pipeline.is_some() guarantees GPU RDP session creation");
+            }
             let mut batch = self.coordinator.begin_execution_batch();
             let mut members = bounds
                 .into_iter()
@@ -2869,6 +2951,11 @@ impl RawDpcBackend for WgpuBackend {
                     let project_geometry = geometry.is_some_and(|plan| plan.draws());
                     let dump_native_textures =
                         !project_geometry && self.geometry.control().texture_dump_enabled();
+                    let rdp_raster_session = if use_gpu_rdp_raster && ordered_cpu_batch.is_none() {
+                        self.rdp_raster_session.as_mut()
+                    } else {
+                        None
+                    };
                     let (member, triangles, pending, mut draw_tmem, _, _) = execute_raw_dpc_inner(
                         &mut batch,
                         bound,
@@ -2882,6 +2969,7 @@ impl RawDpcBackend for WgpuBackend {
                         Some(&mut guest_read_pool),
                         ordered_cpu_batch,
                         task_cpu_phase_census.as_mut(),
+                        rdp_raster_session,
                     )
                     .map_err(RenderError::from)?;
                     if dump_native_textures {
@@ -3232,6 +3320,9 @@ impl RawDpcBackend for WgpuBackend {
                 PendingColorPublication::Sparse(checkpoint) => checkpoint.key(),
             };
             let exact_physical_coverage = pending.exact_physical_coverage;
+            let execution_backend = pending.execution_backend;
+            let prior_keys: Vec<ColorTargetKey> =
+                pending.prior_targets.iter().map(|p| p.key()).collect();
             for prior in pending.prior_targets {
                 registry
                     .prepare_publication(prior)
@@ -3240,14 +3331,16 @@ impl RawDpcBackend for WgpuBackend {
                     })
                     .publish();
             }
-            match pending.color {
+            let committed_full_gen = match pending.color {
                 PendingColorPublication::Full(initialized) => {
+                    let gen = initialized.generation();
                     registry
                         .prepare_publication(initialized)
                         .unwrap_or_else(|error| {
                             panic!("color-target publication rejected after guest commit: {error}")
                         })
                         .publish();
+                    Some(gen)
                 }
                 PendingColorPublication::Sparse(checkpoint) => {
                     let started = task_cpu_phase_census::started(
@@ -3264,10 +3357,65 @@ impl RawDpcBackend for WgpuBackend {
                         task_cpu_phase_census::Phase::SparsePublication,
                         started,
                     );
+                    None
                 }
-            }
+            };
             for depth in &pending.staged_depths {
                 registry.publish_depth_surface(depth);
+            }
+            if let Some(session) = self.rdp_raster_session.as_mut() {
+                for prior_key in prior_keys {
+                    session.invalidate(prior_key);
+                    session.invalidate_z_overlapping_range_except(prior_key.range(), None);
+                }
+                let committed_z_key = match execution_backend {
+                    ColorExecutionBackend::GpuRdpRaster(token) => {
+                        if let Some(gen) = committed_full_gen {
+                            if token.color_key == target_key {
+                                session.mark_color_committed(
+                                    target_key,
+                                    gen,
+                                    token.color_surface_gen,
+                                );
+                            }
+                        }
+                        if let Some((z_key, z_surface_gen)) = token.z_commit {
+                            session.mark_z_committed(z_key, z_surface_gen);
+                            Some(z_key)
+                        } else {
+                            None
+                        }
+                    }
+                    ColorExecutionBackend::Cpu => {
+                        session.invalidate(target_key);
+                        None
+                    }
+                };
+                // Color write to `target_key` invalidates any overlapping GPU Z-buffer
+                // (e.g. a FillRectangle Z-clear targeting `SetZImage` address).
+                session.invalidate_z_overlapping_range_except(target_key.range(), None);
+                // Every staged depth surface evicts all overlapping GPU Z-buffers
+                // (mirroring `ColorTargetRegistry::publish_depth_surface`), keeping
+                // only the exact GPU-committed `ZBufferKey` when applicable.
+                for depth in &pending.staged_depths {
+                    let addr = fn64_render_ir::PhysicalAddress::try_new(depth.address)
+                        .expect("staged depth surface carries a validated RDRAM address");
+                    let byte_len = depth
+                        .extent
+                        .pixels()
+                        .checked_mul(2)
+                        .expect("staged depth surface byte length fits u32");
+                    let end = addr
+                        .get()
+                        .checked_add(byte_len)
+                        .expect("staged depth surface end address fits u32");
+                    let range = fn64_render_ir::PhysicalRange::try_new(addr.get(), end)
+                        .expect("staged depth surface range is valid");
+                    let keep = committed_z_key.filter(|zk| {
+                        zk.address() == addr && zk.extent() == depth.extent
+                    });
+                    session.invalidate_z_overlapping_range_except(range, keep);
+                }
             }
             let mut committed = self.committed_vi.lock();
             if self.geometry.requested().is_some() {

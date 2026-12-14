@@ -907,7 +907,57 @@ pub(super) fn stage_color_commands(
             guest_writes,
             prepared_sparse_checkpoint: None,
             cpu_phase_attributed: false,
+            execution_backend: ColorExecutionBackend::Cpu,
         }));
+    }
+
+    // Default live GPU-resident RDP compute tile rasterizer routing:
+    // Whenever a GPU adapter is active (and neither diagnostic compute probe
+    // nor explicit A/B compute replacement is active), lower the packet's
+    // eligible FillRect/TexRect/RawTriangle schedule into one strongly-typed
+    // `RdpDrawBatch` + optional shared `ZBufferKey` and execute it on
+    // `GpuRdpRasterSession` with 0 per-draw stalls. Any unsupported silicon
+    // mode or error path falls back cleanly to the authoritative CPU loop
+    // below without mutating GPU state.
+    if collector.rdp_raster_session.is_some()
+        && !collector.collect_compute_probe
+        && collector.ordered_cpu_color_batch.is_none()
+        && !schedule.is_empty()
+    {
+        if let Some((completed, declared, commit_token)) = try_execute_schedule_on_gpu_rdp_raster(
+            collector,
+            &candidate,
+            key,
+            &schedule,
+            &tmem,
+            accumulated.as_deref(),
+            ordered_coverage.as_ref(),
+            &prior_targets,
+            &prior_target_write_counts,
+            &prior_guest_writes,
+            &mut depth_workspace,
+        )? {
+            let initialized = candidate.admit_completed_initialization(completed)?;
+            let final_guest_writes =
+                fill_completed_writes(key, initialized.device_bytes(), &declared)?;
+            depth_workspace.sync_color_write(
+                key,
+                initialized.device_bytes().device_bytes(),
+                &final_guest_writes,
+            );
+            let mut guest_writes = prior_guest_writes;
+            guest_writes.extend(final_guest_writes);
+            return Ok(Some(StagedFill {
+                prior_targets,
+                prior_target_write_counts,
+                staged_depths: depth_workspace.into_staged(),
+                initialized,
+                guest_writes,
+                prepared_sparse_checkpoint: None,
+                cpu_phase_attributed: false,
+                execution_backend: ColorExecutionBackend::GpuRdpRaster(commit_token),
+            }));
+        }
     }
 
     // Accesses only, in schedule order. Digests are deliberately absent
@@ -1209,6 +1259,7 @@ pub(super) fn stage_color_commands(
                     guest_writes: prior_guest_writes,
                     prepared_sparse_checkpoint: None,
                     cpu_phase_attributed: false,
+                    execution_backend: ColorExecutionBackend::Cpu,
                 }));
             }
             return Ok(None);
@@ -1281,6 +1332,7 @@ pub(super) fn stage_color_commands(
                 guest_writes,
                 prepared_sparse_checkpoint,
                 cpu_phase_attributed,
+                execution_backend: ColorExecutionBackend::Cpu,
             }))
         },
     )
@@ -2065,4 +2117,734 @@ pub(super) fn color_target_key_for_image(
 /// when framebuffers are seeded with palindromic `0xffff`).
 pub(super) fn logical_bytes_from_captured_rdram(captured: &[u8]) -> Vec<u8> {
     captured.to_vec()
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PrefixSlotIndex(usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum GpuScheduleIneligibleReason {
+    UnsupportedFillMode,
+    UnsupportedTexrectMode,
+    UnsupportedTriangleMode,
+    MissingDrawOrTileState,
+    MultipleZImagesInPacket,
+    InterpenetratingImageReadGap,
+    EmptyVisibleSchedule,
+    MissingColorSeed,
+    InvalidZBufferKey,
+}
+
+struct LoweredGpuSchedule {
+    batch: crate::targets::rdp_raster::RdpDrawBatch,
+    declared: Vec<ResourceAccess>,
+    claimed: TargetRectangle,
+    z_key: Option<crate::targets::rdp_raster::ZBufferKey>,
+    first_fill_covers_full_target: bool,
+}
+
+enum GpuScheduleLowering {
+    Ineligible(GpuScheduleIneligibleReason),
+    Lowered(LoweredGpuSchedule),
+}
+
+fn lower_schedule_for_gpu_rdp_raster(
+    collector: &ExecutionCollector<'_>,
+    candidate: &CandidateColorTarget,
+    key: ColorTargetKey,
+    schedule: &[(u32, ColorCommandKind)],
+    tmem: &TexrectTmemSource<'_>,
+) -> GpuScheduleLowering {
+    use crate::targets::rdp_raster::{
+        RdpDrawBatch, RdpDrawCommand, RdpFillRectOp, RdpRawTriangleOp, RdpTexRectOp,
+        RdpTriangleTexture, TmemSnapshot, ZBufferKey,
+    };
+
+    let extent = key.extent();
+    let mut committed_tmem_snap: Option<TmemSnapshot> = None;
+    let mut pending_tmem_snaps: Vec<(PrefixSlotIndex, TmemSnapshot)> = Vec::new();
+
+    let mut resolve_tmem_snapshot =
+        |command_index: u32, triangle_index: usize| -> Option<TmemSnapshot> {
+            match tmem {
+                TexrectTmemSource::Pending { pending, prefixes } => {
+                    let slot = prefixes
+                        .iter()
+                        .rposition(|(load_index, _)| *load_index < command_index)
+                        .map(PrefixSlotIndex);
+                    match slot {
+                        Some(slot_idx) => {
+                            if let Some((_, existing)) =
+                                pending_tmem_snaps.iter().find(|(p, _)| *p == slot_idx)
+                            {
+                                return Some(existing.clone());
+                            }
+                            let prefix = &prefixes[slot_idx.0].1;
+                            let image = pending.prefix_image(prefix).ok()?;
+                            super::convert::verify_tmem_identity(&image, true, triangle_index)
+                                .ok()?;
+                            let proj = super::convert::project_proposed_image(&image).ok()?;
+                            let snap = TmemSnapshot::new(proj);
+                            pending_tmem_snaps.push((slot_idx, snap.clone()));
+                            Some(snap)
+                        }
+                        None => {
+                            super::convert::verify_tmem_identity(
+                                collector.physical,
+                                false,
+                                triangle_index,
+                            )
+                            .ok()?;
+                            Some(
+                                committed_tmem_snap
+                                    .get_or_insert_with(|| {
+                                        TmemSnapshot::new(project_committed_tmem(
+                                            collector.physical,
+                                        ))
+                                    })
+                                    .clone(),
+                            )
+                        }
+                    }
+                }
+                TexrectTmemSource::Committed(state) => {
+                    super::convert::verify_tmem_identity(*state, false, triangle_index).ok()?;
+                    Some(
+                        committed_tmem_snap
+                            .get_or_insert_with(|| {
+                                TmemSnapshot::new(project_committed_tmem(*state))
+                            })
+                            .clone(),
+                    )
+                }
+            }
+        };
+
+    let mut commands = Vec::with_capacity(schedule.len());
+    let mut declared: Vec<ResourceAccess> = Vec::new();
+    let mut claimed: Option<TargetRectangle> = None;
+    let mut bound_z_addr: Option<fn64_render_ir::PhysicalAddress> = None;
+    let mut first_fill_covers_full_target = false;
+
+    for (schedule_pos, &(_, kind)) in schedule.iter().enumerate() {
+        match kind {
+            ColorCommandKind::Fill(index) => {
+                let (_, fill, fill_other_mode, fill_scissor, ..) = &collector.plan.fills[index];
+                let Some(other_mode) = *fill_other_mode else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedFillMode,
+                    );
+                };
+                if other_mode.cycle_type() != CycleType::Fill {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedFillMode,
+                    );
+                }
+                let Some(fill_color_val) = fill.fill_color else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let scissor =
+                    super::convert::texrect_scissor_or_full_target(*fill_scissor, extent);
+                let rectangle = FillRectangle::from_wire_fields(
+                    fill.upper_left_x,
+                    fill.upper_left_y,
+                    fill.lower_right_x,
+                    fill.lower_right_y,
+                );
+                let Ok(maybe_op) = RdpFillRectOp::try_new(
+                    key,
+                    other_mode,
+                    FillColor::from_wire(fill_color_val.value),
+                    rectangle,
+                    scissor,
+                ) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedFillMode,
+                    );
+                };
+                let Some(op) = maybe_op else {
+                    continue;
+                };
+                let Ok(accesses) = super::convert::fill_accesses(&collector.plan.accesses, fill)
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let r = op.rect();
+                if schedule_pos == 0
+                    && r.x0() == 0
+                    && r.y0() == 0
+                    && r.x1() + 1 == extent.width()
+                    && r.y1() + 1 == extent.height()
+                {
+                    first_fill_covers_full_target = true;
+                }
+                let Ok(rect) = TargetRectangle::try_new(
+                    r.x0(),
+                    r.y0(),
+                    r.x1() - r.x0() + 1,
+                    r.y1() - r.y0() + 1,
+                ) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedFillMode,
+                    );
+                };
+                claimed = Some(union_target_rectangle(rect, claimed));
+                declared.extend_from_slice(accesses);
+                commands.push(RdpDrawCommand::FillRect(op));
+            }
+            ColorCommandKind::Texrect(index) => {
+                let (
+                    span,
+                    triangle_index,
+                    tile_index,
+                    command_index,
+                    flipped_axes,
+                    _,
+                    wire_gradients,
+                ) = collector.plan.texrect_commands[index];
+                let Some(span) = span else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let Ok(draw_state) = collector.plan.triangles[triangle_index].draw.as_ref() else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let Some(viewport) = draw_state.viewport else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let other_mode = draw_state.other_mode;
+                if other_mode.texture_filter() == crate::TextureFilter::Average
+                    || other_mode.depth_compare_enabled()
+                    || other_mode.depth_update_enabled()
+                {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTexrectMode,
+                    );
+                }
+                let (Some(descriptor), Some(size)) =
+                    collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile_index)]
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let Ok(tile) = crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let tile1_index = (tile_index + 1) & 7;
+                let tile1 = match collector.plan.triangles[triangle_index].neutral_tiles
+                    [usize::from(tile1_index)]
+                {
+                    (Some(descriptor1), Some(size1)) => {
+                        crate::targets::TexrectTileBinding::try_from_neutral(descriptor1, size1)
+                            .ok()
+                    }
+                    _ => None,
+                };
+                let upper_left = draw_state.vertices[0].texcoord;
+                let Ok(second) = collector.plan.triangles[triangle_index + 1].draw.as_ref() else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let lower_right = second.vertices[0].texcoord;
+                let Ok(mut draw) = crate::targets::TexrectDraw::try_from_viewport_and_texcoords(
+                    viewport,
+                    upper_left,
+                    lower_right,
+                ) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTexrectMode,
+                    );
+                };
+                if let Some((dsdx, dtdy)) = wire_gradients {
+                    draw = draw.with_wire_gradients(
+                        dsdx,
+                        dtdy,
+                        other_mode.cycle_type() == CycleType::Copy,
+                    );
+                }
+                if flipped_axes {
+                    draw = draw.with_flipped_axes();
+                }
+                let start = span.first_access_index as usize;
+                let Some(end) = start.checked_add(span.access_count as usize) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let Some(accesses) = collector
+                    .plan
+                    .accesses
+                    .get(start..end)
+                    .filter(|slice| !slice.is_empty())
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                if verify_accesses_inside(accesses, key).is_err() {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                }
+                let scissor =
+                    super::convert::texrect_scissor_or_full_target(draw_state.scissor, extent);
+                if matches!(
+                    crate::targets::texrect::clip_texrect_extent(
+                        draw,
+                        Some(scissor),
+                        extent.width(),
+                        extent.height(),
+                    ),
+                    crate::PrimitiveClip::Empty
+                ) {
+                    continue;
+                }
+                let Some(tmem_snap) = resolve_tmem_snapshot(command_index, triangle_index) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let shading = crate::targets::TexrectShading::new(
+                    draw_state.combine_params,
+                    draw_state.env_color,
+                    draw_state.prim_color,
+                );
+                let blend_registers = crate::targets::TexrectBlendRegisters::new(
+                    draw_state.blend_color,
+                    draw_state.fog_color,
+                );
+                let Ok(op) = RdpTexRectOp::try_new(
+                    other_mode,
+                    draw,
+                    tile,
+                    tile1,
+                    tmem_snap,
+                    other_mode.texture_lut_mode(),
+                    shading,
+                    blend_registers,
+                    Some(scissor),
+                ) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTexrectMode,
+                    );
+                };
+                let Ok(rect) = claimed_rectangle_from_accesses(key, accesses, triangle_index)
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                claimed = Some(union_target_rectangle(rect, claimed));
+                declared.extend_from_slice(accesses);
+                commands.push(RdpDrawCommand::TexRect(op));
+            }
+            ColorCommandKind::RawTriangle(index) => {
+                let cmd_idx = CommandIndex::new(index);
+                let scheduled = &collector.plan.raw_triangle_commands[cmd_idx];
+                let triangle_index = scheduled.triangle_index;
+                let command_index = scheduled.command_index;
+                let triangle_z_addr = scheduled.z_image_address;
+                let Ok(draw_state) = collector.plan.triangles[triangle_index].draw.as_ref() else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let Ok(triangle) = decode_scheduled_raw_triangle(collector, cmd_idx) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let Ok(accesses) = scheduled_raw_triangle_accesses(collector, candidate, cmd_idx)
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                let other_mode = draw_state.other_mode;
+                if other_mode.texture_filter() == crate::TextureFilter::Average {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTriangleMode,
+                    );
+                }
+                let wants_depth =
+                    other_mode.depth_compare_enabled() || other_mode.depth_update_enabled();
+                if wants_depth {
+                    let Some(z_addr_raw) = triangle_z_addr else {
+                        return GpuScheduleLowering::Ineligible(
+                            GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                        );
+                    };
+                    let Ok(z_addr) = fn64_render_ir::PhysicalAddress::try_new(z_addr_raw) else {
+                        return GpuScheduleLowering::Ineligible(
+                            GpuScheduleIneligibleReason::InvalidZBufferKey,
+                        );
+                    };
+                    if let Some(prev_z) = bound_z_addr {
+                        if prev_z != z_addr {
+                            return GpuScheduleLowering::Ineligible(
+                                GpuScheduleIneligibleReason::MultipleZImagesInPacket,
+                            );
+                        }
+                    } else {
+                        bound_z_addr = Some(z_addr);
+                    }
+                    if other_mode.depth_mode() == crate::state::DepthMode::Interpenetrating
+                        && other_mode.image_read_enabled()
+                    {
+                        return GpuScheduleLowering::Ineligible(
+                            GpuScheduleIneligibleReason::InterpenetratingImageReadGap,
+                        );
+                    }
+                }
+                let shading = crate::targets::TexrectShading::new(
+                    draw_state.combine_params,
+                    draw_state.env_color,
+                    draw_state.prim_color,
+                );
+                let texture = if triangle.flags().textured() {
+                    let tile_index = usize::from(triangle.tile().get());
+                    match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {
+                        (Some(descriptor), Some(size)) => {
+                            let Ok(tile) = crate::targets::TexrectTileBinding::try_from_neutral(
+                                descriptor, size,
+                            ) else {
+                                return GpuScheduleLowering::Ineligible(
+                                    GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                                );
+                            };
+                            let Some(tmem_snap) =
+                                resolve_tmem_snapshot(command_index, triangle_index.get())
+                            else {
+                                return GpuScheduleLowering::Ineligible(
+                                    GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                                );
+                            };
+                            Some(RdpTriangleTexture::new(tile, tmem_snap, other_mode))
+                        }
+                        _ => {
+                            let cycles = match other_mode.cycle_type() {
+                                CycleType::OneCycle => {
+                                    Some(crate::targets::CombinerProgramCycles::OnlySecondSlice)
+                                }
+                                CycleType::TwoCycle => {
+                                    Some(crate::targets::CombinerProgramCycles::BothSlices)
+                                }
+                                _ => None,
+                            };
+                            let combiner_ignores_texture = cycles.is_some_and(|c| {
+                                shading
+                                    .validate_combiner_program_for(
+                                        c,
+                                        triangle.flags().shaded(),
+                                        false,
+                                    )
+                                    .is_ok()
+                            });
+                            if combiner_ignores_texture {
+                                None
+                            } else {
+                                return GpuScheduleLowering::Ineligible(
+                                    GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                let blend_registers = crate::targets::TexrectBlendRegisters::new(
+                    draw_state.blend_color,
+                    draw_state.fog_color,
+                );
+                let scissor =
+                    super::convert::texrect_scissor_or_full_target(draw_state.scissor, extent);
+                let Ok(maybe_op) = RdpRawTriangleOp::try_new(
+                    key,
+                    other_mode,
+                    triangle,
+                    shading,
+                    blend_registers,
+                    texture,
+                    draw_state.prim_depth,
+                    scissor,
+                ) else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTriangleMode,
+                    );
+                };
+                let Some(op) = maybe_op else {
+                    continue;
+                };
+                let Ok(rect) =
+                    claimed_rectangle_from_accesses(key, &accesses, triangle_index.get())
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
+                claimed = Some(union_target_rectangle(rect, claimed));
+                declared.extend(accesses);
+                commands.push(RdpDrawCommand::RawTriangle(op));
+            }
+        }
+    }
+
+    if commands.is_empty() {
+        return GpuScheduleLowering::Ineligible(GpuScheduleIneligibleReason::EmptyVisibleSchedule);
+    }
+    let Some(final_claimed) = claimed else {
+        return GpuScheduleLowering::Ineligible(GpuScheduleIneligibleReason::EmptyVisibleSchedule);
+    };
+    let Ok(batch) = RdpDrawBatch::try_new(key, commands) else {
+        return GpuScheduleLowering::Ineligible(GpuScheduleIneligibleReason::UnsupportedTriangleMode);
+    };
+    let z_key = match bound_z_addr {
+        Some(addr) => {
+            let Ok(zk) = ZBufferKey::try_new(addr, extent) else {
+                return GpuScheduleLowering::Ineligible(
+                    GpuScheduleIneligibleReason::InvalidZBufferKey,
+                );
+            };
+            Some(zk)
+        }
+        None => None,
+    };
+
+    GpuScheduleLowering::Lowered(LoweredGpuSchedule {
+        batch,
+        declared,
+        claimed: final_claimed,
+        z_key,
+        first_fill_covers_full_target,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_execute_schedule_on_gpu_rdp_raster(
+    collector: &mut ExecutionCollector<'_>,
+    candidate: &CandidateColorTarget,
+    key: ColorTargetKey,
+    schedule: &[(u32, ColorCommandKind)],
+    tmem: &TexrectTmemSource<'_>,
+    accumulated: Option<&[u8]>,
+    ordered_coverage: Option<&ColorCoverageState>,
+    prior_targets: &[InitializedCandidateColorTarget],
+    prior_target_write_counts: &[usize],
+    prior_guest_writes: &[CompletedWrite],
+    depth_workspace: &mut PacketDepthWorkspace,
+) -> Result<
+    Option<(
+        CompletedColorTargetWrite,
+        Vec<ResourceAccess>,
+        crate::targets::rdp_raster::session::GpuRdpCommitToken,
+    )>,
+    WgpuRawDpcExecutionError,
+> {
+    use crate::targets::rdp_raster::session::{DepthAttachmentSeed, GpuRdpCommitToken};
+    use crate::targets::rdp_raster::{DepthSeed, RdpRasterError, SurfaceSeed};
+
+    let lowered = match lower_schedule_for_gpu_rdp_raster(collector, candidate, key, schedule, tmem)
+    {
+        GpuScheduleLowering::Ineligible(_reason) => return Ok(None),
+        GpuScheduleLowering::Lowered(lowered) => lowered,
+    };
+
+    let color_seed = match (accumulated, ordered_coverage) {
+        (Some(bytes), Some(cov)) => SurfaceSeed::Existing {
+            bytes,
+            coverage: cov,
+        },
+        (None, _) if lowered.first_fill_covers_full_target => SurfaceSeed::ZeroedFullCoverage,
+        _ => return Ok(None),
+    };
+
+    let extent = key.extent();
+    let updates_depth = lowered.batch.updates_depth();
+    let z_key = lowered.z_key;
+
+    let prior_touched_color = prior_targets.iter().any(|p| p.key() == key);
+    let prior_touched_z = z_key.is_some_and(|zk| {
+        prior_targets
+            .iter()
+            .any(|p| zk.overlaps_range(p.key().range()))
+    });
+    let z_already_in_workspace = z_key.is_some_and(|zk| {
+        depth_workspace
+            .entries
+            .iter()
+            .any(|e| e.address == zk.address().get())
+    });
+
+    // Reuse GPU-resident Z ONLY when it holds a committed depth generation
+    // (atomic non-mutation: failed/dropped packets never leave reusable Z) and
+    // no prior target in this packet touched it.
+    let depth_seed_cells: Option<Vec<crate::targets::DepthCell>> = if let Some(zk) = z_key {
+        let can_reuse_gpu_z = !prior_touched_z
+            && !z_already_in_workspace
+            && collector
+                .rdp_raster_session
+                .as_deref()
+                .is_some_and(|s| s.is_z_coherent_committed(zk));
+        if can_reuse_gpu_z {
+            None
+        } else {
+            let registry = collector
+                .color_targets
+                .as_ref()
+                .expect("color_target_key populates the registry");
+            let cells = depth_workspace.cells_mut(
+                zk.address().get(),
+                extent,
+                registry,
+                prior_targets,
+                prior_target_write_counts,
+                prior_guest_writes,
+            )?;
+            Some(cells.to_vec())
+        }
+    } else {
+        None
+    };
+
+    let session = collector
+        .rdp_raster_session
+        .as_deref_mut()
+        .expect("caller checked rdp_raster_session.is_some()");
+
+    if prior_touched_color || !session.is_color_coherent_with(key, candidate.predecessor()) {
+        session.invalidate(key);
+    }
+    let depth_attachment = match z_key {
+        None => DepthAttachmentSeed::None,
+        Some(zk) => {
+            if let Some(cells) = depth_seed_cells.as_deref() {
+                session.invalidate_z(zk);
+                DepthAttachmentSeed::Bound {
+                    key: zk,
+                    seed_if_missing: DepthSeed::ExistingCells(cells),
+                }
+            } else {
+                DepthAttachmentSeed::Bound {
+                    key: zk,
+                    seed_if_missing: DepthSeed::Zeroed,
+                }
+            }
+        }
+    };
+
+    let fences = match session.submit_batch(color_seed, depth_attachment, &lowered.batch) {
+        Ok(fences) => fences,
+        Err(
+            RdpRasterError::GpuUnsupported(_)
+            | RdpRasterError::UnreconciledSeedCoverage
+            | RdpRasterError::InconsistentSeedCoverage { .. },
+        ) => {
+            return Ok(None);
+        }
+        Err(err) => {
+            session.invalidate(key);
+            if let Some(zk) = z_key {
+                session.invalidate_z(zk);
+            }
+            return Err(WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()));
+        }
+    };
+
+    let color_rb = match session.materialize_lazy(key) {
+        Ok(Some(rb)) => rb,
+        Err(RdpRasterError::GpuShaderTrap { .. }) => {
+            // Sticky GPU TMEM/inter-cvg shader trap: evict and delegate to CPU
+            // so the authoritative path surfaces the exact typed `(column, row, source)` error.
+            session.invalidate(key);
+            if let Some(zk) = z_key {
+                session.invalidate_z(zk);
+            }
+            return Ok(None);
+        }
+        Err(err) => {
+            session.invalidate(key);
+            if let Some(zk) = z_key {
+                session.invalidate_z(zk);
+            }
+            return Err(WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()));
+        }
+        Ok(None) => {
+            return Err(WgpuRawDpcExecutionError::GpuRdpRaster(
+                "freshly submitted GPU color surface unexpectedly returned None on readback".into(),
+            ));
+        }
+    };
+
+    let z_commit = if let Some(zk) = z_key {
+        if updates_depth {
+            let z_rb = match session.materialize_z_lazy(zk) {
+                Ok(Some(rb)) => rb,
+                Err(err) => {
+                    session.invalidate(key);
+                    session.invalidate_z(zk);
+                    return Err(WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()));
+                }
+                Ok(None) => {
+                    return Err(WgpuRawDpcExecutionError::GpuRdpRaster(
+                        "freshly updated GPU z-buffer unexpectedly returned None on readback"
+                            .into(),
+                    ));
+                }
+            };
+            let registry = collector
+                .color_targets
+                .as_ref()
+                .expect("color_target_key populates the registry");
+            let dst = depth_workspace.cells_mut(
+                zk.address().get(),
+                extent,
+                registry,
+                prior_targets,
+                prior_target_write_counts,
+                prior_guest_writes,
+            )?;
+            dst.copy_from_slice(&z_rb.cells);
+            Some((zk, fences.depth_fence().expect("bound z fence").generation()))
+        } else {
+            fences.depth_fence().map(|f| (zk, f.generation()))
+        }
+    } else {
+        None
+    };
+
+    let device_bytes = crate::DeviceColorBytes::new_for_fill(
+        key,
+        candidate.generation(),
+        key.format(),
+        color_rb.bytes,
+    )?;
+    let completed = CompletedColorTargetWrite::new_for_fill(
+        key,
+        candidate.generation(),
+        key.range(),
+        lowered.claimed,
+        device_bytes,
+        Some(color_rb.coverage),
+    );
+    let commit_token = GpuRdpCommitToken {
+        color_key: key,
+        color_surface_gen: fences.color_fence().generation(),
+        z_commit,
+    };
+    Ok(Some((completed, lowered.declared, commit_token)))
 }

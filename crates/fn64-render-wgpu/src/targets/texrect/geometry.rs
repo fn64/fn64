@@ -478,7 +478,7 @@ pub(crate) fn clip_texrect_pixel_bounds(
 /// Delegates to [`clip_texrect_pixel_bounds`] and returns
 /// [`crate::targets::PrimitiveClip::Empty`] when no column or row survives
 /// (valid 0-pixel draw on hardware and in `fn64-render-reference`).
-pub(in crate::targets) fn clip_texrect_extent(
+pub(crate) fn clip_texrect_extent(
     draw: TexrectDraw,
     scissor: Option<RdpScissorRect>,
     extent_width: u32,

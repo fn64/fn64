@@ -1758,6 +1758,7 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
         task_cpu_phase_census: None,
         defer_compute_replacement: false,
         deferred_compute: None,
+        rdp_raster_session: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan
@@ -2350,6 +2351,7 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
         task_cpu_phase_census: None,
         defer_compute_replacement: false,
         deferred_compute: None,
+        rdp_raster_session: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan.triangle_commands
@@ -2612,6 +2614,7 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
         task_cpu_phase_census: None,
         defer_compute_replacement: false,
         deferred_compute: None,
+        rdp_raster_session: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan
@@ -2679,6 +2682,7 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
         task_cpu_phase_census: None,
         defer_compute_replacement: false,
         deferred_compute: None,
+        rdp_raster_session: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan

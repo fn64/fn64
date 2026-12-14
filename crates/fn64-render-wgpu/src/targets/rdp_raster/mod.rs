@@ -34,7 +34,9 @@ use crate::targets::fragment::{
 };
 use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::TexrectDraw;
-use crate::targets::{ColorCoverageState, ColorTargetKey, RdpScissorRect, TargetError};
+use crate::targets::{
+    ColorCoverageState, ColorTargetExtent, ColorTargetKey, RdpScissorRect, TargetError,
+};
 use crate::tmem::TmemGpuProjection;
 use crate::{TextureFilter, TextureLutMode};
 
@@ -182,7 +184,195 @@ impl ReadbackFence {
     }
 }
 
-/// Initial depth-plane seed for a resident color+depth surface.
+/// Strongly-typed `SetZImage` (`0x3e`) depth-buffer identity.
+///
+/// Keyed independently from [`ColorTargetKey`] so multiple color targets (e.g.
+/// double-buffered `CFB0`/`CFB1` or offscreen color attachments) sharing one
+/// `SetZImage` address share a single GPU-resident depth buffer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ZBufferKey {
+    address: fn64_render_ir::PhysicalAddress,
+    extent: ColorTargetExtent,
+}
+
+impl ZBufferKey {
+    pub(crate) fn try_new(
+        address: fn64_render_ir::PhysicalAddress,
+        extent: ColorTargetExtent,
+    ) -> Result<Self, RdpRasterError> {
+        let byte_len = extent
+            .pixels()
+            .checked_mul(2)
+            .ok_or(RdpRasterError::InvalidZBufferKey {
+                address: address.get(),
+                extent,
+            })?;
+        if address.get().checked_add(byte_len).is_none() {
+            return Err(RdpRasterError::InvalidZBufferKey {
+                address: address.get(),
+                extent,
+            });
+        }
+        Ok(Self { address, extent })
+    }
+
+    pub(crate) const fn address(self) -> fn64_render_ir::PhysicalAddress {
+        self.address
+    }
+
+    pub(crate) const fn extent(self) -> ColorTargetExtent {
+        self.extent
+    }
+
+    pub(crate) const fn byte_len(self) -> u32 {
+        self.extent.pixels().saturating_mul(2)
+    }
+
+    pub(crate) const fn overlaps_range(self, range: fn64_render_ir::PhysicalRange) -> bool {
+        let len = range.len();
+        if len == 0 {
+            return false;
+        }
+        let z_start = self.address.get();
+        let z_end = z_start.saturating_add(self.byte_len());
+        let r_start = range.start().get();
+        let r_end = r_start.saturating_add(len);
+        z_start < r_end && r_start < z_end
+    }
+}
+
+/// Monotonic identifier for a resident depth surface owned by an
+/// [`RdpRasterBackend`]. Constructible only within this module.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ZBufferId(u64);
+
+impl ZBufferId {
+    pub(super) const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+/// Strongly-typed handle to a resident `SetZImage` depth surface.
+///
+/// Non-`Copy` and non-`Clone`, binding backend instance identity, depth surface
+/// identity, [`ZBufferKey`], residency, and monotonic [`SurfaceGeneration`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ZBufferHandle {
+    backend_id: BackendInstanceId,
+    id: ZBufferId,
+    key: ZBufferKey,
+    residency: SurfaceResidency,
+    generation: SurfaceGeneration,
+}
+
+impl ZBufferHandle {
+    pub(super) const fn new(
+        backend_id: BackendInstanceId,
+        id: ZBufferId,
+        key: ZBufferKey,
+        residency: SurfaceResidency,
+    ) -> Self {
+        Self {
+            backend_id,
+            id,
+            key,
+            residency,
+            generation: SurfaceGeneration::INITIAL,
+        }
+    }
+
+    pub(crate) const fn backend_id(&self) -> BackendInstanceId {
+        self.backend_id
+    }
+
+    pub(crate) const fn id(&self) -> ZBufferId {
+        self.id
+    }
+
+    pub(crate) const fn key(&self) -> ZBufferKey {
+        self.key
+    }
+
+    pub(crate) const fn residency(&self) -> SurfaceResidency {
+        self.residency
+    }
+
+    pub(crate) const fn generation(&self) -> SurfaceGeneration {
+        self.generation
+    }
+
+    pub(super) fn advance_generation(&mut self) -> SurfaceGeneration {
+        self.generation = self.generation.next();
+        self.generation
+    }
+}
+
+/// Fence token authorizing a lazy [`RdpRasterBackend::readback_z_buffer`] for
+/// the exact `(BackendInstanceId, ZBufferId, SurfaceGeneration)` that produced it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZBufferReadbackFence {
+    backend_id: BackendInstanceId,
+    z_buffer_id: ZBufferId,
+    generation: SurfaceGeneration,
+}
+
+impl ZBufferReadbackFence {
+    pub(super) const fn new(
+        backend_id: BackendInstanceId,
+        z_buffer_id: ZBufferId,
+        generation: SurfaceGeneration,
+    ) -> Self {
+        Self {
+            backend_id,
+            z_buffer_id,
+            generation,
+        }
+    }
+
+    pub(crate) const fn backend_id(self) -> BackendInstanceId {
+        self.backend_id
+    }
+
+    pub(crate) const fn z_buffer_id(self) -> ZBufferId {
+        self.z_buffer_id
+    }
+
+    pub(crate) const fn generation(self) -> SurfaceGeneration {
+        self.generation
+    }
+}
+
+/// Typed fence pair returned by [`RdpRasterBackend::submit_batch`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchSubmitFences {
+    color: ReadbackFence,
+    depth: Option<ZBufferReadbackFence>,
+}
+
+impl BatchSubmitFences {
+    pub(super) const fn new(color: ReadbackFence, depth: Option<ZBufferReadbackFence>) -> Self {
+        Self { color, depth }
+    }
+
+    pub(crate) const fn color_fence(self) -> ReadbackFence {
+        self.color
+    }
+
+    pub(crate) const fn depth_fence(self) -> Option<ZBufferReadbackFence> {
+        self.depth
+    }
+}
+
+/// Strongly-typed depth attachment passed to [`RdpRasterBackend::submit_batch`].
+pub(crate) enum RdpBatchDepthAttachment<'a> {
+    /// Batch contains no depth-reading or depth-writing draws.
+    None,
+    /// Batch binds a resident `SetZImage` depth buffer shared across any color
+    /// targets that reference the same [`ZBufferKey`].
+    Bound(&'a mut ZBufferHandle),
+}
+
+/// Initial depth-plane seed for [`RdpRasterBackend::create_z_buffer`].
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum DepthSeed<'a> {
     /// Zeroed depth plane `(z=0, dz=0)`, matching `raw_triangle.rs`'s default
@@ -191,31 +381,27 @@ pub(crate) enum DepthSeed<'a> {
     /// Cleared far-plane depth `(z=0x3fffc, dz=0)` (standard N64 Z-clear).
     MaxDepth,
     /// Explicit per-pixel `(18-bit Z, 4-bit encoded DeltaZ)` cells.
-    #[allow(dead_code)]
     ExistingCells(&'a [DepthCell]),
 }
 
-/// Initial pixel+coverage+depth seed when creating a resident color+depth surface.
+/// Initial pixel+coverage seed when creating a resident color surface.
 ///
-/// Depth seeding is always explicit (`depth: DepthSeed<'_>`) so callers cannot
-/// silently default to `DepthSeed::Zeroed` (`mem_z = 0`, nearest) and corrupt
-/// subsequent `Z_CMP` draws.
+/// Depth residency is managed independently via [`ZBufferKey`] and
+/// [`RdpRasterBackend::create_z_buffer`].
 pub(crate) enum SurfaceSeed<'a> {
     /// Zeroed color with full coverage (`8`) on every pixel, with visible
     /// coverage bits consistent with `Coverage::FULL` (RGBA16 low bit = `1`,
-    /// RGBA32 alpha top 3 bits = `0xe0`) and an explicit [`DepthSeed`].
-    ZeroedFullCoverage { depth: DepthSeed<'a> },
+    /// RGBA32 alpha top 3 bits = `0xe0`).
+    ZeroedFullCoverage,
     /// Explicit guest-endian device bytes + exact per-pixel coverage state
-    /// (every cell in `1..=8`, with visible coverage bits matching `bytes`)
-    /// and an explicit [`DepthSeed`].
+    /// (every cell in `1..=8`, with visible coverage bits matching `bytes`).
     Existing {
         bytes: &'a [u8],
         coverage: &'a ColorCoverageState,
-        depth: DepthSeed<'a>,
     },
 }
 
-/// Host-visible readback snapshot produced lazily by
+/// Host-visible color+coverage readback snapshot produced lazily by
 /// [`RdpRasterBackend::readback_surface`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SurfaceReadback {
@@ -223,7 +409,15 @@ pub(crate) struct SurfaceReadback {
     pub(crate) generation: SurfaceGeneration,
     pub(crate) bytes: Vec<u8>,
     pub(crate) coverage: ColorCoverageState,
-    pub(crate) depth: Vec<DepthCell>,
+}
+
+/// Host-visible depth readback snapshot produced lazily by
+/// [`RdpRasterBackend::readback_z_buffer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZBufferReadback {
+    pub(crate) key: ZBufferKey,
+    pub(crate) generation: SurfaceGeneration,
+    pub(crate) cells: Vec<DepthCell>,
 }
 
 /// Allocator-minted unique identity of an immutable [`TmemSnapshot`].
@@ -915,6 +1109,23 @@ impl RdpDrawBatch {
     pub(crate) fn commands(&self) -> &[RdpDrawCommand] {
         &self.commands
     }
+
+    pub(crate) fn requires_depth(&self) -> bool {
+        self.commands.iter().any(|cmd| match cmd {
+            RdpDrawCommand::RawTriangle(op) => {
+                op.depth_mode().compare() == DepthToggle::Enabled
+                    || op.depth_mode().update() == DepthToggle::Enabled
+            }
+            RdpDrawCommand::FillRect(_) | RdpDrawCommand::TexRect(_) => false,
+        })
+    }
+
+    pub(crate) fn updates_depth(&self) -> bool {
+        self.commands.iter().any(|cmd| match cmd {
+            RdpDrawCommand::RawTriangle(op) => op.depth_mode().update() == DepthToggle::Enabled,
+            RdpDrawCommand::FillRect(_) | RdpDrawCommand::TexRect(_) => false,
+        })
+    }
 }
 
 /// Validates that `bytes` and `coverage` agree on every pixel's visible
@@ -957,10 +1168,10 @@ pub(super) fn validate_seed_bytes_and_coverage(
 
 /// Validates and expands a [`DepthSeed`] into `pixels` `DepthCell`s.
 pub(super) fn materialize_depth_seed(
-    key: ColorTargetKey,
+    extent: ColorTargetExtent,
     depth: DepthSeed<'_>,
 ) -> Result<Vec<DepthCell>, RdpRasterError> {
-    let expected_pixels = key.extent().pixels() as usize;
+    let expected_pixels = extent.pixels() as usize;
     match depth {
         DepthSeed::Zeroed => Ok(vec![(0u32, 0u8); expected_pixels]),
         DepthSeed::MaxDepth => Ok(vec![(0x3fffcu32, 0u8); expected_pixels]),
@@ -986,6 +1197,29 @@ pub(super) fn materialize_depth_seed(
 pub(crate) enum RdpRasterError {
     #[error("unknown resident surface handle {0:?}")]
     UnknownSurface(SurfaceId),
+    #[error("unknown resident z-buffer handle {0:?}")]
+    UnknownZBuffer(ZBufferId),
+    #[error("invalid z-buffer key at 0x{address:08x} with extent {extent:?}")]
+    InvalidZBufferKey {
+        address: u32,
+        extent: ColorTargetExtent,
+    },
+    #[error("batch requires a bound SetZImage depth buffer but none was attached")]
+    MissingDepthAttachment,
+    #[error("z-buffer extent {depth:?} does not match color target extent {color:?}")]
+    DepthExtentMismatch {
+        color: ColorTargetExtent,
+        depth: ColorTargetExtent,
+    },
+    #[error(
+        "z-buffer readback fence ({fence_z:?}, gen {fence_gen:?}) does not match z-buffer ({z_buffer:?}, gen {z_gen:?})"
+    )]
+    InvalidZReadbackFence {
+        z_buffer: ZBufferId,
+        z_gen: SurfaceGeneration,
+        fence_z: ZBufferId,
+        fence_gen: SurfaceGeneration,
+    },
     #[error("surface handle belongs to backend {handle:?}, expected {expected:?}")]
     BackendMismatch {
         expected: BackendInstanceId,
@@ -1043,6 +1277,8 @@ pub(crate) enum RdpRasterError {
     Target(#[from] TargetError),
     #[error("GPU RDP rasterizer unsupported operation: {0}")]
     GpuUnsupported(String),
+    #[error("GPU RDP rasterizer shader trap (status code {status_code:#x})")]
+    GpuShaderTrap { status_code: u32 },
     #[error("GPU RDP rasterizer readback failed: {0}")]
     GpuReadback(String),
 }
@@ -1056,15 +1292,32 @@ pub(crate) trait RdpRasterBackend {
         seed: SurfaceSeed<'_>,
     ) -> Result<ColorDepthSurfaceHandle, RdpRasterError>;
 
+    fn create_z_buffer(
+        &mut self,
+        key: ZBufferKey,
+        seed: DepthSeed<'_>,
+    ) -> Result<ZBufferHandle, RdpRasterError>;
+
     fn submit_batch(
         &mut self,
         surface: &mut ColorDepthSurfaceHandle,
+        depth: RdpBatchDepthAttachment<'_>,
         batch: &RdpDrawBatch,
-    ) -> Result<ReadbackFence, RdpRasterError>;
+    ) -> Result<BatchSubmitFences, RdpRasterError>;
 
     fn readback_surface(
         &mut self,
         surface: &ColorDepthSurfaceHandle,
         fence: ReadbackFence,
     ) -> Result<SurfaceReadback, RdpRasterError>;
+
+    fn readback_z_buffer(
+        &mut self,
+        z_buffer: &ZBufferHandle,
+        fence: ZBufferReadbackFence,
+    ) -> Result<ZBufferReadback, RdpRasterError>;
+
+    fn release_surface(&mut self, surface: ColorDepthSurfaceHandle) -> Result<(), RdpRasterError>;
+
+    fn release_z_buffer(&mut self, z_buffer: ZBufferHandle) -> Result<(), RdpRasterError>;
 }

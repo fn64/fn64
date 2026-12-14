@@ -143,9 +143,9 @@ pub use execute::WgpuRawDpcExecutionError;
 use execute::{
     admit_task_compute_member, complete_deferred_compute_segment,
     compute_program_attribution_from_ids, compute_segment_program_attribution,
-    execute_raw_dpc_inner, ComputeEligibleTaskMember, DeferredComputeColor, ExactCheckpointImages,
-    ExecutionCollector, StagedFill, StagedOutcome, StagedRawDpcMember, TaskComputeCpuReason,
-    TaskComputeDisposition, TaskMemberDispatch,
+    execute_raw_dpc_inner, ColorExecutionBackend, ComputeEligibleTaskMember, DeferredComputeColor,
+    ExactCheckpointImages, ExecutionCollector, StagedFill, StagedOutcome, StagedRawDpcMember,
+    TaskComputeCpuReason, TaskComputeDisposition, TaskMemberDispatch,
 };
 #[cfg(test)]
 use execute::{
