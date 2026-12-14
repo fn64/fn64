@@ -1044,6 +1044,15 @@ fn monotonic_raw_ns() -> u64 {
         .expect("CLOCK_MONOTONIC_RAW does not fit u64 nanoseconds")
 }
 
+/// Each origin estimate subtracts an `Instant` difference (one floor to whole
+/// ns) from a CLOCK_MONOTONIC_RAW read (another floor, from a different
+/// tick-to-ns conversion), so it is off by up to 1 ns. The open and close
+/// estimates both carry that, which bounds how far the two origin intervals can
+/// miss each other with the clocks in perfect step. The brackets are often
+/// zero-width (all three reads inside one 24 MHz tick), so without this slack
+/// about 1 comparison in 5 reports `DIVERGED` by exactly 1 ns, load or no load.
+const ORIGIN_ROUNDING_SLACK_NS: i128 = 2;
+
 /// A census time `t` ns after `wall_origin` maps to CLOCK_MONOTONIC_RAW
 /// `[origin_raw_lo_ns + t, origin_raw_hi_ns + t]` while `rate_check` is
 /// `consistent`. `DIVERGED` means the two clocks did not advance together
@@ -1077,7 +1086,8 @@ fn render_clock_anchor(
             let (close_lo, close_hi) = close.origin_raw_ns();
             let drift_lo = i128::from(close_lo) - i128::from(hi);
             let drift_hi = i128::from(close_hi) - i128::from(lo);
-            let verdict = if drift_lo <= 0 && 0 <= drift_hi {
+            let slack = ORIGIN_ROUNDING_SLACK_NS;
+            let verdict = if drift_lo <= slack && -slack <= drift_hi {
                 "consistent"
             } else {
                 "DIVERGED"
@@ -3108,6 +3118,25 @@ mod tests {
         assert_eq!(field(&line, "rate_check"), "DIVERGED");
         let unclosed = render_clock_anchor(7, Some(open), None);
         assert_eq!(field(&unclosed, "rate_check"), "NOT_MEASURED");
+    }
+
+    #[test]
+    fn clock_anchor_absorbs_tick_rounding_but_not_a_real_divergence() {
+        let zero_width = |raw: u64| ClockBracket {
+            raw_before_ns: raw,
+            since_origin_ns: 0,
+            raw_after_ns: raw,
+        };
+        let verdict = |close_raw: u64| {
+            let line = render_clock_anchor(7, Some(zero_width(1_000)), Some(zero_width(close_raw)));
+            field(&line, "rate_check").to_owned()
+        };
+        for close_raw in [998, 999, 1_000, 1_001, 1_002] {
+            assert_eq!(verdict(close_raw), "consistent", "close_raw {close_raw}");
+        }
+        for close_raw in [997, 1_003] {
+            assert_eq!(verdict(close_raw), "DIVERGED", "close_raw {close_raw}");
+        }
     }
 
     #[cfg(target_os = "macos")]

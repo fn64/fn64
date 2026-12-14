@@ -240,7 +240,7 @@ jobs:
       # reclamation, QoS, Mach-O init section.
       - run: cargo nextest run -p fn64-abi --test session_teardown --test c_smoke
       # AppKit dock icon, CLOCK_MONOTONIC_RAW census anchor, renamex_np no-clobber.
-      - run: cargo nextest run -p fn64-shell -E 'not test(live_clock_anchor_brackets_instant_and_passes_its_rate_check)'
+      - run: cargo nextest run -p fn64-shell
       # Cmd-key mapping in the winit translator.
       - run: cargo nextest run -p fn64-ui
       # CoreAudio device-loss recovery.
