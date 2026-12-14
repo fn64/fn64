@@ -46,6 +46,8 @@ class StageTests(unittest.TestCase):
     def test_crash_summary_strips_absolute_prefix(self):
         text = reel.crash_summary({"crash": {"phase": "run", "location": "/Users/x/fn64/crates/a/b.rs:1:2", "message": "boom"}})
         self.assertEqual(text, "run panic at crates/a/b.rs:1:2: boom")
+        withf = reel.crash_summary({"crash": {"phase": "run", "location": "crates/a/b.rs:1:2", "message": "boom", "field": 7}})
+        self.assertEqual(withf, "run panic at crates/a/b.rs:1:2 (field 7): boom")
         self.assertNotIn("/Users", text)
         self.assertIsNone(reel.crash_summary({}))
 

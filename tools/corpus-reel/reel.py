@@ -17,6 +17,7 @@ import html
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -74,7 +75,9 @@ def crash_summary(capture: dict) -> str | None:
     if crash:
         where = crash.get("location") or "unknown location"
         where = re.sub(r"^.*?/(crates/)", r"\1", where)
-        return f"{crash.get('phase', 'run')} panic at {where}: {crash.get('message', '')}".strip()
+        field = crash.get("field")
+        at = f" (field {field})" if field is not None else ""
+        return f"{crash.get('phase', 'run')} panic at {where}{at}: {crash.get('message', '')}".strip()
     if capture.get("timed_out"):
         return "wall-clock timeout before the target field count"
     return None
@@ -160,16 +163,26 @@ def make_strip(video: Path, out: Path, frames: int) -> None:
     )
 
 
-def run_capture(argv: list[str], out_dir: Path) -> tuple[int, float, str]:
+def low_priority_prefix() -> list[str]:
+    nice = shutil.which("nice")
+    return [nice, "-n", "10"] if nice and os.name == "posix" else []
+
+
+def run_capture(argv: list[str]) -> tuple[int, float, str]:
     env = dict(os.environ, **CAPTURE_ENV)
     started = time.monotonic()
+    posix = os.name == "posix"
     proc = subprocess.Popen(
-        ["nice", "-n", "10", *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True
+        [*low_priority_prefix(), *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        text=True, start_new_session=posix,
     )
     try:
         _, err = proc.communicate(timeout=WALL_TIMEOUT_SECS)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if posix:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
         _, err = proc.communicate()
     return proc.returncode, time.monotonic() - started, err
 
@@ -181,21 +194,21 @@ def capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info: 
     save_type = rom.get("save_retry")
     save_retry = save_type
     argv = base + (["--save-type", save_type] if save_type else [])
-    rc, wall, err = run_capture(argv, out_dir)
+    rc, wall, err = run_capture(argv)
     capture = load_capture(out_dir)
     msg = (capture or {}).get("crash", {}) or {}
     text = msg.get("message", "")
     retry = "flash" if "osFlashInit_recomp" in text else "eeprom16k" if ("osEeprom" in text and "backing" in text) else None
     if retry and retry != save_type:
         save_retry = retry
-        rc, wall, err = run_capture(base + ["--save-type", retry], out_dir)
+        rc, wall, err = run_capture(base + ["--save-type", retry])
         capture = load_capture(out_dir)
     if capture is None:
         sig = -rc if rc < 0 else None
         capture = {
             "schema": "fn64.corpus-reel.capture.v1",
             "vi_fields": 0, "vi_interrupts": 0, "frames_captured": 0, "non_black_frames": 0,
-            "crash": {"phase": "process", "location": "", "message": f"capture process died (rc={rc}, signal={sig})"},
+            "crash": {"phase": "process", "location": "", "message": f"capture process died without writing a record (rc={rc}, signal={sig})"},
             "stderr_tail": err[-400:],
         }
     video = out_dir / "video.mp4"

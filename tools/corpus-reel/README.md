@@ -28,10 +28,27 @@ and are for local viewing only.
     python3 tools/corpus-reel/reel.py build
     python3 tools/corpus-reel/reel.py select --sweep SWEEP.jsonl --index INDEX.json
     python3 tools/corpus-reel/reel.py run          # all selected ROMs, plus one attract-only run
-    open ~/.local/state/pm/fn64-corpus-reel/poc/index.html
+    # then open <out>/index.html in any browser (default out: ~/.local/state/pm/fn64-corpus-reel/poc)
 
 `Cargo.lock` is a copy of the workspace lock so versions match; the crate is its
 own workspace to keep `dynamic-mapped-runtime` out of root feature unification.
+
+## Portability
+
+No platform APIs: `std::path`/`pathlib` throughout, `ffmpeg`/`ffprobe` found on
+PATH (`--ffmpeg` overrides), `nice` and process-group kill only on POSIX. The
+capture bin depends on the dynamic-mapped runtime and `FN64_MPROTECT_BARRIER`,
+so it runs only where that runtime does; Linux is untested here, Windows is
+unknown. `--out` should be given explicitly on Windows.
+
+## Crashes
+
+A panic hook finalizes the outputs itself and exits (code 3) before unwinding.
+Without it, several ROMs hit a second panic in a destructor during unwinding
+and the process aborts with nothing written. The hook records the first panic
+message, location, and the field in progress; the last frame written is the
+one before. The abort-on-unwind is itself a runtime bug and is reported, not
+fixed here.
 
 ## Stages
 

@@ -12,15 +12,16 @@ use capture::{
 use script::{InputScript, PadState};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
 const POSTER_CUTOFF_SECS: u64 = 10;
 const SCHEMA: &str = "fn64.corpus-reel.capture.v1";
 
+#[derive(Clone)]
 struct Args {
     rom: PathBuf,
     out_dir: PathBuf,
@@ -79,24 +80,8 @@ struct CrashInfo {
     phase: &'static str,
     location: String,
     message: String,
-}
-
-static LAST_PANIC: Mutex<Option<(String, String)>> = Mutex::new(None);
-
-fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
-        let location = info
-            .location()
-            .map_or_else(|| "unknown".to_string(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
-        let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string panic payload".to_string());
-        eprintln!("[corpus-reel] panic at {location}: {message}");
-        *LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()) = Some((location, message));
-    }));
+    /// Field in progress when the panic fired (the last frame written is one earlier).
+    field: u64,
 }
 
 #[derive(Serialize)]
@@ -140,11 +125,26 @@ struct Record {
     wall_secs: f64,
 }
 
+/// Last ABI counters sampled between fields. A panic hook must not call back
+/// into the ABI: its thread-local executor may be mid-borrow, and a panic
+/// inside a hook aborts the process.
+#[derive(Clone, Copy, Default)]
+struct AbiSample {
+    gfx_tasks: u64,
+    audio_tasks: u64,
+    vi_interrupts: u64,
+    ai_buffers: u64,
+    audio_nonzero_samples: u64,
+}
+
 struct Run {
+    script: InputScript,
+    started: Instant,
     sink: Option<VideoSink>,
     poster: PosterTracker,
     audio: AudioCapture,
     boot: Option<boot::BootInfo>,
+    abi: AbiSample,
     frame: Vec<u8>,
     frame_non_black: bool,
     frames: u64,
@@ -209,93 +209,16 @@ impl Run {
         }
     }
 
-    fn execute(&mut self, args: &Args, script: &InputScript, silent: &Path) {
-        let info = boot::boot(&args.rom, args.save_type, self.audio.backend());
-        self.boot = Some(info);
-        self.frame = vec![0u8; OUT_WIDTH * OUT_HEIGHT * 4];
-        self.sink = Some(VideoSink::spawn(&args.ffmpeg, silent).expect("spawn ffmpeg"));
-
-        let started = Instant::now();
-        let deadline = Duration::from_secs(args.timeout_secs);
-        let mut drain = fn64_boot_harness::GuestDrain::default();
-        let mut applied = PadState::NEUTRAL;
-        fn64_abi::set_controller_state(0, 0, 0, 0);
-
-        while self.vi_fields < args.fields {
-            if started.elapsed() >= deadline {
-                self.timed_out = true;
-                break;
-            }
-            let pad = script.pad_at(self.vi_fields);
-            if pad != applied {
-                fn64_abi::set_controller_state(0, pad.buttons, pad.stick_x, pad.stick_y);
-                applied = pad;
-            }
-
-            let start_vi = fn64_abi::device_trace_summary().vi_interrupts;
-            let mut device_advances = 0u32;
-            let mut inner_steps = 0u32;
-            loop {
-                inner_steps = inner_steps.wrapping_add(1);
-                if (inner_steps & 0x3ff) == 0 && started.elapsed() >= deadline {
-                    break;
-                }
-                let next_priority = fn64_abi::next_runnable_priority();
-                let guest_thread_started = fn64_abi::has_started_guest_thread();
-                match drain.before_step(next_priority, guest_thread_started) {
-                    fn64_boot_harness::DrainDecision::Step => {
-                        assert!(fn64_abi::run_one_step());
-                        drain.record_step(
-                            next_priority.expect("runnable priority"),
-                            guest_thread_started,
-                        );
-                        if fn64_abi::device_trace_summary().vi_interrupts > start_vi {
-                            break;
-                        }
-                    }
-                    fn64_boot_harness::DrainDecision::AdvanceField => {
-                        if fn64_abi::next_vi_deadline().is_some() {
-                            let adv = drain.advance_to_next_device_event();
-                            device_advances += 1;
-                            if matches!(adv, fn64_boot_harness::DeviceAdvance::ViFields { .. })
-                                || device_advances >= DEVICE_ADVANCES_PER_PUMP
-                            {
-                                break;
-                            }
-                        } else if let Some(target) = fn64_abi::next_device_deadline() {
-                            let current = fn64_abi::sim_time();
-                            fn64_abi::advance_virtual_time(target.max(current));
-                            drain.begin_field();
-                            device_advances += 1;
-                            if device_advances >= DEVICE_ADVANCES_PER_PUMP {
-                                break;
-                            }
-                        } else {
-                            drain.begin_field();
-                            break;
-                        }
-                    }
-                }
-            }
-            let delta = fn64_abi::device_trace_summary()
-                .vi_interrupts
-                .saturating_sub(start_vi)
-                .max(1)
-                .min(args.fields - self.vi_fields);
-            self.drain_presented();
-            for _ in 0..delta {
-                self.emit_frame();
-            }
-            self.vi_fields += delta;
-            if self.vi_fields.is_multiple_of(300) {
-                eprintln!(
-                    "[corpus-reel] field {} frames {} elapsed {:.1}s",
-                    self.vi_fields,
-                    self.frames,
-                    started.elapsed().as_secs_f64()
-                );
-            }
-        }
+    fn sample_abi(&mut self) {
+        let (gfx_tasks, audio_tasks) = fn64_abi::task_counts();
+        let audio = fn64_abi::audio_output_stats();
+        self.abi = AbiSample {
+            gfx_tasks,
+            audio_tasks,
+            vi_interrupts: fn64_abi::device_trace_summary().vi_interrupts,
+            ai_buffers: audio.ai_buffers,
+            audio_nonzero_samples: audio.nonzero_samples,
+        };
     }
 }
 
@@ -304,25 +227,167 @@ fn sha256_file(path: &Path) -> Option<String> {
     Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
 }
 
+static ARGS: OnceLock<Args> = OnceLock::new();
+static RUN: Mutex<Option<Run>> = Mutex::new(None);
+static FINALIZING: AtomicBool = AtomicBool::new(false);
+
+fn write_outputs(run: &mut Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Result<()> {
+    let mut video_sha256 = None;
+    if let Some(sink) = run.sink.take() {
+        sink.finish()?;
+        let silent = args.out_dir.join("video.silent.mp4");
+        if run.frames > 0 {
+            let pcm_path = args.out_dir.join("audio.s16le");
+            let pcm: Vec<u8> = run
+                .audio
+                .render(run.frames)
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            std::fs::write(&pcm_path, pcm)?;
+            let out = args.out_dir.join("video.mp4");
+            capture::mux_audio(&args.ffmpeg, &silent, &pcm_path, run.frames as f64 / OUT_FPS as f64, &out)?;
+            let _ = std::fs::remove_file(&pcm_path);
+            video_sha256 = sha256_file(&out);
+        }
+        let _ = std::fs::remove_file(&silent);
+    }
+
+    let last_field = run.frames.checked_sub(1);
+    let pick = std::mem::take(&mut run.poster).pick();
+    let (mut poster_field, mut poster_reason, mut poster_sha256) = (None, None, None);
+    if let Some(p) = &pick {
+        let path = args.out_dir.join("poster.png");
+        capture::write_png(&args.ffmpeg, &p.rgba, &path)?;
+        poster_field = Some(p.field);
+        poster_reason = Some(p.reason);
+        poster_sha256 = sha256_file(&path);
+    }
+
+    let hashes: Vec<String> = run.frame_hashes.iter().map(|h| format!("{h:016x}")).collect();
+    std::fs::write(
+        args.out_dir.join("frame-hashes.json"),
+        serde_json::to_vec(&hashes).map_err(std::io::Error::other)?,
+    )?;
+
+    let record = Record {
+        schema: SCHEMA,
+        cart_id: run.boot.as_ref().map(|b| b.cart_id.clone()),
+        rom_sha256: run.boot.as_ref().map(|b| b.rom_sha256_hex.clone()),
+        save_type: run.boot.as_ref().map(|b| b.save_type.clone()),
+        target_fields: args.fields,
+        vi_fields: run.vi_fields,
+        vi_interrupts: run.abi.vi_interrupts,
+        frames_captured: run.frames,
+        unique_presents: run.unique_presents,
+        non_black_frames: run.non_black_frames,
+        first_non_black_field: run.first_non_black,
+        last_non_black_field: run.last_non_black,
+        poster_field,
+        poster_reason,
+        gfx_tasks: run.abi.gfx_tasks,
+        audio_tasks: run.abi.audio_tasks,
+        ai_buffers: run.abi.ai_buffers,
+        audio_nonzero_samples: run.abi.audio_nonzero_samples,
+        guest_audio_seconds: run.audio.guest_seconds(),
+        out_width: OUT_WIDTH,
+        out_height: OUT_HEIGHT,
+        fps: OUT_FPS,
+        audio_rate_hz: AUDIO_OUT_RATE_HZ,
+        video_sha256,
+        poster_sha256,
+        timed_out: run.timed_out,
+        last_frame_before_crash: crash.as_ref().and(last_field),
+        crash,
+        input: InputRecord {
+            name: run.script.name.clone(),
+            sha256: run.script.sha256_hex.clone(),
+            nonneutral_fields: run.script.nonneutral_fields_within(run.vi_fields),
+        },
+        wall_secs: run.started.elapsed().as_secs_f64(),
+    };
+    std::fs::write(
+        args.out_dir.join("capture.json"),
+        serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?,
+    )
+}
+
+/// Closes the interleaving where a panic's unwind drops a guard that panics
+/// again ("panic in a destructor during cleanup"), which aborts the process
+/// before any output is written. The hook runs before unwinding starts, so it
+/// writes the outputs and exits itself. It runs on the panicking thread, so it
+/// only touches `RUN` (never held across emulation) and cached ABI counters.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info.location().map_or_else(
+            || "unknown".to_string(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        eprintln!("[corpus-reel] panic at {location}: {message}");
+        let Some(args) = ARGS.get() else { return };
+        if FINALIZING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let guard = RUN.try_lock();
+        let wrote = match guard {
+            Ok(mut slot) => slot.as_mut().map(|run| {
+                let crash = CrashInfo {
+                    phase: if run.boot.is_some() { "run" } else { "boot" },
+                    location: location.clone(),
+                    message: message.clone(),
+                    field: run.vi_fields,
+                };
+                write_outputs(run, args, Some(crash))
+            }),
+            Err(_) => None,
+        };
+        match wrote {
+            Some(Ok(())) => std::process::exit(3),
+            Some(Err(e)) => {
+                eprintln!("[corpus-reel] finalize after panic failed: {e}");
+                std::process::exit(4)
+            }
+            None => {
+                let minimal = serde_json::json!({
+                    "schema": SCHEMA,
+                    "crash": {"phase": "run", "location": location, "message": message, "field": null},
+                });
+                let _ = std::fs::write(args.out_dir.join("capture.json"), minimal.to_string());
+                std::process::exit(3)
+            }
+        }
+    }));
+}
+
+fn with_run<T>(f: impl FnOnce(&mut Run) -> T) -> T {
+    let mut slot = RUN.lock().unwrap_or_else(|e| e.into_inner());
+    f(slot.as_mut().expect("run state installed"))
+}
+
 fn main() {
     let args = parse_args();
-    install_panic_hook();
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
-    let started = Instant::now();
-
     let script_text = match &args.input {
         Some(path) => std::fs::read_to_string(path).expect("read input script"),
         None => include_str!("../input/attract.toml").to_string(),
     };
     let script = InputScript::parse(&script_text).unwrap_or_else(|e| panic!("{e}"));
-
-    let silent = args.out_dir.join("video.silent.mp4");
-    let mut run = Run {
+    let audio = AudioCapture::default();
+    *RUN.lock().unwrap() = Some(Run {
+        script: script.clone(),
+        started: Instant::now(),
         sink: None,
         poster: PosterTracker::default(),
-        audio: AudioCapture::default(),
+        audio: audio.clone(),
         boot: None,
-        frame: Vec::new(),
+        abi: AbiSample::default(),
+        frame: vec![0u8; OUT_WIDTH * OUT_HEIGHT * 4],
         frame_non_black: false,
         frames: 0,
         vi_fields: 0,
@@ -335,119 +400,103 @@ fn main() {
         last_src_hash: 0,
         frame_hashes: Vec::new(),
         timed_out: false,
-    };
+    });
+    ARGS.set(args.clone()).ok().expect("args set once");
+    install_panic_hook();
 
-    let outcome = catch_unwind(AssertUnwindSafe(|| run.execute(&args, &script, &silent)));
-    let crash = outcome.err().map(|_| {
-        let (location, message) = LAST_PANIC
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_default();
-        CrashInfo {
-            phase: if run.boot.is_some() { "run" } else { "boot" },
-            location,
-            message,
-        }
+    let info = boot::boot(&args.rom, args.save_type, audio.backend());
+    let silent = args.out_dir.join("video.silent.mp4");
+    with_run(|run| {
+        run.boot = Some(info);
+        run.sink = Some(VideoSink::spawn(&args.ffmpeg, &silent).expect("spawn ffmpeg"));
     });
 
-    let (gfx_tasks, audio_tasks) = if run.boot.is_some() {
-        fn64_abi::task_counts()
-    } else {
-        (0, 0)
-    };
-    let vi_interrupts = if run.boot.is_some() {
-        fn64_abi::device_trace_summary().vi_interrupts
-    } else {
-        0
-    };
-    let audio_stats = run.boot.is_some().then(fn64_abi::audio_output_stats);
-    let guest_audio_seconds = run.audio.guest_seconds();
+    let started = Instant::now();
+    let deadline = Duration::from_secs(args.timeout_secs);
+    let mut drain = fn64_boot_harness::GuestDrain::default();
+    let mut applied = PadState::NEUTRAL;
+    fn64_abi::set_controller_state(0, 0, 0, 0);
+    let mut vi_fields = 0u64;
 
-    let mut video_sha256 = None;
-    if let Some(sink) = run.sink.take() {
-        sink.finish().expect("finish video encode");
-        if run.frames > 0 {
-            let pcm_path = args.out_dir.join("audio.s16le");
-            let pcm: Vec<u8> = run
-                .audio
-                .render(run.frames)
-                .iter()
-                .flat_map(|s| s.to_le_bytes())
-                .collect();
-            std::fs::write(&pcm_path, pcm).expect("write pcm");
-            let out = args.out_dir.join("video.mp4");
-            capture::mux_audio(
-                &args.ffmpeg,
-                &silent,
-                &pcm_path,
-                run.frames as f64 / OUT_FPS as f64,
-                &out,
-            )
-            .expect("mux audio");
-            let _ = std::fs::remove_file(&pcm_path);
-            video_sha256 = sha256_file(&out);
+    while vi_fields < args.fields {
+        if started.elapsed() >= deadline {
+            with_run(|run| run.timed_out = true);
+            break;
         }
-        let _ = std::fs::remove_file(&silent);
+        let pad = script.pad_at(vi_fields);
+        if pad != applied {
+            fn64_abi::set_controller_state(0, pad.buttons, pad.stick_x, pad.stick_y);
+            applied = pad;
+        }
+
+        let start_vi = fn64_abi::device_trace_summary().vi_interrupts;
+        let mut device_advances = 0u32;
+        let mut inner_steps = 0u32;
+        loop {
+            inner_steps = inner_steps.wrapping_add(1);
+            if (inner_steps & 0x3ff) == 0 && started.elapsed() >= deadline {
+                break;
+            }
+            let next_priority = fn64_abi::next_runnable_priority();
+            let guest_thread_started = fn64_abi::has_started_guest_thread();
+            match drain.before_step(next_priority, guest_thread_started) {
+                fn64_boot_harness::DrainDecision::Step => {
+                    assert!(fn64_abi::run_one_step());
+                    drain.record_step(
+                        next_priority.expect("runnable priority"),
+                        guest_thread_started,
+                    );
+                    if fn64_abi::device_trace_summary().vi_interrupts > start_vi {
+                        break;
+                    }
+                }
+                fn64_boot_harness::DrainDecision::AdvanceField => {
+                    if fn64_abi::next_vi_deadline().is_some() {
+                        let adv = drain.advance_to_next_device_event();
+                        device_advances += 1;
+                        if matches!(adv, fn64_boot_harness::DeviceAdvance::ViFields { .. })
+                            || device_advances >= DEVICE_ADVANCES_PER_PUMP
+                        {
+                            break;
+                        }
+                    } else if let Some(target) = fn64_abi::next_device_deadline() {
+                        let current = fn64_abi::sim_time();
+                        fn64_abi::advance_virtual_time(target.max(current));
+                        drain.begin_field();
+                        device_advances += 1;
+                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                            break;
+                        }
+                    } else {
+                        drain.begin_field();
+                        break;
+                    }
+                }
+            }
+        }
+        let delta = fn64_abi::device_trace_summary()
+            .vi_interrupts
+            .saturating_sub(start_vi)
+            .max(1)
+            .min(args.fields - vi_fields);
+        with_run(|run| {
+            run.sample_abi();
+            run.drain_presented();
+            for _ in 0..delta {
+                run.emit_frame();
+            }
+            run.vi_fields += delta;
+        });
+        vi_fields += delta;
+        if vi_fields.is_multiple_of(300) {
+            eprintln!(
+                "[corpus-reel] field {vi_fields} elapsed {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
 
-    let last_field = run.poster.last_field();
-    let pick = std::mem::take(&mut run.poster).pick();
-    let (mut poster_field, mut poster_reason, mut poster_sha256) = (None, None, None);
-    if let Some(p) = &pick {
-        let path = args.out_dir.join("poster.png");
-        capture::write_png(&args.ffmpeg, &p.rgba, &path).expect("write poster");
-        poster_field = Some(p.field);
-        poster_reason = Some(p.reason);
-        poster_sha256 = sha256_file(&path);
-    }
-
-    let record = Record {
-        schema: SCHEMA,
-        cart_id: run.boot.as_ref().map(|b| b.cart_id.clone()),
-        rom_sha256: run.boot.as_ref().map(|b| b.rom_sha256_hex.clone()),
-        save_type: run.boot.as_ref().map(|b| b.save_type.clone()),
-        target_fields: args.fields,
-        vi_fields: run.vi_fields,
-        vi_interrupts,
-        frames_captured: run.frames,
-        unique_presents: run.unique_presents,
-        non_black_frames: run.non_black_frames,
-        first_non_black_field: run.first_non_black,
-        last_non_black_field: run.last_non_black,
-        poster_field,
-        poster_reason,
-        gfx_tasks,
-        audio_tasks,
-        ai_buffers: audio_stats.map_or(0, |s| s.ai_buffers),
-        audio_nonzero_samples: audio_stats.map_or(0, |s| s.nonzero_samples),
-        guest_audio_seconds,
-        out_width: OUT_WIDTH,
-        out_height: OUT_HEIGHT,
-        fps: OUT_FPS,
-        audio_rate_hz: AUDIO_OUT_RATE_HZ,
-        video_sha256,
-        poster_sha256,
-        timed_out: run.timed_out,
-        last_frame_before_crash: crash.as_ref().and(last_field),
-        crash,
-        input: InputRecord {
-            name: script.name.clone(),
-            sha256: script.sha256_hex.clone(),
-            nonneutral_fields: script.nonneutral_fields_within(run.vi_fields),
-        },
-        wall_secs: started.elapsed().as_secs_f64(),
-    };
-    let hashes: Vec<String> = run.frame_hashes.iter().map(|h| format!("{h:016x}")).collect();
-    std::fs::write(
-        args.out_dir.join("frame-hashes.json"),
-        serde_json::to_vec(&hashes).expect("serialize hashes"),
-    )
-    .expect("write frame-hashes.json");
-    std::fs::write(
-        args.out_dir.join("capture.json"),
-        serde_json::to_vec_pretty(&record).expect("serialize record"),
-    )
-    .expect("write capture.json");
+    FINALIZING.store(true, Ordering::SeqCst);
+    with_run(|run| write_outputs(run, &args, None)).expect("write outputs");
     let _ = fn64_abi::prepare_process_exit();
 }

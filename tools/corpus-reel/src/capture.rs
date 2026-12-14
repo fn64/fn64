@@ -285,9 +285,6 @@ impl PosterTracker {
             .map(|(field, rgba)| PosterPick { field, reason: "last_captured", rgba })
     }
 
-    pub fn last_field(&self) -> Option<u64> {
-        self.last.as_ref().map(|(f, _)| *f)
-    }
 }
 
 #[cfg(test)]
