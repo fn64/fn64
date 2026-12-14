@@ -26,6 +26,25 @@ requires the same compiler, runtime artifacts, target and flags. The gate
 remaps its per-run temporary source directory before compiling shards and the
 probe driver so that embedded source locations are stable.
 
+### Pinned AOT canaries
+
+Any change that can alter emitted code must also pass the three pinned cold
+Stage A canaries at the release opt-level. These are the smallest, median and
+90th-percentile passing ROMs by emitted pack words. The ROM digests stay out
+of git: the set lives in a local `fn64.gate-canaries.v1` file whose schema is
+documented in `scripts/gate-canaries.py`. The script fails loudly if that file
+is missing, and it records the file's own sha256 in its receipt.
+
+```sh
+scripts/pipeline-slot.sh -- python3 scripts/gate-canaries.py \
+  --canaries "$FN64_GATE_CANARIES" --binary target/release/fn64-discover \
+  --cargo-artifacts "$run_dir/cargo.jsonl" --jobs 6 --out "$run_dir/canaries.json"
+```
+
+A canary that fails its gate fails the run. Runner-digest drift against the
+pinned value is reported but does not fail the run, because a commit that
+changes codegen changes runner bytes on purpose.
+
 ## Mechanical discovery feedback
 
 For a previously built `fn64-discover` binary, use the compact feedback path

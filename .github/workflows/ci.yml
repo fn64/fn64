@@ -193,6 +193,8 @@ jobs:
       - run: python3 scripts/lint-compiler-memory-safety.py
       - run: python3 scripts/test-lint-input-presence.py
       - run: python3 scripts/test-pgo-release.py
+      # gate-canaries.py: loud failure on a missing or malformed canary set.
+      - run: python3 scripts/test-gate-canaries.py
       # Owns the frame digests the docs cite, so lint-docs.py's "a hash needs a
       # test" rule has a test to point at. --allow-missing: a plain CI clone
       # has no game checkout beside it (the frames were extracted to their
