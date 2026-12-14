@@ -7,9 +7,12 @@ use fn64_render_ir::PhysicalMemoryLayout;
 
 use super::cpu::CpuRdpRasterBackend;
 use super::{
-    ColorDepthSurfaceHandle, DepthSeed, DepthToggle, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp,
-    RdpRasterBackend, RdpRasterError, ReadbackFence, SurfaceResidency, SurfaceSeed,
+    ColorDepthSurfaceHandle, DepthSeed, DepthToggle, RdpBatchDepthAttachment, RdpDrawBatch,
+    RdpDrawCommand, RdpFillRectOp, RdpRasterBackend, RdpRasterError, ReadbackFence,
+    SurfaceResidency, SurfaceSeed, ZBufferKey,
 };
+#[cfg(feature = "host-gpu-tests")]
+use super::session::DepthAttachmentSeed;
 #[cfg(feature = "host-gpu-tests")]
 use super::{RdpRawTriangleOp, RdpTexRectOp, RdpTriangleTexture, TmemSnapshot};
 #[cfg(feature = "host-gpu-tests")]
@@ -30,11 +33,24 @@ use crate::tmem::{TmemGpuProjection, TMEM_VALIDITY_WORDS};
 use crate::TextureLutMode;
 
 fn test_key(width: u32, height: u32, format: ColorTargetFormat) -> ColorTargetKey {
+    test_key_at(0x10000, width, height, format)
+}
+
+fn test_key_at(addr: u32, width: u32, height: u32, format: ColorTargetFormat) -> ColorTargetKey {
     let layout = PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
     ColorTargetKey::try_new(
-        layout.address(0x10000).unwrap(),
+        layout.address(addr).unwrap(),
         ColorTargetExtent::try_new(width, height).unwrap(),
         format,
+    )
+    .unwrap()
+}
+
+fn test_z_key(addr: u32, width: u32, height: u32) -> ZBufferKey {
+    let layout = PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
+    ZBufferKey::try_new(
+        layout.address(addr).unwrap(),
+        ColorTargetExtent::try_new(width, height).unwrap(),
     )
     .unwrap()
 }
@@ -348,21 +364,22 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
     let mut cpu_a = CpuRdpRasterBackend::new();
     let mut cpu_b = CpuRdpRasterBackend::new();
     let mut surf: ColorDepthSurfaceHandle = cpu_a
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::Zeroed,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
     assert_eq!(surf.residency(), SurfaceResidency::CpuResident);
     let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(fill_op)]).unwrap();
     assert!(matches!(
-        cpu_b.submit_batch(&mut surf, &batch),
+        cpu_b.submit_batch(&mut surf, RdpBatchDepthAttachment::None, &batch),
         Err(RdpRasterError::BackendMismatch { .. })
     ));
-    let fence1: ReadbackFence = cpu_a.submit_batch(&mut surf, &batch).unwrap();
-    let fence2: ReadbackFence = cpu_a.submit_batch(&mut surf, &batch).unwrap();
+    let fence1: ReadbackFence = cpu_a
+        .submit_batch(&mut surf, RdpBatchDepthAttachment::None, &batch)
+        .unwrap()
+        .color_fence();
+    let fence2: ReadbackFence = cpu_a
+        .submit_batch(&mut surf, RdpBatchDepthAttachment::None, &batch)
+        .unwrap()
+        .color_fence();
     assert!(matches!(
         cpu_a.readback_surface(&surf, fence1),
         Err(RdpRasterError::InvalidReadbackFence { .. })
@@ -382,7 +399,6 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
             SurfaceSeed::Existing {
                 bytes: &rb.bytes,
                 coverage: &unreconciled,
-                depth: DepthSeed::Zeroed,
             },
         ),
         Err(RdpRasterError::UnreconciledSeedCoverage)
@@ -395,10 +411,25 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
             SurfaceSeed::Existing {
                 bytes: &bad_bytes,
                 coverage: &rb.coverage,
-                depth: DepthSeed::Zeroed,
             },
         ),
         Err(RdpRasterError::InconsistentSeedCoverage { pixel: 0 })
+    ));
+
+    // Z-buffer extent mismatch and stale Z fence are rejected loudly.
+    let z_wrong_key = test_z_key(0x40000, 8, 8);
+    let mut z_wrong_extent = cpu_a
+        .create_z_buffer(z_wrong_key, DepthSeed::MaxDepth)
+        .unwrap();
+    assert_eq!(z_wrong_extent.key(), z_wrong_key);
+    assert_eq!(z_wrong_extent.residency(), SurfaceResidency::CpuResident);
+    assert!(matches!(
+        cpu_a.submit_batch(
+            &mut surf,
+            RdpBatchDepthAttachment::Bound(&mut z_wrong_extent),
+            &batch,
+        ),
+        Err(RdpRasterError::DepthExtentMismatch { .. })
     ));
 
     // Empty / fully scissored-away RawTriangle returns Ok(None) even with Fill
@@ -472,23 +503,19 @@ fn gpu_and_cpu_fill_match_production_execute_fill_rectangle_bit_exact() {
         let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(fill_op)]).unwrap();
 
         let mut cpu_surf = cpu
-            .create_surface(
-                key,
-                SurfaceSeed::ZeroedFullCoverage {
-                    depth: DepthSeed::Zeroed,
-                },
-            )
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
             .unwrap();
         let mut gpu_surf = gpu
-            .create_surface(
-                key,
-                SurfaceSeed::ZeroedFullCoverage {
-                    depth: DepthSeed::Zeroed,
-                },
-            )
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
             .unwrap();
-        let cpu_f = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
-        let gpu_f = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
+        let cpu_f = cpu
+            .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap()
+            .color_fence();
+        let gpu_f = gpu
+            .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap()
+            .color_fence();
         let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f).unwrap();
         let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f).unwrap();
 
@@ -531,20 +558,10 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
     for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
         let key = test_key(32, 24, format);
         let mut cpu_surf = cpu
-            .create_surface(
-                key,
-                SurfaceSeed::ZeroedFullCoverage {
-                    depth: DepthSeed::Zeroed,
-                },
-            )
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
             .unwrap();
         let mut gpu_surf = gpu
-            .create_surface(
-                key,
-                SurfaceSeed::ZeroedFullCoverage {
-                    depth: DepthSeed::Zeroed,
-                },
-            )
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
             .unwrap();
         assert_eq!(gpu_surf.residency(), SurfaceResidency::GpuResident);
 
@@ -680,8 +697,14 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         .unwrap();
 
         let waits_before = gpu.sync_wait_total();
-        let cpu_fence = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
-        let gpu_fence = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
+        let cpu_fence = cpu
+            .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap()
+            .color_fence();
+        let gpu_fence = gpu
+            .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap()
+            .color_fence();
         assert_eq!(gpu.sync_wait_total(), waits_before);
         assert!(gpu.gpu_color_cov_buffer(&gpu_surf).is_ok());
 
@@ -694,7 +717,10 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         assert_eq!(gpu_rb_cached, gpu_rb);
 
         // GPU stale fence rejection + cross-backend handle rejection.
-        let gpu_fence2 = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
+        let gpu_fence2 = gpu
+            .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap()
+            .color_fence();
         assert!(matches!(
             gpu.readback_surface(&gpu_surf, gpu_fence),
             Err(RdpRasterError::InvalidReadbackFence { .. })
@@ -753,7 +779,6 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
                         SurfaceSeed::Existing {
                             bytes: &seed_bytes,
                             coverage: &seed_cov,
-                            depth: DepthSeed::Zeroed,
                         },
                     )
                     .unwrap();
@@ -763,7 +788,6 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
                         SurfaceSeed::Existing {
                             bytes: &seed_bytes,
                             coverage: &seed_cov,
-                            depth: DepthSeed::Zeroed,
                         },
                     )
                     .unwrap();
@@ -817,8 +841,14 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
                 }
 
                 let batch = RdpDrawBatch::try_new(key, cmds).unwrap();
-                let cpu_fence = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
-                let gpu_fence = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
+                let cpu_fence = cpu
+                    .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::None, &batch)
+                    .unwrap()
+                    .color_fence();
+                let gpu_fence = gpu
+                    .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::None, &batch)
+                    .unwrap()
+                    .color_fence();
                 let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_fence).unwrap();
                 let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_fence).unwrap();
                 assert_eq!(
@@ -837,12 +867,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     // Loud GPU refusals:
     let key = test_key(16, 16, ColorTargetFormat::Rgba16);
     let mut gpu_surf = gpu
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::Zeroed,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
     let small_draw = TexrectDraw::try_from_viewport_and_texcoords(
         RectViewportPixels {
@@ -876,6 +901,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     assert!(matches!(
         gpu.submit_batch(
             &mut gpu_surf,
+            RdpBatchDepthAttachment::None,
             &RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(avg_op)]).unwrap(),
         ),
         Err(RdpRasterError::GpuUnsupported(_))
@@ -903,6 +929,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     assert!(matches!(
         gpu.submit_batch(
             &mut gpu_surf,
+            RdpBatchDepthAttachment::None,
             &RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(aa_blend_op)]).unwrap(),
         ),
         Err(RdpRasterError::GpuUnsupported(_))
@@ -956,6 +983,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     assert!(matches!(
         gpu.submit_batch(
             &mut gpu_surf,
+            RdpBatchDepthAttachment::None,
             &RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(ia16_op)]).unwrap(),
         ),
         Err(RdpRasterError::GpuUnsupported(_))
@@ -993,38 +1021,40 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     .unwrap()
     .unwrap();
     let mut clean_surf = gpu
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::Zeroed,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
     let _bad_f1 = gpu
         .submit_batch(
             &mut gpu_surf,
+            RdpBatchDepthAttachment::None,
             &RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(bad_tmem_op)]).unwrap(),
         )
         .unwrap();
     let bad_f2 = gpu
         .submit_batch(
             &mut gpu_surf,
+            RdpBatchDepthAttachment::None,
             &RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(clean_fill)]).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+        .color_fence();
     let clean_f = gpu
         .submit_batch(
             &mut clean_surf,
+            RdpBatchDepthAttachment::None,
             &RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(clean_fill)]).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+        .color_fence();
     // Surface 1 still fails loudly despite the clean batch 2!
     assert!(matches!(
         gpu.readback_surface(&gpu_surf, bad_f2),
-        Err(RdpRasterError::GpuReadback(_))
+        Err(RdpRasterError::GpuShaderTrap { .. })
     ));
     // Surface 2 is completely unaffected!
     assert!(gpu.readback_surface(&clean_surf, clean_f).is_ok());
+    gpu.release_surface(gpu_surf).unwrap();
+    gpu.release_surface(clean_surf).unwrap();
 }
 
 #[cfg(feature = "host-gpu-tests")]
@@ -1134,22 +1164,15 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_shaded_textured_and_depth_bit
 
     for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
         let key = test_key(32, 24, format);
+        let z_key = test_z_key(0x40000, 32, 24);
         let mut cpu_surf = cpu
-            .create_surface(
-                key,
-                SurfaceSeed::ZeroedFullCoverage {
-                    depth: DepthSeed::MaxDepth,
-                },
-            )
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
             .unwrap();
+        let mut cpu_z = cpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
         let mut gpu_surf = gpu
-            .create_surface(
-                key,
-                SurfaceSeed::ZeroedFullCoverage {
-                    depth: DepthSeed::MaxDepth,
-                },
-            )
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
             .unwrap();
+        let mut gpu_z = gpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
 
         // 1. Background FillRectangle
         let bg_fill = RdpFillRectOp::try_new(
@@ -1283,19 +1306,29 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_shaded_textured_and_depth_bit
         .unwrap();
 
         let waits_before = gpu.sync_wait_total();
-        let cpu_f = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
-        let gpu_f = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
+        let cpu_f = cpu
+            .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::Bound(&mut cpu_z), &batch)
+            .unwrap();
+        let gpu_f = gpu
+            .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::Bound(&mut gpu_z), &batch)
+            .unwrap();
         assert_eq!(gpu.sync_wait_total(), waits_before);
 
-        let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f).unwrap();
-        let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f).unwrap();
+        let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f.color_fence()).unwrap();
+        let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f.color_fence()).unwrap();
+        let cpu_z_rb = cpu
+            .readback_z_buffer(&cpu_z, cpu_f.depth_fence().unwrap())
+            .unwrap();
+        let gpu_z_rb = gpu
+            .readback_z_buffer(&gpu_z, gpu_f.depth_fence().unwrap())
+            .unwrap();
         assert_eq!(gpu_rb.bytes, cpu_rb.bytes, "RawTriangle bytes diverged for {format:?}");
         assert_eq!(
             gpu_rb.coverage.cells(),
             cpu_rb.coverage.cells(),
             "RawTriangle coverage diverged for {format:?}"
         );
-        assert_eq!(gpu_rb.depth, cpu_rb.depth, "RawTriangle depth diverged for {format:?}");
+        assert_eq!(gpu_z_rb.cells, cpu_z_rb.cells, "RawTriangle depth diverged for {format:?}");
     }
 
     // Production `WgpuBackend` lazy GPU-resident session + lazy readback integration test:
@@ -1307,6 +1340,7 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_shaded_textured_and_depth_bit
     assert_eq!(backend.gpu_rdp_sync_wait_total(), None);
 
     let key = test_key(32, 24, ColorTargetFormat::Rgba16);
+    let z_key = test_z_key(0x40000, 32, 24);
     let bg_fill = RdpFillRectOp::try_new(
         key,
         fill_other_mode(),
@@ -1351,16 +1385,17 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_shaded_textured_and_depth_bit
     // Back-to-back batches stay GPU-resident with 0 synchronous polls.
     let _f1 = backend
         .submit_gpu_rdp_batch(
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
-            },
+            SurfaceSeed::ZeroedFullCoverage,
+            DepthAttachmentSeed::None,
             &batch1,
         )
         .unwrap();
     let f2 = backend
         .submit_gpu_rdp_batch(
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
+            SurfaceSeed::ZeroedFullCoverage,
+            DepthAttachmentSeed::Bound {
+                key: z_key,
+                seed_if_missing: DepthSeed::MaxDepth,
             },
             &batch2,
         )
@@ -1368,38 +1403,57 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_shaded_textured_and_depth_bit
     assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(0));
     assert_eq!(
         backend.gpu_rdp_host_sync_state(key),
-        Some(super::session::GpuHostSyncState::DirtyOnGpu(f2))
+        Some(super::session::GpuHostSyncState::DirtyOnGpu(f2.color_fence()))
+    );
+    assert_eq!(
+        backend.gpu_rdp_z_host_sync_state(z_key),
+        Some(super::session::GpuZHostSyncState::DirtyOnGpu(
+            f2.depth_fence().unwrap()
+        ))
     );
     assert!(backend.gpu_rdp_surface_buffer(key).unwrap().is_some());
+    assert!(backend.gpu_rdp_z_buffer(z_key).unwrap().is_some());
 
-    // Lazy materialization runs exactly 1 readback, matches CPU oracle bit-for-bit, and marks Clean.
+    // Lazy materialization runs 1 color readback + 1 depth readback, matches CPU oracle bit-for-bit, and marks Clean.
     let mut cpu_surf = cpu
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
-    let _ = cpu.submit_batch(&mut cpu_surf, &batch1).unwrap();
-    let cpu_f2 = cpu.submit_batch(&mut cpu_surf, &batch2).unwrap();
-    let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f2).unwrap();
+    let mut cpu_z = cpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
+    let _ = cpu
+        .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::None, &batch1)
+        .unwrap();
+    let cpu_f2 = cpu
+        .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::Bound(&mut cpu_z), &batch2)
+        .unwrap();
+    let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f2.color_fence()).unwrap();
+    let cpu_z_rb = cpu
+        .readback_z_buffer(&cpu_z, cpu_f2.depth_fence().unwrap())
+        .unwrap();
 
     let prod_rb = backend
         .materialize_gpu_rdp_surface_lazy(key)
         .unwrap()
         .expect("dirty GPU surface materializes on demand");
-    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(1));
+    let prod_z_rb = backend
+        .materialize_gpu_rdp_z_lazy(z_key)
+        .unwrap()
+        .expect("dirty GPU z-buffer materializes on demand");
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(2));
     assert_eq!(
         backend.gpu_rdp_host_sync_state(key),
         Some(super::session::GpuHostSyncState::Clean)
     );
+    assert_eq!(
+        backend.gpu_rdp_z_host_sync_state(z_key),
+        Some(super::session::GpuZHostSyncState::Clean)
+    );
     // Repeat lazy materialize is a 0-poll no-op.
     assert!(backend.materialize_gpu_rdp_surface_lazy(key).unwrap().is_none());
-    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(1));
+    assert!(backend.materialize_gpu_rdp_z_lazy(z_key).unwrap().is_none());
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(2));
     assert_eq!(prod_rb.bytes, cpu_rb.bytes);
     assert_eq!(prod_rb.coverage.cells(), cpu_rb.coverage.cells());
-    assert_eq!(prod_rb.depth, cpu_rb.depth);
+    assert_eq!(prod_z_rb.cells, cpu_z_rb.cells);
 
     // Invalidating the surface evicts it cleanly.
     assert!(backend.invalidate_gpu_rdp_surface(key));
@@ -1462,22 +1516,15 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_a
 
     // 2. Affine (G_TP_NONE) textured triangle + TwoCycle + Z_UPD-only + Z_CMP-only + Decal +
     //    Interpenetrating (non-wrapping) + partial edge coverage with Clamp/Wrap/Save & im_rd ON/OFF.
+    let z_key = test_z_key(0x40000, 32, 24);
     let mut cpu_surf = cpu
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
+    let mut cpu_z = cpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
     let mut gpu_surf = gpu
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
+    let mut gpu_z = gpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
 
     // 2a. Affine textured triangle (G_TP_NONE: step s/t by 1 texel = 32 * 65536 = 0x0020_0000 per px)
     let tri_affine = make_test_raw_triangle(
@@ -1634,17 +1681,27 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_a
     }
 
     let batch = RdpDrawBatch::try_new(key, cmds).unwrap();
-    let cpu_f = cpu.submit_batch(&mut cpu_surf, &batch).unwrap();
-    let gpu_f = gpu.submit_batch(&mut gpu_surf, &batch).unwrap();
-    let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f).unwrap();
-    let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f).unwrap();
+    let cpu_f = cpu
+        .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::Bound(&mut cpu_z), &batch)
+        .unwrap();
+    let gpu_f = gpu
+        .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::Bound(&mut gpu_z), &batch)
+        .unwrap();
+    let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f.color_fence()).unwrap();
+    let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f.color_fence()).unwrap();
+    let cpu_z_rb = cpu
+        .readback_z_buffer(&cpu_z, cpu_f.depth_fence().unwrap())
+        .unwrap();
+    let gpu_z_rb = gpu
+        .readback_z_buffer(&gpu_z, gpu_f.depth_fence().unwrap())
+        .unwrap();
     assert_eq!(gpu_rb.bytes, cpu_rb.bytes, "affine/depth/coverage bytes diverged");
     assert_eq!(
         gpu_rb.coverage.cells(),
         cpu_rb.coverage.cells(),
         "affine/depth/coverage cells diverged"
     );
-    assert_eq!(gpu_rb.depth, cpu_rb.depth, "affine/depth/coverage depth diverged");
+    assert_eq!(gpu_z_rb.cells, cpu_z_rb.cells, "affine/depth/coverage depth diverged");
 
     // 3. Loud GPU trap when DepthMode::Interpenetrating + IM_RD=1 wraps coverage (> 8),
     //    plus `GpuRdpRasterSession` error-state preservation:
@@ -1686,9 +1743,8 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_a
     let bad_submit_batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(avg_op)]).unwrap();
     assert!(matches!(
         backend.submit_gpu_rdp_batch(
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
-            },
+            SurfaceSeed::ZeroedFullCoverage,
+            DepthAttachmentSeed::None,
             &bad_submit_batch,
         ),
         Err(RdpRasterError::GpuUnsupported(_))
@@ -1730,23 +1786,166 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_a
     .unwrap();
     let trap_batch =
         RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op_inter_wrap)]).unwrap();
-    let trap_fence = backend
+    let trap_fences = backend
         .submit_gpu_rdp_batch(
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
+            SurfaceSeed::ZeroedFullCoverage,
+            DepthAttachmentSeed::Bound {
+                key: z_key,
+                seed_if_missing: DepthSeed::MaxDepth,
             },
             &trap_batch,
         )
         .unwrap();
     assert!(matches!(
         backend.materialize_gpu_rdp_surface_lazy(key),
-        Err(RdpRasterError::GpuReadback(_))
+        Err(RdpRasterError::GpuShaderTrap { .. })
     ));
     // Failed readback must keep the surface `DirtyOnGpu(trap_fence)` rather than marking `Clean`.
     assert_eq!(
         backend.gpu_rdp_host_sync_state(key),
-        Some(super::session::GpuHostSyncState::DirtyOnGpu(trap_fence))
+        Some(super::session::GpuHostSyncState::DirtyOnGpu(
+            trap_fences.color_fence()
+        ))
     );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_rdp_raster_shared_z_buffer_across_multiple_color_targets_bit_exact() {
+    let (mut backend, _session) = crate::production::WgpuBackend::try_new().unwrap();
+    backend
+        .create_inner(&fn64_render::RenderConfig::ntsc(32, 24))
+        .expect("host GPU create_inner succeeds");
+
+    let cfb0 = test_key_at(0x10000, 32, 24, ColorTargetFormat::Rgba16);
+    let cfb1 = test_key_at(0x20000, 32, 24, ColorTargetFormat::Rgba16);
+    let shared_z = test_z_key(0x40000, 32, 24);
+
+    let combine_shade = CombineParams::from_wire(
+        (15u32 << 5) | 31u32,
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32,
+    );
+    let z_mode = OtherMode::from_wire(3u32 << 4, 0x0010 | 0x0020 | (2u32 << 8));
+
+    // Near occluder into CFB0 writes depth Z=0x1000_0000 into shared_z.
+    let tri_near = make_test_raw_triangle(
+        0x0d,
+        true,
+        4,
+        12,
+        20,
+        4,
+        20,
+        20,
+        0,
+        0,
+        0,
+        Some([255 << 16, 40 << 16, 40 << 16, 255 << 16]),
+        None,
+        Some([0x1000_0000, 0, 0, 0]),
+    );
+    let op_cfb0 = RdpRawTriangleOp::try_new(
+        cfb0,
+        z_mode,
+        tri_near,
+        TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+        TexrectBlendRegisters::default(),
+        None,
+        None,
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+
+    // Farther triangle into CFB1 (Z=0x2000_0000) sharing `shared_z` must be occluded where CFB0 wrote!
+    let tri_far = make_test_raw_triangle(
+        0x0d,
+        true,
+        2,
+        12,
+        22,
+        2,
+        28,
+        28,
+        0,
+        0,
+        0,
+        Some([40 << 16, 255 << 16, 40 << 16, 255 << 16]),
+        None,
+        Some([0x2000_0000, 0, 0, 0]),
+    );
+    let op_cfb1 = RdpRawTriangleOp::try_new(
+        cfb1,
+        z_mode,
+        tri_far,
+        TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
+        TexrectBlendRegisters::default(),
+        None,
+        None,
+        full_scissor(32, 24),
+    )
+    .unwrap()
+    .unwrap();
+
+    let batch0 = RdpDrawBatch::try_new(cfb0, vec![RdpDrawCommand::RawTriangle(op_cfb0)]).unwrap();
+    let batch1 = RdpDrawBatch::try_new(cfb1, vec![RdpDrawCommand::RawTriangle(op_cfb1)]).unwrap();
+
+    // Submit both batches with 0 synchronous GPU waits; CFB1 reuses CFB0's GPU-resident shared_z!
+    let _f0 = backend
+        .submit_gpu_rdp_batch(
+            SurfaceSeed::ZeroedFullCoverage,
+            DepthAttachmentSeed::Bound {
+                key: shared_z,
+                seed_if_missing: DepthSeed::MaxDepth,
+            },
+            &batch0,
+        )
+        .unwrap();
+    let _f1 = backend
+        .submit_gpu_rdp_batch(
+            SurfaceSeed::ZeroedFullCoverage,
+            DepthAttachmentSeed::Bound {
+                key: shared_z,
+                seed_if_missing: DepthSeed::Zeroed,
+            },
+            &batch1,
+        )
+        .unwrap();
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(0));
+
+    // Compare against CPU oracle sharing one ZBufferHandle across cfb0 and cfb1.
+    let mut cpu = CpuRdpRasterBackend::new();
+    let mut cpu_cfb0 = cpu
+        .create_surface(cfb0, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let mut cpu_cfb1 = cpu
+        .create_surface(cfb1, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let mut cpu_z = cpu.create_z_buffer(shared_z, DepthSeed::MaxDepth).unwrap();
+    let cf0 = cpu
+        .submit_batch(&mut cpu_cfb0, RdpBatchDepthAttachment::Bound(&mut cpu_z), &batch0)
+        .unwrap();
+    let cf1 = cpu
+        .submit_batch(&mut cpu_cfb1, RdpBatchDepthAttachment::Bound(&mut cpu_z), &batch1)
+        .unwrap();
+    let cpu_rb0 = cpu.readback_surface(&cpu_cfb0, cf0.color_fence()).unwrap();
+    let cpu_rb1 = cpu.readback_surface(&cpu_cfb1, cf1.color_fence()).unwrap();
+    let cpu_z_rb = cpu
+        .readback_z_buffer(&cpu_z, cf1.depth_fence().unwrap())
+        .unwrap();
+
+    let gpu_rb0 = backend.materialize_gpu_rdp_surface_lazy(cfb0).unwrap().unwrap();
+    let gpu_rb1 = backend.materialize_gpu_rdp_surface_lazy(cfb1).unwrap().unwrap();
+    let gpu_z_rb = backend.materialize_gpu_rdp_z_lazy(shared_z).unwrap().unwrap();
+    assert_eq!(gpu_rb0.bytes, cpu_rb0.bytes);
+    assert_eq!(gpu_rb1.bytes, cpu_rb1.bytes);
+    assert_eq!(gpu_z_rb.cells, cpu_z_rb.cells);
+    // Non-vacuity: pixel (8, 8) in CFB1 was occluded by CFB0's depth, so it stayed zeroed (0x0001).
+    let idx_8_8 = (8 * 32 + 8) * 2;
+    assert_eq!(&gpu_rb1.bytes[idx_8_8..idx_8_8 + 2], &[0x00, 0x01]);
+    // Meanwhile pixel (24, 10) in CFB1 was outside CFB0's triangle, so it drew green.
+    let idx_24_10 = (10 * 32 + 24) * 2;
+    assert_ne!(&gpu_rb1.bytes[idx_24_10..idx_24_10 + 2], &[0x00, 0x01]);
 }
 
 #[cfg(feature = "host-gpu-tests")]
@@ -1761,22 +1960,15 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
     let mut cpu = CpuRdpRasterBackend::new();
 
     let key = test_key(320, 240, ColorTargetFormat::Rgba16);
+    let z_key = test_z_key(0x40000, 320, 240);
     let mut cpu_surf = cpu
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
+    let mut cpu_z = cpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
     let mut gpu_surf = gpu
-        .create_surface(
-            key,
-            SurfaceSeed::ZeroedFullCoverage {
-                depth: DepthSeed::MaxDepth,
-            },
-        )
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
         .unwrap();
+    let mut gpu_z = gpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
 
     let (tmem, tile) = make_rgba16_tmem_snapshot(16, 16, 7);
     let bg_fill = RdpFillRectOp::try_new(
@@ -1881,7 +2073,10 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
     let mut last_cpu_fence = None;
     for i in 0..190 {
         let t0 = Instant::now();
-        last_cpu_fence = Some(cpu.submit_batch(&mut cpu_surf, &batch).unwrap());
+        last_cpu_fence = Some(
+            cpu.submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::Bound(&mut cpu_z), &batch)
+                .unwrap(),
+        );
         if i >= 10 {
             cpu_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1892,7 +2087,10 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
     let total_t0 = Instant::now();
     for i in 0..190 {
         let t0 = Instant::now();
-        last_gpu_fence = Some(gpu.submit_batch(&mut gpu_surf, &batch).unwrap());
+        last_gpu_fence = Some(
+            gpu.submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::Bound(&mut gpu_z), &batch)
+                .unwrap(),
+        );
         if i >= 10 {
             gpu_submit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1900,16 +2098,20 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
     assert_eq!(gpu.sync_wait_total(), 0);
 
     // Final fence-guarded readback measures full GPU completion AND proves bit-exact output.
-    let cpu_rb = cpu
-        .readback_surface(&cpu_surf, last_cpu_fence.unwrap())
+    let cpu_f = last_cpu_fence.unwrap();
+    let gpu_f = last_gpu_fence.unwrap();
+    let cpu_rb = cpu.readback_surface(&cpu_surf, cpu_f.color_fence()).unwrap();
+    let gpu_rb = gpu.readback_surface(&gpu_surf, gpu_f.color_fence()).unwrap();
+    let cpu_z_rb = cpu
+        .readback_z_buffer(&cpu_z, cpu_f.depth_fence().unwrap())
         .unwrap();
-    let gpu_rb = gpu
-        .readback_surface(&gpu_surf, last_gpu_fence.unwrap())
+    let gpu_z_rb = gpu
+        .readback_z_buffer(&gpu_z, gpu_f.depth_fence().unwrap())
         .unwrap();
     let total_with_drain_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(gpu_rb.bytes, cpu_rb.bytes);
     assert_eq!(gpu_rb.coverage.cells(), cpu_rb.coverage.cells());
-    assert_eq!(gpu_rb.depth, cpu_rb.depth);
+    assert_eq!(gpu_z_rb.cells, cpu_z_rb.cells);
 
     eprintln!(
         "[bench-180-frames 320x240 FillRect+8xRawTri(Z+Tex+Shade)+16xTexRect] CPU p50={:.3}ms p95={:.3}ms | GPU-resident submit p50={:.3}ms p95={:.3}ms amortized_with_gpu_drain={:.3}ms/frame submit_sync_waits=0",

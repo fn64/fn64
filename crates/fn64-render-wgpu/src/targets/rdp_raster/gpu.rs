@@ -39,10 +39,12 @@ use crate::{ImageFormat, PixelSize, TextureFilter, TextureLutMode};
 
 use super::{
     materialize_depth_seed, validate_seed_bytes_and_coverage, BackendInstanceId,
-    ColorDepthSurfaceHandle, CoverageDestination, CoverageToggle, DepthSeed, DepthSource,
-    DepthToggle, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp, RdpRasterBackend, RdpRasterError,
-    RdpRawTriangleOp, RdpTexRectOp, ReadbackFence, SurfaceGeneration, SurfaceId, SurfaceReadback,
-    SurfaceResidency, SurfaceSeed, TexturePerspective, TmemSnapshotId,
+    BatchSubmitFences, ColorDepthSurfaceHandle, CoverageDestination, CoverageToggle, DepthSeed,
+    DepthSource, DepthToggle, RdpBatchDepthAttachment, RdpDrawBatch, RdpDrawCommand,
+    RdpFillRectOp, RdpRasterBackend, RdpRasterError, RdpRawTriangleOp, RdpTexRectOp,
+    ReadbackFence, SurfaceGeneration, SurfaceId, SurfaceReadback, SurfaceResidency, SurfaceSeed,
+    TexturePerspective, TmemSnapshotId, ZBufferHandle, ZBufferId, ZBufferKey, ZBufferReadback,
+    ZBufferReadbackFence,
 };
 
 const READBACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,13 +88,19 @@ struct GpuResidentSurface {
     key: ColorTargetKey,
     generation: SurfaceGeneration,
     color_cov_buf: wgpu::Buffer,
-    depth_buf: wgpu::Buffer,
     status_buf: wgpu::Buffer,
     status_staging: Option<wgpu::Buffer>,
     staging_buf: Option<wgpu::Buffer>,
-    depth_staging: Option<wgpu::Buffer>,
-    cached_raster_bg: Option<(u64, wgpu::BindGroup)>,
+    cached_raster_bg: Option<(u64, Option<ZBufferId>, wgpu::BindGroup)>,
     cached_readback: Option<SurfaceReadback>,
+}
+
+struct GpuResidentZBuffer {
+    key: ZBufferKey,
+    generation: SurfaceGeneration,
+    depth_buf: wgpu::Buffer,
+    depth_staging: Option<wgpu::Buffer>,
+    cached_readback: Option<ZBufferReadback>,
 }
 
 struct BatchBuffers {
@@ -123,8 +131,11 @@ pub(crate) struct GpuRdpRasterBackend {
     tri_pipeline: wgpu::ComputePipeline,
     batch_buffers: Option<BatchBuffers>,
     batch_buffers_gen: u64,
+    dummy_depth_buf: wgpu::Buffer,
     next_surface_id: u64,
+    next_z_buffer_id: u64,
     surfaces: HashMap<SurfaceId, GpuResidentSurface>,
+    z_buffers: HashMap<ZBufferId, GpuResidentZBuffer>,
     sync_wait_total: u64,
 }
 
@@ -212,6 +223,13 @@ impl GpuRdpRasterBackend {
             cache: None,
         });
 
+        let dummy_depth_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-dummy-depth"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
         Self {
             backend_id: BackendInstanceId::mint(),
             device,
@@ -224,8 +242,11 @@ impl GpuRdpRasterBackend {
             tri_pipeline,
             batch_buffers: None,
             batch_buffers_gen: 0,
+            dummy_depth_buf,
             next_surface_id: 0,
+            next_z_buffer_id: 0,
             surfaces: HashMap::new(),
+            z_buffers: HashMap::new(),
             sync_wait_total: 0,
         }
     }
@@ -253,6 +274,25 @@ impl GpuRdpRasterBackend {
             .get(&surface.id())
             .ok_or(RdpRasterError::UnknownSurface(surface.id()))?;
         Ok(&resident.color_cov_buf)
+    }
+
+    /// Exposes the device-resident `u32`-packed depth storage buffer for a
+    /// resident [`ZBufferHandle`].
+    pub(crate) fn gpu_z_buffer(
+        &self,
+        z_buffer: &ZBufferHandle,
+    ) -> Result<&wgpu::Buffer, RdpRasterError> {
+        if z_buffer.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: z_buffer.backend_id(),
+            });
+        }
+        let resident = self
+            .z_buffers
+            .get(&z_buffer.id())
+            .ok_or(RdpRasterError::UnknownZBuffer(z_buffer.id()))?;
+        Ok(&resident.depth_buf)
     }
 
     fn ensure_batch_buffers(
@@ -819,23 +859,23 @@ impl GpuRdpRasterBackend {
         out
     }
 
-    fn pack_seed_to_u32(
+    fn pack_color_seed_to_u32(
         key: ColorTargetKey,
         seed: SurfaceSeed<'_>,
-    ) -> Result<(Vec<u32>, Vec<u32>), RdpRasterError> {
+    ) -> Result<Vec<u32>, RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
-        let zeroed_color = || match key.format() {
-            ColorTargetFormat::Rgba16 => {
-                vec![0x0001u32 | ((u32::from(Coverage::FULL.count())) << 16); pixels]
-            }
-            ColorTargetFormat::Rgba32 => {
-                let mut words = vec![0x0000_00e0u32; pixels * 2];
-                words[pixels..].fill(u32::from(Coverage::FULL.count()));
-                words
-            }
-        };
-        let pack_existing_color =
-            |bytes: &[u8], coverage: &ColorCoverageState| -> Result<Vec<u32>, RdpRasterError> {
+        match seed {
+            SurfaceSeed::ZeroedFullCoverage => Ok(match key.format() {
+                ColorTargetFormat::Rgba16 => {
+                    vec![0x0001u32 | ((u32::from(Coverage::FULL.count())) << 16); pixels]
+                }
+                ColorTargetFormat::Rgba32 => {
+                    let mut words = vec![0x0000_00e0u32; pixels * 2];
+                    words[pixels..].fill(u32::from(Coverage::FULL.count()));
+                    words
+                }
+            }),
+            SurfaceSeed::Existing { bytes, coverage } => {
                 validate_seed_bytes_and_coverage(key, bytes, coverage)?;
                 match key.format() {
                     ColorTargetFormat::Rgba16 => {
@@ -860,30 +900,25 @@ impl GpuRdpRasterBackend {
                         Ok(words)
                     }
                 }
-            };
-        let pack_depth = |depth_seed: DepthSeed<'_>| -> Result<Vec<u32>, RdpRasterError> {
-            let cells = materialize_depth_seed(key, depth_seed)?;
-            Ok(cells
-                .into_iter()
-                .map(|(z, dz)| (z & 0x3ffff) | ((u32::from(dz) & 0xf) << 18))
-                .collect())
-        };
-
-        match seed {
-            SurfaceSeed::ZeroedFullCoverage { depth } => Ok((zeroed_color(), pack_depth(depth)?)),
-            SurfaceSeed::Existing {
-                bytes,
-                coverage,
-                depth,
-            } => Ok((pack_existing_color(bytes, coverage)?, pack_depth(depth)?)),
+            }
         }
     }
 
-    fn unpack_u32_to_host(
+    fn pack_depth_seed_to_u32(
+        key: ZBufferKey,
+        seed: DepthSeed<'_>,
+    ) -> Result<Vec<u32>, RdpRasterError> {
+        let cells = materialize_depth_seed(key.extent(), seed)?;
+        Ok(cells
+            .into_iter()
+            .map(|(z, dz)| (z & 0x3ffff) | ((u32::from(dz) & 0xf) << 18))
+            .collect())
+    }
+
+    fn unpack_color_u32_to_host(
         key: ColorTargetKey,
         raw_color: &[u8],
-        raw_depth: &[u8],
-    ) -> Result<(Vec<u8>, ColorCoverageState, Vec<DepthCell>), RdpRasterError> {
+    ) -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
         let mut cov = ColorCoverageState::unknown(key.extent());
         let bytes = match key.format() {
@@ -926,12 +961,17 @@ impl GpuRdpRasterBackend {
                 bytes
             }
         };
+        Ok((bytes, cov))
+    }
+
+    fn unpack_depth_u32_to_host(key: ZBufferKey, raw_depth: &[u8]) -> Vec<DepthCell> {
+        let pixels = key.extent().pixels() as usize;
         let mut depth = Vec::with_capacity(pixels);
         for chunk in raw_depth.chunks_exact(4).take(pixels) {
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             depth.push((word & 0x3ffff, ((word >> 18) & 0xf) as u8));
         }
-        Ok((bytes, cov, depth))
+        depth
     }
 }
 
@@ -941,20 +981,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         key: ColorTargetKey,
         seed: SurfaceSeed<'_>,
     ) -> Result<ColorDepthSurfaceHandle, RdpRasterError> {
-        let (color_words, depth_words) = Self::pack_seed_to_u32(key, seed)?;
+        let color_words = Self::pack_color_seed_to_u32(key, seed)?;
         let color_byte_size = (color_words.len() * 4) as u64;
-        let depth_byte_size = (depth_words.len() * 4) as u64;
         let color_cov_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64-rdp-surface-color-cov"),
             size: color_byte_size.max(4),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let depth_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fn64-rdp-surface-depth"),
-            size: depth_byte_size.max(4),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -969,9 +1000,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             mapped_at_creation: false,
         });
         let color_bytes: Vec<u8> = color_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let depth_bytes: Vec<u8> = depth_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.queue.write_buffer(&color_cov_buf, 0, &color_bytes);
-        self.queue.write_buffer(&depth_buf, 0, &depth_bytes);
         self.queue
             .write_buffer(&status_buf, 0, &STATUS_ALL_OK.to_le_bytes());
 
@@ -985,12 +1014,44 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 key,
                 generation: handle.generation(),
                 color_cov_buf,
-                depth_buf,
                 status_buf,
                 status_staging: None,
                 staging_buf: None,
-                depth_staging: None,
                 cached_raster_bg: None,
+                cached_readback: None,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn create_z_buffer(
+        &mut self,
+        key: ZBufferKey,
+        seed: DepthSeed<'_>,
+    ) -> Result<ZBufferHandle, RdpRasterError> {
+        let depth_words = Self::pack_depth_seed_to_u32(key, seed)?;
+        let depth_byte_size = (depth_words.len() * 4) as u64;
+        let depth_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-z-buffer"),
+            size: depth_byte_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let depth_bytes: Vec<u8> = depth_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.queue.write_buffer(&depth_buf, 0, &depth_bytes);
+
+        let id = ZBufferId::new(self.next_z_buffer_id);
+        self.next_z_buffer_id += 1;
+        let handle = ZBufferHandle::new(self.backend_id, id, key, SurfaceResidency::GpuResident);
+        self.z_buffers.insert(
+            id,
+            GpuResidentZBuffer {
+                key,
+                generation: handle.generation(),
+                depth_buf,
+                depth_staging: None,
                 cached_readback: None,
             },
         );
@@ -1009,8 +1070,9 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
     fn submit_batch(
         &mut self,
         surface: &mut ColorDepthSurfaceHandle,
+        depth: RdpBatchDepthAttachment<'_>,
         batch: &RdpDrawBatch,
-    ) -> Result<ReadbackFence, RdpRasterError> {
+    ) -> Result<BatchSubmitFences, RdpRasterError> {
         if surface.backend_id() != self.backend_id {
             return Err(RdpRasterError::BackendMismatch {
                 expected: self.backend_id,
@@ -1037,6 +1099,39 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 });
             }
             resident.key
+        };
+        if batch.requires_depth() && matches!(depth, RdpBatchDepthAttachment::None) {
+            return Err(RdpRasterError::MissingDepthAttachment);
+        }
+        let bound_z_id = match &depth {
+            RdpBatchDepthAttachment::None => None,
+            RdpBatchDepthAttachment::Bound(z_handle) => {
+                if z_handle.backend_id() != self.backend_id {
+                    return Err(RdpRasterError::BackendMismatch {
+                        expected: self.backend_id,
+                        handle: z_handle.backend_id(),
+                    });
+                }
+                let rz = self
+                    .z_buffers
+                    .get(&z_handle.id())
+                    .ok_or(RdpRasterError::UnknownZBuffer(z_handle.id()))?;
+                if rz.key.extent() != resident_key.extent() {
+                    return Err(RdpRasterError::DepthExtentMismatch {
+                        color: resident_key.extent(),
+                        depth: rz.key.extent(),
+                    });
+                }
+                if z_handle.generation() != rz.generation {
+                    return Err(RdpRasterError::InvalidZReadbackFence {
+                        z_buffer: z_handle.id(),
+                        z_gen: rz.generation,
+                        fence_z: z_handle.id(),
+                        fence_gen: z_handle.generation(),
+                    });
+                }
+                Some(z_handle.id())
+            }
         };
 
         // Validate all commands up front before touching GPU state.
@@ -1160,6 +1255,14 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         }
         self.queue.write_buffer(&bb.dispatch_buf, 0, &dispatch_data);
 
+        let depth_buf_ref = match bound_z_id {
+            Some(z_id) => &self
+                .z_buffers
+                .get(&z_id)
+                .expect("z_buffer checked above")
+                .depth_buf,
+            None => &self.dummy_depth_buf,
+        };
         let resident = self
             .surfaces
             .get_mut(&surface.id())
@@ -1167,7 +1270,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         let need_new_bg = resident
             .cached_raster_bg
             .as_ref()
-            .is_none_or(|(g, _)| *g != bb_gen);
+            .is_none_or(|(g, z, _)| *g != bb_gen || *z != bound_z_id);
         if need_new_bg {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fn64-rdp-raster-bg"),
@@ -1179,7 +1282,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: resident.depth_buf.as_entire_binding(),
+                        resource: depth_buf_ref.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1191,13 +1294,13 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     },
                 ],
             });
-            resident.cached_raster_bg = Some((bb_gen, bg));
+            resident.cached_raster_bg = Some((bb_gen, bound_z_id, bg));
         }
         let raster_bg = &resident
             .cached_raster_bg
             .as_ref()
             .expect("raster bind group cached")
-            .1;
+            .2;
 
         let mut encoder = self
             .device
@@ -1238,7 +1341,33 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         let gen = surface.advance_generation();
         resident.generation = gen;
         resident.cached_readback = None;
-        Ok(ReadbackFence::new(self.backend_id, surface.id(), gen))
+        let color_fence = ReadbackFence::new(self.backend_id, surface.id(), gen);
+        let depth_fence = match depth {
+            RdpBatchDepthAttachment::None => None,
+            RdpBatchDepthAttachment::Bound(z_handle) => {
+                if batch.updates_depth() {
+                    let z_gen = z_handle.advance_generation();
+                    let rz = self
+                        .z_buffers
+                        .get_mut(&z_handle.id())
+                        .expect("z_buffer checked above");
+                    rz.generation = z_gen;
+                    rz.cached_readback = None;
+                    Some(ZBufferReadbackFence::new(
+                        self.backend_id,
+                        z_handle.id(),
+                        z_gen,
+                    ))
+                } else {
+                    Some(ZBufferReadbackFence::new(
+                        self.backend_id,
+                        z_handle.id(),
+                        z_handle.generation(),
+                    ))
+                }
+            }
+        };
+        Ok(BatchSubmitFences::new(color_fence, depth_fence))
     }
 
     fn readback_surface(
@@ -1282,24 +1411,12 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             ColorTargetFormat::Rgba32 => 2,
         };
         let copy_color_bytes = (resident.key.extent().pixels() as u64) * 4 * words_per_pixel;
-        let copy_depth_bytes = (resident.key.extent().pixels() as u64) * 4;
         let staging = resident
             .staging_buf
             .get_or_insert_with(|| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("fn64-rdp-surface-staging"),
                     size: copy_color_bytes.max(4),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                })
-            })
-            .clone();
-        let depth_staging = resident
-            .depth_staging
-            .get_or_insert_with(|| {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("fn64-rdp-surface-depth-staging"),
-                    size: copy_depth_bytes.max(4),
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 })
@@ -1323,22 +1440,15 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 label: Some("fn64-rdp-lazy-readback"),
             });
         encoder.copy_buffer_to_buffer(&resident.color_cov_buf, 0, &staging, 0, copy_color_bytes);
-        encoder.copy_buffer_to_buffer(&resident.depth_buf, 0, &depth_staging, 0, copy_depth_bytes);
         encoder.copy_buffer_to_buffer(&resident.status_buf, 0, &status_staging, 0, 4);
         self.queue.submit([encoder.finish()]);
 
         let (tx_color, rx_color) = mpsc::channel();
-        let (tx_depth, rx_depth) = mpsc::channel();
         let (tx_status, rx_status) = mpsc::channel();
         staging
             .slice(0..copy_color_bytes)
             .map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx_color.send(res);
-            });
-        depth_staging
-            .slice(0..copy_depth_bytes)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx_depth.send(res);
             });
         status_staging
             .slice(0..4)
@@ -1352,9 +1462,8 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         });
 
         let color_res = rx_color.recv_timeout(READBACK_TIMEOUT);
-        let depth_res = rx_depth.recv_timeout(READBACK_TIMEOUT);
         let status_res = rx_status.recv_timeout(READBACK_TIMEOUT);
-        let result = (|| -> Result<(Vec<u8>, ColorCoverageState, Vec<DepthCell>), RdpRasterError> {
+        let result = (|| -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
             match color_res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
@@ -1365,19 +1474,6 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 Err(_) => {
                     return Err(RdpRasterError::GpuReadback(
                         "color staging map callback timed out".into(),
-                    ));
-                }
-            }
-            match depth_res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    return Err(RdpRasterError::GpuReadback(format!(
-                        "depth staging map failed: {e:?}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(RdpRasterError::GpuReadback(
-                        "depth staging map callback timed out".into(),
                     ));
                 }
             }
@@ -1406,20 +1502,15 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             ]);
             drop(status_view);
             if status_word != STATUS_ALL_OK {
-                return Err(RdpRasterError::GpuReadback(format!(
-                    "GPU RDP rasterizer reported error status code {status_word:#x}"
-                )));
+                return Err(RdpRasterError::GpuShaderTrap {
+                    status_code: status_word,
+                });
             }
             let color_view = staging
                 .slice(0..copy_color_bytes)
                 .get_mapped_range()
                 .map_err(|e| RdpRasterError::GpuReadback(format!("color map range: {e:?}")))?;
-            let depth_view = depth_staging
-                .slice(0..copy_depth_bytes)
-                .get_mapped_range()
-                .map_err(|e| RdpRasterError::GpuReadback(format!("depth map range: {e:?}")))?;
-            let unpacked = Self::unpack_u32_to_host(resident.key, &color_view, &depth_view)?;
-            drop(depth_view);
+            let unpacked = Self::unpack_color_u32_to_host(resident.key, &color_view)?;
             drop(color_view);
             Ok(unpacked)
         })();
@@ -1427,13 +1518,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         // Always unmap all staging buffers; on error drop them so no pending/mapped
         // buffer can poison subsequent draws.
         staging.unmap();
-        depth_staging.unmap();
         status_staging.unmap();
-        let (bytes, coverage, depth) = match result {
-            Ok(triple) => triple,
+        let (bytes, coverage) = match result {
+            Ok(pair) => pair,
             Err(err) => {
                 resident.staging_buf = None;
-                resident.depth_staging = None;
                 resident.status_staging = None;
                 return Err(err);
             }
@@ -1444,9 +1533,145 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             generation: resident.generation,
             bytes,
             coverage,
-            depth,
         };
         resident.cached_readback = Some(readback.clone());
         Ok(readback)
+    }
+
+    fn readback_z_buffer(
+        &mut self,
+        z_buffer: &ZBufferHandle,
+        fence: ZBufferReadbackFence,
+    ) -> Result<ZBufferReadback, RdpRasterError> {
+        if z_buffer.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: z_buffer.backend_id(),
+            });
+        }
+        if fence.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: fence.backend_id(),
+            });
+        }
+        let resident = self
+            .z_buffers
+            .get_mut(&z_buffer.id())
+            .ok_or(RdpRasterError::UnknownZBuffer(z_buffer.id()))?;
+        if fence.z_buffer_id() != z_buffer.id()
+            || fence.generation() != resident.generation
+            || z_buffer.generation() != resident.generation
+        {
+            return Err(RdpRasterError::InvalidZReadbackFence {
+                z_buffer: z_buffer.id(),
+                z_gen: resident.generation,
+                fence_z: fence.z_buffer_id(),
+                fence_gen: fence.generation(),
+            });
+        }
+        if let Some(cached) = &resident.cached_readback {
+            return Ok(cached.clone());
+        }
+
+        let copy_depth_bytes = (resident.key.extent().pixels() as u64) * 4;
+        let depth_staging = resident
+            .depth_staging
+            .get_or_insert_with(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-rdp-z-buffer-staging"),
+                    size: copy_depth_bytes.max(4),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-rdp-lazy-z-readback"),
+            });
+        encoder.copy_buffer_to_buffer(&resident.depth_buf, 0, &depth_staging, 0, copy_depth_bytes);
+        self.queue.submit([encoder.finish()]);
+
+        let (tx_depth, rx_depth) = mpsc::channel();
+        depth_staging
+            .slice(0..copy_depth_bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_depth.send(res);
+            });
+        self.sync_wait_total += 1;
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        });
+
+        let depth_res = rx_depth.recv_timeout(READBACK_TIMEOUT);
+        let result = (|| -> Result<Vec<DepthCell>, RdpRasterError> {
+            match depth_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(RdpRasterError::GpuReadback(format!(
+                        "depth staging map failed: {e:?}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(RdpRasterError::GpuReadback(
+                        "depth staging map callback timed out".into(),
+                    ));
+                }
+            }
+            let depth_view = depth_staging
+                .slice(0..copy_depth_bytes)
+                .get_mapped_range()
+                .map_err(|e| RdpRasterError::GpuReadback(format!("depth map range: {e:?}")))?;
+            let cells = Self::unpack_depth_u32_to_host(resident.key, &depth_view);
+            drop(depth_view);
+            Ok(cells)
+        })();
+
+        depth_staging.unmap();
+        let cells = match result {
+            Ok(c) => c,
+            Err(err) => {
+                resident.depth_staging = None;
+                return Err(err);
+            }
+        };
+
+        let readback = ZBufferReadback {
+            key: resident.key,
+            generation: resident.generation,
+            cells,
+        };
+        resident.cached_readback = Some(readback.clone());
+        Ok(readback)
+    }
+
+    fn release_surface(&mut self, surface: ColorDepthSurfaceHandle) -> Result<(), RdpRasterError> {
+        if surface.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: surface.backend_id(),
+            });
+        }
+        self.surfaces
+            .remove(&surface.id())
+            .ok_or(RdpRasterError::UnknownSurface(surface.id()))?;
+        Ok(())
+    }
+
+    fn release_z_buffer(&mut self, z_buffer: ZBufferHandle) -> Result<(), RdpRasterError> {
+        if z_buffer.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: z_buffer.backend_id(),
+            });
+        }
+        self.z_buffers
+            .remove(&z_buffer.id())
+            .ok_or(RdpRasterError::UnknownZBuffer(z_buffer.id()))?;
+        Ok(())
     }
 }

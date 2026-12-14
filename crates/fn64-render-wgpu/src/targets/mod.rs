@@ -28,7 +28,7 @@ mod hidden_coverage;
 mod oracle;
 mod raw_triangle;
 pub(crate) mod rdp_raster;
-mod texrect;
+pub(crate) mod texrect;
 mod triangle_pipeline;
 
 pub(crate) use compute_batch::{

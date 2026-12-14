@@ -244,6 +244,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
         task_cpu_phase_census: None,
         defer_compute_replacement: false,
         deferred_compute: None,
+        rdp_raster_session: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
 
@@ -907,6 +908,7 @@ fn the_gpu_projection_list_gives_each_sprite_its_own_tmem_image() {
         None,
         None,
         None,
+        None,
     )
     .expect("the sprite strip must execute");
 
@@ -985,6 +987,7 @@ fn a_cpu_only_draw_omits_diagnostic_tmem_projections() {
         false,
         false,
         false,
+        None,
         None,
         None,
         None,
@@ -1225,6 +1228,7 @@ fn a_triangle_before_the_first_load_projects_durable_tmem_not_the_post_image() {
         true,
         false,
         false,
+        None,
         None,
         None,
         None,
@@ -3152,6 +3156,7 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
         task_cpu_phase_census: None,
         defer_compute_replacement: false,
         deferred_compute: None,
+        rdp_raster_session: None,
     };
     backend
         .coordinator
@@ -4327,4 +4332,157 @@ fn consecutive_unarmed_load_block_and_load_tlut_stage_and_sample_ci4_matching_re
         .device_bytes();
     assert_eq!(wgpu_logical, ref_logical);
     assert_eq!(resident, &ref_logical[..]);
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn live_execute_raw_dpc_routes_through_gpu_rdp_raster_session_bit_exact() {
+    let cfb_addr = 0x0000_2000u32;
+    let z_addr = 0x0000_3000u32;
+    let width = 32u32;
+    let height = 24u32;
+
+    let mut words: Vec<u32> = Vec::new();
+    // SetColorImage: RGBA16, width=32 (w-1=31), addr=cfb_addr
+    words.extend([(0x3fu32 << 24) | (2u32 << 19) | (width - 1), cfb_addr]);
+    // SetZImage: addr=z_addr
+    words.extend([0x3eu32 << 24, z_addr]);
+    // SetScissor: 0..32 x 0..24
+    words.extend([0x2du32 << 24, ((width * 4) << 12) | (height * 4)]);
+    // SetOtherMode: CycleType::Fill (3 << 20)
+    words.extend([(0x2fu32 << 24) | (3u32 << 20), 0]);
+    // SetFillColor: 0x0001_0001
+    words.extend([0x37u32 << 24, 0x0001_0001]);
+    // FillRectangle: 0..31, 0..23
+    words.extend([
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ]);
+    // SetOtherMode: OneCycle, AlphaDither=Disabled(3<<4), Z_CMP|Z_UPD|CVG_DST_FULL
+    words.extend([(0x2fu32 << 24) | (3u32 << 4), 0x0010 | 0x0020 | (2u32 << 8)]);
+    // SetCombine: SHADE
+    words.extend([
+        (0x3cu32 << 24) | (15u32 << 5) | 31u32,
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32,
+    ]);
+    // Shaded + Z-buffered triangle (opcode 0x0d): left_major=1, yh=4, ym=12, yl=20, xh=4, xm=24, xl=24
+    let mut tri_words: Vec<u32> = vec![
+        (0x0du32 << 24) | (1u32 << 23) | (20 * 4),
+        ((12 * 4) << 16) | (4 * 4),
+        (24u32) << 16,
+        (-0x0000_8000i32) as u32,
+        (4u32) << 16,
+        0x0000_4000,
+        (24u32) << 16,
+        0,
+    ];
+    // Shade coeff block: RGBA=(200,80,160,255) flat
+    let pack_hi = |a: i32, b: i32| (((a >> 16) as u16 as u32) << 16) | ((b >> 16) as u16 as u32);
+    tri_words.extend([
+        pack_hi(200 << 16, 80 << 16),
+        pack_hi(160 << 16, 255 << 16),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    // Depth coeff block: z=0x1000_0000, dzdx=0x8000, dzde=0x4000, dzdy=0x4000
+    tri_words.extend([0x1000_0000, 0x0000_8000, 0x0000_4000, 0x0000_4000]);
+    words.extend_from_slice(&tri_words);
+
+    let run_backend = |with_gpu: bool| -> (Vec<u8>, Option<u64>, bool, bool) {
+        let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        if with_gpu {
+            backend
+                .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+                .expect("host GPU create_inner succeeds");
+        } else {
+            backend.configured_target_extent = Some(TriangleTargetExtent { width, height });
+            backend.rdp_state.set_color_target_height(height);
+            backend.disable_adapterless_gpu_diagnostic();
+        }
+        let planned = plan_with_no_reads(&mut backend, &session, words.clone());
+        let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+        let submission = bound.submission();
+        let prepared = backend
+            .execute_raw_dpc(bound)
+            .expect("live execute_raw_dpc succeeds");
+        let staged = backend.staged_guest_render_target_writes(submission);
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+        let resident_entry = &backend.color_targets().unwrap().residents()[0];
+        let key = resident_entry.key();
+        let gen = resident_entry.generation();
+        let resident = resident_entry.device_bytes().device_bytes().to_vec();
+        let z_key = crate::targets::rdp_raster::ZBufferKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(z_addr).unwrap(),
+            key.extent(),
+        )
+        .unwrap();
+        let color_committed = backend.gpu_rdp_is_color_committed(key, gen);
+        let z_committed = backend.gpu_rdp_is_z_committed(z_key);
+
+        // Verify failed/uncommitted packet atomicity on GPU: stage a second Z-updating
+        // packet and drop it without publishing -> GPU color & Z must NOT be marked committed!
+        if with_gpu {
+            let planned2 = plan_with_no_reads(&mut backend, &session, words.clone());
+            let bound2 = finalize_and_submit_pair(&mut session, planned2).unwrap();
+            let _prepared2 = backend
+                .execute_raw_dpc(bound2)
+                .expect("second live execute_raw_dpc stages cleanly");
+            // Intentionally drop without publish_raw_dpc: uncommitted GPU color & Z must not be reusable!
+            assert!(
+                !backend.gpu_rdp_is_color_committed(key, gen),
+                "uncommitted GPU packet must clear color committed state"
+            );
+            assert!(
+                !backend.gpu_rdp_is_z_committed(z_key),
+                "uncommitted GPU packet must clear Z committed state"
+            );
+        }
+
+        (
+            resident,
+            backend.gpu_rdp_sync_wait_total(),
+            color_committed,
+            z_committed,
+        )
+    };
+
+    let (cpu_bytes, cpu_waits, cpu_color_committed, cpu_z_committed) = run_backend(false);
+    let (gpu_bytes, gpu_waits, gpu_color_committed, gpu_z_committed) = run_backend(true);
+    assert_eq!(cpu_waits, None, "adapterless CPU backend has no GPU session");
+    assert!(!cpu_color_committed);
+    assert!(!cpu_z_committed);
+    assert!(
+        gpu_waits.is_some_and(|w| w >= 2),
+        "live execute_raw_dpc must have executed on GpuRdpRasterSession (waits={gpu_waits:?})"
+    );
+    assert!(
+        gpu_color_committed,
+        "live GPU-routed packet must commit color on GpuRdpRasterSession (not CPU fallback)"
+    );
+    assert!(
+        gpu_z_committed,
+        "live GPU-routed Z-updating packet must commit ZBufferKey on GpuRdpRasterSession"
+    );
+    assert_eq!(
+        gpu_bytes, cpu_bytes,
+        "live GPU-routed execute_raw_dpc bytes diverged from authoritative CPU path"
+    );
 }
