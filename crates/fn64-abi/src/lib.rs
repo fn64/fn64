@@ -1258,6 +1258,14 @@ impl Default for HostState {
     }
 }
 
+/// Select the immutable [`fn64_runtime::KernelAuthority`] before guest boot,
+/// preserving pre-boot peripheral and trace configuration while rejecting any
+/// non-fresh executor control state or VI retrace event registration loudly
+/// (`docs/DESIGN.md`).
+pub fn configure_kernel_authority(authority: fn64_runtime::KernelAuthority) {
+    with_executor(|exec| exec.set_kernel_authority_before_boot(authority));
+}
+
 /// Select the IPL television standard for the shared VI/AI clock authority.
 /// Returns the programmed VI interval when H_SYNC/V_SYNC already define one;
 /// television metadata alone does not start the VI counter.

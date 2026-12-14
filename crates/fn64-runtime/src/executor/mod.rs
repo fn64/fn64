@@ -520,6 +520,27 @@ impl Executor {
         self.kernel_authority.evidence_snapshot()
     }
 
+    /// Select the [`KernelAuthority`] in place before guest boot while
+    /// preserving pre-boot peripheral and trace configuration (such as
+    /// attached controllers or trace sinks). Traps loudly if any executor
+    /// control state or VI retrace event registration is already active so the
+    /// single-owner RCP interrupt rule (`docs/DESIGN.md`) cannot change
+    /// mid-session.
+    pub fn set_kernel_authority_before_boot(&mut self, authority: KernelAuthority) {
+        let mut expected = Self::new().control_evidence_snapshot();
+        expected.kernel_authority = self.kernel_authority.evidence_snapshot();
+        assert_eq!(
+            self.control_evidence_snapshot(),
+            expected,
+            "configure_kernel_authority must be called before any guest thread, queue, event, timer, RDRAM registration, or time advance"
+        );
+        assert!(
+            self.vi().retrace_target.is_none(),
+            "configure_kernel_authority must be called before osViSetEvent registers a host VI retrace queue"
+        );
+        self.kernel_authority = authority;
+    }
+
     /// Validate relationships distributed across the scheduler, queues, and
     /// pending-resume table. A failure means the executor has already entered
     /// a state its next scheduling operation cannot interpret unambiguously.
@@ -1583,6 +1604,10 @@ impl Executor {
 
     /// `osSetEventMesg(event, mq, msg)`.
     pub fn set_event_mesg(&mut self, event: u32, mq_addr: RdramAddr, msg: Mesg) {
+        assert!(
+            matches!(self.kernel_authority, KernelAuthority::HostKernel(_)),
+            "osSetEventMesg: host event registration (event={event}) is disallowed while GuestKernel owns RCP interrupt delivery"
+        );
         self.event_table.insert(event, (mq_addr.offset(), msg));
     }
 
@@ -1814,6 +1839,10 @@ impl Executor {
     /// doc comment for why this is a separate delivery path from
     /// `osSetEventMesg`/`OS_EVENT_VI`.
     pub fn vi_set_event(&mut self, mq_addr: RdramAddr, msg: Mesg, retrace_count: u32) {
+        assert!(
+            matches!(self.kernel_authority, KernelAuthority::HostKernel(_)),
+            "osViSetEvent: host VI retrace registration is disallowed while GuestKernel owns RCP interrupt delivery"
+        );
         self.peripherals.vi_set_event(mq_addr, msg, retrace_count);
     }
 

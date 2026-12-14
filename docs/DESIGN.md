@@ -2208,11 +2208,19 @@ one immutable `KernelAuthority`: `HostKernel` keeps libultra event tables,
 queues, and scheduling on the executor, while `GuestKernel` exposes MI/IP2 to
 the guest exception vector. Block runners sample RCP interrupts only for the
 guest-owned variant; CP0 timer/IP7 remains architectural CPU state in either
-variant. The two RCP routes cannot run together. Production still constructs
-`HostKernel` exclusively while the guest event-table and scheduler migration
-is incomplete; `GuestKernel` is an explicit construction seam used by the
-exception-lane tests, not a current production admission. Report schema
-`fn64.release-gate.v35` binds this authority as part of executor control state.
+variant. The two RCP routes cannot run together. Hosts may opt into
+`GuestKernel` before boot via `fn64_abi::configure_kernel_authority`
+(`Executor::set_kernel_authority_before_boot`), which preserves pre-boot
+peripheral and trace configuration while trapping loudly if any control state
+or VI retrace event registration is already active. Under `GuestKernel`, host
+event registrations (`osSetEventMesg` and `osViSetEvent`) trap loudly so no
+host waiter can be stranded, raw-hardware PI, VI, AI, SI (`ProcessRdram`), and
+SP/DP completions raise their MI interrupt bits without injecting host
+`OsEvent` queue messages, and managed host-shim deliveries (`DirectPost`,
+`PendingSiCompletionOwner::OsEvent` and `PfsIsPlug`) continue to trap loudly.
+`fn64-shell` still defaults to `HostKernel` while the guest event-table and
+scheduler migration is incomplete. Report schema `fn64.release-gate.v35` binds
+this authority as part of executor control state.
 Direct-PIF control returns an exact SI occurrence carrying its source,
 emulated instant, and device-event sequence on a `0 -> 1` rising edge of
 `MI_INTR_SI`; when `MI_INTR_SI` is already asserted at completion, the
