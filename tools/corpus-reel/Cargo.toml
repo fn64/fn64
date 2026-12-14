@@ -1,0 +1,46 @@
+[package]
+name = "fn64-corpus-reel"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Headless per-ROM boot capture (poster, MP4, JSON record) for the private corpus reel"
+
+# Standalone workspace: the dynamic-mapped-runtime feature must not leak into
+# the root workspace's feature unification.
+[workspace]
+resolver = "2"
+
+[dependencies]
+fn64-abi = { path = "../../crates/fn64-abi", features = ["recomp-rs", "dynamic-mapped-runtime"] }
+fn64-audio = { path = "../../crates/fn64-audio" }
+fn64-boot-harness = { path = "../../crates/fn64-boot-harness", features = ["recomp-rs"] }
+fn64-cpu-runtime = { path = "../../crates/fn64-cpu-runtime", default-features = false, features = ["dynamic-mapped-runtime"] }
+fn64-discover-core = { path = "../../crates/fn64-discover-core" }
+fn64-render = { path = "../../crates/fn64-render" }
+fn64-render-wgpu = { path = "../../crates/fn64-render-wgpu" }
+fn64-runtime = { path = "../../crates/fn64-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+
+[patch.crates-io]
+wgpu-hal = { path = "../../vendor/wgpu-hal-30.0.0" }
+
+[profile.release]
+debug = false
+
+[profile.release.package.fn64-cpu-runtime]
+codegen-units = 1
+
+[profile.release.package.fn64-runtime]
+codegen-units = 1
+
+[profile.release.package.fn64-abi]
+codegen-units = 1
+
+[profile.release.package.fn64-audio]
+codegen-units = 1
+
+[profile.release.package.fn64-render-wgpu]
+codegen-units = 1

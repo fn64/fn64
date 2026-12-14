@@ -1,0 +1,60 @@
+# Title-agnostic "press through the menus, then wander" script.
+# Clock: emulated 60 Hz VI fields (seconds * 60, windows are half-open).
+# Stick range is the signed OSContPad axis, roughly -80..80.
+schema = "fn64.corpus-reel.input.v1"
+name = "standard-start-a-start-wander"
+
+# Let the boot logos and attract loop run.
+[[hold]]
+from_s = 8.0
+to_s = 8.3
+buttons = ["START"]
+
+[[hold]]
+from_s = 10.0
+to_s = 10.3
+buttons = ["A"]
+
+[[hold]]
+from_s = 12.0
+to_s = 12.3
+buttons = ["START"]
+
+[[hold]]
+from_s = 14.0
+to_s = 14.3
+buttons = ["A"]
+
+[[hold]]
+from_s = 16.0
+to_s = 18.0
+buttons = ["A"]
+stick = [0, 70]
+
+[[hold]]
+from_s = 18.0
+to_s = 20.0
+buttons = ["A"]
+stick = [70, 0]
+
+[[hold]]
+from_s = 20.0
+to_s = 22.0
+stick = [0, -70]
+
+[[hold]]
+from_s = 22.0
+to_s = 24.0
+buttons = ["A"]
+stick = [-70, 0]
+
+[[hold]]
+from_s = 24.0
+to_s = 24.3
+buttons = ["START"]
+
+[[hold]]
+from_s = 26.0
+to_s = 30.0
+buttons = ["A"]
+stick = [60, 60]

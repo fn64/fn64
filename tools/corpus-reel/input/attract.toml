@@ -1,0 +1,3 @@
+# No input: the pad stays neutral for the whole capture.
+schema = "fn64.corpus-reel.input.v1"
+name = "attract-only"
