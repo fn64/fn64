@@ -487,7 +487,23 @@ pub(super) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<()
             path.display()
         )));
     }
+    #[cfg(windows)]
+    crate::private_fs::validate_windows_prefix(path, field).map_err(error)?;
     Ok(())
+}
+
+fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 pub(super) fn reject_symlink_components(
@@ -510,7 +526,7 @@ pub(super) fn reject_symlink_components(
             continue;
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if is_symlink_or_reparse(&metadata) => {
                 return Err(error(format!(
                     "{field} has forbidden symlink component {}",
                     current.display()

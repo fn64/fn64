@@ -124,10 +124,7 @@ fn parse_release_run_environment(
     if !report_path.is_absolute() || report_path.as_os_str().is_empty() {
         return Err(ReleaseRunEnvironmentError::InvalidReportPath(report));
     }
-    if report_path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
+    if crate::private_fs::has_parent_segment(&report_path) {
         return Err(ReleaseRunEnvironmentError::InvalidReportPath(report));
     }
     let run_event_sha256 = unicode(

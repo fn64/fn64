@@ -800,7 +800,8 @@ impl CorpusHarness {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) if source.kind() == std::io::ErrorKind::IsADirectory => {
+                // Windows reports a directory as PermissionDenied, not IsADirectory.
+                Err(_) if path.is_dir() && !path.is_symlink() => {
                     std::fs::remove_dir_all(&path).expect("remove disposable directory");
                 }
                 Err(source) => panic!("remove disposable corpus path: {source}"),

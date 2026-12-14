@@ -10,7 +10,7 @@
 // feature; the default build compiles it dead and would warn on every item.
 #![cfg_attr(not(feature = "writer-runtime-authority"), allow(dead_code))]
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const OUTPUT_WRITER_DENOMINATOR: &str = "writers.json";
 const OUTPUT_AUDIT_RECEIPT: &str = "writer-audit.json";
@@ -227,11 +227,7 @@ fn validate_cli_inputs(inputs: &CliInputs) -> Result<(), String> {
 }
 
 fn validate_absolute_path(path: &Path, label: &str) -> Result<(), String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
+    if !path.is_absolute() || super::has_parent_segment(path) {
         return Err(format!("{label} must be an absolute path without '..'"));
     }
     Ok(())

@@ -57,6 +57,23 @@ pub mod validate_candidate_receipts;
 pub mod validate_executable_image_group;
 pub mod validate_training_workspace;
 
+/// `Path::components` splits only on backslash for Windows verbatim (`\\?\`) paths,
+/// so `\\?\C:\x\a/../b` hides its `..` inside one component.
+pub(crate) fn has_parent_segment(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.as_os_str()
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|segment| segment == "..")
+    }
+    #[cfg(not(windows))]
+    {
+        path.components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_paths {
     /// `posix` (an absolute `/`-rooted path) in this host's absolute form:

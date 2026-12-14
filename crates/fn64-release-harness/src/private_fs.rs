@@ -88,18 +88,22 @@ pub(crate) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<()
 
 /// `Path::components` splits only on backslash for verbatim (`\\?\`) paths, which
 /// is what `canonicalize` returns on Windows, so `\\?\C:\x\a/../b` parses as one
-/// `Normal` component. Windows therefore also checks every `/`- and
-/// backslash-separated segment inside each component.
+/// `Normal` component. Windows therefore checks every `/`- and
+/// backslash-separated segment of the whole path, prefix included (a UNC share
+/// can be named `..`).
 pub(crate) fn has_parent_segment(path: &Path) -> bool {
-    path.components().any(|component| match component {
-        Component::ParentDir => true,
-        #[cfg(windows)]
-        Component::Normal(name) => name
+    #[cfg(windows)]
+    {
+        path.as_os_str()
             .to_string_lossy()
             .split(['/', '\\'])
-            .any(|segment| segment == ".."),
-        _ => false,
-    })
+            .any(|segment| segment == "..")
+    }
+    #[cfg(not(windows))]
+    {
+        path.components()
+            .any(|component| matches!(component, Component::ParentDir))
+    }
 }
 
 pub(crate) fn same_lexical_path(left: &Path, right: &Path) -> bool {
@@ -694,7 +698,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-fn validate_windows_prefix(path: &Path, field: &str) -> Result<(), String> {
+pub(crate) fn validate_windows_prefix(path: &Path, field: &str) -> Result<(), String> {
     use std::path::Prefix;
 
     match path.components().next() {
@@ -880,7 +884,7 @@ mod platform {
             let snapshot = query_snapshot(&file, field, &current)?;
             if snapshot.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(format!(
-                    "{field} has forbidden reparse component {}",
+                    "{field} has forbidden symlink or reparse component {}",
                     current.display()
                 ));
             }
@@ -1138,11 +1142,27 @@ mod tests {
         assert_eq!(observed, b"abc");
     }
 
+    /// Appended as raw text: `PathBuf::join` normalizes `..` away on a verbatim base.
+    fn invalid_parent_suffixes() -> &'static [&'static str] {
+        if cfg!(windows) {
+            &["\\a\\..\\b", "\\a/../b", "/../b"]
+        } else {
+            &["/a/../b", "/../b"]
+        }
+    }
+
     #[test]
     fn invalid_paths_and_nonregular_leaf_fail_closed() {
         assert!(validate_absolute_no_parent(Path::new("relative"), "test path").is_err());
         let directory = TestDirectory::new("invalid");
-        assert!(validate_absolute_no_parent(&directory.0.join("a/../b"), "test path").is_err());
+        for suffix in invalid_parent_suffixes() {
+            let mut path = directory.0.clone().into_os_string();
+            path.push(suffix);
+            assert!(
+                validate_absolute_no_parent(Path::new(&path), "test path").is_err(),
+                "{path:?}"
+            );
+        }
         assert!(measure_regular_stable(&directory.0, "directory leaf")
             .unwrap_err()
             .contains("not a regular file"));

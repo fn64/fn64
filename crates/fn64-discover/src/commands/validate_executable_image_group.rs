@@ -10,7 +10,7 @@ use fn64_discover::trace::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug)]
 struct Inputs {
@@ -185,11 +185,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Inputs, String> 
         return Err("at least three --capture paths are required".into());
     }
     for path in std::iter::once(&inputs.rom).chain(inputs.captures.iter()) {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-        {
+        if !path.is_absolute() || super::has_parent_segment(path) {
             return Err("all input paths must be absolute without parent traversal".into());
         }
     }
