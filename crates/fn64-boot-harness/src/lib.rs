@@ -430,7 +430,15 @@ pub unsafe fn register_linked_sections_with(bridge: LinkedCBridge) -> SectionReg
 /// This is safe for harness callers because the bundled C bridge obtains all
 /// function pointers from file-scope generated `FuncEntry` definitions,
 /// satisfying `fn64_abi::register_section`'s process-lifetime requirement.
+///
+/// `#[inline]` so no object code (and so no reference to the bridge symbols) is
+/// emitted in this crate itself. Cargo feature unification turns `c-bridge` on
+/// for every crate in a `--workspace` build, including content-free ones that
+/// link no bridge; MSVC `link.exe` resolves every symbol of an object it pulls
+/// in, so a non-inline definition here fails those links (LNK2019). Only a
+/// crate that calls this instantiates it, and that crate links the bridge.
 #[cfg(feature = "c-bridge")]
+#[inline]
 pub fn register_linked_sections() -> SectionRegistration {
     // SAFETY: when `c-bridge` is enabled, the downstream harness links
     // `bridge/section_bridge.c` and the generated section-local registration
@@ -445,7 +453,10 @@ pub fn register_linked_sections() -> SectionRegistration {
 }
 
 /// The linked generated C boot entry point.
+///
+/// `#[inline]` for the same reason as [`register_linked_sections`].
 #[cfg(feature = "c-bridge")]
+#[inline]
 pub fn c_recomp_entrypoint() -> fn64_abi::RecompFunc {
     recomp_entrypoint
 }

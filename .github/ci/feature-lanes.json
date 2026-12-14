@@ -576,14 +576,6 @@
             "build",
             "--workspace",
             "--all-targets"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 284
-            }
           ]
         }
       ]
