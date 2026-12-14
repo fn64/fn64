@@ -394,3 +394,176 @@ pub(crate) fn coalesce_dp_submissions(
     }
     runs
 }
+
+/// A coalesced run that ends inside a known-width RDP command.
+///
+/// Within one task `coalesce_dp_submissions` only splits where the RSP wrote a
+/// fresh START (or switched XBUS mode), so an incomplete run is either the
+/// task's last run or is followed by a run opened at a new START. Neither can
+/// be dispatched with today's captures: `OwnedRawDpcSubmission` binds one
+/// contiguous `start..end` to exactly its payload, so a command whose bytes
+/// come from two ranges has no representation, and no RSP-to-RSP DPC carry
+/// exists for a task-final tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IncompleteCoalescedRun {
+    pub(crate) run_index: usize,
+    pub(crate) run_count: usize,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) xbus: bool,
+    pub(crate) command_start: u32,
+    pub(crate) opcode: u8,
+    pub(crate) bytes_required: u32,
+    pub(crate) bytes_available: u32,
+    pub(crate) continuation: IncompleteRunContinuation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IncompleteRunContinuation {
+    /// Only a later task's END could expose the rest.
+    TaskFinal,
+    /// The next run in this task opened at a fresh START or source.
+    FreshStart {
+        next_start: u32,
+        next_xbus: bool,
+        /// The next run decoded from its own START, as a new stream.
+        next_alone: RunDecode,
+        /// The stranded tail followed by the next run's bytes, as one stream.
+        bridged: RunDecode,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunDecode {
+    Whole,
+    EndsInsideCommand,
+    Malformed,
+}
+
+impl RunDecode {
+    fn of(words: &[u32]) -> Self {
+        match fn64_render::inspect_raw_rdp_structural_workload(words) {
+            Ok(fn64_render::RawRdpScan::Complete(_)) => Self::Whole,
+            Ok(fn64_render::RawRdpScan::Incomplete { .. }) => Self::EndsInsideCommand,
+            Err(_) => Self::Malformed,
+        }
+    }
+}
+
+impl std::fmt::Display for IncompleteCoalescedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "coalesced DPC run {}/{} [{:#010x}, {:#010x}) (xbus={}) ends inside RDP command \
+             {:#04x} at {:#010x} ({} of {} bytes present); ",
+            self.run_index + 1,
+            self.run_count,
+            self.start,
+            self.end,
+            self.xbus,
+            self.opcode,
+            self.command_start,
+            self.bytes_available,
+            self.bytes_required,
+        )?;
+        match self.continuation {
+            IncompleteRunContinuation::TaskFinal => write!(
+                f,
+                "it is the task's final run and no RSP-to-RSP DPC carry exists for its tail"
+            ),
+            IncompleteRunContinuation::FreshStart {
+                next_start,
+                next_xbus,
+                next_alone,
+                bridged,
+            } => {
+                if next_xbus != self.xbus && next_start == self.end {
+                    write!(
+                        f,
+                        "the next run switches DPC source (xbus={next_xbus}) at contiguous \
+                         {next_start:#010x}; decoded alone it is {next_alone:?}, bridged after \
+                         this tail it is {bridged:?}. A single-source raw-DPC capture cannot \
+                         carry a command split across a source switch"
+                    )
+                } else if next_xbus != self.xbus {
+                    write!(
+                        f,
+                        "the next run switches DPC source (xbus={next_xbus}) at a fresh START \
+                         {next_start:#010x}; decoded alone it is {next_alone:?}, bridged after \
+                         this tail it is {bridged:?}. A single-range raw-DPC capture cannot \
+                         carry a command split across START and source switch"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the next run opens at a fresh START {next_start:#010x} (xbus={next_xbus}); \
+                         decoded alone it is {next_alone:?}, bridged after this tail it is {bridged:?}. \
+                         A single-range raw-DPC capture cannot carry a command split across START"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Scan run `index` once: `None` if `index` is out of bounds, `Some(Ok(workload))`
+/// when whole, `Some(Err(incomplete))` when ending inside a command. A malformed
+/// opcode still panics, exactly as the structural scan always has.
+pub(crate) fn scan_coalesced_run(
+    runs: &[CoalescedDpRun],
+    index: usize,
+) -> Option<Result<fn64_render::RawRdpStructuralWorkload, IncompleteCoalescedRun>> {
+    let run = runs.get(index)?;
+    let (command_start, bytes_required, bytes_available) =
+        match fn64_render::inspect_raw_rdp_structural_workload(&run.words)
+            .unwrap_or_else(|error| panic!("task-batch structural scan: {error}"))
+        {
+            fn64_render::RawRdpScan::Complete(workload) => return Some(Ok(workload)),
+            fn64_render::RawRdpScan::Incomplete {
+                command_start,
+                bytes_required,
+                bytes_available,
+                ..
+            } => (command_start, bytes_required, bytes_available),
+        };
+    let tail = &run.words[command_start / size_of::<u32>()..];
+    let continuation = runs.get(index + 1).map_or(
+        IncompleteRunContinuation::TaskFinal,
+        |next| IncompleteRunContinuation::FreshStart {
+            next_start: next.start,
+            next_xbus: next.xbus,
+            next_alone: RunDecode::of(&next.words),
+            bridged: RunDecode::of(&[tail, next.words.as_slice()].concat()),
+        },
+    );
+    Some(Err(IncompleteCoalescedRun {
+        run_index: index,
+        run_count: runs.len(),
+        start: run.start,
+        end: run.end,
+        xbus: run.xbus,
+        command_start: run
+            .start
+            .checked_add(u32::try_from(command_start).expect("run offset fits u32"))
+            .expect("incomplete command address overflow"),
+        opcode: (tail[0] >> 24) as u8 & 0x3f,
+        bytes_required,
+        bytes_available,
+        continuation,
+    }))
+}
+
+/// The closed-stream contract every task-batch member must meet.
+pub(crate) fn require_complete_coalesced_run(
+    runs: &[CoalescedDpRun],
+    index: usize,
+) -> fn64_render::RawRdpStructuralWorkload {
+    scan_coalesced_run(runs, index)
+        .unwrap_or_else(|| {
+            panic!(
+                "coalesced DPC run index {index} out of bounds for batch of {} runs",
+                runs.len()
+            )
+        })
+        .unwrap_or_else(|incomplete| panic!("{incomplete}"))
+}

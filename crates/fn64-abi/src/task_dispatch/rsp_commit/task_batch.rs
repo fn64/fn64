@@ -398,11 +398,9 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
     let mut batch_structural = fn64_render::RawRdpStructuralWorkload::default();
     let requests: Vec<_> = runs
         .iter()
-        .map(|run| {
-            let workload = fn64_render::inspect_raw_rdp_structural_workload(&run.words)
-                .unwrap_or_else(|error| panic!("task-batch structural scan: {error}"))
-                .complete()
-                .expect("a coalesced task run has no incomplete command tail");
+        .enumerate()
+        .map(|(index, run)| {
+            let workload = require_complete_coalesced_run(&runs, index);
             let sites = workload.sync_sites().full();
             batch_structural = batch_structural.merge(workload);
             if let Some(workloads) = structural_workloads.as_mut() {
