@@ -1478,7 +1478,12 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
         };
         if escaped {
             state.stack_addr_escaped = true;
-            let escaped_off = if matches!(op, 0x08 | 0x09 | 0x18 | 0x19) && rt != 29 {
+            // Only `addi`/`addiu` (which retain `WrapVal::Stack(sp + imm)` in
+            // `exec_wrap_word`) and zero-operand register copies produce a
+            // tracked offset bound; 64-bit `daddi`/`daddiu` and arbitrary ALU
+            // ops fall back to `i32::MIN` so subsequent arithmetic cannot
+            // conceal a below-`$sp` offset.
+            let escaped_off = if matches!(op, 0x08 | 0x09) && rt != 29 {
                 match state.regs[rs] {
                     WrapVal::Stack(sp_off) => sp_off.checked_add(imm).unwrap_or(i32::MIN),
                     _ => i32::MIN,
@@ -2553,18 +2558,24 @@ impl CalleeVal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CalleeState {
     regs: [CalleeVal; 32],
-    /// Aligned 4-byte slots in the callee's active frame and o32 incoming arg
-    /// save area (`slot < 0x10`).
+    /// Aligned 4-byte slots in the callee's active frame and (when
+    /// `allow_caller_ptr` is enabled) the o32 incoming arg save area `< 0x10`.
     own_frame: BTreeMap<i32, CalleeVal>,
     sp_escaped: bool,
+    allow_caller_ptr: bool,
+    /// Set if any instruction mutates a `CallerPtr` via a negative offset or
+    /// non-offset arithmetic; clears `own_frame` across subsequent nested calls.
+    caller_ptr_mutated: bool,
 }
 
 impl CalleeState {
-    fn entry() -> Self {
+    fn entry(allow_caller_ptr: bool) -> Self {
         let mut regs = [CalleeVal::Unknown; 32];
         regs[0] = CalleeVal::Const(0);
-        for reg in 4..=7 {
-            regs[reg] = CalleeVal::CallerPtr(0);
+        if allow_caller_ptr {
+            for reg in 4..=7 {
+                regs[reg] = CalleeVal::CallerPtr(0);
+            }
         }
         for reg in 16..=23 {
             regs[reg] = CalleeVal::Initial(reg as u8);
@@ -2576,6 +2587,8 @@ impl CalleeState {
             regs,
             own_frame: BTreeMap::new(),
             sp_escaped: false,
+            allow_caller_ptr,
+            caller_ptr_mutated: false,
         }
     }
 
@@ -2608,6 +2621,8 @@ impl CalleeState {
             regs,
             own_frame,
             sp_escaped: self.sp_escaped || other.sp_escaped,
+            allow_caller_ptr: self.allow_caller_ptr && other.allow_caller_ptr,
+            caller_ptr_mutated: self.caller_ptr_mutated || other.caller_ptr_mutated,
         }
     }
 
@@ -2677,7 +2692,7 @@ impl CalleeState {
         ] {
             self.regs[reg] = CalleeVal::Unknown;
         }
-        if self.sp_escaped {
+        if self.sp_escaped || self.caller_ptr_mutated {
             self.own_frame.clear();
             return;
         }
@@ -2747,6 +2762,36 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
         return false;
     }
 
+    // Track any non-monotone mutation of a `CallerPtr` (negative offset, ALU
+    // combining, or escaping through non-stack store) so a callee cannot craft
+    // a below-caller-`$sp` pointer and pass it into a nested helper.
+    if state.allow_caller_ptr {
+        let reads_caller_ptr = match op {
+            0x00 => {
+                let funct = word & 0x3f;
+                let safe_copy =
+                    matches!(funct, 0x21 | 0x25 | 0x2d) && (rs == 0 || rt == 0);
+                !safe_copy
+                    && (matches!(state.regs[rs], CalleeVal::CallerPtr(_))
+                        || matches!(state.regs[rt], CalleeVal::CallerPtr(_)))
+            }
+            0x08 | 0x09 => {
+                matches!(state.regs[rs], CalleeVal::CallerPtr(off) if imm < 0 || off.checked_add(imm as u32).is_none_or(|s| s > 0x7fff))
+            }
+            0x01..=0x07 | 0x14..=0x17 => false,
+            0x20..=0x27 | 0x30 | 0x34 | 0x37 => false,
+            0x28..=0x2e | 0x38 | 0x39 | 0x3a | 0x3c | 0x3d | 0x3e | 0x3f => {
+                matches!(state.regs[rs], CalleeVal::CallerPtr(_) if imm < 0)
+                    || (!matches!(state.regs[rs], CalleeVal::Sp(_))
+                        && matches!(state.regs[rt], CalleeVal::CallerPtr(_)))
+            }
+            _ => matches!(state.regs[rs], CalleeVal::CallerPtr(_)),
+        };
+        if reads_caller_ptr {
+            state.caller_ptr_mutated = true;
+        }
+    }
+
     match op {
         0x00 => {
             let funct = word & 0x3f;
@@ -2813,14 +2858,16 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
         0x0f => state.set_reg(rt, CalleeVal::Const(uimm << 16)),
         0x23 => {
             // lw: read tracked slots in `[callee_sp, 0x10)` (own frame + o32
-            // incoming arg save area); loads from constant globals yield `GlobalPtr(0)`.
+            // incoming arg save area); loads from constant globals yield `GlobalPtr(0)`
+            // only for recognized `osRecvMesg` / `osStartThread` callees.
+            let frame_limit = if state.allow_caller_ptr { 0x10 } else { 0 };
             let value = match state.regs[rs] {
                 CalleeVal::Sp(sp) => sp
                     .checked_add(imm)
-                    .filter(|&slot| slot < 0x10 && slot.rem_euclid(4) == 0)
+                    .filter(|&slot| slot < frame_limit && slot.rem_euclid(4) == 0)
                     .and_then(|slot| state.own_frame.get(&slot).copied())
                     .unwrap_or(CalleeVal::Unknown),
-                CalleeVal::Const(_) => CalleeVal::GlobalPtr(0),
+                CalleeVal::Const(_) if state.allow_caller_ptr => CalleeVal::GlobalPtr(0),
                 _ => CalleeVal::Unknown,
             };
             state.set_reg(rt, value);
@@ -2928,6 +2975,10 @@ struct YieldSpState {
     /// to memory (never allowed as store base, so `sw $sp; lw $t1; sw ($t1)`
     /// is rejected, while restoring `sr`/`hi`/`lo` into COP0/HI/LO is allowed).
     sp_reloaded: u32,
+    /// Must-have-been-loaded registers (set by `lw`/`ld`, preserved by copy,
+    /// intersected on join) required for `mtc0/dmtc0 EPC ($14)` so a yield
+    /// primitive cannot redirect `eret` to a synthesized immediate or `$ra`.
+    loaded_regs: u32,
     sp_stored: bool,
 }
 
@@ -2936,6 +2987,7 @@ impl YieldSpState {
         Self {
             sp_direct: 1u32 << 29,
             sp_reloaded: 0,
+            loaded_regs: 0,
             sp_stored: false,
         }
     }
@@ -2944,6 +2996,7 @@ impl YieldSpState {
         Self {
             sp_direct: self.sp_direct | other.sp_direct,
             sp_reloaded: self.sp_reloaded | other.sp_reloaded,
+            loaded_regs: self.loaded_regs & other.loaded_regs,
             sp_stored: self.sp_stored || other.sp_stored,
         }
     }
@@ -2980,6 +3033,7 @@ fn step_yield_sp_state(state: &mut YieldSpState, word: u32) -> bool {
         if matches!(op, 0x38 | 0x3c) {
             state.sp_direct &= !bit(rt);
             state.sp_reloaded &= !bit(rt);
+            state.loaded_regs &= !bit(rt);
         }
         return true;
     }
@@ -3017,6 +3071,14 @@ fn step_yield_sp_state(state: &mut YieldSpState, word: u32) -> bool {
                 } else {
                     state.sp_reloaded &= !bit(rd);
                 }
+                let copied_loaded = matches!(funct, 0x21 | 0x25 | 0x2d)
+                    && ((rs == 0 && has(state.loaded_regs, rt))
+                        || (rt == 0 && has(state.loaded_regs, rs)));
+                if copied_loaded {
+                    state.loaded_regs |= bit(rd);
+                } else {
+                    state.loaded_regs &= !bit(rd);
+                }
             }
         }
         0x08 | 0x09 | 0x0c | 0x0d | 0x0e | 0x18 | 0x19 => {
@@ -3031,11 +3093,13 @@ fn step_yield_sp_state(state: &mut YieldSpState, word: u32) -> bool {
                 } else {
                     state.sp_reloaded &= !bit(rt);
                 }
+                state.loaded_regs &= !bit(rt);
             }
         }
         0x0a | 0x0b | 0x0f => {
             state.sp_direct &= !bit(rt);
             state.sp_reloaded &= !bit(rt);
+            state.loaded_regs &= !bit(rt);
         }
         0x1a | 0x1b | 0x20..=0x27 | 0x30 | 0x34 | 0x37 => {
             state.sp_direct &= !bit(rt);
@@ -3044,14 +3108,24 @@ fn step_yield_sp_state(state: &mut YieldSpState, word: u32) -> bool {
             } else {
                 state.sp_reloaded &= !bit(rt);
             }
+            if matches!(op, 0x23 | 0x37) {
+                state.loaded_regs |= bit(rt);
+            } else {
+                state.loaded_regs &= !bit(rt);
+            }
         }
         0x10..=0x13 => {
             let sub = (word >> 21) & 0x1f;
             if matches!(sub, 0x04 | 0x05 | 0x06) && has(state.sp_direct, rt) {
                 return false;
             }
+            // Reject `mtc0`/`dmtc0` writing `EPC` ($14) unless loaded from thread context.
+            if op == 0x10 && matches!(sub, 0x04 | 0x05) && rd == 14 && !has(state.loaded_regs, rt) {
+                return false;
+            }
             if matches!(sub, 0x00 | 0x01 | 0x02) {
                 state.sp_direct &= !bit(rt);
+                state.loaded_regs &= !bit(rt);
                 if state.sp_stored {
                     state.sp_reloaded |= bit(rt);
                 } else {
@@ -3461,11 +3535,21 @@ fn verify_scheduler_yield_primitive(
                     }
                     sp_state.sp_direct &= !(1u32 << 31);
                     sp_state.sp_reloaded &= !(1u32 << 31);
+                    sp_state.loaded_regs &= !(1u32 << 31);
                     if !step_yield_sp_state(&mut sp_state, words[block.end - 1]) {
+                        return false;
+                    }
+                    // Reject passing any `$sp`-derived register (other than `$sp`
+                    // itself) or post-store reloaded argument into a nested callee.
+                    const ARG_MASK: u32 = (1u32 << 4) | (1u32 << 5) | (1u32 << 6) | (1u32 << 7);
+                    if (sp_state.sp_direct & !(1u32 << 29)) != 0
+                        || (sp_state.sp_reloaded & ARG_MASK) != 0
+                    {
                         return false;
                     }
                     sp_state.sp_direct &= !CALLER_SAVED_MASK;
                     sp_state.sp_reloaded &= !CALLER_SAVED_MASK;
+                    sp_state.loaded_regs &= !CALLER_SAVED_MASK;
                     if !propagate(*next, sp_state, &by_start, &mut incoming, &mut q) {
                         return false;
                     }
@@ -3803,7 +3887,7 @@ fn verify_returning_callee(
             return false;
         };
         let mut incoming: Vec<Option<CalleeState>> = vec![None; blocks.len()];
-        incoming[entry_block] = Some(CalleeState::entry());
+        incoming[entry_block] = Some(CalleeState::entry(child_allow_scheduler));
         let mut q = BTreeSet::from([entry_block]);
         let mut verified_returns = BTreeSet::new();
         let mut steps = 0usize;
@@ -5354,6 +5438,78 @@ mod tests {
             )
             .is_empty(),
             "yield primitive exiting via jr $ra must reject"
+        );
+
+        // 12. Wrapper using `daddiu` on `$sp` (`op 0x19`) -> falls back to `i32::MIN` -> reject.
+        let mut daddiu_escape = build_valid();
+        daddiu_escape[w + 8] = i_type(0x19, 29, 4, 0x18);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &daddiu_escape,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "daddiu stack pointer formation must reject"
+        );
+
+        // 13. Recognized `osRecvMesg` mutating `$a0` with negative offset then calling a nested helper -> reject.
+        let nested_va = base + 0x240;
+        let mut mutated_arg_nested = build_valid();
+        mutated_arg_nested[r + 2] = i_type(0x09, 4, 4, -0x1c); // addiu $a0, $a0, -0x1c
+        mutated_arg_nested[r + 3] = jal(nested_va);
+        mutated_arg_nested[r + 4] = NOP;
+        let n = ((nested_va - base) / 4) as usize;
+        mutated_arg_nested[n] = i_type(0x2b, 4, 0, 0); // sw $zero, 0($a0)
+        mutated_arg_nested[n + 1] = JR_RA;
+        mutated_arg_nested[n + 2] = NOP;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &mutated_arg_nested,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "decremented CallerPtr passed to nested helper must clear own_frame and reject"
+        );
+
+        // 14. Yield primitive passing `$sp`-derived arg to a nested helper -> reject.
+        let mut yield_sp_arg_call = build_valid();
+        yield_sp_arg_call[y] = i_type(0x09, 29, 4, 0x1c); // addiu $a0, $sp, 0x1c
+        yield_sp_arg_call[y + 1] = jal(nested_va);
+        yield_sp_arg_call[y + 2] = NOP;
+        yield_sp_arg_call[y + 3] = ERET;
+        yield_sp_arg_call[n] = JR_RA;
+        yield_sp_arg_call[n + 1] = NOP;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_sp_arg_call,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield primitive passing $sp-derived register into nested call must reject"
+        );
+
+        // 15. Yield primitive writing a synthesized immediate into COP0 EPC ($14) -> reject.
+        const MTC0_T0_EPC: u32 = (0x10 << 26) | (0x04 << 21) | (8 << 16) | (14 << 11);
+        let mut yield_const_epc = build_valid();
+        yield_const_epc[y] = i_type(0x0f, 0, 8, (pi_va >> 16) as i16);
+        yield_const_epc[y + 1] = i_type(0x0d, 8, 8, (pi_va & 0xffff) as i16);
+        yield_const_epc[y + 2] = MTC0_T0_EPC;
+        yield_const_epc[y + 3] = ERET;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_const_epc,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield primitive setting EPC from constant immediate must reject"
         );
     }
 }
