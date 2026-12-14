@@ -2622,10 +2622,6 @@ mod tests {
         let mut raw = vec![0u8; rom_off + 0x2000];
         raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
-        put_u32(&mut raw, rom_off, 0x2402_0077); // addiu $v0, $zero, 0x77
-        put_u32(&mut raw, rom_off + 4, 0x03e0_0008); // jr $ra
-        put_u32(&mut raw, rom_off + 8, 0x0000_0000);
-
         // TLB refill handler at 0x8000_0000 starting with a legal MIPS `NOP`
         // (proving vector installation is tracked by writes, not non-zero opcode),
         // installing VA 0x0010_0000 -> PA 0x0020_0000 (ASID 0, G=0) and `eret`.
@@ -2638,11 +2634,14 @@ mod tests {
             0x4200_0006u32, // tlbwr
             ERET,
         ];
-        // Make payload at 0x0010_0000 change EntryHi.ASID to 1 in `jr $ra`'s
-        // delay slot — proving pre-execution translation state is preserved!
-        put_u32(&mut raw, rom_off, 0x240a_0001); // addiu $t2, $zero, 1
-        put_u32(&mut raw, rom_off + 4, 0x03e0_0008); // jr $ra
-        put_u32(&mut raw, rom_off + 8, 0x408a_5000); // mtc0 $t2, EntryHi ($10) (delay slot: ASID=1!)
+        // Make `jr $ra` (whose delay slot sets EntryHi.ASID = 1, invalidating the
+        // G=0/ASID=0 mapping before post-execution translation) the VERY FIRST
+        // instruction of the mapped payload at 0x0010_0000 so no earlier
+        // instruction anchors the page — proving pre-execution translation state
+        // is preserved.
+        put_u32(&mut raw, rom_off, 0x03e0_0008); // jr $ra
+        put_u32(&mut raw, rom_off + 4, 0x408a_5000); // mtc0 $t2, EntryHi ($10) (delay slot: ASID=1!)
+        put_u32(&mut raw, rom_off + 8, 0x0000_0000);
         let mut boot = Vec::<u32>::new();
         // Copy refill handler to 0x8000_0000
         boot.push(0x3c08_8000);
@@ -2660,6 +2659,9 @@ mod tests {
             0xad09_0004,
             0x3409_0fff,
             0xad09_000c,
+            // Initialize $t2 = 1 before jumping so `jr $ra; mtc0 $t2, EntryHi` is
+            // the first and only unit executed on the newly mapped page.
+            0x240a_0001, // addiu $t2, $zero, 1
             // Jump into unmapped KUSEG 0x0010_0000 via `jalr` -> triggers TLB refill fetch fault -> 0x8000_0000!
             0x3c19_0010, // lui $t9, 0x0010
             0x0320_f809, // jalr $ra, $t9
