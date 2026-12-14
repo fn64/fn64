@@ -2010,12 +2010,14 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
         .collect();
 
     // 2-cycle combiner:
-    //   Cycle 1: (TEXEL1 - TEXEL0) * ENV_ALPHA + TEXEL0, alpha = TEXEL1_ALPHA
+    //   Cycle 1: (TEXEL1 - TEXEL0) * TEXEL1_ALPHA + TEXEL0, alpha = TEXEL1_ALPHA
     //   Cycle 2: (0 - 0) * 0 + COMBINED, alpha = COMBINED
-    // Color slots: a0=2(TEXEL1), c0=12(ENV_ALPHA), Aa0=7(0), Ac0=7(0), a1=15(0), c1=31(0),
+    // Using TEXEL1_ALPHA (c0=9) as the RGB blend factor makes varying 1-bit TEXEL1 alpha
+    // directly observable in the opaque RGBA16 color buffer.
+    // Color slots: a0=2(TEXEL1), c0=9(TEXEL1_ALPHA), Aa0=7(0), Ac0=7(0), a1=15(0), c1=31(0),
     //              b0=1(TEXEL0), b1=15(0), Aa1=7(0), Ac1=7(0), d0=1(TEXEL0), Ab0=7(0), Ad0=2(TEXEL1),
     //              d1=0(COMBINED), Ab1=7(0), Ad1=0(COMBINED).
-    let combine_hi: u32 = (2 << 20) | (12 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+    let combine_hi: u32 = (2 << 20) | (9 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
     let combine_lo: u32 = (1 << 28)
         | (15 << 24)
         | (7 << 21)

@@ -535,7 +535,9 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   non-LOD dual-tile `TEXEL1` (`G_TC_FILT` only) on the CPU production path via
   `execute_raw_triangle_with_tile1` / `execute_raw_triangle_with_coverage_and_tile1`,
   while `RdpRasterBackend` refuses any triangle combiner where
-  `references_tile1(cycles)` is true (`UnsupportedTriangleTexel1`). Combined
+  `references_tile1(cycles)` is true (explicit `TEXEL1`/`TEXEL1_ALPHA` via
+  `TexrectValidation`, and 2-cycle second-pass `TEXEL0` swaps via
+  `UnsupportedTriangleTexel1`). Combined
   `FillRectangle` remains single-tile and refuses `Texel1`/`Texel1Alpha` by name;
   the diagnostic GPU `triangle_pipeline` fragment shader binds a single texture
   sample to both inputs.
