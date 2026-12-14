@@ -163,6 +163,13 @@ pub enum TexrectExecutionError {
     /// binding `(tile_index + 1) & 7`. Refused by name instead of silently
     /// sampling the wrong tile.
     UnsupportedLodTexel1,
+    /// Dual-tile (`TEXEL1`) `RawTriangle` sampling currently supports only
+    /// `G_TC_FILT` (`texture_convert == 6`). `G_TC_CONV` (`0`), `G_TC_FILTCONV`
+    /// (`5`), and reserved modes are refused by name rather than silently
+    /// sampling unconverted RGBA texels.
+    UnsupportedTextureConvertForTexel1 {
+        mode: u8,
+    },
     /// A resident target's untouched pixels must come from its prior
     /// generation's real bytes; treating their absence as zero would
     /// discard everything outside the rectangle.
@@ -399,6 +406,11 @@ impl core::fmt::Display for TexrectExecutionError {
             Self::UnsupportedLodTexel1 => formatter.write_str(
                 "execute_texture_rectangle does not yet model texture-LOD tile selection \
                  (G_TL_LOD) for TEXEL1/TEXEL1_ALPHA combiner inputs",
+            ),
+            Self::UnsupportedTextureConvertForTexel1 { mode } => write!(
+                formatter,
+                "dual-tile RawTriangle TEXEL1 sampling supports only G_TC_FILT \
+                 (texture_convert == 6), got texture_convert mode {mode}"
             ),
             Self::MissingResidentBytes { key } => write!(
                 formatter,

@@ -469,6 +469,11 @@ fn execute_raw_triangle_selected_with_tile1<'a, S: TmemByteSource + ?Sized>(
         if other_mode.texture_lod() {
             return Err(TexrectExecutionError::UnsupportedLodTexel1);
         }
+        if other_mode.texture_convert() != 6 {
+            return Err(TexrectExecutionError::UnsupportedTextureConvertForTexel1 {
+                mode: other_mode.texture_convert(),
+            });
+        }
         Some(tile1.ok_or(TexrectExecutionError::UnboundTile)?)
     } else {
         None

@@ -529,8 +529,14 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   `TwoCycle` pass 1 (`SecondOfTwoCycles`), `fn64-render-wgpu` preserves RT64's
   and hardware's cycle-1 `TEXEL0`/`TEXEL1` swap (`Texel0 -> tex_val1`,
   `Texel1 -> tex_val0`), whereas `fn64-render-reference/src/raster/combiner.rs`
-  does not swap `texel0` and `texel1` in cycle 1. `RawTriangle` and combined
-  `FillRectangle` remain single-tile and refuse `Texel1`/`Texel1Alpha` by name;
+  does not swap `texel0` and `texel1` in cycle 1 (and evaluates the first wire
+  slice in `OneCycle` mode, whereas `fn64-render-wgpu` follows RT64's
+  second-slice and second-pass swap semantics). `RawTriangle` now admits
+  non-LOD dual-tile `TEXEL1` (`G_TC_FILT` only) on the CPU production path via
+  `execute_raw_triangle_with_tile1` / `execute_raw_triangle_with_coverage_and_tile1`,
+  while `RdpRasterBackend` refuses any triangle combiner where
+  `references_tile1(cycles)` is true (`UnsupportedTriangleTexel1`). Combined
+  `FillRectangle` remains single-tile and refuses `Texel1`/`Texel1Alpha` by name;
   the diagnostic GPU `triangle_pipeline` fragment shader binds a single texture
   sample to both inputs.
 
