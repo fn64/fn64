@@ -544,9 +544,12 @@ fn prepare_rom_recompile(
     // backing and authoritative `DeterministicBootCaptureEntry` roots, so they
     // compose directly through `compose_materialized_banks_validated_v2_with_limits`.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    if selected_strategy == DiscoveryStrategy::RecoveredOverlays && boot_capture_receipt.is_some() {
+    if selected_strategy == DiscoveryStrategy::RecoveredOverlays
+        && has_overlay_banks
+        && boot_capture_receipt.is_some()
+    {
         return Err(
-            "combining DiscoveryStrategy::RecoveredOverlays with FN64_BOOT_CAPTURE_RECEIPT is not supported"
+            "combining DiscoveryStrategy::RecoveredOverlays with proven overlay banks and FN64_BOOT_CAPTURE_RECEIPT is not supported"
                 .to_owned(),
         );
     }
@@ -2954,5 +2957,49 @@ mod tests {
         let driver_rust = render_driver_source(&units, &all_shards, &prepared.materialized);
         assert!(driver_rust.contains("0x80000400"));
         assert!(driver_rust.contains("0x80200000"));
+
+        // (e) `DiscoveryStrategy::RecoveredOverlays` with only `boot` proven
+        //     (`has_overlay_banks == false`) admits a boot-capture receipt
+        //     via the single-pass composition path, while adding a proven
+        //     overlay bank (`has_overlay_banks == true`) still fails closed.
+        let boot_only_overlay_strategy = prepare_rom_recompile(
+            &rom,
+            make_boot_facts(),
+            DiscoveryStrategy::RecoveredOverlays,
+            Some(&loaded),
+        )
+        .expect("RecoveredOverlays without proven overlay banks must admit boot-capture receipt");
+        assert_eq!(boot_only_overlay_strategy.composed_bank_count, 2);
+        assert_eq!(boot_only_overlay_strategy.board.unsupported, 0);
+
+        let mut facts_with_overlay = make_boot_facts();
+        let overlay_mapping = facts_with_overlay.insert(Fact::RomMapping {
+            bank: "overlay_0".to_string(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x2000,
+            rom_end: 0x3000,
+            va_start: 0x8030_0000,
+            va_end: 0x8030_1000,
+        });
+        facts_with_overlay
+            .conclude(
+                "bank:overlay_0",
+                ProofState::Proven,
+                vec![overlay_mapping],
+                "synthetic_overlay_mapping",
+            )
+            .unwrap();
+        let err = prepare_rom_recompile(
+            &rom,
+            facts_with_overlay,
+            DiscoveryStrategy::RecoveredOverlays,
+            Some(&loaded),
+        )
+        .err()
+        .expect("RecoveredOverlays with proven overlay banks must reject boot-capture receipt");
+        assert!(
+            err.contains("proven overlay banks"),
+            "unexpected error for RecoveredOverlays with proven overlay banks: {err}"
+        );
     }
 }
