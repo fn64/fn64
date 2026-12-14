@@ -91,6 +91,43 @@ def crash_signature(capture: dict) -> str | None:
     return f"{where} | {message[:160]}"
 
 
+def selected_rerun(prev_dir: Path, results: set[str], min_frames: int, roms_by_id: dict[str, dict]) -> list[dict]:
+    """ROMs from an earlier run whose play result is in `results` (timeouts must have reached `min_frames`)."""
+    picked = []
+    for rec_path in sorted((prev_dir / "roms").glob("*/play/record.json")):
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        if result_class(rec) not in results:
+            continue
+        if result_class(rec) == "timed_out" and rec["frames_captured"] < min_frames:
+            continue
+        rom = roms_by_id.get(rec["rom_id"])
+        if rom is not None:
+            picked.append(rom)
+    return picked
+
+
+def close_fixed(sigs: "Signatures", out: Path, commit: str, prev_commit: str, rerun_ids: set[str], records: dict[str, dict], dry_run: bool) -> list[dict]:
+    """Closes (with a comment naming the verifying main sha) every inherited signature
+    whose ROMs were all re-run and none reproduce it."""
+    closed = []
+    for sig, entry in sigs.data.items():
+        prev_roms = entry.get("prev_roms") or []
+        if not entry.get("issue") or not prev_roms or entry["roms"] or not set(prev_roms) <= rerun_ids:
+            continue
+        now = collections.Counter(result_class(records[i]) for i in prev_roms if i in records)
+        body = (
+            f"No ROM that hit this signature reproduces it on main `{commit[:10]}` (first seen on `{prev_commit[:10]}`). "
+            f"Re-ran all {len(prev_roms)} ROM(s) that hit it: {dict(now)}. A ROM that crashes elsewhere is tracked under its new signature. "
+            f"This is verified at that sha, not bisected to a single fixing commit; `git log {prev_commit[:10]}..{commit[:10]} -- crates` lists the candidates. "
+            "Closing; the corpus reel will reopen or refile if it returns."
+        )
+        if not dry_run:
+            subprocess.run(["gh", "issue", "comment", str(entry["issue"]), "-R", REPO_SLUG, "--body", body], capture_output=True, text=True)
+            subprocess.run(["gh", "issue", "close", str(entry["issue"]), "-R", REPO_SLUG], capture_output=True, text=True)
+        closed.append({"issue": entry["issue"], "signature": sig, "rerun": dict(now)})
+    return closed
+
+
 def result_class(record: dict) -> str:
     cap = record["capture"]
     if cap.get("crash"):
@@ -160,6 +197,17 @@ class Signatures:
         self.path = path
         self.file_issues = file_issues
         self.data: dict[str, dict] = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+    def inherit(self, prev_path: Path) -> None:
+        """Keep issue numbers from an earlier run; its ROM lists move to prev_roms."""
+        prev = json.loads(prev_path.read_text(encoding="utf-8"))
+        for sig, entry in prev.items():
+            roms = entry.get("roms") or []
+            self.data[sig] = {
+                "issue": entry["issue"], "first_rom": entry.get("first_rom"), "count": 0, "roms": [],
+                "prev_roms": sorted(set(roms) | set(entry.get("prev_roms", []))),
+            }
+        self.save()
 
     def seed_from_poc(self, poc_root: Path) -> None:
         for rom_id, issue in SEED_ISSUES.items():
@@ -346,6 +394,14 @@ def run_batch(jobs: list[tuple[dict, str]], out: Path, args, git: dict, total: i
             time.sleep(1.0)
 
 
+def build_bin(target_dir: Path) -> Path:
+    """Builds the capture bin for the current checkout into its own target dir."""
+    slot = reel.REPO / "scripts/cargo-slot.sh"
+    cmd = [str(slot), "build", "--release", "--locked"] if slot.is_file() else ["cargo", "build", "--release", "--locked"]
+    subprocess.run(cmd, cwd=reel.TOOL_DIR, check=True, env=dict(os.environ, CARGO_TARGET_DIR=str(target_dir)))
+    return target_dir / "release" / reel.BIN.name
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sweep", required=True)
@@ -362,17 +418,33 @@ def main() -> None:
     ap.add_argument("--min-parallel", type=int, default=1, help="always keep at least this many captures running, even above the load ceiling (0 = strict ceiling)")
     ap.add_argument("--fixed-parallel", type=int, default=2, help="cap used where os.getloadavg is unavailable")
     ap.add_argument("--no-issues", action="store_true", help="do not file GitHub issues for new crash signatures")
+    ap.add_argument("--only-from", help="re-run only ROMs selected from an earlier full-<commit> directory (see --only-results)")
+    ap.add_argument("--only-results", default="crashed", help="comma list of crashed,timed_out,survived,short")
+    ap.add_argument("--min-frames", type=int, default=0, help="with timed_out: only ROMs that reached this many fields before")
+    ap.add_argument("--inherit-signatures", help="signatures.json of the earlier run; keeps issue numbers so nothing is refiled")
+    ap.add_argument("--close-fixed", action="store_true", help="after a re-run, close issues whose signature no longer reproduces")
+    ap.add_argument("--tag", default="", help="suffix for the output directory (e.g. rerun-180)")
+    ap.add_argument("--bin-target-dir", help="build the capture bin at the current commit into this cargo target dir (keeps a running driver's binary untouched)")
     ap.add_argument("--limit", type=int, default=0, help="debug: only the first N ROMs of each class")
     args = ap.parse_args()
 
     git = reel.git_info()
-    out = reel.private_dir(Path(args.root) / f"full-{git['commit'][:10]}")
+    out = reel.private_dir(Path(args.root) / (f"full-{git['commit'][:10]}" + (f"-{args.tag}" if args.tag else "")))
     reel.private_dir(out / "roms")
     rows = [json.loads(line) for line in Path(args.sweep).read_text().splitlines() if line.strip()]
     index = json.loads(Path(args.index).read_text(encoding="utf-8"))["entries"]
     roms = all_roms(rows, index)
     kept = {r["sha256"] for r in roms}
     deferred = [r["sha256"][:12] for r in rows if r["sha256"] not in kept]
+    prev_commit = ""
+    if args.only_from:
+        prev_dir = Path(args.only_from)
+        prev_commit = json.loads(next((prev_dir / "roms").glob("*/play/record.json")).read_text(encoding="utf-8"))["fn64_commit"]
+        roms = selected_rerun(prev_dir, set(args.only_results.split(",")), args.min_frames, {r["rom_id"]: r for r in roms})
+        kept = {r["sha256"] for r in roms}
+        deferred = []
+    if args.bin_target_dir:
+        reel.BIN = build_bin(Path(args.bin_target_dir))
     if args.limit:
         keep = collections.Counter()
         limited = []
@@ -390,7 +462,21 @@ def main() -> None:
     reel.WALL_TIMEOUT_SECS = args.cap_secs * WALL_BACKSTOP_FACTOR
     tput = Throughput(out / "parallelism.jsonl")
     sigs = Signatures(out / "signatures.json", not args.no_issues)
-    sigs.seed_from_poc(Path(args.poc_dir))
+    if args.inherit_signatures:
+        sigs.inherit(Path(args.inherit_signatures))
+    else:
+        sigs.seed_from_poc(Path(args.poc_dir))
+
+    if args.only_from:
+        run_batch([(r, "play") for r in roms], out, args, git, total, "rerun", sigs, tput)
+        records = load_play_records(out)
+        sigs.retry_unfiled(records)
+        closed = close_fixed(sigs, out, git["commit"], prev_commit, {r["rom_id"] for r in roms}, records, not args.close_fixed)
+        reel.write_private(out / "closed.json", json.dumps(closed, indent=2))
+        progress = refresh_views(out, total, "done", sigs, tput)
+        reel.write_private(out / "done.json", json.dumps(progress, indent=2))
+        print(f"[done] rerun {json.dumps(progress['results'])}; closed {[c['issue'] for c in closed]}", flush=True)
+        return
 
     c_roms = [r for r in roms if r["selected_as"] == "C"]
     run_batch([(r, "play") for r in c_roms], out, args, git, total, "stage-C", sigs, tput)

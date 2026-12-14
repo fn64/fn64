@@ -69,6 +69,19 @@ time and the driver uses `--fixed-parallel`. A new distinct crash signature
 (normalized panic site plus message) is filed as a GitHub issue; use
 `--no-issues` to disable.
 
+### Re-running after a stage
+
+`full.py --only-from <earlier full-dir> --only-results crashed --inherit-signatures <earlier>/signatures.json --bin-target-dir <dir> --tag recheck --close-fixed`
+re-runs just those ROMs on the current checkout. The bin is built into its own
+target dir, so a driver that is still running keeps its binary. Signatures keep
+their issue numbers (nothing is refiled). An issue is closed, with a comment
+naming the checkout sha, only when every ROM that hit it was re-run and none
+reproduces it; a ROM that now crashes elsewhere is deduplicated or filed under
+its new signature. That is "no longer reproduces at that sha", not a bisect.
+`--only-results timed_out --min-frames 1400 --cap-secs 180` re-runs the near-finishers
+with a longer CPU cap. Without `--close-fixed` the closing step is a dry run
+(`closed.json` lists what would close).
+
 ## Stages
 
 - A: no live VI interrupts (crash or hang before the first field).

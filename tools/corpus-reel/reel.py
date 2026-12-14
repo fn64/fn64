@@ -29,7 +29,8 @@ os.umask(0o077)
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO = TOOL_DIR.parent.parent
-BIN = TOOL_DIR / "target/release" / ("fn64-corpus-reel.exe" if os.name == "nt" else "fn64-corpus-reel")
+_EXE = "fn64-corpus-reel.exe" if os.name == "nt" else "fn64-corpus-reel"
+BIN = Path(os.environ["FN64_REEL_BIN"]) if os.environ.get("FN64_REEL_BIN") else TOOL_DIR / "target/release" / _EXE
 FFMPEG = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FN64_REEL_FFPROBE", "ffprobe")
 INPUT_STANDARD = TOOL_DIR / "input/standard.toml"
