@@ -27,6 +27,11 @@ concurrency:
 permissions:
   contents: read
 
+# bash everywhere: PowerShell would split comma lists in cargo arguments.
+defaults:
+  run:
+    shell: bash
+
 env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
