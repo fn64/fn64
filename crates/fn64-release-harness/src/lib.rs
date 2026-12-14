@@ -543,7 +543,14 @@ pub(crate) fn release_host_identity(
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
     })?;
-    #[cfg(target_os = "windows")]
+    // Release evidence is workstation-only on Windows, and hosted CI runs on
+    // Windows Server, so unit tests construct the Windows identity instead of
+    // probing the host.
+    #[cfg(test)]
+    {
+        Ok((platform, test_release_windows_version()))
+    }
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         let version = windows_native_version()
             .map_err(|error| ViBoundaryError::UnsupportedWindowsVersion {
@@ -551,7 +558,7 @@ pub(crate) fn release_host_identity(
             })?;
         Ok((platform, Some(version)))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_os = "windows"), not(test)))]
     {
         Ok((platform, None))
     }
@@ -573,6 +580,7 @@ pub(crate) fn test_release_windows_version() -> Option<ReleaseWindowsVersionEvid
 }
 
 #[cfg(target_os = "windows")]
+#[cfg_attr(test, allow(dead_code))]
 #[derive(Debug, thiserror::Error)]
 enum WindowsNativeVersionError {
     #[error("GetModuleHandleW could not resolve ntdll.dll")]
@@ -594,6 +602,7 @@ enum WindowsNativeVersionError {
 }
 
 #[cfg(target_os = "windows")]
+#[cfg_attr(test, allow(dead_code))]
 fn windows_native_version() -> Result<ReleaseWindowsVersionEvidence, WindowsNativeVersionError> {
     const VER_NT_WORKSTATION: u8 = 1;
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;

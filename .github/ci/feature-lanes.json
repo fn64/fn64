@@ -253,23 +253,6 @@
             "fn64-boot-harness",
             "-p",
             "fn64-release-harness"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 294,
-              "tests": [
-                "tests::committed_vi_boundary_expires_after_a_controller_operation",
-                "tests::committed_vi_boundary_expires_after_native_destination_entry",
-                "tests::committed_vi_boundary_freezes_runtime_evidence_at_the_edge",
-                "tests::committed_vi_boundary_is_exact_and_expires_after_further_execution",
-                "tests::committed_vi_boundary_owns_memory_and_audio_before_post_edge_host_mutation",
-                "tests::live_gate_rejects_expired_boundary_without_writing_a_report",
-                "tests::live_gate_rejects_legacy_unidentified_native_boundary"
-              ]
-            }
           ]
         },
         {
@@ -281,23 +264,6 @@
             "-p",
             "fn64-release-harness",
             "--no-default-features"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 294,
-              "tests": [
-                "tests::committed_vi_boundary_expires_after_a_controller_operation",
-                "tests::committed_vi_boundary_expires_after_native_destination_entry",
-                "tests::committed_vi_boundary_freezes_runtime_evidence_at_the_edge",
-                "tests::committed_vi_boundary_is_exact_and_expires_after_further_execution",
-                "tests::committed_vi_boundary_owns_memory_and_audio_before_post_edge_host_mutation",
-                "tests::live_gate_rejects_expired_boundary_without_writing_a_report",
-                "tests::live_gate_rejects_legacy_unidentified_native_boundary"
-              ]
-            }
           ]
         },
         {
@@ -312,21 +278,6 @@
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
           ],
           "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 294,
-              "tests": [
-                "tests::committed_vi_boundary_expires_after_a_controller_operation",
-                "tests::committed_vi_boundary_expires_after_native_destination_entry",
-                "tests::committed_vi_boundary_freezes_runtime_evidence_at_the_edge",
-                "tests::committed_vi_boundary_is_exact_and_expires_after_further_execution",
-                "tests::committed_vi_boundary_owns_memory_and_audio_before_post_edge_host_mutation",
-                "tests::live_gate_rejects_expired_boundary_without_writing_a_report",
-                "tests::live_gate_rejects_legacy_unidentified_native_boundary"
-              ]
-            },
             {
               "os": [
                 "ubuntu-latest",
@@ -361,21 +312,6 @@
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
           ],
           "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 294,
-              "tests": [
-                "tests::committed_vi_boundary_expires_after_a_controller_operation",
-                "tests::committed_vi_boundary_expires_after_native_destination_entry",
-                "tests::committed_vi_boundary_freezes_runtime_evidence_at_the_edge",
-                "tests::committed_vi_boundary_is_exact_and_expires_after_further_execution",
-                "tests::committed_vi_boundary_owns_memory_and_audio_before_post_edge_host_mutation",
-                "tests::live_gate_rejects_expired_boundary_without_writing_a_report",
-                "tests::live_gate_rejects_legacy_unidentified_native_boundary"
-              ]
-            },
             {
               "os": [
                 "ubuntu-latest",
