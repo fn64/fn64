@@ -133,6 +133,89 @@ mod tests {
     }
 
     #[test]
+    fn a_fully_known_plane_never_resolves_the_hidden_view() {
+        let (key, bytes, mut coverage) = rgba16_fixture(0x1000, 4, 2);
+        let before = coverage.clone();
+        coverage.reconcile_unknown_from_hidden(
+            || -> &RdramHiddenCoverage { panic!("a known plane resolved hidden coverage") },
+            key,
+            &bytes,
+        );
+        assert_eq!(coverage, before);
+    }
+
+    #[test]
+    fn an_unknown_rgba32_plane_reconciles_without_the_hidden_view() {
+        let key = key(0x2000, 2, 1, ColorTargetFormat::Rgba32);
+        let bytes = [0, 0, 0, 0xe0, 0, 0, 0, 0x20];
+        let mut coverage = ColorCoverageState::unknown(key.extent());
+        coverage.reconcile_unknown_from_hidden(
+            || -> &RdramHiddenCoverage { panic!("RGBA32 coverage resolved hidden coverage") },
+            key,
+            &bytes,
+        );
+        assert_eq!(coverage.cells(), &[8, 2]);
+        assert_eq!(coverage.unknown_cells(), 0);
+    }
+
+    #[test]
+    fn an_unknown_rgba16_plane_resolves_the_hidden_view_once() {
+        let (key, bytes, known) = rgba16_fixture(0x3000, 4, 2);
+        let mut hidden = RdramHiddenCoverage::new(layout());
+        HiddenCoveragePublication::try_new(key, &bytes, &known)
+            .unwrap()
+            .apply(&mut hidden);
+        let mut coverage = ColorCoverageState::unknown(key.extent());
+        let mut resolved = 0;
+        coverage.reconcile_unknown_from_hidden(
+            || {
+                resolved += 1;
+                &hidden
+            },
+            key,
+            &bytes,
+        );
+        assert_eq!(resolved, 1);
+        assert_eq!(coverage, known);
+    }
+
+    #[test]
+    fn a_partly_known_rgba16_plane_keeps_its_known_cells() {
+        let (key, bytes, projected) = rgba16_fixture(0x5000, 4, 2);
+        let mut hidden = RdramHiddenCoverage::new(layout());
+        HiddenCoveragePublication::try_new(key, &bytes, &projected)
+            .unwrap()
+            .apply(&mut hidden);
+        let mut coverage = ColorCoverageState::unknown(key.extent());
+        assert_ne!(projected.cells()[0], 5);
+        coverage.set_exact(0, Coverage::new(5));
+        let mut resolved = 0;
+        coverage.reconcile_unknown_from_hidden(
+            || {
+                resolved += 1;
+                &hidden
+            },
+            key,
+            &bytes,
+        );
+        assert_eq!(resolved, 1);
+        assert_eq!(coverage.cells()[0], 5);
+        assert_eq!(&coverage.cells()[1..], &projected.cells()[1..]);
+        assert_eq!(coverage.unknown_cells(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn a_fully_known_plane_still_rejects_mis_sized_seed_bytes() {
+        let (key, bytes, mut coverage) = rgba16_fixture(0x6000, 4, 2);
+        coverage.reconcile_unknown_from_hidden(
+            || -> &RdramHiddenCoverage { panic!("a known plane resolved hidden coverage") },
+            key,
+            &bytes[..bytes.len() - 2],
+        );
+    }
+
+    #[test]
     fn rgba32_refreshes_only_existing_visible_markers() {
         let mut hidden = RdramHiddenCoverage::new(layout());
         hidden.insert(
@@ -599,17 +682,25 @@ impl ColorCoverageState {
 
     /// Reconciles any unknown cells against physical hidden coverage memory,
     /// preserving exact 3-bit RGBA16 counts across Fill, Texrect, and
-    /// depth-enabled RawTriangle packets.
-    pub(crate) fn reconcile_unknown_from_hidden(
+    /// depth-enabled RawTriangle packets. `hidden` runs only when an unknown
+    /// RGBA16 cell will read it: resolving a transaction's view re-seals every
+    /// prior target, which dominated raw-DPC execution when done eagerly.
+    pub(crate) fn reconcile_unknown_from_hidden<H>(
         &mut self,
-        hidden: &RdramHiddenCoverage,
+        hidden: impl FnOnce() -> H,
         key: ColorTargetKey,
         bytes: &[u8],
-    ) {
+    ) where
+        H: core::ops::Deref<Target = RdramHiddenCoverage>,
+    {
         assert_eq!(bytes.len(), key.range().len() as usize);
         if self.unknown_cells == 0 {
             return;
         }
+        let hidden = match key.format() {
+            ColorTargetFormat::Rgba16 => Some(hidden()),
+            ColorTargetFormat::Rgba32 => None,
+        };
         let base = key.address().get();
         for (index, cell) in self.cells.iter_mut().enumerate() {
             if *cell != 0 {
@@ -619,6 +710,8 @@ impl ColorCoverageState {
                 ColorTargetFormat::Rgba16 => {
                     let visible = u16::from_be_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
                     hidden
+                        .as_deref()
+                        .expect("an RGBA16 target resolved its hidden view above")
                         .rgba16_coverage(base + (index as u32) * 2, visible)
                         .count()
                 }

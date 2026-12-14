@@ -202,7 +202,7 @@ pub(super) fn execute_scheduled_fill(
             collector.color_targets.as_ref(),
         ) {
             cov.reconcile_unknown_from_hidden(
-                registry.hidden_coverage_ref(),
+                || registry.hidden_coverage_ref(),
                 candidate.key(),
                 seed_bytes,
             );

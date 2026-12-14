@@ -831,12 +831,17 @@ pub(super) fn stage_color_commands(
                 };
                 match seed {
                     Some((bytes, mut coverage)) => {
-                        let hidden = resolve_transaction_hidden_coverage(
-                            registry,
-                            collector.earlier_task_writes,
-                            prior_runs,
+                        coverage.reconcile_unknown_from_hidden(
+                            || {
+                                resolve_transaction_hidden_coverage(
+                                    registry,
+                                    collector.earlier_task_writes,
+                                    prior_runs,
+                                )
+                            },
+                            key,
+                            &bytes,
                         );
-                        coverage.reconcile_unknown_from_hidden(&hidden, key, &bytes);
                         Ok::<_, WgpuRawDpcExecutionError>((Some(bytes), Some(coverage)))
                     }
                     None => Ok((
@@ -2119,16 +2124,21 @@ fn stage_prior_target_run(
     };
     let (mut accumulated, mut ordered_coverage) = match seed {
         Some((bytes, mut coverage)) => {
-            let hidden = resolve_transaction_hidden_coverage(
-                registry,
-                collector.earlier_task_writes,
-                PriorTargetRuns {
-                    targets: prior_targets,
-                    write_counts: prior_target_write_counts,
-                    writes: prior_guest_writes,
+            coverage.reconcile_unknown_from_hidden(
+                || {
+                    resolve_transaction_hidden_coverage(
+                        registry,
+                        collector.earlier_task_writes,
+                        PriorTargetRuns {
+                            targets: prior_targets,
+                            write_counts: prior_target_write_counts,
+                            writes: prior_guest_writes,
+                        },
+                    )
                 },
+                key,
+                &bytes,
             );
-            coverage.reconcile_unknown_from_hidden(&hidden, key, &bytes);
             (Some(bytes), Some(coverage))
         }
         None => (None, Some(ColorCoverageState::unknown(key.extent()))),
