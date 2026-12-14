@@ -744,6 +744,33 @@ pub enum PresentedSourceFieldAvailability {
     Unsupported,
 }
 
+/// Pixel storage backing a [`PresentedPostViField`]: either already materialized
+/// on host or GPU-resident with lazy host readback. Making this an enum makes
+/// the illegal "neither host bytes nor resident image" state unrepresentable.
+#[derive(Debug)]
+enum PresentedPostViPixels {
+    Materialized(Arc<Vec<u8>>),
+    Resident {
+        image: Arc<dyn ResidentPresentationImage>,
+        materialized: Arc<std::sync::OnceLock<Vec<u8>>>,
+    },
+}
+
+impl Clone for PresentedPostViPixels {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Materialized(bytes) => Self::Materialized(Arc::clone(bytes)),
+            Self::Resident {
+                image,
+                materialized,
+            } => Self::Resident {
+                image: Arc::clone(image),
+                materialized: Arc::clone(materialized),
+            },
+        }
+    }
+}
+
 /// A renderer-produced live field after VI resampling and digital post-filters.
 ///
 /// Its extent is the guest-programmed active output rectangle, not the source
@@ -755,18 +782,23 @@ pub struct PresentedPostViField {
     presentation: ViPresentation,
     width: u32,
     height: u32,
-    rgba8: Arc<std::sync::OnceLock<Vec<u8>>>,
-    resident: Option<Arc<dyn ResidentPresentationImage>>,
+    pixels: PresentedPostViPixels,
     geometry: Result<PresentationGeometry, PresentationGeometryUnavailable>,
 }
 
 impl PartialEq for PresentedPostViField {
     fn eq(&self, other: &Self) -> bool {
-        self.presentation == other.presentation
-            && self.width == other.width
-            && self.height == other.height
-            && self.geometry == other.geometry
-            && self.rgba8() == other.rgba8()
+        if self.presentation != other.presentation
+            || self.width != other.width
+            || self.height != other.height
+            || self.geometry != other.geometry
+        {
+            return false;
+        }
+        match (self.try_rgba8(), other.try_rgba8()) {
+            (Ok(lhs), Ok(rhs)) => lhs == rhs,
+            _ => false,
+        }
     }
 }
 
@@ -833,8 +865,7 @@ impl PresentedPostViField {
             presentation,
             width,
             height,
-            rgba8: Arc::new(std::sync::OnceLock::from(rgba8)),
-            resident: None,
+            pixels: PresentedPostViPixels::Materialized(Arc::new(rgba8)),
             geometry: Err(PresentationGeometryUnavailable::NotRequested),
         })
     }
@@ -853,15 +884,20 @@ impl PresentedPostViField {
             presentation,
             width,
             height,
-            rgba8: Arc::new(std::sync::OnceLock::new()),
-            resident: Some(image),
+            pixels: PresentedPostViPixels::Resident {
+                image,
+                materialized: Arc::new(std::sync::OnceLock::new()),
+            },
             geometry: Err(PresentationGeometryUnavailable::NotRequested),
         })
     }
 
     /// The device-resident post-VI image, when scanout ran directly on GPU.
     pub fn resident_image(&self) -> Option<&Arc<dyn ResidentPresentationImage>> {
-        self.resident.as_ref()
+        match &self.pixels {
+            PresentedPostViPixels::Resident { image, .. } => Some(image),
+            PresentedPostViPixels::Materialized(_) => None,
+        }
     }
 
     /// Share the immutable native pixels and their exact retrace with a host worker.
@@ -870,15 +906,27 @@ impl PresentedPostViField {
             presentation: self.presentation,
             width: self.width,
             height: self.height,
-            rgba8: Arc::clone(&self.rgba8),
-            resident: self.resident.clone(),
+            pixels: self.pixels.clone(),
             geometry: Err(PresentationGeometryUnavailable::NotRequested),
         }
     }
 
     /// Native storage identity distinguishes even two byte-identical successive VI fields.
     pub fn same_native_field(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.rgba8, &other.rgba8)
+        match (&self.pixels, &other.pixels) {
+            (PresentedPostViPixels::Materialized(a), PresentedPostViPixels::Materialized(b)) => {
+                Arc::ptr_eq(a, b)
+            }
+            (
+                PresentedPostViPixels::Resident {
+                    materialized: a, ..
+                },
+                PresentedPostViPixels::Resident {
+                    materialized: b, ..
+                },
+            ) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     pub fn presentation_geometry(
@@ -930,27 +978,31 @@ impl PresentedPostViField {
 
     /// Host RGBA8888 bytes, lazily reading back a GPU-resident post-VI field once on first access.
     pub fn try_rgba8(&self) -> Result<&[u8], RenderError> {
-        if let Some(bytes) = self.rgba8.get() {
-            return Ok(bytes);
+        match &self.pixels {
+            PresentedPostViPixels::Materialized(bytes) => Ok(bytes.as_slice()),
+            PresentedPostViPixels::Resident {
+                image,
+                materialized,
+            } => {
+                if let Some(bytes) = materialized.get() {
+                    return Ok(bytes);
+                }
+                let bytes = image.read_rgba8()?;
+                let expected = self.width as usize * self.height as usize * 4;
+                if bytes.len() != expected {
+                    return Err(RenderError::Backend {
+                        backend: "presented-post-vi-field",
+                        reason: format!(
+                            "resident post-VI readback returned {} bytes for {}x{} RGBA",
+                            bytes.len(),
+                            self.width,
+                            self.height
+                        ),
+                    });
+                }
+                Ok(materialized.get_or_init(|| bytes))
+            }
         }
-        let image = self
-            .resident
-            .as_ref()
-            .expect("post-VI field without host bytes must carry a resident image");
-        let bytes = image.read_rgba8()?;
-        let expected = self.width as usize * self.height as usize * 4;
-        if bytes.len() != expected {
-            return Err(RenderError::Backend {
-                backend: "presented-post-vi-field",
-                reason: format!(
-                    "resident post-VI readback returned {} bytes for {}x{} RGBA",
-                    bytes.len(),
-                    self.width,
-                    self.height
-                ),
-            });
-        }
-        Ok(self.rgba8.get_or_init(|| bytes))
     }
 
     pub fn rgba8(&self) -> &[u8] {
@@ -960,10 +1012,34 @@ impl PresentedPostViField {
 
     /// Consume the native pixels, transferring the allocation when the caller is its sole owner.
     pub fn into_parts(self) -> (ViPresentation, u32, u32, Vec<u8>) {
-        let _ = self.rgba8();
-        let bytes = match Arc::try_unwrap(self.rgba8) {
-            Ok(cell) => cell.into_inner().expect("rgba8 populated above"),
-            Err(shared) => shared.get().expect("rgba8 populated above").clone(),
+        let bytes = match self.pixels {
+            PresentedPostViPixels::Materialized(bytes) => {
+                Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone())
+            }
+            PresentedPostViPixels::Resident {
+                image,
+                materialized,
+            } => {
+                if materialized.get().is_none() {
+                    let read = image.read_rgba8().unwrap_or_else(|error| {
+                        panic!("resident post-VI readback failed: {error}")
+                    });
+                    let expected = self.width as usize * self.height as usize * 4;
+                    assert_eq!(
+                        read.len(),
+                        expected,
+                        "resident post-VI readback returned {} bytes for {}x{} RGBA",
+                        read.len(),
+                        self.width,
+                        self.height
+                    );
+                    let _ = materialized.set(read);
+                }
+                match Arc::try_unwrap(materialized) {
+                    Ok(cell) => cell.into_inner().expect("materialized populated above"),
+                    Err(shared) => shared.get().expect("materialized populated above").clone(),
+                }
+            }
         };
         (self.presentation, self.width, self.height, bytes)
     }

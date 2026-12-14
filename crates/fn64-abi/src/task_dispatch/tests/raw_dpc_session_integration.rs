@@ -3090,7 +3090,10 @@ fn a_dispatched_fill_publishes_the_hand_derived_rgba16_target_content() {
         "a first publication must be generation FIRST, not an advanced one"
     );
     assert_eq!(
-        resident.device_bytes().device_bytes(),
+        resident
+            .try_device_bytes()
+            .expect("host-materialized resident")
+            .device_bytes(),
         expected.as_slice(),
         "every published byte must equal the hand-derived RDP fill-cycle image"
     );
@@ -3166,8 +3169,12 @@ fn a_dispatched_partial_fill_rewrites_exactly_its_own_rectangle() {
         fn64_render_wgpu::TargetGeneration::FIRST.get() + 1,
         "a second publication to the same key must advance exactly one generation"
     );
+    let resident_bytes = resident
+        .try_device_bytes()
+        .expect("host-materialized resident")
+        .device_bytes();
     assert_eq!(
-        resident.device_bytes().device_bytes(),
+        resident_bytes,
         expected.as_slice(),
         "the partial fill must rewrite exactly its rectangle and preserve every other byte"
     );
@@ -3176,7 +3183,7 @@ fn a_dispatched_partial_fill_rewrites_exactly_its_own_rectangle() {
     // first fill's image -- the discriminator against a collapsed range.
     let row1 = (FILL_TARGET_WIDTH * 2) as usize;
     assert_eq!(
-        &resident.device_bytes().device_bytes()[row1..row1 + 4],
+        &resident_bytes[row1..row1 + 4],
         &expected[row1..row1 + 4],
         "row 1 is outside the rectangle and must be untouched"
     );
@@ -3184,7 +3191,7 @@ fn a_dispatched_partial_fill_rewrites_exactly_its_own_rectangle() {
     // width-collapsed write would have clobbered it.
     let row2 = (FILL_TARGET_WIDTH * 2 * 2) as usize;
     assert_eq!(
-        &resident.device_bytes().device_bytes()[row2..row2 + 2],
+        &resident_bytes[row2..row2 + 2],
         &expected_fill_halfword(FIRST_FILL_COLOR, 0).to_be_bytes(),
         "column 0 of row 2 is left of the rectangle and must keep the first fill's pixel"
     );
@@ -3262,7 +3269,10 @@ fn a_dispatched_odd_origin_fill_decodes_at_target_relative_columns() {
         .color_targets()
         .expect("the registry must exist after two admitted fills")
         .residents();
-    let published = residents[0].device_bytes().device_bytes();
+    let published = residents[0]
+        .try_device_bytes()
+        .expect("host-materialized resident")
+        .device_bytes();
     assert_eq!(
         published,
         expected.as_slice(),

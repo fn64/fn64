@@ -5142,3 +5142,607 @@ fn bench_deferred_gpu_resident_vs_materialize_dpc_vi_metal() {
         mat_p95 / def_p95,
     );
 }
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn deferred_gpu_resident_second_task_batch_after_publish_chains_with_zero_waits() {
+    use fn64_render::{
+        PresentRequest, PresentedPostViFieldAvailability, RawDpcBackend, RenderBackend,
+    };
+
+    let cfb_addr = 0x0001_0000u32;
+    let width = 16u32;
+    let height = 16u32;
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+
+    let make_cap = |words: Vec<u32>| {
+        let start = 0x0000_1000u32;
+        let end = start + u32::try_from(words.len() * 4).unwrap();
+        let sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words).unwrap();
+        fn64_render::OwnedRawDpcCapture::new(
+            sub,
+            layout,
+            7,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        )
+    };
+
+    let batch1_pkt1 = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    let batch2_pkt1 = vec![
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0x07C1_07C1,
+        (0x36u32 << 24) | ((7 * 4) << 12) | ((7 * 4)),
+        (2 * 4) << 12 | (2 * 4),
+    ];
+
+    let knobs = crate::WgpuKnobs {
+        dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
+        ..crate::WgpuKnobs::default()
+    };
+    let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    backend
+        .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+        .unwrap();
+
+    // Run TWO consecutive deferred task batches: the second batch exercises
+    // `execute_raw_dpc_task_batch` when `self.color_targets` already holds a
+    // `GpuResidentDeferred` resident (regression for review finding B1).
+    for words in [batch1_pkt1, batch2_pkt1] {
+        let planned = backend
+            .plan_raw_dpc_task_batch(vec![session.plan_request(make_cap(words))])
+            .unwrap();
+        let bound: Vec<_> = planned
+            .into_iter()
+            .map(|p| finalize_and_submit_pair(&mut session, p).unwrap())
+            .collect();
+        let submissions: Vec<_> = bound.iter().map(|b| b.submission()).collect();
+        let prepared = backend.execute_raw_dpc_task_batch(bound).unwrap();
+        let _ = backend.take_raw_dpc_task_batch_execution_mechanism();
+        for (prep, sub) in prepared.into_iter().zip(submissions) {
+            let staged = backend.staged_guest_render_target_writes(sub);
+            assert!(staged.iter().all(|w| w.content().is_deferred_gpu_resident()));
+            let committed = session
+                .commit_guest_render_target_writes(prep, staged)
+                .unwrap();
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+        }
+    }
+
+    assert_eq!(backend.gpu_rdp_sync_wait_total(), Some(0));
+    let mut rdram = vec![0u8; 0x0080_0000];
+    let (_regs, vi) = make_test_vi_presentation(
+        0x0001_3202,
+        cfb_addr,
+        width,
+        width,
+        height - 1,
+        0x0400,
+        0x0400,
+        1,
+    );
+    let mem = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    backend.present(PresentRequest::live(vi, mem)).unwrap();
+    let PresentedPostViFieldAvailability::Ready(post_vi) = backend.take_presented_post_vi_field()
+    else {
+        panic!("expected Ready post-VI field");
+    };
+    assert_eq!(backend.gpu_vi_sync_wait_total(), 0);
+    assert!(post_vi.resident_image().is_some());
+
+    // Sync to RDRAM and verify both batch 1 (red) and batch 2 (green) pixels.
+    let full_range = layout.range(cfb_addr, cfb_addr + width * height * 2).unwrap();
+    let sync = backend
+        .sync_gpu_resident_rdram_range(full_range, &mut rdram)
+        .unwrap();
+    assert_eq!(
+        sync,
+        fn64_render::GpuRangeSyncOutcome::Synchronized {
+            color_targets_synced: 1,
+            z_buffers_synced: 0,
+        }
+    );
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr)),
+        0xF801,
+        "pixel (0,0) must retain batch 1 red"
+    );
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(
+            cfb_addr + (3 * width + 3) * 2
+        )),
+        0x07C1,
+        "pixel (3,3) must contain batch 2 green"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn deferred_gpu_resident_partial_cpu_fallback_preserves_full_rdram_sync() {
+    use fn64_render::{
+        PresentRequest, PresentedPostViFieldAvailability, RawDpcBackend, RenderBackend,
+    };
+
+    let cfb_addr = 0x0001_0000u32;
+    let width = 16u32;
+    let height = 16u32;
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+
+    let make_cap = |words: Vec<u32>| {
+        let start = 0x0000_1000u32;
+        let end = start + u32::try_from(words.len() * 4).unwrap();
+        let sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words).unwrap();
+        fn64_render::OwnedRawDpcCapture::new(
+            sub,
+            layout,
+            7,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        )
+    };
+
+    // Packet 1 (deferred GPU): fill full 16x16 framebuffer red (0xF801).
+    let pkt1 = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    // Packet 2 (partial sub-rect after switching to MaterializeHostDigest):
+    // fill (4..=7, 4..=7) green (0x07C1). RDRAM only receives that sub-rect;
+    // pixels outside (4..=7, 4..=7) must still be tracked as RDRAM-stale and
+    // synchronized by `sync_gpu_resident_rdram_range` (regression for B2).
+    let pkt2 = vec![
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0x07C1_07C1,
+        (0x36u32 << 24) | ((7 * 4) << 12) | (7 * 4),
+        ((4 * 4) << 12) | (4 * 4),
+    ];
+
+    let knobs = crate::WgpuKnobs {
+        dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
+        ..crate::WgpuKnobs::default()
+    };
+    let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    backend
+        .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+        .unwrap();
+
+    let mut rdram = vec![0u8; 0x0080_0000];
+
+    // Execute & publish packet 1 (deferred GPU -> RDRAM stays zeroed).
+    let planned1 = backend.plan_raw_dpc(session.plan_request(make_cap(pkt1))).unwrap();
+    let bound1 = finalize_and_submit_pair(&mut session, planned1).unwrap();
+    let sub1 = bound1.submission();
+    let prep1 = backend.execute_raw_dpc(bound1).unwrap();
+    let staged1 = backend.staged_guest_render_target_writes(sub1);
+    let comm1 = session
+        .commit_guest_render_target_writes(prep1, staged1)
+        .unwrap();
+    let mut fabric = admitted_fabric();
+    let token1 = fabric.pending_dpc_submission().unwrap().token;
+    let ready1 = fabric.prepare_dpc_commit(token1).unwrap();
+    backend.publish_raw_dpc(session.seal_publication(comm1, ready1).unwrap());
+
+    // Switch to MaterializeHostDigest (marks GPU session Clean after reading
+    // into ColorTargetRegistry, while RDRAM is STILL stale!) and execute
+    // partial-rect packet 2.
+    backend
+        .set_dpc_readback_mode(crate::DpcReadbackMode::MaterializeHostDigest)
+        .unwrap();
+    let planned2 = backend.plan_raw_dpc(session.plan_request(make_cap(pkt2))).unwrap();
+    let bound2 = finalize_and_submit_pair(&mut session, planned2).unwrap();
+    let sub2 = bound2.submission();
+    let prep2 = backend.execute_raw_dpc(bound2).unwrap();
+    let staged2 = backend.staged_guest_render_target_writes(sub2);
+    let comm2 = session
+        .commit_guest_render_target_writes(prep2, staged2.clone())
+        .unwrap();
+    let payloads2 = backend.committed_guest_render_target_bytes(sub2);
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        for (w, p) in staged2.iter().zip(payloads2.iter()) {
+            let fn64_render_ir::ResourceRegion::Rdram { range, .. } = w.access().region() else {
+                unreachable!();
+            };
+            view.write_logical_bytes(
+                fn64_runtime::RdramAddr::from_offset(range.start().get()),
+                p,
+            );
+        }
+    }
+    let mut fabric2 = admitted_fabric();
+    let token2 = fabric2.pending_dpc_submission().unwrap().token;
+    let ready2 = fabric2.prepare_dpc_commit(token2).unwrap();
+    backend.publish_raw_dpc(session.seal_publication(comm2, ready2).unwrap());
+
+    // Before sync, VI scanout MUST still see merged red + green via HostPendingRdramSync.
+    let (_regs, vi) = make_test_vi_presentation(
+        0x0001_3202,
+        cfb_addr,
+        width,
+        width,
+        height - 1,
+        0x0400,
+        0x0400,
+        1,
+    );
+    let mem = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    backend.present(PresentRequest::live(vi, mem)).unwrap();
+    let PresentedPostViFieldAvailability::Ready(post_vi) = backend.take_presented_post_vi_field()
+    else {
+        panic!("expected Ready post-VI field");
+    };
+    assert_eq!(
+        &post_vi.rgba8()[0..4],
+        &[248, 0, 0, 255],
+        "VI scanout after partial CPU fallback must observe red outside the sub-rect"
+    );
+    let green_px = ((5 * width + 5) * 4) as usize;
+    assert_eq!(
+        &post_vi.rgba8()[green_px..green_px + 4],
+        &[0, 248, 0, 255],
+        "VI scanout after partial CPU fallback must observe green inside the sub-rect"
+    );
+
+    // Now sync RDRAM over the full framebuffer: RDRAM pixels OUTSIDE packet 2's
+    // sub-rect must receive packet 1's red (NOT stay stale zero!).
+    let full_range = layout.range(cfb_addr, cfb_addr + width * height * 2).unwrap();
+    let outcome = backend
+        .sync_gpu_resident_rdram_range(full_range, &mut rdram)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        fn64_render::GpuRangeSyncOutcome::Synchronized {
+            color_targets_synced: 1,
+            z_buffers_synced: 0,
+        }
+    );
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr)),
+        0xF801,
+        "RDRAM pixel (0,0) outside CPU sub-rect must be synchronized to red"
+    );
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(
+            cfb_addr + (5 * width + 5) * 2
+        )),
+        0x07C1,
+        "RDRAM pixel (5,5) inside CPU sub-rect must remain green"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn deferred_gpu_resident_hle_task_syncs_rdram_before_seeding_and_preserves_pixels() {
+    use fn64_render::{RawDpcBackend, RenderBackend};
+
+    let cfb_addr = 0x0001_0000u32;
+    let dl_addr = 0x0002_0000u32;
+    let width = 16u32;
+    let height = 16u32;
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+
+    let knobs = crate::WgpuKnobs {
+        dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
+        ..crate::WgpuKnobs::default()
+    };
+    let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    backend
+        .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+        .unwrap();
+
+    // Step 1: Deferred GPU full-target red fill via execute_raw_dpc.
+    let pkt = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    let start = 0x0000_1000u32;
+    let end = start + u32::try_from(pkt.len() * 4).unwrap();
+    let sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, pkt).unwrap();
+    let cap = fn64_render::OwnedRawDpcCapture::new(
+        sub,
+        layout,
+        7,
+        fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+    );
+    let planned = backend.plan_raw_dpc(session.plan_request(cap)).unwrap();
+    let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+    let sub_id = bound.submission();
+    let prep = backend.execute_raw_dpc(bound).unwrap();
+    let staged = backend.staged_guest_render_target_writes(sub_id);
+    let comm = session
+        .commit_guest_render_target_writes(prep, staged)
+        .unwrap();
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    backend.publish_raw_dpc(session.seal_publication(comm, ready).unwrap());
+
+    // Step 2: Run an admitted F3DEX2 HLE task that draws a green sub-rect
+    // (2..=5, 2..=5) onto the same framebuffer. HLE must sync the deferred GPU
+    // surface into RDRAM before seeding so pixels outside (2..=5, 2..=5) remain red!
+    let mut rdram = vec![0u8; 0x0080_0000];
+    let hle_dl: [u32; 12] = [
+        (0xffu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0xedu32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0xefu32 << 24) | (3u32 << 20),
+        0,
+        0xf7u32 << 24,
+        0x07C1_07C1,
+        (0xf6u32 << 24) | ((5 * 4) << 12) | (5 * 4),
+        ((2 * 4) << 12) | (2 * 4),
+        0xdfu32 << 24,
+        0,
+    ];
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        for (i, &w) in hle_dl.iter().enumerate() {
+            view.write_u32(
+                fn64_runtime::RdramAddr::from_offset(dl_addr + (i as u32) * 4),
+                w,
+            );
+        }
+    }
+    let mut imem = [0u8; fn64_runtime::RSP_MEMORY_BANK_SIZE];
+    imem[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let mut rsp_memory = fn64_runtime::RspMemory::from_snapshot(
+        fn64_runtime::rsp::RspMemorySnapshot::from_complete_banks(
+            [0u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
+            imem,
+            1,
+        ),
+    );
+    backend.admit_hle_imem_text(&imem, crate::hle::KnownGraphicsUcode::F3dEx2);
+
+    let mut task = fn64_render::OsTask::default();
+    task.task_type = fn64_render::M_GFXTASK;
+    task.data_ptr = dl_addr;
+    task.data_size = (hle_dl.len() * 4) as u32;
+    let status = backend
+        .process_task(&mut rdram, &mut rsp_memory, &task, cfb_addr)
+        .unwrap();
+    assert_eq!(status, fn64_render::FrameStatus::Complete);
+
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(cfb_addr)),
+        0xF801,
+        "HLE must preserve prior deferred GPU red pixels outside HLE sub-rect"
+    );
+    assert_eq!(
+        view.read_u16(fn64_runtime::RdramAddr::from_offset(
+            cfb_addr + (3 * width + 3) * 2
+        )),
+        0x07C1,
+        "HLE sub-rect pixel (3,3) must contain green"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn deferred_gpu_resident_full_height_vi_aa_fallback_never_reads_stale_rdram() {
+    use fn64_render::{
+        PresentRequest, PresentedPostViFieldAvailability, RawDpcBackend, RenderBackend,
+    };
+
+    let cfb_addr = 0x0001_0000u32;
+    let width = 16u32;
+    let height = 16u32;
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+
+    let pkt = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    let make_cap = || {
+        let start = 0x0000_1000u32;
+        let end = start + u32::try_from(pkt.len() * 4).unwrap();
+        let sub =
+            fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, pkt.clone()).unwrap();
+        fn64_render::OwnedRawDpcCapture::new(
+            sub,
+            layout,
+            7,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        )
+    };
+
+    // Full-height VI AA (`out_h == height == 16`, AA mode 0 -> source height 17 > 16)
+    // exceeds the single target's height and triggers the fallback path (B4).
+    let (_regs, vi) = make_test_vi_presentation(
+        0x0001_3202,
+        cfb_addr,
+        width,
+        width,
+        height,
+        0x0400,
+        0x0400,
+        1,
+    );
+
+    let run = |mode: crate::DpcReadbackMode| -> Vec<u8> {
+        let knobs = crate::WgpuKnobs {
+            dpc_readback_mode: mode,
+            ..crate::WgpuKnobs::default()
+        };
+        let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        backend
+            .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+            .unwrap();
+        let mut rdram = vec![0u8; 0x0080_0000];
+        let planned = backend.plan_raw_dpc(session.plan_request(make_cap())).unwrap();
+        let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+        let sub_id = bound.submission();
+        let prep = backend.execute_raw_dpc(bound).unwrap();
+        let staged = backend.staged_guest_render_target_writes(sub_id);
+        let comm = session
+            .commit_guest_render_target_writes(prep, staged.clone())
+            .unwrap();
+        if mode == crate::DpcReadbackMode::MaterializeHostDigest {
+            let payloads = backend.committed_guest_render_target_bytes(sub_id);
+            let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+            for (w, p) in staged.iter().zip(payloads.iter()) {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = w.access().region()
+                else {
+                    unreachable!();
+                };
+                view.write_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(range.start().get()),
+                    p,
+                );
+            }
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        backend.publish_raw_dpc(session.seal_publication(comm, ready).unwrap());
+        let mem = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        backend.present(PresentRequest::live(vi, mem)).unwrap();
+        let PresentedPostViFieldAvailability::Ready(post_vi) =
+            backend.take_presented_post_vi_field()
+        else {
+            panic!("expected Ready post-VI field");
+        };
+        post_vi.rgba8().to_vec()
+    };
+
+    let golden = run(crate::DpcReadbackMode::MaterializeHostDigest);
+    let deferred = run(crate::DpcReadbackMode::DeferredGpuResident);
+    assert_eq!(&golden[0..4], &[248, 0, 0, 255]);
+    assert_eq!(
+        deferred, golden,
+        "full-height VI AA fallback on deferred GPU target must match golden bit-exact, never stale RDRAM"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn deferred_gpu_resident_recreate_device_resets_committed_vi_scanout_pass() {
+    use fn64_render::{
+        PresentRequest, PresentedPostViFieldAvailability, RawDpcBackend, RenderBackend,
+    };
+
+    let cfb_addr = 0x0001_0000u32;
+    let width = 16u32;
+    let height = 16u32;
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+
+    let knobs = crate::WgpuKnobs {
+        dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
+        ..crate::WgpuKnobs::default()
+    };
+    let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    let rdram = vec![0u8; 0x0080_0000];
+    let (_regs, vi) = make_test_vi_presentation(
+        0x0001_3202,
+        cfb_addr,
+        width,
+        width,
+        height - 1,
+        0x0400,
+        0x0400,
+        1,
+    );
+
+    // Run deferred DPC + GPU VI scanout across two `create_inner` device
+    // lifecycles: the second must reset `CommittedViState`'s device/scanout
+    // pass rather than binding new-device buffers on the old device (B5).
+    for fill_color in [0xF801_F801u32, 0x07C1_07C1u32] {
+        backend
+            .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+            .unwrap();
+        let pkt = vec![
+            (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+            cfb_addr,
+            0x2du32 << 24,
+            ((width * 4) << 12) | (height * 4),
+            (0x2fu32 << 24) | (3u32 << 20),
+            0,
+            0x37u32 << 24,
+            fill_color,
+            (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+            0,
+        ];
+        let start = 0x0000_1000u32;
+        let end = start + u32::try_from(pkt.len() * 4).unwrap();
+        let sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, pkt).unwrap();
+        let cap = fn64_render::OwnedRawDpcCapture::new(
+            sub,
+            layout,
+            7,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let planned = backend.plan_raw_dpc(session.plan_request(cap)).unwrap();
+        let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+        let sub_id = bound.submission();
+        let prep = backend.execute_raw_dpc(bound).unwrap();
+        let staged = backend.staged_guest_render_target_writes(sub_id);
+        let comm = session
+            .commit_guest_render_target_writes(prep, staged)
+            .unwrap();
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        backend.publish_raw_dpc(session.seal_publication(comm, ready).unwrap());
+        let mem = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        backend.present(PresentRequest::live(vi, mem)).unwrap();
+        let PresentedPostViFieldAvailability::Ready(post_vi) =
+            backend.take_presented_post_vi_field()
+        else {
+            panic!("expected Ready post-VI field");
+        };
+        let expected_rgb = if fill_color == 0xF801_F801 {
+            [248, 0, 0, 255]
+        } else {
+            [0, 248, 0, 255]
+        };
+        assert_eq!(&post_vi.rgba8()[0..4], &expected_rgb);
+    }
+}

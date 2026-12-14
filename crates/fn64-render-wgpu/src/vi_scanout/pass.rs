@@ -448,6 +448,20 @@ impl<'a> CpuFramebufferSlice<'a> {
     }
 }
 
+/// Validated linear pixel offset into a GPU-resident `rdp_color_cov` storage buffer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PixelOffset(u32);
+
+impl PixelOffset {
+    pub(crate) const fn new(pixels: u32) -> Self {
+        Self(pixels)
+    }
+
+    pub(crate) const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// GPU-resident source backing for zero-readback VI scanout.
 #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
 pub(crate) enum GpuFramebufferBacking<'a> {
@@ -471,7 +485,7 @@ pub(crate) enum GpuFramebufferBacking<'a> {
     RdpColorCovBuffer {
         buffer: &'a wgpu::Buffer,
         /// Validated linear pixel offset `(vi_origin - target_base) / bpp`.
-        pixel_offset: u32,
+        pixel_offset: PixelOffset,
     },
 }
 
@@ -636,7 +650,7 @@ impl<'a> GpuFramebufferHandle<'a> {
         Ok(Self {
             backing: GpuFramebufferBacking::RdpColorCovBuffer {
                 buffer,
-                pixel_offset,
+                pixel_offset: PixelOffset::new(pixel_offset),
             },
             source_dimensions,
             format,

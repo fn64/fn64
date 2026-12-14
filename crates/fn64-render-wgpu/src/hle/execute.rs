@@ -779,12 +779,14 @@ fn seed_hle_depth_cells(
     let mut cells = if let Some(registry) = color_targets {
         if let Some(durable) = registry.depth_surface(addr, extent) {
             durable.to_vec()
-        } else if let Some(resident) = registry.residents().iter().find(|r| {
-            r.key().address().get() == addr
+        } else if let Some(resident_bytes) = registry.residents().iter().find_map(|r| {
+            (r.key().address().get() == addr
                 && r.key().format() == ColorTargetFormat::Rgba16
-                && r.key().extent() == extent
+                && r.key().extent() == extent)
+                .then(|| r.try_device_bytes())
+                .flatten()
         }) {
-            unpack_fill_depth_bytes(resident.device_bytes().device_bytes())
+            unpack_fill_depth_bytes(resident_bytes.device_bytes())
         } else {
             let mut raw = vec![0u8; z_range.len() as usize];
             RdramView::from_storage(rdram)

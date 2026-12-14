@@ -265,6 +265,66 @@ impl GpuRdpRasterBackend {
         &self.queue
     }
 
+    /// Reads back a standalone committed `color_cov_buf` (e.g., when a VI
+    /// scanout footprint exceeds a single GPU color target and must fall back
+    /// to CPU VI scanout without reading stale guest RDRAM).
+    pub(crate) fn readback_color_cov_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: ColorTargetKey,
+        color_cov_buf: &wgpu::Buffer,
+    ) -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
+        let words_per_pixel: u64 = match key.format() {
+            ColorTargetFormat::Rgba16 => 1,
+            ColorTargetFormat::Rgba32 => 2,
+        };
+        let copy_color_bytes = (key.extent().pixels() as u64) * 4 * words_per_pixel;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-vi-fallback-staging"),
+            size: copy_color_bytes.max(4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("fn64-rdp-vi-fallback-readback"),
+        });
+        encoder.copy_buffer_to_buffer(color_cov_buf, 0, &staging, 0, copy_color_bytes);
+        queue.submit([encoder.finish()]);
+
+        let (tx, rx) = mpsc::channel();
+        staging
+            .slice(0..copy_color_bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        });
+        let result = (|| -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
+            match rx.recv_timeout(READBACK_TIMEOUT) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(RdpRasterError::GpuReadback(format!(
+                        "vi fallback staging map failed: {e:?}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(RdpRasterError::GpuReadback(
+                        "vi fallback staging map timed out".into(),
+                    ));
+                }
+            }
+            let view = staging
+                .slice(0..copy_color_bytes)
+                .get_mapped_range()
+                .map_err(|e| RdpRasterError::GpuReadback(format!("vi fallback map range: {e:?}")))?;
+            Self::unpack_color_u32_to_host(key, &view)
+        })();
+        staging.unmap();
+        result
+    }
+
     /// Exposes the device-resident `u32`-packed color+coverage storage buffer
     /// for zero-readback consumption by downstream GPU passes (e.g. VI scanout).
     pub(crate) fn gpu_color_cov_buffer(

@@ -1410,21 +1410,7 @@ mod game {
             }
             let (render_backend, active_renderer): (RenderBackendRegistration, &'static str) =
                 if requested_renderer == crate::cli::RenderBackendKind::Wgpu {
-                    let mut wgpu_knobs = knobs.render.wgpu;
-                    // Live play defaults to GPU-resident zero-readback DPC ->
-                    // GpuViScanout unless the operator explicitly pinned
-                    // `dpc_readback_mode` or armed diagnostic compute probes /
-                    // offline flight export that require per-packet host bytes.
-                    if knobs.render.dpc_readback_override.is_none()
-                        && !wgpu_knobs.compute_raster_probe
-                        && !wgpu_knobs.compute_raster_chain_probe
-                        && !wgpu_knobs.compute_raster_replace
-                        && offline_flight.is_none()
-                    {
-                        wgpu_knobs.dpc_readback_mode =
-                            fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident;
-                    }
-                    match fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&wgpu_knobs) {
+                    match fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs.render.wgpu) {
                         Ok((mut backend, session)) => {
                             backend
                                 .enable_presented_post_vi_field_delivery()

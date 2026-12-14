@@ -27,10 +27,15 @@ pub enum DpcReadbackMode {
     /// DPC packet. Required for conformance, oracle, and determinism tests.
     MaterializeHostDigest,
     /// Keep GPU-executed color and depth surfaces resident on the GPU with
-    /// **0** `device.poll(Wait)` stalls per DPC packet. Host bytes are
-    /// materialized lazily via fence-guarded sync only when guest CPU reads
-    /// back an active framebuffer range, a CPU fallback needs host bytes, or an
-    /// explicit diagnostic snapshot is requested.
+    /// **0** `device.poll(Wait)` stalls per DPC packet, feeding
+    /// `GpuRdpRasterSession::gpu_color_cov_buffer()` straight into
+    /// `GpuViScanoutPass`. Lazily synchronizes host RDRAM on
+    /// `CapturedGuestRead`, Graphics HLE, PI/RSP DMA, overlapping VI fallback
+    /// scanouts, CPU fallback, diagnostic snapshots, and explicit
+    /// `sync_gpu_resident_rdram_range` calls. Direct unhooked guest CPU loads
+    /// or stores to active framebuffer/Z-buffer RDRAM are not intercepted via
+    /// signal handlers, so this mode remains explicit opt-in (`[wgpu]`
+    /// `dpc-readback-mode = "deferred-gpu-resident"` or `WgpuKnobs`).
     DeferredGpuResident,
 }
 

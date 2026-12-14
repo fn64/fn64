@@ -11,8 +11,11 @@
 
 use super::PresentedFieldDelivery;
 use crate::production::presentation_geometry::CommittedGeometry;
+use crate::targets::rdp_raster::gpu::GpuRdpRasterBackend;
 use crate::targets::rdp_raster::SurfaceGeneration;
-use crate::targets::{ColorTargetKey, RdramHiddenCoverage};
+use crate::targets::{
+    ColorCoverageState, ColorTargetKey, HiddenCoveragePublication, RdramHiddenCoverage,
+};
 use crate::vi_scanout::gpu::GpuViScanoutPass;
 use crate::vi_scanout::pass::{
     CpuFramebufferSlice, GpuFramebufferHandle, PresentTarget, ViDeblurMode, ViFilterConfig,
@@ -27,10 +30,19 @@ use fn64_render_ir::PhysicalRange;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-struct CommittedGpuColorSurface {
-    buffer: wgpu::Buffer,
-    #[allow(dead_code)]
-    surface_generation: SurfaceGeneration,
+enum CommittedDeferredSurface {
+    GpuBuffer {
+        buffer: wgpu::Buffer,
+        #[allow(dead_code)]
+        surface_generation: SurfaceGeneration,
+    },
+    /// Host-materialized merged target bytes whose guest RDRAM has not yet been
+    /// synchronized (e.g., after a partial-rect CPU fallback onto a deferred
+    /// target or after `set_dpc_readback_mode(MaterializeHostDigest)`).
+    HostPendingRdramSync {
+        logical_bytes: Arc<Vec<u8>>,
+        coverage: Arc<ColorCoverageState>,
+    },
 }
 
 pub(in crate::production) struct CommittedViState {
@@ -42,7 +54,7 @@ pub(in crate::production) struct CommittedViState {
     scanout_pass: crate::vi_scanout::CpuViScanoutPass,
     gpu_device_queue: Option<(wgpu::Device, wgpu::Queue)>,
     gpu_vi_scanout: Option<GpuViScanoutPass>,
-    gpu_committed_targets: HashMap<ColorTargetKey, CommittedGpuColorSurface>,
+    deferred_targets: HashMap<ColorTargetKey, CommittedDeferredSurface>,
 }
 
 /// One retrace's output, before it is routed to the idle backend's
@@ -64,9 +76,6 @@ impl CommittedViState {
 
     pub(in crate::production) fn set_dpc_readback_mode(&mut self, mode: DpcReadbackMode) {
         self.dpc_readback_mode = mode;
-        if mode == DpcReadbackMode::MaterializeHostDigest {
-            self.gpu_committed_targets.clear();
-        }
     }
 
     pub(in crate::production) fn set_hidden_coverage(&mut self, hidden: Arc<RdramHiddenCoverage>) {
@@ -81,30 +90,59 @@ impl CommittedViState {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
-        if self.gpu_device_queue.is_none() {
-            self.gpu_device_queue = Some((device.clone(), queue.clone()));
+        match &self.gpu_device_queue {
+            Some((existing, _)) if existing == device => {}
+            _ => {
+                // Device was recreated: discard any scanout pass bound to the old device.
+                self.gpu_vi_scanout = None;
+                self.gpu_device_queue = Some((device.clone(), queue.clone()));
+            }
         }
-        self.gpu_committed_targets.retain(|existing_key, _| {
+        self.deferred_targets.retain(|existing_key, _| {
             *existing_key == key
                 || !crate::targets::physical_ranges_overlap(existing_key.range(), key.range())
         });
-        self.gpu_committed_targets.insert(
+        self.deferred_targets.insert(
             key,
-            CommittedGpuColorSurface {
+            CommittedDeferredSurface::GpuBuffer {
                 buffer,
                 surface_generation,
             },
         );
     }
 
+    /// Replaces any deferred GPU entry for `key` with host-materialized bytes
+    /// whose guest RDRAM has not yet been flushed, so VI scanout never reads
+    /// stale RDRAM even after a partial-rect CPU fallback or mode switch.
+    pub(in crate::production) fn publish_host_pending_rdram_sync(
+        &mut self,
+        key: ColorTargetKey,
+        logical_bytes: Vec<u8>,
+        coverage: ColorCoverageState,
+    ) {
+        self.deferred_targets.retain(|existing_key, _| {
+            *existing_key == key
+                || !crate::targets::physical_ranges_overlap(existing_key.range(), key.range())
+        });
+        self.deferred_targets.insert(
+            key,
+            CommittedDeferredSurface::HostPendingRdramSync {
+                logical_bytes: Arc::new(logical_bytes),
+                coverage: Arc::new(coverage),
+            },
+        );
+    }
+
     pub(in crate::production) fn invalidate_gpu_color_overlapping(&mut self, range: PhysicalRange) {
-        self.gpu_committed_targets.retain(|existing_key, _| {
+        self.deferred_targets.retain(|existing_key, _| {
             !crate::targets::physical_ranges_overlap(existing_key.range(), range)
         });
     }
 
     pub(in crate::production) fn clear_gpu_color_targets(&mut self) {
-        self.gpu_committed_targets.clear();
+        self.deferred_targets.clear();
+        self.gpu_device_queue = None;
+        self.gpu_vi_scanout = None;
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]
@@ -112,6 +150,111 @@ impl CommittedViState {
         self.gpu_vi_scanout
             .as_ref()
             .map_or(0, GpuViScanoutPass::sync_wait_total)
+    }
+
+    /// Builds a patched copy of guest RDRAM (and hidden coverage) whenever one
+    /// or more committed deferred targets overlap the VI scanout footprint and
+    /// could not be scanned directly on GPU (for example, full-height VI AA
+    /// reading one extra border row past `target_key`, multi-target spans,
+    /// format mismatches, or host-materialized targets awaiting RDRAM sync).
+    ///
+    /// Returns `Ok(None)` with 0 allocations and 0 GPU waits when no deferred
+    /// target overlaps the VI scanout footprint.
+    fn materialize_overlapping_deferred_rdram(
+        &self,
+        vi: fn64_render::ViPresentation,
+        memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    ) -> Result<Option<(Vec<u8>, Option<Arc<RdramHiddenCoverage>>)>, RenderError> {
+        if self.deferred_targets.is_empty() || vi.blanked {
+            return Ok(None);
+        }
+        let footprint: Option<PhysicalRange> = vi
+            .scanout
+            .registers()
+            .and_then(|registers| CpuFramebufferSlice::validate(vi, registers, memory, None).ok())
+            .flatten()
+            .and_then(|(slice, _)| {
+                let start = slice.origin.byte_offset();
+                let byte_len = u32::try_from(slice.source_dimensions.pixel_count())
+                    .ok()?
+                    .checked_mul(u32::from(slice.format.bytes_per_pixel()))?;
+                let end = start.checked_add(byte_len)?;
+                PhysicalRange::try_new(start, end).ok()
+            });
+        let overlapping: Vec<ColorTargetKey> = self
+            .deferred_targets
+            .keys()
+            .copied()
+            .filter(|key| {
+                footprint.is_none_or(|fp| {
+                    crate::targets::physical_ranges_overlap(key.range(), fp)
+                })
+            })
+            .collect();
+        if overlapping.is_empty() {
+            return Ok(None);
+        }
+
+        let mut patched = Vec::new();
+        memory.copy_storage_range(0, memory.len(), &mut patched);
+        let mut hidden_opt = self.hidden_coverage.as_ref().map(|h| (**h).clone());
+        {
+            let mut rdram_mut = fn64_runtime::RdramViewMut::from_storage(&mut patched);
+            for key in overlapping {
+                let surface = self
+                    .deferred_targets
+                    .get(&key)
+                    .expect("overlapping key exists in deferred_targets");
+                match surface {
+                    CommittedDeferredSurface::GpuBuffer { buffer, .. } => {
+                        let (device, queue) =
+                            self.gpu_device_queue.as_ref().ok_or_else(|| {
+                                RenderError::Backend {
+                                    backend: "render-wgpu-vi-scanout",
+                                    reason: "committed GPU color target missing device/queue for VI fallback readback".to_string(),
+                                }
+                            })?;
+                        let (bytes, coverage) = GpuRdpRasterBackend::readback_color_cov_buffer(
+                            device, queue, key, buffer,
+                        )
+                        .map_err(|err| RenderError::Backend {
+                            backend: "render-wgpu-vi-scanout",
+                            reason: format!("VI fallback GPU readback failed: {err}"),
+                        })?;
+                        rdram_mut.write_logical_bytes(
+                            fn64_runtime::RdramAddr::from_offset(key.address().get()),
+                            &bytes,
+                        );
+                        if let Some(hidden) = hidden_opt.as_mut() {
+                            if let Ok(pub_cov) =
+                                HiddenCoveragePublication::try_new(key, &bytes, &coverage)
+                            {
+                                pub_cov.apply(hidden);
+                            }
+                        }
+                    }
+                    CommittedDeferredSurface::HostPendingRdramSync {
+                        logical_bytes,
+                        coverage,
+                    } => {
+                        rdram_mut.write_logical_bytes(
+                            fn64_runtime::RdramAddr::from_offset(key.address().get()),
+                            logical_bytes,
+                        );
+                        if let Some(hidden) = hidden_opt.as_mut() {
+                            if let Ok(pub_cov) = HiddenCoveragePublication::try_new(
+                                key,
+                                logical_bytes,
+                                coverage,
+                            ) {
+                                pub_cov.apply(hidden);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some((patched, hidden_opt.map(Arc::new))))
     }
 
     /// Attempts zero-readback GPU VI scanout directly from a committed
@@ -124,7 +267,7 @@ impl CommittedViState {
         deblur: ViDeblurMode,
     ) -> Result<Option<fn64_render::PresentedPostViField>, RenderError> {
         if self.dpc_readback_mode != DpcReadbackMode::DeferredGpuResident
-            || self.gpu_committed_targets.is_empty()
+            || self.deferred_targets.is_empty()
         {
             return Ok(None);
         }
@@ -138,18 +281,21 @@ impl CommittedViState {
         };
         let filters = ViFilterConfig::from_presentation(vi, registers, slice.format, deblur)?;
         let matched = self
-            .gpu_committed_targets
+            .deferred_targets
             .iter()
-            .find_map(|(&key, surface)| {
-                GpuFramebufferHandle::from_rdp_color_cov_buffer(
-                    &surface.buffer,
-                    key,
-                    slice.origin,
-                    slice.source_dimensions,
-                    slice.format,
-                )
-                .ok()
-                .map(|_| key)
+            .find_map(|(&key, surface)| match surface {
+                CommittedDeferredSurface::GpuBuffer { buffer, .. } => {
+                    GpuFramebufferHandle::from_rdp_color_cov_buffer(
+                        buffer,
+                        key,
+                        slice.origin,
+                        slice.source_dimensions,
+                        slice.format,
+                    )
+                    .ok()
+                    .map(|_| key)
+                }
+                CommittedDeferredSurface::HostPendingRdramSync { .. } => None,
             });
         let Some(matched_key) = matched else {
             return Ok(None);
@@ -160,12 +306,15 @@ impl CommittedViState {
         let pass = self
             .gpu_vi_scanout
             .get_or_insert_with(|| GpuViScanoutPass::new(device.clone(), queue.clone()));
-        let surface = self
-            .gpu_committed_targets
+        let CommittedDeferredSurface::GpuBuffer { buffer, .. } = self
+            .deferred_targets
             .get(&matched_key)
-            .expect("matched key exists in gpu_committed_targets");
+            .expect("matched key exists in deferred_targets")
+        else {
+            unreachable!("matched key verified GpuBuffer above");
+        };
         let handle = GpuFramebufferHandle::from_rdp_color_cov_buffer(
-            &surface.buffer,
+            buffer,
             matched_key,
             slice.origin,
             slice.source_dimensions,
@@ -194,7 +343,7 @@ impl CommittedViState {
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
     ) -> Result<Option<crate::PresentedField>, RenderError> {
         if self.dpc_readback_mode != DpcReadbackMode::DeferredGpuResident
-            || self.gpu_committed_targets.is_empty()
+            || self.deferred_targets.is_empty()
         {
             return Ok(None);
         }
@@ -213,18 +362,21 @@ impl CommittedViState {
             ViDeblurMode::Reference,
         )?;
         let matched = self
-            .gpu_committed_targets
+            .deferred_targets
             .iter()
-            .find_map(|(&key, surface)| {
-                GpuFramebufferHandle::from_rdp_color_cov_buffer(
-                    &surface.buffer,
-                    key,
-                    slice.origin,
-                    slice.source_dimensions,
-                    slice.format,
-                )
-                .ok()
-                .map(|_| key)
+            .find_map(|(&key, surface)| match surface {
+                CommittedDeferredSurface::GpuBuffer { buffer, .. } => {
+                    GpuFramebufferHandle::from_rdp_color_cov_buffer(
+                        buffer,
+                        key,
+                        slice.origin,
+                        slice.source_dimensions,
+                        slice.format,
+                    )
+                    .ok()
+                    .map(|_| key)
+                }
+                CommittedDeferredSurface::HostPendingRdramSync { .. } => None,
             });
         let Some(matched_key) = matched else {
             return Ok(None);
@@ -235,12 +387,15 @@ impl CommittedViState {
         let pass = self
             .gpu_vi_scanout
             .get_or_insert_with(|| GpuViScanoutPass::new(device.clone(), queue.clone()));
-        let surface = self
-            .gpu_committed_targets
+        let CommittedDeferredSurface::GpuBuffer { buffer, .. } = self
+            .deferred_targets
             .get(&matched_key)
-            .expect("matched key exists in gpu_committed_targets");
+            .expect("matched key exists in deferred_targets")
+        else {
+            unreachable!("matched key verified GpuBuffer above");
+        };
         let handle = GpuFramebufferHandle::from_rdp_color_cov_buffer(
-            &surface.buffer,
+            buffer,
             matched_key,
             slice.origin,
             slice.source_dimensions,
@@ -284,13 +439,47 @@ impl CommittedViState {
             }
         };
         Ok(match self.delivery {
-            PresentedFieldDelivery::Source => ScannedField::Source(
-                crate::vi_scanout::scan_out_rgba5551_source_field(vi, &memory)?,
-            ),
+            PresentedFieldDelivery::Source => {
+                if let Some((patched, _)) =
+                    self.materialize_overlapping_deferred_rdram(vi, &memory)?
+                {
+                    let patched_mem = fn64_runtime::PhysicalRdramRead::from_storage(&patched);
+                    ScannedField::Source(crate::vi_scanout::scan_out_rgba5551_source_field(
+                        vi,
+                        &patched_mem,
+                    )?)
+                } else {
+                    ScannedField::Source(crate::vi_scanout::scan_out_rgba5551_source_field(
+                        vi, &memory,
+                    )?)
+                }
+            }
             PresentedFieldDelivery::PostVi => {
                 let deblur = ViDeblurMode::from_flag(self.geometry.vi_deblur());
                 if let Some(mut post_vi) = self.try_scan_out_gpu_post_vi(vi, &memory, deblur)? {
                     if let Some(status) = self.geometry.offer_field(&post_vi, &memory) {
+                        post_vi.set_presentation_geometry(Err(status));
+                    }
+                    ScannedField::PostVi(post_vi)
+                } else if let Some((patched, patched_hidden)) =
+                    self.materialize_overlapping_deferred_rdram(vi, &memory)?
+                {
+                    let patched_mem = fn64_runtime::PhysicalRdramRead::from_storage(&patched);
+                    let field = crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
+                        &mut self.scanout_pass,
+                        vi,
+                        &patched_mem,
+                        patched_hidden.as_ref(),
+                        &mut self.scanout_cache,
+                        deblur,
+                    )?;
+                    let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
+                        field.presentation,
+                        field.width,
+                        field.height,
+                        field.rgba8,
+                    )?;
+                    if let Some(status) = self.geometry.offer_field(&post_vi, &patched_mem) {
                         post_vi.set_presentation_geometry(Err(status));
                     }
                     ScannedField::PostVi(post_vi)
@@ -318,6 +507,18 @@ impl CommittedViState {
             PresentedFieldDelivery::ConcreteDiagnostic => {
                 if let Some(field) = self.try_scan_out_gpu_concrete(vi, &memory)? {
                     ScannedField::Concrete(field)
+                } else if let Some((patched, patched_hidden)) =
+                    self.materialize_overlapping_deferred_rdram(vi, &memory)?
+                {
+                    let patched_mem = fn64_runtime::PhysicalRdramRead::from_storage(&patched);
+                    ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
+                        &mut self.scanout_pass,
+                        vi,
+                        &patched_mem,
+                        patched_hidden.as_ref(),
+                        &mut self.scanout_cache,
+                        ViDeblurMode::Reference,
+                    )?)
                 } else {
                     // Diagnostic delivery always preserves reference VI filter
                     // semantics; presentation-only VI de-blur applies only to live
@@ -354,7 +555,7 @@ impl CommittedVi {
             scanout_pass: crate::vi_scanout::CpuViScanoutPass,
             gpu_device_queue: None,
             gpu_vi_scanout: None,
-            gpu_committed_targets: HashMap::new(),
+            deferred_targets: HashMap::new(),
         })))
     }
 

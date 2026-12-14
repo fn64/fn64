@@ -837,7 +837,15 @@ impl CommittedGeometry {
         });
         let op = preparation.pending.remove(&submission);
         let mut seed_draw = None;
-        let resident_bytes = || Arc::new(resident.device_bytes().device_bytes().to_vec());
+        let resident_bytes = || {
+            Arc::new(
+                resident
+                    .try_device_bytes()
+                    .expect("publish_raw_dpc materialized deferred resident before geometry.publish")
+                    .device_bytes()
+                    .to_vec(),
+            )
+        };
         let seed = match &op {
             Some(PreparedGeometry::Fill(planned))
                 if *planned == key && complete_fill(key, writes) =>

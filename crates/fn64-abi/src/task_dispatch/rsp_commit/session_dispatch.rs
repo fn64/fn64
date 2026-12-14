@@ -549,7 +549,7 @@ pub(in crate::task_dispatch) fn clear_gpu_resident_ranges() {
     GPU_RESIDENT_RANGES.with(|cell| cell.borrow_mut().clear());
 }
 
-pub(super) fn has_gpu_resident_ranges() -> bool {
+pub(crate) fn has_gpu_resident_ranges() -> bool {
     GPU_RESIDENT_RANGES.with(|cell| !cell.borrow().is_empty())
 }
 
@@ -574,6 +574,14 @@ fn remove_gpu_resident_overlapping(start: u32, end: u32) {
     GPU_RESIDENT_RANGES.with(|cell| {
         cell.borrow_mut()
             .retain(|existing| !ranges_overlap_physical(*existing, start, end));
+    });
+}
+
+fn remove_gpu_resident_fully_covered(start: u32, end: u32) {
+    GPU_RESIDENT_RANGES.with(|cell| {
+        cell.borrow_mut().retain(|existing| {
+            !(start <= existing.start().get() && existing.end() <= end)
+        });
     });
 }
 
@@ -625,6 +633,47 @@ pub fn sync_gpu_resident_rdram_range(
     // against the single live process RDRAM allocation.
     let real = unsafe { std::slice::from_raw_parts_mut(rdram, len) };
     sync_gpu_resident_range_if_overlapping(real, range)
+}
+
+/// Synchronizes any overlapping GPU-resident surfaces into live process RDRAM
+/// and then invalidates GPU residency for `range` before an external DMA write
+/// overwrites those RDRAM bytes, preserving surrounding GPU pixels while
+/// ensuring subsequent DPC draws and VI scanouts observe the DMA write.
+pub(crate) fn sync_and_invalidate_gpu_resident_rdram_range(
+    range: fn64_render::ir::PhysicalRange,
+) {
+    if !has_gpu_resident_ranges() {
+        return;
+    }
+    let _ = sync_gpu_resident_rdram_range(range);
+    invalidate_gpu_resident_rdram_range_after_write(range);
+}
+
+/// Invalidates any overlapping GPU-resident surfaces after an external writer
+/// (such as RSP DMA) has already written new bytes into RDRAM.
+pub(crate) fn invalidate_gpu_resident_rdram_range_after_write(
+    range: fn64_render::ir::PhysicalRange,
+) {
+    if !has_gpu_resident_ranges() {
+        return;
+    }
+    let overlaps = GPU_RESIDENT_RANGES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|existing| ranges_overlap_physical(*existing, range.start().get(), range.end()))
+    });
+    if !overlaps {
+        return;
+    }
+    RENDER_BACKEND.with(|cell| {
+        let mut backend = cell.borrow_mut();
+        if let Some(backend) = backend.as_mut() {
+            let _ = backend
+                .backend_mut("invalidate_gpu_resident_rdram_range")
+                .invalidate_gpu_resident_rdram_range(range);
+        }
+    });
+    remove_gpu_resident_overlapping(range.start().get(), range.end());
 }
 
 pub(super) fn copy_committed_guest_writes(
@@ -764,7 +813,7 @@ pub(super) fn copy_committed_guest_writes(
     for write in &prepared {
         let start = write.addr.offset();
         let end = start.saturating_add(u32::try_from(write.bytes.len()).unwrap_or(u32::MAX));
-        remove_gpu_resident_overlapping(start, end);
+        remove_gpu_resident_fully_covered(start, end);
     }
     for range in deferred_ranges {
         record_gpu_resident_range(range);

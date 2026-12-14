@@ -34,7 +34,7 @@ pub(super) const FLAG_HAS_EXTERNAL_COV: u32 = 1 << 9;
 #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
 const UNIFORM_BYTES: u64 = 48; // 12 x u32
 const READBACK_TIMEOUT: Duration = Duration::from_secs(5);
-const RESIDENT_TEXTURE_POOL_SLOTS: usize = 3;
+const RESIDENT_TEXTURE_POOL_SLOTS: usize = 4;
 
 #[derive(Copy, Clone)]
 struct ViScanoutUniformWords([u32; 12]);
@@ -687,7 +687,7 @@ impl GpuViScanoutPass {
                         ..
                     } => (origin_offset.byte_offset(), coverage.is_some()),
                     GpuFramebufferBacking::RdpColorCovBuffer { pixel_offset, .. } => {
-                        (*pixel_offset, false)
+                        (pixel_offset.get(), false)
                     }
                 };
                 (

@@ -71,6 +71,15 @@ pub(crate) fn commit_rsp_rdram_writes(source: RspWriterCommitSourceV1, written: 
     record_rsp_writer_commits_v1(source, written);
     for &(start, end) in written {
         fn64_cpu_runtime::notify_rsp_execution_or_hle_writeback(start as u32, (end - start) as u32);
+        if crate::task_dispatch::rsp_commit::has_gpu_resident_ranges() && end > start {
+            if let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(end)) {
+                if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(s, e) {
+                    crate::task_dispatch::rsp_commit::invalidate_gpu_resident_rdram_range_after_write(
+                        range,
+                    );
+                }
+            }
+        }
     }
     // Raw SP_STATUS and host-call task starts execute inside
     // BlockProgram::dispatch, which still owns the program borrow. The write

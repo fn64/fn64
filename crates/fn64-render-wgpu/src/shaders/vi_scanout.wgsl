@@ -23,7 +23,9 @@ struct ViScanoutUniforms {
     // bit 8: deblur
     // bit 9: has_external_coverage
     flags: u32,
-    origin_offset_bytes: u32,
+    // Byte offset into `src_rdram` for `decode_packed_rdram`; linear pixel
+    // offset into `rdp_color_cov` for `decode_rdp_color_cov`.
+    origin_offset_units: u32,
     x_offset_u2_10: u32,
     x_step_u2_10: u32,
     y_offset_u2_10: u32,
@@ -97,7 +99,7 @@ fn decode_packed_rdram(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let idx = gid.y * u.src_width + gid.x;
     if (u.flags & FLAG_FORMAT_RGBA32) != 0u {
-        let logical = u.origin_offset_bytes + idx * 4u;
+        let logical = u.origin_offset_units + idx * 4u;
         let word = src_rdram[logical >> 2u];
         // Native-word-swizzled RDRAM (^3 byte lane mapping)
         let r = (word >> 24u) & 0xffu;
@@ -110,7 +112,7 @@ fn decode_packed_rdram(@builtin(global_invocation_id) gid: vec3<u32>) {
         decode_plane[idx] = pack_rgba(r, g, b, a);
         decode_cov[idx] = cov;
     } else {
-        let logical = u.origin_offset_bytes + idx * 2u;
+        let logical = u.origin_offset_units + idx * 2u;
         let word = src_rdram[logical >> 2u];
         // Native-word-swizzled RDRAM (^2 halfword lane mapping)
         let shift = select(16u, 0u, (logical & 2u) != 0u);
@@ -137,7 +139,7 @@ fn decode_rdp_color_cov(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let idx = gid.y * u.src_width + gid.x;
-    let buf_idx = u.origin_offset_bytes + idx;
+    let buf_idx = u.origin_offset_units + idx;
     let word = src_rdram[buf_idx];
     if (u.flags & FLAG_FORMAT_RGBA32) != 0u {
         let r = (word >> 24u) & 0xffu;

@@ -791,9 +791,6 @@ pub struct RenderKnobs {
     /// seven variables itself at construction, so dropping the environment
     /// rung here would have made seven documented names silently do nothing.
     pub wgpu: fn64_render_wgpu::WgpuKnobs,
-    /// Explicit `[wgpu].dpc-readback-mode` override from `fn64.toml`,
-    /// distinguishing operator-pinned policy from the play-mode default.
-    pub dpc_readback_override: Option<fn64_render_wgpu::DpcReadbackMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1003,7 +1000,6 @@ impl Default for Knobs {
             render: RenderKnobs {
                 backend: RenderBackendKind::default(),
                 wgpu: fn64_render_wgpu::WgpuKnobs::default(),
-                dpc_readback_override: None,
             },
             audio: AudioKnobs {
                 enabled: true,
@@ -1528,11 +1524,7 @@ impl Knobs {
             shard_root,
             boot_context,
             recomp,
-            render: RenderKnobs {
-                backend,
-                wgpu,
-                dpc_readback_override,
-            },
+            render: RenderKnobs { backend, wgpu },
             audio: AudioKnobs {
                 enabled: audio_enabled,
                 priority: audio_priority,
@@ -3061,10 +3053,6 @@ mod tests {
         assert_eq!(
             knobs.render.wgpu.dpc_readback_mode,
             fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident
-        );
-        assert_eq!(
-            knobs.render.dpc_readback_override,
-            Some(fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident)
         );
     }
 

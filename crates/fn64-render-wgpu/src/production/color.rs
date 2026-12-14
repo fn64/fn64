@@ -555,6 +555,11 @@ pub(super) fn stage_color_commands(
         // Reserve only now. No other operation can interleave between preview
         // and reservation because both values are held inside this exclusive
         // execution borrow.
+        materialize_gpu_overlapping_into_registry(collector, key.range())?;
+        let registry = collector
+            .color_targets
+            .as_ref()
+            .expect("color_target_key populates the registry");
         let (candidate, reserved_input) = collector
             .color_execution_batch
             .as_deref_mut()
@@ -568,7 +573,9 @@ pub(super) fn stage_color_commands(
                 if let Some(resident) = registry.residents().iter().find(|resident| {
                     resident.key() == key && Some(resident.generation()) == candidate.predecessor()
                 }) {
-                    Some(resident.device_bytes().device_bytes().to_vec())
+                    resident
+                        .try_device_bytes()
+                        .map(|bytes| bytes.device_bytes().to_vec())
                 } else if candidate.predecessor().is_none() {
                     Some(
                         resolve_transaction_seed_bytes(
@@ -1783,11 +1790,11 @@ fn chained_target_seed(
         .residents()
         .iter()
         .find(|resident| resident.key() == key && resident.generation() == predecessor)
-        .map(|resident| {
-            (
-                resident.device_bytes().device_bytes().to_vec(),
-                resident.coverage().clone(),
-            )
+        .and_then(|resident| {
+            Some((
+                resident.try_device_bytes()?.device_bytes().to_vec(),
+                resident.try_coverage()?.clone(),
+            ))
         })
 }
 
@@ -2021,12 +2028,14 @@ fn seed_depth_cells(
     let pixels = extent.pixels() as usize;
     let mut cells = if let Some(durable) = registry.depth_surface(addr, extent) {
         durable.to_vec()
-    } else if let Some(resident) = registry.residents().iter().find(|r| {
-        r.key().address().get() == addr
+    } else if let Some(resident_bytes) = registry.residents().iter().find_map(|r| {
+        (r.key().address().get() == addr
             && r.key().format() == ColorTargetFormat::Rgba16
-            && r.key().extent() == extent
+            && r.key().extent() == extent)
+            .then(|| r.try_device_bytes())
+            .flatten()
     }) {
-        crate::targets::unpack_fill_depth_bytes(resident.device_bytes().device_bytes())
+        crate::targets::unpack_fill_depth_bytes(resident_bytes.device_bytes())
     } else {
         vec![(0u32, 0u8); pixels]
     };
@@ -2869,14 +2878,18 @@ fn materialize_gpu_overlapping_into_registry(
     let Some(session) = collector.rdp_raster_session.as_deref_mut() else {
         return Ok(());
     };
-    let dirty_colors = session.dirty_color_keys_overlapping(range);
-    let dirty_depths = session.dirty_z_keys_overlapping(range);
-    if dirty_colors.is_empty() && dirty_depths.is_empty() {
-        return Ok(());
-    }
     let Some(registry) = collector.color_targets.as_mut() else {
         return Ok(());
     };
+    let dirty_colors = session.dirty_color_keys_overlapping(range);
+    let dirty_depths = session.dirty_z_keys_overlapping(range);
+    let has_deferred_resident = registry.residents().iter().any(|r| {
+        r.deferred_surface_generation().is_some()
+            && crate::targets::physical_ranges_overlap(r.key().range(), range)
+    });
+    if dirty_colors.is_empty() && dirty_depths.is_empty() && !has_deferred_resident {
+        return Ok(());
+    }
     for color_key in dirty_colors {
         let surface_gen = session.current_color_surface_gen(color_key);
         match session.materialize_lazy(color_key) {
@@ -2889,6 +2902,33 @@ fn materialize_gpu_overlapping_into_registry(
             Err(err) => {
                 session.invalidate(color_key);
                 return Err(WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()));
+            }
+        }
+    }
+    // Also upgrade any deferred resident in `registry` whose GPU surface was
+    // already read back (Clean with cached host bytes) during an earlier step.
+    let deferred_remaining: Vec<(ColorTargetKey, crate::targets::rdp_raster::SurfaceGeneration)> =
+        registry
+            .residents()
+            .iter()
+            .filter_map(|r| {
+                crate::targets::physical_ranges_overlap(r.key().range(), range)
+                    .then(|| r.deferred_surface_generation().map(|sg| (r.key(), sg)))
+                    .flatten()
+            })
+            .collect();
+    for (color_key, expected_sg) in deferred_remaining {
+        if let Some((sg, rb)) = session
+            .materialize_or_cached_committed(color_key)
+            .map_err(|err| WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()))?
+        {
+            if sg == expected_sg {
+                registry.materialize_deferred_resident(
+                    color_key,
+                    expected_sg,
+                    rb.bytes,
+                    rb.coverage,
+                )?;
             }
         }
     }

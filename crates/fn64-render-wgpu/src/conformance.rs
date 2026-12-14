@@ -205,7 +205,8 @@ impl ConformanceSession {
                     .residents()
                     .iter()
                     .find(|resident| resident.key().address().get() == target_address)
-                    .map(|resident| resident.device_bytes().device_bytes().to_vec())
+                    .and_then(|resident| resident.try_device_bytes())
+                    .map(|bytes| bytes.device_bytes().to_vec())
             })
             .ok_or(ConformanceRefusal::NoResident {
                 address: target_address,

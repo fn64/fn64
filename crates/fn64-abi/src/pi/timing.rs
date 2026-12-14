@@ -1248,6 +1248,20 @@ pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext,
         .checked_add(3)
         .expect("PI DMA RDRAM storage extent overflow")
         & !3;
+    if len > 0 && crate::has_gpu_resident_ranges() {
+        if let Ok(end_u32) = u32::try_from(logical_end) {
+            if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(dram_addr.offset(), end_u32) {
+                match direction {
+                    DmaDirection::FromRdram => {
+                        let _ = crate::sync_gpu_resident_rdram_range(range);
+                    }
+                    DmaDirection::ToRdram => {
+                        crate::sync_and_invalidate_gpu_resident_rdram_range(range);
+                    }
+                }
+            }
+        }
+    }
     let ret_queue = (ret_queue != 0).then(|| RdramAddr::from_gpr(ret_queue as u64));
     let result = start_timed_pi_dma(
         rdram,

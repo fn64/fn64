@@ -384,6 +384,22 @@ pub trait RawDpcBackend {
         Ok(GpuRangeSyncOutcome::AlreadyCoherent)
     }
 
+    /// Invalidate any GPU-resident color/depth surfaces overlapping `range`
+    /// after an external guest write (such as PI or RSP DMA into RDRAM) has
+    /// overwritten those physical bytes.
+    ///
+    /// Callers that overwrite only part of a framebuffer must call
+    /// [`Self::sync_gpu_resident_rdram_range`] before writing into `rdram` and
+    /// then invoke this method so subsequent GPU draws and VI scanouts re-seed
+    /// from the newly written RDRAM.
+    fn invalidate_gpu_resident_rdram_range(
+        &mut self,
+        range: fn64_render_ir::PhysicalRange,
+    ) -> usize {
+        let _ = range;
+        0
+    }
+
     /// Jointly publish `publication`'s fabric commit, this backend's own
     /// already-prepared physical state, and the `Published` terminal
     /// outcome. The default panics -- see the module-level comment above for

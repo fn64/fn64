@@ -789,9 +789,11 @@ impl<'registry> ResidentPublication<'registry> {
             .apply(Arc::make_mut(&mut self.registry.hidden_coverage));
         let index = self.registry.install_resident_index(next);
         if !self.registry.depth_buffers.surfaces.is_empty() {
-            let bytes = self.registry.residents[index].device_bytes().device_bytes();
-            Arc::make_mut(&mut self.registry.depth_buffers)
-                .sync_on_color_write_rect(key, bytes, rect);
+            if let Some(device_bytes) = self.registry.residents[index].try_device_bytes() {
+                let bytes = device_bytes.device_bytes();
+                Arc::make_mut(&mut self.registry.depth_buffers)
+                    .sync_on_color_write_rect(key, bytes, rect);
+            }
         }
         &self.registry.residents[index]
     }
@@ -1206,6 +1208,15 @@ impl ResidentColorTarget {
         }
     }
 
+    /// Returns host-materialized coverage state when available, or `None` if
+    /// this resident is still GPU-resident (`DeferredGpuResident`).
+    pub(crate) const fn try_coverage(&self) -> Option<&ColorCoverageState> {
+        match &self.storage {
+            ResidentColorStorage::HostMaterialized { coverage, .. } => Some(coverage),
+            ResidentColorStorage::GpuResidentDeferred { .. } => None,
+        }
+    }
+
     /// Returns the authoritative GPU surface generation when this resident is
     /// still GPU-resident (`DeferredGpuResident`), or `None` if host-materialized.
     pub(crate) const fn deferred_surface_generation(
@@ -1219,6 +1230,7 @@ impl ResidentColorTarget {
         }
     }
 
+    #[cfg(test)]
     pub const fn device_bytes(&self) -> &DeviceColorBytes {
         match &self.storage {
             ResidentColorStorage::HostMaterialized { device_bytes, .. } => device_bytes,
@@ -1229,6 +1241,7 @@ impl ResidentColorTarget {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn coverage(&self) -> &ColorCoverageState {
         match &self.storage {
             ResidentColorStorage::HostMaterialized { coverage, .. } => coverage,
@@ -2103,8 +2116,10 @@ impl ColorTargetRegistry {
         };
         let index = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
-            let bytes = self.residents[index].device_bytes().device_bytes();
-            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(key, bytes, rect);
+            if let Some(device_bytes) = self.residents[index].try_device_bytes() {
+                let bytes = device_bytes.device_bytes();
+                Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(key, bytes, rect);
+            }
         }
         Ok(&self.residents[index])
     }
@@ -2192,10 +2207,12 @@ impl ColorTargetRegistry {
         );
         let index = self.install_resident_index(prepared.next);
         if !self.depth_buffers.surfaces.is_empty() {
-            let bytes = self.residents[index].device_bytes().device_bytes();
-            let depth_buffers = Arc::make_mut(&mut self.depth_buffers);
-            for rect in prepared.written_rects {
-                depth_buffers.sync_on_color_write_rect(key, bytes, rect);
+            if let Some(device_bytes) = self.residents[index].try_device_bytes() {
+                let bytes = device_bytes.device_bytes();
+                let depth_buffers = Arc::make_mut(&mut self.depth_buffers);
+                for rect in prepared.written_rects {
+                    depth_buffers.sync_on_color_write_rect(key, bytes, rect);
+                }
             }
         }
         &self.residents[index]
@@ -2317,35 +2334,40 @@ impl ColorTargetRegistry {
     }
 
     /// Transitions an existing `GpuResidentDeferred` resident for `key` to
+    /// Upgrades a [`ResidentColorStorage::GpuResidentDeferred`] resident to
     /// `HostMaterialized` in place after a lazy fence-guarded readback from
     /// `GpuRdpRasterSession`, preserving its exact `TargetGeneration` and
     /// updating `RdramHiddenCoverage` and `RdramDepthBuffers`.
     ///
-    /// Returns `Ok(true)` if the resident was upgraded, or `Ok(false)` if `key`
-    /// is not currently a deferred GPU-resident entry matching `expected_surface_gen`.
+    /// Fails loudly with [`TargetError::DeferredSurfaceGenerationMismatch`] if
+    /// the resident is deferred with a different surface generation.
     pub(crate) fn materialize_deferred_resident(
         &mut self,
         key: ColorTargetKey,
         expected_surface_gen: crate::targets::rdp_raster::SurfaceGeneration,
         bytes: Vec<u8>,
         coverage: ColorCoverageState,
-    ) -> Result<bool, TargetError> {
+    ) -> Result<DeferredMaterializeOutcome, TargetError> {
         let Some(index) = self
             .residents
             .iter()
             .position(|resident| resident.key == key)
         else {
-            return Ok(false);
+            return Ok(DeferredMaterializeOutcome::NotResident);
         };
         let ResidentColorStorage::GpuResidentDeferred {
             surface_generation,
             claimed_rectangle,
         } = self.residents[index].storage
         else {
-            return Ok(false);
+            return Ok(DeferredMaterializeOutcome::AlreadyHostMaterialized);
         };
         if surface_generation != expected_surface_gen {
-            return Ok(false);
+            return Err(TargetError::DeferredSurfaceGenerationMismatch {
+                key,
+                expected: expected_surface_gen.as_u64(),
+                actual: surface_generation.as_u64(),
+            });
         }
         let generation = self.residents[index].generation;
         let device_bytes = DeviceColorBytes::new_for_fill(key, generation, key.format(), bytes)?;
@@ -2363,8 +2385,25 @@ impl ColorTargetRegistry {
             device_bytes,
             coverage,
         };
-        Ok(true)
+        Ok(DeferredMaterializeOutcome::Materialized)
     }
+
+    /// Evicts any resident color target whose physical RDRAM range overlaps
+    /// `range` (e.g., after an external DMA write overwrote RDRAM bytes).
+    pub(crate) fn invalidate_overlapping_range(&mut self, range: PhysicalRange) -> usize {
+        let before = self.residents.len();
+        self.residents
+            .retain(|resident| !ranges_overlap(resident.key.range(), range));
+        before - self.residents.len()
+    }
+}
+
+/// Strongly-typed outcome of [`ColorTargetRegistry::materialize_deferred_resident`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredMaterializeOutcome {
+    Materialized,
+    AlreadyHostMaterialized,
+    NotResident,
 }
 
 fn fresh_generation_above(
@@ -2440,6 +2479,14 @@ pub enum TargetError {
     },
     #[error("color-target registry capacity is zero")]
     ZeroRegistryCapacity,
+    #[error(
+        "deferred GPU surface generation mismatch for {key:?}: expected {expected}, resident has {actual}"
+    )]
+    DeferredSurfaceGenerationMismatch {
+        key: ColorTargetKey,
+        expected: u64,
+        actual: u64,
+    },
     #[error("color-target registry is full at {capacity} residents; candidate={candidate:?}")]
     RegistryFull {
         capacity: usize,
