@@ -135,7 +135,10 @@ covering `high_s - s + 1` texels starting at `t * image_width + s`, using the
 latched image size. An inverted span fails the load. `G_LOADTLUT` hashes
 1–256 consecutive 16-bit entries from the image base regardless of the
 command's origin fields. These source ranges follow the reference renderer
-in `crates/fn64-render-reference/src/gbi/{tmem,stream}.rs`.
+in `crates/fn64-render-reference/src/gbi/{tmem,stream}.rs`, with one known
+gap. The renderers treat some inverted or over-2048 spans as hardware no-ops
+and others as 12-bit wrapped loads (`gbi/tmem.rs` `load_tile_extent`).
+Inspect hashing still fails every inverted span (#340).
 
 Watch diff selections accept each registered label once, up to the session's
 watch limit (64 by default). Watch diffs and profile samples can cover up to

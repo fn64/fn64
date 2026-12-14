@@ -5173,3 +5173,457 @@ fn cross_backend_differential_color_on_coverage_without_image_read() {
         "the partial left-edge column blends"
     );
 }
+
+/// #273 end to end: an inverted or over-limit LoadTile/LoadBlock between a
+/// real load and the draw that samples it is a hardware no-op on both
+/// lanes. Each case must render exactly the baseline frame, so neither
+/// TMEM nor the clamped tile's size changed, and the draw still ran.
+/// Before the span rule, the wgpu planner refused these streams and the
+/// reference backend panicked.
+#[test]
+fn cross_backend_differential_inverted_tmem_loads_are_hardware_no_ops() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 32;
+    const H: u32 = 16;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS;
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+    const TEX_ADDR: u32 = 0x0200;
+
+    fn set_color_image_words(addr: u32, width: u32) -> [u32; 2] {
+        [
+            (0x3fu32 << 24) | (0 << 21) | (2 << 19) | (width - 1),
+            addr,
+        ]
+    }
+    fn set_fill_color_words(color: u32) -> [u32; 2] {
+        [0x37u32 << 24, color]
+    }
+    fn fill_rect_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x36u32 << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+        ]
+    }
+    fn set_scissor_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x2du32 << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+        ]
+    }
+    fn pack_combine(rgb0: [u32; 4], alpha0: [u32; 4], rgb1: [u32; 4], alpha1: [u32; 4]) -> [u32; 2] {
+        let w0 = (0x3cu32 << 24)
+            | ((rgb0[0] & 0x0f) << 20)
+            | ((rgb0[2] & 0x1f) << 15)
+            | ((alpha0[0] & 0x07) << 12)
+            | ((alpha0[2] & 0x07) << 9)
+            | ((rgb1[0] & 0x0f) << 5)
+            | (rgb1[2] & 0x1f);
+        let w1 = ((rgb0[1] & 0x0f) << 28)
+            | ((rgb1[1] & 0x0f) << 24)
+            | ((alpha1[0] & 0x07) << 21)
+            | ((alpha1[2] & 0x07) << 18)
+            | ((rgb0[3] & 0x07) << 15)
+            | ((alpha0[1] & 0x07) << 12)
+            | ((alpha0[3] & 0x07) << 9)
+            | ((rgb1[3] & 0x07) << 6)
+            | ((alpha1[1] & 0x07) << 3)
+            | (alpha1[3] & 0x07);
+        [w0, w1]
+    }
+    fn set_other_modes_mode(cycle: u32, filter: u32, low: u32) -> [u32; 2] {
+        let high = (cycle << 20) | (filter << 12) | (6 << 9) | (3 << 6) | (3 << 4);
+        [(0x2fu32 << 24) | high, low]
+    }
+    fn set_texture_image_words(fmt: u32, siz: u32, width: u32, addr: u32) -> [u32; 2] {
+        [
+            (0x3du32 << 24) | ((fmt & 7) << 21) | ((siz & 3) << 19) | ((width - 1) & 0xfff),
+            addr,
+        ]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_tile_words(
+        fmt: u32,
+        siz: u32,
+        line: u32,
+        tmem: u32,
+        tile: u32,
+        cm_t: u32,
+        mask_t: u32,
+        shift_t: u32,
+        cm_s: u32,
+        mask_s: u32,
+        shift_s: u32,
+    ) -> [u32; 2] {
+        [
+            (0x35u32 << 24)
+                | ((fmt & 7) << 21)
+                | ((siz & 3) << 19)
+                | ((line & 0x1ff) << 9)
+                | (tmem & 0x1ff),
+            ((tile & 7) << 24)
+                | ((cm_t & 3) << 18)
+                | ((mask_t & 0xf) << 14)
+                | ((shift_t & 0xf) << 10)
+                | ((cm_s & 3) << 8)
+                | ((mask_s & 0xf) << 4)
+                | (shift_s & 0xf),
+        ]
+    }
+    fn set_tile_size_words(tile: u32, uls: u16, ult: u16, lrs: u16, lrt: u16) -> [u32; 2] {
+        [
+            (0x32u32 << 24) | (u32::from(uls & 0xfff) << 12) | u32::from(ult & 0xfff),
+            ((tile & 7) << 24) | (u32::from(lrs & 0xfff) << 12) | u32::from(lrt & 0xfff),
+        ]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn texrect_cmd(
+        flip: bool,
+        tile: u32,
+        ulx: u16,
+        uly: u16,
+        lrx: u16,
+        lry: u16,
+        uls: i16,
+        ult: i16,
+        dsdx: i16,
+        dtdy: i16,
+    ) -> [u32; 4] {
+        let opcode = if flip { 0x25u32 } else { 0x24u32 };
+        [
+            (opcode << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            ((tile & 7) << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(uls as u16) << 16) | u32::from(ult as u16),
+            (u32::from(dsdx as u16) << 16) | u32::from(dtdy as u16),
+        ]
+    }
+    fn load_tile_words(tile: u32, uls: u32, ult: u32, lrs: u32, lrt: u32) -> [u32; 2] {
+        [(0x34u32 << 24) | uls << 12 | ult, tile << 24 | lrs << 12 | lrt]
+    }
+    fn load_block_words(tile: u32, uls: u32, ult: u32, lrs: u32, dxt: u32) -> [u32; 2] {
+        [(0x33u32 << 24) | uls << 12 | ult, tile << 24 | lrs << 12 | dxt]
+    }
+
+    let texels: [u16; 16] = [
+        0xF801, 0x07C1, 0x003F, 0xFFC1,
+        0xF83F, 0x07FF, 0x8421, 0xFFFF,
+        0x7801, 0x03E1, 0x001F, 0x7BE1,
+        0x781F, 0x03FF, 0x4211, 0xC631,
+    ];
+    let mut tex_bytes = Vec::with_capacity(32);
+    for px in texels {
+        tex_bytes.extend_from_slice(&px.to_be_bytes());
+    }
+
+    let run_both = |name: &str, words: &[u32], blobs: &[(u32, &[u8])]| -> Vec<u8> {
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for &(addr, data) in blobs {
+            for (i, &b) in data.iter().enumerate() {
+                ref_rdram[(addr as usize + i) ^ 3] = b;
+            }
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF_ADDR, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+        let expected: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+        let ref_tmem: Vec<Option<u8>> = (0..4096u16).map(|a| ref_backend.tmem_byte(a)).collect();
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for &(addr, data) in blobs {
+            wgpu_rdram[addr as usize..addr as usize + data.len()].copy_from_slice(data);
+        }
+        let planned = wgpu_backend
+            .plan_raw_dpc(session.plan_request(capture(words.to_vec())))
+            .unwrap_or_else(|e| panic!("[{name}] wgpu plan failed: {e}"));
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu execute failed: {e}"));
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("[{name}] expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let copyback = wgpu_backend.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(copyback.iter()) {
+            let s = range.start().get() as usize;
+            let l = range.len() as usize;
+            wgpu_rdram[s..s + l].copy_from_slice(bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        let _ = wgpu_backend.publish_raw_dpc(capsule);
+
+        let wgpu_resident = wgpu_backend
+            .color_targets()
+            .unwrap()
+            .residents()
+            .iter()
+            .find(|r| r.key().address().get() == CBUF_ADDR)
+            .unwrap()
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(
+            wgpu_resident,
+            &expected[..],
+            "[{name}] WgpuBackend resident diverged from ReferenceBackend"
+        );
+        assert_eq!(
+            &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES],
+            &expected[..],
+            "[{name}] WgpuBackend guest RDRAM copyback diverged from ReferenceBackend"
+        );
+        // Every TMEM byte, defined or not: wrapped loads' padded tails and
+        // 4 KiB / split-bank wraps must land identically in both lanes.
+        for (address, reference) in ref_tmem.iter().enumerate() {
+            assert_eq!(
+                wgpu_backend.physical_tmem().valid_byte(address as u16),
+                *reference,
+                "[{name}] TMEM byte {address:#05x} diverged from ReferenceBackend"
+            );
+        }
+        expected
+    };
+
+    let passthrough_1cycle = pack_combine([15, 15, 16, 1], [7, 7, 7, 1], [15, 15, 16, 1], [7, 7, 7, 1]);
+    // Clear, load a 4x4 RGBA16 texture into tile 0 (clamped on both axes,
+    // so the latched tile size bounds every sample), inject `between`,
+    // then draw 24x12 pixels stepping half a texel per pixel so the clamp
+    // edge is sampled.
+    let stream = |between: &[[u32; 2]]| -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x0001_0001));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        words.extend(set_texture_image_words(0, 2, 4, TEX_ADDR));
+        words.extend(set_tile_words(0, 2, 1, 0, 0, 2, 0, 0, 2, 0, 0));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend(load_tile_words(0, 0, 0, 3 * 4, 3 * 4));
+        for command in between {
+            words.extend([0x26u32 << 24, 0]);
+            words.extend(command);
+        }
+        words.extend(passthrough_1cycle);
+        words.extend(set_other_modes_mode(0, 0, 0x0f0a_4000));
+        words.extend(texrect_cmd(false, 0, 0, 0, 24 * 4, 12 * 4, 0, 0, 1 << 9, 1 << 9));
+        words
+    };
+
+    let blobs: &[(u32, &[u8])] = &[(TEX_ADDR, &tex_bytes)];
+    let baseline = run_both("baseline", &stream(&[]), blobs);
+    assert!(
+        baseline.chunks_exact(2).any(|px| px != [0x00, 0x01]),
+        "the baseline texrect must draw over the clear colour"
+    );
+    for (label, between) in [
+        ("load-tile-inverted-t", vec![load_tile_words(0, 0, 3 * 4, 3 * 4, 2 * 4)]),
+        ("load-tile-zero-width", vec![load_tile_words(0, 4 * 4, 0, 3 * 4, 0)]),
+        ("load-block-zero-count", vec![load_block_words(0, 5, 0, 4, 0)]),
+        ("load-block-inverted-over-2048", vec![load_block_words(0, 5, 0, 0, 0)]),
+        ("load-block-2049-texels", vec![load_block_words(0, 0, 0, 2048, 0)]),
+        (
+            "all-five-in-a-row",
+            vec![
+                load_tile_words(0, 0, 3 * 4, 3 * 4, 2 * 4),
+                load_tile_words(0, 4 * 4, 0, 3 * 4, 0),
+                load_block_words(0, 5, 0, 4, 0),
+                load_block_words(0, 5, 0, 0, 0),
+                load_block_words(0, 0, 0, 2048, 0),
+            ],
+        ),
+    ] {
+        let out = run_both(label, &stream(&between), blobs);
+        assert_eq!(
+            out, baseline,
+            "[{label}] a no-op load must leave TMEM and the tile size as the real load left them"
+        );
+    }
+
+    // The wrapped real case: integer S 1023 down to 0 loads
+    // ((0 - 1023) + 1) & 0xfff == 3074 IA8 texels from texel 1023 onward.
+    // An RGBA16 render tile (the GPU sampler's one direct format)
+    // reinterprets TMEM bytes 0..8, which must hold exactly what an
+    // ordinary 8-texel LoadBlock of texels 1023..=1030 puts there
+    // (LoadTile's 10.2 S field cannot name texel 1030).
+    const WIDE_ADDR: u32 = 0x2800;
+    // 6 KiB: the wrapped blocks below read texels 5117 onward. The high
+    // nibble mixes in the address's upper bits, so a source offset that
+    // lost a 256-byte multiple (a truncated TL) reads different bytes.
+    let wide: Vec<u8> = (0..0x1800u32)
+        .map(|index| ((index.wrapping_mul(37) ^ 0x5a ^ (index >> 8).wrapping_mul(0x4d)) as u8) | 0x0f)
+        .collect();
+    let wide_stream_with = |format: u32, image_width: u32, load_tmem: u32, load: [u32; 2]| {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x0001_0001));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        words.extend(set_texture_image_words(format, 1, image_width, WIDE_ADDR));
+        words.extend(set_tile_words(format, 1, 1, load_tmem, 1, 2, 0, 0, 2, 0, 0));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend(load);
+        words.extend(set_tile_words(0, 2, 1, 0, 2, 2, 0, 0, 2, 0, 0));
+        words.extend(set_tile_size_words(2, 0, 0, 3 * 4, 0));
+        words.extend(passthrough_1cycle);
+        words.extend(set_other_modes_mode(0, 0, 0x0f0a_4000));
+        words.extend(texrect_cmd(false, 2, 0, 0, 8 * 4, 4 * 4, 0, 0, 1 << 10, 1 << 10));
+        words
+    };
+    let wide_stream_from =
+        |image_width: u32, load: [u32; 2]| wide_stream_with(3, image_width, 0, load);
+    let wide_stream = |load: [u32; 2]| wide_stream_from(1024, load);
+    let wide_blobs: &[(u32, &[u8])] = &[(WIDE_ADDR, &wide)];
+    let ordinary = run_both(
+        "load-block-ordinary-8-texels",
+        &wide_stream(load_block_words(1, 1023, 0, 1030, 0)),
+        wide_blobs,
+    );
+    assert!(
+        ordinary.chunks_exact(2).any(|px| px != [0x00, 0x01]),
+        "the ordinary-load texrect must draw over the clear colour"
+    );
+    let wrapped = run_both(
+        "load-tile-inverted-s-wraps-to-3074-texels",
+        &wide_stream(load_tile_words(1, 1023 << 2, 0, 0, 0)),
+        wide_blobs,
+    );
+    assert_eq!(
+        wrapped, ordinary,
+        "an inverted-S LoadTile is a real load of its wrapped width from low S onward"
+    );
+
+    // A wrapped LoadBlock, sl 4093 down to sh 0: ((0 - 4093) + 1) & 0xfff
+    // == 4 IA8 texels, one DMA word. Its first word is transfer row 0
+    // whatever TL is, so TL's parity must not exchange it: TL 1 on a
+    // 1024-wide image, and TL 1024 (a 12-bit row, paraLLEl-RDP
+    // `rdp_device.cpp` 644) on a 1-wide image, both start at texel 5117 and
+    // must match an even-TL block of the same texels.
+    let even_tl = run_both(
+        "load-block-even-tl-texels-5117-onward",
+        &wide_stream(load_block_words(1, 1021, 4, 1024, 0)),
+        wide_blobs,
+    );
+    assert!(
+        even_tl.chunks_exact(2).any(|px| px != [0x00, 0x01]),
+        "the even-TL texrect must draw over the clear colour"
+    );
+    for (label, image_width, low_t) in [
+        ("load-block-wrapped-odd-tl", 1024, 1),
+        ("load-block-wrapped-twelve-bit-tl", 1, 1024),
+    ] {
+        let out = run_both(
+            label,
+            &wide_stream_from(image_width, load_block_words(1, 4093, low_t, 0, 0)),
+            wide_blobs,
+        );
+        assert_eq!(out, even_tl, "[{label}] TL parity must not exchange the block's first word");
+    }
+    // TL 1024 on the 1-wide image reads texel 5117 onward. A TL truncated to
+    // ten bits (0) would read texel 4093 onward, whose bytes differ here,
+    // so it must not reproduce the even-TL frame.
+    assert_ne!(wide[4093..4101], wide[5117..5125]);
+    let truncated = run_both(
+        "load-block-wrapped-tl-0-texels-4093-onward",
+        &wide_stream_from(1, load_block_words(1, 4093, 0, 0, 0)),
+        wide_blobs,
+    );
+    assert_ne!(truncated, even_tl, "TL 1024 must not read as TL 0");
+
+    // An I8 block from TMEM word 511, sl 4081 down to sh 0: 16 texels, two
+    // words, landing on words 511 and 0. Words 1..=510 stay undefined in
+    // both lanes (the all-byte TMEM comparison), and the render tile reads
+    // word 0.
+    run_both(
+        "load-block-wraps-from-word-511-to-word-0",
+        &wide_stream_with(4, 1024, 511, load_block_words(1, 4081, 0, 0, 0)),
+        wide_blobs,
+    );
+
+    // An RGBA32 LoadTile through a 32-bit tile at TMEM word 255, line 1:
+    // row 0 fills the last low-half slots and row 1 starts at byte 2048, so
+    // it wraps to the start of its bank. Compared as TMEM bytes alone (the
+    // GPU sampler reads only RGBA16).
+    let mut split = Vec::new();
+    split.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+    split.extend([0x2f30_0000, 0]);
+    split.extend(set_color_image_words(CBUF_ADDR, W));
+    split.extend(set_fill_color_words(0x0001_0001));
+    split.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+    split.extend(set_texture_image_words(0, 3, 4, WIDE_ADDR));
+    split.extend(set_tile_words(0, 3, 1, 255, 1, 2, 0, 0, 2, 0, 0));
+    split.extend([0x26u32 << 24, 0]);
+    split.extend(load_tile_words(1, 0, 0, 3 * 4, 4));
+    run_both("rgba32-load-tile-row-wraps-its-bank", &split, wide_blobs);
+
+    // An RGBA32 LoadBlock of 1,026 texels (sl 0, sh 1025): only the first
+    // 1,024 land (paraLLEl-RDP `update_tmem_32`), so texels 1024 and 1025,
+    // whose bytes differ from texels 0 and 1, must not overwrite them.
+    assert_ne!(wide[0..8], wide[4096..4104]);
+    let mut block32 = split[..10].to_vec();
+    block32.extend(set_texture_image_words(0, 3, 1026, WIDE_ADDR));
+    block32.extend(set_tile_words(0, 3, 0, 0, 1, 2, 0, 0, 2, 0, 0));
+    block32.extend([0x26u32 << 24, 0]);
+    block32.extend(load_block_words(1, 0, 0, 1025, 0));
+    run_both("rgba32-load-block-of-1026-texels-lands-1024", &block32, wide_blobs);
+
+    // Strided blocks (line 1, DXT 0x800), compared as TMEM bytes alone.
+    // Words a block steps over stay undefined in both lanes, and words whose
+    // destination relative to the tile base passes the end of TMEM do not
+    // land (`landed_block_words`).
+    let strided = |format: u32, size: u32, tmem: u32, texels: u32| {
+        let mut words = split[..10].to_vec();
+        words.extend(set_texture_image_words(format, size, texels, WIDE_ADDR));
+        words.extend(set_tile_words(format, size, 1, tmem, 1, 2, 0, 0, 2, 0, 0));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend(load_block_words(1, 0, 0, texels - 1, 0x800));
+        words
+    };
+    run_both("load-block-strided-steps-over-words-1-3-5", &strided(4, 1, 0, 32), wide_blobs);
+    run_both("load-block-strided-from-511-steps-over-word-0", &strided(4, 1, 511, 16), wide_blobs);
+    run_both("rgba32-load-block-strided-lands-171-words", &strided(0, 3, 0, 1026), wide_blobs);
+    run_both("rgba16-load-block-strided-lands-256-words", &strided(0, 2, 0, 1200), wide_blobs);
+}

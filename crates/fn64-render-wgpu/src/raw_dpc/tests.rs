@@ -9,6 +9,8 @@ use fn64_render_ir::{
 use super::*;
 use crate::TmemLoadKind;
 
+mod load_span;
+
 const LAYOUT_BYTES: u32 = 0x4000;
 const COMMAND_START: u32 = 0x1000;
 const UNSUPPORTED_OPCODE: u8 = 0x31;
@@ -2192,7 +2194,7 @@ fn unarmed_and_consecutive_load_block_then_load_tlut_advance_epochs_strictly() {
 }
 
 #[test]
-fn load_block_enforces_tl_and_inclusive_count_boundaries() {
+fn load_block_reads_twelve_bit_tl_and_inclusive_count_boundaries() {
     let block_words = |width: u32, low_t: u32, high_s: u32| {
         let mut words = Vec::new();
         words.extend(set_texture_image(0, 0, 1, width, 0x200));
@@ -2211,14 +2213,23 @@ fn load_block_enforces_tl_and_inclusive_count_boundaries() {
         &RdpState::default(),
     )
     .unwrap();
-    assert!(matches!(
-        decode_raw_dpc(
-            submit(packet(7, block_words(1, 1024, 0), &[])),
+    // TL is a 12-bit integer row (paraLLEl-RDP `rdp_device.cpp` 644), so
+    // 1024 and 4095 are real loads, one padded word each.
+    for (low_t, start) in [(1024, 0x600), (4095, 0x11ff)] {
+        let decoded = decode_raw_dpc(
+            submit(packet_with_tmem_sources(
+                7,
+                block_words(1, low_t, 0),
+                &[(start, start + 8)],
+            )),
             &RdpState::default(),
-        ),
-        Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason.contains("ten-bit")
-    ));
+        )
+        .unwrap_or_else(|error| panic!("TL {low_t} must decode: {error:?}"));
+        assert!(matches!(
+            decoded.commands()[3].kind(),
+            RawDpcCommandKind::LoadBlock(_)
+        ));
+    }
 
     decode_raw_dpc(
         submit(packet_with_tmem_sources(
@@ -2229,13 +2240,15 @@ fn load_block_enforces_tl_and_inclusive_count_boundaries() {
         &RdpState::default(),
     )
     .unwrap();
+    // 2049 texels is a hardware no-op, not an error; see `load_span`.
+    let over = decode_raw_dpc(
+        submit(packet(7, block_words(4096, 0, 2048), &[])),
+        &RdpState::default(),
+    )
+    .unwrap();
     assert!(matches!(
-        decode_raw_dpc(
-            submit(packet(7, block_words(4096, 0, 2048), &[])),
-            &RdpState::default(),
-        ),
-        Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason.contains("exceeds 2048")
+        over.commands()[3].kind(),
+        RawDpcCommandKind::TmemLoadNoOp(_)
     ));
 }
 
@@ -2398,16 +2411,15 @@ fn canonical_union_cannot_alias_distinct_transfer_order_or_detached_decode() {
     );
     assert_ne!(forward_load.transfer_plan(), reverse_load.transfer_plan());
 
-    let mut repeated_words = Vec::new();
-    repeated_words.extend(set_texture_image(0, 0, 2, 16, 0x200));
-    repeated_words.extend(set_tile(0, 7, 511, 0));
-    repeated_words.extend(load_sync(0));
-    repeated_words.extend([word(0, LOAD_BLOCK, 0), 7 << 24 | 8 << 12 | 0x0800]);
+    // Repeated destinations without a wrap: a 32-bit image through a 16-bit
+    // tile lands source words 0 and 1 both on TMEM word 0 (mirrored layout).
+    // A block whose words wrap past TMEM's end onto earlier words drops them
+    // instead (`landed_block_words`).
     let repeated = decode_raw_dpc(
         submit(packet_with_tmem_sources(
             7,
-            repeated_words,
-            &[(0x200, 0x212)],
+            rgba32_block_words(8, 2, 0, 0, 3, 0),
+            &[(0x200, 0x210)],
         )),
         &RdpState::default(),
     )
@@ -2425,9 +2437,9 @@ fn canonical_union_cannot_alias_distinct_transfer_order_or_detached_decode() {
             .iter()
             .map(|word| word.destination_word())
             .collect::<Vec<_>>(),
-        vec![0, 0, 0]
+        vec![0, 0]
     );
-    assert_eq!(repeated_load.transfer_plan().unwrap().written_bytes(), 24);
+    assert_eq!(repeated_load.transfer_plan().unwrap().written_bytes(), 16);
     assert_eq!(
         repeated_load
             .transfer_plan()
@@ -2646,6 +2658,21 @@ fn rgba32_block_through_a_sixteen_bit_tile_refuses_once_dxt_advances_t() {
         refused_reason(rgba32_block_words(4, 2, 0, 0, 3, 0x800), (0x200, 0x210))
             .contains("DXT advances T")
     );
+}
+
+/// The T-advance refusal reads the words the DMA moves, not the words that
+/// land: at line 511, DXT `0x400` puts word 2 on T 1 at relative destination
+/// 512, so `landed_block_words` drops it and the landed prefix stays on T 0.
+/// paraLLEl-RDP `rdp_renderer.cpp` `load_tile_iteration` (3301-3308,
+/// 3372-3379) refuses on the command's span, before any TMEM gather.
+#[test]
+fn rgba32_block_through_a_sixteen_bit_tile_refuses_when_only_a_dropped_word_advances_t() {
+    let mut words = Vec::new();
+    words.extend(set_texture_image(0, 0, 3, 6, 0x200));
+    words.extend([word(0, SET_TILE, 2 << 19 | 511 << 9), 7 << 24]);
+    words.extend(load_sync(0));
+    words.extend([word(0, LOAD_BLOCK, 0), 7 << 24 | 5 << 12 | 0x400]);
+    assert!(refused_reason(words, (0x200, 0x218)).contains("DXT advances T"));
 }
 
 /// Image/tile pairs this lane does not model refuse at decode, by name,
@@ -2896,9 +2923,9 @@ fn four_bit_yuv_and_tlut_destination_claims_stay_loudly_out_of_scope() {
     let plan = load
         .transfer_plan()
         .expect("M4.3.1 closes LoadTLUT's transfer plan");
-    assert_eq!(plan.transfer_words(), 16);
-    assert_eq!(plan.destination_word(0).unwrap(), 256);
-    assert_eq!(plan.destination_word(15).unwrap(), 271);
+    assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(16));
+    assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
+    assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(15)).unwrap(), 271);
     let transfer = decoded.resource_plan().bind_tmem_transfer(load).unwrap();
     assert_eq!(
         transfer

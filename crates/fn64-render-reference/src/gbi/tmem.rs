@@ -165,6 +165,107 @@ pub(super) fn assert_texture_source_range(
     );
 }
 
+/// One raw 12-bit `G_LOADTILE` S/T field, in quarter texels (10.2).
+#[derive(Clone, Copy, Debug)]
+struct QuarterTexel(u16);
+
+impl QuarterTexel {
+    fn from_field(word: u32, shift: u32) -> Self {
+        Self(((word >> shift) & 0x0fff) as u16)
+    }
+
+    fn texel(self) -> TexelIndex {
+        TexelIndex(usize::from(self.0 >> 2))
+    }
+}
+
+/// A whole-texel coordinate: a `G_LOADTILE` field's integer part, or one
+/// of `G_LOADBLOCK`'s raw 12-bit integer S/TL fields.
+#[derive(Clone, Copy, Debug)]
+struct TexelIndex(usize);
+
+impl TexelIndex {
+    fn from_block_field(word: u32, shift: u32) -> Self {
+        Self(((word >> shift) & 0x0fff) as usize)
+    }
+}
+
+/// What one `G_LOADTILE` moves: `width` texels a row for `rows` rows.
+#[derive(Clone, Copy, Debug)]
+struct LoadTileExtent {
+    width: usize,
+    rows: usize,
+}
+
+/// `G_LOADTILE`'s transferred extent, or `None` when the command moves
+/// nothing and leaves the tile's size unchanged.
+///
+/// paraLLEl-RDP (MIT) `rdp_renderer.cpp` `Renderer::load_tile`, pinned
+/// 388d70f, lines 3113-3122: integer high T below integer low T is a
+/// no-op, and the width is the 12-bit wrapped
+/// `((sh >> 2) - (sl >> 2) + 1) & 0xfff`, a no-op when zero. Any other
+/// inverted S wraps to a real 3074..=4095-texel row read from `sl`
+/// onward; TMEM writes wrap in the 4 KiB physical domain
+/// (`Tmem::physical_byte`). paraLLEl-RDP's own drop of loads wider than
+/// 2 KiB per line ("Pure insanity", lines 3192-3197) is an implementation
+/// limit, not a hardware rule, and is not mirrored. Mirrored by
+/// `fn64-render-wgpu`'s `TileSize::load_tile_extent`.
+fn load_tile_extent(
+    low_s: QuarterTexel,
+    low_t: QuarterTexel,
+    high_s: QuarterTexel,
+    high_t: QuarterTexel,
+) -> Option<LoadTileExtent> {
+    let (low_s, low_t, high_s, high_t) = (low_s.texel(), low_t.texel(), high_s.texel(), high_t.texel());
+    if high_t.0 < low_t.0 {
+        return None;
+    }
+    let width = (high_s.0.wrapping_sub(low_s.0).wrapping_add(1)) & 0x0fff;
+    (width != 0).then_some(LoadTileExtent {
+        width,
+        rows: high_t.0 - low_t.0 + 1,
+    })
+}
+
+/// `G_LOADBLOCK`'s inclusive texel count, or `None` when the command moves
+/// nothing and leaves the tile's size unchanged.
+///
+/// paraLLEl-RDP `Renderer::load_tile`, pinned 388d70f, lines 3123-3128:
+/// `(sh - sl + 1) & 0xfff` on the raw 12-bit S fields, a no-op when zero or
+/// above 2048. An inverted span is a no-op unless `sl - sh >= 2049`, where
+/// it wraps to a real count read from `sl` onward. Mirrored by
+/// `fn64-render-wgpu`'s `LoadBlockTexelCount::from_wire`.
+fn load_block_texel_count(low_s: TexelIndex, high_s: TexelIndex) -> Option<usize> {
+    let count = (high_s.0.wrapping_sub(low_s.0).wrapping_add(1)) & 0x0fff;
+    (count != 0 && count <= 2048).then_some(count)
+}
+
+/// A LoadBlock's 512 destination units: 64-bit TMEM words, or four-byte
+/// slots per split-bank half for a 32-bit image.
+const TMEM_BLOCK_DESTINATION_UNITS: usize = 512;
+
+/// Texels one 64-bit DMA word carries for a source image size.
+///
+/// The load DMA moves whole words, so a row (LoadTile) or block (LoadBlock)
+/// whose logical texels stop mid-word still copies that word's remaining
+/// bytes from the RDRAM after it into TMEM: paraLLEl-RDP
+/// `rdp_renderer.cpp` `load_tile_iteration`, pinned 388d70f, lines
+/// 3417-3425 (`vram_effective_width` rounded to 8, 4 or 2 texels for 8-,
+/// 16- and 32-bit images) and 3445-3448 (16 texels for 4-bit tiles).
+const fn texels_per_dma_word(size: u8) -> usize {
+    16 >> size
+}
+
+/// The odd-row TMEM exchange selector for one transferred row: the row's
+/// parity counted from the load's first row, with no source-T term.
+/// paraLLEl-RDP `shaders/tmem_update.comp`, pinned 388d70f, lines 375-380
+/// and 446: `upload_y` counts from zero for every load, and the exchange is
+/// `(upload_y & 1) << 1` in 16-bit slots. Read back by `Tmem::read_texel`
+/// from the tile-relative row, the same rule.
+const fn odd_transfer_row(row: usize) -> bool {
+    row & 1 != 0
+}
+
 pub(super) fn load_tile_into_tmem(
     rdram: &[u8],
     tex: &mut TexState,
@@ -173,33 +274,25 @@ pub(super) fn load_tile_into_tmem(
     w0: u32,
     w1: u32,
 ) {
-    let raw_source_x = ((w0 >> 12) & 0x0fff) as usize;
-    let raw_source_y = (w0 & 0x0fff) as usize;
-    let raw_high_x = ((w1 >> 12) & 0x0fff) as usize;
-    let raw_high_y = (w1 & 0x0fff) as usize;
-    // SGI RDP Command Summary Table 7 says equal L/H fractions are the usual
-    // subpixel-offset form, not a validity requirement. The integer parts
-    // select the inclusive DRAM texel span while all raw quarters remain in
-    // the tile descriptor for later sampling/clamping.
-    let source_x = raw_source_x / 4;
-    let source_y = raw_source_y / 4;
-    let high_x = raw_high_x / 4;
-    let high_y = raw_high_y / 4;
-    assert!(
-        high_x >= source_x && high_y >= source_y,
-        "G_LOADTILE has inverted source bounds ({source_x}, {source_y})..=({high_x}, {high_y})"
-    );
+    let low_s = QuarterTexel::from_field(w0, 12);
+    let low_t = QuarterTexel::from_field(w0, 0);
+    let high_s = QuarterTexel::from_field(w1, 12);
+    let high_t = QuarterTexel::from_field(w1, 0);
+    let Some(LoadTileExtent { width, rows }) = load_tile_extent(low_s, low_t, high_s, high_t)
+    else {
+        return;
+    };
+    let (source_x, source_y) = (low_s.texel().0, low_t.texel().0);
     assert_ne!(
         tex.timg_width, 0,
         "G_LOADTILE decoded before G_SETTIMG latched a source width"
     );
-    let width = high_x - source_x + 1;
-    let height = high_y - source_y + 1;
     let base = resolve_addr(segments, tex.timg_addr);
-    let last_index = (high_y * usize::from(tex.timg_width)) + high_x;
-    assert_texture_source_range(rdram, base, last_index, tex.timg_siz, "G_LOADTILE");
     let tile = tex.tiles[tile_index];
     if tex.timg_fmt == G_IM_FMT_YUV {
+        let last_index =
+            ((source_y + rows - 1) * usize::from(tex.timg_width)) + source_x + width - 1;
+        assert_texture_source_range(rdram, base, last_index, tex.timg_siz, "G_LOADTILE");
         assert_eq!(
             (tile.fmt, tile.siz),
             (G_IM_FMT_YUV, G_IM_SIZ_16B),
@@ -209,7 +302,7 @@ pub(super) fn load_tile_into_tmem(
             source_x.is_multiple_of(2) && width.is_multiple_of(2),
             "YUV G_LOADTILE requires an even S origin and width"
         );
-        for y in 0..height {
+        for y in 0..rows {
             let source_row = source_y + y;
             for pair in 0..width / 2 {
                 let index = source_row * usize::from(tex.timg_width) + source_x + pair * 2;
@@ -218,7 +311,7 @@ pub(super) fn load_tile_into_tmem(
                     tile,
                     pair,
                     y,
-                    source_row & 1 != 0,
+                    odd_transfer_row(y),
                     [
                         read_u8(rdram, offset),
                         read_u8(rdram, offset + 1),
@@ -229,9 +322,14 @@ pub(super) fn load_tile_into_tmem(
             }
         }
     } else {
-        for y in 0..height {
+        let transferred = width.next_multiple_of(texels_per_dma_word(tex.timg_siz));
+        let last_index =
+            ((source_y + rows - 1) * usize::from(tex.timg_width)) + source_x + transferred - 1;
+        assert_texture_source_range(rdram, base, last_index, tex.timg_siz, "G_LOADTILE");
+        assert_split_bank_load_base(tile, tex.timg_siz);
+        for y in 0..rows {
             let source_row = source_y + y;
-            for x in 0..width {
+            for x in 0..transferred {
                 let index = source_row * usize::from(tex.timg_width) + source_x + x;
                 let value = source_texel(rdram, base, index, tex.timg_siz);
                 // The same Table 7 usage notes allow image and load-tile
@@ -241,7 +339,7 @@ pub(super) fn load_tile_into_tmem(
                     tile,
                     x,
                     y,
-                    source_row & 1 != 0,
+                    odd_transfer_row(y),
                     tex.timg_siz,
                     value,
                 );
@@ -250,10 +348,24 @@ pub(super) fn load_tile_into_tmem(
     }
 
     let tile = &mut tex.tiles[tile_index];
-    tile.uls = ((w0 >> 12) & 0x0fff) as u16;
-    tile.ult = (w0 & 0x0fff) as u16;
-    tile.lrs = ((w1 >> 12) & 0x0fff) as u16;
-    tile.lrt = (w1 & 0x0fff) as u16;
+    tile.uls = low_s.0;
+    tile.ult = low_t.0;
+    tile.lrs = high_s.0;
+    tile.lrt = high_t.0;
+}
+
+/// A 32-bit load writes split banks, so its descriptor must start in low
+/// TMEM; rows past the half then wrap inside it (`Tmem::write_texel`), as
+/// `fn64-render-wgpu`'s `SplitBankSlot::project` wraps modulo its 512
+/// half-bank slots.
+fn assert_split_bank_load_base(tile: Tile, size: u8) {
+    if size == G_IM_SIZ_32B {
+        assert!(
+            usize::from(tile.tmem) * 8 < TMEM_HALF_BYTES,
+            "32-bit texture load base word {} is outside low TMEM",
+            tile.tmem
+        );
+    }
 }
 
 pub(super) fn load_block_into_tmem(
@@ -264,25 +376,23 @@ pub(super) fn load_block_into_tmem(
     w0: u32,
     w1: u32,
 ) {
-    let source_s = ((w0 >> 12) & 0x0fff) as usize;
-    let source_t = (w0 & 0x0fff) as usize;
-    let high_s = ((w1 >> 12) & 0x0fff) as usize;
+    let source_s = TexelIndex::from_block_field(w0, 12);
+    let source_t = TexelIndex::from_block_field(w0, 0);
+    let high_s = TexelIndex::from_block_field(w1, 12);
     let dxt = (w1 & 0x0fff) as usize;
-    assert!(
-        high_s >= source_s,
-        "G_LOADBLOCK has inverted source span {source_s}..={high_s}"
-    );
+    let Some(count) = load_block_texel_count(source_s, high_s) else {
+        return;
+    };
     assert_ne!(
         tex.timg_width, 0,
         "G_LOADBLOCK decoded before G_SETTIMG latched a source width"
     );
 
-    let count = high_s - source_s + 1;
-    let start = source_t * usize::from(tex.timg_width) + source_s;
+    let start = source_t.0 * usize::from(tex.timg_width) + source_s.0;
     let base = resolve_addr(segments, tex.timg_addr);
-    assert_texture_source_range(rdram, base, start + count - 1, tex.timg_siz, "G_LOADBLOCK");
     let tile = tex.tiles[tile_index];
     if tex.timg_fmt == G_IM_FMT_YUV {
+        assert_texture_source_range(rdram, base, start + count - 1, tex.timg_siz, "G_LOADBLOCK");
         assert_eq!(
             (tile.fmt, tile.siz),
             (G_IM_FMT_YUV, G_IM_SIZ_16B),
@@ -307,7 +417,7 @@ pub(super) fn load_block_into_tmem(
                 destination,
                 (offset % 8) / 2,
                 0,
-                (source_t + t_advance) & 1 != 0,
+                odd_transfer_row(t_advance),
                 [
                     read_u8(rdram, source_offset),
                     read_u8(rdram, source_offset + 1),
@@ -320,10 +430,34 @@ pub(super) fn load_block_into_tmem(
         // Table 8 defines DXT stepping per transferred 64-bit word, so the
         // number of command texels per word comes from the source image size,
         // not a deliberately mismatched load descriptor.
-        let texels_per_word = 16usize >> tex.timg_siz;
-        for offset in 0..count {
+        let texels_per_word = texels_per_dma_word(tex.timg_siz);
+        let transferred = count.next_multiple_of(texels_per_word);
+        assert_texture_source_range(
+            rdram,
+            base,
+            start + transferred - 1,
+            tex.timg_siz,
+            "G_LOADBLOCK",
+        );
+        assert_split_bank_load_base(tile, tex.timg_siz);
+        // A 32-bit word fills one slot per split-bank half, so its line
+        // stride is two slots per TMEM word.
+        let stride = usize::from(tile.line) * if tex.timg_siz == G_IM_SIZ_32B { 2 } else { 1 };
+        for offset in 0..transferred {
             let word = offset / texels_per_word;
             let t_advance = (word * dxt) >> 11;
+            // paraLLEl-RDP (pinned 388d70f) gathers each of the 512 TMEM
+            // words or split-bank slots from the source word whose
+            // destination, relative to the tile base, equals it
+            // (`tmem_update.comp` `update_tmem_16` lines 321-373,
+            // `update_tmem_32` lines 110-193). A word whose relative
+            // destination reaches 512 never lands and does not wrap onto
+            // earlier words. That destination only grows, so the load
+            // stops at the first such word.
+            let relative = word + t_advance * stride;
+            if relative >= TMEM_BLOCK_DESTINATION_UNITS {
+                break;
+            }
             // A 32-bit source word fills ONE four-byte slot of each 2 KiB
             // half, two slots per TMEM word: paraLLEl-RDP `tmem_update.comp`
             // `update_tmem_32` (slot k of a half holds texel k) and RT64
@@ -335,20 +469,14 @@ pub(super) fn load_block_into_tmem(
             // tile-size check. paraLLEl-RDP and RT64 key split banks on the
             // load TILE's size, as fn64-render-wgpu's `transfer_layout` does.
             let (destination_word, column) = if tex.timg_siz == G_IM_SIZ_32B {
-                let slot =
-                    (usize::from(tile.tmem) * 2 + word + t_advance * usize::from(tile.line) * 2)
-                        & 0x01ff;
+                let slot = (usize::from(tile.tmem) * 2 + relative) & 0x01ff;
                 (slot / 2, (slot % 2) * 2 + offset % texels_per_word)
             } else {
-                (
-                    usize::from(tile.tmem) + word + t_advance * usize::from(tile.line),
-                    offset % texels_per_word,
-                )
+                (usize::from(tile.tmem) + relative, offset % texels_per_word)
             };
             let destination = Tile {
                 tmem: (destination_word & 0x01ff) as u16,
                 line: 0,
-                ult: ((source_t + t_advance) as u16).wrapping_mul(4),
                 ..tile
             };
             let value = source_texel(rdram, base, start + offset, tex.timg_siz);
@@ -356,7 +484,7 @@ pub(super) fn load_block_into_tmem(
                 destination,
                 column,
                 0,
-                (source_t + t_advance) & 1 != 0,
+                odd_transfer_row(t_advance),
                 tex.timg_siz,
                 value,
             );
@@ -364,9 +492,9 @@ pub(super) fn load_block_into_tmem(
     }
 
     let tile = &mut tex.tiles[tile_index];
-    tile.uls = (source_s as u16) & 0x0fff;
-    tile.ult = (source_t as u16) & 0x0fff;
-    tile.lrs = (high_s as u16) & 0x0fff;
+    tile.uls = source_s.0 as u16;
+    tile.ult = source_t.0 as u16;
+    tile.lrs = high_s.0 as u16;
     tile.lrt = (dxt as u16) & 0x0fff;
 }
 

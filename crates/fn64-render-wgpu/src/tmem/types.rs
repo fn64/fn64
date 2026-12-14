@@ -339,6 +339,130 @@ impl TileSize {
     pub const fn high_t(self) -> TileCoordinate {
         self.high_t
     }
+
+    /// LoadTile's transferred extent, or why the command moves nothing.
+    ///
+    /// paraLLEl-RDP `rdp_renderer.cpp` `Renderer::load_tile` (pinned
+    /// 388d70f, lines 3113-3122), "Detect noop cases": a Tile-mode load whose
+    /// integer high T is below its integer low T returns before
+    /// `load_tile_iteration`, and the width is the 12-bit wrapped
+    /// `((sh >> 2) - (sl >> 2) + 1) & 0xfff`, a no-op when zero. Both
+    /// returns precede the tile-size update in `load_tile_iteration` (line
+    /// 3226), so a no-op leaves the tile's size unchanged.
+    ///
+    /// An inverted S that does not wrap to zero is a real load: the width
+    /// wraps to 3074..=4095 texels and rows start at the integer low S
+    /// (`load_tile_iteration`, lines 3406-3408). Rows that wide exceed
+    /// TMEM, and this lane writes them through the same 512-word wrap as
+    /// every other load. paraLLEl-RDP instead drops a load whose estimated
+    /// per-line TMEM footprint exceeds 2 KiB when the whole load exceeds
+    /// 4 KiB (its "Pure insanity" `LOGE`, lines 3192-3197). That drop is
+    /// paraLLEl-RDP's implementation limit, not a hardware rule, and this
+    /// lane does not mirror it.
+    pub(crate) fn load_tile_extent(self) -> Result<LoadTileExtent, TmemLoadNoOpRule> {
+        let low_t = self.low_t.integer();
+        let high_t = self.high_t.integer();
+        if high_t < low_t {
+            return Err(TmemLoadNoOpRule::LoadTileEmptyRows);
+        }
+        let width = high_s_span_wrapped(self.low_s.integer(), self.high_s.integer());
+        let width = NonZeroU16::new(width).ok_or(TmemLoadNoOpRule::LoadTileZeroWidth)?;
+        let rows = NonZeroU16::new(high_t - low_t + 1).expect("high_t >= low_t");
+        Ok(LoadTileExtent { width, rows })
+    }
+}
+
+/// `(high - low + 1) mod 4096`: the RDP's 12-bit inclusive span.
+const fn high_s_span_wrapped(low: u16, high: u16) -> u16 {
+    high.wrapping_sub(low).wrapping_add(1) & 0x0fff
+}
+
+/// A nonempty LoadTile transfer: `width` texels per row (1..=4095, wrapped
+/// past 1024 only by an inverted S) for `rows` rows (1..=1024).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LoadTileExtent {
+    width: NonZeroU16,
+    rows: NonZeroU16,
+}
+
+impl LoadTileExtent {
+    pub(crate) const fn width(self) -> NonZeroU16 {
+        self.width
+    }
+
+    pub(crate) const fn rows(self) -> NonZeroU16 {
+        self.rows
+    }
+}
+
+/// LoadBlock's inclusive texel count, 1..=2048.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LoadBlockTexelCount(NonZeroU16);
+
+impl LoadBlockTexelCount {
+    /// paraLLEl-RDP `rdp_renderer.cpp` `Renderer::load_tile` (pinned
+    /// 388d70f, lines 3123-3128): Block mode counts `(sh - sl + 1) & 0xfff`
+    /// on the raw 12-bit S fields and returns before any TMEM write or
+    /// tile-size update when the count is zero or above 2048. An inverted
+    /// span is therefore a no-op unless `sl - sh >= 2049`, where it wraps to
+    /// a real count of `4097 - (sl - sh)` texels read from `sl` onward.
+    /// libdragon's `rdpq_debug.c` validator (trunk e356bf3f) reports more
+    /// than 2048 texels as an error ("cannot load more than 2048 texels at
+    /// once"), not as a crash.
+    pub(crate) fn from_wire(
+        source_s: TileCoordinate,
+        high_s: TileCoordinate,
+    ) -> Result<Self, TmemLoadNoOpRule> {
+        let count = high_s_span_wrapped(source_s.raw(), high_s.raw());
+        let count = NonZeroU16::new(count).ok_or(TmemLoadNoOpRule::LoadBlockZeroTexels)?;
+        if count.get() > 2048 {
+            return Err(TmemLoadNoOpRule::LoadBlockOverTexelLimit);
+        }
+        Ok(Self(count))
+    }
+
+    pub(crate) const fn get(self) -> NonZeroU16 {
+        self.0
+    }
+}
+
+/// The hardware rule that makes a LoadTile or LoadBlock move no texels.
+/// See [`TileSize::load_tile_extent`] and [`LoadBlockTexelCount::from_wire`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TmemLoadNoOpRule {
+    /// LoadTile integer high T is below integer low T.
+    LoadTileEmptyRows,
+    /// LoadTile 12-bit wrapped width is zero (integer high S is low S - 1).
+    LoadTileZeroWidth,
+    /// LoadBlock 12-bit wrapped texel count is zero (high S is low S - 1,
+    /// or the span is exactly 4096).
+    LoadBlockZeroTexels,
+    /// LoadBlock texel count exceeds 2048.
+    LoadBlockOverTexelLimit,
+}
+
+/// A decoded LoadTile or LoadBlock that moves no texels: no TMEM write, no
+/// tile-size update, no epoch consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TmemLoadNoOp {
+    tile: TileIndex,
+    rule: TmemLoadNoOpRule,
+}
+
+impl TmemLoadNoOp {
+    pub(crate) const fn new(tile: TileIndex, rule: TmemLoadNoOpRule) -> Self {
+        Self { tile, rule }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn tile(self) -> TileIndex {
+        self.tile
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn rule(self) -> TmemLoadNoOpRule {
+        self.rule
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -563,20 +687,13 @@ impl SplitBankSlot {
     const SLOT_BYTES: u32 = 4;
     const HIGH_HALF_BASE: u32 = 2048;
 
-    /// `column_word` counts source words from the load's first word (all of
-    /// them for LoadBlock, the words within the row for LoadTile); `row` is
-    /// the tile-relative row that selects both the line stride and the
-    /// odd-row exchange.
-    fn project(
-        base: TmemWordAddress,
-        line_words: u16,
-        row: u64,
-        column_word: u64,
-    ) -> Result<Self, &'static str> {
+    /// `relative` is the slot's offset from the tile base before the wrap
+    /// ([`relative_destination`]); `row` is the tile-relative row that
+    /// selects the odd-row exchange.
+    fn project(base: TmemWordAddress, row: u64, relative: u64) -> Result<Self, &'static str> {
         let slot = u64::from(base.get())
             .checked_mul(2)
-            .and_then(|base| base.checked_add(column_word))
-            .and_then(|slot| slot.checked_add(row.checked_mul(u64::from(line_words) * 2)?))
+            .and_then(|base| base.checked_add(relative))
             .ok_or("split-bank TMEM slot overflows")?;
         let exchanged = slot ^ (row & 1);
         Ok(Self((exchanged % Self::SLOTS_PER_HALF) as u16))
@@ -607,18 +724,74 @@ struct TransferCursor {
     column_word: u64,
 }
 
+/// TMEM holds 512 destination units of either layout: 64-bit words, or
+/// four-byte slots per split-bank half.
+const TMEM_DESTINATION_UNITS: u64 = 512;
+
+/// A Block/Tile word's destination relative to the tile base, in its
+/// layout's destination units, before the TMEM wrap and the odd-row
+/// exchange: the column (halved for the mirrored layout, whose two source
+/// words share one row word) plus the row times the line stride (`line`
+/// words, or `line * 2` split-bank slots).
+fn relative_destination(
+    layout: TmemTransferLayout,
+    line_words: u16,
+    cursor: &TransferCursor,
+) -> Result<u64, &'static str> {
+    let (column, stride) = match layout {
+        TmemTransferLayout::Linear64 => (cursor.column_word, u64::from(line_words)),
+        TmemTransferLayout::MirroredLinear64 => (cursor.column_word >> 1, u64::from(line_words)),
+        TmemTransferLayout::SplitBanks64 => (cursor.column_word, u64::from(line_words) * 2),
+    };
+    cursor
+        .row
+        .checked_mul(stride)
+        .and_then(|rows| rows.checked_add(column))
+        .ok_or("TMEM transfer destination overflows")
+}
+
+/// The LoadBlock transfer words that land: the prefix whose destination,
+/// relative to the tile base, stays below 512 units.
+///
+/// paraLLEl-RDP (pinned 388d70f) gathers each TMEM unit from the source
+/// word `X` that solves `X + t(X) * stride == word_offset`, where the
+/// tile-relative `word_offset` is below 512 (`tmem_update.comp`
+/// `update_tmem_16` lines 321-373 and `update_tmem_32` lines 110-193; the
+/// strides come from `rdp_renderer.cpp` lines 3278, 3353 and 3393). A word
+/// whose relative destination reaches 512 never lands: it does not wrap
+/// onto the units of earlier words. That destination never decreases with
+/// `X`, so the landed words are a prefix of the transfer.
+pub(crate) fn landed_block_words(
+    layout: TmemTransferLayout,
+    line_words: u16,
+    dxt: TmemDxt,
+    requested: TmemTransferWordCount,
+) -> Result<TmemTransferWordCount, &'static str> {
+    for word in requested.indices() {
+        let column_word = u64::from(word.get());
+        let cursor = TransferCursor {
+            row: (column_word * u64::from(dxt.get())) >> 11,
+            column_word,
+        };
+        if relative_destination(layout, line_words, &cursor)? >= TMEM_DESTINATION_UNITS {
+            return Ok(TmemTransferWordCount::new(word.get()));
+        }
+    }
+    Ok(requested)
+}
+
 pub(crate) fn project_tmem_transfer_word(
     descriptor: TileDescriptor,
     kind: TmemLoadKind,
     layout: TmemTransferLayout,
-    transfer_words: u16,
+    transfer_words: TmemTransferWordCount,
     words_per_row: u16,
-    word: u16,
+    word: TmemTransferWordIndex,
 ) -> Result<TmemTransferGeometry, &'static str> {
-    if word >= transfer_words {
+    if !transfer_words.contains(word) {
         return Err("TMEM transfer word index is outside the declared plan");
     }
-    let word = u64::from(word);
+    let word = u64::from(word.get());
     let cursor = match kind {
         TmemLoadKind::Block { dxt, .. } => {
             // **The exchange bit is the TILE-RELATIVE row, with no T-origin
@@ -705,18 +878,11 @@ pub(crate) fn project_tmem_transfer_word(
     let row_advance =
         u16::try_from(cursor.row).map_err(|_| "TMEM transfer row advance exceeds u16")?;
     let odd_row_exchange = cursor.row & 1 != 0;
+    let relative = relative_destination(layout, descriptor.line_words(), &cursor)?;
     let (destination_word, physical) = match layout {
         TmemTransferLayout::Linear64 | TmemTransferLayout::MirroredLinear64 => {
-            let column_word = if layout == TmemTransferLayout::MirroredLinear64 {
-                cursor.column_word >> 1
-            } else {
-                cursor.column_word
-            };
             let destination = u64::from(descriptor.tmem().get())
-                .checked_add(column_word)
-                .and_then(|value| {
-                    value.checked_add(cursor.row.checked_mul(u64::from(descriptor.line_words()))?)
-                })
+                .checked_add(relative)
                 .ok_or("TMEM transfer destination word overflows")?;
             let destination = (destination & 0x01ff) as u16;
             let start = u32::from(destination) * 8;
@@ -729,12 +895,7 @@ pub(crate) fn project_tmem_transfer_word(
             )
         }
         TmemTransferLayout::SplitBanks64 => {
-            let slot = SplitBankSlot::project(
-                descriptor.tmem(),
-                descriptor.line_words(),
-                cursor.row,
-                cursor.column_word,
-            )?;
+            let slot = SplitBankSlot::project(descriptor.tmem(), cursor.row, relative)?;
             (slot.containing_word(), slot.physical()?)
         }
     };
@@ -751,7 +912,7 @@ pub struct TmemTransferPlan {
     source: TmemLoadSourcePlan,
     destination: TmemLoadDestinationPlan,
     logical_source_bytes: u32,
-    transfer_words: u16,
+    transfer_words: TmemTransferWordCount,
     undefined_padding_bytes: u32,
     words_per_row: u16,
     row_count: u16,
@@ -769,7 +930,7 @@ impl TmemTransferPlan {
         source: TmemLoadSourcePlan,
         destination: TmemLoadDestinationPlan,
         logical_source_bytes: u32,
-        transfer_words: u16,
+        transfer_words: TmemTransferWordCount,
         undefined_padding_bytes: u32,
         words_per_row: u16,
         row_count: u16,
@@ -809,12 +970,12 @@ impl TmemTransferPlan {
         self.logical_source_bytes
     }
 
-    pub const fn transfer_words(self) -> u16 {
+    pub const fn transfer_words(self) -> TmemTransferWordCount {
         self.transfer_words
     }
 
     pub const fn written_bytes(self) -> u32 {
-        self.transfer_words as u32 * 8
+        self.transfer_words.get() * 8
     }
 
     /// Bytes touched by complete 64-bit transfer words whose values are not
@@ -852,7 +1013,7 @@ impl TmemTransferPlan {
         self.tile_descriptor
     }
 
-    pub(crate) fn geometry_for_word(self, word: u16) -> Result<TmemTransferGeometry, &'static str> {
+    pub(crate) fn geometry_for_word(self, word: TmemTransferWordIndex) -> Result<TmemTransferGeometry, &'static str> {
         project_tmem_transfer_word(
             self.tile_descriptor,
             self.kind,
@@ -863,20 +1024,20 @@ impl TmemTransferPlan {
         )
     }
 
-    pub fn destination_word(self, word: u16) -> Result<u16, &'static str> {
+    pub fn destination_word(self, word: TmemTransferWordIndex) -> Result<u16, &'static str> {
         Ok(self.geometry_for_word(word)?.destination_word())
     }
 
-    pub fn logical_source_offset(self, word: u16) -> Result<u32, &'static str> {
-        if word >= self.transfer_words {
+    pub fn logical_source_offset(self, word: TmemTransferWordIndex) -> Result<u32, &'static str> {
+        if !self.transfer_words.contains(word) {
             return Err("TMEM transfer word index is outside the declared plan");
         }
         match self.kind {
-            TmemLoadKind::Block { .. } => Ok(u32::from(word) * 8),
+            TmemLoadKind::Block { .. } => Ok(word.get() * 8),
             TmemLoadKind::Tile { .. } => {
                 let row_bytes = self.logical_source_bytes / u32::from(self.row_count);
-                let row = u32::from(word) / u32::from(self.words_per_row);
-                let within = u32::from(word) % u32::from(self.words_per_row);
+                let row = word.get() / u32::from(self.words_per_row);
+                let within = word.get() % u32::from(self.words_per_row);
                 row.checked_mul(row_bytes)
                     .and_then(|offset| offset.checked_add(within * 8))
                     .ok_or("TMEM LoadTile logical source offset overflows")
@@ -884,20 +1045,20 @@ impl TmemTransferPlan {
             // One TLUT entry is two source bytes, addressed sequentially
             // (word index == entry index); there is no 8-bytes-per-word
             // source stride here, unlike Block/Tile.
-            TmemLoadKind::Tlut { .. } => Ok(u32::from(word) * 2),
+            TmemLoadKind::Tlut { .. } => Ok(word.get() * 2),
         }
     }
 
-    pub fn row_advance_for_word(self, word: u16) -> Result<u16, &'static str> {
+    pub fn row_advance_for_word(self, word: TmemTransferWordIndex) -> Result<u16, &'static str> {
         Ok(self.geometry_for_word(word)?.row_advance())
     }
 
-    pub fn physical_word(self, word: u16) -> Result<TmemTransferPhysicalWord, &'static str> {
+    pub fn physical_word(self, word: TmemTransferWordIndex) -> Result<TmemTransferPhysicalWord, &'static str> {
         Ok(self.geometry_for_word(word)?.physical())
     }
 
-    pub fn defined_source_byte_mask(self, word: u16) -> Result<u8, &'static str> {
-        if word >= self.transfer_words {
+    pub fn defined_source_byte_mask(self, word: TmemTransferWordIndex) -> Result<u8, &'static str> {
+        if !self.transfer_words.contains(word) {
             return Err("TMEM transfer word index is outside the declared plan");
         }
         // TLUT's mask names which of the destination word's 8 bytes are
@@ -947,8 +1108,8 @@ impl TmemTransferPlan {
     /// `0x03`), but hardware quadricates them into all 8 destination bytes
     /// (`undefined_padding_bytes` is 0 for `Tlut`), so every lane is real,
     /// defined content.
-    pub fn defined_destination_byte_mask(self, word: u16) -> Result<u8, &'static str> {
-        if word >= self.transfer_words {
+    pub fn defined_destination_byte_mask(self, word: TmemTransferWordIndex) -> Result<u8, &'static str> {
+        if !self.transfer_words.contains(word) {
             return Err("TMEM transfer word index is outside the declared plan");
         }
         if matches!(self.kind, TmemLoadKind::Tlut { .. }) {
@@ -958,9 +1119,10 @@ impl TmemTransferPlan {
     }
 
     /// Returns the public odd-row exchange selector for one complete 64-bit
-    /// transfer word. LoadBlock's DXT accumulator starts at the command's TL;
-    /// rebasing every block to row zero loses that first-row parity.
-    pub fn word_uses_odd_row_exchange(self, word: u16) -> Result<bool, &'static str> {
+    /// transfer word. It follows the tile-relative row: LoadBlock's DXT
+    /// accumulator starts at zero whatever TL is (paraLLEl-RDP
+    /// `tmem_update.comp` 375-380, 446).
+    pub fn word_uses_odd_row_exchange(self, word: TmemTransferWordIndex) -> Result<bool, &'static str> {
         Ok(self.geometry_for_word(word)?.odd_row_exchange())
     }
 }
@@ -976,6 +1138,54 @@ pub enum TmemLoadContract {
     DeferredYuv { source: TmemLoadSourcePlan },
 }
 
+/// Ordinal of one 64-bit DMA word within one TMEM load's transfer.
+///
+/// `u32`, not `u16`: a 12-bit-wrapped LoadTile moves up to 2,048 words a row
+/// (4,095 RGBA32 texels, paraLLEl-RDP `rdp_renderer.cpp` `load_tile` 3119)
+/// for up to 1,024 rows, and every word is transferred even when later ones
+/// overwrite earlier TMEM (`load_tile_iteration` 3406-3408).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TmemTransferWordIndex(u32);
+
+impl TmemTransferWordIndex {
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl core::fmt::Display for TmemTransferWordIndex {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// How many 64-bit DMA words one TMEM load transfers. See
+/// [`TmemTransferWordIndex`] for why it is wider than TMEM's 512 words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TmemTransferWordCount(u32);
+
+impl TmemTransferWordCount {
+    pub const fn new(count: u32) -> Self {
+        Self(count)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, index: TmemTransferWordIndex) -> bool {
+        index.0 < self.0
+    }
+
+    pub fn indices(self) -> impl Iterator<Item = TmemTransferWordIndex> {
+        (0..self.0).map(TmemTransferWordIndex)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TmemTransferPhysicalWord {
     Linear(TmemRange),
@@ -984,7 +1194,7 @@ pub enum TmemTransferPhysicalWord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TmemTransferWord {
-    index: u16,
+    index: TmemTransferWordIndex,
     logical_source_offset: u32,
     source_access_index: u32,
     source_access_byte_offset: u32,
@@ -1008,7 +1218,7 @@ impl TmemTransferWord {
     /// chooses either independently.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        index: u16,
+        index: TmemTransferWordIndex,
         logical_source_offset: u32,
         source_access_index: u32,
         source_access_byte_offset: u32,
@@ -1059,7 +1269,7 @@ impl TmemTransferWord {
         self.defined_destination_byte_mask = defined_destination_byte_mask;
     }
 
-    pub const fn index(self) -> u16 {
+    pub const fn index(self) -> TmemTransferWordIndex {
         self.index
     }
 

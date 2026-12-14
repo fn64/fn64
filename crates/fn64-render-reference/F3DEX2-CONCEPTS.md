@@ -848,6 +848,36 @@ the primitive traps by `G_TEXTURE` and tile instead of substituting white.
   row stride; it is not a packed stand-alone rectangle. `G_SETTILESIZE`
   (`0xF2`) sets the tile's active S/T extent, whose ULS/ULT origin must be
   removed when mapping vertex S/T into the copied tile.
+- **Inverted and over-limit load spans** follow paraLLEl-RDP (MIT)
+  `Renderer::load_tile` (`rdp_renderer.cpp`, pinned 388d70f, lines
+  3113-3128). Some spans are hardware no-ops: they write no TMEM and leave
+  the tile size alone. That covers a `G_LOADTILE` whose integer high T is
+  below its low T, or whose 12-bit wrapped width
+  `((sh >> 2) - (sl >> 2) + 1) & 0xfff` is zero. It also covers a
+  `G_LOADBLOCK` whose 12-bit wrapped count `(sh - sl + 1) & 0xfff` is zero
+  or above 2048. Any other inverted S wraps into a real load read from `sl`
+  onward: a 3074-4095 texel `G_LOADTILE` row, or `4097 - (sl - sh)`
+  `G_LOADBLOCK` texels. paraLLEl-RDP's own drop of loads over 2 KiB per line
+  ("Pure insanity", lines 3192-3197) is its implementation limit, not a
+  hardware rule, and is not mirrored. See `gbi/tmem.rs` `load_tile_extent`
+  and `load_block_texel_count`; `fn64-render-wgpu` applies the same rule.
+- **Loads move whole 64-bit DMA words.** A `G_LOADTILE` row or a
+  `G_LOADBLOCK` whose texels stop mid-word still copies the rest of that
+  word from the RDRAM after it. So the reference reads, bounds-checks and
+  writes rows rounded up to 16, 8, 4 or 2 texels for 4-, 8-, 16- and 32-bit
+  images (paraLLEl-RDP `load_tile_iteration`, lines 3417-3425 and
+  3445-3448). The tile size still latches the command's own bounds.
+- **The odd-row exchange uses the tile-relative row.** A load's parity is
+  its transfer row counted from zero, with `G_LOADBLOCK`'s DXT row, and
+  without the source T. A sample's parity is its row relative to the tile.
+  See paraLLEl-RDP `tmem_update.comp`, lines 375-380 and 446, where
+  `upload_y` starts at 0 for every load. `G_LOADBLOCK`'s TL is a 12-bit
+  integer row.
+- **32-bit rows wrap inside their bank.** A split-bank load's descriptor must
+  start in low TMEM. A later row that passes 2 KiB wraps inside its half,
+  as `fn64-render-wgpu`'s 512-slot `SplitBankSlot` does. A YUV load still
+  reads logical texels only. `fn64-render-wgpu` refuses YUV loads, so no
+  differential covers that path.
 - **`G_LOADTLUT`** (`0xF0`): load a color palette into TMEM for CI (color-
   indexed) textures. The public `gDPLoadTLUTCmd` wire layout stores
   `count - 1` directly in bits 14..23; unlike S/T fields, this count has no

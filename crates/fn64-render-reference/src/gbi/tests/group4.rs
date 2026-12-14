@@ -1107,11 +1107,13 @@ fn wrapped_tile_accepts_an_origin_above_its_unused_clamp_bound() {
         lrt: 0,
         ..Default::default()
     };
+    // Odd-row exchange follows the tile-relative row, not ult, so row 0 is
+    // even whatever the origin.
     std::rc::Rc::make_mut(&mut tex.tmem).write_texel(
         tex.tiles[1],
         0,
         0,
-        true,
+        false,
         G_IM_SIZ_8B,
         0x7f,
     );
@@ -1364,7 +1366,8 @@ fn load_tile_uses_settimg_stride_and_tile_coordinate_origin() {
 #[test]
 fn load_tile_preserves_equal_fractional_bounds_as_subtexel_origin() {
     let base = 0x100usize;
-    let mut rdram = vec![0u8; base + 8];
+    // The load moves a whole 8-texel DMA word from texel 1: bytes 1..=8.
+    let mut rdram = vec![0u8; base + 16];
     for (index, value) in [10, 20, 30, 40].into_iter().enumerate() {
         wr_u8(&mut rdram, base + index, value);
     }
@@ -1677,4 +1680,389 @@ fn decode_i8_replicates_intensity_into_rgba() {
         Vec::new(),
         &[0, 0, 0, 0, 0x7f, 0x7f, 0x7f, 0x7f, 0xff, 0xff, 0xff, 0xff],
     );
+}
+
+
+/// #273: an I8 4x4 image at RDRAM 0 bound to tile 0 at TMEM 0 with a
+/// prior real 4x4 load, so a no-op's untouched TMEM and tile size are
+/// distinguishable from any write.
+fn loaded_i8_tex(rdram: &mut [u8], width: u16) -> TexState {
+    for index in 0..rdram.len() {
+        wr_u8(rdram, index, (index as u8).wrapping_mul(7).wrapping_add(1));
+    }
+    let mut tex = TexState {
+        timg_addr: 0,
+        timg_fmt: G_IM_FMT_I,
+        timg_siz: G_IM_SIZ_8B,
+        timg_width: width,
+        ..Default::default()
+    };
+    tex.tiles[0] = Tile {
+        fmt: G_IM_FMT_I,
+        siz: G_IM_SIZ_8B,
+        line: 1,
+        ..Default::default()
+    };
+    load_tile_into_tmem(
+        rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADTILE) << 24,
+        (3 << 2) << 12 | (3 << 2),
+    );
+    tex
+}
+
+
+#[test]
+fn load_tile_and_block_no_op_spans_leave_tmem_and_tile_size_untouched() {
+    let mut rdram = vec![0u8; 0x100];
+    let tex = loaded_i8_tex(&mut rdram, 4);
+    let tile_before = tex.tiles[0];
+    for (label, opcode, w0, w1) in [
+        // Integer high T below integer low T.
+        ("load-tile-inverted-t", G_LOADTILE, 3 << 2, (3 << 2) << 12 | (2 << 2)),
+        // ((3 - 4) + 1) & 0xfff == 0.
+        ("load-tile-zero-width", G_LOADTILE, (4 << 2) << 12, (3 << 2) << 12),
+        // (4 - 5 + 1) & 0xfff == 0.
+        ("load-block-zero-count", G_LOADBLOCK, 5 << 12, 4 << 12),
+        // (0 - 5 + 1) & 0xfff == 4092 > 2048.
+        ("load-block-inverted-over-2048", G_LOADBLOCK, 5 << 12, 0),
+        // 2049 texels.
+        ("load-block-2049-texels", G_LOADBLOCK, 0, 2048 << 12),
+    ] {
+        let mut after = tex.clone();
+        let w0 = u32::from(opcode) << 24 | w0;
+        if opcode == G_LOADTILE {
+            load_tile_into_tmem(&rdram, &mut after, &[0; 16], 0, w0, w1);
+        } else {
+            load_block_into_tmem(&rdram, &mut after, &[0; 16], 0, w0, w1);
+        }
+        assert!(*after.tmem == *tex.tmem, "[{label}] TMEM must be unchanged");
+        assert_eq!(after.tiles[0], tile_before, "[{label}] tile size must be unchanged");
+    }
+}
+
+
+#[test]
+fn load_tile_inverted_s_wraps_to_a_real_3074_texel_row() {
+    // Integer S 1023 down to 0: ((0 - 1023) + 1) & 0xfff == 3074 texels
+    // read from texel 1023 onward. 3074 I8 bytes fit 4 KiB TMEM unwrapped.
+    let mut rdram = vec![0u8; 0x1010];
+    let mut tex = loaded_i8_tex(&mut rdram, 1024);
+    load_tile_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADTILE) << 24 | (1023 << 2) << 12,
+        0,
+    );
+    for x in [0usize, 1, 2047, 3073] {
+        assert_eq!(
+            tex.tmem.bytes[Tmem::physical_byte(x, false)],
+            read_u8(&rdram, 1023 + x),
+            "TMEM byte {x} holds source texel {}",
+            1023 + x
+        );
+    }
+    assert_eq!(
+        (tex.tiles[0].uls, tex.tiles[0].lrs),
+        (1023 << 2, 0),
+        "a real wrapped load latches its raw inverted bounds"
+    );
+}
+
+
+#[test]
+fn load_block_large_inversion_wraps_to_a_real_count() {
+    // (0 - 2100 + 1) & 0xfff == 1997 texels from texel 2100 onward. The
+    // setup 4x4 load spans four 4096-texel rows.
+    let mut rdram = vec![0u8; 0x4010];
+    let mut tex = loaded_i8_tex(&mut rdram, 4096);
+    load_block_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADBLOCK) << 24 | 2100 << 12,
+        0,
+    );
+    for x in [0usize, 1996] {
+        assert_eq!(
+            tex.tmem.bytes[Tmem::physical_byte(x, false)],
+            read_u8(&rdram, 2100 + x),
+            "TMEM byte {x} holds source texel {}",
+            2100 + x
+        );
+    }
+    assert_eq!((tex.tiles[0].uls, tex.tiles[0].lrs), (2100, 0));
+}
+
+#[test]
+fn wrapped_loads_transfer_the_final_dma_word_whole() {
+    // LoadTile: 3074 I8 texels from texel 1023 is 3074 logical bytes, but
+    // the DMA moves 385 whole words: TMEM bytes 3074..3080 hold the six
+    // RDRAM bytes after the row (paraLLEl-RDP `load_tile_iteration`
+    // rounds an 8-bit row to 8 texels).
+    let mut rdram = vec![0u8; 0x1010];
+    let mut tex = loaded_i8_tex(&mut rdram, 1024);
+    load_tile_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADTILE) << 24 | (1023 << 2) << 12,
+        0,
+    );
+    for x in 3074..3080 {
+        let address = Tmem::physical_byte(x, false);
+        assert_eq!(tex.tmem.valid[address], u8::MAX, "LoadTile tail byte {x} is written");
+        assert_eq!(tex.tmem.bytes[address], read_u8(&rdram, 1023 + x));
+    }
+
+    // LoadBlock: 1997 I8 texels from texel 2100 is 250 words, 2000 bytes.
+    let mut rdram = vec![0u8; 0x4010];
+    let mut tex = loaded_i8_tex(&mut rdram, 4096);
+    load_block_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADBLOCK) << 24 | 2100 << 12,
+        0,
+    );
+    for x in 1997..2000 {
+        let address = Tmem::physical_byte(x, false);
+        assert_eq!(tex.tmem.valid[address], u8::MAX, "LoadBlock tail byte {x} is written");
+        assert_eq!(tex.tmem.bytes[address], read_u8(&rdram, 2100 + x));
+    }
+}
+
+#[test]
+fn load_block_with_odd_tl_writes_unexchanged_and_reads_back_through_a_zero_origin_tile() {
+    // sl 4093, sh 0: ((0 - 4093) + 1) & 0xfff == 4 RGBA16 texels, one DMA
+    // word, from texel 1 * 4 + 4093. The block's first word is transfer
+    // row 0 whatever TL is, so it lands unexchanged (paraLLEl-RDP
+    // `tmem_update.comp` 375-380, 446).
+    let mut rdram = vec![0u8; 0x2010];
+    for index in 0..rdram.len() {
+        wr_u8(&mut rdram, index, (index as u8).wrapping_mul(13).wrapping_add(3));
+    }
+    let mut tex = TexState {
+        timg_addr: 0,
+        timg_fmt: G_IM_FMT_RGBA,
+        timg_siz: G_IM_SIZ_16B,
+        timg_width: 4,
+        ..Default::default()
+    };
+    tex.tiles[0] = Tile {
+        fmt: G_IM_FMT_RGBA,
+        siz: G_IM_SIZ_16B,
+        ..Default::default()
+    };
+    load_block_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADBLOCK) << 24 | 4093 << 12 | 1,
+        0,
+    );
+    let source = (4 + 4093) * 2;
+    for byte in 0..8 {
+        assert_eq!(
+            tex.tmem.bytes[byte],
+            read_u8(&rdram, source + byte),
+            "TMEM byte {byte} is source byte {byte}, not its exchanged partner"
+        );
+    }
+    let render = Tile {
+        fmt: G_IM_FMT_RGBA,
+        siz: G_IM_SIZ_16B,
+        line: 1,
+        ..Default::default()
+    };
+    for x in 0..4 {
+        assert_eq!(
+            tex.tmem.read_texel(render, x, 0, G_IM_SIZ_16B),
+            u32::from(read_u16(&rdram, source + x * 2)),
+            "render tile row 0 texel {x}"
+        );
+    }
+}
+
+#[test]
+fn rgba32_load_tile_rows_past_low_tmem_wrap_inside_their_bank() {
+    // tmem 255, line 1, 32-bit: row 0 starts at byte 2040 and row 1 at
+    // 2048, the end of the low half. S 1023 down to 0 wraps to 3074
+    // texels, 6148 bytes a half a row, so each row laps its 2 KiB half and
+    // row 1 finally overwrites all of both halves.
+    let mut rdram = vec![0u8; 0x5010];
+    for index in 0..rdram.len() {
+        wr_u8(&mut rdram, index, (index as u8).wrapping_mul(29).wrapping_add(5));
+    }
+    let mut tex = TexState {
+        timg_addr: 0,
+        timg_fmt: G_IM_FMT_RGBA,
+        timg_siz: G_IM_SIZ_32B,
+        timg_width: 1024,
+        ..Default::default()
+    };
+    tex.tiles[0] = Tile {
+        fmt: G_IM_FMT_RGBA,
+        siz: G_IM_SIZ_32B,
+        line: 1,
+        tmem: 255,
+        ..Default::default()
+    };
+    load_tile_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADTILE) << 24 | (1023 << 2) << 12,
+        1 << 2,
+    );
+    // Independent placement model: texel x of row r puts its R,G at
+    // low-half byte (255*8 + r*8 + x*2) mod 2 KiB, exchanged by 4 on odd
+    // rows, and its B,A at the same offset in the high half; the last
+    // writer wins.
+    let mut expected = [None::<u8>; 4096];
+    for row in 0..2usize {
+        for x in 0..3074usize {
+            let offset = ((255 * 8 + row * 8 + x * 2) & 2047) ^ if row & 1 != 0 { 4 } else { 0 };
+            let source = (row * 1024 + 1023 + x) * 4;
+            for lane in 0..2 {
+                expected[offset + lane] = Some(read_u8(&rdram, source + lane));
+                expected[2048 + offset + lane] = Some(read_u8(&rdram, source + 2 + lane));
+            }
+        }
+    }
+    for (address, expected) in expected.iter().enumerate() {
+        let expected = expected.expect("row 1 covers every byte of both halves");
+        assert_eq!(tex.tmem.valid[address], u8::MAX, "byte {address:#05x} is written");
+        assert_eq!(tex.tmem.bytes[address], expected, "byte {address:#05x}");
+    }
+    // Row 1's last texel, 3073, is the final writer of low bytes 6..8.
+    assert_eq!(
+        tex.tmem.bytes[6..8],
+        [read_u8(&rdram, 5120 * 4), read_u8(&rdram, 5120 * 4 + 1)]
+    );
+}
+
+#[test]
+fn rgba32_load_block_past_1024_texels_lands_only_its_first_1024() {
+    // sl 3071 down to sh 0: ((0 - 3071) + 1) & 0xfff == 1026 RGBA32
+    // texels. paraLLEl-RDP `update_tmem_32` fills slot k from block texel
+    // k & 0x3ff, so texels 1024 and 1025 never overwrite texels 0 and 1.
+    // Every source texel is distinct, so a last-writer model would differ.
+    let first = 3071usize;
+    let mut rdram = vec![0u8; (first + 1026) * 4 + 16];
+    for texel in 0..rdram.len() / 4 {
+        let [high, low] = (texel as u16).to_be_bytes();
+        for (lane, value) in [high, low, !high, !low].into_iter().enumerate() {
+            wr_u8(&mut rdram, texel * 4 + lane, value);
+        }
+    }
+    let mut tex = TexState {
+        timg_addr: 0,
+        timg_fmt: G_IM_FMT_RGBA,
+        timg_siz: G_IM_SIZ_32B,
+        timg_width: 4096,
+        ..Default::default()
+    };
+    tex.tiles[0] = Tile {
+        fmt: G_IM_FMT_RGBA,
+        siz: G_IM_SIZ_32B,
+        ..Default::default()
+    };
+    load_block_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        0,
+        u32::from(G_LOADBLOCK) << 24 | (first as u32) << 12,
+        0,
+    );
+    for k in [0usize, 1, 2, 1022, 1023] {
+        let source = (first + k) * 4;
+        assert_eq!(
+            tex.tmem.bytes[k * 2..k * 2 + 2],
+            [read_u8(&rdram, source), read_u8(&rdram, source + 1)],
+            "low-half slot of block texel {k}"
+        );
+        assert_eq!(
+            tex.tmem.bytes[2048 + k * 2..2048 + k * 2 + 2],
+            [read_u8(&rdram, source + 2), read_u8(&rdram, source + 3)],
+            "high-half slot of block texel {k}"
+        );
+    }
+}
+
+/// A strided LoadBlock lands only the words whose destination, relative to
+/// the tile base, stays inside TMEM. paraLLEl-RDP `update_tmem_16` and
+/// `update_tmem_32` gather each unit from the source word that targets it
+/// without wrapping, so later words never overwrite earlier ones.
+#[test]
+fn strided_load_block_drops_words_whose_destination_passes_tmem_end() {
+    // Texel k's bytes are k's 16-bit index and its complement, so every
+    // texel is distinct.
+    let mut rdram = vec![0u8; 0x4000];
+    for texel in 0..rdram.len() / 4 {
+        let [high, low] = (texel as u16).to_be_bytes();
+        for (lane, value) in [high, low, !high, !low].into_iter().enumerate() {
+            wr_u8(&mut rdram, texel * 4 + lane, value);
+        }
+    }
+    let load = |siz: u8, texels: u32| {
+        let mut tex = TexState {
+            timg_addr: 0,
+            timg_fmt: G_IM_FMT_RGBA,
+            timg_siz: siz,
+            timg_width: 4096,
+            ..Default::default()
+        };
+        tex.tiles[0] = Tile {
+            fmt: G_IM_FMT_RGBA,
+            siz,
+            line: 1,
+            ..Default::default()
+        };
+        load_block_into_tmem(
+            &rdram,
+            &mut tex,
+            &[0; 16],
+            0,
+            u32::from(G_LOADBLOCK) << 24,
+            (texels - 1) << 12 | 0x800,
+        );
+        tex
+    };
+
+    // RGBA32, 1,026 texels: word X (texels 2X, 2X+1) targets slot 3X, so
+    // words 0..=170 land. Word 171 would wrap onto slot 0, and words 172
+    // and 343 onto slot 4, which no landed word writes.
+    let split = load(G_IM_SIZ_32B, 1026);
+    for k in 0..2 {
+        assert_eq!(
+            split.tmem.bytes[k * 2..k * 2 + 2],
+            [read_u8(&rdram, k * 4), read_u8(&rdram, k * 4 + 1)],
+            "low-half slot 0 holds texel {k}"
+        );
+        assert_eq!(
+            split.tmem.bytes[2048 + k * 2..2048 + k * 2 + 2],
+            [read_u8(&rdram, k * 4 + 2), read_u8(&rdram, k * 4 + 3)],
+            "high-half slot 0 holds texel {k}"
+        );
+    }
+    assert_eq!(split.tmem.valid[16..20], [0; 4], "low-half slot 4");
+    assert_eq!(split.tmem.valid[2048 + 16..2048 + 20], [0; 4], "high-half slot 4");
+
+    // RGBA16, 1,200 texels: word X targets word 2X, so words 0..=255 land,
+    // and word 256 (texels 1024..=1027) does not wrap onto word 0.
+    let linear = load(G_IM_SIZ_16B, 1200);
+    let first_word: Vec<u8> = (0..8).map(|byte| read_u8(&rdram, byte)).collect();
+    assert_eq!(linear.tmem.bytes[0..8], first_word[..], "word 0");
 }

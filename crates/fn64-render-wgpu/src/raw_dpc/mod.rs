@@ -281,6 +281,9 @@ pub(crate) enum RawDpcCommandKind {
     LoadBlock(TmemLoad),
     LoadTile(TmemLoad),
     LoadTlut(TmemLoad),
+    /// A LoadTile or LoadBlock that moves no texels on hardware (see
+    /// `TmemLoadNoOpRule`). Admitted and discarded like `NoOp`.
+    TmemLoadNoOp(crate::tmem::TmemLoadNoOp),
     FullSync(FullSyncOccurrence),
     RawTriangle(RawTriangle),
     TextureRectangle(RawTextureRectangle),
@@ -737,8 +740,8 @@ fn transfer_record(
     let sources = accesses
         .get(source_start..source_end)
         .ok_or(TmemLoadSourcePlanError::AccessSliceOutOfBounds)?;
-    let mut words = Vec::with_capacity(usize::from(plan.transfer_words()));
-    for index in 0..plan.transfer_words() {
+    let mut words = Vec::with_capacity(plan.transfer_words().get() as usize);
+    for index in plan.transfer_words().indices() {
         let geometry = plan
             .geometry_for_word(index)
             .map_err(|_| TmemLoadSourcePlanError::AccessDescriptorsDiffer)?;
@@ -760,8 +763,8 @@ fn transfer_record(
         // (LoadBlock, LoadTLUT) has `row == 0` and reduces to the previous
         // behaviour.
         let words_per_row = u32::from(plan.words_per_row().max(1));
-        let row = u32::from(index) / words_per_row;
-        let within_row = u32::from(index) % words_per_row;
+        let row = index.get() / words_per_row;
+        let within_row = index.get() % words_per_row;
         let source_ordinal = if sources.len() == 1 { 0 } else { row };
         let source_access_index = plan
             .source()
@@ -1562,6 +1565,7 @@ fn decode_stream(
                     TmemCommand::LoadBlock(load) => RawDpcCommandKind::LoadBlock(load),
                     TmemCommand::LoadTile(load) => RawDpcCommandKind::LoadTile(load),
                     TmemCommand::LoadTlut(load) => RawDpcCommandKind::LoadTlut(load),
+                    TmemCommand::LoadNoOp(no_op) => RawDpcCommandKind::TmemLoadNoOp(no_op),
                 }
             }
             FULL_SYNC => {

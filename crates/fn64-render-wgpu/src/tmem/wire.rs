@@ -14,12 +14,15 @@ use fn64_render_ir::{
 
 use crate::{ImageFormat, PixelSize};
 
-use super::types::project_tmem_transfer_word;
+use super::types::{
+    landed_block_words, project_tmem_transfer_word, LoadBlockTexelCount, TmemLoadNoOp,
+    TmemLoadNoOpRule,
+};
 use super::{
     TextureImage, TileAddressMode, TileCoordinate, TileDescriptor, TileIndex, TileSize,
     TlutEntryCount, TmemDxt, TmemLoad, TmemLoadDestinationPlan, TmemLoadKind,
     TmemLoadSourceIdentity, TmemLoadSourcePlan, TmemState, TmemTransferLayout,
-    TmemTransferPhysicalWord, TmemTransferPlan, TmemWordAddress,
+    TmemTransferPhysicalWord, TmemTransferPlan, TmemTransferWordCount, TmemWordAddress,
 };
 
 pub(crate) const LOAD_SYNC: u8 = 0x26;
@@ -66,6 +69,9 @@ pub(crate) enum TmemCommand {
     LoadBlock(TmemLoad),
     LoadTile(TmemLoad),
     LoadTlut(TmemLoad),
+    /// A LoadTile or LoadBlock whose span rule moves no texels; TMEM state
+    /// is left untouched.
+    LoadNoOp(TmemLoadNoOp),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +99,7 @@ pub(crate) struct HleTmemLoad {
     pub(crate) descriptor: TileDescriptor,
     pub(crate) kind: TmemLoadKind,
     pub(crate) layout: TmemTransferLayout,
-    pub(crate) transfer_words: u16,
+    pub(crate) transfer_words: TmemTransferWordCount,
     pub(crate) words_per_row: u16,
     pub(crate) source_ranges: Vec<PhysicalRange>,
 }
@@ -129,30 +135,20 @@ pub(crate) fn decode_tmem_command_for_hle(
         }
         LOAD_BLOCK => {
             let tile = tile_index(w1)?;
+            let source_s = coordinate((w0 >> 12) & 0x0fff)?;
+            let source_t = coordinate(w0 & 0x0fff)?;
+            let high_s = coordinate((w1 >> 12) & 0x0fff)?;
+            let Ok(texels) = LoadBlockTexelCount::from_wire(source_s, high_s) else {
+                return Ok(None);
+            };
             let (epoch, image, descriptor) = state
                 .load_inputs(tile, layout)
                 .map_err(TmemWireError::new)?;
             if image.format() == ImageFormat::Yuv {
                 return Err(TmemWireError::new("YUV LoadBlock is deferred"));
             }
-            let source_s = coordinate((w0 >> 12) & 0x0fff)?;
-            let source_t = coordinate(w0 & 0x0fff)?;
-            let high_s = coordinate((w1 >> 12) & 0x0fff)?;
             let dxt = TmemDxt::try_new((w1 & 0x0fff) as u16).map_err(TmemWireError::new)?;
-            if high_s.raw() < source_s.raw() {
-                return Err(TmemWireError::new("LoadBlock source span is inverted"));
-            }
-            if source_t.raw() > 1023 {
-                return Err(TmemWireError::new(
-                    "LoadBlock TL exceeds the public ten-bit limit",
-                ));
-            }
-            let texels = u32::from(high_s.raw() - source_s.raw()) + 1;
-            if texels > 2048 {
-                return Err(TmemWireError::new(
-                    "LoadBlock inclusive texel count exceeds 2048",
-                ));
-            }
+            let texels = u32::from(texels.get().get());
             let start_texel = u32::from(source_t.raw())
                 .checked_mul(u32::from(image.width()))
                 .and_then(|v| v.checked_add(u32::from(source_s.raw())))
@@ -188,21 +184,20 @@ pub(crate) fn decode_tmem_command_for_hle(
         }
         LOAD_TILE => {
             let tile = tile_index(w1)?;
+            let bounds = tile_size(w0, w1)?;
+            let Ok(extent) = bounds.load_tile_extent() else {
+                return Ok(None);
+            };
             let (epoch, image, descriptor) = state
                 .load_inputs(tile, layout)
                 .map_err(TmemWireError::new)?;
             if image.format() == ImageFormat::Yuv {
                 return Err(TmemWireError::new("YUV LoadTile is deferred"));
             }
-            let bounds = tile_size(w0, w1)?;
             let low_s = u32::from(bounds.low_s().integer());
             let low_t = u32::from(bounds.low_t().integer());
-            let high_s = u32::from(bounds.high_s().integer());
-            let high_t = u32::from(bounds.high_t().integer());
-            if high_s < low_s || high_t < low_t {
-                return Err(TmemWireError::new("LoadTile source bounds are inverted"));
-            }
-            let width = high_s - low_s + 1;
+            let high_t = low_t + u32::from(extent.rows().get()) - 1;
+            let width = u32::from(extent.width().get());
             let row_bytes = texel_bytes(image.size(), width)?;
             let padded_row_bytes = row_bytes
                 .div_ceil(8)
@@ -406,27 +401,20 @@ fn decode_load_block(
     first_operation: OperationId,
 ) -> Result<(TmemCommand, Vec<ResourceAccess>), TmemWireError> {
     let tile = tile_index(w1)?;
-    let (epoch, image, descriptor) = state
-        .load_inputs(tile, layout)
-        .map_err(TmemWireError::new)?;
     let source_s = coordinate((w0 >> 12) & 0x0fff)?;
     let source_t = coordinate(w0 & 0x0fff)?;
     let high_s = coordinate((w1 >> 12) & 0x0fff)?;
+    let texels = match LoadBlockTexelCount::from_wire(source_s, high_s) {
+        Ok(texels) => u32::from(texels.get().get()),
+        Err(rule) => return Ok(load_no_op(tile, rule)),
+    };
+    let (epoch, image, descriptor) = state
+        .load_inputs(tile, layout)
+        .map_err(TmemWireError::new)?;
     let dxt = TmemDxt::try_new((w1 & 0x0fff) as u16).map_err(TmemWireError::new)?;
-    if high_s.raw() < source_s.raw() {
-        return Err(TmemWireError::new("LoadBlock source span is inverted"));
-    }
-    if source_t.raw() > 1023 {
-        return Err(TmemWireError::new(
-            "LoadBlock TL exceeds the public ten-bit limit",
-        ));
-    }
-    let texels = u32::from(high_s.raw() - source_s.raw()) + 1;
-    if texels > 2048 {
-        return Err(TmemWireError::new(
-            "LoadBlock inclusive texel count exceeds 2048",
-        ));
-    }
+    // TL is the whole 12-bit field, an integer texel row: paraLLEl-RDP
+    // `rdp_device.cpp` 644 extracts `tlo` as 12 bits and `load_tile`
+    // (`rdp_renderer.cpp` 3288) uses it unshifted as the Block upload row.
     let start_texel = u32::from(source_t.raw())
         .checked_mul(u32::from(image.width()))
         .and_then(|value| value.checked_add(u32::from(source_s.raw())))
@@ -499,23 +487,23 @@ fn decode_load_tile(
     first_operation: OperationId,
 ) -> Result<(TmemCommand, Vec<ResourceAccess>), TmemWireError> {
     let tile = tile_index(w1)?;
+    let bounds = tile_size(w0, w1)?;
+    let extent = match bounds.load_tile_extent() {
+        Ok(extent) => extent,
+        Err(rule) => return Ok(load_no_op(tile, rule)),
+    };
     let (epoch, image, descriptor) = state
         .load_inputs(tile, layout)
         .map_err(TmemWireError::new)?;
-    let bounds = tile_size(w0, w1)?;
     let low_s = u32::from(bounds.low_s().integer());
     let low_t = u32::from(bounds.low_t().integer());
-    let high_s = u32::from(bounds.high_s().integer());
-    let high_t = u32::from(bounds.high_t().integer());
-    if high_s < low_s || high_t < low_t {
-        return Err(TmemWireError::new("LoadTile source bounds are inverted"));
-    }
+    let high_t = low_t + u32::from(extent.rows().get()) - 1;
     // SGI RDP Command Summary Table 7 treats `SetTextureImage.width` as the
     // source row stride, not a horizontal clip on `LoadTile`'s `lrs` (`high_s`).
     // Matching `fn64-render-reference::gbi::tmem::load_tile_into_tmem`, rows
     // advance by `image.width()` texels and `source_row_range` below enforces
     // the physical RDRAM bounds on every row's padded read span.
-    let width = high_s - low_s + 1;
+    let width = u32::from(extent.width().get());
     // **One padded access PER ROW, including the full-width case.**
     //
     // The collapsed single-range form this used for full-width loads cannot
@@ -689,6 +677,13 @@ fn decode_load_tlut(
     Ok((TmemCommand::LoadTlut(load), accesses))
 }
 
+fn load_no_op(tile: TileIndex, rule: TmemLoadNoOpRule) -> (TmemCommand, Vec<ResourceAccess>) {
+    (
+        TmemCommand::LoadNoOp(TmemLoadNoOp::new(tile, rule)),
+        Vec::new(),
+    )
+}
+
 fn source_accesses(
     identity: TmemLoadSourceIdentity,
     first_access_index: u32,
@@ -753,7 +748,7 @@ fn source_accesses(
 struct TransferShape {
     layout: TmemTransferLayout,
     logical_source_bytes: u32,
-    transfer_words: u16,
+    transfer_words: TmemTransferWordCount,
     undefined_padding_bytes: u32,
     words_per_row: u16,
     row_count: u16,
@@ -875,10 +870,20 @@ fn transfer_shape(
         ));
     }
     let layout = transfer_layout(image, descriptor, kind)?;
-    let (logical_source_bytes, transfer_words, undefined_padding_bytes, words_per_row, row_count) =
+    let (
+        logical_source_bytes,
+        requested_words,
+        transfer_words,
+        undefined_padding_bytes,
+        words_per_row,
+        row_count,
+    ) =
         match kind {
             TmemLoadKind::Block {
-                source_s, high_s, ..
+                source_s,
+                high_s,
+                dxt,
+                ..
             } => {
                 // **Derived from the COMMAND, not from `source.total_bytes()`.**
                 //
@@ -892,13 +897,12 @@ fn transfer_shape(
                 // Block match, with no behaviour change.
                 //
                 // Same inclusive span the decoder computes for the source
-                // range (`decode_load_block`: `high_s - source_s + 1`).
-                let texels = u32::from(
-                    high_s
-                        .raw()
-                        .checked_sub(source_s.raw())
-                        .ok_or(TmemWireError::new("LoadBlock source span is inverted"))?,
-                ) + 1;
+                // range (`decode_load_block`).
+                let texels = LoadBlockTexelCount::from_wire(source_s, high_s)
+                    .map(|texels| u32::from(texels.get().get()))
+                    .map_err(|_| {
+                        TmemWireError::new("LoadBlock transfer plan has a no-op span")
+                    })?;
                 let logical = texel_bytes(image.size(), texels)?;
                 let words = logical.div_ceil(8);
                 let written = words.checked_mul(8).ok_or(TmemWireError::new(
@@ -907,17 +911,25 @@ fn transfer_shape(
                 let padding = written.checked_sub(logical).ok_or(TmemWireError::new(
                     "LoadBlock padding byte count underflows",
                 ))?;
-                (logical, words, padding, words, 1)
+                // Words whose destination passes the end of TMEM are
+                // dropped, not wrapped (`landed_block_words`). The source
+                // plan still covers the whole DMA read.
+                let landed = landed_block_words(
+                    layout,
+                    descriptor.line_words(),
+                    dxt,
+                    TmemTransferWordCount::new(words),
+                )
+                .map_err(TmemWireError::new)?
+                .get();
+                (logical, words, landed, padding, landed, 1)
             }
             TmemLoadKind::Tile { bounds } => {
-                let width = u32::from(bounds.high_s().integer())
-                    .checked_sub(u32::from(bounds.low_s().integer()))
-                    .and_then(|span| span.checked_add(1))
-                    .ok_or(TmemWireError::new("LoadTile transfer width underflows"))?;
-                let rows = u32::from(bounds.high_t().integer())
-                    .checked_sub(u32::from(bounds.low_t().integer()))
-                    .and_then(|span| span.checked_add(1))
-                    .ok_or(TmemWireError::new("LoadTile transfer height underflows"))?;
+                let extent = bounds.load_tile_extent().map_err(|_| {
+                    TmemWireError::new("LoadTile transfer plan has a no-op extent")
+                })?;
+                let width = u32::from(extent.width().get());
+                let rows = u32::from(extent.rows().get());
                 let row_bytes = texel_bytes(image.size(), width)?;
                 let words_per_row = row_bytes.div_ceil(8);
                 let words = words_per_row
@@ -932,7 +944,7 @@ fn transfer_shape(
                 let padding = written
                     .checked_sub(logical)
                     .ok_or(TmemWireError::new("LoadTile padding byte count underflows"))?;
-                (logical, words, padding, words_per_row, rows)
+                (logical, words, words, padding, words_per_row, rows)
             }
             TmemLoadKind::Tlut { entries, .. } => {
                 // SGI RDP Command Summary Table 9 / libultra gbi.h
@@ -953,7 +965,7 @@ fn transfer_shape(
                 // not define). `defined_source_byte_mask`'s `Tlut` arm
                 // reports only the 2 *captured* source bytes (`0x03`), a
                 // distinct, narrower fact from this padding count.
-                (logical, words, 0, words, 1)
+                (logical, words, words, 0, words, 1)
             }
         };
     // **The source plan carries what the DMA READS, and that is kind-specific.**
@@ -980,12 +992,13 @@ fn transfer_shape(
     // ("LoadBlock: VRAM bpp size is larger than tile bpp. This is
     // unsupported."): the T state then changes between the two mirrored
     // writes of one TMEM word. With no T advance it loads as a one-row tile,
-    // which `MirroredLinear64` models. Temporary lane gap, mirrored from that
-    // refusal; `fn64-render-reference` does not reject it (see
-    // `transfer_layout`).
+    // which `MirroredLinear64` models. The test reads the words the DMA
+    // moves, not the landed prefix: a dropped word still advances T there.
+    // Temporary lane gap, mirrored from that refusal;
+    // `fn64-render-reference` does not reject it (see `transfer_layout`).
     if let (TmemTransferLayout::MirroredLinear64, TmemLoadKind::Block { dxt, .. }) = (layout, kind)
     {
-        let last_word = transfer_words.saturating_sub(1);
+        let last_word = requested_words.saturating_sub(1);
         if (u64::from(last_word) * u64::from(dxt.get())) >> 11 != 0 {
             return Err(TmemWireError::new(
                 "LoadBlock of a 32-bit image through a 16-bit load tile whose DXT advances T \
@@ -993,8 +1006,7 @@ fn transfer_shape(
             ));
         }
     }
-    let transfer_words = u16::try_from(transfer_words)
-        .map_err(|_| TmemWireError::new("TMEM transfer word count exceeds u16"))?;
+    let transfer_words = TmemTransferWordCount::new(transfer_words);
     let words_per_row = u16::try_from(words_per_row)
         .map_err(|_| TmemWireError::new("TMEM transfer row word count exceeds u16"))?;
     let row_count = u16::try_from(row_count)
@@ -1080,7 +1092,7 @@ fn destination_ranges(
     shape: TransferShape,
 ) -> Result<Vec<TmemRange>, TmemWireError> {
     let mut ranges = Vec::new();
-    for word in 0..shape.transfer_words {
+    for word in shape.transfer_words.indices() {
         let geometry = project_tmem_transfer_word(
             descriptor,
             kind,
@@ -1459,13 +1471,13 @@ mod tlut_transfer_plan_tests {
         let plan = load
             .transfer_plan()
             .expect("M4.3.1 closes LoadTLUT's transfer plan");
-        assert_eq!(plan.transfer_words(), 1);
+        assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(1));
         assert_eq!(plan.logical_source_bytes(), 2);
-        assert_eq!(plan.destination_word(0).unwrap(), 256);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
         assert_eq!(plan.undefined_padding_bytes(), 0);
         // 8 destination bytes are defined content (quadrication), but only
         // the entry's 2 real bytes are *captured* source bytes.
-        assert_eq!(plan.defined_source_byte_mask(0).unwrap(), 0x03);
+        assert_eq!(plan.defined_source_byte_mask(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 0x03);
     }
 
     #[test]
@@ -1474,12 +1486,12 @@ mod tlut_transfer_plan_tests {
         let plan = load
             .transfer_plan()
             .expect("256-entry TLUT closes a transfer plan");
-        assert_eq!(plan.transfer_words(), 256);
+        assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(256));
         assert_eq!(plan.logical_source_bytes(), 512);
-        assert_eq!(plan.destination_word(0).unwrap(), 256);
-        assert_eq!(plan.destination_word(255).unwrap(), 511);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(255)).unwrap(), 511);
         for word in 0..256 {
-            assert_eq!(plan.defined_source_byte_mask(word).unwrap(), 0x03);
+            assert_eq!(plan.defined_source_byte_mask(crate::tmem::TmemTransferWordIndex::new(word)).unwrap(), 0x03);
         }
     }
 
@@ -1502,15 +1514,15 @@ mod tlut_transfer_plan_tests {
         // silicon fact.
         let load = decode_tlut(511, 2, (0x300, 0x304)).unwrap();
         let plan = load.transfer_plan().unwrap();
-        assert_eq!(plan.destination_word(0).unwrap(), 511);
-        assert_eq!(plan.destination_word(1).unwrap(), 0);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 0);
     }
 
     #[test]
     fn destination_base_at_literal_256_stays_at_256() {
         let load = decode_tlut(256, 1, (0x300, 0x302)).unwrap();
         let plan = load.transfer_plan().unwrap();
-        assert_eq!(plan.destination_word(0).unwrap(), 256);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
     }
 
     #[test]
@@ -1520,12 +1532,12 @@ mod tlut_transfer_plan_tests {
         // high-bank-only wrap). See `project_tlut_full_domain_word`.
         let load = decode_tlut(511, 1, (0x300, 0x302)).unwrap();
         let plan = load.transfer_plan().unwrap();
-        assert_eq!(plan.destination_word(0).unwrap(), 511);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
 
         let load = decode_tlut(511, 2, (0x300, 0x304)).unwrap();
         let plan = load.transfer_plan().unwrap();
-        assert_eq!(plan.destination_word(0).unwrap(), 511);
-        assert_eq!(plan.destination_word(1).unwrap(), 0);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 0);
     }
 
     #[test]
@@ -1533,7 +1545,7 @@ mod tlut_transfer_plan_tests {
         let load = decode_tlut(256, 256, (0x300, 0x500)).unwrap();
         let plan = load.transfer_plan().unwrap();
         for word in 0..256u16 {
-            let destination = plan.destination_word(word).unwrap();
+            let destination = plan.destination_word(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap();
             assert!(
                 (256..512).contains(&destination),
                 "TLUT destination word {destination} at entry {word} escaped the high bank"
@@ -1544,8 +1556,8 @@ mod tlut_transfer_plan_tests {
         // with no wrap -- a 256th entry beyond this load's declared count
         // would be the one that wraps, back to word 0 under the full-domain
         // projection (see `destination_base_511_plus_one_entry_wraps_to_word_zero`).
-        assert_eq!(plan.destination_word(0).unwrap(), 256);
-        assert_eq!(plan.destination_word(255).unwrap(), 511);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(255)).unwrap(), 511);
     }
 
     #[test]
@@ -1557,8 +1569,8 @@ mod tlut_transfer_plan_tests {
         // adopts (see `project_tlut_full_domain_word`'s doc comment).
         let load = decode_tlut(511, 2, (0x300, 0x304)).unwrap();
         let plan = load.transfer_plan().unwrap();
-        assert_eq!(plan.destination_word(0).unwrap(), 511);
-        assert_eq!(plan.destination_word(1).unwrap(), 0);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
+        assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 0);
     }
 
     #[test]
@@ -1566,7 +1578,7 @@ mod tlut_transfer_plan_tests {
         let load = decode_tlut(256, 16, (0x300, 0x320)).unwrap();
         let plan = load.transfer_plan().unwrap();
         for word in 0..16u16 {
-            match plan.physical_word(word).unwrap() {
+            match plan.physical_word(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap() {
                 TmemTransferPhysicalWord::Linear(range) => {
                     let expected_start = (256 + u32::from(word)) * 8;
                     assert_eq!(range.start(), expected_start);
@@ -1609,12 +1621,12 @@ mod tlut_transfer_plan_tests {
         // widened mask is caught here.
         let load = decode_tlut(256, 3, (0x300, 0x306)).unwrap();
         let plan = load.transfer_plan().unwrap();
-        assert_eq!(plan.transfer_words(), 3);
+        assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(3));
         assert_eq!(plan.written_bytes(), 24);
         assert_eq!(plan.logical_source_bytes(), 6);
         assert_eq!(plan.undefined_padding_bytes(), 0);
         for word in 0..3u16 {
-            assert_eq!(plan.defined_source_byte_mask(word).unwrap(), 0x03);
+            assert_eq!(plan.defined_source_byte_mask(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap(), 0x03);
         }
     }
 
@@ -1629,8 +1641,8 @@ mod tlut_transfer_plan_tests {
         let load = decode_tlut(256, 3, (0x300, 0x306)).unwrap();
         let plan = load.transfer_plan().unwrap();
         for word in 0..3u16 {
-            assert_eq!(plan.defined_source_byte_mask(word).unwrap(), 0x03);
-            assert_eq!(plan.defined_destination_byte_mask(word).unwrap(), 0xff);
+            assert_eq!(plan.defined_source_byte_mask(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap(), 0x03);
+            assert_eq!(plan.defined_destination_byte_mask(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap(), 0xff);
         }
     }
 
@@ -1638,10 +1650,10 @@ mod tlut_transfer_plan_tests {
     fn logical_source_offset_is_sequential_two_bytes_per_entry() {
         let load = decode_tlut(256, 4, (0x300, 0x308)).unwrap();
         let plan = load.transfer_plan().unwrap();
-        assert_eq!(plan.logical_source_offset(0).unwrap(), 0);
-        assert_eq!(plan.logical_source_offset(1).unwrap(), 2);
-        assert_eq!(plan.logical_source_offset(2).unwrap(), 4);
-        assert_eq!(plan.logical_source_offset(3).unwrap(), 6);
+        assert_eq!(plan.logical_source_offset(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 0);
+        assert_eq!(plan.logical_source_offset(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 2);
+        assert_eq!(plan.logical_source_offset(crate::tmem::TmemTransferWordIndex::new(2)).unwrap(), 4);
+        assert_eq!(plan.logical_source_offset(crate::tmem::TmemTransferWordIndex::new(3)).unwrap(), 6);
     }
 
     #[test]
@@ -1649,8 +1661,8 @@ mod tlut_transfer_plan_tests {
         let load = decode_tlut(256, 4, (0x300, 0x308)).unwrap();
         let plan = load.transfer_plan().unwrap();
         for word in 0..4u16 {
-            assert!(!plan.word_uses_odd_row_exchange(word).unwrap());
-            assert_eq!(plan.row_advance_for_word(word).unwrap(), word);
+            assert!(!plan.word_uses_odd_row_exchange(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap());
+            assert_eq!(plan.row_advance_for_word(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap(), word);
         }
     }
 
@@ -1821,9 +1833,9 @@ mod tlut_transfer_plan_tests {
         };
         let first_plan = first.transfer_plan().unwrap();
         let second_plan = second.transfer_plan().unwrap();
-        assert_eq!(first_plan.transfer_words(), 4);
-        assert_eq!(second_plan.transfer_words(), 2);
-        assert_eq!(first_plan.destination_word(0).unwrap(), 256);
-        assert_eq!(second_plan.destination_word(0).unwrap(), 256);
+        assert_eq!(first_plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(4));
+        assert_eq!(second_plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(2));
+        assert_eq!(first_plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
+        assert_eq!(second_plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
     }
 }

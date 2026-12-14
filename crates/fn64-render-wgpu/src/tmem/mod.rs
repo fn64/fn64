@@ -107,9 +107,13 @@ pub use types::{
     TextureImage, TileAddressMode, TileCoordinate, TileDescriptor, TileIndex, TileSize,
     TlutEntryCount, TmemDxt, TmemLoad, TmemLoadContract, TmemLoadDestinationPlan, TmemLoadEpoch,
     TmemLoadKind, TmemLoadSourceIdentity, TmemLoadSourcePlan, TmemTransferLayout,
-    TmemTransferPhysicalWord, TmemTransferPlan, TmemTransferWord, TmemWordAddress,
+    TmemTransferPhysicalWord, TmemTransferPlan, TmemTransferWord, TmemTransferWordCount,
+    TmemTransferWordIndex, TmemWordAddress,
 };
 
+pub(crate) use types::TmemLoadNoOp;
+#[cfg(test)]
+pub(crate) use types::TmemLoadNoOpRule;
 pub(crate) use wire::{
     decode_tmem_command, decode_tmem_command_for_hle, TmemCommand, TmemSourcePlanStart, LOAD_BLOCK,
     LOAD_SYNC, LOAD_TILE, LOAD_TLUT, SET_TEXTURE_IMAGE, SET_TILE, SET_TILE_SIZE,

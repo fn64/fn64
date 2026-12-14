@@ -2413,18 +2413,7 @@ pub(super) fn stage_and_report(
             cpu_phase_attributed,
             task_cpu_phase_census::SourceSubphase::WordStageAndBlockValidity,
             || -> Result<(), WgpuRawDpcExecutionError> {
-                let tracks_block_footprint = matches!(load.shape(), TmemLoadShape::Block);
-                let mut block_footprint: Option<(u16, u16)> = None;
                 while let Some(word) = staged.next_expected_word() {
-                    if tracks_block_footprint {
-                        if let crate::tmem::TmemTransferPhysicalWord::Linear(_) = word.physical() {
-                            let destination = word.destination_word();
-                            block_footprint = Some(match block_footprint {
-                                None => (destination, destination),
-                                Some((low, high)) => (low.min(destination), high.max(destination)),
-                            });
-                        }
-                    }
                     let bytes = word_source_bytes(
                         &collector.reads,
                         source_accesses,
@@ -2439,20 +2428,6 @@ pub(super) fn stage_and_report(
                         .map_err(WgpuRawDpcExecutionError::Physical)?;
                 }
 
-                // A LoadBlock with DXT >= 0x800 advances its destination by more than
-                // one TMEM word per source word -- the row advance for tile rows
-                // >= 1 -- so it writes scattered words (e.g. DXT=0x800 -> words 0, 2,
-                // 4, 6) and skips the words between them. Hardware and both oracles
-                // (RT64, angrylion) read those skipped words back as their prior,
-                // zero-initialised content; only fn64's validity tracking would
-                // otherwise refuse a render tile that re-describes the block with a
-                // `line` reading a skipped word. The sweep is contiguous, so mark
-                // every word in `[low, high]` valid. Scoped to Block: a LoadTile
-                // that reads outside its own footprint still refuses (its interior
-                // has no such sweep gaps), keeping the WM2000 origin-term guard.
-                if let Some((low_word, high_word)) = block_footprint {
-                    staged.mark_block_footprint_valid(low_word, high_word);
-                }
                 Ok(())
             },
         )?;
@@ -2740,7 +2715,7 @@ mod lane_mapping_tests {
 
     fn linear_word(odd_row_exchange: bool, mask: u8) -> TmemTransferWord {
         TmemTransferWord::new(
-            0,
+            crate::tmem::TmemTransferWordIndex::new(0),
             0,
             1,
             0,
@@ -2755,7 +2730,7 @@ mod lane_mapping_tests {
 
     fn split_bank_word() -> TmemTransferWord {
         TmemTransferWord::new(
-            0,
+            crate::tmem::TmemTransferWordIndex::new(0),
             0,
             1,
             0,
@@ -2811,7 +2786,7 @@ mod lane_mapping_tests {
     #[test]
     fn tlut_big_endian_source_bytes_replicate_hi_lo_across_all_four_lanes() {
         let word = TmemTransferWord::new(
-            0,
+            crate::tmem::TmemTransferWordIndex::new(0),
             0,
             1,
             0,
@@ -2840,7 +2815,7 @@ mod lane_mapping_tests {
     #[test]
     fn tlut_wrong_source_length_returns_invalid_physical_fragment() {
         let word = TmemTransferWord::new(
-            0,
+            crate::tmem::TmemTransferWordIndex::new(0),
             0,
             1,
             0,

@@ -383,7 +383,7 @@ fn word_source_bytes_slices_the_row_the_word_names_not_the_first_row() {
 
     for row in 0..ROWS {
         let word = TmemTransferWord::new(
-            row as u16,
+            crate::tmem::TmemTransferWordIndex::new(row),
             row * ROW_BYTES as u32,
             FIRST_ACCESS + row,
             0,
@@ -420,7 +420,7 @@ fn word_source_bytes_refuses_a_word_that_overruns_its_own_row() {
     // the rows were flattened this would happily return 4 bytes of
     // row 0 followed by 4 bytes of row 1.
     let overrun = TmemTransferWord::new(
-        0,
+        crate::tmem::TmemTransferWordIndex::new(0),
         4,
         1,
         4,
@@ -441,7 +441,7 @@ fn word_source_bytes_refuses_a_word_that_overruns_its_own_row() {
     // A word naming an access outside the run is refused too, in both
     // directions.
     let before_run = TmemTransferWord::new(
-        0,
+        crate::tmem::TmemTransferWordIndex::new(0),
         0,
         0,
         0,
@@ -456,7 +456,7 @@ fn word_source_bytes_refuses_a_word_that_overruns_its_own_row() {
     );
     assert!(word_source_bytes(&reads, &source_accesses, 1, before_run).is_none());
     let past_run = TmemTransferWord::new(
-        0,
+        crate::tmem::TmemTransferWordIndex::new(0),
         0,
         9,
         0,
@@ -485,7 +485,7 @@ fn word_source_bytes_refuses_a_different_exact_source_access() {
     )
     .unwrap();
     let word = TmemTransferWord::new(
-        0,
+        crate::tmem::TmemTransferWordIndex::new(0),
         0,
         1,
         0,

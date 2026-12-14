@@ -257,6 +257,13 @@ impl ReferenceBackend {
         self.fb.as_ref()
     }
 
+    /// Physical TMEM byte `address` (`0..4096`), or `None` while any of its
+    /// bits is undefined. A diagnostic surface for cross-lane differentials,
+    /// the counterpart of `fn64-render-wgpu`'s `PhysicalTmemState::valid_byte`.
+    pub fn tmem_byte(&self, address: u16) -> Option<u8> {
+        self.rdp_decode_state.tmem_byte(usize::from(address) & 0x0fff)
+    }
+
     /// The image produced by the most recent VI presentation boundary.
     /// Unlike [`Self::framebuffer`], this includes VI-level blanking.
     pub fn presented_framebuffer(&self) -> Option<&Framebuffer> {

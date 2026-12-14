@@ -262,16 +262,29 @@ forms. M4.2.0 binds each admitted Load Block/Load Tile to two distinct views:
 an ordered immutable list of complete 64-bit transfer words, and a canonical
 sorted/disjoint union of physical TMEM bytes touched by those words. Each word
 retains its exact source-access/offset, defined-source-byte mask, destination
-word, DXT or tile-row advance, starting-TL-aware odd-row exchange, and linear
-or split-bank physical fragments. The union is the resource-journal effect;
+word, DXT or tile-row advance, tile-relative odd-row exchange (LoadBlock's
+DXT accumulator starts at row zero whatever TL is; paraLLEl-RDP
+`tmem_update.comp` 375-380, 446), and linear or split-bank physical
+fragments. The union is the resource-journal effect;
 it deliberately deduplicates repeated destinations while the ordered list
 does not. Thus a wrapped, overwritten, or differently ordered transfer cannot
 borrow another transfer's checked plan merely because it touches the same bytes.
 
-Public RDP documentation defines row padding to complete 64-bit transfers but
-does not define padding values. The contract therefore distinguishes logical
-defined-content masks from whole-word effect coverage; it does not mark
-padding as defined texture content or invent zeroes. Texture Image alone owns
+The DMA moves whole 64-bit words, so a row's padded tail lands in TMEM as the
+adjacent RDRAM bytes the source plan reads (paraLLEl-RDP `rdp_renderer.cpp`
+3417-3425, 3445-3448), never invented zeroes. The logical defined-content
+masks still cover only the texels the command names; the whole-word effect
+coverage includes the tail. A LoadBlock lands only the words whose
+destination, relative to the tile base, stays below 512 units (TMEM words,
+or slots per split-bank half): paraLLEl-RDP `update_tmem_16` and
+`update_tmem_32` gather each unit from the source word that targets it
+without wrapping, so an RGBA32 block's texels past 1,024, or a strided
+block's words past the end of TMEM, are dropped rather than written last
+(`landed_block_words`). Words a strided block steps over keep their prior
+state. One that was never written stays undefined, as it does in
+`fn64-render-reference`, and reading it traps. Wrapped LoadTile rows still land
+sequentially, last writer wins, where paraLLEl's per-slot gather would
+keep each row's first lap; that divergence is known and unresolved. Texture Image alone owns
 source format, size, width, and address even when Set Tile declares another
 size. Direct four-bit loads fail loudly because the public guidance requires a
 16-bit load form. RGBA32 plans use low/high 2 KiB bank fragments and reject a
@@ -284,6 +297,36 @@ running destination word across the full 512-word TMEM domain (word 511's
 successor is word 0) rather than staying inside the high half -- an explicit
 RT64/reference (`write_tlut`) parity policy, not a proven silicon fact; see
 `crates/fn64-render-wgpu/src/tmem/types.rs`'s `project_tlut_full_domain_word`.
+
+Load Tile and Load Block spans follow paraLLEl-RDP's `Renderer::load_tile`
+(`rdp_renderer.cpp`, pinned 388d70f, lines 3113-3128). These cases are
+hardware no-ops. They decode as `TmemLoadNoOp` and write no TMEM. They leave
+the tile size, the armed Load Sync and the resource plan unchanged:
+
+- a Load Tile whose integer high T is below its integer low T;
+- a Load Tile whose 12-bit wrapped width `((sh >> 2) - (sl >> 2) + 1) & 0xfff`
+  is zero;
+- a Load Block whose 12-bit wrapped count `(sh - sl + 1) & 0xfff` is zero or
+  above 2048.
+
+Any other inverted S is a real load. Load Tile wraps to a 3074-4095 texel row,
+and Load Block wraps to `4097 - (sl - sh)` texels once `sl - sh >= 2049`. Both
+read from `sl` onward and write through the usual 512-word TMEM wrap.
+paraLLEl-RDP drops loads whose estimated per-line footprint exceeds 2 KiB
+when the whole load exceeds 4 KiB ("Pure insanity", lines 3192-3197). That
+drop is its implementation limit, not a hardware rule, so this lane does not
+mirror it. `fn64-render-reference` applies the same rule (`gbi/tmem.rs`
+`load_tile_extent`, `load_block_texel_count`), and the two lanes are diffed by
+`rdp_harness` `cross_backend_differential_inverted_tmem_loads_are_hardware_no_ops`.
+The rule is in `TileSize::load_tile_extent` and `LoadBlockTexelCount::from_wire`
+(`src/tmem/types.rs`).
+
+A wrapped Load Tile can move up to 2,048 words a row for 1,024 rows, so a
+transfer's word count and index are `TmemTransferWordCount` and
+`TmemTransferWordIndex` (`u32`), not `u16`. Every word is executed in order,
+and a later word overwrites an earlier one at the same TMEM address. Load
+Block's TL is the whole 12-bit field, an integer row (paraLLEl-RDP
+`rdp_device.cpp` 644, `rdp_renderer.cpp` 3288).
 
 `RawDpcResourcePlan::bind_tmem_transfer` returns an immutable checked view. It
 revalidates workload, journal, submission, memory layout, source slice,

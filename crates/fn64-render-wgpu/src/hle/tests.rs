@@ -2734,8 +2734,10 @@ fn wgpu_backend_hle_gpu_unsupported_texrect_falls_back_to_cpu_and_unused_tile1_s
             cmd_fillrect(0, 0, 15, 15),
             // SetTextureImage: fmt=4 (I), siz=1 (8b), width=8 (7)
             ((0xfdu32 << 24) | (4 << 21) | (1 << 19) | 7, tex_i8_addr),
-            // SetTile tile 7: fmt=4 (I), siz=1 (8b), line=1, tmem=0
-            ((0xf5u32 << 24) | (4 << 21) | (1 << 19) | (1 << 9), 7u32 << 24),
+            // SetTile tile 7: fmt=4 (I), siz=1 (8b), line=0 (gDPLoadBlock's
+            // load tile), tmem=0. A nonzero line would step each word one
+            // row further, leaving words the render tile reads unwritten.
+            ((0xf5u32 << 24) | (4 << 21) | (1 << 19), 7u32 << 24),
             (0xe600_0000, 0),
             // LoadBlock tile 7: 32 bytes = 4 64-bit words -> lrs = 31 (I8 texels), dxt = 2048
             (0xf300_0000, (7u32 << 24) | (31u32 << 12) | 0x0800),
@@ -2776,7 +2778,8 @@ fn wgpu_backend_hle_gpu_unsupported_texrect_falls_back_to_cpu_and_unused_tile1_s
             cmd_setfillcolor(0x0001_0001),
             cmd_fillrect(0, 0, 15, 15),
             ((0xfdu32 << 24) | (2 << 19) | 7, tex_rgba16_addr),
-            ((0xf5u32 << 24) | (2 << 19) | (2 << 9), 7u32 << 24),
+            // Load tile line 0, as in case 1.
+            ((0xf5u32 << 24) | (2 << 19), 7u32 << 24),
             (0xe600_0000, 0),
             (0xf300_0000, (7u32 << 24) | (31u32 << 12) | 0x0400),
             // Configure BOTH tile 0 and tile 1 in TMEM

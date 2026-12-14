@@ -762,10 +762,9 @@ impl Tmem {
                 }
             }
             G_IM_SIZ_32B => {
-                assert!(
-                    base < TMEM_HALF_BYTES,
-                    "32-bit texture load base {base:#05x} is outside low TMEM"
-                );
+                // The load validates the descriptor's base (`tmem.rs`
+                // `assert_split_bank_load_base`); a later row wraps inside
+                // its 2 KiB half.
                 let [r, g, b, a] = value.to_be_bytes();
                 let low = (base + x * 2) & (TMEM_HALF_BYTES - 1);
                 self.write_byte(low, odd_row, r);
@@ -801,7 +800,9 @@ impl Tmem {
     #[inline]
     pub(super) fn read_texel(&self, tile: Tile, x: usize, row: usize, size: u8) -> u32 {
         let base = Self::row_base(tile, row);
-        let odd_row = (usize::from(tile.ult) / 4 + row) & 1 != 0;
+        // Tile-relative row parity, the rule every load writes with
+        // (`tmem.rs` `odd_transfer_row`).
+        let odd_row = row & 1 != 0;
         // Lazy diagnostic: only formatted if a read hits uninitialized TMEM.
         // `tmem`, `x`, `row` are Copy, so a fresh closure per call is free.
         let tmem = tile.tmem;
@@ -823,8 +824,8 @@ impl Tmem {
             }
             G_IM_SIZ_32B => {
                 assert!(
-                    base < TMEM_HALF_BYTES,
-                    "32-bit texture sample base {base:#05x} is outside low TMEM"
+                    usize::from(tile.tmem) * 8 < TMEM_HALF_BYTES,
+                    "32-bit texture sample base word {tmem} is outside low TMEM"
                 );
                 let low = (base + x * 2) & (TMEM_HALF_BYTES - 1);
                 u32::from_be_bytes([
@@ -883,7 +884,7 @@ impl TmemTexture {
     pub(super) fn sample(&self, x: usize, y: usize) -> [u8; 4] {
         if self.tile.fmt == G_IM_FMT_YUV && self.tile.siz == G_IM_SIZ_16B {
             let base = Tmem::row_base(self.tile, y);
-            let odd_row = (usize::from(self.tile.ult) / 4 + y) & 1 != 0;
+            let odd_row = y & 1 != 0;
             let pair = x / 2;
             let tmem = self.tile.tmem;
             let ctx = || format!("YUV tile at TMEM word {tmem} texel ({x}, {y})");
@@ -1025,6 +1026,12 @@ pub(crate) struct RdpDecodeState {
 }
 
 impl RdpDecodeState {
+    /// Physical TMEM byte `address`, or `None` while any of its bits is
+    /// undefined.
+    pub(crate) fn tmem_byte(&self, address: usize) -> Option<u8> {
+        (self.tex.tmem.valid[address] == u8::MAX).then(|| self.tex.tmem.bytes[address])
+    }
+
     pub(crate) fn texture_filter(&self) -> TextureFilter {
         self.other_mode.texture_filter()
     }

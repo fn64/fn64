@@ -22,7 +22,7 @@ use crate::raw_dpc::BoundTmemTransfer;
 
 use super::{
     ProposedTmemImageIdentity, TmemByteSource, TmemLoadEpoch, TmemLoadSourceIdentity,
-    TmemSnapshotIdentity, TmemTransferPhysicalWord, TmemTransferWord,
+    TmemSnapshotIdentity, TmemTransferPhysicalWord, TmemTransferWord, TmemTransferWordIndex,
 };
 
 const TMEM_LEN: usize = TMEM_BYTES as usize;
@@ -581,11 +581,9 @@ impl HlePhysicalTmemShadow {
         mut read_logical: impl FnMut(u32, &mut [u8]) -> bool,
     ) -> Result<(), PhysicalTmemError> {
         let word_count = load.transfer_words;
-        let is_block = matches!(load.kind, super::TmemLoadKind::Block { .. });
         let is_tlut = matches!(load.kind, super::TmemLoadKind::Tlut { .. });
-        let mut block_footprint: Option<(u16, u16)> = None;
 
-        for word_idx in 0..word_count {
+        for word_idx in word_count.indices() {
             let geometry = super::types::project_tmem_transfer_word(
                 load.descriptor,
                 load.kind,
@@ -604,7 +602,7 @@ impl HlePhysicalTmemShadow {
                         .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?;
                     base.start()
                         .get()
-                        .checked_add(u32::from(word_idx) * 8)
+                        .checked_add(word_idx.get() * 8)
                         .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?
                 }
                 super::TmemLoadKind::Tlut { .. } => {
@@ -614,7 +612,7 @@ impl HlePhysicalTmemShadow {
                         .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?;
                     base.start()
                         .get()
-                        .checked_add(u32::from(word_idx) * 2)
+                        .checked_add(word_idx.get() * 2)
                         .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?
                 }
                 super::TmemLoadKind::Tile { .. } => {
@@ -622,8 +620,8 @@ impl HlePhysicalTmemShadow {
                     if wpr == 0 {
                         return Err(PhysicalTmemError::InvalidPhysicalFragment);
                     }
-                    let row = usize::from(word_idx) / wpr;
-                    let within = usize::from(word_idx) % wpr;
+                    let row = word_idx.get() as usize / wpr;
+                    let within = word_idx.get() as usize % wpr;
                     let row_range = load
                         .source_ranges
                         .get(row)
@@ -642,15 +640,6 @@ impl HlePhysicalTmemShadow {
             }
 
             let physical = geometry.physical();
-            if is_block {
-                if let super::TmemTransferPhysicalWord::Linear(_) = physical {
-                    let dst = geometry.destination_word();
-                    block_footprint = Some(match block_footprint {
-                        None => (dst, dst),
-                        Some((low, high)) => (low.min(dst), high.max(dst)),
-                    });
-                }
-            }
 
             let physical_lanes: [Option<u8>; 8] = if is_tlut {
                 let (hi, lo) = (Some(buf[0]), Some(buf[1]));
@@ -681,17 +670,6 @@ impl HlePhysicalTmemShadow {
                     self.valid[address] = true;
                 } else {
                     self.valid[address] = false;
-                }
-            }
-        }
-
-        if let Some((low_word, high_word)) = block_footprint {
-            for word in low_word..=high_word {
-                let base = usize::from(word) * 8;
-                for address in base..base + 8 {
-                    if address < TMEM_LEN && !self.valid[address] {
-                        self.valid[address] = true;
-                    }
                 }
             }
         }
@@ -809,7 +787,7 @@ impl StagedTmemTransaction {
             self.load_binding,
         )?;
         let word = physical_bytes.word();
-        if usize::from(word.index()) < self.next_word {
+        if (word.index().get() as usize) < self.next_word {
             return Err(PhysicalTmemError::DuplicateWord {
                 index: word.index(),
             });
@@ -867,7 +845,7 @@ impl StagedTmemTransaction {
                 .get(self.next_word)
                 .copied()
                 .ok_or(PhysicalTmemError::ExtraWord {
-                    index: u16::try_from(self.next_word).unwrap_or(u16::MAX),
+                    index: TmemTransferWordIndex::new(u32::try_from(self.next_word).unwrap_or(u32::MAX)),
                 })?;
         validate_physical_lane_mask(expected, physical_lanes)?;
         self.stage_expected_word(expected, physical_lanes)
@@ -890,41 +868,6 @@ impl StagedTmemTransaction {
         }
         self.next_word += 1;
         Ok(())
-    }
-
-    /// Marks the whole contiguous TMEM word span a LoadBlock's DXT sweep
-    /// passed over as valid, filling the words the sweep skipped with their
-    /// underlying (zero-initialised) storage byte.
-    ///
-    /// A LoadBlock with DXT >= 0x800 advances the destination by more than
-    /// one word per source word (the "row advance" for tile rows >= 1), so
-    /// its scattered destination words leave gaps between them -- e.g.
-    /// DXT=0x800 writes TMEM words 0, 2, 4, 6 and skips 1, 3, 5. Hardware
-    /// (and the RT64 / angrylion oracles) read those skipped words back as
-    /// their prior content, which in a fresh packet is zero; only fn64's own
-    /// validity tracking would otherwise refuse a render tile that
-    /// re-describes the load with a `line` that reads a skipped word. The
-    /// swept span is contiguous, so marking every word in
-    /// `[low_word, high_word]` valid keeps that reader hardware-faithful
-    /// without weakening the refusal for bytes NO load ever touched (a
-    /// LoadTile whose reader addresses outside its own footprint still
-    /// refuses; only LoadBlock's own interior gaps become readable zeros).
-    ///
-    /// Bytes an actual transfer word already defined keep their value and
-    /// touch generation; only genuinely-skipped words are back-filled. The
-    /// fill is invisible to the sealed load's effects and proposal digest,
-    /// which are keyed on the destination access ranges alone
-    /// (`project_load` / `proposal_identity`), so this is purely a widening
-    /// of what the in-packet reader may sample.
-    pub(crate) fn mark_block_footprint_valid(&mut self, low_word: u16, high_word: u16) {
-        for word in low_word..=high_word {
-            let base = usize::from(word) * 8;
-            for address in base..base + 8 {
-                if address < TMEM_LEN && !self.packet.valid[address] {
-                    self.packet.valid[address] = true;
-                }
-            }
-        }
     }
 
     /// Completes this load, snapshots its canonical postimage effects, and
@@ -1580,28 +1523,28 @@ pub enum PhysicalTmemError {
     },
     #[error("TMEM transfer word {index} was staged twice")]
     DuplicateWord {
-        index: u16,
+        index: TmemTransferWordIndex,
     },
     #[error("TMEM transfer has unexpected extra word {index}")]
     ExtraWord {
-        index: u16,
+        index: TmemTransferWordIndex,
     },
     #[error("TMEM transfer word {index} uses the wrong physical fragment")]
     FragmentMismatch {
-        index: u16,
+        index: TmemTransferWordIndex,
     },
     #[error(
         "TMEM transfer expected word {expected}, found word {actual} from another plan"
     )]
     WordPlanMismatch {
-        expected: u16,
-        actual: u16,
+        expected: TmemTransferWordIndex,
+        actual: TmemTransferWordIndex,
     },
     #[error(
         "TMEM transfer word {index} needs physical-lane mask {expected:#04x}, found {actual:#04x}"
     )]
     PhysicalLaneMaskMismatch {
-        index: u16,
+        index: TmemTransferWordIndex,
         expected: u8,
         actual: u8,
     },
@@ -1781,7 +1724,7 @@ fn validate_transfer(
             field: "load epoch",
         });
     }
-    if plan.transfer_words() as usize != transfer.words().len() {
+    if plan.transfer_words().get() as usize != transfer.words().len() {
         return Err(PhysicalTmemError::TransferPlanMismatch {
             field: "word count",
         });
@@ -1939,7 +1882,7 @@ fn neutral_transfer_word(word: fn64_render::NeutralTmemTransferWord) -> TmemTran
         conversions.set(conversions.get() + 1);
     });
     TmemTransferWord::new(
-        word.index,
+        TmemTransferWordIndex::new(word.index),
         word.logical_source_offset,
         word.source_access_index,
         word.source_access_byte_offset,
@@ -2150,7 +2093,7 @@ fn validate_physical_plan(
 
     let mut touched = [false; TMEM_LEN];
     for (index, word) in words.iter().copied().enumerate() {
-        if usize::from(word.index()) != index {
+        if word.index().get() as usize != index {
             return Err(PhysicalTmemError::DestinationPlanMismatch);
         }
         physical_defined_lane_mask(word)?;
@@ -2750,7 +2693,7 @@ mod tests {
         .unwrap();
         let transfer_words: Vec<NeutralTmemTransferWord> = (0..source_rows)
             .map(|row| NeutralTmemTransferWord {
-                index: row as u16,
+                index: row,
                 logical_source_offset: row * 8,
                 source_access_index: 1 + row,
                 source_access_byte_offset: 0,
@@ -3147,7 +3090,7 @@ mod tests {
                 None
             } else {
                 let byte = first_byte
-                    .wrapping_add(word.index() as u8 * 8)
+                    .wrapping_add(word.index().get() as u8 * 8)
                     .wrapping_add(defined_ordinal);
                 defined_ordinal = defined_ordinal.wrapping_add(1);
                 Some(byte)
@@ -3292,7 +3235,7 @@ mod tests {
                 assert_eq!(state.last_touched_generation[address], 1);
                 if physical_defined_lane_mask(word).unwrap() & (1 << lane) != 0 {
                     let expected = 0x20_u8
-                        .wrapping_add(word.index() as u8 * 8)
+                        .wrapping_add(word.index().get() as u8 * 8)
                         .wrapping_add(defined_ordinal);
                     assert_eq!(state.bytes[address], expected);
                     assert_eq!(state.valid_byte(address as u16), Some(expected));
@@ -3417,7 +3360,7 @@ mod tests {
             };
             for (odd_row_exchange, expected) in [(false, even), (true, odd)] {
                 let word = TmemTransferWord::new(
-                    0,
+                    crate::tmem::TmemTransferWordIndex::new(0),
                     0,
                     0,
                     0,
@@ -3659,7 +3602,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             duplicate.stage_word(repeated),
-            Err(PhysicalTmemError::DuplicateWord { index: 0 })
+            Err(PhysicalTmemError::DuplicateWord { index })
+                if index == crate::tmem::TmemTransferWordIndex::new(0)
         ));
         assert_eq!(state.generation(), 0);
     }
@@ -4645,7 +4589,7 @@ mod tests {
                 // pair. Field access is legal here: `tests` is a descendant
                 // module of the crate that declares `TmemTransferWord`.
                 let mut word = TmemTransferWord::new(
-                    0,
+                    crate::tmem::TmemTransferWordIndex::new(0),
                     0,
                     0,
                     0,
@@ -4660,7 +4604,7 @@ mod tests {
                 word
             } else {
                 TmemTransferWord::new(
-                    0,
+                    crate::tmem::TmemTransferWordIndex::new(0),
                     0,
                     0,
                     0,

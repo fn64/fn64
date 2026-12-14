@@ -138,7 +138,9 @@ pub enum NeutralTmemTransferPhysicalWord {
 /// `TmemTransferWord` field-for-field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NeutralTmemTransferWord {
-    pub index: u16,
+    /// `u32`: a 12-bit-wrapped LoadTile transfers up to 2,048 words a row
+    /// for up to 1,024 rows.
+    pub index: u32,
     pub logical_source_offset: u32,
     pub source_access_index: u32,
     pub source_access_byte_offset: u32,

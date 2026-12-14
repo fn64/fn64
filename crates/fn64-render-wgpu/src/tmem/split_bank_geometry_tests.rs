@@ -15,7 +15,7 @@
 
 use fn64_render_ir::TmemRange;
 
-use super::types::project_tmem_transfer_word;
+use super::types::{project_tmem_transfer_word, TmemTransferWordCount, TmemTransferWordIndex};
 use super::{
     TileAddressMode, TileCoordinate, TileDescriptor, TileSize, TmemDxt, TmemLoadKind,
     TmemTransferLayout, TmemTransferPhysicalWord, TmemWordAddress,
@@ -115,9 +115,9 @@ fn fn64_scatter(
             descriptor,
             kind,
             TmemTransferLayout::SplitBanks64,
-            transfer_words,
+            TmemTransferWordCount::new(u32::from(transfer_words)),
             words_per_row,
-            word,
+            TmemTransferWordIndex::new(u32::from(word)),
         )
         .unwrap();
         let (low, high) = split(geometry.physical());
@@ -369,9 +369,9 @@ fn rgba32_block_source_words_pack_four_bytes_per_half() {
                 descriptor,
                 kind,
                 TmemTransferLayout::SplitBanks64,
+                TmemTransferWordCount::new(512),
                 512,
-                512,
-                word,
+                TmemTransferWordIndex::new(word),
             )
             .unwrap()
             .physical(),
@@ -556,9 +556,9 @@ fn fn64_mirrored_scatter(
             descriptor,
             kind,
             TmemTransferLayout::MirroredLinear64,
-            transfer_words,
+            TmemTransferWordCount::new(u32::from(transfer_words)),
             words_per_row,
-            word,
+            TmemTransferWordIndex::new(u32::from(word)),
         )
         .unwrap();
         let TmemTransferPhysicalWord::Linear(range) = geometry.physical() else {

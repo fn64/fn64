@@ -12,8 +12,9 @@
 //! `SetCombine`), `RawTriangle`, and `TextureRectangle`/
 //! `TextureRectangleFlip` (admitted as two `RdpTriangleCommand` pushes each,
 //! reusing the same triangle draw path -- see `push_decoded_raw_dpc`'s
-//! `TextureRectangle` arm). `NoOp` is admitted and discarded: it carries no
-//! resource identity or state delta, so it is pushed nowhere and simply
+//! `TextureRectangle` arm). `NoOp` and `TmemLoadNoOp` (a LoadTile/LoadBlock
+//! whose span moves no texels) are admitted and discarded: they carry no
+//! resource identity or state delta, so they are pushed nowhere and simply
 //! skipped.
 //! `SetConvert`, `SetKeyR`, and `SetKeyGB` are carried in the decoder's
 //! durable state delta. They have no resource accesses or raster consumer.
@@ -227,6 +228,7 @@ fn opcode_name(kind: &RawDpcCommandKind) -> &'static str {
         | RawDpcCommandKind::LoadBlock(_)
         | RawDpcCommandKind::LoadTile(_)
         | RawDpcCommandKind::LoadTlut(_)
+        | RawDpcCommandKind::TmemLoadNoOp(_)
         | RawDpcCommandKind::TextureRectangle(_) => {
             unreachable!("admitted kinds are pushed, never rejected")
         }
@@ -458,7 +460,7 @@ fn neutral_transfer_physical(range: TmemTransferPhysicalWord) -> NeutralTmemTran
 
 fn neutral_transfer_word(word: TmemTransferWord) -> NeutralTmemTransferWord {
     NeutralTmemTransferWord {
-        index: word.index(),
+        index: word.index().get(),
         logical_source_offset: word.logical_source_offset(),
         source_access_index: word.source_access_index(),
         source_access_byte_offset: word.source_access_byte_offset(),
@@ -1144,7 +1146,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     after,
                 });
             }
-            RawDpcCommandKind::NoOp { .. } => {}
+            RawDpcCommandKind::NoOp { .. } | RawDpcCommandKind::TmemLoadNoOp(_) => {}
             RawDpcCommandKind::FillRectangle(rectangle) => {
                 // Narrow admission. `plan_fill` has already refused every
                 // fill this backend cannot execute -- Copy cycle, missing
@@ -1853,7 +1855,7 @@ mod tests {
         assert_eq!(load.row_count(), transfer_plan.row_count());
         assert_eq!(
             load.transfer_words().len(),
-            transfer_plan.transfer_words() as usize
+            transfer_plan.transfer_words().get() as usize
         );
 
         let bound = decoded
