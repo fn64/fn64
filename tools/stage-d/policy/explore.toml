@@ -1,0 +1,38 @@
+# Title-agnostic exploration policy for the Stage D probe.
+# Clock: emulated 60 Hz VI fields. Stick range is the signed OSContPad axis.
+# The driver presses only while the guest is polling the controller.
+schema = "fn64.stage-d.policy.v1"
+name = "explore-v1"
+seed = 1
+
+# One tap holds the buttons this many fields, then releases at least this long
+# so the guest sees a fresh edge on the next tap.
+tap_fields = 6
+release_fields = 12
+
+# "Polling" = at least one standard-controller read within this window.
+poll_window_fields = 60
+# "Waiting for input" = polling and the presented frame unchanged this long.
+static_fields = 45
+
+# No input before this: let logos and the first reads happen untouched.
+first_input_s = 3.0
+
+# Menu phase: taps only. Static polled screens get a tap at once; animated
+# polled screens (attract loops, animated titles) get one on a timer that
+# backs off from nudge_initial_s to nudge_max_s.
+menu_until_s = 75.0
+nudge_initial_s = 2.0
+nudge_backoff = 1.5
+nudge_max_s = 8.0
+menu_taps = [["START"], ["A"], ["A"], ["A"]]
+
+# Wander phase: seeded stick holds with button combinations; a static polled
+# screen (dialog, pause, game over) gets waiting_taps instead.
+[wander]
+hold_min_s = 0.5
+hold_max_s = 2.5
+stick_magnitude = 70
+directions = 8
+buttons = [[], ["A"], ["B"], ["A"], ["Z"], ["A", "B"]]
+waiting_taps = [["A"], ["A"], ["START"]]

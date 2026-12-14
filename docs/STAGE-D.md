@@ -1,0 +1,131 @@
+# Stage D: playable
+
+Stages A–C ask whether a ROM recompiles (A), reaches live VI (B), and renders
+graphics (C). Stage D asks whether a player could play it. The verdict must
+come from emulator state alone: no per-title labels, scripts or screenshots
+judged by hand. This page defines the tiers, how each is measured, and what
+the measurement cannot tell apart.
+
+The probe is `tools/stage-d/` (README there). Thresholds live in
+`tools/stage-d/criteria.toml`; this page names them, the file holds the numbers.
+
+## Observables
+
+Everything below is built from four per-field signals that the probe records
+for every emulated 60 Hz VI field:
+
+- **Frame:** a 64-bit hash of the latest presented post-VI field (RGBA and
+  dimensions), carried forward until a new field is presented.
+- **Controller reads:** the number of successful standard-controller Joybus
+  reads (PIF command `0x01`, n64brew PIF-NUS) on port 1. The probe counts them
+  through `fn64_abi::ControllerReadOverride`, which every such read passes
+  through. Both raw SI DMA and the libultra
+  `osContStartReadData`/`osContGetReadData` path reach it.
+- **Delivered input:** a press counts as delivered only when the guest actually
+  read the pad while it was held. A press the game never read cannot explain
+  anything.
+- **Audio:** cumulative AI buffers and nonzero PCM samples, sampled once per
+  emulated second.
+
+## Attribution: why a divergence means "input did it"
+
+Emulation runs in virtual time and is deterministic, and the driver's
+decisions depend only on those observations and a seeded PRNG. Two runs of the
+same ROM therefore produce the same frames field for field. The probe can run
+the same ROM with `--mute-from-s T`: the driver still decides, but the guest
+reads a neutral pad from T onward. Up to T, the muted run must match the
+driven run on every field, and the verdict checks that. After T, the only
+difference between the runs is the input, so the first field where frames
+differ shows the game responding to input.
+
+D1 needs only the first divergence, so the control runs with
+`--stop-on-divergence-from` the driven run and stops at the first field where
+its frame differs.
+
+If the runs differ before the mute point, or before the first input delivered
+after it, the verdict is `nondeterministic`. That says nothing about
+playability and is reported as an emulator bug.
+
+Guest RAM divergence is not used. libultra's `osContGetReadData` copies the
+pad into guest RAM, so RAM always diverges once input is read, whether or not
+the game reacts to it.
+
+## Tiers
+
+| Tier | Name | Passes when |
+|---|---|---|
+| D0 | survives | The driven run reaches `driven_s` emulated seconds with no panic and within its CPU cap. |
+| D1 | input-responsive | The guest read a delivered press, the no-input control (`--mute-from-s 0`) matches the driven run up to that read, and frames first diverge no later than `response_window_s` after a delivered press and before `d1_horizon_s`. |
+| D2 | sustained play | D0 and D1, plus all four late checks below. |
+
+D2 late checks, over the driven run's last `late_window_s` seconds unless
+stated:
+
+1. **Late input still matters.** Replay the driven run muted from `probe_at_s`
+   for `probe_len_s` seconds. The prefix must match. Frames must first diverge
+   within `response_window_s` of a delivered press, and differ on at least
+   `probe_divergence_fraction` of fields from the first delivered read on.
+   A demo or attract loop that ignores the pad fails here.
+2. **Polling continues:** a controller read in at least `poll_fraction` of
+   seconds.
+3. **The screen is moving:** distinct frame hashes per field at least
+   `distinct_fraction`. A still menu, a blinking prompt or a hang fails here.
+4. **Audio is alive:** nonzero PCM in at least `audio_fraction` of seconds.
+   The summary also reports "D2 except audio", so audio bugs show up as their
+   own count and don't hide the rest.
+
+A ROM that fails gets one **blocker**, the first failed check in this order:
+
+| Blocker | Meaning |
+|---|---|
+| `crash:<site>` | Panic (normalized `crates/…:line`) or abort before D1 could be decided. |
+| `timeout` | The run hit its CPU cap; too slow to judge, not a verdict. |
+| `never_polled` | The guest never read the controller. |
+| `no_delivered_input` | It read, but never while a press was held. |
+| `stalled` / `stalled_black` | Delivered presses, no divergence, and the presented frame never changed in the driven run's last `stall_s` seconds (frozen; `_black` if that frame is black or uniform). |
+| `input_ignored` | Delivered presses, no frame divergence within the horizon, screen still changing. |
+| `late_response` | Frames diverged, but too long after the press. |
+| `nondeterministic` | Control and driven differ before any input; emulator bug. |
+| `late_crash:<site>` | D1 passed, then a panic before `driven_s`. |
+| `late_input_ignored` | Late probe shows no response. |
+| `probe_crash:<site>` / `probe_timeout` | The late-probe replay died before it could answer. |
+| `short_run` | A clean driven record shorter than `driven_s` (stale or misconfigured run). |
+| `polling_stopped` / `static_screen` / `audio_silent` | The matching late check failed. |
+
+## Adaptive driver
+
+The driver (`tools/stage-d/src/driver.rs`) has no per-title logic. Its
+parameters come from a policy file (`tools/stage-d/policy/explore.toml`):
+
+- It presses only while the guest is polling (a read within
+  `poll_window_fields`), and not before `first_input_s`.
+- **Menu phase** (until `menu_until_s`): a polled, static screen ("waiting for
+  input") gets the next tap from `menu_taps` at once. A polled, animated screen
+  (attract loops, animated titles) gets one on a timer. The timer starts at
+  `nudge_initial_s` and backs off by `nudge_backoff` up to `nudge_max_s`.
+- **Wander phase:** seeded stick holds in `directions` directions with button
+  combinations from `wander.buttons`. A static polled screen (dialog, pause,
+  game over) gets `wander.waiting_taps` instead.
+
+Every hold is recorded with its reason and how many reads saw it, so a reader
+can audit each decision.
+
+## Nonclaims
+
+- D2 is a heuristic. A responsive menu with a moving background passes every
+  late check, and so does gameplay. D2 means "a game-like loop that keeps
+  responding to input", not "a human confirmed gameplay". Calibrate D2 with
+  the snapshots the probe saves every 30 s before treating a count as a
+  product claim.
+- Port 1 only. A game that waits for input on another port shows
+  `never_polled`.
+- No Controller Pak, Rumble Pak or Transfer Pak is attached beyond what boot
+  wiring already configures.
+- One policy and one seed. A ROM that needs a button the policy never presses
+  (for example a C-button to start) fails D1. That is a driver blocker, not
+  an emulator bug, and shows as `input_ignored` or `static_screen`.
+- Determinism is checked per ROM from field 0 up to the first delivered read.
+  The no-input control uses the same mechanism, so a ROM that is
+  nondeterministic only after input would show up in the late probe, not D1.
+- Sample counts are for the sample. The scoreboard records the sample size
+  next to the Stage D numbers (`stage_d_measured`).

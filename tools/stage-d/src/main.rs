@@ -1,0 +1,646 @@
+//! Stage D probe: boot one ROM headlessly in emulated time, drive the
+//! controller with the adaptive policy, and record per-field evidence (frame
+//! hash, controller reads, delivered input, audio counters) for the offline
+//! D1/D2 verdict in `stage_d.py`.
+//!
+//! `--mute-from-s S` keeps the driver's decisions but delivers a neutral pad
+//! from that emulated second on. Because emulation and the driver are
+//! deterministic, a muted run matches the driven run field for field until
+//! then, so any later divergence is caused by input. `--mute-from-s 0` is the
+//! no-input control.
+
+#[allow(dead_code)]
+#[path = "../../corpus-reel/src/boot.rs"]
+mod boot;
+#[allow(dead_code)]
+#[path = "../../corpus-reel/src/capture.rs"]
+mod capture;
+mod driver;
+
+use driver::{Driver, FieldObservation, PadState, Policy, Reason};
+use serde::Serialize;
+use std::cell::Cell;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
+const SCHEMA: &str = "fn64.stage-d.run.v1";
+
+#[cfg(unix)]
+fn thread_cpu_secs() -> Option<f64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid out-pointer for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    (rc == 0).then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9)
+}
+
+#[cfg(not(unix))]
+fn thread_cpu_secs() -> Option<f64> {
+    None
+}
+
+/// Emulation runs on one thread, so its CPU time measures emulated progress
+/// independent of host load; wall time is the fallback without that clock.
+struct Budget {
+    wall_start: Instant,
+    cpu_start: Option<f64>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self { wall_start: Instant::now(), cpu_start: thread_cpu_secs() }
+    }
+
+    fn used_secs(&self) -> f64 {
+        match (self.cpu_start, thread_cpu_secs()) {
+            (Some(start), Some(now)) => now - start,
+            _ => self.wall_start.elapsed().as_secs_f64(),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.cpu_start.is_some() { "thread_cpu" } else { "wall" }
+    }
+}
+
+#[derive(Clone)]
+struct Args {
+    rom: PathBuf,
+    out_dir: PathBuf,
+    fields: u64,
+    policy: PathBuf,
+    mute_from: Option<u64>,
+    save_type: Option<fn64_runtime::SaveType>,
+    timeout_secs: u64,
+    snap_every_fields: u64,
+    ffmpeg: Option<PathBuf>,
+    /// Frame hashes of an earlier run; stop after the first field that differs.
+    stop_on_divergence_from: Option<Vec<String>>,
+    device_trace: bool,
+}
+
+const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
+[--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash] \
+[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace]";
+
+fn parse_args() -> Args {
+    let mut rom = None;
+    let mut out_dir = None;
+    let mut policy = None;
+    let mut seconds = 180.0f64;
+    let mut mute_from_s: Option<f64> = None;
+    let mut save_type = None;
+    let mut timeout_secs = 900u64;
+    let mut snap_every_s = 0.0f64;
+    let mut ffmpeg = None;
+    let mut stop_on_divergence_from = None;
+    let mut device_trace = false;
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
+        match arg.as_str() {
+            "--rom" => rom = Some(PathBuf::from(value("--rom"))),
+            "--out-dir" => out_dir = Some(PathBuf::from(value("--out-dir"))),
+            "--policy" => policy = Some(PathBuf::from(value("--policy"))),
+            "--seconds" => seconds = value("--seconds").parse().expect("--seconds number"),
+            "--mute-from-s" => mute_from_s = Some(value("--mute-from-s").parse().expect("--mute-from-s number")),
+            "--timeout-secs" => timeout_secs = value("--timeout-secs").parse().expect("--timeout-secs integer"),
+            "--snap-every-s" => snap_every_s = value("--snap-every-s").parse().expect("--snap-every-s number"),
+            "--ffmpeg" => ffmpeg = Some(PathBuf::from(value("--ffmpeg"))),
+            "--device-trace" => device_trace = true,
+            "--stop-on-divergence-from" => {
+                let path = value("--stop-on-divergence-from");
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+                let run: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {path}: {e}"));
+                let frames = run["trace"]["frame"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{path} has no trace.frame array"))
+                    .iter()
+                    .map(|v| v.as_str().unwrap_or_else(|| panic!("{path}: non-string frame hash")).to_string())
+                    .collect();
+                stop_on_divergence_from = Some(frames);
+            }
+            "--save-type" => {
+                save_type = Some(match value("--save-type").as_str() {
+                    "sram" => fn64_runtime::SaveType::SramBanked,
+                    "eeprom4k" => fn64_runtime::SaveType::Eeprom4k,
+                    "eeprom16k" => fn64_runtime::SaveType::Eeprom16k,
+                    "flash" => fn64_runtime::SaveType::FlashRam,
+                    other => panic!("unknown --save-type {other}"),
+                })
+            }
+            other => panic!("unknown argument {other}\n{USAGE}"),
+        }
+    }
+    let to_fields = |s: f64| {
+        assert!(s.is_finite() && s >= 0.0, "time {s} must be finite and not negative");
+        (s * driver::FIELDS_PER_SECOND as f64).round() as u64
+    };
+    let snap_every_fields = to_fields(snap_every_s);
+    assert!(
+        snap_every_fields == 0 || ffmpeg.is_some(),
+        "--snap-every-s needs --ffmpeg (snapshots are encoded as PNG)"
+    );
+    Args {
+        rom: rom.unwrap_or_else(|| panic!("{USAGE}")),
+        out_dir: out_dir.unwrap_or_else(|| panic!("{USAGE}")),
+        policy: policy.unwrap_or_else(|| panic!("{USAGE}")),
+        fields: to_fields(seconds),
+        mute_from: mute_from_s.map(to_fields),
+        save_type,
+        timeout_secs,
+        snap_every_fields,
+        ffmpeg,
+        stop_on_divergence_from,
+        device_trace,
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct CrashInfo {
+    location: String,
+    message: String,
+    /// Field in progress when the panic fired; per-field arrays end before it.
+    field: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct HoldRecord {
+    from: u64,
+    to: u64,
+    buttons: u16,
+    stick: [i8; 2],
+    reason: Reason,
+    /// Standard-controller reads on port 1 that returned this hold's pad.
+    reads: u32,
+}
+
+/// Per-field evidence, appended at each field boundary. A panic hook must not
+/// call back into the ABI, so everything it writes lives here.
+#[derive(Default, Serialize)]
+struct Trace {
+    /// fnv1a-64 of the latest presented field (RGBA + dims) at the end of
+    /// each VI field, hex; "" before the first present.
+    frame: Vec<String>,
+    /// Bit 0: the presented frame changed this field. Bit 1: the latest
+    /// present is non-black and non-uniform.
+    flags: Vec<u8>,
+    /// Port-1 standard-controller reads during each field.
+    polls: Vec<u16>,
+    holds: Vec<HoldRecord>,
+    /// Cumulative AI buffers and nonzero PCM samples, sampled once per second.
+    ai_buffers: Vec<u64>,
+    audio_nonzero: Vec<u64>,
+    /// Cumulative SI DMAs started (all PIF traffic, not only pad reads),
+    /// sampled once per second: the guest's side of the polling cadence.
+    si_dma: Vec<u64>,
+    gfx_tasks: u64,
+    snaps: Vec<u64>,
+}
+
+struct Run {
+    started: Instant,
+    cart_id: Option<String>,
+    rom_sha256: Option<String>,
+    trace: Trace,
+    timed_out: bool,
+    stopped_at_divergence: Option<u64>,
+    cap_kind: &'static str,
+    emulation_secs: f64,
+}
+
+#[derive(Serialize)]
+struct Record<'a> {
+    schema: &'static str,
+    cart_id: &'a Option<String>,
+    rom_sha256: &'a Option<String>,
+    policy: &'a str,
+    policy_sha256: &'a str,
+    target_fields: u64,
+    vi_fields: u64,
+    mute_from: Option<u64>,
+    timed_out: bool,
+    stopped_at_divergence: Option<u64>,
+    cap_kind: &'static str,
+    cap_secs: u64,
+    emulation_secs: f64,
+    wall_secs: f64,
+    crash: Option<CrashInfo>,
+    trace: &'a Trace,
+}
+
+static ARGS: OnceLock<Args> = OnceLock::new();
+static POLICY_ID: OnceLock<(String, String)> = OnceLock::new();
+static RUN: Mutex<Option<Run>> = Mutex::new(None);
+static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
+
+fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Result<()> {
+    let (policy, policy_sha256) = POLICY_ID.get().expect("policy id set before boot");
+    let record = Record {
+        schema: SCHEMA,
+        cart_id: &run.cart_id,
+        rom_sha256: &run.rom_sha256,
+        policy,
+        policy_sha256,
+        target_fields: args.fields,
+        vi_fields: run.trace.frame.len() as u64,
+        mute_from: args.mute_from,
+        stopped_at_divergence: run.stopped_at_divergence,
+        timed_out: run.timed_out,
+        cap_kind: run.cap_kind,
+        cap_secs: args.timeout_secs,
+        emulation_secs: run.emulation_secs,
+        wall_secs: run.started.elapsed().as_secs_f64(),
+        crash,
+        trace: &run.trace,
+    };
+    let tmp = args.out_dir.join("run.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&record).map_err(std::io::Error::other)?)?;
+    std::fs::rename(tmp, args.out_dir.join("run.json"))
+}
+
+/// Same contract as corpus-reel's hook: finalize before unwinding (a second
+/// panic in a destructor during unwind aborts with nothing written), and park
+/// every later panicking thread so it cannot kill the first mid-write.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info.location().map_or_else(
+            || "unknown".to_string(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        let _ = writeln!(std::io::stderr(), "[stage-d] panic at {location}: {message}");
+        let Some(args) = ARGS.get() else { return };
+        if CRASH_OWNER.swap(true, Ordering::SeqCst) {
+            loop {
+                std::thread::park();
+            }
+        }
+        let wrote = match RUN.try_lock() {
+            Ok(slot) => slot.as_ref().map(|run| {
+                let crash = CrashInfo {
+                    location: location.clone(),
+                    message: message.clone(),
+                    field: Some(run.trace.frame.len() as u64),
+                };
+                write_record(run, args, Some(crash))
+            }),
+            Err(_) => None,
+        };
+        match wrote {
+            Some(Ok(())) => std::process::exit(3),
+            Some(Err(e)) => {
+                let _ = writeln!(std::io::stderr(), "[stage-d] finalize after panic failed: {e}");
+                std::process::exit(4)
+            }
+            None => {
+                let minimal = serde_json::json!({
+                    "schema": SCHEMA,
+                    "crash": {"location": location, "message": message, "field": null},
+                });
+                let tmp = args.out_dir.join("run.json.tmp");
+                if std::fs::write(&tmp, minimal.to_string()).is_ok() {
+                    let _ = std::fs::rename(tmp, args.out_dir.join("run.json"));
+                }
+                std::process::exit(3)
+            }
+        }
+    }));
+}
+
+fn with_run<T>(f: impl FnOnce(&mut Run) -> T) -> T {
+    let mut slot = RUN.lock().unwrap_or_else(|e| e.into_inner());
+    f(slot.as_mut().expect("run state installed"))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Latest presented field, kept for hashing and snapshots.
+#[derive(Default)]
+struct Latest {
+    hash: Option<u64>,
+    lit: bool,
+    rgba: Vec<u8>,
+    size: (usize, usize),
+}
+
+impl Latest {
+    /// Drain every delivery this field; returns whether the frame changed.
+    fn drain(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(delivery) = fn64_abi::take_presented_post_vi_field() {
+            let fn64_abi::PresentedPostViFieldDelivery::Ready { field, .. } = delivery else {
+                continue;
+            };
+            let (w, h) = (field.width(), field.height());
+            let rgba = field.rgba8();
+            let hash = fnv1a_64(rgba) ^ (u64::from(w) << 32 | u64::from(h));
+            if self.hash != Some(hash) {
+                changed = true;
+                self.hash = Some(hash);
+                self.lit = !capture::is_uniform_rgba(rgba) && capture::is_non_black(rgba);
+                self.rgba.clear();
+                self.rgba.extend_from_slice(rgba);
+                self.size = (w as usize, h as usize);
+            }
+        }
+        changed
+    }
+}
+
+/// Per-emulated-second counts of the device events behind controller polling,
+/// bucketed by VI interrupt ordinal. Diagnostic only (`--device-trace`): it
+/// retains the whole device trace, so keep such runs short.
+fn device_cadence(events: &[fn64_runtime::DeviceTraceEvent]) -> serde_json::Value {
+    use fn64_runtime::{DeviceNotification as N, DeviceTraceKind as K, InterruptSource as I};
+    let names = [
+        "vi", "si_dma_started", "si_bytes_committed", "si_busy_cleared", "pif_control_started",
+        "pif_control_complete", "mi_si_raised", "mi_si_cleared", "notify_si_dma_complete",
+        "notify_pif_control_complete", "mi_vi_raised", "notify_vi_retrace",
+        "si_dma_dram_to_pif", "si_dma_pif_to_dram", "si_dma_controller_hle",
+    ];
+    let mut per_second: Vec<[u64; 15]> = Vec::new();
+    let mut vi = 0u64;
+    for e in events {
+        let slot = match e.kind {
+            K::ViInterrupt => Some(0),
+            K::SiDmaStarted(_) => Some(1),
+            K::SiBytesCommitted(_) => Some(2),
+            K::SiBusyCleared => Some(3),
+            K::PifControlStarted(_) => Some(4),
+            K::PifControlComplete(_) => Some(5),
+            K::MiInterruptRaised(I::Si) => Some(6),
+            K::MiInterruptCleared(I::Si) => Some(7),
+            K::NotificationReady(N::SiDmaComplete(_)) => Some(8),
+            K::NotificationReady(N::PifControlComplete { .. }) => Some(9),
+            K::MiInterruptRaised(I::Vi) => Some(10),
+            K::NotificationReady(N::ViRetrace { .. }) => Some(11),
+            _ => None,
+        };
+        let second = (vi / driver::FIELDS_PER_SECOND) as usize;
+        if per_second.len() <= second {
+            per_second.resize(second + 1, [0; 15]);
+        }
+        if let Some(i) = slot {
+            per_second[second][i] += 1;
+        }
+        if let K::SiDmaStarted(req) = e.kind {
+            let dir = match req.kind {
+                fn64_runtime::SiDmaKind::DramToPif => 12,
+                fn64_runtime::SiDmaKind::PifToDram => 13,
+                fn64_runtime::SiDmaKind::ControllerQuery | fn64_runtime::SiDmaKind::ControllerRead => 14,
+            };
+            per_second[second][dir] += 1;
+        }
+        if matches!(e.kind, K::ViInterrupt) {
+            vi += 1;
+        }
+    }
+    serde_json::json!({
+        "schema": "fn64.stage-d.device-cadence.v1",
+        "columns": names,
+        "per_second": per_second,
+    })
+}
+
+/// Cumulative per-thread resume/yield counts, when the executor yield census
+/// is armed (`FN64_EXECUTOR_YIELD_CENSUS=1` at boot).
+fn census_sample() -> Option<serde_json::Value> {
+    let fn64_runtime::ExecutorYieldCensusSnapshot::Armed(report) = fn64_abi::executor_yield_census_snapshot()
+    else {
+        return None;
+    };
+    Some(serde_json::Value::Object(
+        report
+            .threads
+            .iter()
+            .map(|t| {
+                (
+                    format!("{:?}", t.thread),
+                    serde_json::json!({"resumes": t.resumes.to_vec(), "yields": t.yields.to_vec()}),
+                )
+            })
+            .collect(),
+    ))
+}
+
+fn main() {
+    let args = parse_args();
+    std::fs::create_dir_all(&args.out_dir).expect("create out dir");
+    let policy_text = std::fs::read_to_string(&args.policy).expect("read policy");
+    let policy = Policy::parse(&policy_text).unwrap_or_else(|e| panic!("{e}"));
+    POLICY_ID.set((policy.name.clone(), policy.sha256_hex.clone())).ok().expect("policy id once");
+    *RUN.lock().unwrap() = Some(Run {
+        started: Instant::now(),
+        cart_id: None,
+        rom_sha256: None,
+        trace: Trace::default(),
+        timed_out: false,
+        stopped_at_divergence: None,
+        cap_kind: "thread_cpu",
+        emulation_secs: 0.0,
+    });
+    ARGS.set(args.clone()).ok().expect("args set once");
+    install_panic_hook();
+
+    let audio = capture::AudioCapture::default();
+    let info = boot::boot(&args.rom, args.save_type, audio.backend());
+    with_run(|run| {
+        run.cart_id = Some(info.cart_id.clone());
+        run.rom_sha256 = Some(info.rom_sha256_hex.clone());
+    });
+
+    // Single-threaded `Rc` cells: the override callback runs inside device
+    // execution on this thread and must not call back into the ABI.
+    let pad_cell = Rc::new(Cell::new(PadState::NEUTRAL));
+    let reads = Rc::new(Cell::new(0u32));
+    let override_guard = {
+        let (pad_cell, reads) = (pad_cell.clone(), reads.clone());
+        fn64_abi::ControllerReadOverride::install([true, false, false, false], move |port| {
+            if port.index() != 0 {
+                return fn64_runtime::ContInput { button: 0, stick_x: 0, stick_y: 0 };
+            }
+            reads.set(reads.get().saturating_add(1));
+            let pad = pad_cell.get();
+            fn64_runtime::ContInput { button: pad.buttons, stick_x: pad.stick_x, stick_y: pad.stick_y }
+        })
+    };
+
+    if args.device_trace {
+        fn64_abi::set_device_trace_enabled(true);
+    }
+    let mut census: Vec<serde_json::Value> = Vec::new();
+
+    let budget = Budget::new();
+    let deadline = args.timeout_secs as f64;
+    with_run(|run| run.cap_kind = budget.kind());
+    let mut drain = fn64_boot_harness::GuestDrain::default();
+    let mut driver = Driver::new(policy);
+    let mut latest = Latest::default();
+    let mut field = 0u64;
+    let mut current_hold: Option<usize> = None;
+
+    while field < args.fields {
+        if budget.used_secs() >= deadline {
+            with_run(|run| run.timed_out = true);
+            break;
+        }
+        let (decided, started) = driver.pad_for(field);
+        let muted = args.mute_from.is_some_and(|m| field >= m);
+        let pad = if muted { PadState::NEUTRAL } else { decided };
+        pad_cell.set(pad);
+        if let Some(h) = started {
+            with_run(|run| {
+                run.trace.holds.push(HoldRecord {
+                    from: h.from_field,
+                    to: h.to_field,
+                    buttons: h.pad.buttons,
+                    stick: [h.pad.stick_x, h.pad.stick_y],
+                    reason: h.reason,
+                    reads: 0,
+                });
+                current_hold = Some(run.trace.holds.len() - 1);
+            });
+        }
+        reads.set(0);
+
+        let start_vi = fn64_abi::device_trace_summary().vi_interrupts;
+        let mut device_advances = 0u32;
+        let mut inner_steps = 0u32;
+        let mut over_budget = false;
+        loop {
+            inner_steps = inner_steps.wrapping_add(1);
+            if (inner_steps & 0x3ff) == 0 && budget.used_secs() >= deadline {
+                over_budget = true;
+                break;
+            }
+            let next_priority = fn64_abi::next_runnable_priority();
+            let guest_thread_started = fn64_abi::has_started_guest_thread();
+            match drain.before_step(next_priority, guest_thread_started) {
+                fn64_boot_harness::DrainDecision::Step => {
+                    assert!(fn64_abi::run_one_step());
+                    drain.record_step(next_priority.expect("runnable priority"), guest_thread_started);
+                    if fn64_abi::device_trace_summary().vi_interrupts > start_vi {
+                        break;
+                    }
+                }
+                fn64_boot_harness::DrainDecision::AdvanceField => {
+                    if fn64_abi::next_vi_deadline().is_some() {
+                        let adv = drain.advance_to_next_device_event();
+                        device_advances += 1;
+                        if matches!(adv, fn64_boot_harness::DeviceAdvance::ViFields { .. })
+                            || device_advances >= DEVICE_ADVANCES_PER_PUMP
+                        {
+                            break;
+                        }
+                    } else if let Some(target) = fn64_abi::next_device_deadline() {
+                        let current = fn64_abi::sim_time();
+                        fn64_abi::advance_virtual_time(target.max(current));
+                        drain.begin_field();
+                        device_advances += 1;
+                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                            break;
+                        }
+                    } else {
+                        drain.begin_field();
+                        break;
+                    }
+                }
+            }
+        }
+        if over_budget {
+            with_run(|run| run.timed_out = true);
+            break;
+        }
+        // A pump that crossed several retraces is one observation spread over
+        // `delta` fields: the reads and the new present land on the first.
+        let delta = fn64_abi::device_trace_summary()
+            .vi_interrupts
+            .saturating_sub(start_vi)
+            .max(1)
+            .min(args.fields - field);
+        let field_reads = reads.get();
+        let changed = latest.drain();
+        let (gfx_tasks, _) = fn64_abi::task_counts();
+        let audio_stats = fn64_abi::audio_output_stats();
+        let si_dma = fn64_abi::device_trace_summary().si_dma_started;
+        let snap = args.snap_every_fields > 0
+            && (field / args.snap_every_fields) != ((field + delta) / args.snap_every_fields);
+        with_run(|run| {
+            run.emulation_secs = budget.used_secs();
+            let t = &mut run.trace;
+            t.gfx_tasks = gfx_tasks;
+            if let Some(i) = current_hold {
+                if pad != PadState::NEUTRAL {
+                    t.holds[i].reads = t.holds[i].reads.saturating_add(field_reads);
+                }
+            }
+            let hash = latest.hash.map_or_else(String::new, |h| format!("{h:016x}"));
+            for k in 0..delta {
+                let f = field + k;
+                t.frame.push(hash.clone());
+                t.flags.push(u8::from(changed && k == 0) | (u8::from(latest.lit) << 1));
+                t.polls.push(if k == 0 { u16::try_from(field_reads).unwrap_or(u16::MAX) } else { 0 });
+                if (f + 1).is_multiple_of(driver::FIELDS_PER_SECOND) {
+                    t.ai_buffers.push(audio_stats.ai_buffers);
+                    t.audio_nonzero.push(audio_stats.nonzero_samples);
+                    t.si_dma.push(si_dma);
+                }
+            }
+        });
+        for k in 0..delta {
+            driver.observe(
+                field + k,
+                FieldObservation { polled: k == 0 && field_reads > 0, frame_changed: k == 0 && changed },
+            );
+        }
+        let diverged = args.stop_on_divergence_from.as_ref().and_then(|reference| {
+            let hash = latest.hash.map_or_else(String::new, |h| format!("{h:016x}"));
+            (field..field + delta).find(|&f| reference.get(f as usize).is_some_and(|r| *r != hash))
+        });
+        if args.device_trace && (field / 60) != ((field + delta) / 60) {
+            census.extend(census_sample());
+        }
+        field += delta;
+        if let Some(f) = diverged {
+            with_run(|run| run.stopped_at_divergence = Some(f));
+            break;
+        }
+        if snap && !latest.rgba.is_empty() {
+            let mut scaled = Vec::new();
+            capture::scale_to_output(&latest.rgba, latest.size.0, latest.size.1, &mut scaled);
+            let path = args.out_dir.join(format!("snap-{:05}.png", field));
+            let ffmpeg = args.ffmpeg.as_ref().expect("checked in parse_args");
+            capture::write_png(ffmpeg, &scaled, &path).expect("write snapshot");
+            with_run(|run| run.trace.snaps.push(field));
+        }
+        if field.is_multiple_of(1800) {
+            eprintln!("[stage-d] field {field} emulation {:.1}s", budget.used_secs());
+        }
+    }
+
+    with_run(|run| write_record(run, &args, None)).expect("write run.json");
+    if args.device_trace {
+        let mut cadence = device_cadence(&fn64_abi::copy_device_trace());
+        cadence["census_per_second"] = serde_json::Value::Array(census);
+        cadence["census_resume_kinds"] = serde_json::json!(fn64_runtime::RESUME_KIND_NAMES);
+        cadence["census_yield_kinds"] = serde_json::json!(fn64_runtime::YIELD_KIND_NAMES);
+        std::fs::write(args.out_dir.join("device-cadence.json"), cadence.to_string())
+            .expect("write device-cadence.json");
+    }
+    drop(override_guard);
+    let _ = fn64_abi::prepare_process_exit();
+}

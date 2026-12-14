@@ -1,0 +1,29 @@
+# Stage D verdict thresholds. docs/STAGE-D.md defines each one; change both together.
+schema = "fn64.stage-d.criteria.v1"
+
+# Driven run length (emulated seconds). D0 = survives this long.
+driven_s = 180
+# The no-input control runs at most this long; D1 must show by then.
+d1_horizon_s = 90
+# D1: the first frame divergence must follow a delivered press by at most this.
+response_window_s = 5
+
+# D2 late probe: replay the driven run, muting input from probe_at_s.
+probe_at_s = 100
+probe_len_s = 20
+# Fraction of probe-window fields (from the first delivered read after
+# probe_at_s) whose frame differs between driven and muted runs.
+probe_divergence_fraction = 0.5
+
+# A run whose presented frame never changes during its last stall_s seconds
+# is "stalled" (frozen or black), reported apart from input_ignored.
+stall_s = 30
+
+# D2 late-window health, measured over the driven run's last late_window_s.
+late_window_s = 60
+# Seconds with at least one controller read.
+poll_fraction = 0.9
+# Distinct frame hashes per field: ~0 for a still or blinking screen.
+distinct_fraction = 0.2
+# Seconds in which the guest delivered nonzero PCM.
+audio_fraction = 0.5
