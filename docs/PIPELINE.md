@@ -41,3 +41,12 @@ The self-hosted macOS runner (`studio-fn64`) is covered by a `cargo` shim ahead
 of the real one on the runner's job PATH, so the desktop job takes a slot per
 cargo call without editing `ci.yml`. Install or repair it with
 `scripts/pipeline-install-runner-slot.sh --restart` (restart only when idle).
+
+## Durable evidence
+
+Any corpus sweep, census, gate or capture output that another lane or the corpus
+scoreboard depends on goes under `~/.local/state/pm/fn64-corpus-audit/` (mode
+0600, directories 0700), never only in a session scratchpad. Scratchpads
+(`/private/tmp/...`) disappear on reboot or routine cleanup; a claim whose
+evidence lived only there cannot be re-checked. Write there directly, or copy
+the file there before citing it. Evidence is never committed to git.
