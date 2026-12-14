@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Portable test lanes: the one place that says what CI builds and tests.
+
+Data lives in .github/ci/feature-lanes.json; .github/workflows/portable-tests.yml
+only fans it out over runners.
+
+    ci-feature-lanes.py matrix [--kind required|tracked]   JSON for a workflow matrix
+    ci-feature-lanes.py run LANE --os OS [--shard I/N] [--tracked]
+    ci-feature-lanes.py lint                               coverage check
+    ci-feature-lanes.py --self-test
+
+A command may carry `tracked` entries: {"os": ..., "issue": N, "filter": "<nextest filterset>"}.
+Tracked failures are known bugs with an issue each. They are never skipped and never
+retried: the required job runs everything else, and the tracked job runs exactly the
+tracked part and stays red until the bug is fixed. An entry with no `filter` tracks the
+whole command on that OS.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / ".github" / "ci" / "feature-lanes.json"
+TEST_VERB = ("nextest", "run")
+SUMMARY_RE = re.compile(r"^\s*Summary \[.*\]\s+(.*)$")
+
+
+def load(path: Path = DATA) -> dict:
+    return json.loads(path.read_text())
+
+
+def tracked_for(command: dict, os_name: str) -> list[dict]:
+    return [t for t in command.get("tracked", []) if t["os"] == os_name]
+
+
+def lane_shards(lane: dict) -> int:
+    return int(lane.get("shards", 1))
+
+
+def matrix(data: dict, kind: str) -> list[dict]:
+    cells = []
+    for os_name in data["oses"]:
+        for lane in data["lanes"]:
+            if kind == "required":
+                for shard in range(1, lane_shards(lane) + 1):
+                    cells.append(
+                        {
+                            "os": os_name,
+                            "lane": lane["name"],
+                            "shard": f"{shard}/{lane_shards(lane)}",
+                        }
+                    )
+            elif any(tracked_for(c, os_name) for c in lane["commands"]):
+                cells.append({"os": os_name, "lane": lane["name"], "shard": "1/1"})
+    return cells
+
+
+def plan_command(command: dict, os_name: str, tracked: bool, shard: str) -> list[list[str]]:
+    """Cargo argument vectors this (command, os, mode) should execute."""
+    entries = tracked_for(command, os_name)
+    args = list(command["args"])
+    runs: list[list[str]] = []
+    whole = [t for t in entries if "filter" not in t]
+    filters = [t["filter"] for t in entries if "filter" in t]
+    if tracked:
+        if whole:
+            runs.append(args)
+        elif filters:
+            runs.append(args + ["-E", " | ".join(f"({f})" for f in filters)])
+    else:
+        if whole:
+            return []
+        if filters:
+            args = args + ["-E", "not (" + " | ".join(f"({f})" for f in filters) + ")"]
+        runs.append(args)
+    if tuple(args[:2]) == TEST_VERB:
+        index, count = shard.split("/")
+        if int(count) > 1:
+            runs = [r + ["--partition", f"hash:{index}/{count}"] for r in runs]
+        runs = [r[:2] + ["--profile", "ci"] + r[2:] for r in runs]
+    return runs
+
+
+def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool) -> int:
+    lane = next(l for l in data["lanes"] if l["name"] == lane_name)
+    results = []
+    for command in lane["commands"]:
+        for argv in plan_command(command, os_name, tracked, shard):
+            cmd = ["cargo", *argv]
+            print(f"::group::{' '.join(cmd)}", flush=True)
+            start = time.monotonic()
+            summary = ""
+            proc = subprocess.Popen(
+                cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace",
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                m = SUMMARY_RE.match(line)
+                if m:
+                    summary = m.group(1).strip()
+            code = proc.wait()
+            print("::endgroup::", flush=True)
+            results.append((" ".join(cmd[1:]), code, time.monotonic() - start, summary))
+    rows = ["| result | seconds | command | nextest summary |", "|---|---|---|---|"]
+    for cmd, code, secs, summary in results:
+        status = "pass" if code == 0 else f"FAIL ({code})"
+        rows.append(f"| {status} | {secs:.0f} | `{cmd}` | {summary} |")
+    table = "\n".join(rows)
+    print(table)
+    out = os.environ.get("GITHUB_STEP_SUMMARY")
+    if out:
+        mode = "tracked" if tracked else "required"
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"### {lane_name} {shard} ({os_name}, {mode})\n\n{table}\n\n")
+    if not results:
+        print(f"lane {lane_name} has nothing to run for {os_name} in this mode", file=sys.stderr)
+        return 1
+    return 1 if any(code != 0 for _, code, _, _ in results) else 0
+
+
+def cargo_metadata() -> dict:
+    out = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    ).stdout
+    return json.loads(out)
+
+
+def feature_closure(package: dict, enabled: set[str]) -> set[str]:
+    """Features of `package` switched on, following same-package feature edges."""
+    seen: set[str] = set()
+    stack = list(enabled)
+    while stack:
+        f = stack.pop()
+        if f in seen or f not in package["features"]:
+            continue
+        seen.add(f)
+        stack.extend(
+            dep for dep in package["features"][f] if "/" not in dep and not dep.startswith("dep:")
+        )
+    return seen
+
+
+def parse_test_args(args: list[str]) -> tuple[set[str], set[str], bool, bool]:
+    """(packages, features as 'pkg/feat' or bare 'feat', all_features, whole workspace)."""
+    packages: set[str] = set()
+    features: set[str] = set()
+    all_features = False
+    workspace = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-p", "--package") and i + 1 < len(args):
+            packages.add(args[i + 1])
+            i += 1
+        elif a == "--workspace":
+            workspace = True
+        elif a == "--all-features":
+            all_features = True
+        elif a in ("--features", "-F") and i + 1 < len(args):
+            features.update(f for f in re.split(r"[,\s]+", args[i + 1]) if f)
+            i += 1
+        i += 1
+    return packages, features, all_features, workspace
+
+
+def lint(data: dict, metadata: dict) -> list[str]:
+    problems: list[str] = []
+    members = {p["name"]: p for p in metadata["packages"]}
+    tested_pkgs: set[str] = set()
+    tested_features: set[tuple[str, str]] = set()
+    built_exclusions: set[str] = set()
+    hack_each_feature = False
+
+    for lane in data["lanes"]:
+        for command in lane["commands"]:
+            args = command["args"]
+            for t in command.get("tracked", []):
+                if not isinstance(t.get("issue"), int):
+                    problems.append(f"{lane['name']}: tracked entry without an issue number: {t}")
+                if t["os"] not in data["oses"]:
+                    problems.append(f"{lane['name']}: tracked entry for unknown os {t['os']}")
+            if args[0] == "hack":
+                hack_each_feature = hack_each_feature or "--each-feature" in args
+                if "--exclude-features" in args:
+                    built_exclusions.update(args[args.index("--exclude-features") + 1].split(","))
+                continue
+            if tuple(args[:2]) != TEST_VERB:
+                continue
+            pkgs, feats, all_feats, workspace = parse_test_args(args)
+            if "--manifest-path" in args:
+                continue
+            selected = set(members) if workspace else pkgs
+            for p in pkgs - set(members):
+                problems.append(f"{lane['name']}: unknown package {p}")
+            tested_pkgs |= selected
+            enabled: dict[str, set[str]] = {p: set() for p in selected & set(members)}
+            for p in enabled:
+                if all_feats:
+                    enabled[p] |= set(members[p]["features"])
+                elif "--no-default-features" not in args:
+                    enabled[p].add("default")
+            for f in feats:
+                if "/" in f:
+                    p, name = f.split("/", 1)
+                    if p in enabled:
+                        enabled[p].add(name)
+                else:
+                    for p in enabled:
+                        enabled[p].add(f)
+            for p, on in enabled.items():
+                tested_features |= {(p, f) for f in feature_closure(members[p], on)}
+
+    excluded = {(e["package"], f): e for e in data["excluded"] for f in e["features"]}
+    for e in data["excluded"]:
+        if not e.get("reason"):
+            problems.append(f"excluded entry for {e['package']} has no reason")
+    for name in sorted(members):
+        if name not in tested_pkgs:
+            problems.append(f"crate {name} is not in any test command")
+        for feat in sorted(members[name]["features"]):
+            if feat == "default":
+                continue
+            key = (name, feat)
+            if key in excluded:
+                if key in tested_features:
+                    problems.append(f"{name}/{feat} is excluded but also tested; drop the exclusion")
+                if feat not in built_exclusions:
+                    problems.append(f"{name}/{feat} is excluded from tests but cargo-hack still builds it; add it to --exclude-features")
+            elif key not in tested_features:
+                problems.append(f"{name}/{feat} is neither tested nor excluded with a reason")
+    for (name, feat) in excluded:
+        if name not in members or feat not in members[name]["features"]:
+            problems.append(f"excluded {name}/{feat} does not exist")
+    stale = built_exclusions - {f for _, f in excluded}
+    for feat in sorted(stale):
+        problems.append(f"cargo-hack excludes {feat} but it is not in `excluded`")
+    if not hack_each_feature:
+        problems.append("no cargo-hack --each-feature build command")
+    return problems
+
+
+def self_test() -> int:
+    data = {
+        "oses": ["a", "b"],
+        "lanes": [
+            {
+                "name": "x",
+                "shards": 2,
+                "commands": [
+                    {"args": ["nextest", "run", "-p", "p"]},
+                    {
+                        "args": ["nextest", "run", "-p", "q"],
+                        "tracked": [
+                            {"os": "b", "issue": 1, "filter": "test(t1)"},
+                        ],
+                    },
+                    {
+                        "args": ["nextest", "run", "-p", "r"],
+                        "tracked": [{"os": "b", "issue": 2}],
+                    },
+                ],
+            }
+        ],
+    }
+    req = [m for m in matrix(data, "required")]
+    assert len(req) == 4 and req[0]["shard"] == "1/2", req
+    trk = matrix(data, "tracked")
+    assert trk == [{"os": "b", "lane": "x", "shard": "1/1"}], trk
+    cmds = data["lanes"][0]["commands"]
+    assert plan_command(cmds[0], "b", False, "2/2") == [
+        ["nextest", "run", "--profile", "ci", "-p", "p", "--partition", "hash:2/2"]
+    ]
+    assert plan_command(cmds[0], "b", True, "1/1") == []
+    required_q = plan_command(cmds[1], "b", False, "1/1")
+    assert required_q == [["nextest", "run", "--profile", "ci", "-p", "q", "-E", "not ((test(t1)))"]], required_q
+    tracked_q = plan_command(cmds[1], "b", True, "1/1")
+    assert tracked_q == [["nextest", "run", "--profile", "ci", "-p", "q", "-E", "(test(t1))"]], tracked_q
+    assert plan_command(cmds[1], "a", False, "1/1")[0][-1] == "q"
+    assert plan_command(cmds[2], "b", False, "1/1") == []
+    assert plan_command(cmds[2], "b", True, "1/1") == [["nextest", "run", "--profile", "ci", "-p", "r"]]
+    meta = {"packages": [{"name": "p", "features": {"default": [], "f": [], "g": []}}]}
+    data2 = {
+        "oses": ["a"],
+        "lanes": [
+            {"name": "l", "commands": [
+                {"args": ["nextest", "run", "-p", "p", "--features", "f"]},
+                {"args": ["hack", "check", "--each-feature", "--exclude-features", "g"]},
+            ]}
+        ],
+        "excluded": [{"package": "p", "features": ["g"], "reason": "x"}],
+    }
+    assert lint(data2, meta) == [], lint(data2, meta)
+    data2["excluded"] = []
+    assert any("p/g" in p for p in lint(data2, meta)), lint(data2, meta)
+    print("self-test ok")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--self-test", action="store_true")
+    sub = parser.add_subparsers(dest="cmd")
+    m = sub.add_parser("matrix")
+    m.add_argument("--kind", choices=["required", "tracked"], required=True)
+    r = sub.add_parser("run")
+    r.add_argument("lane")
+    r.add_argument("--os", required=True)
+    r.add_argument("--shard", default="1/1")
+    r.add_argument("--tracked", action="store_true")
+    sub.add_parser("lint")
+    ns = parser.parse_args()
+    if ns.self_test:
+        return self_test()
+    data = load()
+    if ns.cmd == "matrix":
+        print(json.dumps(matrix(data, ns.kind)))
+        return 0
+    if ns.cmd == "run":
+        return run_lane(data, ns.lane, ns.os, ns.shard, ns.tracked)
+    if ns.cmd == "lint":
+        problems = lint(data, cargo_metadata())
+        for p in problems:
+            print(f"ci-feature-lanes: {p}", file=sys.stderr)
+        if not problems:
+            print("ci-feature-lanes: every crate and feature is tested or excluded with a reason")
+        return 1 if problems else 0
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

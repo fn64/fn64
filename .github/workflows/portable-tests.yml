@@ -1,0 +1,136 @@
+# Every portable crate x feature configuration, built and tested on Linux AND
+# Windows. fn64 is not a macOS program: only Metal/CoreAudio/AppKit code is
+# macOS-specific, and ci.yml's desktop job covers just that.
+#
+# What runs where is data, not YAML: .github/ci/feature-lanes.json, driven by
+# scripts/ci-feature-lanes.py (which also lints that no crate or feature is left
+# uncovered). docs/CI.md explains the lanes, the tracked-failure job, and the
+# cost. This file only fans the lanes out over runners.
+#
+#   portable lane (<os>)  required-green: every lane on every OS.
+#   known-failing (tracked) lane (<os>)  runs the tests/commands that fail today,
+#       each tied to a GitHub issue in feature-lanes.json. It stays RED until the
+#       bug is fixed; nothing is skipped, filtered silently, or retried.
+#   portable tests (all)  the single stable check that aggregates the required lanes.
+name: Portable tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Own group: ci.yml's group would let the two workflows cancel each other.
+concurrency:
+  group: portable-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  # Mesa Lavapipe spawns nproc LLVM threads per process; nextest runs many
+  # wgpu processes at once (see ci.yml / #654).
+  LP_NUM_THREADS: "2"
+
+jobs:
+  plan:
+    name: portable plan
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.m.outputs.required }}
+      tracked: ${{ steps.m.outputs.tracked }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: m
+        run: |
+          python3 scripts/ci-feature-lanes.py --self-test
+          echo "required=$(python3 scripts/ci-feature-lanes.py matrix --kind required)" >> "$GITHUB_OUTPUT"
+          echo "tracked=$(python3 scripts/ci-feature-lanes.py matrix --kind tracked)" >> "$GITHUB_OUTPUT"
+
+  portable:
+    name: portable ${{ matrix.lane }} ${{ matrix.shard }} (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.required) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-portable
+          shared-key: ${{ matrix.os }}-${{ matrix.lane }}
+          # shell-rs is its own workspace; its target dir is not under the root.
+          workspaces: |
+            .
+            crates/fn64-shell/rs
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-hack
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        # alsa/udev for cpal+gilrs, Lavapipe as the explicit software Vulkan
+        # adapter, zsh because Ghidra runner tests execute memory-guard.zsh.
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers zsh
+      - name: Run lane
+        run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --shard ${{ matrix.shard }}
+
+  known-failing:
+    name: known-failing (tracked) ${{ matrix.lane }} (${{ matrix.os }})
+    needs: plan
+    if: needs.plan.outputs.tracked != '[]'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.tracked) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux'
+      # Same cache as the required lane: the build is identical, only the
+      # test filter differs.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-portable
+          shared-key: ${{ matrix.os }}-${{ matrix.lane }}
+          save-if: "false"
+          workspaces: |
+            .
+            crates/fn64-shell/rs
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-hack
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers zsh
+      - name: Run tracked failures (red until fixed)
+        run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --tracked
+
+  gate:
+    name: portable tests (all)
+    needs: [plan, portable]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "plan=${{ needs.plan.result }} portable=${{ needs.portable.result }}"
+          test "${{ needs.plan.result }}" = success
+          test "${{ needs.portable.result }}" = success
