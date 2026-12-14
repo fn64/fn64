@@ -1,5 +1,5 @@
-# Every portable crate x feature configuration, built and tested on Linux AND
-# Windows. fn64 is not a macOS program: only Metal/CoreAudio/AppKit code is
+# Every portable crate x feature configuration, built and tested on Linux.
+# Windows is paused (docs/CI.md); windows-manual.yml runs it on demand. fn64 is not a macOS program: only Metal/CoreAudio/AppKit code is
 # macOS-specific, and ci.yml's desktop job covers just that.
 #
 # What runs where is data, not YAML: .github/ci/feature-lanes.json, driven by
@@ -7,7 +7,7 @@
 # uncovered). docs/CI.md explains the lanes, the tracked-failure job, and the
 # cost. This file only fans the lanes out over runners.
 #
-#   portable lane (<os>)  required-green: every lane on every OS.
+#   portable lane (<os>)  required-green: every lane on every OS in `oses`.
 #   known-failing (tracked) lane (<os>)  runs the tests/commands that fail today,
 #       each tied to a GitHub issue in feature-lanes.json. It stays RED until the
 #       bug is fixed; nothing is skipped, filtered silently, or retried.

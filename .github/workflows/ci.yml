@@ -219,7 +219,7 @@ jobs:
   # device recovery, AppKit/Mach-O code (cfg(target_os = "macos") sites listed in
   # docs/CI.md), and one clean-checkout build of the app and shell. Everything
   # portable -- including fn64-ui, fn64-rom-intake and the Windows leg this job
-  # used to carry -- is tested on Linux and Windows by portable-tests.yml.
+  # used to carry -- is tested on Linux by portable-tests.yml (Windows is manual, docs/CI.md).
   desktop-platforms:
     name: desktop build & test (macos-latest)
     # macOS runs on the self-hosted Studio runner (label fn64-studio): GitHub's

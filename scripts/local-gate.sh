@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Local landing gate: runs the commands .github/workflows/ci.yml runs, on this host.
 # fn64 lands on main from local branches (scripts/land.sh); GitHub CI is a
-# post-push signal for Linux/Windows, not a merge blocker.
+# post-push signal for Linux, not a merge blocker (Windows CI is paused, docs/CI.md).
 #
 # The command list is derived from ci.yml by scripts/pipeline-ci-steps.py, so a
 # check added to CI runs here without editing this file. Order: python lints

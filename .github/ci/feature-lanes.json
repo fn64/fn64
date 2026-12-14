@@ -1,7 +1,9 @@
 {
-  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses`. Each command is the argument vector after `cargo`. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
+  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses` on each push; `manual_oses` (Windows, paused 2026-12-14) run only from windows-manual.yml. Each command is the argument vector after `cargo`. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
   "oses": [
-    "ubuntu-latest",
+    "ubuntu-latest"
+  ],
+  "manual_oses": [
     "windows-latest"
   ],
   "lanes": [

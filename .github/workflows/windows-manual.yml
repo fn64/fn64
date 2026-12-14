@@ -1,0 +1,163 @@
+# Windows CI, on demand only. Paused from push and nightly on 2026-12-14
+# (Jeremy) until the Studio Windows VM gate is green and stable; see docs/CI.md.
+# The Windows lane data stays in .github/ci/feature-lanes.json under
+# `manual_oses`, so nothing here forks from what push CI runs on Linux.
+#
+#   gh workflow run windows-manual.yml -f ref=<branch-or-sha> [-f suite=portable|nightly|all]
+#
+#   portable  every `manual_oses` lane, plus its known-failing (tracked) cells
+#   nightly   the Windows legs of portable-nightly.yml (ignored-slow, ignored-gpu, powerset)
+#
+# A red run here is a finding, same as on push. Nothing is skipped or retried.
+name: Windows (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to build
+        required: true
+        default: main
+      suite:
+        description: Which Windows jobs to run
+        type: choice
+        options: [portable, nightly, all]
+        default: portable
+
+concurrency:
+  group: windows-manual-${{ inputs.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# bash everywhere: PowerShell would split comma lists in cargo arguments.
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  LP_NUM_THREADS: "2"
+
+jobs:
+  plan:
+    name: windows plan
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.m.outputs.required }}
+      tracked: ${{ steps.m.outputs.tracked }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - id: m
+        run: |
+          python3 scripts/ci-feature-lanes.py --self-test
+          echo "required=$(python3 scripts/ci-feature-lanes.py matrix --kind required --manual)" >> "$GITHUB_OUTPUT"
+          echo "tracked=$(python3 scripts/ci-feature-lanes.py matrix --kind tracked --manual)" >> "$GITHUB_OUTPUT"
+
+  portable:
+    name: portable ${{ matrix.lane }} ${{ matrix.shard }} (${{ matrix.os }})
+    needs: plan
+    if: inputs.suite != 'nightly' && needs.plan.outputs.required != '[]'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.required) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-portable
+          shared-key: ${{ matrix.os }}-${{ matrix.lane }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-hack
+      - name: Run lane
+        run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --shard ${{ matrix.shard }}
+
+  known-failing:
+    name: known-failing (tracked) ${{ matrix.lane }} ${{ matrix.shard }} (${{ matrix.os }})
+    needs: plan
+    if: inputs.suite != 'nightly' && needs.plan.outputs.tracked != '[]'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.tracked) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-portable
+          shared-key: ${{ matrix.os }}-${{ matrix.lane }}
+          save-if: "false"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-hack
+      - name: Run tracked failures (red until fixed)
+        run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --shard ${{ matrix.shard }} --tracked
+
+  nightly:
+    name: nightly ${{ matrix.job }} (windows-latest)
+    if: inputs.suite != 'portable'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [ignored-slow, ignored-gpu, powerset]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-nightly
+          shared-key: windows-latest-${{ matrix.job }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-hack
+      - name: ignored-slow
+        if: matrix.job == 'ignored-slow'
+        run: >-
+          cargo nextest run --profile ci --release -p fn64-cpu-runtime
+          --run-ignored only -E "test(three_million_deterministic_pairs)"
+      - name: ignored-gpu
+        if: matrix.job == 'ignored-gpu'
+        run: >-
+          cargo nextest run --profile ci -p fn64-shell --run-ignored only
+          -E "test(display_filter_samples_the_same_two_texels_on_gpu) | test(fxaa_smooths_a_diagonal_staircase_and_leaves_flat_color_unchanged) | test(minified_axes_box_filter_one_texel_patterns_in_linear_light) | test(screenshot_reads_the_game_viewport_at_both_camera_aspects_and_hdr_surface)"
+      - name: powerset (all targets, crates whose test targets compile in every configuration)
+        if: matrix.job == 'powerset'
+        run: >-
+          cargo hack check --keep-going --workspace --exclude fn64-cpu-runtime --exclude fn64-abi
+          --feature-powerset --depth 2 --all-targets
+          --exclude-features rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner
+      - name: powerset (fn64-cpu-runtime and fn64-abi, lib+bins; their test targets are tracked in feature-lanes.json)
+        if: matrix.job == 'powerset'
+        run: >-
+          cargo hack check --keep-going -p fn64-cpu-runtime -p fn64-abi
+          --feature-powerset --depth 2 --lib --bins
+          --mutually-exclusive-features production-aot,dev-interpreter

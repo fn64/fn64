@@ -1,9 +1,10 @@
 # CI: what runs where
 
 fn64 is not a macOS program. Only Metal, CoreAudio and AppKit code is macOS-bound, and
-`ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux and Windows.
+`ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux, and on
+Windows when someone asks (see below).
 fn64 lands from local branches (`scripts/land.sh`); GitHub CI is the post-push signal on `main`
-and the only Linux and Windows coverage. Read it with `scripts/ci-main-status.sh`.
+and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 
 ## Workflows
 
@@ -12,14 +13,33 @@ and the only Linux and Windows coverage. Read it with `scripts/ci-main-status.sh
 | `ci.yml` `cargo nextest (workspace)` | Linux | default features, whole workspace |
 | `ci.yml` `clippy`, `doc-drift lint` | Linux | lints; `doc-drift lint` also runs the lane coverage lint below |
 | `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio | macOS-bound code only (see the macOS audit) |
-| `portable-tests.yml` | Linux and Windows | every portable crate x feature configuration, built and tested |
-| `portable-nightly.yml` | Linux and Windows | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
+| `portable-tests.yml` | Linux | every portable crate x feature configuration, built and tested |
+| `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
+| `windows-manual.yml` | Windows, on demand | the Windows cells of `portable-tests.yml` and `portable-nightly.yml`; `workflow_dispatch` only |
 | `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
+
+## Windows CI
+
+Windows CI paused (Jeremy 2026-12-14); re-enabled by the Studio VM runner lane once the local Windows VM gate is green and stable.
+
+Until then Windows runs only when asked:
+
+```
+gh workflow run windows-manual.yml -f ref=<branch-or-sha> -f suite=portable   # portable | nightly | all
+```
+
+The Windows lanes did not go anywhere. `feature-lanes.json` lists them under `manual_oses`
+(`oses` is what runs on push), so `windows-manual.yml` builds its matrix from the same data and the
+coverage lint still checks both lists, and tracked entries for `windows-latest` still need an issue.
+`scripts/local-gate.sh` and `scripts/ci-main-status.sh` never depended on a Windows job. Every Windows
+issue stays open; pausing the runs mutes the per-push noise and does not make a Windows bug go away.
+To re-enable, move `windows-latest` from `manual_oses` back to `oses`, restore it in
+`portable-nightly.yml`'s matrix, and delete `windows-manual.yml`.
 
 ## Lanes are data
 
 `.github/ci/feature-lanes.json` lists every lane, the cargo command lines in it, and the operating
-systems it runs on. `scripts/ci-feature-lanes.py` runs a lane, emits the workflow matrix, and lints
+systems it runs on (`oses` per push; `manual_oses`, Windows, only from `windows-manual.yml`). `scripts/ci-feature-lanes.py` runs a lane, emits the workflow matrix, and lints
 coverage: every workspace crate must be in a test command, and every non-default feature must be
 tested or listed under `excluded` with a reason. Adding a feature to a crate without a lane fails
 `doc-drift lint`. `scripts/local-gate.sh` runs the same lanes on the local host (`local --fast` is

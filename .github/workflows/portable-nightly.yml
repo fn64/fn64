@@ -2,7 +2,7 @@
 # every push. Nothing here is skipped silently; a red run is a finding.
 #   ignored-slow     the `#[ignore]`d exact differentials (3M pairs each), release mode.
 #   ignored-gpu      the `#[ignore = "requires a host graphics adapter"]` fn64-shell
-#                    tests, now that CI has Lavapipe (Linux) and WARP (Windows).
+#                    tests, now that CI has Lavapipe (Linux).
 #                    If they pass, the `#[ignore]` is stale and its owner can drop it.
 #   powerset         cargo-hack depth-2 feature powerset (the PR lanes run each-feature).
 # The `#[ignore]` audit that picked these is in docs/CI.md.
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]  # Windows paused: windows-manual.yml
         job: [ignored-slow, ignored-gpu, powerset]
     steps:
       - uses: actions/checkout@v7

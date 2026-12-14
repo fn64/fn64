@@ -1,7 +1,7 @@
 # Landing pipeline
 
 fn64 lands on `main` without PRs. GitHub CI runs on each push to `main` as a
-post-push signal (it is the only Linux and Windows coverage); nothing blocks on it.
+post-push signal (it is the only Linux coverage; Windows runs on demand, docs/CI.md); nothing blocks on it.
 
 ## Landing
 
