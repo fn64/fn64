@@ -565,6 +565,10 @@ note = "block_pack manifest field: content hash of the source ROM, consumed by d
 class = "test-only"
 note = "block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries."
 
+[FN64_BOOT_CAPTURE_RECEIPT]
+class = "test-only"
+note = "Recompile gate input: optional deterministic boot-capture receipt JSON path consumed by gate-rom-recompile."
+
 [FN64_CLOSURE_AUDIT_DIR]
 class = "test-only"
 note = "Output directory for the discovery closure audit, read only by gate binaries."

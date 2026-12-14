@@ -31,6 +31,7 @@ VARIANT_DECL = re.compile(r"(?m)^\s{4}(\w+)\(PassthroughArgs\),")
 # so it must be reflected here explicitly rather than inferred silently.
 EXPECTED_TEST_MODULES = {
     "attribute_known_functions",
+    "boot_capture",
     "classify_callerless",
     "compare_computed_flows",
     "corpus_index",
@@ -75,8 +76,8 @@ def main() -> int:
         return snake
 
     variant_names = VARIANT_DECL.findall(main_source)
-    if len(variant_names) != 51:
-        errors.append(f"expected 51 Command variants, found {len(variant_names)}")
+    if len(variant_names) != 52:
+        errors.append(f"expected 52 Command variants, found {len(variant_names)}")
 
     expected_modules_from_variants = {variant_to_module(v) for v in variant_names}
     for name in sorted(expected_modules_from_variants - declared_modules):

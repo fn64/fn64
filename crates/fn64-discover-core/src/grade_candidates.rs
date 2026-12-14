@@ -747,7 +747,8 @@ fn evidence_in_scope(
     include_bank: &impl Fn(&str) -> bool,
 ) -> bool {
     match evidence {
-        FunctionEntryEvidence::RomHeaderEntrypoint => true,
+        FunctionEntryEvidence::RomHeaderEntrypoint
+        | FunctionEntryEvidence::DeterministicBootCaptureEntry { .. } => true,
         FunctionEntryEvidence::DirectJal { call_site } => include_bank(&call_site.bank),
         FunctionEntryEvidence::ResolvedJalr {
             call_site,

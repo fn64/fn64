@@ -1,0 +1,2799 @@
+//! Recompile-time deterministic two-run boot capture (`#765`).
+//!
+//! Executes a normalized ROM's early boot corridor twice on isolated host
+//! threads from fresh 8 MiB `Rdram` and `RecompContext` state under a bounded
+//! instruction budget, observes newly written and executed RDRAM code spans
+//! (including direct KSEG0/KSEG1, Expansion Pak RDRAM, and `tlbwi`/`tlbwr`
+//! mapped `KUSEG`/`KSEG2` segments), enforces bit-exact SHA-256 agreement
+//! across both runs, and admits verified captured banks into [`FactDb`] as
+//! content-free [`EvaluatedImageReceiptV1`] records for static Rust codegen.
+
+use crate::banks::{
+    discover_boot_bank, BootBankDiscovery, BOOT_BANK, BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
+};
+use crate::facts::{
+    function_entry_subject, BankAddr, BankId, CandidateDetector, EvaluatedImageReceiptV1, Fact,
+    FactDb, FunctionEntryEvidence, MaterializationEvaluatorV1, MaterializedImageSourceV1,
+    ProofState, RomAddressSpace,
+};
+use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1};
+use crate::NormalizedRom;
+use fn64_cpu_runtime::{
+    notify_pi_dma_write, set_mmio_hooks, set_write_observer, AlignedDirectWordAddress,
+    BankId as RuntimeBankId, BlockExit, CartridgeReadOutcome, CartridgeStoreOutcome,
+    CartridgeWordPort, DynamicMappedErrorV1, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc,
+    GuestWriteEvent, InstructionBudget, MmioOutcome, MmioPort, Rdram, RecompContext, TlbEntryRaw,
+    TranslatedInstructionAddress, RDRAM_LEN,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
+pub const DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET: u32 = 250_000;
+pub const MAX_BOOT_CAPTURE_RDRAM_BYTES: u32 = RDRAM_LEN as u32;
+
+const BOOT_CAPTURE_SENTINEL_RETURN_PC: u32 = 0xffff_fffc;
+const BOOT_CAPTURE_INITIAL_SP: u64 = 0xffff_ffff_807f_f000;
+const BOOT_CAPTURE_INITIAL_COP0_STATUS: u32 = 0x3400_0000;
+/// VR4300 hardware exception vectors and N64 OS low-memory globals (`0x0000..0x0400`).
+const LOW_MEM_EXCEPTION_PAGE_END: u32 = 0x0400;
+const MI_INTR_SP: u32 = 1 << 0;
+const MI_INTR_SI: u32 = 1 << 1;
+const MI_INTR_AI: u32 = 1 << 2;
+const MI_INTR_VI: u32 = 1 << 3;
+const MI_INTR_PI: u32 = 1 << 4;
+const MI_INTR_DP: u32 = 1 << 5;
+const RDRAM_WORDS: usize = RDRAM_LEN / 4;
+const BITMAP_LEN: usize = RDRAM_WORDS / 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootCaptureConfigV1 {
+    pub instruction_budget: u32,
+}
+
+impl Default for BootCaptureConfigV1 {
+    fn default() -> Self {
+        Self {
+            instruction_budget: DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootCaptureBankV1 {
+    pub bank: String,
+    pub va_start: u32,
+    pub va_end: u32,
+    pub physical_start: u32,
+    pub bytes_sha256: String,
+    pub bytes: Vec<u8>,
+    pub seed_roots: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootCaptureRunSnapshotV1 {
+    pub normalized_rom_sha256: String,
+    pub instruction_budget: u32,
+    pub retired_instructions: u32,
+    pub banks: Vec<BootCaptureBankV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootCaptureReceiptV1 {
+    pub schema: String,
+    pub normalized_rom_sha256: String,
+    pub instruction_budget: u32,
+    pub retired_instructions: u32,
+    pub deterministic_runs: u32,
+    pub banks: Vec<BootCaptureBankV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BootCaptureError {
+    #[error("two-run boot capture diverged: {reason}")]
+    NonDeterministicCapture { reason: String },
+    #[error("unsupported boot-capture receipt schema {actual:?}; expected {BOOT_CAPTURE_RECEIPT_SCHEMA_V1:?}")]
+    UnsupportedSchema { actual: String },
+    #[error("boot-capture receipt requires deterministic_runs >= 2, got {actual}")]
+    InsufficientDeterministicRuns { actual: u32 },
+    #[error("invalid lowercase SHA-256 in {field}: {value:?}")]
+    InvalidSha256 { field: &'static str, value: String },
+    #[error("boot-capture receipt ROM SHA-256 {actual} does not match normalized ROM {expected}")]
+    RomIdentityMismatch { expected: String, actual: String },
+    #[error("invalid boot-capture instruction budget {instruction_budget} (retired {retired_instructions})")]
+    InvalidInstructionBudget {
+        instruction_budget: u32,
+        retired_instructions: u32,
+    },
+    #[error("boot capture materialized zero executable banks outside {BOOT_BANK:?}")]
+    NoCapturedBanks,
+    #[error("invalid captured bank name {bank:?}: {reason}")]
+    InvalidBankName { bank: String, reason: String },
+    #[error("captured bank may not use reserved name {BOOT_BANK:?}")]
+    ReservedBootBankName,
+    #[error("captured banks must be strictly sorted without duplicates; saw {previous:?} before {current:?}")]
+    UnsortedOrDuplicateBankName { previous: String, current: String },
+    #[error("captured bank {bank:?} is empty or has inverted virtual range [0x{va_start:08x}, 0x{va_end:08x})")]
+    EmptyOrInvertedBank {
+        bank: String,
+        va_start: u32,
+        va_end: u32,
+    },
+    #[error("captured bank {bank:?} has unaligned geometry (va=[0x{va_start:08x}, 0x{va_end:08x}), physical_start=0x{physical_start:08x}, byte_len={byte_len})")]
+    UnalignedBankGeometry {
+        bank: String,
+        va_start: u32,
+        va_end: u32,
+        physical_start: u32,
+        byte_len: usize,
+    },
+    #[error("captured bank {bank:?} byte length {byte_len} disagrees with VA span [0x{va_start:08x}, 0x{va_end:08x})")]
+    BankLengthMismatch {
+        bank: String,
+        va_start: u32,
+        va_end: u32,
+        byte_len: usize,
+    },
+    #[error("captured bank {bank:?} physical span [0x{physical_start:08x}, +0x{byte_len:x}) exceeds 8 MiB RDRAM")]
+    OutOfRdramPhysicalSpan {
+        bank: String,
+        physical_start: u32,
+        byte_len: u32,
+    },
+    #[error("captured bank {bank:?} SHA-256 mismatch: expected {expected}, computed {actual}")]
+    BankDigestMismatch {
+        bank: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("captured bank {bank:?} must declare at least one seed root")]
+    EmptySeedRoots { bank: String },
+    #[error("captured bank {bank:?} seed root 0x{root:08x} is not 4-byte aligned")]
+    UnalignedSeedRoot { bank: String, root: u32 },
+    #[error("captured bank {bank:?} seed root 0x{root:08x} lies outside [0x{va_start:08x}, 0x{va_end:08x})")]
+    SeedRootOutsideBank {
+        bank: String,
+        root: u32,
+        va_start: u32,
+        va_end: u32,
+    },
+    #[error("captured bank {bank:?} seed roots must be strictly ascending without duplicates")]
+    UnsortedOrDuplicateSeedRoots { bank: String },
+    #[error("captured banks {first:?} and {second:?} overlap in physical RDRAM")]
+    OverlappingPhysicalSpans { first: String, second: String },
+    #[error("captured banks {first:?} and {second:?} overlap in virtual address space")]
+    OverlappingVirtualSpans { first: String, second: String },
+    #[error("ROM image cannot seed an initial boot bank: {reason}")]
+    InvalidBootGeometry { reason: String },
+    #[error("boot capture faulted at guest PC 0x{pc:08x}: {detail}")]
+    ExecutionFault { pc: u32, detail: String },
+    #[error("boot capture PI DMA [cart_off=0x{rom_offset:x}, dram=0x{dram_phys:x}, len=0x{len:x}) is out of bounds")]
+    InvalidPiDma {
+        rom_offset: u32,
+        dram_phys: u32,
+        len: u32,
+    },
+    #[error("already-executed captured physical RDRAM word 0x{physical_address:08x} was overwritten during boot capture")]
+    CapturedCodeOverwrittenDuringBoot { physical_address: u32 },
+    #[error("guest attempted to execute unwritten non-boot physical RDRAM word 0x{physical_address:08x} at PC 0x{pc:08x}")]
+    ExecutedUnwrittenRdram { pc: u32, physical_address: u32 },
+    #[error("physical RDRAM word 0x{physical_address:08x} executed at competing virtual PCs 0x{first_va:08x} and 0x{second_va:08x}")]
+    AliasedVirtualExecution {
+        physical_address: u32,
+        first_va: u32,
+        second_va: u32,
+    },
+    #[error("captured bank {bank:?} collides with an existing proven bank in FactDb")]
+    BankAlreadyExists { bank: String },
+    #[error("captured bank {bank:?} [0x{va_start:08x}, 0x{va_end:08x}) overlaps existing proven bank {existing_bank:?} [0x{existing_va_start:08x}, 0x{existing_va_end:08x})")]
+    OverlapsProvenBank {
+        bank: String,
+        va_start: u32,
+        va_end: u32,
+        existing_bank: String,
+        existing_va_start: u32,
+        existing_va_end: u32,
+    },
+    #[error("re-deriving captured bank {bank:?} from normalized ROM failed: {detail}")]
+    RederivationFailed { bank: String, detail: String },
+    #[error("captured bank {bank:?} bytes disagree with deterministic ROM re-derivation")]
+    RederivationMismatch { bank: String },
+    #[error("fact conclusion failed while admitting captured bank {bank:?}: {detail}")]
+    FactAdmission { bank: String, detail: String },
+    #[error("live RDRAM slice for {bank:?} has {actual} bytes; expected {expected}")]
+    LiveVerificationLengthMismatch {
+        bank: String,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("live RDRAM SHA-256 {actual} for {bank:?} disagrees with expected {expected}")]
+    LiveVerificationDigestMismatch {
+        bank: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+/// Verify bit-exact agreement between two independent deterministic boot-capture
+/// runs and emit a sealed [`BootCaptureReceiptV1`].
+pub fn verify_two_run_boot_capture(
+    run1: &BootCaptureRunSnapshotV1,
+    run2: &BootCaptureRunSnapshotV1,
+) -> Result<BootCaptureReceiptV1, BootCaptureError> {
+    if run1.normalized_rom_sha256 != run2.normalized_rom_sha256 {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "normalized_rom_sha256 differed ({:?} vs {:?})",
+                run1.normalized_rom_sha256, run2.normalized_rom_sha256
+            ),
+        });
+    }
+    if run1.instruction_budget != run2.instruction_budget {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "instruction_budget differed ({} vs {})",
+                run1.instruction_budget, run2.instruction_budget
+            ),
+        });
+    }
+    if run1.retired_instructions != run2.retired_instructions {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "retired_instructions differed ({} vs {})",
+                run1.retired_instructions, run2.retired_instructions
+            ),
+        });
+    }
+    if run1.banks.len() != run2.banks.len() {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "captured bank count differed ({} vs {})",
+                run1.banks.len(),
+                run2.banks.len()
+            ),
+        });
+    }
+    for (index, (b1, b2)) in run1.banks.iter().zip(&run2.banks).enumerate() {
+        if b1.bank != b2.bank
+            || b1.va_start != b2.va_start
+            || b1.va_end != b2.va_end
+            || b1.physical_start != b2.physical_start
+        {
+            return Err(BootCaptureError::NonDeterministicCapture {
+                reason: format!(
+                    "bank[{index}] geometry differed ({:?}@0x{:08x}..0x{:08x}/pa=0x{:08x} vs {:?}@0x{:08x}..0x{:08x}/pa=0x{:08x})",
+                    b1.bank,
+                    b1.va_start,
+                    b1.va_end,
+                    b1.physical_start,
+                    b2.bank,
+                    b2.va_start,
+                    b2.va_end,
+                    b2.physical_start,
+                ),
+            });
+        }
+        let computed_sha1 = sha256_hex(&b1.bytes);
+        let computed_sha2 = sha256_hex(&b2.bytes);
+        if b1.bytes != b2.bytes || computed_sha1 != computed_sha2 || b1.bytes_sha256 != b2.bytes_sha256 {
+            return Err(BootCaptureError::NonDeterministicCapture {
+                reason: format!(
+                    "bank {:?} bytes/SHA-256 diverged between run 1 ({computed_sha1}) and run 2 ({computed_sha2})",
+                    b1.bank
+                ),
+            });
+        }
+        if b1.seed_roots != b2.seed_roots {
+            return Err(BootCaptureError::NonDeterministicCapture {
+                reason: format!(
+                    "bank {:?} seed_roots diverged ({:?} vs {:?})",
+                    b1.bank, b1.seed_roots, b2.seed_roots
+                ),
+            });
+        }
+    }
+
+    validate_sha256_hex("normalized_rom_sha256", &run1.normalized_rom_sha256)?;
+    if run1.instruction_budget == 0 || run1.retired_instructions > run1.instruction_budget {
+        return Err(BootCaptureError::InvalidInstructionBudget {
+            instruction_budget: run1.instruction_budget,
+            retired_instructions: run1.retired_instructions,
+        });
+    }
+    validate_captured_banks(&run1.banks)?;
+
+    Ok(BootCaptureReceiptV1 {
+        schema: BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned(),
+        normalized_rom_sha256: run1.normalized_rom_sha256.clone(),
+        instruction_budget: run1.instruction_budget,
+        retired_instructions: run1.retired_instructions,
+        deterministic_runs: 2,
+        banks: run1.banks.clone(),
+    })
+}
+
+/// Validate a [`BootCaptureReceiptV1`] against a [`NormalizedRom`] before
+/// admitting any bank or seed root into discovery.
+pub fn validate_boot_capture_receipt(
+    receipt: &BootCaptureReceiptV1,
+    rom: &NormalizedRom,
+) -> Result<(), BootCaptureError> {
+    if receipt.schema != BOOT_CAPTURE_RECEIPT_SCHEMA_V1 {
+        return Err(BootCaptureError::UnsupportedSchema {
+            actual: receipt.schema.clone(),
+        });
+    }
+    if receipt.deterministic_runs < 2 {
+        return Err(BootCaptureError::InsufficientDeterministicRuns {
+            actual: receipt.deterministic_runs,
+        });
+    }
+    validate_sha256_hex("normalized_rom_sha256", &receipt.normalized_rom_sha256)?;
+    if receipt.normalized_rom_sha256 != rom.sha256 {
+        return Err(BootCaptureError::RomIdentityMismatch {
+            expected: rom.sha256.clone(),
+            actual: receipt.normalized_rom_sha256.clone(),
+        });
+    }
+    if receipt.instruction_budget == 0
+        || receipt.retired_instructions > receipt.instruction_budget
+    {
+        return Err(BootCaptureError::InvalidInstructionBudget {
+            instruction_budget: receipt.instruction_budget,
+            retired_instructions: receipt.retired_instructions,
+        });
+    }
+    validate_captured_banks(&receipt.banks)
+}
+
+/// Verify at play time that a live RDRAM slice matches a build-time
+/// [`BootCaptureBankV1`]'s SHA-256 commitment before entering compiled static
+/// Rust for that bank.
+pub fn verify_live_rdram_against_boot_capture_bank(
+    bank: &BootCaptureBankV1,
+    live_bytes: &[u8],
+) -> Result<(), BootCaptureError> {
+    let expected_len = bank.bytes.len();
+    if live_bytes.len() != expected_len {
+        return Err(BootCaptureError::LiveVerificationLengthMismatch {
+            bank: bank.bank.clone(),
+            expected: expected_len,
+            actual: live_bytes.len(),
+        });
+    }
+    let actual_sha256 = sha256_hex(live_bytes);
+    if actual_sha256 != bank.bytes_sha256 {
+        return Err(BootCaptureError::LiveVerificationDigestMismatch {
+            bank: bank.bank.clone(),
+            expected: bank.bytes_sha256.clone(),
+            actual: actual_sha256,
+        });
+    }
+    Ok(())
+}
+
+/// Execute the deterministic early-boot capture pass TWICE from fresh `Rdram`
+/// and `RecompContext` instances and verify bit-exact SHA-256 agreement.
+pub fn run_deterministic_boot_capture(
+    rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+) -> Result<BootCaptureReceiptV1, BootCaptureError> {
+    let run1 = execute_boot_capture_run(rom, config.instruction_budget)?;
+    let run2 = execute_boot_capture_run(rom, config.instruction_budget)?;
+    verify_two_run_boot_capture(&run1, &run2)
+}
+
+/// Admit every bank of a validated [`BootCaptureReceiptV1`] into `facts` via
+/// content-free [`EvaluatedImageReceiptV1`] (`DeterministicBootCaptureV1`)
+/// backing and authoritative entry claims.
+///
+/// Replays the full two-run deterministic capture and verifies exact canonical
+/// receipt equality (geometry, bytes, digests, seed roots, retirement count)
+/// BEFORE mutating `facts`, so tampered or non-reproducible receipts fail
+/// atomically with zero partial fact publication.
+pub fn admit_boot_capture_receipt(
+    rom: &NormalizedRom,
+    facts: &mut FactDb,
+    receipt: &BootCaptureReceiptV1,
+) -> Result<Vec<EvaluatedImageReceiptV1>, BootCaptureError> {
+    validate_boot_capture_receipt(receipt, rom)?;
+
+    let existing_images = facts.proven_bank_images();
+    for bank in &receipt.banks {
+        if existing_images.iter().any(|img| img.bank == bank.bank)
+            || facts.conclusion(&format!("bank:{}", bank.bank)).is_some()
+        {
+            return Err(BootCaptureError::BankAlreadyExists {
+                bank: bank.bank.clone(),
+            });
+        }
+        if let Some(overlap) = existing_images
+            .iter()
+            .find(|img| bank.va_start < img.va_end && img.va_start < bank.va_end)
+        {
+            return Err(BootCaptureError::OverlapsProvenBank {
+                bank: bank.bank.clone(),
+                va_start: bank.va_start,
+                va_end: bank.va_end,
+                existing_bank: overlap.bank.clone(),
+                existing_va_start: overlap.va_start,
+                existing_va_end: overlap.va_end,
+            });
+        }
+    }
+
+    // Full two-run replay & canonical receipt equality check BEFORE any FactDb mutation.
+    let replayed = run_deterministic_boot_capture(
+        rom,
+        BootCaptureConfigV1 {
+            instruction_budget: receipt.instruction_budget,
+        },
+    )?;
+    if replayed != *receipt {
+        return Err(BootCaptureError::RederivationMismatch {
+            bank: receipt.banks[0].bank.clone(),
+        });
+    }
+
+    let rom_end = u32::try_from(rom.len()).map_err(|_| BootCaptureError::RederivationFailed {
+        bank: receipt.banks[0].bank.clone(),
+        detail: "normalized ROM length exceeds u32".to_owned(),
+    })?;
+    let source = MaterializedImageSourceV1 {
+        rom_space: RomAddressSpace::Physical,
+        rom_start: 0,
+        rom_end,
+        cursor: 0,
+    };
+
+    // Stage all evaluated-image receipts before publishing any facts to `facts`.
+    let mut staged: Vec<(&BootCaptureBankV1, EvaluatedImageReceiptV1)> =
+        Vec::with_capacity(receipt.banks.len());
+    for bank in &receipt.banks {
+        let byte_len = bank.va_end - bank.va_start;
+        let evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+            instruction_budget: receipt.instruction_budget,
+            physical_start: bank.physical_start,
+            byte_len,
+        };
+        let evaluation = evaluate_materialized_image_v1(
+            rom,
+            facts,
+            &source,
+            &evaluator,
+            MaterializedImageLimitsV1::default(),
+        )
+        .map_err(|error| BootCaptureError::RederivationFailed {
+            bank: bank.bank.clone(),
+            detail: error.to_string(),
+        })?;
+        if evaluation.bytes() != bank.bytes.as_slice()
+            || evaluation.receipt().output_sha256 != bank.bytes_sha256
+        {
+            return Err(BootCaptureError::RederivationMismatch {
+                bank: bank.bank.clone(),
+            });
+        }
+        staged.push((bank, evaluation.receipt().clone()));
+    }
+
+    let mut evaluated_receipts = Vec::with_capacity(staged.len());
+    for (bank, evaluated_receipt) in staged {
+        let byte_len = bank.va_end - bank.va_start;
+        let evaluated_fact = facts.insert(Fact::EvaluatedImage {
+            bank: bank.bank.clone(),
+            va_start: bank.va_start,
+            va_end: bank.va_end,
+            receipt: evaluated_receipt.clone(),
+        });
+        let evidence_fact = facts.insert(Fact::Evidence {
+            subject: BankAddr::new(&bank.bank, bank.va_start),
+            note: format!(
+                "deterministic boot capture v1 ({} runs, budget {} instructions): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
+                receipt.deterministic_runs,
+                receipt.instruction_budget,
+                bank.physical_start,
+                bank.physical_start + byte_len,
+                bank.va_start,
+                bank.va_end,
+                bank.bytes_sha256
+            ),
+        });
+        facts
+            .conclude(
+                format!("bank:{}", bank.bank),
+                ProofState::Proven,
+                vec![evaluated_fact, evidence_fact],
+                "deterministic_boot_capture_v1",
+            )
+            .map_err(|error| BootCaptureError::FactAdmission {
+                bank: bank.bank.clone(),
+                detail: error.to_string(),
+            })?;
+
+        for &root_pc in &bank.seed_roots {
+            let physical_address = bank.physical_start + (root_pc - bank.va_start);
+            let target = BankAddr::new(&bank.bank, root_pc);
+            let claim_fact = facts.insert(Fact::FunctionEntryClaim {
+                target: target.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::DeterministicBootCaptureEntry {
+                    physical_address,
+                },
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&target),
+                    ProofState::Proven,
+                    vec![evaluated_fact, evidence_fact, claim_fact],
+                    "deterministic_boot_capture_entry_v1",
+                )
+                .map_err(|error| BootCaptureError::FactAdmission {
+                    bank: bank.bank.clone(),
+                    detail: error.to_string(),
+                })?;
+        }
+        evaluated_receipts.push(evaluated_receipt);
+    }
+
+    Ok(evaluated_receipts)
+}
+
+pub(crate) fn rederive_boot_capture_physical_span_v1(
+    rom: &NormalizedRom,
+    instruction_budget: u32,
+    physical_start: u32,
+    byte_len: u32,
+) -> Result<Vec<u8>, BootCaptureError> {
+    if byte_len == 0 || !physical_start.is_multiple_of(4) || !byte_len.is_multiple_of(4) {
+        return Err(BootCaptureError::UnalignedBankGeometry {
+            bank: format!("physical@0x{physical_start:08x}"),
+            va_start: 0,
+            va_end: byte_len,
+            physical_start,
+            byte_len: byte_len as usize,
+        });
+    }
+    let Some(physical_end) = physical_start.checked_add(byte_len) else {
+        return Err(BootCaptureError::OutOfRdramPhysicalSpan {
+            bank: format!("physical@0x{physical_start:08x}"),
+            physical_start,
+            byte_len,
+        });
+    };
+    if physical_end > MAX_BOOT_CAPTURE_RDRAM_BYTES {
+        return Err(BootCaptureError::OutOfRdramPhysicalSpan {
+            bank: format!("physical@0x{physical_start:08x}"),
+            physical_start,
+            byte_len,
+        });
+    }
+    let snapshot = execute_boot_capture_run(rom, instruction_budget)?;
+    for bank in snapshot.banks {
+        let bank_len = bank.va_end - bank.va_start;
+        if bank.physical_start == physical_start && bank_len == byte_len {
+            return Ok(bank.bytes);
+        }
+    }
+    Err(BootCaptureError::RederivationFailed {
+        bank: format!("physical@0x{physical_start:08x}"),
+        detail: format!(
+            "deterministic boot capture under budget {instruction_budget} did not materialize exact executable physical bank [0x{physical_start:08x}, 0x{physical_end:08x})"
+        ),
+    })
+}
+
+fn validate_captured_banks(banks: &[BootCaptureBankV1]) -> Result<(), BootCaptureError> {
+    if banks.is_empty() {
+        return Err(BootCaptureError::NoCapturedBanks);
+    }
+
+    let mut prev_name: Option<&str> = None;
+    let mut phys_intervals: Vec<(u32, u32, &str)> = Vec::with_capacity(banks.len());
+    let mut va_intervals: Vec<(u32, u32, &str)> = Vec::with_capacity(banks.len());
+
+    for bank in banks {
+        if let Err(reason) = BankId::try_new(&bank.bank) {
+            return Err(BootCaptureError::InvalidBankName {
+                bank: bank.bank.clone(),
+                reason,
+            });
+        }
+        if bank.bank == BOOT_BANK {
+            return Err(BootCaptureError::ReservedBootBankName);
+        }
+        if let Some(previous) = prev_name {
+            if previous >= bank.bank.as_str() {
+                return Err(BootCaptureError::UnsortedOrDuplicateBankName {
+                    previous: previous.to_owned(),
+                    current: bank.bank.clone(),
+                });
+            }
+        }
+        prev_name = Some(&bank.bank);
+
+        if bank.bytes.is_empty() || bank.va_start >= bank.va_end {
+            return Err(BootCaptureError::EmptyOrInvertedBank {
+                bank: bank.bank.clone(),
+                va_start: bank.va_start,
+                va_end: bank.va_end,
+            });
+        }
+        if !bank.va_start.is_multiple_of(4)
+            || !bank.va_end.is_multiple_of(4)
+            || !bank.physical_start.is_multiple_of(4)
+            || !bank.bytes.len().is_multiple_of(4)
+        {
+            return Err(BootCaptureError::UnalignedBankGeometry {
+                bank: bank.bank.clone(),
+                va_start: bank.va_start,
+                va_end: bank.va_end,
+                physical_start: bank.physical_start,
+                byte_len: bank.bytes.len(),
+            });
+        }
+        let va_len = bank.va_end - bank.va_start;
+        if usize::try_from(va_len).ok() != Some(bank.bytes.len()) {
+            return Err(BootCaptureError::BankLengthMismatch {
+                bank: bank.bank.clone(),
+                va_start: bank.va_start,
+                va_end: bank.va_end,
+                byte_len: bank.bytes.len(),
+            });
+        }
+        let Some(physical_end) = bank.physical_start.checked_add(va_len) else {
+            return Err(BootCaptureError::OutOfRdramPhysicalSpan {
+                bank: bank.bank.clone(),
+                physical_start: bank.physical_start,
+                byte_len: va_len,
+            });
+        };
+        if physical_end > MAX_BOOT_CAPTURE_RDRAM_BYTES {
+            return Err(BootCaptureError::OutOfRdramPhysicalSpan {
+                bank: bank.bank.clone(),
+                physical_start: bank.physical_start,
+                byte_len: va_len,
+            });
+        }
+
+        validate_sha256_hex("bytes_sha256", &bank.bytes_sha256)?;
+        let actual_sha256 = sha256_hex(&bank.bytes);
+        if actual_sha256 != bank.bytes_sha256 {
+            return Err(BootCaptureError::BankDigestMismatch {
+                bank: bank.bank.clone(),
+                expected: bank.bytes_sha256.clone(),
+                actual: actual_sha256,
+            });
+        }
+
+        if bank.seed_roots.is_empty() {
+            return Err(BootCaptureError::EmptySeedRoots {
+                bank: bank.bank.clone(),
+            });
+        }
+        let mut prev_root: Option<u32> = None;
+        for &root in &bank.seed_roots {
+            if !root.is_multiple_of(4) {
+                return Err(BootCaptureError::UnalignedSeedRoot {
+                    bank: bank.bank.clone(),
+                    root,
+                });
+            }
+            if root < bank.va_start || root >= bank.va_end {
+                return Err(BootCaptureError::SeedRootOutsideBank {
+                    bank: bank.bank.clone(),
+                    root,
+                    va_start: bank.va_start,
+                    va_end: bank.va_end,
+                });
+            }
+            if prev_root.is_some_and(|prev| prev >= root) {
+                return Err(BootCaptureError::UnsortedOrDuplicateSeedRoots {
+                    bank: bank.bank.clone(),
+                });
+            }
+            prev_root = Some(root);
+        }
+
+        phys_intervals.push((bank.physical_start, physical_end, bank.bank.as_str()));
+        va_intervals.push((bank.va_start, bank.va_end, bank.bank.as_str()));
+    }
+
+    phys_intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    for pair in phys_intervals.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(BootCaptureError::OverlappingPhysicalSpans {
+                first: pair[0].2.to_owned(),
+                second: pair[1].2.to_owned(),
+            });
+        }
+    }
+
+    va_intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    for pair in va_intervals.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(BootCaptureError::OverlappingVirtualSpans {
+                first: pair[0].2.to_owned(),
+                second: pair[1].2.to_owned(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_sha256_hex(field: &'static str, value: &str) -> Result<(), BootCaptureError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(BootCaptureError::InvalidSha256 {
+            field,
+            value: value.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Clone)]
+struct WordBitmap {
+    words: Vec<u64>,
+}
+
+impl WordBitmap {
+    fn new() -> Self {
+        Self {
+            words: vec![0u64; BITMAP_LEN],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, word_index: usize) {
+        if word_index < RDRAM_WORDS {
+            self.words[word_index >> 6] |= 1u64 << (word_index & 63);
+        }
+    }
+
+    #[inline]
+    fn get(&self, word_index: usize) -> bool {
+        word_index < RDRAM_WORDS && (self.words[word_index >> 6] & (1u64 << (word_index & 63))) != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingPiDma {
+    dram_phys: u32,
+    rom_offset: u32,
+    len: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSiDma {
+    dram_phys: u32,
+    to_rdram: bool,
+}
+
+struct CaptureThreadState {
+    rom_bytes: Vec<u8>,
+    boot_phys_start: u32,
+    boot_phys_end: u32,
+    written_non_boot: WordBitmap,
+    executed_non_boot: WordBitmap,
+    written_low_mem_words: [bool; (LOW_MEM_EXCEPTION_PAGE_END / 4) as usize],
+    unit_written_words: Vec<u32>,
+    overwrite_fault: Option<u32>,
+    pi_dram_addr: u32,
+    pi_cart_addr: u32,
+    pending_pi_dma: Option<PendingPiDma>,
+    si_dram_addr: u32,
+    pending_si_dma: Option<PendingSiDma>,
+    mi_intr: u32,
+    mi_intr_mask: u32,
+    vi_current: u32,
+    pif_ram: [u32; 16],
+}
+
+fn is_boot_capture_mmio_addr(low: u32) -> bool {
+    (0xa3f0_0000..0xa490_0000).contains(&low)
+        || (0xa500_0500..0xa500_0550).contains(&low)
+        || (0xbfc0_07c0..0xbfc0_0800).contains(&low)
+}
+
+impl CaptureThreadState {
+    fn read_cartridge_word(&self, rom_offset: u32) -> Option<u32> {
+        let start = usize::try_from(rom_offset).ok()?;
+        let end = start.checked_add(4)?;
+        let bytes = self.rom_bytes.get(start..end)?;
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn record_write(&mut self, physical_offset: u32, len: u32) {
+        if len == 0 || physical_offset >= MAX_BOOT_CAPTURE_RDRAM_BYTES {
+            return;
+        }
+        let first_word = (physical_offset >> 2) as usize;
+        let last_byte = physical_offset
+            .saturating_add(len)
+            .saturating_sub(1)
+            .min(MAX_BOOT_CAPTURE_RDRAM_BYTES - 1);
+        let last_word = (last_byte >> 2) as usize;
+        for word_idx in first_word..=last_word {
+            let phys = (word_idx as u32) * 4;
+            if phys < LOW_MEM_EXCEPTION_PAGE_END {
+                self.written_low_mem_words[word_idx] = true;
+                continue;
+            }
+            if phys >= self.boot_phys_start && phys < self.boot_phys_end {
+                continue;
+            }
+            if self.executed_non_boot.get(word_idx) && self.overwrite_fault.is_none() {
+                self.overwrite_fault = Some(phys);
+            }
+            self.unit_written_words.push(phys);
+            self.written_non_boot.set(word_idx);
+        }
+    }
+
+    fn mmio_read_word(&self, vaddr: u64) -> Option<u32> {
+        let low = vaddr as u32;
+        if (0x9000_0000..0x9fc0_0000).contains(&low) || (0xb000_0000..0xbfc0_0000).contains(&low) {
+            let rom_offset = (low & 0x1fff_ffff) - 0x1000_0000;
+            return self.read_cartridge_word(rom_offset);
+        }
+        if (0xbfc0_07c0..0xbfc0_0800).contains(&low) {
+            let idx = ((low - 0xbfc0_07c0) >> 2) as usize;
+            return Some(self.pif_ram[idx]);
+        }
+        if (0xa500_0500..0xa500_0550).contains(&low) {
+            // 64DD ASIC absent: standard open-bus value.
+            return Some(0xffff_ffff);
+        }
+        match low {
+            // RDRAM config registers (0xa3f0_0000..=0xa3f0_0024)
+            0xa3f0_0000..=0xa3f0_0024 => Some(0),
+            // SP status / DMA status / semaphore / PC (read-only idle/halted; SP DMA faults)
+            0xa404_0010 => Some(0x0000_0001), // SP_STATUS_REG: SP_STATUS_HALT
+            0xa404_0014 | 0xa404_0018 | 0xa404_001c | 0xa408_0000 => Some(0),
+            // DPC status (read-only idle; DPC command DMA faults)
+            0xa410_000c => Some(0),
+            // MI registers
+            0xa430_0000 => Some(0),
+            0xa430_0004 => Some(0x0202_0102), // MI_VERSION_REG
+            0xa430_0008 => Some(self.mi_intr),
+            0xa430_000c => Some(self.mi_intr_mask),
+            // VI display/timing registers
+            0xa440_0000..=0xa440_000c | 0xa440_0014..=0xa440_0034 => Some(0),
+            0xa440_0010 => Some(self.vi_current),
+            // AI registers (audio output DMA has no RDRAM write side effect)
+            0xa450_0000..=0xa450_0014 => Some(0),
+            // PI registers (cart-read DMA & BSD timing; PI_RD_LEN 0xa460_0008 faults)
+            0xa460_0000 => Some(self.pi_dram_addr),
+            0xa460_0004 => Some(self.pi_cart_addr),
+            0xa460_000c => Some(0),
+            0xa460_0010 => Some(0), // PI_STATUS_REG: DMA/IO idle
+            0xa460_0014..=0xa460_0030 => Some(0),
+            // RI config registers
+            0xa470_0000..=0xa470_001c => Some(0),
+            // SI registers
+            0xa480_0000 => Some(self.si_dram_addr),
+            0xa480_0018 => Some(0), // SI_STATUS_REG: idle
+            // All other registers (including SP DMA 0xa404_0000..0x0c, PI_RD_LEN,
+            // DPC_START/END) fail loudly rather than returning synthetic zeros.
+            _ => None,
+        }
+    }
+
+    fn mmio_write_word(&mut self, vaddr: u64, value: u32) -> bool {
+        let low = vaddr as u32;
+        if (0xbfc0_07c0..0xbfc0_0800).contains(&low) {
+            let idx = ((low - 0xbfc0_07c0) >> 2) as usize;
+            self.pif_ram[idx] = value;
+            return true;
+        }
+        match low {
+            // RDRAM & RI config registers (no RDRAM contents mutated)
+            0xa3f0_0000..=0xa3f0_0024 | 0xa470_0000..=0xa470_001c => true,
+            // SP_STATUS_REG: allow halt/interrupt/signal-bit management, but fault
+            // if guest attempts to clear HALT (bit 0) to start unmodeled RSP execution.
+            0xa404_0010 => {
+                if (value & 0x01) != 0 {
+                    return false;
+                }
+                if (value & 0x08) != 0 {
+                    self.mi_intr &= !MI_INTR_SP;
+                }
+                if (value & 0x10) != 0 {
+                    self.mi_intr |= MI_INTR_SP;
+                }
+                true
+            }
+            0xa404_001c => true, // SP_SEMAPHORE_REG clear
+            // DPC_STATUS_REG clear/freeze bits (DPC_START/END 0xa410_0000..0x04 fault)
+            0xa410_000c => true,
+            // MI_MODE_REG
+            0xa430_0000 => {
+                if (value & 0x0800) != 0 {
+                    self.mi_intr &= !MI_INTR_DP;
+                }
+                true
+            }
+            // MI_INTR_MASK_REG
+            0xa430_000c => {
+                for bit in 0..6u32 {
+                    let clear_bit = 1u32 << (bit * 2);
+                    let set_bit = 1u32 << (bit * 2 + 1);
+                    let mask_bit = 1u32 << bit;
+                    if (value & clear_bit) != 0 {
+                        self.mi_intr_mask &= !mask_bit;
+                    }
+                    if (value & set_bit) != 0 {
+                        self.mi_intr_mask |= mask_bit;
+                    }
+                }
+                true
+            }
+            // VI display/timing registers (0xa440_0010 also clears MI_INTR_VI)
+            0xa440_0000..=0xa440_000c | 0xa440_0014..=0xa440_0034 => true,
+            0xa440_0010 => {
+                self.mi_intr &= !MI_INTR_VI;
+                true
+            }
+            // AI registers (output-only audio DMA; AI_STATUS clears MI_INTR_AI)
+            0xa450_0000..=0xa450_0008 | 0xa450_0010..=0xa450_0014 => true,
+            0xa450_000c => {
+                self.mi_intr &= !MI_INTR_AI;
+                true
+            }
+            // PI cart->RDRAM DMA & BSD timing (PI_RD_LEN 0xa460_0008 faults loudly)
+            0xa460_0000 => {
+                self.pi_dram_addr = value & 0x00ff_fffe;
+                true
+            }
+            0xa460_0004 => {
+                self.pi_cart_addr = value & 0xffff_fffe;
+                true
+            }
+            0xa460_000c => {
+                let len = (value & 0x00ff_ffff) + 1;
+                let rom_offset = (self.pi_cart_addr & 0x1fff_ffff).wrapping_sub(0x1000_0000);
+                self.pending_pi_dma = Some(PendingPiDma {
+                    dram_phys: self.pi_dram_addr,
+                    rom_offset,
+                    len,
+                });
+                true
+            }
+            0xa460_0010 => {
+                if (value & 0x02) != 0 {
+                    self.mi_intr &= !MI_INTR_PI;
+                }
+                true
+            }
+            0xa460_0014..=0xa460_0030 => true,
+            // SI registers
+            0xa480_0000 => {
+                self.si_dram_addr = value & 0x00ff_fff8;
+                true
+            }
+            0xa480_0004 => {
+                self.pending_si_dma = Some(PendingSiDma {
+                    dram_phys: self.si_dram_addr,
+                    to_rdram: true,
+                });
+                true
+            }
+            0xa480_0010 => {
+                self.pending_si_dma = Some(PendingSiDma {
+                    dram_phys: self.si_dram_addr,
+                    to_rdram: false,
+                });
+                true
+            }
+            0xa480_0018 => {
+                self.mi_intr &= !MI_INTR_SI;
+                true
+            }
+            // Unsupported MMIO writes (SP DMA, PI_RD_LEN, DPC_START/END, etc.) fault loudly.
+            _ => false,
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_BOOT_CAPTURE: RefCell<Option<CaptureThreadState>> = const { RefCell::new(None) };
+}
+
+fn boot_capture_write_observer(event: GuestWriteEvent) {
+    let (physical_offset, len) = event.range();
+    ACTIVE_BOOT_CAPTURE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.record_write(physical_offset, len);
+        }
+    });
+}
+
+fn boot_capture_mmio_read(vaddr: u64) -> Option<u32> {
+    ACTIVE_BOOT_CAPTURE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|state| state.mmio_read_word(vaddr))
+    })
+}
+
+fn boot_capture_mmio_write(vaddr: u64, value: u32) -> bool {
+    ACTIVE_BOOT_CAPTURE.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .is_some_and(|state| state.mmio_write_word(vaddr, value))
+    })
+}
+
+struct CaptureHooksGuard;
+
+impl CaptureHooksGuard {
+    fn install(initial: CaptureThreadState) -> Self {
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            assert!(
+                slot.borrow().is_none(),
+                "nested deterministic boot capture on same thread"
+            );
+            *slot.borrow_mut() = Some(initial);
+        });
+        set_write_observer(Some(boot_capture_write_observer));
+        set_mmio_hooks(Some(boot_capture_mmio_read), Some(boot_capture_mmio_write));
+        Self
+    }
+}
+
+impl Drop for CaptureHooksGuard {
+    fn drop(&mut self) {
+        set_write_observer(None);
+        set_mmio_hooks(None, None);
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+struct BootCaptureMmioPort;
+
+impl MmioPort for BootCaptureMmioPort {
+    fn read_w(&mut self, vaddr: u64) -> MmioOutcome<u32> {
+        let low = vaddr as u32;
+        if !is_boot_capture_mmio_addr(low) {
+            return MmioOutcome::NotMmio;
+        }
+        match boot_capture_mmio_read(vaddr) {
+            Some(word) => MmioOutcome::Handled(word),
+            None => MmioOutcome::Fault { addr: vaddr },
+        }
+    }
+
+    fn write_w(&mut self, vaddr: u64, value: u32) -> MmioOutcome<()> {
+        let low = vaddr as u32;
+        if !is_boot_capture_mmio_addr(low) {
+            return MmioOutcome::NotMmio;
+        }
+        if boot_capture_mmio_write(vaddr, value) {
+            MmioOutcome::Handled(())
+        } else {
+            MmioOutcome::Fault { addr: vaddr }
+        }
+    }
+}
+
+struct BootCaptureCartridgePort;
+
+impl CartridgeWordPort for BootCaptureCartridgePort {
+    fn read_w(&mut self, address: AlignedDirectWordAddress) -> CartridgeReadOutcome {
+        let low = address.get() as u32;
+        if !((0x9000_0000..0x9fc0_0000).contains(&low) || (0xb000_0000..0xbfc0_0000).contains(&low))
+        {
+            return CartridgeReadOutcome::NotCartridge;
+        }
+        let rom_offset = (low & 0x1fff_ffff) - 0x1000_0000;
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            match slot
+                .borrow()
+                .as_ref()
+                .and_then(|state| state.read_cartridge_word(rom_offset))
+            {
+                Some(word) => CartridgeReadOutcome::Handled(word),
+                None => CartridgeReadOutcome::Fault,
+            }
+        })
+    }
+
+    fn classify_store_w(&mut self, address: AlignedDirectWordAddress) -> CartridgeStoreOutcome {
+        let low = address.get() as u32;
+        if (0x9000_0000..0x9fc0_0000).contains(&low) || (0xb000_0000..0xbfc0_0000).contains(&low) {
+            CartridgeStoreOutcome::ReadOnlyFault
+        } else {
+            CartridgeStoreOutcome::NotCartridge
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TranslationSnapshot {
+    cop0_status: u32,
+    cop0_entry_hi: u64,
+    tlb_entries: [TlbEntryRaw; 32],
+}
+
+impl TranslationSnapshot {
+    fn capture(ctx: &RecompContext) -> Self {
+        Self {
+            cop0_status: ctx.cop0_status,
+            cop0_entry_hi: ctx.cop0_entry_hi,
+            tlb_entries: ctx.tlb_entries,
+        }
+    }
+
+    fn to_recomp_context(&self) -> RecompContext {
+        let mut ctx = RecompContext::default();
+        ctx.cop0_status = self.cop0_status;
+        ctx.cop0_entry_hi = self.cop0_entry_hi;
+        ctx.tlb_entries = self.tlb_entries;
+        ctx
+    }
+}
+
+struct ExecutedObservation {
+    virtual_pc: u32,
+    translation: TranslationSnapshot,
+}
+
+/// Execute ONE fresh, isolated deterministic boot-capture run under
+/// `instruction_budget`.
+pub fn execute_boot_capture_run(
+    rom: &NormalizedRom,
+    instruction_budget: u32,
+) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
+    if instruction_budget == 0 {
+        return Err(BootCaptureError::InvalidInstructionBudget {
+            instruction_budget,
+            retired_instructions: 0,
+        });
+    }
+    std::thread::scope(|scope| {
+        match scope
+            .spawn(|| execute_boot_capture_run_isolated(rom, instruction_budget))
+            .join()
+        {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32), BootCaptureError> {
+    if rom.len() <= BOOT_COPY_ROM_START as usize {
+        return Err(BootCaptureError::InvalidBootGeometry {
+            reason: format!(
+                "ROM length 0x{:x} does not extend past 0x{:x} header/IPL3 prefix",
+                rom.len(),
+                BOOT_COPY_ROM_START
+            ),
+        });
+    }
+    let mut probe_facts = FactDb::new();
+    let (boot_va_start, boot_copy_len) = match discover_boot_bank(rom, &mut probe_facts) {
+        BootBankDiscovery::Proven { load_delta, .. } => {
+            let va_start = rom
+                .header
+                .entry_point
+                .checked_sub(load_delta)
+                .ok_or_else(|| BootCaptureError::InvalidBootGeometry {
+                    reason: "IPL3 load delta underflowed header entry point".to_owned(),
+                })?;
+            (va_start, BOOT_COPY_SIZE)
+        }
+        BootBankDiscovery::Open { .. } => {
+            let available = (rom.len() - BOOT_COPY_ROM_START as usize).min(BOOT_COPY_SIZE as usize);
+            let copy_len = (available as u32) & !3;
+            (rom.header.entry_point, copy_len)
+        }
+    };
+    if boot_copy_len == 0 || !boot_va_start.is_multiple_of(4) {
+        return Err(BootCaptureError::InvalidBootGeometry {
+            reason: format!(
+                "invalid initial boot VA 0x{boot_va_start:08x} or copy length 0x{boot_copy_len:x}"
+            ),
+        });
+    }
+    if !(0x8000_0000..0xc000_0000).contains(&boot_va_start) {
+        return Err(BootCaptureError::InvalidBootGeometry {
+            reason: format!(
+                "boot entry VA 0x{boot_va_start:08x} lies outside direct KSEG0/KSEG1 RDRAM"
+            ),
+        });
+    }
+    let boot_phys_start = boot_va_start & 0x1fff_ffff;
+    let boot_phys_end = boot_phys_start.checked_add(boot_copy_len).ok_or_else(|| {
+        BootCaptureError::InvalidBootGeometry {
+            reason: "boot physical range overflow".to_owned(),
+        }
+    })?;
+    if boot_phys_end > MAX_BOOT_CAPTURE_RDRAM_BYTES {
+        return Err(BootCaptureError::InvalidBootGeometry {
+            reason: format!(
+                "boot physical range [0x{boot_phys_start:08x}, 0x{boot_phys_end:08x}) exceeds 8 MiB RDRAM"
+            ),
+        });
+    }
+    if boot_va_start.checked_add(boot_copy_len).is_none() {
+        return Err(BootCaptureError::InvalidBootGeometry {
+            reason: "boot virtual range overflow".to_owned(),
+        });
+    }
+    Ok((boot_va_start, boot_phys_start, boot_copy_len))
+}
+
+fn execute_boot_capture_run_isolated(
+    rom: &NormalizedRom,
+    instruction_budget: u32,
+) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
+    let (boot_va_start, boot_phys_start, boot_copy_len) = resolve_initial_boot_geometry(rom)?;
+    let boot_va_end = boot_va_start + boot_copy_len;
+    let boot_phys_end = boot_phys_start + boot_copy_len;
+
+    let mut rdram_backing = vec![0u8; RDRAM_LEN];
+    let mut mem = Rdram::new(&mut rdram_backing);
+
+    // Seed standard cold-boot OS low-memory globals and the initial IPL3 boot
+    // copy BEFORE installing write observers so only guest-produced mutations
+    // are tracked.
+    mem.store_w(0xffff_ffff_8000_0300, 1); // osTvType = NTSC
+    mem.store_w(0xffff_ffff_8000_0308, 0xb000_0000); // osRomBase
+    mem.store_w(0xffff_ffff_8000_030c, 0); // osResetType = cold boot
+    mem.store_w(0xffff_ffff_8000_0318, MAX_BOOT_CAPTURE_RDRAM_BYTES); // osMemSize = 8 MiB
+
+    let rom_boot_start = BOOT_COPY_ROM_START as usize;
+    let rom_boot_end = rom_boot_start + boot_copy_len as usize;
+    for (word_idx, chunk) in rom.bytes[rom_boot_start..rom_boot_end]
+        .chunks_exact(4)
+        .enumerate()
+    {
+        let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let vaddr = 0xffff_ffff_8000_0000 | u64::from(boot_phys_start + (word_idx as u32) * 4);
+        mem.store_w(vaddr, word);
+    }
+
+    let _hooks = CaptureHooksGuard::install(CaptureThreadState {
+        rom_bytes: rom.bytes.clone(),
+        boot_phys_start,
+        boot_phys_end,
+        written_non_boot: WordBitmap::new(),
+        executed_non_boot: WordBitmap::new(),
+        written_low_mem_words: [false; (LOW_MEM_EXCEPTION_PAGE_END / 4) as usize],
+        unit_written_words: Vec::new(),
+        overwrite_fault: None,
+        pi_dram_addr: 0,
+        pi_cart_addr: 0,
+        pending_pi_dma: None,
+        si_dram_addr: 0,
+        pending_si_dma: None,
+        mi_intr: 0,
+        mi_intr_mask: 0,
+        vi_current: 0,
+        pif_ram: [0u32; 16],
+    });
+
+    let mut ctx = RecompContext::new();
+    ctx.initialize_invalid_tlb_entries();
+    ctx.cop0_status = BOOT_CAPTURE_INITIAL_COP0_STATUS;
+    ctx.set_r(29, BOOT_CAPTURE_INITIAL_SP);
+    ctx.set_r32(31, BOOT_CAPTURE_SENTINEL_RETURN_PC as i32);
+    ctx.set_thread_return_pc(Some(BOOT_CAPTURE_SENTINEL_RETURN_PC));
+
+    let mut catalog = DynamicMappedUnitCatalogV1::new_linked();
+    let mut mmio_port = BootCaptureMmioPort;
+    let mut cartridge_port = BootCaptureCartridgePort;
+
+    let mut pc = boot_va_start;
+    let mut retired_instructions = 0u32;
+    let mut cop0_count_phase = 0u8;
+    let mut prev_in_boot = true;
+    let mut prev_delta: Option<i64> = None;
+    let mut last_was_call = false;
+
+    let mut executed_by_pa: BTreeMap<u32, ExecutedObservation> = BTreeMap::new();
+    let mut observed_roots: BTreeSet<u32> = BTreeSet::new();
+
+    const CAUSE_IP2: u32 = 1 << 10;
+    const CAUSE_IP7: u32 = 1 << 15;
+    const STATUS_IE: u32 = 1 << 0;
+    const STATUS_EXL: u32 = 1 << 1;
+    const STATUS_ERL: u32 = 1 << 2;
+    const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
+
+    let vector_installed = |vec_pc: u32| -> bool {
+        if !(0x8000_0000..0x8000_0400).contains(&vec_pc) || !vec_pc.is_multiple_of(4) {
+            return false;
+        }
+        let word_idx = ((vec_pc - 0x8000_0000) >> 2) as usize;
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|state| state.written_low_mem_words[word_idx])
+        })
+    };
+
+    let advance_deterministic_clocks =
+        |ctx: &mut RecompContext,
+         retired: &mut u32,
+         phase: &mut u8,
+         step_instructions: u32,
+         count_written: bool| {
+            let prev_retired = *retired;
+            *retired = prev_retired.saturating_add(step_instructions);
+            // Match `fn64-abi/src/recompiled/runners.rs` (`set_cp0_count` then
+            // `InstructionCheckpoint` advance): commit an MTC0 Count write
+            // (resetting half-rate phase to 0) BEFORE charging the unit's
+            // retired instructions.
+            if count_written {
+                *phase = 0;
+            }
+            let prev_count = ctx.cop0_count;
+            let total = u32::from(*phase).saturating_add(step_instructions);
+            let count_delta = total / 2;
+            *phase = (total & 1) as u8;
+            let next_count = prev_count.wrapping_add(count_delta);
+            ctx.synchronize_cop0_timing(next_count, *phase, ctx.cop0_compare);
+            if count_delta > 0
+                && ctx.cop0_compare.wrapping_sub(prev_count.wrapping_add(1)) < count_delta
+            {
+                ctx.cop0_cause |= CAUSE_IP7;
+            }
+            let vi_line = ((*retired / 64) % 525) & !1;
+            let vi_field_crossed = (prev_retired / INSTRUCTIONS_PER_VI_FIELD)
+                != (*retired / INSTRUCTIONS_PER_VI_FIELD);
+            ACTIVE_BOOT_CAPTURE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.vi_current = vi_line;
+                    if vi_field_crossed {
+                        state.mi_intr |= MI_INTR_VI;
+                    }
+                }
+            });
+        };
+
+    while retired_instructions < instruction_budget {
+        // Reflect active masked RCP interrupts onto COP0 Cause.IP2; deliver a
+        // VR4300 Interrupt exception to 0x8000_0180 when enabled and installed.
+        let rcp_irq_pending = ACTIVE_BOOT_CAPTURE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|state| (state.mi_intr & state.mi_intr_mask) != 0)
+        });
+        if rcp_irq_pending {
+            ctx.cop0_cause |= CAUSE_IP2;
+        } else {
+            ctx.cop0_cause &= !CAUSE_IP2;
+        }
+        let pending_masked_ip = ctx.cop0_cause & ctx.cop0_status & 0x0000_ff00;
+        if pending_masked_ip != 0
+            && (ctx.cop0_status & (STATUS_IE | STATUS_EXL | STATUS_ERL)) == STATUS_IE
+            && vector_installed(0x8000_0180)
+        {
+            ctx.cop0_epc = pc;
+            ctx.cop0_cause &= !((1u32 << 31) | (0x1fu32 << 2));
+            ctx.cop0_status |= STATUS_EXL;
+            last_was_call = false;
+            pc = 0x8000_0180;
+        }
+
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.unit_written_words.clear();
+            }
+        });
+
+        let pre_exec_translation = TranslationSnapshot::capture(&ctx);
+        let remaining = instruction_budget - retired_instructions;
+        let step_budget = InstructionBudget::new(remaining.min(2)).expect("nonzero step budget");
+        let fast_run = {
+            let mut port = fn64_cpu_runtime::MemoryPort::new(&mut mmio_port, &mut cartridge_port);
+            match catalog.activate_and_run_fast_with_memory_port(
+                ExecutionKey::new(RuntimeBankId::new(0), GuestPc::new(pc)),
+                step_budget,
+                &mut ctx,
+                &mut mem,
+                &mut port,
+                |_| false,
+            ) {
+                Ok(run) => run,
+                Err(DynamicMappedErrorV1::Fetch {
+                    fault,
+                    attempted_instructions,
+                }) => {
+                    let mut probe_ctx = ctx.clone();
+                    if let Some(vector) = fault.enter_exception(&mut probe_ctx) {
+                        let vec_pc = vector.get();
+                        if vector_installed(vec_pc) {
+                            ctx = probe_ctx;
+                            let step = attempted_instructions.max(1).min(remaining);
+                            advance_deterministic_clocks(
+                                &mut ctx,
+                                &mut retired_instructions,
+                                &mut cop0_count_phase,
+                                step,
+                                false,
+                            );
+                            last_was_call = false;
+                            pc = vec_pc;
+                            continue;
+                        }
+                    }
+                    return Err(BootCaptureError::ExecutionFault {
+                        pc,
+                        detail: format!(
+                            "{fault} after {attempted_instructions} attempted instruction fetch(es)"
+                        ),
+                    });
+                }
+                Err(error) => {
+                    return Err(BootCaptureError::ExecutionFault {
+                        pc,
+                        detail: error.to_string(),
+                    });
+                }
+            }
+        };
+
+        if fast_run.run.instructions == 0 && matches!(fast_run.run.exit, BlockExit::Checkpoint(_)) {
+            // Remaining 1-instruction budget could not fit a 2-word branch+delay unit.
+            break;
+        }
+
+        let fetched = fast_run.instruction_slice();
+        let primary_pa = fetched[0].physical_address;
+        let in_boot = primary_pa < LOW_MEM_EXCEPTION_PAGE_END
+            || (pc >= boot_va_start
+                && pc < boot_va_end
+                && primary_pa >= boot_phys_start
+                && primary_pa < boot_phys_end);
+
+        // Reconcile every executed non-boot instruction word against:
+        // 1. Writes committed during this very unit (catches first-entry self-overwrites).
+        // 2. Prior writes to non-boot RDRAM (rejects executing untouched zero RDRAM).
+        for (slot_idx, fetched_word) in fetched.iter().enumerate() {
+            let word_pc = pc.wrapping_add((slot_idx as u32) * 4);
+            let word_pa = fetched_word.physical_address;
+            let word_in_boot = word_pa < LOW_MEM_EXCEPTION_PAGE_END
+                || (word_pc >= boot_va_start
+                    && word_pc < boot_va_end
+                    && word_pa >= boot_phys_start
+                    && word_pa < boot_phys_end);
+            if word_in_boot {
+                continue;
+            }
+            let (self_overwritten, has_written_backing) = ACTIVE_BOOT_CAPTURE.with(|slot| {
+                let borrow = slot.borrow();
+                let state = borrow.as_ref().expect("active boot-capture state");
+                (
+                    state.unit_written_words.contains(&word_pa),
+                    state.written_non_boot.get((word_pa >> 2) as usize),
+                )
+            });
+            if self_overwritten {
+                return Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                    physical_address: word_pa,
+                });
+            }
+            if !has_written_backing {
+                return Err(BootCaptureError::ExecutedUnwrittenRdram {
+                    pc: word_pc,
+                    physical_address: word_pa,
+                });
+            }
+            record_executed_word(word_pc, word_pa, &pre_exec_translation, &mut executed_by_pa)?;
+        }
+
+        if !in_boot {
+            let current_delta = i64::from(pc) - i64::from(primary_pa);
+            if prev_in_boot || last_was_call || prev_delta != Some(current_delta) {
+                observed_roots.insert(pc);
+            }
+            prev_delta = Some(current_delta);
+        } else {
+            prev_delta = None;
+        }
+        prev_in_boot = in_boot;
+
+        // Commit any synchronous PI DMA or SI DMA queued by an MMIO store in this unit.
+        let (pending_dma, pending_si) = ACTIVE_BOOT_CAPTURE.with(|slot| {
+            let mut b = slot.borrow_mut();
+            let state = b.as_mut().expect("active boot-capture state");
+            (state.pending_pi_dma.take(), state.pending_si_dma.take())
+        });
+        if let Some(dma) = pending_dma {
+            apply_synchronous_pi_dma(&rom.bytes, &mut mem, dma)?;
+            ACTIVE_BOOT_CAPTURE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.mi_intr |= MI_INTR_PI;
+                }
+            });
+        }
+        if let Some(si) = pending_si {
+            if si.dram_phys.saturating_add(64) > MAX_BOOT_CAPTURE_RDRAM_BYTES {
+                return Err(BootCaptureError::ExecutionFault {
+                    pc,
+                    detail: format!(
+                        "boot capture SI DMA [dram=0x{:08x}, len=0x40) exceeds 8 MiB RDRAM",
+                        si.dram_phys
+                    ),
+                });
+            }
+            if si.to_rdram {
+                let pif_words = ACTIVE_BOOT_CAPTURE
+                    .with(|slot| slot.borrow().as_ref().expect("active state").pif_ram);
+                for (i, &word) in pif_words.iter().enumerate() {
+                    let vaddr = 0xffff_ffff_8000_0000 | u64::from(si.dram_phys + (i as u32) * 4);
+                    mem.store_w(vaddr, word);
+                }
+                ACTIVE_BOOT_CAPTURE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.record_write(si.dram_phys, 64);
+                        state.mi_intr |= MI_INTR_SI;
+                    }
+                });
+            } else {
+                let mut pif_words = [0u32; 16];
+                for (i, dst) in pif_words.iter_mut().enumerate() {
+                    let vaddr = 0xffff_ffff_8000_0000 | u64::from(si.dram_phys + (i as u32) * 4);
+                    *dst = mem.load_w(vaddr) as u32;
+                }
+                ACTIVE_BOOT_CAPTURE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.pif_ram = pif_words;
+                        state.mi_intr |= MI_INTR_SI;
+                    }
+                });
+            }
+        }
+
+        if let Some(overwritten_pa) =
+            ACTIVE_BOOT_CAPTURE.with(|slot| slot.borrow().as_ref().and_then(|s| s.overwrite_fault))
+        {
+            return Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                physical_address: overwritten_pa,
+            });
+        }
+
+        let (count_written, compare_written) = ctx.take_cop0_timing_writes();
+        if compare_written.is_some() {
+            ctx.cop0_cause &= !CAUSE_IP7;
+        }
+        advance_deterministic_clocks(
+            &mut ctx,
+            &mut retired_instructions,
+            &mut cop0_count_phase,
+            fast_run.run.instructions,
+            count_written.is_some(),
+        );
+
+        match fast_run.run.exit {
+            BlockExit::ResolveCall { target_pc, .. }
+            | BlockExit::ExecutableWriteResolveCall { target_pc, .. } => {
+                last_was_call = true;
+                pc = target_pc.get();
+            }
+            BlockExit::HostCall { vram, .. } => {
+                last_was_call = true;
+                pc = vram.get();
+            }
+            BlockExit::Transfer(next)
+            | BlockExit::Checkpoint(next)
+            | BlockExit::Yield(next) => {
+                last_was_call = false;
+                pc = next.pc.get();
+            }
+            BlockExit::ResolveTransfer { target_pc, .. } => {
+                last_was_call = false;
+                pc = target_pc.get();
+            }
+            BlockExit::ExecutableWrite { resume, .. } => {
+                last_was_call = false;
+                pc = resume.pc.get();
+            }
+            BlockExit::ImageChanged { at, .. } => {
+                last_was_call = false;
+                pc = at.pc.get();
+            }
+            BlockExit::ThreadReturn => break,
+            BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) => {
+                let mut probe_ctx = ctx.clone();
+                if let Some(vector) = fault.enter_exception(&mut probe_ctx) {
+                    let vec_pc = vector.get();
+                    if vector_installed(vec_pc) {
+                        ctx = probe_ctx;
+                        last_was_call = false;
+                        pc = vec_pc;
+                        continue;
+                    }
+                }
+                return Err(BootCaptureError::ExecutionFault {
+                    pc,
+                    detail: fault.to_string(),
+                });
+            }
+        }
+    }
+
+    let (written_non_boot, executed_non_boot) = ACTIVE_BOOT_CAPTURE.with(|slot| {
+        let borrow = slot.borrow();
+        let state = borrow.as_ref().expect("active boot-capture state");
+        (state.written_non_boot.clone(), state.executed_non_boot.clone())
+    });
+
+    let banks = extract_captured_banks(
+        &mem,
+        boot_va_start,
+        boot_va_end,
+        boot_phys_start,
+        boot_phys_end,
+        &written_non_boot,
+        &executed_non_boot,
+        &executed_by_pa,
+        &observed_roots,
+    )?;
+
+    Ok(BootCaptureRunSnapshotV1 {
+        normalized_rom_sha256: rom.sha256.clone(),
+        instruction_budget,
+        retired_instructions,
+        banks,
+    })
+}
+
+fn record_executed_word(
+    virtual_pc: u32,
+    physical_address: u32,
+    translation: &TranslationSnapshot,
+    executed_by_pa: &mut BTreeMap<u32, ExecutedObservation>,
+) -> Result<(), BootCaptureError> {
+    if let Some(existing) = executed_by_pa.get(&physical_address) {
+        if existing.virtual_pc != virtual_pc {
+            return Err(BootCaptureError::AliasedVirtualExecution {
+                physical_address,
+                first_va: existing.virtual_pc,
+                second_va: virtual_pc,
+            });
+        }
+        return Ok(());
+    }
+    ACTIVE_BOOT_CAPTURE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.executed_non_boot.set((physical_address >> 2) as usize);
+        }
+    });
+    executed_by_pa.insert(
+        physical_address,
+        ExecutedObservation {
+            virtual_pc,
+            translation: translation.clone(),
+        },
+    );
+    Ok(())
+}
+
+fn apply_synchronous_pi_dma(
+    rom_bytes: &[u8],
+    mem: &mut Rdram<'_>,
+    dma: PendingPiDma,
+) -> Result<(), BootCaptureError> {
+    let Some(dram_end) = dma.dram_phys.checked_add(dma.len) else {
+        return Err(BootCaptureError::InvalidPiDma {
+            rom_offset: dma.rom_offset,
+            dram_phys: dma.dram_phys,
+            len: dma.len,
+        });
+    };
+    let Some(rom_end) = dma.rom_offset.checked_add(dma.len) else {
+        return Err(BootCaptureError::InvalidPiDma {
+            rom_offset: dma.rom_offset,
+            dram_phys: dma.dram_phys,
+            len: dma.len,
+        });
+    };
+    if dram_end > MAX_BOOT_CAPTURE_RDRAM_BYTES || (rom_end as usize) > rom_bytes.len() {
+        return Err(BootCaptureError::InvalidPiDma {
+            rom_offset: dma.rom_offset,
+            dram_phys: dma.dram_phys,
+            len: dma.len,
+        });
+    }
+    let slice = &rom_bytes[dma.rom_offset as usize..rom_end as usize];
+    let raw = mem.as_mut_slice();
+    for (idx, &byte) in slice.iter().enumerate() {
+        let phys = (dma.dram_phys as usize) + idx;
+        raw[phys ^ 3] = byte;
+    }
+    notify_pi_dma_write(dma.dram_phys, dma.len);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_captured_banks(
+    mem: &Rdram<'_>,
+    boot_va_start: u32,
+    boot_va_end: u32,
+    boot_phys_start: u32,
+    boot_phys_end: u32,
+    written_non_boot: &WordBitmap,
+    executed_non_boot: &WordBitmap,
+    executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
+    observed_roots: &BTreeSet<u32>,
+) -> Result<Vec<BootCaptureBankV1>, BootCaptureError> {
+    let mut banks = Vec::new();
+    let mut word_idx = 0usize;
+
+    while word_idx < RDRAM_WORDS {
+        let phys = (word_idx as u32) * 4;
+        let is_boot = phys < LOW_MEM_EXCEPTION_PAGE_END
+            || (phys >= boot_phys_start && phys < boot_phys_end);
+        let active = !is_boot && written_non_boot.get(word_idx);
+        if !active {
+            word_idx += 1;
+            continue;
+        }
+        let cluster_start_word = word_idx;
+        let mut has_executed = false;
+        while word_idx < RDRAM_WORDS {
+            let p = (word_idx as u32) * 4;
+            let in_boot = p < LOW_MEM_EXCEPTION_PAGE_END
+                || (p >= boot_phys_start && p < boot_phys_end);
+            if in_boot || !written_non_boot.get(word_idx) {
+                break;
+            }
+            if executed_non_boot.get(word_idx) {
+                has_executed = true;
+            }
+            word_idx += 1;
+        }
+        if !has_executed {
+            continue;
+        }
+
+        let cluster_phys_start = (cluster_start_word as u32) * 4;
+        let cluster_phys_end = (word_idx as u32) * 4;
+
+        // Partition the written physical cluster into maximal contiguously
+        // VA-mapped sub-spans so unmapped interior TLB pages are NEVER included.
+        let mut consumed_until = cluster_phys_start;
+        for (&anchor_pa, anchor_obs) in executed_by_pa.range(cluster_phys_start..cluster_phys_end) {
+            if anchor_pa < consumed_until {
+                continue;
+            }
+            let delta = i64::from(anchor_obs.virtual_pc) - i64::from(anchor_pa);
+            let translation_ctx = anchor_obs.translation.to_recomp_context();
+
+            let va_maps_to_pa = |candidate_pa: u32| -> Option<u32> {
+                let candidate_va = u32::try_from(i64::from(candidate_pa) + delta).ok()?;
+                if candidate_va >= boot_va_start && candidate_va < boot_va_end {
+                    return None;
+                }
+                match translation_ctx.translate_instruction_address_diagnostic_v1(candidate_va) {
+                    Ok(translated)
+                        if translated == TranslatedInstructionAddress::new(candidate_pa) =>
+                    {
+                        Some(candidate_va)
+                    }
+                    _ => None,
+                }
+            };
+
+            if va_maps_to_pa(anchor_pa) != Some(anchor_obs.virtual_pc) {
+                return Err(BootCaptureError::OverlappingPhysicalSpans {
+                    first: format!("physical@0x{cluster_phys_start:08x}"),
+                    second: format!("physical@0x{anchor_pa:08x}"),
+                });
+            }
+
+            let mut span_phys_start = anchor_pa;
+            while span_phys_start > consumed_until {
+                let prev_pa = span_phys_start - 4;
+                if !written_non_boot.get((prev_pa >> 2) as usize) {
+                    break;
+                }
+                if let Some(prev_va) = va_maps_to_pa(prev_pa) {
+                    if executed_by_pa
+                        .get(&prev_pa)
+                        .is_some_and(|obs| obs.virtual_pc != prev_va)
+                    {
+                        break;
+                    }
+                    span_phys_start = prev_pa;
+                } else {
+                    break;
+                }
+            }
+
+            let mut span_phys_end = anchor_pa + 4;
+            while span_phys_end < cluster_phys_end {
+                if !written_non_boot.get((span_phys_end >> 2) as usize) {
+                    break;
+                }
+                if let Some(next_va) = va_maps_to_pa(span_phys_end) {
+                    if let Some(next_obs) = executed_by_pa.get(&span_phys_end) {
+                        if next_obs.virtual_pc != next_va {
+                            break;
+                        }
+                    }
+                    span_phys_end += 4;
+                } else {
+                    break;
+                }
+            }
+
+            consumed_until = span_phys_end;
+            let byte_len = span_phys_end - span_phys_start;
+            let va_start =
+                u32::try_from(i64::from(span_phys_start) + delta).expect("checked VA start");
+            let va_end = va_start + byte_len;
+            let bytes = mem.copy_physical_bytes(span_phys_start, byte_len);
+            let bytes_sha256 = sha256_hex(&bytes);
+            let mut seed_roots: Vec<u32> = observed_roots
+                .range(va_start..va_end)
+                .copied()
+                .collect();
+            if seed_roots.is_empty() {
+                seed_roots.push(anchor_obs.virtual_pc);
+            }
+
+            banks.push(BootCaptureBankV1 {
+                bank: format!("boot_capture_{va_start:08x}"),
+                va_start,
+                va_end,
+                physical_start: span_phys_start,
+                bytes_sha256,
+                bytes,
+                seed_roots,
+            });
+        }
+    }
+
+    banks.sort_by(|left, right| left.bank.cmp(&right.bank));
+    Ok(banks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block_pack::{emit_validated_block_pack_v2, materialize_block_pack_with_facts};
+    use crate::closure::{classified_destinations, scoreboard, DestinationReason};
+    use crate::rom::normalize;
+    use crate::snapshot::{
+        compose_materialized_banks_validated_v2_with_limits, MaterializedBankInput,
+        MultiBankCompositionLimits,
+    };
+
+    const XOR_KEY: u8 = 0x5a;
+
+    fn put_u32(buf: &mut [u8], offset: usize, word: u32) {
+        buf[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+
+    /// Encode an RLE + XOR byte stream: repeated pairs `(count, byte ^ XOR_KEY)`,
+    /// terminated by `count = 0`.
+    fn encode_xor_rle(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        while idx < raw.len() {
+            let value = raw[idx];
+            let mut run = 1usize;
+            while idx + run < raw.len() && raw[idx + run] == value && run < 255 {
+                run += 1;
+            }
+            out.push(run as u8);
+            out.push(value ^ XOR_KEY);
+            idx += run;
+        }
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out
+    }
+
+    /// Construct a 100% synthetic `.z64` ROM whose `boot` stub at `0x8000_0400`
+    /// decodes an XOR+RLE compressed MIPS III routine from `ROM 0x2000`
+    /// (`0xb000_2000`) into `RDRAM 0x8020_0000`, executes `cache` synchronization,
+    /// and jumps to `0x8020_0000`.
+    fn synthetic_compressed_loader_rom() -> (NormalizedRom, Vec<u8>) {
+        // Decompressed payload placed at `0x8020_0000` (7 words = 28 bytes),
+        // including an internal conditional branch so static CFG closure must
+        // cover both taken and untaken paths inside the captured bank:
+        //   0x8020_0000: addiu $v0, $zero, 42      (0x2402_002a)
+        //   0x8020_0004: beq   $v0, $zero, +2      (0x1040_0002) -> 0x8020_0010
+        //   0x8020_0008: nop                       (0x0000_0000)
+        //   0x8020_000c: addiu $v0, $v0, 1         (0x2442_0001)
+        //   0x8020_0010: jr    $ra                 (0x03e0_0008)
+        //   0x8020_0014: nop                       (0x0000_0000)
+        let payload_words: [u32; 6] = [
+            0x2402_002a,
+            0x1040_0002,
+            0x0000_0000,
+            0x2442_0001,
+            0x03e0_0008,
+            0x0000_0000,
+        ];
+        let payload_bytes: Vec<u8> = payload_words
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .collect();
+        let compressed = encode_xor_rle(&payload_bytes);
+
+        // Boot loader at ROM `0x1000` (VA `0x8000_0400`):
+        //   0x8000_0400: addiu $sp, $sp, -16       (0x27bd_fff0)
+        //   0x8000_0404: sw    $ra, 12($sp)        (0xafbf_000c)  [writes stack: must NOT become a code bank]
+        //   0x8000_0408: lui   $a0, 0xb000         (0x3c04_b000)
+        //   0x8000_040c: ori   $a0, $a0, 0x2000    (0x3484_2000)  [$a0 = 0xb000_2000]
+        //   0x8000_0410: lui   $a1, 0x8020         (0x3c05_8020)  [$a1 = 0x8020_0000]
+        //   loop (0x8000_0414):
+        //   0x8000_0414: lbu   $t0, 0($a0)         (0x9088_0000)  [count]
+        //   0x8000_0418: beq   $t0, $zero, done    (0x1100_0008)  [-> 0x8000_043c]
+        //   0x8000_041c: nop                       (0x0000_0000)
+        //   0x8000_0420: lbu   $t1, 1($a0)         (0x9089_0001)  [encoded byte]
+        //   0x8000_0424: xori  $t1, $t1, 0x005a    (0x3929_005a)  [byte ^ XOR_KEY]
+        //   0x8000_0428: addiu $a0, $a0, 2         (0x2484_0002)
+        //   inner (0x8000_042c):
+        //   0x8000_042c: sb    $t1, 0($a1)         (0xa0a9_0000)
+        //   0x8000_0430: addiu $t0, $t0, -1        (0x2508_ffff)
+        //   0x8000_0434: bne   $t0, $zero, inner   (0x1500_fffd)  [-> 0x8000_042c]
+        //   0x8000_0438: addiu $a1, $a1, 1         (0x24a5_0001)  [delay slot]
+        //   0x8000_043c: b     loop                (0x1000_fff5)  [wait: adjust branch target!]
+        // Let's make `beq $t0, $zero, done` jump to `0x8000_0444`:
+        //   offset from 0x8000_041c to 0x8000_0444 is (0x44 - 0x1c) / 4 = 0x28 / 4 = 10 (0x000a).
+        //   And at 0x8000_043c: `j 0x8000_0414` (0x0800_0105), 0x8000_0440: `nop`.
+        //   done (0x8000_0444):
+        //   0x8000_0444: cache 0x10, 0($zero)      (0xbc10_0000)  [Hit Invalidate I-cache]
+        //   0x8000_0448: lw    $ra, 12($sp)        (0x8fbf_000c)
+        //   0x8000_044c: addiu $sp, $sp, 16        (0x27bd_0010)
+        //   0x8000_0450: j     0x8020_0000         (0x0808_0000)
+        //   0x8000_0454: nop                       (0x0000_0000)
+        let boot_words: [u32; 22] = [
+            0x27bd_fff0,
+            0xafbf_000c,
+            0x3c04_b000,
+            0x3484_2000,
+            0x3c05_8020,
+            0x9088_0000,
+            0x1100_000a,
+            0x0000_0000,
+            0x9089_0001,
+            0x3929_005a,
+            0x2484_0002,
+            0xa0a9_0000,
+            0x2508_ffff,
+            0x1500_fffd,
+            0x24a5_0001,
+            0x0800_0105,
+            0x0000_0000,
+            0xbc10_0000,
+            0x8fbf_000c,
+            0x27bd_0010,
+            0x0808_0000,
+            0x0000_0000,
+        ];
+
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+        raw[0x20..0x28].copy_from_slice(b"SYNTH765");
+        for (i, &word) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, word);
+        }
+        raw[0x2000..0x2000 + compressed.len()].copy_from_slice(&compressed);
+
+        let rom = normalize(&raw).expect("valid synthetic z64");
+        (rom, payload_bytes)
+    }
+
+    fn seed_synthetic_boot_bank_facts(facts: &mut FactDb) {
+        let mapping = facts.insert(Fact::RomMapping {
+            bank: BOOT_BANK.to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x1000,
+            rom_end: 0x2000,
+            va_start: 0x8000_0400,
+            va_end: 0x8000_1400,
+        });
+        facts
+            .conclude(
+                format!("bank:{BOOT_BANK}"),
+                ProofState::Proven,
+                vec![mapping],
+                "synthetic_boot_copy",
+            )
+            .unwrap();
+        let entry = BankAddr::new(BOOT_BANK, 0x8000_0400);
+        let claim = facts.insert(Fact::FunctionEntryClaim {
+            target: entry.clone(),
+            detector: CandidateDetector::HardwareEntrypoint,
+            evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+            proposed_state: ProofState::Proven,
+        });
+        facts
+            .conclude(
+                function_entry_subject(&entry),
+                ProofState::Proven,
+                vec![mapping, claim],
+                "synthetic_boot_entry",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn synthetic_compressed_loader_end_to_end_determinism_and_composition() {
+        let (rom, expected_payload) = synthetic_compressed_loader_rom();
+
+        // (a) Negative baseline: static discovery alone cannot recover the XOR+RLE
+        //     stream and classifies `0x8020_0000` as `OutsideAllMappings`.
+        let auto = crate::run_discovery_auto(&rom.bytes).unwrap();
+        assert!(auto.facts.proven_rom_mappings().is_empty());
+        let mut baseline_facts = auto.facts.clone();
+        seed_synthetic_boot_bank_facts(&mut baseline_facts);
+        let boot_roots = [0x8000_0400u32];
+        let baseline_composed = compose_materialized_banks_validated_v2_with_limits(
+            &rom,
+            &baseline_facts,
+            &[MaterializedBankInput {
+                bank: BOOT_BANK,
+                va_start: 0x8000_0400,
+                bytes: &rom.bytes[0x1000..0x2000],
+                seed_roots: &boot_roots,
+            }],
+            MultiBankCompositionLimits::default(),
+        )
+        .unwrap();
+        let baseline_board = scoreboard(baseline_composed.snapshots());
+        assert_eq!(baseline_board.unsupported, 1);
+        let unsupported: Vec<_> = classified_destinations(baseline_composed.snapshots())
+            .into_iter()
+            .filter(|d| d.reason == DestinationReason::OutsideAllMappings)
+            .collect();
+        assert_eq!(unsupported.len(), 1);
+        assert_eq!(unsupported[0].va, 0x8020_0000);
+
+        // (b) Two-run deterministic boot capture extracts `0x8020_0000` with
+        //     exact decompressed bytes and excludes stack writes.
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 4_096,
+            },
+        )
+        .unwrap();
+        validate_boot_capture_receipt(&receipt, &rom).unwrap();
+        assert_eq!(receipt.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V1);
+        assert_eq!(receipt.deterministic_runs, 2);
+        assert_eq!(receipt.banks.len(), 1);
+        let captured = &receipt.banks[0];
+        assert_eq!(captured.bank, "boot_capture_80200000");
+        assert_eq!(captured.va_start, 0x8020_0000);
+        assert_eq!(
+            captured.va_end,
+            0x8020_0000 + expected_payload.len() as u32
+        );
+        assert_eq!(captured.physical_start, 0x0020_0000);
+        assert_eq!(captured.bytes, expected_payload);
+        assert_eq!(captured.bytes_sha256, sha256_hex(&expected_payload));
+        assert_eq!(captured.seed_roots, vec![0x8020_0000]);
+
+        // Play-time SHA-256 verification helper accepts exact bytes and traps on 1-bit drift.
+        verify_live_rdram_against_boot_capture_bank(captured, &expected_payload).unwrap();
+        let mut drifted = expected_payload.clone();
+        drifted[0] ^= 0x01;
+        assert!(matches!(
+            verify_live_rdram_against_boot_capture_bank(captured, &drifted),
+            Err(BootCaptureError::LiveVerificationDigestMismatch { .. })
+        ));
+
+        // (c) Negative control: mutating 1 byte between Run 1 and Run 2 fails loudly
+        //     with `Err(BootCaptureError::NonDeterministicCapture { .. })`.
+        let run1 = execute_boot_capture_run(&rom, 4_096).unwrap();
+        let mut run2_mutated = execute_boot_capture_run(&rom, 4_096).unwrap();
+        run2_mutated.banks[0].bytes[3] ^= 0x80;
+        assert!(matches!(
+            verify_two_run_boot_capture(&run1, &run2_mutated),
+            Err(BootCaptureError::NonDeterministicCapture { .. })
+        ));
+
+        // (d) Admitting the verified receipt into `FactDb` (via content-free
+        //     `EvaluatedImageReceiptV1`) closes `0x8020_0000` with 0 unsupported
+        //     destinations and packs/materializes under `BLOCK_PACK_SCHEMA_V3`.
+        let mut enriched_facts = baseline_facts;
+        let evaluated_receipts =
+            admit_boot_capture_receipt(&rom, &mut enriched_facts, &receipt).unwrap();
+        assert_eq!(evaluated_receipts.len(), 1);
+        let facts_json = serde_json::to_string(&enriched_facts).unwrap();
+        assert!(
+            !facts_json.contains("2402002a"),
+            "FactDb must remain content-free (no raw captured instruction bytes)"
+        );
+
+        let composed = compose_materialized_banks_validated_v2_with_limits(
+            &rom,
+            &enriched_facts,
+            &[
+                MaterializedBankInput {
+                    bank: BOOT_BANK,
+                    va_start: 0x8000_0400,
+                    bytes: &rom.bytes[0x1000..0x2000],
+                    seed_roots: &boot_roots,
+                },
+                MaterializedBankInput {
+                    bank: &captured.bank,
+                    va_start: captured.va_start,
+                    bytes: &captured.bytes,
+                    seed_roots: &captured.seed_roots,
+                },
+            ],
+            MultiBankCompositionLimits::default(),
+        )
+        .unwrap();
+        let final_board = scoreboard(composed.snapshots());
+        assert_eq!(final_board.unsupported, 0);
+
+        let boot_pack = emit_validated_block_pack_v2(&composed, 0, &rom).unwrap();
+        let captured_pack = emit_validated_block_pack_v2(&composed, 1, &rom).unwrap();
+        let mat_boot =
+            materialize_block_pack_with_facts(&boot_pack, &rom, Some(&enriched_facts)).unwrap();
+        let mat_captured =
+            materialize_block_pack_with_facts(&captured_pack, &rom, Some(&enriched_facts))
+                .unwrap();
+        assert_eq!(mat_boot.len(), 1);
+        assert_eq!(mat_captured.len(), 1);
+        let captured_words: Vec<u32> = mat_captured[0]
+            .blocks
+            .iter()
+            .flat_map(|b| b.words.iter().copied())
+            .collect();
+        assert_eq!(
+            captured_words,
+            vec![
+                0x2402_002a,
+                0x1040_0002,
+                0x0000_0000,
+                0x2442_0001,
+                0x03e0_0008,
+                0x0000_0000,
+            ]
+        );
+    }
+
+    #[test]
+    fn tlbwi_mapped_kuseg_code_and_pi_dma_are_captured_deterministically() {
+        // Boot stub uses synchronous PI DMA (`0xa460_0000..0xa460_000c`) to DMA
+        // 16 bytes from ROM `0x2000` into physical RDRAM `0x0030_0000`, maps
+        // `KUSEG 0x7000_0000 -> physical 0x0030_0000` via `tlbwi`, and jumps to
+        // `0x7000_0000`.
+        let kuseg_routine: [u32; 4] = [
+            0x2402_0077, // addiu $v0, $zero, 0x77
+            0x2442_0003, // addiu $v0, $v0, 3
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ];
+        // EntryLo0 for physical 0x0030_0000 (PFN = 0x300, shifted << 6 = 0x0000_c000, | D|V|G = 0x7):
+        let entry_lo0: u32 = ((0x0030_0000 >> 6) & 0x03ff_ffc0) | 0x7;
+        let entry_lo1: u32 = 0x1; // Global=1, Valid=0 for odd 4 KiB page
+
+        let boot_words: [u32; 21] = [
+            0x3c08_a460, // lui   $t0, 0xa460
+            0x3c09_0030, // lui   $t1, 0x0030       (DRAM phys = 0x0030_0000)
+            0xad09_0000, // sw    $t1, 0($t0)       (PI_DRAM_ADDR)
+            0x3c0a_1000, // lui   $t2, 0x1000
+            0x354a_2000, // ori   $t2, $t2, 0x2000  (CART phys = 0x1000_2000)
+            0xad0a_0004, // sw    $t2, 4($t0)       (PI_CART_ADDR)
+            0x240b_000f, // addiu $t3, $zero, 15    (len - 1 = 15 -> 16 bytes)
+            0xad0b_000c, // sw    $t3, 12($t0)      (PI_WR_LEN)
+            // Configure TLB index 0 for 4 KiB page at 0x7000_0000 -> PA 0x0030_0000:
+            0x4080_0000, // mtc0  $zero, Index ($0)
+            0x4080_2800, // mtc0  $zero, PageMask ($5)
+            0x3c0c_7000, // lui   $t4, 0x7000
+            0x408c_5000, // mtc0  $t4, EntryHi ($10)
+            0x3c0d_0000 | (entry_lo0 >> 16),
+            0x35ad_0000 | (entry_lo0 & 0xffff),
+            0x408d_1000, // mtc0  $t5, EntryLo0 ($2)
+            0x240e_0000 | entry_lo1,
+            0x408e_1800, // mtc0  $t6, EntryLo1 ($3)
+            0x4200_0002, // tlbwi
+            0x3c0f_7000, // lui   $t7, 0x7000
+            0x01e0_0008, // jr    $t7
+            0x0000_0000, // nop
+        ];
+
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        for (i, &w) in kuseg_routine.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 1_024,
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_70000000");
+        assert_eq!(receipt.banks[0].va_start, 0x7000_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x7000_0010);
+        assert_eq!(receipt.banks[0].physical_start, 0x0030_0000);
+        assert_eq!(receipt.banks[0].seed_roots, vec![0x7000_0000]);
+    }
+
+    #[test]
+    fn validator_rejects_malformed_bank_geometries_and_reserved_names() {
+        let (rom, payload) = synthetic_compressed_loader_rom();
+        let good_bank = BootCaptureBankV1 {
+            bank: "boot_capture_80200000".to_owned(),
+            va_start: 0x8020_0000,
+            va_end: 0x8020_0000 + payload.len() as u32,
+            physical_start: 0x0020_0000,
+            bytes_sha256: sha256_hex(&payload),
+            bytes: payload.clone(),
+            seed_roots: vec![0x8020_0000],
+        };
+        let make_run = |banks: Vec<BootCaptureBankV1>| BootCaptureRunSnapshotV1 {
+            normalized_rom_sha256: rom.sha256.clone(),
+            instruction_budget: 1_024,
+            retired_instructions: 100,
+            banks,
+        };
+
+        // Reserved "boot" bank name rejected.
+        let mut reserved = good_bank.clone();
+        reserved.bank = "boot".to_owned();
+        let run_reserved = make_run(vec![reserved]);
+        assert_eq!(
+            verify_two_run_boot_capture(&run_reserved, &run_reserved),
+            Err(BootCaptureError::ReservedBootBankName)
+        );
+
+        // Out-of-RDRAM physical span rejected.
+        let mut out_of_rdram = good_bank.clone();
+        out_of_rdram.physical_start = MAX_BOOT_CAPTURE_RDRAM_BYTES;
+        let run_oob = make_run(vec![out_of_rdram]);
+        assert!(matches!(
+            verify_two_run_boot_capture(&run_oob, &run_oob),
+            Err(BootCaptureError::OutOfRdramPhysicalSpan { .. })
+        ));
+
+        // Empty seed_roots rejected.
+        let mut no_roots = good_bank.clone();
+        no_roots.seed_roots.clear();
+        let run_no_roots = make_run(vec![no_roots]);
+        assert!(matches!(
+            verify_two_run_boot_capture(&run_no_roots, &run_no_roots),
+            Err(BootCaptureError::EmptySeedRoots { .. })
+        ));
+
+        // Overlapping physical spans rejected.
+        let mut second = good_bank.clone();
+        second.bank = "boot_capture_80300000".to_owned();
+        second.va_start = 0x8030_0000;
+        second.va_end = 0x8030_0000 + payload.len() as u32;
+        second.physical_start = 0x0020_0004;
+        second.seed_roots = vec![0x8030_0000];
+        let run_overlap = make_run(vec![good_bank.clone(), second]);
+        assert!(matches!(
+            verify_two_run_boot_capture(&run_overlap, &run_overlap),
+            Err(BootCaptureError::OverlappingPhysicalSpans { .. })
+        ));
+
+        // Receipt validation checks deterministic_runs >= 2 and ROM SHA-256.
+        let mut receipt =
+            verify_two_run_boot_capture(&make_run(vec![good_bank]), &make_run(vec![
+                BootCaptureBankV1 {
+                    bank: "boot_capture_80200000".to_owned(),
+                    va_start: 0x8020_0000,
+                    va_end: 0x8020_0000 + payload.len() as u32,
+                    physical_start: 0x0020_0000,
+                    bytes_sha256: sha256_hex(&payload),
+                    bytes: payload,
+                    seed_roots: vec![0x8020_0000],
+                },
+            ]))
+            .unwrap();
+        receipt.deterministic_runs = 1;
+        assert_eq!(
+            validate_boot_capture_receipt(&receipt, &rom),
+            Err(BootCaptureError::InsufficientDeterministicRuns { actual: 1 })
+        );
+    }
+
+    #[test]
+    fn bare_metal_pif_si_dma_and_mi_pi_interrupt_vector_capture_deterministically() {
+        // Synthetic ROM that exercises:
+        // 1. PIF RAM lockout termination write (`*(u32*)0xBFC0_07FC = 8`).
+        // 2. Synchronous 64-byte SI DMA round-trip (`0xa480_0000` + `0xa480_0004`
+        //    PIF->RDRAM) verifying zero RefCell re-entrancy when the write observer
+        //    fires.
+        // 3. Installs a minimal VR4300 exception handler at `0x8000_0180` that
+        //    clears `MI_INTR_PI` via `PI_STATUS` (`0xa460_0010 = 2`), sets a flag
+        //    word in RDRAM, and returns via `eret`.
+        // 4. Enables `MI_INTR_PI` + `COP0 Status (IE | IM2)`, triggers a PI DMA
+        //    loading a 4-word payload into `0x8020_0000`, polls the IRQ flag set
+        //    by `0x8000_0180`, and calls `0x8020_0000`.
+        const ERET: u32 = 0x4200_0018;
+        let payload_words = [
+            0x2402_002au32, // addiu $v0, $zero, 42
+            0x03e0_0008u32, // jr $ra
+            0x0000_0000u32, // nop
+            0x0000_0000u32, // nop
+        ];
+        let payload_rom_off = 0x0011_0000usize;
+        let mut raw = vec![0u8; payload_rom_off + 0x1000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        for (i, &w) in payload_words.iter().enumerate() {
+            let off = payload_rom_off + i * 4;
+            raw[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+
+        let mut boot = Vec::<u32>::new();
+        // 1. Write PIF lockout register 0xBFC0_07FC = 8
+        boot.push(0x3c08_bfc0); // lui $t0, 0xbfc0
+        boot.push(0x2409_0008); // addiu $t1, $zero, 8
+        boot.push(0xad09_07fc); // sw $t1, 0x07fc($t0)
+        // 2. SI DMA: 64 bytes from PIF RAM to RDRAM 0x0030_0000
+        boot.push(0x3c08_a480); // lui $t0, 0xa480
+        boot.push(0x3c09_0030); // lui $t1, 0x0030
+        boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (SI_DRAM_ADDR)
+        boot.push(0x340a_07c0); // ori $t2, $zero, 0x07c0
+        boot.push(0xad0a_0004); // sw $t2, 0x0004($t0) (SI_PIF_ADDR_RD64B)
+        boot.push(0xad00_0018); // sw $zero, 0x0018($t0) (clear MI_INTR_SI)
+        // 3. Install 4-word IRQ handler at 0x8000_0180:
+        //    lui $k0, 0xa460; ori $k1, $zero, 2; sw $k1, 0x0010($k0);
+        //    lui $k0, 0x8030; ori $k1, $zero, 1; sw $k1, 0x0100($k0); eret
+        let handler_words = [
+            0x3c1a_a460u32,
+            0x341b_0002u32,
+            0xaf5b_0010u32,
+            0x3c1a_8030u32,
+            0x341b_0001u32,
+            0xaf5b_0100u32,
+            ERET,
+        ];
+        boot.push(0x3c08_8000); // lui $t0, 0x8000
+        for (i, &hw) in handler_words.iter().enumerate() {
+            boot.push(0x3c09_0000 | (hw >> 16)); // lui $t1, hi
+            boot.push(0x3529_0000 | (hw & 0xffff)); // ori $t1, $t1, lo
+            boot.push(0xad09_0000 | (0x0180 + (i as u32) * 4)); // sw $t1, 0x0180+4i($t0)
+        }
+        // 4. Enable MI_INTR_PI mask (bit 9 = 0x200) and COP0 Status IE | IM2 (0x3400_0401)
+        boot.push(0x3c08_a430); // lui $t0, 0xa430
+        boot.push(0x3409_0200); // ori $t1, $zero, 0x0200 (SET_PI_MASK)
+        boot.push(0xad09_000c); // sw $t1, 0x000c($t0) (MI_INTR_MASK)
+        boot.push(0x3c08_3400); // lui $t0, 0x3400
+        boot.push(0x3508_0401); // ori $t0, $t0, 0x0401
+        boot.push(0x4088_6000); // mtc0 $t0, $12 (Status)
+        // 5. Trigger PI DMA: cart 0x1011_0000 -> RDRAM 0x0020_0000, 16 bytes
+        boot.push(0x3c08_a460); // lui $t0, 0xa460
+        boot.push(0x3c09_0020); // lui $t1, 0x0020
+        boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (PI_DRAM_ADDR)
+        boot.push(0x3c09_1011); // lui $t1, 0x1011
+        boot.push(0xad09_0004); // sw $t1, 0x0004($t0) (PI_CART_ADDR)
+        boot.push(0x2409_000f); // addiu $t1, $zero, 15 (16 bytes)
+        boot.push(0xad09_000c); // sw $t1, 0x000c($t0) (PI_WR_LEN)
+        // 6. Wait for handler flag *(u32*)0x8030_0100 != 0
+        boot.push(0x3c08_8030); // lui $t0, 0x8030
+        boot.push(0x8d09_0100); // lw $t1, 0x0100($t0)
+        boot.push(0x1120_fffe); // beq $t1, $zero, -2 (loop)
+        boot.push(0x0000_0000); // nop
+        // 7. Call loaded payload at 0x8020_0000 and return via sentinel $ra
+        boot.push(0x0c08_0000); // jal 0x8020_0000
+        boot.push(0x0000_0000); // nop
+        boot.push(0x03e0_0008); // jr $ra
+        boot.push(0x0000_0000); // nop
+
+        for (i, &w) in boot.iter().enumerate() {
+            let off = 0x1000 + i * 4;
+            raw[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+
+        let rom = normalize(&raw).expect("normalize synthetic IRQ ROM");
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 20_000,
+            },
+        )
+        .expect("deterministic 2-run capture across PIF, SI DMA, and MI_INTR_PI IRQ");
+        assert_eq!(receipt.deterministic_runs, 2);
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(receipt.banks[0].seed_roots, vec![0x8020_0000]);
+    }
+
+    #[test]
+    fn admit_rejects_tampered_va_roots_or_retirement_without_mutating_facts() {
+        let (rom, _payload) = synthetic_compressed_loader_rom();
+        let valid = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2048,
+            },
+        )
+        .expect("capture synthetic compressed ROM");
+
+        // 1. Shift VA from 0x8020_0000 to 0x8030_0000 while keeping physical/bytes/SHA identical.
+        let mut shifted_va = valid.clone();
+        shifted_va.banks[0].bank = "boot_capture_80300000".to_owned();
+        shifted_va.banks[0].va_start = 0x8030_0000;
+        shifted_va.banks[0].va_end = 0x8030_0000 + shifted_va.banks[0].bytes.len() as u32;
+        shifted_va.banks[0].seed_roots = vec![0x8030_0000];
+        let mut facts = FactDb::new();
+        assert!(matches!(
+            admit_boot_capture_receipt(&rom, &mut facts, &shifted_va),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert!(facts.proven_bank_images().is_empty());
+
+        // 2. Fabricate an extra aligned interior root.
+        let mut extra_root = valid.clone();
+        extra_root.banks[0].seed_roots.push(0x8020_0004);
+        assert!(matches!(
+            admit_boot_capture_receipt(&rom, &mut facts, &extra_root),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert!(facts.proven_bank_images().is_empty());
+
+        // 3. Fabricate retired_instructions count.
+        let mut bad_retired = valid.clone();
+        bad_retired.retired_instructions = bad_retired.retired_instructions.saturating_sub(1);
+        assert!(matches!(
+            admit_boot_capture_receipt(&rom, &mut facts, &bad_retired),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert!(facts.proven_bank_images().is_empty());
+    }
+
+    #[test]
+    fn rejects_executing_unwritten_non_boot_rdram() {
+        let mut raw = vec![0u8; 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Boot stub jumps straight into untouched zero-filled RDRAM 0x8020_0000.
+        put_u32(&mut raw, 0x1000, 0x0808_0000); // j 0x8020_0000
+        put_u32(&mut raw, 0x1004, 0x0000_0000); // nop
+        let rom = normalize(&raw).unwrap();
+        let err = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 256,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootCaptureError::ExecutedUnwrittenRdram {
+                pc: 0x8020_0000,
+                physical_address: 0x0020_0000,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_first_entry_self_overwriting_instruction() {
+        let mut raw = vec![0u8; 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Write a 3-word self-zeroing payload at 0x8020_0000:
+        //   0x8020_0000: sw $zero, 0($t0)   (overwrites itself on first execution!)
+        //   0x8020_0004: jr $ra
+        //   0x8020_0008: nop
+        let boot = [
+            0x3c08_8020u32, // lui $t0, 0x8020
+            0x3c09_ad00u32, // lui $t1, 0xad00
+            0x3529_0000u32, // ori $t1, $t1, 0x0000 (sw $zero, 0($t0))
+            0xad09_0000u32, // sw $t1, 0($t0)
+            0x3c09_03e0u32, // lui $t1, 0x03e0
+            0x3529_0008u32, // ori $t1, $t1, 0x0008 (jr $ra)
+            0xad09_0004u32, // sw $t1, 4($t0)
+            0xad00_0008u32, // sw $zero, 8($t0) (nop)
+            0x0c08_0000u32, // jal 0x8020_0000
+            0x0000_0000u32, // nop
+            0x03e0_0008u32, // jr $ra
+            0x0000_0000u32, // nop
+        ];
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let err = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 256,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                physical_address: 0x0020_0000,
+            }
+        );
+    }
+
+    #[test]
+    fn tlb_projection_splits_around_unmapped_interior_page() {
+        // DMA 3 contiguous 4 KiB pages from ROM 0x11_0000 -> RDRAM 0x0020_0000..0x0020_3000.
+        // Map ONLY page 0 (0x0010_0000 -> 0x0020_0000, odd page invalid) and page 2
+        // (0x0010_2000 -> 0x0020_2000, odd page invalid) via `tlbwi`, leaving middle
+        // page 1 (0x0010_1000 / physical 0x0020_1000) unmapped.
+        let rom_off = 0x0011_0000usize;
+        let mut raw = vec![0u8; rom_off + 0x4000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Page 0 (0x0010_0000): `j 0x0010_2000; nop`
+        put_u32(&mut raw, rom_off, 0x0804_0800); // j 0x0010_2000
+        put_u32(&mut raw, rom_off + 4, 0x0000_0000);
+        // Page 2 (0x0010_2000): `addiu $v0, $zero, 9; jr $ra; nop`
+        put_u32(&mut raw, rom_off + 0x2000, 0x2402_0009);
+        put_u32(&mut raw, rom_off + 0x2004, 0x03e0_0008);
+        put_u32(&mut raw, rom_off + 0x2008, 0x0000_0000);
+
+        let boot = [
+            // PI DMA 3 pages (0x3000 bytes) from cart 0x1011_0000 -> RDRAM 0x0020_0000
+            0x3c08_a460u32, // lui $t0, 0xa460
+            0x3c09_0020u32, // lui $t1, 0x0020
+            0xad09_0000u32, // sw $t1, 0($t0)
+            0x3c09_1011u32, // lui $t1, 0x1011
+            0xad09_0004u32, // sw $t1, 4($t0)
+            0x3409_2fffu32, // ori $t1, $zero, 0x2fff (0x3000 bytes)
+            0xad09_000cu32, // sw $t1, 0xc($t0)
+            // TLB entry 0: 4 KiB pages, VA 0x0010_0000 -> PA 0x0020_0000 (even valid, odd invalid)
+            0x4080_2800u32, // mtc0 $zero, PageMask ($5) = 0 (4 KiB)
+            0x4080_0000u32, // mtc0 $zero, Index ($0) = 0
+            0x3c08_0010u32, // lui $t0, 0x0010
+            0x4088_5000u32, // mtc0 $t0, EntryHi ($10)
+            // EntryLo0 = ((0x0020_0000 >> 12) << 6) | 0x17 = (0x200 << 6) | 0x17 = 0x8017
+            0x3408_8017u32, // ori $t0, $zero, 0x8017
+            0x4088_1000u32, // mtc0 $t0, EntryLo0 ($2)
+            0x4080_1800u32, // mtc0 $zero, EntryLo1 ($3) = invalid (V=0)
+            0x4200_0002u32, // tlbwi
+            // TLB entry 1: VA 0x0010_2000 -> PA 0x0020_2000 (even valid, odd invalid)
+            0x2408_0001u32, // addiu $t0, $zero, 1
+            0x4088_0000u32, // mtc0 $t0, Index ($0) = 1
+            0x3c08_0010u32,
+            0x3508_2000u32, // $t0 = 0x0010_2000
+            0x4088_5000u32, // mtc0 $t0, EntryHi ($10)
+            // EntryLo0 = ((0x0020_2000 >> 12) << 6) | 0x17 = (0x202 << 6) | 0x17 = 0x8097
+            0x3408_8097u32,
+            0x4088_1000u32, // mtc0 $t0, EntryLo0 ($2)
+            0x4080_1800u32, // mtc0 $zero, EntryLo1 ($3) = invalid (V=0)
+            0x4200_0002u32, // tlbwi
+            // Call 0x0010_0000 via `jalr` (KSEG0 `jal` keeps top nibble 0x8) -> jumps to 0x0010_2000 -> returns
+            0x3c19_0010u32, // lui $t9, 0x0010
+            0x0320_f809u32, // jalr $ra, $t9
+            0x0000_0000u32, // nop
+            0x03e0_0008u32, // jr $ra
+            0x0000_0000u32, // nop
+        ];
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2048,
+            },
+        )
+        .expect("capture split mapped TLB pages");
+        assert_eq!(receipt.banks.len(), 2, "must split around unmapped middle page");
+        assert_eq!(receipt.banks[0].bank, "boot_capture_00100000");
+        assert_eq!(receipt.banks[0].va_start, 0x0010_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x0010_1000);
+        assert_eq!(receipt.banks[0].physical_start, 0x0020_0000);
+        assert_eq!(receipt.banks[1].bank, "boot_capture_00102000");
+        assert_eq!(receipt.banks[1].va_start, 0x0010_2000);
+        assert_eq!(receipt.banks[1].va_end, 0x0010_3000);
+        assert_eq!(receipt.banks[1].physical_start, 0x0020_2000);
+    }
+
+    #[test]
+    fn architectural_tlb_fetch_fault_routes_to_guest_refill_handler() {
+        const ERET: u32 = 0x4200_0018;
+        let rom_off = 0x0011_0000usize;
+        let mut raw = vec![0u8; rom_off + 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // TLB refill handler at 0x8000_0000 starting with a legal MIPS `NOP`
+        // (proving vector installation is tracked by writes, not non-zero opcode),
+        // installing VA 0x0010_0000 -> PA 0x0020_0000 (ASID 0, G=0) and `eret`.
+        let refill_handler = [
+            0x0000_0000u32, // nop (legal first instruction!)
+            0x4080_2800u32, // mtc0 $zero, PageMask
+            0x341a_8016u32, // ori $k0, $zero, 0x8016 (PA 0x20_0000, V=1, D=1, G=0)
+            0x409a_1000u32, // mtc0 $k0, EntryLo0
+            0x4080_1800u32, // mtc0 $zero, EntryLo1
+            0x4200_0006u32, // tlbwr
+            ERET,
+        ];
+        // Make `jr $ra` (whose delay slot sets EntryHi.ASID = 1, invalidating the
+        // G=0/ASID=0 mapping before post-execution translation) the VERY FIRST
+        // instruction of the mapped payload at 0x0010_0000 so no earlier
+        // instruction anchors the page — proving pre-execution translation state
+        // is preserved.
+        put_u32(&mut raw, rom_off, 0x03e0_0008); // jr $ra
+        put_u32(&mut raw, rom_off + 4, 0x408a_5000); // mtc0 $t2, EntryHi ($10) (delay slot: ASID=1!)
+        put_u32(&mut raw, rom_off + 8, 0x0000_0000);
+        let mut boot = Vec::<u32>::new();
+        // Copy refill handler to 0x8000_0000
+        boot.push(0x3c08_8000);
+        for (i, &hw) in refill_handler.iter().enumerate() {
+            boot.push(0x3c09_0000 | (hw >> 16));
+            boot.push(0x3529_0000 | (hw & 0xffff));
+            boot.push(0xad09_0000 | ((i as u32) * 4));
+        }
+        // PI DMA 1 page -> RDRAM 0x0020_0000
+        boot.extend_from_slice(&[
+            0x3c08_a460,
+            0x3c09_0020,
+            0xad09_0000,
+            0x3c09_1011,
+            0xad09_0004,
+            0x3409_0fff,
+            0xad09_000c,
+            // Initialize $t2 = 1 before jumping so `jr $ra; mtc0 $t2, EntryHi` is
+            // the first and only unit executed on the newly mapped page.
+            0x240a_0001, // addiu $t2, $zero, 1
+            // Jump into unmapped KUSEG 0x0010_0000 via `jalr` -> triggers TLB refill fetch fault -> 0x8000_0000!
+            0x3c19_0010, // lui $t9, 0x0010
+            0x0320_f809, // jalr $ra, $t9
+            0x0000_0000, // nop
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2048,
+            },
+        )
+        .expect("TLB refill fetch fault must route to guest handler at 0x8000_0000");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_00100000");
+        assert_eq!(receipt.banks[0].va_start, 0x0010_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x0010_1000);
+        assert_eq!(receipt.banks[0].physical_start, 0x0020_0000);
+    }
+
+    #[test]
+    fn cop0_count_runs_half_rate_and_latches_ip7_on_compare_zero_wrap() {
+        const ERET: u32 = 0x4200_0018;
+        let mut raw = vec![0u8; 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Handler at 0x8000_0180: clear IP7 via `mtc0 $k0, Compare` (= 0x1234), set *(0x8030_0000) = 1, eret.
+        let handler = [
+            0x341a_1234u32, // ori $k0, $zero, 0x1234
+            0x409a_5800u32, // mtc0 $k0, Compare ($11)
+            0x3c1a_8030u32, // lui $k0, 0x8030
+            0x341b_0001u32, // ori $k1, $zero, 1
+            0xaf5b_0000u32, // sw $k1, 0($k0)
+            ERET,
+        ];
+        let mut boot = Vec::<u32>::new();
+        // Install handler at 0x8000_0180
+        boot.push(0x3c08_8000);
+        for (i, &hw) in handler.iter().enumerate() {
+            boot.push(0x3c09_0000 | (hw >> 16));
+            boot.push(0x3529_0000 | (hw & 0xffff));
+            boot.push(0xad09_0000 | (0x0180 + (i as u32) * 4));
+        }
+        // Write 2-word payload at 0x8020_0000: `jr $ra; nop`
+        boot.extend_from_slice(&[
+            0x3c08_8020,
+            0x3c09_03e0,
+            0x3529_0008,
+            0xad09_0000,
+            0xad00_0004,
+            // Compare = 0, Count = 0xFFFF_FFFE, Status = CU0|CU1|FR|IM7|IE (0x3400_8001).
+            // Per `fn64-abi/src/recompiled/runners.rs`, `mtc0 Count` commits phase=0
+            // BEFORE charging its own 1 instruction (`phase -> 1`); one subsequent
+            // instruction (`mfc0 $s0, Count`) retires with total=2 -> Count advances
+            // to 0xFFFF_FFFF, and one more `mfc0` after 1 NOP sees 0xFFFF_FFFF
+            // (verifying exact half-rate Count-write phase alignment!).
+            0x4080_5800, // mtc0 $zero, Compare ($11) = 0
+            0x2408_fffe, // addiu $t0, $zero, -2 (0xFFFF_FFFE)
+            0x4088_4800, // mtc0 $t0, Count ($9) -> committed then +1 instr (phase=1, Count=0xFFFF_FFFE)
+            0x4010_4800, // mfc0 $s0, Count ($9) -> reads 0xFFFF_FFFE, retires +1 instr (phase=0, Count=0xFFFF_FFFF)
+            0x4011_4800, // mfc0 $s1, Count ($9) -> reads 0xFFFF_FFFF!
+            // Verify $s0 == 0xFFFF_FFFE and $s1 == 0xFFFF_FFFF; trap via unsupported MMIO if phase diverged!
+            0x1608_0005, // bne $s0, $t0, +5 (mismatch -> fault at i+6)
+            0x2409_ffff, // addiu $t1, $zero, -1 (0xFFFF_FFFF) (delay)
+            0x1629_0003, // bne $s1, $t1, +3 (mismatch -> fault at i+6)
+            0x0000_0000, // nop
+            0x1000_0003, // beq $zero, $zero, +3 (phase matched -> i+8)
+            0x0000_0000, // nop
+            0x3c08_a460, // lui $t0, 0xa460 (fault path at i+6)
+            0xad00_0008, // sw $zero, PI_RD_LEN($t0) -> loud fault on phase mismatch!
+            0x3c08_3400,
+            0x3508_8001, // Status: IE | IM7
+            0x4088_6000, // mtc0 $t0, Status ($12)
+            // Poll flag *(0x8030_0000) != 0 (fires once half-rate Count wraps through 0!)
+            0x3c08_8030,
+            0x8d09_0000, // lw $t1, 0($t0)
+            0x1120_fffe, // beq $t1, $zero, -2
+            0x0000_0000, // nop
+            // Call 0x8020_0000 and return
+            0x0c08_0000, // jal 0x8020_0000
+            0x0000_0000, // nop
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 512,
+            },
+        )
+        .expect("half-rate Count wrap through Compare == 0 must latch IP7");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+    }
+
+    #[test]
+    fn unsupported_mmio_sp_dma_and_pi_rd_len_fault_loudly() {
+        for (hi, lo, val) in [
+            (0xa404u16, 0x0008u16, 0x000fu32), // SP_RD_LEN_REG
+            (0xa404u16, 0x0010u16, 0x0001u32), // SP_STATUS_REG clear HALT
+            (0xa460u16, 0x0008u16, 0x000fu32), // PI_RD_LEN_REG
+            (0xa410u16, 0x0000u16, 0x0000u32), // DPC_START_REG
+        ] {
+            let mut raw = vec![0u8; 0x2000];
+            raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+            raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+            put_u32(&mut raw, 0x1000, 0x3c08_0000 | u32::from(hi)); // lui $t0, hi
+            put_u32(&mut raw, 0x1004, 0x3409_0000 | (val & 0xffff)); // ori $t1, $zero, val
+            put_u32(&mut raw, 0x1008, 0xad09_0000 | u32::from(lo)); // sw $t1, lo($t0)
+            put_u32(&mut raw, 0x100c, 0x03e0_0008); // jr $ra
+            put_u32(&mut raw, 0x1010, 0x0000_0000);
+            let rom = normalize(&raw).unwrap();
+            let err = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1 {
+                    instruction_budget: 128,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BootCaptureError::ExecutionFault { .. }),
+                "unsupported MMIO {hi:#x}:{lo:#x} must fault loudly, got {err:?}"
+            );
+        }
+    }
+}

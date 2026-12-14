@@ -96,6 +96,10 @@ pub enum MaterializedImageErrorV1 {
     },
     #[error("raw-DEFLATE evaluator failed: {0:?}")]
     Decoder(HeaderedRawDeflateError),
+    #[error("deterministic boot-capture evaluator failed: {reason}")]
+    BootCapture {
+        reason: String,
+    },
     #[error("{field} value {value} exceeds u32")]
     FieldExceedsU32 {
         field: &'static str,
@@ -285,6 +289,67 @@ pub fn evaluate_materialized_image_v1(
                     max_streams: limits.max_streams,
                 },
             )?
+        }
+        MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+            instruction_budget,
+            physical_start,
+            byte_len,
+        } => {
+            let expected_rom_end = narrow("normalized ROM length", rom.len())?;
+            if source.rom_space != RomAddressSpace::Physical
+                || source.rom_start != 0
+                || source.rom_end != expected_rom_end
+                || source.cursor != 0
+            {
+                return Err(MaterializedImageErrorV1::BootCapture {
+                    reason: format!(
+                        "deterministic boot-capture source must span physical ROM [0x0, 0x{expected_rom_end:x}) with cursor 0"
+                    ),
+                });
+            }
+            let output_bytes_len = usize::try_from(*byte_len).map_err(|_| {
+                MaterializedImageErrorV1::FieldExceedsU32 {
+                    field: "boot-capture byte length",
+                    value: usize::MAX,
+                }
+            })?;
+            if output_bytes_len == 0
+                || output_bytes_len > limits.max_stream_output_bytes
+                || output_bytes_len > limits.max_aggregate_output_bytes
+            {
+                return Err(MaterializedImageErrorV1::BootCapture {
+                    reason: format!(
+                        "boot-capture output length {output_bytes_len} is zero or exceeds materialized-image output limits"
+                    ),
+                });
+            }
+            let output = crate::boot_capture::rederive_boot_capture_physical_span_v1(
+                rom,
+                *instruction_budget,
+                *physical_start,
+                *byte_len,
+            )
+            .map_err(|error| MaterializedImageErrorV1::BootCapture {
+                reason: error.to_string(),
+            })?;
+            let receipt = EvaluatedImageReceiptV1 {
+                evaluator: evaluator.clone(),
+                source: source.clone(),
+                source_sha256: sha256(&materialized.bytes),
+                output_len: *byte_len,
+                output_sha256: sha256(&output),
+                streams: Vec::new(),
+                trailing_suffix: MaterializedImageSuffixV1 {
+                    offset: source_len_u32,
+                    len: 0,
+                    sha256: sha256(&[]),
+                },
+            };
+            return Ok(MaterializedImageEvaluationV1 {
+                receipt,
+                bytes: output,
+                source_backing_evidence: materialized.backing_evidence,
+            });
         }
     };
 

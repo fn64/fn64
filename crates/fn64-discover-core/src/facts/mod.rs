@@ -199,6 +199,13 @@ pub enum MaterializationEvaluatorV1 {
     /// `0x1173`, five-byte header, three-byte big-endian output length.
     #[serde(rename = "headered_raw_deflate_1173_sequence_v1")]
     HeaderedRawDeflate1173SequenceV1 { stream_count: u32 },
+    /// Deterministic two-run guest-CPU boot capture under `instruction_budget`,
+    /// extracting `[physical_start, physical_start + byte_len)` from RDRAM.
+    DeterministicBootCaptureV1 {
+        instruction_budget: u32,
+        physical_start: u32,
+        byte_len: u32,
+    },
 }
 
 /// Immutable encoded input selected from the normalized ROM. `cursor` is
@@ -282,6 +289,16 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
         MaterializationEvaluatorV1::HeaderedRawDeflate1173SequenceV1 { stream_count } => {
             hasher.update([2]);
             hash_u32(&mut hasher, stream_count);
+        }
+        MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+            instruction_budget,
+            physical_start,
+            byte_len,
+        } => {
+            hasher.update([3]);
+            hash_u32(&mut hasher, instruction_budget);
+            hash_u32(&mut hasher, physical_start);
+            hash_u32(&mut hasher, byte_len);
         }
     }
     hasher.update([match receipt.source.rom_space {
@@ -502,6 +519,11 @@ pub enum FunctionEntryEvidence {
     /// IPL3 profile's admitted relocation delta. This is authoritative
     /// reachability, not a heuristic prologue or tool claim.
     RomHeaderEntrypoint,
+    /// Authoritative entry observed entering a newly materialized RDRAM bank
+    /// during a verified two-run deterministic boot capture.
+    DeterministicBootCaptureEntry {
+        physical_address: u32,
+    },
     DirectJal {
         call_site: BankAddr,
     },
@@ -803,7 +825,8 @@ impl Fact {
             } => {
                 insert_addr(&mut banks, target);
                 match evidence {
-                    FunctionEntryEvidence::RomHeaderEntrypoint => {}
+                    FunctionEntryEvidence::RomHeaderEntrypoint
+                    | FunctionEntryEvidence::DeterministicBootCaptureEntry { .. } => {}
                     FunctionEntryEvidence::DirectJal { call_site } => {
                         insert_addr(&mut banks, call_site)
                     }
@@ -1790,7 +1813,9 @@ impl FactDb {
             let Fact::FunctionEntryClaim {
                 target,
                 detector: CandidateDetector::HardwareEntrypoint,
-                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                evidence:
+                    FunctionEntryEvidence::RomHeaderEntrypoint
+                    | FunctionEntryEvidence::DeterministicBootCaptureEntry { .. },
                 proposed_state: ProofState::Proven,
             } = fact
             else {

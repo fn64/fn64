@@ -78,6 +78,9 @@
 //! - [`boot_tlb_alias`]: fail-closed boot TLB diagnostics that reuse the
 //!   execution runtime's translator and intersect only proven physical bytes;
 //!   diagnostics do not mint mappings or mutate discovery authority.
+//! - [`boot_capture`]: recompile-time deterministic two-run early-boot capture
+//!   and SHA-256 receipt admission for runtime-materialized RDRAM and
+//!   TLB-mapped code banks.
 //! - [`program_transfer_index`]: deterministic forward/reverse intra-bank CFG
 //!   and exact cross-bank call edges plus exact-owner caller/callee projections
 //!   over validated composed snapshots; open and candidate evidence cannot
@@ -210,6 +213,7 @@ pub mod asm_emit;
 pub mod banks;
 pub mod block_pack;
 pub mod block_proof;
+pub mod boot_capture;
 pub mod boot_tlb_alias;
 pub mod boundaries;
 pub mod callback_flow;
@@ -313,6 +317,13 @@ extern crate self as fn64_discover_core;
 #[path = "../tests/candidate_corroboration.rs"]
 mod candidate_corroboration_receipt_tests;
 
+pub use boot_capture::{
+    admit_boot_capture_receipt, execute_boot_capture_run, run_deterministic_boot_capture,
+    validate_boot_capture_receipt, verify_live_rdram_against_boot_capture_bank,
+    verify_two_run_boot_capture, BootCaptureBankV1, BootCaptureConfigV1, BootCaptureError,
+    BootCaptureReceiptV1, BootCaptureRunSnapshotV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
+    DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
+};
 pub use facts::{BankAddr, Fact, FactDb, ProofState, RomAddressSpace};
 pub use rom::{normalize, NormalizedRom, RomByteOrder, RomRejectReason};
 
