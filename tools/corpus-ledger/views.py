@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -99,7 +100,9 @@ def _epoch(iso: str | None) -> float | None:
     return datetime.fromisoformat(iso).timestamp()
 
 
-def load_state(conn: sqlite3.Connection) -> State:
+def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
+    """`index_rows` are the ROM index's sha256 entries: the raw view counts
+    each measurement once, under the index row it measured."""
     # One read transaction: a concurrent `record` commits between these SELECTs otherwise,
     # and results would name a run this snapshot never loaded.
     conn.execute("BEGIN")
@@ -113,12 +116,15 @@ def load_state(conn: sqlite3.Connection) -> State:
     finally:
         conn.commit()
     order = {r["run_id"]: run_order(r) for r in runs}
-    # Index rows: a ROM key written for a ROM with exactly one index row (a
-    # swapped file without a twin) counts as that row, not as a second one.
+    # A row written under a ROM key that is not itself an index entry (a
+    # normalized key of a swapped file) counts as the lowest index row that
+    # aliases to it, never as an extra row.
+    rows = set(index_rows)
     preimages: dict[str, list[str]] = {}
-    for raw_key, key in aliases.items():
-        preimages.setdefault(key, []).append(raw_key)
-    row_of = {key: raws[0] for key, raws in preimages.items() if len(raws) == 1 and key not in aliases}
+    for raw_key in rows:
+        if raw_key in aliases:
+            preimages.setdefault(aliases[raw_key], []).append(raw_key)
+    row_of = {key: min(raws) for key, raws in preimages.items() if key not in rows}
     raw_rows, _ = _collapse(runs, raw, lambda rom: row_of.get(rom, rom))
     raw_state = State(runs, order, raw_rows, meta)
     results, disagreements = _collapse(runs, raw, lambda rom: aliases.get(rom, rom))
@@ -342,8 +348,11 @@ def funnel_both(state: State, index: list[dict]) -> list[dict]:
 def render_html(state: State, index: list[dict], titles: dict[str, str], out_path: Path, generated_at: str) -> None:
     roms = index_keys(state, index)
     files: dict[str, int] = {}
+    stems: dict[str, list[str]] = {}
     for e in index:
-        files[state.key_of(e["sha256"])] = files.get(state.key_of(e["sha256"]), 0) + 1
+        key = state.key_of(e["sha256"])
+        files[key] = files.get(key, 0) + 1
+        stems.setdefault(key, []).append(Path(e.get("path") or "").stem)
     extra = sorted({rom for res in state.results.values() for rom in res} - set(roms))
     roms += extra
     rom_ix = {rom: i for i, rom in enumerate(roms)}
@@ -376,7 +385,8 @@ def render_html(state: State, index: list[dict], titles: dict[str, str], out_pat
         s_ix(e["signature"])
     data = {
         "generated_at": generated_at,
-        "roms": [{"sha": r, "title": titles.get(r, ""), "in_index": r in files, "files": files.get(r, 0)} for r in roms],
+        "roms": [{"sha": r, "title": titles.get(r, ""), "in_index": r in files, "files": files.get(r, 0),
+                  "alt": sorted(set(stems.get(r, [])) - {titles.get(r, "")})} for r in roms],
         "rows_total": len(index),
         "unaliased": sum(e["sha256"] not in state.aliases for e in index),
         "twin_disagreements": len(state.twin_disagreements),

@@ -36,14 +36,25 @@ regenerates `ledger.html`. Recording the same file again is refused.
   same bytes, even if a lane rewrites the file meanwhile. The digest covers the
   per-ROM measurement files (a JSONL; a reel's play records; Stage D's
   verdicts.json); sidecars (a reel's signatures.json, Stage D's run.json) are
-  read from the same snapshot but do not change a run's identity.
+  read from the same snapshot but do not change a run's identity. A file
+  replaced or rewritten while `record` reads it (a changed inode, mtime or
+  size, or a file appearing or vanishing) makes `record` refuse the source; record
+  it again once the lane has finished. A file named `verdicts.json` is always
+  read as its Stage D directory.
 - One transaction holds the run, its results, the reel's issue numbers and
   the inferred issue links. If any step fails, nothing is written and the same
   source can be recorded again.
 - Every row, whatever the source shape, must name a ROM in the index (or the
   normalized key an index row aliases to; see "ROM keys").
-- `--started-at` takes an ISO-8601 time with a zone; anything else is refused
-  before a write.
+- `--started-at` takes an ISO-8601 time with a zone; anything else, including
+  an empty value, is refused before a write. Without it the run starts at the
+  source's mtime, kept to the microsecond so runs written within one second keep
+  their order.
+- A reel's `signatures.json` issue must be null or a positive integer;
+  `true`, `1.9`, `0` or `"12"` make `record` refuse the source.
+- Counts by index row read the ROM index: a row written under a normalized
+  key that is not itself an index entry counts as the lowest index row aliased
+  to it, so a missing alias never changes historical row counts.
 
 ## Recording from another host
 
@@ -194,7 +205,9 @@ number only when exactly one filed signature at the same site begins with it.
 Inherited links are recomputed from filed ones on every record and every
 `ledger issue`, so they never seed further links, drop when a second filed
 signature matches (even one carrying the same issue), and never overwrite a
-filed or manual issue.
+filed or manual issue. Issue numbers rank manual (`ledger issue`) over a
+reel's `signatures.json` over inherited links: a later reel never replaces a
+manual issue.
 
 Owner lanes come from `tools/corpus-ledger/owners.json` (first matching rule).
 `ledger owner` overrides one signature.

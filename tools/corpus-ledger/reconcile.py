@@ -29,6 +29,15 @@ def _cum_a_at(state: views.State, sha: str) -> int | None:
     return rows[-1]["A"] if rows else None
 
 
+def at(obj, *path):
+    """A summary claim, or None (a gap) when any step of the path is missing."""
+    for step in path:
+        if not isinstance(obj, dict) or step not in obj:
+            return None
+        obj = obj[step]
+    return obj
+
+
 def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     """Lanes counted index rows (350, byte-order twins twice), so the checks
     read the uncollapsed snapshot; the twin checks read the keyed one."""
@@ -50,42 +59,42 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     s = json.loads(summary_path.read_text(encoding="utf-8"))
     matrix = views.latest_matrix(state, [])
     src = "latest-summary.json"
-    check("Stage A passed (latest main, cumulative)", s["stage_a_passed"], _matrix_count(matrix, "A", True), src)
-    check("Stage B live VI (latest main)", s["stage_b_live_vi"], _matrix_count(matrix, "B", True), src)
+    check("Stage A passed (latest main, cumulative)", at(s, "stage_a_passed"), _matrix_count(matrix, "A", True), src)
+    check("Stage B live VI (latest main)", at(s, "stage_b_live_vi"), _matrix_count(matrix, "B", True), src)
 
     a1 = _run(state, "a1116f79", "sweep-60f")
-    one = s["single_commit_60f"]
-    check("a1116f79 60f rc==0", one["rc0"], _count(state, a1, lambda r: r["rc"] == 0), src + " single_commit_60f")
-    check("a1116f79 60f vi_irqs>0", one["vi_irqs_gt0"], _count(state, a1, lambda r: (r["vi_irqs"] or 0) > 0), src + " single_commit_60f")
-    check("a1116f79 60f non-uniform", one["nonuniform"], _count(state, a1, lambda r: r["non_uniform"] == 1), src + " single_commit_60f")
-    check("a1116f79 60f gfx_tasks>0", one["gfx_tasks_gt0"], _count(state, a1, lambda r: (r["gfx_tasks"] or 0) > 0), src + " single_commit_60f")
+    one = at(s, "single_commit_60f")
+    check("a1116f79 60f rc==0", at(one, "rc0"), _count(state, a1, lambda r: r["rc"] == 0), src + " single_commit_60f")
+    check("a1116f79 60f vi_irqs>0", at(one, "vi_irqs_gt0"), _count(state, a1, lambda r: (r["vi_irqs"] or 0) > 0), src + " single_commit_60f")
+    check("a1116f79 60f non-uniform", at(one, "nonuniform"), _count(state, a1, lambda r: r["non_uniform"] == 1), src + " single_commit_60f")
+    check("a1116f79 60f gfx_tasks>0", at(one, "gfx_tasks_gt0"), _count(state, a1, lambda r: (r["gfx_tasks"] or 0) > 0), src + " single_commit_60f")
 
     union_runs = [_run(state, "cc5d3579", "sweep-60f"), _run(state, "e3c34760", "sweep-60f"), _run(state, "e768faed", "census-600f"),
                   _run(state, "89aee26c", "census-1800f", "341"), a1]
     union = {rom for r in union_runs if r for rom, row in state.results[r["run_id"]].items() if (row["gfx_tasks"] or 0) > 0}
-    check("Stage C union gfx_tasks>0 over the 5 named sweeps", s["stage_c_rendered_gfx"],
+    check("Stage C union gfx_tasks>0 over the 5 named sweeps", at(s, "stage_c_rendered_gfx"),
           len(union) if all(union_runs) else None, src + " stage_c_definition")
 
-    lw = s["long_window_1800f"]
+    lw = at(s, "long_window_1800f")
     c18 = _run(state, "89aee26c", "census-1800f", "341")
     src18 = src + " long_window_1800f"
-    check("89aee26c 1800f rows", lw["rows"], c18["rom_count"] if c18 else None, src18)
-    check("89aee26c 1800f rc==0 reaching 1800 fields", lw["survives_1800_rc0"],
+    check("89aee26c 1800f rows", at(lw, "rows"), c18["rom_count"] if c18 else None, src18)
+    check("89aee26c 1800f rc==0 reaching 1800 fields", at(lw, "survives_1800_rc0"),
           _count(state, c18, lambda r: r["rc"] == 0 and (r["vi_fields"] or 0) >= 1800), src18)
-    check("89aee26c 1800f panics before 1800", lw["panic_before_1800"], _count(state, c18, lambda r: r["rc"] not in (0, None)), src18)
-    check("89aee26c 1800f still-uniform rc==0", lw["still_uniform_rc0"], _count(state, c18, lambda r: r["rc"] == 0 and r["non_uniform"] == 0), src18)
+    check("89aee26c 1800f panics before 1800", at(lw, "panic_before_1800"), _count(state, c18, lambda r: r["rc"] not in (0, None)), src18)
+    check("89aee26c 1800f still-uniform rc==0", at(lw, "still_uniform_rc0"), _count(state, c18, lambda r: r["rc"] == 0 and r["non_uniform"] == 0), src18)
     for key, prefix in (("A_no_vi_irq", "stall:no-vi"), ("B_vi_live_zero_pi_dma", "stall:no-pi"), ("C_pi_dma_no_rsp_task", "stall:pi-no-rsp-task"),
                         ("D_audio_no_gfx", "stall:audio-no-gfx"), ("E_gfx_uniform", "stall:gfx-uniform")):
-        check(f"89aee26c 1800f cluster {key}", lw["clusters"][key],
+        check(f"89aee26c 1800f cluster {key}", at(lw, "clusters", key),
               _count(state, c18, lambda r, p=prefix: (r["signature"] or "").split(" ")[0].startswith(p)), src18)
 
     for label, sha in (("#765c TLB Alias", "06c85b50"), ("#765d Value-Set", "bedf2577"), ("#765e RSP task model", "9501231a"),
                        ("#765f boot capture beside", "1372a2de")):
-        claim = next((h.get("passed") for h in s["history"] if label in (h.get("label") or "")), None)
+        claim = next((at(h, "passed") for h in (at(s, "history") or []) if label in (at(h, "label") or "")), None)
         check(f"Stage A cumulative at {sha} ({label})", claim, _cum_a_at(state, sha), src + " history")
-    claim = next((h["passed"] for h in s["history"] if "#721a/b" in (h.get("label") or "")), None)
+    claim = next((at(h, "passed") for h in (at(s, "history") or []) if "#721a/b" in (at(h, "label") or "")), None)
     check("#721b gate passes (222)", claim, _count(state, _run(state, "55061e4d", "aot-gate"), lambda r: r["stage_a"] == "pass"), src + " history")
-    claim = next((h["passed"] for h in s["history"] if "#721d" in (h.get("label") or "")), None)
+    claim = next((at(h, "passed") for h in (at(s, "history") or []) if "#721d" in (at(h, "label") or "")), None)
     check("Stage A cumulative at ddd690af (#721d + full 350)", claim, _cum_a_at(state, "ddd690af"), src + " history")
 
     e3 = _run(state, "e3c34760", "sweep-60f")
@@ -106,18 +115,19 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
         rs = json.loads((reel_dir / "summary.json").read_text(encoding="utf-8"))
         rp = json.loads((reel_dir / "progress.json").read_text(encoding="utf-8"))
         rsrc = "reel full-b11613ef4c"
-        check("reel play records", rs["roms"], reel["rom_count"], rsrc + " summary.json")
-        check("reel stage C (non-black)", rs["by_stage"].get("C"), _count(state, reel, lambda r: r["non_uniform"] == 1), rsrc + " summary.json")
-        check("reel crashed", rp["results"].get("crashed"), _count(state, reel, lambda r: r["signature_class"] == "panic"), rsrc + " progress.json")
-        check("reel timed out", rp["results"].get("timed_out"), _count(state, reel, lambda r: r["signature_class"] == "timeout"), rsrc + " progress.json")
+        check("reel play records", at(rs, "roms"), reel["rom_count"], rsrc + " summary.json")
+        check("reel stage C (non-black)", at(rs, "by_stage", "C"), _count(state, reel, lambda r: r["non_uniform"] == 1), rsrc + " summary.json")
+        check("reel crashed", at(rp, "results", "crashed"), _count(state, reel, lambda r: r["signature_class"] == "panic"), rsrc + " progress.json")
+        check("reel timed out", at(rp, "results", "timed_out"), _count(state, reel, lambda r: r["signature_class"] == "timeout"), rsrc + " progress.json")
         sigs = json.loads((reel_dir / "signatures.json").read_text(encoding="utf-8"))
         ledger_sigs = {}
         for row in state.results[reel["run_id"]].values():
             if row["signature_class"] == "panic":
                 ledger_sigs[row["signature"]] = ledger_sigs.get(row["signature"], 0) + 1
+        sigs = sigs if isinstance(sigs, dict) else {}
         for sig, e in sigs.items():
-            if e.get("roms") or ledger_sigs.get(sig):
-                check(f"reel signature #{e.get('issue')} ROM count", len(e.get("roms") or []), ledger_sigs.get(sig, 0), rsrc + " signatures.json")
+            if at(e, "roms") or ledger_sigs.get(sig):
+                check(f"reel signature #{at(e, 'issue')} ROM count", len(at(e, "roms") or []), ledger_sigs.get(sig, 0), rsrc + " signatures.json")
         for sig, n in ledger_sigs.items():
             if sig not in sigs:
                 check(f"reel signature missing from signatures.json: {sig[:60]}", 0, n, rsrc + " signatures.json")
@@ -130,9 +140,9 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     if sd_dir.is_dir() and sd and (sd_dir / "summary.json").is_file():
         ss = json.loads((sd_dir / "summary.json").read_text(encoding="utf-8"))
         dsrc = "stage-d sample summary.json"
-        check("Stage D ROMs measured", ss["roms"], sd["rom_count"], dsrc)
-        check("Stage D D0 (survived)", ss["d0_survived"], _count(state, sd, lambda r: json.loads(r["raw"]).get("d0") is True), dsrc)
-        check("Stage D D1+ (input-responsive)", ss["d1_input_responsive"], _count(state, sd, lambda r: r["d_tier"] in ("D1", "D2")), dsrc)
-        check("Stage D D2 (sustained play)", ss["d2_sustained_play"], _count(state, sd, lambda r: r["d_tier"] == "D2"), dsrc)
-        check("Stage D playable (latest-summary)", s["stage_d_playable"], _count(state, sd, lambda r: r["d_tier"] == "D2"), src)
+        check("Stage D ROMs measured", at(ss, "roms"), sd["rom_count"], dsrc)
+        check("Stage D D0 (survived)", at(ss, "d0_survived"), _count(state, sd, lambda r: json.loads(r["raw"]).get("d0") is True), dsrc)
+        check("Stage D D1+ (input-responsive)", at(ss, "d1_input_responsive"), _count(state, sd, lambda r: r["d_tier"] in ("D1", "D2")), dsrc)
+        check("Stage D D2 (sustained play)", at(ss, "d2_sustained_play"), _count(state, sd, lambda r: r["d_tier"] == "D2"), dsrc)
+        check("Stage D playable (latest-summary)", at(s, "stage_d_playable"), _count(state, sd, lambda r: r["d_tier"] == "D2"), src)
     return out

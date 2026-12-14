@@ -14,11 +14,16 @@ import signature as sig
 from store import Result
 
 RUNTIME_KINDS = {"sweep-60f", "sweep-180f", "census-600f", "census-1800f", "reel", "diag"}
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX64 = re.compile(r"[0-9a-f]{64}")
 # libultra OS_EVENT_* numbering (public libultra headers), used to name what a blocked queue waits for.
 OS_EVENTS = {0: "SW1", 1: "SW2", 2: "CART", 3: "COUNTER", 4: "SP", 5: "SI", 6: "AI", 7: "VI", 8: "PI", 9: "DP",
              10: "CPU_BREAK", 11: "SP_BREAK", 12: "FAULT", 13: "THREADSTATUS", 14: "PRENMI"}
 RAW_DROP = ("census", "heartbeats", "summary", "closure", "report", "bank_info", "top_hot")
+
+
+def _stamp(path: Path) -> tuple[int, int, int]:
+    st = path.stat()
+    return st.st_ino, st.st_mtime_ns, st.st_size
 
 
 class SourceError(Exception):
@@ -36,21 +41,42 @@ class Snapshot:
     IDENTITY = ("roms/*/play/record.json", "verdicts.json")
     SIDECARS = ("signatures.json", "runs/*/driven/run.json")
 
-    def __init__(self, root: Path, files: dict[str, bytes], single: bool):
-        self.root, self.files, self.single = root, files, single
+    def __init__(self, root: Path, files: dict[str, bytes], single: bool, mtime_ns: int | None = None):
+        self.root, self.files, self.single, self.mtime_ns = root, files, single, mtime_ns
 
     @classmethod
     def read(cls, path: Path) -> "Snapshot":
+        """Refuses a source that changed while it was read: every file's
+        (inode, mtime_ns, size) and the file set itself must match before and
+        after, so the snapshot is one generation of the source. A lone
+        verdicts.json is read as its Stage D directory, so both spellings of
+        one run share a digest."""
+        if path.is_file() and path.name == "verdicts.json":
+            path = path.parent
         if path.is_file():
-            return cls(path, {path.name: path.read_bytes()}, True)
-        if not path.is_dir():
+            names = {path.name: path}
+            single = True
+        elif path.is_dir():
+            names = cls._members(path)
+            single = False
+        else:
             raise SourceError(f"{path} does not exist")
-        files = {}
+        before = {n: _stamp(f) for n, f in names.items()}
+        files = {n: f.read_bytes() for n, f in names.items()}
+        after_names = names if single else cls._members(path)
+        if after_names.keys() != names.keys() or any(_stamp(f) != before[n] for n, f in names.items()):
+            raise SourceError(f"{path} changed while it was read; record it again once the lane has finished writing")
+        anchor = path / "verdicts.json" if not single and "verdicts.json" in names else path
+        return cls(path, files, single, anchor.stat().st_mtime_ns)
+
+    @classmethod
+    def _members(cls, path: Path) -> dict[str, Path]:
+        out = {}
         for pattern in cls.IDENTITY + cls.SIDECARS:
             for f in path.glob(pattern):
                 if f.is_file():
-                    files[f.relative_to(path).as_posix()] = f.read_bytes()
-        return cls(path, files, False)
+                    out[f.relative_to(path).as_posix()] = f
+        return out
 
     def digest(self) -> str:
         h = hashlib.sha256()
@@ -91,7 +117,7 @@ def make_resolver(index_shas: Iterable[str], idx_map: dict[int, str] | None = No
 
     def by_prefix(prefix: str) -> str:
         prefix = prefix.lower()
-        if HEX64.match(prefix):
+        if HEX64.fullmatch(prefix):
             if prefix not in known:
                 raise SourceError(f"ROM {prefix[:12]} is not in the ROM index")
             return prefix

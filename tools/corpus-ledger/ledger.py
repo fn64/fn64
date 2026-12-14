@@ -110,13 +110,14 @@ def read_reel_issues(snap: normalize.Snapshot) -> dict[str, int]:
         return {}
     try:
         data = snap.json("signatures.json")
-        issues = {sig: int(entry["issue"]) for sig, entry in data.items() if entry.get("issue")}
-    except (normalize.SourceError, ValueError, TypeError, AttributeError, KeyError) as err:
+        raw = {sig: entry.get("issue") for sig, entry in data.items()}
+    except (normalize.SourceError, AttributeError) as err:
         raise LedgerError(f"{snap.root}/signatures.json: unreadable ({err}); fix it before recording") from err
-    bad = sorted(i for i in issues.values() if not 0 < i < store.MAX_ISSUE)
+    bad = sorted(repr(i) for i in raw.values()
+                 if i is not None and (isinstance(i, bool) or not isinstance(i, int) or not 0 < i < store.MAX_ISSUE))
     if bad:
-        raise LedgerError(f"{snap.root}/signatures.json: issue number {bad[0]} is out of range")
-    return issues
+        raise LedgerError(f"{snap.root}/signatures.json: issue {bad[0]} is not a GitHub issue number")
+    return {sig: i for sig, i in raw.items() if i is not None}
 
 
 PREFIX_SOURCE = "prefix-of-filed"
@@ -146,8 +147,12 @@ def link_issue_prefixes(conn) -> None:
             store.set_signature_meta(conn, sig, hits[0], None, PREFIX_SOURCE)
 
 
-def state_with_owners(conn) -> views.State:
-    state = views.load_state(conn)
+def state_of(conn, index: list[dict]) -> views.State:
+    return views.load_state(conn, [e["sha256"] for e in index])
+
+
+def state_with_owners(conn, index: list[dict]) -> views.State:
+    state = state_of(conn, index)
     rules = owner_rules()
     sigs = {row["signature"] for res in state.results.values() for row in res.values() if row["signature"]}
     for sig in sigs:
@@ -159,13 +164,23 @@ def state_with_owners(conn) -> views.State:
 
 # --- record ----------------------------------------------------------------------
 
+def iso_of_ns(ns: int) -> str:
+    """Microsecond UTC time: whole seconds would tie runs written in one second."""
+    secs, rem = divmod(ns, 1_000_000_000)
+    return datetime.fromtimestamp(secs, timezone.utc).replace(microsecond=rem // 1000).isoformat()
+
+
 def started_at_of(path: Path) -> str:
+    if path.is_file() and path.name == "verdicts.json":
+        path = path.parent
     target = path / "verdicts.json" if (path / "verdicts.json").is_file() else path
-    return datetime.fromtimestamp(target.stat().st_mtime, timezone.utc).replace(microsecond=0).isoformat()
+    return iso_of_ns(target.stat().st_mtime_ns)
 
 
 def parse_started(text: str) -> str:
     """An ISO-8601 time with a zone, normalized to UTC; refused before anything is written."""
+    if not text.strip():
+        raise LedgerError("--started-at is empty; omit it to use the source's mtime")
     try:
         t = datetime.fromisoformat(text)
     except ValueError:
@@ -181,7 +196,7 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
     snap = normalize.Snapshot.read(source)
     results, recorded_commits = normalize.load_source(snap, kind, resolver)
     reel_issues = read_reel_issues(snap) if kind == "reel" else {}
-    started = parse_started(started_at) if started_at else started_at_of(source)
+    started = parse_started(started_at) if started_at is not None else iso_of_ns(snap.mtime_ns)
     full, commit_time = (None, None)
     if sha:
         full, commit_time = resolve_sha(sha)
@@ -212,7 +227,7 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
 
 
 def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool) -> list[dict]:
-    state = views.load_state(conn)
+    state = state_of(conn, index)
     titles = views.key_titles(state, index)
     regs = views.regressions_vs_previous(state, run_id)
     for r in regs:
@@ -232,7 +247,7 @@ def render(conn, ldir: Path, index: list[dict]) -> Path:
     lock = os.open(ldir / ".render.lock", os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        state = state_with_owners(conn)
+        state = state_with_owners(conn, index)
         views.render_html(state, index, views.key_titles(state, index), out, now_iso())
     finally:
         os.close(lock)
@@ -256,8 +271,10 @@ def cmd_record(args) -> None:
         started_at=args.started_at, sha_note=None, resolver=normalize.make_resolver(known_roms(conn, index)),
         display_source=str(src).replace(str(Path.home()), "~"),
     )
-    run = views.load_state(conn).run(run_id)
-    print(f"recorded run #{run_id}: {run['kind']} @{run['fn64_sha'][:10]} {run['rom_count']} ROMs ({run['label']})")
+    state = state_of(conn, index)
+    run = state.run(run_id)
+    print(f"recorded run #{run_id}: {run['kind']} @{run['fn64_sha'][:10]} {len(state.raw.results[run_id])} index rows, "
+          f"{len(state.results[run_id])} distinct ROMs ({run['label']})")
     regs = alert(conn, ldir, run_id, index, write=True)
     warn_unaliased(conn, index)
     print(f"{len(regs)} regression(s) vs the previous {args.kind} run" + (f"; logged to {ldir / 'regressions.jsonl'}" if regs else ""))
@@ -319,14 +336,15 @@ def pick_runs(state: views.State, ref: str, kind: str | None) -> list:
 
 def cmd_diff(args) -> None:
     conn = store.connect(ledger_dir(args))
-    state = views.load_state(conn)
+    index = load_index(Path(args.index))
+    state = state_of(conn, index)
     ra, rb = pick_runs(state, args.a, args.kind), pick_runs(state, args.b, args.kind)
     pairs = [(x, y) for x in ra for y in rb if x["kind"] == y["kind"]]
     if not pairs:
         raise LedgerError("the two shas share no run kind; pass #run ids")
     pref = [p for p in pairs if p[0]["scope"] == p[1]["scope"] == "main"] or pairs
     x, y = max(pref, key=lambda p: len(set(state.results[p[0]["run_id"]]) & set(state.results[p[1]["run_id"]])))
-    titles = views.key_titles(state, load_index(Path(args.index))) if args.titles else {}
+    titles = views.key_titles(state, index) if args.titles else {}
     common = set(state.results[x["run_id"]]) & set(state.results[y["run_id"]])
     rows_common = set(state.raw.results[x["run_id"]]) & set(state.raw.results[y["run_id"]])
     print(f"{views.run_name(x)}  ->  {views.run_name(y)}   ({len(common)} ROMs in both; {len(rows_common)} index rows)")
@@ -345,7 +363,7 @@ def cmd_diff(args) -> None:
 
 def cmd_sig(args) -> None:
     conn = store.connect(ledger_dir(args))
-    state = state_with_owners(conn)
+    state = state_with_owners(conn, load_index(Path(args.index)))
     matrix = views.latest_matrix(state, [])
     table = views.signature_table(state, matrix)
     q = args.query.lstrip("#")
@@ -367,7 +385,7 @@ def cmd_sig(args) -> None:
 def cmd_rom(args) -> None:
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
-    state = views.load_state(conn)
+    state = state_of(conn, index)
     titles = views.key_titles(state, index)
     q = args.query.lower()
     hits = sorted({state.key_of(e["sha256"]) for e in index
@@ -391,7 +409,7 @@ def cmd_rom(args) -> None:
 def cmd_funnel(args) -> None:
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
-    state = views.load_state(conn)
+    state = state_of(conn, index)
     funnel = views.funnel_both(state, index)
     total = len(views.index_keys(state, index))
     print(f"distinct ROMs (of {total}), then [index rows (of {len(index)})] while the index lists byte-order twins")
@@ -470,7 +488,7 @@ def cmd_reconcile(args) -> None:
 
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
-    rows = reconcile.run(views.load_state(conn), index, PM_STATE)
+    rows = reconcile.run(state_of(conn, index), index, PM_STATE)
     bad = [r for r in rows if not r["match"]]
     for r in rows:
         print(f"{'ok ' if r['match'] else 'GAP'} {r['check']:58s} claimed {r['claimed']!s:>7s}  ledger {r['ledger']!s:>7s}  ({r['source']})")

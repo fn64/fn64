@@ -51,6 +51,7 @@ const $=id=>document.getElementById(id);
 const el=(tag,attrs={},...kids)=>{const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==='class')e.className=v;else if(k==='text')e.textContent=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else e.setAttribute(k,v)}for(const c of kids)if(c!=null)e.append(c);return e};
 const short=s=>s?s.slice(0,8):'?';
 const runById=Object.fromEntries(D.runs.map(r=>[r.run_id,r]));
+const titleHit=(r,q)=>[r.title,...(r.alt||[])].some(t=>t.toLowerCase().includes(q));
 const romName=i=>{const r=D.roms[i];return (r.title||'(not in index)')+(r.files>1?` (${r.files} index files)`:'')};
 const st=(v,label)=>{if(v===null||v===undefined)return el('span',{class:'st u',text:'– '+(label||'n/a')});
  return v?el('span',{class:'st y',text:'✓ '+(label||'yes')}):el('span',{class:'st n',text:'✗ '+(label||'no')})};
@@ -75,7 +76,7 @@ const owners=[...new Set(D.sig_table.map(e=>e.owner).filter(Boolean))].sort();
 owners.forEach(o=>$('m-owner').append(el('option',{value:o,text:o})));
 function drawMatrix(){const q=$('m-q').value.toLowerCase(),f=$('m-stage').value,o=$('m-owner').value;
  const rows=D.matrix.filter(m=>{const r=D.roms[m.rom],s=sigText(m.sig),a=sigText(m.ref);
-  if(q&&!(r.title.toLowerCase().includes(q)||r.sha.startsWith(q)||s.toLowerCase().includes(q)||a.toLowerCase().includes(q)))return false;
+  if(q&&!(titleHit(r,q)||r.sha.startsWith(q)||s.toLowerCase().includes(q)||a.toLowerCase().includes(q)))return false;
   if(o&&ownerOf(s)!==o&&ownerOf(a)!==o)return false;
   if(f){const k=f.replace(/\d$/,''),want=f.endsWith('1');if(k==='D'){const t=(m.stages.D||[])[0];return t==='D1'||t==='D2'}
    const v=m.stages[k];return v&&v[0]===want}return true});
@@ -126,7 +127,7 @@ function drawSigs(){const q=$('s-q').value.toLowerCase(),c=$('s-class').value,no
 // (d) history
 D.roms.forEach(r=>$('h-list').append(el('option',{value:r.sha.slice(0,12),text:r.title})));
 function drawHistory(){const q=$('h-q').value.toLowerCase().trim();if(!q){$('h-head').textContent='Pick a ROM.';$('h-t').replaceChildren();return}
- const hits=D.roms.map((r,i)=>[r,i]).filter(([r])=>r.sha.startsWith(q)||r.title.toLowerCase().includes(q));
+ const hits=D.roms.map((r,i)=>[r,i]).filter(([r])=>r.sha.startsWith(q)||titleHit(r,q));
  if(hits.length!==1){$('h-head').textContent=`${hits.length} ROMs match; narrow it.`;$('h-t').replaceChildren();return}
  const[r,i]=hits[0];$('h-head').replaceChildren(el('h3',{text:`${r.title||'(not in index)'} `},el('code',{text:r.sha})));
  const rows=[];for(const run of D.runs){const x=(D.results[run.run_id]||[]).find(y=>y[0]===i);if(x)rows.push([run,x])}

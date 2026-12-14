@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX64 = re.compile(r"[0-9a-f]{64}")
 
 DEFAULT_DIR = Path.home() / ".local/state/pm/fn64-corpus-ledger"
 
@@ -106,10 +106,10 @@ CREATE TRIGGER IF NOT EXISTS results_no_replace BEFORE INSERT ON results
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
 -- An explicit rowid can collide with an existing row under a different key.
 CREATE TRIGGER IF NOT EXISTS results_no_rowid_replace BEFORE INSERT ON results
-  WHEN EXISTS (SELECT 1 FROM results WHERE rowid = NEW.rowid)
+  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM results WHERE rowid = NEW.rowid)
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS rom_alias_no_rowid_replace BEFORE INSERT ON rom_alias
-  WHEN EXISTS (SELECT 1 FROM rom_alias WHERE rowid = NEW.rowid)
+  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM rom_alias WHERE rowid = NEW.rowid)
   BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS runs_append_only_u BEFORE UPDATE ON runs
   BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
@@ -272,13 +272,16 @@ def set_signature_meta(conn: sqlite3.Connection, signature: str, issue: int | No
     """Upsert one signature's issue/owner. Call inside write_txn."""
     if not conn.in_transaction:
         raise RuntimeError("set_signature_meta needs write_txn")
-    if issue is not None and not 0 < issue < MAX_ISSUE:
+    if issue is not None and (isinstance(issue, bool) or not isinstance(issue, int) or not 0 < issue < MAX_ISSUE):
         raise ValueError(f"issue number {issue} is out of range")
     conn.execute(
         "INSERT INTO signature_meta(signature,issue,owner_lane,source) VALUES(?,?,?,?) "
-        "ON CONFLICT(signature) DO UPDATE SET issue=COALESCE(excluded.issue, issue), "
+        "ON CONFLICT(signature) DO UPDATE SET "
+        "issue=CASE WHEN source='manual' AND issue IS NOT NULL AND excluded.source<>'manual' THEN issue "
+        "ELSE COALESCE(excluded.issue, issue) END, "
         "owner_lane=COALESCE(excluded.owner_lane, owner_lane), "
-        "source=CASE WHEN excluded.issue IS NOT NULL THEN excluded.source ELSE source END",
+        "source=CASE WHEN source='manual' AND issue IS NOT NULL AND excluded.source<>'manual' THEN source "
+        "WHEN excluded.issue IS NOT NULL THEN excluded.source ELSE source END",
         (signature, issue, owner_lane, source),
     )
 
@@ -292,7 +295,7 @@ def add_aliases(conn: sqlite3.Connection, mapping: dict[str, str], index_keys: s
     recorded). Refuses the whole batch if a raw key is not an index key, already
     aliases a different ROM key, or the result would chain (a ROM key that is
     itself an index key aliasing elsewhere)."""
-    bad = [k for pair in mapping.items() for k in pair if not HEX64.match(k)]
+    bad = [k for pair in mapping.items() for k in pair if not (isinstance(k, str) and HEX64.fullmatch(k))]
     if bad:
         raise AliasConflict(f"{len(bad)} alias keys are not lowercase 64-hex sha256")
     stray = sorted(set(mapping) - index_keys)

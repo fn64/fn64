@@ -11,6 +11,7 @@ import hashlib
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent
@@ -20,6 +21,7 @@ sys.path.insert(0, str(TOOL.parent / "corpus-reel"))
 import full  # noqa: E402  (corpus-reel driver; shares the signature normalizer)
 import ledger  # noqa: E402
 import normalize  # noqa: E402
+import reconcile  # noqa: E402
 import romkey  # noqa: E402
 import signature as sig  # noqa: E402
 import store  # noqa: E402
@@ -199,6 +201,9 @@ class RecordTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def index_rows(self):
+        return [e["sha256"] for e in json.loads(self.index.read_text())["entries"]]
+
     def sweep(self, name, rows):
         p = self.root / name
         p.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -335,7 +340,7 @@ class RecordTests(unittest.TestCase):
         live2 = self.sweep("new2.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "blank": False, "n": 3}])
         rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T13:00:00.900+00:00", str(live2))
         self.assertEqual(rc, 0, out)
-        state = views.load_state(store.connect(self.ldir))
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
         self.assertIs(views.latest_matrix(state, [ROMS[0]])[ROMS[0]]["stages"]["B"][0], True)
 
     def test_diff_reports_stage_d_tier_drops(self):
@@ -445,11 +450,11 @@ class RecordTests(unittest.TestCase):
                     attempts.append(str(err))
 
         reader.set_trace_callback(interleave)
-        state = views.load_state(reader)
+        state = views.load_state(reader, self.index_rows())
         self.assertEqual(attempts, ["database is locked"])
         self.assertEqual(sorted(state.results), sorted(state.order))
         write()
-        self.assertEqual(len(views.load_state(reader).runs), 2)
+        self.assertEqual(len(views.load_state(reader, self.index_rows()).runs), 2)
 
     # --- re-check regressions ---------------------------------------------------------------
 
@@ -539,7 +544,7 @@ class RecordTests(unittest.TestCase):
         (self.root / "full-o/signatures.json").write_text(json.dumps({"x | y": {"issue": 2 ** 63}}))
         rc, out = self.cli("record", "--kind", "reel", str(self.root / "full-o"))
         self.assertEqual(rc, 2, out)
-        self.assertIn("out of range", out)
+        self.assertIn("is not a GitHub issue number", out)
         self.assertFalse(self.run_ids())
 
     # --- byte-order twins ------------------------------------------------------------------
@@ -603,7 +608,7 @@ class RecordTests(unittest.TestCase):
                                   str(self.sweep("r.jsonl", [{"sha256": lone_raw, "rc": 0, "vi_irqs": 5, "blank": False}])))[0], 0)
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b,
                                   str(self.sweep("n.jsonl", [{"sha256": lone_key, "rc": 0, "vi_irqs": 5, "blank": False}])))[0], 0)
-        state = views.load_state(store.connect(self.ldir))
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
         self.assertEqual(views.funnel(state.raw, 3)[-1]["B"], 1)
         rc, out = self.cli("diff", self.sha_a[:8], self.sha_b[:8])
         self.assertIn("(1 ROMs in both; 1 index rows)", out)
@@ -616,7 +621,7 @@ class RecordTests(unittest.TestCase):
         (d / "verdicts.json").write_text(json.dumps({entries[0]["sha256"]: {"d0": True, "d1": True, "d2": True},
                                                      entries[1]["sha256"]: {"d0": True, "d1": True, "d2": False}}))
         self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(d))[0], 0)
-        state = views.load_state(store.connect(self.ldir))
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
         self.assertEqual([x["metrics"] for x in state.twin_disagreements], [["D tier"]])
 
     def test_alias_refuses_stale_files_strays_and_chains(self):
@@ -641,6 +646,163 @@ class RecordTests(unittest.TestCase):
         rc, out = self.cli("funnel")
         self.assertIn("distinct ROMs (of 2)", out)
 
+    # --- re-check 2 regressions -------------------------------------------------------------
+
+    def reel_dir(self, name, issue):
+        rec = self.root / f"{name}/roms/abc/play"
+        rec.mkdir(parents=True)
+        crash = {"location": "fn64-abi/src/r.rs:5:1", "message": "boom"}
+        (rec / "record.json").write_text(json.dumps({"rom_sha256": ROMS[0], "fn64_commit": self.sha_a, "capture": {"crash": crash}}))
+        key = full.crash_signature({"crash": crash})
+        (self.root / f"{name}/signatures.json").write_text(json.dumps({key: {"issue": issue}}))
+        return self.root / name, key
+
+    def test_directory_snapshot_refuses_a_file_replaced_mid_read(self):
+        d = self.root / "full-g"
+        for rom in ("aa", "bb"):
+            (d / f"roms/{rom}/play").mkdir(parents=True)
+            (d / f"roms/{rom}/play/record.json").write_text(json.dumps({"rom": rom, "gen": 1}))
+        real = Path.read_bytes
+        swapped = []
+
+        def read_then_swap(path):
+            data = real(path)
+            if not swapped:
+                target = d / "roms/bb/play/record.json"
+                tmp = target.with_suffix(".new")
+                tmp.write_text(json.dumps({"rom": "bb", "gen": 2}))
+                os.replace(tmp, target)
+                swapped.append(target)
+            return data
+
+        with mock.patch.object(Path, "read_bytes", read_then_swap):
+            with self.assertRaisesRegex(normalize.SourceError, "changed while it was read"):
+                normalize.Snapshot.read(d)
+        self.assertTrue(swapped)
+        self.assertEqual(normalize.Snapshot.read(d).json("roms/bb/play/record.json")["gen"], 2)
+
+    def test_row_counts_come_from_the_index_not_alias_coverage(self):
+        entries, twin_key, _ = self.write_roms()
+        only = self.root / "partial.json"
+        only.write_text(json.dumps({entries[1]["sha256"]: twin_key}))
+        self.assertEqual(self.cli("alias", str(only))[0], 0)
+        rows = [{"sha256": e["sha256"], "rc": 0, "vi_irqs": 5, "blank": False} for e in entries[:2]]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("p.jsonl", rows)))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertEqual(views.funnel(state.raw, 3)[-1]["B"], 2)
+        self.assertEqual(views.funnel(state, 2)[-1]["B"], 1)
+
+    def test_swapped_twins_without_an_index_key_are_two_rows_not_three(self):
+        z = self.rom_image(3)
+        v64 = bytearray(len(z)); v64[0::2], v64[1::2] = z[1::2], z[0::2]
+        n64 = bytearray(len(z)); n64[0::4], n64[1::4], n64[2::4], n64[3::4] = z[3::4], z[2::4], z[1::4], z[0::4]
+        entries = []
+        for name, data in (("Pair.v64", bytes(v64)), ("Pair.n64", bytes(n64))):
+            (self.root / name).write_bytes(data)
+            entries.append({"sha256": hashlib.sha256(data).hexdigest(), "path": str(self.root / name)})
+        self.index.write_text(json.dumps({"entries": entries}))
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        key = hashlib.sha256(z).hexdigest()
+        rows = [{"sha256": k, "rc": 0, "vi_irqs": 5, "blank": False} for k in (entries[0]["sha256"], entries[1]["sha256"], key)]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("s.jsonl", rows)))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertEqual(views.funnel(state.raw, 2)[-1]["B"], 2)
+        self.assertEqual(sorted(state.raw.results[1]), sorted(e["sha256"] for e in entries))
+        self.assertEqual(views.funnel(state, 1)[-1]["B"], 1)
+
+    def test_alias_keys_with_a_trailing_newline_are_refused(self):
+        entries, twin_key, _ = self.write_roms()
+        bad = self.root / "nl.json"
+        bad.write_text(json.dumps({entries[1]["sha256"]: twin_key + "\n"}))
+        rc, out = self.cli("alias", str(bad))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not lowercase 64-hex", out)
+        self.assertFalse(store.connect(self.ldir).execute("SELECT 1 FROM rom_alias").fetchall())
+        self.assertIsNone(normalize.HEX64.fullmatch(twin_key + "\n"))
+
+    def test_runs_in_one_second_keep_their_order_when_recorded_out_of_order(self):
+        early = self.sweep("early.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 0, "blank": True}])
+        late = self.sweep("late.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 9, "blank": False}])
+        base = 1_800_000_000 * 10**9
+        os.utime(early, ns=(base + 200_000_000, base + 200_000_000))
+        os.utime(late, ns=(base + 700_000_000, base + 700_000_000))
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(late))[0], 0)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(early))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertEqual(views.latest_matrix(state, [])[ROMS[0]]["stages"]["B"][0], True)
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "", str(self.sweep("x.jsonl", [{"sha256": ROMS[1], "rc": 0}])))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("--started-at is empty", out)
+
+    def test_a_manual_issue_outranks_the_reel_and_survives_relinks(self):
+        src, key = self.reel_dir("full-m", None)
+        self.assertEqual(self.cli("record", "--kind", "reel", str(src))[0], 0)
+        self.assertEqual(self.cli("issue", key, "#7")[0], 0)
+        src2, _ = self.reel_dir("full-m2", 42)
+        (src2 / "roms/abc/play/record.json").write_text(json.dumps({"rom_sha256": ROMS[1], "fn64_commit": self.sha_b,
+                                                                    "capture": {"crash": {"location": "fn64-abi/src/r.rs:5:1", "message": "boom"}}}))
+        self.assertEqual(self.cli("record", "--kind", "reel", str(src2))[0], 0)
+        meta = store.connect(self.ldir).execute("SELECT issue, source FROM signature_meta WHERE signature=?", (key,)).fetchone()
+        self.assertEqual((meta["issue"], meta["source"]), (7, "manual"))
+
+        long_msg = "a manual issue on a long panic message that a sweep probe truncates"
+        site = "fn64-abi/src/m.rs:3:1"
+        full_sig = sig.panic_signature(site, long_msg, crate_relative=True)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a,
+                                  str(self.sweep("f.jsonl", [{"sha256": ROMS[2], "rc": -6, "panic_loc": site, "panic_msg": long_msg}])))[0], 0)
+        self.assertEqual(self.cli("issue", full_sig, "88")[0], 0)
+        for i in range(2):
+            rows = [{"sha256": ROMS[3 + i], "rc": -6, "panic_loc": site, "panic_msg": long_msg[:30]}]
+            self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep(f"t{i}.jsonl", rows)))[0], 0)
+        conn = store.connect(self.ldir)
+        got = {r["signature"]: (r["issue"], r["source"]) for r in conn.execute("SELECT * FROM signature_meta WHERE issue IS NOT NULL")}
+        self.assertEqual(got[full_sig], (88, "manual"))
+        self.assertIn((88, ledger.PREFIX_SOURCE), got.values())
+
+    def test_a_results_file_named_verdicts_json_is_not_a_sweep(self):
+        d = self.root / "vj"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({"sha256": ROMS[0], "rc": 0}) + "\n")
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(d / "verdicts.json"))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("takes a results file", out)
+        self.assertEqual(normalize.Snapshot.read(d / "verdicts.json").digest(), normalize.Snapshot.read(d).digest())
+
+    def test_reel_issue_values_must_be_issue_numbers(self):
+        for i, value in enumerate((True, 1.9, 0, "12", -3)):
+            src, _ = self.reel_dir(f"full-v{i}", value)
+            rc, out = self.cli("record", "--kind", "reel", str(src))
+            self.assertEqual(rc, 2, (value, out))
+            self.assertIn("is not a GitHub issue number", out)
+        self.assertFalse(self.run_ids())
+
+    def test_reconcile_reports_missing_summary_fields_as_gaps(self):
+        pm = self.root / "pm"
+        (pm / "fn64-corpus-audit/wave2").mkdir(parents=True)
+        (pm / "fn64-corpus-audit/wave2/latest-summary.json").write_text(json.dumps({"history": [{"label": "#721d"}]}))
+        index = json.loads(self.index.read_text())["entries"]
+        rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm)
+        stage_a = next(r for r in rows if r["check"].startswith("Stage A passed"))
+        self.assertEqual((stage_a["claimed"], stage_a["match"]), (None, False))
+
+    def test_an_explicit_negative_rowid_does_not_block_later_inserts(self):
+        entries, twin_key, _ = self.write_roms()
+        conn = store.connect(self.ldir)
+        conn.execute("INSERT INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (-1, ?, ?, 't', 't')",
+                     (entries[0]["sha256"], twin_key))
+        conn.commit()
+        rc, out = self.cli("alias", "--compute")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(conn.execute("SELECT count(*) FROM rom_alias").fetchone()[0], 3)
+
+    def test_record_reports_rows_and_distinct_roms_and_search_sees_twin_titles(self):
+        entries, _, _ = self.write_roms()
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        rows = [{"sha256": e["sha256"], "rc": 0, "vi_irqs": 5, "blank": False} for e in entries]
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("w.jsonl", rows)))
+        self.assertIn("3 index rows, 2 distinct ROMs", out)
+        html = (self.ldir / "ledger.html").read_text()
+        self.assertIn('"alt":["Twin A alt"]', html)
 
 class ManifestAndPrivacyTests(unittest.TestCase):
     def test_legacy_manifest_is_well_formed(self):
