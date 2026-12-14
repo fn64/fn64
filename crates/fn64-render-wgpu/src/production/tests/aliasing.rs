@@ -546,20 +546,224 @@ fn depth_buffer_clear_survives_aliased_color_write_outside_z_footprint() {
     );
 }
 
-/// B4 regression: a single packet containing overlapping A -> B targets must
-/// not be admitted by deferred compute replacement (which would drop A's
-/// staged writes and select stale durable B); it must fall back to the ordered
-/// CPU path and match ReferenceBackend byte-for-byte.
+/// B3 in-batch regression: when an ordered CPU accumulator flushes a depth-free
+/// triangle on shifted key B whose actual written rows lie strictly outside
+/// RGBA16 Z-buffer A, `install_prepared_owned_task_shadow` must sync only the
+/// accumulator's actual written rectangles so the next depth-tested member in
+/// the same task batch still sees A's preserved `0xfffc` Z-buffer clear.
+#[test]
+fn depth_buffer_clear_survives_in_batch_ordered_cpu_triangle_outside_z_footprint() {
+    const COLOR_BUF: u32 = BASE + 0x0400;
+    let mut differential = Differential::new();
+
+    // 1. Establish resident Z-buffer clear (0xfffc) at BASE and black COLOR_BUF.
+    differential.packet(fill_words(2, BASE, 0xfffc_fffc, (0, 0, W - 1, H - 1)));
+    differential.packet(fill_words(2, COLOR_BUF, 0x0001_0001, (0, 0, W - 1, H - 1)));
+
+    // 2. Single task batch:
+    //    - Member 0: depth-free triangle on SHIFTED covering ONLY rows H-2..H
+    //      (strictly past BASE's end), taking the ordered CPU accumulator path.
+    //    - Member 1: depth-tested triangle into COLOR_BUF with SetZImage(BASE)
+    //      and prim_depth = 0x4000 < 0xfffc.
+    let mut shifted_tri = Vec::new();
+    shifted_tri.extend(set_other_mode(0, 0x0f0a_0000));
+    shifted_tri.extend(set_combine(0x00ff_ffff, 0xfffd_f6db));
+    shifted_tri.extend(set_prim_color(0, 0, 0x20ff_20ff));
+    shifted_tri.extend(set_color_image(2, SHIFTED));
+    shifted_tri.extend(
+        crate::wire_words::EdgeWords {
+            lft: true,
+            yl: crate::wire_words::line(H as i16),
+            ym: crate::wire_words::line(H as i16),
+            yh: crate::wire_words::line((H - 2) as i16),
+            xl: crate::wire_words::px(10),
+            xh: crate::wire_words::px(2),
+            xm: crate::wire_words::px(10),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, RAW_TRIANGLE_BASE_EDGE),
+    );
+
+    let mut depth_tri = Vec::new();
+    depth_tri.extend(set_other_mode(0, 0x0f0a_0034));
+    depth_tri.extend(set_combine(0x00ff_ffff, 0xfffd_f6db));
+    depth_tri.extend(set_prim_color(0, 0, 0xff20_20ff));
+    depth_tri.extend([word(0x2e, 0), 0x4000_0000]);
+    depth_tri.extend([word(0x3e, 0), BASE]);
+    depth_tri.extend(set_color_image(2, COLOR_BUF));
+    depth_tri.extend(flat_triangle_in_target_words());
+
+    differential.task_batch(vec![shifted_tri, depth_tri]);
+
+    let mut ref_color = vec![0u8; (W * H * 2) as usize];
+    let mut wgpu_color = vec![0u8; (W * H * 2) as usize];
+    RdramView::from_storage(&differential.reference_rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(COLOR_BUF), &mut ref_color);
+    RdramView::from_storage(&differential.rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(COLOR_BUF), &mut wgpu_color);
+    assert_eq!(
+        wgpu_color, ref_color,
+        "in-batch depth-tested draw after ordered-CPU aliased write outside Z must match ReferenceBackend"
+    );
+    let black: Vec<u8> = (0..(W * H)).flat_map(|_| 0x0001u16.to_be_bytes()).collect();
+    assert_ne!(
+        wgpu_color, black,
+        "in-batch depth-tested triangle must pass against preserved 0xfffc Z-buffer clear"
+    );
+}
+
+/// B4 regression: a compute-eligible multi-target packet containing overlapping
+/// A -> B textured triangles must be explicitly refused by deferred compute
+/// admission (`ExactAdmissionRejected(SupersededTargetInSegment)`), then fall
+/// back to the ordered CPU path and match ReferenceBackend byte-for-byte.
 #[test]
 fn deferred_compute_refuses_multi_target_aliased_packet_and_preserves_prior_writes() {
     let mut differential = Differential::new();
-    // Seed durable SHIFTED first so stale durable B exists in the registry.
+    // Seed durable BASE and SHIFTED targets and load TMEM so textured triangles
+    // are compute-eligible.
+    differential.packet(fill_words(2, BASE, 0x0001_0001, (0, 0, W - 1, H - 1)));
     differential.packet(fill_words(2, SHIFTED, 0x003f_003f, (0, 0, W - 1, H - 1)));
-    // Single packet switching BASE -> SHIFTED (overlapping A -> B).
-    let mut multi_target = fill_words(2, BASE, 0xf801_f801, (0, 0, W - 1, H - 1));
-    multi_target.extend(fill_words(2, SHIFTED, 0x07c1_07c1, (2, 1, 6, 3)));
-    // Execute inside a task batch so deferred compute admission is evaluated.
-    differential.task_batch(vec![multi_target]);
-    differential.assert_rdram_matches_reference("after multi-target aliased task-batch packet");
+
+    // Load a 16x16 RGBA16 texture into TMEM on both backends.
+    let mut tmem_words = Vec::new();
+    let tex_addr = BASE + 0x0800;
+    let tex_bytes: Vec<u8> = (0..(16 * 16))
+        .flat_map(|i| (((i as u16).wrapping_mul(0x0421) | 1)).to_be_bytes())
+        .collect();
+    RdramViewMut::from_storage(&mut differential.reference_rdram)
+        .write_logical_bytes(RdramAddr::from_offset(tex_addr), &tex_bytes);
+    RdramViewMut::from_storage(&mut differential.rdram)
+        .write_logical_bytes(RdramAddr::from_offset(tex_addr), &tex_bytes);
+    tmem_words.extend(set_texture_image(0, 2, 16, tex_addr));
+    tmem_words.extend(set_tile(0, 2, 0));
+    tmem_words.extend([word(LOAD_BLOCK, 0), (255 << 12) | 512]);
+    // Also populate the TLUT half of TMEM (0x800..) since full_coverage_triangle_packet_words
+    // enables G_TT_RGBA16.
+    tmem_words.extend(set_texture_image(0, 2, 16, tex_addr));
+    tmem_words.extend([word(0x35, (2 << 19) | 0x100), 1 << 24]);
+    tmem_words.extend([word(0x30, 0), (1 << 24) | ((255 << 2) << 12)]);
+    tmem_words.extend([word(0x35, (2 << 19) | (4 << 9)), (4 << 14) | (4 << 4)]);
+    tmem_words.extend(set_tile_size_words(0, 15 << 2, 15 << 2));
+    differential.packet(tmem_words);
+
+    // Build a single compute-eligible multi-target packet: textured triangle
+    // into BASE followed by textured triangle into overlapping SHIFTED.
+    let tri_base = full_coverage_triangle_packet_words();
+    let mut multi_target = tri_base.clone();
+    multi_target.extend(set_color_image(2, SHIFTED));
+    // Re-emit the same compute-eligible textured triangle onto SHIFTED.
+    let tri_tail: Vec<u32> = tri_base
+        .iter()
+        .copied()
+        .skip_while(|&w| !matches!((w >> 24) & 0x3f, 0x08..=0x0f))
+        .collect();
+    assert!(
+        !tri_tail.is_empty(),
+        "full_coverage_triangle_packet_words must contain a RawTriangle command"
+    );
+    multi_target.extend(tri_tail);
+
+    // Enable task compute and verify both the planning candidate disposition
+    // AND the exact `SupersededTargetInSegment` refusal on deferred admission.
+    differential.backend.set_task_compute_raster_enabled(true);
+    let planned = differential
+        .backend
+        .plan_raw_dpc_task_batch(vec![
+            differential
+                .session
+                .plan_request(capture(multi_target.clone())),
+        ])
+        .unwrap();
+    assert_eq!(
+        differential
+            .backend
+            .pending_raw_dpc_task_batch
+            .as_ref()
+            .unwrap()
+            .members[0]
+            .execution,
+        PlannedTaskExecution::ComputeCandidate,
+        "multi-target textured triangle packet must reach ComputeCandidate planning"
+    );
+    let read_capture = differential.capture_reads(&planned[0]);
+    let bound = differential
+        .session
+        .finalize_and_submit(planned.into_iter().next().unwrap(), read_capture)
+        .unwrap();
+    let carry_in = differential
+        .backend
+        .pending_raw_dpc_task_batch
+        .as_ref()
+        .unwrap()
+        .members[0]
+        .carry_in;
+    let mut batch = crate::targets::ColorTargetExecutionBatch::new();
+    let mut pool = TaskGuestReadCapturePool::default();
+    let earlier = VecDeque::new();
+    let disposition = super::super::execute::admit_task_compute_member(
+        &differential.backend.coordinator,
+        None,
+        bound,
+        carry_in,
+        &mut differential.backend.color_targets,
+        differential.backend.configured_target_extent,
+        differential.backend.probes.project_gpu_tmem,
+        &mut batch,
+        &mut pool,
+        &earlier,
+    )
+    .unwrap();
+    let bound = match disposition {
+        super::super::execute::TaskComputeDisposition::Cpu {
+            bound,
+            reason:
+                super::super::execute::TaskComputeCpuReason::ExactAdmissionRejected(
+                    TaskComputeAdmissionRefusal::SupersededTargetInSegment,
+                ),
+        } => bound,
+        super::super::execute::TaskComputeDisposition::Cpu { reason, .. } => {
+            panic!("expected ExactAdmissionRejected(SupersededTargetInSegment), got Cpu({reason:?})")
+        }
+        super::super::execute::TaskComputeDisposition::Compute(_) => {
+            panic!("multi-target aliased packet must not be admitted for deferred compute")
+        }
+    };
+
+    // Execute the full task batch with task compute enabled and confirm the
+    // CPU fallback preserves BASE's prior writes and matches ReferenceBackend.
+    differential.reference_packet(&multi_target);
+    let submission = bound.submission();
+    let prepared = differential
+        .backend
+        .execute_raw_dpc_task_batch(vec![bound])
+        .unwrap();
+    let staged = differential
+        .backend
+        .staged_guest_render_target_writes(submission);
+    let staged_ranges: Vec<_> = staged
+        .iter()
+        .map(|w| match w.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            other => panic!("expected RDRAM write, got {other:?}"),
+        })
+        .collect();
+    let committed = differential
+        .session
+        .commit_guest_render_target_writes(prepared.into_iter().next().unwrap(), staged)
+        .unwrap();
+    let payloads = differential
+        .backend
+        .committed_guest_render_target_bytes(submission);
+    for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+        RdramViewMut::from_storage(&mut differential.rdram)
+            .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+    }
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    differential
+        .backend
+        .publish_raw_dpc(differential.session.seal_publication(committed, ready).unwrap());
+    differential.assert_rdram_matches_reference("after compute-refused multi-target aliased packet");
     differential.assert_residents_match_reference();
 }

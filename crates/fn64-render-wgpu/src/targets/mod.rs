@@ -1400,6 +1400,7 @@ pub(crate) struct CompletedTaskColorSegment<'a> {
 pub(crate) struct OwnedTaskColorSegment {
     first_predecessor: Option<TargetGeneration>,
     final_checkpoint: InitializedCandidateColorTarget,
+    written_rects: Vec<TargetRectangle>,
 }
 
 /// Infallible install authority for one already-validated task shadow.
@@ -1411,6 +1412,7 @@ pub(crate) struct PreparedOwnedTaskShadowInstall {
     expected_resident: Option<TargetGeneration>,
     expected_len: usize,
     expected_watermark: u64,
+    written_rects: Vec<TargetRectangle>,
     next: ResidentColorTarget,
 }
 
@@ -1456,6 +1458,7 @@ pub(crate) struct OrderedCpuColorContinuity {
     first_predecessor: Option<TargetGeneration>,
     tail_generation: TargetGeneration,
     tail_predecessor: Option<TargetGeneration>,
+    written_rects: Vec<TargetRectangle>,
 }
 
 impl OrderedCpuColorContinuity {
@@ -1469,6 +1472,7 @@ impl OrderedCpuColorContinuity {
             first_predecessor: initialized.candidate.predecessor,
             tail_generation: initialized.candidate.generation,
             tail_predecessor: initialized.candidate.predecessor,
+            written_rects: vec![initialized.rectangle],
         })
     }
 
@@ -1491,6 +1495,7 @@ impl OrderedCpuColorContinuity {
         }
         self.tail_generation = initialized.candidate.generation;
         self.tail_predecessor = initialized.candidate.predecessor;
+        self.written_rects.push(initialized.rectangle);
         Ok(self)
     }
 
@@ -1514,6 +1519,7 @@ impl OrderedCpuColorContinuity {
         Ok(OwnedTaskColorSegment {
             first_predecessor: self.first_predecessor,
             final_checkpoint,
+            written_rects: self.written_rects,
         })
     }
 }
@@ -1995,6 +2001,7 @@ impl ColorTargetRegistry {
             expected_resident: actual,
             expected_len: self.residents.len(),
             expected_watermark: self.retired_watermark,
+            written_rects: segment.written_rects,
             next,
         })
     }
@@ -2013,12 +2020,10 @@ impl ColorTargetRegistry {
         let index = self.install_resident_index(prepared.next);
         if !self.depth_buffers.surfaces.is_empty() {
             let bytes = self.residents[index].device_bytes.device_bytes();
-            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(
-                key,
-                bytes,
-                TargetRectangle::try_new(0, 0, key.extent.width(), key.extent.height())
-                    .expect("resident extent forms a valid full rectangle"),
-            );
+            let depth_buffers = Arc::make_mut(&mut self.depth_buffers);
+            for rect in prepared.written_rects {
+                depth_buffers.sync_on_color_write_rect(key, bytes, rect);
+            }
         }
         &self.residents[index]
     }
