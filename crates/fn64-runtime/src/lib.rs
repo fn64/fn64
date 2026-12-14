@@ -53,7 +53,7 @@ pub use device::{
     FixedPiTiming, InterruptOccurrence, InterruptSource, MmioAddr, PendingAiSnapshot,
     PendingDpcRetirement, PendingDpcSnapshot, PendingPiSnapshot, PendingPifExecution,
     PendingSiSnapshot, PendingSpDmaSnapshot, PiDmaRequest, PiDomain, PiDomainTiming, PiTimingModel,
-    PifControlCommand, PifExecutionSource, PreparedHostInterruptService, QueuedAiSnapshot,
+    PifControlCommand, PreparedHostInterruptService, QueuedAiSnapshot,
     RcpPiTiming, RcpTaskCompletion, RcpTaskCompletionPlan, RspExecutionState,
     ScheduledDeviceEventKind, ScheduledDeviceEventSnapshot, ServicedHostInterrupt, SiDmaKind,
     SiDmaRequest, SpDmaDirection, SpDmaRequest, DPC_STATUS_CLEAR_CLOCK_COUNTER_COMMAND,

@@ -1076,8 +1076,9 @@ fn encode_abi_host_wire(
         initialized,
         pending,
         // DeviceState v21 (schema v35) pins the existing 8,902-byte wire
-        // layout; FlashMode, FlashEraseSetup, and rdram_regs are bound in live
-        // `fn64_abi::host` simulation digests and await a v36 wire bump.
+        // layout; FlashMode, FlashEraseSetup, rdram_regs, and the device
+        // fabric's joybus_frame_configured are bound in live `fn64_abi::host`
+        // simulation digests and await a v36 wire bump.
         mode: _,
         erase_setup: _,
     } = snapshot.flash;
@@ -1481,6 +1482,10 @@ fn try_encode_device_component(
         }
     }
     out.extend_from_slice(&snapshot.pif_ram);
+    // Like FlashMode above, the parsed-Joybus-frame latch is bound in live
+    // `fn64_abi::host` simulation digests and awaits the v36 wire bump; the
+    // pinned v21 layout cannot carry it without changing under its own name.
+    let _ = snapshot.joybus_frame_configured;
 
     out.extend_from_slice(&snapshot.rsp_dmem);
     out.extend_from_slice(&snapshot.rsp_imem);

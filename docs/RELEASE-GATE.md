@@ -821,6 +821,9 @@ of one commit produce identical fingerprints, and the test passed in both withou
 environment. The behavior deltas (cycle, Memory, DeviceState, TimingTrace) were **not**
 attributed to individual commits: this re-certification records today's output as the baseline
 and fails closed on drift from here. Compiler or SDK drift still fails the golden by design.
+On 2026-12-15 (#326) only `unsupported_instrumentation.sha256` and the derived
+`report_sha256` changed: the registry gained the `runtime.device.dma-pif-control` site. Every
+artifact digest, `closure`, `rsp_rdp` and the cycle were byte-identical in the failing run.
 The synthetic-only incomplete assessment satisfies five project-owned rows, including
 `rsp_rdp_mechanism:xbus-dpc`; the report label does not supply that credit.
 Because this identified-native series is generic public evidence, it has no

@@ -107,7 +107,8 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
         // RDRAM, SI, ordinal and renderer untouched and a retry loop cannot
         // advance anything. A poll that has an earlier event in the same cycle
         // is gated at its own turn inside the device fabric instead, once the
-        // earlier events (which may rewrite its PIF packet) have committed. A
+        // earlier events have committed (its PIF image is fixed while SI is
+        // busy; the ordering keeps those events ahead of the wait). A
         // guest shim cannot be suspended mid-call to wait, so reaching a
         // missing poll from guest context is a loud trap.
         if let Err(wait) = crate::si::admit_due_controller_poll(boundary) {
@@ -117,7 +118,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
         // When an authoritative SI poll shares `boundary` AFTER earlier
         // same-cycle events (e.g. SP-to-RDRAM DMA) but BEFORE an unjoined
         // DPC retirement at `boundary`, execute only the events ordered before
-        // `DpcRetire` first so SI is gated on the post-DMA bytes without
+        // `DpcRetire` first so SI is gated at its own turn without
         // prematurely joining or copying back the later DPC batch on `Missing`.
         if crate::si::authoritative_controller_input_installed()
             && with_host(|host| {
@@ -2538,6 +2539,7 @@ mod simulation_digest {
         pif_control_latency,
         mi_interrupt_occurrences,
         pif_ram,
+        joybus_frame_configured,
         rsp_dmem,
         rsp_imem,
         sp_rd_len,

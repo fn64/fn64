@@ -970,7 +970,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         rdram: &mut M,
     ) -> Result<Vec<DeviceNotification>, DeviceFault> {
         self.advance_to_with_pif(requested, rdram, |_, _, _| {
-            panic!("SI DRAM-to-PIF completion requires a PIF command handler")
+            panic!("an SI PIF-to-DRAM read runs the PIF frame and requires a PIF command handler")
         })
     }
 
@@ -989,9 +989,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// `gate_pif(deadline, image)` runs after every event ordered before the
     /// SI event in `(deadline, sequence)` order has committed and before the
     /// SI event itself mutates anything, with the exact 64-byte command image
-    /// the event is about to execute (read from `rdram` for a DRAM-to-PIF
-    /// transfer, so an earlier same-cycle writer of those bytes is already
-    /// visible). Returning `false` stops the advance with the SI event still
+    /// the event is about to execute (the fabric's PIF RAM, which only a
+    /// DRAM-to-PIF write or a staged Controller Manager command replaces).
+    /// Returning `false` stops the advance with the SI event still
     /// scheduled and every notification of the events that did commit
     /// returned; a later call re-offers the same event unchanged.
     pub fn advance_to_with_pif_gated<M: DmaMemory + ?Sized>(
@@ -1107,25 +1107,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     request,
                 }) = self.pending_si
                 {
-                    if pending == token {
-                        let image: Option<[u8; 64]> = match request.kind {
-                            SiDmaKind::DramToPif => Some(
-                                rdram
-                                    .dma_read_bytes_flat(request.dram_addr.offset() as usize, 64)
-                                    .try_into()
-                                    .expect("DRAM-to-PIF image is 64 bytes"),
-                            ),
-                            SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead => {
-                                Some(self.pif_ram)
-                            }
-                            SiDmaKind::PifToDram => None,
-                        };
-                        if let Some(image) = image {
-                            if !gate_pif(key.0, &image) {
-                                held_at_gate = true;
-                                break;
-                            }
-                        }
+                    if pending == token
+                        && self.si_dma_runs_pif(request.kind)
+                        && !gate_pif(key.0, &self.pif_ram)
+                    {
+                        held_at_gate = true;
+                        break;
                     }
                 }
             }
@@ -1248,13 +1235,49 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         continue;
                     };
                     match request.kind {
+                        // The PIF parses a written Joybus frame and clears command
+                        // bit 0x01, but runs the frame only when the CPU reads PIF
+                        // RAM back by 64-byte DMA, and again on every such read.
+                        // libultra writes a pad-read frame once and then polls
+                        // with reads alone (public n64brew PIF-NUS "Joybus frame";
+                        // ISC ares `PIF::intA`/`joyRun`).
                         SiDmaKind::DramToPif => {
                             let bytes =
                                 rdram.dma_read_bytes_flat(request.dram_addr.offset() as usize, 64);
+                            let command = bytes[63];
+                            // Boot-sequence commands (0x08 terminate, 0x10/0x20/0x40
+                            // checksum handshake) are admitted only as the direct
+                            // CPU store path models them; a DMA carrying them is
+                            // not modeled and must not be silently copied.
+                            if command
+                                & !(PIF_COMMAND_CONFIGURE_JOYBUS | PIF_COMMAND_CIC_CHALLENGE)
+                                != 0
+                            {
+                                crate::record_unsupported_event(
+                                    crate::UnsupportedSubsystem::Runtime,
+                                    "runtime.device.dma-pif-control",
+                                    format!("SI DMA write PIF control byte {command:#04x} is not admitted"),
+                                    Some(Cycles::new(self.now.get())),
+                                    crate::UnsupportedDisposition::ReturnedError,
+                                );
+                                return Err(DeviceFault::UnsupportedPifControl { control: command });
+                            }
                             self.pif_ram.copy_from_slice(&bytes);
-                            execute_pif(self.now, &mut self.pif_ram, &mut self.pi_dma);
+                            if command & PIF_COMMAND_CIC_CHALLENGE != 0 {
+                                // The challenge response is not a Joybus frame.
+                                // A combined 0x03 keeps both bits so the read
+                                // reaches the executor's unsupported-combination
+                                // trap instead of answering as a plain 0x02.
+                                self.joybus_frame_configured = false;
+                            } else if command & PIF_COMMAND_CONFIGURE_JOYBUS != 0 {
+                                self.joybus_frame_configured = true;
+                                self.pif_ram[63] &= !PIF_COMMAND_CONFIGURE_JOYBUS;
+                            }
                         }
                         SiDmaKind::PifToDram => {
+                            if self.si_dma_runs_pif(request.kind) {
+                                execute_pif(self.now, &mut self.pif_ram, &mut self.pi_dma);
+                            }
                             {
                                 static PROBE: std::sync::OnceLock<bool> =
                                     std::sync::OnceLock::new();

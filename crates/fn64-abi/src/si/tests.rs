@@ -31,7 +31,10 @@ fn read_logical_bytes(rdram: &[u8], offset: u32, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Write the Joybus frame at RDRAM 0 with command bit 0x01 set, as libultra
+/// does for every frame it wants run, then read it back, which runs it.
 fn raw_si_round_trip(rdram: &mut [u8]) {
+    write_logical_bytes(rdram, 63, &[0x01]);
     let write_deadline = crate::sim_time().saturating_add(1);
     let mut ctx = ctx_zeroed();
     ctx.r4 = 1;
@@ -540,6 +543,7 @@ fn os_si_raw_start_dma_fills_real_pif_query_responses() {
         view.write_u8(RdramAddr::from_offset(8), 0xFF);
         view.write_u8(RdramAddr::from_offset(9), 0);
         view.write_u8(RdramAddr::from_offset(12), 0xFE);
+        view.write_u8(RdramAddr::from_offset(63), 0x01);
     }
 
     let mut ctx = ctx_zeroed();
@@ -1112,7 +1116,8 @@ fn same_cycle_eeprom_maturity_pfs_and_eeprom_read_keep_wire_order() {
             .start_eeprom_write(Cycles::ZERO, 1, [0x5a; EEPROM_BLOCK_BYTES])
             .unwrap()
     });
-    crate::advance_virtual_time(deadline.get() - 1);
+    // The frame runs at the round trip's read, one cycle after its write.
+    crate::advance_virtual_time(deadline.get() - 2);
 
     let mut packet = [0u8; 64];
     let pak_address = 0u16;
@@ -1326,7 +1331,7 @@ fn raw_rumble_probe_and_write_share_the_high_level_motor_latch() {
         crate::copy_controller_operations(),
         vec![
             fn64_runtime::ControllerOperationEvent {
-                at: Cycles::new(1),
+                at: Cycles::new(2),
                 port: 0,
                 device: fn64_runtime::ControllerOperationDevice::RumblePak,
                 operation: fn64_runtime::ControllerOperationKind::Control,
@@ -1598,14 +1603,14 @@ fn raw_controller_pak_blocks_and_high_level_files_share_data_pages() {
         crate::copy_save_operations(),
         vec![
             fn64_runtime::SaveOperationEvent {
-                at: Cycles::new(1),
+                at: Cycles::new(2),
                 device: fn64_runtime::SaveType::ControllerPak,
                 operation: fn64_runtime::SaveOperationKind::Write,
                 offset: u32::from(first_data_address),
                 len: ACCESSORY_BLOCK_BYTES as u32,
             },
             fn64_runtime::SaveOperationEvent {
-                at: Cycles::new(3),
+                at: Cycles::new(4),
                 device: fn64_runtime::SaveType::ControllerPak,
                 operation: fn64_runtime::SaveOperationKind::Read,
                 offset: u32::from(second_block),
@@ -2150,6 +2155,109 @@ fn pif_control_0x02_executes_cic_nus_6105_challenge_response_without_joybus_walk
     assert_eq!(&packet[0x2e..0x30], &[0x00, 0x00]);
     assert_eq!(&packet[0x30..0x3f], &EXPECTED);
     assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0);
+}
+
+fn raw_si_dma(rdram: &mut [u8], direction: u64) {
+    let mut dma = ctx_zeroed();
+    dma.r4 = direction;
+    dma.r5 = 0x8000_0000;
+    unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut dma) };
+    assert_eq!(dma.r2, 0);
+    crate::advance_virtual_time(crate::sim_time().saturating_add(1));
+}
+
+fn cic_challenge_packet(control: u8) -> [u8; 64] {
+    let mut packet = [0u8; 64];
+    packet[0x30..0x3f].copy_from_slice(&[
+        0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+    ]);
+    packet[PIF_CONTROLLER_CONTROL] = control;
+    packet
+}
+
+/// A challenge write drops an earlier Joybus parse: fn64 re-walks PIF RAM,
+/// and the challenge response is not a frame. The first read answers the
+/// challenge; a second read copies the response again instead of walking it
+/// as Joybus commands, even though a read-buttons frame was parsed before.
+#[test]
+fn raw_cic_challenge_response_survives_a_second_read_dma() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
+    let mut rdram = vec![0u8; 64];
+    write_logical_bytes(&mut rdram, 0, &controller_pif_command(ControllerPollKind::Read, 1));
+    raw_si_round_trip(&mut rdram);
+    assert!(
+        with_host(|host| host.device_fabric.evidence_snapshot().joybus_frame_configured),
+        "the read-buttons frame was parsed first"
+    );
+
+    write_logical_bytes(&mut rdram, 0, &cic_challenge_packet(PIF_CONTROL_CIC6105_CHALLENGE));
+    raw_si_dma(&mut rdram, 1);
+    raw_si_dma(&mut rdram, 0);
+    let response = read_logical_bytes(&rdram, 0, 64);
+    assert_eq!(response[0x30..0x32], [0xBF, 0xE0]);
+    assert_eq!(response[63], 0);
+
+    write_logical_bytes(&mut rdram, 0, &[0x5A; 64]);
+    raw_si_dma(&mut rdram, 0);
+    assert_eq!(read_logical_bytes(&rdram, 0, 64), response);
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_default()
+}
+
+/// A raw `0x03` write must reach the executor's unsupported-combination trap
+/// at the read, not be split into a parse plus a plain challenge.
+#[test]
+fn raw_combined_0x03_write_traps_at_the_read_dma() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    let mut rdram = vec![0u8; 64];
+    write_logical_bytes(&mut rdram, 0, &cic_challenge_packet(0x03));
+    raw_si_dma(&mut rdram, 1);
+    assert_eq!(
+        with_host(|host| host.device_fabric.pif_ram()[63]),
+        0x03,
+        "the write keeps both command bits"
+    );
+    let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        raw_si_dma(&mut rdram, 0);
+    }))
+    .expect_err("the read must trap");
+    assert!(panic_text(trapped).contains("combined PIF control byte 0x03 with CIC-NUS-6105 bit 0x02"));
+}
+
+/// Boot-sequence command bits are modeled only on the direct CPU store path;
+/// an SI DMA write carrying one is refused loudly, not copied and ignored.
+#[test]
+fn raw_dma_write_with_a_boot_command_byte_traps() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    for control in [0x08u8, 0x10, 0x20, 0x40, 0x09] {
+        reset_controller_manager();
+        fn64_runtime::reset_unsupported_events();
+        fn64_runtime::arm_unsupported_events(None).unwrap();
+        let mut rdram = vec![0u8; 64];
+        write_logical_bytes(&mut rdram, 63, &[control]);
+        let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            raw_si_dma(&mut rdram, 1);
+        }))
+        .expect_err("the write must trap");
+        assert!(
+            panic_text(trapped).contains(&format!("unsupported PIF control byte {control:#04x}")),
+            "control {control:#04x}"
+        );
+        assert!(fn64_runtime::copy_unsupported_events()
+            .iter()
+            .any(|event| event.operation == "runtime.device.dma-pif-control"));
+    }
+    fn64_runtime::reset_unsupported_events();
 }
 
 #[test]

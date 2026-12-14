@@ -3133,7 +3133,22 @@ scheduler's own contract.
   documented by the public `rcp.h` register definitions: SP status bits 3/4,
   any VI_CURRENT/AI_STATUS/SI_STATUS write, and MI mode bit 11 for DP. In the
   same fabric, SI owns persistent 64-byte PIF RAM and schedules distinct
-  DRAM-to-PIF command and PIF-to-DRAM response transfers. Completion order is
+  DRAM-to-PIF command and PIF-to-DRAM response transfers. A DRAM-to-PIF write
+  only parses the Joybus frame (clearing command bit `0x01`); the PIF runs the
+  frame at every 64-byte PIF-to-DRAM read, so libultra's read-only polls see
+  fresh pad state each time (public n64brew PIF-NUS "Joybus frame"; ISC ares
+  `PIF::intA`/`joyRun`). Until a write carries `0x01` there is no parsed
+  frame, and a read runs only a pending `0x02` challenge, otherwise just
+  copying PIF RAM back. A later write without `0x01` keeps the parse. fn64
+  re-walks the current PIF RAM rather than replaying the parse's channel
+  offsets as ares does, so a CIC-NUS-6105 challenge write drops the parse:
+  its response is not a Joybus frame. A DMA write carrying a boot-sequence
+  command bit (`0x08`, `0x10`, `0x20`, `0x40`, `0x80`) is refused as an
+  unsupported PIF control byte; only the direct CPU store path admits `0x08`. Controller Manager calls (`osContStartQuery`/`ReadData`, `osPfsIsPlug`)
+  stage their own frame, and one fabric predicate decides whether an SI event
+  runs the PIF for the commit, the netplay gate, and same-cycle DPC ordering.
+  The netplay input gate therefore admits at the read.
+  Completion order is
   `PIF/RDRAM bytes -> SI idle -> MI SI -> OS_EVENT_SI`; the current one-cycle
   deadline is an explicit policy because the public register definitions do
   not supply a transfer-cycle formula. Direct CPU stores to the final PIF word

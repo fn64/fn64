@@ -311,10 +311,18 @@ fn committed_vi_boundary_expires_after_a_controller_operation() {
         view.write_u8(fn64_runtime::RdramAddr::from_offset(1), 4);
         view.write_u8(fn64_runtime::RdramAddr::from_offset(2), 0x01);
         view.write_u8(fn64_runtime::RdramAddr::from_offset(7), 0xFE);
+        view.write_u8(fn64_runtime::RdramAddr::from_offset(63), 0x01);
     }
     let mut context: fn64_abi::RecompContext = unsafe { std::mem::zeroed() };
     context.r4 = 1;
     context.r5 = 0x8000_0000;
+    unsafe {
+        fn64_abi::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut context);
+    }
+    assert_eq!(context.r2, 0);
+    fn64_abi::advance_virtual_time(fn64_abi::next_device_deadline().unwrap());
+    // The write only parses the frame; the read DMA runs it.
+    context.r4 = 0;
     unsafe {
         fn64_abi::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut context);
     }

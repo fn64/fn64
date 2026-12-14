@@ -206,6 +206,7 @@ fn snapshot(cycle: u64) -> DeviceEvidenceSnapshot {
         pif_control_latency: Cycles::new(4_616),
         mi_interrupt_occurrences: [None; 6],
         pif_ram: [0; 64],
+        joybus_frame_configured: false,
         rsp_dmem: [0; RSP_MEMORY_BANK_SIZE],
         rsp_imem: [0; RSP_MEMORY_BANK_SIZE],
         sp_rd_len: 0,

@@ -742,7 +742,7 @@ fn netplay_guest_initiated_time_advance_into_a_missing_poll_traps_instead_of_wai
 }
 
 #[test]
-fn netplay_raw_dram_to_pif_controller_read_is_gated_before_its_deadline() {
+fn netplay_raw_pif_read_dma_is_gated_before_its_deadline() {
     reset();
     let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1, ControllerPort::PORT_2]);
     let (ingress, source) =
@@ -764,6 +764,15 @@ fn netplay_raw_dram_to_pif_controller_read_is_gated_before_its_deadline() {
     let mut ctx = ctx_zeroed();
     ctx.r4 = 1;
     ctx.r5 = 0x8000_0000;
+    unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, 0);
+    // The write only parses the frame, so it needs no input.
+    let write_deadline = crate::next_device_deadline().unwrap();
+    assert_eq!(
+        crate::advance_virtual_time(write_deadline).controller_input_wait(),
+        None
+    );
+    ctx.r4 = 0;
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, 0);
     let deadline = crate::next_device_deadline().unwrap();
@@ -801,6 +810,63 @@ fn netplay_raw_dram_to_pif_controller_read_is_gated_before_its_deadline() {
         &scripted_input(0, ControllerPort::PORT_2).read_data_response()
     );
     assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
+}
+
+/// libultra writes the read-buttons frame once (command bit 0x01) and then
+/// polls with read DMAs alone. Each read is its own poll: a distinct ordinal
+/// and fresh input from the source, never the bytes the first read returned.
+#[test]
+fn netplay_one_parsed_frame_polls_fresh_input_on_every_read_dma() {
+    reset();
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+    let (ingress, source) =
+        bounded_input_loopback(SESSION, ports, NonZeroUsize::new(4).unwrap(), ordinal(0)).unwrap();
+    let _guard =
+        AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
+            .unwrap();
+    let mut rdram = vec![0u8; 0x100];
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    write_logical_bytes(&mut rdram, 0, &raw_read_packet(1));
+    let mut deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
+
+    for poll in 0..2u64 {
+        if poll > 0 {
+            mmio_write(SI_STATUS, 0);
+            start_raw_si_pif_to_dram(&mut rdram, 0);
+            deadline = crate::next_device_deadline().expect("next SI read deadline");
+        }
+        assert_eq!(
+            crate::advance_virtual_time(deadline).controller_input_wait(),
+            Some(ControllerInputWait {
+                ordinal: ordinal(poll)
+            }),
+            "read {poll} is a poll of its own"
+        );
+        let bundle = InputBundle::try_new(
+            SESSION,
+            ordinal(poll),
+            [(ControllerPort::PORT_1, scripted_input(poll, ControllerPort::PORT_1))],
+        )
+        .unwrap();
+        ingress.try_submit(bundle).unwrap();
+        assert_eq!(
+            crate::advance_virtual_time(deadline).controller_input_wait(),
+            None
+        );
+        let committed = last_committed_controller_poll().expect("the read committed a poll");
+        assert_eq!(committed.ordinal, ordinal(poll));
+        assert_eq!(committed.at.get(), deadline);
+        assert_eq!(
+            read_logical_bytes(rdram.as_mut_ptr(), 3, 4),
+            scripted_input(poll, ControllerPort::PORT_1).read_data_response(),
+            "read {poll} copied its own input to RDRAM"
+        );
+    }
+    assert_ne!(
+        scripted_input(0, ControllerPort::PORT_1).read_data_response(),
+        scripted_input(1, ControllerPort::PORT_1).read_data_response()
+    );
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(2)));
 }
 
 #[test]
@@ -883,6 +949,7 @@ const SP_MEM_ADDR: u64 = 0xFFFF_FFFF_A404_0000;
 const SP_DRAM_ADDR: u64 = 0xFFFF_FFFF_A404_0004;
 const SP_WR_LEN: u64 = 0xFFFF_FFFF_A404_000C;
 const SP_DMA_BUSY: u64 = 0xFFFF_FFFF_A404_0018;
+const SI_STATUS: u64 = 0xFFFF_FFFF_A480_0018;
 const SP_DMEM: u64 = 0xFFFF_FFFF_A400_0000;
 
 fn mmio_read(vaddr: u64) -> u32 {
@@ -928,6 +995,29 @@ fn start_raw_si_dram_to_pif(rdram: &mut [u8], dram_offset: u32) {
     ctx.r5 = 0x8000_0000 | u64::from(dram_offset);
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, 0);
+}
+
+fn start_raw_si_pif_to_dram(rdram: &mut [u8], dram_offset: u32) {
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0;
+    ctx.r5 = 0x8000_0000 | u64::from(dram_offset);
+    unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, 0);
+}
+
+/// Write the frame at `dram_offset` to PIF RAM (which only parses it), then
+/// start the read DMA that executes it; returns the read's deadline.
+fn parse_then_start_raw_pif_read(rdram: &mut [u8], dram_offset: u32) -> u64 {
+    start_raw_si_dram_to_pif(rdram, dram_offset);
+    let write = crate::next_device_deadline().expect("SI write deadline");
+    assert_eq!(
+        crate::advance_virtual_time(write).controller_input_wait(),
+        None,
+        "a PIF write only parses its frame"
+    );
+    mmio_write(SI_STATUS, 0);
+    start_raw_si_pif_to_dram(rdram, dram_offset);
+    crate::next_device_deadline().expect("SI read deadline")
 }
 
 /// Queue an SP-to-RDRAM DMA of `len` DMEM bytes (from DMEM 0) to `dram`.
@@ -997,10 +1087,10 @@ fn session_bundle(ports: ControllerPortSet, poll: u64) -> InputBundle {
 }
 
 /// Exact interleaving closed: an SP-to-RDRAM DMA ordered *before* the raw SI
-/// event in the same cycle rewrites the 64-byte PIF packet from "read port 1"
-/// to "read ports 1 and 2". Admission must be decided on the rewritten bytes
-/// at the SI event's own turn. A preflight on the pre-cycle bytes would latch
-/// a one-port read set and trap at execution with a read-set mismatch.
+/// write in the same cycle rewrites the 64-byte PIF packet from "read port 1"
+/// to "read ports 1 and 2". The write must copy the rewritten bytes into PIF
+/// RAM, so the read that executes the frame is admitted on both ports. Copying
+/// the pre-cycle bytes would latch a one-port read set.
 #[test]
 fn netplay_same_cycle_sp_dma_rewriting_the_raw_si_packet_is_admitted_on_the_new_bytes() {
     reset();
@@ -1029,14 +1119,24 @@ fn netplay_same_cycle_sp_dma_rewriting_the_raw_si_packet_is_admitted_on_the_new_
     let wait = ControllerInputWait {
         ordinal: ordinal(0),
     };
-    let first = crate::advance_virtual_time(deadline);
-    assert_eq!(first.controller_input_wait(), Some(wait));
     assert_eq!(
-        read_logical_bytes(base, 0, 64),
-        raw_read_packet(2).to_vec(),
-        "the earlier same-cycle SP DMA committed before the SI packet was inspected"
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None,
+        "a PIF write only parses its frame"
     );
     assert_eq!(mmio_read(SP_DMA_BUSY), 0, "the earlier event is committed");
+    let mut parsed = raw_read_packet(2);
+    parsed[63] = 0;
+    assert_eq!(
+        with_host(|host| *host.device_fabric.pif_ram()),
+        parsed,
+        "the write copied the bytes the earlier same-cycle SP DMA left"
+    );
+    mmio_write(SI_STATUS, 0);
+    start_raw_si_pif_to_dram(&mut rdram, 0);
+    let deadline = crate::next_device_deadline().expect("SI read deadline");
+    let first = crate::advance_virtual_time(deadline);
+    assert_eq!(first.controller_input_wait(), Some(wait));
     assert_eq!(
         mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI,
         0,
@@ -1080,6 +1180,75 @@ fn netplay_same_cycle_sp_dma_rewriting_the_raw_si_packet_is_admitted_on_the_new_
     );
 }
 
+/// Exact interleaving closed: an SP-to-RDRAM DMA is ordered before the SI
+/// read in one cycle, so boundary pre-admission defers and the poll is gated
+/// at the SI event's own turn: the SP DMA commits, the read holds with SI
+/// busy and MI SI clear, and retries change nothing until the input arrives.
+#[test]
+fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
+    reset();
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+    let (ingress, source) =
+        bounded_input_loopback(SESSION, ports, NonZeroUsize::new(2).unwrap(), ordinal(0)).unwrap();
+    let _guard =
+        AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
+            .unwrap();
+    let mut rdram = vec![0u8; 0x100];
+    let base = rdram.as_mut_ptr();
+    unsafe { crate::register_process_rdram(base, rdram.len()) };
+    write_logical_bytes(&mut rdram, 0, &raw_read_packet(1));
+    start_raw_si_dram_to_pif(&mut rdram, 0);
+    let write = crate::next_device_deadline().expect("SI write deadline");
+    assert_eq!(crate::advance_virtual_time(write).controller_input_wait(), None);
+    mmio_write(SI_STATUS, 0);
+
+    start_sp_dmem_to_rdram(&[0xA5; 64], 0x80);
+    let deadline = crate::next_device_deadline().expect("SP DMA deadline");
+    let now = with_host(|host| host.device_fabric.now().get());
+    with_host(|host| host.device_fabric.set_si_latency(Cycles::new(deadline - now)));
+    start_raw_si_pif_to_dram(&mut rdram, 0);
+    assert_eq!(
+        shared_deadline_kinds(deadline),
+        vec![
+            fn64_runtime::ScheduledDeviceEventKind::SpDma,
+            fn64_runtime::ScheduledDeviceEventKind::Si
+        ]
+    );
+
+    let wait = ControllerInputWait {
+        ordinal: ordinal(0),
+    };
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        Some(wait)
+    );
+    assert_eq!(mmio_read(SP_DMA_BUSY), 0, "the earlier SP DMA committed");
+    assert_eq!(read_logical_bytes(base, 0x80, 4), vec![0xA5; 4]);
+    assert_eq!(mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI, 0);
+    assert!(with_host(|host| host.device_fabric.pending_si_request().is_some()));
+    let held = held_fingerprint(base, rdram.len());
+    for _ in 0..4 {
+        assert_eq!(
+            crate::advance_virtual_time(deadline).controller_input_wait(),
+            Some(wait)
+        );
+        assert_eq!(held_fingerprint(base, rdram.len()), held);
+    }
+
+    ingress.try_submit(session_bundle(ports, 0)).unwrap();
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
+    );
+    let committed = last_committed_controller_poll().expect("the poll committed");
+    assert_eq!(committed.at.get(), deadline);
+    assert_ne!(mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI, 0);
+    assert_eq!(
+        read_logical_bytes(base, 3, 4),
+        scripted_input(0, ControllerPort::PORT_1).read_data_response()
+    );
+}
+
 /// Cycles of a 64-byte SP DMA from device time 0 (`sp_dma_setup_cycles` 8 plus
 /// 64/8 transfer cycles); asserted against the scheduled events below.
 const SP_DMA_64_BYTE_CYCLES: u64 = 16;
@@ -1111,17 +1280,17 @@ fn netplay_shared_deadline_events_after_a_missing_si_poll_wait_with_mi_registers
         host.device_fabric
             .set_si_latency(Cycles::new(SP_DMA_64_BYTE_CYCLES))
     });
-    start_raw_si_dram_to_pif(&mut rdram, 0);
+    let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
     start_sp_dmem_to_rdram(&[0xAB; 64], 0x80);
+    assert_eq!(deadline, 2 * SP_DMA_64_BYTE_CYCLES);
     assert_eq!(
-        shared_deadline_kinds(SP_DMA_64_BYTE_CYCLES),
+        shared_deadline_kinds(deadline),
         vec![
             fn64_runtime::ScheduledDeviceEventKind::Si,
             fn64_runtime::ScheduledDeviceEventKind::SpDma
         ],
         "SI must be ordered first at the shared deadline"
     );
-    let deadline = SP_DMA_64_BYTE_CYCLES;
     assert_eq!(mmio_read(SP_DMA_BUSY), 1);
 
     let wait = ControllerInputWait {
@@ -1264,8 +1433,7 @@ fn netplay_pif_rx_format_end_admits_only_the_preceding_read() {
     let mut rdram = vec![0u8; 0x100];
     unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &block);
-    start_raw_si_dram_to_pif(&mut rdram, 0);
-    let deadline = crate::next_device_deadline().unwrap();
+    let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
 
     assert_eq!(
         crate::advance_virtual_time(deadline).controller_input_wait(),
@@ -1333,8 +1501,7 @@ fn netplay_malformed_controller_read_shape_traps_without_consulting_the_source()
     let base = rdram.as_mut_ptr();
     unsafe { crate::register_process_rdram(base, rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &block);
-    start_raw_si_dram_to_pif(&mut rdram, 0);
-    let deadline = crate::next_device_deadline().unwrap();
+    let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
 
     let message = panic_message(
         catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))
@@ -1383,8 +1550,7 @@ fn netplay_malformed_channel_before_valid_read_traps_without_consulting_the_sour
     let base = rdram.as_mut_ptr();
     unsafe { crate::register_process_rdram(base, rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &block);
-    start_raw_si_dram_to_pif(&mut rdram, 0);
-    let deadline = crate::next_device_deadline().unwrap();
+    let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
 
     let message = panic_message(
         catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))

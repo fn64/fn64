@@ -605,23 +605,21 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
 
 
     #[test]
-    fn si_write_execute_read_uses_one_timed_pif_ram_and_mi_latch() {
+    fn si_write_parses_and_every_read_executes_the_stored_joybus_frame() {
         let mut fabric = fabric();
         fabric.set_si_latency(Cycles::new(5));
         let mut rdram = Rdram::new(0x200);
-        rdram.dma_write_bytes(0x40, &[1, 3, 0xFF, 0]);
+        let mut frame = [0u8; 64];
+        frame[..4].copy_from_slice(&[1, 3, 0xFF, 0]);
+        frame[63] = 0x01;
+        rdram.dma_write_bytes(0x40, &frame);
 
         fabric.write_mmio(SI_DRAM_ADDR_REG, 0x40).unwrap();
         fabric.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
         assert_eq!(fabric.si_status() & 1, 1);
-        assert!(fabric
-            .advance_to_with_pif(at(4), &mut rdram, |_, _, _| unreachable!())
-            .unwrap()
-            .is_empty());
         let write_done = fabric
-            .advance_to_with_pif(at(5), &mut rdram, |_, pif, _| {
-                assert_eq!(&pif[..4], &[1, 3, 0xFF, 0]);
-                pif[3..6].copy_from_slice(&[0x05, 0, 0]);
+            .advance_to_with_pif(at(5), &mut rdram, |_, _, _| {
+                unreachable!("a DRAM-to-PIF write only parses the frame")
             })
             .unwrap();
         assert_eq!(
@@ -631,16 +629,24 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
                 dram_addr: RdramAddr::from_offset(0x40),
             })]
         );
+        assert_eq!(fabric.pif_ram()[63], 0, "parsing clears command bit 0x01");
         assert_eq!(fabric.si_status(), 1 << 12);
         fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
 
-        fabric.write_mmio(SI_DRAM_ADDR_REG, 0x80).unwrap();
-        fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
-        fabric
-            .advance_to_with_pif(at(10), &mut rdram, |_, _, _| unreachable!())
-            .unwrap();
-        assert_eq!(rdram.dma_read_bytes_flat(0x83, 3), vec![0x05, 0, 0]);
-        assert!(fabric.interrupt_pending(InterruptSource::Si));
+        // libultra polls with reads alone; each one runs the stored frame.
+        for (poll, (until, buttons)) in [(10, 0x05), (15, 0x07)].into_iter().enumerate() {
+            fabric.write_mmio(SI_DRAM_ADDR_REG, 0x80).unwrap();
+            fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
+            fabric
+                .advance_to_with_pif(at(until), &mut rdram, |_, pif, _| {
+                    assert_eq!(&pif[..3], &[1, 3, 0xFF], "poll {poll} sees the frame");
+                    pif[3..6].copy_from_slice(&[buttons, 0, 0]);
+                })
+                .unwrap();
+            assert_eq!(rdram.dma_read_bytes_flat(0x83, 3), vec![buttons, 0, 0]);
+            assert!(fabric.interrupt_pending(InterruptSource::Si));
+            fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+        }
     }
 
     #[test]

@@ -1198,6 +1198,13 @@ fn missing_authoritative_poll_retries_do_not_step_the_hle_renderer() {
     rdram[HEADER_OFF..HEADER_OFF + 4].copy_from_slice(&fn64_runtime::M_GFXTASK.to_ne_bytes());
     rdram[HEADER_OFF + 0x30..HEADER_OFF + 0x34].copy_from_slice(&(DL_ADDR as u32).to_ne_bytes());
 
+    // The frame is parsed before the render task exists so the write's time
+    // advance cannot step it; the read DMA below is the transfer the poll gates.
+    crate::test_support::configure_raw_joybus_frame(
+        &mut rdram,
+        PIF_PACKET,
+        &crate::test_support::port1_read_buttons_frame(),
+    );
     let mut ctx = ctx_zeroed();
     ctx.r4 = 0x8000_0000 + HEADER_OFF as u64;
     admit_synthetic_hle_task(&mut rdram, HEADER_OFF, &mut ctx);
@@ -1226,15 +1233,8 @@ fn missing_authoritative_poll_retries_do_not_step_the_hle_renderer() {
         ControllerPollOrdinal::ZERO,
     )
     .unwrap();
-    {
-        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
-        for (index, byte) in [1u8, 4, 0x01, 0, 0, 0, 0, 0xFE].into_iter().enumerate() {
-            view.write_u8(RdramAddr::from_offset(PIF_PACKET + index as u32), byte);
-        }
-        view.write_u8(RdramAddr::from_offset(PIF_PACKET + 63), 1);
-    }
     let mut dma = ctx_zeroed();
-    dma.r4 = 1;
+    dma.r4 = 0;
     dma.r5 = 0x8000_0000 | u64::from(PIF_PACKET);
     unsafe { crate::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut dma) };
     assert_eq!(dma.r2, 0);

@@ -823,10 +823,9 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
         cursor = next;
         port += 1;
     }
-    // Real PIF hardware clears its control/format byte (0x1FC007FF) once the
-    // command block has been processed; hand-rolled joybus code (AKI titles)
-    // can poll that byte to confirm completion, and leaving the guest's 0x01
-    // in place reads as "PIF still busy" forever.
+    // The fabric already cleared bit 0x01 when the frame was written; clear
+    // the whole byte here too, since hand-rolled joybus code (AKI titles)
+    // polls it for completion and a stale bit reads as "PIF still busy".
     pif_ram[PIF_CONTROLLER_CONTROL] = 0;
     fn64_runtime::timing_census::note_pif_walk(
         fn64_runtime::EmulatedInstant::new(now.get()),
@@ -1292,34 +1291,6 @@ pub(crate) fn controller_gate_hold_pending() -> bool {
     with_authoritative_polls(|state| state.gate_hold.is_some()).unwrap_or(false)
 }
 
-fn rdram_pif_image(dram_addr: RdramAddr) -> [u8; 64] {
-    let (rdram, rdram_len) = with_host(|host| {
-        match host.pending_si_completion {
-        Some(PendingSiCompletion {
-            owner: PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len },
-            ..
-        }) => (rdram, rdram_len),
-        other => panic!(
-            "authoritative controller poll preflight cannot read a raw DRAM-to-PIF image without process RDRAM ownership: {:?}",
-            other.map(|pending| pending.request)
-        ),
-    }
-    });
-    assert!(
-        dram_addr.offset() as usize + 64 <= rdram_len,
-        "raw DRAM-to-PIF image {:#010x} exceeds registered RDRAM length {rdram_len:#x}",
-        dram_addr.offset()
-    );
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    std::array::from_fn(|index| {
-        let address = dram_addr
-            .checked_add(index as u32)
-            .expect("raw DRAM-to-PIF image address overflow");
-        // SAFETY: bounds were checked against the registered allocation above.
-        unsafe { storage.read_u8(address) }
-    })
-}
-
 /// Admit the poll of one SI command `image`: `Ok` when it reads no standard
 /// controller or its bundle is latched, `Err` when its input is missing.
 fn admit_pif_image(image: &[u8; 64]) -> Result<(), fn64_runtime::ControllerInputWait> {
@@ -1347,12 +1318,11 @@ fn admit_pif_image(image: &[u8; 64]) -> Result<(), fn64_runtime::ControllerInput
 /// `boundary` (renderer settlement, clocks, devices) is touched.
 ///
 /// It only decides when the pending SI event is the very first event of the
-/// boundary: then nothing can be ordered before it, so its image is already
-/// final and a `Missing` result leaves the whole simulation -- clocks, RDRAM,
-/// SI and renderer -- exactly as it was, however often the host retries. When
-/// an earlier same-cycle event exists the image is not final yet; that event
-/// must commit first and [`gate_pif_execution`] decides at the SI event's own
-/// turn instead.
+/// boundary: then nothing can be ordered before it, and a `Missing` result
+/// leaves the whole simulation -- clocks, RDRAM, SI and renderer -- exactly as
+/// it was, however often the host retries. When an earlier same-cycle event
+/// exists that event must commit first and [`gate_pif_execution`] decides at
+/// the SI event's own turn instead.
 pub(crate) fn admit_due_controller_poll(
     boundary: u64,
 ) -> Result<(), fn64_runtime::ControllerInputWait> {
@@ -1365,11 +1335,7 @@ pub(crate) fn admit_due_controller_poll(
     if pending.deadline.get() != boundary || !pending.first_in_event_order {
         return Ok(());
     }
-    let image = match pending.source {
-        fn64_runtime::PifExecutionSource::StagedImage(image) => image,
-        fn64_runtime::PifExecutionSource::RdramImage { dram_addr } => rdram_pif_image(dram_addr),
-    };
-    admit_pif_image(&image)
+    admit_pif_image(&pending.image)
 }
 
 /// Re-ask the source for the poll a previous advance stopped at. `Some` means
@@ -1379,22 +1345,20 @@ pub(crate) fn admit_due_controller_poll(
 pub(crate) fn recheck_held_controller_wait() -> Option<fn64_runtime::ControllerInputWait> {
     controller_input_wait()?;
     let pending = with_host(|host| host.device_fabric.pending_pif_execution())?;
-    let image = match pending.source {
-        fn64_runtime::PifExecutionSource::StagedImage(image) => image,
-        fn64_runtime::PifExecutionSource::RdramImage { dram_addr } => rdram_pif_image(dram_addr),
-    };
-    admit_pif_image(&image).err()
+    admit_pif_image(&pending.image).err()
 }
 
 /// SI-turn gate: called by the device fabric with the exact image an SI event
 /// is about to execute, after every earlier event of the same cycle has
 /// committed. Returns `false` to leave the SI event unexecuted.
 ///
-/// Exact interleaving closed here: an earlier same-cycle event (an SP-to-RDRAM
-/// DMA, a renderer copyback) rewrites the 64-byte PIF packet before the SI
-/// event reads it, so the read set is decided on the bytes the PIF will really
-/// execute, never on a stale pre-cycle copy. A previously latched bundle whose
-/// read set no longer matches is invalidated by the poll gate and traps.
+/// Exact interleaving closed here: earlier same-cycle events (an SP-to-RDRAM
+/// DMA, a renderer copyback, a DPC retirement) commit before the SI event, and
+/// the input wait holds exactly at the SI event's turn, never before them. The
+/// image itself is PIF RAM, which no event can change while the SI is busy
+/// (CPU PIF stores fault with `SiBusy`), so the read set decided here is the
+/// one the PIF executes. A previously latched bundle whose read set no longer
+/// matches is invalidated by the poll gate and traps.
 pub(crate) fn gate_pif_execution(image: &[u8; 64]) -> bool {
     if !AUTHORITATIVE_POLLS.with_borrow(Option::is_some) {
         return true;
@@ -1560,6 +1524,12 @@ impl ControllerPollKind {
 struct CompletedControllerChannel {
     error: u8,
     response: [u8; 4],
+}
+
+/// The status-query frame libultra writes for `osPfsIsPlug`: the same
+/// per-channel status request as `osContStartQuery`.
+pub(crate) fn controller_query_pif_command(channels: usize) -> [u8; 64] {
+    controller_pif_command(ControllerPollKind::Query, channels)
 }
 
 fn controller_pif_command(kind: ControllerPollKind, channels: usize) -> [u8; 64] {

@@ -106,6 +106,43 @@ pub(crate) fn install_test_present_rdram() {
     });
 }
 
+/// Configure PIF RAM the way guest code does: copy `frame` to RDRAM at
+/// `dram_offset`, write it with a raw SI DMA (the PIF parses it when command
+/// bit 0x01 is set), run time to the write's completion and acknowledge SI.
+/// Later read DMAs then execute the frame.
+pub(crate) fn configure_raw_joybus_frame(rdram: &mut [u8], dram_offset: u32, frame: &[u8; 64]) {
+    assert_ne!(frame[63] & 0x01, 0, "a frame for later reads needs command bit 0x01");
+    fn64_runtime::RdramViewMut::from_storage(rdram)
+        .write_logical_bytes(RdramAddr::from_offset(dram_offset), frame);
+    let mut dma = ctx_zeroed();
+    dma.r4 = 1;
+    dma.r5 = 0x8000_0000 | u64::from(dram_offset);
+    unsafe { crate::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut dma) };
+    assert_eq!(dma.r2, 0, "the SI must be idle to configure a frame");
+    let write = with_host(|host| host.device_fabric.next_deadline())
+        .expect("the SI write is scheduled")
+        .get();
+    assert_eq!(
+        crate::advance_virtual_time(write).controller_input_wait(),
+        None,
+        "a PIF write only parses its frame"
+    );
+    assert!(crate::pi::write_raw_mmio_word(0xFFFF_FFFF_A480_0018, 0));
+    assert_eq!(
+        with_host(|host| host.device_fabric.pif_ram()[63]),
+        frame[63] & !0x01,
+        "the PIF parsed the frame"
+    );
+}
+
+/// A one-port read-buttons frame for port 1 with command bit 0x01 set.
+pub(crate) fn port1_read_buttons_frame() -> [u8; 64] {
+    let mut frame = [0u8; 64];
+    frame[..8].copy_from_slice(&[1, 4, 0x01, 0, 0, 0, 0, 0xFE]);
+    frame[63] = 0x01;
+    frame
+}
+
 /// An rdram buffer for a test that hands guest KSEG0 vram addresses to a
 /// shim. `len_from_vram` is the HIGHEST KSEG0 address the test hands to any
 /// shim; the buffer is sized to cover that address's rdram offset, so a

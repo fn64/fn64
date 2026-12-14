@@ -1075,6 +1075,14 @@ pub(crate) fn start_live_si_dma(
     request: fn64_runtime::SiDmaRequest,
     owner: PendingSiCompletionOwner,
 ) -> Result<(), DeviceFault> {
+    assert!(
+        matches!(
+            request.kind,
+            fn64_runtime::SiDmaKind::PifToDram | fn64_runtime::SiDmaKind::DramToPif
+        ),
+        "Controller Manager SI request {:?} must stage its frame through start_live_controller_si_dma",
+        request.kind
+    );
     with_host(|host| {
         host.device_fabric.start_si_dma(request)?;
         assert!(

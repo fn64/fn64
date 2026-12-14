@@ -101,22 +101,38 @@ fn sample(opening: u64, port: ControllerPort) -> ContInput {
     }
 }
 
-fn start_joybus_poll(rdram: &mut Rdram) -> u64 {
-    const PACKET: u32 = 0x100;
-    let mut pif = [0u8; 64];
-    pif[..3].copy_from_slice(&[1, 4, 1]);
-    pif[7..10].copy_from_slice(&[1, 4, 1]);
-    pif[14] = 0xfe;
-    pif[63] = 1;
-    rdram.dma_write_bytes(PACKET as usize, &pif);
+const JOYBUS_PACKET: u32 = 0x100;
+
+fn start_raw_si_dma(rdram: &mut Rdram, to_pif: bool) -> u64 {
     let mut ctx = fn64_abi::RecompContext::zeroed();
-    ctx.r4 = 1;
-    ctx.r5 = u64::from(RdramAddr::from_offset(PACKET).to_kseg0());
+    ctx.r4 = u64::from(to_pif);
+    ctx.r5 = u64::from(RdramAddr::from_offset(JOYBUS_PACKET).to_kseg0());
     // SAFETY: ctx and the registered RDRAM allocation remain live through
     // the DMA and every subsequent poll.
     unsafe { fn64_abi::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, 0);
     fn64_abi::next_device_deadline().expect("raw SI DMA scheduled a completion")
+}
+
+/// Write the two-port read-buttons frame once, as libultra does; the PIF only
+/// parses it here and runs it at every later read DMA.
+fn write_joybus_frame(rdram: &mut Rdram) {
+    let mut pif = [0u8; 64];
+    pif[..3].copy_from_slice(&[1, 4, 1]);
+    pif[7..10].copy_from_slice(&[1, 4, 1]);
+    pif[14] = 0xfe;
+    pif[63] = 1;
+    rdram.dma_write_bytes(JOYBUS_PACKET as usize, &pif);
+    let deadline = start_raw_si_dma(rdram, true);
+    let advance = fn64_abi::advance_virtual_time(deadline);
+    assert!(
+        advance.controller_input_wait().is_none(),
+        "a PIF write only parses its frame"
+    );
+}
+
+fn start_joybus_poll(rdram: &mut Rdram) -> u64 {
+    start_raw_si_dma(rdram, false)
 }
 
 fn apply_joybus_response(rdram: &mut Rdram, poll: u64, delay: u64, inject_divergence: bool) {
@@ -156,6 +172,7 @@ fn run_fixture(
         samples += 1;
         sample(opening, port)
     };
+    write_joybus_frame(rdram);
     loop {
         assert!(
             Instant::now() < deadline,

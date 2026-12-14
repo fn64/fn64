@@ -828,7 +828,7 @@ fn typed_raw_si_registers_run_separate_timed_pif_write_and_read_dmas() {
     let mut bytes = vec![0u8; 0x200];
     {
         let mut view = fn64_runtime::RdramViewMut::from_storage(&mut bytes);
-        for (offset, byte) in [(0, 1), (1, 3), (2, 0xFF), (3, 0), (6, 0xFE)] {
+        for (offset, byte) in [(0, 1), (1, 3), (2, 0xFF), (3, 0), (6, 0xFE), (63, 0x01)] {
             view.write_u8(fn64_runtime::RdramAddr::from_offset(offset), byte);
         }
     }

@@ -921,7 +921,7 @@ pub enum DeviceFault {
     ZeroViInterval,
     #[error("SI operation started while the SI channel is busy")]
     SiBusy,
-    #[error("unsupported direct PIF control byte {control:#04x}")]
+    #[error("unsupported PIF control byte {control:#04x}")]
     UnsupportedPifControl {
         control: u8,
     },
@@ -1083,23 +1083,21 @@ pub(crate) struct PendingDpc {
     dma_completed_early: bool,
 }
 
-/// Where the pending SI transaction's PIF command image comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PifExecutionSource {
-    /// Controller Manager commands already staged in the fabric's PIF RAM.
-    StagedImage([u8; 64]),
-    /// A raw DRAM-to-PIF transfer reads its image from RDRAM at the deadline.
-    RdramImage { dram_addr: RdramAddr },
-}
+/// Command bit 0x01 of PIF RAM byte 63: parse the written Joybus frame.
+pub(crate) const PIF_COMMAND_CONFIGURE_JOYBUS: u8 = 0x01;
+/// Command bit 0x02 of PIF RAM byte 63: answer the CIC-NUS-6105 challenge.
+pub(crate) const PIF_COMMAND_CIC_CHALLENGE: u8 = 0x02;
 
 /// A pending SI transaction that will run PIF commands at `deadline`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingPifExecution {
     pub deadline: crate::EmulatedInstant,
-    pub source: PifExecutionSource,
-    /// No other event is ordered before this one, so `source` is already the
-    /// image the PIF will execute; otherwise an earlier same-cycle event may
-    /// still rewrite it.
+    /// The PIF RAM the read will execute: a raw PIF-to-DRAM read or a staged
+    /// Controller Manager command.
+    pub image: [u8; 64],
+    /// No other event is ordered before this one, so admitting it now commits
+    /// nothing out of order. PIF RAM cannot change while SI is busy, so
+    /// `image` is final either way.
     pub first_in_event_order: bool,
 }
 
@@ -1343,6 +1341,7 @@ pub struct DeviceEvidenceSnapshot {
     pub pif_control_latency: Cycles,
     pub mi_interrupt_occurrences: [Option<InterruptOccurrence>; 6],
     pub pif_ram: [u8; 64],
+    pub joybus_frame_configured: bool,
     pub rsp_dmem: [u8; RSP_MEMORY_BANK_SIZE],
     pub rsp_imem: [u8; RSP_MEMORY_BANK_SIZE],
     pub sp_rd_len: u32,

@@ -238,12 +238,15 @@ pub unsafe extern "C" fn osPfsIsPlug_recomp(rdram: *mut u8, ctx: *mut RecompCont
             bitpattern,
         };
 
-        match crate::pi::start_live_si_dma(
+        // A read runs whatever frame PIF RAM last parsed, so the query must
+        // stage its own frame rather than execute a stale raw one.
+        match crate::pi::start_live_controller_si_dma(
             fn64_runtime::SiDmaRequest {
                 kind: fn64_runtime::SiDmaKind::ControllerQuery,
                 dram_addr: RdramAddr::from_offset(0),
             },
             PendingSiCompletionOwner::PfsIsPlug(transaction),
+            crate::si::controller_query_pif_command(channels),
         ) {
             Ok(()) => {}
             // The older public function page specifies 1 for an unsuccessful
@@ -547,6 +550,14 @@ mod tests {
         set_ch.r4 = 2;
         unsafe { crate::si::osContSetCh_recomp(rdram.as_mut_ptr(), &mut set_ch) };
 
+        // Earlier raw traffic left PIF RAM holding a frame the query must not
+        // run: its first header overruns the Joybus block.
+        with_host(|host| {
+            host.device_fabric
+                .pif_ram_cpu_write_w(0, 0xBFE0_3BE4)
+                .unwrap()
+        });
+
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
         unsafe { storage.write_u8(RdramAddr::from_gpr(RESULT_VRAM), 0xA5) };
         let result = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -584,6 +595,18 @@ mod tests {
                 & fn64_runtime::InterruptSource::Si.bit(),
             0
         );
+        let pif = with_host(|host| *host.device_fabric.pif_ram());
+        let query = crate::si::controller_query_pif_command(2);
+        assert_eq!(
+            [pif[0], pif[1], pif[2], pif[6], pif[7], pif[8], pif[12]],
+            [1, 3, query[2], 1, 3, query[8], 0xFE],
+            "the query ran its own two-channel status frame"
+        );
+        assert_eq!(pif[63], 0, "the PIF executed the staged frame");
+        with_executor(|exec| {
+            assert_eq!(pif[3..6], exec.pif().query_response(0));
+            assert_eq!(pif[9..12], exec.pif().query_response(1));
+        });
         crate::si::set_controller_port_state(1, fn64_runtime::PortState::StandardControllerNoPak);
 
         assert!(crate::run_one_step());
@@ -620,12 +643,13 @@ mod tests {
             exec.create_mesg_queue(mq_addr, 1);
             exec.set_event_mesg(5, mq_addr, 0xCAFE);
         });
-        crate::pi::start_live_si_dma(
+        crate::pi::start_live_controller_si_dma(
             fn64_runtime::SiDmaRequest {
-                kind: fn64_runtime::SiDmaKind::ControllerRead,
+                kind: fn64_runtime::SiDmaKind::ControllerQuery,
                 dram_addr: RdramAddr::from_offset(0),
             },
             PendingSiCompletionOwner::OsEvent,
+            crate::si::controller_query_pif_command(1),
         )
         .unwrap();
 
@@ -719,12 +743,13 @@ mod tests {
             bitpattern: 0b1010,
         };
         with_executor(|exec| exec.create_mesg_queue(transaction.queue, 1));
-        crate::pi::start_live_si_dma(
+        crate::pi::start_live_controller_si_dma(
             fn64_runtime::SiDmaRequest {
                 kind: fn64_runtime::SiDmaKind::ControllerQuery,
                 dram_addr: RdramAddr::from_offset(0),
             },
             PendingSiCompletionOwner::PfsIsPlug(transaction),
+            crate::si::controller_query_pif_command(4),
         )
         .unwrap();
 

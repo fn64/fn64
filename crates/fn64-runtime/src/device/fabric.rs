@@ -74,6 +74,12 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     pub(crate) si_latency: Cycles,
     pub(crate) pif_control_latency: Cycles,
     pub(crate) pif_ram: [u8; 64],
+    /// A 64-byte write carrying command bit 0x01 made the PIF parse PIF RAM
+    /// as a Joybus frame, so every later read DMA runs it. A later write
+    /// without the bit keeps that parse (ares keeps its channel offsets); fn64
+    /// re-walks current PIF RAM instead of replaying offsets, so a CIC
+    /// challenge write (0x02), whose response is not a Joybus frame, drops it.
+    pub(crate) joybus_frame_configured: bool,
     pub(crate) rsp_memory: RspMemory,
     pub(crate) sp_mem_addr: RspMemAddr,
     pub(crate) sp_dram_addr: RdramAddr,
@@ -145,6 +151,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             // claim; it remains independent from the SI DMA policy.
             pif_control_latency: Cycles::new(4_616),
             pif_ram: [0; 64],
+            joybus_frame_configured: false,
             rsp_memory: RspMemory::new(),
             sp_mem_addr: RspMemAddr::default(),
             sp_dram_addr: RdramAddr::from_offset(0),
@@ -212,9 +219,26 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
     }
 
+    /// Whether an SI DMA of `kind` runs PIF commands when it completes. A
+    /// write only stores and parses the frame; a read runs a pending CIC
+    /// challenge or the parsed Joybus frame; a Controller Manager transfer
+    /// always runs its own staged frame. Every place that asks "does this SI
+    /// event execute the PIF?" (commit, input gate, pending-poll query,
+    /// same-cycle DPC ordering) answers through this one predicate.
+    pub(crate) fn si_dma_runs_pif(&self, kind: SiDmaKind) -> bool {
+        match kind {
+            SiDmaKind::DramToPif => false,
+            SiDmaKind::PifToDram => {
+                self.pif_ram[63] & PIF_COMMAND_CIC_CHALLENGE != 0 || self.joybus_frame_configured
+            }
+            SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead => true,
+        }
+    }
+
     /// The PIF command image the pending SI transaction will execute at its
     /// deadline, without mutating the fabric. `None` when no pending
-    /// transaction runs PIF commands (idle, `PifToDram`, or boot PIF control).
+    /// transaction runs PIF commands (idle, a write, a read with nothing
+    /// parsed, or boot PIF control).
     ///
     /// This lets the owner of an authoritative input source decide whether the
     /// deadline is a controller-read poll *before* committing it; once the
@@ -223,15 +247,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let Some(PendingSi::Dma { token, request }) = self.pending_si else {
             return None;
         };
-        let source = match request.kind {
-            SiDmaKind::DramToPif => PifExecutionSource::RdramImage {
-                dram_addr: request.dram_addr,
-            },
-            SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead => {
-                PifExecutionSource::StagedImage(self.pif_ram)
-            }
-            SiDmaKind::PifToDram => return None,
-        };
+        if !self.si_dma_runs_pif(request.kind) {
+            return None;
+        }
         let (deadline, event_key) = self
             .events
             .iter()
@@ -248,7 +266,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .is_some_and(|(first, _)| *first == event_key);
         Some(PendingPifExecution {
             deadline,
-            source,
+            image: self.pif_ram,
             first_in_event_order,
         })
     }
@@ -263,7 +281,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let Some(PendingSi::Dma { token, request }) = self.pending_si else {
             return false;
         };
-        if matches!(request.kind, SiDmaKind::PifToDram) {
+        if !self.si_dma_runs_pif(request.kind) {
             return false;
         }
         let Some(si_key) = self.events.iter().find_map(|(key, event)| match event {
@@ -401,6 +419,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             pif_control_latency: self.pif_control_latency,
             mi_interrupt_occurrences: self.mi_interrupt_occurrences,
             pif_ram: self.pif_ram,
+            joybus_frame_configured: self.joybus_frame_configured,
             rsp_dmem: *self.rsp_memory.bank(RspMemoryBank::Dmem),
             rsp_imem: *self.rsp_memory.bank(RspMemoryBank::Imem),
             sp_rd_len: self.sp_rd_len,
@@ -668,6 +687,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             "controller PIF command staged without an accepted Controller Manager SI request"
         );
         self.pif_ram = command;
+        self.joybus_frame_configured = true;
     }
 
     /// Exact physical PIF RAM image. Controller Manager getters decode only

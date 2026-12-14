@@ -87,6 +87,13 @@
       "trigger": "get_function: no loaded section resolves vram"
     },
     {
+      "operation": "runtime.device.dma-pif-control",
+      "subsystem": "runtime",
+      "disposition": "returned_error",
+      "path": "crates/fn64-runtime/src/device/fabric_ops.rs",
+      "trigger": "SI DMA write PIF control byte {command:#04x} is not admitted"
+    },
+    {
       "operation": "runtime.device.direct-pif-control",
       "subsystem": "runtime",
       "disposition": "returned_error",
