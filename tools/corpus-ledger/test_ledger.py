@@ -227,7 +227,7 @@ class RecordTests(unittest.TestCase):
         self.assertIn(f"REGRESSION {ROMS[2][:12]}", out)
         regs = [json.loads(line) for line in (self.ldir / "regressions.jsonl").read_text().splitlines()]
         self.assertEqual([r["rom"] for r in regs], [ROMS[2]])
-        self.assertEqual(set(regs[0]["dropped"]), {"rc0", "B", "C", "NU"})
+        self.assertEqual(regs[0]["regression"], "stage NU -> none")
 
         rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.root / "b.jsonl"))
         self.assertEqual(rc, 2)
@@ -321,7 +321,7 @@ class RecordTests(unittest.TestCase):
             self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("l.jsonl", live)))[0], 0)
             rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep(f"p{i}.jsonl", [{"sha256": ROMS[0], "outcome": outcome}])))
             self.assertEqual(rc, 0, out)
-            self.assertIn("dropped B, C, NU", out)
+            self.assertIn("stage NU -> none", out)
 
     def test_uniform_row_without_exit_code_is_not_a_clean_stall(self):
         self.assertIsNone(normalize.runtime_result(ROMS[0], {"vi_irqs": 3, "blank": True}, "sweep-60f").signature)
@@ -897,6 +897,43 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         started = store.runs(store.connect(self.ldir))[0]["started_at"]
         self.assertEqual(started, ledger.iso_of_ns(1_800_000_000_500_000_000))
+
+    def test_a_regression_is_a_lower_stage_or_fewer_fields_at_the_same_stage(self):
+        def row(rom, **kw):
+            return {"sha256": rom, **kw}
+        clean_no_gfx = dict(rc=0, vi_irqs=1800, vi_fields=1800, gfx_tasks=0, blank=True)
+        before = [row(ROMS[0], **clean_no_gfx), row(ROMS[1], **clean_no_gfx), row(ROMS[2], **clean_no_gfx),
+                  row(ROMS[3], rc=0, vi_irqs=60, vi_fields=1800, gfx_tasks=4, blank=False),
+                  row(ROMS[4], **clean_no_gfx)]
+        refusal = dict(rc=-6, panic_loc="fn64-render/src/r.rs:1:1", panic_msg="known renderer refusal")
+        after = [row(ROMS[0], vi_irqs=400, vi_fields=400, gfx_tasks=3, blank=True, **refusal),
+                 row(ROMS[1], vi_irqs=400, vi_fields=400, gfx_tasks=0, blank=True, **refusal),
+                 row(ROMS[2], rc=0, vi_irqs=400, vi_fields=400, gfx_tasks=0, blank=True, timed_out=True),
+                 row(ROMS[3], rc=0, vi_irqs=60, vi_fields=1800, gfx_tasks=4, blank=True),
+                 row(ROMS[4], rc=0, vi_irqs=400, vi_fields=400, gfx_tasks=0, blank=True)]
+        self.assertEqual(self.cli("record", "--kind", "census-1800f", "--sha", self.sha_a, str(self.sweep("c1.jsonl", before)))[0], 0)
+        rc, out = self.cli("record", "--kind", "census-1800f", "--sha", self.sha_b, str(self.sweep("c2.jsonl", after)))
+        self.assertEqual(rc, 0, out)
+        regs = {json.loads(line)["rom"]: json.loads(line) for line in (self.ldir / "regressions.jsonl").read_text().splitlines()}
+        self.assertNotIn(ROMS[0], regs)
+        self.assertEqual(regs[ROMS[1]]["regression"], "fields 1800 -> 400 at stage B")
+        self.assertNotIn(ROMS[2], regs)
+        self.assertEqual(regs[ROMS[3]]["regression"], "stage NU -> C")
+        self.assertNotIn(ROMS[4], regs)
+        rc, out = self.cli("diff", self.sha_a[:8], self.sha_b[:8], "--kind", "census-1800f")
+        self.assertIn("stage regressions (highest stage reached fell, or fewer fields at the same stage): 2", out)
+        self.assertNotIn("REGRESSION", out)
+
+        gate = self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, str(self.sweep("g1.jsonl", [row(ROMS[0], rc=0)])))
+        self.assertEqual(gate[0], 0)
+        rc, out = self.cli("record", "--kind", "aot-gate", "--sha", self.sha_b, str(self.sweep("g2.jsonl", [row(ROMS[0], rc=1, err_class="X")])))
+        self.assertIn("stage A -> none", out)
+        for i, tier in enumerate(({"d0": True, "d1": True}, {"d0": True})):
+            d = self.root / f"sd{i}"
+            d.mkdir()
+            (d / "verdicts.json").write_text(json.dumps({ROMS[0]: tier}))
+            rc, out = self.cli("record", "--kind", "stage-d", "--sha", (self.sha_a, self.sha_b)[i], str(d))
+        self.assertIn("stage D1 -> D0", out)
 
     def test_private_writes_are_0600_whatever_was_there_before(self):
         self.ldir.mkdir(mode=0o700)

@@ -28,9 +28,32 @@ diff but never in the latest-main matrix or the funnel. Kinds:
 | `stage-d` | Stage D verdicts (`docs/STAGE-D.md`) |
 | `diag` | anything else per ROM (spin telemetry, slow lists) |
 
-`record` prints any ROM that dropped a stage against the latest earlier run of
-the same kind that included it, appends those to `regressions.jsonl`, and
-regenerates `ledger.html`. Recording the same file again is refused.
+`record` compares each ROM with the latest earlier main-scope run of the same
+kind that included it, prints the regressions, appends them to
+`regressions.jsonl`, and regenerates `ledger.html`. Recording the same file
+again is refused.
+
+A regression is a drop in the highest stage a ROM reaches, not a pass turning
+into a panic:
+
+- Each ROM and run gets a stage reached. Runtime runs climb none < B (VI live)
+  < C (gfx tasks) < NU (non-uniform image), and the highest rung shown counts.
+  Gate runs go none < A, Stage D runs go none < D0 < D1 < D2, and discover
+  and boot capture go failed < ok.
+- A ROM regresses when its stage reached drops (`stage C -> B`), or when it
+  stays at the same stage but crashes at fewer VI fields than the earlier run
+  reached (`fields 1800 -> 400 at stage B`).
+- A ROM that ran 1800 fields without a gfx task and now reaches gfx tasks
+  before a known renderer refusal has moved up from B to C. It is progress,
+  not a regression.
+- A run that exits cleanly, or hits a wall or CPU cap, before the horizon is
+  not compared on fields. How far it got depends on the host's load.
+- Each entry also carries `first_gfx_field` before and after, where the probe
+  printed it.
+
+`ledger diff` lists stage regressions the same way. Its per-metric up/down
+counts, and the dashboard's diff, are metric moves only. A ROM can lose one
+metric while reaching a higher stage.
 
 - `record` reads the source once; the run's digest and its rows come from the
   same bytes, even if a lane rewrites the file meanwhile. The digest covers the
@@ -148,7 +171,7 @@ directory 0700, files 0600:
   issue numbers and owner overrides.
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
   come from the private ROM index's file names.
-- `regressions.jsonl`: one line per dropped stage, for CoS to route.
+- `regressions.jsonl`: one line per regression (see the rule above), for CoS to route.
 - `reconciliation.json`: the last `ledger reconcile` output.
 
 ## Queries

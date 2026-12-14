@@ -249,7 +249,7 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool) -> list
     titles = views.key_titles(state, index)
     regs = views.regressions_vs_previous(state, run_id)
     for r in regs:
-        line = (f"REGRESSION {r['rom'][:12]} {titles.get(r['rom'], '')!s:.40} dropped {', '.join(r['dropped'])} "
+        line = (f"REGRESSION {r['rom'][:12]} {titles.get(r['rom'], '')!s:.40} {r['regression']} "
                 f"(run #{r['prev_run_id']} @{(r['prev_fn64_sha'] or '?')[:8]} -> #{r['run_id']} @{(r['fn64_sha'] or '?')[:8]}); "
                 f"now: {r['signature'] or 'no signature'}")
         print(line)
@@ -370,7 +370,7 @@ def cmd_diff(args) -> None:
     print(f"{views.run_name(x)}  ->  {views.run_name(y)}   ({len(common)} ROMs in both; {len(rows_common)} index rows)")
     by_rows = views.diff_runs(state.raw, x["run_id"], y["run_id"])
     for m, d in views.diff_runs(state, x["run_id"], y["run_id"]).items():
-        flag = "  REGRESSION" if d["down"] else ""
+        flag = "  (down)" if d["down"] else ""
         r = by_rows.get(m)
         rows_note = f"   [rows: {r['a']} -> {r['b']} +{len(r['up'])}/-{len(r['down'])}]" if r and (r["a"], r["b"], len(r["up"]), len(r["down"])) != (d["a"], d["b"], len(d["up"]), len(d["down"])) else ""
         print(f"  {views.METRIC_LABEL[m]:30s} {d['a']:4d} -> {d['b']:4d}   +{len(d['up'])}/-{len(d['down'])}   (of {d['n']}){flag}{rows_note}")
@@ -379,6 +379,10 @@ def cmd_diff(args) -> None:
                 print(f"      - {rom[:12]} {titles.get(rom, '')}")
             for rom in d["up"]:
                 print(f"      + {rom[:12]} {titles.get(rom, '')}")
+    regs = views.stage_regressions(state, x["run_id"], y["run_id"])
+    print(f"  stage regressions (highest stage reached fell, or fewer fields at the same stage): {len(regs)}")
+    for r in regs:
+        print(f"      ! {r['rom'][:12]} {titles.get(r['rom'], '')} {r['regression']}")
 
 
 def cmd_sig(args) -> None:

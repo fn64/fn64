@@ -255,10 +255,60 @@ def diff_runs(state: State, a: int, b: int) -> dict[str, dict[str, list[str]]]:
     return out
 
 
+RUNTIME_LADDER = ("B", "C", "NU")
+
+
+def stage_reached(row, kind: str) -> tuple[str, int, int | None] | None:
+    """The highest stage a ROM reached in one run, its rank, and how far it got
+    (VI fields reached; runtime kinds only). None when the run kind has no
+    ladder or the row measured none of it. Runtime ladder: none < B (VI
+    live) < C (gfx tasks) < NU (non-uniform image), the highest rung shown
+    counting; aot-gate: none < A; stage-d: the tier; discover and boot
+    capture: failed < ok."""
+    if kind in RUNTIME_KINDS:
+        shown = [metric(row, m, kind) for m in RUNTIME_LADDER]
+        if all(v is None for v in shown):
+            return None
+        rank = max((i + 1 for i, v in enumerate(shown) if v), default=0)
+        return (RUNTIME_LADDER[rank - 1] if rank else "none", rank, row["vi_fields"])
+    if kind == "stage-d":
+        return None if row["d_tier"] is None else (row["d_tier"], D_RANK[row["d_tier"]], None)
+    value = metric(row, "A" if kind == "aot-gate" else "rc0", kind)
+    if value is None:
+        return None
+    return ("A" if kind == "aot-gate" else "ok", 1, None) if value else ("none" if kind == "aot-gate" else "failed", 0, None)
+
+
+def _first_gfx_field(row) -> int | None:
+    try:
+        value = json.loads(row["raw"] or "{}").get("first_gfx_field")
+    except ValueError:
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def regression(prev, row, kind: str) -> str | None:
+    """A regression is a drop in the highest stage reached, or, at the same
+    stage, a crash at fewer VI fields than the earlier run reached. A crash on
+    its own is not one: a ROM that now reaches gfx tasks and then panics has
+    progressed from a clean run that never submitted one. Fields count only
+    when the new run crashed: a run that exits cleanly or hits a wall or CPU
+    cap short of the horizon stopped because of host speed, not the ROM."""
+    a, b = stage_reached(prev, kind), stage_reached(row, kind)
+    if a is None or b is None:
+        return None
+    if b[1] < a[1]:
+        return f"stage {a[0]} -> {b[0]}"
+    if (b[1] == a[1] and a[2] is not None and b[2] is not None and b[2] < a[2]
+            and crashed(row) and not row["timed_out"]):
+        return f"fields {a[2]} -> {b[2]} at stage {b[0]}"
+    return None
+
+
 def regressions_vs_previous(state: State, run_id: int) -> list[dict]:
-    """ROMs in `run_id` that dropped a metric against their latest earlier
-    main-scope result of the same kind, in main-history order. Candidate runs
-    are compared with main but never become the baseline."""
+    """ROMs in `run_id` that regressed (see `regression`) against their latest
+    earlier main-scope result of the same kind, in main-history order.
+    Candidate runs are compared with main but never become the baseline."""
     run = state.run(run_id)
     kind = run["kind"]
     earlier = sorted((r for r in state.runs if r["kind"] == kind and r["scope"] == "main" and r["run_id"] != run_id
@@ -269,16 +319,22 @@ def regressions_vs_previous(state: State, run_id: int) -> list[dict]:
         if prev_run is None:
             continue
         prev = state.results[prev_run["run_id"]][rom]
-        dropped = [m for m in METRICS if metric(prev, m, kind) is True and metric(row, m, kind) is False]
-        if prev["d_tier"] and row["d_tier"] and D_RANK[row["d_tier"]] < D_RANK[prev["d_tier"]] and "D1" not in dropped:
-            dropped.append(f"D {prev['d_tier']}->{row['d_tier']}")
-        if dropped:
+        what = regression(prev, row, kind)
+        if what:
             out.append({
-                "rom": rom, "dropped": dropped, "run_id": run_id, "kind": run["kind"], "fn64_sha": run["fn64_sha"],
+                "rom": rom, "regression": what, "run_id": run_id, "kind": run["kind"], "fn64_sha": run["fn64_sha"],
                 "prev_run_id": prev_run["run_id"], "prev_fn64_sha": prev_run["fn64_sha"],
+                "first_gfx_field": [_first_gfx_field(prev), _first_gfx_field(row)],
                 "signature": row["signature"], "prev_signature": prev["signature"],
             })
     return out
+
+
+def stage_regressions(state: State, run_a: int, run_b: int) -> list[dict]:
+    """`regression` between two runs of one kind, over the ROMs both hold."""
+    kind = state.run(run_b)["kind"]
+    a, b = state.results[run_a], state.results[run_b]
+    return [{"rom": rom, "regression": what} for rom in sorted(set(a) & set(b)) if (what := regression(a[rom], b[rom], kind))]
 
 
 # --- funnel ----------------------------------------------------------------------

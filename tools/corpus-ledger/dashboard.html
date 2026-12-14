@@ -106,10 +106,10 @@ function drawDiff(){const a=+$('d-a').value,b=+$('d-b').value;const ra=new Map(D
   if(!n||na+nb+up+down===0)continue;sum.append(el('tr',{class:down?'reg':''},el('td',{text:label}),el('td',{class:'num',text:na}),el('td',{class:'num',text:nb}),
    el('td',{class:'num',text:'+'+up}),el('td',{class:'num',text:'−'+down}),el('td',{class:'num',text:n})))}
  {let n=0;const da=[],db=[];for(const k of common){const x=ra.get(k)[7],y=rb.get(k)[7];if(x&&y){n++;const R={none:0,D0:1,D1:2,D2:3};if(R[y]>R[x])moved.push([k,`Stage D ${x}→${y}`,1]);if(R[y]<R[x])moved.push([k,`Stage D ${x}→${y}`,0])}}}
- $('d-sum').replaceChildren(el('p',{class:'dim',text:`${common.length} ROMs in both runs. Regressions are highlighted.`}),sum,el('h3',{text:`${moved.length} moves`}));
+ $('d-sum').replaceChildren(el('p',{class:'dim',text:`${common.length} ROMs in both runs. Metric moves, not regressions: a ROM can lose one metric while reaching a higher stage. ledger diff and record name regressions (the highest stage reached fell, or fewer fields at the same stage).`}),sum,el('h3',{text:`${moved.length} moves`}));
  sortable($('d-t'),[['ROM',m=>romName(m[0])],['sha',m=>D.roms[m[0]].sha],['metric',m=>m[1]],['direction',m=>m[2]],['signature now',m=>sigText(rb.get(m[0])[8])]],
   moved.sort((x,y)=>x[2]-y[2]),m=>el('tr',{class:m[2]?'imp':'reg'},el('td',{text:romName(m[0])}),el('td',{},el('code',{text:D.roms[m[0]].sha.slice(0,12)})),
-  el('td',{text:m[1]}),el('td',{},m[2]?el('span',{class:'st y',text:'▲ up'}):el('span',{class:'st n',text:'▼ regression'})),
+  el('td',{text:m[1]}),el('td',{},m[2]?el('span',{class:'st y',text:'▲ up'}):el('span',{class:'st n',text:'▼ down'})),
   el('td',{class:'sig mono',text:sigText(rb.get(m[0])[8])})))}
 ['d-a','d-b'].forEach(id=>$(id).addEventListener('input',drawDiff));
 // (c) signatures
