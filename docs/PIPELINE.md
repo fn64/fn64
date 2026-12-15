@@ -51,6 +51,23 @@ of the real one on the runner's job PATH, so the desktop job takes a slot per
 cargo call without editing `ci.yml`. Install or repair it with
 `scripts/pipeline-install-runner-slot.sh --restart` (restart only when idle).
 
+## Build output lives on the External volume
+
+The Data volume is small and a gate writes about 0.7 GB a minute into `target/`. `pipeline-slot.sh`
+(so `cargo-slot.sh`, `local-gate.sh` and `land.sh`) points cargo at
+`$FN64_BUILD_ROOT/targets/<worktree name>/target` (default `/Volumes/External/fn64-builds`): still
+one target dir per worktree, only on another disk.
+
+- A caller that sets `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` keeps its own.
+- A real, non-empty `./target` is left alone until it is migrated, because redirecting it would throw
+  away a warm build. `scripts/pipeline-migrate-targets.sh [--dry-run]` moves each *idle* worktree's
+  `target/` to the External path and leaves a `target` symlink for tools that hard-code it. Idle means
+  no process has the worktree path in its command line and nothing in `target/` changed in the last
+  10 minutes; it skips the rest and reports them. It deletes no worktree, branch or source file.
+- Volume not mounted: cargo builds in `./target` and `pipeline-slot.sh` prints a warning.
+- sccache's cache (`SCCACHE_DIR`) lives under the same root, in `sccache/`.
+- Lane 8 owns the AOT shard root, also under the External volume; its contract is in its own doc.
+
 ## Durable evidence
 
 Any corpus sweep, census, gate or capture output that another lane or the corpus

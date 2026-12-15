@@ -11,6 +11,7 @@
 # Lock order (pm/scripts/lib/slot-lock.mjs): take ship-lock before a slot, never
 # wait for ship-lock while holding one.
 # FN64_BUILD_SLOT=off opts out (hosts without the Studio pm tooling).
+# Target dirs live under $FN64_BUILD_ROOT (pipeline-build-root.sh).
 set -euo pipefail
 
 holder="fn64-${FN64_LANE:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)}"
@@ -26,6 +27,9 @@ done
 [[ $# -gt 0 ]] || { echo "pipeline-slot: no command given" >&2; exit 2; }
 
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+# shellcheck source=pipeline-build-root.sh
+source "$(dirname "${BASH_SOURCE[0]}")/pipeline-build-root.sh"
+fn64_build_root_setup
 
 if [[ -n "${FN64_BUILD_SLOT_HELD:-}" || "${FN64_BUILD_SLOT:-}" == "off" ]]; then
   exec "$@"
