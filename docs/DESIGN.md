@@ -3833,7 +3833,10 @@ scheduler's own contract.
   with read-merge-write subword stores, since fn64 models no data cache, while
   cached RCP registers stay unbacked):
   unpopulated RDRAM (`0x0080_0000..0x03F0_0000`, reads return `0`, writes
-  discarded), Rambus RDRAM chip configuration registers (`0x03F0_0000..=0x03FF_FFFF`,
+  discarded; an RSP SP DMA whose 24-bit DRAM address runs past the backing
+  completes the same way, zero-filling reads and dropping writes, populated
+  bytes of a straddling line still transfer, and the transfer is counted by the
+  unmodeled census), Rambus RDRAM chip configuration registers (`0x03F0_0000..=0x03FF_FFFF`,
   4x 2 MiB post-IPL3 chips plus `0x03F8_0000` broadcast write window, per N64brew
   Memory Map / ISC ares), absent PI Domain 1 Address 3 (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
   IS-Viewer `0x1FF0_0000`, ISC ares AD16 repeated-halfword open-bus reads and

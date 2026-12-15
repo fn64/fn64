@@ -48,6 +48,17 @@ pub struct RspDmaJournalEntry {
     pub raw_length_descriptor: u32,
 }
 
+/// An SP DMA that touched RDRAM addresses past the supplied backing (the
+/// installed RDRAM). The transfer completed as hardware does: reads returned
+/// zero and writes were discarded. Callers drain these to count them, since
+/// `dma_journal` carries the populated part only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RspUnpopulatedDma {
+    pub direction: RspDmaDirection,
+    pub first_dram_address: u32,
+    pub bytes: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RspDmaDirection {
     Read,
@@ -832,6 +843,7 @@ pub struct RspMachine<'a> {
     /// this log lets callers commit only bytes the RSP could have changed.
     rdram_writes: Vec<(usize, usize)>,
     dma_journal: Vec<RspDmaJournalEntry>,
+    unpopulated_dma: Vec<RspUnpopulatedDma>,
     rdram_coherence_hook: Option<Box<dyn RspRdramCoherenceHook + 'a>>,
 }
 
@@ -868,6 +880,7 @@ impl<'a> RspMachine<'a> {
             rdram_before_image_bytes: 0,
             rdram_writes: Vec::new(),
             dma_journal: Vec::new(),
+            unpopulated_dma: Vec::new(),
             rdram_coherence_hook: None,
         }
     }
@@ -1599,7 +1612,7 @@ impl<'a> RspMachine<'a> {
         let (line_len, lines, skip) = decode_dma_length(len);
         let mut dram = self.ctx.dma_dram_address as usize & 0x00FF_FFF8;
         let mut mem = self.ctx.dma_mem_address as usize & (DMEM_SIZE - 8);
-        assert_dma_rdram_range(
+        let unpopulated = check_dma_rdram_range(
             "read",
             self.rdram.len(),
             &self.dma_rdram_ranges,
@@ -1611,8 +1624,12 @@ impl<'a> RspMachine<'a> {
                 skip,
             },
         );
+        self.note_unpopulated(RspDmaDirection::Read, unpopulated);
         if let Some(hook) = self.rdram_coherence_hook.as_deref_mut() {
-            let span = RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip);
+            let span = clip_span_to_backing(
+                RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip),
+                self.rdram.len(),
+            );
             if span.end() > span.start() {
                 hook.before_dma(RspDmaAccessKind::ReadFromRdram, span, self.rdram);
             }
@@ -1643,7 +1660,8 @@ impl<'a> RspMachine<'a> {
         }
         for _ in 0..lines {
             for i in 0..line_len {
-                self.dmem.as_bytes_mut()[(mem + i) & (DMEM_SIZE - 1)] = self.rdram[dram + i];
+                self.dmem.as_bytes_mut()[(mem + i) & (DMEM_SIZE - 1)] =
+                    self.rdram.get(dram + i).copied().unwrap_or(0);
             }
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
@@ -1685,7 +1703,7 @@ impl<'a> RspMachine<'a> {
         let (line_len, lines, skip) = decode_dma_length(self.dma_read_length);
         let mut dram = self.ctx.dma_dram_address as usize & 0x00FF_FFF8;
         let mut mem = self.ctx.dma_mem_address as usize & (DMEM_SIZE - 8);
-        assert_dma_rdram_range(
+        let unpopulated = check_dma_rdram_range(
             "read-imem completion",
             self.rdram.len(),
             &self.dma_rdram_ranges,
@@ -1697,8 +1715,12 @@ impl<'a> RspMachine<'a> {
                 skip,
             },
         );
+        self.note_unpopulated(RspDmaDirection::Read, unpopulated);
         if let Some(hook) = self.rdram_coherence_hook.as_deref_mut() {
-            let span = RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip);
+            let span = clip_span_to_backing(
+                RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip),
+                self.rdram.len(),
+            );
             if span.end() > span.start() {
                 hook.before_dma(RspDmaAccessKind::ReadFromRdram, span, self.rdram);
             }
@@ -1709,7 +1731,7 @@ impl<'a> RspMachine<'a> {
         }
         for _ in 0..lines {
             for i in 0..line_len {
-                backing[(mem + i) & (DMEM_SIZE - 1)] = self.rdram[dram + i];
+                backing[(mem + i) & (DMEM_SIZE - 1)] = self.rdram.get(dram + i).copied().unwrap_or(0);
             }
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
@@ -1727,7 +1749,7 @@ impl<'a> RspMachine<'a> {
         let (line_len, lines, skip) = decode_dma_length(len);
         let mut dram = self.ctx.dma_dram_address as usize & 0x00FF_FFF8;
         let mut mem = self.ctx.dma_mem_address as usize & (DMEM_SIZE - 8);
-        assert_dma_rdram_range(
+        let unpopulated = check_dma_rdram_range(
             "write",
             self.rdram.len(),
             &self.dma_rdram_ranges,
@@ -1739,8 +1761,12 @@ impl<'a> RspMachine<'a> {
                 skip,
             },
         );
+        self.note_unpopulated(RspDmaDirection::Write, unpopulated);
         if let Some(hook) = self.rdram_coherence_hook.as_deref_mut() {
-            let span = RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip);
+            let span = clip_span_to_backing(
+                RspRdramDmaSpan::from_transfer(dram, line_len, lines, skip),
+                self.rdram.len(),
+            );
             if span.end() > span.start() {
                 hook.before_dma(RspDmaAccessKind::WriteToRdram, span, self.rdram);
             }
@@ -1762,12 +1788,20 @@ impl<'a> RspMachine<'a> {
             checksum: checksum_dmem(&self.dmem, mem, line_len, lines),
         });
         for _ in 0..lines {
+            let populated = populated_line_len(dram, line_len, self.rdram.len());
+            if populated == 0 {
+                // Past installed RDRAM the write is discarded (see
+                // `check_dma_rdram_range`); the address still advances.
+                dram = dram.wrapping_add(line_len + skip);
+                mem = (mem + line_len) & (DMEM_SIZE - 1);
+                continue;
+            }
             let after_epoch = self.rdram_read_epoch.checked_next();
             if !self.dp_submissions.is_empty() {
                 let next_bytes = checked_temporal_history_growth(
                     self.rdram_before_images.len(),
                     self.rdram_before_image_bytes,
-                    line_len,
+                    populated,
                 )
                 .unwrap_or_else(|error| match error {
                     TemporalHistoryCapacityError::EntryLimit { current, added, limit } => panic!(
@@ -1780,22 +1814,37 @@ impl<'a> RspMachine<'a> {
                 self.rdram_before_images.push(RspRdramBeforeImage {
                     after_epoch,
                     start: dram,
-                    bytes: self.rdram[dram..dram + line_len]
+                    bytes: self.rdram[dram..dram + populated]
                         .to_vec()
                         .into_boxed_slice(),
                 });
                 self.rdram_before_image_bytes = next_bytes;
             }
-            for i in 0..line_len {
+            for i in 0..populated {
                 self.rdram[dram + i] = self.dmem.as_bytes()[(mem + i) & (DMEM_SIZE - 1)];
             }
             self.rdram_read_epoch = after_epoch;
-            self.record_rdram_write(dram, line_len);
+            self.record_rdram_write(dram, populated);
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
         }
         self.ctx.dma_dram_address = dram as u32;
         self.ctx.dma_mem_address = mem as u32;
+    }
+
+    fn note_unpopulated(&mut self, direction: RspDmaDirection, span: Option<UnpopulatedSpan>) {
+        if let Some(span) = span {
+            self.unpopulated_dma.push(RspUnpopulatedDma {
+                direction,
+                first_dram_address: span.first as u32,
+                bytes: span.bytes as u32,
+            });
+        }
+    }
+
+    /// Drain transfers that reached past installed RDRAM since the last drain.
+    pub fn take_unpopulated_dma(&mut self) -> Vec<RspUnpopulatedDma> {
+        std::mem::take(&mut self.unpopulated_dma)
     }
 
     fn record_rdram_write(&mut self, start: usize, len: usize) {
@@ -1864,13 +1913,34 @@ struct DmaTransfer {
     skip: usize,
 }
 
-fn assert_dma_rdram_range(
+/// Bytes of one DMA line that lie in the populated backing.
+fn populated_line_len(line_start: usize, line_len: usize, rdram_len: usize) -> usize {
+    rdram_len.saturating_sub(line_start).min(line_len)
+}
+
+/// Unpopulated RDRAM seen by one transfer: the first address and byte count.
+#[derive(Clone, Copy)]
+struct UnpopulatedSpan {
+    first: usize,
+    bytes: usize,
+}
+
+/// Validates every line of a rectangular SP DMA and reports the part of it that
+/// lies past the supplied backing.
+///
+/// The RSP DMA engine addresses 24 bits, so a guest can name RDRAM that is not
+/// installed (an 8 MiB console has nothing at `0x0080_0000..0x03F0_0000`).
+/// Hardware completes such a transfer: reads return zero and writes are
+/// discarded (the CPU path already models this, `DESIGN.md` unpopulated RDRAM,
+/// N64brew Memory Map / ISC ares). Only the populated part of a line is
+/// checked against the admitted ranges.
+fn check_dma_rdram_range(
     direction: &str,
     rdram_len: usize,
     admitted_ranges: &[Range<usize>],
     dram: usize,
     transfer: DmaTransfer,
-) {
+) -> Option<UnpopulatedSpan> {
     let DmaTransfer {
         descriptor,
         line_len,
@@ -1880,6 +1950,7 @@ fn assert_dma_rdram_range(
     let stride = line_len
         .checked_add(skip)
         .expect("RSP DMA line stride overflow");
+    let mut unpopulated: Option<UnpopulatedSpan> = None;
     for line in 0..lines {
         let line_start = line
             .checked_mul(stride)
@@ -1896,20 +1967,32 @@ fn assert_dma_rdram_range(
                  {descriptor:#010x}, line_len {line_len}, lines {lines}, skip {skip}"
             )
         });
-        assert!(
-            line_end <= rdram_len,
-            "RSP DMA validator produced range [{line_start:#08x}, {line_end:#08x}) beyond backing \
-             length {rdram_len:#x}"
-        );
+        let populated = populated_line_len(line_start, line_len, rdram_len);
+        if populated < line_len {
+            let first = line_start + populated;
+            let span = unpopulated.get_or_insert(UnpopulatedSpan { first, bytes: 0 });
+            span.bytes += line_len - populated;
+        }
+        if populated == 0 {
+            continue;
+        }
+        let populated_end = line_start + populated;
         assert!(
             admitted_ranges
                 .iter()
-                .any(|range| line_start >= range.start && line_end <= range.end),
+                .any(|range| line_start >= range.start && populated_end <= range.end),
             "RSP DMA {direction} line {line} range [{line_start:#08x}, {line_end:#08x}) is outside \
              admitted RDRAM ranges {admitted_ranges:?} (backing length {rdram_len:#x}): descriptor \
              {descriptor:#010x}, line_len {line_len}, lines {lines}, skip {skip}"
         );
     }
+    unpopulated
+}
+
+/// The part of a coherence span that lies in the populated backing.
+fn clip_span_to_backing(span: RspRdramDmaSpan, rdram_len: usize) -> RspRdramDmaSpan {
+    let end = span.end().min(rdram_len);
+    RspRdramDmaSpan { start: span.start().min(end), end }
 }
 
 struct DmaTrace {
@@ -2023,7 +2106,9 @@ fn trace_dma_words(rdram: &[u8], mut dram: usize, line_len: usize, lines: usize,
     }
     let mut words = Vec::new();
     for _ in 0..lines {
-        for bytes in rdram[dram..dram + line_len].chunks(4) {
+        let start = dram.min(rdram.len());
+        let end = (dram + line_len).min(rdram.len());
+        for bytes in rdram[start..end].chunks(4) {
             let mut native = [0u8; 4];
             native[..bytes.len()].copy_from_slice(bytes);
             words.push(u32::from_ne_bytes(native));

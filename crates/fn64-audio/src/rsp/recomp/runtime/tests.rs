@@ -205,8 +205,9 @@ fn rdram_write_journal_canonicalizes_backward_and_bridging_spans() {
 
 #[test]
 fn rejected_dma_does_not_enter_diagnostic_journal() {
-    let mut rdram = [0; 8];
+    let mut rdram = [0; 16];
     let mut machine = RspMachine::new(&mut rdram);
+    machine.set_dma_rdram_ranges(std::iter::once(0..8).collect());
     machine.set_dma_dram(8);
     machine.set_dma_mem(0);
     let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -535,6 +536,63 @@ fn dma_read_traps_when_a_rectangular_line_exceeds_physical_rdram() {
     m.set_dma_dram(0x1000);
     m.set_dma_mem(0);
     m.dma_read(7 | (1 << 12));
+}
+
+#[test]
+fn dma_read_past_installed_rdram_returns_zero_and_is_reported() {
+    let mut rdram = vec![0xAAu8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    // 0x2948 is past the 0x1000-byte backing, as 0x87_2948 is past 8 MiB.
+    m.set_dma_dram(0x2948);
+    m.set_dma_mem(0x080);
+    m.dmem.as_bytes_mut()[0x080..0x088].fill(0x55);
+    assert_eq!(m.dma_read(7), None);
+    assert_eq!(&m.dmem.as_bytes()[0x080..0x088], &[0u8; 8]);
+    assert_eq!(
+        m.take_unpopulated_dma(),
+        vec![RspUnpopulatedDma {
+            direction: RspDmaDirection::Read,
+            first_dram_address: 0x2948,
+            bytes: 8,
+        }]
+    );
+    assert!(m.take_unpopulated_dma().is_empty());
+}
+
+#[test]
+fn dma_read_straddling_the_end_of_rdram_splits_populated_and_zero() {
+    let mut rdram = vec![0u8; 0x1000];
+    rdram[0xFF8..0x1000].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut m = RspMachine::new(&mut rdram);
+    m.set_dma_dram(0xFF8);
+    m.set_dma_mem(0);
+    assert_eq!(m.dma_read(15), None); // 16 bytes: 8 populated, 8 past the end
+    assert_eq!(&m.dmem.as_bytes()[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(&m.dmem.as_bytes()[8..16], &[0u8; 8]);
+    let reported = m.take_unpopulated_dma();
+    assert_eq!(reported.len(), 1);
+    assert_eq!((reported[0].first_dram_address, reported[0].bytes), (0x1000, 8));
+}
+
+#[test]
+fn dma_write_past_installed_rdram_is_discarded_and_populated_lines_still_land() {
+    let mut rdram = vec![0u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    m.dmem.as_bytes_mut()[0..32].fill(0xC3);
+    // Two 8-byte lines: the first ends at 0x1000 (populated), the second is past it.
+    m.set_dma_dram(0xFF8);
+    m.set_dma_mem(0);
+    m.dma_write(7 | (1 << 12));
+    assert_eq!(&m.rdram[0xFF8..0x1000], &[0xC3u8; 8]);
+    assert_eq!(
+        m.take_unpopulated_dma(),
+        vec![RspUnpopulatedDma {
+            direction: RspDmaDirection::Write,
+            first_dram_address: 0x1000,
+            bytes: 8,
+        }]
+    );
+    assert_eq!(m.take_rdram_writes(), vec![(0xFF8, 0x1000)]);
 }
 
 #[test]

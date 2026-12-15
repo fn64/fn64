@@ -253,6 +253,7 @@ pub(crate) unsafe fn dispatch_lle_task(
             crate::GuestTaskOutcome::Yielded
         };
     let rdram_writes = machine.take_rdram_writes();
+    census_unpopulated_sp_dma(&mut machine);
     drop(machine);
 
     commit_rsp_rdram_writes(
@@ -736,6 +737,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         dp_submissions.len()
     );
     let rdram_writes = machine.take_rdram_writes();
+    census_unpopulated_sp_dma(&mut machine);
     drop(machine);
 
     commit_rsp_rdram_writes(
@@ -858,4 +860,23 @@ fn xbus_last_word_reaches_the_renderer_once_after_dmem_reuse() {
         host.runtime_rdram = std::ptr::null_mut();
         host.runtime_rdram_len = 0;
     });
+}
+
+/// Counts SP DMA that reached past installed RDRAM, which the runtime completes
+/// as hardware does (reads return zero, writes are discarded). Keyed by 1 MiB
+/// region like the CPU-side `*.rdram_unpopulated_*` ids, so a guest that sweeps
+/// the window adds a few keys.
+fn census_unpopulated_sp_dma(machine: &mut fn64_audio::rsp::runtime::RspMachine<'_>) {
+    use fn64_audio::rsp::runtime::RspDmaDirection;
+    for dma in machine.take_unpopulated_dma() {
+        let id = match dma.direction {
+            RspDmaDirection::Read => "read.rsp_dma_unpopulated_zero",
+            RspDmaDirection::Write => "write.rsp_dma_unpopulated_drop",
+        };
+        fn64_diag::hit_words(
+            fn64_diag::Kind::Unmodeled,
+            id,
+            &[u64::from(dma.first_dram_address) & !0xF_FFFF],
+        );
+    }
 }
