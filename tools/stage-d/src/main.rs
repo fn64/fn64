@@ -237,6 +237,7 @@ struct Record<'a> {
     trace: &'a Trace,
 }
 
+static CENSUS: OnceLock<fn64_diag::CensusFile> = OnceLock::new();
 static ARGS: OnceLock<Args> = OnceLock::new();
 static POLICY_ID: OnceLock<(String, String)> = OnceLock::new();
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
@@ -289,12 +290,12 @@ fn install_panic_hook() {
                 std::thread::park();
             }
         }
-        if args.diag_census {
+        if let Some(census) = CENSUS.get() {
             let file = info.location().map_or_else(String::new, |l| fn64_diag::normalize_location(l.file()));
             fn64_diag::hit_with(fn64_diag::Kind::Refusal, "panic", || {
                 format!("{file}: {}", fn64_diag::normalize_message(&message))
             });
-            let _ = std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json());
+            write_census(census);
         }
         let wrote = match RUN.try_lock() {
             Ok(slot) => slot.as_ref().map(|run| {
@@ -467,6 +468,10 @@ fn main() {
     ARGS.set(args.clone()).ok().expect("args set once");
     install_panic_hook();
     if args.diag_census {
+        let census = fn64_diag::CensusFile::at_path(&args.out_dir.join("diag-census.json"));
+        if CENSUS.set(census).is_err() {
+            panic!("diag census opened twice");
+        }
         fn64_diag::redact(&args.rom.to_string_lossy());
         fn64_diag::arm();
     }
@@ -661,9 +666,15 @@ fn main() {
     // After the render worker is joined, so this is the last writer and sees
     // every worker hit; a worker panic before this exits through the hook.
     // The census is secondary evidence: a failed write never replaces run.json.
-    if args.diag_census {
-        if let Err(e) = std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json()) {
-            let _ = writeln!(std::io::stderr(), "[stage-d] diag-census.json write failed: {e}");
-        }
+    if let Some(census) = CENSUS.get() {
+        write_census(census);
+    }
+}
+
+/// Through the handle opened at arm time, serialized with the panic hook's
+/// write by [`fn64_diag::CensusFile`].
+fn write_census(census: &fn64_diag::CensusFile) {
+    if let Err(e) = census.write_snapshot() {
+        let _ = writeln!(std::io::stderr(), "[stage-d] diag-census.json write failed: {e}");
     }
 }

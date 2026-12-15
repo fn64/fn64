@@ -284,14 +284,14 @@ fn sha256_file(path: &Path) -> Option<String> {
 static ARGS: OnceLock<Args> = OnceLock::new();
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
 static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
+static CENSUS: OnceLock<fn64_diag::CensusFile> = OnceLock::new();
 
 // The census is secondary evidence: failing to write it is reported and never
-// replaces the capture or the guest's own outcome.
-fn write_census(args: &Args) {
-    if !args.diag_census {
-        return;
-    }
-    if let Err(e) = std::fs::write(args.out_dir.join("diag-census.json"), fn64_diag::snapshot_json()) {
+// replaces the capture or the guest's own outcome. It goes through the handle
+// opened at arm time, serialized with the panic hook's write by CensusFile.
+fn write_census() {
+    let Some(census) = CENSUS.get() else { return };
+    if let Err(e) = census.write_snapshot() {
         let _ = writeln!(std::io::stderr(), "[corpus-reel] diag-census.json write failed: {e}");
     }
 }
@@ -415,7 +415,7 @@ fn install_panic_hook() {
             fn64_diag::hit_with(fn64_diag::Kind::Refusal, "panic", || {
                 format!("{file}: {}", fn64_diag::normalize_message(&message))
             });
-            write_census(args);
+            write_census();
         }
         let guard = RUN.try_lock();
         let wrote = match guard {
@@ -488,6 +488,10 @@ fn main() {
     });
     ARGS.set(args.clone()).ok().expect("args set once");
     if args.diag_census {
+        let census = fn64_diag::CensusFile::at_path(&args.out_dir.join("diag-census.json"));
+        if CENSUS.set(census).is_err() {
+            panic!("diag census opened twice");
+        }
         fn64_diag::redact(&args.rom.to_string_lossy());
         fn64_diag::arm();
     }
@@ -595,5 +599,5 @@ fn main() {
     // After the render worker is joined: a worker panic before this point
     // exits through the hook's census write, so this snapshot is the last
     // writer and sees every worker hit.
-    write_census(&args);
+    write_census();
 }

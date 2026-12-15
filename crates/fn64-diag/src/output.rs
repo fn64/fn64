@@ -3,14 +3,16 @@
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Seek as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 thread_local! {
     static PUBLISHING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// One run's census output, written through the handle the probe validated
-/// when it claimed the path, never by reopening the name.
+/// One run's census output, written through one handle: the one the probe
+/// validated when it claimed the path ([`Self::new`]), or the one the first
+/// write creates ([`Self::at_path`]). The name is never reopened.
 ///
 /// Each write takes the snapshot and rewrites the whole file under one lock.
 /// That closes two interleavings between an exit writer and a panic hook on
@@ -20,13 +22,27 @@ thread_local! {
 /// snapshot of whichever write took the lock last; a write that fails after
 /// truncating can leave it empty or partial, and returns the error.
 pub struct CensusFile {
-    file: Mutex<File>,
+    file: Mutex<Sink>,
+}
+
+enum Sink {
+    Pending(PathBuf),
+    Open(File),
 }
 
 impl CensusFile {
     pub fn new(file: File) -> Self {
         Self {
-            file: Mutex::new(file),
+            file: Mutex::new(Sink::Open(file)),
+        }
+    }
+
+    /// Created by the first write, so a run killed before any write leaves no
+    /// file: readers that treat an existing census as a complete document
+    /// (`scripts/check-timing-invariants.py`) see it as missing, not corrupt.
+    pub fn at_path(path: &Path) -> Self {
+        Self {
+            file: Mutex::new(Sink::Pending(path.to_owned())),
         }
     }
 
@@ -42,10 +58,16 @@ impl CensusFile {
         if PUBLISHING.with(Cell::get) {
             return Ok(());
         }
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sink = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         PUBLISHING.with(|flag| flag.set(true));
         let _reset = ResetOnDrop;
         let json = snapshot();
+        if let Sink::Pending(path) = &*sink {
+            *sink = Sink::Open(File::create(path)?);
+        }
+        let Sink::Open(file) = &mut *sink else {
+            unreachable!("opened above")
+        };
         file.set_len(0)?;
         file.rewind()?;
         file.write_all(json.as_bytes())?;
@@ -86,6 +108,25 @@ mod tests {
             .truncate(false)
             .open(path)
             .unwrap()
+    }
+
+    #[test]
+    fn at_path_creates_nothing_until_the_first_write_then_keeps_that_handle() {
+        let dir = scratch("at-path");
+        let path = dir.join("census.json");
+        let moved = dir.join("moved.json");
+        let census = CensusFile::at_path(&path);
+        assert!(
+            !path.exists(),
+            "a run killed before writing must leave no file"
+        );
+        census.publish(|| "{\"n\":1}".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":1}");
+        std::fs::rename(&path, &moved).unwrap();
+        census.publish(|| "{\"n\":2}".into()).unwrap();
+        assert!(!path.exists(), "later writes reuse the first handle");
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "{\"n\":2}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
