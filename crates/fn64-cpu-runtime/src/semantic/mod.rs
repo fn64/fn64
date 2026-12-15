@@ -2128,8 +2128,8 @@ fn exec_straight(
         // GPR <-> FPR moves.
         Mfc1 { rt, fs } => ctx.set_r32(rt, ctx.f_bits(fs) as i32),
         Mtc1 { rt, fs } => ctx.set_f_bits(fs, ctx.r_u32(rt)),
-        Dmfc1 { rt, fs } => ctx.set_r(rt, ctx.d_bits(fs)),
-        Dmtc1 { rt, fs } => ctx.set_d_bits(fs, ctx.r_u64(rt)),
+        Dmfc1 { rt, fs } => ctx.set_r(rt, ctx.d_transfer_bits(fs)),
+        Dmtc1 { rt, fs } => ctx.set_d_transfer_bits(fs, ctx.r_u64(rt)),
         Cfc1 { rt, fs } => {
             let v = ctx.read_fcr(fs);
             ctx.set_r32(rt, v as i32);
@@ -2240,10 +2240,10 @@ fn exec_straight(
             let v = mem
                 .try_load_d_translated(ctx, eff(ctx, base, off))
                 .map_err(mem_fault)?;
-            ctx.set_d_bits(ft, v);
+            ctx.set_d_transfer_bits(ft, v);
         }
         Sdc1 { ft, base, off } => {
-            mem.try_store_d_translated(ctx, eff(ctx, base, off), ctx.d_bits(ft))
+            mem.try_store_d_translated(ctx, eff(ctx, base, off), ctx.d_transfer_bits(ft))
                 .map_err(mem_fault)?;
         }
 

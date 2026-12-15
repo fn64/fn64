@@ -928,9 +928,15 @@ consecutive clean runs.
 Status.FR is now a lossless view switch over all 32 physical FGRs:
 FR=0 exposes their low words and joins adjacent even/odd low words only for
 even-indexed doubleword operands, while FR=1 exposes each full 64-bit register.
-FR=0 odd doubleword access is loud rather than silently aliased. This
-implements the documented register organization without claiming silicon
-parity.
+COP1 doubleword transfers (LDC1, SDC1, DMTC1, DMFC1) under FR=0 ignore the
+register index's low bit, so an odd index names its even pair. The manual
+leaves this undefined; n64-systemtest (MIT) records it on hardware
+(`LDC1InHalfMode`, `SDC1InHalfMode`, `HalfMode`). Some guest kernels' context
+save and restore issue `sdc1`/`ldc1` on all 32 FPRs with FR=0. Other FR=0 odd
+doubleword operands stay loud: hardware reads or writes the odd physical FGR,
+which is hidden under FR=0 and has no counterpart in this view. The view itself
+is the documented register organization, not a silicon-parity claim: after a
+mode switch, hardware shows FR=0 odd singles in the even FGR's high word.
 
 S/D ADD, SUB, MUL, DIV, SQRT, ABS, and NEG use the host-independent soft-float
 path in both arbitrary-PC lanes. They honor FCSR.RM, report modeled IEEE

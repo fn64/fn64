@@ -1181,9 +1181,9 @@ pub(super) fn emit_straight(
             line(out, format!("ctx.set_f_bits({}, {});", fs, ru32(rt)))
         }
         // DMFC1: GPR = FPR full 64 bits.
-        Dmfc1 { rt, fs } => line(out, format!("ctx.set_r({}, ctx.d_bits({}));", rt, fs)),
+        Dmfc1 { rt, fs } => line(out, format!("ctx.set_r({}, ctx.d_transfer_bits({}));", rt, fs)),
         // DMTC1: FPR 64 bits = GPR.
-        Dmtc1 { rt, fs } => line(out, format!("ctx.set_d_bits({}, {});", fs, ru64(rt))),
+        Dmtc1 { rt, fs } => line(out, format!("ctx.set_d_transfer_bits({}, {});", fs, ru64(rt))),
         // CFC1/CTC1: typed FCR0/FCR31 access. OoT reads and rewrites FCR31
         // around conversion sequences, including non-nearest RM values.
         Cfc1 { rt, fs } => line(
@@ -1215,12 +1215,12 @@ pub(super) fn emit_straight(
             out,
             &format!("mem.load_d(Rdram::eff_addr({}, {}))", r(base), off),
             &format!("mem.try_load_d_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
-            |value| format!("ctx.set_d_bits({ft}, {value});"),
+            |value| format!("ctx.set_d_transfer_bits({ft}, {value});"),
         ),
         Sdc1 { ft, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_d(Rdram::eff_addr({}, {}), ctx.d_bits({ft}));", r(base), off),
-            &format!("mem.try_store_d_translated(ctx, Rdram::eff_addr({}, {}), ctx.d_bits({ft}))", r(base), off),
+            &format!("mem.store_d(Rdram::eff_addr({}, {}), ctx.d_transfer_bits({ft}));", r(base), off),
+            &format!("mem.try_store_d_translated(ctx, Rdram::eff_addr({}, {}), ctx.d_transfer_bits({ft}))", r(base), off),
         ),
 
         // --- Single-precision arithmetic ---
