@@ -154,7 +154,7 @@ pub(super) fn probe_wm_block_runtime_host_bindings_with_sp_helpers(
         Symbol::OsEPiStartDma,
         &is_epi_start_dma,
     );
-    let get_thread_pri = unique(
+    let get_thread_pri = unique_entry(
         GET_THREAD_PRI_WORDS,
         Symbol::OsGetThreadPri,
         &is_get_thread_pri,
