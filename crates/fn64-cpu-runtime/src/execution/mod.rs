@@ -673,7 +673,7 @@ impl CpuFault {
                 epc: at.pc,
                 branch_delay: false,
                 instruction_code: 0,
-                bad_vaddr: Some(at.pc.get() as u64),
+                bad_vaddr: Some(at.pc.sign_extended()),
                 coprocessor: None,
             },
         }

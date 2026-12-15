@@ -341,6 +341,56 @@ use programs::mapped_observation_bank;
         ));
     }
 
+    /// The AdEL an unaligned branch target raises (execution/program.rs) commits
+    /// the sign-extended BadVAddr, matching n64-systemtest `UnalignedJump`
+    /// (KX=0: ExceptPC = BadVAddr = `addr as i32 as u64`).
+    #[test]
+    fn unaligned_branch_target_commits_a_sign_extended_bad_vaddr() {
+        let fault = CpuFault::instruction_address_error(ExecutionKey::new(
+            BankId::new(0x406),
+            GuestPc::new(0x8000_0402),
+        ));
+        assert!(matches!(
+            fault.kind,
+            CpuFaultKind::Exception {
+                bad_vaddr: Some(0xffff_ffff_8000_0402),
+                ..
+            }
+        ));
+        let mut ctx = RecompContext::new();
+        assert_eq!(fault.enter_exception(&mut ctx), Some(GuestPc::new(0x8000_0180)));
+        assert_eq!(ctx.cop0_badvaddr, 0xffff_ffff_8000_0402);
+        assert_eq!(ctx.cop0_epc, 0x8000_0402);
+    }
+
+    /// In 32-bit kernel mode (KX=0) a TLB miss on a kseg2 PC commits the
+    /// sign-extended address: BadVAddr, XContext.R/BadVPN2 and EntryHi.R/VPN2
+    /// see VA[63:62] = 0b11 and VA[39:32] = 0xff. Context sees VA[31:13] only.
+    #[test]
+    fn kx0_kseg2_fetch_miss_commits_sign_extended_translation_state() {
+        let bank = BankId::new(0x407);
+        let catalog = crate::PhysicalCodeCatalog::new();
+        let mut ctx = RecompContext::new();
+        ctx.initialize_invalid_tlb_entries();
+        ctx.cop0_entry_hi = 0x51;
+        let site = crate::InstructionFetchSite::primary(GuestPc::new(0xc000_4000));
+        let fault = crate::fetch_instruction(&catalog, &ctx, bank, site).unwrap_err();
+        assert!(matches!(
+            fault.kind,
+            CpuFaultKind::Exception {
+                exception: CpuException::TlbRefillLoad,
+                bad_vaddr: Some(0xffff_ffff_c000_4000),
+                ..
+            }
+        ));
+        assert_eq!(fault.enter_exception(&mut ctx), Some(GuestPc::new(0x8000_0000)));
+        assert_eq!(ctx.cop0_badvaddr, 0xffff_ffff_c000_4000);
+        assert_eq!(ctx.cop0_epc, 0xc000_4000);
+        assert_eq!(ctx.cop0_entry_hi, 0xc000_00ff_c000_4051);
+        assert_eq!(ctx.cop0_context, 0x0060_0020);
+        assert_eq!(ctx.cop0_xcontext, 0x0000_0001_ffe0_0020);
+    }
+
     /// An unaligned 32-bit kseg0 PC reports its sign-extended BadVAddr.
     #[test]
     fn unaligned_kseg0_fetch_reports_a_sign_extended_bad_vaddr() {
