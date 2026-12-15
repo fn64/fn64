@@ -1264,7 +1264,9 @@ impl<'a> RspMachine<'a> {
             }
             9 => {
                 self.dp_end = value & 0x00FF_FFF8;
-                if self.dp_current != self.dp_end {
+                // The RDP fetches while CURRENT < END, so an END at or below
+                // CURRENT accepts the register write and runs no commands.
+                if self.dp_current < self.dp_end {
                     let start = self.dp_current;
                     let end = self.dp_end;
                     assert!(
@@ -1309,10 +1311,10 @@ impl<'a> RspMachine<'a> {
                             .ended_at_step(step)
                     };
                     self.dp_submissions.push(submission);
+                    // No RDP execution engine lives in fn64-audio. Model the
+                    // command DMA as instant so polling loops observe idle.
+                    self.dp_current = self.dp_end;
                 }
-                // No RDP execution engine lives in fn64-audio. Model the
-                // command DMA as instant so polling loops observe idle.
-                self.dp_current = self.dp_end;
             }
             11 => self.write_dp_status(value),
             _ => panic!("invalid RSP MTC0 register c{reg}"),
