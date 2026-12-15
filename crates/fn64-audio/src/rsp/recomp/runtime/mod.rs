@@ -1249,7 +1249,7 @@ impl<'a> RspMachine<'a> {
             }
             3 => {
                 self.dma_write_length = value;
-                self.dma_write(value);
+                return self.dma_write(value);
             }
             4 => self.write_sp_status(value),
             5 | 6 | 10 | 12 | 13 | 14 | 15 => {
@@ -1748,8 +1748,39 @@ impl<'a> RspMachine<'a> {
     }
 
     /// `DO_DMA_WRITE` (`SP_WR_LEN` write): copy `len+1` bytes from DMEM at
-    /// `dma_mem_address & 0xFFF` back to rdram at `dma_dram_address`.
-    pub fn dma_write(&mut self, len: u32) {
+    /// `dma_mem_address & 0xFFF` back to rdram at `dma_dram_address`. If the
+    /// MEM address selects IMEM (`& 0x1000`) the source is memory this machine
+    /// does not own: returns `Some(RspExitReason::ImemDmaWrite)` without side
+    /// effects, and the caller finishes it with
+    /// [`Self::complete_imem_dma_write`].
+    pub fn dma_write(&mut self, len: u32) -> Option<RspExitReason> {
+        self.dma_write_length = len;
+        if self.ctx.dma_mem_address & 0x1000 != 0 {
+            return Some(RspExitReason::ImemDmaWrite);
+        }
+        self.write_rsp_memory_to_rdram(len, None);
+        None
+    }
+
+    /// Complete the IMEM-sourced write-DMA which caused
+    /// [`RspExitReason::ImemDmaWrite`], reading the caller's logical
+    /// (big-endian) IMEM image. SP_MEM_ADDR keeps its IMEM select.
+    pub fn complete_imem_dma_write(&mut self, imem: &[u8; DMEM_SIZE]) {
+        assert!(
+            self.ctx.dma_mem_address & 0x1000 != 0,
+            "complete_imem_dma_write called without an IMEM source"
+        );
+        let mut backing = [0u8; DMEM_SIZE];
+        for logical in 0..DMEM_SIZE {
+            backing[logical ^ 3] = imem[logical];
+        }
+        self.write_rsp_memory_to_rdram(self.dma_write_length, Some(&backing));
+        self.ctx.dma_mem_address |= 0x1000;
+    }
+
+    /// The shared write-DMA body. `imem_backing` is the IMEM source in the
+    /// native-word layout DMEM and RDRAM share; `None` sources DMEM.
+    fn write_rsp_memory_to_rdram(&mut self, len: u32, imem_backing: Option<&[u8; DMEM_SIZE]>) {
         let (line_len, lines, skip) = decode_dma_length(len);
         let mut dram = self.ctx.dma_dram_address as usize & 0x00FF_FFF8;
         let mut mem = self.ctx.dma_mem_address as usize & (DMEM_SIZE - 8);
@@ -1782,14 +1813,23 @@ impl<'a> RspMachine<'a> {
             raw_length_descriptor: len,
         });
         trace_dma(|| DmaTrace {
-            direction: "write",
+            direction: if imem_backing.is_some() {
+                "write-imem"
+            } else {
+                "write"
+            },
             dram,
             mem,
             descriptor: len,
             line_len,
             lines,
             skip,
-            checksum: checksum_dmem(&self.dmem, mem, line_len, lines),
+            checksum: checksum_rsp_memory(
+                imem_backing.unwrap_or(self.dmem.as_bytes()),
+                mem,
+                line_len,
+                lines,
+            ),
         });
         for _ in 0..lines {
             let populated = populated_line_len(dram, line_len, self.rdram.len());
@@ -1824,8 +1864,9 @@ impl<'a> RspMachine<'a> {
                 });
                 self.rdram_before_image_bytes = next_bytes;
             }
+            let source = imem_backing.unwrap_or(self.dmem.as_bytes());
             for i in 0..populated {
-                self.rdram[dram + i] = self.dmem.as_bytes()[(mem + i) & (DMEM_SIZE - 1)];
+                self.rdram[dram + i] = source[(mem + i) & (DMEM_SIZE - 1)];
             }
             self.rdram_read_epoch = after_epoch;
             self.record_rdram_write(dram, populated);
@@ -2146,11 +2187,16 @@ fn checksum_rdram(
     checksum
 }
 
-fn checksum_dmem(dmem: &Dmem, mut mem: usize, line_len: usize, lines: usize) -> u64 {
+fn checksum_rsp_memory(
+    bytes: &[u8; DMEM_SIZE],
+    mut mem: usize,
+    line_len: usize,
+    lines: usize,
+) -> u64 {
     let mut checksum = 0xcbf2_9ce4_8422_2325u64;
     for _ in 0..lines {
         for i in 0..line_len {
-            checksum ^= u64::from(dmem.as_bytes()[(mem + i) & (DMEM_SIZE - 1)]);
+            checksum ^= u64::from(bytes[(mem + i) & (DMEM_SIZE - 1)]);
             checksum = checksum.wrapping_mul(0x100_0000_01b3);
         }
         mem = (mem + line_len) & (DMEM_SIZE - 1);

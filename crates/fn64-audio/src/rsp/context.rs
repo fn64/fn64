@@ -45,6 +45,11 @@ pub enum RspExitReason {
     /// overlay and re-enter the matching permutation function. The context's
     /// `dma_mem_address`/`dma_dram_address`/`resume_*` describe the swap.
     SwapOverlay,
+    /// The ucode requested a write-DMA (`SP_WR_LEN`) whose SP_MEM_ADDR selects
+    /// IMEM. The machine does not own IMEM, so the host completes it with
+    /// [`RspMachine::complete_imem_dma_write`](super::runtime::RspMachine::complete_imem_dma_write)
+    /// and resumes at `resume_address`. IMEM itself is unchanged.
+    ImemDmaWrite,
     /// After an overlay swap, the saved `resume_address` matched no generated
     /// resume label — a recompilation gap on the resume path.
     UnhandledResumeTarget,
