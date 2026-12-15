@@ -8,9 +8,9 @@ use super::core::{
     HostBindingDiscoveryError, HostBindingSymbol,
 };
 use super::mesg::{
-    is_create_mesg_queue, is_epi_start_dma, is_pi_start_dma, is_recv_mesg, is_send_mesg,
-    is_set_event_mesg, CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, PI_START_DMA_WORDS,
-    RECV_MESG_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
+    is_create_mesg_queue, is_epi_start_dma, is_jam_mesg, is_pi_start_dma, is_recv_mesg,
+    is_send_mesg, is_set_event_mesg, CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, JAM_MESG_WORDS,
+    PI_START_DMA_WORDS, RECV_MESG_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
 };
 use super::sp_task::{
     is_sp_task_start_go, is_sp_task_yield, is_sp_task_yielded, unique_sp_task_load_match,
@@ -551,6 +551,14 @@ pub fn discover_stop_thread_host_binding(
         HostBindingSymbol::OsStopThread,
         is_stop_thread,
     )
+}
+
+/// Whether a resident image holds a guest `osJamMesg` ([`is_jam_mesg`]).
+/// Presence only: the host has no `osJamMesg`, so the answer feeds
+/// [`super::choose_kernel_authority`], never a binding.
+pub fn guest_jam_mesg_present(words: &[u32]) -> bool {
+    (0..words.len())
+        .any(|index| is_jam_mesg(&words[index..(index + JAM_MESG_WORDS).min(words.len())]))
 }
 
 /// Discover the optional `osStopTimer` entry in one resident image.

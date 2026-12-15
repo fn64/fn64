@@ -2341,6 +2341,26 @@ SP/DP completions raise their MI interrupt bits without injecting host
 `fn64-shell` still defaults to `HostKernel` while the guest event-table and
 scheduler migration is incomplete. Report schema `fn64.release-gate.v35` binds
 this authority as part of executor control state.
+
+Discovery-driven boots (`tools/corpus-reel/src/boot.rs`, shared by the reel,
+`k10-probe` and Stage D) choose the authority with
+`host_bindings::choose_kernel_authority`. The host kernel replaces routines
+that share one state: thread queues, message queues and the event table that
+posts onto them. A routine of that set left to the guest runs its compiled
+code over queues and threads the host owns (#370, #375: a guest `osSendMesg`
+storing into a host-created queue). So `HOST_KERNEL_CORE` (`osCreateThread`,
+`osStartThread`, `osCreateMesgQueue`, `osSendMesg`, `osRecvMesg`,
+`osSetEventMesg`) is bound whole or not at all: all of it selects HostKernel,
+none or part of it selects GuestKernel and drops every boot binding. An
+unbound core routine is either one the image does not link or one the
+recognizer missed; the rule does not need to tell them apart. Routines of
+the same state that discovery does not bind are logged, not counted
+(`guest_only_kernel_routines`: an `osJamMesg` front insert, which rewrites
+`first` and `validCount` (#338), and an `osDestroyThread` active-list
+unlink). Nearly every boot image links `osJamMesg`, so presence alone would
+select GuestKernel for almost the whole corpus, which is the default flip
+rather than this rule. Timers, `osStopThread` and thread priorities are
+optional and keep their own admission rules.
 Direct-PIF control returns an exact SI occurrence carrying its source,
 emulated instant, and device-event sequence on a `0 -> 1` rising edge of
 `MI_INTR_SI`; when `MI_INTR_SI` is already asserted at completion, the
@@ -3010,8 +3030,8 @@ optional structural recognizer over the documented `OSTimer` layout), and
 in the #372 titles and the recognizer requires both): 0 when it cancelled a
 pending timer, -1 when the timer was not active. A linked timer the host never
 armed is a named trap. When `osSetTimer` is host-bound and discovery finds
-more than one `osStopTimer` candidate (or fails), boot falls back to
-GuestKernel for the whole kernel. A guest timer family cannot run beside the
+more than one `osStopTimer` candidate (or fails), `choose_kernel_authority`
+selects GuestKernel for the whole kernel. A guest timer family cannot run beside the
 host scheduler: CP0 timer/IP7 reaches the guest under either authority, so its
 timers would expire through the guest's own list and interrupt handler and
 post onto message queues the host kernel owns. When discovery finds none, the

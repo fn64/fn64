@@ -33,13 +33,17 @@
 //! resolves each catalog role independently so one unresolved role does not
 //! fail the whole discovery; [`external_reference`] is the validated
 //! external-symbol fallback; [`flash`] is the flash-cartridge and
-//! programmed-IO path. Every name below was `pub` (or already re-exported by
+//! programmed-IO path; [`authority`] chooses the host or the guest kernel
+//! from the bound set and the unbound kernel routines ([`destroy_thread`],
+//! `osJamMesg` in [`mesg`]) the image holds. Every name below was `pub` (or already re-exported by
 //! external callers) before the split and keeps the same `crate::host_bindings::`
 //! path.
 
 #[cfg(feature = "dynamic-host-binding-adapter")]
 mod abi_adapter;
+mod authority;
 mod core;
+mod destroy_thread;
 mod dynamic;
 mod external_reference;
 mod flash;
@@ -55,6 +59,11 @@ pub use abi_adapter::{
     abi_shim_to_host_binding_symbol, host_binding_symbol_to_abi_shim,
     install_discover_dynamic_host_binding_recognizer, DiscoverDynamicHostBindingRecognizer,
 };
+pub use authority::{
+    choose_kernel_authority, guest_only_kernel_routines, GuestKernelReason,
+    GuestOnlyKernelRoutine, KernelAuthorityChoice, HOST_KERNEL_CORE,
+};
+pub use destroy_thread::guest_destroy_thread_present;
 pub use core::{
     discover_guest_thread_globals, GuestThreadGlobals, HostBinding, HostBindingDiscoveryError,
     HostBindingSymbol, HostCurrentStatusEffect, HostSpawnedStatusEffect, OsPiCandidateLimitKind,
@@ -80,9 +89,8 @@ pub use io::{
     discover_recv_mesg_host_binding, discover_rsp_task_host_bindings,
     discover_si_device_busy_host_binding, discover_start_thread_host_binding,
     discover_stop_thread_host_binding, discover_stop_timer_host_binding,
-    stop_timer_beside_host_set_timer, StopTimerBesideHostSetTimer,
-    discover_timer_host_bindings,
-    discover_wm_block_runtime_host_bindings, DriveRomInitBinding,
+    discover_timer_host_bindings, discover_wm_block_runtime_host_bindings, guest_jam_mesg_present,
+    stop_timer_beside_host_set_timer, DriveRomInitBinding, StopTimerBesideHostSetTimer,
 };
 pub use mesg::classify_os_pi_start_dma_candidate;
 pub use probe::{probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome};

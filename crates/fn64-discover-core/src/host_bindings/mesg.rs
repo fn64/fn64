@@ -705,6 +705,7 @@ pub(super) fn classify_os_pi_start_dma_candidate_with_limits(
 }
 
 pub(super) const RECV_MESG_WORDS: usize = 96;
+pub(super) const JAM_MESG_WORDS: usize = 96;
 pub(super) const PI_START_DMA_WORDS: usize = 96;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -734,6 +735,14 @@ enum MesgAbiValue {
     First,
     FirstIncremented,
     FirstWrapped,
+    /// `first + msgCount`, `msgCount - 1` or `first - 1`, on the way to
+    /// `osJamMesg`'s new head.
+    FirstPlusCount,
+    CountDecremented,
+    FirstDecremented,
+    FirstJamIndex,
+    FirstJammed,
+    ValidIncremented,
     Count,
     Buffer,
     ByteIndex,
@@ -788,7 +797,11 @@ impl MesgAbiState {
                 (V::Queue, 0) => V::RecvWait,
                 (V::Queue, 4) => V::SendWait,
                 (V::Valid, -1) => V::ValidDecremented,
+                (V::Valid, 1) => V::ValidIncremented,
                 (V::First, 1) => V::FirstIncremented,
+                (V::Count, -1) => V::CountDecremented,
+                (V::First, -1) => V::FirstDecremented,
+                (V::FirstPlusCount, -1) => V::FirstJamIndex,
                 (value, 0) => value,
                 _ => V::Unknown,
             },
@@ -819,7 +832,9 @@ impl MesgAbiState {
                 return;
             }
             0 => match word & 0x3f {
-                0x00 if (word >> 6 & 31) == 2 && target == V::First => V::ByteIndex,
+                0x00 if (word >> 6 & 31) == 2 && matches!(target, V::First | V::FirstJammed) => {
+                    V::ByteIndex
+                }
                 0x20 | 0x21 | 0x25 if rt(word) == 0 => source,
                 0x20 | 0x21 | 0x25 if rs(word) == 0 => target,
                 0x20 | 0x21
@@ -830,11 +845,19 @@ impl MesgAbiState {
                 {
                     V::Slot
                 }
+                0x20 | 0x21 => match (source, target) {
+                    (V::First, V::Count) | (V::Count, V::First) => V::FirstPlusCount,
+                    (V::First, V::CountDecremented)
+                    | (V::CountDecremented, V::First)
+                    | (V::FirstDecremented, V::Count)
+                    | (V::Count, V::FirstDecremented) => V::FirstJamIndex,
+                    _ => V::Unknown,
+                },
                 0x1a | 0x1b => {
-                    self.hi = if source == V::FirstIncremented && target == V::Count {
-                        V::FirstWrapped
-                    } else {
-                        V::Unknown
+                    self.hi = match (source, target) {
+                        (V::FirstIncremented, V::Count) => V::FirstWrapped,
+                        (V::FirstJamIndex, V::Count) => V::FirstJammed,
+                        _ => V::Unknown,
                     };
                     return;
                 }
@@ -977,6 +1000,71 @@ pub(super) fn is_recv_mesg(words: &[u32]) -> bool {
         index += 1;
     }
     false
+}
+
+/// Public libultra Functions Reference, `osJamMesg`: a send to the front of
+/// the queue. `first` steps back one slot, `(first + msgCount - 1) %
+/// msgCount`, the message argument is stored into that slot, and `validCount`
+/// grows by one. `osSendMesg` never writes `first` and `osRecvMesg` copies
+/// out of the slot rather than into it. Only presence is recognized: there is
+/// no host `osJamMesg`, so a guest copy beside a host kernel selects the guest
+/// kernel ([`super::choose_kernel_authority`]).
+pub(super) fn is_jam_mesg(words: &[u32]) -> bool {
+    use MesgAbiValue as V;
+
+    let Some(frame) = framed_entry(words) else {
+        return false;
+    };
+    let mut state = MesgAbiState::new(frame, &[V::Queue, V::Message, V::Flag]);
+    let mut evidence = JamEvidence::default();
+    let mut index = 1;
+    while let Some(&word) = words.get(index) {
+        if is_jr_ra(word) {
+            let Some(&slot) = words.get(index + 1) else {
+                return false;
+            };
+            evidence.step(&mut state, slot);
+            return state.read(29) == V::Stack(0) && evidence.incremented_valid;
+        }
+        if jal_field(word).is_some() {
+            let Some(&slot) = words.get(index + 1) else {
+                return false;
+            };
+            evidence.step(&mut state, slot);
+            state.clobber_call(V::Unknown);
+            index += 2;
+            continue;
+        }
+        evidence.step(&mut state, word);
+        index += 1;
+    }
+    false
+}
+
+/// `osJamMesg`'s three stores, each counted only after the one before it.
+#[derive(Default)]
+struct JamEvidence {
+    stepped_first_back: bool,
+    stored_message: bool,
+    incremented_valid: bool,
+}
+
+impl JamEvidence {
+    fn step(&mut self, state: &mut MesgAbiState, word: u32) {
+        use MesgAbiValue as V;
+
+        if op(word) == 0x2b {
+            match (state.read(rs(word)), imm(word), state.read(rt(word))) {
+                (V::Queue, 12, V::FirstJammed) => self.stepped_first_back = true,
+                (V::Slot, 0, V::Message) => self.stored_message |= self.stepped_first_back,
+                (V::Queue, 8, V::ValidIncremented) => {
+                    self.incremented_valid |= self.stored_message;
+                }
+                _ => {}
+            }
+        }
+        state.step(word);
+    }
 }
 
 /// Public libultra Functions Reference, `osCreatePiManager` / `osPiStartDma`.

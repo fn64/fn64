@@ -3302,7 +3302,7 @@ mod external_reference_fallback {
     /// Byte-for-byte the fixture from
     /// `structural_roles_produce_addresses_without_address_signatures`, so this
     /// image is known to resolve 15/15 by recognizer alone.
-    fn wm_block_15_image() -> (Vec<u32>, u32, BTreeMap<HostBindingSymbol, u32>) {
+    pub(super) fn wm_block_15_image() -> (Vec<u32>, u32, BTreeMap<HostBindingSymbol, u32>) {
         let base = 0x8000_0000u32;
         let create_index = 8usize;
         let epi_index = 48usize;
@@ -6029,6 +6029,466 @@ mod os_stop_timer {
                 binding.backing_words as usize,
                 words.len(),
                 "frame_restored_before_return={frame_restored_before_return}"
+            );
+        }
+    }
+}
+
+mod os_jam_mesg {
+    use super::*;
+
+    fn i(opcode: u32, rt: u32, rs: u32, imm: i16) -> u32 {
+        opcode << 26 | rs << 21 | rt << 16 | u32::from(imm as u16)
+    }
+
+    fn r(funct: u32, rd: u32, rs: u32, rt: u32) -> u32 {
+        rs << 21 | rt << 16 | rd << 11 | funct
+    }
+
+    fn mov(dst: u32, src: u32) -> u32 {
+        r(0x25, dst, src, 0)
+    }
+
+    const JAL: u32 = 0x0c00_1000;
+    const JR_RA: u32 = 0x03e0_0008;
+    const FIRST_STORE: u32 = 0xae09_000c; // sw t1, 12(s0)
+    const MESSAGE_STORE: u32 = 0xad91_0000; // sw s1, 0(t4)
+
+    /// `osJamMesg(mq, msg, flag)` with the queue and message in saved
+    /// registers, or spilled to the caller's argument slots and reloaded.
+    pub(super) fn jam_mesg(spilled: bool) -> Vec<u32> {
+        let (queue, message) = if spilled { (8, 9) } else { (16, 17) };
+        let mut words = vec![i(9, 29, 29, -40), i(0x2b, 31, 29, 36)];
+        if spilled {
+            words.extend([i(0x2b, 4, 29, 40), i(0x2b, 5, 29, 44)]);
+        } else {
+            words.extend([
+                i(0x2b, 16, 29, 16),
+                i(0x2b, 17, 29, 20),
+                mov(16, 4),
+                mov(17, 5),
+            ]);
+        }
+        words.extend([JAL, 0]);
+        if spilled {
+            words.extend([i(0x23, queue, 29, 40), i(0x23, message, 29, 44)]);
+        }
+        let (first_store, message_store) = if spilled {
+            (i(0x2b, 11, queue, 12), i(0x2b, message, 14, 0))
+        } else {
+            (FIRST_STORE, MESSAGE_STORE)
+        };
+        let (first_jammed, slot) = if spilled { (11, 14) } else { (9, 12) };
+        words.extend([
+            i(0x23, 2, queue, 8),
+            i(0x23, 15, queue, 16),
+            i(0x23, 24, queue, 12),
+            r(0x21, 25, 24, 15),
+            i(9, 10, 25, -1),
+            r(0x1b, 0, 10, 15),
+            i(5, 0, 15, 2),
+            0,
+            0x0007_000d,
+            r(0x10, first_jammed, 0, 0),
+            first_store,
+            i(0x23, 13, queue, 20),
+            r(0x00, 3, 0, first_jammed) | 2 << 6,
+            r(0x21, slot, 13, 3),
+            message_store,
+            i(9, 6, 2, 1),
+            i(0x2b, 6, queue, 8),
+            JAL,
+            0,
+            i(0x23, 31, 29, 36),
+        ]);
+        if !spilled {
+            words.extend([i(0x23, 16, 29, 16), i(0x23, 17, 29, 20)]);
+        }
+        words.extend([JR_RA, i(9, 29, 29, 40)]);
+        words
+    }
+
+    #[test]
+    fn os_jam_mesg_is_recognized_register_resident_and_spilled() {
+        use super::super::mesg::is_jam_mesg;
+        for spilled in [false, true] {
+            assert!(is_jam_mesg(&jam_mesg(spilled)), "spilled={spilled}");
+            let mut image = vec![0u32; 8];
+            image.extend(jam_mesg(spilled));
+            image.extend([0u32; 8]);
+            assert!(guest_jam_mesg_present(&image), "spilled={spilled}");
+        }
+    }
+
+    #[test]
+    fn os_jam_mesg_is_recognized_in_other_compiler_shapes() {
+        use super::super::mesg::is_jam_mesg;
+        let replaced = |from: &[u32], to: &[u32]| {
+            let mut words = jam_mesg(false);
+            let at = words
+                .windows(from.len())
+                .position(|window| window == from)
+                .unwrap();
+            words[at..at + from.len()].copy_from_slice(to);
+            words
+        };
+        assert!(
+            is_jam_mesg(&replaced(
+                &[r(0x21, 25, 24, 15), i(9, 10, 25, -1)],
+                &[i(9, 25, 24, -1), r(0x21, 10, 25, 15)],
+            )),
+            "(first - 1) + msgCount"
+        );
+        assert!(
+            is_jam_mesg(&replaced(
+                &[i(0x2b, 6, 16, 8), JAL],
+                &[JAL, i(0x2b, 6, 16, 8)]
+            )),
+            "the validCount store in the restore call's delay slot"
+        );
+    }
+
+    #[test]
+    fn os_jam_mesg_requires_the_front_insert() {
+        use super::super::mesg::is_jam_mesg;
+        let words = jam_mesg(false);
+        let at = |word: u32| words.iter().position(|&w| w == word).unwrap();
+        let replaced = |from: u32, to: u32| {
+            let mut wrong = words.clone();
+            wrong[at(from)] = to;
+            wrong
+        };
+        for (case, wrong) in [
+            (
+                "first is not written back (a send)",
+                replaced(FIRST_STORE, 0),
+            ),
+            (
+                "first steps forward (a receive)",
+                replaced(i(9, 10, 25, -1), i(9, 10, 24, 1)),
+            ),
+            (
+                "the slot is read, not written",
+                replaced(MESSAGE_STORE, i(0x23, 17, 12, 0)),
+            ),
+            (
+                "validCount shrinks",
+                replaced(i(9, 6, 2, 1), i(9, 6, 2, -1)),
+            ),
+            (
+                "the message is not the argument",
+                replaced(MESSAGE_STORE, i(0x2b, 0, 12, 0)),
+            ),
+        ] {
+            assert!(!is_jam_mesg(&wrong), "accepted: {case}");
+        }
+    }
+
+    #[test]
+    fn send_and_receive_are_not_os_jam_mesg() {
+        let (words, _, _) = super::external_reference_fallback::wm_block_15_image();
+        assert!(!guest_jam_mesg_present(&words));
+    }
+}
+
+mod os_destroy_thread {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Item {
+        W(u32),
+        Branch(u32, u32, u32, &'static str),
+        Label(&'static str),
+    }
+    use Item::{Branch, Label, W};
+
+    fn i(opcode: u32, rt: u32, rs: u32, imm: i16) -> u32 {
+        opcode << 26 | rs << 21 | rt << 16 | u32::from(imm as u16)
+    }
+
+    fn mov(dst: u32, src: u32) -> u32 {
+        src << 21 | dst << 11 | 0x25
+    }
+
+    fn assemble(items: &[Item]) -> Vec<u32> {
+        let mut labels = BTreeMap::new();
+        let mut index = 0;
+        for item in items {
+            match item {
+                Label(name) => {
+                    labels.insert(*name, index);
+                }
+                _ => index += 1,
+            }
+        }
+        let mut words = Vec::new();
+        for item in items {
+            match *item {
+                W(word) => words.push(word),
+                Branch(opcode, rs, rt, label) => {
+                    let offset = labels[label] - (words.len() as i32 + 1);
+                    words.push(i(opcode, rt, rs, offset as i16));
+                }
+                Label(_) => {}
+            }
+        }
+        words
+    }
+
+    const JAL: u32 = 0x0c00_1000;
+    const JR_RA: u32 = 0x03e0_0008;
+    const SENTINEL: u32 = 0x2401_ffff; // addiu at, zero, -1
+    const INNER_UNLINK: u32 = 0xad0b_000c; // sw t3, 12(t0)
+    const HEAD_UNLINK: u32 = 0xac39_1238; // sw t9, 0x1238(at)
+    const THREAD_LINK: u32 = 0x8e0b_000c; // lw t3, 12(s0)
+
+    /// `osDestroyThread(t)` with `t` in a saved register.
+    fn destroy_thread() -> Vec<u32> {
+        assemble(&destroy_thread_items())
+    }
+
+    fn destroy_thread_items() -> Vec<Item> {
+        vec![
+            W(i(9, 29, 29, -32)),
+            W(i(0x2b, 31, 29, 28)),
+            W(i(0x2b, 16, 29, 24)),
+            W(i(0x2b, 17, 29, 20)),
+            W(mov(16, 4)),
+            W(JAL),
+            W(0),
+            W(mov(17, 2)),
+            Branch(5, 16, 0, "have"),
+            W(0),
+            W(i(0x0f, 14, 0, -0x7ffd)),
+            W(i(0x23, 16, 14, 0x1234)),
+            Label("have"),
+            W(i(0x25, 15, 16, 16)),
+            W(i(9, 1, 0, 1)),
+            Branch(4, 15, 1, "dequeued"),
+            W(0),
+            W(i(0x23, 4, 16, 8)),
+            W(JAL),
+            W(mov(5, 16)),
+            Label("dequeued"),
+            W(i(0x0f, 24, 0, -0x7ffd)),
+            W(i(0x23, 24, 24, 0x1238)),
+            Branch(5, 24, 16, "walk"),
+            W(0),
+            W(i(0x23, 25, 16, 12)),
+            W(i(0x0f, 1, 0, -0x7ffd)),
+            Branch(4, 0, 0, "done"),
+            W(HEAD_UNLINK),
+            Label("walk"),
+            W(mov(8, 24)),
+            Label("loop"),
+            W(i(0x23, 9, 8, 4)),
+            W(SENTINEL),
+            Branch(4, 9, 1, "done"),
+            W(0),
+            W(i(0x23, 10, 8, 12)),
+            Branch(5, 10, 16, "next"),
+            W(0),
+            W(THREAD_LINK),
+            Branch(4, 0, 0, "done"),
+            W(INNER_UNLINK),
+            Label("next"),
+            Branch(4, 0, 0, "loop"),
+            W(mov(8, 10)),
+            Label("done"),
+            W(i(0x0f, 12, 0, -0x7ffd)),
+            W(i(0x23, 12, 12, 0x1234)),
+            Branch(5, 16, 12, "restore"),
+            W(0),
+            W(JAL),
+            W(0),
+            Label("restore"),
+            W(JAL),
+            W(mov(4, 17)),
+            W(i(0x23, 31, 29, 28)),
+            W(i(0x23, 16, 29, 24)),
+            W(i(0x23, 17, 29, 20)),
+            W(JR_RA),
+            W(i(9, 29, 29, 32)),
+        ]
+    }
+
+    /// The same routine with `t` and the walk cursor spilled to the frame and
+    /// reloaded at every use.
+    fn destroy_thread_spilled() -> Vec<u32> {
+        assemble(&[
+            W(i(9, 29, 29, -32)),
+            W(i(0x2b, 31, 29, 28)),
+            W(i(0x2b, 4, 29, 32)),
+            W(JAL),
+            W(0),
+            W(i(0x2b, 2, 29, 24)),
+            W(i(0x23, 14, 29, 32)),
+            Branch(5, 14, 0, "have"),
+            W(0),
+            W(i(0x0f, 15, 0, -0x7ffd)),
+            W(i(0x23, 15, 15, 0x1234)),
+            W(i(0x2b, 15, 29, 32)),
+            Label("have"),
+            W(i(0x23, 24, 29, 32)),
+            W(i(0x25, 25, 24, 16)),
+            W(i(9, 1, 0, 1)),
+            Branch(4, 25, 1, "dequeued"),
+            W(0),
+            W(i(0x23, 8, 29, 32)),
+            W(i(0x23, 4, 8, 8)),
+            W(JAL),
+            W(i(0x23, 5, 29, 32)),
+            Label("dequeued"),
+            W(i(0x0f, 9, 0, -0x7ffd)),
+            W(i(0x23, 9, 9, 0x1238)),
+            W(i(0x23, 10, 29, 32)),
+            Branch(5, 9, 10, "walk"),
+            W(0),
+            W(i(0x23, 11, 29, 32)),
+            W(i(0x23, 12, 11, 12)),
+            W(i(0x0f, 1, 0, -0x7ffd)),
+            Branch(4, 0, 0, "done"),
+            W(i(0x2b, 12, 1, 0x1238)),
+            Label("walk"),
+            W(i(0x0f, 13, 0, -0x7ffd)),
+            W(i(0x23, 13, 13, 0x1238)),
+            W(i(0x2b, 13, 29, 20)),
+            Label("loop"),
+            W(i(0x23, 14, 29, 20)),
+            W(i(0x23, 15, 14, 4)),
+            W(SENTINEL),
+            Branch(4, 15, 1, "done"),
+            W(0),
+            W(i(0x23, 24, 29, 20)),
+            W(i(0x23, 25, 24, 12)),
+            W(i(0x23, 8, 29, 32)),
+            Branch(5, 25, 8, "next"),
+            W(0),
+            W(i(0x23, 9, 29, 32)),
+            W(i(0x23, 10, 9, 12)),
+            W(i(0x23, 11, 29, 20)),
+            Branch(4, 0, 0, "done"),
+            W(i(0x2b, 10, 11, 12)),
+            Label("next"),
+            W(i(0x23, 12, 29, 20)),
+            W(i(0x23, 13, 12, 12)),
+            Branch(4, 0, 0, "loop"),
+            W(i(0x2b, 13, 29, 20)),
+            Label("done"),
+            W(i(0x23, 14, 29, 32)),
+            W(i(0x0f, 15, 0, -0x7ffd)),
+            W(i(0x23, 15, 15, 0x1234)),
+            Branch(5, 14, 15, "restore"),
+            W(0),
+            W(JAL),
+            W(0),
+            Label("restore"),
+            W(JAL),
+            W(i(0x23, 4, 29, 24)),
+            W(i(0x23, 31, 29, 28)),
+            W(JR_RA),
+            W(i(9, 29, 29, 32)),
+        ])
+    }
+
+    fn padded(words: Vec<u32>) -> Vec<u32> {
+        let mut image = vec![0u32; 8];
+        image.extend(words);
+        image.extend([0u32; 8]);
+        image
+    }
+
+    #[test]
+    fn os_destroy_thread_is_recognized_register_resident_and_spilled() {
+        use super::super::destroy_thread::is_destroy_thread;
+        for (case, words) in [
+            ("register-resident", destroy_thread()),
+            ("spilled", destroy_thread_spilled()),
+        ] {
+            assert!(is_destroy_thread(&words), "{case}");
+            assert_eq!(
+                guest_only_kernel_routines(&padded(words)),
+                [GuestOnlyKernelRoutine::OsDestroyThread],
+                "{case}"
+            );
+        }
+    }
+
+    fn replace_items(items: &mut [Item], from: &[Item], to: &[Item]) {
+        let at = items
+            .windows(from.len())
+            .position(|window| window == from)
+            .unwrap();
+        items[at..at + from.len()].copy_from_slice(to);
+    }
+
+    #[test]
+    fn os_destroy_thread_is_recognized_in_other_compiler_shapes() {
+        use super::super::destroy_thread::is_destroy_thread;
+        let mut reused = destroy_thread_items();
+        replace_items(
+            &mut reused,
+            &[W(i(0x0f, 14, 0, -0x7ffd)), W(i(0x23, 16, 14, 0x1234))],
+            &[W(i(0x0f, 16, 0, -0x7ffd)), W(i(0x23, 16, 16, 0x1234))],
+        );
+        assert!(
+            is_destroy_thread(&assemble(&reused)),
+            "the running-thread default built in the thread's own register"
+        );
+        let mut likely = destroy_thread_items();
+        replace_items(&mut likely, &[W(SENTINEL)], &[W(0)]);
+        replace_items(
+            &mut likely,
+            &[Branch(5, 24, 16, "walk"), W(0)],
+            &[Branch(0x15, 24, 16, "walk"), W(SENTINEL)],
+        );
+        assert!(
+            is_destroy_thread(&assemble(&likely)),
+            "the sentinel hoisted into a bnel delay slot the head path overwrites"
+        );
+    }
+
+    #[test]
+    fn os_destroy_thread_requires_the_active_list_unlink() {
+        use super::super::destroy_thread::is_destroy_thread;
+        let words = destroy_thread();
+        let replaced = |from: u32, to: u32| {
+            let mut wrong = words.clone();
+            let at = wrong.iter().position(|&w| w == from).unwrap();
+            wrong[at] = to;
+            wrong
+        };
+        for (case, wrong) in [
+            (
+                "the walk has no -1 sentinel",
+                replaced(SENTINEL, i(9, 1, 0, 0)),
+            ),
+            (
+                "the predecessor's next (+0) is written, as __osDequeueThread does",
+                replaced(INNER_UNLINK, i(0x2b, 11, 8, 0)),
+            ),
+            (
+                "the head takes the thread, as osCreateThread links it",
+                replaced(HEAD_UNLINK, i(0x2b, 16, 1, 0x1238)),
+            ),
+            (
+                "the predecessor's own link is stored back",
+                replaced(THREAD_LINK, i(0x23, 11, 8, 12)),
+            ),
+        ] {
+            assert!(!is_destroy_thread(&wrong), "accepted: {case}");
+        }
+    }
+
+    #[test]
+    fn other_kernel_routines_are_not_os_destroy_thread() {
+        let (words, _, _) = super::external_reference_fallback::wm_block_15_image();
+        assert!(!guest_destroy_thread_present(&words));
+        for spilled in [false, true] {
+            assert_eq!(
+                guest_only_kernel_routines(&padded(super::os_jam_mesg::jam_mesg(spilled))),
+                [GuestOnlyKernelRoutine::OsJamMesg],
+                "spilled={spilled}"
             );
         }
     }

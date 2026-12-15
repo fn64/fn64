@@ -17,11 +17,11 @@ use fn64_cpu_runtime::{
 use fn64_discover_core::banks::BOOT_BANK;
 use fn64_discover_core::facts::{Fact, FactDb};
 use fn64_discover_core::host_bindings::{
-    discover_flash_host_bindings, discover_guest_thread_globals,
+    choose_kernel_authority, discover_flash_host_bindings, discover_guest_thread_globals,
     discover_pi_start_dma_host_binding, discover_programmed_io_host_bindings,
-    discover_stop_thread_host_binding, extract_flash_handle_vram,
-    probe_wm_block_runtime_host_bindings, stop_timer_beside_host_set_timer,
-    HostBindingProbeOutcome, HostBindingSymbol, StopTimerBesideHostSetTimer,
+    discover_stop_thread_host_binding, extract_flash_handle_vram, guest_only_kernel_routines,
+    probe_wm_block_runtime_host_bindings, stop_timer_beside_host_set_timer, GuestKernelReason,
+    HostBindingProbeOutcome, HostBindingSymbol, KernelAuthorityChoice, StopTimerBesideHostSetTimer,
 };
 use fn64_render::RenderBackend as _;
 use sha2::{Digest, Sha256};
@@ -298,34 +298,42 @@ pub fn boot_with_program(
         }
     };
 
-    let binds_host_kernel = bindings.iter().any(|b| {
-        matches!(
-            b.shim,
-            Shim::OsCreateThread
-                | Shim::OsStartThread
-                | Shim::OsSetEventMesg
-                | Shim::OsRecvMesg
-                | Shim::OsSendMesg
-                | Shim::OsCreateMesgQueue
-        )
-    });
-    let has_host_kernel =
-        binds_host_kernel && timer_family_fallback.is_none() && !force_guest_kernel;
-    if !has_host_kernel {
+    eprintln!(
+        "[{log_tag}] guest_only_kernel_routines={:?}",
+        guest_only_kernel_routines(&boot_words)
+    );
+    let authority = if force_guest_kernel {
+        None
+    } else {
+        Some(choose_kernel_authority(
+            probed.iter().filter_map(|(symbol, outcome)| {
+                matches!(outcome, HostBindingProbeOutcome::Resolved { .. }).then_some(*symbol)
+            }),
+            timer_family_fallback,
+        ))
+    };
+    let guest_kernel_reason = match authority {
+        Some(KernelAuthorityChoice::HostKernel) => None,
+        None => Some("forced".to_owned()),
+        Some(KernelAuthorityChoice::GuestKernel(GuestKernelReason::NoKernelBindings)) => {
+            Some("0 kernel bindings".to_owned())
+        }
+        Some(KernelAuthorityChoice::GuestKernel(GuestKernelReason::PartialKernel {
+            unbound,
+            ..
+        })) => Some(format!("partial kernel: {unbound:?} unbound")),
+        Some(KernelAuthorityChoice::GuestKernel(GuestKernelReason::AmbiguousStopTimer(error))) => {
+            Some(format!(
+                "timer family fallback: osStopTimer {error:?} beside a host osSetTimer"
+            ))
+        }
+    };
+    let has_host_kernel = guest_kernel_reason.is_none();
+    if let Some(reason) = guest_kernel_reason {
         let dropped = bindings.len();
         bindings.clear();
         fn64_abi::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
-        match (&timer_family_fallback, force_guest_kernel) {
-            (_, true) => eprintln!(
-                "[{log_tag}] kernel_authority=GuestKernel (forced; dropped {dropped})"
-            ),
-            (Some(error), false) => eprintln!(
-                "[{log_tag}] kernel_authority=GuestKernel (timer family fallback: osStopTimer {error:?} beside a host osSetTimer; dropped {dropped})"
-            ),
-            (None, false) => eprintln!(
-                "[{log_tag}] kernel_authority=GuestKernel (0 kernel bindings; dropped {dropped})"
-            ),
-        }
+        eprintln!("[{log_tag}] kernel_authority=GuestKernel ({reason}; dropped {dropped})");
     } else {
         eprintln!("[{log_tag}] kernel_authority=HostKernel ({} host bindings)", bindings.len());
     }
