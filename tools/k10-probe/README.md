@@ -48,6 +48,8 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --save-type sram|eeprom4k|eeprom16k|flash   (default: flash if osFlash* is bound, else sram)
     --sample-wait-pc      execution-destination history and spin telemetry
     --only-guest-kernel   exit without running when discovery binds a HostKernel
+    --force-guest-kernel  diagnostic: GuestKernel even when discovery binds a HostKernel;
+                          drops every boot binding and the dynamic recognizer
     --device-trace        retain device events for the stall census tail (memory grows with run length)
     --thread-pcs          spin telemetry only: census.thread_pc lines (last dispatch PC, last host call) on every run
     --diag-census PATH    arm fn64-diag and write its census JSON (docs/UNMODELED-CENSUS.md)
@@ -63,8 +65,13 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
 - `[fn64-k10-probe] fn64_sha=… dirty=… cart=… fields=…` at start, a
   `[fn64-shell] heartbeat: vi_field #N …` line every 60 fields, and a final
   `done:` line. Sweeps parse `done:` by key; its existing keys keep their
-  order, and new keys (`fn64_sha= dirty= unsupported_presents= outcome=`) are
-  appended. A binary built without either stamping script reports `fn64_sha=unstamped dirty=unknown`.
+  order, and new keys (`fn64_sha= dirty= unsupported_presents= outcome=
+  kernel_authority= pump_thread_cpu_ms_per_field=`) are appended. A binary
+  built without either stamping script reports `fn64_sha=unstamped dirty=unknown`.
+  `kernel_authority` is `host` or `guest` as booted. `pump_thread_cpu_ms_per_field`
+  is CPU time of the pump thread (guest code and device stepping, not the
+  `fn64-rdp` render worker) over the pump loop, divided by pumped fields;
+  `none` off Unix or with zero fields.
 - `--field-trace` rows, written after the post-VI drain and unbuffered (rows
   before a crash survive it):
   `pump= field= vi= sim= pi= si= ai= sp= gfx= aud= presents= present_hash= rdram=`.
@@ -76,7 +83,9 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   or traced) or `skipped_host_kernel`. `rom_sha256` is the byte-order-normalized
   ROM the run booted, matching the reel and Stage D; `file_sha256` is the file
   as given. Both come from one read, and the probe panics if boot saw different
-  bytes. `unsupported_presents` counts unsupported post-VI deliveries the probe
+  bytes. `kernel_authority`, `pump_thread_cpu_secs` and
+  `pump_thread_cpu_ms_per_field` match the `done:` keys (null where `done:`
+  prints `none`). `unsupported_presents` counts unsupported post-VI deliveries the probe
   observed; the presenter holds one pending delivery, so one overwritten
   between pumps is not seen. Once the ROM opens and every output path
   (`--record`, `--field-trace`, `--diag-census`) is validated (refused if one
