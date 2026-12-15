@@ -311,18 +311,22 @@ with whatever else that block holds.
 
 - **A**: the AOT gate passed (`rc == 0`, no unsupported destinations).
 - **B**: `vi_irqs > 0`. **C**: `gfx_tasks > 0`, or a graphics task started
-  by a raw SP kick (`rsp_task_starts.raw_kick.gfx > 0`, #363). `gfx_tasks`
-  counts only `osSpTaskLoad` admissions, so a game running its own libultra
-  that clears SP HALT through SP_STATUS never reached C under it. A row
-  without `rsp_task_starts` keeps the old rule, so past runs read as before.
-  Raw-kick audio or other starts do not count. The ledger stores the raw-kick
-  gfx, audio and other counts per result, and refuses a row whose
-  `rsp_task_starts` has no `raw_kick` with all three. Lane 3's offline
-  estimate, not measured: Stage C at 89aee26c (1800 fields) goes from 122 to
-  about 143, and at c8c2e41f (60 fields) from 183 to about 197. Exact counts
-  need a census run that writes the new fields. The census stall signatures
-  (`stall:*`) still follow Lane 2C's vocabulary, which reads `gfx_tasks`
-  alone. **NU**: the image is not uniform (`non_uniform`, else
+  by a raw SP kick (`rsp_task_starts.raw_kick.gfx > 0`, #363). A game
+  running its own libultra starts the RSP by clearing SP HALT through
+  SP_STATUS, not through `osSpTaskLoad`. From 8537284e7 on, `gfx_tasks`
+  counts those raw-kick tasks too (those no shim admitted, so none twice),
+  and the raw-kick term only matters for a row that records the split. Rows
+  from builds before 8537284e7 counted only `osSpTaskLoad` admissions, so
+  their Stage C undercounts: those raw-kick games never reached C. Lane 3's
+  offline estimate from `wave2/lane3-363/stage-c-reclass.md`, not measured:
+  at 89aee26c (1800 fields), 122 counted, likely 143, at most 156; at
+  c8c2e41f (60 fields), 183 counted, likely 197, at most 219. Exact counts
+  need a run at 8537284e7 or later. A row without `rsp_task_starts` keeps
+  `gfx_tasks > 0`. Raw-kick audio or other starts do not count. The ledger
+  stores the raw-kick gfx, audio and other counts per result, and refuses a
+  row whose `rsp_task_starts` has no `raw_kick` with all three. The census
+  stall signatures (`stall:*`) follow Lane 2C's vocabulary, which reads
+  `gfx_tasks`, so they see raw kicks from 8537284e7 on. **NU**: the image is not uniform (`non_uniform`, else
   `blank == false`, else `first_nonuniform_field >= 0`). **audio**: nonzero
   PCM.
 - **D**: the Stage D tier, from `none` up through D0, D1 and D2. `diff`
