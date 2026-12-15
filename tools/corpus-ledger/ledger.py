@@ -94,6 +94,17 @@ def resolve_sha(prefix: str) -> tuple[str, int]:
     return full, int(git("show", "-s", "--format=%ct", full) or 0)
 
 
+# The ref a candidate's base is read from: the main commit its tree was built on.
+MAIN_REFS = ("origin/main", "main")
+
+
+def candidate_base(sha: str | None) -> str | None:
+    for ref in MAIN_REFS:
+        if sha and (base := git("merge-base", sha, ref)):
+            return base
+    return None
+
+
 # --- owners and issues -------------------------------------------------------
 
 def owner_rules() -> list[tuple[re.Pattern, str]]:
@@ -267,10 +278,22 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
     return run_id
 
 
-def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool) -> list[dict]:
+def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: str | None = None) -> list[dict]:
+    """`base` is a candidate run's main commit; None reads it from git."""
     state = state_of(conn, index)
     titles = views.key_titles(state, index)
-    regs = views.regressions_vs_previous(state, run_id)
+    run = state.run(run_id)
+    if run["scope"] != "main":
+        base = base or candidate_base(run["fn64_sha"])
+        at_base = [r["run_id"] for r in state.runs if r["kind"] == run["kind"] and r["scope"] == "main" and base and r["fn64_sha"] == base]
+        if not base:
+            print(f"candidate run #{run_id}: its main base is unknown (not a commit in {REPO}?); no regression check")
+        elif not at_base:
+            print(f"candidate run #{run_id}: no main {run['kind']} run at its base {base[:10]}; no regression check")
+        else:
+            print(f"candidate run #{run_id}: compared with main {run['kind']} run(s) at its base {base[:10]}: "
+                  + ", ".join(f"#{r}" for r in at_base))
+    regs = views.regressions_vs_previous(state, run_id, base)
     for r in regs:
         line = (f"REGRESSION {r['rom'][:12]} {titles.get(r['rom'], '')!s:.40} {r['regression']} "
                 f"(run #{r['prev_run_id']} @{(r['prev_fn64_sha'] or '?')[:8]} -> #{r['run_id']} @{(r['fn64_sha'] or '?')[:8]}); "
@@ -449,6 +472,8 @@ def cmd_record(args) -> None:
     src = Path(args.source).resolve()
     if args.sha is None and args.kind not in ("reel",):
         raise LedgerError("--sha is required (the fn64 commit the run measured)")
+    if args.base and args.scope == "main":
+        raise LedgerError("--base is for a candidate run; a main run is compared with the main run before it")
     if args.kind == "stage-d" and src.is_file():
         if src.name != "verdicts.json":
             raise LedgerError(f"a stage-d source is its output directory or that directory's verdicts.json, not {src.name}")
@@ -467,7 +492,7 @@ def cmd_record(args) -> None:
     unknown = [c for c in ("exec_mode", "binary_sha256", "flags", "policy", "seed") if run[c] is None]
     print(f"build {run['build_key'][:12] if run['build_key'] else 'unknown'}, run key {run['run_key'][:12] if run['run_key'] else 'unknown'}"
           + (f" (not recorded: {', '.join(unknown)})" if unknown else ""))
-    regs = alert(conn, ldir, run_id, index, write=True)
+    regs = alert(conn, ldir, run_id, index, write=True, base=resolve_sha(args.base)[0] if args.base else None)
     warn_unaliased(conn, index)
     print(f"{len(regs)} regression(s) vs the previous {args.kind} run" + (f"; logged to {ldir / 'regressions.jsonl'}" if regs else ""))
     if not args.no_html:
@@ -713,19 +738,66 @@ def cmd_rekind(args) -> None:
         raise LedgerError(f"run #{args.run} is already {old}")
     with store.write_txn(conn):
         store.add_rekind(conn, args.run, args.kind, args.reason.strip(), now_iso())
+    retracted, regs = recheck_regressions(conn, ldir, args.run, index, f"run #{args.run} re-kinded {old} -> {args.kind}: {args.reason.strip()}")
+    print(f"run #{args.run}: {old} -> {args.kind}; {retracted} logged regression(s) retracted")
+    print(f"{len(regs)} regression(s) vs the previous {args.kind} run")
+    print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
+
+
+def logged_regressions(log: Path) -> dict[tuple[int, str, str], dict]:
+    """Regressions logged and not retracted since, keyed (run_id, rom, regression)."""
+    live: dict[tuple[int, str, str], dict] = {}
+    for line in log.read_text().splitlines() if log.exists() else []:
+        r = json.loads(line)
+        key = (r["run_id"], r["rom"], r["regression"])
+        if "retracted" in r:
+            live.pop(key, None)
+        else:
+            live[key] = r
+    return live
+
+
+def recheck_regressions(conn, ldir: Path, run_id: int, index: list[dict], why: str,
+                        base: str | None = None) -> tuple[int, list[dict]]:
+    """Bring regressions.jsonl in line with what the current rule finds for
+    `run_id`: retract each logged regression it no longer finds, and log the
+    ones it finds that are not logged. Returns (retracted, current)."""
     log = ldir / "regressions.jsonl"
-    lines = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-    retracted = {(r["rom"], r["regression"]) for r in lines if r["run_id"] == args.run and "retracted" in r}
-    stale = [r for r in lines if r["run_id"] == args.run and "retracted" not in r and (r["rom"], r["regression"]) not in retracted]
+    logged = {k: r for k, r in logged_regressions(log).items() if k[0] == run_id}
+    regs = alert(conn, ldir, run_id, index, write=False, base=base)
+    now = {(r["run_id"], r["rom"], r["regression"]): r for r in regs}
+    stale = [r for k, r in logged.items() if k not in now]
     for r in stale:
         store.append_private(log, json.dumps({
             "rom": r["rom"], "run_id": r["run_id"], "regression": r["regression"], "rule": r.get("rule"),
-            "retracted": f"run #{args.run} re-kinded {old} -> {args.kind}: {args.reason.strip()}", "detected_at": now_iso(),
-        }, sort_keys=True))
-    print(f"run #{args.run}: {old} -> {args.kind}; {len(stale)} logged regression(s) retracted")
-    regs = alert(conn, ldir, args.run, index, write=True)
-    print(f"{len(regs)} regression(s) vs the previous {args.kind} run")
-    print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
+            "retracted": why, "detected_at": now_iso()}, sort_keys=True))
+    for k, r in now.items():
+        if k not in logged:
+            store.append_private(log, json.dumps({**r, "detected_at": now_iso()}, sort_keys=True))
+    return len(stale), regs
+
+
+def cmd_recheck(args) -> None:
+    """Re-run the regression rule for runs with logged regressions (or the
+    runs named) and retract what it no longer finds."""
+    ldir = ledger_dir(args)
+    conn = store.connect(ldir)
+    index = load_index(Path(args.index))
+    if not args.reason.strip():
+        raise LedgerError("--reason must say why the logged regressions are rechecked")
+    runs = args.run or sorted({k[0] for k in logged_regressions(ldir / "regressions.jsonl")})
+    base = resolve_sha(args.base)[0] if args.base else None
+    if base and len(runs) != 1:
+        raise LedgerError("--base names one candidate's base; pass it with exactly one --run")
+    state = state_of(conn, index)
+    for run_id in runs:
+        try:
+            state.run(run_id)
+        except StopIteration:
+            raise LedgerError(f"no run #{run_id}") from None
+    for run_id in runs:
+        retracted, regs = recheck_regressions(conn, ldir, run_id, index, f"recheck: {args.reason.strip()}", base)
+        print(f"run #{run_id}: {retracted} logged regression(s) retracted, {len(regs)} found now")
 
 
 def gate_inputs_from_file(conn, state, path: Path) -> list[tuple[int, str | None, str]]:
@@ -905,6 +977,8 @@ def main(argv=None) -> int:
     p.add_argument("--kind", required=True, choices=store.KINDS)
     p.add_argument("--sha", help="fn64 commit the run measured (required except for reel, which records it)")
     p.add_argument("--scope", default="main", choices=store.SCOPES, help="main = a commit on main; candidate = a PR/branch tree")
+    p.add_argument("--base", help="candidate only: the main commit its tree was built on, when git cannot find it "
+                                  "(default: its merge-base with origin/main)")
     p.add_argument("--label", help="short name for this run (default: the file name)")
     p.add_argument("--knobs", help="fields, timeouts, env, parallelism")
     p.add_argument("--lane", help="lane that produced the run")
@@ -950,6 +1024,12 @@ def main(argv=None) -> int:
     p = sub.add_parser("gate-input", help="attribute cold or capture to stored aot-gate results from a lane's file")
     p.add_argument("file", help="lines of `<run_id> <ROM sha256 prefix | *> <cold|capture>`")
     p.set_defaults(func=cmd_gate_input)
+
+    p = sub.add_parser("recheck", help="re-run the regression rule for runs with logged regressions; retract what it no longer finds")
+    p.add_argument("--run", type=int, action="append", help="only this run (repeatable); default: every run with a logged regression")
+    p.add_argument("--base", help="a candidate run's main commit, when git cannot find it (one --run only)")
+    p.add_argument("--reason", required=True, help="why the logged regressions are rechecked")
+    p.set_defaults(func=cmd_recheck)
 
     p = sub.add_parser("rekind", help="give a stored run the kind it should have been recorded under")
     p.add_argument("--run", type=int, required=True)

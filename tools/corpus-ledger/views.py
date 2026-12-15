@@ -343,14 +343,24 @@ def regression(prev, row, kind: str) -> str | None:
     return None
 
 
-def regressions_vs_previous(state: State, run_id: int) -> list[dict]:
-    """ROMs in `run_id` that regressed (see `regression`) against their latest
-    earlier main-scope result of the same kind, in main-history order.
-    Candidate runs are compared with main but never become the baseline."""
+def regressions_vs_previous(state: State, run_id: int, base: str | None = None) -> list[dict]:
+    """ROMs in `run_id` that regressed (see `regression`) against a main-scope
+    result of the same kind. A main run is compared with the latest earlier one,
+    in main-history order. A candidate is compared only with main runs measured
+    at `base`, the main commit it was built on: a main run at any other commit
+    differs by every change between the two, so its rows say nothing about the
+    candidate's own change. No base, or no main run at it: nothing to compare.
+    Candidate runs never become the baseline."""
     run = state.run(run_id)
     kind = run["kind"]
-    earlier = sorted((r for r in state.runs if r["kind"] == kind and r["scope"] == "main" and r["run_id"] != run_id
-                      and state.order[r["run_id"]] < state.order[run_id]), key=lambda r: state.order[r["run_id"]])
+    if run["scope"] == "main":
+        earlier = sorted((r for r in state.runs if r["kind"] == kind and r["scope"] == "main" and r["run_id"] != run_id
+                          and state.order[r["run_id"]] < state.order[run_id]), key=lambda r: state.order[r["run_id"]])
+    elif base is None:
+        return []
+    else:
+        earlier = sorted((r for r in state.runs if r["kind"] == kind and r["scope"] == "main" and r["fn64_sha"] == base),
+                         key=lambda r: state.order[r["run_id"]])
     out = []
     for rom, row in sorted(state.results[run_id].items()):
         prev_run = next((p for p in reversed(earlier) if rom in state.results[p["run_id"]]), None)

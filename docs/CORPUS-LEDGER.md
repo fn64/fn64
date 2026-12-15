@@ -42,10 +42,23 @@ reads the new kind. It appends a retraction line to `regressions.jsonl` for
 each regression logged for that run, then logs any the run shows against
 earlier runs of its new kind.
 
-`record` compares each ROM with the latest earlier main-scope run of the same
-kind that included it, prints the regressions, appends them to
-`regressions.jsonl`, and regenerates `ledger.html`. Recording the same file
-again is refused.
+`record` compares each ROM with a main-scope run of the same kind that
+included it, prints the regressions, appends them to `regressions.jsonl`, and
+regenerates `ledger.html`. Recording the same file again is refused.
+
+- A main run is compared with the latest earlier main run, in main-history order.
+- A candidate run is compared only with main runs measured at its base: the
+  main commit its tree was built on, read as `git merge-base <sha>
+  origin/main` (else `main`), or given with `record --base <sha>` when git
+  cannot find it. A main run at any other commit differs by every change in
+  between, so a row that moved says nothing about the candidate's own
+  change. With no main run of that kind at its base, `record` says so and
+  checks nothing. Candidate runs are never a baseline.
+- `ledger recheck --reason '<why>' [--run N ...] [--base <sha>]` re-runs the
+  rule for every run with a logged regression (or the runs named): it
+  appends a retraction for each logged regression the rule no longer finds,
+  and logs any it finds that are not logged. `rekind` does the same for the
+  run it re-kinds.
 
 A regression is a drop in the highest stage a ROM reaches, not a pass turning
 into a panic:
@@ -243,6 +256,7 @@ directory 0700, files 0600:
     ledger.py resign [--run N --reasons FILE]
     ledger.py rekind --run N --kind K --reason '<why>'
     ledger.py gate-input <file>             # attribute cold/capture to stored aot-gate results
+    ledger.py recheck --reason '<why>' [--run N ...] [--base <sha>]
     ledger.py owner '<signature>' '<lane>'
     ledger.py alias --compute | <map.json>
     ledger.py reconcile

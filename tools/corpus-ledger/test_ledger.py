@@ -259,6 +259,42 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("0 regression", out)
 
+    def test_a_candidate_is_compared_only_with_main_runs_at_its_base(self):
+        dead = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 0, "blank": True}]
+        live = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("m1.jsonl", dead)))[0], 0)
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("m2.jsonl", live)))[0], 0)
+        # Built on sha_a: main run #2 at sha_b is a different base, so its live row is no baseline.
+        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--scope", "candidate",
+                           "--base", self.sha_a, str(self.sweep("c1.jsonl", dead)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"compared with main sweep-60f run(s) at its base {self.sha_a[:10]}: #1", out)
+        self.assertIn("0 regression", out)
+        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--scope", "candidate",
+                           "--base", self.sha_b, str(self.sweep("c2.jsonl", dead + [{"sha256": ROMS[3], "rc": 0}])))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
+        other = git_sha("HEAD~2")
+        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--scope", "candidate",
+                           "--base", other, str(self.sweep("c3.jsonl", dead + [{"sha256": ROMS[1], "rc": 0}])))
+        self.assertIn(f"no main sweep-60f run at its base {other[:10]}; no regression check", out)
+        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--base", self.sha_a,
+                           str(self.sweep("m3.jsonl", live + [{"sha256": ROMS[2], "rc": 0}])))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("--base is for a candidate run", out)
+
+        # A flag logged under the old rule (candidate #3 against main #2) is retracted by recheck.
+        log = self.ldir / "regressions.jsonl"
+        store.append_private(log, json.dumps({"rom": ROMS[0], "run_id": 3, "regression": "stage NU -> none", "rule": "stage-reached"}))
+        rc, out = self.cli("--no-summary", "recheck", "--run", "3", "--base", self.sha_a, "--reason", "same-base rule")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("run #3: 1 logged regression(s) retracted, 0 found now", out)
+        rc, out = self.cli("--no-summary", "recheck", "--run", "4", "--base", self.sha_b, "--reason", "same-base rule")
+        self.assertIn("run #4: 0 logged regression(s) retracted, 1 found now", out)
+        live_logged = ledger.logged_regressions(log)
+        self.assertEqual(sorted(k[0] for k in live_logged), [4])
+        self.assertEqual([json.loads(l)["retracted"] for l in log.read_text().splitlines() if "retracted" in l], ["recheck: same-base rule"])
+
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"
         d.mkdir()
@@ -1543,7 +1579,7 @@ class RecordTests(unittest.TestCase):
         good = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
         self.assertEqual(self.cli("--no-summary", "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("a.jsonl", good)))[0], 0)
         # A capture row from before record checked mode: rc is the capture tool's.
-        rc, out = self.cli("--no-summary", "record", "--kind", "diag", "--scope", "candidate", "--sha", self.sha_b,
+        rc, out = self.cli("--no-summary", "record", "--kind", "diag", "--scope", "candidate", "--sha", self.sha_b, "--base", self.sha_a,
                            str(self.sweep("cap.jsonl", [{"sha256": ROMS[0], "rc": 1}])))
         self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
         log = self.ldir / "regressions.jsonl"
