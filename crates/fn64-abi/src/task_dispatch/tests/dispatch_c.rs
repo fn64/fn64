@@ -214,6 +214,68 @@ fn unknown_task_lle_resolves_rspboot_style_imem_overlay_and_resumes() {
     );
 }
 
+/// An RSP write-DMA whose SP_MEM_ADDR selects IMEM copies IMEM, not DMEM,
+/// to RDRAM. A guest-owned rspboot that patches its own RDRAM image this way
+/// otherwise reloads zeroed instructions on its next boot and re-runs the
+/// previous task's microcode.
+#[test]
+fn unknown_task_lle_write_dma_from_imem_copies_imem_to_rdram() {
+    const TARGET: usize = 0x300;
+    crate::load_rom(Vec::new());
+    let mtc0 = |rt: u32, rd: u32| (0x10 << 26) | (0x04 << 21) | (rt << 16) | (rd << 11);
+    let program = [
+        0x2402_1000u32, // addiu $2, $0, 0x1000: SP_MEM_ADDR selects IMEM 0
+        mtc0(2, 0),
+        0x2403_0000 | TARGET as u32,
+        mtc0(3, 1),
+        0x2404_0007, // one eight-byte line
+        mtc0(4, 3),  // SP_WR_LEN
+        0x0000_000D,
+    ];
+    let mut rdram = vec![0u8; 0x1000];
+    prepare_renderer_rdram(&mut rdram);
+    let program_bytes: Vec<u8> = program.into_iter().flat_map(u32::to_be_bytes).collect();
+    let generation_before = with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
+                &program_bytes,
+            )
+            .unwrap();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Dmem, 0),
+                &[0xEE; 8],
+            )
+            .unwrap();
+        memory.imem_generation()
+    });
+    set_render_backend_with_policy(
+        Box::new(StatusRenderBackend(FrameStatus::Complete)),
+        rdram.len(),
+        GraphicsTaskExecutionPolicy::LleAccuracy,
+    );
+    crate::pi::set_live_sp_pc(0);
+
+    let result =
+        unsafe { dispatch_lle_task(rdram.as_mut_ptr(), None, false, None, None, None, None) };
+
+    assert!(result.pending_raw_dpc_task_batch.is_none());
+    let copied = [
+        u32::from_ne_bytes(rdram[TARGET..TARGET + 4].try_into().unwrap()),
+        u32::from_ne_bytes(rdram[TARGET + 4..TARGET + 8].try_into().unwrap()),
+    ];
+    assert_eq!(copied, [program[0], program[1]], "RDRAM holds the IMEM words");
+    with_host(|host| {
+        assert_eq!(
+            host.device_fabric.rsp_memory().imem_generation(),
+            generation_before,
+            "an IMEM-sourced write does not replace IMEM"
+        );
+    });
+}
+
 #[test]
 fn xbus_dpc_submission_stages_logical_dmem_commands_for_renderer() {
     use fn64_render::RenderConfig;

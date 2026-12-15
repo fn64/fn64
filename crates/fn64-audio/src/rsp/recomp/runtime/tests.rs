@@ -471,6 +471,40 @@ fn imem_overlay_completion_replaces_logical_words_and_advances_dma() {
 }
 
 #[test]
+fn dma_write_from_imem_defers_to_the_host_without_touching_rdram() {
+    let mut rdram = vec![0x55u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    m.dmem.as_bytes_mut()[0x20..0x28].fill(0xEE);
+    m.set_dma_dram(0x200);
+    m.set_dma_mem(0x1020);
+    assert_eq!(m.write_cp0(3, 7), Some(RspExitReason::ImemDmaWrite));
+    assert_eq!(m.ctx.dma_mem_address, 0x1020);
+    assert_eq!(m.ctx.dma_dram_address, 0x200);
+    assert!(m.take_rdram_writes().is_empty());
+    assert!(m.rdram.iter().all(|&byte| byte == 0x55));
+}
+
+#[test]
+fn imem_write_completion_copies_logical_imem_words_and_keeps_the_imem_select() {
+    let mut rdram = vec![0u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    m.dmem.as_bytes_mut()[0x20..0x28].fill(0xEE);
+    let mut imem = [0u8; DMEM_SIZE];
+    imem[0x20..0x28].copy_from_slice(&[0x3C, 0x01, 0x12, 0x34, 0x34, 0x21, 0x56, 0x78]);
+    m.set_dma_dram(0x200);
+    m.set_dma_mem(0x1020);
+    assert_eq!(m.dma_write(7), Some(RspExitReason::ImemDmaWrite));
+
+    m.complete_imem_dma_write(&imem);
+
+    assert_eq!(read_rdram_word(m.rdram, 0x200), 0x3C01_1234);
+    assert_eq!(read_rdram_word(m.rdram, 0x204), 0x3421_5678);
+    assert_eq!(m.take_rdram_writes(), vec![(0x200, 0x208)]);
+    assert_eq!(m.ctx.dma_mem_address, 0x1028);
+    assert_eq!(m.ctx.dma_dram_address, 0x208);
+}
+
+#[test]
 fn pending_imem_dma_span_tracks_aligned_rectangular_and_wrapped_destinations() {
     let mut rdram = vec![0u8; 0x1000];
     let mut m = RspMachine::new(&mut rdram);
@@ -938,6 +972,10 @@ fn submissions_only_drain_cannot_discard_temporal_before_images() {
 
 fn write_rdram_word(rdram: &mut [u8], offset: usize, value: u32) {
     rdram[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn read_rdram_word(rdram: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes(rdram[offset..offset + 4].try_into().unwrap())
 }
 
 fn read_rdram_i16(rdram: &[u8], offset: usize) -> i16 {

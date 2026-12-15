@@ -367,6 +367,7 @@ fn run_speculative_audio_lle_with_limits(
 
         match result.reason {
             RspExitReason::Broke => break,
+            RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             RspExitReason::SwapOverlay => {
                 machine.complete_imem_dma(&mut imem);
                 persistent_memory
