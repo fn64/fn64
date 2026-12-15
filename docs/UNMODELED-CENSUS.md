@@ -102,18 +102,17 @@ them. A failure after admission (GPU execution, publication) appears as a
 
 ## Probes
 
-- `fn64-k10-probe --diag-census <path>`: an out-of-tree copy of the lane-2 k10
-  probe (`docs/PERF-BASELINE.md`), not in git until the probe moves in-tree.
-  It writes the census at exit and from its panic hook. Its per-field trace
-  is the evidence for behavior neutrality.
-  For boot-stall triage it also takes `--thread-pcs` and `--device-tail`.
+- `fn64-k10-probe --diag-census <path>` (`tools/k10-probe`, built with
+  `scripts/probe-at-main.sh`): writes the census at exit and from its panic
+  hook. Its `--field-trace` is the evidence for behavior neutrality.
+  For boot-stall triage it also takes `--thread-pcs` and `--device-trace`.
   `--thread-pcs` prints, per executor thread id, the entry PC of the last
   dispatch turn and the last host call: the target and continuation PC
   supplied at the resolved host-call boundary, plus the C shim name when it went
   through `call_c` (`fn64_abi::recompiled` spin telemetry, `ThreadPcSample`).
   A turn is one dispatch recording site; a unified slice can hold several.
-  `--device-tail` keeps the device-fabric trace so the run ends with its last
-  24 non-VI device events.
+  `--device-trace` keeps the device-fabric trace so the run ends with its last
+  12 non-VI device events.
 - `tools/corpus-reel`: `fn64-corpus-reel --diag-census` writes `diag-census.json`
   beside `capture.json` from the panic hook's elected crash owner, or at exit
   after the render worker is joined.

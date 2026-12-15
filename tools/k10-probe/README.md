@@ -49,6 +49,8 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --sample-wait-pc      execution-destination history and spin telemetry
     --only-guest-kernel   exit without running when discovery binds a HostKernel
     --device-trace        retain device events for the stall census tail (memory grows with run length)
+    --thread-pcs          spin telemetry only: census.thread_pc lines (last dispatch PC, last host call) on every run
+    --diag-census PATH    arm fn64-diag and write its census JSON (docs/UNMODELED-CENSUS.md)
     --field-trace PATH    one row per pump (below)
     --record PATH         JSON run record, schema fn64.k10-probe.run.v1
 
@@ -76,9 +78,9 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   as given. Both come from one read, and the probe panics if boot saw different
   bytes. `unsupported_presents` counts unsupported post-VI deliveries the probe
   observed; the presenter holds one pending delivery, so one overwritten
-  between pumps is not seen. Once the ROM opens and both output paths are
-  validated (refused if either names the ROM or the other), both are
-  truncated before boot, so a skipped or crashed run never leaves an earlier
+  between pumps is not seen. Once the ROM opens and every output path
+  (`--record`, `--field-trace`, `--diag-census`) is validated (refused if one
+  names the ROM or another output), each is truncated before boot, so a skipped or crashed run never leaves an earlier
   run's files behind; a run refused earlier leaves them untouched.
 - A panic prints one stderr line before the usual `panicked at` (exit status
   unchanged):
@@ -89,11 +91,22 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   finished). The counters are read as one consistent snapshot; if the
   pump thread is mid-update for too long the line is
   `panic_counters: unavailable (counters mid-update)` instead. `run()` and
-  `run_generated()` install this process-wide panic hook once.
+  `run_generated()` install this process-wide panic hook once. With
+  `--diag-census` the same hook counts the panic as a `refusal` and rewrites
+  the census file before the usual message.
 - Runs that stall (fewer than 60 fields, no VI, or a uniform last frame) also
   print a `diag:` line and `census.*` lines for threads, queues and devices.
   The device tail needs `--device-trace`; without it the line says retention
-  is off.
+  is off. `--diag-census` prints these lines on every run, not only stalls,
+  and prints
+  `census.rsp_starts: shim_gfx= shim_audio= shim_other= raw_gfx= raw_audio= raw_other=`
+  before `done:`. `--thread-pcs` prints one `census.thread_pc:` line on every
+  run for each thread identity spin telemetry sampled: a thread that never
+  ran has none, and `id=None` is a turn outside any guest thread. The census
+  file is written through the handle claimed at startup, after the render
+  worker is joined, and from the panic hook under the same lock, so a
+  successful write leaves one complete snapshot; a failed hook write is
+  reported on stderr.
 
 `Cargo.lock` starts as a copy of the workspace lock so versions match; the crate
 is its own workspace to keep `dynamic-mapped-runtime` out of root feature

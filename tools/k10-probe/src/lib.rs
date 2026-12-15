@@ -51,11 +51,15 @@ impl RunOutcome {
 static PUBLISHED: panic_counters::Published = panic_counters::Published::new();
 static PANIC_PRINTED: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+static DIAG_CENSUS: std::sync::OnceLock<fn64_diag::CensusFile> = std::sync::OnceLock::new();
 
 /// Prints one `panic_counters:` line on the first panic, then chains to the
 /// previous hook (so `panicked at` and the nonzero exit stay). The hook reads
 /// only the lock-free [`PUBLISHED`] snapshot: the panic may have fired with a
-/// runtime lock held.
+/// runtime lock held. With `--diag-census` it also counts the panic as a
+/// refusal and rewrites the census; `fn64_diag` never panics while holding its
+/// table lock, and [`fn64_diag::CensusFile`] serializes this write with the
+/// exit write.
 fn install_counter_panic_hook() {
     HOOK_INSTALLED.call_once(|| {
         let prev = std::panic::take_hook();
@@ -71,9 +75,37 @@ fn install_counter_panic_hook() {
                     ),
                 };
             }
+            if let Some(census) = DIAG_CENSUS.get() {
+                let message = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                let file = info
+                    .location()
+                    .map_or_else(String::new, |l| fn64_diag::normalize_location(l.file()));
+                fn64_diag::hit_with(fn64_diag::Kind::Refusal, "panic", || {
+                    format!("{file}: {}", fn64_diag::normalize_message(&message))
+                });
+                if let Err(err) = census.write_snapshot() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[fn64-k10-probe] diag-census: panic-hook write failed: {err}"
+                    );
+                }
+            }
             prev(info);
         }));
     });
+}
+
+fn write_diag_census() {
+    if let Some(census) = DIAG_CENSUS.get() {
+        census
+            .write_snapshot()
+            .unwrap_or_else(|err| panic!("write --diag-census: {err}"));
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -297,6 +329,8 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut device_trace = false;
     let mut field_trace_path: Option<PathBuf> = None;
     let mut record_path: Option<PathBuf> = None;
+    let mut diag_census_path: Option<PathBuf> = None;
+    let mut thread_pcs = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -307,6 +341,10 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             "--sample-wait-pc" => sample_wait_pc = true,
             "--only-guest-kernel" => only_guest_kernel = true,
             "--device-trace" => device_trace = true,
+            "--thread-pcs" => thread_pcs = true,
+            "--diag-census" => {
+                diag_census_path = Some(PathBuf::from(args.next().expect("--diag-census path")))
+            }
             "--field-trace" => {
                 field_trace_path = Some(PathBuf::from(args.next().expect("--field-trace path")))
             }
@@ -330,7 +368,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             other => panic!("unknown arg {other}"),
         }
     }
-    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--device-trace] [--field-trace PATH] [--record PATH]");
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--record PATH]");
 
     // Claim the output paths before booting: a skipped, panicked or killed run
     // must never leave an earlier run's record or trace for a sweep to read,
@@ -346,10 +384,24 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut field_trace = field_trace_path
         .as_deref()
         .map(|path| claim_output("--field-trace", path, &mut claimed));
-    for file in record_file.iter().chain(field_trace.iter()) {
+    let diag_census_file = diag_census_path
+        .as_deref()
+        .map(|path| claim_output("--diag-census", path, &mut claimed));
+    for file in record_file
+        .iter()
+        .chain(field_trace.iter())
+        .chain(diag_census_file.iter())
+    {
         file.set_len(0).expect("truncate output");
     }
     drop(claimed);
+    if let Some(file) = diag_census_file {
+        if DIAG_CENSUS.set(fn64_diag::CensusFile::new(file)).is_err() {
+            panic!("one --diag-census run per process");
+        }
+        fn64_diag::redact(&rom_path.to_string_lossy());
+        fn64_diag::arm();
+    }
 
     let raw_bytes = std::fs::read(&rom_path).expect("read rom");
     let file_sha256_hex = sha256_hex(&raw_bytes);
@@ -386,6 +438,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     if device_trace {
         fn64_abi::set_device_trace_enabled(true);
     }
+    if thread_pcs {
+        fn64_abi::recompiled::set_spin_telemetry_enabled(true);
+    }
     let requested = serde_json::json!({
         "fields": target_fields,
         "timeout_secs": timeout_secs,
@@ -415,6 +470,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             );
         }
         let _ = fn64_abi::prepare_process_exit();
+        write_diag_census();
         return;
     }
 
@@ -656,7 +712,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         .map(|a| a.activations)
         .sum::<u64>()
         .saturating_add(dyn_telem.dropped_identity_activations);
-    if vi_fields_pumped < 60 || dts.vi_interrupts == 0 || last_blank {
+    let spin =
+        (sample_wait_pc || thread_pcs).then(fn64_abi::recompiled::copy_spin_telemetry_snapshot);
+    if vi_fields_pumped < 60 || dts.vi_interrupts == 0 || last_blank || diag_census_path.is_some() {
         let blocked_queues = ec
             .queues
             .iter()
@@ -767,10 +825,27 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         } else {
             println!("[fn64-k10-probe] census.device_tail: retention off (--device-trace)");
         }
-        if sample_wait_pc {
-            let spin = fn64_abi::recompiled::copy_spin_telemetry_snapshot();
+        if let Some(spin) = &spin {
             println!("[fn64-k10-probe] spin_telemetry: {}", spin.format_compact());
         }
+    }
+    let hex = |pc: Option<u32>| pc.map_or_else(|| "-".to_owned(), |pc| format!("{pc:#010x}"));
+    for sample in spin
+        .iter()
+        .filter(|_| thread_pcs)
+        .flat_map(|s| s.threads.iter())
+    {
+        println!(
+            "[fn64-k10-probe] census.thread_pc: id={:?} turns={} last_pc={} dyn={} host_calls={} host_target={} resume_pc={} shim={}",
+            sample.thread,
+            sample.turns,
+            hex(sample.last_pc),
+            sample.last_pc_dynamic,
+            sample.host_calls,
+            hex(sample.last_host_target),
+            hex(sample.last_host_resume_pc),
+            sample.last_shim.unwrap_or("-"),
+        );
     }
     fn64_abi::recompiled::report_dispatch_census();
     if fn64_abi::executor_yield_census_armed() {
@@ -788,6 +863,18 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     };
     let first_gfx = first_gfx_field.map_or(-1, |f| f as i64);
     let first_nonuniform = first_nonuniform_field.map_or(-1, |f| f as i64);
+    if diag_census_path.is_some() {
+        let starts = fn64_abi::rsp_task_starts();
+        println!(
+            "[fn64-k10-probe] census.rsp_starts: shim_gfx={} shim_audio={} shim_other={} raw_gfx={} raw_audio={} raw_other={}",
+            starts.shim.gfx,
+            starts.shim.audio,
+            starts.shim.other,
+            starts.raw_kick.gfx,
+            starts.raw_kick.audio,
+            starts.raw_kick.other,
+        );
+    }
     println!(
         "[fn64-k10-probe] done: cart={cart_id} vi_fields={vi_fields_pumped} vi_irqs={} blank={last_blank} unique_presents={presented_frames} gfx_tasks={gfx} audio_tasks={aud} dyn_units={dyn_units} dyn_activations={dyn_activations} first_gfx_field={first_gfx} first_nonuniform_field={first_nonuniform} elapsed={elapsed:.2}s fn64_sha={FN64_SHA} dirty={FN64_DIRTY} unsupported_presents={unsupported_presents} outcome={}",
         dts.vi_interrupts,
@@ -843,7 +930,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         });
         write_record(file, &record);
     }
+    // After the render worker is joined, so its last hits are in the census.
     let _ = fn64_abi::prepare_process_exit();
+    write_diag_census();
     assert!(
         charged.is_none() || generated_instructions > 0,
         "AOT probe charged zero generated instructions"
