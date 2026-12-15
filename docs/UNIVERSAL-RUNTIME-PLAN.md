@@ -932,9 +932,12 @@ COP1 doubleword transfers (LDC1, SDC1, DMTC1, DMFC1) under FR=0 ignore the
 register index's low bit, so an odd index names its even pair. The manual
 leaves this undefined; n64-systemtest (MIT) records it on hardware
 (`LDC1InHalfMode`, `SDC1InHalfMode`, `HalfMode`). Some guest kernels' context
-save and restore issue `sdc1`/`ldc1` on all 32 FPRs with FR=0. Other FR=0 odd
-doubleword operands stay loud: hardware reads or writes the odd physical FGR,
-which is hidden under FR=0 and has no counterpart in this view. The view itself
+save and restore issue `sdc1`/`ldc1` on all 32 FPRs with FR=0. Odd arithmetic
+doubleword operands under FR=0 stay loud. Hardware masks an odd `fs` the same
+way, but an odd `ft` or `fd` uses the odd physical FGR, which is hidden under
+FR=0 and has no counterpart in this view
+(`HalfMode64BitOperationsWithOddIndex`). The generated-C lane still asserts on
+any odd FR=0 doubleword (`CHECK_FR`). The view itself
 is the documented register organization, not a silicon-parity claim: after a
 mode switch, hardware shows FR=0 odd singles in the even FGR's high word.
 
