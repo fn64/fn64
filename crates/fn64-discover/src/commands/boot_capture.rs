@@ -197,7 +197,7 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
     })
 }
 
-fn read_rom_bounded(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn read_rom_bounded(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("inspecting ROM {}: {error}", path.display()))?;
     if !metadata.file_type().is_file() {

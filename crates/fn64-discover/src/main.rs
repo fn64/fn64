@@ -114,6 +114,8 @@ enum Command {
     ValidateTrainingWorkspace(PassthroughArgs),
     AttributeKnownFunctions(PassthroughArgs),
     BootCapture(PassthroughArgs),
+    /// Select the first capture with the fewest unsupported gate destinations.
+    SelectBootCapture(commands::select_boot_capture::Args),
     ClassifyCallerless(PassthroughArgs),
 }
 
@@ -181,6 +183,7 @@ const SUBCOMMAND_NAMES: &[&str] = &[
     "validate-training-workspace",
     "attribute-known-functions",
     "boot-capture",
+    "select-boot-capture",
     "classify-callerless",
 ];
 
@@ -269,6 +272,7 @@ fn dispatch(command: Command) -> Result<(), CommandError> {
         }
         Command::ValidateTrainingWorkspace(a) => commands::validate_training_workspace::run(a.args),
         Command::AttributeKnownFunctions(a) => commands::attribute_known_functions::run(a.args),
+        Command::SelectBootCapture(a) => commands::select_boot_capture::run(a),
         Command::BootCapture(a) => commands::boot_capture::run(a.args),
         Command::ClassifyCallerless(a) => commands::classify_callerless::run(a.args),
     }

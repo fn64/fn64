@@ -24,7 +24,7 @@ MAIN_RS = CRATE / "src/main.rs"
 
 TEST_MARKER = re.compile(r"(?m)^\s*#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]")
 MOD_DECL = re.compile(r"(?m)^pub mod (\w+);")
-VARIANT_DECL = re.compile(r"(?m)^\s{4}(\w+)\(PassthroughArgs\),")
+VARIANT_DECL = re.compile(r"(?m)^\s{4}(\w+)\((?:PassthroughArgs|commands::(\w+)::Args)\),")
 
 # Every subcommand module known to carry a unit-test module today. A module
 # moving into or out of this set is a real change worth a reviewer's eye,
@@ -45,6 +45,7 @@ EXPECTED_TEST_MODULES = {
     "produce_snapshot_workspace",
     "rom_identity",
     "run_wm_writer_audit",
+    "select_boot_capture",
     "validate_executable_image_group",
 }
 
@@ -75,11 +76,16 @@ def main() -> int:
         snake = re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower()
         return snake
 
-    variant_names = VARIANT_DECL.findall(main_source)
-    if len(variant_names) != 52:
-        errors.append(f"expected 52 Command variants, found {len(variant_names)}")
+    variants = VARIANT_DECL.findall(main_source)
+    if len(variants) != 53:
+        errors.append(f"expected 53 Command variants, found {len(variants)}")
 
-    expected_modules_from_variants = {variant_to_module(v) for v in variant_names}
+    expected_modules_from_variants = set()
+    for variant, args_module in variants:
+        module = variant_to_module(variant)
+        if args_module and args_module != module:
+            errors.append(f"Command variant {variant} takes Args from {args_module}, expected {module}")
+        expected_modules_from_variants.add(module)
     for name in sorted(expected_modules_from_variants - declared_modules):
         errors.append(f"Command variant expects module `{name}` but it is not declared in commands/mod.rs")
     for name in sorted(declared_modules - expected_modules_from_variants):

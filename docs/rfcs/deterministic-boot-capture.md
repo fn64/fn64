@@ -55,6 +55,33 @@ Many compressed or overlay-heavy boots load the code their `boot` bank calls onl
 
 **Ladder.** A longer or modeled run can reach an overwrite or fault that an earlier stop avoids, so no single configuration dominates. `BOOT_CAPTURE_LADDER_V1` (`fn64-discover boot-capture --ladder`) tries, in order, `StopAtFirstLaunch` at 20M and 200M instructions, then `CompleteModeledTasks` at 20M and 200M, and keeps the first receipt.
 
+### 2.4 Selecting a receipt for the whole-ROM gate
+
+A successful capture can still leave a call outside every mapped bank.
+`fn64-discover select-boot-capture --rom <input> --output <new-file>` tries
+the same ladder in order. It runs automatic discovery once and gives each
+receipt a fresh copy of the discovered facts. The same preparation used by
+`gate-rom-recompile` replays admission, composes the banks and materializes
+the pack. A capture or preparation refusal has no score.
+
+The selector keeps the receipt with the fewest unsupported destinations
+in the whole-program closure scoreboard. Earlier attempts win ties. A zero
+ends the search immediately. Each attempt stands alone, so a bank or
+translation observed in one attempt cannot supply another attempt's
+missing destination.
+
+The JSON report on stdout includes the normalized ROM digest, each attempted
+configuration and its refusal or count, and the zero-based `selected_index`.
+If no attempt completes preparation, that index is null and the command
+fails without writing a receipt. Otherwise it writes the selected receipt
+in the existing format, even when its count is positive. The output path
+must be new.
+
+Selection does not compile or run a runner. Pass the receipt through
+`FN64_BOOT_CAPTURE_RECEIPT` to `gate-rom-recompile` for the full gate.
+Only a successful compilation and harness run with zero unsupported
+destinations counts as a Stage A pass.
+
 ## 3. Mandatory Two-Run SHA-256 Determinism Gate
 
 A single dynamic run is never accepted as authority. `run_deterministic_boot_capture` executes **two independent runs** (`run1`, `run2`) from fresh allocations and passes both snapshots to `verify_two_run_boot_capture`:

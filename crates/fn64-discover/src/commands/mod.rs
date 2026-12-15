@@ -52,6 +52,7 @@ pub mod produce_snapshot_workspace;
 pub mod profile_overlay_regions;
 pub mod rom_identity;
 pub mod run_wm_writer_audit;
+pub mod select_boot_capture;
 pub mod stage_snapshot_bank;
 pub mod validate_candidate_receipts;
 pub mod validate_executable_image_group;

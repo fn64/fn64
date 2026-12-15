@@ -489,6 +489,19 @@ fn load_validated_boot_capture_receipt(
     Ok(receipt)
 }
 
+pub(super) fn capture_unsupported_count(
+    discovery: &fn64_discover::AutoDiscovery,
+    receipt: &BootCaptureReceiptV1,
+) -> Result<u64, String> {
+    prepare_rom_recompile(
+        &discovery.rom,
+        discovery.facts.clone(),
+        discovery.selected,
+        Some(receipt),
+    )
+    .map(|prepared| prepared.board.unsupported)
+}
+
 fn prepare_rom_recompile(
     rom: &fn64_discover::NormalizedRom,
     mut facts: FactDb,
