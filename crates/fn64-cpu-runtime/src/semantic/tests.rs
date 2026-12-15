@@ -625,6 +625,56 @@
         assert_eq!(run.instructions, 0);
     }
 
+    /// Odd-indexed COP1 doubleword transfers: FR=0 ignores the index's low bit
+    /// (n64-systemtest `SDC1InHalfMode`, `LDC1InHalfMode`, `HalfMode`); FR=1
+    /// names the register itself.
+    fn run_odd_doubleword_transfers(status: u32, seed: &[(u8, u64)]) -> RecompContext {
+        let catalog = catalog_of(&[
+            0x3c08_8000, // lui $t0,0x8000
+            0xf501_0000, // sdc1 $f1,0($t0)
+            0x44a9_1800, // dmtc1 $t1,$f3
+            0xd505_0000, // ldc1 $f5,0($t0)
+            0x4422_1800, // dmfc1 $v0,$f3
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+        let mut ctx = RecompContext::new();
+        ctx.cop0_status = status;
+        for &(idx, bits) in seed {
+            ctx.set_d_bits(idx, bits);
+        }
+        ctx.set_r(9, 0x0B0B_0B0B_1B1B_1B1B);
+        let run = run(&catalog, VA, 16, &mut ctx).unwrap();
+        assert!(matches!(run.exit, BlockExit::ResolveTransfer { .. }));
+        ctx
+    }
+
+    #[test]
+    fn fr0_odd_doubleword_transfers_use_the_even_pair() {
+        const A: u64 = 0x0A0A_0A0A_1A1A_1A1A;
+        const B: u64 = 0x0B0B_0B0B_1B1B_1B1B;
+        const C: u64 = 0x0C0C_0C0C_1C1C_1C1C;
+        let ctx = run_odd_doubleword_transfers(1 << 29, &[(0, A), (2, C), (4, 0)]);
+        assert_eq!(ctx.d_bits(0), A, "sdc1 $f1 stores, and leaves, pair $f0/$f1");
+        assert_eq!(ctx.d_bits(2), B, "dmtc1 $f3 writes pair $f2/$f3");
+        assert_eq!(ctx.d_bits(4), A, "ldc1 $f5 loads pair $f4/$f5 from sdc1 $f1's store");
+        assert_eq!(ctx.f_bits(5), (A >> 32) as u32, "the odd single is the pair's high word");
+        assert_eq!(ctx.r(2), B, "dmfc1 $f3 reads pair $f2/$f3");
+    }
+
+    #[test]
+    fn fr1_odd_doubleword_transfers_name_their_own_register() {
+        const D1: u64 = 0x0D0D_0D0D_1D1D_1D1D;
+        const E4: u64 = 0x0E0E_0E0E_1E1E_1E1E;
+        const STATUS_FR: u32 = 1 << 26;
+        let ctx = run_odd_doubleword_transfers((1 << 29) | STATUS_FR, &[(1, D1), (2, 0), (4, E4)]);
+        assert_eq!(ctx.d_bits(5), D1, "ldc1 $f5 loads what sdc1 $f1 stored");
+        assert_eq!(ctx.d_bits(4), E4, "$f4 is independent under FR=1");
+        assert_eq!(ctx.d_bits(3), 0x0B0B_0B0B_1B1B_1B1B);
+        assert_eq!(ctx.d_bits(2), 0, "dmtc1 $f3 leaves $f2 alone under FR=1");
+        assert_eq!(ctx.r(2), 0x0B0B_0B0B_1B1B_1B1B);
+    }
+
     #[test]
     fn self_loop_runs_its_delay_slot_then_yields() {
         // beq $zero,$zero,self ; addiu $a0,$zero,7 (delay)

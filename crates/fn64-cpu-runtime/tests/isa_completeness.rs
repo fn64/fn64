@@ -1279,6 +1279,31 @@ fn oot_os_get_fpc_csr_shape_reads_real_fcr31_state() {
 }
 
 #[test]
+fn cop1_doubleword_transfers_emit_the_transfer_view() {
+    let words = [
+        0xF501_0000, // sdc1 $f1,0($t0)
+        0xD505_0000, // ldc1 $f5,0($t0)
+        0x44A9_1800, // dmtc1 $t1,$f3
+        0x4422_1800, // dmfc1 $v0,$f3
+        0x03E0_0008, // jr $ra
+        0,
+    ];
+    let emitted = emit_function(&FuncInput {
+        name: "transfers",
+        vram: 0x8010_0000,
+        words: &words,
+    });
+    for needle in [
+        "ctx.d_transfer_bits(1)",
+        "ctx.set_d_transfer_bits(5,",
+        "ctx.set_d_transfer_bits(3,",
+        "ctx.d_transfer_bits(3)",
+    ] {
+        assert!(emitted.contains(needle), "missing {needle} in:\n{emitted}");
+    }
+}
+
+#[test]
 #[should_panic(expected = "FR=0 doubleword read from odd FPR f3")]
 fn fr0_odd_double_is_loudly_invalid() {
     let ctx = RecompContext::new();
