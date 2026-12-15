@@ -355,6 +355,32 @@ class RecordTests(unittest.TestCase):
                                str(self.sweep("q2.jsonl", later[:1])))
             self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
 
+    def test_nu_is_ever_reached_where_the_row_carries_first_nonuniform_field(self):
+        hook = "panic_counters: vi_irqs=40 gfx_tasks=9 blank=true first_nonuniform_field=12"
+        self.assertIs(normalize._non_uniform({"blank": True, "first_nonuniform_field": 39}), True)
+        self.assertIs(normalize._non_uniform({"blank": False, "first_nonuniform_field": -1}), False)
+        self.assertIs(normalize._non_uniform({"panic_counters": [hook]}), True)
+        self.assertIs(normalize._non_uniform({"blank": False}), True)
+        self.assertIsNone(normalize.nu_ever({"blank": False}))
+        # A row stored under the last-frame reading counts as ever reached.
+        stored = {"raw": json.dumps({"blank": True, "first_nonuniform_field": 39}), "non_uniform": 0}
+        self.assertEqual((views._nu_reading(stored)["non_uniform"], views._nu_reading(stored)["nu_basis"]), (1, "ever"))
+        self.assertEqual(views._nu_reading({"raw": None, "non_uniform": 1})["nu_basis"], "fallback")
+        self.assertIsNone(views._nu_reading({"raw": None, "non_uniform": None})["nu_basis"])
+
+        shown = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False, "first_nonuniform_field": 30},
+                 {"sha256": ROMS[1], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
+        # Both crash during a fade: the last frame is uniform.
+        faded = [{"sha256": ROMS[0], "rc": 101, "vi_irqs": 50, "gfx_tasks": 3, "blank": True, "first_nonuniform_field": 30},
+                 {"sha256": ROMS[1], "rc": 101, "vi_irqs": 50, "gfx_tasks": 3, "blank": True}]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("n1.jsonl", shown)))[0], 0)
+        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("n2.jsonl", faded)))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(f"REGRESSION {ROMS[0][:12]}", out)
+        self.assertIn(f"REGRESSION {ROMS[1][:12]}", out)
+        board = views.scoreboard(ledger.state_of(store.connect(self.ldir), []), [{"sha256": r} for r in ROMS[:2]])
+        self.assertEqual((board["rows"]["stage_c_nonuniform"], board["rows"]["stage_c_nonuniform_fallback"]), (1, 0))
+
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"
         d.mkdir()

@@ -217,15 +217,32 @@ def blocked_on(row: dict) -> list[str]:
     return sorted(out)
 
 
+def nu_ever(row: dict) -> bool | None:
+    """Did the probe ever present a non-uniform frame? Its first_nonuniform_field
+    (negative: never), from the `done:` line or the panic hook's line. None
+    when the row does not carry it."""
+    first = row.get("first_nonuniform_field")
+    if isinstance(first, int) and not isinstance(first, bool):
+        return first >= 0
+    hook = row.get("panic_counters")
+    for line in hook if isinstance(hook, list) else [hook] if isinstance(hook, str) else []:
+        if m := re.search(r"\bfirst_nonuniform_field=(-?\d+)\b", line or ""):
+            return int(m.group(1)) >= 0
+    return None
+
+
 def _non_uniform(row: dict) -> bool | None:
+    """NU is ever reached (`nu_ever`). A row without first_nonuniform_field falls
+    back to what it does carry: k10-probe's `blank` is whether the *last* frame
+    was uniform, so a run that ends or crashes during a fade reads not-NU."""
+    if (ever := nu_ever(row)) is not None:
+        return ever
     if row.get("non_uniform") is not None:
         return bool(row["non_uniform"])
     if row.get("non_unif") is not None:
         return bool(row["non_unif"])
     if row.get("blank") is not None:
         return not row["blank"]
-    if row.get("first_nonuniform_field") is not None:
-        return row["first_nonuniform_field"] >= 0
     outcome = str(row.get("outcome") or "")
     if outcome.startswith("live_vi_gfx"):
         return True

@@ -1000,6 +1000,9 @@ def cmd_scoreboard(args) -> None:
         if k == "stage_a_passed":
             unknown = f" + gate input unknown {d['stage_a_input_unknown']} [{r['stage_a_input_unknown']}]" if r["stage_a_input_unknown"] else ""
             print(f"    = cold {d['stage_a_cold']} [{r['stage_a_cold']}] + capture {d['stage_a_captured']} [{r['stage_a_captured']}]{unknown}")
+        if k == "stage_c_nonuniform" and (d["stage_c_nonuniform_fallback"] or r["stage_c_nonuniform_fallback"]):
+            print(f"    of which read without first_nonuniform_field: "
+                  f"{d['stage_c_nonuniform_fallback']} [{r['stage_c_nonuniform_fallback']}]")
         if k == "stage_b_live_vi":
             other = f" + other {d['stage_b_other']} [{r['stage_b_other']}]" if d["stage_b_other"] or r["stage_b_other"] else ""
             print(f"    = clean {d['stage_b_clean']} [{r['stage_b_clean']}] + crashed after boot "

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import signature as sig
-from normalize import RUNTIME_KINDS
+from normalize import RUNTIME_KINDS, nu_ever
 import store
 from store import EXACT_SHA, write_private
 
@@ -132,6 +132,9 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
                       for r in conn.execute("SELECT run_id, rom_sha256, gate_input FROM gate_input_attr ORDER BY attr_id")}
     finally:
         conn.commit()
+    for res in raw.values():
+        for rom, row in res.items():
+            res[rom] = _nu_reading(row)
     known = {r["run_id"] for r in runs}
     if missing := sorted(set(rekinded) - known):
         raise ValueError(f"rekind names run #{missing[0]}, which the ledger never recorded")
@@ -166,6 +169,20 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
     raw_state = State(runs, order, raw_rows, meta)
     results, disagreements = _collapse(runs, raw, lambda row: aliases.get(row["rom_sha256"], row["rom_sha256"]))
     return State(runs, order, results, meta, aliases, raw_state, disagreements, unattributed)
+
+
+def _nu_reading(row) -> dict:
+    """NU as ever reached, read from the stored source row, so rows recorded
+    under the last-frame reading count the same as new ones. `nu_basis` is
+    "ever", or "fallback" where the row carries no first_nonuniform_field."""
+    try:
+        src = json.loads(row["raw"]) if row["raw"] else {}
+    except ValueError:
+        src = {}
+    ever = nu_ever(src) if isinstance(src, dict) else None
+    if ever is None:
+        return {**dict(row), "nu_basis": None if row["non_uniform"] is None else "fallback"}
+    return {**dict(row), "non_uniform": int(ever), "nu_basis": "ever"}
 
 
 def _collapse(runs, raw, key_of) -> tuple[dict[int, dict[str, sqlite3.Row]], list[dict]]:
@@ -576,7 +593,9 @@ SCOREBOARD_DEFINITIONS = {
     "stage_b_crashed_after_boot": "stage_b_live_vi ROMs that booted and then panicked; the probe's panic hook printed their counters",
     "stage_b_other": "stage_b_live_vi ROMs that exited nonzero without panic-hook counters",
     "stage_c_rendered_gfx": "ROMs whose latest main-scope sweep-60f result has gfx_tasks > 0 or a raw-kick gfx start",
-    "stage_c_nonuniform": "ROMs whose latest main-scope sweep-60f image is not uniform",
+    "stage_c_nonuniform": "ROMs whose latest main-scope sweep-60f result ever presented a non-uniform image "
+                          "(first_nonuniform_field >= 0; a row without it falls back to its other NU fields)",
+    "stage_c_nonuniform_fallback": "stage_c_nonuniform ROMs whose row carries no first_nonuniform_field",
     "stage_d_measured": "ROMs with a Stage D verdict in a main-scope stage-d run",
     "stage_d1_input_responsive": "ROMs whose latest Stage D tier is D1 or D2",
     "stage_d_playable": "ROMs whose latest Stage D tier is D2",
@@ -614,6 +633,9 @@ def scoreboard(state: State, index: list[dict]) -> dict:
                 "stage_b_clean": clean, "stage_b_crashed_after_boot": crashed_after_boot,
                 "stage_b_other": len(b_rows) - clean - crashed_after_boot,
                 "stage_c_rendered_gfx": stage("C"), "stage_c_nonuniform": stage("NU"),
+                "stage_c_nonuniform_fallback": sum(
+                    1 for r in roms if m[r]["stages"].get("NU", (None,))[0] is True
+                    and st.results[m[r]["stages"]["NU"][1]][r]["nu_basis"] == "fallback"),
                 "stage_d_measured": len(tiers), "stage_d1_input_responsive": sum(D_RANK[t] >= 2 for t in tiers),
                 "stage_d_playable": sum(t == "D2" for t in tiers),
                 "runs": sorted({v[1] for c in cells for v in c["stages"].values()})}

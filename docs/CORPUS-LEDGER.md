@@ -406,9 +406,13 @@ with whatever else that block holds.
   counts each audio StartGo twice (Lane 3's #363 guard bug). `shim.gfx`,
   `raw_kick` and `gfx_tasks`/`audio_tasks` were never affected. The census
   stall signatures (`stall:*`) follow Lane 2C's vocabulary, which reads
-  `gfx_tasks`, so they see raw kicks from 8537284e7 on. **NU**: the image is not uniform (`non_uniform`, else
-  `blank == false`, else `first_nonuniform_field >= 0`). **audio**: nonzero
-  PCM.
+  `gfx_tasks`, so they see raw kicks from 8537284e7 on. **NU**: the run ever presented a non-uniform
+  image, `first_nonuniform_field >= 0` (negative: never), from the row or
+  its `panic_counters:` line. Only a row without that field falls back to
+  `non_uniform`, else `blank == false` (k10-probe's `blank` is the *last*
+  frame, so a run that ends or crashes during a fade reads not-NU), else the
+  outcome; such rows carry `nu_basis: fallback`, and the scoreboard counts
+  them as `stage_c_nonuniform_fallback`. **audio**: nonzero PCM.
 - **D**: the Stage D tier, from `none` up through D0, D1 and D2. `diff`
   reports tier moves as `Stage D tier`. A `no_record` verdict is unmeasured:
   the matrix, chain and scoreboard skip it, so an earlier measured tier stands.
@@ -419,8 +423,8 @@ with whatever else that block holds.
   B is `vi_irqs > 0` whatever the exit code. The sweep probe's panic hook
   prints those counters on a `panic_counters:` line and marks the row
   `counters_from: panic_hook`. The ledger reads `vi_irqs`, `gfx_tasks`,
-  `audio_tasks` and NU (its `blank=` flag) from that line when the row lacks
-  them, stores
+  `audio_tasks` and NU (its `first_nonuniform_field=`, else its `blank=`
+  flag) from that line when the row lacks them, stores
   `counters_from`, and refuses a `panic_hook` row that exited 0.
 - The matrix and funnel read A from `aot-gate`, B, C and NU from `sweep-60f`,
   and D from `stage-d`, always from main-scope runs, so a longer or shorter
@@ -453,6 +457,7 @@ sha>`), not by date.
 | 35ee23a71 | Performance only (#336): transfer dispatch rejects targets no bank owns from the span index's bounds before any bank lookup. The commit's A/B: median of five inputs' mean CPU ms per VI 49.80 → 47.60; K10 traces byte-identical for 25 inputs and 3,033 VI fields (ledger runs 297–300). | None expected: a row that moves across it points at a bug in it |
 | 3b7d4c91f | The PIF runs the Joybus frame on every read DMA, not only on the write (#326), so pad state refreshes at the game's poll rate; the commit measured port-1 reads on one ROM going from 1/s to 60/s. **Input boundary:** before it, a `--press-a-at` press never reached the game, so every earlier census, sweep or reel run with a press measured the attract or title loop, the same as a run without one. Lane 10's bisect (lane report, not in the commit) traced the G1 "NU → C regressions" to this change, with ledger runs #372 (press) and #373 (no press) at a5fde2f3e. | Every runtime, Stage D and reel row of a run with a press. Stage drops across it are not compared (see the rule above) |
 | 79f5f494b | Discovery ends a control-flow graph at ERET, which the runtime resolves through COP0 with no delay slot, and keeps independently proven entries after it (Lane 7). The commit's A/B on dad07c438: 341 preparations, 281 unit sets changed, 32/32 capture controls byte-identical; full gates on 41 pairs (30 stratified samples) gave one new pass and zero losses; median and p90 generated code each shed 66 words. | Discover rows and Stage A (aot-gate) rows. Lane 7's full 341-ROM Stage A sweep at 79f5f494b is the measurement; Stage A totals move only when it is recorded |
+| ledger NU definition | Not a runtime change: the ledger reads NU as ever reached (`first_nonuniform_field >= 0`) instead of k10-probe's last-frame `blank`, for every stored row that carries the field, so it applies to runs of any sha. Measured on a copy of the ledger when it changed: latest-main sweep-60f NU 151 → 152 distinct (152 → 153 rows), census-600f 183 → 202, census-1800f 124 → 130, C unchanged; the 1800f still-uniform reconciliation now matches. | Every NU count and every regression read from NU, for all runs; rows without the field are marked `nu_basis: fallback` |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
@@ -584,9 +589,9 @@ by a shared suffix. The 9 gaps:
   passes); the landing claim was 14 at 20M, and the #765c gate (+8) left no
   per-ROM file. From 9501231a the stored gate-after-capture passes are one
   more than the summary counts (21 vs 20).
-- **The 1800f still-uniform count is 167, not 162 (cluster E: 24, not 19).**
-  Lane 2C's clustering called a ROM uniform from `first_nonuniform_field`; the
-  ledger uses `blank`, which matches the 60f summaries. Five ROMs rendered a
+- **The 1800f still-uniform count matches at 162.** Lane 2C's clustering
+  called a ROM uniform from `first_nonuniform_field`. The ledger read `blank`
+  until NU became ever reached, and counted 167: five ROMs rendered a
   non-uniform field and ended blank.
 - **Reel signature #309 lists one ROM that the ledger files as
   `timeout:wall_backstop`.** d0a67a40 rewrote that ROM's `record.json` as a
