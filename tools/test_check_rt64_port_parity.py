@@ -24,6 +24,22 @@ sys.modules[SPEC.name] = CHECKER
 SPEC.loader.exec_module(CHECKER)
 
 
+def cargo_target_directory(repository: Path) -> Path:
+    """Where cargo puts build output: CARGO_TARGET_DIR or cargo config, not always ./target."""
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=repository, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    return Path(json.loads(metadata.stdout)["target_directory"])
+
+
+class CargoTargetDirectoryTests(unittest.TestCase):
+    def test_a_worktree_building_outside_its_own_target_is_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as elsewhere:
+            with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": elsewhere}):
+                self.assertEqual(cargo_target_directory(CHECKER_PATH.parent.parent).resolve(), Path(elsewhere).resolve())
+
+
 def clean_environment_patch():
     """Keep hosted-runner variables from preempting each test's intended failure.
 
@@ -170,8 +186,9 @@ class ClosedEvidenceTests(unittest.TestCase):
             ["cargo", "build", "-p", "fn64-render-conformance", "--features", "conformance-test-runner", "--bins"],
             cwd=cls.repository, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        cls.verifier = cls.repository / "target" / "debug" / "fn64-render-conformance-verifier"
-        cls.runner = cls.repository / "target" / "debug" / "fn64-render-conformance-test-runner"
+        debug = cargo_target_directory(cls.repository) / "debug"
+        cls.verifier = debug / "fn64-render-conformance-verifier"
+        cls.runner = debug / "fn64-render-conformance-test-runner"
 
     def setUp(self) -> None:
         self.environment = clean_environment_patch()
