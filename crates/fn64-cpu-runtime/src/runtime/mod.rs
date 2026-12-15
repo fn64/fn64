@@ -1592,7 +1592,8 @@ impl RecompContext {
         &self,
         vaddr: u32,
     ) -> Result<TranslatedInstructionAddress, InstructionTranslationDiagnosticErrorV1> {
-        match self.translate_data_address_diagnostic(u64::from(vaddr), DataAccessKind::Load)? {
+        let vaddr64 = crate::GuestPc::new(vaddr).sign_extended();
+        match self.translate_data_address_diagnostic(vaddr64, DataAccessKind::Load)? {
             TranslatedDataAddress::Direct(_) => {
                 Ok(TranslatedInstructionAddress::new(vaddr & 0x1fff_ffff))
             }

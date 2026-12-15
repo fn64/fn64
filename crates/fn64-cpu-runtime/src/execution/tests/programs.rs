@@ -544,7 +544,7 @@ use crate::{measure_cpu_run, CpuRunCounts};
                 epc: entry.pc,
                 branch_delay: entry.pc.get() != pc,
                 instruction_code: 0,
-                bad_vaddr: Some(u64::from(pc)),
+                bad_vaddr: Some(GuestPc::new(pc).sign_extended()),
                 coprocessor: None,
             },
         }
