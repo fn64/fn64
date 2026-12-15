@@ -183,3 +183,18 @@ scoreboard depends on goes under `~/.local/state/pm/fn64-corpus-audit/` (mode
 (`/private/tmp/...`) disappear on reboot or routine cleanup; a claim whose
 evidence lived only there cannot be re-checked. Write there directly, or copy
 the file there before citing it. Evidence is never committed to git.
+
+## Corpus A/B: compare on the baseline's exact commit
+
+A corpus A/B measures the candidate **cherry-picked onto the baseline's exact sha**, as
+local commits that are never pushed. The other valid pairing is the candidate against
+`main` at the candidate's own merge-base. Never compare a branch built on an old base
+against a newer `main`: every landing in between shows up as a difference, and the
+candidate gets blamed for it.
+
+Observed 2026-12-15 (2C, corpus ledger #160): two unrelated PRs on old bases each showed
+the same 7 "regressions" (0 gfx tasks) against `c6afd41b4`. The cause was the boot fixes
+that landed after `c8c2e41fb`, which the old-base branches lacked. Neither PR touched them.
+
+Record the baseline sha and the candidate's base in the run record. A diff whose two
+sides do not share a base is not evidence for or against the candidate.
