@@ -42,13 +42,15 @@ fn withheld_entry_runner(
     _ctx: &mut RecompContext,
     _rdram: &mut Rdram<'_>,
 ) -> BlockRun {
-    BlockRun {
-        instructions: 0,
-        exit: BlockExit::ResolveTransfer {
-            source_bank: entry.bank,
-            target_pc: entry.pc,
-        },
-    }
+    // The initial redirect is one-shot. On re-entry this bank still has
+    // no compiled code, so let unified dispatch fetch the live instruction.
+    BlockRun::new(
+        BlockExit::Fault(fn64_cpu_runtime::CpuFault {
+            at: entry,
+            kind: fn64_cpu_runtime::CpuFaultKind::MissingAotEntry,
+        }),
+        0,
+    )
 }
 
 fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
@@ -390,4 +392,46 @@ pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
         save_type: format!("{save_type:?}"),
         host_kernel: has_host_kernel,
     }
+}
+
+#[test]
+fn reel_boot_entry_revisit_reports_missing_aot_without_retiring_instructions() {
+    use fn64_cpu_runtime::{CpuFault, CpuFaultKind, HostFunctionCatalogV1};
+
+    let entry = ExecutionKey::new(BankId::new(7), GuestPc::new(0x8000_1000));
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(entry.bank, entry.pc, vec![0]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                entry.bank,
+                withheld_entry_runner,
+                ProgramArtifactIdentity::new([1; 32]),
+            ),
+        )
+        .unwrap();
+    let catalog =
+        CatalogBlockProgramV1::new(program, entry, InstructionBudget::new(2).unwrap()).unwrap();
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .unwrap();
+    let hosts = HostFunctionCatalogV1::new(Vec::new()).unwrap();
+    let run = catalog
+        .dispatch_exposing_exceptions_with_generations_at(
+            entry,
+            &hosts,
+            &generations,
+            &mut RecompContext::new(),
+            &mut Rdram::new(&mut []),
+        )
+        .expect("static dispatch must return the missing entry fault");
+    assert_eq!(run.instructions, 0);
+    assert_eq!(run.blocks, 1);
+    assert_eq!(
+        run.exit,
+        BlockExit::Fault(CpuFault {
+            at: entry,
+            kind: CpuFaultKind::MissingAotEntry,
+        })
+    );
 }
