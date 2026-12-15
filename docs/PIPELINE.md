@@ -78,9 +78,11 @@ A full `local-gate.sh` pass on a clean tree records the receipt `land.sh` and th
 (`<git-common-dir>/fn64-gate-receipts/<tree>`). The receipt is a JSON record the gate writes: tree, head,
 step count, exit status 0, the path of this run's log (`<git-common-dir>/fn64-gate-logs/`, kept 7 days) and
 an HMAC under a per-host key. A receipt that does not parse, names another tree, has no log or fails the
-HMAC is rejected, so a hand-typed file never counts; any real full pass on the identical tree does, however
-it was started. Plain `full v2` files from the previous format count only if written before the cutoff in
-`land-train.py`; empty files, and files left by `--fast` passes, are not trusted, so a branch gated once
+HMAC is rejected, so a hand-typed v3 file never counts; any real full pass on the identical tree does, however
+it was started. Plain `full v2` files, which every branch cut before the v3 format still writes after a full
+gate, count until `RECEIPT_V2_ACCEPT_UNTIL` in `land-train.py` (2026-12-17 06:00 EST), so those lanes need no second
+gate; that window also lets a hand-typed `full v2` through, so do not write one. Empty files, and files left by
+`--fast` passes, are not trusted, so a branch gated once
 lands without a second full gate. Do not rebase between the gate and `land.sh`: a rebase changes the
 tree and voids the receipt, and the merge train already rebases under the lock.
 

@@ -24,7 +24,8 @@ record with the tree, head, step count, exit status 0, gate log path and an HMAC
 per-host key, written only by a passing full local-gate.sh) to queue or be claimed. A
 receipt that does not parse, names another tree, has no log, or fails the HMAC is rejected,
 so a hand-written file does not count. The plain `full v2` files of the previous format
-count only if they were written before RECEIPT_V2_CUTOFF; the empty files older scripts
+still count until RECEIPT_V2_ACCEPT_UNTIL, because every branch cut before the v3 format writes
+one after a full gate and rejecting it would cost that lane a second gate; the empty files older scripts
 wrote, some by --fast passes, are not trusted. A receipt covers the
 queued commit's whole tree, so commits under it that were never queued land with it, as
 with rebase-and-push. A tip that passes the train's --fast gate gets a train receipt
@@ -158,7 +159,9 @@ def pid_alive(pid):
 
 
 RECEIPT_SCHEMA = "fn64.gate-receipt.v3"
-RECEIPT_V2_CUTOFF = 1797312845  # `full v2` files written before this (the old format) still count
+# Branches cut before the v3 receipt format still write `full v2`; accept it until they drain,
+# then delete the v2 path (2026-12-17 06:00 EST).
+RECEIPT_V2_ACCEPT_UNTIL = 1797505200
 
 
 class Train:
@@ -167,6 +170,7 @@ class Train:
         self.stop_grace_s = STOP_GRACE_S
         self.cwd = Path(cwd)
         common = (self.cwd / git("rev-parse", "--git-common-dir", cwd=cwd)).resolve()
+        self.v2_until = RECEIPT_V2_ACCEPT_UNTIL
         self.receipts = common / "fn64-gate-receipts"
         self.train_receipts = common / "fn64-train-receipts"
         self.root = common / "fn64-land-train"
@@ -289,13 +293,13 @@ class Train:
     def full_receipt(self, tree):
         """A receipt counts only if the gate wrote it: it parses, names this tree, records a
         passing full run whose log exists, and carries a valid HMAC. A hand-typed file fails the
-        MAC. The previous `full v2` format counts only from before RECEIPT_V2_CUTOFF; the empty
+        MAC. The previous `full v2` format counts until RECEIPT_V2_ACCEPT_UNTIL; the empty
         files older scripts wrote (some from --fast passes) are not trusted."""
         path = self.receipts / tree
         try:
             text = path.read_text()
             if text.strip() == "full v2":
-                return path.stat().st_mtime < RECEIPT_V2_CUTOFF
+                return time.time() < self.v2_until
             doc = json.loads(text)
             key = (self.receipts / ".key").read_bytes()
             return (
@@ -1215,7 +1219,6 @@ def self_test():
         # tree's receipt, a missing log, a missing key and a post-cutoff `full v2` all fail.
         good = (t.receipts / tree).read_text()
         for label, text in (
-            ("hand-typed v2", "full v2\n"),
             ("empty", ""),
             ("no mac", json.dumps({k: v for k, v in json.loads(good).items() if k != "mac"})),
             ("edited step count", good.replace('"steps": 55', '"steps": 56')),
@@ -1236,8 +1239,10 @@ def self_test():
         gate_log.with_name("gone.log").rename(gate_log)
         assert t.full_receipt(tree)
         (t.receipts / tree).write_text("full v2\n")
-        os.utime(t.receipts / tree, (RECEIPT_V2_CUTOFF - 10, RECEIPT_V2_CUTOFF - 10))
-        assert t.full_receipt(tree), "pre-cutoff v2 receipt rejected"
+        assert t.full_receipt(tree), "v2 receipt rejected inside the grace window"
+        t.v2_until = 0
+        assert not t.full_receipt(tree), "v2 receipt accepted after the grace window"
+        t.v2_until = RECEIPT_V2_ACCEPT_UNTIL
         (t.receipts / tree).write_text(good)
 
         def move_main(name):
