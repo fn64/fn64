@@ -2,7 +2,7 @@
 # Clock: emulated 60 Hz VI fields. Stick range is the signed OSContPad axis.
 # The driver presses only while the guest is polling the controller.
 schema = "fn64.stage-d.policy.v1"
-name = "explore-v1"
+name = "explore-v2"
 seed = 1
 
 # One tap holds the buttons this many fields, then releases at least this long
@@ -25,7 +25,9 @@ menu_until_s = 75.0
 nudge_initial_s = 2.0
 nudge_backoff = 1.5
 nudge_max_s = 8.0
-menu_taps = [["START"], ["A"], ["A"], ["A"]]
+# A D-pad move before a confirm leaves two-option prompts whose cursor starts
+# on an option that returns to the same prompt (a missing-accessory "retry").
+menu_taps = [["START"], ["A"], ["A"], ["DDOWN"], ["A"]]
 
 # Wander phase: seeded stick holds with button combinations; a static polled
 # screen (dialog, pause, game over) gets waiting_taps instead.
@@ -35,4 +37,4 @@ hold_max_s = 2.5
 stick_magnitude = 70
 directions = 8
 buttons = [[], ["A"], ["B"], ["A"], ["Z"], ["A", "B"]]
-waiting_taps = [["A"], ["A"], ["START"]]
+waiting_taps = [["A"], ["A"], ["START"], ["DDOWN"], ["A"]]

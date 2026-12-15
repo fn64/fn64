@@ -106,6 +106,9 @@ parameters come from a policy file (`tools/stage-d/policy/explore.toml`):
 - **Wander phase:** seeded stick holds in `directions` directions with button
   combinations from `wander.buttons`. A static polled screen (dialog, pause,
   game over) gets `wander.waiting_taps` instead.
+- Both tap cycles include a D-pad move before a confirm. Without it a prompt
+  whose cursor starts on an option that returns to the same prompt (a
+  missing Controller Pak's "retry") holds the run for good.
 
 Every hold is recorded with its reason and how many reads saw it, so a reader
 can audit each decision.
