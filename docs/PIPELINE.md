@@ -225,12 +225,14 @@ capacity 3, shared by every project; policy in `pm/src/lib/capacity-policy.json`
   (corpus shards, probe builds).
 - `local-gate.sh` takes one slot for the whole gate; `land.sh` gets its slot
   through the gate.
-- Holding a slot sets `CARGO_BUILD_JOBS` once, when the slot is acquired
-  (`scripts/pipeline-slot-jobs.sh`): 6 while at most two build slots are held, 4 when all three are, so
-  the sum stays near 14 cores instead of 21. One cargo at `-j6` already fills 6 cores through the jobserver
-  (a single rustc was measured at 645% CPU), so three busy slots at 6 saturate the 18-core Studio before
-  nextest, links or the `run` pool add anything. The value stays fixed for the build's life. Set
-  `CARGO_BUILD_JOBS` explicitly to override, or `FN64_BUILD_JOBS_ADAPTIVE=off`.
+- Holding a slot sets `CARGO_BUILD_JOBS` (`scripts/pipeline-slot-jobs.sh`): 6 while at most two build slots
+  are held, 4 when three are held or the 5-minute load is at least 20, 3 when four are held (the landing's
+  reserved slot on top of three) or the 5-minute load is above 32. One cargo at `-j6` already fills 6 cores
+  through the jobserver, and a single rustc was measured at 645% and later 875% CPU because sccache passes
+  it no jobserver, so busy slots at 6 saturate the 18-core Studio before nextest, links or the `run` pool
+  add anything. `local-gate.sh` picks again before each cargo step, because the slots held and the load
+  change over a gate's 15 minutes; a plain `cargo-slot.sh` call keeps the value it got. Set
+  `CARGO_BUILD_JOBS` explicitly to override (then nothing re-picks), or `FN64_BUILD_JOBS_ADAPTIVE=off`.
 - Every heavy command goes through a pool: probes, captures and sweeps use `--pool run` (capacity 6, load-gated
   at 24), cargo uses `build`. A sweep with `--jobs N` takes a `run` slot per child.
 - Re-entrant: `FN64_BUILD_SLOT_HELD` marks a tree that already owns a slot.

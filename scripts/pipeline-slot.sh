@@ -2,8 +2,8 @@
 # Run a command while holding one Studio `build` slot (FactoryOS build-slot pool,
 # capacity 3 across every project). CARGO_BUILD_JOBS is per invocation, so without
 # a shared cap 7+ concurrent builds oversubscribe the 18 cores; a slot is the cap.
-# Once it holds the slot the build gets CARGO_BUILD_JOBS=6, or 4 when all three build slots
-# are held (scripts/pipeline-slot-jobs.sh); an explicit value wins.
+# Once it holds the slot the build gets CARGO_BUILD_JOBS=6, fewer as more slots are held or the
+# host is busier (scripts/pipeline-slot-jobs.sh); an explicit value wins.
 # `--pool run` takes a `run` slot instead: heavy non-cargo work (probes, sweeps,
 # captures), one process per slot; the pool admits a holder only under a load cap.
 #

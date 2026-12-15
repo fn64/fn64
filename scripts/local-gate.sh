@@ -89,7 +89,17 @@ gate_report() {
   return "$rc"
 }
 trap gate_report EXIT
-step() { python3 scripts/gate-timings.py run --step "$1" -- "${@:2}"; }
+# CARGO_BUILD_JOBS was picked once, when this gate got its slot; the slots held and the host
+# load change over a gate's 15 minutes, so pick again before each cargo step
+# (scripts/pipeline-slot-jobs.sh). Only when the slot wrapper chose the value itself.
+refresh_jobs() {
+  [[ "${FN64_BUILD_JOBS_AUTO:-}" == 1 && -n "${FN64_BUILD_JOBS_CLI:-}" ]] || return 0
+  local picked
+  picked="$(scripts/pipeline-slot-jobs.sh "$FN64_BUILD_JOBS_CLI" --pick 2>/dev/null)" || return 0
+  [[ "$picked" =~ ^[0-9]+$ ]] && export CARGO_BUILD_JOBS="$picked"
+  return 0
+}
+step() { refresh_jobs; python3 scripts/gate-timings.py run --step "$1" -- "${@:2}"; }
 
 # Scope: the changed crates plus their reverse dependencies, or the whole workspace. The plan
 # file also goes to scripts/ci-feature-lanes.py, so every cargo step sees the same crate set.
@@ -179,6 +189,7 @@ fi
 # CI fans out, so a lane added there runs here. --fast is the cheap subset.
 lane_args=(local --plan "$affected_plan")
 [[ $fast -eq 1 ]] && lane_args+=(--fast)
+refresh_jobs
 printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"
 python3 scripts/ci-feature-lanes.py "${lane_args[@]}"
 count=$((count + 1))
