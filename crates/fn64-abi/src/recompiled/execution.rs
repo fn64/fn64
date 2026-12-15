@@ -703,9 +703,13 @@ impl CatalogNestedWriterTransactionV1 {
         self,
         read_physical_byte: impl FnMut(u32) -> u8,
         view: &fn64_runtime::RdramView<'_>,
-        reused_changed: Option<Vec<(u32, u32)>>,
+        reused_changed: Vec<(u32, u32)>,
     ) {
-        self.commit_with_optional_view_and_changed(read_physical_byte, Some(view), reused_changed);
+        self.commit_with_optional_view_and_changed(
+            read_physical_byte,
+            Some(view),
+            Some(reused_changed),
+        );
     }
 
     fn commit_with_optional_view_and_changed(
@@ -728,7 +732,7 @@ impl CatalogNestedWriterTransactionV1 {
                     live.invalidate_pending_physical_writes_reusing_changed(
                         view,
                         &mut read_physical_byte,
-                        Some(changed),
+                        changed,
                     );
                 }
                 (Some(view), None) => {
@@ -801,12 +805,13 @@ impl CatalogNestedWriterTransactionV1 {
         // `changed_ranges_from_view` above already consumed the continuing
         // mprotect barrier window and re-protected faulted pages, so a second
         // barrier scan inside `commit` would see an empty dirty set and drop
-        // the baseline update.
-        self.commit_with_reused_changed(
-            |physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)),
-            &view,
-            reusable_changed,
-        );
+        // the baseline update. For the same reason a view that could not
+        // answer is not handed down at all (#355).
+        let read = |physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical));
+        match reusable_changed {
+            Some(changed) => self.commit_with_reused_changed(read, &view, changed),
+            None => self.commit_with_optional_view(read, None),
+        }
     }
 }
 
@@ -877,11 +882,13 @@ pub(crate) fn commit_scheduler_running_thread_mirror(
     let reused_changed = state
         .borrow()
         .changed_ranges_in_spans(&view, &[(physical_start, physical_end)]);
-    transaction.commit_with_reused_changed(
-        |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) },
-        &view,
-        reused_changed,
-    );
+    let read = |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) };
+    // `changed_ranges_in_spans` never touches the barrier, so the scanning form
+    // still makes this boundary's one consuming read.
+    match reused_changed {
+        Some(changed) => transaction.commit_with_reused_changed(read, &view, changed),
+        None => transaction.commit_with_optional_view(read, Some(&view)),
+    }
     true
 }
 

@@ -2297,7 +2297,7 @@ fn clean_handoff_debug_net_catches_injected_write_in_reconcile_and_reused_commit
         live.invalidate_pending_physical_writes_reusing_changed(
             &view,
             |physical| unsafe { storage.read_u8(fn64_runtime::RdramAddr::from_offset(physical)) },
-            Some(Vec::new()),
+            Vec::new(),
         );
     }));
     let reused_payload = reused_panic.expect_err(
@@ -2617,4 +2617,214 @@ fn poisoned_mutation_owner_still_traps_on_clean_return_with_unwatched_queued_sto
         msg.contains("canonical executable mutation owner is poisoned"),
         "expected poison panic, got: {msg:?}"
     );
+}
+
+/// Takes this thread's guard barrier down when a test ends, panicking or not,
+/// so process-global barrier state never names freed memory.
+struct BarrierTeardown;
+impl Drop for BarrierTeardown {
+    fn drop(&mut self) {
+        crate::write_barrier::guard::teardown();
+    }
+}
+
+/// A sealed state over two pages of a four-page allocation, with the guard
+/// barrier bound and armed over it (a no-op unless `FN64_MPROTECT_BARRIER=1`),
+/// and one watched byte then written. Returns the changed physical byte.
+fn armed_state_with_one_unabsorbed_byte(
+    rdram: &mut crate::write_barrier::PageAlignedRdram,
+) -> (CanonicalExecutableMutationStateV1, u32) {
+    PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+    let page = crate::write_barrier::page_size();
+    let watched = [(0u32, (page * 2) as u32)];
+    let mut state = CanonicalExecutableMutationStateV1::new(&watched);
+    {
+        let view = fn64_runtime::RdramView::from_storage(rdram);
+        state.seal_with(|physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)));
+    }
+    crate::write_barrier::guard::bind(rdram.as_ptr(), rdram.len(), &watched);
+    assert_eq!(
+        crate::write_barrier::guard::active(),
+        crate::write_barrier::requested(),
+        "FN64_MPROTECT_BARRIER requested the fault path but the guard is unusable"
+    );
+    crate::write_barrier::guard::arm_after_proven_clean();
+    let physical = (page + 0x10) as u32;
+    rdram[(physical ^ 3) as usize] ^= 0xff;
+    assert_barrier_recorded_the_write();
+    (state, physical)
+}
+
+/// Under `FN64_MPROTECT_BARRIER=1`, the barrier armed and the write faulted,
+/// so the tests exercise the barrier read rather than a full scan.
+fn assert_barrier_recorded_the_write() {
+    if crate::write_barrier::requested() {
+        let (armed, _, _, dirty_len) = crate::write_barrier::guard::state_snapshot_for_test();
+        assert!(armed, "the clean arm must arm");
+        assert!(dirty_len > 0, "the watched write must fault into the dirty set");
+    }
+}
+
+/// A caught reconcile mismatch must not let the next reconcile pass (#355).
+///
+/// `matches_view` consumed the barrier window before the mismatch panicked,
+/// and the barrier stayed armed, so without poisoning a second read sees an
+/// empty window and accepts the unabsorbed byte.
+#[test]
+fn a_caught_reconcile_mismatch_still_traps_at_the_next_reconcile() {
+    let page = crate::write_barrier::page_size();
+    let mut rdram = crate::write_barrier::PageAlignedRdram::new(page * 4).expect("mmap");
+    let _teardown = BarrierTeardown;
+    let (mut state, _) = armed_state_with_one_unabsorbed_byte(&mut rdram);
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    let mut reconcile = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !state.reconcile_matched_before_dispatch(&view) {
+                let snapshot = state.read_snapshot_from_view(&view);
+                state.reconcile_snapshot_before_dispatch(snapshot);
+            }
+        }))
+    };
+    reconcile().expect_err("the first reconcile must trap the unjournaled byte");
+    reconcile().expect_err("a caught mismatch must not let the next reconcile pass");
+    assert!(state.poison.is_some(), "a mismatch panic must poison the owner");
+    assert!(
+        !state.matches_view(&view),
+        "the next read must not report the unabsorbed byte as clean"
+    );
+}
+
+/// A caught undeclared-commit panic must not let the next boundary see an
+/// empty change set (#355). `changed_ranges_from_view` consumed the window
+/// and `commit_changed` panicked before adopting it.
+#[test]
+fn a_caught_undeclared_commit_still_reports_the_byte_at_the_next_boundary() {
+    let page = crate::write_barrier::page_size();
+    let mut rdram = crate::write_barrier::PageAlignedRdram::new(page * 4).expect("mmap");
+    let _teardown = BarrierTeardown;
+    let (mut state, physical) = armed_state_with_one_unabsorbed_byte(&mut rdram);
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    let changed = state
+        .changed_ranges_from_view(&view)
+        .expect("watched range is mapped");
+    assert_eq!(changed, [(physical, physical + 1)]);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.commit_from_view(&view, changed, vec![], vec![]);
+    }))
+    .expect_err("an undeclared executable change must trap");
+    assert_eq!(
+        state.changed_ranges_from_view(&view),
+        Some(vec![(physical, physical + 1)]),
+        "the next boundary must still see the byte the panicked commit did not adopt"
+    );
+    assert!(state.poison.is_some(), "an undeclared-commit panic must poison the owner");
+}
+
+/// A host flush whose view cannot answer must not ask that view again (#355).
+///
+/// The partial view stops short of a changed watched byte, so the first
+/// `changed_ranges_from_view` consumes the barrier window and returns `None`.
+/// Handing the same view down took a second consuming read, which saw an
+/// empty window and left the baseline stale.
+#[test]
+fn host_flush_with_an_unanswering_view_still_advances_the_baseline() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let words = [0x2402_0001u32, 0x03e0_0008, 0, 0];
+    let rom = words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY, words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                ORDERED_WRITER_BANK,
+                ordered_writer_runner,
+                ProgramArtifactIdentity::new([0xd3; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY),
+            InstructionBudget::new(2).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(vec![(ORDERED_WRITER_HOST.get(), ordered_writer_host)]).unwrap(),
+        ProgramArtifactIdentity::new([0xd4; 32]),
+    );
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let mut bootstrap = install
+        .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+        .unwrap();
+    bootstrap
+        .publish_resident_rom_image(0, ORDERED_WRITER_ENTRY.get(), 16)
+        .unwrap();
+    let validated = bootstrap.commit().unwrap();
+    let thread = 0x0ae8;
+    boot_thread0_validated_catalog_generation_program_v1(
+        validated,
+        install,
+        test_boot_context(ORDERED_WRITER_ENTRY),
+        thread,
+        10,
+    )
+    .unwrap();
+    let _teardown = BarrierTeardown;
+
+    let live = with_host(|host| host.canonical_recompiled_program.clone()).unwrap();
+    let state = live.mutation_state.clone().unwrap();
+    let (rdram, rdram_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+    let read = |physical| unsafe { storage.read_u8(fn64_runtime::RdramAddr::from_offset(physical)) };
+    {
+        // Seals the baseline and, under `FN64_MPROTECT_BARRIER=1`, binds and
+        // arms the barrier over it. The view ends before the raw write below.
+        let full = unsafe { std::slice::from_raw_parts(rdram, rdram_len) };
+        let full_view = fn64_runtime::RdramView::from_storage(full);
+        live.reconcile_before_dispatch_from_view(&full_view, read);
+    }
+    assert_eq!(
+        crate::write_barrier::guard::active(),
+        crate::write_barrier::requested(),
+        "FN64_MPROTECT_BARRIER requested the fault path but the guard is unusable"
+    );
+    let watched = state.borrow().watched_ranges_slice().to_vec();
+    let physical = watched[0].0 + 4;
+    assert!(physical < watched[0].1);
+
+    let token = state.borrow_mut().begin_host_transaction(
+        thread,
+        ORDERED_WRITER_HOST,
+        ExecutionKey::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY),
+    );
+    let address = fn64_runtime::RdramAddr::from_offset(physical);
+    unsafe { storage.write_u8(address, !storage.read_u8(address)) };
+    assert_barrier_recorded_the_write();
+
+    let full = unsafe { std::slice::from_raw_parts(rdram, rdram_len) };
+    let full_view = fn64_runtime::RdramView::from_storage(full);
+    let partial = &full[..(physical & !3) as usize];
+    let partial_view = fn64_runtime::RdramView::from_storage(partial);
+    live.flush_active_host_abi_transaction_from_view(
+        thread,
+        read,
+        Some(&partial_view),
+        clean_handoff::HostWriteBound::Unknown,
+    );
+    assert_eq!(
+        state.borrow().changed_ranges_in_spans(&full_view, &watched),
+        Some(Vec::new()),
+        "the flush must advance the baseline over the byte its view could not reach"
+    );
+    state.borrow_mut().finish_host_transaction(token);
+    PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
 }

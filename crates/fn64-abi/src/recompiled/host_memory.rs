@@ -160,11 +160,13 @@ fn write_guest_physical_inner(
                 .borrow()
                 .changed_ranges_in_spans(&view, &[(physical_start, physical_end)])
         });
-        transaction.commit_with_reused_changed(
-            |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) },
-            &view,
-            reused_changed,
-        );
+        let read = |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) };
+        // `changed_ranges_in_spans` never touches the barrier, so the scanning
+        // form still makes this boundary's one consuming read.
+        match reused_changed {
+            Some(changed) => transaction.commit_with_reused_changed(read, &view, changed),
+            None => transaction.commit_with_optional_view(read, Some(&view)),
+        }
     } else {
         transaction.commit_with_optional_view(
             |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) },

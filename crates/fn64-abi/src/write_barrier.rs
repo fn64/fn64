@@ -1491,9 +1491,9 @@ impl Barrier {
     /// The bug documented at [`guard::dirty_spans`] is a caller reading a set
     /// that describes an OLDER window than its own question. The defence is that
     /// the set is consuming and the window continues: a boundary that reads it
-    /// takes it, and the next read reports exactly the writes made after that
-    /// read -- never a set that predates it, from which every page outside
-    /// would be treated as proven-unchanged.
+    /// takes it, and the next read reports the pages written after that read
+    /// plus any promoted hot pages -- never a set that predates it, from which
+    /// every page outside would be treated as proven-unchanged.
     ///
     /// That defence is untouched here, because this changes only whether two
     /// syscalls are issued, never what the dirty set says or when it is
@@ -1987,7 +1987,8 @@ pub mod guard {
     }
 
     /// Throw away any recorded dirty set and take the barrier down, forcing
-    /// the next boundary to scan; the next `arm_after_proven_clean` re-arms.
+    /// the next boundary to scan; the next `arm_after_proven_clean` re-arms it
+    /// only if the barrier is still usable (a poisoned one stays down).
     ///
     /// The correct response to anything that makes the barrier's picture
     /// incomplete -- a host path that wrote RDRAM while disarmed, a baseline
@@ -2074,7 +2075,8 @@ pub mod guard {
         disarm_and_capture();
         // CONSUMING. The set describes one window: the interval between the
         // `arm` that opened it and the disarm just performed. Once a boundary
-        // reads it, the next read reports only writes made after this one.
+        // reads it, the next read reports only pages written after this one,
+        // plus any promoted hot pages.
         //
         // Taking the set is what stops a later read from seeing one that
         // describes an OLDER window and treating every page outside it as
@@ -2649,6 +2651,7 @@ mod tests {
             "FN64_MPROTECT_BARRIER requested the fault path but the guard is unusable"
         );
         guard::arm_after_proven_clean();
+        assert!(guard::state_snapshot_for_test().0, "the clean arm must arm");
 
         rdram[page * 2] = 0x22;
         assert_eq!(
@@ -2657,6 +2660,10 @@ mod tests {
         );
         rdram[page * 3] = 0x33;
         guard::invalidate();
+        assert!(
+            guard::active(),
+            "invalidate must disarm, not poison: `None` has to come from the disarm"
+        );
         assert_eq!(
             guard::with_dirty_spans(|spans| spans.map(<[_]>::to_vec)),
             None,
@@ -2681,8 +2688,13 @@ mod tests {
             "FN64_MPROTECT_BARRIER requested the fault path but the guard is unusable"
         );
         guard::arm_after_proven_clean();
+        assert!(guard::state_snapshot_for_test().0, "the clean arm must arm");
 
         guard::force_disarm();
+        assert!(
+            guard::active(),
+            "force_disarm must disarm, not poison: `None` has to come from the disarm"
+        );
         rdram[page] = 0x11;
         assert_eq!(
             guard::with_dirty_spans(|spans| spans.map(<[_]>::to_vec)),

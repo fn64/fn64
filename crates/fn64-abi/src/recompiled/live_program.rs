@@ -663,9 +663,13 @@ impl CanonicalExecutableMutationStateV1 {
     /// copied, and word-reversed was thrown away unread on nearly every
     /// dispatch. This settles it with one `memcmp` per range.
     ///
-    /// A `false` answer commits to nothing: callers fall back to the copying
-    /// path, so every diagnostic, panic message and journal entry is produced
-    /// by exactly the code that produced it before.
+    /// A `false` answer may already have consumed the barrier's window: the
+    /// barrier stays armed, and a second read reports only later writes plus
+    /// promoted hot pages, possibly nothing. Callers fall back to the copying
+    /// path, so every diagnostic and panic message is produced by the code that
+    /// produced it before, and that path poisons the owner before it panics,
+    /// which takes the barrier down so a caught panic cannot leave the next
+    /// read trusting a drained window (#355).
     pub(super) fn matches_view(&self, view: &fn64_runtime::RdramView<'_>) -> bool {
         // TEMPORARY (mprotect feasibility census, 2026-08-07). One scan is one
         // boundary; closing the census here counts exactly the faults an
@@ -1154,14 +1158,19 @@ impl CanonicalExecutableMutationStateV1 {
                     format!("seq={sequence} {channel:?} [{start:#010x},{end:#010x})")
                 })
                 .collect::<Vec<_>>();
-            recompiled_gap_panic(format!(
+            let message = format!(
                 "unjournaled executable mutation changed physical RDRAM [{physical_start:#010x}, {physical_end:#010x}) before canonical static dispatch; \
                  expected={expected_byte:?} live={live_byte:?} window={window} \
                  journal_entries={} covering_declarations={} [{}]",
                 self.entries.len(),
                 declarations.len(),
                 declarations.join("; "),
-            ));
+            );
+            // The comparison that found this already drained the barrier, and
+            // `expected` was not advanced: only poisoning (which disarms) stops
+            // a caught panic from letting the next reconcile pass (#355).
+            self.poison(message.clone());
+            recompiled_gap_panic(message);
         }
     }
 
@@ -1350,14 +1359,19 @@ impl CanonicalExecutableMutationStateV1 {
                 .map(|(start, end)| format!("[{start:#010x},{end:#010x})"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            recompiled_gap_panic(format!(
+            let message = format!(
                 "executable mutation changed physical RDRAM [{physical_start:#010x}, {physical_end:#010x}) \
                  outside every attributed writer declaration; \
                  declared={{{declared}}} changed={{{changed_ranges}}} \
                  events={} declarations={}",
                 events.len(),
                 declarations.len()
-            ));
+            );
+            // As in `reconcile_snapshot_before_dispatch`: `changed` may have
+            // come from a consuming barrier read, and `adopt` will not run
+            // (#355).
+            self.poison(message.clone());
+            recompiled_gap_panic(message);
         }
         if declarations.is_empty() && changed.is_empty() {
             return;
@@ -2757,8 +2771,9 @@ impl CanonicalLiveBlockProgramV1 {
     /// **Do not re-derive this.** Three things are already established:
     ///
     /// 1. **It is SAFE to gate.** `reconcile_snapshot_before_dispatch` takes
-    ///    `&mut self` and mutates nothing -- asserts and a panic, snapshot
-    ///    dropped. It is a pure detector. That proof stands; it just did not
+    ///    `&mut self` and mutates nothing on a pass -- asserts, snapshot
+    ///    dropped; a mismatch only poisons before it panics (#355). It is a
+    ///    pure detector. That proof stands; it just did not
     ///    imply a benefit (perf-method rules 23 and 24).
     /// 2. **The comparison has a SECOND CONSUMER.** `matches_view` reaches
     ///    `write_barrier::guard::with_dirty_spans`, which is *consuming*: it
@@ -2894,8 +2909,8 @@ impl CanonicalLiveBlockProgramV1 {
         for (physical_start, physical_end) in changed {
             fn64_cpu_runtime::notify_host_abi_write(physical_start, physical_end - physical_start);
         }
-        match view {
-            Some(view) => {
+        match (view, reusable_changed) {
+            (Some(view), Some(changed)) => {
                 // Hand down the changed list computed at the top of this
                 // function instead of letting the callee rediscover it.
                 //
@@ -2922,10 +2937,14 @@ impl CanonicalLiveBlockProgramV1 {
                 self.invalidate_pending_physical_writes_reusing_changed(
                     view,
                     &mut read_physical_byte,
-                    reusable_changed,
+                    changed,
                 );
             }
-            None => {
+            // With no view, or a view that could not answer: the scan above may
+            // already have consumed the barrier window, and asking that view
+            // again would read a window that may be empty and leave the
+            // baseline stale (#355).
+            _ => {
                 self.invalidate_pending_physical_writes_with(&mut read_physical_byte);
             }
         }
@@ -3027,18 +3046,23 @@ impl CanonicalLiveBlockProgramV1 {
     /// has ALREADY scanned the watched region against this same view and is
     /// handing the answer down.
     ///
-    /// Only `flush_host_abi_transaction_inner` may use this, and only because
-    /// nothing between its scan and this call writes guest memory. See the call
-    /// site for that argument. Any other caller must take the scanning form:
+    /// Only for a caller whose list covers every byte written since its scan:
+    /// `flush_host_abi_transaction_inner`, where nothing between the scan and
+    /// this call writes guest memory (see the call site), and the child-writer
+    /// commits in `execution.rs`. Any other caller must take the scanning form:
     /// a stale list here means the baseline advances over bytes that were never
     /// compared.
+    ///
+    /// It takes the list, not an `Option`: a scan that could not answer may
+    /// already have consumed the barrier window, so the caller must take the
+    /// copying form rather than let this view be asked a second time (#355).
     pub(super) fn invalidate_pending_physical_writes_reusing_changed(
         &self,
         view: &fn64_runtime::RdramView<'_>,
         read_physical_byte: impl FnMut(u32) -> u8,
-        changed: Option<Vec<(u32, u32)>>,
+        changed: Vec<(u32, u32)>,
     ) -> Vec<GenerationId> {
-        self.invalidate_pending_physical_writes_inner(read_physical_byte, Some(view), changed)
+        self.invalidate_pending_physical_writes_inner(read_physical_byte, Some(view), Some(changed))
     }
 
     pub(super) fn invalidate_pending_physical_writes_with(
