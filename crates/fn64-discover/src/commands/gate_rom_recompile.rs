@@ -135,6 +135,20 @@ struct PhysicalBank {
     va_end: u32,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum GateInput {
+    Cold,
+    Capture,
+}
+
+fn report_input(receipt: Option<&BootCaptureReceiptV1>) -> (GateInput, u32) {
+    match receipt {
+        None => (GateInput::Cold, 0),
+        Some(receipt) => (GateInput::Capture, receipt.rsp_modeled_tasks),
+    }
+}
+
 /// Content-free certification receipt. No ROM bytes, no local paths.
 #[derive(Debug, Serialize)]
 struct RecompileReportV1 {
@@ -153,6 +167,7 @@ struct RecompileReportV1 {
     dynamic_mips_destinations: u64,
     unsupported_destinations: u64,
     total_destinations: u64,
+    gate_input: GateInput,
     /// RSP tasks completed by boot capture's capture-only model (`#765e`);
     /// Stage A reports these ROMs in a separate bucket.
     boot_capture_rsp_modeled_tasks: u32,
@@ -308,6 +323,8 @@ fn run_impl() -> Result<(), String> {
     );
 
     if let Ok(path) = std::env::var("FN64_RECOMPILE_REPORT") {
+        let (gate_input, boot_capture_rsp_modeled_tasks) =
+            report_input(boot_capture_receipt.as_ref());
         let report = RecompileReportV1 {
             schema: "fn64.rom-recompile-report.v1",
             schema_version: 1,
@@ -324,9 +341,8 @@ fn run_impl() -> Result<(), String> {
             dynamic_mips_destinations: board.tally(DestinationClass::DynamicMips).destinations,
             unsupported_destinations: board.unsupported,
             total_destinations: board.total_destinations,
-            boot_capture_rsp_modeled_tasks: boot_capture_receipt
-                .as_ref()
-                .map_or(0, |receipt| receipt.rsp_modeled_tasks),
+            gate_input,
+            boot_capture_rsp_modeled_tasks,
             runner_sha256,
             rustc_compiles: ran,
             harness_runs: ran,
@@ -3387,6 +3403,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded, receipt);
+        // A stop-policy receipt and cold discovery both model zero RSP tasks.
+        assert_eq!(
+            serde_json::to_value(report_input(None)).unwrap(),
+            serde_json::json!(["cold", 0])
+        );
+        assert_eq!(
+            serde_json::to_value(report_input(Some(&loaded))).unwrap(),
+            serde_json::json!(["capture", 0])
+        );
 
         // Tampered receipt file must be rejected loudly.
         let mut tampered = receipt.clone();

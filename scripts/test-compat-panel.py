@@ -159,6 +159,20 @@ class CompatPanelTests(unittest.TestCase):
         for stage in STAGES[5:]:
             self.assertEqual(report["stages"][stage]["untested"], 1)
 
+    def test_gate_input_distinguishes_capture_even_with_no_modeled_tasks(self):
+        current = dict(emitted_banks=1, unreached_overlay_banks=[], boot_capture_rsp_modeled_tasks=0)
+        refused = dict(unsupported_destinations=1, rustc_compiles=False, harness_runs=False)
+        for change in ({"gate_input": "other"}, {"gate_input": None},
+                       {"gate_input": "cold", "boot_capture_rsp_modeled_tasks": 1},
+                       {"gate_input": "cold", **refused}):
+            self.report("--gate", self.gate("alpha", **(current | change)), ok=False)
+        self.report("--gate", self.gate("alpha", gate_input="capture"), ok=False)
+        public = self.report("--gate", self.gate("alpha", **current, gate_input="cold"),
+                             "--gate", self.gate("beta", **current, gate_input="capture"),
+                             "--gate", self.gate("gamma", **current, **refused, gate_input="capture"))
+        self.assertEqual(public["stages"]["probe"]["pass"], 2)
+        self.assertEqual(public["stages"]["probe"]["causes"], {"unsupported_destinations": 1})
+
     def test_capture_preflight_does_not_credit_an_unbuilt_runner(self):
         current = dict(emitted_banks=1, unreached_overlay_banks=[], boot_capture_rsp_modeled_tasks=0)
         refused = dict(unsupported_destinations=1, rustc_compiles=False, harness_runs=False)

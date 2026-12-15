@@ -55,6 +55,11 @@ Many compressed or overlay-heavy boots load the code their `boot` bank calls onl
 - **Fail-closed rules:** any other task type, or a launch before the `OSTask` header was loaded, fails with `BootCaptureError::RspTaskModelRefused`. The model writes no RDRAM, so executing code only the RSP would have produced trips `ExecutedUnwrittenRdram`. DMEM/IMEM become unknown after every modeled task, so CPU reads or `SP_WR_LEN` DMA of RSP-produced scratchpad fault loudly.
 - **Receipts:** receipts record `rsp_launch_policy` and `rsp_modeled_tasks` (both omitted for `StopAtFirstLaunch`, so earlier receipts are unchanged). Admission and `MaterializationEvaluatorV1::DeterministicBootCaptureV1` replay under the recorded policy. A stop-policy receipt that claims modeled tasks is rejected. `gate-rom-recompile` reports `boot_capture_rsp_modeled_tasks` so corpus summaries can keep RSP-modeled Stage A passes in a separate bucket.
 
+The V1 recompile report records `gate_input` as `"capture"` when the gate
+used a validated `FN64_BOOT_CAPTURE_RECEIPT` and `"cold"` otherwise.
+Both inputs can report zero modeled tasks. Earlier reports without this
+field need separate evidence to establish the input.
+
 **Ladder.** A longer or modeled run can reach an overwrite or fault that an earlier stop avoids, so no single configuration dominates. `BOOT_CAPTURE_LADDER_V1` (`fn64-discover boot-capture --ladder`) tries, in order, `StopAtFirstLaunch` at 20M and 200M instructions, then `CompleteModeledTasks` at 20M and 200M, and keeps the first receipt.
 
 ### 2.4 Selecting a receipt for the whole-ROM gate

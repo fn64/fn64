@@ -202,6 +202,11 @@ class Results:
             check(has_bank_breakdown)
             cold.require_u64(report["boot_capture_rsp_modeled_tasks"], "modeled tasks")
             expected_keys.add("boot_capture_rsp_modeled_tasks")
+        if "gate_input" in report:
+            check(current and report["gate_input"] in ("cold", "capture"))
+            if report["gate_input"] == "cold":
+                check(report["boot_capture_rsp_modeled_tasks"] == 0)
+            expected_keys.add("gate_input")
         cold.exact_keys(report, expected_keys, "gate")
         check(report["schema"] == "fn64.rom-recompile-report.v1")
         check(cold.require_u64(report["schema_version"], "gate version") == 1)
@@ -227,6 +232,7 @@ class Results:
         ran = report["rustc_compiles"] is True and report["harness_runs"] is True
         if not ran:
             check(current and report["unsupported_destinations"] > 0)
+            check("gate_input" not in report or report["gate_input"] == "capture")
             check(report["banks"] > 0 and report["pack_blocks"] > 0 and report["pack_words"] > 0)
             check(report["rustc_compiles"] is False and report["harness_runs"] is False)
         self.record(key, Stage.NORMALIZATION, PASS)
