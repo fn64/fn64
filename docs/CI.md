@@ -123,6 +123,22 @@ Lanes share one host. `pkill -f scripts/local-gate.sh` (or `land.sh`, `cargo`, `
 every lane's process with that name, which is how one lane's gate got a SIGTERM from another.
 Kill only your own PIDs or process group.
 
+The merge train kills what an earlier train left working in its worktree (`evict_worktree` in
+`scripts/land-train.py`). It matches only this user's processes whose cwd, after realpath, is
+the train worktree or below it, and reads each one's cwd again immediately before the kill,
+so a pid that left or was reused before that read is skipped (macOS has no pidfd, so the two
+calls leave a short window). It never touches pid 1, itself, its ancestors or its own process
+group; it refuses a train worktree, or its `fn64-land-train` parent, that is a symlink; a
+leftover it may not signal fails the eviction at once; and a round that matches more than
+`EVICT_MAX` (64) kills nothing and fails loudly. Members of the gate
+group that `gate.json` names, working outside the worktree, are reported and left alone: that
+group id may belong to anyone by then.
+
+Mutation or fault testing of code that kills or deletes runs only against injected fakes (a
+fake process table, a kill that only records), never on a live host: a mutant of the train's
+worktree match once SIGKILLed every process of the user on Studio.
+`land-train.py --self-test-evict` runs eviction's guards that way.
+
 `scripts/pipeline-gate-run.py` wraps every `local-gate.sh` and `land.sh` run:
 
 * The gate runs in its own process group. `<git-common-dir>/fn64-gate-runs/<holder>.pid` holds

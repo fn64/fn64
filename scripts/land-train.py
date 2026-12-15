@@ -7,6 +7,7 @@
     land-train.py withdraw --key KEY   drop KEY if no train has claimed it (land.sh's exit path)
     land-train.py finish --key KEY --lock-rc N   after the lock: wait for KEY's result, or withdraw it
     land-train.py --self-test
+    land-train.py --self-test-evict    only eviction's guards, on a fake process table
 
 Every landing used to rebase and gate alone under ship-lock, so N waiting lanes paid N
 serial `--fast` gates. Now each land.sh queues the commit its full gate passed, then
@@ -92,6 +93,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 FAST_GATE = "scripts/local-gate.sh --fast"
 MAX_TRAIN = 8
@@ -108,6 +110,10 @@ MAX_PID = 2**31 - 1
 WORKTREE_WAIT_S = 600
 UNCONFIRMED_PUSH_S = 600
 EVICT_ROUNDS = 20
+# More matches than this in one eviction round and none is killed. A killed gate leaves at
+# most one cargo/nextest run's jobs (about 40 on an 18-core host); a match that has gone
+# wrong takes the whole process table (hundreds).
+EVICT_MAX = 64
 REJECTED = ("[rejected]", "non-fast-forward", "fetch first", "stale info", "[remote rejected]")
 _INHERIT = ()  # the worktree lock, passed to every git and gate child while it is held
 ENTRY_FIELDS = {"key": str, "holder": str, "sha": str, "tree": str, "pid": int, "enqueued": (int, float)}
@@ -166,6 +172,54 @@ def pid_alive(pid):
 
 
 
+class Proc(NamedTuple):
+    pid: int
+    ppid: int
+    pgid: int
+    uid: int
+    cwd: "str | None"  # None when lsof could not read it
+
+
+def process_table():
+    """Every process ps lists, with its cwd from lsof."""
+    ls = subprocess.run(["lsof", "-n", "-w", "-d", "cwd", "-F", "pn"], capture_output=True, text=True)
+    if ls.returncode not in (0, 1) or (ls.returncode == 1 and ls.stderr.strip()):
+        raise RuntimeError(f"land-train: lsof failed ({ls.returncode}), so the train worktree cannot be checked: {ls.stderr.strip()}")
+    cwds, pid = {}, None
+    for line in ls.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None:
+            cwds[pid] = line[1:]
+    ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,uid="], capture_output=True, text=True, check=True).stdout
+    return [Proc(pid, ppid, pgid, uid, cwds.get(pid))
+            for pid, ppid, pgid, uid in (map(int, line.split()) for line in ps.splitlines() if line.strip())]
+
+
+def inside(path, root):
+    """PATH, resolved, is ROOT (already resolved) or below it. The only match eviction makes."""
+    if not path:
+        return False
+    real = os.path.realpath(path)
+    return real == root or real.startswith(root + os.sep)
+
+
+def contained(path, root):
+    """The check made again just before a kill, written apart from inside() so that one wrong
+    comparison in either cannot by itself reach a process outside the worktree."""
+    return path is not None and Path(os.path.realpath(path)).is_relative_to(root)
+
+
+def cwd_of(pid):
+    """PID's cwd now (lsof), or None."""
+    r = subprocess.run(["lsof", "-a", "-n", "-w", "-p", str(pid), "-d", "cwd", "-F", "n"], capture_output=True, text=True)
+    return next((line[1:] for line in r.stdout.splitlines() if line.startswith("n")), None)
+
+
+def kill_pid(pid):
+    os.kill(pid, signal.SIGKILL)
+
+
 RECEIPT_SCHEMA = "fn64.gate-receipt.v3"
 # Branches cut before the v3 receipt format still write `full v2`; accept it until they drain,
 # then delete the v2 path (2026-12-17 06:00 EST).
@@ -173,6 +227,12 @@ RECEIPT_V2_ACCEPT_UNTIL = 1797505200
 
 
 class Train:
+    # Eviction's view of the host and its one way to act on it; the self-test swaps in fakes.
+    process_table = staticmethod(process_table)
+    cwd_of = staticmethod(cwd_of)
+    kill_pid = staticmethod(kill_pid)
+    pid_alive = staticmethod(pid_alive)
+
     def __init__(self, cwd, gate=None):
         self.fixed_gate = gate  # only the self-test passes a command
         self.stop_grace_s = STOP_GRACE_S
@@ -780,60 +840,94 @@ class Train:
     def evict_worktree(self):
         """Kill any process still working in the train worktree. The lock covers the gate and
         git; a step that closed the inherited descriptor (gate-timings.py runs steps with
-        subprocess.run) and survived a runner killed outright is found by its process group
-        (gate.json) or its cwd. Scans repeat until one finds nothing, so a leftover that
-        forks during a scan is caught by the next."""
+        subprocess.run) and survived a runner killed outright is found by its cwd. Each kill
+        first reads that process's cwd again, so a recycled pid or a process that has left
+        is skipped. Scans repeat until one finds nothing, so a leftover that forks during a
+        scan is caught by the next. The earlier gate's group members outside the worktree
+        are reported, never killed."""
         if shutil.which("lsof") is None:
             raise RuntimeError("land-train: lsof is needed to clear the train worktree of an earlier train's processes")
+        if self.wt.is_symlink() or self.root.is_symlink():
+            raise RuntimeError(f"land-train: {self.wt} or its parent is a symlink; killing nothing in what it points to")
         if not self.wt.exists():
             self.gate_record.unlink(missing_ok=True)
             return
+        root = self.evict_root()
         killed = set()
         for _ in range(EVICT_ROUNDS):
-            pids = [p for p in self.squatters() if pid_alive(p)]
+            pids = [p for p in self.squatters() if self.pid_alive(p)]
             if not pids:
+                self.report_gate_leftovers()  # before gate.json goes, on this last snapshot
                 self.gate_record.unlink(missing_ok=True)
                 return
+            if len(pids) > EVICT_MAX:
+                raise RuntimeError(f"land-train: {len(pids)} processes matched as left in the train worktree, over "
+                                   f"the cap of {EVICT_MAX}; killing none, since a match this wide is a bug. "
+                                   f"First: {sorted(pids)[:12]}")
+            sent, skipped, unread = [], [], []
             for pid in pids:
+                # Nothing between this check and the kill: the window for the pid to leave the
+                # worktree or be reused is as short as two calls (no pidfd to close it on macOS).
+                now = self.cwd_of(pid)
+                if not contained(now, root):
+                    (unread if now is None else skipped).append(pid)
+                    continue
+                try:
+                    self.kill_pid(pid)
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    raise RuntimeError(f"land-train: pid {pid} works in the train worktree and cannot be killed "
+                                       f"(permission denied); stop it by hand") from None
+                sent.append(pid)
+            for pid in sent:
                 if pid not in killed:
-                    log(f"killing pid {pid}, left working in the train worktree by an earlier train")
+                    log(f"killed pid {pid}, left working in the train worktree by an earlier train")
                 killed.add(pid)
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(pid, signal.SIGKILL)
+            if skipped:
+                log(f"not killing {skipped}: no longer working in the train worktree")
+            if unread:
+                log(f"not killing {unread}: their cwd could not be read again just before the kill")
             deadline = time.monotonic() + 5
-            while any(pid_alive(p) for p in pids) and time.monotonic() < deadline:
+            while any(self.pid_alive(p) for p in sent) and time.monotonic() < deadline:
                 time.sleep(0.05)
         raise RuntimeError(f"land-train: processes keep appearing in the train worktree after {EVICT_ROUNDS} sweeps: {sorted(killed)}")
 
-    def squatters(self):
-        ls = subprocess.run(["lsof", "-n", "-w", "-d", "cwd", "-F", "pn"], capture_output=True, text=True)
-        if ls.returncode not in (0, 1) or (ls.returncode == 1 and ls.stderr.strip()):
-            raise RuntimeError(f"land-train: lsof failed ({ls.returncode}), so the train worktree cannot be checked: {ls.stderr.strip()}")
-        root, pids, pid = str(self.wt.resolve()), self.gate_leftovers(), None
-        for line in ls.stdout.splitlines():
-            if line.startswith("p"):
-                pid = int(line[1:])
-            elif line.startswith("n") and pid not in (None, os.getpid()) \
-                    and (line[1:] == root or line[1:].startswith(root + "/")):
-                pids.append(pid)
-        return pids
+    def evict_root(self):
+        """The kill boundary: the worktree path through its resolved grandparent (the git
+        common dir) and its two literal names, never through what they may now link to."""
+        return os.path.join(os.path.realpath(self.wt.parent.parent), self.wt.parent.name, self.wt.name)
 
-    def gate_leftovers(self):
-        """Members of the process group of a gate whose runner was killed before its final
-        killpg. A group id cannot be reused while the group has members, and its leader's pid
-        while that pid is live; so the group is ours if no live process now holds the
-        leader's pid with a different start time, and each member started after the gate."""
+    def squatters(self):
+        """This user's processes working in the train worktree. Never pid 1, this process, its
+        ancestors or its own process group."""
+        table = self.process_table()
+        by_pid = {p.pid: p for p in table}
+        protected, pid = {1, os.getpid()}, os.getppid()
+        while pid > 1 and pid not in protected:
+            protected.add(pid)
+            pid = by_pid[pid].ppid if pid in by_pid else 1
+        own_group, uid, root = os.getpgrp(), os.getuid(), self.evict_root()
+        return [p.pid for p in table
+                if p.pid not in protected and p.pgid != own_group and p.uid == uid and inside(p.cwd, root)]
+
+    def report_gate_leftovers(self):
+        """A runner killed outright leaves gate.json naming its gate's group. Members working
+        outside the worktree are left alone: that group id may since belong to anyone."""
         try:
-            rec = json.loads(self.gate_record.read_text())
-            pgid, started = int(rec["pgid"]), rec["started"]
+            pgid = int(json.loads(self.gate_record.read_text())["pgid"])
         except (OSError, ValueError, KeyError, TypeError):
-            return []
-        lead = proc_start(pgid)
-        if lead is not None and lead != started:
-            return []  # the leader's pid now belongs to another process: not our group
-        ps = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True).stdout
-        members = [int(a) for a, b in (line.split() for line in ps.splitlines() if line.strip()) if int(b) == pgid]
-        return [m for m in members if m != os.getpid() and (proc_start(m) or "") >= started]
+            return
+        root = self.evict_root()
+        members = [p for p in self.process_table() if p.pgid == pgid and not inside(p.cwd, root)]
+        unknown = sorted(p.pid for p in members if p.cwd is None)
+        outside = sorted(p.pid for p in members if p.cwd is not None)
+        if outside:
+            log(f"not killing {outside}: in the process group gate.json names, but not in the train "
+                f"worktree; stop them by hand if they are an earlier gate's")
+        if unknown:
+            log(f"not killing {unknown}: in the process group gate.json names, cwd unreadable; stop them by "
+                f"hand if they are an earlier gate's")
 
     def push(self, tip):
         r = git("push", "-q", "origin", f"{tip}:refs/heads/main", cwd=self.wt, check=False)
@@ -1103,6 +1197,142 @@ def quiet():
             sys.stdout.flush(); sys.stderr.flush()
             os.dup2(saved[0], 1); os.dup2(saved[1], 2)
             os.close(saved[0]); os.close(saved[1])
+
+
+def evict_guard_test():
+    """Eviction's guards, on a fake process table and a kill that only records. Never the
+    live table: a broken match there kills every process of the user. Killed: this user's
+    processes in the worktree after realpath. Never: pid 1, this process, its ancestors, its
+    own group, another user, a path that only shares a prefix."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        subprocess.run(["git", "init", "-q", str(tmp / "repo")], check=True)
+        fw = tmp / "fake-root" / "worktree"
+        (fw / "sub").mkdir(parents=True)
+        (tmp / "fake-root" / "worktree2").mkdir()
+        os.symlink(fw / "sub", tmp / "into-fake-wt")
+        fk = Train(tmp / "repo")
+        fk.root, fk.wt, fk.gate_record = fw.parent, fw, tmp / "fake-gate.json"
+        me, parent, grp, uid, fr = os.getpid(), os.getppid(), os.getpgrp(), os.getuid(), str(fw)
+
+        def fake(rows, moved=None):
+            """MOVED: pid -> the cwd it has by the time it is about to be killed."""
+            live, killed, moved = {r.pid: r for r in rows}, [], moved or {}
+
+            def kill(pid):
+                killed.append(pid)
+                live.pop(pid, None)
+            fk.process_table, fk.kill_pid, fk.pid_alive = (lambda: list(live.values())), kill, (lambda pid: pid in live)
+            fk.cwd_of = lambda pid: moved.get(pid, live[pid].cwd if pid in live else None)
+            return killed
+
+        def refuses():
+            try:
+                with quiet():
+                    fk.evict_worktree()
+            except RuntimeError as err:
+                return "killing none" in str(err)
+            return False
+
+        # Each protected row fails one guard only (pid 1 and this process given this user and
+        # another group), so each guard is tested alone.
+        killed = fake([Proc(1, 0, 1, uid, fr), Proc(me, parent, 7010, uid, fr), Proc(parent, 7001, 7001, uid, fr),
+                       Proc(7001, 1, 7001, uid, fr), Proc(7002, 1, grp, uid, fr), Proc(7009, 1, 7009, uid + 1, fr),
+                       Proc(7003, 1, 7003, uid, fr), Proc(7004, 1, 7004, uid, fr + "/sub"),
+                       Proc(7005, 1, 7005, uid, str(tmp / "into-fake-wt")), Proc(7006, 1, 7006, uid, str(tmp / "fake-root" / "worktree2")),
+                       Proc(7007, 1, 7007, uid, "/"), Proc(7008, 1, 7008, uid, None)])
+        with quiet():
+            fk.evict_worktree()
+        assert sorted(killed) == [7003, 7004, 7005], killed
+        # The cap: EVICT_MAX matches are killed; one more and none is.
+        killed = fake([Proc(7100 + i, 1, 7100 + i, uid, fr) for i in range(EVICT_MAX)])
+        with quiet():
+            fk.evict_worktree()
+        assert len(killed) == EVICT_MAX
+        killed = fake([Proc(7100 + i, 1, 7100 + i, uid, fr) for i in range(EVICT_MAX + 1)])
+        assert refuses() and killed == []
+        # The inverted match (it once SIGKILLed every process of the user) refuses over the cap,
+        # and under it the check before each kill stops it: nothing outside is killed.
+        real_inside = inside
+        globals()["inside"] = lambda path, root: not real_inside(path, root)
+        try:
+            killed = fake([Proc(7500 + i, 1, 7500 + i, uid, "/") for i in range(300)] + [Proc(7900, 1, 7900, uid, fr)])
+            assert refuses() and killed == []
+            killed = fake([Proc(7500 + i, 1, 7500 + i, uid, "/") for i in range(5)] + [Proc(7900, 1, 7900, uid, fr)])
+            with quiet():
+                try:
+                    fk.evict_worktree()
+                except RuntimeError:
+                    pass  # the outsiders never leave, so the sweep gives up loudly
+            assert killed == [], killed
+        finally:
+            globals()["inside"] = real_inside
+        # A pid whose cwd has changed by the time of the kill (it left, or the pid was reused
+        # by another process) is not killed.
+        killed = fake([Proc(7300, 1, 7300, uid, fr), Proc(7301, 1, 7301, uid, fr)], moved={7300: "/"})
+        with quiet():
+            try:
+                fk.evict_worktree()
+            except RuntimeError:
+                pass
+        assert killed == [7301], killed
+        # A train worktree, or its parent, replaced by a symlink (dangling too) is refused: its
+        # target is not the train's.
+        other = tmp / "elsewhere"
+        (other / "worktree").mkdir(parents=True)
+        os.symlink(other, tmp / "root-link")
+        os.symlink(other / "worktree", tmp / "wt-link")
+        os.symlink(tmp / "nowhere", tmp / "wt-dangling")
+        saved_root = fk.root
+        for wt, root in ((tmp / "wt-link", tmp), (tmp / "root-link" / "worktree", tmp / "root-link"), (tmp / "wt-dangling", tmp)):
+            killed = fake([Proc(7400, 1, 7400, uid, str(other / "worktree"))])
+            fk.wt, fk.root = wt, root
+            try:
+                with quiet():
+                    fk.evict_worktree()
+                raise AssertionError(f"evicted through symlinked {wt}")
+            except RuntimeError as err:
+                assert "symlink" in str(err), err
+            assert killed == [], (wt, killed)
+        fk.wt, fk.root = fw, saved_root
+        # A worktree swapped for a symlink after the symlink check does not move the boundary:
+        # a process in the link's target is not killed.
+        swap_dir = tmp / "swap-root"
+        (swap_dir / "worktree").mkdir(parents=True)
+        (other / "x").mkdir()
+        fk.root, fk.wt = swap_dir, swap_dir / "worktree"
+        killed = fake([Proc(7800, 1, 7800, uid, str(other / "x"))])
+        table = fk.process_table
+
+        def swapped():
+            if not (swap_dir / "worktree").is_symlink():
+                (swap_dir / "worktree").rmdir()
+                os.symlink(other, swap_dir / "worktree")
+            return table()
+        fk.process_table = swapped
+        with quiet():
+            fk.evict_worktree()
+        assert killed == [], killed
+        fk.wt, fk.root = fw, saved_root
+        # A leftover that cannot be signalled fails the eviction at once, naming it.
+        killed = fake([Proc(7700, 1, 7700, uid, fr)])
+
+        def denied(pid):
+            raise PermissionError(pid)
+        fk.kill_pid = denied
+        try:
+            with quiet():
+                fk.evict_worktree()
+            raise AssertionError("an unkillable leftover was passed over")
+        except RuntimeError as err:
+            assert "permission denied" in str(err) and "7700" in str(err), err
+        # Members of the group gate.json names are killed only by the cwd rule: outside the
+        # worktree they are reported and left alone, since that group id may be anyone's now.
+        killed = fake([Proc(7600, 1, 7650, uid, "/"), Proc(7601, 1, 7650, uid, fr)])
+        fk.gate_record.write_text(json.dumps({"pgid": 7650, "started": "0"}))
+        with quiet():
+            fk.evict_worktree()
+        assert killed == [7601], killed
 
 
 def check_map():
@@ -1685,13 +1915,17 @@ def self_test():
         assert "r2-b" not in main_files() and "r2-c" in main_files() and not t.inflight.exists()
 
         # A process left working in the train worktree is killed before the next train.
-        squatter = subprocess.Popen(["sleep", "30"], cwd=t.wt)
+        # Its own session, as an earlier train's leftover is: eviction never touches this
+        # process's own group.
+        squatter = subprocess.Popen(["sleep", "30"], cwd=t.wt, start_new_session=True)
         reaper = threading.Thread(target=squatter.wait)  # an orphan in real use; launchd reaps it
         reaper.start()
         ev = lane("ev", "1")
         land(ev, enqueue(ev, "ev"), 0)
         reaper.join(timeout=5)
         assert squatter.returncode == -signal.SIGKILL
+
+        evict_guard_test()
 
         # Replay safety, continued. Each lane starts below a commit main gets independently
         # (X), adds X+B, then removes B and adds C; main must never get B back.
@@ -1775,8 +2009,8 @@ def self_test():
         land(am, kam, 0)
         assert "am" in main_files() and not t.inflight.exists()
 
-        # Leftovers of a killed runner's gate group are swept even with their cwd elsewhere;
-        # a process in another directory and group is not touched.
+        # A killed runner's gate group member working elsewhere is not killed (only processes in
+        # the train worktree are), nor is a process in another directory and group.
         stray = subprocess.Popen(["sleep", "30"], cwd=tmp, start_new_session=True)
         bystander = subprocess.Popen(["sleep", "30"], cwd=tmp, start_new_session=True)
         reap = [threading.Thread(target=x.wait) for x in (stray, bystander)]
@@ -1785,9 +2019,10 @@ def self_test():
         t.write_json(t.gate_record, {"pgid": stray.pid, "started": proc_start(stray.pid)})
         gl = lane("gl", "1")
         land(gl, enqueue(gl, "gl"), 0)
-        reap[0].join(timeout=5)
-        assert stray.returncode == -signal.SIGKILL and bystander.poll() is None
-        bystander.kill(); reap[1].join(timeout=5)
+        assert stray.poll() is None and bystander.poll() is None
+        for x, th in zip((stray, bystander), reap):
+            x.kill()
+            th.join(timeout=5)
 
         # A flaky gate (fails once, then passes) on two entries with the same commit: one
         # verdict per tree, so they share a fate; never one pushed and its twin ejected.
@@ -1808,12 +2043,12 @@ def self_test():
                 found = super().squatters()
                 if Forky.first:
                     Forky.first = False
-                    late = subprocess.Popen(["sleep", "30"], cwd=self.wt)  # appears after this scan
+                    late = subprocess.Popen(["sleep", "30"], cwd=self.wt, start_new_session=True)  # after this scan
                     threading.Thread(target=late.wait).start()
                     Forky.late = late
                 return found
         fk = lane("fk", "1")
-        early = subprocess.Popen(["sleep", "30"], cwd=t.wt)
+        early = subprocess.Popen(["sleep", "30"], cwd=t.wt, start_new_session=True)
         threading.Thread(target=early.wait).start()
         with quiet():
             assert Forky(fk, gate[0]).run(enqueue(fk, "fk")) == 0
@@ -2094,6 +2329,10 @@ def self_test():
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
+    if argv == ["--self-test-evict"]:
+        evict_guard_test()
+        print("land-train eviction guards ok")
+        return 0
     if argv == ["--check-map"]:
         return check_map()
     ap = argparse.ArgumentParser()
