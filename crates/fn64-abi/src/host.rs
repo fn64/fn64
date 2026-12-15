@@ -438,6 +438,17 @@ pub(crate) fn registered_process_rdram() -> (*mut u8, usize) {
 /// Install the structurally discovered guest global that libultra's exception
 /// handler reads to find the current `OSThread`.
 pub fn set_guest_running_thread_global(vram: u32) {
+    if !(0x8000_0000..0xc000_0000).contains(&vram) {
+        // TLB-mapped: no physical address until the guest maps it.
+        with_host(|host| {
+            assert!(
+                host.guest_running_thread_global_mapped.is_none_or(|known| known == vram),
+                "guest running-thread global cannot change after installation"
+            );
+            host.guest_running_thread_global_mapped = Some(vram);
+        });
+        return;
+    }
     let address = RdramAddr::from_gpr(u64::from(vram));
     with_host(|host| {
         assert!(
@@ -447,6 +458,44 @@ pub fn set_guest_running_thread_global(vram: u32) {
         );
         host.guest_running_thread_global = Some(address);
     });
+}
+
+/// Move the running-thread mirror to the global of a libultra copy installed
+/// after boot. Only that copy's code still runs; the previous global may now
+/// be ordinary data, so it is left alone.
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub(crate) fn retarget_guest_running_thread_global(address: RdramAddr) {
+    with_host(|host| host.guest_running_thread_global = Some(address));
+}
+
+/// Take a TLB-mapped running-thread global that has not been installed yet,
+/// if `translate` now maps it to RDRAM; it becomes the installed global.
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub(crate) fn install_mapped_running_thread_global(
+    translate: impl FnOnce(u32) -> Option<u32>,
+) -> Option<(u32, u32)> {
+    let vaddr = with_host(|host| {
+        host.guest_running_thread_global_mapped
+            .filter(|_| host.guest_running_thread_global.is_none())
+    })?;
+    let physical = translate(vaddr)?;
+    with_host(|host| {
+        host.guest_running_thread_global_mapped = None;
+        host.guest_running_thread_global = Some(RdramAddr::from_offset(physical));
+    });
+    Some((vaddr, physical))
+}
+
+/// The running-thread global and the running coroutine's guest `OSThread`
+/// handle, when both are known: what a thread switch would mirror now.
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub(crate) fn active_running_thread_mirror() -> Option<(RdramAddr, u32)> {
+    let thread_id = crate::ACTIVE_THREAD_ID.with(std::cell::Cell::get)?;
+    with_host(|host| {
+        let global = host.guest_running_thread_global?;
+        let handle = host.thread_handle_vrams.get(&thread_id).copied()?;
+        Some((global, handle))
+    })
 }
 
 fn mirror_guest_running_thread(thread_id: ThreadId) -> bool {
@@ -1232,6 +1281,29 @@ mod tests {
     fn reset_evidence_owners() {
         with_executor(|executor| *executor = fn64_runtime::Executor::new());
         with_host(|host| *host = HostState::default());
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    fn a_tlb_mapped_running_thread_global_installs_once_it_translates() {
+        reset_evidence_owners();
+        set_guest_running_thread_global(0xc004_7a00);
+        assert_eq!(with_host(|host| host.guest_running_thread_global), None);
+
+        assert_eq!(install_mapped_running_thread_global(|_| None), None);
+        assert_eq!(
+            install_mapped_running_thread_global(|vaddr| {
+                assert_eq!(vaddr, 0xc004_7a00);
+                Some(0x4_7a00)
+            }),
+            Some((0xc004_7a00, 0x4_7a00))
+        );
+        assert_eq!(
+            with_host(|host| host.guest_running_thread_global),
+            Some(RdramAddr::from_offset(0x4_7a00))
+        );
+        assert_eq!(install_mapped_running_thread_global(|_| Some(0)), None);
+        reset_evidence_owners();
     }
 
     #[test]

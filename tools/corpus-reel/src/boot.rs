@@ -337,6 +337,9 @@ pub fn boot(
         fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
     )
     .expect("boot thread 0");
+    if has_host_kernel {
+        fn64_discover_core::host_bindings::install_discover_dynamic_host_binding_recognizer();
+    }
     fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
     fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
     fn64_abi::recompiled::set_spin_telemetry_enabled(false);

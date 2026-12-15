@@ -34,10 +34,11 @@
 //!   FlashRAM command routines can anchor against already-bound earlier
 //!   generations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::core::{
-    imm, is_addiu, is_jr_ra, HostBinding, HostBindingDiscoveryError, HostBindingSymbol,
+    get_thread_pri_running_thread_global, imm, is_addiu, is_jr_ra, HostBinding,
+    HostBindingDiscoveryError, HostBindingSymbol,
 };
 use super::flash::{
     probe_flash_host_bindings, probe_programmed_io_host_bindings, FLASH_ALL_ERASE_WINDOW_WORDS,
@@ -47,7 +48,8 @@ use super::flash::{
     FLASH_WRITE_BUFFER_WINDOW_WORDS, PROGRAMMED_IO_WINDOW_WORDS,
 };
 use super::io::{
-    discover_pi_start_dma_host_binding, discover_recv_mesg, discover_stop_thread_host_binding,
+    discover_pi_start_dma_host_binding, discover_recv_mesg, discover_recv_mesg_host_binding,
+    discover_stop_thread_host_binding,
     overlay_recv_call_chains, overlay_recv_targets, DRIVE_ROM_INIT_WORDS, SI_DEVICE_BUSY_WORDS,
 };
 use super::mesg::{
@@ -60,8 +62,8 @@ use super::sp_task::{
     SP_TASK_YIELD_MAX_WORDS,
 };
 use super::thread::{
-    create_thread_matched_word_count, CREATE_THREAD_MAX_WORDS, GET_THREAD_PRI_WORDS,
-    SET_THREAD_PRI_WORDS, START_THREAD_WORDS, STOP_THREAD_WORDS,
+    create_thread_matched_word_count, set_thread_pri_global, CREATE_THREAD_MAX_WORDS,
+    GET_THREAD_PRI_WORDS, SET_THREAD_PRI_WORDS, START_THREAD_WORDS, STOP_THREAD_WORDS,
 };
 use super::timer::SET_TIMER_WORDS;
 
@@ -136,6 +138,10 @@ pub struct DynamicHostBindingRecognition {
     /// Address conflicts detected against `already_bound` or between two newly
     /// recognized roles; conflicting addresses are excluded from `bindings`.
     pub conflicts: Vec<DynamicHostBindingConflict>,
+    /// The running-thread global (`__osRunningThread`) that this generation's
+    /// newly bound `osGetThreadPri` / `osSetThreadPri` read, as a guest VA.
+    /// `None` when neither role is newly bound here.
+    pub running_thread_global: Option<u32>,
 }
 
 /// Maximum number of 32-bit instruction words inspected by the structural
@@ -300,61 +306,74 @@ struct RawDynamicMatch {
     depends_on_bindings: Vec<u32>,
 }
 
-/// Run the structural libultra host-binding recognizers over one newly
-/// installed RDRAM code generation.
-///
-/// Reuses the exact same clean-room structural predicates as boot-bank
-/// discovery (`probe_wm_block_runtime_host_bindings`, optional
-/// `osStopThread`/`osPiStartDma`, programmed IO, and FlashRAM) with zero
-/// per-game address tables and zero fallback heuristics.
-pub fn recognize_dynamic_code_generation_host_bindings(
+/// A copy of the image with the entry word of every already-bound routine
+/// inside it cleared, or `None` when none lies inside. A scanned span can hold
+/// an earlier generation's routine (the boot loader's libultra next to the
+/// game's copy, say); that routine is already accounted for, so it must not
+/// count as a second candidate for its role, which would leave the new copy,
+/// and every probe that depends on it, ambiguous.
+fn mask_bound_entries(
     image: &DynamicCodeGenerationImage<'_>,
-) -> Result<DynamicHostBindingRecognition, HostBindingDiscoveryError> {
-    if !image.va_start.is_multiple_of(4) {
-        return Err(HostBindingDiscoveryError::UnalignedImage);
+    va_end: u32,
+    existing_by_vram: &BTreeMap<u32, HostBindingSymbol>,
+) -> Option<Vec<u32>> {
+    let mut inside = existing_by_vram
+        .range(image.va_start..va_end)
+        .map(|(&vram, _)| ((vram - image.va_start) / 4) as usize)
+        .peekable();
+    inside.peek()?;
+    let mut words = image.words.to_vec();
+    for index in inside {
+        // Through the frame setup: a routine with pre-frame instructions
+        // would otherwise still match one word past its masked entry.
+        let is_frame_setup = |word: u32| word >> 16 == 0x27bd && word & 0x8000 != 0;
+        let frame = image.words[index..]
+            .iter()
+            .take(FLASH_MAX_PRE_FRAME_WORDS + 1)
+            .position(|&word| is_frame_setup(word))
+            .unwrap_or(0);
+        words[index..=index + frame].fill(0);
     }
-    let byte_len = u32::try_from(image.words.len())
-        .map_err(|_| HostBindingDiscoveryError::AddressOverflow)?
-        .checked_mul(4)
-        .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
-    let va_end = image
-        .va_start
-        .checked_add(byte_len)
-        .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
+    Some(words)
+}
 
-    let mut existing_by_vram: BTreeMap<u32, HostBindingSymbol> = BTreeMap::new();
-    let mut existing_by_symbol: BTreeMap<HostBindingSymbol, Vec<u32>> = BTreeMap::new();
-    for &binding in image.already_bound {
-        if let Some(&first) = existing_by_vram.get(&binding.vram) {
-            if first != binding.symbol {
-                return Err(HostBindingDiscoveryError::ConflictingBindingAddress {
-                    vram: binding.vram,
-                    first,
-                    second: binding.symbol,
-                });
-            }
-            continue;
-        }
-        existing_by_vram.insert(binding.vram, binding.symbol);
-        existing_by_symbol
-            .entry(binding.symbol)
-            .or_default()
-            .push(binding.vram);
+/// The roles a role's probe anchors on inside the same generation.
+fn anchor_symbols(symbol: HostBindingSymbol) -> &'static [HostBindingSymbol] {
+    use HostBindingSymbol as S;
+    match symbol {
+        S::OsSpTaskStartGo | S::OsSpTaskYield => &[S::OsSpTaskLoad],
+        S::OsRecvMesg => &[S::OsCreateMesgQueue, S::OsEPiStartDma],
+        S::OsFlashAllErase
+        | S::OsFlashClearStatus
+        | S::OsFlashReadArray
+        | S::OsFlashReadId
+        | S::OsFlashReadStatus
+        | S::OsFlashSectorErase
+        | S::OsFlashWriteArray
+        | S::OsFlashWriteBuffer => &[S::OsEPiReadIo, S::OsEPiWriteIo],
+        _ => &[],
     }
-    for vrams in existing_by_symbol.values_mut() {
-        vrams.sort_unstable();
-        vrams.dedup();
-    }
+}
 
-    if image.words.is_empty() {
-        return Ok(DynamicHostBindingRecognition::default());
-    }
+type ProbedGeneration = (
+    Vec<RawDynamicMatch>,
+    BTreeMap<HostBindingSymbol, Vec<u32>>,
+);
 
+/// Steps 1-5 of [`recognize_dynamic_code_generation_host_bindings`]: every
+/// structural probe over one generation's words.
+fn probe_generation(
+    words: &[u32],
+    va_start: u32,
+    va_end: u32,
+    existing_by_symbol: &BTreeMap<HostBindingSymbol, Vec<u32>>,
+    recv_call_chains: bool,
+) -> Result<ProbedGeneration, HostBindingDiscoveryError> {
     let mut raw_matches: Vec<RawDynamicMatch> = Vec::new();
     let mut ambiguities_by_symbol: BTreeMap<HostBindingSymbol, Vec<u32>> = BTreeMap::new();
 
     // 1. Standard 15-symbol WM block runtime catalog.
-    let wm_outcomes = probe_wm_block_runtime_host_bindings(image.words, image.va_start);
+    let wm_outcomes = probe_wm_block_runtime_host_bindings(words, va_start);
     let mut recv_resolved = false;
     let mut recv_ambiguous = false;
     let mut local_create = None;
@@ -417,7 +436,7 @@ pub fn recognize_dynamic_code_generation_host_bindings(
     // Cross-generation overlay call-chain fallback for `osRecvMesg` when
     // `osCreateMesgQueue` and `osEPiStartDma` live in an earlier generation
     // (such as the boot bank) and the new generation calls them.
-    if !recv_resolved && !recv_ambiguous {
+    if recv_call_chains && !recv_resolved && !recv_ambiguous {
         let create_vram = local_create.or_else(|| {
             existing_by_symbol
                 .get(&HostBindingSymbol::OsCreateMesgQueue)
@@ -430,10 +449,10 @@ pub fn recognize_dynamic_code_generation_host_bindings(
         });
         if let (Some(create_vram), Some(epi_vram)) = (create_vram, epi_vram) {
             let chains =
-                overlay_recv_call_chains(image.words, image.va_start, create_vram, epi_vram);
+                overlay_recv_call_chains(words, va_start, create_vram, epi_vram);
             if !chains.is_empty() {
-                match discover_recv_mesg(image.words, image.va_start, chains) {
-                    Ok(vram) if vram >= image.va_start && vram < va_end => {
+                match discover_recv_mesg(words, va_start, chains) {
+                    Ok(vram) if vram >= va_start && vram < va_end => {
                         let mut deps = vec![create_vram, epi_vram];
                         deps.sort_unstable();
                         deps.dedup();
@@ -473,7 +492,7 @@ pub fn recognize_dynamic_code_generation_host_bindings(
     }
 
     // 2. Optional `osStopThread`.
-    match discover_stop_thread_host_binding(image.words, image.va_start) {
+    match discover_stop_thread_host_binding(words, va_start) {
         Ok(Some(binding)) => raw_matches.push(RawDynamicMatch {
             symbol: binding.symbol,
             vram: binding.vram,
@@ -493,7 +512,7 @@ pub fn recognize_dynamic_code_generation_host_bindings(
     }
 
     // 3. Optional legacy `osPiStartDma`.
-    match discover_pi_start_dma_host_binding(image.words, image.va_start) {
+    match discover_pi_start_dma_host_binding(words, va_start) {
         Ok(Some(binding)) => raw_matches.push(RawDynamicMatch {
             symbol: binding.symbol,
             vram: binding.vram,
@@ -514,7 +533,7 @@ pub fn recognize_dynamic_code_generation_host_bindings(
 
     // 4. Optional programmed IO (`osEPiReadIo` / `osEPiWriteIo`).
     let (pio_matches, pio_ambiguities) =
-        probe_programmed_io_host_bindings(image.words, image.va_start);
+        probe_programmed_io_host_bindings(words, va_start);
     let mut pio_anchors = Vec::with_capacity(pio_matches.len());
     for matched in pio_matches {
         pio_anchors.push(matched.binding);
@@ -560,7 +579,7 @@ pub fn recognize_dynamic_code_generation_host_bindings(
         .find(|b| b.symbol == HostBindingSymbol::OsEPiReadIo)
         .map(|b| b.vram);
     let (flash_bindings, flash_ambiguities) =
-        probe_flash_host_bindings(image.words, image.va_start, &pio_anchors);
+        probe_flash_host_bindings(words, va_start, &pio_anchors);
     for binding in flash_bindings {
         let mut deps = Vec::new();
         match binding.symbol {
@@ -593,6 +612,125 @@ pub fn recognize_dynamic_code_generation_host_bindings(
         candidates.dedup();
         ambiguities_by_symbol.insert(symbol, candidates);
     }
+
+    Ok((raw_matches, ambiguities_by_symbol))
+}
+
+/// Run the structural libultra host-binding recognizers over one newly
+/// installed RDRAM code generation.
+///
+/// Reuses the exact same clean-room structural predicates as boot-bank
+/// discovery (`probe_wm_block_runtime_host_bindings`, optional
+/// `osStopThread`/`osPiStartDma`, programmed IO, and FlashRAM) with zero
+/// per-game address tables and zero fallback heuristics.
+pub fn recognize_dynamic_code_generation_host_bindings(
+    image: &DynamicCodeGenerationImage<'_>,
+) -> Result<DynamicHostBindingRecognition, HostBindingDiscoveryError> {
+    if !image.va_start.is_multiple_of(4) {
+        return Err(HostBindingDiscoveryError::UnalignedImage);
+    }
+    let byte_len = u32::try_from(image.words.len())
+        .map_err(|_| HostBindingDiscoveryError::AddressOverflow)?
+        .checked_mul(4)
+        .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
+    let va_end = image
+        .va_start
+        .checked_add(byte_len)
+        .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
+
+    let mut existing_by_vram: BTreeMap<u32, HostBindingSymbol> = BTreeMap::new();
+    let mut existing_by_symbol: BTreeMap<HostBindingSymbol, Vec<u32>> = BTreeMap::new();
+    for &binding in image.already_bound {
+        if let Some(&first) = existing_by_vram.get(&binding.vram) {
+            if first != binding.symbol {
+                return Err(HostBindingDiscoveryError::ConflictingBindingAddress {
+                    vram: binding.vram,
+                    first,
+                    second: binding.symbol,
+                });
+            }
+            continue;
+        }
+        existing_by_vram.insert(binding.vram, binding.symbol);
+        existing_by_symbol
+            .entry(binding.symbol)
+            .or_default()
+            .push(binding.vram);
+    }
+    for vrams in existing_by_symbol.values_mut() {
+        vrams.sort_unstable();
+        vrams.dedup();
+    }
+
+    if image.words.is_empty() {
+        return Ok(DynamicHostBindingRecognition::default());
+    }
+    let first = probe_generation(image.words, image.va_start, va_end, &existing_by_symbol, true)?;
+    // An ambiguity can come from an earlier generation's routine left inside
+    // the span. Only the ambiguous roles, and the roles anchored on them, are
+    // recognized again with already-bound entries masked out. Every other
+    // first-pass result stands, and first-pass matches at bound entries still
+    // report address conflicts.
+    let retried: BTreeSet<HostBindingSymbol> = first.1.keys().copied().collect();
+    let masked = if retried.is_empty() {
+        None
+    } else {
+        mask_bound_entries(image, va_end, &existing_by_vram)
+    };
+    let (raw_matches, ambiguities_by_symbol) = match &masked {
+        None => first,
+        Some(masked) => {
+            let is_retried = |symbol: HostBindingSymbol| {
+                retried.contains(&symbol)
+                    || anchor_symbols(symbol)
+                        .iter()
+                        .any(|anchor| retried.contains(anchor))
+            };
+            // Call-chain `osRecvMesg` evidence names a target without
+            // recognizing its body, so it cannot settle an ambiguity.
+            let (second_raw, mut second_ambiguities) =
+                probe_generation(masked, image.va_start, va_end, &existing_by_symbol, false)?;
+            let (first_raw, first_ambiguities) = first;
+            let mut raw_matches: Vec<RawDynamicMatch> = first_raw
+                .into_iter()
+                .filter(|m| !is_retried(m.symbol) || existing_by_vram.contains_key(&m.vram))
+                .collect();
+            // A retried `osRecvMesg` must be recognized by its body: the
+            // standard probe also accepts a target named only by call chains.
+            let structural_recv = discover_recv_mesg_host_binding(masked, image.va_start)
+                .ok()
+                .flatten()
+                .map(|binding| binding.vram);
+            raw_matches.extend(second_raw.into_iter().filter(|m| {
+                is_retried(m.symbol)
+                    && (m.symbol != HostBindingSymbol::OsRecvMesg
+                        || Some(m.vram) == structural_recv)
+            }));
+            let mut ambiguities = BTreeMap::new();
+            for (symbol, first_candidates) in first_ambiguities {
+                let settled = raw_matches
+                    .iter()
+                    .any(|m| m.symbol == symbol && !existing_by_vram.contains_key(&m.vram));
+                if !settled {
+                    let candidates: Vec<u32> = second_ambiguities
+                        .remove(&symbol)
+                        .unwrap_or(first_candidates)
+                        .into_iter()
+                        .filter(|vram| !existing_by_vram.contains_key(vram))
+                        .collect();
+                    if !candidates.is_empty() {
+                        ambiguities.insert(symbol, candidates);
+                    }
+                }
+            }
+            for (symbol, candidates) in second_ambiguities {
+                if is_retried(symbol) {
+                    ambiguities.entry(symbol).or_insert(candidates);
+                }
+            }
+            (raw_matches, ambiguities)
+        }
+    };
 
     // 6. Canonicalize, deduplicate against `already_bound`, and detect address
     //    conflicts without silently picking a winner.
@@ -664,11 +802,40 @@ pub fn recognize_dynamic_code_generation_host_bindings(
         .map(|(symbol, candidates)| DynamicHostBindingAmbiguity { symbol, candidates })
         .collect();
 
+    let running_thread_global = running_thread_global_of_new_bindings(image, &bindings)?;
     Ok(DynamicHostBindingRecognition {
         bindings,
         ambiguities,
         conflicts,
+        running_thread_global,
     })
+}
+
+/// The running-thread global named by this scan's newly bound thread-priority
+/// routines. Both routines read the same global in libultra, so two bodies
+/// that disagree fail loudly, as boot-bank discovery does.
+fn running_thread_global_of_new_bindings(
+    image: &DynamicCodeGenerationImage<'_>,
+    bindings: &[DynamicRecognizedHostBinding],
+) -> Result<Option<u32>, HostBindingDiscoveryError> {
+    let body = |symbol: HostBindingSymbol, len: usize| {
+        let binding = bindings.iter().find(|b| b.symbol == symbol)?;
+        let index = ((binding.vram - image.va_start) / 4) as usize;
+        image.words.get(index..index + len)
+    };
+    let get = body(HostBindingSymbol::OsGetThreadPri, GET_THREAD_PRI_WORDS)
+        .map(get_thread_pri_running_thread_global);
+    let set = body(HostBindingSymbol::OsSetThreadPri, SET_THREAD_PRI_WORDS)
+        .and_then(set_thread_pri_global);
+    match (get, set) {
+        (Some(get_thread_pri), Some(set_thread_pri)) if get_thread_pri != set_thread_pri => Err(
+            HostBindingDiscoveryError::InconsistentRunningThreadGlobals {
+                get_thread_pri,
+                set_thread_pri,
+            },
+        ),
+        (get, set) => Ok(get.or(set)),
+    }
 }
 
 #[cfg(test)]
@@ -921,6 +1088,218 @@ mod tests {
                 candidates: vec![BASE + 16, BASE + 192],
             }]
         );
+    }
+
+    #[test]
+    fn already_bound_copy_does_not_make_the_new_copy_ambiguous() {
+        let yielded = synthetic_sp_task_yielded(0x8000_3600);
+        let mut words = vec![0u32; 96];
+        words[4..4 + yielded.len()].copy_from_slice(&yielded);
+        words[48..48 + yielded.len()].copy_from_slice(&yielded);
+
+        let result = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
+            va_start: BASE,
+            words: &words,
+            already_bound: &[HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskYielded,
+                vram: BASE + 16,
+            }],
+        })
+        .unwrap();
+        assert!(result.ambiguities.is_empty());
+        assert!(result.conflicts.is_empty());
+        assert_eq!(
+            result
+                .bindings
+                .iter()
+                .map(|b| (b.symbol, b.vram))
+                .collect::<Vec<_>>(),
+            vec![(HostBindingSymbol::OsSpTaskYielded, BASE + 192)]
+        );
+    }
+
+    #[test]
+    fn an_already_bound_sp_task_family_leaves_the_new_copy_unambiguous() {
+        let (load, start_go, task_yield) = synthetic_sp_task_group(
+            0x8000_3100,
+            0x8000_3200,
+            0x8000_3300,
+            0x8000_3400,
+            0x8000_3500,
+        );
+        let copy = |words: &mut [u32], at: usize| -> [usize; 3] {
+            let start_go_at = at + load.len() + 4;
+            let yield_at = start_go_at + start_go.len() + 4;
+            words[at..at + load.len()].copy_from_slice(&load);
+            words[start_go_at..start_go_at + start_go.len()].copy_from_slice(&start_go);
+            words[yield_at..yield_at + task_yield.len()].copy_from_slice(&task_yield);
+            [at, start_go_at, yield_at]
+        };
+        let mut words = vec![0u32; 512];
+        let first = copy(&mut words, 8);
+        let second = copy(&mut words, 256);
+        let vram = |off: usize| BASE + (off as u32) * 4;
+        let symbols = [
+            HostBindingSymbol::OsSpTaskLoad,
+            HostBindingSymbol::OsSpTaskStartGo,
+            HostBindingSymbol::OsSpTaskYield,
+        ];
+        let already_bound: Vec<HostBinding> = symbols
+            .iter()
+            .zip(first)
+            .map(|(&symbol, off)| HostBinding {
+                symbol,
+                vram: vram(off),
+            })
+            .collect();
+
+        let result = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
+            va_start: BASE,
+            words: &words,
+            already_bound: &already_bound,
+        })
+        .unwrap();
+        assert!(result.ambiguities.is_empty(), "{:?}", result.ambiguities);
+        assert!(result.conflicts.is_empty(), "{:?}", result.conflicts);
+        assert_eq!(
+            result
+                .bindings
+                .iter()
+                .map(|b| (b.symbol, b.vram, b.depends_on_bindings.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (symbols[0], vram(second[0]), Vec::new()),
+                (symbols[1], vram(second[1]), vec![vram(second[0])]),
+                (symbols[2], vram(second[2]), vec![vram(second[0])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bound_sp_task_load_still_anchors_its_unbound_dependents() {
+        let (load, start_go, task_yield) = synthetic_sp_task_group(
+            0x8000_3100,
+            0x8000_3200,
+            0x8000_3300,
+            0x8000_3400,
+            0x8000_3500,
+        );
+        let mut words = vec![0u32; 256];
+        let load_off = 8usize;
+        let start_go_off = load_off + load.len() + 4;
+        let yield_off = start_go_off + start_go.len() + 4;
+        words[load_off..load_off + load.len()].copy_from_slice(&load);
+        words[start_go_off..start_go_off + start_go.len()].copy_from_slice(&start_go);
+        words[yield_off..yield_off + task_yield.len()].copy_from_slice(&task_yield);
+        let load_vram = BASE + (load_off as u32) * 4;
+
+        let result = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
+            va_start: BASE,
+            words: &words,
+            already_bound: &[HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskLoad,
+                vram: load_vram,
+            }],
+        })
+        .unwrap();
+        assert!(result.ambiguities.is_empty(), "{:?}", result.ambiguities);
+        assert!(result.conflicts.is_empty(), "{:?}", result.conflicts);
+        assert_eq!(
+            result
+                .bindings
+                .iter()
+                .map(|b| (b.symbol, b.vram, b.depends_on_bindings.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    HostBindingSymbol::OsSpTaskStartGo,
+                    BASE + (start_go_off as u32) * 4,
+                    vec![load_vram]
+                ),
+                (
+                    HostBindingSymbol::OsSpTaskYield,
+                    BASE + (yield_off as u32) * 4,
+                    vec![load_vram]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unrelated_ambiguity_keeps_dependents_of_a_bound_sp_task_load() {
+        let (load, start_go, task_yield) = synthetic_sp_task_group(
+            0x8000_3100,
+            0x8000_3200,
+            0x8000_3300,
+            0x8000_3400,
+            0x8000_3500,
+        );
+        let yielded = synthetic_sp_task_yielded(0x8000_3600);
+        let mut words = vec![0u32; 320];
+        let load_off = 8usize;
+        let start_go_off = load_off + load.len() + 4;
+        let yield_off = start_go_off + start_go.len() + 4;
+        words[load_off..load_off + load.len()].copy_from_slice(&load);
+        words[start_go_off..start_go_off + start_go.len()].copy_from_slice(&start_go);
+        words[yield_off..yield_off + task_yield.len()].copy_from_slice(&task_yield);
+        // Two unbound copies of an unrelated role.
+        words[240..240 + yielded.len()].copy_from_slice(&yielded);
+        words[280..280 + yielded.len()].copy_from_slice(&yielded);
+        let load_vram = BASE + (load_off as u32) * 4;
+
+        let result = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
+            va_start: BASE,
+            words: &words,
+            already_bound: &[HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskLoad,
+                vram: load_vram,
+            }],
+        })
+        .unwrap();
+        assert_eq!(
+            result
+                .ambiguities
+                .iter()
+                .map(|a| (a.symbol, a.candidates.clone()))
+                .collect::<Vec<_>>(),
+            vec![(
+                HostBindingSymbol::OsSpTaskYielded,
+                vec![BASE + 240 * 4, BASE + 280 * 4]
+            )]
+        );
+        assert_eq!(
+            result
+                .bindings
+                .iter()
+                .map(|b| (b.symbol, b.depends_on_bindings.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (HostBindingSymbol::OsSpTaskStartGo, vec![load_vram]),
+                (HostBindingSymbol::OsSpTaskYield, vec![load_vram]),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_candidate_already_bound_leaves_nothing_new() {
+        let yielded = synthetic_sp_task_yielded(0x8000_3600);
+        let mut words = vec![0u32; 96];
+        words[4..4 + yielded.len()].copy_from_slice(&yielded);
+        words[48..48 + yielded.len()].copy_from_slice(&yielded);
+        let bound = [BASE + 16, BASE + 192].map(|vram| HostBinding {
+            symbol: HostBindingSymbol::OsSpTaskYielded,
+            vram,
+        });
+
+        let result = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
+            va_start: BASE,
+            words: &words,
+            already_bound: &bound,
+        })
+        .unwrap();
+        assert!(result.bindings.is_empty());
+        assert!(result.ambiguities.is_empty());
+        assert!(result.conflicts.is_empty());
     }
 
     #[test]

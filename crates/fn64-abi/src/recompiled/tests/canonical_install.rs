@@ -1152,7 +1152,9 @@ fn canonical_unified_precompiled_activation_precedes_dynamic() {
     put_physical_word(&mut storage, 0xa000, generation_word);
     let mem = Rdram::new(&mut storage);
 
-    let target = resolve_unified_catalog_target(&live, INSTALL_BANK, generation_pc, &mem).unwrap();
+    let target =
+        resolve_unified_catalog_target(&live, INSTALL_BANK, generation_pc, &RsContext::new(), &mem)
+            .unwrap();
 
     assert_eq!(
         target,
@@ -1489,7 +1491,8 @@ fn canonical_unified_entry_ambiguity_cannot_fall_back_or_mint_static_evidence() 
     let mut storage = vec![0; 0x8000];
     let mem = Rdram::new(&mut storage);
 
-    let error = resolve_unified_catalog_entry(&live, INSTALL_PC, &mem).unwrap_err();
+    let error =
+        resolve_unified_catalog_entry(&live, INSTALL_PC, &RsContext::new(), &mem).unwrap_err();
     assert!(
         error.to_string().contains("ambiguous"),
         "bankless entry ambiguity was hidden by dynamic fallback: {error}"

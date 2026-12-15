@@ -1202,6 +1202,10 @@ struct HostState {
     /// Hosts install it as artifact metadata; the scheduler mirrors the
     /// selected `OSThread*` immediately before resuming that coroutine.
     guest_running_thread_global: Option<RdramAddr>,
+    /// A discovered running-thread global at a TLB-mapped VA, which has no
+    /// physical address until the guest maps it. The dynamic runtime installs
+    /// it into `guest_running_thread_global` once the TLB translates it.
+    guest_running_thread_global_mapped: Option<u32>,
     /// Next synthetic executor id handed out on an OSId collision. Starts
     /// far above any plausible guest OSId so remapped threads are obvious
     /// in trace output.
@@ -1291,6 +1295,7 @@ impl Default for HostState {
             thread_handle_vrams: std::collections::HashMap::new(),
             thread_guest_ids: std::collections::HashMap::new(),
             guest_running_thread_global: None,
+            guest_running_thread_global_mapped: None,
             next_synthetic_thread_id: 0xF000_0000,
             timer_handles: std::collections::HashMap::new(),
             #[cfg(feature = "recomp-rs")]
@@ -1547,6 +1552,7 @@ fn classify_host_evidence_fields(host: &HostState) {
         thread_handle_vrams: _,
         thread_guest_ids: _,
         guest_running_thread_global: _,
+        guest_running_thread_global_mapped: _,
         next_synthetic_thread_id: _,
         timer_handles: _,
         // These have a separately owned, feature-gated evidence seam in

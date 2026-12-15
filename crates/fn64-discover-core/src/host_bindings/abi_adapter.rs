@@ -91,6 +91,29 @@ pub const fn abi_shim_to_host_binding_symbol(shim: AbiHostShimV1) -> HostBinding
     }
 }
 
+/// Physical address of `vram` inside the scanned generation, which the
+/// runtime maps linearly from `va_start` to `physical_start`.
+fn scan_physical(input: &DynamicHostBindingScanInputV1<'_>, vram: u32) -> Result<u32, String> {
+    vram.checked_sub(input.va_start)
+        .and_then(|offset| input.physical_start.checked_add(offset))
+        .filter(|&physical| physical < input.physical_end)
+        .ok_or_else(|| {
+            format!(
+                "{vram:#010x} lies outside the scanned generation at {:#010x}",
+                input.va_start
+            )
+        })
+}
+
+/// Install [`DiscoverDynamicHostBindingRecognizer`] on the live dynamic-mapped
+/// program, so libultra a title installs after boot is host-bound before it
+/// first runs. Call after booting thread 0 and before guest execution.
+pub fn install_discover_dynamic_host_binding_recognizer() {
+    fn64_abi::recompiled::install_dynamic_host_binding_recognizer_v1(Box::new(
+        DiscoverDynamicHostBindingRecognizer,
+    ));
+}
+
 /// Canonical `fn64-discover-core` implementation of
 /// [`DynamicHostBindingRecognizerV1`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -136,7 +159,7 @@ impl DynamicHostBindingRecognizerV1 for DiscoverDynamicHostBindingRecognizer {
                     binding.symbol, binding.vram
                 )
             })?;
-            let pa_start = binding.vram & 0x1fff_ffff;
+            let pa_start = scan_physical(input, binding.vram)?;
             let byte_len = binding
                 .backing_words
                 .checked_mul(4)
@@ -147,7 +170,7 @@ impl DynamicHostBindingRecognizerV1 for DiscoverDynamicHostBindingRecognizer {
 
             let mut auxiliary_backing_ranges = Vec::with_capacity(binding.auxiliary_backing.len());
             for aux in binding.auxiliary_backing {
-                let aux_start = aux.vram & 0x1fff_ffff;
+                let aux_start = scan_physical(input, aux.vram)?;
                 let aux_len = aux.words.checked_mul(4).ok_or_else(|| {
                     format!(
                         "auxiliary backing word length overflow for {:?}",
@@ -190,6 +213,7 @@ impl DynamicHostBindingRecognizerV1 for DiscoverDynamicHostBindingRecognizer {
         Ok(DynamicHostBindingScanOutcomeV1 {
             proposals,
             ambiguities,
+            running_thread_global: recognition.running_thread_global,
         })
     }
 }

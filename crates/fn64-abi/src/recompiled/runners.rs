@@ -569,6 +569,7 @@ pub(super) fn resolve_unified_catalog_target(
     live: &CanonicalLiveBlockProgramV1,
     source_bank: BankId,
     target_pc: GuestPc,
+    ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
     match live.resolve_transfer(source_bank, target_pc) {
@@ -579,7 +580,7 @@ pub(super) fn resolve_unified_catalog_target(
         }) => match live.activate_for_fetch(target_pc, mem) {
             Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
             Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::UnmappedPc { .. }) => {
-                live.refresh_dynamic_host_bindings_at(target_pc, mem);
+                live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
                 Ok(UnifiedCatalogTargetV1::Dynamic {
                     source_bank,
                     target_pc,
@@ -597,7 +598,7 @@ pub(super) fn resolve_unified_catalog_target(
             }),
         },
         Err(fault) if dynamic_fallback_eligible(fault) => {
-            live.refresh_dynamic_host_bindings_at(target_pc, mem);
+            live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
             Ok(UnifiedCatalogTargetV1::Dynamic {
                 source_bank,
                 target_pc,
@@ -614,6 +615,7 @@ pub(super) fn resolve_unified_catalog_target(
 pub(super) fn resolve_unified_catalog_entry(
     live: &CanonicalLiveBlockProgramV1,
     target_pc: GuestPc,
+    ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
     match live.resolve_entry(target_pc) {
@@ -626,7 +628,7 @@ pub(super) fn resolve_unified_catalog_entry(
         ) => match live.activate_for_fetch(target_pc, mem) {
             Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
             Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::UnmappedPc { .. }) => {
-                live.refresh_dynamic_host_bindings_at(target_pc, mem);
+                live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
                 Ok(UnifiedCatalogTargetV1::Dynamic {
                     source_bank: fault.at.bank,
                     target_pc,
@@ -644,7 +646,7 @@ pub(super) fn resolve_unified_catalog_entry(
             }),
         },
         Err(fault) if dynamic_fallback_eligible(fault) => {
-            live.refresh_dynamic_host_bindings_at(target_pc, mem);
+            live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
             Ok(UnifiedCatalogTargetV1::Dynamic {
                 source_bank: fault.at.bank,
                 target_pc,
@@ -668,14 +670,15 @@ fn resolve_unified_catalog_call(
     live: &CanonicalLiveBlockProgramV1,
     source_bank: BankId,
     target_pc: GuestPc,
+    ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogCallV1, RunnersDispatchError> {
-    live.refresh_dynamic_host_bindings_at(target_pc, mem);
-    if let Some(host) = live.resolve_active_host(target_pc.get()) {
+    live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
+    if let Some(host) = live.resolve_active_host(target_pc.get(), ctx) {
         let _ = host;
         return Ok(UnifiedCatalogCallV1::Host);
     }
-    resolve_unified_catalog_target(live, source_bank, target_pc, mem)
+    resolve_unified_catalog_target(live, source_bank, target_pc, ctx, mem)
         .map(UnifiedCatalogCallV1::Guest)
 }
 
@@ -717,6 +720,10 @@ pub(super) fn dispatch_unified_catalog_slice(
     }
 
     loop {
+        // A scan or TLB write inside this slice may have moved or mapped the
+        // running-thread global.
+        live.install_mapped_running_thread_global(ctx, mem.as_slice().len());
+        live.publish_retargeted_running_thread(mem);
         if let UnifiedCatalogTargetV1::Static(entry) = target {
             if live.dynamic_withheld_static_key.get() == Some(entry) {
                 target = UnifiedCatalogTargetV1::Dynamic {
@@ -911,19 +918,19 @@ pub(super) fn dispatch_unified_catalog_slice(
 
         match run.exit {
             BlockExit::Transfer(next) => {
-                target = resolve_unified_catalog_target(live, next.bank, next.pc, mem)?;
+                target = resolve_unified_catalog_target(live, next.bank, next.pc, ctx, mem)?;
             }
             BlockExit::ResolveTransfer {
                 source_bank,
                 target_pc,
             } => {
-                target = resolve_unified_catalog_target(live, source_bank, target_pc, mem)?;
+                target = resolve_unified_catalog_target(live, source_bank, target_pc, ctx, mem)?;
             }
             BlockExit::ResolveCall {
                 source_bank,
                 target_pc,
                 resume,
-            } => match resolve_unified_catalog_call(live, source_bank, target_pc, mem)? {
+            } => match resolve_unified_catalog_call(live, source_bank, target_pc, ctx, mem)? {
                 UnifiedCatalogCallV1::Host => {
                     finish_slice!(fn64_cpu_runtime::DispatchRun {
                         exit: BlockExit::HostCall {
@@ -954,7 +961,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                 at,
                 kind: CpuFaultKind::NoActiveGeneration,
             }) => {
-                target = resolve_unified_catalog_target(live, at.bank, at.pc, mem)?;
+                target = resolve_unified_catalog_target(live, at.bank, at.pc, ctx, mem)?;
             }
             BlockExit::Fault(fault) if !was_dynamic && dynamic_fallback_eligible(fault) => {
                 target = UnifiedCatalogTargetV1::Dynamic {
@@ -1227,13 +1234,15 @@ fn run_catalog_block_program_dynamic(
         // indistinguishable from an unreachable one.
         let mut phase = crate::task_dispatch::ResumePhaseClock::start();
         live.reconcile_before_dispatch(mem);
+        live.install_mapped_running_thread_global(ctx, mem.as_slice().len());
+        live.publish_retargeted_running_thread(mem);
         phase.lap(
             &crate::task_dispatch::RESUME_RECONCILE_NS,
             Some(&crate::task_dispatch::RESUME_RECONCILE_CALLS),
         );
         let current = target.key();
         if let Some(vector) = sample_authorized_pending_interrupt(ctx, current.pc) {
-            target = resolve_unified_catalog_target(live, current.bank, vector, mem)
+            target = resolve_unified_catalog_target(live, current.bank, vector, ctx, mem)
                 .unwrap_or_else(|error| {
                     recompiled_gap_panic(format!(
                         "unified catalog interrupt vector {vector} from {current} does not resolve: {error}"
@@ -1243,9 +1252,15 @@ fn run_catalog_block_program_dynamic(
         phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
 
         clean_handoff::clear_proven_clean_for_next_reconcile();
+        // After interrupt sampling, which can suspend this coroutine.
+        let tlb_at_start = load_shared_tlb(ctx);
         let budget = live.next_dispatch_budget();
         let mut dispatched = dispatch_unified_catalog_slice(live, target, budget, ctx, mem)
                 .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+        // Every slice, not only one whose final TLB differs: a slice can map
+        // the global, install it, and restore the entry before it ends.
+        publish_shared_tlb(ctx, &tlb_at_start);
+        live.revalidate_running_thread_global(ctx, mem.as_slice().len());
         // `dispatch_unified_catalog_slice` records its own census slice.
         phase.lap(
             &crate::task_dispatch::RESUME_DISPATCH_NS,
@@ -1276,6 +1291,9 @@ fn run_catalog_block_program_dynamic(
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
             });
+            // Resolution below translates through the TLB other threads
+            // may have changed while this one was parked.
+            load_shared_tlb(ctx);
             phase.lap(&crate::task_dispatch::RESUME_SUSPEND_NS, None);
         } else {
             phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
@@ -1291,7 +1309,7 @@ fn run_catalog_block_program_dynamic(
                     "unified catalog returned {:?} without guest progress",
                     dispatched.exit
                 );
-                target = resolve_unified_catalog_target(live, next.bank, next.pc, mem)
+                target = resolve_unified_catalog_target(live, next.bank, next.pc, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::HostCall { vram, resume } => {
@@ -1303,18 +1321,27 @@ fn run_catalog_block_program_dynamic(
                 // refresh before invoking; only when the stale dynamic binding
                 // at `vram` was genuinely evicted do we transfer to the newly
                 // written guest routine instead.
-                let evicted_at_target = live.refresh_dynamic_host_bindings_at(vram, mem);
-                if let Some(host) = live.resolve_active_host(vram.get()) {
+                let evicted_at_target = live.refresh_dynamic_host_bindings_at(vram, ctx, mem);
+                if let Some(host) = live.resolve_active_host(vram.get(), ctx) {
                     phase.lap(&crate::task_dispatch::RESUME_RESOLVE_NS, None);
                     invoke_catalog_block_host(live, vram, resume, host, ctx, mem);
+                    load_shared_tlb(ctx);
                     phase.lap(
                         &crate::task_dispatch::RESUME_HOSTCALL_NS,
                         Some(&crate::task_dispatch::RESUME_HOSTCALL_CALLS),
                     );
-                    target = resolve_unified_catalog_target(live, resume.bank, resume.pc, mem)
+                    target = resolve_unified_catalog_target(live, resume.bank, resume.pc, ctx, mem)
                         .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
-                } else if evicted_at_target {
-                    target = resolve_unified_catalog_target(live, resume.bank, vram, mem)
+                } else if evicted_at_target
+                    || live.dynamic_host_bindings_installed()
+                    || !super::dynamic_bindings::is_kseg0(vram.get())
+                {
+                    // A KSEG0 static binding never goes away. So the call
+                    // resolved to a dynamic binding that another thread's scan
+                    // evicted, or through a TLB alias another thread remapped,
+                    // while this one was parked: it reaches whatever guest code
+                    // is there now.
+                    target = resolve_unified_catalog_target(live, resume.bank, vram, ctx, mem)
                         .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
                 } else {
                     recompiled_gap_panic(format!(
@@ -1346,7 +1373,7 @@ fn run_catalog_block_program_dynamic(
                     dispatched.instructions > 0,
                     "unified catalog architectural fault made no guest progress: {fault:?}"
                 );
-                target = resolve_unified_catalog_target(live, fault.at.bank, vector, mem)
+                target = resolve_unified_catalog_target(live, fault.at.bank, vector, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::ExecutableWriteFault(fault) => {
@@ -1360,26 +1387,26 @@ fn run_catalog_block_program_dynamic(
                         ctx,
                     ))
                 });
-                target = resolve_unified_catalog_target(live, fault.at.bank, vector, mem)
+                target = resolve_unified_catalog_target(live, fault.at.bank, vector, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::ExecutableWrite {
                 source_bank,
                 resume,
             } => {
-                target = resolve_unified_catalog_target(live, source_bank, resume.pc, mem)
+                target = resolve_unified_catalog_target(live, source_bank, resume.pc, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::ExecutableWriteResolveCall {
                 source_bank,
                 target_pc,
                 resume,
-            } => match resolve_unified_catalog_call(live, source_bank, target_pc, mem)
+            } => match resolve_unified_catalog_call(live, source_bank, target_pc, ctx, mem)
                 .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()))
             {
                 UnifiedCatalogCallV1::Host => {
                     let host = live
-                        .resolve_active_host(target_pc.get())
+                        .resolve_active_host(target_pc.get(), ctx)
                         .unwrap_or_else(|| {
                             recompiled_gap_panic(format!(
                                 "unified executable-write call lost host target {target_pc}"
@@ -1387,17 +1414,18 @@ fn run_catalog_block_program_dynamic(
                         });
                     phase.lap(&crate::task_dispatch::RESUME_RESOLVE_NS, None);
                     invoke_catalog_block_host(live, target_pc, resume, host, ctx, mem);
+                    load_shared_tlb(ctx);
                     phase.lap(
                         &crate::task_dispatch::RESUME_HOSTCALL_NS,
                         Some(&crate::task_dispatch::RESUME_HOSTCALL_CALLS),
                     );
-                    target = resolve_unified_catalog_target(live, source_bank, resume.pc, mem)
+                    target = resolve_unified_catalog_target(live, source_bank, resume.pc, ctx, mem)
                         .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
                 }
                 UnifiedCatalogCallV1::Guest(next) => target = next,
             },
             BlockExit::ImageChanged { at, .. } => {
-                target = resolve_unified_catalog_target(live, at.bank, at.pc, mem)
+                target = resolve_unified_catalog_target(live, at.bank, at.pc, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::Transfer(_)
@@ -1460,6 +1488,8 @@ pub(super) fn run_catalog_block_program(
         phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
 
         clean_handoff::clear_proven_clean_for_next_reconcile();
+        // After interrupt sampling, which can suspend this coroutine.
+        let tlb_at_start = load_shared_tlb(ctx);
         let budget = live.next_dispatch_budget();
         let mut dispatched = live
             .dispatch_exposing_exceptions_at_budget(entry, budget, ctx, mem)
@@ -1468,6 +1498,7 @@ pub(super) fn run_catalog_block_program(
                     "canonical catalog dispatch failed at {entry}: {error}"
                 ))
             });
+        publish_shared_tlb(ctx, &tlb_at_start);
         // THE GUEST. Inclusive of every host shim the translated code called
         // synchronously -- graphics and audio reach `rsp_commit` from guest SP
         // register writes, so `gfx_ns` and `audio_lle_ns` are nested in this
@@ -1763,13 +1794,14 @@ pub(crate) unsafe fn run_registered_entry(
         let entry_pc = GuestPc::new(entry_vram);
         #[cfg(feature = "dynamic-mapped-runtime")]
         if catalog.dynamic_execution_installed() {
-            let target =
-                resolve_unified_catalog_entry(&catalog, entry_pc, &mem).unwrap_or_else(|error| {
-                    panic!(
-                    "spawned canonical OSThread entry {entry_vram:#010x} is not executable: {error}"
-                )
-                });
             let mut ctx = new_osthread_context(initial_status);
+            load_shared_tlb(&mut ctx);
+            let target = resolve_unified_catalog_entry(&catalog, entry_pc, &ctx, &mem)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "spawned canonical OSThread entry {entry_vram:#010x} is not executable: {error}"
+                    )
+                });
             ctx.set_r(4, arg);
             ctx.set_r(29, sp);
             ctx.set_r32(31, THREAD_RETURN_SENTINEL as i32);
@@ -2138,7 +2170,45 @@ pub(crate) fn take_pending_osthread_status() -> Option<u32> {
 
 pub(super) fn reset_for_session() {
     PENDING_OSTHREAD_STATUS.with(|pending| pending.set(None));
+    SHARED_TLB.with(|shared| shared.set(None));
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    super::dynamic_bindings::reset_running_thread_global_tracking();
     dispatch_census::reset_for_session();
+}
+
+type TlbEntries = [fn64_cpu_runtime::TlbEntryRaw; 32];
+
+thread_local! {
+    /// The VR4300 has one TLB that every thread sees. Each coroutine keeps its
+    /// own `RsContext`, so a dispatch slice loads this copy first and
+    /// publishes its own TLB writes afterwards. `None` until the first slice.
+    static SHARED_TLB: Cell<Option<TlbEntries>> = const { Cell::new(None) };
+}
+
+/// Load the CPU-wide TLB into `ctx`; returns what the slice started from.
+fn load_shared_tlb(ctx: &mut RsContext) -> TlbEntries {
+    if let Some(shared) = SHARED_TLB.with(Cell::get) {
+        ctx.tlb_entries = shared;
+    }
+    ctx.tlb_entries
+}
+
+/// Publish the entries this slice wrote. Only entries that differ from the
+/// slice's starting copy are merged, so an entry another thread published in
+/// the meantime is kept. Guest code is the only TLB writer, and it runs only
+/// inside a dispatch slice.
+fn publish_shared_tlb(ctx: &RsContext, started: &TlbEntries) {
+    SHARED_TLB.with(|shared| {
+        let merged = shared.get().map_or(ctx.tlb_entries, |mut merged| {
+            for ((slot, &written), was) in merged.iter_mut().zip(&ctx.tlb_entries).zip(started) {
+                if written != *was {
+                    *slot = written;
+                }
+            }
+            merged
+        });
+        shared.set(Some(merged));
+    });
 }
 
 pub fn os_create_thread(ctx: &mut RsContext, mem: &mut Rdram<'_>) {
@@ -2504,5 +2574,73 @@ mod fault_telemetry_tests {
         assert!(msg_with_spin.contains("0x80041230:dyn:1x(16i)"), "{msg_with_spin}");
         assert!(msg_with_spin.contains("SP_STATUS_REG(0xa4040010):1x=0x1"), "{msg_with_spin}");
         spin_telemetry::reset_for_session();
+    }
+}
+
+#[cfg(test)]
+mod shared_tlb_tests {
+    use super::*;
+
+    fn entry(entry_hi: u64) -> fn64_cpu_runtime::TlbEntryRaw {
+        fn64_cpu_runtime::TlbEntryRaw {
+            page_mask: 0,
+            entry_hi,
+            entry_lo0: 0x207,
+            entry_lo1: 0x247,
+        }
+    }
+
+    #[test]
+    fn a_new_thread_context_sees_the_tlb_another_thread_wrote() {
+        reset_for_session();
+        let mut writer = new_osthread_context(None);
+        let started = load_shared_tlb(&mut writer);
+        writer.tlb_entries[0] = entry(0x0010_8000);
+        publish_shared_tlb(&writer, &started);
+
+        let mut reader = new_osthread_context(None);
+        load_shared_tlb(&mut reader);
+        assert_eq!(reader.tlb_entries[0], entry(0x0010_8000));
+        reset_for_session();
+    }
+
+    #[test]
+    fn a_slice_that_wrote_no_tlb_entry_keeps_a_newer_shared_tlb() {
+        reset_for_session();
+        let mut suspended = new_osthread_context(None);
+        let mut other = new_osthread_context(None);
+        let first = load_shared_tlb(&mut suspended);
+        publish_shared_tlb(&suspended, &first);
+
+        // `suspended` parks inside a host shim; `other` remaps meanwhile.
+        let other_started = load_shared_tlb(&mut other);
+        other.tlb_entries[3] = entry(0x0020_0000);
+        publish_shared_tlb(&other, &other_started);
+
+        // `suspended` resumes and finishes its slice without a TLB write.
+        publish_shared_tlb(&suspended, &first);
+        let mut fresh = new_osthread_context(None);
+        load_shared_tlb(&mut fresh);
+        assert_eq!(fresh.tlb_entries[3], entry(0x0020_0000));
+        reset_for_session();
+    }
+
+    #[test]
+    fn two_slices_that_wrote_different_entries_both_land() {
+        reset_for_session();
+        let mut first = new_osthread_context(None);
+        let mut second = new_osthread_context(None);
+        let first_started = load_shared_tlb(&mut first);
+        let second_started = load_shared_tlb(&mut second);
+        first.tlb_entries[1] = entry(0x0010_0000);
+        second.tlb_entries[2] = entry(0x0030_0000);
+        publish_shared_tlb(&first, &first_started);
+        publish_shared_tlb(&second, &second_started);
+
+        let mut fresh = new_osthread_context(None);
+        load_shared_tlb(&mut fresh);
+        assert_eq!(fresh.tlb_entries[1], entry(0x0010_0000));
+        assert_eq!(fresh.tlb_entries[2], entry(0x0030_0000));
+        reset_for_session();
     }
 }

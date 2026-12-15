@@ -12,7 +12,7 @@
 //! installed; non-code device channels `RdpRenderer`,
 //! `RspExecutionOrHleWriteback`, `SiDma`, and `SpDma` are ignored). When
 //! dynamic execution first transfers to, calls, or spawns an entry inside a
-//! dirty KSEG0 line — or reaches an active dynamic binding whose primary,
+//! dirty code line — or reaches an active dynamic binding whose primary,
 //! auxiliary, or transitive-dependency backing words were mutated — the
 //! runtime:
 //!
@@ -39,8 +39,13 @@
 //! - Matching static host bindings, dynamic host bindings intercept calls
 //!   (`ResolveCall` / `ExecutableWriteResolveCall` / `HostCall`), not plain
 //!   jumps (`ResolveTransfer` / tail-call `j`).
-//! - Only KSEG0 RDRAM addresses (`0x8000_0000..0xa000_0000`) are scanned and
-//!   bound; KSEG1 aliases and TLB-mapped dynamic code are outside this lane.
+//! - KSEG0 and TLB-mapped code (KUSEG/KSSEG/KSEG3) are scanned and bound; a
+//!   mapped target is translated through the live TLB and the scan covers only
+//!   pages that map linearly around it. KSEG1 aliases and the last page of
+//!   KSEG3 are not scanned. Bindings are keyed by physical entry; a call
+//!   reaches one only while its VA translates to that entry and every page of
+//!   the bound code, and every VA the routine itself reaches, still translates
+//!   where it did. Otherwise the call runs whatever guest code is there now.
 //! - Static writer/release authority remains fail-closed under
 //!   `dynamic-mapped-runtime`.
 
@@ -64,7 +69,27 @@ thread_local! {
     /// RDRAM = 16 KiB total).
     static DYNAMIC_HOST_BINDING_DIRTY_LINES: RefCell<Box<[u64; DIRTY_PAGE_COUNT]>> =
         RefCell::new(Box::new([0u64; DIRTY_PAGE_COUNT]));
+
+    /// A scan moved the host running-thread mirror and the running thread's
+    /// handle is not in the new global yet. Checked between guest blocks.
+    static RUNNING_THREAD_PUBLISH_PENDING: Cell<bool> = const { Cell::new(false) };
+
+    /// The running-thread global the host mirror points at, as
+    /// `(vaddr, physical)`, when the dynamic runtime installed it: a scan
+    /// moved it there, or a boot-discovered mapped global was translated.
+    static RUNNING_THREAD_GLOBAL_MAPPING: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
 }
+
+/// Forget the dynamic runtime's running-thread global state for a new session.
+pub(super) fn reset_running_thread_global_tracking() {
+    RUNNING_THREAD_PUBLISH_PENDING.with(|pending| pending.set(false));
+    RUNNING_THREAD_GLOBAL_MAPPING.with(|mapping| mapping.set(None));
+}
+
+/// The span past a static binding's entry that a TLB alias must map linearly
+/// before the alias reaches the shim: the longest routine any host binding
+/// covers (`osSpTaskLoad`, 131 words), rounded up.
+const STATIC_ALIAS_CHECKED_BYTES: u32 = 0x240;
 
 /// Only channels capable of installing or mutating executable CPU code mark
 /// dirty lines. Note that `CpuInstructionStore` includes all CPU data stores
@@ -88,6 +113,7 @@ const fn is_code_generation_writer_channel(channel: WriterChannel) -> bool {
 /// Reset and arm/disarm the thread-local dirty-line tracker.
 pub(super) fn reset_dirty_line_tracker(armed: bool) {
     DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.with(|flag| flag.set(armed));
+    reset_running_thread_global_tracking();
     DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| lines.borrow_mut().fill(0));
 }
 
@@ -298,6 +324,12 @@ pub struct DynamicHostBindingAmbiguityV1 {
 pub struct DynamicHostBindingScanOutcomeV1 {
     pub proposals: Vec<DynamicHostBindingProposalV1>,
     pub ambiguities: Vec<DynamicHostBindingAmbiguityV1>,
+    /// Guest VA of the running-thread global (`__osRunningThread`) that this
+    /// generation's newly proposed thread-priority routines read. The host
+    /// mirrors the running `OSThread` there from now on: the newest libultra
+    /// copy is the one the title runs, and an older copy's global may since
+    /// have been reused as ordinary data.
+    pub running_thread_global: Option<u32>,
 }
 
 /// Pure, deterministic structural recognizer invoked by `fn64-abi`'s
@@ -365,10 +397,16 @@ pub struct DynamicHostBindingScanEventV1 {
     pub trigger_pc: GuestPc,
     pub physical_start: u32,
     pub physical_end: u32,
+    /// VA of `physical_start` in the scanned mapping: its KSEG0 alias, or the
+    /// TLB-mapped VA the trigger was reached through.
+    pub va_start: u32,
     pub generation_sha256: [u8; 32],
     pub installed: Vec<DynamicHostBindingEvidenceV1>,
     pub ambiguities: Vec<DynamicHostBindingAmbiguityV1>,
     pub invalidated: Vec<DynamicHostBindingInvalidationEvidenceV1>,
+    /// The running-thread global this scan's thread-priority routines named,
+    /// as `(vaddr, physical)`, when the host mirror moved to it.
+    pub running_thread_global: Option<(u32, u32)>,
 }
 
 /// Complete bounded, pointer-free, content-addressed snapshot of dynamic
@@ -396,13 +434,56 @@ impl DynamicHostBindingEvidenceSnapshotV1 {
     }
 }
 
+/// Code a bound routine reaches by absolute VA, as the scan that bound it saw
+/// it: a jump to its raw callee or a call to a routine it depends on.
+#[derive(Clone, Copy)]
+struct VaProof {
+    vaddr: u32,
+    physical: u32,
+    bytes: u32,
+}
+
 #[derive(Clone)]
 struct ActiveDynamicHostBindingV1 {
     callable: RecompFunc,
+    /// Physical entry of the routine; the binding's key.
+    target_physical: u32,
+    /// Physical entries of the dynamic bindings this one depends on.
+    depends_on_physical: Vec<u32>,
+    /// Holds only while each VA still translates where it did.
+    reached_by_va: Vec<VaProof>,
     evidence: DynamicHostBindingEvidenceV1,
 }
 
 impl ActiveDynamicHostBindingV1 {
+    /// Whether a call through `vaddr` reaches the code this binding was
+    /// recognized from: a mapped call must reach the whole primary backing
+    /// linearly, and every VA the routine itself reaches must still translate
+    /// where it did. Otherwise the guest's code there is not the routine bound.
+    fn reached_from(&self, vaddr: u32, ctx: &RsContext) -> bool {
+        let start = self.evidence.backing_physical_start;
+        let primary = is_kseg0(vaddr)
+            || vaddr
+                .checked_sub(self.target_physical - start)
+                .is_some_and(|first| {
+                    maps_linearly(
+                        first,
+                        start,
+                        self.evidence.backing_physical_end - start,
+                        ctx,
+                    )
+                });
+        // The routine reaches its callees by pseudo-direct `j`/`jal`, which
+        // keep the top four bits of the calling PC: through an alias in
+        // another 256 MiB region they land in that region.
+        let region = vaddr & 0xf000_0000;
+        primary
+            && self.reached_by_va.iter().all(|proof| {
+                let callee = region | (proof.vaddr & 0x0fff_ffff);
+                maps_linearly(callee, proof.physical, proof.bytes, ctx)
+            })
+    }
+
     fn has_dirty_backing(&self) -> bool {
         if has_dirty_line_in_range(
             self.evidence.backing_physical_start,
@@ -426,14 +507,112 @@ impl ActiveDynamicHostBindingV1 {
             &self.evidence.auxiliary_backing_ranges,
         )
     }
+
+    fn mutated(&self, mem: &Rdram<'_>) -> bool {
+        self.has_dirty_backing()
+            && self.compute_live_backing_sha256(mem) != self.evidence.backing_sha256
+    }
+}
+
+/// Whether `[vaddr, vaddr + bytes)` translates, word for word, to
+/// `[physical, physical + bytes)` inside one segment. Each page it touches is
+/// checked, so a remap of any of them is seen.
+fn maps_linearly(vaddr: u32, physical: u32, bytes: u32, ctx: &RsContext) -> bool {
+    let Some(last) = bytes.checked_sub(4).and_then(|last| vaddr.checked_add(last)) else {
+        return false;
+    };
+    if mapped_segment(last) != mapped_segment(vaddr) {
+        return false;
+    }
+    if is_kseg0(vaddr) {
+        return vaddr & 0x1fff_ffff == physical;
+    }
+    let page = DIRTY_PAGE_BYTES as u64;
+    let mut probe = vaddr;
+    loop {
+        if code_physical(probe, ctx) != Some(physical + (probe - vaddr)) {
+            return false;
+        }
+        if probe == last || u64::from(probe) / page == u64::from(last) / page {
+            // One page translates as one unit.
+            return true;
+        }
+        probe = ((u64::from(probe) / page + 1) * page).min(u64::from(last)) as u32;
+    }
+}
+
+/// Every VA proof a binding being installed relies on: its own auxiliary
+/// callees, then for each dependency the dependency's whole primary backing at
+/// the VA the routine calls it by plus, transitively, everything the
+/// dependency relies on. A static dependency covers the longest bound routine
+/// from its entry, as a static TLB alias must.
+fn closure_proofs(
+    physical: u32,
+    pending: &BTreeMap<u32, (u32, u32, Vec<VaProof>)>,
+    dependencies: &BTreeMap<u32, Vec<(u32, Option<u32>, u32)>>,
+    active: &BTreeMap<u32, ActiveDynamicHostBindingV1>,
+    done: &mut BTreeMap<u32, Vec<VaProof>>,
+    visiting: &mut Vec<u32>,
+) {
+    if done.contains_key(&physical) {
+        return;
+    }
+    if visiting.contains(&physical) {
+        recompiled_gap_panic(format!(
+            "dynamic host-binding proposals form a dependency cycle through physical {physical:#010x}"
+        ));
+    }
+    visiting.push(physical);
+    let (_, _, aux) = &pending[&physical];
+    let mut proofs = aux.clone();
+    for &(dep_pc, owner, dep_physical) in &dependencies[&physical] {
+        let Some(owner) = owner else {
+            proofs.push(VaProof {
+                vaddr: dep_pc,
+                physical: dep_physical,
+                bytes: STATIC_ALIAS_CHECKED_BYTES,
+            });
+            continue;
+        };
+        let (start, end, inherited) = if let Some(dep) = active.get(&owner) {
+            (
+                dep.evidence.backing_physical_start,
+                dep.evidence.backing_physical_end,
+                dep.reached_by_va.clone(),
+            )
+        } else {
+            closure_proofs(owner, pending, dependencies, active, done, visiting);
+            let (start, end, _) = pending[&owner];
+            (start, end, done[&owner].clone())
+        };
+        match dep_pc.checked_sub(owner - start) {
+            Some(first) => proofs.push(VaProof {
+                vaddr: first,
+                physical: start,
+                bytes: end - start,
+            }),
+            None => proofs.push(VaProof {
+                vaddr: dep_pc,
+                physical: dep_physical,
+                bytes: 4,
+            }),
+        }
+        proofs.extend(inherited);
+    }
+    visiting.pop();
+    done.insert(physical, proofs);
 }
 
 pub(super) struct DynamicHostBindingStateV1 {
     recognizer: Rc<dyn DynamicHostBindingRecognizerV1>,
     next_scan_sequence: u64,
+    /// Keyed by physical entry: a routine is bound once, whatever VA found it.
     active_bindings: BTreeMap<u32, ActiveDynamicHostBindingV1>,
-    /// Ambiguous candidate target PCs recorded by scans and not yet cleared by
-    /// an overwrite + clean rescan. Reaching any PC here traps loudly.
+    /// Physical entries of the dynamic thread-priority bindings that named
+    /// the running-thread global the host mirror points at.
+    running_thread_global_owners: Vec<u32>,
+    /// Physical entries of ambiguous candidates recorded by scans and not yet
+    /// cleared by an overwrite + clean rescan. Reaching one traps loudly.
     ambiguous_candidates: BTreeMap<u32, Vec<AbiHostShimV1>>,
     scan_events: Vec<DynamicHostBindingScanEventV1>,
     dropped_scan_events: u64,
@@ -448,6 +627,7 @@ impl DynamicHostBindingStateV1 {
             recognizer: Rc::from(recognizer),
             next_scan_sequence: 0,
             active_bindings: BTreeMap::new(),
+            running_thread_global_owners: Vec::new(),
             ambiguous_candidates: BTreeMap::new(),
             scan_events: Vec::new(),
             dropped_scan_events: 0,
@@ -457,7 +637,7 @@ impl DynamicHostBindingStateV1 {
         }
     }
 
-    fn record_invalidations(&mut self, evicted: &[DynamicHostBindingInvalidationEvidenceV1]) {
+    fn record_invalidations(&mut self, evicted: &[(u32, DynamicHostBindingInvalidationEvidenceV1)]) {
         if evicted.is_empty() {
             return;
         }
@@ -465,7 +645,7 @@ impl DynamicHostBindingStateV1 {
             .total_invalidations
             .checked_add(evicted.len() as u64)
             .expect("dynamic host-binding invalidation count overflow");
-        for inv in evicted {
+        for (_, inv) in evicted {
             if self.invalidations.len() < DYNAMIC_HOST_BINDING_SCAN_HISTORY_CAPACITY {
                 self.invalidations.push(inv.clone());
             } else {
@@ -477,43 +657,31 @@ impl DynamicHostBindingStateV1 {
         }
     }
 
-    pub(super) fn resolve_callable(&self, target_pc: u32) -> Option<RecompFunc> {
-        self.active_bindings
-            .get(&target_pc)
-            .map(|entry| entry.callable)
-    }
-
-    /// Whether `target_pc` or any transitive dynamic dependency in
-    /// `active_bindings` has a dirty backing span whose words actually changed.
-    fn target_or_dependency_mutated(&self, target_pc: u32, mem: &Rdram<'_>) -> bool {
-        let Some(root) = self.active_bindings.get(&target_pc) else {
+    /// Whether the binding at physical entry `root` or any transitive dynamic
+    /// dependency has a dirty backing span whose words actually changed.
+    fn target_or_dependency_mutated(&self, root: u32, mem: &Rdram<'_>) -> bool {
+        let Some(active) = self.active_bindings.get(&root) else {
             return false;
         };
-        if root.has_dirty_backing()
-            && root.compute_live_backing_sha256(mem) != root.evidence.backing_sha256
-        {
+        if active.mutated(mem) {
             return true;
         }
-        if root.evidence.depends_on_targets.is_empty() {
+        if active.depends_on_physical.is_empty() {
             return false;
         }
-        let mut stack: Vec<u32> = root.evidence.depends_on_targets.clone();
-        let mut visited = std::collections::BTreeSet::from([target_pc]);
-        while let Some(pc) = stack.pop() {
-            if !visited.insert(pc) {
+        let mut stack = active.depends_on_physical.clone();
+        let mut visited = std::collections::BTreeSet::from([root]);
+        while let Some(physical) = stack.pop() {
+            if !visited.insert(physical) {
                 continue;
             }
-            let Some(active) = self.active_bindings.get(&pc) else {
+            let Some(active) = self.active_bindings.get(&physical) else {
                 continue;
             };
-            if active.has_dirty_backing()
-                && active.compute_live_backing_sha256(mem) != active.evidence.backing_sha256
-            {
+            if active.mutated(mem) {
                 return true;
             }
-            for &dep in &active.evidence.depends_on_targets {
-                stack.push(dep);
-            }
+            stack.extend_from_slice(&active.depends_on_physical);
         }
         false
     }
@@ -630,13 +798,91 @@ fn read_physical_words(mem: &Rdram<'_>, physical_start: u32, physical_end: u32) 
     words
 }
 
-fn kseg0_physical_for_rdram(target_pc: GuestPc, rdram_len: usize) -> Option<u32> {
-    let raw = target_pc.get();
-    if !(0x8000_0000..0xa000_0000).contains(&raw) || !raw.is_multiple_of(4) {
+pub(super) fn is_kseg0(vaddr: u32) -> bool {
+    (0x8000_0000..0xa000_0000).contains(&vaddr)
+}
+
+/// The segment `vaddr` lies in, for keeping VA arithmetic inside one: KUSEG,
+/// KSEG0, KSEG1, KSSEG or KSEG3.
+fn mapped_segment(vaddr: u32) -> u32 {
+    match vaddr {
+        0..=0x7fff_ffff => 0,
+        _ => vaddr >> 29,
+    }
+}
+
+/// Physical address of the code word at `vaddr`: KSEG0 directly, and
+/// KUSEG/KSSEG/KSEG3 through the live TLB. KSEG1 aliases are not scanned, and
+/// neither is the last page of KSEG3, whose scan window end would not fit.
+fn code_physical(vaddr: u32, ctx: &RsContext) -> Option<u32> {
+    if !vaddr.is_multiple_of(4) || vaddr >= 0u32.wrapping_sub(DIRTY_PAGE_BYTES as u32) {
         return None;
     }
-    let physical = raw & 0x1fff_ffff;
+    match vaddr {
+        0x8000_0000..=0x9fff_ffff => Some(vaddr & 0x1fff_ffff),
+        0xa000_0000..=0xbfff_ffff => None,
+        _ => ctx
+            .translate_instruction_address_diagnostic_v1(vaddr)
+            .ok()
+            .map(|physical| physical.get()),
+    }
+}
+
+/// [`code_physical`], limited to words inside RDRAM.
+fn code_physical_for_rdram(vaddr: u32, ctx: &RsContext, rdram_len: usize) -> Option<u32> {
+    let physical = code_physical(vaddr, ctx)?;
     ((physical as usize).checked_add(4)? <= rdram_len).then_some(physical)
+}
+
+/// Physical RDRAM address of the data word at `vaddr` (KSEG0/KSEG1 directly,
+/// mapped segments through the live TLB).
+fn data_physical_for_rdram(vaddr: u32, ctx: &RsContext, rdram_len: usize) -> Option<u32> {
+    match vaddr {
+        0xa000_0000..=0xbfff_ffff if vaddr.is_multiple_of(4) => {
+            let physical = vaddr & 0x1fff_ffff;
+            ((physical as usize).checked_add(4)? <= rdram_len).then_some(physical)
+        }
+        _ => code_physical_for_rdram(vaddr, ctx, rdram_len),
+    }
+}
+
+/// Shrink `[start_page, end_page)` to the pages around `target_physical`
+/// whose VA, at the target's fixed VA-to-PA offset, still translates to that
+/// same page. KSEG0 is linear everywhere; a TLB mapping is linear only within
+/// the entries that map it.
+fn clamp_to_linear_mapping(
+    target_pc: u32,
+    target_physical: u32,
+    (start_page, end_page): (usize, usize),
+    ctx: &RsContext,
+    rdram_len: usize,
+) -> (usize, usize) {
+    let segment = mapped_segment(target_pc);
+    let va_of = |physical: u64| {
+        let vaddr = i64::from(target_pc) + (physical as i64 - i64::from(target_physical));
+        u32::try_from(vaddr)
+            .ok()
+            .filter(|&vaddr| mapped_segment(vaddr) == segment)
+    };
+    let maps_linearly = |page: usize| {
+        let physical = (page * DIRTY_PAGE_BYTES) as u64;
+        let last_physical = physical + DIRTY_PAGE_BYTES as u64 - 4;
+        let (Some(vaddr), Some(last)) = (va_of(physical), va_of(last_physical)) else {
+            return false;
+        };
+        code_physical_for_rdram(vaddr, ctx, rdram_len) == Some(physical as u32)
+            && code_physical_for_rdram(last, ctx, rdram_len) == Some(last_physical as u32)
+    };
+    let target_page = target_physical as usize >> DIRTY_PAGE_SHIFT;
+    let mut low = target_page;
+    while low > start_page && maps_linearly(low - 1) {
+        low -= 1;
+    }
+    let mut high = target_page + 1;
+    while high < end_page && maps_linearly(high) {
+        high += 1;
+    }
+    (low, high)
 }
 
 fn dynamic_host_binding_evidence_receipt_sha256(
@@ -668,6 +914,17 @@ fn dynamic_host_binding_evidence_receipt_sha256(
         hasher.update(event.trigger_pc.get().to_be_bytes());
         hasher.update(event.physical_start.to_be_bytes());
         hasher.update(event.physical_end.to_be_bytes());
+        // Hashed only when they carry information, so receipts of KSEG0 scans
+        // that moved no global stay byte-identical to earlier ones.
+        if event.va_start != 0x8000_0000 | event.physical_start {
+            hasher.update(b"va\0");
+            hasher.update(event.va_start.to_be_bytes());
+        }
+        if let Some((vaddr, physical)) = event.running_thread_global {
+            hasher.update(b"rtg\0");
+            hasher.update(vaddr.to_be_bytes());
+            hasher.update(physical.to_be_bytes());
+        }
         hasher.update(event.generation_sha256);
         hasher.update((event.installed.len() as u64).to_be_bytes());
         for binding in &event.installed {
@@ -761,89 +1018,168 @@ impl CanonicalLiveBlockProgramV1 {
 
     /// Resolve an already-installed static or dynamic host shim callable
     /// without triggering a new scan.
-    pub(super) fn resolve_active_host(&self, target_pc: u32) -> Option<RecompFunc> {
+    ///
+    /// A dynamic binding belongs to the routine, not to the VA it was found
+    /// through, so a call resolves by the physical entry its VA translates to
+    /// now, and only while that VA still reaches the code that was recognized.
+    /// Nothing is cached per VA: a remapped or unmapped VA cannot reach a
+    /// stale binding.
+    pub(super) fn resolve_active_host(
+        &self,
+        target_pc: u32,
+        ctx: &RsContext,
+    ) -> Option<RecompFunc> {
         if let Some(host) = self.install.resolve_host(target_pc) {
             return Some(host);
         }
-        self.dynamic_host_bindings
-            .borrow()
-            .as_ref()
-            .and_then(|state| state.resolve_callable(target_pc))
+        // Only KSEG0 has an alias for a physical address; one past its 512
+        // MiB window is not RDRAM code and reaches no binding.
+        let physical = code_physical(target_pc, ctx).filter(|&pa| pa < 0x2000_0000)?;
+        if !is_kseg0(target_pc) {
+            if let Some(host) = self.install.resolve_host(0x8000_0000 | physical) {
+                return maps_linearly(target_pc, physical, STATIC_ALIAS_CHECKED_BYTES, ctx)
+                    .then_some(host);
+            }
+        }
+        let state_ref = self.dynamic_host_bindings.borrow();
+        let active = state_ref.as_ref()?.active_bindings.get(&physical)?;
+        active.reached_from(target_pc, ctx).then_some(active.callable)
     }
 
-    fn trap_if_ambiguous_dynamic_host_target(&self, target_pc: GuestPc) {
-        let ambiguous = self.dynamic_host_bindings.borrow().as_ref().and_then(|s| {
-            if s.ambiguous_candidates.is_empty() {
-                None
-            } else {
-                s.ambiguous_candidates.get(&target_pc.get()).cloned()
-            }
-        });
-        if let Some(shims) = ambiguous {
+    pub(super) fn dynamic_host_bindings_installed(&self) -> bool {
+        self.dynamic_host_bindings.borrow().is_some()
+    }
+
+    /// Install a boot-discovered running-thread global at a TLB-mapped VA
+    /// once the TLB maps it, then publish and revalidate it like one a scan
+    /// moved the mirror to.
+    pub(super) fn install_mapped_running_thread_global(&self, ctx: &RsContext, rdram_len: usize) {
+        let Some(global) = crate::host::install_mapped_running_thread_global(|vaddr| {
+            data_physical_for_rdram(vaddr, ctx, rdram_len)
+        }) else {
+            return;
+        };
+        RUNNING_THREAD_GLOBAL_MAPPING.with(|mapping| mapping.set(Some(global)));
+        RUNNING_THREAD_PUBLISH_PENDING.with(|pending| pending.set(true));
+    }
+
+    /// Write the running thread's handle into a running-thread global a scan
+    /// just moved the host mirror to. Until the scheduler next switches
+    /// threads nothing else would, and guest code reading it would see the
+    /// new copy's initial value. Called only between guest blocks; the store
+    /// goes through the slice's own RDRAM borrow as an attributed CPU store.
+    pub(super) fn publish_retargeted_running_thread(&self, mem: &mut Rdram<'_>) {
+        if !RUNNING_THREAD_PUBLISH_PENDING.with(|pending| pending.replace(false)) {
+            return;
+        }
+        if let Some((global, handle)) = crate::host::active_running_thread_mirror() {
+            mem.store_w(fn64_cpu_runtime::RDRAM_VBASE + u64::from(global.offset()), handle);
+            // The global can lie in a watched executable range (a boot bank
+            // is watched whole). Commit the store here, so no attributed write
+            // or executable-write boundary outlives this data publication.
+            self.invalidate_pending_physical_writes(mem);
+            fn64_cpu_runtime::discard_executable_write_boundary();
+        }
+    }
+
+    /// After a TLB write: the host mirror writes the running-thread global by
+    /// physical address, so a write that moves the global's VA elsewhere would
+    /// leave it writing into what is now other data. That traps.
+    pub(super) fn revalidate_running_thread_global(&self, ctx: &RsContext, rdram_len: usize) {
+        let Some((vaddr, physical)) = RUNNING_THREAD_GLOBAL_MAPPING.with(Cell::get) else {
+            return;
+        };
+        let now = data_physical_for_rdram(vaddr, ctx, rdram_len);
+        if now != Some(physical) {
             recompiled_gap_panic(format!(
-                "dynamic host-binding transfer reached ambiguous candidate {target_pc} for shim(s) {shims:?}; refusing silent guest fallback"
+                "a TLB write moved running-thread global {vaddr:#010x} from physical {physical:#010x} to {now:#x?}; refusing to keep mirroring the running thread into the old page"
             ));
         }
     }
 
-    /// Validate any active dynamic host binding at `target_pc` against dirty
-    /// lines and, if `target_pc` lies in a newly written KSEG0 code line or
-    /// its backing/dependency words were mutated, run the installed recognizer
-    /// before `target_pc` executes.
+    fn trap_if_ambiguous_dynamic_host_target(&self, target_pc: GuestPc, target_physical: u32) {
+        let ambiguous = self
+            .dynamic_host_bindings
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.ambiguous_candidates.get(&target_physical).cloned());
+        if let Some(shims) = ambiguous {
+            recompiled_gap_panic(format!(
+                "dynamic host-binding transfer reached ambiguous candidate {target_pc} (physical {target_physical:#010x}) for shim(s) {shims:?}; refusing silent guest fallback"
+            ));
+        }
+    }
+
+    /// Validate the dynamic host binding that owns `target_pc`'s physical
+    /// entry against dirty lines and, if `target_pc` lies in a newly written
+    /// code line or that binding's backing/dependency words were mutated, run
+    /// the installed recognizer before `target_pc` executes.
     ///
-    /// Returns `true` if `target_pc` was an active dynamic host binding that
-    /// was evicted during this refresh and not re-bound by the fresh scan.
+    /// Returns `true` if the binding owning `target_pc` was evicted during
+    /// this refresh and `target_pc` resolves to no host shim afterwards.
     pub(super) fn refresh_dynamic_host_bindings_at(
         &self,
         target_pc: GuestPc,
+        ctx: &RsContext,
         mem: &Rdram<'_>,
     ) -> bool {
         if !DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.with(Cell::get) {
             return false;
         }
-        let Some(target_physical) = kseg0_physical_for_rdram(target_pc, mem.as_slice().len())
-        else {
+        let rdram_len = mem.as_slice().len();
+        let Some(target_physical) = code_physical_for_rdram(target_pc.get(), ctx, rdram_len) else {
             return false;
         };
-
-        // Fast path: if `target_pc`'s 64-byte line is clean, check whether
-        // `target_pc` is an active dynamic binding whose primary/auxiliary
-        // backing or transitive dependencies actually changed. If unchanged,
-        // return without scanning; if changed, mark `target_physical` dirty
-        // and fall through to the slow scan path so eviction and re-recognition
-        // happen atomically in one scan event.
+        // Fast path: if the target's 64-byte line is clean, check whether the
+        // binding owning its physical entry has primary/auxiliary backing or
+        // transitive dependencies that actually changed. If unchanged, return
+        // without scanning; if changed, mark the line dirty and fall through
+        // so eviction and re-recognition happen in one scan event.
         if !is_line_dirty(target_physical) {
             let needs_rescan = {
                 let state_ref = self.dynamic_host_bindings.borrow();
                 let Some(state) = state_ref.as_ref() else {
                     return false;
                 };
-                state.target_or_dependency_mutated(target_pc.get(), mem)
+                state.target_or_dependency_mutated(target_physical, mem)
             };
             if !needs_rescan {
-                self.trap_if_ambiguous_dynamic_host_target(target_pc);
+                self.trap_if_ambiguous_dynamic_host_target(target_pc, target_physical);
                 return false;
             }
             mark_line_dirty(target_physical);
         }
 
-        let (start_page, end_page) =
-            expand_contiguous_dirty_pages(target_physical, mem.as_slice().len());
+        let (start_page, end_page) = clamp_to_linear_mapping(
+            target_pc.get(),
+            target_physical,
+            expand_contiguous_dirty_pages(target_physical, rdram_len),
+            ctx,
+            rdram_len,
+        );
         let physical_start = (start_page * DIRTY_PAGE_BYTES) as u32;
-        let physical_end = (end_page * DIRTY_PAGE_BYTES).min(mem.as_slice().len() & !3) as u32;
-        let va_start = 0x8000_0000u32
-            .checked_add(physical_start)
-            .expect("KSEG0 dynamic generation start overflow");
-        let va_end = 0x8000_0000u32
-            .checked_add(physical_end)
-            .expect("KSEG0 dynamic generation end overflow");
+        let physical_end = (end_page * DIRTY_PAGE_BYTES).min(rdram_len & !3) as u32;
+        // The clamp keeps every scanned page in the target's segment, and
+        // `code_physical` never maps the last page of the address space, so
+        // the window end is representable.
+        let va_start = target_pc.get() - (target_physical - physical_start);
+        let va_end = va_start
+            .checked_add(physical_end - physical_start)
+            .expect("dynamic generation window ends past the address space");
+        let pa_of = |vaddr: u32| physical_start + (vaddr - va_start);
+        let va_of = |physical: u32| va_start + (physical - physical_start);
+        let in_window = |physical: u32| (physical_start..physical_end).contains(&physical);
+        let in_va_window = |vaddr: u32| (va_start..va_end).contains(&vaddr);
 
         // Snapshot words and capture recognizer handle while keeping the
         // RefCell borrow short and non-reentrant across `recognize()`.
         let words = read_physical_words(mem, physical_start, physical_end);
         let generation_sha256 = sha256_words(&words);
 
-        let (recognizer, scan_sequence, invalidated, active_bindings) = {
+        // What each already-bound VA handed to the recognizer is: `None` for
+        // a static binding, or the physical entry of a dynamic one.
+        let mut bound_by_va: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+        let (recognizer, scan_sequence, invalidated, active_bindings, global_owner_evicted) = {
             let mut state_ref = self.dynamic_host_bindings.borrow_mut();
             let Some(state) = state_ref.as_mut() else {
                 return false;
@@ -859,24 +1195,45 @@ impl CanonicalLiveBlockProgramV1 {
             // `active_bindings` to the recognizer.
             let invalidated = Self::evict_mutated_dynamic_bindings(state, mem, scan_sequence);
             state.record_invalidations(&invalidated);
+            let global_owner_evicted = invalidated
+                .iter()
+                .any(|(physical, _)| state.running_thread_global_owners.contains(physical));
 
+            // Already-bound routines, at the VA each has in this scan's
+            // mapping. A binding outside the window keeps the VA it was found
+            // at, unless that VA now lies in the window and so reaches other
+            // code.
             let mut active = Vec::new();
+            let mut note = |vaddr: u32, shim: AbiHostShimV1, owner: Option<u32>| {
+                active.push(AbiHostShimBindingV1 {
+                    target_pc: vaddr,
+                    shim,
+                });
+                bound_by_va.insert(vaddr, owner);
+            };
             if let Some(catalog) = self.install.evidence().abi_host_catalog.as_ref() {
-                active.extend(catalog.bindings.iter().map(|b| AbiHostShimBindingV1 {
-                    target_pc: b.target_pc,
-                    shim: b.shim,
-                }));
+                for binding in &catalog.bindings {
+                    note(binding.target_pc, binding.shim, None);
+                    let physical = binding.target_pc & 0x1fff_ffff;
+                    if is_kseg0(binding.target_pc) && in_window(physical) {
+                        note(va_of(physical), binding.shim, None);
+                    }
+                }
             }
-            active.extend(
-                state
-                    .active_bindings
-                    .values()
-                    .map(|b| AbiHostShimBindingV1 {
-                        target_pc: b.evidence.target_pc,
-                        shim: b.evidence.shim,
-                    }),
-            );
-            active.sort_unstable_by_key(|b| b.target_pc);
+            for (&physical, binding) in &state.active_bindings {
+                let vaddr = if in_window(physical) {
+                    va_of(physical)
+                } else if in_va_window(binding.evidence.target_pc)
+                    || code_physical(binding.evidence.target_pc, ctx) != Some(physical)
+                {
+                    // Its found VA now reaches other code.
+                    continue;
+                } else {
+                    binding.evidence.target_pc
+                };
+                note(vaddr, binding.evidence.shim, Some(physical));
+            }
+            active.sort_unstable_by_key(|b| (b.target_pc, b.shim));
             active.dedup();
 
             (
@@ -884,6 +1241,7 @@ impl CanonicalLiveBlockProgramV1 {
                 scan_sequence,
                 invalidated,
                 active,
+                global_owner_evicted,
             )
         };
 
@@ -894,15 +1252,16 @@ impl CanonicalLiveBlockProgramV1 {
         // Re-arm any evicted dynamic binding whose entry lies outside this
         // scanned span so reaching it later triggers a fresh scan rather than
         // silently dropping the binding forever.
-        for inv in &invalidated {
-            if inv.target_pc < va_start || inv.target_pc >= va_end {
-                mark_line_dirty(inv.target_pc & 0x1fff_ffff);
+        for &(physical, _) in &invalidated {
+            if !in_window(physical) {
+                mark_line_dirty(physical);
             }
         }
 
         let evicted_target = invalidated
             .iter()
-            .any(|inv| inv.target_pc == target_pc.get());
+            .any(|&(physical, _)| physical == target_physical);
+        let invalidated: Vec<_> = invalidated.into_iter().map(|(_, inv)| inv).collect();
 
         let input = DynamicHostBindingScanInputV1 {
             physical_start,
@@ -913,11 +1272,26 @@ impl CanonicalLiveBlockProgramV1 {
         };
         let outcome = recognizer.recognize(&input).unwrap_or_else(|error| {
             recompiled_gap_panic(format!(
-                "dynamic host-binding recognizer `{}` failed on KSEG0 generation [{va_start:#010x}, {va_end:#010x}) triggered at {target_pc}: {error}",
+                "dynamic host-binding recognizer `{}` failed on generation [{va_start:#010x}, {va_end:#010x}) triggered at {target_pc}: {error}",
                 recognizer.recognizer_id()
             ))
         });
 
+        let reported_global = outcome.running_thread_global.map(|vaddr| {
+            let physical = data_physical_for_rdram(vaddr, ctx, rdram_len).unwrap_or_else(|| {
+                recompiled_gap_panic(format!(
+                    "dynamic generation at {target_pc} names running-thread global {vaddr:#010x}, which does not translate to RDRAM"
+                ))
+            });
+            (vaddr, physical)
+        });
+        let names_global = |shim| {
+            matches!(
+                shim,
+                AbiHostShimV1::OsGetThreadPri | AbiHostShimV1::OsSetThreadPri
+            )
+        };
+        let mut running_thread_global = None;
         let mut installed = Vec::new();
         {
             let mut state_ref = self.dynamic_host_bindings.borrow_mut();
@@ -928,21 +1302,21 @@ impl CanonicalLiveBlockProgramV1 {
             // Clear stale ambiguity records covered by this freshly scanned span.
             state
                 .ambiguous_candidates
-                .retain(|&pc, _| pc < va_start || pc >= va_end);
+                .retain(|&physical, _| !in_window(physical));
 
             let mut seen_in_scan: BTreeMap<u32, AbiHostShimV1> = BTreeMap::new();
+            // Proposals for a routine that is already bound: `None` when a
+            // static binding owns it, else the owning physical entry.
+            let mut already_owned: BTreeMap<u32, Option<u32>> = BTreeMap::new();
             let mut pending_installs = Vec::new();
             for mut proposal in outcome.proposals {
-                if !proposal.target_pc.is_multiple_of(4)
-                    || proposal.target_pc < va_start
-                    || proposal.target_pc >= va_end
-                {
+                if !proposal.target_pc.is_multiple_of(4) || !in_va_window(proposal.target_pc) {
                     recompiled_gap_panic(format!(
                         "dynamic host-binding proposal {:?}@{:#010x} is misaligned or outside scanned generation [{va_start:#010x}, {va_end:#010x})",
                         proposal.shim, proposal.target_pc
                     ));
                 }
-                let proposal_pa = proposal.target_pc & 0x1fff_ffff;
+                let proposal_pa = pa_of(proposal.target_pc);
                 if !proposal.backing_physical_start.is_multiple_of(4)
                     || !proposal.backing_physical_end.is_multiple_of(4)
                     || proposal.backing_physical_start >= proposal.backing_physical_end
@@ -995,8 +1369,13 @@ impl CanonicalLiveBlockProgramV1 {
                 }
                 seen_in_scan.insert(proposal.target_pc, proposal.shim);
 
-                // Static boot-time bindings are immutable and cannot be overridden.
-                if self.install.resolve_host(proposal.target_pc).is_some() {
+                // Static boot-time bindings are immutable and cannot be
+                // overridden, whether the proposal names them directly or
+                // through a TLB alias of their KSEG0 entry.
+                let static_key = [proposal.target_pc, 0x8000_0000 | proposal_pa]
+                    .into_iter()
+                    .find(|&vram| self.install.resolve_host(vram).is_some());
+                if let Some(static_key) = static_key {
                     let matches_static_abi = self
                         .install
                         .evidence()
@@ -1004,10 +1383,11 @@ impl CanonicalLiveBlockProgramV1 {
                         .as_ref()
                         .is_some_and(|catalog| {
                             catalog.bindings.iter().any(|b| {
-                                b.target_pc == proposal.target_pc && b.shim == proposal.shim
+                                b.target_pc == static_key && b.shim == proposal.shim
                             })
                         });
                     if matches_static_abi {
+                        already_owned.insert(proposal.target_pc, None);
                         continue;
                     }
                     recompiled_gap_panic(format!(
@@ -1016,12 +1396,13 @@ impl CanonicalLiveBlockProgramV1 {
                     ));
                 }
 
-                if let Some(existing) = state.active_bindings.get(&proposal.target_pc) {
+                if let Some(existing) = state.active_bindings.get(&proposal_pa) {
                     if existing.evidence.shim == proposal.shim {
+                        already_owned.insert(proposal.target_pc, Some(proposal_pa));
                         continue;
                     }
                     recompiled_gap_panic(format!(
-                        "dynamic host-binding proposal {:?}@{:#010x} conflicts with active dynamic shim {:?}",
+                        "dynamic host-binding proposal {:?}@{:#010x} conflicts with active dynamic shim {:?} bound at physical {proposal_pa:#010x}",
                         proposal.shim, proposal.target_pc, existing.evidence.shim
                     ));
                 }
@@ -1035,7 +1416,7 @@ impl CanonicalLiveBlockProgramV1 {
                     ),
                     &proposal.auxiliary_backing_ranges,
                 );
-                pending_installs.push((proposal, backing_sha256));
+                pending_installs.push((proposal, proposal_pa, backing_sha256));
             }
 
             // Reject contradictory recognizer output where the same scan both
@@ -1052,24 +1433,99 @@ impl CanonicalLiveBlockProgramV1 {
                 }
             }
 
-            // Validate that every declared dependency target refers to an
-            // active static/dynamic binding or a binding installed in this
-            // scan.
-            for (proposal, _) in &pending_installs {
-                for &dep_pc in &proposal.depends_on_targets {
-                    let dep_exists = self.install.resolve_host(dep_pc).is_some()
-                        || state.active_bindings.contains_key(&dep_pc)
-                        || seen_in_scan.contains_key(&dep_pc);
-                    if !dep_exists {
-                        recompiled_gap_panic(format!(
-                            "dynamic host-binding proposal {:?}@{:#010x} depends on unbound target {dep_pc:#010x}",
-                            proposal.shim, proposal.target_pc
-                        ));
-                    }
+            // Every declared dependency must name an active static/dynamic
+            // binding or one installed in this scan. Dynamic dependencies are
+            // tracked by physical entry; every dependency VA, like every
+            // auxiliary callee, must keep translating where it does now.
+            let owner_of_dependency = |dep_pc: u32| -> Option<Option<u32>> {
+                if let Some(&owner) = already_owned.get(&dep_pc) {
+                    Some(owner)
+                } else if seen_in_scan.contains_key(&dep_pc) {
+                    Some(Some(pa_of(dep_pc)))
+                } else if let Some(&owner) = bound_by_va.get(&dep_pc) {
+                    Some(owner)
+                } else {
+                    self.install.resolve_host(dep_pc).map(|_| None)
                 }
+            };
+            // A dependency must stay the code it was: its whole primary backing
+            // at the VA the routine calls it by, and everything it reaches.
+            // Each dependency: its VA, its owner (`None` for a static
+            // binding), and the physical entry that VA reaches now.
+            let mut dependencies: BTreeMap<u32, Vec<(u32, Option<u32>, u32)>> = BTreeMap::new();
+            for (proposal, target_physical, _) in &pending_installs {
+                let resolved = proposal
+                    .depends_on_targets
+                    .iter()
+                    .map(|&dep_pc| {
+                        let owner = owner_of_dependency(dep_pc).unwrap_or_else(|| {
+                            recompiled_gap_panic(format!(
+                                "dynamic host-binding proposal {:?}@{:#010x} depends on unbound target {dep_pc:#010x}",
+                                proposal.shim, proposal.target_pc
+                            ))
+                        });
+                        let dep_physical = if in_va_window(dep_pc) {
+                            pa_of(dep_pc)
+                        } else {
+                            owner.unwrap_or(dep_pc & 0x1fff_ffff)
+                        };
+                        (dep_pc, owner, dep_physical)
+                    })
+                    .collect();
+                dependencies.insert(*target_physical, resolved);
+            }
+            let pending_backing: BTreeMap<u32, (u32, u32, Vec<VaProof>)> = pending_installs
+                .iter()
+                .map(|(proposal, physical, _)| {
+                    let aux = proposal
+                        .auxiliary_backing_ranges
+                        .iter()
+                        .map(|&(start, end)| VaProof {
+                            vaddr: va_of(start),
+                            physical: start,
+                            bytes: end - start,
+                        })
+                        .collect();
+                    (
+                        *physical,
+                        (proposal.backing_physical_start, proposal.backing_physical_end, aux),
+                    )
+                })
+                .collect();
+            let mut proofs_by_physical: BTreeMap<u32, Vec<VaProof>> = BTreeMap::new();
+            for &physical in pending_backing.keys() {
+                closure_proofs(
+                    physical,
+                    &pending_backing,
+                    &dependencies,
+                    &state.active_bindings,
+                    &mut proofs_by_physical,
+                    &mut Vec::new(),
+                );
+            }
+            let mut resolved_installs = Vec::with_capacity(pending_installs.len());
+            for (proposal, target_physical, backing_sha256) in pending_installs {
+                let mut depends_on_physical: Vec<u32> = dependencies[&target_physical]
+                    .iter()
+                    .filter_map(|&(_, owner, _)| owner)
+                    .collect();
+                depends_on_physical.sort_unstable();
+                depends_on_physical.dedup();
+                let reached_by_va = proofs_by_physical
+                    .remove(&target_physical)
+                    .expect("every pending install has its proofs");
+                resolved_installs.push((
+                    proposal,
+                    target_physical,
+                    backing_sha256,
+                    depends_on_physical,
+                    reached_by_va,
+                ));
             }
 
-            for (proposal, backing_sha256) in pending_installs {
+            for (proposal, target_physical, backing_sha256, depends_on_physical, reached_by_va) in
+                resolved_installs
+            {
                 let evidence = DynamicHostBindingEvidenceV1 {
                     scan_sequence,
                     target_pc: proposal.target_pc,
@@ -1083,13 +1539,35 @@ impl CanonicalLiveBlockProgramV1 {
                     writer_effects: abi_host_shim_writer_effects(proposal.shim),
                 };
                 state.active_bindings.insert(
-                    proposal.target_pc,
+                    target_physical,
                     ActiveDynamicHostBindingV1 {
                         callable: abi_host_shim_callable(proposal.shim),
+                        target_physical,
+                        depends_on_physical,
+                        reached_by_va,
                         evidence: evidence.clone(),
                     },
                 );
                 installed.push(evidence);
+            }
+
+            // Only routines this scan newly bound can move the global: a
+            // reported global from an already-bound copy, reached through a
+            // new mapping, is the one the mirror had before.
+            let newly_bound_owners: Vec<u32> = installed
+                .iter()
+                .filter(|binding| names_global(binding.shim))
+                .map(|binding| pa_of(binding.target_pc))
+                .collect();
+            if let Some(global) = reported_global.filter(|_| !newly_bound_owners.is_empty()) {
+                running_thread_global = Some(global);
+                RUNNING_THREAD_GLOBAL_MAPPING.with(|mapping| mapping.set(Some(global)));
+                state.running_thread_global_owners = newly_bound_owners;
+                RUNNING_THREAD_PUBLISH_PENDING.with(|pending| pending.set(true));
+            } else if global_owner_evicted {
+                recompiled_gap_panic(format!(
+                    "dynamic generation at {target_pc} evicted the thread-priority routines that named the running-thread global without binding new ones; refusing to keep mirroring the running thread into what may now be ordinary data"
+                ));
             }
 
             installed.sort_unstable_by_key(|b| (b.target_pc, b.shim));
@@ -1098,7 +1576,16 @@ impl CanonicalLiveBlockProgramV1 {
                 ambiguity.candidates.sort_unstable();
                 ambiguity.candidates.dedup();
                 for &candidate_pc in &ambiguity.candidates {
-                    let entry = state.ambiguous_candidates.entry(candidate_pc).or_default();
+                    if !in_va_window(candidate_pc) {
+                        recompiled_gap_panic(format!(
+                            "dynamic host-binding ambiguity {:?} names candidate {candidate_pc:#010x} outside scanned generation [{va_start:#010x}, {va_end:#010x})",
+                            ambiguity.shim
+                        ));
+                    }
+                    let entry = state
+                        .ambiguous_candidates
+                        .entry(pa_of(candidate_pc))
+                        .or_default();
                     if !entry.contains(&ambiguity.shim) {
                         entry.push(ambiguity.shim);
                         entry.sort_unstable();
@@ -1113,10 +1600,12 @@ impl CanonicalLiveBlockProgramV1 {
                     trigger_pc: target_pc,
                     physical_start,
                     physical_end,
+                    va_start,
                     generation_sha256,
                     installed,
                     ambiguities,
                     invalidated,
+                    running_thread_global,
                 });
             } else {
                 state.dropped_scan_events = state
@@ -1126,36 +1615,54 @@ impl CanonicalLiveBlockProgramV1 {
             }
         }
 
-        self.trap_if_ambiguous_dynamic_host_target(target_pc);
-        evicted_target && self.resolve_active_host(target_pc.get()).is_none()
+        if let Some((_, physical)) = running_thread_global {
+            crate::host::retarget_guest_running_thread_global(RdramAddr::from_offset(physical));
+        }
+
+        self.trap_if_ambiguous_dynamic_host_target(target_pc, target_physical);
+        evicted_target && self.resolve_active_host(target_pc.get(), ctx).is_none()
     }
 
+    /// Evict bindings whose backing words changed, then their transitive
+    /// dependents. Returns each eviction's physical entry with its evidence.
     fn evict_mutated_dynamic_bindings(
         state: &mut DynamicHostBindingStateV1,
         mem: &Rdram<'_>,
         scan_sequence: u64,
-    ) -> Vec<DynamicHostBindingInvalidationEvidenceV1> {
-        let mut evicted_pcs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    ) -> Vec<(u32, DynamicHostBindingInvalidationEvidenceV1)> {
+        let mut evicted: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         let mut invalidations = Vec::new();
+        let record = |active: &ActiveDynamicHostBindingV1,
+                      reason: DynamicHostBindingInvalidationReasonV1,
+                      observed_backing_sha256: [u8; 32]| {
+            DynamicHostBindingInvalidationEvidenceV1 {
+                scan_sequence,
+                target_pc: active.evidence.target_pc,
+                shim: active.evidence.shim,
+                reason,
+                backing_physical_start: active.evidence.backing_physical_start,
+                backing_physical_end: active.evidence.backing_physical_end,
+                previous_backing_sha256: active.evidence.backing_sha256,
+                observed_backing_sha256,
+            }
+        };
 
         // Phase 1: direct primary or auxiliary backing-span mutations.
-        for (&pc, active) in &state.active_bindings {
+        for (&physical, active) in &state.active_bindings {
             if !active.has_dirty_backing() {
                 continue;
             }
             let observed_sha256 = active.compute_live_backing_sha256(mem);
             if observed_sha256 != active.evidence.backing_sha256 {
-                evicted_pcs.insert(pc);
-                invalidations.push(DynamicHostBindingInvalidationEvidenceV1 {
-                    scan_sequence,
-                    target_pc: pc,
-                    shim: active.evidence.shim,
-                    reason: DynamicHostBindingInvalidationReasonV1::BackingMutated,
-                    backing_physical_start: active.evidence.backing_physical_start,
-                    backing_physical_end: active.evidence.backing_physical_end,
-                    previous_backing_sha256: active.evidence.backing_sha256,
-                    observed_backing_sha256: observed_sha256,
-                });
+                evicted.insert(physical);
+                invalidations.push((
+                    physical,
+                    record(
+                        active,
+                        DynamicHostBindingInvalidationReasonV1::BackingMutated,
+                        observed_sha256,
+                    ),
+                ));
             }
         }
 
@@ -1164,43 +1671,38 @@ impl CanonicalLiveBlockProgramV1 {
         // binding (`osSpTaskStartGo`, `osSpTaskYield`, Flash command roles).
         loop {
             let mut newly_evicted = Vec::new();
-            for (&pc, active) in &state.active_bindings {
-                if evicted_pcs.contains(&pc) {
+            for (&physical, active) in &state.active_bindings {
+                if evicted.contains(&physical) {
                     continue;
                 }
-                if let Some(&dependency_pc) = active
-                    .evidence
-                    .depends_on_targets
+                if let Some(&dependency) = active
+                    .depends_on_physical
                     .iter()
-                    .find(|dep| evicted_pcs.contains(dep))
+                    .find(|dep| evicted.contains(dep))
                 {
-                    newly_evicted.push((pc, dependency_pc));
+                    newly_evicted.push((physical, dependency));
                 }
             }
             if newly_evicted.is_empty() {
                 break;
             }
-            for (pc, dependency_pc) in newly_evicted {
-                let active = &state.active_bindings[&pc];
-                let observed_sha256 = active.compute_live_backing_sha256(mem);
-                evicted_pcs.insert(pc);
-                invalidations.push(DynamicHostBindingInvalidationEvidenceV1 {
-                    scan_sequence,
-                    target_pc: pc,
-                    shim: active.evidence.shim,
-                    reason: DynamicHostBindingInvalidationReasonV1::DependencyEvicted {
-                        dependency_pc,
-                    },
-                    backing_physical_start: active.evidence.backing_physical_start,
-                    backing_physical_end: active.evidence.backing_physical_end,
-                    previous_backing_sha256: active.evidence.backing_sha256,
-                    observed_backing_sha256: observed_sha256,
-                });
+            for (physical, dependency) in newly_evicted {
+                let active = &state.active_bindings[&physical];
+                let dependency_pc = state.active_bindings[&dependency].evidence.target_pc;
+                evicted.insert(physical);
+                invalidations.push((
+                    physical,
+                    record(
+                        active,
+                        DynamicHostBindingInvalidationReasonV1::DependencyEvicted { dependency_pc },
+                        active.compute_live_backing_sha256(mem),
+                    ),
+                ));
             }
         }
 
-        for pc in evicted_pcs {
-            state.active_bindings.remove(&pc);
+        for physical in evicted {
+            state.active_bindings.remove(&physical);
         }
         invalidations
     }
@@ -1389,6 +1891,7 @@ mod tests {
             Ok(DynamicHostBindingScanOutcomeV1 {
                 proposals,
                 ambiguities: Vec::new(),
+                running_thread_global: None,
             })
         }
     }
@@ -1474,6 +1977,280 @@ mod tests {
         with_executor(|executor| *executor = fn64_runtime::Executor::new());
         with_host(|host| *host = crate::HostState::default());
         evidence
+    }
+
+    /// Maps VA 0x0010_8000/0x0010_9000 (one even/odd 4 KiB pair) onto
+    /// physical 0x8000/0x9000, then calls 0x0010_9000 through `jalr`.
+    const MAPPED_SHIM_PC: u32 = 0x0010_9000;
+
+    fn mapped_call_code(store_sentinel: bool) -> Vec<u32> {
+        let mut code = vec![
+            0x27bd_ffe8, // addiu $sp, $sp, -24
+            0xafbf_0014, // sw $ra, 20($sp)
+            0x3408_0000, // ori $t0, $zero, 0
+            0x4088_0000, // mtc0 $t0, Index
+            0x4088_2800, // mtc0 $t0, PageMask
+            0x3c08_0010, // lui $t0, 0x0010
+            0x3508_8000, // ori $t0, $t0, 0x8000
+            0x4088_5000, // mtc0 $t0, EntryHi
+            0x3408_0207, // ori $t0, $zero, PFN 8 | D | V | G
+            0x4088_1000, // mtc0 $t0, EntryLo0
+            0x3408_0247, // ori $t0, $zero, PFN 9 | D | V | G
+            0x4088_1800, // mtc0 $t0, EntryLo1
+            0x4200_0002, // tlbwi
+        ];
+        if store_sentinel {
+            code.extend([
+                0x3c08_8000, // lui $t0, 0x8000
+                0x3508_9000, // ori $t0, $t0, 0x9000
+                0x3c09_4800, // lui $t1, 0x4800 (SENTINEL_UNSUPPORTED_WORD)
+                0xad09_0000, // sw $t1, 0($t0)
+            ]);
+        }
+        code.extend([
+            0x3c19_0010, // lui $t9, 0x0010
+            0x3739_9000, // ori $t9, $t9, 0x9000
+            0x0320_f809, // jalr $t9
+            0x0000_0000, // nop
+            0x8fbf_0014, // lw $ra, 20($sp)
+            0x03e0_0008, // jr $ra
+            0x27bd_0018, // addiu $sp, $sp, 24
+        ]);
+        code
+    }
+
+    fn put_code(storage: &mut [u8], code: &[u32]) {
+        for (idx, &word) in code.iter().enumerate() {
+            put_word_storage(
+                storage,
+                (TEST_ENTRY_PC & 0x1fff_ffff) + (idx as u32) * 4,
+                word,
+            );
+        }
+    }
+
+    struct MappedGenerationRecognizer;
+
+    impl DynamicHostBindingRecognizerV1 for MappedGenerationRecognizer {
+        fn recognizer_id(&self) -> &'static str {
+            "test.mapped-generation-recognizer.v1"
+        }
+
+        fn recognize(
+            &self,
+            input: &DynamicHostBindingScanInputV1<'_>,
+        ) -> Result<DynamicHostBindingScanOutcomeV1, String> {
+            let mut outcome = SentinelRecognizer {
+                shim: AbiHostShimV1::OsGetThreadPri,
+                backing_bytes: 0x44,
+            }
+            .recognize(input)?;
+            outcome.running_thread_global = Some(0x0010_8800);
+            Ok(outcome)
+        }
+    }
+
+    #[test]
+    fn tlb_mapped_generation_binds_its_mapped_entry_and_running_thread_global() {
+        let mut storage = vec![0u8; 0x10000];
+        put_code(&mut storage, &mapped_call_code(true));
+
+        install_dynamic_test_program(Vec::new(), &mut storage);
+        install_dynamic_host_binding_recognizer_v1(Box::new(MappedGenerationRecognizer));
+        const THREAD_HANDLE: u32 = 0x8000_4000;
+        with_host(|host| host.thread_handle_vrams.insert(0xd100, THREAD_HANDLE));
+        crate::run_to_idle();
+        assert!(crate::is_thread_dead(0xd100));
+
+        let evidence = copy_dynamic_host_binding_evidence_v1().unwrap();
+        assert!(evidence.has_valid_evidence_hash());
+        assert_eq!(evidence.scan_events.len(), 1);
+        let scan = &evidence.scan_events[0];
+        assert_eq!(scan.trigger_pc, GuestPc::new(MAPPED_SHIM_PC));
+        assert_eq!(scan.va_start, 0x0010_9000);
+        assert_eq!(scan.running_thread_global, Some((0x0010_8800, 0x8800)));
+        assert_eq!(
+            u32::from_le_bytes(storage[0x8800..0x8804].try_into().unwrap()),
+            THREAD_HANDLE,
+            "the running thread's handle is in the moved global"
+        );
+
+        let live = with_host(|host| host.canonical_recompiled_program.clone()).unwrap();
+        let mapped_to = |entry_lo1: u32| {
+            let mut ctx = RsContext::new();
+            ctx.initialize_invalid_tlb_entries();
+            ctx.tlb_entries[0] = fn64_cpu_runtime::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0x0010_8000,
+                entry_lo0: 0x207,
+                entry_lo1,
+            };
+            ctx
+        };
+        assert!(live.resolve_active_host(MAPPED_SHIM_PC, &mapped_to(0x247)).is_some());
+        assert!(
+            live.resolve_active_host(MAPPED_SHIM_PC, &mapped_to(0x287)).is_none(),
+            "a VA remapped to other code no longer reaches the binding"
+        );
+        let mut unmapped = RsContext::new();
+        unmapped.initialize_invalid_tlb_entries();
+        assert!(
+            live.resolve_active_host(MAPPED_SHIM_PC, &unmapped).is_none(),
+            "an unmapped VA reaches no binding"
+        );
+        assert!(
+            live.resolve_active_host(0x8000_0000 | DYNAMIC_SHIM_PA, &unmapped).is_some(),
+            "the routine's KSEG0 alias reaches it without the TLB"
+        );
+
+        live.revalidate_running_thread_global(&mapped_to(0x247), storage.len());
+        let mut global_moved = mapped_to(0x247);
+        global_moved.tlb_entries[0].entry_lo0 = 0x2c7;
+        let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            live.revalidate_running_thread_global(&global_moved, storage.len());
+        }));
+        assert!(
+            moved.is_err(),
+            "a TLB write that moves the running-thread global's page traps"
+        );
+        assert_eq!(
+            (scan.physical_start, scan.physical_end),
+            (0x9000, 0xa000),
+            "the scan stops at pages the TLB does not map at the same offset"
+        );
+        assert_eq!(evidence.active_bindings.len(), 1);
+        assert_eq!(evidence.active_bindings[0].target_pc, MAPPED_SHIM_PC);
+        assert_eq!(
+            evidence.active_bindings[0].backing_physical_start,
+            DYNAMIC_SHIM_PA
+        );
+        assert_eq!(
+            with_host(|host| host.guest_running_thread_global),
+            Some(RdramAddr::from_offset(0x8800))
+        );
+
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
+    }
+
+    #[test]
+    fn a_binding_relies_on_its_dependencies_dependencies() {
+        // A (0x1000) depends on B (0x2000), which depends on C (0x3000) and a
+        // static routine at 0x8000_5000; C reaches a raw callee at 0x4000.
+        let va = |physical: u32| 0x0010_0000 + physical;
+        let pending: BTreeMap<u32, (u32, u32, Vec<VaProof>)> = [
+            (0x1000, (0x1000, 0x1040, Vec::new())),
+            (0x2000, (0x2000, 0x2080, Vec::new())),
+            (
+                0x3000,
+                (
+                    0x3000,
+                    0x3020,
+                    vec![VaProof {
+                        vaddr: va(0x4000),
+                        physical: 0x4000,
+                        bytes: 0x10,
+                    }],
+                ),
+            ),
+        ]
+        .into();
+        let dependencies: BTreeMap<u32, Vec<(u32, Option<u32>, u32)>> = [
+            (0x1000, vec![(va(0x2000), Some(0x2000), 0x2000)]),
+            (
+                0x2000,
+                vec![
+                    (va(0x3000), Some(0x3000), 0x3000),
+                    (0x8000_5000, None, 0x5000),
+                ],
+            ),
+            (0x3000, Vec::new()),
+        ]
+        .into();
+        let mut done = BTreeMap::new();
+        closure_proofs(0x1000, &pending, &dependencies, &BTreeMap::new(), &mut done, &mut Vec::new());
+        let proofs: Vec<(u32, u32, u32)> = done[&0x1000]
+            .iter()
+            .map(|p| (p.vaddr, p.physical, p.bytes))
+            .collect();
+        assert_eq!(
+            proofs,
+            vec![
+                (va(0x2000), 0x2000, 0x80),
+                (va(0x3000), 0x3000, 0x20),
+                (va(0x4000), 0x4000, 0x10),
+                (0x8000_5000, 0x5000, STATIC_ALIAS_CHECKED_BYTES),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_alias_in_another_region_must_reach_the_callee_its_jal_lands_on() {
+        let binding = ActiveDynamicHostBindingV1 {
+            callable: abi_host_shim_callable(AbiHostShimV1::OsGetThreadPri),
+            target_physical: 0x9000,
+            depends_on_physical: Vec::new(),
+            reached_by_va: vec![VaProof {
+                vaddr: 0x8000_a000,
+                physical: 0xa000,
+                bytes: 0x40,
+            }],
+            evidence: DynamicHostBindingEvidenceV1 {
+                scan_sequence: 0,
+                target_pc: 0x8000_9000,
+                shim: AbiHostShimV1::OsGetThreadPri,
+                backing_physical_start: 0x9000,
+                backing_physical_end: 0x9040,
+                auxiliary_backing_ranges: vec![(0xa000, 0xa040)],
+                depends_on_targets: Vec::new(),
+                backing_sha256: [0; 32],
+                generation_sha256: [0; 32],
+                writer_effects: Vec::new(),
+            },
+        };
+        let entry = |entry_hi: u64, entry_lo0: u32, entry_lo1: u32| fn64_cpu_runtime::TlbEntryRaw {
+            page_mask: 0,
+            entry_hi,
+            entry_lo0,
+            entry_lo1,
+        };
+        let mut ctx = RsContext::new();
+        ctx.initialize_invalid_tlb_entries();
+        // VA 0x9000 reaches the routine's page.
+        ctx.tlb_entries[0] = entry(0x8000, 0x207, 0x247);
+        assert!(binding.reached_from(0x8000_9000, &ctx));
+        assert!(
+            !binding.reached_from(0x0000_9000, &ctx),
+            "its jal now lands on 0x0000a000, which reaches nothing"
+        );
+        ctx.tlb_entries[1] = entry(0xa000, 0x287, 0x2c7);
+        assert!(binding.reached_from(0x0000_9000, &ctx));
+        ctx.tlb_entries[1] = entry(0xa000, 0x307, 0x2c7);
+        assert!(
+            !binding.reached_from(0x0000_9000, &ctx),
+            "the callee VA now reaches other code"
+        );
+    }
+
+    #[test]
+    fn a_tlb_alias_of_a_bound_kseg0_routine_calls_the_host_shim() {
+        let mut storage = vec![0u8; 0x10000];
+        put_code(&mut storage, &mapped_call_code(false));
+        // Guest code at the bound routine would fault if it ever ran.
+        put_word_storage(&mut storage, DYNAMIC_SHIM_PA, SENTINEL_UNSUPPORTED_WORD);
+
+        install_dynamic_test_program(
+            vec![AbiHostShimBindingV1 {
+                target_pc: DYNAMIC_SHIM_PC,
+                shim: AbiHostShimV1::OsSiDeviceBusy,
+            }],
+            &mut storage,
+        );
+        crate::run_to_idle();
+        assert!(crate::is_thread_dead(0xd100));
+
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
     }
 
     #[test]
@@ -1604,6 +2381,7 @@ mod tests {
                 Ok(DynamicHostBindingScanOutcomeV1 {
                     proposals,
                     ambiguities: Vec::new(),
+                    running_thread_global: None,
                 })
             }
         }
@@ -1755,6 +2533,7 @@ mod tests {
                 Ok(DynamicHostBindingScanOutcomeV1 {
                     proposals,
                     ambiguities: Vec::new(),
+                    running_thread_global: None,
                 })
             }
         }
@@ -1951,6 +2730,7 @@ mod tests {
                         shim: AbiHostShimV1::OsSpTaskLoad,
                         candidates: vec![DYNAMIC_SHIM_PC, 0x8000_9400],
                     }],
+                    running_thread_global: None,
                 })
             }
         }
@@ -2169,6 +2949,7 @@ mod tests {
                         shim: AbiHostShimV1::OsSpTaskLoad,
                         candidates: vec![DYNAMIC_SHIM_PC, 0x8000_9400],
                     }],
+                    running_thread_global: None,
                 })
             }
         }

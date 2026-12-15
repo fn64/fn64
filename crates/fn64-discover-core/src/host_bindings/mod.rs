@@ -53,7 +53,7 @@ mod timer;
 #[cfg(feature = "dynamic-host-binding-adapter")]
 pub use abi_adapter::{
     abi_shim_to_host_binding_symbol, host_binding_symbol_to_abi_shim,
-    DiscoverDynamicHostBindingRecognizer,
+    install_discover_dynamic_host_binding_recognizer, DiscoverDynamicHostBindingRecognizer,
 };
 pub use core::{
     discover_guest_thread_globals, GuestThreadGlobals, HostBinding, HostBindingDiscoveryError,

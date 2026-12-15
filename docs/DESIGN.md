@@ -1755,7 +1755,7 @@ Under `fn64-abi`'s `dynamic-mapped-runtime` feature:
   (`CpuInstructionStore` still covers CPU data stores, so a boot-time bulk
   RDRAM clear produces one wide initial scan before settling).
 - **Pre-execution generation scan and eviction.** When unified dispatch first
-  reaches a dirty KSEG0 line — or reaches an active dynamic binding whose
+  reaches a dirty line through KSEG0 or a TLB-mapped VA, or reaches an active dynamic binding whose
   primary, auxiliary, or transitive-dependency backing words mutated — it
   expands across contiguous dirty 4 KiB pages into `[physical_start,
   physical_end)`, evicts mutated dynamic bindings (cascading transitively to
@@ -1764,6 +1764,45 @@ Under `fn64-abi`'s `dynamic-mapped-runtime` feature:
   permanently dropped, and invokes `DynamicHostBindingRecognizerV1::recognize`
   on a read-only big-endian word snapshot plus all currently active static and
   dynamic `AbiHostShimBindingV1`s before the target instruction executes.
+- **TLB-mapped generations.** A game loaded after boot often runs at a
+  TLB-mapped VA. The scan is clamped to the pages around the target that the
+  TLB maps at the target's own VA-to-PA offset, inside the target's segment,
+  so the recognizer sees one linear VA window (`va_start`). The TLB is
+  CPU-wide: each coroutine's `RsContext` loads the shared copy before a
+  dispatch slice and after every suspend whose resolution translates through
+  it, and publishes only the entries its slice changed.
+- **Physical identity.** A binding belongs to the routine, so bindings,
+  their dependencies and recorded ambiguity candidates are keyed by physical
+  entry, whatever VA found them. Before a scan, already-bound routines are
+  handed to the recognizer at their VA in the scan's own mapping. A call
+  resolves by the physical entry its VA translates to at that moment, and only
+  while the bound code is still what that VA reaches: a mapped call must reach
+  every page of the primary backing linearly in one segment, and every VA the
+  routine itself reaches (an auxiliary callee, a dependency) must still
+  translate where it did at binding time. A remapped or unmapped VA therefore
+  reaches no stale binding; a TLB alias of a bound routine reaches the same
+  shim. A TLB alias of a static boot binding must map the longest bound
+  routine's span linearly. If a mapped host call is displaced while its
+  thread is parked, the call runs the guest code now at that VA.
+- **Earlier generations in the span.** When a scanned span still holds an
+  already-bound routine (the boot loader's libultra next to the game's
+  copy) and recognition is ambiguous, the adapter recognizes the ambiguous
+  roles, and the roles anchored on them, again with bound entries masked
+  out. Every other first-pass result stands, and first-pass matches at bound
+  entries still report address conflicts. Call-chain `osRecvMesg` evidence
+  never settles an ambiguity, since it does not recognize the body.
+- **Running-thread global.** When a scan installs new `osGetThreadPri` or
+  `osSetThreadPri` bindings, the adapter reports the running-thread global
+  their bodies name (the two must agree), and the host mirror moves to it. A
+  boot-discovered global at a TLB-mapped VA is installed once the TLB first
+  maps it. Either way the running thread's handle is stored there, through
+  the slice's own RDRAM borrow, before the next guest block runs. A TLB write
+  that moves the global's page, or a scan that evicts the routines that named
+  it without binding new ones, traps instead of mirroring into what may now
+  be data. HostKernel drivers (`corpus-reel`, `stage-d`) install the in-tree
+  adapter at boot. The shared TLB carries entries only; `EntryHi`'s ASID and
+  `Wired` stay per context, which is sound for the global (`G`) entries
+  libultra's `osMapTLB` writes for ASID -1.
 - **In-tree structural adapter.** `fn64-discover-core` (feature
   `dynamic-host-binding-adapter`) provides
   `DiscoverDynamicHostBindingRecognizer` over
@@ -1785,10 +1824,13 @@ Under `fn64-abi`'s `dynamic-mapped-runtime` feature:
   remains rejected (`DynamicExecutionInstalled`). Bounded, pointer-free,
   SHA-256-receipted evidence is exposed under schema
   `fn64.dynamic-host-binding-evidence.v1`
-  (`copy_dynamic_host_binding_evidence_v1`).
-- **Explicit boundaries.** Recognition covers KSEG0 RDRAM
-  (`0x8000_0000..0xa000_0000`) only; KSEG1 aliases and TLB-mapped dynamic code
-  are not scanned. Matching static host bindings, dynamic host bindings
+  (`copy_dynamic_host_binding_evidence_v1`). Scan events record a mapped
+  `va_start` and any running-thread global moved to, as `(vaddr, physical)`;
+  the receipt hashes each only when present, so KSEG0 receipts that moved no
+  global are unchanged.
+- **Explicit boundaries.** Recognition covers RDRAM code reached through
+  KSEG0 or the TLB; KSEG1 aliases are not scanned, and neither is the last
+  page of KSEG3, whose window end does not fit in 32 bits. Matching static host bindings, dynamic host bindings
   intercept calls (`ResolveCall`, `ExecutableWriteResolveCall`, `HostCall`),
   not plain jumps (`ResolveTransfer` / tail-call `j`). Cross-generation
   asymmetry: `osSpTaskStartGo` and `osSpTaskYield` require `osSpTaskLoad` in

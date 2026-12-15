@@ -406,10 +406,7 @@ pub fn discover_guest_thread_globals(
     )?;
     let get_index = ((get - resident_vram) / 4) as usize;
     let set_index = ((set - resident_vram) / 4) as usize;
-    let get_thread_pri = absolute_from_lui_offset(
-        resident_words[get_index + 2],
-        imm(resident_words[get_index + 3]),
-    );
+    let get_thread_pri = get_thread_pri_running_thread_global(&resident_words[get_index..]);
     let set_thread_pri =
         set_thread_pri_global(&resident_words[set_index..set_index + SET_THREAD_PRI_WORDS])
             .ok_or_else(|| HostBindingDiscoveryError::ProbeFailed {
@@ -427,6 +424,12 @@ pub fn discover_guest_thread_globals(
     Ok(GuestThreadGlobals {
         running_thread_vram: get_thread_pri,
     })
+}
+
+/// The running-thread global a recognized `osGetThreadPri` body loads through
+/// its `lui`/`lw` pair (the third and fourth words of the routine).
+pub(super) fn get_thread_pri_running_thread_global(body: &[u32]) -> u32 {
+    absolute_from_lui_offset(body[2], imm(body[3]))
 }
 
 pub(super) fn is_sh(word: u32, source: u32, base: u32, offset: i16) -> bool {

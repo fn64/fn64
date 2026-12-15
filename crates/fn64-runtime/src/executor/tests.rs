@@ -47,6 +47,54 @@ fn peek_next_priority_distinguishes_work_from_the_idle_thread() {
 }
 
 #[test]
+fn starting_an_already_runnable_thread_leaves_it_scheduled_once() {
+    let resumes = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let seen = std::rc::Rc::clone(&resumes);
+    let mut exec = Executor::new();
+    exec.create_thread(3, 10, move |yielder, _resume| {
+        seen.set(seen.get() + 1);
+        yielder.suspend(Yield::PauseSelf);
+        seen.set(seen.get() + 1);
+    });
+    assert!(exec.start_thread(3));
+    assert!(!exec.start_thread(3), "a second start schedules nothing");
+
+    assert!(exec.run_one_step());
+    assert!(exec.run_one_step());
+    assert_eq!(resumes.get(), 2);
+    assert_eq!(exec.peek_next_priority(), None);
+}
+
+#[test]
+fn starting_a_blocked_thread_leaves_it_waiting() {
+    let mut exec = Executor::new();
+    let queue = RdramAddr::from_offset(0x100);
+    exec.create_mesg_queue(queue, 1);
+    exec.create_thread(4, 10, move |yielder, _resume| {
+        yielder.suspend(Yield::BlockOnRecv {
+            mq_addr: queue,
+            may_block: true,
+        });
+    });
+    exec.start_thread(4);
+    assert!(exec.run_one_step());
+    assert_eq!(exec.peek_next_priority(), None);
+
+    assert!(!exec.start_thread(4));
+    assert_eq!(exec.peek_next_priority(), None, "the waiter stays parked");
+}
+
+#[test]
+#[should_panic(expected = "was destroyed or returned")]
+fn starting_a_dead_thread_stays_loud() {
+    let mut exec = Executor::new();
+    exec.create_thread(5, 10, |_yielder, _resume| {});
+    exec.start_thread(5);
+    assert!(exec.run_one_step());
+    exec.start_thread(5);
+}
+
+#[test]
 fn has_started_guest_thread_tracks_bootstrap_handoff() {
     let mut exec = Executor::new();
     exec.create_thread(0, crate::BOOTSTRAP_THREAD_PRIORITY, |yielder, _| {

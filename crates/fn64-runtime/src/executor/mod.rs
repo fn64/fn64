@@ -1347,22 +1347,27 @@ impl Executor {
     /// completes immediately when the queue can satisfy it or rejoins the
     /// priority-ordered wait queue otherwise. A thread stopped after wakeup
     /// (with a pending queue result) restores that exact `Resume` value.
-    pub fn start_thread(&mut self, id: ThreadId) {
+    ///
+    /// Returns whether the thread is now runnable; starting a live thread
+    /// that is not stopped changes nothing.
+    pub fn start_thread(&mut self, id: ThreadId) -> bool {
         let thread = self
             .threads
             .get_mut(&id)
             .unwrap_or_else(|| panic!("osStartThread: no such thread id {id}"));
-        if self.orphaned_waits.contains_key(&id) {
-            // Public libultra `osStartThread` only schedules `OS_STATE_STOPPED`
-            // threads; a waiting thread unlinked by `osCreateMesgQueue` remains
-            // parked until explicitly stopped or destroyed.
-            return;
-        }
-        assert_eq!(
+        assert_ne!(
             thread.state(),
-            ThreadState::Stopped,
-            "osStartThread: thread {id} is not in the Stopped state"
+            ThreadState::Dead,
+            "osStartThread: thread {id} was destroyed or returned"
         );
+        // Public libultra `osStartThread` only schedules `OS_STATE_STOPPED`
+        // threads; a live thread in any other state is left as it is. That
+        // includes a waiting thread unlinked by `osCreateMesgQueue`, which
+        // stays parked until explicitly stopped or destroyed, and a second
+        // start of a thread that is already runnable or blocked.
+        if self.orphaned_waits.contains_key(&id) || thread.state() != ThreadState::Stopped {
+            return false;
+        }
         if let Some(wait) = self.stopped_waits.remove(&id) {
             match wait {
                 StoppedQueueWait::Recv(mq_addr) => {
@@ -1373,7 +1378,7 @@ impl Executor {
                             may_block: true,
                         },
                     );
-                    return;
+                    return self.threads[&id].state() == ThreadState::Runnable;
                 }
                 StoppedQueueWait::Send(mq_addr, msg, placement) => {
                     self.handle_yield(
@@ -1385,14 +1390,14 @@ impl Executor {
                             jam: placement == SendPlacement::Head,
                         },
                     );
-                    return;
+                    return self.threads[&id].state() == ThreadState::Runnable;
                 }
                 StoppedQueueWait::CompletedResume(resume) => {
                     self.pending_resume.insert(id, resume);
                     thread.set_state(ThreadState::Runnable);
                     self.run_queue.push(id);
                     self.sort_run_queue();
-                    return;
+                    return true;
                 }
             }
         }
@@ -1402,6 +1407,7 @@ impl Executor {
         thread.set_state(ThreadState::Runnable);
         self.run_queue.push(id);
         self.sort_run_queue();
+        true
     }
 
     /// `osSetThreadPri(t, pri)`. Re-sorts the run queue if the thread is

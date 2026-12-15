@@ -239,12 +239,14 @@ pub unsafe extern "C" fn osStartThread_recomp(_rdram: *mut u8, ctx: *mut RecompC
     crate::guest_crash::guest_boundary("osStartThread_recomp", || {
         let ctx = unsafe { &*ctx };
         let id = resolve_thread_arg(ctx.r4, "osStartThread_recomp");
+        // Starting a live thread that is not stopped schedules nothing, so
+        // there is no scheduling boundary to honour.
         let preempts_caller = with_executor(|exec| {
-            exec.start_thread(id);
-            exec.current_thread().is_none_or(|caller| {
-                exec.peek_next_priority()
-                    .is_some_and(|next| next > exec.thread_pri(caller))
-            })
+            exec.start_thread(id)
+                && exec.current_thread().is_none_or(|caller| {
+                    exec.peek_next_priority()
+                        .is_some_and(|next| next > exec.thread_pri(caller))
+                })
         });
         if preempts_caller && ACTIVE_YIELDER.with(|active| active.get().is_some()) {
             // Interleaving closed here: caller starts higher-priority B -> caller
