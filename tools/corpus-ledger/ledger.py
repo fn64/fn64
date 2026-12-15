@@ -766,13 +766,15 @@ def recheck_regressions(conn, ldir: Path, run_id: int, index: list[dict], why: s
     logged = {k: r for k, r in logged_regressions(log).items() if k[0] == run_id}
     regs = alert(conn, ldir, run_id, index, write=False, base=base)
     now = {(r["run_id"], r["rom"], r["regression"]): r for r in regs}
-    stale = [r for k, r in logged.items() if k not in now]
-    for r in stale:
+    # A logged regression against another baseline than the rule now picks is
+    # retracted and logged again, so each live line names its real baseline.
+    stale = {k: r for k, r in logged.items() if k not in now or now[k]["prev_run_id"] != r.get("prev_run_id")}
+    for r in stale.values():
         store.append_private(log, json.dumps({
             "rom": r["rom"], "run_id": r["run_id"], "regression": r["regression"], "rule": r.get("rule"),
-            "retracted": why, "detected_at": now_iso()}, sort_keys=True))
+            "prev_run_id": r.get("prev_run_id"), "retracted": why, "detected_at": now_iso()}, sort_keys=True))
     for k, r in now.items():
-        if k not in logged:
+        if k not in logged or k in stale:
             store.append_private(log, json.dumps({**r, "detected_at": now_iso()}, sort_keys=True))
     return len(stale), regs
 

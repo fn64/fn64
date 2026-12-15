@@ -293,7 +293,13 @@ class RecordTests(unittest.TestCase):
         self.assertIn("run #4: 0 logged regression(s) retracted, 1 found now", out)
         live_logged = ledger.logged_regressions(log)
         self.assertEqual(sorted(k[0] for k in live_logged), [4])
-        self.assertEqual([json.loads(l)["retracted"] for l in log.read_text().splitlines() if "retracted" in l], ["recheck: same-base rule"])
+        # Logged against a baseline other than the one the rule now picks: retracted and logged again.
+        store.append_private(log, json.dumps({"rom": ROMS[0], "run_id": 4, "regression": "stage NU -> none", "prev_run_id": 1}))
+        rc, out = self.cli("--no-summary", "recheck", "--run", "4", "--base", self.sha_b, "--reason", "baseline")
+        self.assertIn("run #4: 1 logged regression(s) retracted, 1 found now", out)
+        self.assertEqual([r["prev_run_id"] for r in ledger.logged_regressions(log).values()], [2])
+        self.assertEqual([json.loads(l)["retracted"] for l in log.read_text().splitlines() if "retracted" in l],
+                         ["recheck: same-base rule", "recheck: baseline"])
 
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"
