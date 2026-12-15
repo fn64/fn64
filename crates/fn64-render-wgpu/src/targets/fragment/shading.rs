@@ -422,7 +422,9 @@ impl CombinerProgramSlice {
         }
         // An UNTEXTURED raw triangle has no texel, so a program selecting
         // Texel0 would combine against a fabricated zero -- the exact
-        // substitution every other refusal here exists to prevent. Likewise,
+        // substitution every other refusal here exists to prevent. (The
+        // production plan first gives such a triangle zero texture
+        // coefficients, so it samples its tile at S = T = 0.) Likewise,
         // single-tile primitives (`RawTriangle`, combined `FillRectangle`) pass
         // `texel1_available = false`, while `TextureRectangle` supplies
         // `tile1 = (tile_index + 1) & 7` when referenced.

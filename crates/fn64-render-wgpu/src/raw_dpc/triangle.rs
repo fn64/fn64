@@ -131,6 +131,28 @@ pub struct RawTriangle {
 }
 
 impl RawTriangle {
+    /// The triangle as the texture unit sees it when its command omits the
+    /// texture coefficients but its combiner samples a tile: an attribute the
+    /// command carries no coefficients for interpolates as zero, as an
+    /// unshaded triangle's shade does, so it samples the tile at
+    /// S = T = W = 0. This is fn64's reading. No allowed source settles the
+    /// hardware value: n64brew documents only the coefficient layout, and
+    /// libdragon's `rdpq_tri.h` calls a mode used without its component
+    /// undefined behavior.
+    pub(crate) fn with_zero_texture_coefficients(self) -> Self {
+        if self.texture.is_some() {
+            return self;
+        }
+        Self {
+            flags: TriangleFlags {
+                textured: true,
+                ..self.flags
+            },
+            texture: Some([RawWord { w0: 0, w1: 0 }; 8]),
+            ..self
+        }
+    }
+
     /// Decodes one triangle command from its exact opcode and payload slice.
     ///
     /// `opcode` must be one of the eight triangle opcodes `0x08..=0x0f`; any
