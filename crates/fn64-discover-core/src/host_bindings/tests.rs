@@ -1810,7 +1810,7 @@
         let running_thread_vram = 0x8040_ff20;
         let mut resident = vec![0u32; 64];
         resident[4..10].copy_from_slice(&[
-            0x1480_0002,
+            0x1480_0003,
             0,
             0x3c04_8041,
             0x8c84_ff20,
@@ -1861,6 +1861,7 @@
 
 mod running_thread_global {
     use super::*;
+    use crate::host_bindings::thread::is_get_thread_pri;
 
     const BASE: u32 = 0x8010_4000;
     const CURRENT: u32 = 0x8034_8040;
@@ -1928,6 +1929,32 @@ mod running_thread_global {
         busy_slot[6] = 0x2442_0001; // addiu v0, v0, 1
         let words = [&busy_slot[..], &SET[..]].concat();
         assert!(!probe_wm_block_runtime_host_bindings(&words, BASE).contains(&resolved));
+    }
+
+    #[test]
+    fn get_thread_pri_rejects_short_tails_and_other_branch_targets() {
+        // End-clamped windows can hand the predicate a tail shorter than the
+        // routine.
+        for len in 0..GET.len() {
+            assert!(!is_get_thread_pri(&GET[..len]), "{len}-word tail");
+            let image = [&SET[..], &GET[..len]].concat();
+            assert!(discover_guest_thread_globals(&image, BASE).is_err());
+        }
+        // `bnez a0` past the routine, then an unrelated `return -1` leaf.
+        let elsewhere = [
+            0x1480_0006,
+            0,
+            GET[2],
+            GET[3],
+            0x8c82_0004,
+            0x03e0_0008,
+            0,
+        ];
+        assert!(!is_get_thread_pri(&elsewhere));
+        let mut filled = GET;
+        filled[0] = 0x1480_0004;
+        assert!(!is_get_thread_pri(&filled));
+        assert!(is_get_thread_pri(&GET));
     }
 
     #[test]
