@@ -67,6 +67,11 @@ older scripts, some written by `--fast` passes, are not trusted), so a branch ga
 lands without a second full gate. Do not rebase between the gate and `land.sh`: a rebase changes the
 tree and voids the receipt, and the merge train already rebases under the lock.
 
+The gate also runs `scripts/lint-clean-room-names.py`: a retail title in a tracked file (code, comment, test
+name, doc, path) fails it beyond the ratchet baseline. Use a neutral id instead. A false positive on a common word goes
+in the private `title-exclusions.txt` beside the denylist (`docs/CLEAN-ROOM.md#no-retail-titles-in-git`), never in git. A
+file moved or renamed loses its baseline entry, so scrub the titles in it as part of the move.
+
 Gates and landings run under `scripts/pipeline-gate-run.py` (own process group, pidfile
 `<git-common-dir>/fn64-gate-runs/<holder>.pid`, a logged line when a signal killed the run). Kill only your
 own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
