@@ -323,7 +323,9 @@
               "tests": [
                 "write_barrier::tests::page_aligned_rdram_round_trips_bytes_like_a_boxed_slice",
                 "write_barrier::tests::page_aligned_rdram_starts_on_a_page_and_reads_back_zero",
-                "recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest"
+                "recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest",
+                "recompiled::tests::mutation_state::a_caught_reconcile_mismatch_still_traps_at_the_next_reconcile",
+                "recompiled::tests::mutation_state::a_caught_undeclared_commit_still_reports_the_byte_at_the_next_boundary"
               ]
             }
           ]
@@ -358,7 +360,9 @@
               "tests": [
                 "write_barrier::tests::page_aligned_rdram_round_trips_bytes_like_a_boxed_slice",
                 "write_barrier::tests::page_aligned_rdram_starts_on_a_page_and_reads_back_zero",
-                "recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest"
+                "recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest",
+                "recompiled::tests::mutation_state::a_caught_reconcile_mismatch_still_traps_at_the_next_reconcile",
+                "recompiled::tests::mutation_state::a_caught_undeclared_commit_still_reports_the_byte_at_the_next_boundary"
               ]
             }
           ]
