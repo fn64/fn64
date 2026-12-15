@@ -239,13 +239,20 @@ pub unsafe extern "C" fn osStartThread_recomp(_rdram: *mut u8, ctx: *mut RecompC
     crate::guest_crash::guest_boundary("osStartThread_recomp", || {
         let ctx = unsafe { &*ctx };
         let id = resolve_thread_arg(ctx.r4, "osStartThread_recomp");
-        with_executor(|exec| exec.start_thread(id));
-        if ACTIVE_YIELDER.with(|active| active.get().is_some()) {
+        let preempts_caller = with_executor(|exec| {
+            exec.start_thread(id);
+            exec.current_thread().is_none_or(|caller| {
+                exec.peek_next_priority()
+                    .is_some_and(|next| next > exec.thread_pri(caller))
+            })
+        });
+        if preempts_caller && ACTIVE_YIELDER.with(|active| active.get().is_some()) {
             // Interleaving closed here: caller starts higher-priority B -> caller
             // returns from the host shim and reaches its next guest instruction
             // before B runs. The libultra scheduling boundary must return control
-            // to the executor first; its priority queue then chooses B (or chooses
-            // the caller again when B does not outrank it).
+            // to the executor first; its priority queue then chooses B. When no
+            // runnable thread outranks the caller (B does not, or B re-blocked
+            // on its restored wait), libultra's osStartThread does not yield.
             let resumed = suspend_active_coroutine(Yield::PauseSelf);
             assert_eq!(
                 resumed,
@@ -505,6 +512,71 @@ mod tests {
         assert_eq!(
             *order.borrow(),
             vec!["caller-before", "child", "caller-after"]
+        );
+    }
+
+    #[test]
+    fn start_thread_of_an_equal_priority_guest_does_not_yield() {
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let child_order = order.clone();
+        with_executor(|exec| {
+            exec.create_thread(402, 10, move |yielder, _| {
+                with_active_yielder(402, std::ptr::null_mut(), yielder, || {
+                    child_order.borrow_mut().push("child");
+                });
+            });
+        });
+        register_test_thread_handle(0x8000_0402, 402);
+
+        let caller_order = order.clone();
+        spawn_test_thread(401, 10, move || {
+            caller_order.borrow_mut().push("caller-before");
+            let mut ctx = ctx_with(0x8000_0402, 0, 0);
+            unsafe { osStartThread_recomp(std::ptr::null_mut(), &mut ctx as *mut _) };
+            caller_order.borrow_mut().push("caller-after");
+        });
+        run_to_idle_with_yielder_plumbing();
+
+        assert_eq!(
+            *order.borrow(),
+            vec!["caller-before", "caller-after", "child"],
+            "libultra's osStartThread yields only to a higher priority"
+        );
+    }
+
+    #[test]
+    fn start_thread_whose_higher_priority_target_reblocks_does_not_yield() {
+        let queue = RdramAddr::from_offset(0x3000);
+        with_executor(|exec| {
+            exec.create_mesg_queue(queue, 1);
+            exec.create_thread(413, 20, move |yielder, _| {
+                let _ = yielder.suspend(Yield::BlockOnRecv {
+                    mq_addr: queue,
+                    may_block: true,
+                });
+            });
+            exec.start_thread(413);
+        });
+        assert!(run_one_step(), "413 blocks receiving");
+        with_executor(|exec| exec.stop_thread(413));
+        register_test_thread_handle(0x8000_0413, 413);
+
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let caller_order = order.clone();
+        spawn_test_thread(411, 10, move || {
+            caller_order.borrow_mut().push("caller-before");
+            let mut ctx = ctx_with(0x8000_0413, 0, 0);
+            unsafe { osStartThread_recomp(std::ptr::null_mut(), &mut ctx as *mut _) };
+            caller_order.borrow_mut().push("caller-after");
+        });
+        let peer_order = order.clone();
+        spawn_test_thread(412, 10, move || peer_order.borrow_mut().push("peer"));
+        run_to_idle_with_yielder_plumbing();
+
+        assert_eq!(
+            *order.borrow(),
+            vec!["caller-before", "caller-after", "peer"],
+            "a restarted target that re-blocks leaves the caller running"
         );
     }
 

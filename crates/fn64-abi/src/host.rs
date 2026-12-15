@@ -2342,6 +2342,7 @@ mod simulation_digest {
         timers,
         event_table,
         running,
+        continuing,
         host_kernel_work,
         sim_time,
         os_time_bias,

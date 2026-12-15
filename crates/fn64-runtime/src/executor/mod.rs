@@ -272,6 +272,8 @@ pub struct ExecutorControlEvidenceSnapshot {
     /// Canonical ascending event-code order.
     pub event_table: Vec<EventRegistrationEvidenceSnapshot>,
     pub running: ExecutorRunningEvidenceSnapshot,
+    /// The thread that keeps the CPU unless a higher priority is dispatched.
+    pub continuing: Option<ThreadId>,
     pub host_kernel_work: Option<HostKernelWorkEvidenceSnapshot>,
     pub sim_time: u64,
     pub os_time_bias: u64,
@@ -316,6 +318,8 @@ pub enum ExecutorControlInvariantError {
     HostKernelWorkWhileGuestRunning(ThreadId),
     HostKernelWorkUnknownThread(ThreadId),
     HostKernelWorkDeadThread(ThreadId),
+    ContinuingThreadNotQueued(ThreadId),
+    ContinuingThreadNotFirstInBand(ThreadId),
 }
 
 #[derive(Clone, Copy)]
@@ -452,6 +456,11 @@ pub struct Executor {
     /// Timing census only: the thread whose `InstructionCheckpoint` yield
     /// is pending resolution at the next resume. Set only while armed.
     census_checkpoint_yielder: Option<ThreadId>,
+    /// The thread that held the CPU when it entered the scheduler without
+    /// giving it up (a checkpoint, an accepted interrupt, a send or receive
+    /// that did not block). It waits at the front of its priority band; see
+    /// [`Self::requeue_continuing`].
+    continuing: Option<ThreadId>,
     /// MIPS CP0 Count register. It advances by the same deterministic guest
     /// cycle delta as `sim_time`, but `osSetTime` does not rewrite it: the OS
     /// time base and the hardware free-running Count register are distinct
@@ -591,6 +600,18 @@ impl Executor {
                 return Err(ExecutorControlInvariantError::HostKernelWorkDeadThread(
                     work.interrupted_thread,
                 ));
+            }
+        }
+        if let Some(owner) = self.continuing {
+            let Some(index) = self.run_queue.iter().position(|id| *id == owner) else {
+                return Err(ExecutorControlInvariantError::ContinuingThreadNotQueued(owner));
+            };
+            let priority = self.thread_pri(owner);
+            if self.run_queue[..index]
+                .iter()
+                .any(|id| self.threads.get(id).is_some_and(|t| t.priority == priority))
+            {
+                return Err(ExecutorControlInvariantError::ContinuingThreadNotFirstInBand(owner));
             }
         }
         let mut queued = HashSet::with_capacity(self.run_queue.len());
@@ -900,6 +921,7 @@ impl Executor {
                 ExecutorRunningEvidenceSnapshot::Quiescent,
                 ExecutorRunningEvidenceSnapshot::Active,
             ),
+            continuing: self.continuing,
             host_kernel_work: self.host_kernel_work,
             sim_time: self.sim_time.get(),
             os_time_bias: self.os_time_bias,
@@ -1446,6 +1468,9 @@ impl Executor {
             thread.retire_saved_rcp_interrupt_mask();
         }
         self.run_queue.retain(|t| *t != id);
+        if self.continuing == Some(id) {
+            self.continuing = None;
+        }
         self.pending_resume.remove(&id);
         if self.running == Some(id) {
             self.running = None;
@@ -1485,6 +1510,7 @@ impl Executor {
             .sum::<usize>();
         self.threads.clear();
         self.run_queue.clear();
+        self.continuing = None;
         self.pending_resume.clear();
         self.stopped_waits.clear();
         self.orphaned_waits.clear();
@@ -1580,6 +1606,9 @@ impl Executor {
             .expect("osStopThread: target disappeared while detaching its wait")
             .set_state(ThreadState::Stopped);
         self.run_queue.retain(|t| *t != id);
+        if self.continuing == Some(id) {
+            self.continuing = None;
+        }
         // Interleaving closed here: A is woken with a queue result
         // (`Delivered`, `SendUnblocked`, or `WouldBlock`), B stops A before A
         // resumes, then B restarts A. Removing the pending resume keeps the
@@ -1674,12 +1703,52 @@ impl Executor {
 
     fn sort_run_queue(&mut self) {
         let threads = &self.threads;
-        // Descending priority; stable sort preserves FIFO order among
-        // equal priorities, matching libultra's documented "equal-priority
-        // threads run round-robin in the order they became runnable"
-        // thread-manager rule.
-        self.run_queue
-            .sort_by_key(|id| std::cmp::Reverse(threads[id].priority));
+        let continuing = self.continuing;
+        // Descending priority, the continuing thread first in its band; the
+        // stable sort keeps the rest in the order they became runnable, as
+        // libultra's `__osEnqueueThread` inserts a thread behind every
+        // thread of equal priority.
+        self.run_queue.sort_by_key(|id| {
+            (std::cmp::Reverse(threads[id].priority), Some(*id) != continuing)
+        });
+    }
+
+    /// Re-queue a thread made runnable by a yield. The running thread entered
+    /// the scheduler without giving up the CPU (a checkpoint, an accepted
+    /// interrupt, a send or receive that did not block), so it keeps it:
+    /// libultra never time-slices, and a thread runs until it blocks, yields,
+    /// or a higher priority becomes ready (Programming Manual 6.2, 7.5). If a
+    /// higher priority is dispatched first, [`Self::demote_preempted`] moves
+    /// it behind its equal-priority peers, where libultra's preemption path
+    /// enqueues it. Any other thread (a stopped waiter restarted by
+    /// `osStartThread`) joins the back of its band.
+    fn requeue_continuing(&mut self, id: ThreadId) {
+        self.run_queue.push(id);
+        if self.running == Some(id) {
+            self.continuing = Some(id);
+        }
+        self.sort_run_queue();
+    }
+
+    /// Settle [`Self::continuing`] as `next` is dispatched: a continuing
+    /// thread passed over was preempted by a higher priority, so it
+    /// re-enters its priority band at the back.
+    fn demote_preempted(&mut self, next: ThreadId) {
+        let Some(preempted) = self.continuing.take() else {
+            return;
+        };
+        if preempted == next {
+            return;
+        }
+        debug_assert!(
+            self.thread_pri(next) > self.thread_pri(preempted),
+            "only a higher priority passes over the continuing thread"
+        );
+        if let Some(index) = self.run_queue.iter().position(|id| *id == preempted) {
+            self.run_queue.remove(index);
+            self.run_queue.push(preempted);
+            self.sort_run_queue();
+        }
     }
 
     // ---- OSMesgQueue registration ---------------------------------------
@@ -1904,7 +1973,8 @@ impl Executor {
     /// executor's own state goes: no OS timer, HostKernel completion, or
     /// Compare match before it. The device fabric's deadlines are the ABI's
     /// to add. `None` when the next checkpoint could hand the CPU to another
-    /// thread (an equal-priority rotation or a higher-priority runnable), when
+    /// thread (a higher-priority runnable; a checkpoint never rotates equal
+    /// priorities, see [`Self::requeue_continuing`]), when
     /// the compatibility retrace ticker -- which has no deadline query -- is
     /// armed, or when `thread` runs at an idle-drain priority: the host drain
     /// already skips that spin straight to the next device event, and a
@@ -1920,7 +1990,7 @@ impl Executor {
         if self
             .run_queue
             .iter()
-            .any(|other| *other != thread && self.threads[other].priority >= priority)
+            .any(|other| *other != thread && self.threads[other].priority > priority)
         {
             return None;
         }
@@ -2510,6 +2580,7 @@ impl Executor {
         if let Some(yielder) = self.census_checkpoint_yielder.take() {
             self.note_checkpoint_handoff(yielder, id);
         }
+        self.demote_preempted(id);
         self.run_queue.retain(|t| *t != id);
 
         let resume_with = self.pending_resume.remove(&id).unwrap_or(Resume::Continue);
@@ -2613,6 +2684,7 @@ impl Executor {
                     thread.set_state(ThreadState::Stopped);
                 }
                 self.run_queue.clear();
+                self.continuing = None;
                 self.pending_resume.clear();
                 self.pending_time_target = None;
                 self.host_kernel_work = None;
@@ -2659,8 +2731,7 @@ impl Executor {
                 if let Some(thread) = self.threads.get_mut(&id) {
                     thread.set_state(ThreadState::Runnable);
                 }
-                self.run_queue.push(id);
-                self.sort_run_queue();
+                self.requeue_continuing(id);
                 if crate::timing_census::armed() {
                     crate::timing_census::note(now, crate::timing_census::TimingEvent::CheckpointYield);
                     self.census_checkpoint_yielder = Some(id);
@@ -2677,8 +2748,7 @@ impl Executor {
                 if let Some(thread) = self.threads.get_mut(&id) {
                     thread.set_state(ThreadState::Runnable);
                 }
-                self.run_queue.push(id);
-                self.sort_run_queue();
+                self.requeue_continuing(id);
                 if self.running == Some(id) {
                     self.running = None;
                 }
@@ -2696,8 +2766,7 @@ impl Executor {
                         if let Some(thread) = self.threads.get_mut(&id) {
                             thread.set_state(ThreadState::Runnable);
                         }
-                        self.run_queue.push(id);
-                        self.sort_run_queue();
+                        self.requeue_continuing(id);
                     }
                     RecvOutcome::Blocked if may_block => {
                         if let Some(thread) = self.threads.get_mut(&id) {
@@ -2722,8 +2791,7 @@ impl Executor {
                         if let Some(thread) = self.threads.get_mut(&id) {
                             thread.set_state(ThreadState::Runnable);
                         }
-                        self.run_queue.push(id);
-                        self.sort_run_queue();
+                        self.requeue_continuing(id);
                     }
                 }
                 if self.running == Some(id) {
@@ -2752,8 +2820,7 @@ impl Executor {
                         if let Some(thread) = self.threads.get_mut(&id) {
                             thread.set_state(ThreadState::Runnable);
                         }
-                        self.run_queue.push(id);
-                        self.sort_run_queue();
+                        self.requeue_continuing(id);
                     }
                     SendOutcome::Blocked if may_block => {
                         if let Some(thread) = self.threads.get_mut(&id) {
@@ -2773,8 +2840,7 @@ impl Executor {
                         if let Some(thread) = self.threads.get_mut(&id) {
                             thread.set_state(ThreadState::Runnable);
                         }
-                        self.run_queue.push(id);
-                        self.sort_run_queue();
+                        self.requeue_continuing(id);
                     }
                 }
                 if self.running == Some(id) {

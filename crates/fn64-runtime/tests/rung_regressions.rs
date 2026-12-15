@@ -417,16 +417,20 @@ fn ping_pong_n_coroutines_random_priorities_all_complete_exactly_once() {
 
     const PAIRS: u32 = 12;
     let completed = Rc::new(RefCell::new(0u32));
+    // Every pair shares both queues, so which pinger receives which pong
+    // is the scheduler's choice; what must hold is that each ping value
+    // comes back exactly once.
+    let echoed = Rc::new(RefCell::new(Vec::new()));
 
     for i in 0..PAIRS {
         let pri_a = (next_rand() % 10) as Priority;
         let pri_b = (next_rand() % 10) as Priority;
         let completed_a = completed.clone();
         let completed_b = completed.clone();
+        let echoed_a = echoed.clone();
 
-        // Pinger: sends a ping (tagged with its own index so the ponger
-        // can echo it back distinguishably), then blocks recv on mq_b for
-        // the reply.
+        // Pinger: sends a ping tagged with its own index, then blocks recv
+        // on mq_b for a reply.
         exec.create_thread(i * 2, pri_a, move |yielder, _first| {
             yielder.suspend(Yield::BlockOnSend {
                 mq_addr: addr(0xB000),
@@ -439,7 +443,7 @@ fn ping_pong_n_coroutines_random_priorities_all_complete_exactly_once() {
                     mq_addr: addr(0xB004),
                     may_block: true,
                 }) {
-                    assert_eq!(msg, i, "pong must echo this pinger's own ping value");
+                    echoed_a.borrow_mut().push(msg);
                     *completed_a.borrow_mut() += 1;
                     return;
                 }
@@ -482,6 +486,13 @@ fn ping_pong_n_coroutines_random_priorities_all_complete_exactly_once() {
             "thread {i} must complete its ping/pong roundtrip"
         );
     }
+    let mut echoed = echoed.borrow().clone();
+    echoed.sort_unstable();
+    assert_eq!(
+        echoed,
+        (0..PAIRS).collect::<Vec<_>>(),
+        "every ping is echoed exactly once"
+    );
 }
 
 #[test]

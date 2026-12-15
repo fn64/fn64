@@ -1543,10 +1543,16 @@ fn idle_spin_horizon_refuses_when_the_next_checkpoint_could_switch_threads() {
     );
     exec.create_thread(3, 10, |_, _| {});
     exec.start_thread(3);
+    assert!(
+        exec.idle_spin_horizon(1).is_some(),
+        "a checkpoint never hands the CPU to an equal priority"
+    );
+    exec.create_thread(4, 11, |_, _| {});
+    exec.start_thread(4);
     assert_eq!(
         exec.idle_spin_horizon(1),
         None,
-        "an equal-priority runnable takes the next round-robin turn"
+        "a higher-priority runnable takes the CPU at the next checkpoint"
     );
 }
 
@@ -1561,4 +1567,174 @@ fn idle_spin_horizon_refuses_under_the_compatibility_retrace_ticker() {
     let mut exec = spinning_executor(10);
     exec.arm_retrace(1_000);
     assert_eq!(exec.idle_spin_horizon(1), None);
+}
+
+fn checkpoint_then_stop(yielder: &corosensei::Yielder<Resume, Yield>, checkpoints: usize) {
+    for _ in 0..checkpoints {
+        let _ = yielder.suspend(Yield::InstructionCheckpoint { instructions: 3 });
+    }
+    let _ = yielder.suspend(Yield::StopSelf);
+}
+
+fn run_checkpoint(exec: &mut Executor) {
+    assert!(exec.run_one_step());
+    let target = exec
+        .take_pending_time_target()
+        .expect("checkpoint did not publish its time target");
+    exec.advance_clock_to(target.get());
+}
+
+#[test]
+fn checkpoint_keeps_the_cpu_over_an_equal_priority_peer() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| checkpoint_then_stop(yielder, 2));
+    exec.create_thread(2, 10, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    run_checkpoint(&mut exec);
+    assert_eq!(exec.peek_next_thread(), Some(1), "libultra does not time-slice");
+    run_checkpoint(&mut exec);
+    assert_eq!(exec.peek_next_thread(), Some(1));
+    assert!(exec.run_one_step());
+    assert_eq!(exec.peek_next_thread(), Some(2), "the peer runs once the owner stops");
+}
+
+#[test]
+fn a_thread_preempted_at_a_checkpoint_waits_behind_its_equal_priority_peers() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| checkpoint_then_stop(yielder, 1));
+    exec.create_thread(2, 10, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.create_thread(3, 20, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    run_checkpoint(&mut exec);
+    assert_eq!(exec.peek_next_thread(), Some(1));
+    exec.start_thread(3);
+    assert_eq!(exec.peek_next_thread(), Some(3), "a higher priority preempts");
+    assert!(exec.run_one_step());
+    assert_eq!(
+        exec.peek_next_thread(),
+        Some(2),
+        "libultra re-enqueues the preempted thread behind equal priorities"
+    );
+}
+
+#[test]
+fn a_nonblocking_receive_keeps_the_cpu_over_an_equal_priority_peer() {
+    let mut exec = Executor::new();
+    let queue = RdramAddr::from_offset(0x3000);
+    exec.create_mesg_queue(queue, 1);
+    exec.create_thread(1, 10, move |yielder, _| {
+        let _ = yielder.suspend(Yield::BlockOnRecv {
+            mq_addr: queue,
+            may_block: false,
+        });
+        let _ = yielder.suspend(Yield::StopSelf);
+    });
+    exec.create_thread(2, 10, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    assert!(exec.run_one_step());
+    assert_eq!(exec.peek_next_thread(), Some(1));
+}
+
+#[test]
+fn a_nonblocking_send_keeps_the_cpu_over_an_equal_priority_peer() {
+    let mut exec = Executor::new();
+    let queue = RdramAddr::from_offset(0x3000);
+    exec.create_mesg_queue(queue, 1);
+    exec.create_thread(1, 10, move |yielder, _| {
+        let _ = yielder.suspend(Yield::BlockOnSend {
+            mq_addr: queue,
+            msg: 7,
+            may_block: false,
+            jam: false,
+        });
+        let _ = yielder.suspend(Yield::StopSelf);
+    });
+    exec.create_thread(2, 10, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    assert!(exec.run_one_step());
+    assert_eq!(exec.peek_next_thread(), Some(1));
+}
+
+#[test]
+fn a_restarted_waiter_joins_the_back_of_its_band() {
+    let mut exec = Executor::new();
+    let queue = RdramAddr::from_offset(0x3000);
+    exec.create_mesg_queue(queue, 1);
+    exec.create_thread(1, 10, |yielder, _| checkpoint_then_stop(yielder, 1));
+    exec.create_thread(2, 10, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.create_thread(3, 10, move |yielder, _| {
+        let _ = yielder.suspend(Yield::BlockOnRecv {
+            mq_addr: queue,
+            may_block: true,
+        });
+        let _ = yielder.suspend(Yield::StopSelf);
+    });
+    exec.start_thread(3);
+    assert!(exec.run_one_step(), "3 blocks receiving");
+    exec.stop_thread(3);
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    run_checkpoint(&mut exec);
+    exec.inject_event(ExternalEvent::DirectPost {
+        queue_addr: queue,
+        msg: 0xABCD,
+    });
+    exec.start_thread(3);
+    assert_eq!(exec.peek_next_thread(), Some(1), "the checkpointed thread keeps the CPU");
+    assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+    assert!(exec.run_one_step());
+    assert_eq!(exec.peek_next_thread(), Some(2), "the restarted waiter queues behind 2");
+}
+
+#[test]
+fn reprioritizing_a_peer_keeps_the_continuing_thread_first_in_its_band() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| checkpoint_then_stop(yielder, 1));
+    exec.create_thread(2, 20, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.start_thread(1);
+
+    run_checkpoint(&mut exec);
+    exec.start_thread(2);
+    exec.set_thread_pri(2, 10);
+    assert_eq!(exec.peek_next_thread(), Some(1));
+    assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+}
+
+#[test]
+fn destroying_the_continuing_thread_clears_its_claim() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| checkpoint_then_stop(yielder, 1));
+    exec.create_thread(2, 10, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    run_checkpoint(&mut exec);
+    exec.destroy_thread(1);
+    assert_eq!(exec.control_evidence_snapshot().continuing, None);
+    assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+    assert_eq!(exec.peek_next_thread(), Some(2));
+}
+
+#[test]
+fn control_evidence_rejects_a_continuing_thread_behind_an_equal_peer() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| checkpoint_then_stop(yielder, 1));
+    exec.create_thread(2, 10, |yielder, _| checkpoint_then_stop(yielder, 0));
+    exec.start_thread(1);
+    exec.start_thread(2);
+    run_checkpoint(&mut exec);
+    exec.run_queue.swap(0, 1);
+    assert_eq!(
+        exec.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::ContinuingThreadNotFirstInBand(1))
+    );
 }

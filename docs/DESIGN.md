@@ -2899,7 +2899,11 @@ delivers equal-cycle OS timers. Only after the requested target and all of its
 same-cycle work are committed may the single executor choose the next guest
 coroutine. A translated checkpoint is still the minimum interruptible codegen
 unit: the scheduler preserves exact intermediate event times inside that unit
-but cannot resume another coroutine before the checkpoint. Repeating timers
+but cannot resume another coroutine before the checkpoint. At a checkpoint the
+running thread keeps the CPU unless a higher priority became ready; equal
+priorities never alternate, since libultra has no time slicing (Programming
+Manual 6.2), and a preempted thread rejoins its band behind its peers
+(`Executor::requeue_continuing`). Only an explicit `PauseSelf` yield rotates. Repeating timers
 re-arm from their prior deadline and therefore retain phase and every elapsed
 expiration rather than shifting to `now + interval`. Rendering may execute on
 an owned worker, but VI
@@ -2908,9 +2912,10 @@ authority remain on the emulation thread. This preserves hardware ordering
 without making a renderer or audio callback another source of emulated time.
 
 An inert idle spin -- `j self` or `b self` with a `nop` delay slot -- leaves
-every lane with `BlockExit::Yield` after one iteration. The runner charges
+every block-runner lane with `BlockExit::Yield` after one iteration (the
+whole-function emitter calls `pause_self()` instead, an explicit `PauseSelf`). The runner charges
 further iterations to that same checkpoint when the next checkpoint could not
-change threads: nothing at the spinner's priority or above is runnable, the
+change threads: nothing above the spinner's priority is runnable, the
 spinner is not at an idle-drain priority, and the compatibility retrace ticker
 is off, and no unmasked interrupt is already latched. Both spin words are
 re-read through the current TLB with the side-effect-free diagnostic lookup and
@@ -3974,11 +3979,13 @@ out, recorded here honestly per `AGENTS.md`'s "mark revisions honestly":
   queue-owned waiter removal clears both sender and receiver roles for thread
   stop/destruction. These types preserve the operation across every scheduler
   interleaving rather than asking the eventual wake site to reconstruct it.
-  The host shim also yields after making the target runnable. This closes the
-  caller-starts-higher-priority-target interleaving: the executor's ordered run
-  queue chooses the target before the caller can retire its next guest
-  instruction; a non-outranking target simply causes the caller to be chosen
-  again.
+  The host shim yields after the start when a runnable thread then outranks
+  the caller. This closes the caller-starts-higher-priority-target
+  interleaving: the executor's ordered run queue chooses the target before the
+  caller can retire its next guest instruction. When nothing outranks the
+  caller (an equal or lower target, or a restarted waiter that re-blocks), the
+  shim returns without a scheduling boundary, as libultra's `osStartThread`
+  yields only to a higher priority.
 - **A real reentrancy bug, caught by this crate's own tests, in exactly the
   shape the pre-check above created.** `fn64-abi`'s coroutine bodies run
   physically nested inside `Executor::run_one_step`'s call to
