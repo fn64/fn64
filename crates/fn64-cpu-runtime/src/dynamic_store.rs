@@ -190,6 +190,8 @@ pub struct DynamicBasicBlockRef<'a> {
     pub static_stalls: &'a [u32],
     /// The I-cache lines the block fetches, in order.
     pub icache_lines: &'a [crate::cpi::ICacheLine],
+    /// `lines_spanned[k]`: how many of `icache_lines` `instrs[..=k]` fetch.
+    pub lines_spanned: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -245,6 +247,7 @@ pub trait DynamicUnitStore {
 pub struct SlabDynamicUnitStore {
     instr_slab: Vec<DecodedDynamicInstr>,
     stall_slab: Vec<u32>,
+    span_slab: Vec<u8>,
     line_slab: Vec<crate::cpi::ICacheLine>,
     headers: Vec<SlabBlockHeader>,
     l1_by_pa0: Box<[Option<UnitIndex>; DYNAMIC_BLOCK_L1_SLOTS]>,
@@ -257,6 +260,7 @@ impl SlabDynamicUnitStore {
         Self {
             instr_slab: Vec::new(),
             stall_slab: Vec::new(),
+            span_slab: Vec::new(),
             line_slab: Vec::new(),
             headers: Vec::new(),
             l1_by_pa0: vec![None; DYNAMIC_BLOCK_L1_SLOTS]
@@ -304,6 +308,7 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
             instrs: &self.instr_slab[start..end],
             terminator: header.terminator,
             static_stalls: &self.stall_slab[start..end],
+            lines_spanned: &self.span_slab[start..end],
             icache_lines: &self.line_slab[lines..lines + header.line_len as usize],
         })
     }
@@ -324,7 +329,7 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
         }
         let slab_offset = u32::try_from(self.instr_slab.len()).ok()?;
         let index = UnitIndex::new(u32::try_from(self.headers.len()).ok()?);
-        let lines = crate::cpi::block_lines(instrs.iter().map(|item| item.pa.get()));
+        let (lines, spanned) = crate::cpi::block_lines(instrs.iter().map(|item| item.pa.get()));
         let line_offset = u32::try_from(self.line_slab.len()).ok()?;
         let line_len = u8::try_from(lines.len()).ok()?;
         self.instr_slab.extend_from_slice(instrs);
@@ -341,6 +346,7 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
             line_len,
         });
         self.line_slab.extend(lines);
+        self.span_slab.extend(spanned);
         self.l2_by_key.insert(key, index);
         self.l1_by_pa0[instrs[0].pa.l1_slot()] = Some(index);
         Some(index)

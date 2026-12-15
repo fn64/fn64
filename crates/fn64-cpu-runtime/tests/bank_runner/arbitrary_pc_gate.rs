@@ -263,6 +263,14 @@ use fn64_cpu_runtime::{{
 {emitted_eret_bank}
 {emitted_eret_return}
 
+/// These dispatches check exception and control-flow delivery under
+/// 3-5 instruction budgets, which a cold I-cache refill would spend first.
+fn warm_icache(entry: u32) {{
+    for va in [entry, 0x8000_0180, 0x8000_8000] {{
+        fn64_cpu_runtime::cpi::block_fetch_cost(va, va & 0x1FFF_FFFF, 16);
+    }}
+}}
+
 fn main() {{
     let mut storage = vec![0u8; 64];
     let mut mem = Rdram::new(&mut storage);
@@ -701,6 +709,7 @@ fn main() {{
             _ => panic!("unexpected exception transfer from {{source:?}} to {{target:?}}"),
         }}
     }};
+    warm_icache(0x8000_6000);
     let dispatched = exception_program.dispatch(
         ExecutionKey::new(exception_id, GuestPc::new(0x8000_6000)),
         InstructionBudget::new(5).unwrap(),
@@ -753,6 +762,7 @@ fn main() {{
             _ => panic!("unexpected address-exception transfer from {{source:?}} to {{target:?}}"),
         }}
     }};
+    warm_icache(0x8000_B000);
     let address_dispatched = address_program.dispatch(
         ExecutionKey::new(address_id, GuestPc::new(0x8000_B000)),
         InstructionBudget::new(5).unwrap(),
@@ -803,6 +813,7 @@ fn main() {{
             _ => panic!("unexpected COP1-exception transfer from {{source:?}} to {{target:?}}"),
         }}
     }};
+    warm_icache(0x8000_D000);
     let cop1_dispatched = cop1_program.dispatch(
         ExecutionKey::new(cop1_id, GuestPc::new(0x8000_D000)),
         InstructionBudget::new(5).unwrap(),
@@ -860,6 +871,7 @@ fn main() {{
             _ => panic!("unexpected FP-exception transfer from {{source:?}} to {{target:?}}"),
         }}
     }};
+    warm_icache(0x8000_E000);
     let fp_dispatched = fp_program.dispatch(
         ExecutionKey::new(fp_id, GuestPc::new(0x8000_E000)),
         InstructionBudget::new(5).unwrap(),
@@ -915,6 +927,7 @@ fn main() {{
         assert_eq!(target, GuestPc::new(0x8000_8000));
         Ok(ExecutionKey::new(eret_return_id, target))
     }};
+    warm_icache(0x8000_0200);
     let eret_run = eret_program.dispatch(
         ExecutionKey::new(eret_id, GuestPc::new(0x8000_0200)),
         InstructionBudget::new(3).unwrap(),
@@ -1096,6 +1109,7 @@ fn main() {{
             _ => panic!("unexpected fetch-exception transfer from {{source:?}} to {{target:?}}"),
         }}
     }};
+    warm_icache(0x8000_1002);
     let fetch_dispatched = fetch_program.dispatch(
         ExecutionKey::new(fetch_code_id, GuestPc::new(0x8000_1002)),
         InstructionBudget::new(5).unwrap(),

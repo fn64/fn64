@@ -1,20 +1,25 @@
 //! Guest CPU cycle model (#357): documented VR4300 stalls beyond one PCycle
 //! per instruction.
 //!
-//! The model has two parts, both charged into the same per-thread stall
-//! account as device accesses (`charge_mmio_stall_cycles`), so the slice
-//! budget, interior CP0 Count reads and the executor checkpoint see them:
+//! The model has two parts. Each lane charges both when a block exits, into
+//! the same per-thread stall account as device accesses
+//! (`charge_mmio_stall_cycles`), so the slice budget and the executor
+//! checkpoint see them. An interior CP0 Count read sees only what earlier
+//! blocks charged, in every lane.
 //!
-//! - **Static stalls**, a pure function of the instruction words, computed
-//!   once per admitted block ([`cumulative_static_stalls`]).
+//! - **Static stalls**, a pure function of the instruction words: the
+//!   dynamic lane precomputes them per admitted block
+//!   ([`cumulative_static_stalls`]), and the AOT runners add the same
+//!   per-instruction constants ([`own_stall`], [`interlock_stall`]).
 //! - **Instruction-cache misses**, from a 16 KiB direct-mapped tag model
-//!   checked once per cache line a block spans ([`fetch_lines`]).
+//!   checked once per cache line the retired instructions span
+//!   ([`fetch_lines`], [`block_fetch_cost`]).
 //!
 //! Sources: NEC VR4300 User's Manual U10504EJ7V0UM00 ("UM") and the n64brew
 //! VR4300 page. Data-cache misses, uncached data accesses and FPU early-out
 //! are data-dependent and not modeled here.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 
 /// UM Table 11-2: an I-cache refill stalls 14-15 PClocks plus the memory
 /// access time M, counting one cycle per word of the 8-word line. The N64
@@ -59,16 +64,19 @@ impl ICacheLine {
 }
 
 /// The lines fetched by a block's instructions, given their physical
-/// addresses in fetch order.
-pub fn block_lines(physical: impl IntoIterator<Item = u32>) -> Vec<ICacheLine> {
+/// addresses in fetch order, and for each instruction `k` how many of those
+/// lines the first `k + 1` instructions span.
+pub fn block_lines(physical: impl IntoIterator<Item = u32>) -> (Vec<ICacheLine>, Vec<u8>) {
     let mut lines: Vec<ICacheLine> = Vec::new();
+    let mut spanned = Vec::new();
     for pa in physical {
         let line = ICacheLine::new(pa);
         if lines.last() != Some(&line) {
             lines.push(line);
         }
+        spanned.push(u8::try_from(lines.len()).expect("a block spans at most 255 lines"));
     }
-    lines
+    (lines, spanned)
 }
 
 /// Whether instruction fetches at `va` bypass the cache (KSEG1).
@@ -76,27 +84,42 @@ pub fn fetch_is_uncached(va: u32) -> bool {
     (0xA000_0000..0xC000_0000).contains(&va)
 }
 
-struct ICache {
-    tags: [u32; ICACHE_LINES],
+thread_local! {
+    static ICACHE: [Cell<u32>; ICACHE_LINES] = const { [const { Cell::new(0) }; ICACHE_LINES] };
 }
 
-thread_local! {
-    static ICACHE: RefCell<ICache> = const { RefCell::new(ICache { tags: [0; ICACHE_LINES] }) };
+fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {
+    let slot = &tags[usize::from(line.index)];
+    if slot.get() == line.tag {
+        0
+    } else {
+        slot.set(line.tag);
+        ICACHE_MISS_CYCLES
+    }
 }
 
 /// Fetch `lines`, record each miss's refill and return the stall cycles.
 pub fn fetch_lines(lines: &[ICacheLine]) -> u32 {
-    ICACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let mut stall = 0;
-        for line in lines {
-            let slot = &mut cache.tags[usize::from(line.index)];
-            if *slot != line.tag {
-                *slot = line.tag;
-                stall += ICACHE_MISS_CYCLES;
-            }
-        }
-        stall
+    ICACHE.with(|tags| lines.iter().map(|&line| fetch_line(tags, line)).sum())
+}
+
+/// Fetch cost of `retired` instructions run in order from `va`, whose
+/// physical address is `pa`: one uncached word read each in KSEG1, otherwise
+/// the I-cache lines they span. The AOT runners pass `va & 0x1FFF_FFFF` as
+/// `pa`, which is exact for KSEG0 code.
+pub fn block_fetch_cost(va: u32, pa: u32, retired: u32) -> u32 {
+    if retired == 0 {
+        return 0;
+    }
+    if fetch_is_uncached(va) {
+        return retired * UNCACHED_FETCH_EXTRA_CYCLES;
+    }
+    let first = pa >> ICACHE_LINE_SHIFT;
+    let last = pa.wrapping_add(4 * (retired - 1)) >> ICACHE_LINE_SHIFT;
+    ICACHE.with(|tags| {
+        (first..=last)
+            .map(|line| fetch_line(tags, ICacheLine::new(line << ICACHE_LINE_SHIFT)))
+            .sum()
     })
 }
 
@@ -112,12 +135,11 @@ pub fn icache_op(op: u8, va: u32, pa: Option<u32>) {
         return;
     }
     let index = (pa.unwrap_or(va) >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES;
-    ICACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let slot = &mut cache.tags[index];
+    ICACHE.with(|tags| {
+        let slot = &tags[index];
         match op >> 2 {
-            0 | 2 => *slot = 0,
-            4 if pa.is_some_and(|pa| *slot == ((pa >> 12) | ICACHE_TAG_VALID)) => *slot = 0,
+            0 | 2 => slot.set(0),
+            4 if pa.is_some_and(|pa| slot.get() == ((pa >> 12) | ICACHE_TAG_VALID)) => slot.set(0),
             _ => {}
         }
     });
@@ -125,7 +147,7 @@ pub fn icache_op(op: u8, va: u32, pa: Option<u32>) {
 
 /// Start a new run with a cold instruction cache.
 pub fn reset_icache() {
-    ICACHE.with(|cache| cache.borrow_mut().tags = [0; ICACHE_LINES]);
+    ICACHE.with(|tags| tags.iter().for_each(|slot| slot.set(0)));
 }
 
 fn opcode(word: u32) -> u32 {
@@ -251,9 +273,19 @@ fn interlock(prev: u32, next: u32) -> u32 {
     0
 }
 
+/// Extra PCycles `word` costs on its own: multiply/divide and FPU latency.
+pub fn own_stall(word: u32) -> u32 {
+    multiply_divide_extra(word) + fpu_extra(word)
+}
+
+/// Extra PCycles `next` waits for `prev`, the instruction before it.
+pub fn interlock_stall(prev: u32, next: u32) -> u32 {
+    interlock(prev, next)
+}
+
 /// Extra PCycles of `word`, including its interlock with `prev`.
 pub fn instruction_stall(prev: Option<u32>, word: u32) -> u32 {
-    multiply_divide_extra(word) + fpu_extra(word) + prev.map_or(0, |prev| interlock(prev, word))
+    own_stall(word) + prev.map_or(0, |prev| interlock(prev, word))
 }
 
 /// `stalls[k]` is the static stall of the first `k + 1` instructions of a
@@ -324,12 +356,13 @@ mod tests {
     #[test]
     fn the_icache_misses_once_per_cold_line_and_after_invalidation() {
         reset_icache();
-        let lines = block_lines([0x0FF8, 0x0FFC, 0x1000]);
+        let (lines, spanned) = block_lines([0x0FF8, 0x0FFC, 0x1000]);
         assert_eq!(lines.len(), 2);
+        assert_eq!(spanned, [1, 1, 2]);
         assert_eq!(fetch_lines(&lines), 2 * ICACHE_MISS_CYCLES);
         assert_eq!(fetch_lines(&lines), 0);
         // Same index, different physical page: a conflict miss.
-        assert_eq!(fetch_lines(&block_lines([0x4FF8])), ICACHE_MISS_CYCLES);
+        assert_eq!(fetch_lines(&block_lines([0x4FF8]).0), ICACHE_MISS_CYCLES);
         icache_op(0x10, 0x8000_1000, Some(0x1000));
         assert_eq!(fetch_lines(&lines[1..]), ICACHE_MISS_CYCLES);
         icache_op(0x00, 0x8000_1000, None);
@@ -341,5 +374,17 @@ mod tests {
         // physical tag, so it leaves the line resident.
         icache_op(0x10, 0x0040_1000, None);
         assert_eq!(fetch_lines(&lines[1..]), 0);
+    }
+
+    #[test]
+    fn a_sequential_run_pays_for_the_lines_its_retired_instructions_span() {
+        reset_icache();
+        assert_eq!(block_fetch_cost(0x8000_0FF8, 0x0FF8, 0), 0);
+        // 0x0FF8..0x1004: two lines, both cold.
+        assert_eq!(block_fetch_cost(0x8000_0FF8, 0x0FF8, 4), 2 * ICACHE_MISS_CYCLES);
+        // The same lines through the per-instruction slab path now hit.
+        let (lines, _) = block_lines([0x0FF8, 0x0FFC, 0x1000, 0x1004]);
+        assert_eq!(fetch_lines(&lines), 0);
+        assert_eq!(block_fetch_cost(0xA000_0FF8, 0x0FF8, 3), 3 * UNCACHED_FETCH_EXTRA_CYCLES);
     }
 }
