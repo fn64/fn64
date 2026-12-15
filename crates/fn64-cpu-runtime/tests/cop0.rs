@@ -39,7 +39,7 @@ use fn64_cpu_runtime::{
 };
 use fn64_cpu_runtime_codegen::{
     emit_bank_runner, emit_function, emit_sparse_bank_runner, BankBlockInput, BankInput, FuncInput,
-    SparseBankInput,
+    LinkCallLowering, SparseBankInput,
 };
 
 /// Real ROM bytes of `osGetCount` (big-endian words).
@@ -162,16 +162,19 @@ fn os_get_count_matches_oracle() {
 
 #[test]
 fn arbitrary_pc_count_read_includes_interior_retired_delta() {
-    let emitted = emit_bank_runner(&BankInput {
-        name: "count_after_work",
-        bank: BankId::new(1),
-        vram: 0x8000_1000,
-        words: &[
-            0x2442_0001, // addiu $v0,$v0,1
-            0x2442_0001, // addiu $v0,$v0,1
-            0x4003_4800, // mfc0 $v1,Count
-        ],
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "count_after_work",
+            bank: BankId::new(1),
+            vram: 0x8000_1000,
+            words: &[
+                0x2442_0001, // addiu $v0,$v0,1
+                0x2442_0001, // addiu $v0,$v0,1
+                0x4003_4800, // mfc0 $v1,Count
+            ],
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     assert!(
         emitted.contains("ctx.set_r32(3, ctx.read_cop0_count_interior(executed) as i32);"),
         "arbitrary-PC Count read must include instructions retired since entry:\n{emitted}"
@@ -287,21 +290,27 @@ fn every_decoded_cop0_shape_requires_kernel_or_cu0() {
             vec![word]
         };
         let name = format!("cop0_guard_{word:08x}");
-        let emitted = emit_bank_runner(&BankInput {
-            name: &name,
-            bank: BankId::new(u64::from(word)),
-            vram: 0x8000_0000,
-            words: &words,
-        });
-        let sparse_name = format!("sparse_{name}");
-        let sparse = emit_sparse_bank_runner(&SparseBankInput {
-            name: &sparse_name,
-            bank: BankId::new(u64::from(word)),
-            blocks: &[BankBlockInput {
+        let emitted = emit_bank_runner(
+            &BankInput {
+                name: &name,
+                bank: BankId::new(u64::from(word)),
                 vram: 0x8000_0000,
                 words: &words,
-            }],
-        });
+            },
+            LinkCallLowering::Pinned(&[]),
+        );
+        let sparse_name = format!("sparse_{name}");
+        let sparse = emit_sparse_bank_runner(
+            &SparseBankInput {
+                name: &sparse_name,
+                bank: BankId::new(u64::from(word)),
+                blocks: &[BankBlockInput {
+                    vram: 0x8000_0000,
+                    words: &words,
+                }],
+            },
+            LinkCallLowering::Pinned(&[]),
+        );
         for (lane, source) in [("contiguous", emitted), ("sparse", sparse)] {
             assert!(
                 source.contains("if !ctx.cop0_usable()"),
@@ -343,20 +352,26 @@ fn cop0_branch_authority_follows_indivisible_pair_budget_admission() {
         0x2404_0007, // addiu $a0,$zero,7 (delay)
         0,
     ];
-    let contiguous = emit_bank_runner(&BankInput {
-        name: "cop0_budget_contiguous",
-        bank: BankId::new(0xC0),
-        vram: 0x8000_1000,
-        words: &words,
-    });
-    let sparse = emit_sparse_bank_runner(&SparseBankInput {
-        name: "cop0_budget_sparse",
-        bank: BankId::new(0xC1),
-        blocks: &[BankBlockInput {
+    let contiguous = emit_bank_runner(
+        &BankInput {
+            name: "cop0_budget_contiguous",
+            bank: BankId::new(0xC0),
             vram: 0x8000_1000,
             words: &words,
-        }],
-    });
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
+    let sparse = emit_sparse_bank_runner(
+        &SparseBankInput {
+            name: "cop0_budget_sparse",
+            bank: BankId::new(0xC1),
+            blocks: &[BankBlockInput {
+                vram: 0x8000_1000,
+                words: &words,
+            }],
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
 
     for (lane, emitted) in [("contiguous", contiguous), ("sparse", sparse)] {
         let checkpoint = emitted
@@ -655,12 +670,15 @@ fn tlbr_and_tlbp_emit_typed_management_operations() {
 
 #[test]
 fn arbitrary_pc_emission_models_random_and_tlbwr_but_legacy_functions_stay_loud() {
-    let emitted = emit_bank_runner(&BankInput {
-        name: "tlb_random_bank",
-        bank: BankId::new(0x77),
-        vram: 0x8000_1000,
-        words: &[0x4002_0800, 0x4200_0006], // mfc0 $v0,Random; tlbwr
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "tlb_random_bank",
+            bank: BankId::new(0x77),
+            vram: 0x8000_1000,
+            words: &[0x4002_0800, 0x4200_0006], // mfc0 $v0,Random; tlbwr
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     assert!(emitted.contains("ctx.set_r32(2, ctx.read_cop0(1) as i32);"));
     assert!(emitted.contains("ctx.tlbwr_record();"));
 
@@ -822,12 +840,15 @@ const ERET_VRAM: u32 = 0x8000_1000;
 fn bank_lane_emits_eret_as_exception_return_pc_and_resolve_transfer() {
     // Confirms the AOT bank lane's textual contract this test's interpreter
     // assertions below are proven equivalent to.
-    let emitted = emit_bank_runner(&BankInput {
-        name: "eret_bank",
-        bank: ERET_BANK,
-        vram: ERET_VRAM,
-        words: &[ERET_WORD],
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "eret_bank",
+            bank: ERET_BANK,
+            vram: ERET_VRAM,
+            words: &[ERET_WORD],
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     assert!(emitted.contains("let target = ctx.exception_return_pc();"));
     assert!(emitted.contains("ctx.advance_cop0_random(1);"));
     assert!(emitted.contains("BlockExit::ResolveTransfer {"));

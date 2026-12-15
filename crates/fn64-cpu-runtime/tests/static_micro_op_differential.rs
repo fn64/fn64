@@ -10,7 +10,7 @@ use fn64_cpu_runtime::{
 };
 use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function, pack_static_micro_ops_v1, pack_static_micro_ops_v2,
-    DenseBankShardInput, StaticMicroOpSpanInput, StaticMicroOpSpanInputV2,
+    DenseBankShardInput, LinkCallLowering, StaticMicroOpSpanInput, StaticMicroOpSpanInputV2,
 };
 
 mod support;
@@ -238,18 +238,21 @@ fn experimental_predecoded_slice_matches_dense_verified_shards() {
         let end = BASE + case.words.len() as u32 * 4;
         let runner_name = format!("run_static_micro_op_dense_{index}");
         emitted.push_str(
-            &emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-                name: &runner_name,
-                bank,
-                image_vram_start: BASE,
-                image_vram_end: end,
-                artifact_vram_start: BASE,
-                artifact_vram_end: end,
-                shard_vram_start: BASE,
-                words: case.words,
-                delay_lookahead: None,
-                verify_live_words: true,
-            })
+            &emit_dense_bank_shard_runner_function(
+                &DenseBankShardInput {
+                    name: &runner_name,
+                    bank,
+                    image_vram_start: BASE,
+                    image_vram_end: end,
+                    artifact_vram_start: BASE,
+                    artifact_vram_end: end,
+                    shard_vram_start: BASE,
+                    words: case.words,
+                    delay_lookahead: None,
+                    verify_live_words: true,
+                },
+                LinkCallLowering::Pinned(&[]),
+            )
             .expect("emit dense differential shard"),
         );
         let packed = pack_static_micro_ops_v1(&[StaticMicroOpSpanInput {
@@ -289,18 +292,21 @@ fn experimental_predecoded_slice_matches_dense_verified_shards() {
     let v2_bank = BankId::new(0x5afe);
     let v2_runner = "run_static_micro_op_v2_lookahead";
     emitted.push_str(
-        &emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-            name: v2_runner,
-            bank: v2_bank,
-            image_vram_start: BASE,
-            image_vram_end: BASE + 8,
-            artifact_vram_start: BASE,
-            artifact_vram_end: BASE + 4,
-            shard_vram_start: BASE,
-            words: &[0x1000_0000],
-            delay_lookahead: Some(0),
-            verify_live_words: true,
-        })
+        &emit_dense_bank_shard_runner_function(
+            &DenseBankShardInput {
+                name: v2_runner,
+                bank: v2_bank,
+                image_vram_start: BASE,
+                image_vram_end: BASE + 8,
+                artifact_vram_start: BASE,
+                artifact_vram_end: BASE + 4,
+                shard_vram_start: BASE,
+                words: &[0x1000_0000],
+                delay_lookahead: Some(0),
+                verify_live_words: true,
+            },
+            LinkCallLowering::Pinned(&[]),
+        )
         .unwrap(),
     );
     let v2_pack = pack_static_micro_ops_v2(&[StaticMicroOpSpanInputV2 {

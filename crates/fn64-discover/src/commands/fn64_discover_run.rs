@@ -1555,6 +1555,7 @@ fn emit_block_program_command(mut args: impl Iterator<Item = OsString>) -> Resul
                 fn64_cpu_runtime::GuestPc::new(entry_pc),
             ),
             instruction_budget,
+            link_calls: fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
         },
     )
     .map_err(|error| format!("emitting block program: {error}"))?;

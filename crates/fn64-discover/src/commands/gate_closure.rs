@@ -315,6 +315,7 @@ fn emit_block_program(
             ),
             instruction_budget: fn64_cpu_runtime::InstructionBudget::new(1024)
                 .ok_or_else(|| "invalid instruction budget".to_string())?,
+            link_calls: fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
         },
     )
     .map_err(|error| format!("emitting block program source: {error:?}"))?;

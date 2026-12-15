@@ -27,7 +27,7 @@ mod support;
 use support::current_dev_interpreter_link_spec;
 
 use fn64_cpu_runtime::BankId;
-use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput};
+use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
 
 const A_VA: u32 = 0x8000_1000;
 const B_VA: u32 = 0x8000_2000;
@@ -114,18 +114,24 @@ fn main() {{
 /// for bank B (used to prove that an interpreted B leaves the SAME state an AOT
 /// B would). The dispatch differential registers B as `dynamic_mips`.
 fn emitted_runners() -> String {
-    let a = emit_bank_runner(&BankInput {
-        name: "aot_bank_a",
-        bank: BankId::new(0xAA),
-        vram: A_VA,
-        words: &A_WORDS,
-    });
-    let b = emit_bank_runner(&BankInput {
-        name: "aot_bank_b",
-        bank: BankId::new(0xBB),
-        vram: B_VA,
-        words: &B_WORDS,
-    });
+    let a = emit_bank_runner(
+        &BankInput {
+            name: "aot_bank_a",
+            bank: BankId::new(0xAA),
+            vram: A_VA,
+            words: &A_WORDS,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
+    let b = emit_bank_runner(
+        &BankInput {
+            name: "aot_bank_b",
+            bank: BankId::new(0xBB),
+            vram: B_VA,
+            words: &B_WORDS,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     format!("{a}\n{b}\n")
 }
 
@@ -296,18 +302,24 @@ fn budget_checkpoint_and_memory_fault_are_identical_across_lanes() {
         0x0000_0000,    // nop
     ];
     let emitted = {
-        let cp = emit_bank_runner(&BankInput {
-            name: "aot_checkpoint",
-            bank: BankId::new(0xC0),
-            vram: A_VA,
-            words: &checkpoint_words,
-        });
-        let ft = emit_bank_runner(&BankInput {
-            name: "aot_fault",
-            bank: BankId::new(0xF0),
-            vram: A_VA,
-            words: &fault_words,
-        });
+        let cp = emit_bank_runner(
+            &BankInput {
+                name: "aot_checkpoint",
+                bank: BankId::new(0xC0),
+                vram: A_VA,
+                words: &checkpoint_words,
+            },
+            LinkCallLowering::Pinned(&[]),
+        );
+        let ft = emit_bank_runner(
+            &BankInput {
+                name: "aot_fault",
+                bank: BankId::new(0xF0),
+                vram: A_VA,
+                words: &fault_words,
+            },
+            LinkCallLowering::Pinned(&[]),
+        );
         format!("{cp}\n{ft}\n")
     };
     let body = format!(

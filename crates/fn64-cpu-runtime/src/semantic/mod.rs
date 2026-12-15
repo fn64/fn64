@@ -1284,14 +1284,18 @@ impl Interp<'_> {
                     // Branch-likely: the delay slot runs ONLY when taken.
                     if take {
                         run_delay(ctx, mem, port)?;
-                        self.proven_or_resolved(target)
+                        self.resolved_call(target, fallthrough)
                     } else {
                         ctx.advance_cop0_random(1);
                         self.proven_or_resolved(fallthrough)
                     }
                 } else {
                     run_delay(ctx, mem, port)?;
-                    self.proven_or_resolved(if take { target } else { fallthrough })
+                    if take {
+                        self.resolved_call(target, fallthrough)
+                    } else {
+                        self.proven_or_resolved(fallthrough)
+                    }
                 }
             }
             _ if instr.is_branch_likely() => {

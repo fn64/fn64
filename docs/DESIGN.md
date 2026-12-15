@@ -1575,8 +1575,15 @@ hash-bind and preflight its entry/runner identities, and install it without a
 whole-function guest fallback. Missing pack input fails the build. The current
 OoT `recompile_rom` generator still emits only the whole-function crate, so no
 real OoT pack artifact exists to exercise that host path yet. Arbitrary-PC
-codegen emits direct boundaries for a supplied static host-JAL inventory and a
-distinct `ResolveCall` for dynamic JAL/JALR targets. The live resolver types
+codegen takes an explicit `LinkCallLowering` per image. `RuntimeResolved`,
+for images run beside the runtime host catalog, makes every link call exit
+`ResolveCall` (an in-bank one included), because the runtime, not the emitter,
+owns host bindings. The block program's inner dispatch resolves that call
+against the host functions installed with the program; only the
+dynamic-mapped unified lane refreshes dynamic host bindings first, so a binding
+recognized late is not yet seen by inner-dispatch calls. `Pinned` emits direct `HostCall` boundaries for a fixed host-JAL
+set and direct transfers for other in-image calls. JALR always exits
+`ResolveCall`. The live resolver types
 those as either an installed host function or a bank-qualified guest target;
 ordinary dense and sparse arms share one typed post-step boundary decision.
 The emitted arm still owns the architectural operation, CP0 Random advance,

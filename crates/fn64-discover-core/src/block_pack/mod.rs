@@ -251,6 +251,7 @@ pub enum BlockPackError {
 pub struct BlockProgramSourceConfig {
     pub entry: fn64_cpu_runtime::ExecutionKey,
     pub instruction_budget: fn64_cpu_runtime::InstructionBudget,
+    pub link_calls: fn64_cpu_runtime_codegen::LinkCallLowering<'static>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -866,6 +867,7 @@ pub fn emit_block_program_source_with_facts(
                 bank: fn64_cpu_runtime::BankId::new(bank.bank_id),
                 blocks: &blocks,
             },
+            config.link_calls,
         ));
         source.push('\n');
     }
@@ -880,19 +882,14 @@ pub fn emit_block_program_source_with_facts(
 /// The adapter deliberately preserves the pack's disjoint spans. It never
 /// widens them to one bounding interval, so bytes in code/data gaps cannot be
 /// decoded or acquire same-bank transfer authority.
-pub fn emit_materialized_bank_runner(bank: &MaterializedPackedBank, name: &str) -> String {
-    emit_materialized_bank_runner_with_host_calls(bank, name, &[])
-}
-
-/// Feed a re-verified materialized bank into the sparse emitter with an exact
-/// inventory of statically bound host-call destinations.
 ///
-/// The caller owns semantic proof for every address in `host_calls`; this
-/// adapter only preserves that typed boundary in generated control flow.
-pub fn emit_materialized_bank_runner_with_host_calls(
+/// The caller owns semantic proof for every pinned host destination in
+/// `calls`; this adapter only preserves that typed boundary in generated
+/// control flow.
+pub fn emit_materialized_bank_runner(
     bank: &MaterializedPackedBank,
     name: &str,
-    host_calls: &[u32],
+    calls: fn64_cpu_runtime_codegen::LinkCallLowering<'_>,
 ) -> String {
     let blocks: Vec<fn64_cpu_runtime_codegen::BankBlockInput<'_>> = bank
         .blocks
@@ -902,13 +899,13 @@ pub fn emit_materialized_bank_runner_with_host_calls(
             words: &block.words,
         })
         .collect();
-    fn64_cpu_runtime_codegen::emit_sparse_bank_runner_with_host_calls(
+    fn64_cpu_runtime_codegen::emit_sparse_bank_runner(
         &fn64_cpu_runtime_codegen::SparseBankInput {
             name,
             bank: fn64_cpu_runtime::BankId::new(bank.bank_id),
             blocks: &blocks,
         },
-        host_calls,
+        calls,
     )
 }
 

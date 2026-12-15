@@ -8,9 +8,9 @@ use support::current_dev_interpreter_link_spec;
 
 use fn64_cpu_runtime::{BankId, BankWordKind};
 use fn64_cpu_runtime_codegen::{
-    classify_bank_words, emit_bank_runner, emit_bank_runner_with_host_calls,
-    emit_dense_bank_shard_runner_function, emit_sparse_bank_runner, BankBlockInput, BankInput,
-    BankWordCatalog, DenseBankShardInput, DenseEmitError, SparseBankInput,
+    classify_bank_words, emit_bank_runner, emit_dense_bank_shard_runner_function,
+    emit_sparse_bank_runner, BankBlockInput, BankInput, BankWordCatalog, DenseBankShardInput,
+    DenseEmitError, LinkCallLowering, SparseBankInput,
 };
 
 const BASE: u32 = 0x8000_1000;
@@ -75,12 +75,15 @@ fn every_naturally_aligned_memory_family_emits_an_address_fault_check() {
         .copied()
         .map(i_type)
         .collect::<Vec<_>>();
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_memory_alignment_audit",
-        bank: BankId::new(0xAB),
-        vram: 0x8000_C000,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_memory_alignment_audit",
+            bank: BankId::new(0xAB),
+            vram: 0x8000_C000,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
 
     assert_eq!(
         emitted
@@ -172,21 +175,27 @@ fn contiguous_and_sparse_runners_stop_after_executable_store() {
     ];
     let contiguous_bank = BankId::new(0xC100);
     let sparse_bank = BankId::new(0xC200);
-    let contiguous = emit_bank_runner(&BankInput {
-        name: "run_exec_write_contiguous",
-        bank: contiguous_bank,
-        vram: BASE,
-        words: &words,
-    });
-    let sparse_base = BASE + 0x100;
-    let sparse = emit_sparse_bank_runner(&SparseBankInput {
-        name: "run_exec_write_sparse",
-        bank: sparse_bank,
-        blocks: &[BankBlockInput {
-            vram: sparse_base,
+    let contiguous = emit_bank_runner(
+        &BankInput {
+            name: "run_exec_write_contiguous",
+            bank: contiguous_bank,
+            vram: BASE,
             words: &words,
-        }],
-    });
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
+    let sparse_base = BASE + 0x100;
+    let sparse = emit_sparse_bank_runner(
+        &SparseBankInput {
+            name: "run_exec_write_sparse",
+            bank: sparse_bank,
+            blocks: &[BankBlockInput {
+                vram: sparse_base,
+                words: &words,
+            }],
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let emitted = format!("{contiguous}\n{sparse}");
     compile_and_run(
         &emitted,
@@ -279,12 +288,15 @@ fn emitted_and_interpreted_delay_slot_store_choose_the_same_boundary() {
         0x2403_0002, // addiu $v1,$zero,2 -- selected target sentinel
     ];
     let bank = BankId::new(0xC300);
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_exec_write_delay",
-        bank,
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_exec_write_delay",
+            bank,
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     compile_and_run(
         &emitted,
         &format!(
@@ -366,12 +378,15 @@ fn executable_delay_store_and_unaligned_runtime_transfer_match_across_lanes() {
         0xac88_0000, // sw    $t0,0($a0) -- delay slot
     ];
     let bank = BankId::new(0xC301);
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_exec_write_unaligned",
-        bank,
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_exec_write_unaligned",
+            bank,
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     compile_and_run(
         &emitted,
         &format!(
@@ -468,12 +483,15 @@ fn emitted_and_interpreted_tlb_translation_and_faults_are_identical() {
         0,
     ];
     let bank = BankId::new(0xA5);
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_tlb_data_bank",
-        bank,
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_tlb_data_bank",
+            bank,
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let stdout = compile_and_run(
         &emitted,
         r#"
@@ -590,12 +608,15 @@ fn emitted_and_interpreted_extended_address_spaces_are_identical() {
         0,
     ];
     let bank = BankId::new(0xA6);
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_extended_data_bank",
-        bank,
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_extended_data_bank",
+            bank,
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let stdout = compile_and_run(
         &emitted,
         r#"
@@ -703,12 +724,15 @@ fn emitted_and_interpreted_doubleword_translation_register_moves_are_identical()
         0,
     ];
     let bank = BankId::new(0xA7);
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_doubleword_cop0_bank",
-        bank,
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_doubleword_cop0_bank",
+            bank,
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let stdout = compile_and_run(
         &emitted,
         r#"
@@ -767,12 +791,15 @@ fn emitted_random_and_tlbwr_use_explicit_instruction_order() {
         0x03e0_0008, // jr    $ra
         0x0000_0000, // nop
     ];
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_tlb_random_bank",
-        bank: BankId::new(0xA4),
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_tlb_random_bank",
+            bank: BankId::new(0xA4),
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let stdout = compile_and_run(
         &emitted,
         r#"
@@ -811,12 +838,15 @@ fn emitted_reserved_words_compile_and_raise_precise_ri() {
         0x4c00_0000, // reserved delay-slot encoding
         0x0000_0000,
     ];
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_reserved_bank",
-        bank: BankId::new(0xA6),
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_reserved_bank",
+            bank: BankId::new(0xA6),
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let stdout = compile_and_run(
         &emitted,
         r#"
@@ -877,12 +907,15 @@ fn in_bank_jalr_keeps_host_first_call_resolution() {
         0x2405_0009, // resume sentinel
         0x0000_0000, // admitted in-bank target
     ];
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_in_bank_jalr",
-        bank,
-        vram: BASE,
-        words: &words,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_in_bank_jalr",
+            bank,
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let stdout = compile_and_run(
         &emitted,
         &format!(
@@ -937,12 +970,15 @@ fn legacy_function_runner_snapshots_computed_jr_before_delay_slot() {
 #[test]
 fn bank_ending_inside_a_delay_slot_is_rejected_loudly() {
     let result = std::panic::catch_unwind(|| {
-        emit_bank_runner(&BankInput {
-            name: "truncated",
-            bank: BankId::new(0xCC),
-            vram: BASE,
-            words: &[0x03E0_0008],
-        })
+        emit_bank_runner(
+            &BankInput {
+                name: "truncated",
+                bank: BankId::new(0xCC),
+                vram: BASE,
+                words: &[0x03E0_0008],
+            },
+            LinkCallLowering::Pinned(&[]),
+        )
     });
     let panic = result.expect_err("truncated delay slot must not be emitted");
     let message = panic
@@ -956,18 +992,21 @@ fn bank_ending_inside_a_delay_slot_is_rejected_loudly() {
 #[test]
 fn dense_shard_control_at_owned_end_uses_lookahead() {
     let bank = BankId::new(0xD001);
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_boundary_control",
-        bank,
-        image_vram_start: BASE,
-        image_vram_end: BASE + 0x20,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 0x20,
-        shard_vram_start: BASE,
-        words: &[0x1000_0002],              // beq zero,zero -> BASE+0xc
-        delay_lookahead: Some(0x2404_0007), // addiu a0,zero,7
-        verify_live_words: true,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_boundary_control",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: BASE + 0x20,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 0x20,
+            shard_vram_start: BASE,
+            words: &[0x1000_0002],              // beq zero,zero -> BASE+0xc
+            delay_lookahead: Some(0x2404_0007), // addiu a0,zero,7
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
     compile_and_run(
         &emitted,
@@ -1000,18 +1039,21 @@ assert_eq!(run.exit, BlockExit::Transfer(ExecutionKey::new(
 
 #[test]
 fn dense_straight_post_steps_use_the_shared_ordered_boundary() {
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_shared_post_step",
-        bank: BankId::new(0xD00A),
-        image_vram_start: BASE,
-        image_vram_end: BASE + 16,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 16,
-        shard_vram_start: BASE,
-        words: &[0, 0, 0, 0],
-        delay_lookahead: None,
-        verify_live_words: false,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_shared_post_step",
+            bank: BankId::new(0xD00A),
+            image_vram_start: BASE,
+            image_vram_end: BASE + 16,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 16,
+            shard_vram_start: BASE,
+            words: &[0, 0, 0, 0],
+            delay_lookahead: None,
+            verify_live_words: false,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
 
     assert_eq!(
@@ -1039,18 +1081,21 @@ fn dense_straight_post_steps_use_the_shared_ordered_boundary() {
 #[test]
 fn dense_shared_post_step_measurably_compacts_one_subrunner() {
     let words = vec![0u32; 512];
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_compaction_metric",
-        bank: BankId::new(0xD00B),
-        image_vram_start: BASE,
-        image_vram_end: BASE + 2048,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 2048,
-        shard_vram_start: BASE,
-        words: &words,
-        delay_lookahead: None,
-        verify_live_words: false,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_compaction_metric",
+            bank: BankId::new(0xD00B),
+            image_vram_start: BASE,
+            image_vram_end: BASE + 2048,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 2048,
+            shard_vram_start: BASE,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: false,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
 
     let mut removed_inline_bytes = 0usize;
@@ -1091,18 +1136,21 @@ fn dense_shared_post_step_measurably_compacts_one_subrunner() {
 #[test]
 fn dense_live_word_verification_is_table_backed_per_subrunner() {
     let words = vec![0u32; 512];
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_table_backed_verification",
-        bank: BankId::new(0xD00C),
-        image_vram_start: BASE,
-        image_vram_end: BASE + 2048,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 2048,
-        shard_vram_start: BASE,
-        words: &words,
-        delay_lookahead: None,
-        verify_live_words: true,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_table_backed_verification",
+            bank: BankId::new(0xD00C),
+            image_vram_start: BASE,
+            image_vram_end: BASE + 2048,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 2048,
+            shard_vram_start: BASE,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
 
     assert_eq!(
@@ -1132,18 +1180,21 @@ fn dense_live_word_verification_is_table_backed_per_subrunner() {
 #[test]
 fn dense_memory_fault_lowering_stays_shared_and_cold() {
     let words = vec![0x8c82_0000u32; 512]; // lw $v0,0($a0)
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_shared_memory_faults",
-        bank: BankId::new(0xD00D),
-        image_vram_start: BASE,
-        image_vram_end: BASE + 2048,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 2048,
-        shard_vram_start: BASE,
-        words: &words,
-        delay_lookahead: None,
-        verify_live_words: true,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_shared_memory_faults",
+            bank: BankId::new(0xD00D),
+            image_vram_start: BASE,
+            image_vram_end: BASE + 2048,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 2048,
+            shard_vram_start: BASE,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
 
     assert_eq!(
@@ -1172,18 +1223,21 @@ fn dense_direct_entry_on_control_shaped_delay_remains_control() {
     let target = BASE + 0x18;
     let jump = 0x0800_0000 | ((target & 0x0fff_ffff) >> 2);
     let words = [0x1000_0002, jump, 0x2405_0009];
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_control_delay_entry",
-        bank,
-        image_vram_start: BASE,
-        image_vram_end: BASE + 0x20,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 0x20,
-        shard_vram_start: BASE,
-        words: &words,
-        delay_lookahead: None,
-        verify_live_words: true,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_control_delay_entry",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: BASE + 0x20,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 0x20,
+            shard_vram_start: BASE,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
     compile_and_run(
         &emitted,
@@ -1219,18 +1273,21 @@ assert_eq!(run.exit, BlockExit::Transfer(ExecutionKey::new(
 #[test]
 fn dense_cross_artifact_fallthrough_uses_active_generation_resolver() {
     let bank = BankId::new(0xD003);
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_fallthrough",
-        bank,
-        image_vram_start: BASE,
-        image_vram_end: BASE + 8,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 4,
-        shard_vram_start: BASE,
-        words: &[0x2402_0001],
-        delay_lookahead: None,
-        verify_live_words: true,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_fallthrough",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: BASE + 8,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 4,
+            shard_vram_start: BASE,
+            words: &[0x2402_0001],
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
     compile_and_run(
         &emitted,
@@ -1263,18 +1320,21 @@ assert_eq!(run.exit, BlockExit::ResolveTransfer {{
 #[test]
 fn dense_fetch_identity_ignores_neighbor_data_and_rejects_changed_instruction() {
     let bank = BankId::new(0xD004);
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_exact_fetch",
-        bank,
-        image_vram_start: BASE,
-        image_vram_end: BASE + 4,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 4,
-        shard_vram_start: BASE,
-        words: &[0x2402_0001],
-        delay_lookahead: None,
-        verify_live_words: true,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_exact_fetch",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: BASE + 4,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 4,
+            shard_vram_start: BASE,
+            words: &[0x2402_0001],
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
     compile_and_run(
         &emitted,
@@ -1313,19 +1373,22 @@ match run.exit {{
 #[test]
 fn dense_branch_likely_verifies_delay_only_when_taken() {
     let bank = BankId::new(0xD005);
-    let emitted = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_likely_fetch",
-        bank,
-        image_vram_start: BASE,
-        image_vram_end: BASE + 12,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 12,
-        shard_vram_start: BASE,
-        // beql zero,v0,+1; addiu a0,zero,7; nop
-        words: &[0x5002_0001, 0x2404_0007, 0],
-        delay_lookahead: None,
-        verify_live_words: true,
-    })
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_likely_fetch",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: BASE + 12,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 12,
+            shard_vram_start: BASE,
+            // beql zero,v0,+1; addiu a0,zero,7; nop
+            words: &[0x5002_0001, 0x2404_0007, 0],
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap();
     compile_and_run(
         &emitted,
@@ -1364,18 +1427,21 @@ assert!(matches!(run.exit, BlockExit::ImageChanged {{ at, miss }}
 
 #[test]
 fn dense_final_control_without_delay_is_typed_error() {
-    let error = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-        name: "run_dense_missing_delay",
-        bank: BankId::new(0xD006),
-        image_vram_start: BASE,
-        image_vram_end: BASE + 4,
-        artifact_vram_start: BASE,
-        artifact_vram_end: BASE + 4,
-        shard_vram_start: BASE,
-        words: &[0x03e0_0008],
-        delay_lookahead: None,
-        verify_live_words: true,
-    })
+    let error = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_dense_missing_delay",
+            bank: BankId::new(0xD006),
+            image_vram_start: BASE,
+            image_vram_end: BASE + 4,
+            artifact_vram_start: BASE,
+            artifact_vram_end: BASE + 4,
+            shard_vram_start: BASE,
+            words: &[0x03e0_0008],
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
     .unwrap_err();
     assert_eq!(
         error,
@@ -1398,11 +1464,14 @@ fn branch_into_delay_slot_keeps_control_and_delay_as_one_unit() {
         vram: BASE,
         words: &block_words,
     }];
-    let emitted = emit_sparse_bank_runner(&SparseBankInput {
-        name: "run_hazard_bank",
-        bank: BankId::new(0xB1),
-        blocks: &blocks,
-    });
+    let emitted = emit_sparse_bank_runner(
+        &SparseBankInput {
+            name: "run_hazard_bank",
+            bank: BankId::new(0xB1),
+            blocks: &blocks,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     assert!(emitted.contains("0x80002004 => {"), "{emitted}");
 
     let stdout = compile_and_run(
@@ -1437,11 +1506,14 @@ fn control_shaped_delay_slot_emits_a_trap_and_compiles() {
         vram: BASE,
         words: &block_words,
     }];
-    let emitted = emit_sparse_bank_runner(&SparseBankInput {
-        name: "run_trap_bank",
-        bank: BankId::new(0xB2),
-        blocks: &blocks,
-    });
+    let emitted = emit_sparse_bank_runner(
+        &SparseBankInput {
+            name: "run_trap_bank",
+            bank: BankId::new(0xB2),
+            blocks: &blocks,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     assert!(
         emitted.contains("has no admitted delay slot")
             || emitted.contains("architecturally UNPREDICTABLE"),

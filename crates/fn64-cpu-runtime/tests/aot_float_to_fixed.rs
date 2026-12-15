@@ -5,7 +5,7 @@
 //! exercised through the typed runtime tests in `isa_completeness.rs`.
 
 use fn64_cpu_runtime::BankId;
-use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput};
+use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -141,12 +141,15 @@ fn aot_maps_all_twenty_float_to_fixed_encodings_by_source_and_destination_width(
     ];
 
     for case in CASES {
-        let emitted = emit_bank_runner(&BankInput {
-            name: "conversion_bank",
-            bank: BankId::new(0xA07),
-            vram: 0x8000_0000,
-            words: &[case.word],
-        });
+        let emitted = emit_bank_runner(
+            &BankInput {
+                name: "conversion_bank",
+                bank: BankId::new(0xA07),
+                vram: 0x8000_0000,
+                words: &[case.word],
+            },
+            LinkCallLowering::Pinned(&[]),
+        );
         assert!(
             emitted.contains(case.helper),
             "{} did not use {}:\n{}",

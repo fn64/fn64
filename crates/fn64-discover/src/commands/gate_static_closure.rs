@@ -10,6 +10,7 @@ use fn64_discover::normalize;
 use fn64_cpu_runtime::BankId;
 use fn64_cpu_runtime_codegen::{
     classify_bank_words, emit_bank_runner, BankInput, BankWordCatalog, BankWordKind,
+    LinkCallLowering,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -87,12 +88,15 @@ fn run_impl(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     }
 
     let generate_started = Instant::now();
-    let runner = emit_bank_runner(&BankInput {
-        name: "run_static_closure_bank",
-        bank: BankId::new(bank_id),
-        vram: va_start,
-        words: &words,
-    });
+    let runner = emit_bank_runner(
+        &BankInput {
+            name: "run_static_closure_bank",
+            bank: BankId::new(bank_id),
+            vram: va_start,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let generate_elapsed = generate_started.elapsed();
     let dispatch_arms = runner
         .lines()

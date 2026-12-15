@@ -886,6 +886,7 @@
         let runner = crate::block_pack::emit_materialized_bank_runner(
             &materialized[0],
             "run_materialized_bank",
+            fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
         );
         assert!(runner.contains(&format!("{BASE:#010X} => {{")));
         assert!(runner.contains("Sparse bank-qualified MIPS runner"));

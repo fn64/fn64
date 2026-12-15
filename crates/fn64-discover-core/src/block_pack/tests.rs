@@ -439,6 +439,7 @@
         BlockProgramSourceConfig {
             entry: ExecutionKey::new(BankId::new(BANK_A), GuestPc::new(ENTRY_PC)),
             instruction_budget: InstructionBudget::new(2).unwrap(),
+            link_calls: fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
         }
     }
 
@@ -474,6 +475,7 @@
         let config = BlockProgramSourceConfig {
             entry: ExecutionKey::new(BankId::new(BANK_A), GuestPc::new(HOLE_PC)),
             instruction_budget: InstructionBudget::new(2).unwrap(),
+            link_calls: fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
         };
         assert!(matches!(
             emit_block_program_source(&pack, &rom, config),

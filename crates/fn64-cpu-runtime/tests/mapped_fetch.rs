@@ -6,7 +6,7 @@
 //! delay-slot VA is backed by a nonadjacent physical page.
 
 use fn64_cpu_runtime::BankId;
-use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput};
+use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -37,12 +37,15 @@ fn mapped_fetch_keeps_virtual_architecture_and_physical_generation_separate_acro
             vec![BRANCH_WORD, DELAY_WORD],
         ),
     ] {
-        emitted.push_str(&emit_bank_runner(&BankInput {
-            name,
-            bank,
-            vram,
-            words: &words,
-        }));
+        emitted.push_str(&emit_bank_runner(
+            &BankInput {
+                name,
+                bank,
+                vram,
+                words: &words,
+            },
+            LinkCallLowering::Pinned(&[]),
+        ));
         emitted.push('\n');
     }
 

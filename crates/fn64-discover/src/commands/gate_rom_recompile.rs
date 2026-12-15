@@ -40,6 +40,7 @@ use build_profile::{BuildProfile, CompilerFlags};
 use fn64_cpu_runtime::execution::BankId;
 use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
+    LinkCallLowering,
 };
 use fn64_discover::banks::{BankNamePattern, BOOT_BANK};
 use fn64_discover::block_pack::{
@@ -1296,6 +1297,18 @@ enum ExecutionImage {
     Live,
 }
 
+impl ExecutionImage {
+    /// The probe harness runs shards with no host catalog. The live image
+    /// runs on the shared reel boot, which installs host bindings the emitter
+    /// cannot see.
+    fn link_calls(self) -> LinkCallLowering<'static> {
+        match self {
+            Self::Probe => LinkCallLowering::Pinned(&[]),
+            Self::Live => LinkCallLowering::RuntimeResolved,
+        }
+    }
+}
+
 fn emit_bank_shards(
     bank: &MaterializedPackedBank,
     bank_index: usize,
@@ -1381,6 +1394,7 @@ fn emit_bank_shards(
                     verify_live_words: image == ExecutionImage::Live,
                 },
                 preceding_word_has_delay_slot,
+                image.link_calls(),
             )
             .map_err(|error| {
                 format!(
@@ -2377,6 +2391,35 @@ mod tests {
                 cache.cache_key(&flags.shard, &field.source)
             );
         }
+    }
+
+    /// The field image runs beside host bindings the runtime installs, so an
+    /// in-bank link call must still ask the runtime (host first) rather than
+    /// jump straight to the guest copy. The probe
+    /// image has no host catalog and keeps its direct transfers.
+    #[test]
+    fn field_shards_resolve_in_bank_link_calls_at_run_time() {
+        const CALLEE: u32 = 0x8000_0420;
+        let mut bank = bank(0x8000_0400, 16);
+        let body = &mut bank.blocks[0].words;
+        body[2] = 0x0c00_0000 | ((CALLEE & 0x0fff_ffff) >> 2); // jal CALLEE
+        body[5] = 0x0411_0002; // bal CALLEE
+        let call = format!("target_pc: GuestPc::new({CALLEE:#010X}), resume");
+        let transfer = format!("GuestPc::new({CALLEE:#010X})))");
+
+        let live = emit_bank_shards(&bank, 0, 16, ExecutionImage::Live).unwrap();
+        let [field] = live.as_slice() else {
+            panic!("expected one field shard");
+        };
+        assert_eq!(field.source.matches(&call).count(), 2, "{}", field.source);
+        assert!(!field.source.contains(&transfer), "{}", field.source);
+
+        let gate = plan_bank_shards_with_bound(&bank, 0, 16).unwrap();
+        let [probe] = gate.as_slice() else {
+            panic!("expected one probe shard");
+        };
+        assert!(!probe.source.contains(&call), "{}", probe.source);
+        assert!(probe.source.contains(&transfer), "{}", probe.source);
     }
 
     #[test]

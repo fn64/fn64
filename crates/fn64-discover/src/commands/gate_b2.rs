@@ -690,7 +690,11 @@ fn run_nwxe_function_gate() -> Result<(), String> {
     ) {
         return Err(format!("sparse catalog admitted pack hole at {hole:#010x}"));
     }
-    let sparse_runner = emit_materialized_bank_runner(&materialized_pack[0], "run_nwxe_boot");
+    let sparse_runner = emit_materialized_bank_runner(
+        &materialized_pack[0],
+        "run_nwxe_boot",
+        fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
+    );
     let sparse_runner_sha256 = format!("{:x}", Sha256::digest(sparse_runner.as_bytes()));
     compile_sparse_runner(&sparse_runner)?;
     let harness_report =

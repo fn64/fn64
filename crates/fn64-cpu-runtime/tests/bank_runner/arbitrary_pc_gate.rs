@@ -6,19 +6,25 @@ use super::*;
 
 #[test]
 fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
-    let emitted = emit_bank_runner(&BankInput {
-        name: "run_test_bank",
-        bank: BankId::new(0xA5),
-        vram: BASE,
-        words: &WORDS,
-    });
+    let emitted = emit_bank_runner(
+        &BankInput {
+            name: "run_test_bank",
+            bank: BankId::new(0xA5),
+            vram: BASE,
+            words: &WORDS,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let leaf_words = [0x2402_002A, 0x03E0_0008, 0x0000_0000];
-    let emitted_leaf_bank = emit_bank_runner(&BankInput {
-        name: "run_leaf_bank",
-        bank: BankId::new(0xB6),
-        vram: 0x8000_3000,
-        words: &leaf_words,
-    });
+    let emitted_leaf_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_leaf_bank",
+            bank: BankId::new(0xB6),
+            vram: 0x8000_3000,
+            words: &leaf_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let emitted_leaf_function =
         fn64_cpu_runtime_codegen::emit_function(&fn64_cpu_runtime_codegen::FuncInput {
             name: "run_leaf_function",
@@ -26,22 +32,25 @@ fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
             words: &leaf_words,
         });
     let host_call_words = [0x0C00_0800, 0x2404_0007, 0x2402_0009];
-    let emitted_host_call_bank = emit_bank_runner_with_host_calls(
+    let emitted_host_call_bank = emit_bank_runner(
         &BankInput {
             name: "run_host_call_bank",
             bank: BankId::new(0xBD),
             vram: 0x8000_9000,
             words: &host_call_words,
         },
-        &[0x8000_2000],
+        LinkCallLowering::Pinned(&[0x8000_2000]),
     );
     let dynamic_call_words = [0x0320_F809, 0x2404_0008, 0x2402_000A];
-    let emitted_dynamic_call_bank = emit_bank_runner(&BankInput {
-        name: "run_dynamic_call_bank",
-        bank: BankId::new(0xBE),
-        vram: 0x8000_A000,
-        words: &dynamic_call_words,
-    });
+    let emitted_dynamic_call_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_dynamic_call_bank",
+            bank: BankId::new(0xBE),
+            vram: 0x8000_A000,
+            words: &dynamic_call_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let sparse_first = [
         0x0800_1408, // j     0x80005020
         0x2404_0009, // addiu $a0,$zero,9 (delay)
@@ -60,11 +69,14 @@ fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
             words: &sparse_second,
         },
     ];
-    let emitted_sparse_bank = emit_sparse_bank_runner(&SparseBankInput {
-        name: "run_sparse_bank",
-        bank: BankId::new(0xC7),
-        blocks: &sparse_blocks,
-    });
+    let emitted_sparse_bank = emit_sparse_bank_runner(
+        &SparseBankInput {
+            name: "run_sparse_bank",
+            bank: BankId::new(0xC7),
+            blocks: &sparse_blocks,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let exception_words = [
         (0x123 << 6) | 0x0C, // syscall 0x123
         0x1000_0001,         // beq $zero,$zero,+1
@@ -73,31 +85,40 @@ fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
         (4 << 21) | (5 << 16) | (0x55 << 6) | 0x34, // teq $a0,$a1,0x55
         0x0000_0000,
     ];
-    let emitted_exception_bank = emit_bank_runner(&BankInput {
-        name: "run_exception_bank",
-        bank: BankId::new(0xD8),
-        vram: 0x8000_6000,
-        words: &exception_words,
-    });
+    let emitted_exception_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_exception_bank",
+            bank: BankId::new(0xD8),
+            vram: 0x8000_6000,
+            words: &exception_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let overflow_words = [0x2042_0001, 0x0000_0000]; // addi $v0,$v0,1; nop
-    let emitted_overflow_bank = emit_bank_runner(&BankInput {
-        name: "run_overflow_bank",
-        bank: BankId::new(0xE9),
-        vram: 0x8000_7000,
-        words: &overflow_words,
-    });
+    let emitted_overflow_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_overflow_bank",
+            bank: BankId::new(0xE9),
+            vram: 0x8000_7000,
+            words: &overflow_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let address_words = [
         0x8C82_0001, // lw  $v0,1($a0): AdEL
         0x1000_0001, // beq $zero,$zero,+1
         0xAC82_0002, // sw  $v0,2($a0): AdES in the delay slot
         0x0000_0000,
     ];
-    let emitted_address_bank = emit_bank_runner(&BankInput {
-        name: "run_address_bank",
-        bank: BankId::new(0xEA),
-        vram: 0x8000_B000,
-        words: &address_words,
-    });
+    let emitted_address_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_address_bank",
+            bank: BankId::new(0xEA),
+            vram: 0x8000_B000,
+            words: &address_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let cop1_words = [
         0x4402_0000, // mfc1  $v0,$f0
         0x1000_0001, // beq   $zero,$zero,+1
@@ -109,12 +130,15 @@ fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
         0xC482_0001, // lwc1  $f2,1($a0)
         0x0000_0000,
     ];
-    let emitted_cop1_bank = emit_bank_runner(&BankInput {
-        name: "run_cop1_bank",
-        bank: BankId::new(0xEB),
-        vram: 0x8000_D000,
-        words: &cop1_words,
-    });
+    let emitted_cop1_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_cop1_bank",
+            bank: BankId::new(0xEB),
+            vram: 0x8000_D000,
+            words: &cop1_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     // An enabled FP exception (FCSR Enable.V set + sqrt(-1) -> Invalid) must
     // vector to ExcCode 15 WITHOUT writing the destination register. The first
     // bank raises it straight-line; the second raises it in a branch delay slot
@@ -123,65 +147,83 @@ fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
         0x4600_1004, // sqrt.s $f0,$f2
         0x0000_0000, // nop
     ];
-    let emitted_fp_trap_bank = emit_bank_runner(&BankInput {
-        name: "run_fp_trap_bank",
-        bank: BankId::new(0xEC),
-        vram: 0x8000_E000,
-        words: &fp_trap_words,
-    });
+    let emitted_fp_trap_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_fp_trap_bank",
+            bank: BankId::new(0xEC),
+            vram: 0x8000_E000,
+            words: &fp_trap_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let fp_delay_words = [
         0x1000_0001, // beq   $zero,$zero,+1
         0x4600_1004, // sqrt.s $f0,$f2 (delay slot)
         0x0000_0000, // nop
         0x0000_0000, // nop
     ];
-    let emitted_fp_delay_bank = emit_bank_runner(&BankInput {
-        name: "run_fp_delay_bank",
-        bank: BankId::new(0xED),
-        vram: 0x8000_F000,
-        words: &fp_delay_words,
-    });
+    let emitted_fp_delay_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_fp_delay_bank",
+            bank: BankId::new(0xED),
+            vram: 0x8000_F000,
+            words: &fp_delay_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let exception_handler_words = [
         0x4008_7000, // mfc0  $t0,$14 (EPC)
         0x2508_0004, // addiu $t0,$t0,4
         0x4088_7000, // mtc0  $t0,$14 (EPC)
         0x4200_0018, // eret
     ];
-    let emitted_exception_handler = emit_bank_runner(&BankInput {
-        name: "run_exception_handler",
-        bank: BankId::new(0xFA),
-        vram: 0x8000_0180,
-        words: &exception_handler_words,
-    });
+    let emitted_exception_handler = emit_bank_runner(
+        &BankInput {
+            name: "run_exception_handler",
+            bank: BankId::new(0xFA),
+            vram: 0x8000_0180,
+            words: &exception_handler_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let fetch_handler_words = [
         0x3C08_8000, // lui   $t0,0x8000
         0x3508_1004, // ori   $t0,$t0,0x1004
         0x4088_7000, // mtc0  $t0,$14 (EPC)
         0x4200_0018, // eret
     ];
-    let emitted_fetch_handler = emit_bank_runner(&BankInput {
-        name: "run_fetch_handler",
-        bank: BankId::new(0xF9),
-        vram: 0x8000_0180,
-        words: &fetch_handler_words,
-    });
+    let emitted_fetch_handler = emit_bank_runner(
+        &BankInput {
+            name: "run_fetch_handler",
+            bank: BankId::new(0xF9),
+            vram: 0x8000_0180,
+            words: &fetch_handler_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let eret_words = [0x4200_0018];
-    let emitted_eret_bank = emit_bank_runner(&BankInput {
-        name: "run_eret_bank",
-        bank: BankId::new(0xFB),
-        vram: 0x8000_0200,
-        words: &eret_words,
-    });
+    let emitted_eret_bank = emit_bank_runner(
+        &BankInput {
+            name: "run_eret_bank",
+            bank: BankId::new(0xFB),
+            vram: 0x8000_0200,
+            words: &eret_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
     let eret_return_words = [
         0x0800_2000, // j     0x80008000
         0x2407_004D, // addiu $a3,$zero,77 (delay)
     ];
-    let emitted_eret_return = emit_bank_runner(&BankInput {
-        name: "run_eret_return",
-        bank: BankId::new(0xFC),
-        vram: 0x8000_8000,
-        words: &eret_return_words,
-    });
+    let emitted_eret_return = emit_bank_runner(
+        &BankInput {
+            name: "run_eret_return",
+            bank: BankId::new(0xFC),
+            vram: 0x8000_8000,
+            words: &eret_return_words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
 
     for pc in (BASE..BASE + WORDS.len() as u32 * 4).step_by(4) {
         assert!(

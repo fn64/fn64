@@ -82,6 +82,38 @@ pub struct DenseBankShardInput<'a> {
     pub verify_live_words: bool,
 }
 
+/// How a bank runner lowers a link call (`JAL`, `BLTZAL` family) whose
+/// destination is known when the runner is emitted.
+///
+/// Every bank emitter takes this explicitly. An emit-time default once turned
+/// in-bank calls to host-bound libultra routines into direct guest transfers
+/// in the field image, while the dynamic lane called the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkCallLowering<'a> {
+    /// Every link call exits [`crate::BlockExit::ResolveCall`], so the runtime
+    /// chooses host or guest from the bindings it holds at that moment. Any
+    /// image that runs beside a runtime host catalog must use this: the
+    /// runtime, not the emitter, owns those bindings.
+    RuntimeResolved,
+    /// The image runs with these host destinations fixed for its whole life
+    /// (empty when it runs with no host catalog at all). A listed destination
+    /// exits [`crate::BlockExit::HostCall`]; any other destination inside the
+    /// image transfers directly.
+    Pinned(&'a [u32]),
+}
+
+impl LinkCallLowering<'_> {
+    fn pinned_host(self, target: u32) -> bool {
+        matches!(self, Self::Pinned(hosts) if hosts.contains(&target))
+    }
+
+    /// Whether this link call must leave the runner as a call rather than as
+    /// a plain (possibly direct) transfer.
+    fn exits_as_call(self, target: u32) -> bool {
+        self == Self::RuntimeResolved || self.pinned_host(target)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseEmitError {
     EmptyShard,
@@ -458,16 +490,12 @@ pub fn emit_function_resolved(func: &FuncInput, resolver: &dyn CallResolver) -> 
 /// immutable interval are already proven bank-qualified; computed or outside
 /// targets remain [`crate::BlockExit::ResolveTransfer`] until the active
 /// mapping layer resolves them.
-pub fn emit_bank_runner(bank: &BankInput<'_>) -> String {
-    emit_bank_runner_with_host_calls(bank, &[])
-}
-
-/// Emit a contiguous bank while treating the supplied statically-known call
-/// destinations as host ABI boundaries. A matching JAL executes its delay
-/// slot, records `$ra`, and returns [`crate::BlockExit::HostCall`] with the
-/// exact bank-qualified resume PC instead of asking the executable mapping to
-/// pretend host code is a guest bank.
-pub fn emit_bank_runner_with_host_calls(bank: &BankInput<'_>, host_calls: &[u32]) -> String {
+///
+/// A pinned host destination's JAL executes its delay slot, records `$ra`, and
+/// returns [`crate::BlockExit::HostCall`] with the exact bank-qualified resume
+/// PC instead of asking the executable mapping to pretend host code is a guest
+/// bank.
+pub fn emit_bank_runner(bank: &BankInput<'_>, calls: LinkCallLowering<'_>) -> String {
     let image_end = bank
         .vram
         .checked_add(
@@ -479,7 +507,7 @@ pub fn emit_bank_runner_with_host_calls(bank: &BankInput<'_>, host_calls: &[u32]
         .expect("bank virtual interval exceeds u32");
     emit_dense_bank_runner_inner(
         bank.name, bank.bank, bank.vram, image_end, bank.vram, image_end, bank.vram, bank.words,
-        None, false, host_calls, true, false,
+        None, false, calls, true, false,
     )
     .unwrap_or_else(|error| match error {
         DenseEmitError::MissingArchitecturalDelayWord { pc } => panic!(
@@ -493,9 +521,9 @@ pub fn emit_bank_runner_with_host_calls(bank: &BankInput<'_>, host_calls: &[u32]
 /// Emit one compile-sized dense shard without a registration helper.
 /// Every owned aligned word is a valid direct entry. A single non-owned
 /// lookahead word may supply the delay instruction for the final owned word.
-pub fn emit_dense_bank_shard_runner_function_with_host_calls(
+pub fn emit_dense_bank_shard_runner_function(
     shard: &DenseBankShardInput<'_>,
-    host_calls: &[u32],
+    calls: LinkCallLowering<'_>,
 ) -> Result<String, DenseEmitError> {
     emit_dense_bank_runner_inner(
         shard.name,
@@ -508,7 +536,7 @@ pub fn emit_dense_bank_shard_runner_function_with_host_calls(
         shard.words,
         shard.delay_lookahead,
         false,
-        host_calls,
+        calls,
         false,
         shard.verify_live_words,
     )
@@ -522,6 +550,7 @@ pub fn emit_dense_bank_shard_runner_function_with_host_calls(
 pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
     shard: &DenseBankShardInput<'_>,
     preceding_word_has_delay_slot: bool,
+    calls: LinkCallLowering<'_>,
 ) -> Result<String, DenseEmitError> {
     emit_dense_bank_runner_inner(
         shard.name,
@@ -534,16 +563,10 @@ pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
         shard.words,
         shard.delay_lookahead,
         preceding_word_has_delay_slot,
-        &[],
+        calls,
         false,
         shard.verify_live_words,
     )
-}
-
-pub fn emit_dense_bank_shard_runner_function(
-    shard: &DenseBankShardInput<'_>,
-) -> Result<String, DenseEmitError> {
-    emit_dense_bank_shard_runner_function_with_host_calls(shard, &[])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,7 +581,7 @@ fn emit_dense_bank_runner_inner(
     words: &[u32],
     delay_lookahead: Option<u32>,
     preceding_word_has_delay_slot: bool,
-    host_calls: &[u32],
+    calls: LinkCallLowering<'_>,
     emit_registration: bool,
     verify_live_words: bool,
 ) -> Result<String, DenseEmitError> {
@@ -594,7 +617,7 @@ fn emit_dense_bank_runner_inner(
     let domain = ExecutionDomain {
         ranges: &ranges,
         runtime_predicate: None,
-        host_calls,
+        calls,
     };
 
     let mut out = String::new();
@@ -804,37 +827,23 @@ fn emit_dense_bank_runner_inner(
 /// between spans is unresolved even when that address lies between the bank's
 /// lowest and highest admitted addresses. This is the code/data boundary the
 /// contiguous [`emit_bank_runner`] input cannot express.
-pub fn emit_sparse_bank_runner(bank: &SparseBankInput<'_>) -> String {
-    emit_sparse_bank_runner_with_host_calls(bank, &[])
+pub fn emit_sparse_bank_runner(bank: &SparseBankInput<'_>, calls: LinkCallLowering<'_>) -> String {
+    emit_sparse_bank_runner_inner(bank, calls, true)
 }
 
 /// Emit only the sparse runner function, omitting the compatibility
 /// registration helper. Whole-program generators use this form so they can
 /// require an artifact identity when constructing every runner.
-pub fn emit_sparse_bank_runner_function(bank: &SparseBankInput<'_>) -> String {
-    emit_sparse_bank_runner_function_with_host_calls(bank, &[])
-}
-
-/// Sparse-bank counterpart of [`emit_bank_runner_with_host_calls`].
-pub fn emit_sparse_bank_runner_with_host_calls(
+pub fn emit_sparse_bank_runner_function(
     bank: &SparseBankInput<'_>,
-    host_calls: &[u32],
+    calls: LinkCallLowering<'_>,
 ) -> String {
-    emit_sparse_bank_runner_inner(bank, host_calls, true)
-}
-
-/// [`emit_sparse_bank_runner_function`] with an explicit static host-call
-/// inventory.
-pub fn emit_sparse_bank_runner_function_with_host_calls(
-    bank: &SparseBankInput<'_>,
-    host_calls: &[u32],
-) -> String {
-    emit_sparse_bank_runner_inner(bank, host_calls, false)
+    emit_sparse_bank_runner_inner(bank, calls, false)
 }
 
 fn emit_sparse_bank_runner_inner(
     bank: &SparseBankInput<'_>,
-    host_calls: &[u32],
+    calls: LinkCallLowering<'_>,
     emit_registration: bool,
 ) -> String {
     assert!(
@@ -910,7 +919,7 @@ fn emit_sparse_bank_runner_inner(
     let domain = ExecutionDomain {
         ranges: &ranges,
         runtime_predicate: Some("admitted"),
-        host_calls,
+        calls,
     };
     let (bank_start, bank_end) = domain.bounds();
     let mut out = String::new();
@@ -1072,7 +1081,7 @@ fn emit_sparse_bank_runner_inner(
 struct ExecutionDomain<'a> {
     ranges: &'a [(u32, u32)],
     runtime_predicate: Option<&'a str>,
-    host_calls: &'a [u32],
+    calls: LinkCallLowering<'a>,
 }
 
 impl ExecutionDomain<'_> {
@@ -1128,17 +1137,17 @@ fn emit_call_transfer(
     domain: &ExecutionDomain<'_>,
     indent: usize,
 ) {
-    if domain.host_calls.contains(&target) {
+    if domain.calls.pinned_host(target) {
         let pad = " ".repeat(indent);
         let _ = writeln!(
             out,
             "{pad}finish!(BlockExit::HostCall {{ vram: GuestPc::new({target:#010X}), resume: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({resume:#010X})) }});",
             bank.get()
         );
-    } else if domain.contains(target) {
-        emit_proven_or_resolved_transfer(out, bank, target, domain, indent);
-    } else {
+    } else if domain.calls == LinkCallLowering::RuntimeResolved || !domain.contains(target) {
         emit_resolve_call(out, bank, target, resume, indent);
+    } else {
+        emit_proven_or_resolved_transfer(out, bank, target, domain, indent);
     }
 }
 
@@ -1269,7 +1278,7 @@ fn emit_bank_control_transfer(
                 let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
                 emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
             } else {
-                if domain.host_calls.contains(&target) {
+                if domain.calls.exits_as_call(target) {
                     let _ = writeln!(out, "            if take {{");
                     emit_delay(out);
                     emit_call_transfer(out, bank, target, fallthrough, domain, 16);
@@ -1944,18 +1953,21 @@ mod escaping_branch_tests {
         // A shard ending in a severed control transfer after a plain word with
         // no lookahead must still fail loudly with MissingArchitecturalDelayWord.
         let severed = [nop, jr_ra];
-        let err = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-            name: "shard_severed",
-            bank: BankId::new(1),
-            image_vram_start: 0x8000_0400,
-            image_vram_end: 0x8000_0408,
-            artifact_vram_start: 0x8000_0400,
-            artifact_vram_end: 0x8000_0408,
-            shard_vram_start: 0x8000_0400,
-            words: &severed,
-            delay_lookahead: None,
-            verify_live_words: false,
-        })
+        let err = emit_dense_bank_shard_runner_function(
+            &DenseBankShardInput {
+                name: "shard_severed",
+                bank: BankId::new(1),
+                image_vram_start: 0x8000_0400,
+                image_vram_end: 0x8000_0408,
+                artifact_vram_start: 0x8000_0400,
+                artifact_vram_end: 0x8000_0408,
+                shard_vram_start: 0x8000_0400,
+                words: &severed,
+                delay_lookahead: None,
+                verify_live_words: false,
+            },
+            LinkCallLowering::Pinned(&[]),
+        )
         .unwrap_err();
         assert_eq!(
             err,
@@ -1966,18 +1978,21 @@ mod escaping_branch_tests {
         // preceding control transfer, both words emit loud UNPREDICTABLE traps
         // (matching `emit_sparse_bank_runner`) instead of failing sharding.
         let back_to_back = [jr_ra, jr_ra];
-        let src = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-            name: "shard_delay_control",
-            bank: BankId::new(1),
-            image_vram_start: 0x8000_0400,
-            image_vram_end: 0x8000_0408,
-            artifact_vram_start: 0x8000_0400,
-            artifact_vram_end: 0x8000_0408,
-            shard_vram_start: 0x8000_0400,
-            words: &back_to_back,
-            delay_lookahead: None,
-            verify_live_words: false,
-        })
+        let src = emit_dense_bank_shard_runner_function(
+            &DenseBankShardInput {
+                name: "shard_delay_control",
+                bank: BankId::new(1),
+                image_vram_start: 0x8000_0400,
+                image_vram_end: 0x8000_0408,
+                artifact_vram_start: 0x8000_0400,
+                artifact_vram_end: 0x8000_0408,
+                shard_vram_start: 0x8000_0400,
+                words: &back_to_back,
+                delay_lookahead: None,
+                verify_live_words: false,
+            },
+            LinkCallLowering::Pinned(&[]),
+        )
         .unwrap();
         assert!(
             src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
@@ -2001,6 +2016,7 @@ mod escaping_branch_tests {
                 verify_live_words: false,
             },
             true,
+            LinkCallLowering::Pinned(&[]),
         )
         .unwrap();
         assert!(
@@ -2022,6 +2038,7 @@ mod escaping_branch_tests {
                     verify_live_words: false,
                 },
                 false,
+                LinkCallLowering::Pinned(&[])
             ),
             Err(DenseEmitError::MissingArchitecturalDelayWord { pc: 0x8000_0404 })
         );
@@ -2030,22 +2047,112 @@ mod escaping_branch_tests {
         // emit the loud delay-slot trap rather than executing as a straight op.
         let eret: u32 = 0x4200_0018;
         let eret_delay = [jr_ra, eret];
-        let eret_src = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-            name: "shard_eret_delay",
-            bank: BankId::new(1),
-            image_vram_start: 0x8000_0400,
-            image_vram_end: 0x8000_0408,
-            artifact_vram_start: 0x8000_0400,
-            artifact_vram_end: 0x8000_0408,
-            shard_vram_start: 0x8000_0400,
-            words: &eret_delay,
-            delay_lookahead: None,
-            verify_live_words: false,
-        })
+        let eret_src = emit_dense_bank_shard_runner_function(
+            &DenseBankShardInput {
+                name: "shard_eret_delay",
+                bank: BankId::new(1),
+                image_vram_start: 0x8000_0400,
+                image_vram_end: 0x8000_0408,
+                artifact_vram_start: 0x8000_0400,
+                artifact_vram_end: 0x8000_0408,
+                shard_vram_start: 0x8000_0400,
+                words: &eret_delay,
+                delay_lookahead: None,
+                verify_live_words: false,
+            },
+            LinkCallLowering::Pinned(&[]),
+        )
         .unwrap();
         assert!(
             eret_src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
             "ERET in a delay slot must emit the loud UNPREDICTABLE trap:\n{eret_src}"
         );
+    }
+}
+
+#[cfg(test)]
+mod link_call_lowering_tests {
+    use super::*;
+
+    const BASE: u32 = 0x8000_1000;
+    // A delay-slot word, so no straight-line fallthrough also lands on it.
+    const IN_BANK: u32 = 0x8000_101C;
+    const OUT_OF_BANK: u32 = 0x8000_2000;
+    const WORDS: [u32; 8] = [
+        0x0C00_0407, // jal IN_BANK
+        0x0000_0000,
+        0x0411_0004, // bal IN_BANK
+        0x0000_0000,
+        0x0411_03FB, // bal OUT_OF_BANK
+        0x0000_0000,
+        0x03E0_0008, // jr $ra
+        0x0000_0000,
+    ];
+
+    fn emitted(calls: LinkCallLowering<'_>) -> [String; 2] {
+        let dense = emit_bank_runner(
+            &BankInput {
+                name: "run_dense",
+                bank: BankId::new(7),
+                vram: BASE,
+                words: &WORDS,
+            },
+            calls,
+        );
+        let sparse = emit_sparse_bank_runner_function(
+            &SparseBankInput {
+                name: "run_sparse",
+                bank: BankId::new(7),
+                blocks: &[BankBlockInput {
+                    vram: BASE,
+                    words: &WORDS,
+                }],
+            },
+            calls,
+        );
+        [dense, sparse]
+    }
+
+    fn call(target: u32) -> String {
+        format!("target_pc: GuestPc::new({target:#010X}), resume")
+    }
+
+    fn direct(target: u32) -> String {
+        format!(
+            "BlockExit::Transfer(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X})))",
+            7u64
+        )
+    }
+
+    fn host(target: u32) -> String {
+        format!("HostCall {{ vram: GuestPc::new({target:#010X})")
+    }
+
+    fn resolved_transfer(target: u32) -> String {
+        format!("target_pc: GuestPc::new({target:#010X}) }}")
+    }
+
+    #[test]
+    fn runtime_resolved_link_calls_never_bypass_the_runtime() {
+        for src in emitted(LinkCallLowering::RuntimeResolved) {
+            assert_eq!(src.matches(&call(IN_BANK)).count(), 2, "{src}");
+            assert_eq!(src.matches(&call(OUT_OF_BANK)).count(), 1, "{src}");
+            assert!(!src.contains(&direct(IN_BANK)), "{src}");
+            assert!(!src.contains(&resolved_transfer(OUT_OF_BANK)), "{src}");
+            assert!(!src.contains("HostCall"), "{src}");
+        }
+    }
+
+    #[test]
+    fn pinned_link_calls_transfer_directly_except_to_pinned_hosts() {
+        for src in emitted(LinkCallLowering::Pinned(&[])) {
+            assert!(!src.contains(&call(IN_BANK)), "{src}");
+            assert_eq!(src.matches(&direct(IN_BANK)).count(), 2, "{src}");
+            assert!(src.contains(&resolved_transfer(OUT_OF_BANK)), "{src}");
+        }
+        for src in emitted(LinkCallLowering::Pinned(&[IN_BANK])) {
+            assert_eq!(src.matches(&host(IN_BANK)).count(), 2, "{src}");
+            assert!(!src.contains(&direct(IN_BANK)), "{src}");
+        }
     }
 }

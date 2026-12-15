@@ -7,9 +7,10 @@
 //! initial `RecompContext` + `Rdram`, then asserts the final architectural state
 //! (all GPRs, HI/LO, COP0 Count/Compare, the FPU condition flag), the full RDRAM
 //! image, and retired instruction count are byte-identical. Typed exits also
-//! match except for a statically-known in-bank JAL: an AOT runner with an
-//! explicit empty host-call inventory may transfer directly, while the dynamic
-//! lane must retain `ResolveCall` so the owner can apply host-first precedence.
+//! match too: the AOT runner is emitted with
+//! [`LinkCallLowering::RuntimeResolved`], so a taken link call (JAL or BxxAL,
+//! in-bank included) leaves both lanes as `ResolveCall` and the owner applies
+//! host-first precedence.
 //!
 //! The AOT runner is emitted Rust; it is compiled into a host binary that links
 //! this crate, so the same binary can call the emitted function AND the library
@@ -23,7 +24,7 @@ mod support;
 use support::current_dev_interpreter_link_spec;
 
 use fn64_cpu_runtime::BankId;
-use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput};
+use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
 
 /// One synthetic bank plus the initial machine state to run it from. Every
 /// program's words decode to ordinary integer/control/memory ops (no FPU/COP0),
@@ -354,6 +355,83 @@ fn programs() -> Vec<Program> {
             entry: BASE,
             budget: 64,
             init_regs: &[(31, 0x8000_9000)],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        // Taken BGEZAL to an in-bank target: a call, like JAL.
+        Program {
+            name: "p_bgezal_taken",
+            bank: 0x44,
+            vram: BASE,
+            words: &[
+                0x0411_0002, // 1000 bgezal $zero,+2 -> taken, target 100C
+                0x2404_0003, // 1004 addiu $a0,$zero,3 (delay)
+                0x2405_0009, // 1008 addiu $a1,$zero,9 (fallthrough, not reached)
+                0x2402_002A, // 100C addiu $v0,$zero,42
+                0x03E0_0008, // 1010 jr $ra
+                0x0000_0000, // 1014 nop
+            ],
+            entry: BASE,
+            budget: 64,
+            init_regs: &[(31, 0x8000_9000)],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        // Untaken BLTZAL still links $ra and runs its delay slot, then falls
+        // through; exit via $s0 because $ra now points into the bank.
+        Program {
+            name: "p_bltzal_not_taken",
+            bank: 0x45,
+            vram: BASE,
+            words: &[
+                0x2402_0004, // 1000 addiu $v0,$zero,4
+                0x0450_0002, // 1004 bltzal $v0,+2 -> not taken
+                0x2404_0007, // 1008 addiu $a0,$zero,7 (delay runs)
+                0x2405_0009, // 100C addiu $a1,$zero,9
+                0x0200_0008, // 1010 jr $s0
+                0x0000_0000, // 1014 nop
+            ],
+            entry: BASE,
+            budget: 64,
+            init_regs: &[(16, 0x8000_9000)],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        // Taken BGEZALL: a call whose delay slot runs.
+        Program {
+            name: "p_bgezall_taken",
+            bank: 0x46,
+            vram: BASE,
+            words: &[
+                0x0413_0002, // 1000 bgezall $zero,+2 -> taken, target 100C
+                0x2404_0001, // 1004 addiu $a0,$zero,1 (delay runs)
+                0x2405_00AA, // 1008 addiu $a1,$zero,0xAA (not reached)
+                0x2402_002A, // 100C addiu $v0,$zero,42
+                0x03E0_0008, // 1010 jr $ra
+                0x0000_0000, // 1014 nop
+            ],
+            entry: BASE,
+            budget: 64,
+            init_regs: &[(31, 0x8000_9000)],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        // Untaken BLTZALL links $ra but annuls its delay slot.
+        Program {
+            name: "p_bltzall_annul",
+            bank: 0x47,
+            vram: BASE,
+            words: &[
+                0x2402_0004, // 1000 addiu $v0,$zero,4
+                0x0452_0002, // 1004 bltzall $v0,+2 -> not taken
+                0x2404_00FF, // 1008 addiu $a0,$zero,255 (delay: ANNULLED)
+                0x2405_0009, // 100C addiu $a1,$zero,9
+                0x0200_0008, // 1010 jr $s0
+                0x0000_0000, // 1014 nop
+            ],
+            entry: BASE,
+            budget: 64,
+            init_regs: &[(16, 0x8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -1108,12 +1186,15 @@ fn interpreter_matches_aot_bank_runner_on_ordinary_programs() {
     // Emit one AOT runner per program (its `name` is the emitted fn name).
     let mut emitted = String::new();
     for p in &programs {
-        emitted.push_str(&emit_bank_runner(&BankInput {
-            name: p.name,
-            bank: BankId::new(p.bank),
-            vram: p.vram,
-            words: p.words,
-        }));
+        emitted.push_str(&emit_bank_runner(
+            &BankInput {
+                name: p.name,
+                bank: BankId::new(p.bank),
+                vram: p.vram,
+                words: p.words,
+            },
+            LinkCallLowering::RuntimeResolved,
+        ));
         emitted.push('\n');
     }
 
@@ -1595,8 +1676,7 @@ fn check(
     assert_cop0_authority_case(name, bank, vram, &interp_run, &interp_state);
     assert_cop0_authority_case(name, bank, vram, &aot_run, &aot_state);
 
-    if name == "p_jal" {{
-        assert_eq!(interp_run.instructions, aot_run.instructions);
+    if matches!(name, "p_jal" | "p_bgezal_taken" | "p_bgezall_taken") {{
         assert_eq!(interp_run.instructions, 2);
         assert_eq!(
             interp_run.exit,
@@ -1606,15 +1686,6 @@ fn check(
                 resume: ExecutionKey::new(bank, GuestPc::new(vram + 8)),
             }}
         );
-        assert_eq!(
-            aot_run.exit,
-            BlockExit::Transfer(ExecutionKey::new(bank, GuestPc::new(vram + 12)))
-        );
-        assert_eq!(
-            interp_state, aot_state,
-            "[{{name}}] architectural state diverged across intentional call-boundary policy"
-        );
-        return;
     }}
 
     assert_eq!(
