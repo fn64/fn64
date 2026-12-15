@@ -16,10 +16,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Called by scheduled-main.yml (docs/CI.md): the same jobs on main's HEAD every 3 hours.
+  workflow_call:
 
+# A scheduled run has its own group and is never cancelled by a push: back-to-back landings
+# would otherwise cancel every run on main before it finishes (github.event_name is the
+# caller's event inside workflow_call).
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -189,6 +194,8 @@ jobs:
       # (docs/CLEAN-ROOM.md#generic-behavior-only).
       - run: python3 scripts/lint-per-rom.py --self-test
       - run: python3 scripts/lint-per-rom.py
+      # The scheduled-main.yml `report` job's failure filter (known-failing lanes are not a failure).
+      - run: python3 scripts/ci-scheduled-report.py --self-test
       # No retail titles in tracked files. The title list is private, so this
       # skips with a notice on hosted runners and fails closed on the Studio
       # (docs/CLEAN-ROOM.md#no-retail-titles-in-git).

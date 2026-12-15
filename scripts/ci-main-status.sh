@@ -14,7 +14,7 @@ show_issues=0
 [[ "${1:-}" == "--issues" ]] && show_issues=1
 
 status=0
-for wf in "CI" "Portable tests" "RT64 oracle parity"; do
+for wf in "CI" "Portable tests" "Scheduled main CI" "RT64 oracle parity"; do
   run="$(gh run list --repo "$repo" --branch main --workflow "$wf" --limit 5 \
     --json databaseId,status,conclusion,headSha,createdAt,url \
     --jq '[.[] | select(.status=="completed")][0] // empty')"
@@ -27,9 +27,9 @@ for wf in "CI" "Portable tests" "RT64 oracle parity"; do
   echo "   $(jq -r .url <<<"$run")"
   gh run view "$id" --repo "$repo" --json jobs --jq '
     .jobs[] | select(.conclusion=="failure")
-    | "   " + (if (.name | startswith("known-failing")) then "TRACKED " else "FAILED  " end) + .name + "  " + .url' || true
+    | "   " + (if (.name | test("known-failing")) then "TRACKED " else "FAILED  " end) + .name + "  " + .url' || true
   if gh run view "$id" --repo "$repo" --json jobs \
-      --jq '.jobs[] | select(.conclusion=="failure" and (.name|startswith("known-failing")|not)) | .name' | grep -q .; then
+      --jq '.jobs[] | select(.conclusion=="failure" and (.name|test("known-failing")|not)) | .name' | grep -q .; then
     status=1
   fi
 done

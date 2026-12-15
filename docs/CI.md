@@ -14,8 +14,21 @@ and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 | `ci.yml` `clippy`, `doc-drift lint` | Linux | lints; `doc-drift lint` also runs the lane coverage lint below |
 | `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio | macOS-bound code only (see the macOS audit) |
 | `portable-tests.yml` | Linux | every portable crate x feature configuration, built and tested |
+| `scheduled-main.yml` | same as the two rows above | `ci.yml` and `portable-tests.yml` on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
 | `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
+
+## Scheduled main CI
+
+Every push cancels the in-progress `ci.yml` run, so during a landing burst no run on main reaches its
+nextest and macOS jobs. `scheduled-main.yml` calls `ci.yml` and `portable-tests.yml` (both have a
+`workflow_call` trigger) on main's HEAD at minute 17 of every third hour. Its concurrency group
+(`scheduled-main`, and `ci-schedule-...` inside the called workflows) is separate from the push groups and
+never cancels in progress, so pushes cannot cancel it. The jobs and lanes are the same as for a push, with no
+Windows builds on GitHub. The `report` job runs `scripts/ci-scheduled-report.py`: a failed job whose name does not
+contain `known-failing` opens the issue "Scheduled CI failed on main", or comments on the open one. A clean
+run never closes it. `scripts/ci-main-status.sh` lists the workflow with the others, with the tracked lanes apart.
+The self-hosted macOS job takes a Studio build slot like any other, so a scheduled run costs one slot-run per three hours.
 
 ## Generic behavior only (per-ROM lint)
 

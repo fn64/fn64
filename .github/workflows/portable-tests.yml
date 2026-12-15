@@ -18,11 +18,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
-# Own group: ci.yml's group would let the two workflows cancel each other.
+# Own group: ci.yml's group would let the two workflows cancel each other. A scheduled run
+# (scheduled-main.yml) has its own group and is not cancelled by pushes.
 concurrency:
-  group: portable-${{ github.ref }}
-  cancel-in-progress: true
+  group: portable-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -1,0 +1,45 @@
+# Full CI on main's HEAD every 3 hours.
+#
+# ci.yml cancels its in-progress run on every push (right for PRs), and during a landing burst
+# that cancels every run on main before nextest and the macOS job finish. This workflow runs
+# the same two workflows (ci.yml and portable-tests.yml, via workflow_call) on a schedule, in
+# its own concurrency group, so pushes cannot cancel it. No Windows builds on GitHub: the lanes
+# come from .github/ci/feature-lanes.json exactly as for a push (docs/CI.md).
+#
+# A failure outside the "known-failing (tracked)" lanes files or updates one issue
+# (scripts/ci-scheduled-report.py); cross-platform failures surface, they are not hidden.
+name: Scheduled main CI
+
+on:
+  schedule:
+    # Off the hour: GitHub's shared scheduler queues the top of the hour.
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: scheduled-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  portable:
+    uses: ./.github/workflows/portable-tests.yml
+  report:
+    name: report failures
+    needs: [ci, portable]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/ci-scheduled-report.py --self-test
+      - run: python3 scripts/ci-scheduled-report.py
+        env:
+          GH_TOKEN: ${{ github.token }}
