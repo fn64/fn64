@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,9 @@ EXTERNAL_VOLUME = "/Volumes/External"
 DISK_WARN_GIB = 50
 
 
+NODE = shutil.which("node") or "/opt/homebrew/bin/node"
+
+
 def run(*cmd: str, timeout: float = 10) -> str:
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
@@ -46,7 +50,7 @@ def run(*cmd: str, timeout: float = 10) -> str:
 
 def pool_status(pool: str) -> dict:
     try:
-        d = json.loads(run("node", str(SLOT_CLI), "status", "--pool", pool))
+        d = json.loads(run(NODE, str(SLOT_CLI), "status", "--pool", pool))
         return {"active": d["active"], "capacity": d["capacity"]}
     except (ValueError, KeyError):
         return {"active": None, "capacity": None}
@@ -71,7 +75,7 @@ def count_waiters(rows, pool: str) -> int:
 
 def ship_lock(repo: str) -> dict:
     try:
-        status = json.loads(run("node", str(SHIP_LOCK), "status", "--repo", repo)) or {}
+        status = json.loads(run(NODE, str(SHIP_LOCK), "status", "--repo", repo)) or {}
     except ValueError:
         status = {}
     owner = status.get("owner") or {}
@@ -99,7 +103,9 @@ def landing_queue(repo: str) -> int:
 
 
 def rustc_cores(rows, prev: dict[int, float], dt: float) -> tuple[dict, dict[int, float]]:
-    now = {pid: cpu for pid, _, cpu, comm, _ in rows if comm.endswith("rustc")}
+    # `ps -o comm=` next to `args=` is cut to 16 characters on macOS, so the executable is the
+    # first word of args.
+    now = {pid: cpu for pid, _, cpu, _, args in rows if args.split(None, 1)[0].endswith("/rustc")}
     used = sum(max(0.0, cpu - prev[pid]) for pid, cpu in now.items() if pid in prev)
     return {"procs": len(now), "cores": round(used / dt, 1) if dt > 0 else None}, now
 
@@ -188,7 +194,8 @@ def self_test() -> int:
     rows = [(1, 0, 0.0, "/usr/bin/node", "node /x/build-slot.mjs exec --pool build --holder a -- cargo"),
             (2, 0, 0.0, "/usr/bin/node", "node /x/build-slot.mjs exec --pool build --holder b -- cargo"),
             (3, 0, 0.0, "/usr/bin/node", "node /x/build-slot.mjs exec --pool run --holder c -- x"),
-            (4, 1, 5.0, "/x/rustc", "rustc a"), (5, 1, 9.0, "/x/rustc", "rustc b")]
+            (4, 1, 5.0, "/x/rustc", "/x/rustc a"), (5, 1, 9.0, "/x/rustc", "/x/rustc b"),
+            (7, 1, 4.0, "/opt/homebrew/bi", "/opt/homebrew/bin/sccache rustc c")]
     assert count_waiters(rows, "build") == 2 and count_waiters(rows, "run") == 1
     cores, cpu = rustc_cores(rows, {4: 3.0, 5: 9.0, 6: 1.0}, 2.0)
     assert cores == {"procs": 2, "cores": 1.0} and cpu == {4: 5.0, 5: 9.0}, (cores, cpu)
