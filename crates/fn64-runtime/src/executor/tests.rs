@@ -249,6 +249,156 @@ fn untracked_queue_behaves_as_zero_capacity_not_a_panic() {
     );
 }
 
+fn write_i32(buf: &mut [u8], off: usize, value: i32) {
+    buf[off..off + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// A queue built by a guest-run `osCreateMesgQueue` copy (the host shim never
+/// saw it) holds its capacity in the struct's `msgCount`. An event posted
+/// before any receiver blocks must be queued there, not dropped against an
+/// assumed zero capacity -- the dropped OS_EVENT_SI that left controller init
+/// waiting forever.
+#[test]
+fn guest_created_queue_adopts_its_msgcount_and_keeps_an_early_post() {
+    const Q_OFF: usize = 0x1000;
+    let mut rdram = vec![0u8; 0x2000];
+    write_i32(&mut rdram, Q_OFF + 0x10, 8);
+
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    let q = RdramAddr::from_offset(Q_OFF as u32);
+
+    exec.inject_event(ExternalEvent::DirectPost { queue_addr: q, msg: 0x5A });
+
+    assert_eq!(exec.queue_capacity(q), 8, "capacity comes from the guest msgCount");
+    assert_eq!(read_i32(&rdram, Q_OFF + 0x08), 1, "validCount mirrors the queued post");
+    assert_eq!(read_i32(&rdram, Q_OFF + 0x10), 8, "msgCount is left as the guest set it");
+    assert_eq!(
+        exec.recv_mesg(0, q, /* blocking */ false),
+        RecvMesgOutcome::Delivered(0x5A),
+        "the post made before the receiver arrived is still there"
+    );
+}
+
+/// A guest queue drained by guest-run libultra keeps its ring head where the
+/// last receive left it; adoption must not rewind `first` to zero.
+#[test]
+fn adopted_queue_keeps_the_guest_ring_head() {
+    const Q_OFF: usize = 0x1000;
+    let mut rdram = vec![0u8; 0x2000];
+    write_i32(&mut rdram, Q_OFF + 0x0C, 3);
+    write_i32(&mut rdram, Q_OFF + 0x10, 4);
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    let q = RdramAddr::from_offset(Q_OFF as u32);
+
+    assert_eq!(
+        exec.recv_mesg(0, q, /* blocking */ false),
+        RecvMesgOutcome::WouldBlock
+    );
+    assert_eq!(read_i32(&rdram, Q_OFF + 0x0C), 3, "first is not rewound");
+    exec.inject_event(ExternalEvent::DirectPost { queue_addr: q, msg: 0x11 });
+    exec.inject_event(ExternalEvent::DirectPost { queue_addr: q, msg: 0x22 });
+    assert_eq!(read_i32(&rdram, Q_OFF + 0x0C), 3);
+    assert_eq!(read_i32(&rdram, Q_OFF + 0x08), 2);
+    for expected in [0x11, 0x22] {
+        assert_eq!(
+            exec.recv_mesg(0, q, false),
+            RecvMesgOutcome::Delivered(expected)
+        );
+    }
+    assert_eq!(read_i32(&rdram, Q_OFF + 0x0C), 1, "the head wraps past the ring end");
+}
+
+/// The SI/PFS completion preflight sees a guest-created queue before any send
+/// or receive has touched it, and still reports a bzero'd one as never created.
+#[test]
+fn queue_activity_adopts_a_guest_created_queue_but_not_a_bzeroed_one() {
+    let mut rdram = vec![0u8; 0x2000];
+    write_i32(&mut rdram, 0x1000 + 0x10, 2);
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+
+    let created = exec
+        .queue_activity(RdramAddr::from_offset(0x1000))
+        .expect("a guest-created queue is initialized");
+    assert_eq!((created.capacity, created.valid_count), (2, 0));
+    assert_eq!(exec.queue_activity(RdramAddr::from_offset(0x1800)), None);
+    assert_eq!(
+        exec.queue_valid_count(RdramAddr::from_offset(0x1800)),
+        None,
+        "the preflight does not install a queue for a never-created struct"
+    );
+}
+
+#[test]
+#[should_panic(expected = "runs past the 0x2000-byte RDRAM allocation")]
+fn untracked_queue_past_the_rdram_end_traps() {
+    let mut rdram = vec![0u8; 0x2000];
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    exec.recv_mesg(0, RdramAddr::from_offset(0x1ff0), false);
+}
+
+#[test]
+#[should_panic(expected = "is not word-aligned")]
+fn untracked_queue_at_an_unaligned_address_traps() {
+    let mut rdram = vec![0u8; 0x2000];
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    exec.recv_mesg(0, RdramAddr::from_offset(0x1002), false);
+}
+
+#[test]
+#[should_panic(expected = "has first 4 outside its 4-message ring")]
+fn untracked_queue_with_a_corrupt_ring_head_traps() {
+    let mut rdram = vec![0u8; 0x2000];
+    write_i32(&mut rdram, 0x1000 + 0x0C, 4);
+    write_i32(&mut rdram, 0x1000 + 0x10, 4);
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    exec.recv_mesg(0, RdramAddr::from_offset(0x1000), false);
+}
+
+/// A bzero'd struct in registered RDRAM still reads `msgCount == 0` and stays
+/// zero-capacity.
+#[test]
+fn bzeroed_queue_in_rdram_stays_zero_capacity() {
+    let mut rdram = vec![0u8; 0x2000];
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    let q = RdramAddr::from_offset(0x1000);
+
+    assert_eq!(
+        exec.send_mesg(0, q, 0xDEAD, /* blocking */ false),
+        SendMesgOutcome::DroppedWouldBlock
+    );
+    assert_eq!(exec.queue_capacity(q), 0);
+}
+
+#[test]
+#[should_panic(expected = "already holds 2 guest-queued message(s)")]
+fn untracked_queue_holding_guest_messages_traps() {
+    const Q_OFF: usize = 0x1000;
+    let mut rdram = vec![0u8; 0x2000];
+    write_i32(&mut rdram, Q_OFF + 0x08, 2);
+    write_i32(&mut rdram, Q_OFF + 0x10, 4);
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    exec.recv_mesg(0, RdramAddr::from_offset(Q_OFF as u32), false);
+}
+
+#[test]
+#[should_panic(expected = "has msgCount -1")]
+fn untracked_queue_with_a_corrupt_msgcount_traps() {
+    const Q_OFF: usize = 0x1000;
+    let mut rdram = vec![0u8; 0x2000];
+    write_i32(&mut rdram, Q_OFF + 0x10, -1);
+    let mut exec = Executor::new();
+    unsafe { exec.set_rdram_base_with_len(rdram.as_mut_ptr(), rdram.len()) };
+    exec.recv_mesg(0, RdramAddr::from_offset(Q_OFF as u32), false);
+}
+
 /// Without a registered rdram base (unit-test executors that never boot a
 /// real rdram), the mirror is a safe no-op -- never a null deref.
 #[test]

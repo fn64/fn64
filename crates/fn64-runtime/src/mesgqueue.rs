@@ -6,8 +6,10 @@
 //! that a queue whose `blocked_on_recv`/`blocked_on_send` fields could hold
 //! anything other than "genuinely empty" on construction corrupted the
 //! reference runtime's scheduler by treating a stale sentinel as a real
-//! blocked thread. This module's `MesgQueue::new` is the only constructor,
-//! and there is no raw-field-write path from outside this module at all —
+//! blocked thread. Every constructor here (`MesgQueue::new`, and `empty_at`
+//! and `zero_capacity` for queues the host adopts from guest memory) yields
+//! empty blocked lists, and there is no raw-field-write path from outside
+//! this module at all —
 //! the empty-blocked-list invariant is enforced by having no other way to
 //! produce a `MesgQueue`, not by convention at each call site.
 //!
@@ -256,9 +258,9 @@ pub struct MesgQueue {
 }
 
 impl MesgQueue {
-    /// The only constructor. Always produces an empty queue with empty
-    /// blocked lists -- this is `osCreateMesgQueue`'s real, load-bearing
-    /// reset (rung 12), not an implementation detail.
+    /// Always produces an empty queue with empty blocked lists -- this is
+    /// `osCreateMesgQueue`'s real, load-bearing reset (rung 12), not an
+    /// implementation detail.
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "osCreateMesgQueue requires count > 0");
         MesgQueue {
@@ -267,6 +269,20 @@ impl MesgQueue {
             first: 0,
             blocked_on_recv: BlockedList::default(),
             blocked_on_send: BlockedSenderList::default(),
+        }
+    }
+
+    /// An empty queue whose ring head sits at `first`: a queue created by
+    /// guest-run libultra and drained there before the host first used it.
+    /// Like [`Self::new`] it has no messages and no blocked threads.
+    pub fn empty_at(capacity: usize, first: usize) -> Self {
+        assert!(
+            first < capacity,
+            "ring head {first} outside a {capacity}-message queue"
+        );
+        MesgQueue {
+            first,
+            ..Self::new(capacity)
         }
     }
 
@@ -281,7 +297,8 @@ impl MesgQueue {
     /// `is_empty_queue()` are both always true, so `try_send`/`try_recv`
     /// return `WouldBlock` without ever reaching their `% buffer.len()` (which
     /// would panic on a 0-length buffer). See `Executor::queue_mut`, which
-    /// lazily installs this on first use of an untracked queue.
+    /// lazily installs this on first use of an untracked queue whose guest
+    /// `msgCount` is 0.
     pub fn zero_capacity() -> Self {
         MesgQueue {
             buffer: Vec::new().into_boxed_slice(),

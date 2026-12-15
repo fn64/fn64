@@ -66,6 +66,9 @@ pub const OS_EVENT_VI: u32 = 7;
 const MQ_VALIDCOUNT_OFF: u32 = 0x08;
 const MQ_FIRST_OFF: u32 = 0x0C;
 const MQ_MSGCOUNT_OFF: u32 = 0x10;
+/// Largest `msgCount` accepted when adopting a guest-created queue: libultra
+/// takes an `s32`, and anything above this is a corrupt struct, not a queue.
+const MAX_ADOPTED_QUEUE_CAPACITY: i32 = 0x1_0000;
 
 /// Pointer-free registration state for the guest RDRAM buffer.
 ///
@@ -1247,14 +1250,7 @@ impl Executor {
         // Same KSEG0-relative translation MEM_W uses: RdramAddr::offset() is
         // already the physical rdram byte offset, so write straight there in
         // native byte order (matching the recomp's `*(int32_t*)` MEM_W).
-        let end = mq_addr.offset() as usize + MQ_MSGCOUNT_OFF as usize + 4;
-        assert!(
-            end <= self.rdram_len,
-            "OSMesgQueue mirror at rdram offset {:#x} runs past the {:#x}-byte RDRAM \
-             allocation -- guest code handed the executor a corrupt OSMesgQueue pointer",
-            mq_addr.offset(),
-            self.rdram_len,
-        );
+        let struct_start = self.queue_struct_start(mq_addr, "OSMesgQueue mirror");
         // Declare the write. This mirror bypasses `RdramViewMut`/`RdramPtr`
         // and writes the allocation through a raw pointer, so nothing else
         // attributes it -- and an OSMesgQueue can sit inside a watched
@@ -1288,7 +1284,8 @@ impl Executor {
         bytes[0..4].copy_from_slice(&valid.to_be_bytes());
         bytes[4..8].copy_from_slice(&first.to_be_bytes());
         bytes[8..12].copy_from_slice(&msgcount.to_be_bytes());
-        let start = mq_addr.offset().wrapping_add(MQ_VALIDCOUNT_OFF);
+        let start = u32::try_from(struct_start + MQ_VALIDCOUNT_OFF as usize)
+            .expect("an in-bounds OSMesgQueue lies in the 32-bit RDRAM domain");
         debug_assert_eq!(MQ_FIRST_OFF, MQ_VALIDCOUNT_OFF + 4);
         debug_assert_eq!(MQ_MSGCOUNT_OFF, MQ_VALIDCOUNT_OFF + 8);
 
@@ -1306,7 +1303,7 @@ impl Executor {
         // the bounds assert above proved this span lies inside it.
         unsafe {
             let write = |off: u32, val: i32| {
-                let o = mq_addr.offset().wrapping_add(off) as usize;
+                let o = struct_start + off as usize;
                 std::ptr::copy_nonoverlapping(val.to_ne_bytes().as_ptr(), base.add(o), 4);
             };
             write(MQ_VALIDCOUNT_OFF, valid);
@@ -1832,22 +1829,91 @@ impl Executor {
     }
 
     fn queue_mut(&mut self, mq_addr: RdramAddr) -> &mut MesgQueue {
-        // An untracked queue is one the guest never passed to
-        // `osCreateMesgQueue` -- i.e. a bzero'd `OSMesgQueue` struct used
-        // directly. Real libultra honors such a queue as zero-capacity
-        // (`msgCount == 0`): every NOBLOCK send finds it full (-1), every
-        // NOBLOCK recv finds it empty (-1). OoT's audio driver relies on
-        // exactly this for `gAudioCtx.asyncLoadUnkMediumQueue`, which the
-        // decomp never creates (`audio/internal/load.c:1652,1717-1718`). Lazily
-        // install a zero-capacity queue rather than panicking, so we execute
-        // that real behavior faithfully instead of aborting. See
-        // `MesgQueue::zero_capacity`'s doc comment. A genuine harness gap
-        // (a queue that SHOULD have been created with capacity) still surfaces
-        // as its own downstream symptom, not a masked no-op, because a
-        // wrongly-zero-capacity queue makes every send/recv fail visibly.
+        if !self.queues.contains_key(&mq_addr.offset()) {
+            let adopted = self.adopt_untracked_queue(mq_addr);
+            self.queues.insert(mq_addr.offset(), adopted);
+            self.mirror_queue_to_rdram(mq_addr);
+        }
         self.queues
-            .entry(mq_addr.offset())
-            .or_insert_with(MesgQueue::zero_capacity)
+            .get_mut(&mq_addr.offset())
+            .expect("queue registered above")
+    }
+
+    /// Storage offset of the `OSMesgQueue` struct at `mq_addr`, proven
+    /// word-aligned and wholly inside the registered RDRAM through `msgCount`.
+    /// The counters are aligned native words; an unaligned or out-of-range
+    /// pointer is a corrupt queue, not a queue.
+    fn queue_struct_start(&self, mq_addr: RdramAddr, what: &str) -> usize {
+        let start = mq_addr.offset() as usize;
+        assert!(
+            start % 4 == 0,
+            "{what} at rdram offset {start:#x} is not word-aligned -- guest code handed \
+             the executor a corrupt OSMesgQueue pointer",
+        );
+        assert!(
+            start + MQ_MSGCOUNT_OFF as usize + 4 <= self.rdram_len,
+            "{what} at rdram offset {start:#x} runs past the {:#x}-byte RDRAM allocation \
+             -- guest code handed the executor a corrupt OSMesgQueue pointer",
+            self.rdram_len,
+        );
+        start
+    }
+
+    /// The host-side queue for an `OSMesgQueue` the executor never saw
+    /// created. libultra keeps a queue's capacity in the struct itself
+    /// (`msgCount` @ 0x10), so it is read from guest memory rather than
+    /// assumed: a struct only ever `bzero`'d reads 0 and stays zero-capacity
+    /// (every NOBLOCK send full, every NOBLOCK recv empty -- OoT's
+    /// `gAudioCtx.asyncLoadUnkMediumQueue` relies on that), and a struct built
+    /// by a guest-run `osCreateMesgQueue` copy reads its real capacity. Without
+    /// a registered RDRAM there is no struct to read (unit tests), so the queue
+    /// is zero-capacity.
+    fn adopt_untracked_queue(&self, mq_addr: RdramAddr) -> MesgQueue {
+        let Some(base) = self.rdram_base else {
+            return MesgQueue::zero_capacity();
+        };
+        let struct_start = self.queue_struct_start(mq_addr, "untracked OSMesgQueue");
+        // SAFETY: `base` is the one registered process RDRAM allocation and the
+        // bounds assert above proved both words lie inside it. Guest words are
+        // stored in native order at their aligned offset (see the mirror).
+        let read = |off: u32| unsafe {
+            let mut word = [0u8; 4];
+            let o = struct_start + off as usize;
+            std::ptr::copy_nonoverlapping(base.add(o), word.as_mut_ptr(), 4);
+            i32::from_ne_bytes(word)
+        };
+        let msg_count = read(MQ_MSGCOUNT_OFF);
+        let valid_count = read(MQ_VALIDCOUNT_OFF);
+        let first = read(MQ_FIRST_OFF);
+        assert!(
+            (0..=MAX_ADOPTED_QUEUE_CAPACITY).contains(&msg_count),
+            "untracked OSMesgQueue at rdram offset {:#x} has msgCount {msg_count}; \
+             a guest queue holds 0..={MAX_ADOPTED_QUEUE_CAPACITY} messages",
+            mq_addr.offset(),
+        );
+        // The messages of a non-empty guest queue live in its guest `msg[]`
+        // ring, which the host does not model; adopting the count alone would
+        // lose them.
+        assert_eq!(
+            valid_count,
+            0,
+            "untracked OSMesgQueue at rdram offset {:#x} already holds {valid_count} \
+             guest-queued message(s); a queue filled by guest-run libultra cannot be \
+             handed to the host kernel",
+            mq_addr.offset(),
+        );
+        if msg_count == 0 {
+            return MesgQueue::zero_capacity();
+        }
+        // A drained guest queue keeps its ring head where the last receive
+        // left it; the host continues from there rather than rewinding it.
+        assert!(
+            (0..msg_count).contains(&first),
+            "untracked OSMesgQueue at rdram offset {:#x} has first {first} outside its \
+             {msg_count}-message ring",
+            mq_addr.offset(),
+        );
+        MesgQueue::empty_at(msg_count as usize, first as usize)
     }
 
     // ---- osSetEventMesg / external event injection ----------------------
@@ -2983,7 +3049,19 @@ impl Executor {
     /// requires an unshared queue. In particular, an empty queue with an older
     /// blocked receiver is not private: that receiver would steal the next
     /// completion post and strand the synchronous caller.
-    pub fn queue_activity(&self, mq_addr: RdramAddr) -> Option<MesgQueueActivity> {
+    ///
+    /// A queue the host never saw created is adopted here exactly as on its
+    /// first send or receive, when its guest struct holds a capacity; `None`
+    /// means no `osCreateMesgQueue` ever ran on it, host or guest.
+    pub fn queue_activity(&mut self, mq_addr: RdramAddr) -> Option<MesgQueueActivity> {
+        if !self.queues.contains_key(&mq_addr.offset()) {
+            let adopted = self.adopt_untracked_queue(mq_addr);
+            if adopted.capacity() == 0 {
+                return None;
+            }
+            self.queues.insert(mq_addr.offset(), adopted);
+            self.mirror_queue_to_rdram(mq_addr);
+        }
         self.queues.get(&mq_addr.offset()).map(MesgQueue::activity)
     }
 

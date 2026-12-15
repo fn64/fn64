@@ -3936,13 +3936,27 @@ pub struct MesgQueue {
   single mutation path can write it at all — there is no `unsafe`, no raw
   pointer cast, and no second writer to race.
 - **What `osCreateMesgQueue` resets (rung 12).** `MesgQueue::new(buffer,
-  count)` is the only constructor; it always produces `valid_count: 0,
-  first: 0, blocked_on_recv: None, blocked_on_send: None`. There is
+  count)` always produces `valid_count: 0, first: 0, blocked_on_recv: None,
+  blocked_on_send: None`; the two adoption constructors (`empty_at`,
+  `zero_capacity`) differ only in ring head or capacity. There is
   structurally no way to observe a freshly-created queue with a non-empty
   blocked list, which is exactly the invariant rung 12 found the real ROM's
   `osCreateMesgQueue` establishes and found catastrophic when skipped
   (a queue whose fields still held whatever raw bytes were there before,
   interpreted by the empty-check as "something is blocked").
+- **A queue the host never saw created.** Under HostKernel a game can run its
+  own `osCreateMesgQueue` copy while `osRecvMesg`/`osSetEventMesg` are host
+  shims. On first touch the executor adopts such a queue with the capacity
+  libultra keeps in the struct (`msgCount` @ 0x10): a `bzero`'d struct reads
+  0 and stays zero-capacity, a guest-created one keeps its real size, so an
+  OS event posted before its receiver blocks is queued instead of dropped.
+  Adoption keeps the guest ring head (`first` @ 0x0C) and also happens at the
+  SI/PFS completion-queue preflight (`queue_activity`), which reports `None`
+  only for a struct no `osCreateMesgQueue` ever ran on. A struct that already
+  holds guest-queued messages (`validCount` != 0), or whose `msgCount` is
+  negative or above 0x10000 or whose `first` lies outside the ring, traps: its
+  messages live in a guest `msg[]` ring the host does not model. Adoption is
+  one-shot: a guest copy that re-creates an adopted queue later is not seen.
 - **Send/recv as coroutine yield points, not thread ops.** `try_send`/
   `try_recv` return an enum (`Delivered(Mesg)` or `WouldBlock`); the
   `fn64-abi` shim, on `WouldBlock`, registers the current coroutine on the
