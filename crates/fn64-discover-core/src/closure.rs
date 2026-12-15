@@ -586,6 +586,7 @@ pub fn concrete_successors(block: &BasicBlock) -> Vec<ConcreteSuccessor> {
         )],
         BlockTerminator::Indirect { via_call: false }
         | BlockTerminator::Return
+        | BlockTerminator::Eret
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }
@@ -604,7 +605,7 @@ fn ordinary_prefix_end(block: &BasicBlock) -> u32 {
         | BlockTerminator::Return
         | BlockTerminator::Indirect { .. }
         | BlockTerminator::ResolvedIndirect { .. } => block.end_va.saturating_sub(8),
-        BlockTerminator::Fallthrough { .. } | BlockTerminator::Trap => {
+        BlockTerminator::Fallthrough { .. } | BlockTerminator::Eret | BlockTerminator::Trap => {
             block.end_va.saturating_sub(4)
         }
         BlockTerminator::InvalidInstruction { pc, .. }

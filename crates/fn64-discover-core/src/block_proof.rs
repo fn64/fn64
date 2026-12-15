@@ -210,6 +210,7 @@ fn authority_delay_slot_va(block: &BasicBlock) -> Option<u32> {
         | BlockTerminator::Indirect { .. }
         | BlockTerminator::ResolvedIndirect { .. } => block.end_va.checked_sub(4),
         BlockTerminator::Fallthrough { .. }
+        | BlockTerminator::Eret
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }

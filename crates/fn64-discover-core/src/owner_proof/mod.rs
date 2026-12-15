@@ -909,7 +909,7 @@ fn validate_block(
             });
             true
         }
-        BlockTerminator::Return | BlockTerminator::Trap => true,
+        BlockTerminator::Return | BlockTerminator::Eret | BlockTerminator::Trap => true,
         BlockTerminator::InvalidInstruction { pc, word } => {
             blockers.insert(OwnerBlocker::InvalidInstruction {
                 pc: *pc,
@@ -1044,6 +1044,7 @@ fn validate_incoming(
             }
             BlockTerminator::Indirect { .. }
             | BlockTerminator::Return
+            | BlockTerminator::Eret
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }

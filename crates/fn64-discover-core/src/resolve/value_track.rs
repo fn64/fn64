@@ -2291,6 +2291,7 @@ pub(super) fn block_successor_edges(block: &BasicBlock) -> Vec<(u32, bool)> {
         BlockTerminator::Indirect { via_call: true } => vec![(block.end_va, false)],
         BlockTerminator::Return
         | BlockTerminator::Indirect { via_call: false }
+        | BlockTerminator::Eret
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }

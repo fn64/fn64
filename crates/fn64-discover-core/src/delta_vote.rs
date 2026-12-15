@@ -332,7 +332,7 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                     regs[31] = None;
                 }
             }
-            ControlOp::Trap | ControlOp::Invalid { .. } => {
+            ControlOp::Eret | ControlOp::Trap | ControlOp::Invalid { .. } => {
                 regs = [None; 32];
             }
             ControlOp::Plain => {

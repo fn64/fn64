@@ -481,6 +481,16 @@ understand:
 - Calls to interior block entries.
 - Handwritten assembly without standard stack frames.
 
+The runtime's `Instruction::Eret` semantics in `fn64-cpu-runtime/src/semantic`
+select EPC or ErrorEPC from COP0. Discovery ends the block at `eret` with
+no delay slot and no static successor. The next word needs independent
+reachability evidence. Transfer scanning leaves the exception return open
+unless the catalog resolver covers it.
+
+The `BlockTerminator::Eret` variant changes serialized snapshots and
+coverage digests for affected graphs. Regenerate those sealed workspaces
+even though the schema version is unchanged.
+
 > Implementation status (2026-07-18): `fn64-discover::cfg` consumes the same
 > `fn64-cpu-runtime::decode` authority used by recompilation. A reserved or
 > unsupported word is an `InvalidInstruction` terminator and is never marked

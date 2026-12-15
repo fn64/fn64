@@ -1377,7 +1377,7 @@ fn build_wrapper_cfg(
                         None
                     }
                 }
-                ControlOp::Trap | ControlOp::Invalid { .. } => return None,
+                ControlOp::Eret | ControlOp::Trap | ControlOp::Invalid { .. } => return None,
                 ControlOp::Jalr { .. } => return None,
                 ControlOp::Jr { rs } => {
                     if rs != 31 {
@@ -5240,7 +5240,8 @@ fn verify_scheduler_yield_primitive(
                             None
                         }
                     }
-                    ControlOp::Trap
+                    ControlOp::Eret
+                    | ControlOp::Trap
                     | ControlOp::Invalid { .. }
                     | ControlOp::Jalr { .. }
                     | ControlOp::Jr { .. } => {
@@ -5805,7 +5806,10 @@ fn verify_returning_callee(
                             None
                         }
                     }
-                    ControlOp::Trap | ControlOp::Invalid { .. } | ControlOp::Jalr { .. } => {
+                    ControlOp::Eret
+                    | ControlOp::Trap
+                    | ControlOp::Invalid { .. }
+                    | ControlOp::Jalr { .. } => {
                         return None;
                     }
                     ControlOp::Jr { rs } => {

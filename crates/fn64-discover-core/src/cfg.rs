@@ -61,15 +61,13 @@ pub enum ControlOp {
     /// `break`/`syscall`: exception-producing, terminates the block but is
     /// not a transfer to a decodable target.
     Trap,
+    /// Exception return to COP0 EPC or ErrorEPC. No delay slot or static successor.
+    Eret,
     /// Reserved or unsupported instruction. It is never ordinary code.
     Invalid { word: u32 },
 }
 
-/// Decode one big-endian MIPS-III word's control-flow shape. Returns `None`
-/// for opcodes this module does not need to recognize as control transfers
-/// (they are `ControlOp::Plain` from the caller's perspective, but `None`
-/// here specifically flags "not decodable as *any* recognized encoding",
-/// which is different from "decodable and ordinary" -- see [`decode_word`]).
+/// Classify one MIPS-III word using the runtime's shared decoder.
 pub fn classify_control(word: u32) -> ControlOp {
     use Instruction::*;
 
@@ -124,6 +122,7 @@ pub fn classify_control(word: u32) -> ControlOp {
             link: true,
         },
         Syscall { .. } | Break { .. } => ControlOp::Trap,
+        Eret => ControlOp::Eret,
         Unknown { word } => ControlOp::Invalid { word },
         _ => ControlOp::Plain,
     }
@@ -249,6 +248,8 @@ pub enum BlockTerminator {
     ResolvedIndirect { targets: Vec<u32>, via_call: bool },
     /// `break`/`syscall`: terminates the block, no successor.
     Trap,
+    /// Exception return to COP0 EPC or ErrorEPC. No delay slot or static successor.
+    Eret,
     /// The shared decoder rejected this word. The word is included in the
     /// block extent for diagnostics but is deliberately not `ProvenCode`.
     InvalidInstruction { pc: u32, word: u32 },
@@ -400,11 +401,11 @@ fn transfer_target_is_plausible_code(
     } else if crate::sig_scan::is_reserved_vr4300_opcode(word) {
         return false;
     }
-    let is_transfer = !matches!(
+    let has_delay_slot = !matches!(
         classify_control(word),
-        ControlOp::Plain | ControlOp::Trap | ControlOp::Invalid { .. }
+        ControlOp::Plain | ControlOp::Trap | ControlOp::Eret | ControlOp::Invalid { .. }
     );
-    if !is_transfer {
+    if !has_delay_slot {
         return true;
     }
     let Some(delay_word) = read_word(bank_bytes, off + 4) else {
@@ -682,12 +683,16 @@ pub fn build_cfg_fenced(
                     // the block, so no other early block boundary here.
                     continue;
                 }
-                ControlOp::Trap => {
+                ControlOp::Trap | ControlOp::Eret => {
                     mark(&mut word_class, pc, WordClass::ProvenCode);
                     blocks.push(BasicBlock {
                         start_va: block_start,
                         end_va: pc.wrapping_add(4),
-                        terminator: BlockTerminator::Trap,
+                        terminator: if op == ControlOp::Eret {
+                            BlockTerminator::Eret
+                        } else {
+                            BlockTerminator::Trap
+                        },
                     });
                     break;
                 }
@@ -1509,6 +1514,37 @@ mod tests {
             .any(|block| matches!(block.terminator, BlockTerminator::SelfReferentialBranch { .. })));
         assert_eq!(cfg.plain_delay_entry_aliases.len(), 1);
         assert_eq!(cfg.plain_delay_entry_aliases[0].entry_va, base + 4);
+    }
+
+    #[test]
+    fn eret_has_no_delay_slot_or_static_successor() {
+        let base = 0x8000_0000;
+        let next = base + 8;
+        let bytes = asm(&[NOP, 0x4200_0018, jal(base + 0x100), NOP]);
+        let cfg = build_cfg("boot", &bytes, base, &[base]);
+        assert_eq!(cfg.blocks.len(), 1);
+        assert_eq!(cfg.blocks[0].end_va, next);
+        assert_eq!(cfg.blocks[0].terminator, BlockTerminator::Eret);
+        assert!(crate::closure::concrete_successors(&cfg.blocks[0]).is_empty());
+        assert!(cfg.direct_calls.is_empty());
+        assert_eq!(cfg.word_class[&(base + 4)], WordClass::ProvenCode);
+        assert_ne!(cfg.word_class.get(&next), Some(&WordClass::ProvenCode));
+
+        let cfg = build_cfg("boot", &bytes, base, &[base, next]);
+        assert!(crate::closure::concrete_successors(&cfg.blocks[0]).is_empty());
+        assert_eq!(cfg.direct_calls, [(next, base + 0x100)]);
+    }
+
+    #[test]
+    fn eret_target_does_not_require_a_plain_word_after_it() {
+        let base = 0x8000_0000;
+        let bytes = asm(&[0x1000_0001, NOP, 0x4200_0018, jal(base)]);
+        let cfg = build_cfg("boot", &bytes, base, &[base]);
+        assert!(cfg.rejected_transfer_targets.is_empty());
+        assert!(cfg.blocks.iter().any(|block| {
+            block.start_va == base + 8 && block.terminator == BlockTerminator::Eret
+        }));
+        assert!(cfg.direct_calls.is_empty());
     }
 
     #[test]

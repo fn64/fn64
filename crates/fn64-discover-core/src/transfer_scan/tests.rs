@@ -384,6 +384,11 @@ fn catalog_total_authority_retains_dynamic_sites_without_blocking() {
                 terminator: BlockTerminator::Trap,
             },
             BasicBlock {
+                start_va: 0x8000_1014,
+                end_va: 0x8000_101c,
+                terminator: BlockTerminator::Eret,
+            },
+            BasicBlock {
                 start_va: 0x8000_1020,
                 end_va: 0x8000_1028,
                 terminator: BlockTerminator::Indirect { via_call: false },
@@ -450,7 +455,10 @@ fn catalog_total_authority_retains_dynamic_sites_without_blocking() {
     assert_eq!(scan.summary.indirect_bounded, 0);
     assert_eq!(scan.summary.indirect_open, 0);
     assert!(scan.blockers.is_empty());
-    assert_eq!(scan.catalog_guarded.len(), 4);
+    assert_eq!(scan.catalog_guarded.len(), 5);
+    assert!(scan.catalog_guarded.iter().any(|site| {
+        site.site_pc == 0x8000_1018 && site.kind == CatalogGuardedTransferKindV1::ExceptionReturn
+    }));
     assert!(scan.catalog_guarded.iter().any(|site| {
         site.site_pc == 0x8000_1000 && site.kind == CatalogGuardedTransferKindV1::Return
     }));
@@ -904,6 +912,11 @@ fn decoder_trap_and_data_fence_terminators_block_closure() {
                 terminator: BlockTerminator::Trap,
             },
             BasicBlock {
+                start_va: 0x8000_1014,
+                end_va: 0x8000_101c,
+                terminator: BlockTerminator::Eret,
+            },
+            BasicBlock {
                 start_va: 0x8000_1020,
                 end_va: 0x8000_1024,
                 terminator: BlockTerminator::DataFence { at: 0x8000_1024 },
@@ -934,6 +947,13 @@ fn decoder_trap_and_data_fence_terminators_block_closure() {
         .blockers
         .iter()
         .any(|blocker| matches!(blocker, TransferBlockerV1::TrapExceptionFlowOpen { .. })));
+    assert!(scan.blockers.iter().any(|blocker| matches!(
+        blocker,
+        TransferBlockerV1::ExceptionReturnFlowOpen {
+            site_pc: 0x8000_1018,
+            ..
+        }
+    )));
     assert!(scan
         .blockers
         .iter()

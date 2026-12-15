@@ -407,6 +407,7 @@ fn declared_edge_count(terminator: &BlockTerminator) -> Option<usize> {
         } => targets.len().checked_add(1),
         BlockTerminator::Return
         | BlockTerminator::Indirect { via_call: false }
+        | BlockTerminator::Eret
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }
@@ -523,6 +524,7 @@ fn describe_block(
                     edges,
                 )
             }
+            BlockTerminator::Eret => (17, false, false, 0, Vec::new()),
             BlockTerminator::Trap => (11, false, false, 0, Vec::new()),
             BlockTerminator::RanOffEnd => (12, false, false, 0, Vec::new()),
             BlockTerminator::DataFence { .. } => (13, false, false, 0, Vec::new()),

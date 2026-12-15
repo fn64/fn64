@@ -1044,6 +1044,7 @@ fn descriptor_mapping_corroborated(
             | BlockTerminator::Return
             | BlockTerminator::Indirect { .. }
             | BlockTerminator::ResolvedIndirect { .. }
+            | BlockTerminator::Eret
             | BlockTerminator::Trap => None,
         };
         if let Some(failure) = failure {

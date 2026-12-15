@@ -579,6 +579,7 @@ fn add_cfg_edges(
             }
             BlockTerminator::Indirect { .. }
             | BlockTerminator::Return
+            | BlockTerminator::Eret
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }

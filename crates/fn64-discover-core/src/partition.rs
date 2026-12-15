@@ -363,6 +363,7 @@ fn reachable_blocks(
             | BlockTerminator::Indirect { via_call: true } => stack.push(block.end_va),
             BlockTerminator::Return
             | BlockTerminator::Indirect { via_call: false }
+            | BlockTerminator::Eret
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }

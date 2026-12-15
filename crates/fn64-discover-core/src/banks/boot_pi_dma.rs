@@ -204,6 +204,7 @@ impl<'a> DominatingChainIndex<'a> {
                 }
                 BlockTerminator::Return
                 | BlockTerminator::Indirect { via_call: false }
+                | BlockTerminator::Eret
                 | BlockTerminator::Trap
                 | BlockTerminator::InvalidInstruction { .. }
                 | BlockTerminator::MissingDelaySlot { .. }
@@ -332,6 +333,7 @@ fn bank_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool
                 }
             }
             BlockTerminator::Fallthrough { .. }
+            | BlockTerminator::Eret
             | BlockTerminator::Trap
             | BlockTerminator::DataFence { .. } => {}
         }

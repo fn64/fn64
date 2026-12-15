@@ -73,6 +73,7 @@ pub enum TransferScanCoverageV1 {
 pub enum CatalogGuardedTransferKindV1 {
     Return,
     TrapException,
+    ExceptionReturn,
     IndirectJump,
     IndirectCall,
 }
@@ -210,6 +211,10 @@ pub enum TransferBlockerV1 {
         bank: String,
         site_pc: u32,
         word: u32,
+    },
+    ExceptionReturnFlowOpen {
+        bank: String,
+        site_pc: u32,
     },
     TrapExceptionFlowOpen {
         bank: String,
@@ -640,7 +645,8 @@ fn scan_transfers_inner_v1(
                         );
                     }
                 }
-                BlockTerminator::Trap => {
+                BlockTerminator::Eret | BlockTerminator::Trap => {
+                    let eret = matches!(block.terminator, BlockTerminator::Eret);
                     let site_pc = ordinary_terminal_site_pc(block.start_va, block.end_va)
                         .expect("block geometry was validated");
                     if authority.is_some() {
@@ -648,7 +654,16 @@ fn scan_transfers_inner_v1(
                             bank: bank.bank.to_string(),
                             bank_id: bank.bank_id,
                             site_pc,
-                            kind: CatalogGuardedTransferKindV1::TrapException,
+                            kind: if eret {
+                                CatalogGuardedTransferKindV1::ExceptionReturn
+                            } else {
+                                CatalogGuardedTransferKindV1::TrapException
+                            },
+                        });
+                    } else if eret {
+                        blockers.push(TransferBlockerV1::ExceptionReturnFlowOpen {
+                            bank: bank.bank.to_string(),
+                            site_pc,
                         });
                     } else {
                         blockers.push(TransferBlockerV1::TrapExceptionFlowOpen {
