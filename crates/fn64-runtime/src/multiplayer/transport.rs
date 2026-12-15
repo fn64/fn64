@@ -1394,12 +1394,35 @@ mod tests {
             policy,
         )
         .unwrap();
-        while !host.is_established() || !guest.is_established() {
+        // `tick` spends one transmission of the 20-attempt handshake budget per call and the
+        // sockets are non-blocking. Ticking again straight after an empty `receive` spent the
+        // whole budget before the peer's offer was readable when the host was loaded (#397), so
+        // each round waits, up to a wall-clock limit, for the in-flight offers before it ticks.
+        for _round in 0..3 {
+            if host.is_established() && guest.is_established() {
+                break;
+            }
             host.tick().unwrap();
             guest.tick().unwrap();
-            while host.receive().unwrap() != UdpTransportEvent::Idle {}
-            while guest.receive().unwrap() != UdpTransportEvent::Idle {}
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !(host.is_established() && guest.is_established())
+                && std::time::Instant::now() < deadline
+            {
+                let mut idle = true;
+                for transport in [&mut host, &mut guest] {
+                    while transport.receive().unwrap() != UdpTransportEvent::Idle {
+                        idle = false;
+                    }
+                }
+                if idle {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
         }
+        assert!(
+            host.is_established() && guest.is_established(),
+            "loopback handshake did not complete within three offer rounds"
+        );
         host.queue_input(contribution(config(), NetplayPeer::Host, ControllerPollOrdinal::ZERO))
             .unwrap();
         // Drop peer ACKs by not calling guest.receive(); 15 ticks succeed, 16th fails.
