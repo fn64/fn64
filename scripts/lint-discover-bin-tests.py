@@ -77,8 +77,8 @@ def main() -> int:
         return snake
 
     variants = VARIANT_DECL.findall(main_source)
-    if len(variants) != 53:
-        errors.append(f"expected 53 Command variants, found {len(variants)}")
+    if len(variants) != 54:
+        errors.append(f"expected 54 Command variants, found {len(variants)}")
 
     expected_modules_from_variants = set()
     for variant, args_module in variants:

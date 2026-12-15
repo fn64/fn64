@@ -10,14 +10,36 @@ against the same runtime build, including on Cargo 1.100's split build layout.
 Keep the messages in a private run directory and refresh them when rebuilding
 the tool. The macOS build uses the system linker by default.
 
+Use a dedicated AOT shell. On Studio, `FN64_AOT_ROOT` defaults to
+`/Volumes/External/fn64-builds/aot`. The Pipeline Steward manages the parent
+`/Volumes/External/fn64-builds/`, worktree target migration and sccache.
+To override the AOT root, set `FN64_AOT_ROOT` to a private directory
+outside the checkout before calling `fn64_aot_env`.
+The helper creates private directories under that root, sets `TMPDIR` to
+the shared `tmp` directory and selects a Cargo target under
+`targets/<checkout-path-hash>`. Run it again after changing worktrees.
+An explicit `CARGO_TARGET_DIR` outside that target tree takes precedence,
+followed by `CARGO_BUILD_TARGET_DIR`. The helper leaves host Cargo settings
+and sccache alone.
+On hosts without the Studio build pool, set `FN64_BUILD_SLOT=off` before
+running these commands.
+
 ```sh
-run_dir=$(mktemp -d)
-cargo build --locked --release -p fn64-discover --bin fn64-discover \
-  --message-format=json-render-diagnostics > "$run_dir/cargo.jsonl" &&
+umask 077
+source scripts/aot-env.sh
+fn64_aot_env || exit 1
+run_dir=$(mktemp -d "$TMPDIR/gate.XXXXXXXX")
+export FN64_DISCOVER_ROM="${FN64_DISCOVER_ROM:?set a private ROM path}"
+nice -n 10 scripts/build-aot-gate.sh > "$run_dir/cargo.jsonl" &&
+gate_bin=$(python3 -c '
+import json, sys
+binary, = (m["executable"] for m in map(json.loads, sys.stdin)
+           if m.get("executable") and m["target"]["name"] == "fn64-discover")
+print(binary)
+' < "$run_dir/cargo.jsonl") &&
 FN64_CARGO_ARTIFACTS="$run_dir/cargo.jsonl" \
-FN64_DISCOVER_ROM=/absolute/private/game.z64 \
 FN64_RECOMPILE_REPORT="$run_dir/receipt.json" \
-cargo run --locked --release -p fn64-discover --bin fn64-discover -- gate-rom-recompile
+nice -n 10 scripts/pipeline-slot.sh -- "$gate_bin" gate-rom-recompile
 ```
 
 For a validated boot capture with unsupported destinations, the gate emits
@@ -35,6 +57,148 @@ requires the same compiler, runtime artifacts, target and flags. The gate
 remaps its per-run temporary source directory before compiling shards and the
 probe driver so that embedded source locations are stable.
 
+The shard cache hashes each emitted compile unit, compiler identity, flags
+and the linked `fn64_cpu_runtime` archive. Inside the build slot, the script
+resolves the physical checkout and Cargo target paths, including symlinks.
+It remaps those paths to `/fn64` and `/fn64/target` with stable Rust. A
+separate literal `CARGO_BUILD_BUILD_DIR` gets the same virtual path as the
+target because it hosts generated sources under Cargo's `OUT_DIR`. Use the
+executable recorded in the Cargo messages even when the slot sets the
+target directory only for its own children.
+
+The shared cache lives under `$TMPDIR/fn64-rom-recompile-rlib-cache-v1`.
+On Unix the gate creates new cache and staging directories with mode 0700.
+It leaves existing permissions unchanged. Avoid a shared system temporary
+directory.
+
+Only identical compile units can hit, including across ROMs. A shard hit
+still requires discovery, emission, driver linking and probe execution.
+The gate calls rustc directly, bypassing Cargo's sccache wrapper. Run
+`scripts/test-build-aot-gate.sh` for a ROM-free two-path check. Set
+`FN64_BUILD_SLOT=off` on hosts without the Studio pool.
+
+### Comparing resident AOT and dynamic fields
+
+`build-aot-probe` uses the generic gate's discovery, block pack, shard
+planner, dispatch tables and validated compile cache. The field build enables
+the dense emitter's live instruction-word checks and links against the K10
+runtime. Those inputs distinguish its cache keys from the zero-filled
+arbitrary-PC probes. The field adapter accepts only cold discovery with
+one composed and emitted resident bank and zero unsupported destinations.
+Unset `FN64_BOOT_CAPTURE_RECEIPT` before building. An unreached overlay still
+counts as a composed bank. The normalized ROM digest binds the executable
+to its input. The adapter installs no overlay generations and makes no
+generation activation decision.
+
+The K10 library supplies the boot transaction, host bindings, threaded
+wgpu renderer, raw DPC session, input schedule and field trace to both
+paths. The live driver registers
+its generated bank in the canonical block program and boots with
+`boot_thread0_validated_catalog_generation_program_with_dynamic_mapped_v1`
+(see `crates/fn64-abi/src/recompiled/execution.rs`). This permits dynamic
+execution at uncovered destinations. The AOT record includes the number of
+instructions charged by the generated dispatcher alongside K10's dynamic
+counters. Zero generated instructions fails the run. Only the dynamic
+control withholds its entry. If that control stalls, the comparison reports
+an incomplete run and retains the AOT evidence.
+
+Keep the generated executable and trace files in a private directory outside
+Git. From the workspace root, with `run_dir` and `TMPDIR` as above, build
+the K10 library and its matching dynamic binary in one invocation. On Studio, the
+gate, generated build and canaries use the build pool. Pass the slot CLI to
+the comparison so each probe takes its own run slot. Omit `--run-slot`
+on hosts without the Studio pool.
+
+```sh
+CARGO_TARGET_DIR="$CARGO_TARGET_DIR/k10" nice -n 10 scripts/build-aot-gate.sh --k10 > "$run_dir/k10.jsonl" &&
+nice -n 10 scripts/pipeline-slot.sh -- "$gate_bin" \
+  build-aot-probe --rom "$FN64_DISCOVER_ROM" --probe-artifacts "$run_dir/k10.jsonl" \
+  --profile gate --out "$run_dir/aot-probe" > "$run_dir/build.json" &&
+nice -n 10 python3 scripts/compare-aot-fields.py --run-slot "$HOME/.config/pm/bin/build-slot.mjs" \
+  --dynamic "$CARGO_TARGET_DIR/k10/release/fn64-k10-probe" --aot "$run_dir/aot-probe" \
+  --rom "$FN64_DISCOVER_ROM" --fields 600 --measure --out "$run_dir/pair"
+```
+
+The paired run retains the two K10 records and logs, the per-pump traces,
+and the first VI/frame and full-trace differences. Exit 0 requires matching
+complete traces, exit 1 means a trace difference, and exit 2 flags incomplete
+or incomparable inputs. Skipped, timed-out and unsupported presentation
+records are incomplete. The file and normalized ROM digests must both match.
+A pump without a VI interrupt can advance K10's
+field counter. The comparison checks for one interrupt per pump, relative
+to the count at the start of the loop. It compares absolute interrupt counts
+between runs so a boot-time difference is visible.
+The text trace retains K10's most recent frame hash. Traced JSON records also
+include `frame_hashes`, one 16-digit RGBA hash per pump or `null` if no
+frame was delivered. Repeated deliveries and missing frames compare
+differently. The rate uses observed VI interrupts divided by field-loop
+seconds, excluding exit diagnostics. A successful comparison requires a
+stamped revision, every requested VI and positive generated work on the
+AOT side. Truncated records and skipped interrupts count as incomplete. A readable
+trace prefix remains available for diagnosis. With `--measure`, complete
+pairs repeat in reverse order without the RDRAM trace or the dispatch and
+yield censuses. Each `run.json` includes the K10 record plus the process
+exit code, run kind, trace flag and any diagnostic and census lines.
+Each `run.json` is also a single JSONL row. For completed AOT probes, use
+`aot-60f` or `aot-600f` as appropriate and record the generated executable
+with `--binary` as described in [the corpus ledger](CORPUS-LEDGER.md#build-identity).
+The ledger field `fields_per_s` repeats the measured rate. `non_uniform`
+records whether any frame was non-uniform, even if the final frame was blank.
+The summary reports the two rates separately. The untraced pair measures throughput for one run
+of each binary. Repeat and interleave timings before drawing conclusions.
+
+### Field build census
+
+After argument parsing, `build-aot-probe` writes a
+`fn64.aot-probe.build.v1` JSON record on stdout. Keep stderr separate for
+private diagnostics. Count the `refusal.reason` field only when `status` is
+`refused`. Both a refusal and a tooling `error` exit 1. A successful build
+exits 0 with `status` set to `built`. A missing or malformed record is a
+tooling failure.
+
+| Refusal reason | Meaning |
+| --- | --- |
+| `boot_capture_not_supported` | A capture receipt was supplied to the cold-only field builder. |
+| `rom_too_large` | The input exceeds the size limit. |
+| `discovery_rejected`, `preparation_rejected` | Discovery or gate preparation rejected the input. |
+| `unsupported_destinations` | The scoreboard has a nonzero unsupported `count`. |
+| `unreached_overlays` | The resident bank was the only emitted bank, but composition included others. |
+| `multiple_banks` | The pack has multiple emitted banks. |
+| `missing_resident_bank`, `nonresident_bank` | No bank was emitted or the sole bank differs from the resident image. |
+
+### Generated code profiles
+
+`gate-rom-recompile` always uses the gate profile. The field command
+`build-aot-probe` accepts one `--profile` preset from
+`crates/fn64-discover/src/commands/gate_rom_recompile/build_profile.rs`.
+The field baseline defaults to `gate`. Each play candidate selects the
+same optimization level for the generated shards and driver. The driver
+always uses four codegen units.
+
+| Preset | Optimization | Shard codegen units | Cross-crate LTO |
+| --- | --- | --- | --- |
+| `gate` | O1 | 1 | off |
+| `play-o2`, `play-o3` | O2, O3 | 1 | off |
+| `play-o2-cgu4`, `play-o3-cgu4` | O2, O3 | 4 | off |
+| `play-o2-thin`, `play-o3-thin` | O2, O3 | 1 | ThinLTO |
+| `play-o2-cgu4-thin`, `play-o3-cgu4-thin` | O2, O3 | 4 | ThinLTO |
+
+Build the K10 runtime once with `scripts/build-aot-gate.sh --k10` and
+reuse its Cargo messages for every candidate. That build embeds LLVM
+bitcode throughout the runtime dependency graph. The ThinLTO presets
+also retain bitcode in the shard archives and request ThinLTO at the
+driver link. The other play presets disable local and cross-crate LTO.
+The gate preserves its existing rustc arguments and cache keys.
+
+The field builder prints a JSON receipt with the source revision, preset,
+actual compiler arguments, cache hits, shard compilation and driver times,
+total build time, unique shard archive bytes and executable bytes. Archive
+bytes exclude sidecars. The shard key includes its actual compiler flags.
+Use a fresh private cache for each cold measurement and reuse the published
+executable for repeated field runs. Match the revision and preset in each
+AOT record to the build receipt. Compare the traces against the O1 baseline
+before using interleaved untraced rates to select a play profile.
+
 ### Pinned AOT canaries
 
 Any change that can alter emitted code must also pass the three pinned cold
@@ -45,8 +209,8 @@ documented in `scripts/gate-canaries.py`. The script fails loudly if that file
 is missing, and it records the file's own sha256 in its receipt.
 
 ```sh
-scripts/pipeline-slot.sh -- python3 scripts/gate-canaries.py \
-  --canaries "$FN64_GATE_CANARIES" --binary target/release/fn64-discover \
+nice -n 10 scripts/pipeline-slot.sh -- python3 scripts/gate-canaries.py \
+  --canaries "$FN64_GATE_CANARIES" --binary "$gate_bin" \
   --cargo-artifacts "$run_dir/cargo.jsonl" --jobs 6 --out "$run_dir/canaries.json"
 ```
 

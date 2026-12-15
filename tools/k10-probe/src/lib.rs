@@ -1,17 +1,18 @@
-//! Headless dynamic-mapped boot of one ROM: field pump, per-field trace, run
+//! Headless dynamic or generated boot of one ROM with a shared field pump, trace, run
 //! record and stall diagnostics. A library so other drivers reuse the pump.
 
-// Shared with tools/corpus-reel and tools/stage-d; the probe calls only boot_with.
+// Shared with tools/corpus-reel and tools/stage-d.
 #[allow(dead_code)]
 #[path = "../../corpus-reel/src/boot.rs"]
 mod boot;
+pub use boot::GeneratedProgram;
 
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Checkout this binary was built from, as stamped by `scripts/probe-at-main.sh`.
+/// Checkout stamped by probe-at-main.sh or build-aot-gate.sh.
 /// Any other build is `unstamped`: a build script cannot see edits in path
 /// dependencies, so it could not truthfully claim a clean tree.
 const FN64_SHA: &str = match option_env!("FN64_BUILD_SHA") {
@@ -224,8 +225,35 @@ fn host_audio() -> Option<Box<dyn fn64_audio::AudioBackend>> {
     }
 }
 
-/// Runs one probe from the process arguments; `src/main.rs` is only this call.
+pub struct GeneratedProbe {
+    pub program: GeneratedProgram,
+    pub profile: &'static str,
+    pub fn64_sha: &'static str,
+    pub dirty: &'static str,
+    pub charged: &'static std::sync::atomic::AtomicU64,
+}
+
 pub fn run() {
+    run_probe(None);
+}
+
+pub fn run_generated(probe: GeneratedProbe) {
+    assert_ne!(
+        FN64_SHA, "unstamped",
+        "build K10 with build-aot-gate.sh --k10"
+    );
+    assert_eq!(
+        probe.fn64_sha, FN64_SHA,
+        "generator and K10 revisions differ"
+    );
+    assert_eq!(
+        probe.dirty, FN64_DIRTY,
+        "generator and K10 tree states differ"
+    );
+    run_probe(Some(probe));
+}
+
+fn run_probe(generated: Option<GeneratedProbe>) {
     let mut rom_path: Option<PathBuf> = None;
     let mut target_fields: u64 = 600;
     let mut save_type_explicit = false;
@@ -298,7 +326,14 @@ pub fn run() {
         .expect("normalize rom")
         .sha256;
     drop(raw_bytes);
-    let booted = boot::boot_with(
+    let charged = generated.as_ref().map(|probe| probe.charged);
+    let profile = generated.as_ref().map(|probe| probe.profile);
+    let execution_path = if generated.is_some() {
+        "aot"
+    } else {
+        "dynamic"
+    };
+    let booted = boot::boot_with_program(
         &rom_path,
         boot::BootOptions {
             save_type: save_type_explicit.then_some(save_type),
@@ -306,6 +341,7 @@ pub fn run() {
             log_tag: "fn64-k10-probe",
             wait_pc_telemetry: sample_wait_pc,
         },
+        generated.map(|probe| probe.program),
     );
     let cart_id = booted.cart_id;
     let save_type = booted.save_type;
@@ -336,6 +372,8 @@ pub fn run() {
                 file,
                 &serde_json::json!({
                     "schema": RECORD_SCHEMA,
+                    "path": execution_path,
+                    "profile": profile,
                     "fn64_sha": FN64_SHA,
                     "dirty": FN64_DIRTY,
                     "rom_sha256": rom_sha256_hex,
@@ -349,6 +387,7 @@ pub fn run() {
         return;
     }
 
+    let initial_vi = fn64_abi::device_trace_summary().vi_interrupts;
     let run_start = Instant::now();
     let deadline = Duration::from_secs(timeout_secs);
     let field_interval = Duration::from_nanos(VI_FIELD_NS);
@@ -358,6 +397,7 @@ pub fn run() {
     let mut drain = fn64_boot_harness::GuestDrain::default();
     let mut vi_fields_pumped: u64 = 0;
     let mut last_heartbeat_field: u64 = 0;
+    let mut frame_hashes = field_trace.as_ref().map(|_| Vec::new());
     let mut pumps: u64 = 0;
     let mut timed_out = false;
     let mut unsupported_presents: u64 = 0;
@@ -462,6 +502,7 @@ pub fn run() {
         pump_times.record(pump_started.elapsed());
 
         pumps += 1;
+        let mut delivered_hash = None;
         while let Some(delivery) = fn64_abi::take_presented_post_vi_field() {
             let field = match delivery {
                 fn64_abi::PresentedPostViFieldDelivery::Ready { field, .. } => field,
@@ -486,7 +527,11 @@ pub fn run() {
                         first_nonuniform_field = Some(vi_fields_pumped as u64);
                     }
                 }
+                delivered_hash = Some(last_hash);
             }
+        }
+        if let Some(hashes) = &mut frame_hashes {
+            hashes.push(delivered_hash.map(|hash| format!("{hash:016x}")));
         }
 
         if let Some(trace) = field_trace.as_mut() {
@@ -553,8 +598,10 @@ pub fn run() {
         }
     }
 
+    let pump_elapsed = run_start.elapsed().as_secs_f64();
     let (gfx, aud) = fn64_abi::task_counts();
     let dts = fn64_abi::device_trace_summary();
+    let observed_vi = dts.vi_interrupts.saturating_sub(initial_vi);
     let ds = fn64_abi::device_snapshot();
     let ec = fn64_abi::executor_control_evidence_snapshot();
     let dyn_telem = fn64_abi::recompiled::copy_dynamic_mapped_execution_telemetry_v1();
@@ -697,9 +744,33 @@ pub fn run() {
         dts.vi_interrupts,
         outcome.as_str(),
     );
+    let generated_instructions =
+        charged.map_or(0, |count| count.load(std::sync::atomic::Ordering::Relaxed));
+    let canonical_instructions = fn64_abi::recompiled::canonical_block_charged_instructions_v1()
+        .expect("installed canonical block program");
+    let fps = if pump_elapsed > 0.0 {
+        observed_vi as f64 / pump_elapsed
+    } else {
+        0.0
+    };
+    let last_present_hash = (presented_frames > 0).then(|| format!("{last_hash:016x}"));
+    println!(
+        "[fn64-k10-probe] path={execution_path} profile={} generated_instructions={generated_instructions} fields_per_second={fps:.3} last_present_hash={}",
+        profile.unwrap_or("dynamic"),
+        last_present_hash.as_deref().unwrap_or("none"),
+    );
     if let Some(file) = record_file.as_mut() {
         let record = serde_json::json!({
             "schema": RECORD_SCHEMA,
+            "path": execution_path,
+            "profile": profile,
+            "generated_instructions": generated_instructions,
+            "canonical_instructions": canonical_instructions,
+            "observed_vi": observed_vi,
+            "pump_elapsed_secs": pump_elapsed,
+            "fields_per_second": fps,
+            "last_present_hash": last_present_hash,
+            "frame_hashes": frame_hashes,
             "fn64_sha": FN64_SHA,
             "dirty": FN64_DIRTY,
             "rom_sha256": rom_sha256_hex,
@@ -724,4 +795,8 @@ pub fn run() {
         write_record(file, &record);
     }
     let _ = fn64_abi::prepare_process_exit();
+    assert!(
+        charged.is_none() || generated_instructions > 0,
+        "AOT probe charged zero generated instructions"
+    );
 }

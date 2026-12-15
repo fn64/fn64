@@ -13,6 +13,12 @@ enum Message {
         target: Target,
         executable: Option<PathBuf>,
         filenames: Vec<PathBuf>,
+        #[serde(default)]
+        features: Vec<String>,
+    },
+    BuildScriptExecuted {
+        #[serde(default)]
+        linked_paths: Vec<String>,
     },
     BuildFinished {
         success: bool,
@@ -56,6 +62,13 @@ pub(super) fn runtime_link_args() -> Result<Vec<OsString>, String> {
         }
         (libraries, BTreeSet::from([deps]))
     };
+    link_args(libraries, directories)
+}
+
+fn link_args(
+    libraries: BTreeSet<PathBuf>,
+    directories: BTreeSet<PathBuf>,
+) -> Result<Vec<OsString>, String> {
     let count = libraries.len();
     let mut libraries = libraries.into_iter();
     let library = libraries.next().filter(|_| count == 1).ok_or_else(|| {
@@ -77,12 +90,62 @@ pub(super) fn runtime_link_args() -> Result<Vec<OsString>, String> {
 type LibraryPaths = (BTreeSet<PathBuf>, BTreeSet<PathBuf>);
 
 fn from_build(records: &str, executable: &Path) -> Result<LibraryPaths, String> {
+    let artifacts = collect(records, Build::Discover(executable))?;
+    Ok((artifacts.libraries, artifacts.directories))
+}
+
+#[derive(Default)]
+struct Artifacts {
+    libraries: BTreeSet<PathBuf>,
+    directories: BTreeSet<PathBuf>,
+    probe: BTreeSet<PathBuf>,
+    native: BTreeSet<String>,
+    dynamic: bool,
+}
+
+pub(super) struct ProbeLink {
+    pub runtime: Vec<OsString>,
+    pub driver: Vec<OsString>,
+}
+
+pub(super) fn probe_link_args(records: &str) -> Result<ProbeLink, String> {
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/k10-probe/Cargo.toml");
+    probe_link_args_for(records, &probe)
+}
+
+fn probe_link_args_for(records: &str, manifest: &Path) -> Result<ProbeLink, String> {
+    let artifacts = collect(records, Build::Probe(manifest))?;
+    let mut probes = artifacts.probe.into_iter();
+    let probe = probes
+        .next()
+        .filter(|p| p.is_file() && probes.next().is_none())
+        .ok_or("expected a single fn64_k10_probe library from tools/k10-probe")?;
+    if !artifacts.dynamic {
+        return Err("field probe requires a dynamic-mapped-runtime build".into());
+    }
+    let runtime = link_args(artifacts.libraries, artifacts.directories)?;
+    let mut driver = runtime.clone();
+    let mut external = OsString::from("fn64_k10_probe=");
+    external.push(probe);
+    driver.extend(["--extern".into(), external]);
+    for path in artifacts.native {
+        driver.extend(["-L".into(), path.into()]);
+    }
+    Ok(ProbeLink { runtime, driver })
+}
+
+#[derive(Clone, Copy)]
+enum Build<'a> {
+    Discover(&'a Path),
+    Probe(&'a Path),
+}
+
+fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
     let discover = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fn64-cpu-runtime/Cargo.toml");
+    let mut artifacts = Artifacts::default();
     let mut matched_binary = false;
     let mut finished = false;
-    let mut libraries = BTreeSet::new();
-    let mut directories = BTreeSet::new();
     for line in records.lines() {
         if finished {
             return Err("expected exactly one Cargo build in FN64_CARGO_ARTIFACTS".into());
@@ -93,9 +156,12 @@ fn from_build(records: &str, executable: &Path) -> Result<LibraryPaths, String> 
                 target,
                 executable: built,
                 filenames,
+                features,
             } => {
-                if target.name == "fn64-discover" && same_path(&manifest_path, &discover) {
-                    matched_binary |= built.is_some_and(|path| same_path(&path, executable));
+                if let Build::Discover(executable) = build {
+                    if target.name == "fn64-discover" && same_path(&manifest_path, &discover) {
+                        matched_binary |= built.is_some_and(|path| same_path(&path, executable));
+                    }
                 }
                 for path in filenames {
                     let is_rlib = path.extension().is_some_and(|ext| ext == "rlib");
@@ -106,7 +172,7 @@ fn from_build(records: &str, executable: &Path) -> Result<LibraryPaths, String> 
                             .any(|kind| kind == "proc-macro" || kind == "dylib")
                     {
                         let parent = path.parent().ok_or("missing Cargo artifact directory")?;
-                        directories.insert(parent.to_owned());
+                        artifacts.directories.insert(parent.to_owned());
                     }
                     if is_rlib
                         && target.name == "fn64_cpu_runtime"
@@ -118,10 +184,17 @@ fn from_build(records: &str, executable: &Path) -> Result<LibraryPaths, String> 
                                 path.display()
                             ));
                         }
-                        libraries.insert(path);
+                        artifacts.dynamic |= features.iter().any(|f| f == "dynamic-mapped-runtime");
+                        artifacts.libraries.insert(path);
+                    } else if is_rlib
+                        && target.name == "fn64_k10_probe"
+                        && matches!(build, Build::Probe(path) if same_path(&manifest_path, path))
+                    {
+                        artifacts.probe.insert(path);
                     }
                 }
             }
+            Message::BuildScriptExecuted { linked_paths } => artifacts.native.extend(linked_paths),
             Message::BuildFinished { success: true } => finished = true,
             Message::BuildFinished { success: false } => {
                 return Err("recorded Cargo build failed".into())
@@ -129,13 +202,18 @@ fn from_build(records: &str, executable: &Path) -> Result<LibraryPaths, String> 
             Message::Other => {}
         }
     }
-    if !finished || !matched_binary {
-        return Err(format!(
-            "Cargo records must describe a successful build of {}; {BUILD_HINT}",
-            executable.display()
-        ));
+    if !finished {
+        return Err("Cargo records missing successful build-finished".into());
     }
-    Ok((libraries, directories))
+    if let Build::Discover(executable) = build {
+        if !matched_binary {
+            return Err(format!(
+                "Cargo records must describe a successful build of {}; {BUILD_HINT}",
+                executable.display()
+            ));
+        }
+    }
+    Ok(artifacts)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -167,6 +245,38 @@ mod tests {
         let (libraries, paths) = paths.unwrap();
         assert_eq!(libraries, BTreeSet::from([runtime]));
         assert!(paths.contains(Path::new("other/out")));
+    }
+
+    #[test]
+    fn probe_requires_its_own_library_and_matching_runtime() {
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let temp =
+            super::super::TempDirGuard::create(&std::env::temp_dir(), "fn64-probe-link").unwrap();
+        let runtime = temp.path().join("libfn64_cpu_runtime.rlib");
+        let probe = temp.path().join("libfn64_k10_probe.rlib");
+        std::fs::File::create_new(&runtime).unwrap();
+        std::fs::File::create_new(&probe).unwrap();
+        let manifest = temp.path().join("Cargo.toml");
+        std::fs::File::create_new(&manifest).unwrap();
+        let records = [
+            json!({"reason":"compiler-artifact", "manifest_path":manifest,
+                   "target":{"name":"fn64_k10_probe","kind":["lib"]},"filenames":[probe]}),
+            json!({"reason":"compiler-artifact", "manifest_path":package.join("../fn64-cpu-runtime/Cargo.toml"),
+                   "target":{"name":"fn64_cpu_runtime","kind":["lib"]},"filenames":[runtime],
+                   "features":["dynamic-mapped-runtime"]}),
+            json!({"reason":"build-script-executed","linked_paths":["native=/a path/out"]}),
+            json!({"reason":"build-finished","success":true}),
+        ].map(|msg| msg.to_string()).join("\n");
+        let parse = |messages: &str| probe_link_args_for(messages, &manifest);
+        assert!(probe_link_args(&records).is_err());
+        let args = parse(&records).unwrap();
+        assert!(args.driver.contains(&OsString::from("native=/a path/out")));
+        assert_eq!(args.driver.len(), args.runtime.len() + 4);
+        assert!(parse(&records.replace("dynamic-mapped-runtime", "aot-runtime")).is_err());
+        assert!(parse(&records.replace("fn64_k10_probe", "other")).is_err());
+        assert!(parse(&format!("{records}\n{records}")).is_err());
+        std::fs::remove_file(runtime).unwrap();
+        assert!(parse(&records).is_err());
     }
 
     #[test]

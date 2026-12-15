@@ -32,8 +32,11 @@
 //!   processes (default: available parallelism, at most 8). Direct `rustc`
 //!   spawns do not share Cargo's job limit, so corpus sweeps set this.
 
+pub(super) mod build_profile;
 mod cargo_artifacts;
+pub(super) mod field_probe;
 
+use build_profile::{BuildProfile, CompilerFlags};
 use fn64_cpu_runtime::execution::BankId;
 use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
@@ -1284,6 +1287,21 @@ fn plan_bank_shards_with_bound(
     bank_index: usize,
     max_shard_words: usize,
 ) -> Result<Vec<BankShard>, String> {
+    emit_bank_shards(bank, bank_index, max_shard_words, ExecutionImage::Probe)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecutionImage {
+    Probe,
+    Live,
+}
+
+fn emit_bank_shards(
+    bank: &MaterializedPackedBank,
+    bank_index: usize,
+    max_shard_words: usize,
+    image: ExecutionImage,
+) -> Result<Vec<BankShard>, String> {
     assert!(
         max_shard_words > 0,
         "shard bound must admit at least one word"
@@ -1360,7 +1378,7 @@ fn plan_bank_shards_with_bound(
                     shard_vram_start: shard_start,
                     words: shard_words,
                     delay_lookahead,
-                    verify_live_words: false,
+                    verify_live_words: image == ExecutionImage::Live,
                 },
                 preceding_word_has_delay_slot,
             )
@@ -1444,12 +1462,8 @@ fn render_shard_source(unit: &CompileUnit, shards: &[BankShard]) -> String {
     source
 }
 
-/// Render the driver binary's source: per-bank span tables and `CodeBank`
-/// constructors, a per-bank dispatcher wrapper that routes a `pc` to the
-/// shard function owning it (calling into whichever shard crate emitted
-/// that shard, by its `--extern` name), the arbitrary-PC probe harness, and
-/// `main`, which registers every bank's wrapper and asserts the same probes
-/// and typed unaligned-PC architectural fault the unsharded gate always has.
+/// Shared per-bank span tables, constructors and dispatchers. Each dispatcher
+/// routes a PC to its owning shard through the compile unit's `--extern` name.
 ///
 /// The wrapper is what makes shard splitting transparent to `BlockProgram`:
 /// `BlockProgram::register` allows exactly one runner function per `BankId`
@@ -1461,7 +1475,7 @@ fn render_shard_source(unit: &CompileUnit, shards: &[BankShard]) -> String {
 /// re-enters through `BlockProgram::run`, which looks the wrapper up by
 /// that one `BankId` and re-dispatches by range -- no `ResolveTransfer` or
 /// per-shard synthetic `BankId` is needed for shards of the *same* bank.
-fn render_driver_source(
+fn render_bank_dispatchers(
     units: &[CompileUnit],
     shards: &[BankShard],
     banks: &[MaterializedPackedBank],
@@ -1588,6 +1602,15 @@ fn render_driver_source(
         .expect("writing generated registration helper");
     }
 
+    source
+}
+
+fn render_driver_source(
+    units: &[CompileUnit],
+    shards: &[BankShard],
+    banks: &[MaterializedPackedBank],
+) -> String {
+    let mut source = render_bank_dispatchers(units, shards, banks);
     source.push_str(
         "fn probe(program: &BlockProgram, bank: BankId, pc: u32) -> BlockRun {\n    let mut storage = vec![0u8; 8 * 1024 * 1024];\n    let mut mem = Rdram::new(&mut storage);\n    let mut ctx = RecompContext::new();\n    // A fresh context zeroes every TLB entry, which makes all 32 share\n    // entry_hi = 0 and therefore match any address -- the VR4300 calls that\n    // undefined, and the runtime correctly traps it. Give each entry a\n    // distinct VPN so an arbitrary-PC probe faults on the guest code's own\n    // behavior instead of on unconfigured probe state.\n    ctx.initialize_invalid_tlb_entries();\n    ctx.set_r(29, 0x8070_0000);\n    let mut key = ExecutionKey::new(bank, GuestPc::new(pc));\n    let mut remaining = 4096u32;\n    let mut total_instructions = 0u32;\n    loop {\n        let budget = InstructionBudget::new(remaining).unwrap();\n        let run = program.run(key, budget, &mut ctx, &mut mem);\n        total_instructions += run.instructions;\n        remaining = remaining.saturating_sub(run.instructions);\n        // Artificial shard splits return same-bank `BlockExit::Transfer`; keep\n        // stepping until the 4,096-instruction budget is exhausted or a real\n        // exit (host/external transfer, fault, or checkpoint) is reached.\n        match run.exit {\n            BlockExit::Transfer(next) if next.bank == bank && run.instructions > 0 => {\n                if remaining == 0 {\n                    return BlockRun::new(BlockExit::Checkpoint(next), total_instructions);\n                }\n                key = next;\n            }\n            exit => return BlockRun::new(exit, total_instructions),\n        }\n    }\n}\n\nfn main() {\n    let mut program = BlockProgram::new();\n",
     );
@@ -1645,34 +1668,22 @@ fn render_driver_source(
 const RLIB_CACHE_DIR_NAME: &str = "fn64-rom-recompile-rlib-cache-v1";
 const RLIB_CACHE_KEY_DOMAIN: &[u8] = b"fn64-rom-recompile-rlib-cache-v1\0";
 
-/// Single-CGU `-C opt-level=1` shard compilation: outer worker threads already
-/// saturate host cores across units, and `--remap-path-prefix` (supplied by
-/// [`generated_rustc`]) keeps `.rlib` bytes independent of the staging path.
-const SHARD_RUSTC_FLAGS: &[&str] = &[
-    "--edition=2021",
-    "-C",
-    "opt-level=1",
-    "-C",
-    "debuginfo=0",
-    "-C",
-    "codegen-units=1",
-    "--crate-type=rlib",
-];
-
-const DRIVER_RUSTC_FLAGS: &[&str] = &[
-    "--edition=2021",
-    "-C",
-    "opt-level=1",
-    "-C",
-    "debuginfo=0",
-    "-C",
-    "codegen-units=4",
-];
-
 static TEMP_DIR_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn default_rlib_cache_dir() -> PathBuf {
     std::env::temp_dir().join(RLIB_CACHE_DIR_NAME)
+}
+
+// Generated sources and archives can contain guest code even when the host
+// uses a shared temporary directory and a permissive umask.
+fn create_private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(recursive).create(path)
 }
 
 struct TempDirGuard(PathBuf);
@@ -1683,7 +1694,7 @@ impl TempDirGuard {
         loop {
             let nonce = TEMP_DIR_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let candidate = parent.join(format!("{prefix}-{pid}-{nonce}"));
-            match std::fs::create_dir(&candidate) {
+            match create_private_dir(&candidate, false) {
                 Ok(()) => return Ok(Self(candidate)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
@@ -1722,7 +1733,7 @@ struct ShardCacheContext {
 
 impl ShardCacheContext {
     fn new(cache_dir: PathBuf, runtime_link_args: &[std::ffi::OsString]) -> Result<Self, String> {
-        std::fs::create_dir_all(&cache_dir).map_err(|error| {
+        create_private_dir(&cache_dir, true).map_err(|error| {
             format!(
                 "creating shard rlib cache directory {}: {error}",
                 cache_dir.display()
@@ -1809,9 +1820,10 @@ impl ShardCacheContext {
         &self,
         unit_index: usize,
         shard_source: &str,
+        shard_flags: &[&str],
         runtime_link_args: &[std::ffi::OsString],
     ) -> Result<(PathBuf, CacheDisposition), String> {
-        let key = self.cache_key(SHARD_RUSTC_FLAGS, shard_source);
+        let key = self.cache_key(shard_flags, shard_source);
         let crate_name = format!("fn64_shard_{}", &key[..16]);
         let rlib_filename = format!("libfn64_shard_{key}.rlib");
         let digest_filename = format!("{rlib_filename}.sha256");
@@ -1833,7 +1845,7 @@ impl ShardCacheContext {
 
         let mut command = generated_rustc(staging.path());
         command
-            .args(SHARD_RUSTC_FLAGS)
+            .args(shard_flags)
             .arg("--crate-name")
             .arg(&crate_name)
             .args(runtime_link_args)
@@ -2023,7 +2035,6 @@ fn compile_and_run_harness(
     runtime_link_args: &[std::ffi::OsString],
 ) -> Result<String, String> {
     let temp = TempDirGuard::create(&std::env::temp_dir(), "fn64-rom-recompile")?;
-    let cache = ShardCacheContext::new(default_rlib_cache_dir(), runtime_link_args)?;
 
     // Flatten in fixed (bank, shard) order -- deterministic across runs
     // since `bank_shards` was built by iterating `materialized` in its own
@@ -2040,14 +2051,54 @@ fn compile_and_run_harness(
     // compile-parallelism/incrementality layer on top of that.
     let units = plan_compile_units(&shards);
 
+    let flags = BuildProfile::Gate.flags();
+    let compiled = compile_shards(&units, &shards, &flags, runtime_link_args)?;
+    let driver_source = render_driver_source(&units, &shards, banks);
+    let binary = link_driver(
+        &temp,
+        &driver_source,
+        &compiled.rlibs,
+        &flags.driver,
+        runtime_link_args,
+    )?;
+    let run = Command::new(&binary)
+        .output()
+        .map_err(|error| format!("running the generated runner: {error}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "generated runner exited {}: {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+                .trim()
+                .replace('\n', " | ")
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).trim().to_owned())
+}
+
+struct CompiledShards {
+    rlibs: Vec<PathBuf>,
+    hits: usize,
+}
+
+fn compile_shards(
+    units: &[CompileUnit],
+    shards: &[BankShard],
+    flags: &CompilerFlags,
+    runtime_link_args: &[std::ffi::OsString],
+) -> Result<CompiledShards, String> {
+    let cache = ShardCacheContext::new(default_rlib_cache_dir(), runtime_link_args)?;
     // Compile independent shard crates with bounded parallelism so multi-unit
     // ROMs (NDYE, NK4E, NYWE) don't serialize `rustc` onto one core. Each unit
     // writes its result into its fixed index slot so `shard_rlibs` order and
     // error reporting remain strictly deterministic.
-    let worker_count = shard_compile_jobs()?.min(units.len().max(1));
+    let worker_count = shard_compile_jobs()?
+        .min(8 / flags.shard_cgus)
+        .min(units.len().max(1));
     let next_unit = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
-    let results: Vec<std::sync::Mutex<Option<Result<PathBuf, String>>>> = (0..units.len())
+    type ShardResult = Result<(PathBuf, CacheDisposition), String>;
+    let results: Vec<std::sync::Mutex<Option<ShardResult>>> = (0..units.len())
         .map(|_| std::sync::Mutex::new(None))
         .collect();
     std::thread::scope(|scope| {
@@ -2064,10 +2115,13 @@ fn compile_and_run_harness(
                 // Each shard only references `fn64_cpu_runtime` (the emitted bank
                 // runners are self-contained); shards never call into one another,
                 // so only the driver links them all.
-                let shard_source = render_shard_source(unit, &shards);
-                let outcome = cache
-                    .compile_or_get_shard(unit_index, &shard_source, runtime_link_args)
-                    .map(|(rlib_path, _disposition)| rlib_path);
+                let shard_source = render_shard_source(unit, shards);
+                let outcome = cache.compile_or_get_shard(
+                    unit_index,
+                    &shard_source,
+                    &flags.shard,
+                    runtime_link_args,
+                );
                 if outcome.is_err() {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2075,11 +2129,15 @@ fn compile_and_run_harness(
             });
         }
     });
+    let mut hits = 0;
     let mut shard_rlibs = Vec::with_capacity(units.len());
     let mut first_err = None;
     for (unit_index, slot) in results.into_iter().enumerate() {
         match slot.into_inner().unwrap() {
-            Some(Ok(rlib)) => shard_rlibs.push(rlib),
+            Some(Ok((rlib, disposition))) => {
+                hits += usize::from(disposition == CacheDisposition::Hit);
+                shard_rlibs.push(rlib);
+            }
             Some(Err(err)) => {
                 first_err.get_or_insert(err);
             }
@@ -2094,13 +2152,25 @@ fn compile_and_run_harness(
         return Err(err);
     }
 
-    let driver_source = render_driver_source(&units, &shards, banks);
+    Ok(CompiledShards {
+        rlibs: shard_rlibs,
+        hits,
+    })
+}
+
+fn link_driver(
+    temp: &TempDirGuard,
+    driver_source: &str,
+    shard_rlibs: &[PathBuf],
+    driver_flags: &[&str],
+    runtime_link_args: &[std::ffi::OsString],
+) -> Result<PathBuf, String> {
     let driver_source_path = temp.path().join("generated_runner.rs");
-    std::fs::write(&driver_source_path, &driver_source)
+    std::fs::write(&driver_source_path, driver_source)
         .map_err(|error| format!("writing generated runner source: {error}"))?;
     let binary = temp.path().join("generated_runner");
     let mut command = generated_rustc(temp.path());
-    command.args(DRIVER_RUSTC_FLAGS).args(runtime_link_args);
+    command.args(driver_flags).args(runtime_link_args);
     for (unit_index, shard_rlib_path) in shard_rlibs.iter().enumerate() {
         let mut spec = std::ffi::OsString::from(format!("shard_{unit_index}="));
         spec.push(shard_rlib_path);
@@ -2121,19 +2191,7 @@ fn compile_and_run_harness(
                 .collect::<String>()
         ));
     }
-    let run = Command::new(&binary)
-        .output()
-        .map_err(|error| format!("running the generated runner: {error}"))?;
-    if !run.status.success() {
-        return Err(format!(
-            "generated runner exited {}: {}",
-            run.status,
-            String::from_utf8_lossy(&run.stderr)
-                .trim()
-                .replace('\n', " | ")
-        ));
-    }
-    Ok(String::from_utf8_lossy(&run.stdout).trim().to_owned())
+    Ok(binary)
 }
 
 fn shard_compile_jobs() -> Result<usize, String> {
@@ -2203,6 +2261,38 @@ mod tests {
         }
     }
 
+    fn fixture_cache() -> ShardCacheContext {
+        ShardCacheContext {
+            cache_dir: PathBuf::new(),
+            rustc_vv: b"fixture".to_vec(),
+            runtime_rlib_fingerprints: Vec::new(),
+            extra_link_flags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_generated_profile_has_a_distinct_shard_cache_key() {
+        use clap::ValueEnum;
+        let cache = fixture_cache();
+        let mut keys = BTreeSet::new();
+        for profile in BuildProfile::value_variants() {
+            let key = cache.cache_key(&profile.flags().shard, "same emitted code");
+            assert!(keys.insert(key), "duplicate key for {profile:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_staging_and_cache_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDirGuard::create(&std::env::temp_dir(), "fn64-private").unwrap();
+        let cache = temp.path().join("cache");
+        create_private_dir(&cache, true).unwrap();
+        for path in [temp.path(), cache.as_path()] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
     #[test]
     fn generated_library_bytes_are_independent_of_temporary_directory() {
         let root = TempDirGuard::create(&std::env::temp_dir(), "fn64-rlib-repro").unwrap();
@@ -2213,7 +2303,7 @@ mod tests {
             let library = dir.join("libprobe.rlib");
             std::fs::write(&source, "pub fn location() -> &'static str { file!() }").unwrap();
             let result = generated_rustc(&dir)
-                .args(SHARD_RUSTC_FLAGS)
+                .args(BuildProfile::Gate.flags().shard)
                 .args(["--crate-name", "probe", "-o"])
                 .arg(&library)
                 .arg(source)
@@ -2264,6 +2354,28 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert_eq!(runner_digest(&banks), sha256_hex(joined.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn field_shards_check_live_words_without_changing_gate_geometry() {
+        let bank = bank(0x8000_0400, 16);
+        let gate = plan_bank_shards_with_bound(&bank, 0, 8).unwrap();
+        let live = emit_bank_shards(&bank, 0, 8, ExecutionImage::Live).unwrap();
+        assert_eq!(live.len(), 2);
+        assert_eq!(live.len(), gate.len());
+        let cache = fixture_cache();
+        let flags = BuildProfile::Gate.flags();
+        for (probe, field) in gate.iter().zip(&live) {
+            assert_eq!(probe.start_va, field.start_va);
+            assert_eq!(probe.end_va, field.end_va);
+            assert_eq!(probe.fn_name(), field.fn_name());
+            assert!(!probe.source.contains("verify_precompiled_instruction_word"));
+            assert!(field.source.contains("verify_precompiled_instruction_word"));
+            assert_ne!(
+                cache.cache_key(&flags.shard, &probe.source),
+                cache.cache_key(&flags.shard, &field.source)
+            );
         }
     }
 
@@ -2407,7 +2519,7 @@ mod tests {
             let rt_rlib = seed_dir.join("libmock_rt.rlib");
             std::fs::write(&rt_src, format!("pub fn seed() -> u32 {{ {seed} }}\n")).unwrap();
             let out = generated_rustc(&seed_dir)
-                .args(SHARD_RUSTC_FLAGS)
+                .args(BuildProfile::Gate.flags().shard)
                 .args(["--crate-name", "mock_rt", "-o"])
                 .arg(&rt_rlib)
                 .arg(&rt_src)
@@ -2445,7 +2557,7 @@ mod tests {
             let mut extern_shard = std::ffi::OsString::from("shard_0=");
             extern_shard.push(shard_rlib);
             let out = generated_rustc(driver_dir)
-                .args(DRIVER_RUSTC_FLAGS)
+                .args(BuildProfile::Gate.flags().driver)
                 .args(runtime_args)
                 .arg("--extern")
                 .arg(extern_shard)
@@ -2468,10 +2580,11 @@ mod tests {
         }
 
         let runtime_args_v1 = compile_mock_runtime(40);
+        let flags = BuildProfile::Gate.flags();
         let cache_v1 = ShardCacheContext::new(cache_dir.clone(), &runtime_args_v1).unwrap();
         let source_v1 = "pub fn run_rom_bank_0_shard_0() -> u32 { mock_rt::seed() + 2 }\n";
         let (rlib_miss, first_disp) = cache_v1
-            .compile_or_get_shard(0, source_v1, &runtime_args_v1)
+            .compile_or_get_shard(0, source_v1, &flags.shard, &runtime_args_v1)
             .unwrap();
         assert_eq!(first_disp, CacheDisposition::Miss);
         assert!(rlib_miss.is_file());
@@ -2490,7 +2603,7 @@ mod tests {
         // Second compile with identical inputs hits the cache without rewriting.
         let cache_v1_repeat = ShardCacheContext::new(cache_dir.clone(), &runtime_args_v1).unwrap();
         let (rlib_hit, second_disp) = cache_v1_repeat
-            .compile_or_get_shard(7, source_v1, &runtime_args_v1)
+            .compile_or_get_shard(7, source_v1, &flags.shard, &runtime_args_v1)
             .unwrap();
         assert_eq!(second_disp, CacheDisposition::Hit);
         assert_eq!(rlib_hit, rlib_miss);
@@ -2500,7 +2613,7 @@ mod tests {
         // Changing shard source invalidates the cache key and produces a new rlib.
         let source_v2 = "pub fn run_rom_bank_0_shard_0() -> u32 { mock_rt::seed() + 9 }\n";
         let (rlib_v2, v2_disp) = cache_v1
-            .compile_or_get_shard(0, source_v2, &runtime_args_v1)
+            .compile_or_get_shard(0, source_v2, &flags.shard, &runtime_args_v1)
             .unwrap();
         assert_eq!(v2_disp, CacheDisposition::Miss);
         assert_ne!(rlib_v2, rlib_miss);
@@ -2510,7 +2623,7 @@ mod tests {
         let runtime_args_v2 = compile_mock_runtime(100);
         let cache_v2 = ShardCacheContext::new(cache_dir.clone(), &runtime_args_v2).unwrap();
         let (rlib_dep_changed, dep_disp) = cache_v2
-            .compile_or_get_shard(0, source_v1, &runtime_args_v2)
+            .compile_or_get_shard(0, source_v1, &flags.shard, &runtime_args_v2)
             .unwrap();
         assert_eq!(dep_disp, CacheDisposition::Miss);
         assert_ne!(rlib_dep_changed, rlib_miss);
@@ -2520,7 +2633,7 @@ mod tests {
         // rejected by digest validation and rebuilt cleanly from source.
         std::fs::copy(&rlib_v2, &rlib_miss).unwrap();
         let (rlib_rebuilt, rebuild_disp) = cache_v1
-            .compile_or_get_shard(0, source_v1, &runtime_args_v1)
+            .compile_or_get_shard(0, source_v1, &flags.shard, &runtime_args_v1)
             .unwrap();
         assert_eq!(rebuild_disp, CacheDisposition::Miss);
         assert_eq!(rlib_rebuilt, rlib_miss);
@@ -2535,7 +2648,7 @@ mod tests {
         ));
         std::fs::remove_file(&sidecar).unwrap();
         let (rlib_no_sidecar, no_sidecar_disp) = cache_v1
-            .compile_or_get_shard(0, source_v1, &runtime_args_v1)
+            .compile_or_get_shard(0, source_v1, &flags.shard, &runtime_args_v1)
             .unwrap();
         assert_eq!(no_sidecar_disp, CacheDisposition::Miss);
         assert!(sidecar.is_file());

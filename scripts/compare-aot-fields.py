@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Run a K10 pair sequentially and retain the first differing pump."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from itertools import zip_longest
+from pathlib import Path
+from typing import Iterator
+
+ROOT = Path(__file__).resolve().parents[1]
+TRACE_KEYS = ("pump", "field", "vi", "sim", "pi", "si", "ai", "sp", "gfx", "aud", "presents", "present_hash", "rdram")
+MODES = ("dynamic", "aot")
+
+
+def trace_rows(path: Path) -> Iterator[dict[str, str]]:
+    # K10 writes each row immediately. Retain the prefix if the process dies mid-row.
+    with path.open("rb") as stream:
+        for index, line in enumerate(stream, 1):
+            parts = line.decode("ascii").split()
+            row = dict(part.split("=", 1) for part in parts)
+            if (not line.endswith(b"\n") or len(parts) != len(TRACE_KEYS)
+                    or set(row) != set(TRACE_KEYS) or row["pump"] != str(index)):
+                raise ValueError(f"invalid trace row {index}")
+            for key, value in row.items():
+                pattern = r"[0-9a-f]{16}" if key in ("present_hash", "rdram") else r"[0-9]{1,20}"
+                if not re.fullmatch(pattern, value):
+                    raise ValueError(f"invalid {key} at pump {index}")
+            yield row
+
+
+def first_difference(dynamic: list[dict], aot: list[dict], keys: tuple[str, ...]) -> dict | None:
+    for index, (left, right) in enumerate(zip_longest(dynamic, aot), 1):
+        if left is None or right is None:
+            return {"pump": index, "missing": "dynamic" if left is None else "aot"}
+        differences = {key: [left[key], right[key]] for key in keys if left[key] != right[key]}
+        if differences:
+            return {"pump": index, "dynamic_vs_aot": differences}
+    return None
+
+
+def run_probe(args: argparse.Namespace, mode: str, *, traced: bool) -> tuple[dict, list[dict]]:
+    folder = args.out / (mode if traced else f"{mode}-timed")
+    folder.mkdir()
+    trace, record, log = (folder / name for name in ("fields.trace", "record.json", "probe.log"))
+    command = [
+        str(getattr(args, mode).resolve()), "--rom", str(args.rom),
+        "--fields", str(args.fields), "--timeout-secs", str(args.timeout_secs),
+        "--press-a-at", "60", "--record", str(record),
+    ]
+    if traced:
+        command.extend(["--field-trace", str(trace)])
+    env = dict(os.environ, FN64_MPROTECT_BARRIER="1", FN64_ABSENT_N64DD="1")
+    for variable in ("FN64_DISPATCH_CENSUS", "FN64_EXECUTOR_YIELD_CENSUS"):
+        if traced:
+            env[variable] = "1"
+        else:
+            env.pop(variable, None)
+    # Start the watchdog only after admission. Queue time is not probe time.
+    timeout = args.timeout_secs + 120
+    if args.run_slot is not None:
+        command = [
+            "node", str(args.run_slot), "exec", "--pool", "run", "--holder", f"fn64-fields-{mode}",
+            "--wait-sec", "7200", "--", sys.executable, str(Path(__file__).resolve()),
+            "--admitted-probe", str(timeout), *command,
+        ]
+        timeout = None
+    with log.open("xb") as stream:
+        try:
+            rc = subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+        except OSError as exc:
+            stream.write(f"cannot launch probe (errno {exc.errno})\n".encode())
+            rc = 127
+    lines = log.read_text(errors="replace").splitlines()
+    try:
+        data = json.loads(record.read_bytes())
+        if not isinstance(data, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        data = {"record_error": "missing or malformed K10 record"}
+    rows = []
+    if traced:
+        try:
+            rows.extend(trace_rows(trace))
+        except (OSError, ValueError):
+            data["trace_error"] = f"missing or malformed trace at pump {len(rows) + 1}"
+    # Ledger aliases. A uniform final frame can follow a non-uniform delivery.
+    first_nonuniform = data.get("first_nonuniform_field")
+    data.update(
+        non_uniform=first_nonuniform >= 0 if type(first_nonuniform) is int else None,
+        fields_per_s=data.get("fields_per_second"),
+        rc=rc,
+        run_kind=f"{mode}-{args.fields}f",
+        traced=traced,
+        diag=next((line.partition("diag: ")[2] for line in lines if "[fn64-k10-probe] diag: " in line), None),
+        census=[line for line in lines if "census" in line],
+    )
+    (folder / "run.json").write_text(json.dumps(data) + "\n")
+    return data, rows
+
+
+def complete(record: dict, rows: list[dict] | None, mode: str, fields: int) -> bool:
+    requested = record.get("requested")
+    charged = record.get("generated_instructions")
+    fps = record.get("fields_per_second")
+    profile = record.get("profile")
+    elapsed = record.get("pump_elapsed_secs")
+    hashes = record.get("frame_hashes")
+    revision = record.get("fn64_sha")
+    # Trace rows count all interrupts since boot. The timer starts at the first pump.
+    total_vi = record.get("vi_irqs")
+    return (
+        record.get("rc") == 0 and record.get("schema") == "fn64.k10-probe.run.v1"
+        and record.get("path") == mode and record.get("timed_out") is False
+        and record.get("outcome") == "completed" and record.get("unsupported_presents") == 0
+        and all(isinstance(record.get(k), str) and re.fullmatch(r"[0-9a-f]{64}", record[k])
+                for k in ("rom_sha256", "file_sha256"))
+        and isinstance(requested, dict) and requested.get("fields") == fields
+        and record.get("pumps") == record.get("vi_fields") == fields
+        and type(total_vi) is int and total_vi >= fields
+        and record.get("observed_vi") == fields
+        and isinstance(revision, str) and bool(re.fullmatch(r"[0-9a-f]{40}", revision))
+        and type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed > 0
+        and type(fps) in (int, float) and math.isfinite(fps) and fps > 0
+        and math.isclose(fps * elapsed, fields)
+        and type(charged) is int and (charged > 0 if mode == "aot" else charged == 0)
+        and (isinstance(profile, str) and bool(profile) if mode == "aot" else profile is None)
+        and "trace_error" not in record
+        and (rows is None or (
+            isinstance(hashes, list) and len(hashes) == len(rows) == fields
+            and all(row["field"] == str(index) and row["vi"] == str(total_vi - fields + index)
+                    and (frame is None or frame == row["present_hash"])
+                    for index, (row, frame) in enumerate(zip(rows, hashes), 1))
+        ))
+    )
+
+
+def same_inputs(left: dict, right: dict) -> bool:
+    return all(left.get(key) is not None and left[key] == right.get(key)
+               for key in ("rom_sha256", "file_sha256", "fn64_sha", "dirty", "requested"))
+
+
+def compare(args: argparse.Namespace) -> tuple[int, dict]:
+    dynamic, left = run_probe(args, "dynamic", traced=True)
+    aot, right = run_probe(args, "aot", traced=True)
+    completed = {mode: complete(record, rows, mode, args.fields)
+                 for mode, record, rows in (("dynamic", dynamic, left), ("aot", aot, right))}
+    comparable = same_inputs(dynamic, aot)
+    # K10 preserves the last published hash across pumps. Its run record distinguishes
+    # a repeated delivery from a pump with no new frame. Crashes may leave only text.
+    delivery = ()
+    if all(completed.values()):
+        delivery = ("delivered_hash",)
+        for rows, record in ((left, dynamic), (right, aot)):
+            for row, frame in zip(rows, record["frame_hashes"], strict=True):
+                row["delivered_hash"] = frame
+    summary = {
+        "complete": completed, "same_inputs": comparable,
+        "fn64_sha": aot.get("fn64_sha"), "profile": aot.get("profile"),
+        "first_vi_or_frame_difference": first_difference(
+            left, right, ("field", "vi", "presents", "present_hash") + delivery
+        ),
+        "first_trace_difference": first_difference(left, right, TRACE_KEYS + delivery),
+        "traced_fields_per_second": {
+            mode: record.get("fields_per_second") if completed[mode] else None
+            for mode, record in (("dynamic", dynamic), ("aot", aot))
+        },
+    }
+    if not comparable or not all(completed.values()):
+        return 2, summary
+    if args.measure:
+        rates = {}
+        for mode in reversed(MODES):
+            record, _ = run_probe(args, mode, traced=False)
+            valid = (complete(record, None, mode, args.fields) and same_inputs(dynamic, record)
+                     and (mode != "aot" or record.get("profile") == aot["profile"]))
+            rates[mode] = record["fields_per_second"] if valid else None
+        summary["untraced_fields_per_second"] = rates
+        if None in rates.values():
+            return 2, summary
+    return int(summary["first_trace_difference"] is not None), summary
+
+
+def main() -> int:
+    if sys.argv[1:2] == ["--admitted-probe"]:
+        try:
+            return subprocess.run(sys.argv[3:], timeout=int(sys.argv[2])).returncode
+        except subprocess.TimeoutExpired:
+            return 124
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-slot", type=Path, help="Studio build-slot.mjs for per-probe run admission")
+    for name in ("dynamic", "aot", "rom", "out"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--fields", type=int, default=600)
+    parser.add_argument("--timeout-secs", type=int, default=300)
+    parser.add_argument("--measure", action="store_true", help="repeat complete pairs without trace hashing")
+    args = parser.parse_args()
+    if min(args.fields, args.timeout_secs) < 1 or args.out.resolve().is_relative_to(ROOT):
+        parser.error("use positive limits and a new private output directory outside the workspace")
+    os.umask(0o077)
+    args.out.mkdir(parents=True)
+    rc, summary = compare(args)
+    (args.out / "comparison.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

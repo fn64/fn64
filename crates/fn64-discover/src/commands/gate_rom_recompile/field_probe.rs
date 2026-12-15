@@ -1,0 +1,390 @@
+//! Link the gate's live-word-checked bank dispatchers to the K10 field loop.
+
+use super::{
+    cargo_artifacts, compile_shards, emit_bank_shards, link_driver, plan_compile_units,
+    prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed, BankShard, BuildProfile,
+    CompileUnit, ExecutionImage, MaterializedPackedBank, TempDirGuard, MAX_ROM_BYTES,
+    MAX_SHARD_WORDS,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use crate::commands::build_aot_probe::Args;
+
+const BUILD_SCHEMA: &str = "fn64.aot-probe.build.v1";
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+enum Refusal {
+    BootCaptureNotSupported,
+    RomTooLarge {
+        bytes: u64,
+        limit: u64,
+    },
+    DiscoveryRejected,
+    PreparationRejected,
+    UnsupportedDestinations {
+        count: u64,
+    },
+    UnreachedOverlays {
+        composed_banks: usize,
+    },
+    MultipleBanks {
+        composed_banks: usize,
+        emitted_banks: usize,
+    },
+    MissingResidentBank,
+    NonresidentBank,
+}
+
+enum BuildError {
+    Refused(Refusal, String),
+    Failed(String),
+}
+
+impl From<String> for BuildError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<Refusal> for BuildError {
+    fn from(reason: Refusal) -> Self {
+        let message = format!("field probe refused: {reason:?}");
+        Self::Refused(reason, message)
+    }
+}
+
+fn failure_record(profile: BuildProfile, error: BuildError) -> (Value, String) {
+    // Keep paths, compiler diagnostics and ROM-derived messages out of census rows.
+    let (status, refusal, message) = match error {
+        BuildError::Refused(reason, detail) => ("refused", Some(reason), detail),
+        BuildError::Failed(detail) => ("error", None, detail),
+    };
+    let report = json!({
+        "schema": BUILD_SCHEMA,
+        "status": status,
+        "refusal": refusal,
+        "profile": profile.name(),
+        "fn64_sha": option_env!("FN64_BUILD_SHA").unwrap_or("unstamped"),
+        "dirty": option_env!("FN64_BUILD_DIRTY").unwrap_or("unknown"),
+    });
+    (report, message)
+}
+
+pub(in crate::commands) fn build(args: Args) -> Result<(), String> {
+    match build_impl(&args) {
+        Ok(report) => {
+            println!("{report}");
+            Ok(())
+        }
+        Err(error) => {
+            let (report, message) = failure_record(args.profile, error);
+            println!("{report}");
+            Err(message)
+        }
+    }
+}
+
+fn build_impl(args: &Args) -> Result<Value, BuildError> {
+    let started = Instant::now();
+    if std::env::var_os("FN64_BOOT_CAPTURE_RECEIPT").is_some() {
+        return Err(BuildError::Refused(
+            Refusal::BootCaptureNotSupported,
+            "field probe requires cold discovery; unset FN64_BOOT_CAPTURE_RECEIPT".into(),
+        ));
+    }
+    let revision = option_env!("FN64_BUILD_SHA").ok_or_else(|| {
+        "build fn64-discover with scripts/build-aot-gate.sh to stamp its revision".to_owned()
+    })?;
+    let dirty =
+        option_env!("FN64_BUILD_DIRTY").ok_or_else(|| "missing build tree state".to_owned())?;
+    let parent = args
+        .out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .map_err(|e| format!("probe output directory: {e}"))?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .map_err(|e| format!("workspace root: {e}"))?;
+    if parent.starts_with(root) || args.out.exists() {
+        return Err(BuildError::Failed(
+            "choose a new field probe output outside the checkout".into(),
+        ));
+    }
+    let records = fs::read_to_string(&args.probe_artifacts)
+        .map_err(|e| format!("reading K10 build records: {e}"))?;
+    let link = cargo_artifacts::probe_link_args(&records)?;
+    let size = fs::metadata(&args.rom)
+        .map_err(|e| format!("reading ROM metadata: {e}"))?
+        .len();
+    if size > MAX_ROM_BYTES {
+        return Err(Refusal::RomTooLarge {
+            bytes: size,
+            limit: MAX_ROM_BYTES,
+        }
+        .into());
+    }
+    let bytes = fs::read(&args.rom).map_err(|e| format!("reading ROM: {e}"))?;
+    let discovery = fn64_discover::run_discovery_auto(&bytes).map_err(|e| {
+        BuildError::Refused(
+            Refusal::DiscoveryRejected,
+            format!("automatic discovery rejected the ROM: {e:?}"),
+        )
+    })?;
+    let prepared = prepare_rom_recompile(&discovery.rom, discovery.facts, discovery.selected, None)
+        .map_err(|e| BuildError::Refused(Refusal::PreparationRejected, e))?;
+    if prepared.board.unsupported != 0 {
+        return Err(Refusal::UnsupportedDestinations {
+            count: prepared.board.unsupported,
+        }
+        .into());
+    }
+    let bank = resident_bank(
+        prepared.composed_bank_count,
+        &prepared.resident,
+        &prepared.materialized,
+    )?;
+    let shards = emit_bank_shards(bank, 0, MAX_SHARD_WORDS, ExecutionImage::Live)?;
+    let units = plan_compile_units(&shards);
+    let flags = args.profile.flags();
+    let compile_start = Instant::now();
+    let compiled = compile_shards(&units, &shards, &flags, &link.runtime)?;
+    let shard_secs = compile_start.elapsed().as_secs_f64();
+    let mut archive_bytes = 0;
+    for path in compiled.rlibs.iter().collect::<BTreeSet<_>>() {
+        archive_bytes += fs::metadata(path)
+            .map_err(|e| format!("measuring shard archive: {e}"))?
+            .len();
+    }
+    let source = render_field_driver(
+        &units,
+        &shards,
+        bank,
+        Sha256::digest(&discovery.rom.bytes).into(),
+        args.profile,
+        revision,
+        dirty,
+    );
+    let temp = TempDirGuard::create(&parent, "fn64-field-probe")?;
+    let link_start = Instant::now();
+    let binary = link_driver(&temp, &source, &compiled.rlibs, &flags.driver, &link.driver)?;
+    let driver_secs = link_start.elapsed().as_secs_f64();
+    let binary_bytes = fs::metadata(&binary)
+        .map_err(|e| format!("measuring field binary: {e}"))?
+        .len();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("setting private probe permissions: {e}"))?;
+    }
+    fs::hard_link(binary, &args.out).map_err(|e| format!("publishing field probe: {e}"))?;
+    Ok(json!({
+        "schema": BUILD_SCHEMA,
+        "status": "built",
+        "refusal": null,
+        "profile": args.profile.name(),
+        "fn64_sha": revision,
+        "dirty": dirty,
+        "shard_flags": flags.shard,
+        "driver_flags": flags.driver,
+        "shards": shards.len(),
+        "units": units.len(),
+        "cache_hits": compiled.hits,
+        "shard_archive_bytes": archive_bytes,
+        "executable_bytes": binary_bytes,
+        "shard_secs": shard_secs,
+        "driver_secs": driver_secs,
+        "build_secs": started.elapsed().as_secs_f64(),
+    }))
+}
+
+fn resident_bank<'a>(
+    composed_count: usize,
+    resident: &str,
+    banks: &'a [MaterializedPackedBank],
+) -> Result<&'a MaterializedPackedBank, Refusal> {
+    // An unreached overlay is present in composition but absent from the emitted pack.
+    match (composed_count, banks) {
+        (1, [bank]) if bank.bank == resident => Ok(bank),
+        (_, []) | (0, _) => Err(Refusal::MissingResidentBank),
+        (_, [bank]) if bank.bank != resident => Err(Refusal::NonresidentBank),
+        (_, [_]) => Err(Refusal::UnreachedOverlays {
+            composed_banks: composed_count,
+        }),
+        _ => Err(Refusal::MultipleBanks {
+            composed_banks: composed_count,
+            emitted_banks: banks.len(),
+        }),
+    }
+}
+
+fn render_field_driver(
+    units: &[CompileUnit],
+    shards: &[BankShard],
+    bank: &MaterializedPackedBank,
+    rom_digest: [u8; 32],
+    profile: BuildProfile,
+    revision: &str,
+    dirty: &str,
+) -> String {
+    let preset = profile.name();
+    let mut source = render_bank_dispatchers(units, shards, std::slice::from_ref(bank));
+    source.push_str(r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+static CHARGED: AtomicU64 = AtomicU64::new(0);
+
+fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
+    let run = run_rom_bank_0(entry, budget, ctx, mem);
+    CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
+    run
+}
+"#);
+    let mut identity = Sha256::new();
+    update_len_prefixed(&mut identity, preset.as_bytes());
+    update_len_prefixed(&mut identity, source.as_bytes());
+    for shard in shards {
+        update_len_prefixed(&mut identity, shard.source.as_bytes());
+    }
+    let artifact: [u8; 32] = identity.finalize().into();
+    writeln!(
+        source,
+        r#"
+fn main() {{
+    fn64_k10_probe::run_generated(fn64_k10_probe::GeneratedProbe {{
+        program: fn64_k10_probe::GeneratedProgram {{
+            rom_digest: {rom_digest:?},
+            code: code_bank_0(),
+            runner: measured,
+            artifact: fn64_cpu_runtime::ProgramArtifactIdentity::new({artifact:?}),
+        }},
+        profile: {preset:?},
+        fn64_sha: {revision:?},
+        dirty: {dirty:?},
+        charged: &CHARGED,
+    }});
+}}"#
+    )
+    .expect("writing field probe entry");
+    source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_cli_defaults_to_gate_and_accepts_one_typed_preset() {
+        use clap::{Parser, ValueEnum};
+        let args = [
+            "build-aot-probe",
+            "--rom",
+            "input",
+            "--probe-artifacts",
+            "records",
+            "--out",
+            "output",
+        ];
+        assert_eq!(
+            Args::try_parse_from(args).unwrap().profile,
+            BuildProfile::Gate
+        );
+        for &profile in BuildProfile::value_variants() {
+            let name = profile.name();
+            let parsed =
+                Args::try_parse_from(args.into_iter().chain(["--profile", name.as_str()])).unwrap();
+            assert_eq!(parsed.profile, profile);
+        }
+        assert!(Args::try_parse_from(args.into_iter().chain(["--profile", "play-o0"])).is_err());
+    }
+
+    #[test]
+    fn resident_only_probe_refuses_unreached_and_emitted_overlays() {
+        let boot = MaterializedPackedBank {
+            bank: "boot".into(),
+            bank_id: 1,
+            blocks: Vec::new(),
+        };
+        let overlay = MaterializedPackedBank {
+            bank: "overlay".into(),
+            bank_id: 2,
+            blocks: Vec::new(),
+        };
+        let one = std::slice::from_ref(&boot);
+        assert!(resident_bank(1, "boot", one).is_ok());
+        assert_eq!(
+            resident_bank(2, "boot", one).unwrap_err(),
+            Refusal::UnreachedOverlays { composed_banks: 2 }
+        );
+        assert_eq!(
+            resident_bank(1, "boot", &[]).unwrap_err(),
+            Refusal::MissingResidentBank
+        );
+        assert_eq!(
+            resident_bank(1, "boot", std::slice::from_ref(&overlay)).unwrap_err(),
+            Refusal::NonresidentBank
+        );
+        assert_eq!(
+            resident_bank(2, "boot", &[boot, overlay]).unwrap_err(),
+            Refusal::MultipleBanks {
+                composed_banks: 2,
+                emitted_banks: 2
+            }
+        );
+    }
+
+    #[test]
+    fn census_distinguishes_refusals_from_tool_errors_without_private_details() {
+        for (reason, expected) in [
+            (
+                Refusal::BootCaptureNotSupported,
+                "boot_capture_not_supported",
+            ),
+            (Refusal::RomTooLarge { bytes: 2, limit: 1 }, "rom_too_large"),
+            (Refusal::DiscoveryRejected, "discovery_rejected"),
+            (Refusal::PreparationRejected, "preparation_rejected"),
+            (
+                Refusal::UnsupportedDestinations { count: 3 },
+                "unsupported_destinations",
+            ),
+            (
+                Refusal::UnreachedOverlays { composed_banks: 2 },
+                "unreached_overlays",
+            ),
+            (
+                Refusal::MultipleBanks {
+                    composed_banks: 2,
+                    emitted_banks: 2,
+                },
+                "multiple_banks",
+            ),
+            (Refusal::MissingResidentBank, "missing_resident_bank"),
+            (Refusal::NonresidentBank, "nonresident_bank"),
+        ] {
+            let error = BuildError::Refused(reason, "private diagnostics".into());
+            let (record, detail) = failure_record(BuildProfile::PlayO2, error);
+            assert_eq!(record["status"], "refused");
+            assert_eq!(record["profile"], "play-o2");
+            assert_eq!(record["refusal"]["reason"], expected);
+            assert!(!record.to_string().contains(detail.as_str()));
+        }
+        let (record, detail) = failure_record(
+            BuildProfile::Gate,
+            BuildError::Failed("private diagnostics".into()),
+        );
+        assert_eq!(record["status"], "error");
+        assert!(record["refusal"].is_null());
+        assert!(!record.to_string().contains(detail.as_str()));
+    }
+}

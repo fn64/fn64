@@ -6,6 +6,7 @@
 
 pub mod attribute_known_functions;
 pub mod boot_capture;
+pub mod build_aot_probe;
 pub mod candidate_cfg_probe;
 pub mod classify_callerless;
 pub mod compare_computed_flows;

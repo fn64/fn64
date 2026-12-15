@@ -1,4 +1,4 @@
-//! Dynamic-mapped cold boot of one ROM: the one boot path shared by the
+//! Cold boot with an optional generated resident bank, shared by the
 //! corpus reel, the Stage D probe and the K10 probe (`tools/k10-probe`, which
 //! includes this file). Capture tools pass their own audio backend so output
 //! is silent on the host and independent of the audio device.
@@ -156,6 +156,22 @@ pub fn boot(
 }
 
 pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
+    boot_with_program(rom_path, options, None)
+}
+
+/// A resident image bound to its normalized ROM by the field driver.
+pub struct GeneratedProgram {
+    pub rom_digest: [u8; 32],
+    pub code: CodeBank,
+    pub runner: fn64_cpu_runtime::GeneratedBankFn,
+    pub artifact: ProgramArtifactIdentity,
+}
+
+pub fn boot_with_program(
+    rom_path: &Path,
+    options: BootOptions,
+    generated: Option<GeneratedProgram>,
+) -> BootInfo {
     let BootOptions {
         save_type,
         audio,
@@ -164,6 +180,13 @@ pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
     } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
+    let normalized_digest: [u8; 32] = Sha256::digest(&rom.bytes).into();
+    if let Some(image) = &generated {
+        assert!(
+            image.rom_digest == normalized_digest,
+            "generated runner belongs to another ROM"
+        );
+    }
     let cart_id = String::from_utf8_lossy(&rom.bytes[0x3b..0x3f]).into_owned();
 
     let mut db = FactDb::new();
@@ -311,19 +334,26 @@ pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
     fn64_abi::set_threaded_render_backend(Box::new(backend), fn64_cpu_runtime::RDRAM_LEN);
     fn64_abi::set_raw_dpc_session(session);
 
-    let entry_word_idx = ((entry_pc - boot_va_start) / 4) as usize;
-    let entry_word = boot_words[entry_word_idx];
-    let entry_bank = BankId::new(0x0000_0000_0000_b007);
+    let with_static_entry = generated.is_some();
+    let (code, runner, artifact): (_, fn64_cpu_runtime::GeneratedBankFn, _) = match generated {
+        Some(image) => (image.code, image.runner, image.artifact),
+        None => {
+            let entry_bank = BankId::new(0x0000_0000_0000_b007);
+            let entry_word = boot_words[((entry_pc - boot_va_start) / 4) as usize];
+            (
+                CodeBank::new(entry_bank, GuestPc::new(entry_pc), vec![entry_word]).unwrap(),
+                withheld_entry_runner,
+                ProgramArtifactIdentity::new([0x11; 32]),
+            )
+        }
+    };
+    let entry_bank = code.id();
     let mut program = BlockProgram::new();
     program.set_execution_destination_history_enabled(wait_pc_telemetry);
     program
         .register(
-            CodeBank::new(entry_bank, GuestPc::new(entry_pc), vec![entry_word]).unwrap(),
-            GeneratedBankRunner::new_with_artifact_identity(
-                entry_bank,
-                withheld_entry_runner,
-                ProgramArtifactIdentity::new([0x11; 32]),
-            ),
+            code,
+            GeneratedBankRunner::new_with_artifact_identity(entry_bank, runner, artifact),
         )
         .expect("register entry bank");
     let canonical_entry = ExecutionKey::new(entry_bank, GuestPc::new(entry_pc));
@@ -367,14 +397,24 @@ pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
     let validated = bootstrap.commit().expect("commit bootstrap");
     let boot_context = derive_cic_boot_context(&rom.bytes, entry_pc);
 
-    fn64_abi::recompiled::boot_thread0_validated_catalog_generation_program_with_exact_static_key_withheld_v1(
-        validated,
-        install,
-        canonical_entry,
-        boot_context,
-        0,
-        fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
-    )
+    if with_static_entry {
+        fn64_abi::recompiled::boot_thread0_validated_catalog_generation_program_with_dynamic_mapped_v1(
+            validated,
+            install,
+            boot_context,
+            0,
+            fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+        )
+    } else {
+        fn64_abi::recompiled::boot_thread0_validated_catalog_generation_program_with_exact_static_key_withheld_v1(
+            validated,
+            install,
+            canonical_entry,
+            boot_context,
+            0,
+            fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+        )
+    }
     .expect("boot thread 0");
     if has_host_kernel {
         fn64_discover_core::host_bindings::install_discover_dynamic_host_binding_recognizer();
@@ -385,7 +425,7 @@ pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
 
     BootInfo {
         cart_id,
-        rom_sha256_hex: Sha256::digest(&rom.bytes)
+        rom_sha256_hex: normalized_digest
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect(),

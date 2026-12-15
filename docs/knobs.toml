@@ -389,6 +389,14 @@ note = "Platform-certification provenance: raw cargo path, read only via env!() 
 class = "build-time"
 note = "Platform-certification provenance: cargo binary content hash, read only via env!() -- baked into the binary at compile time, never a runtime knob."
 
+[FN64_BUILD_DIRTY]
+class = "build-time"
+note = "Records whether the checkout had local changes when the AOT generator and K10 probe were built. The field driver checks both stamps before boot."
+
+[FN64_BUILD_SHA]
+class = "build-time"
+note = "Records the checkout revision used to build the AOT generator and K10 probe. The field driver requires matching revisions and includes the revision in run records."
+
 [FN64_BUILD_TARGET]
 class = "build-time"
 note = "Platform-certification provenance: recorded build target triple, read only via env!() -- baked into the binary at compile time, never a runtime knob."

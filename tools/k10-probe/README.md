@@ -1,10 +1,18 @@
 # k10-probe
 
-Headless dynamic-mapped boot of one ROM, stepped in virtual time, for corpus
+Headless boot of one ROM, stepped in virtual time, for corpus
 measurement: speed, per-field differential traces, and stall diagnostics. It
 boots through the same `tools/corpus-reel/src/boot.rs` as the corpus reel and
-the Stage D probe, with static recompiled code withheld: every block runs on the
-dynamic-mapped path.
+the Stage D probe. The CLI withholds the static entry for the dynamic control.
+The generated resident driver uses `fn64_k10_probe::run_generated` with the
+same pump and a ROM-bound bank. See [FAST-LOOP](../../docs/FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields)
+for the build and comparison commands.
+
+Records identify `path` and `profile`. A completed AOT run must charge
+generated instructions. Dynamic execution can still cover other destinations.
+`fields_per_second` uses observed VI interrupts during the pump loop.
+With tracing, `frame_hashes` records the last delivered RGBA hash per pump.
+A null entry means no ready delivery, even if the trace retains a prior hash.
 
 Nothing here names a title or holds a ROM. Write outputs outside git (for corpus
 work, `~/.local/state/pm/fn64-corpus-audit/`, dirs 0700, files 0600).
@@ -54,8 +62,7 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   `[fn64-shell] heartbeat: vi_field #N …` line every 60 fields, and a final
   `done:` line. Sweeps parse `done:` by key; its existing keys keep their
   order, and new keys (`fn64_sha= dirty= unsupported_presents= outcome=`) are
-  appended. A binary not built by
-  `probe-at-main.sh` reports `fn64_sha=unstamped dirty=unknown`.
+  appended. A binary built without either stamping script reports `fn64_sha=unstamped dirty=unknown`.
 - `--field-trace` rows, written after the post-VI drain and unbuffered (rows
   before a crash survive it):
   `pump= field= vi= sim= pi= si= ai= sp= gfx= aud= presents= present_hash= rdram=`.

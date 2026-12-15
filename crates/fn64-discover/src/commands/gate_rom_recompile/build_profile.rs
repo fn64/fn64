@@ -1,0 +1,150 @@
+//! Profiles for direct rustc invocations. Cargo profiles govern the runtime separately.
+
+use clap::ValueEnum;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(in crate::commands) enum BuildProfile {
+    Gate,
+    PlayO2,
+    PlayO3,
+    PlayO2Cgu4,
+    PlayO3Cgu4,
+    PlayO2Thin,
+    PlayO3Thin,
+    PlayO2Cgu4Thin,
+    PlayO3Cgu4Thin,
+}
+
+pub(super) struct CompilerFlags {
+    pub shard: Vec<&'static str>,
+    pub driver: Vec<&'static str>,
+    pub shard_cgus: usize,
+}
+
+impl BuildProfile {
+    pub(super) fn name(self) -> String {
+        self.to_possible_value()
+            .expect("profile spelling")
+            .get_name()
+            .to_owned()
+    }
+
+    pub(super) fn flags(self) -> CompilerFlags {
+        use BuildProfile::*;
+        let (optimization, shard_cgus, thin) = match self {
+            Gate => ("opt-level=1", 1, false),
+            PlayO2 => ("opt-level=2", 1, false),
+            PlayO3 => ("opt-level=3", 1, false),
+            PlayO2Cgu4 => ("opt-level=2", 4, false),
+            PlayO3Cgu4 => ("opt-level=3", 4, false),
+            PlayO2Thin => ("opt-level=2", 1, true),
+            PlayO3Thin => ("opt-level=3", 1, true),
+            PlayO2Cgu4Thin => ("opt-level=2", 4, true),
+            PlayO3Cgu4Thin => ("opt-level=3", 4, true),
+        };
+        // Preserve the original gate's argument order and its v1 cache keys.
+        let mut driver = vec![
+            "--edition=2021",
+            "-C",
+            optimization,
+            "-C",
+            "debuginfo=0",
+            "-C",
+        ];
+        let mut shard = driver.clone();
+        driver.push("codegen-units=4");
+        shard.push(if shard_cgus == 1 {
+            "codegen-units=1"
+        } else {
+            "codegen-units=4"
+        });
+        shard.push("--crate-type=rlib");
+        if self != Gate {
+            // The final driver link performs cross-crate ThinLTO. Disable implicit
+            // local ThinLTO so changing shard CGUs alone doesn't enable it.
+            shard.extend([
+                "-C",
+                "lto=off",
+                "-C",
+                if thin {
+                    "embed-bitcode=yes"
+                } else {
+                    "embed-bitcode=no"
+                },
+            ]);
+            driver.extend(["-C", if thin { "lto=thin" } else { "lto=off" }]);
+        }
+        CompilerFlags {
+            shard,
+            driver,
+            shard_cgus,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_flags_stay_pinned() {
+        let flags = BuildProfile::Gate.flags();
+        assert_eq!(
+            flags.shard,
+            [
+                "--edition=2021",
+                "-C",
+                "opt-level=1",
+                "-C",
+                "debuginfo=0",
+                "-C",
+                "codegen-units=1",
+                "--crate-type=rlib"
+            ]
+        );
+        assert_eq!(
+            flags.driver,
+            [
+                "--edition=2021",
+                "-C",
+                "opt-level=1",
+                "-C",
+                "debuginfo=0",
+                "-C",
+                "codegen-units=4"
+            ]
+        );
+    }
+
+    #[test]
+    fn play_profiles_cover_the_full_matrix_and_round_trip() {
+        let mut combinations = std::collections::BTreeSet::new();
+        for &profile in BuildProfile::value_variants() {
+            let name = profile.name();
+            assert_eq!(BuildProfile::from_str(&name, false).unwrap(), profile);
+            if profile == BuildProfile::Gate {
+                continue;
+            }
+            let flags = profile.flags();
+            let opt = if name.starts_with("play-o2") {
+                "opt-level=2"
+            } else {
+                "opt-level=3"
+            };
+            assert!(flags.shard.contains(&opt) && flags.driver.contains(&opt));
+            assert_eq!(flags.shard_cgus, if name.contains("cgu4") { 4 } else { 1 });
+            let thin = name.ends_with("-thin");
+            assert!(flags.shard.contains(&if thin {
+                "embed-bitcode=yes"
+            } else {
+                "embed-bitcode=no"
+            }));
+            assert!(flags
+                .driver
+                .contains(&if thin { "lto=thin" } else { "lto=off" }));
+            assert!(combinations.insert((opt, flags.shard_cgus, thin)));
+        }
+        assert_eq!(combinations.len(), 8);
+        assert!(BuildProfile::from_str("play-o0", false).is_err());
+    }
+}
