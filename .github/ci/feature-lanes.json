@@ -262,7 +262,7 @@
           ]
         }
       ],
-      "local": "fast"
+      "local": "full"
     },
     {
       "name": "abi",
@@ -368,7 +368,7 @@
           ]
         }
       ],
-      "local": "fast"
+      "local": "full"
     },
     {
       "name": "harness",
@@ -558,7 +558,7 @@
           ]
         }
       ],
-      "local": "fast"
+      "local": "full"
     },
     {
       "name": "discover",
@@ -620,7 +620,7 @@
           ]
         }
       ],
-      "local": "fast"
+      "local": "full"
     },
     {
       "name": "shell-ui",

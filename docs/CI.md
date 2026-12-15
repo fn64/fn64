@@ -93,8 +93,14 @@ To re-enable, move `windows-latest` from `paused_oses` back to `oses`, restore i
 systems it runs on (`oses` per push; `paused_oses`, Windows, nowhere on GitHub). `scripts/ci-feature-lanes.py` runs a lane, emits the workflow matrix, and lints
 coverage: every workspace crate must be in a test command, and every non-default feature must be
 tested or listed under `excluded` with a reason. Adding a feature to a crate without a lane fails
-`doc-drift lint`. `scripts/local-gate.sh` runs the same lanes on the local host (`local --fast` is
-the cheap subset: the feature-configuration lanes).
+`doc-drift lint`. `scripts/local-gate.sh` runs the same lanes on the local host. A lane's `local` field says
+where: `full` runs in the full gate only, `fast` also in `--fast`, and `never` only on GitHub.
+No lane is `fast` today. The four feature-configuration lanes (`cpu-runtime`, `abi`, `harness`,
+`discover`) were, and across the 13 train gates from 09:30 to 12:40 on 2026-12-15 they took a
+mean of 135 s and up to 323 s of a 98-707 s `--fast` gate. Every lane still runs in each lane's
+own full gate before it lands, and in main-watch's `--full` gate on every new `main`, which
+bisects and reverts. A feature configuration broken only by two lanes together reaches
+`main` and stays there until that pass, as a workspace test failure already does.
 
 Lanes: `render-wgpu` (4 shards, `host-gpu-tests` under Lavapipe on Linux and WARP on Windows),
 `render-rest`, `rt64-characterization`, `cpu-runtime` (every feature configuration), `abi`,
