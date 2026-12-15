@@ -183,10 +183,12 @@ fn guest_exception_census_counts_codes_and_caps_epcs() {
     for i in 0..fn64_diag::MAX_EXCEPTION_EPCS as u32 {
         let hits = if i == 0 { 2 } else { 1 };
         expected.push(format!("exc.epc:00000004:{:08x} {hits}", adel(i)));
+        // BadVAddr is the sign-extended 64-bit fetch address (#404).
+        let bad = adel(i) as i32 as i64 as u64;
         expected.push(if i < 5 {
-            format!("exc.first.host:00000004:{0:08x}:{0:08x} 1", adel(i))
+            format!("exc.first.host:00000004:{:08x}:{bad:016x} 1", adel(i))
         } else {
-            format!("exc.first:00000004:{0:08x}:00000003:{0:08x} 1", adel(i))
+            format!("exc.first:00000004:{:08x}:00000003:{bad:016x} 1", adel(i))
         });
     }
     assert_eq!(
