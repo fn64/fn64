@@ -73,6 +73,9 @@ source it came from.
   diff (or its absence) to your claim. Do not cite a differential you did not
   run. Before running or citing a differential check, read
   `docs/PARITY-METHOD.md#differential-mechanisms`.
+- **Ambiguous hardware.** Before you pick a value that no allowed source
+  settles, read `docs/HARDWARE-AMBIGUITY.md`, and record your choice there in
+  the same commit. To triage a stuck ROM, use the `fn64-rom-triage` skill.
 - **Types before audits.** If an invariant can live in the type system —
   ownership of a queue, the single-runnable-thread token, an rdram address
   newtype — put it there. An invariant enforced by review is a bug with a
