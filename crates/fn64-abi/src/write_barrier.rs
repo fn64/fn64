@@ -1132,7 +1132,12 @@ fn coalesce_page_indices(indices: &[u64], page: usize, out: &mut Vec<(u32, u32)>
 
 /// Intersect two ascending, disjoint span lists in linear time (`O(a + b)`),
 /// appending ascending, disjoint intersections to `out`.
+///
+/// `out` may already hold an earlier capture's spans at any address, so
+/// coalescing reaches only spans this call appended; ordering across captures
+/// is `guard::normalize_in_place`'s job (#349).
 fn intersect_sorted_spans(a: &[(u32, u32)], b: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    let first_new = out.len();
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         let (a_lo, a_hi) = a[i];
@@ -1140,7 +1145,7 @@ fn intersect_sorted_spans(a: &[(u32, u32)], b: &[(u32, u32)], out: &mut Vec<(u32
         let lo = a_lo.max(b_lo);
         let hi = a_hi.min(b_hi);
         if lo < hi {
-            match out.last_mut() {
+            match out[first_new..].last_mut() {
                 Some((_, end)) if *end >= lo => *end = (*end).max(hi),
                 _ => out.push((lo, hi)),
             }
@@ -1485,9 +1490,10 @@ impl Barrier {
     ///
     /// The bug documented at [`guard::dirty_spans`] is a caller reading a set
     /// that describes an OLDER window than its own question. The defence is that
-    /// the set is consuming: a boundary that reads it leaves `None` behind, so a
-    /// path that fails to `arm` gets `None` and scans, rather than getting a set
-    /// that predates it and treating every page outside it as proven-unchanged.
+    /// the set is consuming and the window continues: a boundary that reads it
+    /// takes it, and the next read reports exactly the writes made after that
+    /// read -- never a set that predates it, from which every page outside
+    /// would be treated as proven-unchanged.
     ///
     /// That defence is untouched here, because this changes only whether two
     /// syscalls are issued, never what the dirty set says or when it is
@@ -1501,11 +1507,16 @@ impl Barrier {
     ///   clears it after re-protecting exactly the pages it names. The window
     ///   that continues therefore starts from empty, so there is no older
     ///   window whose pages could leak into a later answer.
-    /// - A missed `arm` still costs a scan and never soundness. If the boundary
-    ///   returns without arming, `PENDING` is `None` and the next boundary
-    ///   scans -- and the region is *still protected*, so the pages that fault
-    ///   meanwhile are recorded rather than lost. The failure mode is strictly
-    ///   better than before, not worse.
+    /// - The window CONTINUES past the read. An ordinary capture leaves the
+    ///   region armed and recording, so the next read reports the pages
+    ///   written since this one (plus every promoted hot page), whether or not
+    ///   anyone calls `arm` in between. That is sound only because the reader
+    ///   absorbs the reported pages into its baseline or calls
+    ///   `guard::invalidate`, which takes the barrier down so the next read is
+    ///   `None`; a reader that does neither would leave older differences
+    ///   outside every later set. An overflow also takes the barrier down, and
+    ///   a missed `arm` then costs a scan per boundary until the next `arm`. A
+    ///   failed re-protect poisons the barrier, and every later boundary scans.
     ///
     /// The asymmetry the design rests on is preserved exactly: no caller is
     /// trusted to disarm, because `dirty_spans` still reads and closes in one
@@ -1961,6 +1972,10 @@ pub mod guard {
     /// exit writes RDRAM from several paths and then DROPS the mapping. A page
     /// left `PROT_READ` would fault somewhere in that sequence with the handler
     /// already naming memory the allocator is about to reclaim.
+    ///
+    /// Writes after this are never recorded, so any pending set -- even the
+    /// empty one a clean arm leaves -- is dropped: the next read must be `None`,
+    /// not "unchanged" (#349).
     pub fn force_disarm() {
         BARRIER.with(|slot| {
             let slot = slot.borrow();
@@ -1968,15 +1983,19 @@ pub mod guard {
                 barrier.force_disarm();
             }
         });
+        PENDING.with(|pending| *pending.borrow_mut() = None);
     }
 
-    /// Throw away any recorded dirty set, forcing the next boundary to scan.
+    /// Throw away any recorded dirty set and take the barrier down, forcing
+    /// the next boundary to scan; the next `arm_after_proven_clean` re-arms.
     ///
     /// The correct response to anything that makes the barrier's picture
     /// incomplete -- a host path that wrote RDRAM while disarmed, a baseline
-    /// change, a reseal.
+    /// change, a reseal. Dropping the set alone is not enough: an ordinary
+    /// capture leaves the barrier armed and recording, so the next read would
+    /// report only later writes instead of `None` (#349).
     pub fn invalidate() {
-        PENDING.with(|pending| *pending.borrow_mut() = None);
+        force_disarm();
     }
 
     /// Take the barrier completely down for session or process teardown:
@@ -2055,20 +2074,22 @@ pub mod guard {
         disarm_and_capture();
         // CONSUMING. The set describes one window: the interval between the
         // `arm` that opened it and the disarm just performed. Once a boundary
-        // reads it, the only thing that may produce another is a fresh `arm`.
+        // reads it, the next read reports only writes made after this one.
         //
-        // This is what makes a missed arm cost a scan instead of corrupting
-        // the guard. If a boundary path returns without arming, the next
-        // boundary finds `None` here and scans -- rather than finding a set
-        // that describes an OLDER window and treating every page outside it as
+        // Taking the set is what stops a later read from seeing one that
+        // describes an OLDER window and treating every page outside it as
         // proven-unchanged, which is exactly how a real mutation got through
         // on WM2000's deep route.
         //
-        // Within one boundary the repeated asks still agree, because
-        // `arm_after_proven_clean` has not run between them: the second ask
-        // gets `None` and scans, which is correct but slower. The reconcile
-        // arms immediately on its match path, so the common case reads once.
-        PENDING.with(|pending| pending.borrow_mut().take())
+        // A second ask within one boundary does NOT get `None`: the barrier
+        // stayed armed, so it gets only what was written since the first read
+        // plus any promoted hot pages. A second consumer in the same boundary must
+        // therefore full-scan (see the CONSUMING note above), never ask again.
+        //
+        // Normalized like `with_dirty_spans`: the pending union can hold
+        // several captures in any address order, and `clip` assumes ascending
+        // input (#349).
+        PENDING.with(|pending| pending.borrow_mut().take()).map(normalize)
     }
 
     /// Borrow the consumed, normalized dirty spans for this boundary without
@@ -2110,9 +2131,12 @@ pub mod guard {
     /// enumerate them all by inspection; a design in which missing one is
     /// unsound would be a design that cannot be verified.
     ///
-    /// Missing an ARM leaves the barrier down. `dirty_spans` then finds the
-    /// region unprotected, reports `None`, and the boundary runs the full
-    /// scan. Cost: one scan. Correctness: unchanged.
+    /// Missing an ARM after an ordinary capture changes nothing: the capture
+    /// re-protected selectively and the barrier is still recording. After an
+    /// overflow, `guard::invalidate` or `guard::force_disarm` the barrier is
+    /// down, `dirty_spans` reports `None`, and each boundary scans until the
+    /// next arm. After a failed re-protect the barrier is poisoned and every
+    /// boundary scans. Cost: scans. Correctness: unchanged.
     ///
     /// Missing a DISARM would be unsound -- the boundary would read a stale
     /// set. Which is why no caller is trusted to disarm: `dirty_spans` does it
@@ -2565,6 +2589,108 @@ mod tests {
         assert_eq!(rdram[page * 4 + 2], 0x22);
     }
 
+    /// Two captures into one pending buffer keep both windows' pages even when
+    /// the second window wrote a LOWER page than the first (#349). Drives the
+    /// append-into-pending capture that `disarm_and_capture` relies on, through
+    /// real faults.
+    #[test]
+    fn a_second_capture_into_a_pending_buffer_keeps_a_lower_page() {
+        if !requested() {
+            return;
+        }
+        let page = page_size();
+        let mut rdram = PageAlignedRdram::new(page * 8).expect("mmap");
+        let base = rdram.as_ptr();
+        let barrier = Barrier::new(base, rdram.len(), 0, (page * 8) as u32);
+        assert!(
+            barrier.usable(),
+            "FN64_MPROTECT_BARRIER requested the fault path but the barrier is unusable"
+        );
+        barrier.arm();
+
+        let mut pending = Vec::new();
+        rdram[page * 5] = 0x55;
+        assert!(matches!(barrier.take_dirty_into(&mut pending), DirtyOutcome::Captured));
+        barrier.arm();
+        rdram[page] = 0x11;
+        assert!(matches!(barrier.take_dirty_into(&mut pending), DirtyOutcome::Captured));
+
+        guard::normalize_in_place(&mut pending);
+        assert_eq!(
+            pending,
+            vec![(page as u32, (page * 2) as u32), ((page * 5) as u32, (page * 6) as u32)],
+            "the second, lower-address window must survive the union"
+        );
+        barrier.force_disarm();
+    }
+
+    /// Takes the thread's guard barrier down when a guard-level test ends,
+    /// panicking or not, so process-global `STATE` never names freed memory.
+    struct GuardTeardown;
+    impl Drop for GuardTeardown {
+        fn drop(&mut self) {
+            guard::teardown();
+        }
+    }
+
+    /// `guard::invalidate` must make the next read `None` even after an
+    /// ordinary capture left the barrier armed and recording (#349).
+    #[test]
+    fn guard_invalidate_after_a_capture_forces_the_next_read_to_scan() {
+        if !requested() {
+            return;
+        }
+        let page = page_size();
+        let mut rdram = PageAlignedRdram::new(page * 8).expect("mmap");
+        guard::bind(rdram.as_ptr(), rdram.len(), &[(0, (page * 8) as u32)]);
+        let _teardown = GuardTeardown;
+        assert!(
+            guard::active(),
+            "FN64_MPROTECT_BARRIER requested the fault path but the guard is unusable"
+        );
+        guard::arm_after_proven_clean();
+
+        rdram[page * 2] = 0x22;
+        assert_eq!(
+            guard::with_dirty_spans(|spans| spans.map(<[_]>::to_vec)),
+            Some(vec![((page * 2) as u32, (page * 3) as u32)])
+        );
+        rdram[page * 3] = 0x33;
+        guard::invalidate();
+        assert_eq!(
+            guard::with_dirty_spans(|spans| spans.map(<[_]>::to_vec)),
+            None,
+            "after invalidate the next boundary must scan, not trust later writes alone"
+        );
+    }
+
+    /// `guard::force_disarm` makes the region ordinary memory, so a write after
+    /// it is never recorded and the next read must be `None`, even when a
+    /// clean arm left an empty pending set behind (#349).
+    #[test]
+    fn guard_force_disarm_after_a_clean_arm_forces_the_next_read_to_scan() {
+        if !requested() {
+            return;
+        }
+        let page = page_size();
+        let mut rdram = PageAlignedRdram::new(page * 8).expect("mmap");
+        guard::bind(rdram.as_ptr(), rdram.len(), &[(0, (page * 8) as u32)]);
+        let _teardown = GuardTeardown;
+        assert!(
+            guard::active(),
+            "FN64_MPROTECT_BARRIER requested the fault path but the guard is unusable"
+        );
+        guard::arm_after_proven_clean();
+
+        guard::force_disarm();
+        rdram[page] = 0x11;
+        assert_eq!(
+            guard::with_dirty_spans(|spans| spans.map(<[_]>::to_vec)),
+            None,
+            "an unrecorded write after force_disarm must not be reported as clean"
+        );
+    }
+
     /// `force_disarm` must leave the region genuinely writable.
     ///
     /// Teardown depends on this: `prepare_process_exit` writes RDRAM from
@@ -2898,6 +3024,12 @@ mod tests {
         out.clear();
         intersect_sorted_spans(&[(0x4000, 0x8000)], &[(0x3000, 0x9000)], &mut out);
         assert_eq!(out, vec![(0x4000, 0x8000)]);
+
+        // Appending to a buffer that already holds a higher span (a pending
+        // set from an earlier capture) must not fold the new span into it (#349).
+        let mut pending = vec![(0x8000, 0xc000)];
+        intersect_sorted_spans(&[(0x0000, 0x4000)], &[(0x0000, 0x10000)], &mut pending);
+        assert_eq!(pending, vec![(0x8000, 0xc000), (0x0000, 0x4000)]);
 
         // Unconditional unit test of `HotPageTracker::rebuild_hot_watched_spans`:
         // promoting page 0 caches only the two small watched sub-ranges, not
