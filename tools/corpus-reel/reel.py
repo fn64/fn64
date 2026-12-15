@@ -217,26 +217,78 @@ def clear_artifacts(out_dir: Path) -> None:
         (out_dir / name).unlink(missing_ok=True)
 
 
-def run_capture(argv: list[str]) -> tuple[int, float, str, bool]:
-    """Returns (returncode, wall secs, stderr, killed_by_backstop)."""
+RUN_SLOT_WAIT_SECS = 6 * 3600
+_RUN_SLOT_CLI: list[str | None] = []
+
+
+def run_slot_cli() -> str | None:
+    """The Studio run-pool slot CLI, if this host has one that knows the `run` pool.
+    FN64_REEL_RUN_SLOT=off opts out (other hosts have no such pool)."""
+    if os.environ.get("FN64_REEL_RUN_SLOT") == "off" or not shutil.which("node"):
+        return None
+    if _RUN_SLOT_CLI:
+        return _RUN_SLOT_CLI[0]
+    found = None
+    for cand in (os.environ.get("FN64_BUILD_SLOT_CLI"), str(Path.home() / ".config/pm/bin/build-slot.mjs"), "/Volumes/External/Code/pm/scripts/build-slot.mjs"):
+        if not cand or not Path(cand).is_file():
+            continue
+        probe = subprocess.run(["node", cand, "status", "--pool", "run"], capture_output=True, text=True)
+        if probe.returncode == 0 and '"pool":"run"' in probe.stdout.replace(" ", ""):
+            found = cand
+            break
+    _RUN_SLOT_CLI.append(found)
+    return found
+
+
+def run_slot_prefix(holder: str) -> list[str]:
+    cli = run_slot_cli()
+    if cli is None:
+        return []
+    return ["node", cli, "exec", "--pool", "run", "--holder", holder, "--wait-sec", str(RUN_SLOT_WAIT_SECS), "--"]
+
+
+def run_capture(argv: list[str], holder: str = "corpus-reel") -> tuple[int, float, str, bool, float]:
+    """Returns (returncode, wall secs, stderr, killed_by_backstop, secs waiting for a run slot).
+
+    The wall backstop runs from the capture's first log line, not from spawn, so time
+    spent queued for a run-pool slot is never counted against it."""
     env = dict(os.environ, **CAPTURE_ENV)
-    started = time.monotonic()
+    spawned = time.monotonic()
     posix = os.name == "posix"
     proc = subprocess.Popen(
-        [*low_priority_prefix(), *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        [*run_slot_prefix(holder), *low_priority_prefix(), *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         text=True, start_new_session=posix,
     )
+    lines: list[str] = []
+    began: list[float] = []
+
+    def pump() -> None:
+        for line in proc.stderr:
+            lines.append(line)
+            if not began and line.startswith("[corpus-reel]"):
+                began.append(time.monotonic())
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
     killed = False
-    try:
-        _, err = proc.communicate(timeout=WALL_TIMEOUT_SECS)
-    except subprocess.TimeoutExpired:
-        killed = True
-        if posix:
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-        _, err = proc.communicate()
-    return proc.returncode, time.monotonic() - started, err, killed
+    while True:
+        try:
+            proc.wait(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            limit = (began[0] + WALL_TIMEOUT_SECS) if began else (spawned + RUN_SLOT_WAIT_SECS + WALL_TIMEOUT_SECS)
+            if now > limit:
+                killed = True
+                if posix:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+                proc.wait()
+                break
+    reader.join(timeout=10)
+    start = began[0] if began else spawned
+    return proc.returncode, time.monotonic() - start, "".join(lines), killed, start - spawned
 
 
 RUNNING_LOCK = threading.Lock()
@@ -276,7 +328,7 @@ def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info:
         base += ["--timeout-secs", str(cap_secs)]
     argv = base + (["--save-type", save_type] if save_type else [])
     clear_artifacts(out_dir)
-    rc, wall, err, killed = run_capture(argv)
+    rc, wall, err, killed, queued = run_capture(argv, f"corpus-reel-{rom['rom_id']}")
     capture = load_capture(out_dir)
     msg = (capture or {}).get("crash", {}) or {}
     text = msg.get("message", "")
@@ -284,7 +336,8 @@ def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info:
     if retry and retry != save_type:
         save_retry = retry
         clear_artifacts(out_dir)
-        rc, wall, err, killed = run_capture(base + ["--save-type", retry])
+        rc, wall, err, killed, queued2 = run_capture(base + ["--save-type", retry], f"corpus-reel-{rom['rom_id']}")
+        queued += queued2
         capture = load_capture(out_dir)
     if capture is None and killed:
         capture = backstop_capture(err, WALL_TIMEOUT_SECS, fields)
@@ -320,6 +373,7 @@ def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info:
         "last_frame_before_crash": capture.get("last_frame_before_crash"),
         "save_type_used": save_retry or capture.get("save_type"),
         "driver_wall_secs": round(wall, 2),
+        "run_slot_wait_secs": round(queued, 2),
         "media": media,
         "bytes": {
             name: (out_dir / name).stat().st_size

@@ -144,5 +144,39 @@ class BackstopTests(unittest.TestCase):
         self.assertEqual(cap["vi_fields"], 0)
 
 
+class RunCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self._slot = reel.run_slot_cli
+        reel.run_slot_cli = lambda: None
+        self._nice = reel.low_priority_prefix
+        reel.low_priority_prefix = lambda: []
+
+    def tearDown(self):
+        reel.run_slot_cli = self._slot
+        reel.low_priority_prefix = self._nice
+
+    def test_backstop_counts_from_first_marker_not_spawn(self):
+        import sys
+        script = "import sys,time; time.sleep(2); print('[corpus-reel] up', file=sys.stderr, flush=True); time.sleep(60)"
+        old = reel.WALL_TIMEOUT_SECS
+        reel.WALL_TIMEOUT_SECS = 3
+        try:
+            rc, wall, err, killed, queued = reel.run_capture([sys.executable, "-c", script])
+        finally:
+            reel.WALL_TIMEOUT_SECS = old
+        self.assertTrue(killed)
+        self.assertGreaterEqual(queued, 1.5)
+        self.assertLess(wall, 8)
+        self.assertIn("[corpus-reel] up", err)
+
+    def test_clean_exit_is_not_a_kill(self):
+        import sys
+        rc, wall, err, killed, queued = reel.run_capture([sys.executable, "-c", "import sys; print('[corpus-reel] hi', file=sys.stderr); sys.exit(3)"])
+        self.assertEqual((rc, killed), (3, False))
+
+    def test_slot_prefix_empty_without_cli(self):
+        self.assertEqual(reel.run_slot_prefix("h"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

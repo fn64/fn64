@@ -33,6 +33,12 @@ and are for local viewing only.
 `Cargo.lock` is a copy of the workspace lock so versions match; the crate is its
 own workspace to keep `dynamic-mapped-runtime` out of root feature unification.
 
+On the Studio each capture runs inside a slot of the `run` pool
+(`build-slot.mjs exec --pool run`, admitted by load), found via `FN64_BUILD_SLOT_CLI`,
+`~/.config/pm/bin` or the pm checkout; `FN64_REEL_RUN_SLOT=off` skips it. The wall
+backstop starts at the capture's first log line, so queue time never counts against
+it, and each record carries `run_slot_wait_secs`.
+
 ## Portability
 
 No platform APIs: `std::path`/`pathlib` throughout, `ffmpeg`/`ffprobe` found on
