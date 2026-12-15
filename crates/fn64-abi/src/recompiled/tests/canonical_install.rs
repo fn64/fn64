@@ -930,6 +930,53 @@ fn canonical_unified_exact_static_key_withhold_preserves_branch_delay_budget() {
 
 #[cfg(feature = "dynamic-mapped-runtime")]
 #[test]
+fn canonical_unified_transfer_probe_stops_before_static_code_and_rejects_misalignment() {
+    let next = ExecutionKey::new(INSTALL_BANK, GuestPc::new(INSTALL_PC.get() + 4));
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(INSTALL_BANK, next.pc, vec![0]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                INSTALL_BANK,
+                install_test_runner,
+                ProgramArtifactIdentity::new([0x7d; 32]),
+            ),
+        )
+        .unwrap();
+    let budget = InstructionBudget::new(2).unwrap();
+    let install = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(program, next, budget).unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xdd; 32]),
+    );
+    let live = set_catalog_block_program(install, 0x8000);
+    live.enable_dynamic_mapped_execution();
+    let mut storage = vec![0; 0x8000];
+    let mut mem = Rdram::new(&mut storage);
+
+    let ctx = RsContext::new();
+    let bad_pc = GuestPc::new(INSTALL_PC.get() + 2);
+    let expected = CpuFault::instruction_address_error(ExecutionKey::new(INSTALL_BANK, bad_pc));
+    assert!(matches!(
+        resolve_unified_catalog_target(&live, INSTALL_BANK, bad_pc, &ctx, &mem),
+        Err(RunnersDispatchError::TargetUnresolved { target_pc, fault })
+            if target_pc == bad_pc && fault == expected.to_string()
+    ));
+
+    let start =
+        resolve_unified_catalog_target(&live, INSTALL_BANK, INSTALL_PC, &ctx, &mem).unwrap();
+    for _ in 0..2 {
+        let run =
+            dispatch_unified_catalog_slice(&live, start, budget, &mut RsContext::new(), &mut mem)
+                .unwrap();
+        assert_eq!(run.exit, BlockExit::Yield(next));
+        assert_eq!(run.instructions, 2);
+        assert_eq!(run.blocks, 2);
+    }
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
 fn canonical_unified_budget_static_miss_dynamic_static_no_replay() {
     let bank = BankId::new(0xca7d);
     let dynamic_pc = GuestPc::new(INSTALL_PC.get() + 0x10);

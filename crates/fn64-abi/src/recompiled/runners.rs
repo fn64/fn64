@@ -581,8 +581,8 @@ pub(super) fn resolve_unified_catalog_target(
     ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
-    match live.resolve_transfer(source_bank, target_pc) {
-        Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
+    match live.probe_transfer(source_bank, target_pc) {
+        Ok(Some(entry)) => Ok(UnifiedCatalogTargetV1::Static(entry)),
         Err(CpuFault {
             kind: CpuFaultKind::NoActiveGeneration,
             ..
@@ -606,7 +606,7 @@ pub(super) fn resolve_unified_catalog_target(
                 error: error.to_string(),
             }),
         },
-        Err(fault) if dynamic_fallback_eligible(fault) => {
+        Ok(None) => {
             live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
             Ok(UnifiedCatalogTargetV1::Dynamic {
                 source_bank,
@@ -799,12 +799,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                     turn_budget,
                     ctx,
                     mem,
-                    |va| {
-                        !matches!(
-                            live.resolve_transfer(source_bank, va.to_guest_pc()),
-                            Err(fault) if dynamic_fallback_eligible(fault)
-                        )
-                    },
+                    |va| !matches!(live.probe_transfer(source_bank, va.to_guest_pc()), Ok(None)),
                     |bank| live.reserves_bank(bank),
                 );
                 match result {

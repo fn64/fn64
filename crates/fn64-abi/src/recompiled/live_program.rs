@@ -2582,6 +2582,18 @@ impl CanonicalLiveBlockProgramV1 {
         self.install.resolve_entry(target_pc)
     }
 
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn probe_transfer(
+        &self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+    ) -> Result<Option<ExecutionKey>, CpuFault> {
+        let generations = self.generations.as_ref().map(|catalog| catalog.borrow());
+        self.install
+            .program
+            .probe_transfer(source_bank, target_pc, generations.as_deref())
+    }
+
     pub(super) fn resolve_transfer(
         &self,
         source_bank: BankId,

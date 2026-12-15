@@ -655,7 +655,7 @@ struct VirtualSpanIndexEntry {
 pub struct CodeCatalog {
     banks: BTreeMap<BankId, CodeBank>,
     /// Flat VA-sorted interval index across all registered banks' spans, with
-    /// augmented `prefix_max_end` so `resolve_unique_virtual_where` runs in
+    /// augmented `prefix_max_end` so `probe_unique_virtual_where` runs in
     /// `O(log S + k)` instead of scanning every bank in `self.banks`.
     virtual_spans: Vec<VirtualSpanIndexEntry>,
 }
@@ -735,7 +735,11 @@ impl CodeCatalog {
         Ok(ResolvedInstruction { key, word })
     }
 
-    fn missing_virtual_mapping(&self, fault_bank: BankId, target_pc: GuestPc) -> CpuFault {
+    pub(super) fn missing_virtual_mapping(
+        &self,
+        fault_bank: BankId,
+        target_pc: GuestPc,
+    ) -> CpuFault {
         let at = ExecutionKey::new(fault_bank, target_pc);
         match self.banks.get(&fault_bank) {
             Some(bank) => CpuFault {
@@ -752,20 +756,12 @@ impl CodeCatalog {
         }
     }
 
-    fn resolve_unique_virtual(
-        &self,
-        fault_bank: BankId,
-        target_pc: GuestPc,
-    ) -> Result<ExecutionKey, CpuFault> {
-        self.resolve_unique_virtual_where(fault_bank, target_pc, |_| true)
-    }
-
-    fn resolve_unique_virtual_where(
+    fn probe_unique_virtual_where(
         &self,
         fault_bank: BankId,
         target_pc: GuestPc,
         mut admits_bank: impl FnMut(BankId) -> bool,
-    ) -> Result<ExecutionKey, CpuFault> {
+    ) -> Result<Option<ExecutionKey>, CpuFault> {
         // Callers guarantee `target_pc.is_instruction_aligned()`, so a bank
         // resolves `target_pc` iff one of its disjoint spans satisfies
         // `span.start <= target_pc < span.end`. Track the two smallest
@@ -808,10 +804,10 @@ impl CodeCatalog {
             }
         }
         let Some(first_candidate) = first_candidate else {
-            return Err(self.missing_virtual_mapping(fault_bank, target_pc));
+            return Ok(None);
         };
         let Some(second_candidate) = second_candidate else {
-            return Ok(ExecutionKey::new(first_candidate, target_pc));
+            return Ok(Some(ExecutionKey::new(first_candidate, target_pc)));
         };
         Err(CpuFault {
             at: ExecutionKey::new(fault_bank, target_pc),
@@ -831,12 +827,7 @@ impl CodeCatalog {
         fault_bank: BankId,
         target_pc: GuestPc,
     ) -> Result<ExecutionKey, CpuFault> {
-        if !target_pc.is_instruction_aligned() {
-            return Err(CpuFault::instruction_address_error(ExecutionKey::new(
-                fault_bank, target_pc,
-            )));
-        }
-        self.resolve_unique_virtual(fault_bank, target_pc)
+        self.resolve_entry_where(fault_bank, target_pc, |_| true)
     }
 
     pub(super) fn resolve_entry_where(
@@ -850,7 +841,8 @@ impl CodeCatalog {
                 fault_bank, target_pc,
             )));
         }
-        self.resolve_unique_virtual_where(fault_bank, target_pc, admits_bank)
+        self.probe_unique_virtual_where(fault_bank, target_pc, admits_bank)?
+            .ok_or_else(|| self.missing_virtual_mapping(fault_bank, target_pc))
     }
 
     /// Resolve one static guest transfer. The source bank wins when it admits
@@ -862,33 +854,30 @@ impl CodeCatalog {
         source_bank: BankId,
         target_pc: GuestPc,
     ) -> Result<ExecutionKey, CpuFault> {
-        if !target_pc.is_instruction_aligned() {
-            return Err(CpuFault::instruction_address_error(ExecutionKey::new(
-                source_bank,
-                target_pc,
-            )));
-        }
-        if self
-            .banks
-            .get(&source_bank)
-            .is_some_and(|bank| bank.resolve(target_pc).is_some())
-        {
-            return Ok(ExecutionKey::new(source_bank, target_pc));
-        }
-        self.resolve_unique_virtual(source_bank, target_pc)
+        self.probe_transfer_where(source_bank, target_pc, |_| true)?
+            .ok_or_else(|| self.missing_virtual_mapping(source_bank, target_pc))
     }
 
-    pub(super) fn resolve_transfer_where(
+    pub(super) fn probe_transfer_where(
         &self,
         source_bank: BankId,
         target_pc: GuestPc,
         mut admits_bank: impl FnMut(BankId) -> bool,
-    ) -> Result<ExecutionKey, CpuFault> {
+    ) -> Result<Option<ExecutionKey>, CpuFault> {
         if !target_pc.is_instruction_aligned() {
             return Err(CpuFault::instruction_address_error(ExecutionKey::new(
                 source_bank,
                 target_pc,
             )));
+        }
+        // The last span can be nested inside an earlier, longer span.
+        let spans = &self.virtual_spans;
+        if spans.first().is_none_or(|span| target_pc < span.start)
+            || spans
+                .last()
+                .is_none_or(|span| target_pc >= span.prefix_max_end)
+        {
+            return Ok(None);
         }
         if admits_bank(source_bank)
             && self
@@ -896,9 +885,9 @@ impl CodeCatalog {
                 .get(&source_bank)
                 .is_some_and(|bank| bank.resolve(target_pc).is_some())
         {
-            return Ok(ExecutionKey::new(source_bank, target_pc));
+            return Ok(Some(ExecutionKey::new(source_bank, target_pc)));
         }
-        self.resolve_unique_virtual_where(source_bank, target_pc, admits_bank)
+        self.probe_unique_virtual_where(source_bank, target_pc, admits_bank)
     }
 
     /// Classify an admitted instruction for table-backed dispatch.  Resolution

@@ -397,28 +397,47 @@ impl CatalogBlockProgramV1 {
         target_pc: GuestPc,
         generations: &BackedPrecompiledGenerationCatalogV1,
     ) -> Result<ExecutionKey, CpuFault> {
-        if !target_pc.is_instruction_aligned() {
-            return Err(CpuFault::instruction_address_error(ExecutionKey::new(
-                source_bank,
-                target_pc,
-            )));
-        }
-        match generations.resolve_active(target_pc) {
-            Ok(entry) => Ok(entry),
-            Err(crate::generation::GenerationLookupError::NoActiveGeneration { .. }) => {
-                Err(CpuFault {
-                    at: ExecutionKey::new(source_bank, target_pc),
-                    kind: CpuFaultKind::NoActiveGeneration,
-                })
+        self.probe_transfer(source_bank, target_pc, Some(generations))?
+            .ok_or_else(|| {
+                self.program
+                    .code
+                    .missing_virtual_mapping(source_bank, target_pc)
+            })
+    }
+
+    /// Probe a guest transfer for dynamic dispatch. Only an aligned target
+    /// without a generation owner or admitting static bank returns `None`.
+    /// An inactive generation still requires activation by the caller.
+    pub fn probe_transfer(
+        &self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        generations: Option<&BackedPrecompiledGenerationCatalogV1>,
+    ) -> Result<Option<ExecutionKey>, CpuFault> {
+        if let Some(generations) = generations {
+            let at = ExecutionKey::new(source_bank, target_pc);
+            if !target_pc.is_instruction_aligned() {
+                return Err(CpuFault::instruction_address_error(at));
             }
-            Err(crate::generation::GenerationLookupError::UnmappedPc { .. }) => self
-                .program
-                .code
-                .resolve_transfer_where(source_bank, target_pc, |bank| {
-                    !generations.contains_reserved_bank(bank)
-                }),
-            Err(error) => unreachable!("resolve_active returned activation-time error: {error}"),
+            match generations.resolve_active(target_pc) {
+                Ok(entry) => return Ok(Some(entry)),
+                Err(crate::generation::GenerationLookupError::NoActiveGeneration { .. }) => {
+                    return Err(CpuFault {
+                        at,
+                        kind: CpuFaultKind::NoActiveGeneration,
+                    });
+                }
+                Err(crate::generation::GenerationLookupError::UnmappedPc { .. }) => {}
+                Err(error) => {
+                    unreachable!("resolve_active returned activation-time error: {error}")
+                }
+            }
         }
+        self.program
+            .code
+            .probe_transfer_where(source_bank, target_pc, |bank| {
+                generations.is_none_or(|catalog| !catalog.contains_reserved_bank(bank))
+            })
     }
 
     /// Execute exactly the entry and budget owned by this substrate. Transfer

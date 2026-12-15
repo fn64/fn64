@@ -1743,6 +1743,17 @@ target-only model. A caller-supplied function pointer or effect
 label cannot manufacture that authority. This is a prerequisite for, not a
 claim of, SI or any other non-bootstrap writer-channel completion.
 
+Unified dispatch probes transfer targets for static ownership before entering
+or extending a dynamic block. Alignment and generation ownership take precedence.
+For unowned targets, the sorted virtual span index rules out addresses below
+its first start or at or above its final prefix maximum end. Inside those bounds,
+sparse admission, source-bank preference and ambiguity checks still apply.
+The probe returns an empty result for an ordinary miss. Strict resolvers retain
+the source bank and address in their faults. See
+`crates/fn64-cpu-runtime/src/execution/catalog_v1.rs`,
+`crates/fn64-cpu-runtime/src/execution/program.rs` and
+`crates/fn64-abi/src/recompiled/runners.rs`.
+
 During dynamic dispatch, `DynamicMappedUnitCatalogV1::activate_and_run_basic_block_view`
 borrows the decoded instructions from the catalog slab for one turn. The ABI
 records each admitted physical word and bank on the first activation of a

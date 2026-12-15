@@ -1007,11 +1007,37 @@ use programs::mapped_observation_bank;
                 ..
             })
         ));
+        assert!(matches!(
+            program.probe_transfer(second, VA, Some(&generations)),
+            Err(CpuFault {
+                kind: CpuFaultKind::NoActiveGeneration,
+                ..
+            })
+        ));
+        let outside = GuestPc::new(static_pc.get() + 4);
+        assert_eq!(
+            program.probe_transfer(second, outside, Some(&generations)),
+            Ok(None)
+        );
+        assert_eq!(
+            program.resolve_transfer_with_generations(second, outside, &generations),
+            Err(CpuFault {
+                at: ExecutionKey::new(second, outside),
+                kind: CpuFaultKind::UnmappedPc {
+                    bank_start: VA.get(),
+                    bank_end: VA.get() + 4,
+                },
+            })
+        );
         generations
             .activate_for_fetch_with_physical(VA, |physical| {
                 image_a[usize::try_from(physical - 0x100).unwrap()]
             })
             .unwrap();
+        assert_eq!(
+            program.probe_transfer(second, VA, Some(&generations)),
+            Ok(Some(ExecutionKey::new(first, VA)))
+        );
         assert_eq!(
             program
                 .resolve_entry_with_generations(VA, &generations)
@@ -1131,6 +1157,69 @@ use programs::mapped_observation_bank;
 
         let key = ExecutionKey::new(BankId::new(1), GuestPc::new(VA.get() + 4));
         assert_eq!(catalog.resolve(key).unwrap().word, 0x2222);
+    }
+
+    #[test]
+    fn transfer_probe_skips_bank_queries_outside_the_virtual_index() {
+        let source = BankId::new(1);
+        let mut catalog = CodeCatalog::new();
+        let check = |catalog: &CodeCatalog, pc| {
+            assert_eq!(
+                catalog.probe_transfer_where(source, pc, |_| {
+                    panic!("out-of-range transfer queried bank admission at {pc:?}")
+                }),
+                Ok(None)
+            );
+        };
+        check(&catalog, VA);
+        catalog.register(bank(source.get(), &[1, 2, 3, 4])).unwrap();
+        check(&catalog, GuestPc::new(VA.get() - 4));
+        check(&catalog, GuestPc::new(VA.get() + 16));
+    }
+
+    #[test]
+    fn transfer_probe_preserves_nested_spans_holes_and_ambiguity() {
+        let outer = BankId::new(1);
+        let inner = BankId::new(2);
+        let unknown = BankId::new(3);
+        let nested = GuestPc::new(VA.get() + 4);
+        let tail = GuestPc::new(VA.get() + 12);
+        let mut catalog = CodeCatalog::new();
+        catalog.register(bank(outer.get(), &[1, 2, 3, 4])).unwrap();
+        catalog
+            .register(CodeBank::new(inner, nested, vec![5]).unwrap())
+            .unwrap();
+        let probe = |source, pc| catalog.probe_transfer_where(source, pc, |_| true);
+        assert_eq!(probe(unknown, VA), Ok(Some(ExecutionKey::new(outer, VA))));
+        assert_eq!(
+            probe(unknown, tail),
+            Ok(Some(ExecutionKey::new(outer, tail)))
+        );
+        assert_eq!(
+            probe(inner, nested),
+            Ok(Some(ExecutionKey::new(inner, nested)))
+        );
+        assert!(matches!(
+            probe(unknown, nested),
+            Err(CpuFault {
+                kind: CpuFaultKind::AmbiguousPc { .. },
+                ..
+            })
+        ));
+        let misaligned = GuestPc::new(VA.get() - 1);
+        assert_eq!(
+            probe(unknown, misaligned),
+            Err(CpuFault::instruction_address_error(ExecutionKey::new(
+                unknown, misaligned
+            )))
+        );
+        catalog
+            .register(CodeBank::new(unknown, GuestPc::new(VA.get() + 20), vec![6]).unwrap())
+            .unwrap();
+        assert_eq!(
+            catalog.probe_transfer_where(outer, GuestPc::new(VA.get() + 16), |_| true),
+            Ok(None)
+        );
     }
 
     #[test]
