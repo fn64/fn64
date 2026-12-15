@@ -549,6 +549,40 @@
         assert!(slices[0].candidate().is_none());
     }
 
+    #[test]
+    fn load_request_slice_folds_delay_slot_and_only_for_two_constants() {
+        let words = [
+            i(0x09, 0, 4, 0x2000),
+            i(0x0f, 0, 5, 0x8020u16 as i16),
+            i(0x09, 0, 6, 0x1235),
+            i(0x09, 6, 6, 15),
+            i(0x09, 0, 9, -16),
+            jal(CALLEE),
+            0x00c9_3024, // and a2, a2, t1
+        ];
+        let slice = |body: &[u32]| {
+            slice_load_request_calls(
+                body,
+                VirtualAddress::new(START),
+                VirtualAddress::new(CALLEE),
+                0x0080_0000,
+                5,
+                4,
+                6,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let candidate = slice(&words).candidate().expect("constant aligned size");
+        assert_eq!(candidate.byte_count.get(), 0x1240);
+
+        for (index, register) in [(2, 6), (4, 9)] {
+            let mut unknown = words;
+            unknown[index] = i(0x23, 4, register, 0); // lw from untracked memory
+            assert!(slice(&unknown).byte_count.proven().is_none());
+        }
+    }
+
     fn branch_guarded_load_request(branch_op: u32, branch_target: usize) -> Vec<u32> {
         let branch_index = 2usize;
         let displacement = i16::try_from(branch_target - (branch_index + 1)).unwrap();

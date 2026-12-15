@@ -894,17 +894,17 @@ fn execute(state: &mut SliceState, pc: VirtualAddress, word: u32) {
             0x21 | 0x25 | 0x2d if rs == 0 => {
                 state.set_register(rd, state.registers[rt as usize].clone());
             }
-            // addu/subu/or over two proven constants folds exactly: these
-            // never trap and wrap mod 2^32 like the hardware (IDO computes
-            // e.g. a segment's byte count as `subu end, start` of two
-            // link-time constants). Anything else stays unsupported.
-            0x21 | 0x23 | 0x25 if rd != 0 => {
+            // These operations never trap and their low 32 bits depend only
+            // on the operands' low words. A delay slot can round a DMA length
+            // up to alignment with (end - start + 15) & -16.
+            0x21 | 0x23..=0x25 if rd != 0 => {
                 let value = match (&state.registers[rs as usize], &state.registers[rt as usize]) {
                     (Value::Constant { value: lhs, .. }, Value::Constant { value: rhs, .. }) => {
                         Value::Constant {
                             value: match word & 0x3f {
                                 0x21 => lhs.wrapping_add(*rhs),
                                 0x23 => lhs.wrapping_sub(*rhs),
+                                0x24 => lhs & rhs,
                                 _ => lhs | rhs,
                             },
                             source: OperandSource::RegisterDefinition { register: rd, pc },

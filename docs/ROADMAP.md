@@ -495,12 +495,14 @@ Two findings worth not rediscovering:
   does not yet recover general PI DMA overlay tables. The static slicer now
   models the public seven-argument `osPiStartDma` ABI and the distinct
   three-argument `osEPiStartDma` message ABI separately, including delay-slot
-  stores and exact `OSIoMesg` geometry. The descriptor-free affine table-use
-  stage now normalizes biased pointers, validates stable role offsets and the
-  public ROM/text/data/BSS relations, and refuses to call a consecutive subset
-  complete without independently proven loop base/count/stride. Producing
-  those semantic loads and exact enumeration through real wrapper chains is
-  the next frontier.
+  stores and exact `OSIoMesg` geometry. It folds register `AND` for aligned
+  transfer lengths only when both operands are proven constants. The resulting
+  geometry still requires independent bank and entry proofs. The descriptor-free
+  affine table-use stage normalizes biased pointers, validates stable role
+  offsets and the public ROM/text/data/BSS relations, and refuses to call a
+  consecutive subset complete without independently proven loop base/count/stride.
+  Producing those semantic loads and exact enumeration through real wrapper
+  chains is the next frontier.
 - **RE tools are now typed Decomp Pack inputs, not parallel truth stores.** A
   strict spimdisasm adapter preserves bank and lineage, and stock headless
   Ghidra passed ten deterministic synthetic runs with same-VA banks isolated
