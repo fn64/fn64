@@ -122,7 +122,8 @@ own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
 ## Post-land full gate (main-watch)
 
 `scripts/main-watch.py loop` runs the full `local-gate.sh` on each new `origin/main` head
-in its own worktree (`<git-common-dir>/fn64-main-watch/worktree`). It coalesces: heads
+in its own worktree (`<git-common-dir>/fn64-main-watch/main-watch-wt`; a basename of its own, since
+`pipeline-build-root.sh` keys the cargo target dir by it). It coalesces: heads
 that land during a run are covered by the next run on the newest head. A head whose tree
 has a full-gate receipt counts as green without a run.
 
@@ -165,6 +166,13 @@ has a full-gate receipt counts as green without a run.
   An affected-scope pre-land receipt is safe only while the watcher is alive, so with no
   watcher, or a stuck one, landings fall back to the full gate. `main-watch.py status`
   prints the last green and last checked heads and the red marker.
+- On Studio the loop runs from its own pinned checkout
+  (`~/.t3/worktrees/fn64/main-watch-runner`) under a pm-installed LaunchAgent
+  (KeepAlive). Between passes, when the checkout is clean and behind `origin/main`, it
+  fast-forwards the checkout, and re-execs if `scripts/main-watch.py` changed, so a landed
+  change to the watcher needs no manual restart. Other Studio agents (the pipeline
+  utilization sampler) run their scripts from this checkout, so they stay current within
+  one pass.
 
 ## Build slots (the Studio CPU cap)
 

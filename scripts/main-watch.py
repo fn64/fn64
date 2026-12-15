@@ -10,7 +10,7 @@
 
 Landings may pass an affected-scope gate, so the full gate runs after the push. The watcher
 runs the full `scripts/local-gate.sh` on the newest origin/main head in its own worktree,
-<git-common-dir>/fn64-main-watch/worktree. Heads that land during a run are not gated one
+<git-common-dir>/fn64-main-watch/main-watch-wt. Heads that land during a run are not gated one
 by one: the next run takes the newest head, and a failure bisects the whole range since
 the last green head. A head whose tree already holds a full-gate receipt is green without
 a run.
@@ -60,6 +60,7 @@ FETCH_TIMEOUT_S = 300
 KILL_GRACE_S = 30
 TIMED_OUT = 124
 HERE = Path(__file__).resolve().parent
+SELF = "scripts/main-watch.py"
 
 
 def log(msg):
@@ -139,7 +140,9 @@ class Watch:
         self.common = (self.cwd / git("rev-parse", "--git-common-dir", cwd=cwd)).resolve()
         self.root = self.common / "fn64-main-watch"
         self.root.mkdir(parents=True, exist_ok=True)
-        self.wt = self.root / "worktree"
+        # Its own basename: pipeline-build-root.sh keys the cargo target dir by it, and the train
+        # worktree is already ".../worktree".
+        self.wt = self.root / "main-watch-wt"
         self.state_file = self.root / "state.json"
         self.heartbeat = self.root / "alive.json"
         self.notices = self.root / "notices.jsonl"
@@ -508,7 +511,31 @@ class Watch:
                     fh.write("".join(f"{r['revert']}\n" for r in new))
         return new
 
-    def loop(self, interval):
+    def follow_main(self, argv, execv=os.execv):
+        """Between passes: fast-forward this checkout to origin/main when it is clean and behind
+        (other Studio agents run scripts from it), and re-exec when main-watch.py changed. The
+        lock is released first; exec keeps the pid, so the heartbeat holds. Returns "moved",
+        "restarted" (only with a stand-in EXECV) or None."""
+        main = "refs/remotes/origin/main"
+        target, head = git("rev-parse", main, cwd=self.cwd), git("rev-parse", "HEAD", cwd=self.cwd)
+        if target == head:
+            return None
+        blob = lambda rev: git("rev-parse", "-q", "--verify", f"{rev}:{SELF}", cwd=self.cwd, check=False).stdout.strip()
+        changed = blob(target) != blob(head)
+        if git("status", "--porcelain", "--untracked-files=no", cwd=self.cwd) or not self.on_main(head, target):
+            if changed:
+                log(f"origin/main has a newer {SELF}, but {self.cwd} has local changes or is not behind it; "
+                    f"not updating")
+            return None
+        git("checkout", "-q", "--detach", target, cwd=self.cwd)
+        if not changed:
+            return "moved"
+        log(f"{SELF} changed on origin/main; restarting at {target[:12]}")
+        self.unlock()
+        execv(sys.executable, [sys.executable, str(self.cwd / SELF), *argv])
+        return "restarted"
+
+    def loop(self, interval, argv=()):
         self.lock()
         self.beat()
         stop = threading.Event()
@@ -525,6 +552,10 @@ class Watch:
                     print(self.once(), flush=True)
                 except Exception as err:  # keep watching; `alive` lapses after PASS_MAX_S without a pass
                     log(f"pass failed: {err}")
+                try:
+                    self.follow_main(list(argv))
+                except Exception as err:
+                    log(f"self-update failed: {err}")
                 time.sleep(interval)
         finally:
             stop.set()
@@ -777,7 +808,34 @@ def self_test():
             finally:
                 leftover.kill()
                 leftover.wait()
-            w.unlock()
+
+            # Self-update: the clean checkout follows origin/main; a newer main-watch.py also
+            # re-execs with the lock released. Local changes or a checkout ahead of main stay put.
+            other = tmp / "other"
+            sh(f"git clone -q {tmp / 'origin.git'} {other}", tmp)
+            sh(f"mkdir -p scripts && echo v1 > {SELF} && git add . && git commit -qm v1 && git push -q origin HEAD:main",
+               other)
+            sh("git pull -q --ff-only origin main", main)
+            w.fetch_main()
+            assert w.follow_main(["loop"], execv=None) is None
+            sh("echo u > util && git add util && git commit -qm util && git push -q origin HEAD:main", other)
+            w.fetch_main()
+            assert w.follow_main(["loop"], execv=None) == "moved"
+            assert git("rev-parse", "HEAD", cwd=main) == git("rev-parse", "refs/remotes/origin/main", cwd=main)
+            assert w.lock_fd is not None, "moving without a new main-watch.py released the lock"
+            sh(f"echo v2 > {SELF} && git commit -qam v2 && git push -q origin HEAD:main", other)
+            w.fetch_main()
+            (main / SELF).write_text("dirty\n")
+            assert w.follow_main(["loop"], execv=None) is None
+            sh(f"git checkout -q -- {SELF}", main)
+            calls = []
+            assert w.follow_main(["loop"], execv=lambda *a: calls.append(a)) == "restarted"
+            assert git("rev-parse", "HEAD", cwd=main) == git("rev-parse", "refs/remotes/origin/main", cwd=main)
+            assert calls and calls[0][1][-2:] == [str(main / SELF), "loop"] and w.lock_fd is None, calls
+            sh(f"echo v3 > {SELF} && git commit -qam v3", main)  # ahead of main: never moved back
+            sh(f"echo v4 > {SELF} && git commit -qam v4 && git push -q origin HEAD:main", other)
+            w.fetch_main()
+            assert w.follow_main(["loop"], execv=None) is None
         finally:
             sys.stderr = stderr
     print("main-watch self-test ok")
@@ -814,7 +872,7 @@ def main(argv):
             w.lock()
             print(w.once())
             return 0
-        w.loop(ns.interval)
+        w.loop(ns.interval, argv)
     except Busy as err:
         print(f"main-watch: {err}", file=sys.stderr)
         return 1
