@@ -924,6 +924,7 @@ pub(super) fn invoke_observed_block_host(
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) {
+    super::spin_telemetry::record_host_call(target.get(), resume.pc.get());
     observe_block_host_boundary(BlockHostBoundaryPhase::Enter, target, resume, ctx);
     host(ctx, mem);
     observe_block_host_boundary(BlockHostBoundaryPhase::Exit, target, resume, ctx);

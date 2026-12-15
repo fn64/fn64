@@ -534,6 +534,32 @@ enum DeliveryOutcome {
     Full,
 }
 
+fn census_delivery(queue_addr: RdramAddr, source: DeliverySource, outcome: &DeliveryOutcome) {
+    if !fn64_diag::armed() {
+        return;
+    }
+    const IDS: [[&str; 3]; 4] = [
+        ["deliver.os_event.woke", "deliver.os_event.enqueued", "deliver.os_event.full"],
+        ["deliver.direct.woke", "deliver.direct.enqueued", "deliver.direct.full"],
+        ["deliver.vi_manager.woke", "deliver.vi_manager.enqueued", "deliver.vi_manager.full"],
+        ["deliver.timer.woke", "deliver.timer.enqueued", "deliver.timer.full"],
+    ];
+    let column = match outcome {
+        DeliveryOutcome::Woke(_) => 0,
+        DeliveryOutcome::Enqueued => 1,
+        DeliveryOutcome::Full => 2,
+    };
+    let queue = u64::from(queue_addr.offset());
+    let (row, words) = match source {
+        DeliverySource::OsEvent(code) => (0, [queue, u64::from(code)]),
+        DeliverySource::DirectPost => (1, [queue, 0]),
+        DeliverySource::ViManager => (2, [queue, 0]),
+        DeliverySource::Timer(_) => (3, [queue, 0]),
+    };
+    let words: &[u64] = if row == 0 { &words } else { &words[..1] };
+    fn64_diag::hit_words(fn64_diag::Kind::Message, IDS[row][column], words);
+}
+
 impl Executor {
     pub fn new() -> Self {
         Self::default()
@@ -1832,6 +1858,11 @@ impl Executor {
             matches!(self.kernel_authority, KernelAuthority::HostKernel(_)),
             "osSetEventMesg: host event registration (event={event}) is disallowed while GuestKernel owns RCP interrupt delivery"
         );
+        fn64_diag::hit_words(
+            fn64_diag::Kind::Message,
+            "register.os_event",
+            &[u64::from(event), u64::from(mq_addr.offset())],
+        );
         self.event_table.insert(event, (mq_addr.offset(), msg));
     }
 
@@ -2133,6 +2164,11 @@ impl Executor {
             "osViSetEvent: host VI retrace registration is disallowed while GuestKernel owns RCP interrupt delivery"
         );
         self.peripherals.vi_set_event(mq_addr, msg, retrace_count);
+        fn64_diag::hit_words(
+            fn64_diag::Kind::Message,
+            "register.vi_manager",
+            &[u64::from(mq_addr.offset()), u64::from(retrace_count)],
+        );
     }
 
     pub fn vi_set_black(&mut self, active: bool) {
@@ -2378,6 +2414,7 @@ impl Executor {
                 SendResult::WouldBlock => DeliveryOutcome::Full,
             }
         };
+        census_delivery(queue_addr, source, &outcome);
         crate::timing_census::note_delivery(
             self.sim_time,
             match source {

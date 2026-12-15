@@ -42,15 +42,19 @@ pub enum Kind {
     RenderMode,
     /// A libultra entry point reached through a host shim.
     OsCall,
+    /// An executor message delivery or delivery registration, keyed by
+    /// source, outcome and queue. Activity, not a defect.
+    Message,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Refusal,
         Kind::Unmodeled,
         Kind::NeverWritten,
         Kind::RenderMode,
         Kind::OsCall,
+        Kind::Message,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -60,6 +64,7 @@ impl Kind {
             Kind::NeverWritten => "never_written",
             Kind::RenderMode => "render_mode",
             Kind::OsCall => "os_call",
+            Kind::Message => "message",
         }
     }
 }

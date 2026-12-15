@@ -2011,6 +2011,7 @@ pub(super) fn call_c(ctx: &mut RsContext, mem: &mut Rdram<'_>, name: &'static st
         eprintln!("[fn64-cpu-runtime-shim] {name}");
     }
     let mut c = c_from_recompiled(ctx);
+    spin_telemetry::record_shim_name(name);
     // `f_odd` aliases this stack-local context, so arm it only after the C
     // image has reached its stable address.
     c.arm_fpr_alias();

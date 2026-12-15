@@ -31,6 +31,7 @@ counter only notes that it happened.
 | `never_written` | `fn64-render-wgpu` CPU-side TMEM byte reads that find no defined value | `tmem.texel_byte`, `tmem.rank_one_*` |
 | `render_mode` | `fn64-render-wgpu` raw-DPC plan of each fill, texrect and triangle | `rdp.draw:<op<<32 \| othermode_hi>:<othermode_lo>:<combine_lo>:<combine_hi>` |
 | `os_call` | `fn64-abi` `call_c`, the one host-shim adapter | the C shim name, e.g. `osRecvMesg_recomp` |
+| `message` | `fn64_runtime::Executor` delivery seam and registrations | `deliver.<os_event\|direct\|vi_manager\|timer>.<woke\|enqueued\|full>:<queue>[:<event>]`, `register.os_event:<event>:<queue>`, `register.vi_manager:<queue>:<retrace count>` |
 
 Addresses are physical, so cached and uncached aliases share an id.
 Unpopulated RDRAM is keyed by 1 MiB region, so a guest memory sweep adds a
@@ -56,6 +57,17 @@ addresses share one id. A number right after `register`, `reg`, `opcode`,
 position and becomes `N`. Panic locations keep the repo-relative file and drop the
 line, so an id survives unrelated edits to that file.
 
+`message` counts activity, not defects: every message the executor delivers
+from outside guest code while armed, split by whether it woke a waiter, was
+queued, or found the queue full. The sources are OS events, direct posts (host
+completions such as PI, SI/Pak and Flash), the VI manager (`osViSetEvent`) and
+timers. Guest `osSendMesg` and `osJamMesg` are not counted, nor is a blocked
+sender's message entering a queue when a receiver frees a slot. So a blocked
+queue with no `deliver.*` entry received nothing from an OS or host source;
+guest threads may still have sent to it. A registration is counted only once
+it took effect. When disarmed, the delivery seam checks the arm gate once for
+this counter and once for the timing record, one load per hook.
+
 Each render mode is tagged by its own draw's plan: `admitted` when the raw-DPC
 planner accepted it, `refused` when that draw's plan returned the error that
 stopped the decode. Admission is a planning verdict, not a fidelity claim.
@@ -70,6 +82,14 @@ them. A failure after admission (GPU execution, publication) appears as a
   probe (`docs/PERF-BASELINE.md`), not in git until the probe moves in-tree.
   It writes the census at exit and from its panic hook. Its per-field trace
   is the evidence for behavior neutrality.
+  For boot-stall triage it also takes `--thread-pcs` and `--device-tail`.
+  `--thread-pcs` prints, per executor thread id, the entry PC of the last
+  dispatch turn and the last host call: the target and continuation PC
+  supplied at the resolved host-call boundary, plus the C shim name when it went
+  through `call_c` (`fn64_abi::recompiled` spin telemetry, `ThreadPcSample`).
+  A turn is one dispatch recording site; a unified slice can hold several.
+  `--device-tail` keeps the device-fabric trace so the run ends with its last
+  24 non-VI device events.
 - `tools/corpus-reel`: `fn64-corpus-reel --diag-census` writes `diag-census.json`
   beside `capture.json` from the panic hook's elected crash owner, or at exit
   after the render worker is joined.

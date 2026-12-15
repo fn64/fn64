@@ -876,10 +876,19 @@ fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches
 
     // Step 1: activate generation; Step 2: phase 0 Yield; Step 3: phase 1 HostCall
     // checkpoint; Step 4: invoke_catalog_block_host -> suspends inside host call.
+    crate::recompiled::spin_telemetry::set_spin_telemetry_enabled(true);
     assert!(crate::run_one_step());
     assert!(crate::run_one_step());
     assert!(crate::run_one_step());
     assert!(crate::run_one_step());
+    let host_calls: Vec<u64> = crate::recompiled::spin_telemetry::copy_spin_telemetry_snapshot()
+        .threads
+        .iter()
+        .filter(|sample| sample.thread == Some(thread_id))
+        .map(|sample| sample.host_calls)
+        .collect();
+    assert_eq!(host_calls, [1], "one catalog host call is one telemetry host call");
+    crate::recompiled::spin_telemetry::set_spin_telemetry_enabled(false);
     assert!(
         clean_handoff::in_host_call(),
         "coroutine must be suspended inside invoke_catalog_block_host"

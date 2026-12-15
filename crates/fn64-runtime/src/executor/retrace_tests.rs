@@ -209,3 +209,119 @@ fn retrace_delivery_replay() {
         ]
     );
 }
+
+const CENSUS_CHILD: &str = "FN64_DELIVERY_CENSUS_CHILD";
+
+/// Child half of `delivery_census_matches_every_debug_send_post`: the census
+/// is process-global, so it is armed only in its own process.
+#[test]
+fn delivery_census_child() {
+    if !crate::diag_env::diag_env_present(CENSUS_CHILD) {
+        return;
+    }
+    fn64_diag::arm();
+    let mut exec = Executor::new();
+    exec.create_mesg_queue(Q, 1);
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exec.vi_set_event(Q, 49, 0);
+    }));
+    assert!(rejected.is_err(), "a zero retrace count must stay a loud registration failure");
+    assert!(
+        fn64_diag::snapshot().is_empty(),
+        "a rejected osViSetEvent must not count as a registration"
+    );
+    exec.inject_event(ExternalEvent::DirectPost { queue_addr: Q, msg: 5 });
+    exec.inject_event(ExternalEvent::DirectPost { queue_addr: Q, msg: 6 });
+    retrace_fixture();
+    for entry in fn64_diag::snapshot() {
+        if entry.kind == fn64_diag::Kind::Message {
+            println!("CENSUS {} {}", entry.id, entry.count);
+        }
+    }
+}
+
+#[test]
+fn delivery_census_matches_every_debug_send_post() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "executor::retrace_tests::delivery_census_child",
+            "--nocapture",
+        ])
+        .env(CENSUS_CHILD, "1")
+        .env("FN64_DEBUG_SEND", "1")
+        .env_remove("FN64_DEBUG_SEND_WORDS")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    let mut expected = std::collections::BTreeMap::<String, u64>::new();
+    for post in stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("[DEBUG deliver_or_enqueue] "))
+    {
+        let field = |name: &str| {
+            post.split(' ')
+                .find_map(|f| f.strip_prefix(name))
+                .unwrap_or_else(|| panic!("{name} missing in {post}"))
+        };
+        let queue = u32::from_str_radix(field("queue_offset=0x"), 16).unwrap();
+        let source = field("source=");
+        let (source, event) = match source.split_once('(') {
+            Some(("OsEvent", code)) => ("os_event", Some(code.trim_end_matches(')'))),
+            Some(("Timer", _)) => ("timer", None),
+            None if source == "ViManager" => ("vi_manager", None),
+            None if source == "DirectPost" => ("direct", None),
+            _ => panic!("unknown source in {post}"),
+        };
+        let outcome = match field("outcome=") {
+            o if o.starts_with("Woke(") => "woke",
+            "Enqueued" => "enqueued",
+            "Full" => "full",
+            other => panic!("unknown outcome {other}"),
+        };
+        let mut id = format!("deliver.{source}.{outcome}:{queue:08x}");
+        if let Some(code) = event {
+            id.push_str(&format!(":{:08x}", code.parse::<u32>().unwrap()));
+        }
+        *expected.entry(id).or_default() += 1;
+    }
+    let census: Vec<(String, u64)> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("CENSUS "))
+        .map(|l| {
+            let (id, count) = l.rsplit_once(' ').unwrap();
+            (id.to_owned(), count.parse().unwrap())
+        })
+        .collect();
+    let deliveries: Vec<(String, u64)> = census
+        .iter()
+        .filter(|(id, _)| id.starts_with("deliver."))
+        .cloned()
+        .collect();
+    assert_eq!(deliveries, expected.into_iter().collect::<Vec<_>>());
+    for source in ["os_event", "direct", "vi_manager", "timer"] {
+        assert!(
+            deliveries.iter().any(|(id, _)| id.starts_with(&format!("deliver.{source}."))),
+            "fixture no longer exercises {source}"
+        );
+    }
+    for outcome in [".woke:", ".enqueued:", ".full:"] {
+        assert!(deliveries.iter().any(|(id, _)| id.contains(outcome)), "{outcome}");
+    }
+    let registrations: Vec<&(String, u64)> = census
+        .iter()
+        .filter(|(id, _)| id.starts_with("register."))
+        .collect();
+    assert_eq!(
+        registrations,
+        [
+            &("register.os_event:00000007:00001000".to_owned(), 1),
+            &("register.vi_manager:00001000:00000001".to_owned(), 1),
+            &("register.vi_manager:00001000:00000002".to_owned(), 1),
+            &("register.vi_manager:00001100:00000001".to_owned(), 1),
+        ]
+    );
+}

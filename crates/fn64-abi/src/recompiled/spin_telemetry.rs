@@ -40,6 +40,41 @@ pub struct MmioPollSample {
     pub value: Option<u32>,
 }
 
+/// One guest thread's last dispatch turn and last host call, keyed by the
+/// executor's thread id (`None` outside a resumed coroutine). A turn is one
+/// `record_pc_turn` site, so a unified dispatch slice can count several.
+/// `last_host_target` and `last_host_resume_pc` are the target and
+/// continuation supplied at the resolved host-call boundary, so for a thread
+/// blocked in a host call the resume PC is the instruction it continues at.
+/// `last_shim` names that call only when it went through the C-shim adapter
+/// (`call_c`); typed Rust host helpers leave it `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadPcSample {
+    pub thread: Option<fn64_runtime::ThreadId>,
+    pub turns: u64,
+    pub last_pc: Option<u32>,
+    pub last_pc_dynamic: bool,
+    pub host_calls: u64,
+    pub last_host_target: Option<u32>,
+    pub last_host_resume_pc: Option<u32>,
+    pub last_shim: Option<&'static str>,
+}
+
+impl ThreadPcSample {
+    const fn new(thread: Option<fn64_runtime::ThreadId>) -> Self {
+        Self {
+            thread,
+            turns: 0,
+            last_pc: None,
+            last_pc_dynamic: false,
+            host_calls: 0,
+            last_host_target: None,
+            last_host_resume_pc: None,
+            last_shim: None,
+        }
+    }
+}
+
 /// Point-in-time diagnostic snapshot. `top_pcs` and `last_pcs` track
 /// dispatch-slice entry PCs (`last_pcs` omits the static/dynamic lane flag).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +89,7 @@ pub struct SpinTelemetrySnapshot {
     pub dropped_mmio_keys: u64,
     pub top_mmio: Vec<MmioPollHotspot>,
     pub last_mmio: Vec<MmioPollSample>,
+    pub threads: Vec<ThreadPcSample>,
 }
 
 impl SpinTelemetrySnapshot {
@@ -122,6 +158,16 @@ struct SpinTelemetryState {
     dropped_mmio_keys: u64,
     mmio_counts: BTreeMap<u32, (u64, Option<u32>)>,
     last_mmio: VecDeque<MmioPollSample>,
+    threads: BTreeMap<Option<fn64_runtime::ThreadId>, ThreadPcSample>,
+}
+
+impl SpinTelemetryState {
+    fn thread_sample(&mut self) -> &mut ThreadPcSample {
+        let thread = crate::ACTIVE_THREAD_ID.with(Cell::get);
+        self.threads
+            .entry(thread)
+            .or_insert_with(|| ThreadPcSample::new(thread))
+    }
 }
 
 impl SpinTelemetryState {
@@ -136,6 +182,7 @@ impl SpinTelemetryState {
         self.dropped_mmio_keys = 0;
         self.mmio_counts.clear();
         self.last_mmio.clear();
+        self.threads.clear();
     }
 }
 
@@ -280,7 +327,34 @@ pub(crate) fn record_pc_turn(pc: u32, instructions: u32, dynamic: bool) {
             st.last_pcs.pop_front();
         }
         st.last_pcs.push_back(pc);
+        let sample = st.thread_sample();
+        sample.turns = sample.turns.saturating_add(1);
+        sample.last_pc = Some(pc);
+        sample.last_pc_dynamic = dynamic;
     });
+}
+
+#[inline]
+pub(crate) fn record_host_call(target: u32, resume_pc: u32) {
+    if !SPIN_TELEMETRY_ENABLED.with(Cell::get) {
+        return;
+    }
+    SPIN_TELEMETRY_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let sample = st.thread_sample();
+        sample.host_calls = sample.host_calls.saturating_add(1);
+        sample.last_host_target = Some(target);
+        sample.last_host_resume_pc = Some(resume_pc);
+        sample.last_shim = None;
+    });
+}
+
+#[inline]
+pub(crate) fn record_shim_name(name: &'static str) {
+    if !SPIN_TELEMETRY_ENABLED.with(Cell::get) {
+        return;
+    }
+    SPIN_TELEMETRY_STATE.with(|cell| cell.borrow_mut().thread_sample().last_shim = Some(name));
 }
 
 #[inline]
@@ -361,6 +435,7 @@ pub fn copy_spin_telemetry_snapshot() -> SpinTelemetrySnapshot {
             dropped_mmio_keys: st.dropped_mmio_keys,
             top_mmio,
             last_mmio: st.last_mmio.iter().copied().collect(),
+            threads: st.threads.values().copied().collect(),
         }
     })
 }
@@ -516,5 +591,54 @@ mod tests {
             "redacted data word leaked into compact summary: {compact}"
         );
         reset_for_session();
+    }
+
+    #[test]
+    fn per_thread_samples_keep_the_last_turn_and_host_call() {
+        reset_for_session();
+        let previous = crate::ACTIVE_THREAD_ID.with(|cell| cell.replace(None));
+        record_host_call(0x8000_4000, 0x8000_1008);
+        record_shim_name("osRecvMesg_recomp");
+        assert!(copy_spin_telemetry_snapshot().threads.is_empty());
+
+        set_spin_telemetry_enabled(true);
+        record_pc_turn(0x8000_0100, 4, false);
+        crate::ACTIVE_THREAD_ID.with(|cell| cell.set(Some(7)));
+        record_pc_turn(0x8000_0200, 4, false);
+        record_host_call(0x8000_4000, 0x8000_0218);
+        record_shim_name("osRecvMesg_recomp");
+        record_pc_turn(0x8000_0300, 4, true);
+        record_host_call(0x8000_5000, 0x8000_0318);
+        crate::ACTIVE_THREAD_ID.with(|cell| cell.set(previous));
+
+        let threads = copy_spin_telemetry_snapshot().threads;
+        reset_for_session();
+        assert_eq!(
+            threads,
+            vec![
+                ThreadPcSample {
+                    thread: None,
+                    turns: 1,
+                    last_pc: Some(0x8000_0100),
+                    last_pc_dynamic: false,
+                    host_calls: 0,
+                    last_host_target: None,
+                    last_host_resume_pc: None,
+                    last_shim: None,
+                },
+                ThreadPcSample {
+                    thread: Some(7),
+                    turns: 2,
+                    last_pc: Some(0x8000_0300),
+                    last_pc_dynamic: true,
+                    host_calls: 2,
+                    last_host_target: Some(0x8000_5000),
+                    last_host_resume_pc: Some(0x8000_0318),
+                    last_shim: None,
+                },
+            ],
+            "a typed host call clears the previous call's shim name"
+        );
+        assert!(copy_spin_telemetry_snapshot().threads.is_empty());
     }
 }
