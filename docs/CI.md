@@ -160,6 +160,72 @@ worktree match once SIGKILLed every process of the user on Studio.
 
 Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
 
+## Patch receipts: a rebase keeps its full gate
+
+A full-scope gate on a clean tree records two receipts: one for the tree, and a patch receipt
+in `<git-common-dir>/fn64-gate-receipts/patch/` for the gated commit H, its merge base B with
+`origin/main`, and its tree. It is issued only when H's tree is exactly the gated tree, and
+only for a linear lane (no merge commit between B and H). The file is named by `patch_key`:
+a hash of the verbatim `git diff B H` with hunk line numbers and blob ids removed and three
+context lines kept. That key only finds a candidate. It is not the proof: two different edits
+can share it (a block repeated under one function heading).
+
+After `sync-main.sh` moves the lane onto a newer base B', the lane is commit S. `land.sh` and
+the train's claim accept S on the patch receipt without a new full gate when all of these
+hold:
+
+* replay: `git merge-tree --write-tree --merge-base=B B' H` (the gated change merged onto
+  B') succeeds and gives exactly S's tree;
+* `git cherry` finds none of the gated commits already on B'. The train would skip such a
+  commit in an unrebased copy of the lane. If `main` landed the change and then reverted it,
+  re-applying it by hand would otherwise bring the reverted change back;
+* S is a linear lane on B', and B is an ancestor of B';
+* B is no more stale than `check-base-fresh.sh` allows a branch that was never rebased
+  (`FN64_LAND_MAX_BEHIND`, `FN64_LAND_MAX_AGE_S`);
+* the receipt parses, its gate log exists, H still resolves to the recorded tree, and the
+  per-host HMAC holds;
+* `main-watch.py alive` succeeds, checked at enqueue and again at the train's claim.
+
+Why this is sound: S is the change that passed the full gate on B, merged onto B'. A lane that
+skips the rebase is in the same position. Its full gate ran on B too, and the train stacks it
+on `main` and runs only `--fast` on the result. So a patch receipt admits nothing that the
+train does not already admit for an unrebased lane of the same age. Integration with what
+`main` gained since B is checked twice, as for that lane:
+
+* The train's `--fast` gate runs on the merged tip. `gated()` skips it only when that exact
+  tree already has a full or train receipt of its own. A patch receipt never writes one.
+* main-watch then runs `local-gate.sh --full` on the landed `main`. On red it bisects
+  first-parent history and reverts a single-parent culprit.
+
+What is left, and is shared with the unrebased lane:
+
+* A conflict that only a full-only step (workspace nextest, the train self-test) detects can
+  reach `main`. It stays there until main-watch's next pass.
+* main-watch does not revert a merge culprit automatically. It reports it.
+* `alive` is checked at claim, not through the train's gate and push. A watcher that dies in
+  that window leaves the landing to the next watcher pass.
+* The train cherry-picks a lane's commits one at a time and skips any already upstream, so
+  what lands can differ from S. The fast gate on the tip is the check for that, as for a tree
+  receipt.
+
+`land-train.py --self-test` forces the conflict. `main` holds `pr_api` v1. Lane `pr_api` changes
+it to v2 and gets its full gate. Another lane lands a file that needs v1 without touching
+`pr_api`, so there is no textual conflict. `pr_api` is rebased. Its patch receipt counts, and
+it is refused with the watcher down or with either stale-base limit exceeded. The train's
+`--fast` gate runs on the merged tip, sees v2 beside the caller, and ejects it as the failing
+commit; `main` still holds v1. A lane whose watcher dies between enqueue and claim is ejected
+at the claim. The
+same test checks that each of these gets no receipt:
+
+* two edits with one key;
+* a change `main` landed and then reverted, re-applied by cherry-pick;
+* an edited change, or an edited receipt;
+* a receipt from a newer base;
+* a commit that is not the gated tree;
+* a lane with a merge commit;
+* a base that changed within the context lines;
+* a change that differs only in indentation.
+
 ## No-op rebuild check
 
 A full `local-gate.sh` run ends its ci.yml steps with `scripts/check-fresh-build.py --

@@ -90,8 +90,10 @@ After each landing `land.sh` appends `{sha, main, time, holder, subject}` to
 corpus run can tell when main moved.
 
 **Sync before the gate, never between the gate and `land.sh`.** Gate receipts are keyed by the tree, so a
-manual rebase changes the tree, discards a passing full gate and forces a second
-one; `land.sh` already rebases in the lock and re-runs only `--fast`. Run `sync-main.sh`, gate, then run `land.sh`
+manual rebase changes the tree and discards a passing full gate. A full-scope gate's patch receipt
+saves it when the lane has no merge commit, the gated change replays onto the new base to exactly the rebased
+tree with its context lines unchanged, and main-watch is alive (`docs/CI.md`, "Patch receipts"); otherwise
+the rebase forces a second full gate. `land.sh` already rebases in the lock and re-runs only `--fast`. Run `sync-main.sh`, gate, then run `land.sh`
 as it is; the staleness refusal above is the only reason to sync again.
 
 The gate also type-checks every standalone tool workspace (`tools/*/Cargo.toml`,

@@ -224,11 +224,28 @@ def cwd_of(pid):
     return next((line[1:] for line in r.stdout.splitlines() if line.startswith("n")), None)
 
 
+def patch_key(cwd, base, head):
+    """What a lane changes on top of BASE, independent of where BASE is: the verbatim diff
+    (whitespace, modes, renames off, binary in full) with only hunk line numbers and blob ids
+    removed. git patch-id is not used: --stable ignores whitespace, which in Python is code.
+    Context lines stay, so a base that changed next to the patch gives another key."""
+    diff = subprocess.run(["git", "-c", "diff.renames=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                           "--binary", "--full-index", "-U3", base, head],
+                          cwd=cwd, capture_output=True, check=True).stdout
+    if not diff:
+        return None
+    lines = [re.sub(rb"^@@ -\d+(,\d+)? \+\d+(,\d+)? @@", b"@@", line) for line in diff.split(b"\n")
+             if not line.startswith(b"index ")]
+    return hashlib.sha256(b"\n".join(lines)).hexdigest()
+
+
 def kill_pid(pid):
     os.kill(pid, signal.SIGKILL)
 
 
 RECEIPT_SCHEMA = "fn64.gate-receipt.v3"
+PATCH_RECEIPT_SCHEMA = "fn64.patch-receipt.v1"
+MAIN_REF = "refs/remotes/origin/main"
 # Branches cut before the v3 receipt format still write `full v2`; accept it until they drain,
 # then delete the v2 path (2026-12-17 06:00 EST).
 RECEIPT_V2_ACCEPT_UNTIL = 1797505200
@@ -249,6 +266,7 @@ class Train:
         self.v2_until = RECEIPT_V2_ACCEPT_UNTIL
         self.receipts = common / "fn64-gate-receipts"
         self.train_receipts = common / "fn64-train-receipts"
+        self.patch_receipts = self.receipts / "patch"
         self.root = common / "fn64-land-train"
         self.wt = self.root / "worktree"
         self.lockfile = self.root / "worktree.lock"
@@ -259,7 +277,7 @@ class Train:
         self.push_err = ""
         self.gate_memo = {}
         self.queue, self.claimed, self.results = (self.root / d for d in ("queue", "claimed", "results"))
-        for d in (self.queue, self.claimed, self.results, self.receipts, self.train_receipts):
+        for d in (self.queue, self.claimed, self.results, self.receipts, self.train_receipts, self.patch_receipts):
             d.mkdir(parents=True, exist_ok=True)
         self.resolved = set()
         self.stop = None  # (signum, monotonic time) once a stop signal arrives
@@ -433,6 +451,97 @@ class Train:
         # the second rename fails and a passing gate exits 1. The tag keeps them apart.
         os.replace(self.stage_receipt(tree, os.getpid() if tag is None else tag, meta), self.receipts / tree)
 
+    def linear_lane(self, sha):
+        """SHA's merge base with main, if no merge commit lies between them, else None. A patch
+        receipt covers only such a lane: a merge's own changes do not show in its parents' diffs."""
+        base = git("merge-base", sha, MAIN_REF, cwd=self.cwd, check=False).stdout.strip()
+        if not base or git("rev-list", "--merges", f"{base}..{sha}", cwd=self.cwd):
+            return None
+        return base
+
+    def record_patch_receipt(self, tree, head, meta):
+        """Beside a full-scope receipt for TREE: HEAD's change on its merge base with main passed
+        the full gate. HEAD must be exactly the gated tree, or the receipt would vouch for a
+        commit made after the gate. Only patch_receipt() reads it; the train never skips its
+        own gate on one."""
+        r = git("rev-parse", "--verify", "--quiet", f"{head}^{{commit}}", cwd=self.cwd, check=False)
+        if r.returncode != 0:
+            return None
+        head = r.stdout.strip()
+        if git("rev-parse", f"{head}^{{tree}}", cwd=self.cwd) != tree:
+            log(f"{head[:12]} is not the gated tree {tree[:12]}; no patch receipt")
+            return None
+        base = self.linear_lane(head)
+        key = patch_key(self.cwd, base, head) if base else None
+        if key is None:
+            return None
+        doc = {"schema": PATCH_RECEIPT_SCHEMA, "patch": key, "base": base, "head": head, "tree": tree,
+               "mode": "full", "exit": 0, "holder": meta["holder"], "run_id": meta["run_id"], "log": meta["log"],
+               "recorded": int(time.time())}
+        doc["mac"] = self.receipt_mac(self.receipt_key(), doc)
+        tmp = self.patch_receipts / f".{key}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(doc, indent=1) + "\n")
+        os.replace(tmp, self.patch_receipts / key)
+        return key
+
+    def patch_receipt(self, sha):
+        """Why SHA may skip its own full gate though its tree never ran one, or None. The key only
+        finds a candidate receipt; what counts is replay: the gated change (receipt base to
+        receipt head), merged onto SHA's own merge base with main, must give exactly SHA's tree.
+        The receipt's base must be behind that base and fresh enough for check-base-fresh.sh,
+        and main-watch must be alive (docs/CI.md, "Patch receipts")."""
+        base = self.linear_lane(sha)
+        key = patch_key(self.cwd, base, sha) if base else None
+        if key is None:
+            return None
+        try:
+            doc = json.loads((self.patch_receipts / key).read_text())
+            mac = (self.receipts / ".key").read_bytes()
+        except (OSError, ValueError):
+            return None
+        if not (isinstance(doc, dict) and doc.get("schema") == PATCH_RECEIPT_SCHEMA and doc.get("patch") == key
+                and doc.get("mode") == "full" and doc.get("exit") == 0 and isinstance(doc.get("log"), str)
+                and Path(doc["log"]).is_file()
+                and all(isinstance(doc.get(f), str) and re.fullmatch(r"[0-9a-f]{40,64}", doc[f])
+                        for f in ("base", "head", "tree"))
+                and isinstance(doc.get("mac"), str) and re.fullmatch(r"[0-9a-f]{64}", doc["mac"])
+                and hmac.compare_digest(doc["mac"], self.receipt_mac(mac, doc))):
+            return None
+        if git("merge-base", "--is-ancestor", doc["base"], base, cwd=self.cwd, check=False).returncode != 0:
+            return None  # gated on a base that is not behind this one, or that is gone
+        if git("rev-parse", "--verify", "--quiet", f"{doc['head']}^{{tree}}", cwd=self.cwd,
+               check=False).stdout.strip() != doc["tree"]:
+            return None  # the gated commit is gone
+        replay = git("merge-tree", "--write-tree", f"--merge-base={doc['base']}", base, doc["head"],
+                     cwd=self.cwd, check=False)
+        if replay.returncode != 0 or replay.stdout.split("\n")[0] != git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd):
+            return None  # not the gated change: a different edit with the same key, or a conflict
+        # The train skips a commit that git cherry finds upstream, and an unrebased copy of the
+        # gated lane would have had its copies skipped. So none of the gated commits may already be
+        # in BASE: main may have landed the change and reverted it, and re-applying it (a manual
+        # cherry-pick; sync-main.sh would drop it) would bring the reverted change back.
+        if any(line.startswith("-") for line in
+               git("cherry", base, doc["head"], doc["base"], cwd=self.cwd).splitlines()):
+            return None
+        behind = int(git("rev-list", "--count", f"{doc['base']}..{MAIN_REF}", cwd=self.cwd))
+        age = int(git("log", "-1", "--format=%ct", MAIN_REF, cwd=self.cwd)) \
+            - int(git("log", "-1", "--format=%ct", doc["base"], cwd=self.cwd))
+        if behind > int(os.environ.get("FN64_LAND_MAX_BEHIND", "10")) \
+                or age > int(os.environ.get("FN64_LAND_MAX_AGE_S", "7200")):
+            return None  # as stale as check-base-fresh.sh refuses for an unrebased branch
+        if not self.watcher_alive():
+            log(f"{sha[:12]}: a patch receipt exists (full gate on {doc['base'][:12]}), but main-watch is not "
+                f"alive, so it does not count; run the full gate")
+            return None
+        return f"patch receipt: the same change passed the full gate on {doc['base'][:12]} ({doc['log']})"
+
+    def landable(self, sha, require_full_scope=False):
+        """SHA's gate evidence for enqueue, land.sh and the train's claim: its own tree's receipt,
+        or a patch receipt (always full scope)."""
+        if self.full_receipt(git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd), require_full_scope):
+            return "receipt"
+        return self.patch_receipt(sha)
+
     def write_json(self, path, obj):
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(obj, indent=1) + "\n")
@@ -441,8 +550,10 @@ class Train:
     def enqueue(self, holder, sha, pid):
         sha = git("rev-parse", "--verify", f"{sha}^{{commit}}", cwd=self.cwd)
         tree = git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd)
-        if not self.full_receipt(tree):
+        why = self.landable(sha)
+        if why is None:
             raise SystemExit(f"land-train: no full-gate receipt for tree {tree} of {sha[:12]}; run the full gate first")
+        log(f"{sha[:12]}: {why}")
         key = self.key_for(holder, sha, pid)
         (self.results / f"{key}.json").unlink(missing_ok=True)
         self.write_json(self.queue / f"{key}.json", {
@@ -525,7 +636,7 @@ class Train:
             if r.returncode != 0:
                 self.resolve(e, "ejected", reason=f"commit {e['sha'][:12]} is not in this repository any more")
                 continue
-            if not self.full_receipt(e["tree"]) or r.stdout.strip() != e["tree"]:
+            if r.stdout.strip() != e["tree"] or self.landable(e["sha"]) is None:
                 self.resolve(e, "ejected", reason=f"no full-gate receipt for tree {e['tree']} of {e['sha'][:12]}")
                 ejected.append(e["sha"])
                 continue
@@ -2417,6 +2528,141 @@ def self_test():
         nl = lane("nl", "1")
         land(nl, enqueue(nl, "nl"), 0)
         assert not (t.queue / "nul.json").exists()
+
+        # Patch receipts (docs/CI.md, "Patch receipts"): a change that passed the full gate on
+        # one base needs no new full gate on a newer base while main-watch is alive, and the
+        # train still gates the merged tip, which catches a semantic conflict with what main
+        # gained meanwhile.
+        alive = [True]
+        real_alive = Train.watcher_alive
+        Train.watcher_alive = lambda self: alive[0]
+
+        def patch(wt, sha=None):
+            sha = sha or git("rev-parse", "HEAD", cwd=wt)
+            return Train(wt).record_patch_receipt(git("rev-parse", f"{sha}^{{tree}}", cwd=wt), sha, meta())
+        try:
+            move_main_file = lane("pr-api0", "v1\n", "pr_api")
+            land(move_main_file, enqueue(move_main_file, "pr-api0"), 0)
+            api = lane("pr-api", "v2\n", "pr_api")  # replaces v1
+            assert patch(api)
+            caller = lane("pr-caller", "needs pr_api v1\n", "pr_caller")  # textually clear of pr_api
+            land(caller, enqueue(caller, "pr-caller"), 0)
+            sh("git fetch -q origin && git rebase -q origin/main", api)  # what sync-main.sh does
+            ta, sha = Train(api), git("rev-parse", "HEAD", cwd=api)
+            assert not ta.full_receipt(git("rev-parse", "HEAD^{tree}", cwd=api))
+            assert (ta.landable(sha) or "").startswith("patch receipt"), ta.landable(sha)
+            alive[0] = False
+            with quiet():
+                assert ta.landable(sha) is None, "a patch receipt counted with no live watcher"
+            alive[0] = True
+            os.environ["FN64_LAND_MAX_BEHIND"] = "0"
+            try:
+                assert ta.landable(sha) is None, "a patch receipt older than land.sh's stale-base limit counted"
+            finally:
+                del os.environ["FN64_LAND_MAX_BEHIND"]
+            os.environ["FN64_LAND_MAX_AGE_S"] = "-1"
+            try:
+                assert ta.landable(sha) is None, "a patch receipt older than land.sh's stale-age limit counted"
+            finally:
+                del os.environ["FN64_LAND_MAX_AGE_S"]
+            saw = tmp / "gate-saw-conflict"
+            gate[0] = (f"if test -e pr_caller && grep -q v2 pr_api; then touch {saw}; exit 1; fi; "
+                       "test ! -e bad")  # the caller breaks on v2
+            k_api = enqueue(api, "pr-api")
+            land(api, k_api, 1)
+            gate[0] = "test ! -e bad"
+            assert saw.exists(), "the train's gate never ran on the conflicting tip"
+            assert "failed with this commit" in Train(api).result(k_api)["reason"], Train(api).result(k_api)
+            sh("git fetch -q origin", main)
+            assert git("show", "origin/main:pr_api", cwd=main) == "v1", "the ejected change reached main"
+            # The same receipt does not reach back: recorded on the newer base, it does not
+            # count for the change on an older one.
+            ok = lane("pr-ok", "1\n", "pr_ok")
+            before = git("rev-parse", "HEAD", cwd=ok)
+            move_main("pr-mv")
+            sh("git fetch -q origin && git rebase -q origin/main", ok)
+            after = git("rev-parse", "HEAD", cwd=ok)
+            assert patch(ok, after)
+            assert Train(ok).patch_receipt(before) is None, "a newer base's patch receipt counted for an older base"
+            # A clean change with only a patch receipt lands through the train's own gate.
+            move_main("pr-mv2")
+            sh("git fetch -q origin && git rebase -q origin/main", ok)
+            # The watcher dies between enqueue and claim: the claim refuses the receipt.
+            k_ok = enqueue(ok, "pr-ok")
+            alive[0] = False
+            land(ok, k_ok, 1)
+            alive[0] = True
+            assert "no full-gate receipt" in Train(ok).result(k_ok)["reason"], Train(ok).result(k_ok)
+            land(ok, enqueue(ok, "pr-ok"), 0)
+            assert "pr_ok" in main_files()
+            # An edited change, or an edited receipt, has none.
+            ed = lane("pr-ed", "1\n", "pr_ed")
+            k = patch(ed)
+            move_main("pr-mv3")
+            sh("git fetch -q origin && git rebase -q origin/main", ed)
+            assert Train(ed).landable(git("rev-parse", "HEAD", cwd=ed))
+            sh("echo 2 > pr_ed && git commit -qam edit", ed)
+            assert Train(ed).landable(git("rev-parse", "HEAD", cwd=ed)) is None, "an edited change kept the receipt"
+            sh("git reset -q --hard HEAD~1", ed)
+            doc = json.loads((t.patch_receipts / k).read_text())
+            (t.patch_receipts / k).write_text(json.dumps(dict(doc, holder="someone-else")))  # only the MAC covers this
+            assert Train(ed).landable(git("rev-parse", "HEAD", cwd=ed)) is None, "an edited receipt counted"
+            (t.patch_receipts / k).write_text(json.dumps(dict(doc, mac="\u00e9" * 64)))  # not hex: no crash, no receipt
+            assert Train(ed).landable(git("rev-parse", "HEAD", cwd=ed)) is None, "a malformed MAC counted"
+            # Two different edits with one key: the replay, not the key, decides. A block repeated
+            # under one function heading normalizes to the same diff wherever it changes.
+            block = "".join(f"        x{i} = {i}\n" for i in range(3))
+            body = f"def f():\n    if admin:\n{block}        allow = False\n{block}    if guest:\n{block}        allow = False\n{block}"
+            col0 = lane("pr-col0", body, "pr_col.py")
+            land(col0, enqueue(col0, "pr-col0"), 0)
+            adm = lane("pr-adm", body.replace("allow = False", "allow = True", 1), "pr_col.py")
+            gst = lane("pr-gst", body[::-1].replace("False"[::-1], "True"[::-1], 1)[::-1], "pr_col.py")
+            assert patch_key(adm, "origin/main", "HEAD") == patch_key(gst, "origin/main", "HEAD"), "no key collision to test"
+            assert patch(adm)
+            assert Train(gst).patch_receipt(git("rev-parse", "HEAD", cwd=gst)) is None, \
+                "another edit with the same key counted"
+            # Main landed the same change and then reverted it. The gated commit, re-applied onto
+            # that main, replays cleanly, but the train would skip an unrebased copy (git cherry):
+            # no receipt, or the change the revert removed would come back.
+            rv = lane("pr-rv", "1\n", "pr_rv")
+            assert patch(rv)
+            rv_sha = git("rev-parse", "HEAD", cwd=rv)
+            same = lane("pr-rv-same", "1\n", "pr_rv")
+            land(same, enqueue(same, "pr-rv-same"), 0)
+            back = lane("pr-rv-back", "1\n", "pr_rv_back")
+            sh("git rm -q pr_rv && git commit -q --amend -m revert", back)
+            receipt(back)
+            land(back, enqueue(back, "pr-rv-back"), 0)
+            sh(f"git fetch -q origin && git reset -q --hard origin/main && git cherry-pick {rv_sha}", rv)
+            rsha = git("rev-parse", "HEAD", cwd=rv)
+            assert git("merge-tree", "--write-tree", f"--merge-base={rv_sha}~1", "origin/main", rv_sha,
+                       cwd=rv).split("\n")[0] == git("rev-parse", "HEAD^{tree}", cwd=rv), "no clean replay to test"
+            assert Train(rv).patch_receipt(rsha) is None, "a change main landed and reverted came back on a patch receipt"
+            # The receipt is issued only for the commit whose tree was gated, and only for a lane
+            # with no merge commit.
+            assert patch(adm) and Train(adm).record_patch_receipt(
+                git("rev-parse", "HEAD^{tree}", cwd=gst), git("rev-parse", "HEAD", cwd=adm), meta()) is None, \
+                "a patch receipt was issued for a commit that is not the gated tree"
+            mg = lane("pr-mg", "1\n", "pr_mg")
+            sh("git checkout -q -b pr-mg-side HEAD~1 && echo 1 > pr_side && git add . && git commit -qm side"
+               " && git checkout -q pr-mg && git merge -q --no-edit pr-mg-side", mg)
+            assert patch(mg) is None, "a patch receipt was issued for a lane with a merge commit"
+            # A base that changed within the patch's context lines gives another key.
+            ctx = tmp / "ctx"
+            sh(f"git init -q -b main {ctx} && cd {ctx} && seq 0 9 > f && git add . && git commit -qm base"
+               " && sed -i.bak 's/^2$/two/' f && git commit -qam patch"
+               " && git checkout -q -b near main~1 && sed -i.bak 's/^5$/five/' f && git commit -qam near"
+               " && git cherry-pick main", tmp)
+            assert patch_key(ctx, "near~1", "near") != patch_key(ctx, "main~1", "main"), \
+                "a base that changed within the patch's context kept its key"
+            # Whitespace is part of the change: Python indentation is code.
+            ws = tmp / "ws"
+            sh(f"git init -q -b main {ws} && cd {ws} && printf 'if x:\\n    a()\\n' > f.py && git add . && git commit -qm a", tmp)
+            sh("printf 'if x:\\n    a()\\nb()\\n' > f.py && git commit -qam out", ws)
+            sh("git checkout -q -b in HEAD~1 && printf 'if x:\\n    a()\\n    b()\\n' > f.py && git commit -qam in", ws)
+            assert patch_key(ws, "HEAD~1", "HEAD") != patch_key(ws, "main~1", "main"), "an indentation change kept its key"
+        finally:
+            Train.watcher_alive = real_alive
     print("land-train self-test ok")
     return 0
 
@@ -2462,13 +2708,17 @@ def main(argv):
         print(t.enqueue(ns.holder, ns.sha, ns.pid))
         return 0
     if ns.cmd == "has-receipt":
-        return 0 if t.full_receipt(git("rev-parse", f"{ns.sha}^{{tree}}", cwd=t.cwd), ns.full) else 1
+        return 0 if t.landable(ns.sha, ns.full) else 1
     if ns.cmd == "record-receipt":
         if not re.fullmatch(r"[0-9a-f]{40,64}", ns.tree):
             raise SystemExit(f"land-train: not a tree id: {ns.tree!r}")
         if not Path(ns.log).is_file():
             raise SystemExit(f"land-train: gate log not found: {ns.log}")
-        t.record_receipt(ns.tree, dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve()), scope=ns.scope, crates=ns.crates))
+        meta = dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve()),
+                    scope=ns.scope, crates=ns.crates)
+        t.record_receipt(ns.tree, meta)
+        if ns.scope == "full":
+            t.record_patch_receipt(ns.tree, ns.head, meta)
         return 0
     if ns.cmd == "withdraw":
         t.withdraw(ns.key)
