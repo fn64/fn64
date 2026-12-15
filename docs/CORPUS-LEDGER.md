@@ -94,6 +94,32 @@ metric while reaching a higher stage.
   now), and `reconcile` reports every such result as a gap. The live ledger
   had none when the column was added.
 
+### Build identity
+
+Runs that feed the same-build chain also say what ran:
+
+    ... record ... --mode dynamic|aot --binary <executable or its sha256> --flags "<runtime flags>" --policy <input policy id> --seed <seed|none> <results>
+
+- `--mode`: `dynamic` (the runtime) or `aot` (an AOT binary). Lane 8's AOT
+  field harness records `aot`.
+- `--binary`: a path is hashed by `record`, or pass the sha256 itself.
+- `--flags`: the runtime flags, verbatim. Pass `""` for none, and pass the
+  same string every time for the same flags.
+- `--policy`: the input policy. A Stage D source (`policy_sha256` in each
+  measured ROM's `runs/<rom>/driven/run.json`) or a reel (each record's
+  `capture.input.sha256`) records its own. The run takes it only when every
+  measured ROM records the same one; sidecars of ROMs the source did not
+  measure are ignored. `record` refuses a `--policy` that disagrees, and a
+  source that mixes policies. When some measured ROMs record none, the policy
+  stays unknown unless `--policy` names it.
+- `--seed`: the RNG seed, or `none` for a run that has no seed. A blank
+  policy or seed is refused.
+
+The build key hashes commit, mode, binary and flags; the run key hashes the
+build key, run kind, policy and seed. A part left out is recorded as unknown,
+not guessed. `record` prints both keys or lists the parts it lacks. Segments of
+one resumable run share a run key.
+
 ## Recording from another host
 
 There is one ledger, on the Studio. Do not copy `ledger.sqlite` to another
@@ -170,7 +196,8 @@ directory 0700, files 0600:
   tool's own connections turn on `recursive_triggers`; the guards hold without
   it. The triggers stop accidental rewrites, not `DROP TABLE` or deleting the
   file. The schema carries a version (`PRAGMA user_version`). Opening an older
-  ledger replaces its guards and adds `results.index_row`. If the old ledger
+  ledger replaces its guards and adds `results.index_row` and the build
+  identity columns of `runs`. If the old ledger
   holds a rowid at or below zero, the tool refuses to open it until someone
   inspects that row. `signature_meta` holds
   issue numbers and owner overrides.
@@ -189,9 +216,81 @@ directory 0700, files 0600:
     ledger.py owner '<signature>' '<lane>'
     ledger.py alias --compute | <map.json>
     ledger.py reconcile
+    ledger.py chain <sha> [--mode dynamic|aot] [--list] [--json]
+    ledger.py scoreboard
 
 `diff` picks the pair of runs of the same kind with the most ROMs in common,
 preferring main-scope runs; name runs as `#<id>` to choose exactly.
+
+## Same-build chain
+
+`ledger chain <sha>` counts how many ROMs go A, then image, then D at one fn64
+commit. Every link comes from a run that measured exactly that commit: its sha
+is `recorded`, `filename` or `report`, never an attribution (`landed-pr`,
+`worktree-base`, `mtime-main`). A reel whose records only partly name a commit
+is refused at `record`:
+
+- **A**: the latest aot-gate result at the commit passed.
+- **image**: the latest image run (a sweep, census or reel) has B, C and NU.
+- **D0, D1, D2**: the latest Stage D tier.
+
+A ROM stops at its first failed link. If no run at the commit holds the ROM
+for a link, the ROM stops there and counts as unmeasured, never as a failure.
+`--mode` keeps only image and Stage D runs that recorded that exec mode. Other
+columns:
+
+- **this link alone**: each link counted on its own at the commit, out of the
+  ROMs measured for it.
+- **with A from an earlier commit's gate**: when the gate never ran at the
+  commit, takes A from the latest main-scope gate at an earlier commit. The
+  output names those commits. That is a different build, so these counts are
+  never the same-build answer.
+- **chains reaching D0**: whether the image and Stage D runs share a recorded
+  build key, use two builds, or lack one.
+
+`--json` gives the same numbers plus the runs and their build and run keys,
+without run labels (they are free text and can hold a file name); `--list`
+adds each ROM's links.
+
+## Scoreboard
+
+`record` (unless `--no-html`), `render` and `scoreboard` write `scoreboard.json`
+beside the ledger: Stage A, B, C, NU and D counts over distinct ROMs
+(normalized sha256) with index-row counts beside them. A, B, C and NU come
+from the latest main-scope result of their run kind (as in the matrix), D from
+the latest measured Stage D tier.
+
+In the audit's `latest-summary.json` the ledger owns only these fields, each
+on the basis it already had:
+
+- `stage_a_passed`, `stage_a_total`: index rows.
+- `stage_a_distinct.passed`, `stage_a_distinct.total`: distinct ROMs. The
+  rest of `stage_a_distinct` (its note) and `stage_a_provenance` stay Lane 3's.
+- `stage_b_live_vi`: index rows with `vi_irqs > 0` in the latest main sweep-60f.
+
+Stage C stays out: the summary's `stage_c_rendered_gfx` is a union over five
+named sweeps, the ledger's a latest-run count, and the definitions for every
+stage are to be settled together after the Stage D pass. The `stage_d_*`
+fields stay Lead 2C's; the headline and `live_vi_remaining` stay hand-kept.
+The ledger's own headline and its full tallies go under `ledger`, merged
+with whatever else that block holds.
+
+- The ledger never lowers `stage_a_passed`, `stage_a_distinct.passed` or
+  `stage_b_live_vi` on its own: a lower number means evidence a lane has not
+  recorded yet, or a real regression. `scoreboard` refuses and names the
+  fields; a `record` prints a WARNING and leaves the summary alone. Record the
+  missing evidence, or pass `scoreboard --allow-drop` once the drop is
+  understood.
+- The first rewrite keeps the file it found as
+  `latest-summary.before-ledger.json` in the ledger directory.
+- Lanes edit the summary without a lock, so the ledger re-reads it just before
+  replacing it and refuses if it changed. A write landing in between can
+  still be lost; run `scoreboard` again after a lane edits the file.
+- No run label reaches `scoreboard.json` or the summary.
+- Only the default ledger writes the audit's file. A scratch or test ledger
+  writes it only with `--summary <file>`; `--no-summary` stops the write.
+  `reconcile` reads `--summary` or the audit's file and skips the fields the
+  ledger owns.
 
 ## What the columns mean
 
@@ -200,7 +299,8 @@ preferring main-scope runs; name runs as `#<id>` to choose exactly.
   uniform (`non_uniform`, else `blank == false`, else
   `first_nonuniform_field >= 0`). **audio**: nonzero PCM.
 - **D**: the Stage D tier, from `none` up through D0, D1 and D2. `diff`
-  reports tier moves as `Stage D tier`.
+  reports tier moves as `Stage D tier`. A `no_record` verdict is unmeasured:
+  the matrix, chain and scoreboard skip it, so an earlier measured tier stands.
 - A crashed row that printed no counters counts as not having shown B, C, NU
   or audio in that run, the convention every sweep report has used. A row is
   crashed if it exited nonzero or carries a panic or signal record, with or

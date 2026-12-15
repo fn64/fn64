@@ -43,6 +43,7 @@ import views  # noqa: E402
 REPO = TOOL_DIR.parent.parent
 PM_STATE = Path.home() / ".local/state/pm"
 DEFAULT_INDEX = PM_STATE / "fn64-corpus-audit/wave2/authorized-index-usa-full.json"
+DEFAULT_SUMMARY = PM_STATE / "fn64-corpus-audit/wave2/latest-summary.json"
 OWNERS = TOOL_DIR / "owners.json"
 LEGACY = TOOL_DIR / "legacy-sources.json"
 
@@ -216,14 +217,29 @@ def parse_started(text: str) -> str:
 
 def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: str, scope: str, label: str,
                knobs: str | None, owner_lane: str | None, host: str | None, started_at: str | None,
-               sha_note: str | None, resolver, display_source: str, index_rows: frozenset[str]) -> int:
+               sha_note: str | None, resolver, display_source: str, index_rows: frozenset[str],
+               build: dict | None = None) -> int:
     snap = normalize.Snapshot.read(source, kind)
     results, recorded_commits = normalize.load_source(snap, kind, resolver)
+    build = dict(build or {})
+    per_rom = normalize.source_policies(snap, kind)
+    if per_rom is not None:
+        named = set(per_rom.values()) - {None}
+        if len(named) > 1:
+            raise LedgerError(f"{source} mixes {len(named)} input policies; record each policy's ROMs separately")
+        if named and build.get("policy") not in (None, *named):
+            raise LedgerError(f"--policy {build['policy']} disagrees with the policy the source records ({next(iter(named))[:12]})")
+        if build.get("policy") is None and named and None not in per_rom.values():
+            build["policy"] = next(iter(named))
+        # A policy some measured ROMs do not record stays unknown unless --policy names it.
     reel_issues = read_reel_issues(snap) if kind == "reel" else {}
     started = parse_started(started_at) if started_at is not None else iso_of_ns(snap.mtime_ns)
     full, commit_time = (None, None)
     if sha:
         full, commit_time = resolve_sha(sha)
+    if None in recorded_commits and len(recorded_commits) > 1:
+        raise LedgerError(f"{source}: some records name no fn64 commit; a run is one commit, so fix or split the source")
+    recorded_commits = recorded_commits - {None}
     if recorded_commits:
         if len(recorded_commits) > 1:
             raise LedgerError(f"{source} mixes fn64 commits: {sorted(c[:10] for c in recorded_commits)}")
@@ -238,7 +254,7 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
     run = store.Run(
         fn64_sha=full, sha_confidence=confidence if full else "unknown", kind=kind, scope=scope, label=label,
         source_file=display_source, source_digest=snap.digest(), recorded_at=now_iso(), sha_note=sha_note,
-        knobs=knobs, host=host, started_at=started, owner_lane=owner_lane, commit_time=commit_time,
+        knobs=knobs, host=host, started_at=started, owner_lane=owner_lane, commit_time=commit_time, **build,
     )
     # One transaction: a run never lands without its issue links, so a failure
     # leaves nothing behind and the same source can be recorded again.
@@ -265,7 +281,80 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool) -> list
     return regs
 
 
-def render(conn, ldir: Path, index: list[dict]) -> Path:
+# Fields the ledger owns in latest-summary.json, on the basis each already
+# had: stage_a_passed/total and stage_b_live_vi count index rows, and
+# stage_a_distinct's passed/total count distinct ROMs (its note stays the
+# lane's). Stage C (a union over named sweeps), stage_d_* (Lead 2C), the
+# headline and every other field stay with the lanes that write them.
+SUMMARY_OWNED = ("stage_a_passed", "stage_a_total", "stage_a_distinct.passed", "stage_a_distinct.total", "stage_b_live_vi")
+# Pass counts the ledger never lowers on its own: a drop means a lane's
+# evidence is not recorded yet (record it first) or a real regression
+# (pass --allow-drop once it is understood).
+SUMMARY_NO_DROP = ("stage_a_passed", "stage_a_distinct.passed", "stage_b_live_vi")
+
+
+def summary_target(args) -> Path | None:
+    """latest-summary.json to keep in step: --summary, else the audit's file but
+    only for the default ledger, so a scratch or test ledger never writes it."""
+    if getattr(args, "no_summary", False):
+        return None
+    if getattr(args, "summary", None):
+        return Path(args.summary)
+    if ledger_dir(args) == store.DEFAULT_DIR and DEFAULT_SUMMARY.is_file():
+        return DEFAULT_SUMMARY
+    return None
+
+
+def _field(data: dict, dotted: str):
+    for part in dotted.split("."):
+        data = data.get(part) if isinstance(data, dict) else None
+    return data
+
+
+def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow_drop: bool = False) -> None:
+    """Rewrite only the fields the ledger owns; every other field, and any
+    unknown key under "ledger", stays as the lanes wrote it. The first rewrite
+    keeps the file it found beside the ledger. Refuses to lower a pass count
+    unless allow_drop, and refuses to replace a file that changed meanwhile."""
+    text = path.read_text(encoding="utf-8")
+    data = json.loads(text)
+    d, r = board["distinct"], board["rows"]
+    new = {"stage_a_passed": r["stage_a_passed"], "stage_a_total": r["total"],
+           "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
+           "stage_b_live_vi": r["stage_b_live_vi"]}
+    drops = [f"{k} {_field(data, k)} -> {new[k]}" for k in SUMMARY_NO_DROP
+             if isinstance(_field(data, k), int) and new[k] < _field(data, k)]
+    if drops and not allow_drop:
+        raise LedgerError("the ledger would lower " + ", ".join(drops) + " in " + str(path) +
+                          "; record the evidence behind the current numbers first, or pass --allow-drop")
+    first = not (isinstance(data.get("ledger"), dict) and data["ledger"].get("owned_fields"))
+    backup = ldir / "latest-summary.before-ledger.json"
+    if first and not backup.exists():
+        store.write_private(backup, text)
+    for k, v in new.items():
+        if "." in k:
+            head, tail = k.split(".", 1)
+            if not isinstance(data.get(head), dict):
+                data[head] = {}
+            data[head][tail] = v
+        else:
+            data[k] = v
+    headline = (f"Stage A {r['stage_a_passed']}/{r['total']} rows, {d['stage_a_passed']}/{d['total']} distinct; "
+                f"Stage B {r['stage_b_live_vi']}/{r['total']} rows vi_irqs>0 (latest main 60f). Corpus ledger {generated_at}.")
+    ledger_block = data.get("ledger") if isinstance(data.get("ledger"), dict) else {}
+    data["ledger"] = {**ledger_block, "generated_at": generated_at, "owned_fields": list(SUMMARY_OWNED), "headline": headline,
+                      "basis": "rows = index rows; distinct = normalized-byte-order sha256",
+                      "distinct": {k: v for k, v in d.items() if k != "runs"}, "rows": {k: v for k, v in r.items() if k != "runs"},
+                      "definitions": board["definitions"], "runs": board["runs"], "doc": "docs/CORPUS-LEDGER.md#scoreboard"}
+    # Lanes edit this file by hand and by script without a lock: re-read just
+    # before replacing it, so an edit made meanwhile is refused, not reverted.
+    # A write landing between this check and the replace is still possible.
+    if path.read_text(encoding="utf-8") != text:
+        raise LedgerError(f"{path} changed while the scoreboard was computed; run `ledger.py scoreboard` again")
+    store.write_private(path, json.dumps(data, indent=2) + "\n")
+
+
+def render(conn, ldir: Path, index: list[dict], summary: Path | None = None, allow_drop: bool = False, strict: bool = False) -> Path:
     # Snapshot and write under one lock: two lanes recording at once otherwise
     # race, and the one holding the older snapshot can write last.
     out = ldir / "ledger.html"
@@ -273,10 +362,37 @@ def render(conn, ldir: Path, index: list[dict]) -> Path:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = state_with_owners(conn, index)
-        views.render_html(state, index, views.key_titles(state, index), out, now_iso())
+        generated = now_iso()
+        views.render_html(state, index, views.key_titles(state, index), out, generated)
+        board = views.scoreboard(state, index)
+        store.write_private(ldir / "scoreboard.json", json.dumps({"generated_at": generated, **board}, indent=2) + "\n")
+        if summary is not None:
+            try:
+                update_summary(summary, board, ldir, generated, allow_drop)
+            except LedgerError as err:
+                if strict:
+                    raise
+                # A record must not fail over the summary: the run is stored.
+                print(f"WARNING: latest-summary.json not updated: {err}", file=sys.stderr)
     finally:
         os.close(lock)
     return out
+
+
+def build_args(args) -> dict:
+    """--mode/--binary/--flags/--policy/--seed as Run fields; --binary takes the
+    executable's path (hashed here) or its sha256."""
+    binary = args.binary
+    if binary is not None and not store.HEX64.fullmatch(binary):
+        path = Path(binary)
+        if not path.is_file():
+            raise LedgerError(f"--binary {binary}: not a file or a sha256")
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+        binary = h.hexdigest()
+    return {"exec_mode": args.mode, "binary_sha256": binary, "flags": args.flags, "policy": args.policy, "seed": args.seed}
 
 
 def cmd_record(args) -> None:
@@ -295,16 +411,20 @@ def cmd_record(args) -> None:
         label=args.label or src.name, knobs=args.knobs, owner_lane=args.lane, host=args.host or socket.gethostname(),
         started_at=args.started_at, sha_note=None, resolver=normalize.make_resolver(known_roms(conn, index)),
         display_source=str(src).replace(str(Path.home()), "~"), index_rows=frozenset(e["sha256"] for e in index),
+        build=build_args(args),
     )
     state = state_of(conn, index)
     run = state.run(run_id)
     print(f"recorded run #{run_id}: {run['kind']} @{run['fn64_sha'][:10]} {len(state.raw.results[run_id])} index rows, "
           f"{len(state.results[run_id])} distinct ROMs ({run['label']})")
+    unknown = [c for c in ("exec_mode", "binary_sha256", "flags", "policy", "seed") if run[c] is None]
+    print(f"build {run['build_key'][:12] if run['build_key'] else 'unknown'}, run key {run['run_key'][:12] if run['run_key'] else 'unknown'}"
+          + (f" (not recorded: {', '.join(unknown)})" if unknown else ""))
     regs = alert(conn, ldir, run_id, index, write=True)
     warn_unaliased(conn, index)
     print(f"{len(regs)} regression(s) vs the previous {args.kind} run" + (f"; logged to {ldir / 'regressions.jsonl'}" if regs else ""))
     if not args.no_html:
-        print(f"dashboard: {render(conn, ldir, index)}")
+        print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
 
 
 def cmd_ingest_legacy(args) -> None:
@@ -340,12 +460,12 @@ def cmd_ingest_legacy(args) -> None:
         print(f"run #{run_id:3d} {s['kind']:12s} @{(s.get('sha') or '?'):10s} {s['confidence']:10s} {s['path']}")
     warn_unaliased(conn, index)
     print(f"{added} runs added, {dup} already present, {len(manifest['skipped'])} sources skipped by the manifest")
-    print(f"dashboard: {render(conn, ldir, index)}")
+    print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
 
 
 def cmd_render(args) -> None:
     ldir = ledger_dir(args)
-    print(render(store.connect(ldir), ldir, load_index(Path(args.index))))
+    print(render(store.connect(ldir), ldir, load_index(Path(args.index)), summary_target(args)))
 
 
 # --- queries -----------------------------------------------------------------------
@@ -511,7 +631,51 @@ def cmd_alias(args) -> None:
     keys = {aliases.get(e["sha256"], e["sha256"]) for e in index}
     print(f"{added} aliases added, {agreed} already recorded; the index's {len(index)} rows are {len(keys)} distinct ROMs")
     warn_unaliased(conn, index)
-    print(f"dashboard: {render(conn, ledger_dir(args), index)}")
+    print(f"dashboard: {render(conn, ledger_dir(args), index, summary_target(args))}")
+
+
+def cmd_chain(args) -> None:
+    conn = store.connect(ledger_dir(args))
+    index = load_index(Path(args.index))
+    state = state_of(conn, index)
+    full, _ = resolve_sha(args.sha)
+    c = views.chain(state, full, views.index_keys(state, index), args.mode)
+    if args.json:
+        print(json.dumps({k: v for k, v in c.items() if k != "per_rom" or args.list}, indent=2, sort_keys=True))
+        return
+    print(f"same-build chain @{full[:10]}  mode {args.mode or 'any'}  ({c['roms']} distinct ROMs)")
+    print("  every link comes from a run of exactly this commit; unmeasured = no such run holds the ROM")
+    labels = {"A": "A  gate pass", "image": "+ image (B, C, NU)", "D0": "+ D0 survived", "D1": "+ D1 input-responsive", "D2": "+ D2 sustained play"}
+    print(f"  {'link':24s} {'chain':>5s}  {'unmeasured':>10s}   {'this link alone':>15s}")
+    for step in views.CHAIN_STEPS:
+        print(f"  {labels[step]:24s} {c['reached'][step]:5d}  {c['unmeasured'][step]:10d}   "
+              f"{c['standalone'][step]:5d} of {c['standalone_measured'][step]} measured")
+    e = c["earlier_a"]
+    if e["gate_runs"]:
+        shas = ", ".join(sorted({(g['fn64_sha'] or '?')[:8] for g in e["gate_runs"]}))
+        print(f"  with A from an earlier commit's gate ({shas}; NOT the same build): "
+              + ", ".join(f"{step} {e['reached'][step]}" for step in views.CHAIN_STEPS))
+    b = c["d_builds"]
+    print(f"  chains reaching D0: image and D on one recorded build {b['same']}, on two builds {b['different']}, build not recorded {b['unknown']}")
+    for r in c["runs"]:
+        print(f"    run #{r['run_id']} {r['kind']:12s} mode {r['exec_mode'] or 'unknown':8s} "
+              f"build {(r['build_key'] or 'unknown')[:12]:12s} run key {(r['run_key'] or 'unknown')[:12]}")
+    if not c["runs"]:
+        print("    no run measured this commit")
+
+
+def cmd_scoreboard(args) -> None:
+    ldir = ledger_dir(args)
+    conn = store.connect(ldir)
+    index = load_index(Path(args.index))
+    target = summary_target(args)
+    render(conn, ldir, index, target, args.allow_drop, strict=True)
+    board = json.loads((ldir / "scoreboard.json").read_text(encoding="utf-8"))
+    d, r = board["distinct"], board["rows"]
+    for k in ("stage_a_passed", "stage_b_live_vi", "stage_c_rendered_gfx", "stage_c_nonuniform", "stage_d_measured",
+              "stage_d1_input_responsive", "stage_d_playable"):
+        print(f"  {k:28s} {d[k]:4d} of {d['total']}   [{r[k]} of {r['total']} rows]")
+    print(f"scoreboard: {ldir / 'scoreboard.json'}" + (f"; owned fields written to {target}" if target else "; latest-summary.json untouched"))
 
 
 def cmd_reconcile(args) -> None:
@@ -519,7 +683,8 @@ def cmd_reconcile(args) -> None:
 
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
-    rows = reconcile.run(state_of(conn, index), index, PM_STATE)
+    summary = Path(args.summary) if args.summary else DEFAULT_SUMMARY
+    rows = reconcile.run(state_of(conn, index), index, PM_STATE, summary)
     bad = [r for r in rows if not r["match"]]
     for r in rows:
         print(f"{'ok ' if r['match'] else 'GAP'} {r['check']:58s} claimed {r['claimed']!s:>7s}  ledger {r['ledger']!s:>7s}  ({r['source']})")
@@ -531,6 +696,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", help="ledger directory (default ~/.local/state/pm/fn64-corpus-ledger, or FN64_LEDGER_DIR)")
     ap.add_argument("--index", default=os.environ.get("FN64_LEDGER_INDEX", str(DEFAULT_INDEX)), help="private ROM index JSON")
+    ap.add_argument("--summary", help="latest-summary.json whose headline fields the ledger owns "
+                                      "(default: the audit's, for the default ledger only)")
+    ap.add_argument("--no-summary", action="store_true", help="leave latest-summary.json alone")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("record", help="record one run (every lane calls this after a corpus run)")
@@ -544,6 +712,11 @@ def main(argv=None) -> int:
     p.add_argument("--host", help="host that ran the lane (default: this host)")
     p.add_argument("--started-at", help="ISO time the run started (default: source mtime)")
     p.add_argument("--no-html", action="store_true", help="skip regenerating ledger.html")
+    p.add_argument("--mode", choices=store.EXEC_MODES, help="how guest code ran: the dynamic runtime or an AOT binary")
+    p.add_argument("--binary", help="the executable that ran (path, hashed here, or its sha256)")
+    p.add_argument("--flags", help="its runtime flags, verbatim (\"\" = none); same string for the same flags")
+    p.add_argument("--policy", help="input policy id (taken from the source when it records one)")
+    p.add_argument("--seed", help="RNG seed, or \"none\" when the run has none")
     p.set_defaults(func=cmd_record)
 
     p = sub.add_parser("ingest-legacy", help="ingest the outputs listed in legacy-sources.json")
@@ -575,6 +748,17 @@ def main(argv=None) -> int:
         p.add_argument("signature")
         p.add_argument("value")
         p.set_defaults(func=cmd_annotate)
+
+    p = sub.add_parser("chain", help="same-build A -> image -> D counts at one fn64 commit")
+    p.add_argument("sha")
+    p.add_argument("--mode", choices=store.EXEC_MODES, help="only image and D runs recorded with this exec mode")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--list", action="store_true", help="with --json, include every ROM's chain")
+    p.set_defaults(func=cmd_chain)
+
+    p = sub.add_parser("scoreboard", help="regenerate scoreboard.json and latest-summary.json's ledger-owned fields")
+    p.add_argument("--allow-drop", action="store_true", help="write owned pass counts even where they fall below the file's")
+    p.set_defaults(func=cmd_scoreboard)
 
     p = sub.add_parser("alias", help="key ROMs by normalized-byte-order sha256 (collapses .z64/.n64/.v64 twins)")
     p.add_argument("map", nargs="?", help="JSON map of raw sha256 -> normalized sha256 to import and cross-check")

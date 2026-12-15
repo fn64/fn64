@@ -70,9 +70,10 @@ def at(obj, *path):
     return obj
 
 
-def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
+def run(keyed: views.State, index: list[dict], pm_state: Path, summary_path: Path | None = None) -> list[dict]:
     """Lanes counted index rows (350, byte-order twins twice), so the checks
     read the uncollapsed snapshot; the twin checks read the keyed one."""
+    summary_path = summary_path or pm_state / "fn64-corpus-audit/wave2/latest-summary.json"
     state = keyed.raw or keyed
     out: list[dict] = []
 
@@ -88,13 +89,17 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     check("byte-order twins agree within a run", 0, len(keyed.twin_disagreements), "rom_alias + results")
     check("results under a non-index key with a recorded index row", 0, len(keyed.unattributed), "results.index_row")
 
-    summary_path = pm_state / "fn64-corpus-audit/wave2/latest-summary.json"
-    check("latest-summary.json present", True, summary_path.is_file() or None, "fn64-corpus-audit/wave2/latest-summary.json")
+    label = str(summary_path.relative_to(pm_state)) if summary_path.is_relative_to(pm_state) else summary_path.name
+    check("latest-summary.json present", True, summary_path.is_file() or None, label)
     s = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
     matrix = views.latest_matrix(state, [])
     src = "latest-summary.json"
-    check("Stage A passed (latest main, cumulative)", at(s, "stage_a_passed"), _matrix_count(matrix, "A", True), src)
-    check("Stage B live VI (latest main)", at(s, "stage_b_live_vi"), _matrix_count(matrix, "B", True), src)
+    # Fields the ledger writes itself are not claims to check.
+    owned = set(at(s, "ledger", "owned_fields") or [])
+    if "stage_a_passed" not in owned:
+        check("Stage A passed (latest main, cumulative)", at(s, "stage_a_passed"), _matrix_count(matrix, "A", True), src)
+    if "stage_b_live_vi" not in owned:
+        check("Stage B live VI (latest main)", at(s, "stage_b_live_vi"), _matrix_count(matrix, "B", True), src)
 
     a1 = _run(state, "a1116f79", "sweep-60f")
     one = at(s, "single_commit_60f")
@@ -106,9 +111,10 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     union_runs = [_run(state, "cc5d3579", "sweep-60f"), _run(state, "e3c34760", "sweep-60f"), _run(state, "e768faed", "census-600f"),
                   _run(state, "89aee26c", "census-1800f", "341"), a1]
     union = {rom for r in union_runs if r for rom, row in state.results[r["run_id"]].items() if (row["gfx_tasks"] or 0) > 0}
-    check("Stage C union gfx_tasks>0 over the 5 named sweeps", at(s, "stage_c_rendered_gfx"),
-          len(union) if all(r is not None and _metric_count(state, r, "C") is not None for r in union_runs) else None,
-          src + " stage_c_definition")
+    if "stage_c_rendered_gfx" not in owned:
+        check("Stage C union gfx_tasks>0 over the 5 named sweeps", at(s, "stage_c_rendered_gfx"),
+              len(union) if all(r is not None and _metric_count(state, r, "C") is not None for r in union_runs) else None,
+              src + " stage_c_definition")
 
     lw = at(s, "long_window_1800f")
     c18 = _run(state, "89aee26c", "census-1800f", "341")
@@ -184,5 +190,6 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
         check("Stage D D0 (survived)", at(ss, "d0_survived"), _count(state, sd, lambda r: json.loads(r["raw"]).get("d0") is True, ("d_tier",)), dsrc)
         check("Stage D D1+ (input-responsive)", at(ss, "d1_input_responsive"), _count(state, sd, lambda r: r["d_tier"] in ("D1", "D2"), ("d_tier",)), dsrc)
         check("Stage D D2 (sustained play)", at(ss, "d2_sustained_play"), _count(state, sd, lambda r: r["d_tier"] == "D2", ("d_tier",)), dsrc)
-        check("Stage D playable (latest-summary)", at(s, "stage_d_playable"), _count(state, sd, lambda r: r["d_tier"] == "D2", ("d_tier",)), src)
+        if "stage_d_playable" not in owned:
+            check("Stage D playable (latest-summary)", at(s, "stage_d_playable"), _count(state, sd, lambda r: r["d_tier"] == "D2", ("d_tier",)), src)
     return out

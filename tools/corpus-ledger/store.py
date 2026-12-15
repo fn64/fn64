@@ -1,6 +1,7 @@
 """SQLite store for the corpus ledger. Runs and results are append-only."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,8 +29,15 @@ KINDS = (
     "diag",
 )
 SCOPES = ("main", "candidate")
+# How a run executed guest code: the dynamic runtime, or an AOT-recompiled binary.
+EXEC_MODES = ("dynamic", "aot")
+# Build identity, added after the first ingest: NULL means not recorded (unknown).
+BUILD_COLUMNS = {"exec_mode": "TEXT", "binary_sha256": "TEXT", "flags": "TEXT", "policy": "TEXT", "seed": "TEXT",
+                 "build_key": "TEXT", "run_key": "TEXT"}
 # How the fn64 sha of a run is known, strongest first.
 SHA_CONFIDENCE = ("recorded", "filename", "report", "landed-pr", "worktree-base", "mtime-main", "unknown")
+# The classes that name the measured tree itself; the rest are attributions.
+EXACT_SHA = ("recorded", "filename", "report")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -110,7 +118,7 @@ CREATE TRIGGER IF NOT EXISTS results_append_only_d BEFORE DELETE ON results
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # Guards whose definitions changed after databases existed: CREATE TRIGGER IF
 # NOT EXISTS keeps an old definition, so connect() replaces these by version.
 # INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
@@ -185,8 +193,24 @@ class Run:
     started_at: str | None = None
     owner_lane: str | None = None
     commit_time: int | None = None
+    exec_mode: str | None = None
+    binary_sha256: str | None = None
+    flags: str | None = None
+    policy: str | None = None
+    seed: str | None = None
+    build_key: str | None = None
+    run_key: str | None = None
 
     def __post_init__(self) -> None:
+        if self.exec_mode is not None and self.exec_mode not in EXEC_MODES:
+            raise ValueError(f"unknown exec mode {self.exec_mode!r}; expected one of {', '.join(EXEC_MODES)}")
+        if self.binary_sha256 is not None and not HEX64.fullmatch(self.binary_sha256):
+            raise ValueError("binary_sha256 must be a lowercase 64-hex sha256")
+        for name in ("policy", "seed"):
+            if getattr(self, name) is not None and not getattr(self, name).strip():
+                raise ValueError(f"{name} is blank; omit it when unknown (seed: \"none\" when the run has none)")
+        self.build_key = build_key(self.fn64_sha, self.exec_mode, self.binary_sha256, self.flags)
+        self.run_key = run_key(self.build_key, self.kind, self.policy, self.seed)
         if self.kind not in KINDS:
             raise ValueError(f"unknown run kind {self.kind!r}; expected one of {', '.join(KINDS)}")
         if self.scope not in SCOPES:
@@ -195,6 +219,26 @@ class Run:
             raise ValueError(f"unknown sha confidence {self.sha_confidence!r}")
         if (self.fn64_sha is None) != (self.sha_confidence == "unknown"):
             raise ValueError("fn64_sha is missing exactly when sha_confidence is 'unknown'")
+
+
+def _key(*parts: str) -> str:
+    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
+
+
+def build_key(fn64_sha: str | None, exec_mode: str | None, binary_sha256: str | None, flags: str | None) -> str | None:
+    """One build: the commit, how it ran, the exact binary and its flags. Unknown
+    (None) unless all four are recorded; an empty flags string is "no flags"."""
+    if None in (fn64_sha, exec_mode, binary_sha256, flags):
+        return None
+    return _key("build", fn64_sha, exec_mode, binary_sha256, flags)
+
+
+def run_key(build: str | None, kind: str, policy: str | None, seed: str | None) -> str | None:
+    """One logical run: a build, a run kind, an input policy and a seed. Results
+    recorded under one run key are segments of one resumable run."""
+    if None in (build, policy, seed):
+        return None
+    return _key("run", build, kind, policy, seed)
 
 
 class DuplicateRun(Exception):
@@ -257,6 +301,10 @@ def _upgrade(conn: sqlite3.Connection) -> None:
                              "inspect them by hand before this tool opens the database")
         if "index_row" not in {r[1] for r in conn.execute("PRAGMA table_info(results)")}:
             conn.execute("ALTER TABLE results ADD COLUMN index_row TEXT")
+        have = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+        for col, decl in BUILD_COLUMNS.items():
+            if col not in have:
+                conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {decl}")
         for name, sql in GUARDS.items():
             conn.execute(f"DROP TRIGGER IF EXISTS {name}")
             conn.execute(sql)

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from normalize import RUNTIME_KINDS
-from store import write_private
+from store import EXACT_SHA, write_private
 
 D_RANK = {"none": 0, "D0": 1, "D1": 2, "D2": 3}
 # Metrics a diff and the regression alert compare. Each maps a result row to True/False/None (not measured).
@@ -207,7 +207,7 @@ def latest_matrix(state: State, roms: list[str]) -> dict[str, dict]:
                 if STAGE_KINDS[stage] != kind:
                     continue
                 if stage == "D":
-                    if row["d_tier"] is not None:
+                    if measured_tier(row) is not None:
                         cell["stages"]["D"] = (row["d_tier"], run["run_id"])
                     continue
                 value = metric(row, stage, kind)
@@ -217,7 +217,7 @@ def latest_matrix(state: State, roms: list[str]) -> dict[str, dict]:
                 cell["signature"], cell["sig_run"] = row["signature"], run["run_id"]
             elif kind == "aot-gate" and row["stage_a"] is not None:
                 cell["refusal"], cell["refusal_run"] = (row["signature"] if row["stage_a"] == "refuse" else None), run["run_id"]
-            elif kind == "stage-d":
+            elif kind == "stage-d" and measured_tier(row) is not None:
                 cell["d_sig"], cell["d_run"] = row["signature"], run["run_id"]
     for cell in out.values():
         if cell["signature"] is None and cell["d_sig"]:
@@ -258,6 +258,12 @@ def diff_runs(state: State, a: int, b: int) -> dict[str, dict[str, list[str]]]:
 RUNTIME_LADDER = ("B", "C", "NU")
 
 
+def measured_tier(row) -> str | None:
+    """The Stage D tier, or None when Stage D judged nothing: a no_record
+    verdict is unmeasured, not tier none."""
+    return None if row["d_tier"] is None or row["d_blocker"] == "no_record" else row["d_tier"]
+
+
 def stage_reached(row, kind: str) -> tuple[str, int, int | None] | None:
     """The highest stage a ROM reached in one run, its rank, and how far it got
     (VI fields reached; runtime kinds only). None when the run kind has no
@@ -272,10 +278,8 @@ def stage_reached(row, kind: str) -> tuple[str, int, int | None] | None:
         rank = max((i + 1 for i, v in enumerate(shown) if v), default=0)
         return (RUNTIME_LADDER[rank - 1] if rank else "none", rank, row["vi_fields"])
     if kind == "stage-d":
-        # A no_record verdict means Stage D found nothing to judge: unmeasured, not tier none.
-        if row["d_tier"] is None or row["d_blocker"] == "no_record":
-            return None
-        return (row["d_tier"], D_RANK[row["d_tier"]], row["vi_fields"])
+        tier = measured_tier(row)
+        return None if tier is None else (tier, D_RANK[tier], row["vi_fields"])
     value = metric(row, "A" if kind == "aot-gate" else "rc0", kind)
     if value is None:
         return None
@@ -378,6 +382,137 @@ def funnel(state: State, total: int) -> list[dict]:
             rows.append(entry)
             seen.append(key)
     return rows
+
+
+# --- same-build A->D chain -----------------------------------------------------------
+
+IMAGE_KINDS = ("sweep-60f", "sweep-180f", "census-600f", "census-1800f", "reel")
+CHAIN_STEPS = ("A", "image", "D0", "D1", "D2")
+
+
+def chain(state: State, sha: str, roms: list[str], mode: str | None = None) -> dict:
+    """Per ROM at one fn64 commit: the Stage A gate result, the image run
+    (B, C and NU all true), and the Stage D tier, each from runs that measured
+    exactly that commit. `mode` keeps image and D runs that recorded that exec
+    mode (the gate is the AOT compile itself). Each link names its run and run
+    key; a chain reaching D says whether image and D ran on one recorded build
+    (True), on two (False), or that a build is not recorded (None).
+    `standalone` counts each link alone at this commit. `earlier_a` takes A
+    from the latest main-scope gate at an earlier commit, for commits the gate
+    never ran on: a different build, so never part of the same-build chain."""
+    # Attributed shas (landed-pr, worktree-base, mtime-main) did not measure this tree.
+    at = [r for r in state.runs if r["fn64_sha"] == sha and r["sha_confidence"] in EXACT_SHA]
+    ordered = sorted(at, key=lambda r: state.order[r["run_id"]])
+    when = min((r["commit_time"] for r in at if r["commit_time"]), default=None)
+    gates_before = sorted((r for r in state.runs if r["kind"] == "aot-gate" and r["scope"] == "main" and r["fn64_sha"] != sha
+                           and when is not None and r["commit_time"] and r["commit_time"] <= when),
+                          key=lambda r: state.order[r["run_id"]])
+
+    def walk(reached, counts, unmeasured):
+        for step in CHAIN_STEPS:
+            if reached[step] is None:
+                unmeasured[step] += 1
+                return
+            if not reached[step]:
+                return
+            counts[step] += 1
+
+    def latest(rom, kinds, want_mode):
+        hit = None
+        for run in ordered:
+            if run["kind"] in kinds and (want_mode is None or run["exec_mode"] == want_mode):
+                row = state.results[run["run_id"]].get(rom)
+                if row is not None and (run["kind"] != "stage-d" or measured_tier(row) is not None):
+                    hit = (run, row)
+        return hit
+
+    zero = lambda: {step: 0 for step in CHAIN_STEPS}
+    per_rom, counts, unmeasured = {}, zero(), zero()
+    standalone, standalone_measured = zero(), zero()
+    early = {"reached": zero(), "unmeasured": zero(), "gate_runs": set()}
+    builds = {"same": 0, "different": 0, "unknown": 0}
+    for rom in roms:
+        a, img, d = latest(rom, ("aot-gate",), None), latest(rom, IMAGE_KINDS, mode), latest(rom, ("stage-d",), mode)
+        a_pass = None if a is None else metric(a[1], "A", "aot-gate")
+        image = None
+        if img is not None:
+            vals = [metric(img[1], m, img[0]["kind"]) for m in ("B", "C", "NU")]
+            image = None if None in vals else all(vals)
+        tier = measured_tier(d[1]) if d is not None else None
+        reached = {"A": a_pass, "image": image,
+                   "D0": None if tier is None else D_RANK[tier] >= 1,
+                   "D1": None if tier is None else D_RANK[tier] >= 2,
+                   "D2": None if tier is None else D_RANK[tier] >= 3}
+        walk(reached, counts, unmeasured)
+        for step in CHAIN_STEPS:
+            if reached[step] is not None:
+                standalone_measured[step] += 1
+                standalone[step] += bool(reached[step])
+        prior = None
+        for run in gates_before:
+            row = state.results[run["run_id"]].get(rom)
+            if row is not None:
+                prior = (run, row)
+        if prior is not None:
+            early["gate_runs"].add(prior[0]["run_id"])
+        walk({**reached, "A": a_pass if a is not None else (None if prior is None else metric(prior[1], "A", "aot-gate"))},
+             early["reached"], early["unmeasured"])
+        same = None
+        if img is not None and d is not None and img[0]["build_key"] and d[0]["build_key"]:
+            same = img[0]["build_key"] == d[0]["build_key"]
+        if reached["A"] and reached["image"] and reached["D0"]:
+            builds["same" if same else "unknown" if same is None else "different"] += 1
+        per_rom[rom] = {
+            "A": a_pass, "image": image, "tier": tier, "same_build": same,
+            "runs": {k: (v[0]["run_id"] if v else None) for k, v in (("A", a), ("image", img), ("D", d))},
+        }
+    used = sorted({rid for c in per_rom.values() for rid in c["runs"].values() if rid is not None})
+    return {
+        "sha": sha, "mode": mode, "roms": len(roms), "reached": counts, "unmeasured": unmeasured, "d_builds": builds,
+        "standalone": standalone, "standalone_measured": standalone_measured,
+        "earlier_a": {"reached": early["reached"], "unmeasured": early["unmeasured"],
+                      "gate_runs": [{"run_id": rid, "fn64_sha": state.run(rid)["fn64_sha"]} for rid in sorted(early["gate_runs"])]},
+        "runs": [{"run_id": rid, "kind": state.run(rid)["kind"],
+                  "exec_mode": state.run(rid)["exec_mode"], "build_key": state.run(rid)["build_key"],
+                  "run_key": state.run(rid)["run_key"]} for rid in used],
+        "per_rom": per_rom,
+    }
+
+
+# --- scoreboard ----------------------------------------------------------------------
+
+SCOREBOARD_DEFINITIONS = {
+    "stage_a_passed": "ROMs whose latest main-scope aot-gate result passed (rc == 0, no unsupported destinations)",
+    "stage_b_live_vi": "ROMs whose latest main-scope sweep-60f result has vi_irqs > 0",
+    "stage_c_rendered_gfx": "ROMs whose latest main-scope sweep-60f result has gfx_tasks > 0",
+    "stage_c_nonuniform": "ROMs whose latest main-scope sweep-60f image is not uniform",
+    "stage_d_measured": "ROMs with a Stage D verdict in a main-scope stage-d run",
+    "stage_d1_input_responsive": "ROMs whose latest Stage D tier is D1 or D2",
+    "stage_d_playable": "ROMs whose latest Stage D tier is D2",
+}
+
+
+def scoreboard(state: State, index: list[dict]) -> dict:
+    """Headline numbers over distinct ROMs (normalized sha256), with the same
+    counts over index rows beside them, each naming the runs it reads."""
+    keys = index_keys(state, index)
+    rows = [e["sha256"] for e in index]
+
+    def tally(st: State, roms: list[str]) -> dict:
+        m = latest_matrix(st, roms)
+        cells = [m[r] for r in roms]
+        stage = lambda name: sum(1 for c in cells if name in c["stages"] and c["stages"][name][0] is True)
+        tiers = [c["stages"]["D"][0] for c in cells if "D" in c["stages"]]
+        return {"total": len(roms), "stage_a_passed": stage("A"), "stage_b_live_vi": stage("B"),
+                "stage_c_rendered_gfx": stage("C"), "stage_c_nonuniform": stage("NU"),
+                "stage_d_measured": len(tiers), "stage_d1_input_responsive": sum(D_RANK[t] >= 2 for t in tiers),
+                "stage_d_playable": sum(t == "D2" for t in tiers),
+                "runs": sorted({v[1] for c in cells for v in c["stages"].values()})}
+
+    distinct, by_rows = tally(state, keys), tally(state.raw or state, rows)
+    return {"distinct": distinct, "rows": by_rows, "definitions": SCOREBOARD_DEFINITIONS,
+            "runs": [{"run_id": rid, "kind": state.run(rid)["kind"], "fn64_sha": state.run(rid)["fn64_sha"],
+                      "sha_confidence": state.run(rid)["sha_confidence"]} for rid in distinct["runs"]]}
 
 
 # --- signatures ------------------------------------------------------------------

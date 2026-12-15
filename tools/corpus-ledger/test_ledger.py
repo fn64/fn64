@@ -11,6 +11,7 @@ import hashlib
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from unittest import mock
 from pathlib import Path
 
@@ -1122,11 +1123,11 @@ class RecordTests(unittest.TestCase):
         (pm / "fn64-corpus-audit/wave2").mkdir(parents=True)
         (pm / "fn64-corpus-audit/wave2/latest-summary.json").write_text(json.dumps({"history": [{"label": "#721d"}]}))
         index = json.loads(self.index.read_text())["entries"]
-        rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm)
+        rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm, pm / "fn64-corpus-audit/wave2/latest-summary.json")
         stage_a = next(r for r in rows if r["check"].startswith("Stage A passed"))
         self.assertEqual((stage_a["claimed"], stage_a["match"]), (None, False))
         (pm / "fn64-corpus-audit/wave2/latest-summary.json").unlink()
-        rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm)
+        rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm, pm / "fn64-corpus-audit/wave2/latest-summary.json")
         present = next(r for r in rows if r["check"] == "latest-summary.json present")
         self.assertEqual((present["ledger"], present["match"]), (None, False))
 
@@ -1202,8 +1203,218 @@ class RecordTests(unittest.TestCase):
         self.assertIn("3 index rows, 2 distinct ROMs", out)
         html = (self.ldir / "ledger.html").read_text()
         self.assertIn('"alt":["Twin A alt"]', html)
+    # --- same-build chain and scoreboard ----------------------------------------------------
 
-class ManifestAndPrivacyTests(unittest.TestCase):
+    def binary(self, name, data=b"fn64 build"):
+        b = self.root / name
+        b.write_bytes(data)
+        return b
+
+    def test_build_and_run_keys_need_every_part(self):
+        exe = self.binary("fn64-aot")
+        rows = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 5}]
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--mode", "aot", "--binary", str(exe),
+                           "--flags", "", "--policy", "idle", "--seed", "none", str(self.sweep("k1.jsonl", rows)))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("build unknown", out)
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--mode", "aot",
+                           "--binary", hashlib.sha256(b"fn64 build").hexdigest(), "--flags", "", "--policy", "mash",
+                           str(self.sweep("k2.jsonl", rows + [{"sha256": ROMS[1], "rc": 0}])))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("run key unknown (not recorded: seed)", out)
+        runs = store.runs(store.connect(self.ldir))
+        self.assertEqual(runs[0]["build_key"], runs[1]["build_key"])
+        self.assertIsNotNone(runs[0]["run_key"])
+        self.assertIsNone(runs[1]["run_key"])
+        self.assertEqual(runs[0]["binary_sha256"], hashlib.sha256(b"fn64 build").hexdigest())
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--binary", hashlib.sha256(b"x").hexdigest() + "\n",
+                           str(self.sweep("k3.jsonl", [{"sha256": ROMS[2], "rc": 0}])))
+        self.assertEqual(rc, 2, out)
+        with self.assertRaises(ValueError):
+            store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main", label="x",
+                      started_at="t", recorded_at="t", source_file="f", source_digest="d", exec_mode="jit")
+
+    def test_a_ledger_from_before_build_columns_migrates_in_place(self):
+        old = self.old_store("afbf43c4").connect(self.ldir)
+        old.close()
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a,
+                                  str(self.sweep("m.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
+        conn = store.connect(self.ldir)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+        self.assertTrue(set(store.BUILD_COLUMNS) <= cols)
+        self.assertIsNone(store.runs(conn)[0]["build_key"])
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("UPDATE runs SET build_key='x'")
+
+    def test_chain_binds_a_image_and_d_at_one_commit_and_labels_earlier_gates(self):
+        exe = self.binary("aot")
+        build = ["--mode", "aot", "--binary", str(exe), "--flags", ""]
+        gate = [{"sha256": r, "rc": 0} for r in ROMS[:3]]
+        self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, str(self.sweep("g.jsonl", gate)))[0], 0)
+        img = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 5, "gfx_tasks": 2, "blank": False},
+               {"sha256": ROMS[1], "rc": 0, "vi_irqs": 5, "gfx_tasks": 0, "blank": True},
+               {"sha256": ROMS[3], "rc": 0, "vi_irqs": 5, "gfx_tasks": 2, "blank": False}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, *build, str(self.sweep("i.jsonl", img)))[0], 0)
+        d = self.root / "sd"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({ROMS[0]: {"d0": True, "d1": True, "d2": False}, ROMS[3]: {"d0": True}}))
+        self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, *build, str(d))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        c = views.chain(state, self.sha_a, views.index_keys(state, json.loads(self.index.read_text())["entries"]))
+        self.assertEqual(c["reached"], {"A": 3, "image": 1, "D0": 1, "D1": 1, "D2": 0})
+        self.assertEqual(c["unmeasured"]["A"], 2)
+        self.assertEqual(c["standalone"]["image"], 2)
+        self.assertEqual(c["standalone_measured"]["D0"], 2)
+        self.assertEqual(c["d_builds"], {"same": 1, "different": 0, "unknown": 0})
+        self.assertIs(c["per_rom"][ROMS[0]]["same_build"], True)
+        self.assertEqual(views.chain(state, self.sha_a, list(ROMS), "dynamic")["standalone_measured"]["image"], 0)
+
+        later = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 5, "gfx_tasks": 2, "blank": False}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("l.jsonl", later)))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        c = views.chain(state, self.sha_b, list(ROMS))
+        self.assertEqual(c["reached"]["A"], 0)
+        self.assertEqual(c["earlier_a"]["reached"]["image"], 1)
+        self.assertEqual([g["fn64_sha"] for g in c["earlier_a"]["gate_runs"]], [self.sha_a])
+        rc, out = self.cli("chain", self.sha_b[:8])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("NOT the same build", out)
+
+    def test_a_no_record_stage_d_verdict_is_unmeasured_in_chain_matrix_and_scoreboard(self):
+        for i, verdict in enumerate(({"d0": True, "d1": True}, {"blocker": "no_record"})):
+            d = self.root / f"nr{i}"
+            d.mkdir()
+            (d / "verdicts.json").write_text(json.dumps({ROMS[0]: verdict, ROMS[1]: {"blocker": "no_record"}}))
+            self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, "--no-html", str(d))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertEqual(views.latest_matrix(state, list(ROMS))[ROMS[0]]["stages"]["D"][0], "D1")
+        self.assertNotIn("no_record", views.latest_matrix(state, list(ROMS))[ROMS[0]]["signature"] or "")
+        self.assertNotIn("D", views.latest_matrix(state, list(ROMS))[ROMS[1]]["stages"])
+        c = views.chain(state, self.sha_a, list(ROMS))
+        self.assertEqual((c["per_rom"][ROMS[0]]["tier"], c["per_rom"][ROMS[1]]["tier"]), ("D1", None))
+        self.assertEqual(c["standalone_measured"]["D0"], 1)
+        board = views.scoreboard(state, json.loads(self.index.read_text())["entries"])
+        self.assertEqual((board["distinct"]["stage_d_measured"], board["distinct"]["stage_d1_input_responsive"]), (1, 1))
+
+    def test_scoreboard_owns_only_its_fields_and_never_lowers_a_pass_count(self):
+        gate = [{"sha256": r, "rc": 0} for r in ROMS[:2]]
+        sweep = [{"sha256": r, "rc": 0, "vi_irqs": 5, "gfx_tasks": 1, "blank": False} for r in ROMS[:4]]
+        summary = self.root / "latest-summary.json"
+        hand = {"stage_a_passed": 999, "stage_a_distinct": {"passed": 1, "total": 9, "note": "lane note"},
+                "stage_a_provenance": {"cold": 1}, "stage_c_rendered_gfx": 170, "stage_d_playable": 7,
+                "status_summary": {"headline": "hand", "other": 1}, "ledger": {"other": "keep"}}
+        summary.write_text(json.dumps(hand))
+        self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html", str(self.sweep("g.jsonl", gate)))[0], 0)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--no-html", str(self.sweep("s.jsonl", sweep)))[0], 0)
+        rc, out = self.cli("--summary", str(summary), "scoreboard")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("stage_a_passed 999 -> 2", out)
+        self.assertEqual(json.loads(summary.read_text()), hand)
+        rc, out = self.cli("--summary", str(summary), "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("d.jsonl", [{"sha256": ROMS[0], "rc": 0}])))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARNING: latest-summary.json not updated", out)
+        self.assertEqual(json.loads(summary.read_text()), hand)
+
+        rc, out = self.cli("--summary", str(summary), "scoreboard", "--allow-drop")
+        self.assertEqual(rc, 0, out)
+        data = json.loads(summary.read_text())
+        self.assertEqual((data["stage_a_passed"], data["stage_a_total"], data["stage_b_live_vi"]), (2, 5, 4))
+        self.assertEqual(data["stage_a_distinct"], {"passed": 2, "total": 5, "note": "lane note"})
+        for k in ("stage_a_provenance", "stage_c_rendered_gfx", "stage_d_playable", "status_summary"):
+            self.assertEqual(data[k], hand[k], k)
+        self.assertEqual(data["ledger"]["other"], "keep")
+        self.assertEqual(set(data["ledger"]["owned_fields"]), set(ledger.SUMMARY_OWNED))
+        self.assertEqual(json.loads((self.ldir / "latest-summary.before-ledger.json").read_text()), hand)
+        self.assertEqual(stat.S_IMODE(summary.stat().st_mode), 0o600)
+        board = json.loads((self.ldir / "scoreboard.json").read_text())
+        self.assertEqual(board["distinct"]["total"], 5)
+        rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), json.loads(self.index.read_text())["entries"],
+                             self.root, summary)
+        self.assertFalse([r for r in rows if r["check"].startswith(("Stage A passed", "Stage B live"))])
+
+    def test_the_scoreboard_refuses_a_summary_edited_while_it_ran(self):
+        self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html",
+                                  str(self.sweep("g.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
+        summary = self.root / "latest-summary.json"
+        summary.write_text(json.dumps({"stage_a_passed": 0, "other": 1}))
+        real = Path.read_text
+        calls = []
+
+        def read_text(path, *a, **k):
+            text = real(path, *a, **k)
+            if path == summary:
+                calls.append(1)
+                if len(calls) == 2:
+                    summary.write_text(json.dumps({"stage_a_passed": 0, "other": 2}))
+                    return real(path, *a, **k)
+            return text
+
+        with unittest.mock.patch.object(Path, "read_text", read_text):
+            rc, out = self.cli("--summary", str(summary), "scoreboard")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("changed while the scoreboard was computed", out)
+        self.assertEqual(json.loads(summary.read_text())["other"], 2)
+
+    def test_chain_counts_only_runs_that_measured_the_exact_tree(self):
+        good = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 5, "gfx_tasks": 2, "blank": False}]
+        with store.write_txn(conn := store.connect(self.ldir)):
+            for kind, conf, rows in (("aot-gate", "landed-pr", [{"sha256": ROMS[0], "rc": 0}]), ("sweep-60f", "mtime-main", good)):
+                results = normalize.from_rows(rows, kind, normalize.make_resolver(set(ROMS)))
+                store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence=conf, kind=kind, scope="main", label=kind,
+                                                 started_at="2026-01-01T00:00:00+00:00", recorded_at="t", source_file=kind,
+                                                 source_digest=kind * 3), results)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        c = views.chain(state, self.sha_a, list(ROMS))
+        self.assertEqual((c["reached"]["A"], c["standalone_measured"]["image"]), (0, 0))
+        self.assertEqual(c["runs"], [])
+
+    def test_a_reel_whose_records_only_partly_name_a_commit_is_refused(self):
+        for rom, commit in (("aa", self.sha_a), ("bb", None)):
+            d = self.root / f"full-p/roms/{rom}/play"
+            d.mkdir(parents=True)
+            rec = {"rom_sha256": ROMS[0] if rom == "aa" else ROMS[1], "capture": {"vi_fields": 1}}
+            if commit:
+                rec["fn64_commit"] = commit
+            (d / "record.json").write_text(json.dumps(rec))
+        rc, out = self.cli("record", "--kind", "reel", str(self.root / "full-p"))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("some records name no fn64 commit", out)
+
+    def test_a_policy_is_known_only_when_every_measured_rom_records_it(self):
+        def stage_d(name, verdicts, sidecars):
+            d = self.root / name
+            d.mkdir()
+            (d / "verdicts.json").write_text(json.dumps(verdicts))
+            for rom, policy in sidecars.items():
+                (d / f"runs/{rom[:12]}/driven").mkdir(parents=True)
+                (d / f"runs/{rom[:12]}/driven/run.json").write_text(json.dumps({"policy_sha256": policy}))
+            return d
+        build = ["--mode", "aot", "--binary", hashlib.sha256(b"b").hexdigest(), "--flags", "", "--seed", "none"]
+        cases = (("p1", {ROMS[0]: {"d0": True}}, {ROMS[1]: "pol"}),
+                 ("p2", {ROMS[0]: {"d0": True}, ROMS[1]: {"d0": True}}, {ROMS[0]: "pol"}),
+                 ("p3", {ROMS[0]: {"d0": True, "d1": True}, ROMS[1]: {"d0": True}}, {ROMS[0]: "pol", ROMS[1]: "pol"}))
+        for name, verdicts, sidecars in cases:
+            rc, out = self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, "--no-html", *build, str(stage_d(name, verdicts, sidecars)))
+            self.assertEqual(rc, 0, out)
+        runs = store.runs(store.connect(self.ldir))
+        self.assertEqual([r["policy"] for r in runs], [None, None, "pol"])
+        self.assertEqual([r["run_key"] is None for r in runs], [True, True, False])
+        with self.assertRaises(ValueError):
+            store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main", label="x",
+                      started_at="t", recorded_at="t", source_file="f", source_digest="d", policy=" ", seed="none")
+
+    def test_aggregate_exports_carry_no_run_labels(self):
+        label = "/Users/someone/roms/Some Title (U).z64"
+        self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--label", label,
+                                  str(self.sweep("g.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
+        summary = self.root / "latest-summary.json"
+        summary.write_text("{}")
+        self.assertEqual(self.cli("--summary", str(summary), "scoreboard")[0], 0)
+        rc, out = self.cli("chain", self.sha_a[:8], "--json")
+        for text in ((self.ldir / "scoreboard.json").read_text(), summary.read_text(), out):
+            self.assertNotIn("Some Title", text)
+            self.assertNotIn("/Users/", text)
+
     def test_legacy_manifest_is_well_formed(self):
         data = json.loads((TOOL / "legacy-sources.json").read_text())
         paths = [s["path"] for s in data["sources"]] + [s["path"] for s in data["skipped"]]

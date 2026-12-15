@@ -386,8 +386,9 @@ def parse_jsonl(name: str, text: str) -> list[dict]:
     return rows
 
 
-def reel_results(snap: Snapshot) -> tuple[list[Result], set[str]]:
-    """Play-variant records of a corpus-reel full run; returns results and the fn64 commits they name."""
+def reel_results(snap: Snapshot) -> tuple[list[Result], set[str | None]]:
+    """Play-variant records of a corpus-reel full run; returns results and the
+    fn64 commits they name, None standing for a record that names none."""
     out, commits = [], set()
     for name in snap.glob("roms/*/play/record.json"):
         rec = snap.json(name)
@@ -414,7 +415,7 @@ def reel_results(snap: Snapshot) -> tuple[list[Result], set[str]]:
         out.append(res)
     if not out:
         raise SourceError(f"{snap.root}: no roms/*/play/record.json")
-    return out, commits - {None}
+    return out, commits
 
 
 def stage_d_results(snap: Snapshot) -> list[Result]:
@@ -441,6 +442,28 @@ def stage_d_results(snap: Snapshot) -> list[Result]:
         res.raw = json.dumps({k: val for k, val in v.items() if k not in ("snaps",)}, sort_keys=True)
         out.append(res)
     return out
+
+
+def source_policies(snap: Snapshot, kind: str) -> dict[str, str | None] | None:
+    """The input policy each measured ROM's own record names (None where it
+    names none): Stage D's runs/<rom[:12]>/driven/run.json policy_sha256 for
+    each verdict, a reel record's capture.input.sha256. Sidecars of ROMs the
+    source did not measure are ignored. None for kinds that record no policy."""
+    if kind == "stage-d":
+        out = {}
+        for rom in snap.json("verdicts.json"):
+            name = f"runs/{rom[:12]}/driven/run.json"
+            policy = snap.json(name).get("policy_sha256") if snap.has(name) else None
+            out[rom] = str(policy) if policy else None
+        return out
+    if kind == "reel":
+        out = {}
+        for name in snap.glob("roms/*/play/record.json"):
+            rec = snap.json(name)
+            policy = ((rec.get("capture") or {}).get("input") or {}).get("sha256")
+            out[rec.get("rom_sha256") or name] = str(policy) if policy else None
+        return out
+    return None
 
 
 def load_source(snap: Snapshot, kind: str, resolve: RomResolver) -> tuple[list[Result], set[str]]:

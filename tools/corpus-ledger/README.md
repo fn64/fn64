@@ -14,7 +14,8 @@ the store, `ledger.html` and `regressions.jsonl` live under
 `~/.local/state/pm/fn64-corpus-ledger/`.
 
 - `ledger.py`: the CLI (`record`, `ingest-legacy`, `render`, `diff`, `sig`,
-  `rom`, `funnel`, `issue`, `owner`, `alias`, `reconcile`)
+  `rom`, `funnel`, `issue`, `owner`, `alias`, `reconcile`, `chain`,
+  `scoreboard`)
 - `signature.py`: the failure-signature normalizer, shared with
   `tools/corpus-reel`
 - `normalize.py`: lane outputs to ledger rows
