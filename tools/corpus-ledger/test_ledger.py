@@ -1280,6 +1280,10 @@ class RecordTests(unittest.TestCase):
         self.old_store("8623266e1").connect(self.ldir).close()
         self.assert_migrates_to_current()
 
+    def test_a_version_7_ledger_gains_gate_input(self):
+        self.old_store("34aaa4e2d").connect(self.ldir).close()
+        self.assert_migrates_to_current()
+
     def test_a_version_6_ledger_gains_the_rekind_guard(self):
         self.old_store("d731b19a0").connect(self.ldir).close()
         self.assert_migrates_to_current()
@@ -1581,6 +1585,51 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(json.loads(summary.read_text())["stage_b_live_vi"], 3)
         rc, out = self.cli("--summary", str(summary), "render")
         self.assertNotIn("is stale", out)
+
+    def test_gate_input_is_recorded_attributed_and_owns_the_provenance_split_only_when_complete(self):
+        bad = [{"sha256": ROMS[0], "rc": 0, "gate_input": "warm"}]
+        rc, out = self.cli("--no-summary", "record", "--kind", "aot-gate", "--sha", self.sha_a, str(self.sweep("bad.jsonl", bad)))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("gate_input 'warm' is not one of cold, capture", out)
+        old = [{"sha256": r, "rc": 0} for r in ROMS[:3]]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "aot-gate", "--sha", self.sha_a, str(self.sweep("old.jsonl", old)))[0], 0)
+        new = [{"sha256": ROMS[3], "rc": 0, "gate_input": "capture"}]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "aot-gate", "--sha", self.sha_b, str(self.sweep("new.jsonl", new)))[0], 0)
+        conn = store.connect(self.ldir)
+        self.assertEqual(conn.execute("SELECT gate_input FROM results WHERE run_id=2").fetchone()[0], "capture")
+
+        summary = self.root / "latest-summary.json"
+        summary.write_text(json.dumps({"stage_a_provenance": {"cold": 9, "boot_captured": 9, "source": "lane"}}))
+        rc, out = self.cli("--summary", str(summary), "scoreboard")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("= cold 0 [0] + capture 1 [1] + gate input unknown 3 [3]", out)
+        self.assertEqual(json.loads(summary.read_text())["stage_a_provenance"], {"cold": 9, "boot_captured": 9, "source": "lane"})
+
+        attrs = self.root / "attr.txt"
+        for text, err in ((f"2 * cold\n", "recorded gate_input capture, not cold"),
+                          (f"1 {ROMS[0][:8]} cold\n", "12+ hex characters"),
+                          (f"1 {'f' * 12} cold\n", "names 0 ROMs of run #1"),
+                          ("1 * hot\n", "'hot' is not one of cold, capture"),
+                          ("9 * cold\n", "no run #9")):
+            attrs.write_text(text)
+            rc, out = self.cli("--no-summary", "gate-input", str(attrs))
+            self.assertEqual(rc, 2, (text, out))
+            self.assertIn(err, out)
+        self.assertEqual(conn.execute("SELECT count(*) FROM gate_input_attr").fetchone()[0], 0)
+
+        attrs.write_text(f"# run 1 gated cold except one replayed receipt\n1 * cold\n1 {ROMS[1][:12]} capture\n")
+        rc, out = self.cli("--no-summary", "gate-input", str(attrs))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 attributions added (0 already held); latest-main Stage A passes: cold 2 + capture 2 + unknown 0 rows", out)
+        self.assertIn("0 attributions added (2 already held)", self.cli("--no-summary", "gate-input", str(attrs))[1])
+        rc, out = self.cli("--summary", str(summary), "scoreboard")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("= cold 2 [2] + capture 2 [2]\n", out)
+        data = json.loads(summary.read_text())
+        self.assertEqual(data["stage_a_provenance"], {"cold": 2, "boot_captured": 2, "source": "lane"})
+        self.assertIn("stage_a_provenance.cold", data["ledger"]["owned_fields"])
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("UPDATE gate_input_attr SET gate_input='capture'")
 
     def test_the_scoreboard_refuses_a_summary_edited_while_it_ran(self):
         self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html",

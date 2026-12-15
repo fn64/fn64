@@ -287,6 +287,10 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool) -> list
 # lane's). Stage C (a union over named sweeps), stage_d_* (Lead 2C), the
 # headline and every other field stay with the lanes that write them.
 SUMMARY_OWNED = ("stage_a_passed", "stage_a_total", "stage_a_distinct.passed", "stage_a_distinct.total", "stage_b_live_vi")
+# Owned only while every latest-main Stage A pass records its gate_input; the
+# lane's hand-kept split stands until then. Counts are over index rows, the
+# basis the lane's stage_a_provenance used.
+SUMMARY_OWNED_WHEN_KNOWN = ("stage_a_provenance.cold", "stage_a_provenance.boot_captured")
 # Pass counts the ledger never lowers on its own: a drop means a lane's
 # evidence is not recorded yet (record it first) or a real regression
 # (pass --allow-drop once it is understood).
@@ -318,7 +322,9 @@ def owned_values(board: dict) -> dict:
     d, r = board["distinct"], board["rows"]
     return {"stage_a_passed": r["stage_a_passed"], "stage_a_total": r["total"],
             "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
-            "stage_b_live_vi": r["stage_b_live_vi"]}
+            "stage_b_live_vi": r["stage_b_live_vi"],
+            **({"stage_a_provenance.cold": r["stage_a_cold"], "stage_a_provenance.boot_captured": r["stage_a_captured"]}
+               if r["stage_a_input_unknown"] == 0 else {})}
 
 
 def warn_if_stale(path: Path, board: dict) -> None:
@@ -375,7 +381,7 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
             "note": "B now counts ROMs that boot and later crash (measurement fix, not runtime progress)",
             "delta": f"+{r['stage_b_crashed_after_boot']} rows (+{d['stage_b_crashed_after_boot']} distinct) in stage_b_live_vi",
             "first_counted": generated_at}}
-    data["ledger"] = {**ledger_block, "generated_at": generated_at, "owned_fields": list(SUMMARY_OWNED), "headline": headline,
+    data["ledger"] = {**ledger_block, "generated_at": generated_at, "owned_fields": list(new), "headline": headline,
                       "basis": "rows = index rows; distinct = normalized-byte-order sha256",
                       "distinct": {k: v for k, v in d.items() if k != "runs"}, "rows": {k: v for k, v in r.items() if k != "runs"},
                       "definitions": board["definitions"], "runs": board["runs"], "doc": "docs/CORPUS-LEDGER.md#scoreboard"}
@@ -711,6 +717,59 @@ def cmd_rekind(args) -> None:
     print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
 
 
+def gate_inputs_from_file(conn, state, path: Path) -> list[tuple[int, str | None, str]]:
+    """Lines of `<run_id> <ROM sha256 prefix, 12+ characters | *> <cold|capture>`."""
+    out = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 3 or not parts[0].isdigit():
+            raise LedgerError(f"{path.name}:{n}: expected `<run_id> <ROM prefix | *> <cold|capture>`")
+        run_id, target, value = int(parts[0]), parts[1].lower(), parts[2]
+        if value not in store.GATE_INPUTS:
+            raise LedgerError(f"{path.name}:{n}: {value!r} is not one of {', '.join(store.GATE_INPUTS)}")
+        try:
+            kind = state.run(run_id)["kind"]
+        except StopIteration:
+            raise LedgerError(f"{path.name}:{n}: no run #{run_id}") from None
+        if kind != "aot-gate":
+            raise LedgerError(f"{path.name}:{n}: run #{run_id} is {kind}, not aot-gate")
+        stored = {r["rom_sha256"]: r["gate_input"] for r in conn.execute("SELECT rom_sha256, gate_input FROM results WHERE run_id=?", (run_id,))}
+        if target == "*":
+            roms = list(stored)
+        else:
+            if len(target) < 12 or not all(c in "0123456789abcdef" for c in target):
+                raise LedgerError(f"{path.name}:{n}: ROM prefix must be 12+ hex characters or *")
+            roms = [rom for rom in stored if rom.startswith(target)]
+            if len(roms) != 1:
+                raise LedgerError(f"{path.name}:{n}: {target} names {len(roms)} ROMs of run #{run_id}, not one")
+        clash = [rom for rom in roms if stored[rom] not in (None, value)]
+        if clash:
+            raise LedgerError(f"{path.name}:{n}: run #{run_id} ROM {clash[0][:12]} recorded gate_input {stored[clash[0]]}, not {value}")
+        out.append((run_id, None if target == "*" else roms[0], value))
+    return out
+
+
+def cmd_gate_input(args) -> None:
+    """Attribute what stored aot-gate results compiled from, for runs recorded
+    before gate rows carried gate_input. Appends to `gate_input_attr`."""
+    conn = store.connect(ledger_dir(args))
+    index = load_index(Path(args.index))
+    path = Path(args.file)
+    attrs = gate_inputs_from_file(conn, state_of(conn, index), path)
+    current = {(r["run_id"], r["rom_sha256"]): r["gate_input"]
+               for r in conn.execute("SELECT run_id, rom_sha256, gate_input FROM gate_input_attr ORDER BY attr_id")}
+    todo = [a for a in attrs if current.get(a[:2]) != a[2]]
+    with store.write_txn(conn):
+        store.add_gate_inputs(conn, todo, f"file:{path.name}", now_iso())
+    state = state_of(conn, index)
+    board = views.scoreboard(state, index)["rows"]
+    print(f"{len(todo)} attributions added ({len(attrs) - len(todo)} already held); latest-main Stage A passes: "
+          f"cold {board['stage_a_cold']} + capture {board['stage_a_captured']} + unknown {board['stage_a_input_unknown']} rows")
+    print(f"dashboard: {render(conn, ledger_dir(args), index, summary_target(args))}")
+
+
 def cmd_alias(args) -> None:
     """Key ROMs by their normalized-byte-order sha256 (rom.rs). --compute hashes
     the index's ROM files; a map file (raw sha256 -> normalized sha256, as
@@ -797,6 +856,9 @@ def cmd_scoreboard(args) -> None:
     for k in ("stage_a_passed", "stage_b_live_vi", "stage_c_rendered_gfx", "stage_c_nonuniform", "stage_d_measured",
               "stage_d1_input_responsive", "stage_d_playable"):
         print(f"  {k:28s} {d[k]:4d} of {d['total']}   [{r[k]} of {r['total']} rows]")
+        if k == "stage_a_passed":
+            unknown = f" + gate input unknown {d['stage_a_input_unknown']} [{r['stage_a_input_unknown']}]" if r["stage_a_input_unknown"] else ""
+            print(f"    = cold {d['stage_a_cold']} [{r['stage_a_cold']}] + capture {d['stage_a_captured']} [{r['stage_a_captured']}]{unknown}")
         if k == "stage_b_live_vi":
             other = f" + other {d['stage_b_other']} [{r['stage_b_other']}]" if d["stage_b_other"] or r["stage_b_other"] else ""
             print(f"    = clean {d['stage_b_clean']} [{r['stage_b_clean']}] + crashed after boot "
@@ -873,6 +935,10 @@ def main(argv=None) -> int:
     p.add_argument("--run", type=int, help="the run a --reasons file describes")
     p.add_argument("--reasons", help="lines of `<ROM sha256 prefix> <refusal text>` for --run")
     p.set_defaults(func=cmd_resign)
+
+    p = sub.add_parser("gate-input", help="attribute cold or capture to stored aot-gate results from a lane's file")
+    p.add_argument("file", help="lines of `<run_id> <ROM sha256 prefix | *> <cold|capture>`")
+    p.set_defaults(func=cmd_gate_input)
 
     p = sub.add_parser("rekind", help="give a stored run the kind it should have been recorded under")
     p.add_argument("--run", type=int, required=True)

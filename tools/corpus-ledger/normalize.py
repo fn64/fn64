@@ -403,7 +403,10 @@ def from_rows(rows: list[dict], kind: str, resolve: RomResolver) -> list[Result]
         except SourceError as err:
             raise SourceError(f"row {n}: {err}") from None
         if kind == "aot-gate":
+            if (gate_input := row.get("gate_input")) is not None and gate_input not in store.GATE_INPUTS:
+                raise SourceError(f"row {n}: gate_input {gate_input!r} is not one of {', '.join(store.GATE_INPUTS)}")
             res = gate_result(rom, row)
+            res.gate_input = gate_input
         elif kind == "boot-capture":
             res = boot_capture_result(rom, row)
         elif kind == "discover":

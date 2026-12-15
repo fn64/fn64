@@ -127,12 +127,22 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
                     for r in conn.execute("SELECT run_id, rom_sha256, signature FROM resign ORDER BY resign_id")}
         aliases = {r["raw_sha256"]: r["rom_key"] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
         rekinded = {r["run_id"]: r["kind"] for r in conn.execute("SELECT run_id, kind FROM rekind ORDER BY rekind_id")}
+        attributed = {(r["run_id"], r["rom_sha256"]): r["gate_input"]
+                      for r in conn.execute("SELECT run_id, rom_sha256, gate_input FROM gate_input_attr ORDER BY attr_id")}
     finally:
         conn.commit()
     known = {r["run_id"] for r in runs}
     if missing := sorted(set(rekinded) - known):
         raise ValueError(f"rekind names run #{missing[0]}, which the ledger never recorded")
     runs = [{**dict(r), "kind": rekinded.get(r["run_id"], r["kind"]), "recorded_kind": r["kind"]} for r in runs]
+    for (run_id, rom), value in attributed.items():
+        if run_id not in raw or (rom is not None and rom not in raw[run_id]):
+            raise ValueError(f"gate_input_attr names run #{run_id}" + (f" ROM {rom[:12]}" if rom else "") + ", which the ledger never recorded")
+    for run_id in {run_id for run_id, _ in attributed}:
+        for rom, row in raw[run_id].items():
+            value = attributed.get((run_id, rom), attributed.get((run_id, None)))
+            if value is not None:
+                raw[run_id][rom] = {**dict(row), "gate_input": value}
     for (run_id, rom), signature in resigned.items():
         if rom not in raw.get(run_id, {}):
             raise ValueError(f"resign names run #{run_id} ROM {rom[:12]}, which the ledger never recorded")
@@ -499,6 +509,9 @@ def chain(state: State, sha: str, roms: list[str], mode: str | None = None) -> d
 
 SCOREBOARD_DEFINITIONS = {
     "stage_a_passed": "ROMs whose latest main-scope aot-gate result passed (rc == 0, no unsupported destinations)",
+    "stage_a_cold": "stage_a_passed ROMs whose passing gate compiled the cold ROM (gate_input cold)",
+    "stage_a_captured": "stage_a_passed ROMs whose passing gate compiled a boot-capture receipt (gate_input capture)",
+    "stage_a_input_unknown": "stage_a_passed ROMs whose passing gate row records no gate_input",
     "stage_b_live_vi": "ROMs whose latest main-scope sweep-60f result has vi_irqs > 0, whatever its exit code",
     "stage_b_clean": "stage_b_live_vi ROMs whose result exited 0",
     "stage_b_crashed_after_boot": "stage_b_live_vi ROMs that booted and then panicked; the probe's panic hook printed their counters",
@@ -535,7 +548,10 @@ def scoreboard(state: State, index: list[dict]) -> dict:
         crashed_after_boot = sum(1 for row in b_rows if row["rc"] != 0 and counters_from(row) == store.PANIC_HOOK)
         clean = sum(1 for row in b_rows if row["rc"] == 0)
         tiers = [c["stages"]["D"][0] for c in cells if "D" in c["stages"]]
-        return {"total": len(roms), "stage_a_passed": stage("A"), "stage_b_live_vi": stage("B"),
+        a_inputs = [st.results[m[r]["stages"]["A"][1]][r]["gate_input"] for r in roms if m[r]["stages"].get("A", (None,))[0] is True]
+        return {"total": len(roms), "stage_a_passed": stage("A"),
+                "stage_a_cold": a_inputs.count("cold"), "stage_a_captured": a_inputs.count("capture"),
+                "stage_a_input_unknown": a_inputs.count(None), "stage_b_live_vi": stage("B"),
                 "stage_b_clean": clean, "stage_b_crashed_after_boot": crashed_after_boot,
                 "stage_b_other": len(b_rows) - clean - crashed_after_boot,
                 "stage_c_rendered_gfx": stage("C"), "stage_c_nonuniform": stage("NU"),

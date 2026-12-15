@@ -217,13 +217,15 @@ directory 0700, files 0600:
   it. The triggers stop accidental rewrites, not `DROP TABLE` or deleting the
   file. The schema carries a version (`PRAGMA user_version`). Opening an older
   ledger replaces its guards and adds `results.index_row`, the
-  `results.raw_kick_*` counts, `results.counters_from` and the build identity
+  `results.raw_kick_*` counts, `results.counters_from`, `results.gate_input` and the build identity
   columns of `runs`. If the old ledger
   holds a rowid at or below zero, the tool refuses to open it until someone
   inspects that row. `signature_meta` holds
   issue numbers and owner overrides. `resign` holds later signatures for
   stored results (see [Failure signatures](#failure-signatures)); `rekind`
   holds later kinds for stored runs (see the kinds table above).
+  `gate_input_attr` holds lanes' later word on what stored aot-gate results
+  compiled from (see [Scoreboard](#scoreboard)).
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
   come from the private ROM index's file names.
 - `regressions.jsonl`: one line per regression (see the rule above), for CoS
@@ -240,6 +242,7 @@ directory 0700, files 0600:
     ledger.py issue '<signature>' <n>     # file an issue number against a signature
     ledger.py resign [--run N --reasons FILE]
     ledger.py rekind --run N --kind K --reason '<why>'
+    ledger.py gate-input <file>             # attribute cold/capture to stored aot-gate results
     ledger.py owner '<signature>' '<lane>'
     ledger.py alias --compute | <map.json>
     ledger.py reconcile
@@ -292,7 +295,13 @@ on the basis it already had:
 
 - `stage_a_passed`, `stage_a_total`: index rows.
 - `stage_a_distinct.passed`, `stage_a_distinct.total`: distinct ROMs. The
-  rest of `stage_a_distinct` (its note) and `stage_a_provenance` stay Lane 3's.
+  rest of `stage_a_distinct` (its note) stays the lanes'.
+- `stage_a_provenance.cold`, `stage_a_provenance.boot_captured`: index rows
+  whose latest main Stage A pass compiled the cold ROM or a boot-capture
+  receipt. The ledger owns these only while every such pass records its
+  `gate_input` (below); until then the lanes' values stand. The rest of
+  `stage_a_provenance` stays Lane 7's. `scoreboard` always prints the split,
+  with the passes whose input is unknown.
 - `stage_b_live_vi`: index rows with `vi_irqs > 0` in the latest main
   sweep-60f, whatever the exit code. `scoreboard` prints it, and the `ledger`
   block stores it, as clean (rc 0) plus crashed after boot (counters from
@@ -324,6 +333,16 @@ with whatever else that block holds.
 - Lanes edit the summary without a lock, so the ledger re-reads it just before
   replacing it and refuses if it changed. A write landing in between can
   still be lost; run `scoreboard` again after a lane edits the file.
+- An aot-gate row may carry `"gate_input": "cold"` (the gate compiled the
+  ROM) or `"capture"` (it compiled a boot-capture receipt); `record` refuses
+  any other value and stores it in `results.gate_input`. Rows recorded
+  without it are attributed afterwards with `ledger gate-input <file>`:
+  lines of `<run_id> <ROM sha256 prefix, 12+ characters | *> <cold|capture>`.
+  `*` covers the whole run, and a per-ROM line beats it whatever their order.
+  Each prefix must name one ROM of an aot-gate run. An attribution that
+  contradicts a row's own `gate_input` is refused. Entries append to
+  `gate_input_attr`; the latest for a key wins. Record gate rows with a
+  checkout from 2026-12-15 on: an older one keeps `gate_input` only in `raw`.
 - No run label reaches `scoreboard.json` or the summary.
 - Only the default ledger writes or checks the audit's file. A scratch or
   test ledger uses it only with `--summary <file>`; `--no-summary` stops

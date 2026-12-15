@@ -44,7 +44,9 @@ BUILD_COLUMNS = {"exec_mode": "TEXT", "binary_sha256": "TEXT", "flags": "TEXT", 
 # NULL in a row whose source predates the count.
 RAW_KICK_COLUMNS = {"raw_kick_gfx": "INTEGER", "raw_kick_audio": "INTEGER", "raw_kick_other": "INTEGER"}
 # results columns added after databases existed, in the order they were added.
-RESULT_ADDED_COLUMNS = {"index_row": "TEXT", **RAW_KICK_COLUMNS, "counters_from": "TEXT"}
+RESULT_ADDED_COLUMNS = {"index_row": "TEXT", **RAW_KICK_COLUMNS, "counters_from": "TEXT", "gate_input": "TEXT"}
+# What an aot-gate compiled from: the cold ROM, or a boot-capture receipt.
+GATE_INPUTS = ("cold", "capture")
 # counters_from of a row whose counters the sweep probe's panic hook printed
 # after the guest booted and then panicked.
 PANIC_HOOK = "panic_hook"
@@ -161,10 +163,25 @@ CREATE TRIGGER IF NOT EXISTS rekind_append_only_u BEFORE UPDATE ON rekind
   BEGIN SELECT RAISE(ABORT, 'rekinds are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS rekind_append_only_d BEFORE DELETE ON rekind
   BEGIN SELECT RAISE(ABORT, 'rekinds are append-only'); END;
+-- A lane's later word on what a stored aot-gate result compiled from, for
+-- rows recorded before gate rows carried gate_input. rom_sha256 NULL covers
+-- the whole run; a per-ROM entry beats it, and the latest entry for a key wins.
+CREATE TABLE IF NOT EXISTS gate_input_attr (
+  attr_id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL REFERENCES runs(run_id),
+  rom_sha256 TEXT,
+  gate_input TEXT NOT NULL,
+  source TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS gate_input_attr_append_only_u BEFORE UPDATE ON gate_input_attr
+  BEGIN SELECT RAISE(ABORT, 'gate input attributions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS gate_input_attr_append_only_d BEFORE DELETE ON gate_input_attr
+  BEGIN SELECT RAISE(ABORT, 'gate input attributions are append-only'); END;
 """
 
-SCHEMA_VERSION = 7
-APPEND_ONLY_TABLES = ("runs", "results", "rom_alias", "resign", "rekind")
+SCHEMA_VERSION = 8
+APPEND_ONLY_TABLES = ("runs", "results", "rom_alias", "resign", "rekind", "gate_input_attr")
 # Guards whose definitions changed after databases existed: CREATE TRIGGER IF
 # NOT EXISTS keeps an old definition, so connect() replaces these by version.
 # INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
@@ -189,6 +206,9 @@ GUARDS = {
     "rekind_no_rowid_replace": """CREATE TRIGGER rekind_no_rowid_replace BEFORE INSERT ON rekind
   WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM rekind WHERE rowid = NEW.rowid)
   BEGIN SELECT RAISE(ABORT, 'rekinds are append-only'); END""",
+    "gate_input_attr_no_rowid_replace": """CREATE TRIGGER gate_input_attr_no_rowid_replace BEFORE INSERT ON gate_input_attr
+  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM gate_input_attr WHERE rowid = NEW.rowid)
+  BEGIN SELECT RAISE(ABORT, 'gate input attributions are append-only'); END""",
     **{f"{t}_positive_rowid": f"""CREATE TRIGGER {t}_positive_rowid AFTER INSERT ON {t}
   WHEN NEW.rowid <= 0 BEGIN SELECT RAISE(ABORT, '{t} rowids are assigned by the ledger'); END"""
        for t in APPEND_ONLY_TABLES},
@@ -228,6 +248,7 @@ class Result:
     raw_kick_audio: int | None = None
     raw_kick_other: int | None = None
     counters_from: str | None = None
+    gate_input: str | None = None
 
 
 RESULT_COLUMNS = [f.name for f in fields(Result)]
@@ -488,6 +509,15 @@ def add_rekind(conn: sqlite3.Connection, run_id: int, kind: str, reason: str, re
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}")
     conn.execute("INSERT INTO rekind (run_id, kind, reason, recorded_at) VALUES (?,?,?,?)", (run_id, kind, reason, recorded_at))
+
+
+def add_gate_inputs(conn: sqlite3.Connection, attrs: list[tuple[int, str | None, str]], source: str, recorded_at: str) -> None:
+    """(run_id, rom_sha256 or None for the whole run, gate_input) rows, inside the caller's write_txn."""
+    for _, _, value in attrs:
+        if value not in GATE_INPUTS:
+            raise ValueError(f"gate_input {value!r} is not one of {', '.join(GATE_INPUTS)}")
+    conn.executemany("INSERT INTO gate_input_attr (run_id, rom_sha256, gate_input, source, recorded_at) VALUES (?,?,?,?,?)",
+                     [(*a, source, recorded_at) for a in attrs])
 
 
 def add_resigns(conn: sqlite3.Connection, resigns: list[tuple[int, str, str, str]], recorded_at: str) -> None:
