@@ -978,6 +978,10 @@ impl DynamicMappedUnitCatalogV1 {
 
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
+        let uncached_fetch = crate::cpi::fetch_is_uncached(attempted_entry.pc.get());
+        if !uncached_fetch {
+            crate::charge_cpu_stall_cycles(crate::cpi::fetch_lines(block.icache_lines));
+        }
         let run = run_predecoded_basic_block_with_memory_port(
             bank,
             attempted_entry.pc,
@@ -991,6 +995,14 @@ impl DynamicMappedUnitCatalogV1 {
         .unwrap_or_else(|unsupported| {
             BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
         });
+        if let Some(retired) = run.instructions.checked_sub(1) {
+            let retired = (retired as usize).min(block.static_stalls.len() - 1);
+            let mut stall = block.static_stalls[retired];
+            if uncached_fetch {
+                stall += run.instructions * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES;
+            }
+            crate::charge_cpu_stall_cycles(stall);
+        }
 
         Ok(DynamicMappedBlockViewV1 {
             unit_index: Some(unit_index),
@@ -2964,6 +2976,55 @@ mod dynamic_mapped_tests {
             .unwrap();
         assert_eq!(s2.run.instructions, 2);
         assert_eq!(ctx2.r(5), 88);
+    }
+
+    #[test]
+    fn a_dynamic_block_charges_its_documented_cpu_stalls() {
+        const LW_T0_0_SP: u32 = 0x8FA8_0000;
+        const ADDU_T1_T0_T0: u32 = 0x0108_4821;
+        const MULT_T0_T1: u32 = 0x0109_0018;
+        let mut storage = vec![0u8; 0x8000];
+        // CACHE Hit_Invalidate (I), 0(t2), at 0x3000.
+        const CACHE_HIT_INVALIDATE_I_T2: u32 = 0xBD50_0000;
+        for (k, word) in [LW_T0_0_SP, ADDU_T1_T0_T0, MULT_T0_T1, 0].into_iter().enumerate() {
+            put_word(&mut storage, 0x2000 + 4 * k as u32, word);
+        }
+        for (k, word) in [CACHE_HIT_INVALIDATE_I_T2, 0, 0, 0].into_iter().enumerate() {
+            put_word(&mut storage, 0x3000 + 4 * k as u32, word);
+        }
+        let mut mem = Rdram::new(&mut storage);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut ctx = RecompContext::default();
+        ctx.set_r(29, 0xffff_ffff_8000_0100);
+        ctx.set_r(10, 0xffff_ffff_8000_2000);
+        let mut run_at = |pc: u32| {
+            let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(pc));
+            let run = catalog
+                .activate_and_run_basic_block_view(
+                    entry,
+                    InstructionBudget::new(128).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    |va| va.get() == pc + 16,
+                    |_| false,
+                )
+                .unwrap()
+                .run;
+            assert!(run.instructions > 0);
+            crate::take_mmio_stall_cycles()
+        };
+        crate::cpi::reset_icache();
+        // Load-use interlock 1, MULT 4 extra (UM p.110, Table 3-12).
+        let static_stall = 1 + 4;
+        assert_eq!(run_at(0x8000_2000), crate::cpi::ICACHE_MISS_CYCLES + static_stall);
+        assert_eq!(run_at(0x8000_2000), static_stall);
+        // osInvalICache's Hit_Invalidate makes the next fetch of the line miss.
+        assert_eq!(run_at(0x8000_3000), crate::cpi::ICACHE_MISS_CYCLES);
+        assert_eq!(run_at(0x8000_2000), crate::cpi::ICACHE_MISS_CYCLES + static_stall);
+        assert_eq!(
+            run_at(0xA000_2000),
+            4 * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES + static_stall
+        );
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]

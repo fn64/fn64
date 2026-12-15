@@ -726,6 +726,7 @@ fn canonical_unified_exact_static_key_withhold_is_one_shot_and_restores_static_b
     let identity = install.evidence().program_identity;
     let live = set_catalog_block_program(install, 0x8000);
     live.enable_dynamic_mapped_execution_with_exact_static_key_withheld(selected);
+    warm_icache(&[INSTALL_PC]);
     let mut storage = vec![0; 0x8000];
     let mut mem = Rdram::new(&mut storage);
     let mut ctx = RsContext::new();
@@ -965,6 +966,7 @@ fn canonical_unified_transfer_probe_stops_before_static_code_and_rejects_misalig
 
     let start =
         resolve_unified_catalog_target(&live, INSTALL_BANK, INSTALL_PC, &ctx, &mem).unwrap();
+    warm_icache(&[INSTALL_PC]);
     for _ in 0..2 {
         let run =
             dispatch_unified_catalog_slice(&live, start, budget, &mut RsContext::new(), &mut mem)
@@ -1336,6 +1338,8 @@ fn canonical_unified_delay_store_refetches_dynamic_target() {
     let mut ctx = RsContext::new();
     ctx.set_r(4, 0xffff_ffff_0000_0000 | u64::from(target_pc.get()));
     ctx.set_r(8, u64::from(replacement_jump));
+    // The target's delay slot sits on the next cache line.
+    warm_icache(&[branch_pc, target_pc, GuestPc::new(target_pc.get() + 4)]);
 
     let run = dispatch_unified_catalog_slice(
         &live,

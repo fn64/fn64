@@ -2112,7 +2112,12 @@ fn exec_straight(
         Tlbp => ctx.tlbp_probe(),
 
         // --- Cache / sync: no-ops on a coherent host rdram (as the AOT lane) ---
-        Cache { .. } | Sync => {}
+        Cache { op, base, off } => {
+            let va = eff(ctx, base, off) as u32;
+            let unmapped = (0x8000_0000..0xC000_0000).contains(&va);
+            crate::cpi::icache_op(op, va, unmapped.then_some(va & 0x1FFF_FFFF));
+        }
+        Sync => {}
 
         // ================================================================
         // COP1 / FPU. Routed through the SAME typed `RecompContext` accessors

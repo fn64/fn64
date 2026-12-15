@@ -79,6 +79,15 @@ fn exact_withhold_normal_budget_runner(
     }
 }
 
+/// Pre-fill the modeled I-cache for the lines at `pcs` (KSEG0), so a test of
+/// slice-budget arithmetic is not spent by cold-fetch stalls.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn warm_icache(pcs: &[GuestPc]) {
+    let lines =
+        fn64_cpu_runtime::cpi::block_lines(pcs.iter().map(|pc| pc.get() & 0x1fff_ffff));
+    fn64_cpu_runtime::cpi::fetch_lines(&lines);
+}
+
 #[cfg(feature = "dynamic-mapped-runtime")]
 fn unified_host_precedence_runner(
     entry: ExecutionKey,
