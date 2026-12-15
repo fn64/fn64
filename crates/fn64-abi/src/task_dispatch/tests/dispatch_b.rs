@@ -231,7 +231,7 @@ fn hle_rspboot_commits_overlay_and_stops_before_executing_loaded_ucode() {
 
     let boot = unsafe { dispatch_hle_rspboot(rdram.as_mut_ptr(), task_addr) };
 
-    assert_eq!(boot.steps, 7);
+    assert_eq!(boot.rsp_cycles, SYNTHETIC_RSPBOOT_RSP_CYCLES);
     assert_eq!(boot.task.task_type, fn64_runtime::M_GFXTASK);
     with_host(|host| {
         let fabric = &host.device_fabric;
@@ -1472,6 +1472,7 @@ fn unknown_task_lle_executes_persistent_imem_through_break() {
         result,
         LleTaskResult {
             steps: 3,
+            rsp_cycles: 3,
             dp_full_sync: fn64_render::DpFullSyncStatus::NotReached,
             pending_raw_dpc_task_batch: None,
         }

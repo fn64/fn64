@@ -130,6 +130,7 @@ pub(crate) unsafe fn dispatch_lle_task(
         begin_rsp_interpreter_phase(owner, &mut machine);
     }
     let mut total_steps = 0u64;
+    let mut total_rsp_cycles = 0u64;
     let mut overlays = 0u64;
     let mut replacements = Vec::new();
     let debug_dir =
@@ -186,6 +187,7 @@ pub(crate) unsafe fn dispatch_lle_task(
         total_steps = total_steps
             .checked_add(result.steps)
             .expect("RSP task step counter overflow");
+        total_rsp_cycles = total_rsp_cycles.saturating_add(result.rsp_cycles);
         if debug_dir.is_some() && chunk == 1 {
             if debug_pc_ring.len() == DEBUG_PC_RING {
                 debug_pc_ring.pop_front();
@@ -598,6 +600,7 @@ pub(crate) unsafe fn dispatch_lle_task(
 
     LleTaskResult {
         steps: total_steps.max(1),
+        rsp_cycles: total_rsp_cycles.max(1),
         dp_full_sync,
         pending_raw_dpc_task_batch,
     }
@@ -648,6 +651,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
     machine.load_dmem_logical(&dmem);
     begin_rsp_interpreter_phase(task_interpreter_owner(task_addr), &mut machine);
     let mut total_steps = 0u64;
+    let mut total_rsp_cycles = 0u64;
     let mut overlays = 0u64;
     let mut loaded_spans = Vec::new();
     let mut replacements = Vec::new();
@@ -680,6 +684,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         total_steps = total_steps
             .checked_add(result.steps)
             .expect("RSP rspboot step counter overflow");
+        total_rsp_cycles = total_rsp_cycles.saturating_add(result.rsp_cycles);
         let imem_word_0 = u32::from_be_bytes(imem[0..4].try_into().expect("one IMEM word"));
         let task_boot = u32::from_be_bytes(dmem[0x0fc8..0x0fcc].try_into().expect("OSTask boot"));
         let task_boot_size =
@@ -775,7 +780,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
             .collect(),
     );
     HleBootResult {
-        steps: total_steps.max(1),
+        rsp_cycles: total_rsp_cycles.max(1),
         task,
         machine_state,
     }

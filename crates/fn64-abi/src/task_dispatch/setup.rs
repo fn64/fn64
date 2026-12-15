@@ -708,6 +708,8 @@ fn present_while_raw_dpc_pending(
 
 pub(crate) struct LleTaskResult {
     pub(crate) steps: u64,
+    /// RCP cycles the executed microcode takes (`fn64_audio::rsp::pipeline`).
+    pub(crate) rsp_cycles: u64,
     pub(crate) dp_full_sync: fn64_render::DpFullSyncStatus,
     pub(crate) pending_raw_dpc_task_batch: Option<PendingRawDpcTaskBatch>,
 }
@@ -716,6 +718,7 @@ impl core::fmt::Debug for LleTaskResult {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LleTaskResult")
             .field("steps", &self.steps)
+            .field("rsp_cycles", &self.rsp_cycles)
             .field("dp_full_sync", &self.dp_full_sync)
             .field(
                 "pending_raw_dpc_task_batch",
@@ -728,6 +731,7 @@ impl core::fmt::Debug for LleTaskResult {
 impl PartialEq for LleTaskResult {
     fn eq(&self, other: &Self) -> bool {
         self.steps == other.steps
+            && self.rsp_cycles == other.rsp_cycles
             && self.dp_full_sync == other.dp_full_sync
             && self.pending_raw_dpc_task_batch.is_none()
             && other.pending_raw_dpc_task_batch.is_none()
@@ -738,7 +742,7 @@ impl Eq for LleTaskResult {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct HleBootResult {
-    pub(crate) steps: u64,
+    pub(crate) rsp_cycles: u64,
     pub(crate) task: OsTaskHeader,
     pub(crate) machine_state: fn64_audio::rsp::runtime::RspMachineState,
 }

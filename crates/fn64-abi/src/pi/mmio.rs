@@ -1118,28 +1118,28 @@ pub(crate) fn start_live_controller_si_dma(
     })
 }
 
+/// Start an RCP task whose SP work takes `rsp_cycles` RCP (62.5 MHz) cycles;
+/// the fabric schedules its completion that many master cycles later
+/// (`fn64_audio::rsp::rsp_cycles_to_master`, the one RSP-to-master conversion).
 pub(crate) fn start_live_rcp_task_with_latency(
     plan: fn64_runtime::RcpTaskCompletionPlan,
-    rsp_steps: u64,
+    rsp_cycles: u64,
 ) -> Result<(), DeviceFault> {
-    with_host(|host| {
-        host.device_fabric
-            .start_rcp_task_with_latency(plan, fn64_runtime::Cycles::new(rsp_steps.max(1)))
-    })
+    let latency = fn64_runtime::Cycles::new(fn64_audio::rsp::rsp_cycles_to_master(rsp_cycles));
+    with_host(|host| host.device_fabric.start_rcp_task_with_latency(plan, latency))
 }
 
 pub(crate) fn begin_live_rcp_task() -> Result<(), DeviceFault> {
     with_host(|host| host.device_fabric.begin_rcp_task())
 }
 
+/// Finish a begun RCP task `rsp_cycles` RCP cycles from now.
 pub(crate) fn finish_live_rcp_task(
     plan: fn64_runtime::RcpTaskCompletionPlan,
-    rsp_steps: u64,
+    rsp_cycles: u64,
 ) -> Result<(), DeviceFault> {
-    with_host(|host| {
-        host.device_fabric
-            .finish_rcp_task(plan, fn64_runtime::Cycles::new(rsp_steps.max(1)))
-    })
+    let latency = fn64_runtime::Cycles::new(fn64_audio::rsp::rsp_cycles_to_master(rsp_cycles));
+    with_host(|host| host.device_fabric.finish_rcp_task(plan, latency))
 }
 
 pub(crate) fn start_live_dp_full_sync() -> Result<fn64_runtime::DpFullSyncSchedule, DeviceFault> {

@@ -25,12 +25,27 @@
 
 use super::*;
 
-/// RSP steps charged to the gated graphics task by the deadline tests. Large
-/// enough that the
-/// retirement floor (`sp_steps + 1`) dominates the fixture's workload
-/// estimate, so every deadline below is exactly `handoff + SP_STEPS + 1`, and
-/// larger than the 40,000-cycle late-worker case.
-pub(super) const SP_STEPS: u64 = 100_000;
+/// RCP cycles charged to the gated graphics task by the deadline tests. Large
+/// enough that the retirement floor (`SP_MASTER_CYCLES + 1`) dominates the
+/// fixture's workload estimate, so every deadline below is exactly
+/// `handoff + SP_MASTER_CYCLES + 1`, and larger than the 40,000-cycle
+/// late-worker case.
+pub(super) const SP_RSP_CYCLES: u64 = 66_666;
+
+/// [`SP_RSP_CYCLES`] in master cycles: when the gated task's SP completes.
+pub(super) const SP_MASTER_CYCLES: u64 = fn64_audio::rsp::rsp_cycles_to_master(SP_RSP_CYCLES);
+
+/// RCP cycles whose master-cycle conversion is exactly `master`, for fixtures
+/// that aim an SP completion at a given cycle.
+pub(super) fn rsp_cycles_landing_at(master: u64) -> u64 {
+    let rsp_cycles = master * 2 / 3;
+    assert_eq!(
+        fn64_audio::rsp::rsp_cycles_to_master(rsp_cycles),
+        master,
+        "no RSP cycle count converts to {master} master cycles"
+    );
+    rsp_cycles
+}
 
 /// A `FullBackend` that delegates every method to a real `WgpuBackend` and
 /// changes exactly one thing: `execute_raw_dpc_task_batch` blocks on a
@@ -488,7 +503,7 @@ pub(super) fn dp_pending() -> bool {
 pub(super) fn dispatch_and_park_gated_task(
     rdram: &mut [u8],
     gate: &GateHandles,
-    sp_steps: u64,
+    sp_rsp_cycles: u64,
 ) -> ParkedBatch {
     let task_addr = RdramAddr::from_offset(0);
     install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
@@ -514,10 +529,10 @@ pub(super) fn dispatch_and_park_gated_task(
     let handoff_at = device_now();
     crate::pi::start_live_rcp_task_with_latency(
         fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-        sp_steps,
+        sp_rsp_cycles,
     )
     .expect("the gated graphics task's SP completion must schedule");
-    crate::task_dispatch::schedule_raw_dpc_task_batch(pending, sp_steps);
+    crate::task_dispatch::schedule_raw_dpc_task_batch(pending, sp_rsp_cycles);
     crate::task_dispatch::retire_rsp_task_lineage_after_synchronous_result(
         task_addr,
         "gated graphics task",
@@ -531,7 +546,7 @@ pub(super) fn dispatch_and_park_gated_task(
         .get();
     ParkedBatch {
         handoff_at,
-        sp_done_at: handoff_at + sp_steps,
+        sp_done_at: handoff_at + fn64_audio::rsp::rsp_cycles_to_master(sp_rsp_cycles),
         deadline,
     }
 }
@@ -548,7 +563,7 @@ pub(super) fn dispatch_and_park_gated_task(
 pub(super) fn start_gated_batch(
     rdram: &mut [u8],
     gate: &GateHandles,
-    sp_steps: u64,
+    sp_rsp_cycles: u64,
 ) -> ParkedBatch {
     const DPC_START: u32 = 0x100;
     const DPC_START_2: u32 = 0x200;
@@ -585,7 +600,7 @@ pub(super) fn start_gated_batch(
         ];
         write_imem_program(memory, &program);
     });
-    dispatch_and_park_gated_task(rdram, gate, sp_steps)
+    dispatch_and_park_gated_task(rdram, gate, sp_rsp_cycles)
 }
 
 pub(super) fn write_imem_program(memory: &mut fn64_runtime::RspMemory, program: &[u32]) {
@@ -686,11 +701,11 @@ fn a_vi_edge_before_the_retirement_deadline_presents_the_previous_field_without_
     assert_eq!(vi_edge, armed_at + VI_INTERVAL);
 
     let skips_before = crate::audio_priority_vi_join_skips();
-    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    let parked = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
     assert_eq!(parked.handoff_at, armed_at);
     assert_eq!(
         parked.deadline,
-        parked.handoff_at + SP_STEPS + 1,
+        parked.handoff_at + SP_MASTER_CYCLES + 1,
         "a field cap below the SP floor yields to the floor"
     );
     assert!(vi_edge < parked.deadline && parked.deadline < armed_at + 2 * VI_INTERVAL);
@@ -879,7 +894,7 @@ fn vi_edge_presents_committed_front_buffer_while_worker_is_blocked(delivery: Gat
         .expect("an armed VI schedules its first edge")
         .get();
     let concurrent_before = crate::concurrent_vi_presentations();
-    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    let parked = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
     assert_eq!(parked.handoff_at, armed_at);
     assert!(vi_edge < parked.deadline);
 
@@ -1000,10 +1015,10 @@ fn an_audio_lle_task_runs_to_sp_completion_while_the_graphics_gate_is_held() {
     assert!(result.pending_raw_dpc_task_batch.is_none());
     crate::pi::start_live_rcp_task_with_latency(
         fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-        result.steps,
+        result.rsp_cycles,
     )
     .expect("the audio task's SP completion must schedule behind the graphics batch");
-    let audio_done = device_now() + result.steps.max(1);
+    let audio_done = device_now() + fn64_audio::rsp::rsp_cycles_to_master(result.rsp_cycles);
     assert!(audio_done < parked.deadline);
     crate::advance_virtual_time(audio_done);
     forbidden.disarm();
@@ -1079,7 +1094,7 @@ fn single_run_rdram_fifo_task_routes_through_threaded_render_worker() {
         write_imem_program(memory, &program);
     });
 
-    let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_STEPS);
+    let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_RSP_CYCLES);
     assert!(
         crate::task_dispatch::async_lle_render_pending(),
         "a single-run DRAM FIFO graphics task must park on fn64-rdp"
@@ -1134,7 +1149,7 @@ fn teardown_and_reset_session_joins_inflight_rdp_worker_without_publishing() {
         write_imem_program(memory, &program);
     });
 
-    let _parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_STEPS);
+    let _parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_RSP_CYCLES);
     assert!(crate::task_dispatch::async_lle_render_pending());
 
     let release = gate.release;
@@ -1193,7 +1208,7 @@ fn a_backend_error_at_the_retirement_join_unwinds_without_aborting() {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    let parked = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
     assert!(with_host(|host| host.device_fabric.outstanding_dpc_retirement()).is_some());
     gate.release.send(()).unwrap();
     wait_for_batch_body(&gate);
@@ -1250,7 +1265,7 @@ fn dropping_backends_during_an_unwind_tolerates_a_panicked_in_flight_worker() {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-    let _parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    let _parked = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
     assert!(crate::task_dispatch::async_lle_render_pending());
     gate.release.send(()).unwrap();
 

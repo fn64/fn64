@@ -150,6 +150,7 @@ fn unknown_task_lle_resolves_rspboot_style_imem_overlay_and_resumes() {
         result,
         LleTaskResult {
             steps: 9,
+            rsp_cycles: 12,
             dp_full_sync: fn64_render::DpFullSyncStatus::NotReached,
             pending_raw_dpc_task_batch: None,
         }
@@ -428,7 +429,7 @@ fn os_sp_task_start_go_posts_sp_and_dp_completion_to_registered_queue() {
         RecvMesgOutcome::WouldBlock
     );
 
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
     let after_sp = crate::pi::read_live_device_mmio(0xFFFF_FFFF_A430_0008).unwrap();
     assert_ne!(after_sp & fn64_runtime::InterruptSource::Sp.bit(), 0);
     assert_eq!(after_sp & fn64_runtime::InterruptSource::Dp.bit(), 0);
@@ -446,7 +447,7 @@ fn os_sp_task_start_go_posts_sp_and_dp_completion_to_registered_queue() {
         );
     });
 
-    crate::advance_virtual_time(9);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY + 1);
     let after_dp = crate::pi::read_live_device_mmio(0xFFFF_FFFF_A430_0008).unwrap();
     assert_ne!(after_dp & fn64_runtime::InterruptSource::Dp.bit(), 0);
     with_executor(|exec| {
@@ -508,7 +509,7 @@ fn yielded_render_backend_sets_sig1_and_completes_sp_without_dp() {
         0
     );
 
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
     with_executor(|exec| {
         assert_eq!(
             exec.recv_mesg(99, interrupt_q, false),
@@ -519,7 +520,7 @@ fn yielded_render_backend_sets_sig1_and_completes_sp_without_dp() {
             RecvMesgOutcome::WouldBlock
         );
     });
-    crate::advance_virtual_time(10);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY + 2);
     assert_eq!(
         crate::pi::read_live_device_mmio(0xFFFF_FFFF_A430_0008).unwrap()
             & fn64_runtime::InterruptSource::Dp.bit(),
@@ -622,7 +623,7 @@ fn yielded_render_task_reloads_and_resumes_from_its_saved_buffer() {
         rdram.len(),
     );
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
     unsafe { osSpTaskYielded_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
     assert_eq!(ctx.r2, u64::from(fn64_runtime::OS_TASK_YIELDED));
 
@@ -633,7 +634,7 @@ fn yielded_render_task_reloads_and_resumes_from_its_saved_buffer() {
         0
     );
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
-    crate::advance_virtual_time(17);
+    crate::advance_virtual_time(2 * SYNTHETIC_HLE_SP_LATENCY + 1);
 
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
@@ -763,7 +764,7 @@ fn chunked_hle_observes_sig0_between_commits_and_consumes_resume_once() {
     );
 
     unsafe { osSpTaskYield_recomp(rdram.as_mut_ptr(), &mut ctx) };
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
     assert_eq!(
         steps.lock().unwrap().len(),
         1,
@@ -785,8 +786,8 @@ fn chunked_hle_observes_sig0_between_commits_and_consumes_resume_once() {
             fn64_render::RenderTaskStep::Resume(fn64_render::RenderTaskContinuation::new(1))
         ]
     );
-    crate::advance_virtual_time(16);
-    crate::advance_virtual_time(17);
+    crate::advance_virtual_time(2 * SYNTHETIC_HLE_SP_LATENCY);
+    crate::advance_virtual_time(2 * SYNTHETIC_HLE_SP_LATENCY + 1);
     assert_eq!(
         steps.lock().unwrap().as_slice(),
         [
@@ -915,7 +916,7 @@ fn direct_imem_chunk_yield_public_resume_completes_with_resumed_generation_owner
         .admission_generation;
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
     unsafe { osSpTaskYield_recomp(rdram.as_mut_ptr(), &mut ctx) };
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
     unsafe { osSpTaskYielded_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, u64::from(fn64_runtime::OS_TASK_YIELDED));
     let mut observations = Vec::new();
@@ -1010,7 +1011,7 @@ fn os_sp_task_start_go_audio_task_posts_only_sp() {
         with_executor(|exec| exec.recv_mesg(99, interrupt_q, false)),
         RecvMesgOutcome::WouldBlock
     );
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
 
     with_executor(|exec| {
         assert_eq!(
@@ -1141,7 +1142,7 @@ fn os_sp_task_start_go_routes_gfx_tasks_through_the_registered_render_backend() 
             .has_non_uniform_content(1, 2, 3, 255),
         "the same fixture bytes must produce a non-clear frame through the reference backend"
     );
-    crate::advance_virtual_time(9);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY + 1);
 }
 
 /// **A missing authoritative SI poll must not let host retries drive the HLE
@@ -1437,7 +1438,7 @@ fn os_sp_task_start_go_calls_the_registered_audio_ucode_fn_for_real() {
         observations[0].queue,
         crate::GuestTaskQueueIdentity::NotApplicable
     );
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(SYNTHETIC_HLE_SP_LATENCY);
 }
 
 #[test]

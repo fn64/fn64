@@ -617,9 +617,10 @@ impl AdmittedHleEntry {
         }
     }
 
-    pub(crate) fn pre_ucode_steps(&self) -> u64 {
+    /// RCP cycles the rspboot loader ran before control reached the ucode.
+    pub(crate) fn pre_ucode_rsp_cycles(&self) -> u64 {
         match self {
-            Self::BootOverlay(boot) => boot.steps,
+            Self::BootOverlay(boot) => boot.rsp_cycles,
             Self::DirectImem { .. } => 0,
         }
     }
