@@ -4,7 +4,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{ContentDigest, DmemRange, JournalIdentity, PhysicalRange, TmemRange, ValidationError};
 
-pub const MAX_RESOURCE_ACCESSES: usize = 16_384;
+/// The most accesses one workload's journal may declare. A host bound, not an
+/// RDP one: the RDP runs any number of commands per DP buffer, and the raw-DPC
+/// planner declares one access per covered row of every triangle, fill and
+/// texrect plus per-row TMEM-load reads, so a busy 3D frame needs tens of
+/// thousands (the packet behind 16_384 needed about 28k). 2^18 is the largest
+/// power of two whose worst-case encoding fits a workload record
+/// (`record.rs` asserts it).
+pub const MAX_RESOURCE_ACCESSES: usize = 262_144;
 pub const MAX_DECLARED_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

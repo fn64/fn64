@@ -218,8 +218,8 @@ adopt them.
 - **A bounded-capacity discipline in the IR.** `crates/fn64-render-ir/src/`
   declares hard caps: `MAX_COMMAND_CHUNKS = 4096` and
   `MAX_RAW_STREAM_BYTES = RDP_PHYSICAL_ADDRESS_BYTES` (`command.rs:17-18`),
-  `MAX_RESOURCE_ACCESSES = 16_384` and `MAX_DECLARED_RESOURCE_BYTES = 256 MiB`
-  (`journal.rs:7-8`), `MAX_WORKLOAD_RECORD_BYTES = 8 MiB` (`record.rs:15`).
+  `MAX_RESOURCE_ACCESSES` (16_384 then; 262_144 since the raw-DPC plan cap fix) and `MAX_DECLARED_RESOURCE_BYTES = 256 MiB`
+  (`journal.rs:14-15`), `MAX_WORKLOAD_RECORD_BYTES = 8 MiB` (`record.rs:15`).
   These are *size* caps that fail closed, which is the right reflex — but note
   they are not the *depth* bound G5 asks for (see gap W5).
 

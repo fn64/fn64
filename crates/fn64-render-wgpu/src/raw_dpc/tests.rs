@@ -1627,7 +1627,8 @@ fn resource_plan_growth_is_bounded_at_the_command_location() {
         word(0, SET_FILL_COLOR, 0),
         0,
     ];
-    for _ in 0..17 {
+    // Each fill declares one access per row of 1024.
+    for _ in 0..=MAX_RESOURCE_ACCESSES / 1024 {
         words.extend([word(0, FILL_RECTANGLE, 4 << 12 | (1023 * 4)), 0]);
     }
     let submitted = submit(packet(7, words, &[]));
@@ -4962,6 +4963,48 @@ fn triangle_inheriting_an_image_from_a_larger_capture_is_refused_not_panicked() 
         "must refuse by name, got {:?}",
         result.as_ref().err()
     );
+}
+
+/// The resource-plan cap is a host bound, not an RDP one: the RDP draws any
+/// number of triangles per DP buffer. A packet whose triangles cover more
+/// than 16_384 rows in total (the old cap; a retail frame needed about 28k)
+/// plans one write per covered row.
+#[test]
+fn triangles_covering_more_than_sixteen_thousand_rows_plan_every_row() {
+    const WIDTH: u32 = 64;
+    const HEIGHT: i16 = 256;
+    const TRIANGLES: usize = 65;
+    let fb = 0x1_0000;
+    let mut state = RdpState::default();
+    state.set_color_target_height(HEIGHT as u32);
+    let triangle = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: crate::wire_words::line(HEIGHT),
+        ym: crate::wire_words::line(HEIGHT),
+        yh: crate::wire_words::line(0),
+        xl: crate::wire_words::px(4),
+        xh: crate::wire_words::px(0),
+        xm: crate::wire_words::px(4),
+        ..crate::wire_words::EdgeWords::zeroed()
+    }
+    .words(0, 0x08);
+    let mut words = vec![word(0, SET_COLOR_IMAGE, (2 << 19) | (WIDTH - 1)), fb];
+    for _ in 0..TRIANGLES {
+        words.extend(triangle);
+    }
+    let decoded = decode_raw_dpc_for_planning(
+        submit(packet_in_layout_planned_from(&state, 0x8_0000, 7, words, &[])),
+        &state,
+    )
+    .unwrap_or_else(|error| panic!("every row of every triangle must plan: {error}"));
+    let row_writes = decoded
+        .resource_plan()
+        .accesses()
+        .iter()
+        .filter(|access| access.mode().writes())
+        .count();
+    assert_eq!(row_writes, TRIANGLES * HEIGHT as usize);
+    assert!(row_writes > 16_384);
 }
 
 /// #374: an inherited colour image is keyed against the RDRAM of the packet

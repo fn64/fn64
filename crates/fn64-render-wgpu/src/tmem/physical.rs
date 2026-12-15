@@ -1506,8 +1506,8 @@ pub enum PhysicalTmemError {
     /// A load's ordered source-access run could not be expressed as a
     /// physical binding -- today, only because its length exceeds `u16`.
     /// Named separately from [`Self::DestinationPlanMismatch`] so a source
-    /// side failure is never reported as a destination one; the decoder
-    /// already bounds the run by `MAX_RESOURCE_ACCESSES`, so this is a
+    /// side failure is never reported as a destination one. One load reads
+    /// at most 1024 source rows (a tile's 10.2 T range), so this is a
     /// defence-in-depth refusal rather than a reachable production path.
     #[error("TMEM load source-access run is not expressible as a physical binding")]
     SourcePlanMismatch,

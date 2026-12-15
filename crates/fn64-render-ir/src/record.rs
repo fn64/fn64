@@ -15,6 +15,14 @@ use crate::{
 
 pub const WORKLOAD_RECORD_SCHEMA: &str = "fn64.render-ir.record.v3";
 pub const MAX_WORKLOAD_RECORD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Operation id, mode and purpose tags, then the largest region encoding
+/// (`encode_region`: two tags, a u64 id and a u32 length).
+const MAX_ENCODED_ACCESS_BYTES: usize = 4 + 1 + 1 + 2 + 8 + 4;
+// A full journal must leave at least a third of a record for its streams.
+const _: () = assert!(
+    crate::MAX_RESOURCE_ACCESSES * MAX_ENCODED_ACCESS_BYTES <= MAX_WORKLOAD_RECORD_BYTES / 3 * 2
+);
 const MAGIC: &[u8; 8] = b"F64RIR03";
 const VERSION: u16 = 3;
 const INTEGRITY_BYTES: usize = 32;
