@@ -138,6 +138,7 @@ fn main() {
         match result.reason {
             RspExitReason::Broke => break,
             RspExitReason::SwapOverlay => machine.complete_imem_dma(&mut imem),
+            RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             RspExitReason::StepLimit => {}
             reason => panic!("unexpected exit {reason:?} at pc {pc:#x}"),
         }
@@ -290,6 +291,7 @@ fn main() {
         match result.reason {
             RspExitReason::Broke => break,
             RspExitReason::SwapOverlay => machine.complete_imem_dma(&mut imem),
+            RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             RspExitReason::StepLimit => {}
             reason => panic!("unexpected exit {reason:?} at pc {pc:#x}"),
         }

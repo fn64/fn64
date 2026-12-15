@@ -219,6 +219,7 @@ pub(crate) unsafe fn dispatch_lle_task(
         pc = result.pc;
         match result.reason {
             fn64_audio::rsp::RspExitReason::Broke => break,
+            fn64_audio::rsp::RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             fn64_audio::rsp::RspExitReason::SwapOverlay => {
                 machine.complete_imem_dma(&mut imem);
                 let (next_program, rebuilt_words) = cached_imem_program(&imem);
@@ -699,6 +700,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         );
         pc = result.pc;
         match result.reason {
+            fn64_audio::rsp::RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             fn64_audio::rsp::RspExitReason::SwapOverlay => {
                 loaded_spans.push(machine.pending_imem_dma_span());
                 machine.complete_imem_dma(&mut imem);

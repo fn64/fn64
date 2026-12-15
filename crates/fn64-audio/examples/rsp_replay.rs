@@ -111,6 +111,7 @@ fn main() {
 
         match result.reason {
             RspExitReason::StepLimit => {}
+            RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             RspExitReason::SwapOverlay => {
                 machine.complete_imem_dma(&mut imem);
                 words = imem

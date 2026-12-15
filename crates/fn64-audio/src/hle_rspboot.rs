@@ -269,6 +269,7 @@ pub fn execute_audio_rspboot_to_entry(
         pc = result.pc & 0x0fff;
 
         match result.reason {
+            RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             RspExitReason::SwapOverlay => {
                 loaded_spans.push(machine.pending_imem_dma_span());
                 machine.complete_imem_dma(&mut imem);
