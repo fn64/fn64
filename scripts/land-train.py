@@ -101,6 +101,7 @@ PUSH_RETRIES = 2
 RESULT_TTL_S = 7 * 24 * 3600
 GENERATED_DOCS = "scripts/generated-docs.json"
 RUNNER_PATH = "scripts/land-train.py"
+WATCH_PATH = "scripts/main-watch.py"
 LOCK_POLL_S = 5
 FETCH_TIMEOUT_S = 300  # a fetch that hangs under ship-lock would hold every lane's landing
 STALL_S = 1800  # a waiting land.sh gives up when the train state has not moved for this long
@@ -368,9 +369,15 @@ class Train:
     def watcher_alive(self):
         """The post-land full gate (scripts/main-watch.py) is the backstop for an affected-scope
         receipt: it re-gates main in full after every landing. Without a live watcher nothing
-        covers the crates an affected-scope gate skipped."""
-        return subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("main-watch.py")), "alive"],
-                              cwd=self.cwd, capture_output=True).returncode == 0
+        covers the crates an affected-scope gate skipped. Asks origin/main's main-watch.py, as
+        run-main runs origin/main's land-train.py: the runner file has no main-watch.py beside
+        it, and a lane's checkout copy is the lane's to change. Fed on stdin to an isolated
+        interpreter, so no file can be pruned under it and the lane's cwd adds no modules."""
+        r = git("show", f"refs/remotes/origin/main:{WATCH_PATH}", cwd=self.cwd, check=False)
+        if r.returncode != 0:
+            return False
+        return subprocess.run([sys.executable, "-I", "-", "alive"], input=r.stdout, text=True, cwd=self.cwd,
+                              capture_output=True).returncode == 0
 
     def full_receipt(self, tree, require_full_scope=False):
         """A receipt counts only if the gate wrote it: it parses, names this tree, records a
@@ -2256,7 +2263,8 @@ def self_test():
 
         # run-main runs origin/main's land-train.py, never the holder's checkout copy: here
         # the holder's copy refuses every train, and the landing still goes through.
-        rms = glane("rmsetup", {RUNNER_PATH: Path(__file__).read_text()}, regen=False)
+        rms = glane("rmsetup", {RUNNER_PATH: Path(__file__).read_text(),
+                                WATCH_PATH: Path(__file__).with_name("main-watch.py").read_text()}, regen=False)
         land(rms, enqueue(rms, "rmsetup"), 0)
         rmh = lane("rmh", "1")
         (rmh / "scripts").mkdir(exist_ok=True)
@@ -2286,6 +2294,37 @@ def self_test():
             sh(f"git remote set-url origin {url}", rmh)
         assert r.returncode == 0 and "no train to run" in r.stderr, (r.returncode, r.stderr[-500:])
         assert t.result(krm)["status"] == "landed", t.result(krm)
+
+        # An affected-scope receipt counts at the train's claim under run-main, whose runner file
+        # has no main-watch.py beside it: `alive` comes from origin/main's main-watch.py, here
+        # against a heartbeat for this live process. With the heartbeat gone, the claim ejects.
+        hb = t.root.parent / "fn64-main-watch"
+        hb.mkdir(exist_ok=True)
+        lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], capture_output=True, text=True,
+                                env=dict(os.environ, TZ="UTC", LC_ALL="C")).stdout.strip()
+
+        def heartbeat(on):
+            if on:
+                (hb / "alive.json").write_text(json.dumps({"pid": os.getpid(), "started": lstart, "at": time.time()}))
+                (hb / "state.json").write_text(json.dumps({"last_pass_at": time.time(), "last_green_at": time.time()}))
+            else:
+                (hb / "alive.json").unlink(missing_ok=True)
+
+        def affected_run_main(name, before_claim=lambda: None):
+            wt = lane(name, "1")
+            Train(wt).record_receipt(git("rev-parse", "HEAD^{tree}", cwd=wt), dict(meta(), scope="affected", crates="c"))
+            (wt / WATCH_PATH).write_text("raise SystemExit(1)\n")  # the lane's copy says dead; origin/main's decides
+            key = enqueue(wt, name)
+            before_claim()
+            r = subprocess.run([sys.executable, str(wt / RUNNER_PATH), "run-main", "--key", key], cwd=wt,
+                               capture_output=True, text=True)
+            return t.result(key), r.stderr[-800:]
+        heartbeat(True)
+        got, err = affected_run_main("rma")
+        assert got["status"] == "landed", ("an affected-scope receipt was rejected at claim with a live watcher", got, err)
+        with quiet():
+            got, err = affected_run_main("rmb", before_claim=lambda: heartbeat(False))
+        assert got["status"] == "ejected" and "receipt" in got["reason"], ("claim ignored a dead watcher", got, err)
 
         # lock-run against a fake ship-lock: leave the queue once another train resolves
         # the entry, never stop a lock it holds, and give up only on a stall.

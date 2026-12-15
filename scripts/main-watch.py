@@ -91,8 +91,11 @@ def pid_alive(pid):
 
 def proc_start(pid):
     """The process's start time as ps prints it, or "" when no such process runs: with the
-    pid it names one process, since a recycled pid starts later."""
-    r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    pid it names one process, since a recycled pid starts later. The heartbeat's writer and
+    every reader (land.sh, the train, a lane's gate) must print it alike: ps renders it in the
+    caller's TZ and locale, so both are pinned."""
+    r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                       env=dict(os.environ, TZ="UTC", LC_ALL="C"))
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
@@ -161,7 +164,9 @@ class Watch:
         self.red = self.common / "fn64-main-red.json"
         self.train = self.common / "fn64-land-train"
         self.reverted = self.train / "reverted.jsonl"
-        self.timings = gate_timings_file(self.common)
+        # Found when gating, not here: `alive` must run as a lone copy of this file (land-train.py
+        # feeds origin/main's to python on stdin, with no pipeline-gate-run.py beside it).
+        self.timings = None
         self.gate, self.land = gate, land
         self.step_runner = step_runner or self.run_step
         self.has_receipt = has_receipt or self.receipt_for
@@ -286,6 +291,8 @@ class Watch:
     def run_gate(self, head):
         """(passed, failing step records in order, log path)."""
         self.checkout(head)
+        if self.timings is None:
+            self.timings = gate_timings_file(self.common)
         self.timings.parent.mkdir(parents=True, exist_ok=True)
         self.timings.write_text("")
         out = self.root / f"gate-{head[:12]}.log"
@@ -658,6 +665,15 @@ def self_test():
                 leftover.wait()
             w.lock()
 
+            # The heartbeat's start time reads the same whatever the reader's TZ and locale.
+            tz = os.environ.get("TZ")
+            try:
+                os.environ["TZ"] = "Asia/Kolkata"
+                east = proc_start(os.getpid())
+                os.environ["TZ"] = "America/Los_Angeles"
+                assert east and proc_start(os.getpid()) == east, "proc_start depends on the caller's TZ"
+            finally:
+                os.environ.pop("TZ") if tz is None else os.environ.__setitem__("TZ", tz)
             # alive: a live pid, a fresh heartbeat, and a recent completed pass.
             assert not w.alive()
             w.beat()

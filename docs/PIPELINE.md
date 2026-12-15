@@ -119,6 +119,7 @@ the train's `--fast` gate inherits it.
 The affected scope depends on the post-land full gate. `local-gate.sh` gates every crate, and says so, whenever
 `python3 scripts/main-watch.py alive` exits non-zero (no heartbeat, a dead pid, a heartbeat older than its limit, or
 no full pass recently). `land-train.py has-receipt` and the train count an affected-scope receipt only while that check
+(run from `origin/main`'s `main-watch.py`, as the train runs `origin/main`'s `land-train.py`, never a lane's copy)
 passes and `rustc -V` equals the version recorded in the receipt; otherwise the tree is gated again, in full. If the
 watcher dies, the next gate is full with no flag.
 
