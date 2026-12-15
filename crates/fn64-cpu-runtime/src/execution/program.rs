@@ -1589,6 +1589,14 @@ impl BlockProgram {
                     resume,
                 } => match resolver.resolve_call_in(source_bank, target_pc, resume, ctx, mem) {
                     Ok(CallResolution::Guest(next)) => {
+                        if crate::runtime::take_interrupt_window_boundary() {
+                            ctx.provenance.resolved(next);
+                            return Ok(DispatchRun {
+                                exit: BlockExit::Checkpoint(next),
+                                instructions,
+                                blocks,
+                            });
+                        }
                         entry = next;
                         continue;
                     }
@@ -1643,7 +1651,17 @@ impl BlockProgram {
             };
 
             match resolution {
-                Ok(next) => entry = next,
+                Ok(next) => {
+                    if crate::runtime::take_interrupt_window_boundary() {
+                        ctx.provenance.resolved(next);
+                        return Ok(DispatchRun {
+                            exit: BlockExit::Checkpoint(next),
+                            instructions,
+                            blocks,
+                        });
+                    }
+                    entry = next;
+                }
                 Err(fault) => {
                     if fault.kind != CpuFaultKind::NoActiveGeneration {
                         crate::run_evidence::unsupported(ctx, fault);

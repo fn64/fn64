@@ -424,7 +424,9 @@ pub use rom_image::{
     shard_words, RomImageError,
 };
 pub use runtime::{
-    call_host_or_recompiled, discard_executable_write_boundary, guest_write_epoch,
+    call_host_or_recompiled, discard_executable_write_boundary,
+    discard_interrupt_window_boundary, guest_write_epoch, take_interrupt_window_boundary,
+    take_post_instruction_boundaries, PostInstructionBoundaries,
     guest_write_token,
     host_section_resident, notify_bootstrap_or_import_write, notify_cpu_instruction_store,
     notify_function_entry, notify_host_abi_write, notify_pi_dma_write, notify_rdp_renderer_write,

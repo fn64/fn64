@@ -1099,13 +1099,37 @@ impl RecompContext {
         if self.cop0_status & STATUS_ERL != 0 {
             self.provenance.abandon_interrupt();
             self.cop0_status &= !STATUS_ERL;
+            self.note_interrupt_window();
             self.cop0_error_epc
         } else {
             if self.cop0_status & STATUS_EXL != 0 {
                 self.provenance.return_to_epc(self.cop0_epc);
             }
             self.cop0_status &= !STATUS_EXL;
+            self.note_interrupt_window();
             self.cop0_epc
+        }
+    }
+
+    /// Whether Status admits an interrupt already latched in Cause.IP: IE set,
+    /// EXL and ERL clear, and `Status.IM & Cause.IP` nonempty (VR4300 User's
+    /// Manual 6.3).
+    #[inline]
+    pub fn latched_interrupt_deliverable(&self) -> bool {
+        const STATUS_IE: u32 = 1;
+        const STATUS_EXL_ERL: u32 = 0b110;
+        const IP_MASK: u32 = 0xFF << 8;
+        self.cop0_status & STATUS_IE != 0
+            && self.cop0_status & STATUS_EXL_ERL == 0
+            && self.cop0_status & self.cop0_cause & IP_MASK != 0
+    }
+
+    /// A Status/Cause write or ERET that opens the gate on a latched interrupt
+    /// asks the running slice to return at the next instruction boundary.
+    #[inline]
+    fn note_interrupt_window(&self) {
+        if self.latched_interrupt_deliverable() {
+            request_interrupt_window_boundary();
         }
     }
 
@@ -1705,10 +1729,12 @@ impl RecompContext {
                     self.provenance.abandon_interrupt();
                 }
                 self.cop0_status = value;
+                self.note_interrupt_window();
             }
             13 => {
                 const SOFTWARE_IP: u32 = 0b11 << 8;
                 self.cop0_cause = (self.cop0_cause & !SOFTWARE_IP) | (value & SOFTWARE_IP);
+                self.note_interrupt_window();
             }
             14 => self.cop0_epc = value,
             0 => self.cop0_index = value,

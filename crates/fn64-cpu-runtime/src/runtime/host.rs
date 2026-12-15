@@ -380,8 +380,11 @@ thread_local! {
     static READ_OBSERVER: std::cell::Cell<Option<ReadObserver>> = const {
         std::cell::Cell::new(None)
     };
-    static EXECUTABLE_WRITE_BOUNDARY: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
+    /// Pending post-instruction boundary requests, as
+    /// [`PostInstructionBoundaries`] bits: one cell, so the per-instruction
+    /// drain is a single thread-local read that writes only when nonzero.
+    static POST_INSTRUCTION_BOUNDARIES: std::cell::Cell<u8> = const {
+        std::cell::Cell::new(0)
     };
     static UNSUPPORTED_OBSERVER: std::cell::Cell<Option<UnsupportedObserver>> = const {
         std::cell::Cell::new(None)
@@ -551,7 +554,7 @@ pub fn set_read_observer(observer: Option<ReadObserver>) -> Option<ReadObserver>
 pub fn set_guest_write_boundary_observer(
     observer: Option<GuestWriteBoundaryObserver>,
 ) -> Option<GuestWriteBoundaryObserver> {
-    EXECUTABLE_WRITE_BOUNDARY.with(|pending| pending.set(false));
+    clear_boundary(PostInstructionBoundaries::EXECUTABLE_WRITE);
     GUEST_WRITE_STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.session = state
@@ -607,7 +610,7 @@ pub fn guest_write_epoch() -> u64 {
 /// its delay slot has completed, so invalidation cannot split the pair.
 #[inline]
 pub fn take_executable_write_boundary() -> bool {
-    EXECUTABLE_WRITE_BOUNDARY.with(|pending| pending.replace(false))
+    take_boundary(PostInstructionBoundaries::EXECUTABLE_WRITE)
 }
 
 /// Discard a boundary request after an external writer's owner has already
@@ -619,7 +622,92 @@ pub fn take_executable_write_boundary() -> bool {
 /// make the next generation stop after its first instruction for a write that
 /// has already been serviced.
 pub fn discard_executable_write_boundary() {
-    EXECUTABLE_WRITE_BOUNDARY.with(|pending| pending.set(false));
+    clear_boundary(PostInstructionBoundaries::EXECUTABLE_WRITE);
+}
+
+/// Record that a COP0 write or ERET just made an already-latched interrupt
+/// deliverable. The VR4300 takes it at the next instruction boundary, so the
+/// running slice must return there for the dispatcher's interrupt sample.
+#[inline]
+pub(crate) fn request_interrupt_window_boundary() {
+    request_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);
+}
+
+/// Consume a pending interrupt-window request at an instruction boundary.
+#[inline]
+pub fn take_interrupt_window_boundary() -> bool {
+    take_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW)
+}
+
+/// Drop a request the dispatcher's own interrupt sample already covers.
+#[inline]
+pub fn discard_interrupt_window_boundary() {
+    clear_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);
+}
+
+/// Requests an instruction boundary may owe its runner, drained together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostInstructionBoundaries(u8);
+
+impl PostInstructionBoundaries {
+    const EXECUTABLE_WRITE: u8 = 1;
+    const INTERRUPT_WINDOW: u8 = 2;
+
+    pub const fn executable_write(self) -> bool {
+        self.0 & Self::EXECUTABLE_WRITE != 0
+    }
+
+    pub const fn interrupt_window(self) -> bool {
+        self.0 & Self::INTERRUPT_WINDOW != 0
+    }
+
+    /// The interrupt-window request alone, for a caller that serves only the
+    /// executable write at this boundary.
+    pub const fn interrupt_window_only(self) -> Self {
+        Self(self.0 & Self::INTERRUPT_WINDOW)
+    }
+
+    /// Put back requests the caller drained but cannot serve at this
+    /// boundary.
+    pub fn restore(self) {
+        if self.0 != 0 {
+            POST_INSTRUCTION_BOUNDARIES.with(|pending| pending.set(pending.get() | self.0));
+        }
+    }
+}
+
+/// Drain every pending boundary request with one thread-local read.
+#[inline]
+pub fn take_post_instruction_boundaries() -> PostInstructionBoundaries {
+    POST_INSTRUCTION_BOUNDARIES.with(|pending| {
+        let bits = pending.get();
+        if bits != 0 {
+            pending.set(0);
+        }
+        PostInstructionBoundaries(bits)
+    })
+}
+
+#[inline]
+fn take_boundary(bit: u8) -> bool {
+    POST_INSTRUCTION_BOUNDARIES.with(|pending| {
+        let bits = pending.get();
+        if bits & bit == 0 {
+            return false;
+        }
+        pending.set(bits & !bit);
+        true
+    })
+}
+
+#[inline]
+fn request_boundary(bit: u8) {
+    POST_INSTRUCTION_BOUNDARIES.with(|pending| pending.set(pending.get() | bit));
+}
+
+#[inline]
+fn clear_boundary(bit: u8) {
+    POST_INSTRUCTION_BOUNDARIES.with(|pending| pending.set(pending.get() & !bit));
 }
 
 /// Install the host's unsupported-instruction evidence sink. The translated
@@ -680,7 +768,7 @@ fn dispatch_write_observers(
             // executes a later translated instruction -> host retires A`.
             // The runner consumes this only after the current instruction, or
             // after the complete branch/delay pair when the store is its slot.
-            EXECUTABLE_WRITE_BOUNDARY.with(|pending| pending.set(true));
+            request_boundary(PostInstructionBoundaries::EXECUTABLE_WRITE);
         }
     }
 }
