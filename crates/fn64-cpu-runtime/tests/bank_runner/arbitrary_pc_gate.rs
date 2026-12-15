@@ -1020,7 +1020,7 @@ fn main() {{
                 epc,
                 branch_delay: false,
                 instruction_code: 0,
-                bad_vaddr: Some(0x8000_1002),
+                bad_vaddr: Some(0xffff_ffff_8000_1002),
                 coprocessor: None,
             }},
         }}) if pc == GuestPc::new(0x8000_1002) && epc == GuestPc::new(0x8000_1002)
@@ -1047,7 +1047,7 @@ fn main() {{
                 exception: CpuException::AddressErrorLoad,
                 epc,
                 branch_delay: false,
-                bad_vaddr: Some(0x8000_2002),
+                bad_vaddr: Some(0xffff_ffff_8000_2002),
                 ..
             }},
         }}) if pc == GuestPc::new(0x8000_2002) && epc == GuestPc::new(0x8000_2002)
@@ -1103,7 +1103,7 @@ fn main() {{
         &mut mem,
         &mut resolve_fetch,
     ).unwrap();
-    assert_eq!(fetch_dispatch_ctx.cop0_badvaddr, 0x8000_1002);
+    assert_eq!(fetch_dispatch_ctx.cop0_badvaddr, 0xffff_ffff_8000_1002);
     assert_eq!(fetch_dispatch_ctx.cop0_epc, 0x8000_1004);
     assert_eq!((fetch_dispatch_ctx.cop0_cause >> 2) & 0x1F, 4);
     assert_eq!(fetch_dispatch_ctx.cop0_cause & (1 << 31), 0);
