@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -96,6 +97,17 @@ def resolve_sha(prefix: str) -> tuple[str, int]:
 
 # The ref a candidate's base is read from: the main commit its tree was built on.
 MAIN_REFS = ("origin/main", "main")
+
+
+@functools.cache
+def contains(change: str, sha: str | None) -> bool | None:
+    """Is `change` in `sha`'s history? None when git cannot tell (no sha, or one
+    this clone lacks)."""
+    if not sha:
+        return None
+    rc = subprocess.run(["git", "-C", str(REPO), "merge-base", "--is-ancestor", change, sha],
+                        capture_output=True).returncode
+    return {0: True, 1: False}.get(rc)
 
 
 def candidate_base(sha: str | None) -> str | None:
@@ -295,7 +307,12 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: s
         else:
             print(f"candidate run #{run_id}: compared with main {run['kind']} run(s) at its base {base[:10]}: "
                   + ", ".join(f"#{r}" for r in at_base))
-    regs = views.regressions_vs_previous(state, run_id, base)
+    crossed: list[dict] = []
+    regs = views.regressions_vs_previous(state, run_id, base, contains=contains, held=crossed)
+    for r in crossed:
+        b = r["boundary"]
+        print(f"input boundary, not compared: {r['rom'][:12]} {r['regression']} (run #{r['prev_run_id']} -> "
+              f"#{r['run_id']} straddle {b['change'][:9]} (#{b['issue']}): {b['why']})")
     held = [r for r in regs if (r["run_id"], r["rom"], r["regression"]) in withdrawn]
     regs = [r for r in regs if r not in held]
     for r in held:

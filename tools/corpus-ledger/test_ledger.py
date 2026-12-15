@@ -311,6 +311,50 @@ class RecordTests(unittest.TestCase):
         self.assertEqual([json.loads(l)["retracted"] for l in log.read_text().splitlines() if "retracted" in l],
                          ["recheck: same-base rule", "recheck: baseline", "measurement artifact"])
 
+    def test_stage_drops_across_an_input_boundary_with_a_press_are_not_regressions(self):
+        boundary = {"change": self.sha_b, "issue": 1, "why": "input reaches the game"}
+        with mock.patch.object(views, "INPUT_BOUNDARIES", (boundary,)):
+            pre = {"fn64_sha": self.sha_a, "flags": "--fields 600 --press-a-at 60", "knobs": None}
+            post = {"fn64_sha": self.sha_b, "flags": None, "knobs": "pace-60hz press-a@60"}
+            quiet = {"fn64_sha": self.sha_b, "flags": "--fields 600 (no --press-a-at)", "knobs": "press A off"}
+            self.assertIs(views.input_boundary(pre, post, ledger.contains), boundary)
+            self.assertIs(views.input_boundary({**pre, "flags": None}, post, ledger.contains), boundary)
+            # Past the change without a press, both sides measured no input.
+            self.assertIsNone(views.input_boundary(pre, quiet, ledger.contains))
+            self.assertIsNone(views.input_boundary(post, post, ledger.contains))
+            self.assertIsNone(views.input_boundary({**pre, "fn64_sha": None}, post, ledger.contains))
+            self.assertTrue(views.input_dependent("stage NU -> C", "census-600f"))
+            self.assertTrue(views.input_dependent("stage D2 -> D1", "stage-d"))
+            self.assertFalse(views.input_dependent("stage B -> none", "census-600f"))
+            self.assertFalse(views.input_dependent("stage NU -> none", "census-600f"))
+            self.assertFalse(views.input_dependent("fields 1800 -> 37 at stage B", "census-600f"))
+
+            shown = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False},
+                     {"sha256": ROMS[1], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
+            later = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": True},
+                     {"sha256": ROMS[1], "rc": 0, "vi_irqs": 0, "gfx_tasks": 0, "blank": True}]
+            self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a,
+                                      "--knobs", "press-a@60", str(self.sweep("p1.jsonl", shown)))[0], 0)
+            rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b,
+                               "--knobs", "press-a@60", str(self.sweep("p2.jsonl", later)))
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"input boundary, not compared: {ROMS[0][:12]} stage NU -> C (run #1 -> #2 straddle "
+                          f"{self.sha_b[:9]} (#1): input reaches the game)", out)
+            self.assertNotIn(f"REGRESSION {ROMS[0][:12]}", out)
+            self.assertIn(f"REGRESSION {ROMS[1][:12]}", out)
+            # A flag logged before the rule knew the boundary is retracted by recheck.
+            log = self.ldir / "regressions.jsonl"
+            store.append_private(log, json.dumps({"rom": ROMS[0], "run_id": 2, "regression": "stage NU -> C", "prev_run_id": 1}))
+            rc, out = self.cli("--no-summary", "recheck", "--run", "2", "--reason", "input boundary")
+            self.assertIn("run #2: 1 logged regression(s) retracted, 1 found now", out)
+            self.assertEqual(sorted(k[1] for k in ledger.logged_regressions(log)), [ROMS[1]])
+            # Without a press past the change, the same drop is a regression.
+            rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_a,
+                               "--knobs", "press-a@60", str(self.sweep("q1.jsonl", shown[:1])))
+            rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b,
+                               str(self.sweep("q2.jsonl", later[:1])))
+            self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
+
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"
         d.mkdir()

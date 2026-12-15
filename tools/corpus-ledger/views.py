@@ -3,6 +3,7 @@ per-sha funnel. Text for the CLI, one static HTML page for the dashboard."""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -343,14 +344,57 @@ def regression(prev, row, kind: str) -> str | None:
     return None
 
 
-def regressions_vs_previous(state: State, run_id: int, base: str | None = None) -> list[dict]:
+# Changes before which a run's knobs did not measure what they say. Before
+# 3b7d4c91f (#326) the PIF refreshed pad state only on the SI write (about
+# 1 Hz), so a `--press-a-at` press never reached the game: a run with it
+# measured the attract or title loop, the same as a run without it.
+INPUT_BOUNDARIES = (
+    {"change": "3b7d4c91f73af7eaa801db13b487c5dec28d4ae4", "issue": 326,
+     "why": "A-press input reaches the game only from here"},
+)
+_PRESS = re.compile(r"--press-a-at\s+\d|press[- _]?a(?:[- _]?at)?\s*@?\s*\d", re.I)
+
+
+def presses(run: dict) -> bool:
+    """The run pressed A, as its runner flags or knobs say."""
+    return any(_PRESS.search(run.get(field) or "") for field in ("flags", "knobs"))
+
+
+def input_boundary(prev_run: dict, run: dict, contains) -> dict | None:
+    """The input boundary two runs straddle such that their rows do not measure
+    the same thing: one side is built past the change and pressed (input
+    reached the game), the other is not past it (input could not). A side not
+    past it measured no input with or without a press, so a pair whose later
+    side did not press still compares. `contains(change, sha)` is True, False,
+    or None when git cannot tell; None compares as before."""
+    for b in INPUT_BOUNDARIES:
+        sides = [contains(b["change"], r["fn64_sha"]) for r in (prev_run, run)]
+        if None in sides or sides[0] == sides[1]:
+            continue
+        if presses((prev_run, run)[sides.index(True)]):
+            return b
+    return None
+
+
+def input_dependent(what: str, kind: str) -> bool:
+    """A stage drop that input can cause: from C or NU to a rung that still has
+    VI live, or any Stage D drop. A drop to no VI at all, and a crash-field
+    drop, still compare."""
+    words = what.split()
+    return words[0] == "stage" and (kind == "stage-d" or (words[1] in ("C", "NU") and words[3] != "none"))
+
+
+def regressions_vs_previous(state: State, run_id: int, base: str | None = None, contains=None,
+                            held: list | None = None) -> list[dict]:
     """ROMs in `run_id` that regressed (see `regression`) against a main-scope
     result of the same kind. A main run is compared with the latest earlier one,
     in main-history order. A candidate is compared only with main runs measured
     at `base`, the main commit it was built on: a main run at any other commit
     differs by every change between the two, so its rows say nothing about the
     candidate's own change. No base, or no main run at it: nothing to compare.
-    Candidate runs never become the baseline."""
+    Candidate runs never become the baseline. With `contains` (see
+    `input_boundary`), a drop `input_dependent` on across an input boundary is
+    not a regression; it goes to `held` with the boundary instead."""
     run = state.run(run_id)
     kind = run["kind"]
     if run["scope"] == "main":
@@ -368,6 +412,11 @@ def regressions_vs_previous(state: State, run_id: int, base: str | None = None) 
             continue
         prev = state.results[prev_run["run_id"]][rom]
         what = regression(prev, row, kind)
+        if what and contains and input_dependent(what, kind) and (b := input_boundary(prev_run, run, contains)):
+            if held is not None:
+                held.append({"rom": rom, "regression": what, "run_id": run_id, "prev_run_id": prev_run["run_id"],
+                             "boundary": b})
+            continue
         if what:
             out.append({
                 "rom": rom, "regression": what, "run_id": run_id, "kind": run["kind"], "fn64_sha": run["fn64_sha"],

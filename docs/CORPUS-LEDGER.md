@@ -84,6 +84,15 @@ into a panic:
   not a regression.
 - A run that exits cleanly, or hits a wall or CPU cap, before the horizon is
   not compared on fields. How far it got depends on the host's load.
+- A stage drop from C, NU or a Stage D tier is not compared across an input
+  boundary (`views.INPUT_BOUNDARIES`: 3b7d4c91f, #326) when the run past the
+  boundary pressed A, as its runner flags or knobs say. Before the boundary
+  a press never reached the game, so the two runs measured different
+  screens. `record` and `recheck` print each such pair as `input boundary,
+  not compared` and log nothing for it. A drop to no VI at all and a
+  crash-field drop still compare, and so does a pair whose later run did not
+  press: neither side measured input. A run whose sha git cannot place
+  compares as before.
 - Each entry also carries `first_gfx_field` before and after, where the probe
   printed it, and `"rule": "stage-reached"`. Lines written before this rule
   carry a `dropped` list instead.
@@ -442,6 +451,8 @@ sha>`), not by date.
 | 045525901 | AOT inner call dispatch sends a call to a routine recognized as a host function after install to the host, through LateHostBindings, revalidating the running thread as the unified loop does, instead of running its guest copy (#383). The commit's A/B (lane report, not a gate): frame traces identical in 8 runs on 2 Stage D ROMs, emulation time within run-to-run spread. Two ordering gaps it can now reach are tracked in #400. | AOT runtime and Stage D rows of ROMs that decompress or copy host routines into RDRAM |
 | 476b3bdcf | Device accesses are charged from one per-region table in every CPU lane: RCP register reads 6 cycles, MI reads 2, cartridge-bus reads the live PI domain's direct word read (194 at retail DOM1), RDRAM-register and PIF reads the RCP floor, writes free. The generated-C lane drops its flat 32 cycles per access and suspends with the stall; the Rust block, AOT and dynamic lanes, which charged nothing, now spend the slice budget on it. The host-libultra busy-retry keeps 32 cycles until #357. Lane 6's MacBook A/B (lane report, not in the commit): 68 of 74 rows identical, 6ac38612aaae and b440ff2e3bdc reach first frame 14 fields earlier, CPU +0.04%. | Runtime and Stage D rows of ROMs that poll device registers, in every lane |
 | 35ee23a71 | Performance only (#336): transfer dispatch rejects targets no bank owns from the span index's bounds before any bank lookup. The commit's A/B: median of five inputs' mean CPU ms per VI 49.80 → 47.60; K10 traces byte-identical for 25 inputs and 3,033 VI fields (ledger runs 297–300). | None expected: a row that moves across it points at a bug in it |
+| 3b7d4c91f | The PIF runs the Joybus frame on every read DMA, not only on the write (#326), so pad state refreshes at the game's poll rate; the commit measured port-1 reads on one ROM going from 1/s to 60/s. **Input boundary:** before it, a `--press-a-at` press never reached the game, so every earlier census, sweep or reel run with a press measured the attract or title loop, the same as a run without one. Lane 10's bisect (lane report, not in the commit) traced the G1 "NU → C regressions" to this change, with ledger runs #372 (press) and #373 (no press) at a5fde2f3e. | Every runtime, Stage D and reel row of a run with a press. Stage drops across it are not compared (see the rule above) |
+| 79f5f494b | Discovery ends a control-flow graph at ERET, which the runtime resolves through COP0 with no delay slot, and keeps independently proven entries after it (Lane 7). The commit's A/B on dad07c438: 341 preparations, 281 unit sets changed, 32/32 capture controls byte-identical; full gates on 41 pairs (30 stratified samples) gave one new pass and zero losses; median and p90 generated code each shed 66 words. | Discover rows and Stage A (aot-gate) rows. Lane 7's full 341-ROM Stage A sweep at 79f5f494b is the measurement; Stage A totals move only when it is recorded |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
