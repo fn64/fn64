@@ -80,6 +80,22 @@ def ignored(ref: str) -> bool:
     ).returncode == 0
 
 
+def ignored_many(refs: set[str]) -> set[str]:
+    """The subset of `refs` that .gitignore covers: one git call instead of one per ref
+    (2000+ doc references made `ignored` alone about 22 s of the run)."""
+    # `git check-ignore` is fatal for a path beyond a symlink (a migrated worktree's `target`),
+    # and one fatal path aborts the whole batch; `ignored()` answers False for such a path, so
+    # keep them out of the batch to give the same answer.
+    refs = {r for r in refs if not any((ROOT / parent).is_symlink() for parent in Path(r).parents if str(parent) != ".")}
+    if not refs:
+        return set()
+    out = subprocess.run(
+        ["git", "check-ignore", "--stdin", "-z"], cwd=ROOT, capture_output=True,
+        input="\0".join(sorted(refs)).encode() + b"\0",
+    )
+    return {p.decode() for p in out.stdout.split(b"\0") if p}
+
+
 def _tracked_md(root: Path) -> list[Path]:
     """Every tracked markdown file under `root`.
 
@@ -133,6 +149,7 @@ TRAIL = ".,;:)]}'\""
 
 def check_refs() -> None:
     global checked
+    candidates: list[tuple[Path, int, str]] = []
     for doc in docs():
         text = doc.read_text()
         if superseded(text):
@@ -167,15 +184,18 @@ def check_refs() -> None:
                 after = line[line.index(raw) + len(raw):]
                 if "*" in ref or ref.endswith("/") or after[:1] == "*":
                     continue
-                # Build artifacts (target/, recompiled/) exist only after a
-                # build and are gitignored; a doc naming one is telling you to
-                # delete or inspect it, not claiming it's checked in.
-                if ignored(ref):
-                    continue
-                checked += 1
-                if not (ROOT / ref).exists():
-                    rel = doc.relative_to(ROOT)
-                    fail(f"{rel}:{lineno}", f"references {ref} which does not exist")
+                candidates.append((doc, lineno, ref))
+    # Build artifacts (target/, recompiled/) exist only after a build and are
+    # gitignored; a doc naming one is telling you to delete or inspect it, not
+    # claiming it's checked in.
+    skip = ignored_many({ref for _, _, ref in candidates})
+    for doc, lineno, ref in candidates:
+        if ref in skip:
+            continue
+        checked += 1
+        if not (ROOT / ref).exists():
+            rel = doc.relative_to(ROOT)
+            fail(f"{rel}:{lineno}", f"references {ref} which does not exist")
 
 
 # --- 2. every workspace member appears in README's crate table ---------------

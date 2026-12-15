@@ -18,6 +18,7 @@ The pair that matters most:
 Run: python3 scripts/test-lint-docs-anchors.py    (stdlib only, ~0.1 s)
 """
 import importlib.util
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -232,6 +233,34 @@ class AgentsTriggerTests(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("#one-vector-type-per-port", errors[0])
         self.assertIn("not found", errors[0])
+
+
+class IgnoredBatchTests(unittest.TestCase):
+    """ignored_many() must answer exactly what the per-path `ignored()` answers."""
+
+    def test_batch_matches_the_per_path_answer(self):
+        refs = {"target/debug/x", "target", "README.md", "docs/DESIGN.md", "recompiled/a.c",
+                "crates/none/at/all.rs", "scripts/lint-docs.py"}
+        self.assertEqual(lint_docs.ignored_many(refs), {r for r in refs if lint_docs.ignored(r)})
+        self.assertNotIn("README.md", lint_docs.ignored_many(refs))
+        self.assertEqual(lint_docs.ignored_many(set()), set())
+
+    def test_a_path_beyond_a_symlink_does_not_abort_the_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "r"
+            repo.mkdir()
+            git = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+            git("init", "-q")
+            (repo / ".gitignore").write_text("/target\nout/\n")
+            (Path(tmp) / "real").mkdir()
+            (repo / "target").symlink_to(Path(tmp) / "real")
+            saved = lint_docs.ROOT
+            lint_docs.ROOT = repo
+            try:
+                got = lint_docs.ignored_many({"target/debug/x", "out/a.bin", "src/lib.rs"})
+            finally:
+                lint_docs.ROOT = saved
+        self.assertEqual(got, {"out/a.bin"})
 
 
 if __name__ == "__main__":
