@@ -60,6 +60,7 @@ STEP_TIMEOUT_S = 3600
 LAND_TIMEOUT_S = 6 * 3600
 FETCH_TIMEOUT_S = 300
 KILL_GRACE_S = 30
+NOSTEP_LIMIT = 3  # consecutive no-step gates on one head before the loud "cannot start" notice
 TIMED_OUT = 124
 HERE = Path(__file__).resolve().parent
 SELF = "scripts/main-watch.py"
@@ -148,6 +149,11 @@ class Inconclusive(Exception):
 
 class GateKilled(Exception):
     """The gate was stopped by a signal from outside: not a verdict on the head."""
+
+
+class GateNoStep(Exception):
+    """The gate failed before it ran any step (a checkout, PATH or disk that was not ready):
+    nothing was tested, so it is not a verdict on the head either."""
 
 
 class Watch:
@@ -302,11 +308,14 @@ class Watch:
         log(f"full gate on {head[:12]}, log {out}")
         with open(out, "w") as fh:
             rc = self.run(["bash", "-c", self.gate], GATE_TIMEOUT_S, env=env, stdout=fh, stderr=subprocess.STDOUT)
-        failed = [r for r in read_jsonl(self.timings) if r.get("exit") not in (0, None)]
+        steps = read_jsonl(self.timings)
+        failed = [r for r in steps if r.get("exit") not in (0, None)]
         # Killed itself (negative), or a signal exit (128+N, pipeline-gate-run's report of a
         # direct kill) with no step recording a failure: an outside stop, not a red head.
         if rc < 0 or (rc > 128 and not failed):
             raise GateKilled(f"the gate on {head[:12]} was stopped by a signal (exit {rc}); see {out}")
+        if rc != 0 and not steps:
+            raise GateNoStep(f"the gate on {head[:12]} exited {rc} before running any step; see {out}")
         return rc == 0, failed, str(out)
 
     def run_step(self, argv):
@@ -390,6 +399,21 @@ class Watch:
                 # Not checked, not a pass: the next pass gates this head again.
                 self.notify("inconclusive", f"{err}; no verdict, gating {head[:12]} again", head=head)
                 return "killed"
+            except GateNoStep as err:
+                # Not checked and not a pass, so `alive` lapses if it never starts. Loud once
+                # it has failed NOSTEP_LIMIT times running: a gate that cannot start is a
+                # watcher fault to fix, never a red main.
+                st = self.state()
+                prev = st.get("nostep") or {}
+                count = prev.get("count", 0) + 1 if prev.get("head") == head else 1
+                st["nostep"] = {"head": head, "count": count}
+                self.save(st)
+                if count < NOSTEP_LIMIT:
+                    self.notify("inconclusive", f"{err}; no verdict, gating {head[:12]} again", head=head)
+                elif count == NOSTEP_LIMIT:
+                    self.notify("cannot-start", f"{err}; {count} gates running could not start: the watcher "
+                                f"cannot test main until this is fixed", head=head)
+                return "nostep"
         if ok:
             if self.red.exists():
                 self.red.unlink()
@@ -407,6 +431,7 @@ class Watch:
         return self.passed(st, outcome)
 
     def passed(self, st, outcome):
+        st.pop("nostep", None)
         st["last_pass_at"] = time.time()
         if st["last_green"] == st["last_checked"]:
             st["last_green_at"] = st["last_pass_at"]
@@ -629,6 +654,9 @@ def self_test():
                 f"[ \"$rc\" = kill ] && kill -KILL $$; "
                 f"[ \"$rc\" = step137 ] && {{ echo '{{\"step\":\"s137\",\"exit\":137,\"argv\":[\"true\"]}}' "
                 f">> \"$FN64_GATE_TIMINGS\"; exit 137; }}; exit $rc; fi; "
+                # boom: a step ran and passed, then the gate failed with no failed step recorded
+                # (a self-test or setup failure after the steps began).
+                "echo '{\"step\":\"setup\",\"exit\":0,\"argv\":[\"true\"]}' >> \"$FN64_GATE_TIMINGS\"; "
                 "test ! -e boom && python3 -c \"import json,os,subprocess; a=" + repr(argv).replace('"', "'") +
                 "; rc=subprocess.run(a).returncode; open(os.environ['FN64_GATE_TIMINGS'],'a').write("
                 "json.dumps({'step':'label, not a command','exit':rc,'argv':a})+chr(10)); raise SystemExit(rc)\"")
@@ -729,6 +757,19 @@ def self_test():
                 assert (st1["last_checked"], st1.get("last_pass_at")) == (st0["last_checked"], st0.get("last_pass_at")), how
                 assert read_jsonl(w.notices)[-1]["kind"] == "inconclusive", how
                 assert w.once() == "green" and w.state()["last_checked"] == head, how
+            # A gate that fails before any step (a getcwd EINTR at boot) is no verdict either:
+            # no red, the head stays unchecked, and only the NOSTEP_LIMIT-th in a row is loud.
+            head = commit("nostep")
+            st0 = w.state()
+            for i in range(1, NOSTEP_LIMIT + 2):
+                once_flag.write_text("1")
+                seen = len(read_jsonl(w.notices))
+                assert w.once() == "nostep" and not w.red.exists(), ("a gate that ran no step read as red", i)
+                st1 = w.state()
+                assert (st1["last_checked"], st1.get("last_pass_at")) == (st0["last_checked"], st0.get("last_pass_at")), i
+                want = ["inconclusive"] if i < NOSTEP_LIMIT else ["cannot-start"] if i == NOSTEP_LIMIT else []
+                assert [n["kind"] for n in read_jsonl(w.notices)[seen:]] == want, (i, want)
+            assert w.once() == "green" and w.state()["last_checked"] == head and "nostep" not in w.state()
             # A step that itself died of a signal (OOM's 137, recorded) is a step failure.
             commit("sig137")
             once_flag.write_text("step137")

@@ -172,6 +172,12 @@ receipt does not, since this gate is what backs it.
   128+N for a direct kill) with no step recording a failure is no verdict: an
   `inconclusive` notice, no red marker, the head stays unchecked and no pass is counted, so
   the next pass gates it again. A step that itself died of a signal is a step failure.
+- A gate that fails before it records any step tested nothing, so it is also no verdict. Examples
+  are a checkout, PATH or disk that is not ready, such as the `getcwd` EINTR right after a reboot
+  that made 56c73e965 falsely red. It gets an `inconclusive` notice, no red marker and no pass,
+  and the next pass gates the head again. The third such failure in a row on one head posts a
+  single `cannot-start` notice: the watcher cannot test `main` until someone fixes it. `alive`
+  lapses on its own because no pass completes.
 - On a failure it writes `<git-common-dir>/fn64-main-red.json` (status only) and re-runs
   the failing step. Each step's timing record carries the exact command
   (`scripts/gate-timings.py`, `argv`); a step's name is only a label.
