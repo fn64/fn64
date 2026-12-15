@@ -213,6 +213,9 @@ jobs:
       # local-gate: light
       - run: python3 scripts/test-pipeline-slot-jobs.py
       # A self-test the gate runs must not write its fixture steps into the gate's timings file.
+      # Full gate only: it reruns every fixture self-test (about 90 s), and the watcher's full gate
+      # catches a leak before it can make a red.
+      # local-gate: full-only
       # local-gate: light
       - run: python3 scripts/test-gate-self-test-timings.py
       # A light step's own subprocesses die with the gate, on a failed gate and a killed one.

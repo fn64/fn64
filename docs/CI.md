@@ -172,7 +172,8 @@ worktree match once SIGKILLed every process of the user on Studio.
   get separate files (holder names differing only in case still share one on APFS).
   A self-test the gate runs clears these variables first, so its fixture steps never land in
   the gate's file; `scripts/test-gate-self-test-timings.py` runs every one with a live file and
-  checks it stays empty.
+  checks it stays empty. It reruns every fixture, so it is a full-gate step (light and
+  full-only); the watcher's full gate catches a leak.
 
 Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
 

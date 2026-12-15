@@ -31,6 +31,13 @@ from pathlib import Path
 
 CI = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
 ORDER = ["python", "deny", "clippy", "test", "desktop", "full", "light", "lightfull"]
+# Placement the fast gate depends on: the generated-docs map check stays in every gate (two
+# lanes can break it together), and the slow fixture reruns stay on full gates only.
+REQUIRED = [
+    ("light", "python3 scripts/land-train.py --check-map"),
+    ("lightfull", "python3 scripts/land-train.py --self-test"),
+    ("lightfull", "python3 scripts/test-gate-self-test-timings.py"),
+]
 OPTIONAL = {"full", "light", "lightfull"}
 JOB_FAMILY = {"docs": "python", "lint": "clippy", "test": "test", "desktop-platforms": "desktop"}
 USES_MAPPED = {"EmbarkStudios/cargo-deny-action": ("deny", "cargo deny check")}
@@ -154,6 +161,9 @@ def self_test():
         pass
     else:
         raise AssertionError("a cargo step was accepted as light")
+    real = commands(CI.read_text())
+    for family, command in REQUIRED:
+        assert command in real[family], f"ci.yml: {command!r} must be a {family} step"
     print("pipeline-ci-steps self-test ok")
 
 

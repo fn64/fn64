@@ -56,7 +56,9 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
      copy: it judges every lane's queued entry, so a branch's train change takes effect
      only once it lands.
    - `--fast` skips any ci.yml step marked `# local-gate: full-only`, including the
-     train's own self-test, which every lane's full gate already ran. The cheap check that
+     train's own self-test and the fixture-timings rerun of every self-test
+     (`test-gate-self-test-timings.py`), which every lane's full gate and the watcher run. The
+     placements are asserted by `pipeline-ci-steps.py --self-test`. The cheap check that
      `scripts/generated-docs.json` matches the tree (`land-train.py --check-map`) stays
      in `--fast`, since two lanes can break it together.
    - Each train cleans the train worktree (untracked files, a leftover rebase) before it
@@ -291,6 +293,40 @@ below 50 GiB free on Data also prints a warning line to the agent's stderr file.
 "only more hardware would help", is CPU near capacity with queue wait near zero:
 `python3 scripts/pipeline-util-log.py summary --hours 1` prints load, the share of samples
 above 24, slot waiting, lock hold time and minimum free disk.
+
+### Gate-speed backlog (pipeline review, 15 Dec 2026)
+
+An independent read-only review of 19 landings (15:00–18:32 that day) measured where gate time
+went: lane gates averaged 961 s per landing, train gates 151 s, and watcher attempts 440 s. Its
+figures are review estimates to test, not benchmark results; the full text is kept at
+`~/.local/state/pm/fn64-corpus-audit/gate-speed/pipeline-review-2026-12-15.md`. The work, in
+the order it lands, each landing separately with its measured saving:
+
+1. The fixture-timings rerun of every self-test is full-gate only (light and full-only). The review
+   estimated about 36 s of fast-gate wall saved per train gate.
+2. `.github/ci/mbp-poll.json` is inert-first: only the MBP poller reads it, from main. Estimated
+   about 765–815 s per such change. Tests cover JSON-only, JSON plus Rust, and full triggers.
+3. A freshness preflight before a standalone gate meant for landing, rechecked after a long slot
+   wait (one 1,301 s pass was refused 86 minutes stale). The ship path is: sync, then call
+   `land.sh` directly.
+4. Pilot moving the exhaustive `cargo hack --each-feature` matrix (about 215 s per broad affected
+   gate) out of the affected pre-land gate:
+   - shadow mode first;
+   - the matrix stays on full and explicit triggers, the watcher and the nightly batch;
+   - the weaker receipt is versioned so it never counts as full;
+   - any gate falls back to full while the watcher is unhealthy.
+5. Measurement records: queued, admitted, started and ended times, class, scope, and CPU per
+   child including sccache and compiler workers. The rustc sampler reports 0 cores in 148 of 170
+   samples because it only counts PIDs alive at two samples.
+6. Concurrency trial: when congested, 2 ordinary builds plus the priority slot, with nextest
+   threads matched to the active builds. It is judged by landed fixes per hour and p50/p90
+   enqueue-to-push time, and reverted if worse.
+
+Deferred by the review:
+- shared writable targets;
+- blanket APFS target cloning;
+- global incremental compilation and CGU changes;
+- AOT ABI decoupling, default LTO and PGO, until hit rates and break-even are measured.
 
 ## Build output lives on the External volume
 
