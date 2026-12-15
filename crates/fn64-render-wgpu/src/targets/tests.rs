@@ -293,11 +293,17 @@ fn supersession_counts_toward_capacity_only_once() {
     registry
         .commit_initialized(initialized(&registry, overlapping))
         .unwrap();
+    assert_eq!(registry.residents().len(), 1);
     let disjoint = key_at(0x8000, 4, 2, ColorTargetFormat::Rgba16);
-    assert!(matches!(
+    registry.pin_transaction_targets(&[overlapping, disjoint]);
+    assert_eq!(
         registry.begin_candidate(disjoint),
-        Err(TargetError::RegistryFull { capacity: 1, .. })
-    ));
+        Err(TargetError::RegistryFull {
+            capacity: 1,
+            candidate: disjoint,
+            cause: RegistryFullCause::TransactionHoldsEveryResident,
+        })
+    );
 }
 
 #[test]
@@ -664,8 +670,10 @@ fn exhausted_generation_rejects_a_successor_candidate() {
                 },
                 coverage: ColorCoverageState::unknown(key.extent()),
             },
+            rdram: ResidentRdram::Committed,
         }],
         retired_watermark: 0,
+        transaction_pins: Vec::new(),
         hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout())),
         depth_buffers: Arc::new(RdramDepthBuffers::default()),
     };
@@ -868,4 +876,135 @@ fn task_batch_capacity_accounts_for_earlier_supersession_of_multiple_residents()
     // Final resident set is {C, D} (size 2 == capacity), so D must be admitted.
     let (cand_d, _) = batch.begin_candidate(&registry, d).unwrap();
     assert_eq!(cand_d.predecessor(), None);
+}
+
+/// Installs `key`'s next generation filled with `colour`, chaining from
+/// whatever the registry holds.
+fn install_filled(registry: &mut ColorTargetRegistry, key: ColorTargetKey, colour: Rgba8) {
+    let candidate = registry.begin_candidate(key).unwrap();
+    let plan = candidate.plan_rows(full_rectangle(key)).unwrap();
+    let pixels = vec![colour; key.extent().pixels() as usize];
+    let completion = completed(&candidate, plan, &pixels);
+    let initialized = candidate.admit_completed_initialization(completion).unwrap();
+    registry.commit_initialized(initialized).unwrap();
+}
+
+fn resident_keys(registry: &ColorTargetRegistry) -> Vec<ColorTargetKey> {
+    registry.residents().iter().map(ResidentColorTarget::key).collect()
+}
+
+#[test]
+fn capacity_eviction_retires_the_least_recently_installed_resident() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let a = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let b = key_at(FIXTURE_START + 0x100, 4, 2, ColorTargetFormat::Rgba16);
+    let c = key_at(FIXTURE_START + 0x200, 4, 2, ColorTargetFormat::Rgba16);
+    let red = Rgba8::new(255, 0, 0, 255);
+    install_filled(&mut registry, a, red);
+    install_filled(&mut registry, b, red);
+    install_filled(&mut registry, b, red);
+    install_filled(&mut registry, a, red);
+    let b_last = registry.residents()[0].generation();
+    assert_eq!(resident_keys(&registry), [b, a], "install order, oldest first");
+
+    install_filled(&mut registry, c, red);
+    assert_eq!(resident_keys(&registry), [a, c]);
+    assert_eq!(registry.retired_watermark(), b_last.get());
+
+    let returning = registry.begin_candidate(b).unwrap();
+    assert_eq!(returning.predecessor(), None, "an evicted key seeds from guest memory");
+    assert!(
+        returning.generation() > b_last,
+        "a returning key continues past every generation it had"
+    );
+}
+
+#[test]
+fn capacity_eviction_never_picks_a_target_the_transaction_holds() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let a = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let b = key_at(FIXTURE_START + 0x100, 4, 2, ColorTargetFormat::Rgba16);
+    let c = key_at(FIXTURE_START + 0x200, 4, 2, ColorTargetFormat::Rgba16);
+    let red = Rgba8::new(255, 0, 0, 255);
+    install_filled(&mut registry, a, red);
+    install_filled(&mut registry, b, red);
+    let a_resident = registry.residents()[0].generation();
+
+    // The transaction writes C, then A. A is the least recently installed
+    // resident, but its later write was planned against its residency.
+    registry.pin_transaction_targets(&[c, a]);
+    let mut batch = ColorTargetExecutionBatch::new();
+    let (c_candidate, c_input) = batch.begin_candidate(&registry, c).unwrap();
+    let (a_candidate, a_input) = batch.begin_candidate(&registry, a).unwrap();
+    assert_eq!(c_input, TaskColorInput::DurableRegistry);
+    assert_eq!(c_candidate.predecessor(), None);
+    assert_eq!(a_input, TaskColorInput::DurableRegistry);
+    assert_eq!(a_candidate.predecessor(), Some(a_resident));
+
+    for candidate in [c_candidate, a_candidate] {
+        let plan = candidate.plan_rows(full_rectangle(candidate.key())).unwrap();
+        let pixels = vec![red; candidate.key().extent().pixels() as usize];
+        let completion = completed(&candidate, plan, &pixels);
+        let initialized = candidate.admit_completed_initialization(completion).unwrap();
+        registry.commit_initialized(initialized).unwrap();
+    }
+    assert_eq!(resident_keys(&registry), [c, a], "B was the victim");
+
+    // A transaction that alone needs more targets than the registry holds
+    // is refused by name, even with nothing pinned.
+    let d = key_at(FIXTURE_START + 0x300, 4, 2, ColorTargetFormat::Rgba16);
+    registry.pin_transaction_targets(&[]);
+    let mut batch = ColorTargetExecutionBatch::new();
+    batch.begin_candidate(&registry, b).unwrap();
+    batch.begin_candidate(&registry, d).unwrap();
+    assert_eq!(
+        batch.begin_candidate(&registry, a).map(|_| ()),
+        Err(TargetError::RegistryFull {
+            capacity: 2,
+            candidate: a,
+            cause: RegistryFullCause::TransactionHoldsEveryResident,
+        })
+    );
+}
+
+#[test]
+fn capacity_eviction_refuses_a_resident_ahead_of_rdram() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let a = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let b = key_at(FIXTURE_START + 0x100, 4, 2, ColorTargetFormat::Rgba16);
+    install_filled(&mut registry, a, Rgba8::new(255, 0, 0, 255));
+    registry.mark_resident_ahead_of_rdram(a);
+    assert_eq!(
+        registry.begin_candidate(b),
+        Err(TargetError::RegistryFull {
+            capacity: 1,
+            candidate: b,
+            cause: RegistryFullCause::ResidentAheadOfRdram { resident: a },
+        })
+    );
+    registry.mark_resident_rdram_committed(a);
+    install_filled(&mut registry, b, Rgba8::new(0, 255, 0, 255));
+    assert_eq!(resident_keys(&registry), [b]);
+}
+
+#[test]
+fn capacity_eviction_keeps_depth_source_and_hidden_coverage() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let a = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let b = key_at(FIXTURE_START + 0x100, 4, 2, ColorTargetFormat::Rgba16);
+    install_filled(&mut registry, a, Rgba8::new(255, 255, 255, 255));
+    let a_bytes = registry.residents()[0]
+        .device_bytes()
+        .device_bytes()
+        .to_vec();
+    let coverage_before = registry.project_coverage(a, &a_bytes);
+
+    install_filled(&mut registry, b, Rgba8::new(0, 255, 0, 255));
+    assert_eq!(resident_keys(&registry), [b]);
+    assert_eq!(
+        registry.depth_surface(a.address().get(), a.extent()),
+        Some(unpack_fill_depth_bytes(&a_bytes).as_slice()),
+        "an evicted RGBA16 resident stays its footprint's depth source"
+    );
+    assert_eq!(registry.project_coverage(a, &a_bytes), coverage_before);
 }

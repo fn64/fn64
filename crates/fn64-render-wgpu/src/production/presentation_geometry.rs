@@ -870,6 +870,9 @@ impl CommittedGeometry {
         };
         if let Some((seed, resident)) = seed {
             self.banks.retain(|bank| bank.key != key);
+            // A bank whose resident the registry evicted is never presented:
+            // `prepare_field` needs its exact `(key, generation)` resident,
+            // and a returning key resumes above the retired watermark.
             if self.banks.len() == super::state::COLOR_TARGET_REGISTRY_CAPACITY {
                 self.banks.remove(0);
             }

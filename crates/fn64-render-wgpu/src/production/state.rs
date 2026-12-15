@@ -763,11 +763,16 @@ pub(super) fn validate_compute_probe_output(
     })
 }
 
-/// Capacity rationale: 4 is the fixed bounded ceiling for concurrently
-/// resident color targets in this slice (a color image, a Z-adjacent second
-/// target, and two generations of churn headroom). It is a scope bound, not
-/// a measured hardware limit -- `TargetError::RegistryFull` is the loud
-/// rejection if a real stream exceeds it, never eviction.
+/// Memory bound on resident color targets, not a hardware limit: any RDRAM
+/// address can be a color image, and a full registry evicts its least
+/// recently installed resident that is committed to RDRAM and not pinned by
+/// the current transaction (`ColorTargetRegistry`). 4 covers one
+/// transaction's usual working set: a color image, a Z-adjacent second
+/// target, and headroom. Every task batch deep-clones the registry
+/// (`task_compute_census` `registry_clone_bytes`), so a larger bound costs a
+/// larger copy per batch; raise it only on measured in-transaction overflow,
+/// `RegistryFullCause::TransactionHoldsEveryResident`. Presentation geometry
+/// keeps at most this many banks, one per resident it mirrors.
 pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 4;
 
 /// One admitted color-target write, staged and validated during
@@ -2919,7 +2924,7 @@ impl RawDpcBackend for WgpuBackend {
         let requested = self.geometry.sync();
         let mut planning_state = self.rdp_state.fork_for_decode();
         planning_state.set_known_resident_targets(self.resident_color_target_keys());
-        let (planned, delta, _, geometry, _) = plan_raw_dpc_inner(
+        let (planned, delta, _, geometry, written_targets) = plan_raw_dpc_inner(
             &self.coordinator,
             &planning_state,
             request,
@@ -2938,6 +2943,9 @@ impl RawDpcBackend for WgpuBackend {
         // This single capture is intentionally adjacent to and before the
         // fold: splitting it by register recreates mixed-time carry-in.
         self.geometry.single = geometry;
+        if let Some(registry) = self.color_targets.as_mut() {
+            registry.pin_transaction_targets(&written_targets);
+        }
         self.raw_dpc_carry_in_before_last_plan = Some(RawDpcCarryIn::capture(&self.rdp_state));
         self.rdp_state.apply(&delta);
         Ok(planned)
@@ -2972,6 +2980,7 @@ impl RawDpcBackend for WgpuBackend {
         next_state.set_known_resident_targets(self.resident_color_target_keys());
         let mut planned = Vec::with_capacity(requests.len());
         let mut members = VecDeque::with_capacity(requests.len());
+        let mut batch_written_targets = Vec::new();
         for request in requests {
             let carry_in = RawDpcCarryIn::capture(&next_state);
             let (member, delta, execution, geometry, written_targets) = plan_raw_dpc_inner(
@@ -2990,6 +2999,7 @@ impl RawDpcBackend for WgpuBackend {
             })?;
             next_state.apply(&delta);
             next_state.record_resident_targets(&written_targets);
+            batch_written_targets.extend(written_targets);
             members.push_back(PlannedRawDpcTaskMember {
                 carry_in,
                 execution,
@@ -2998,6 +3008,9 @@ impl RawDpcBackend for WgpuBackend {
             planned.push(member);
         }
         next_state.clear_known_resident_targets();
+        if let Some(registry) = self.color_targets.as_mut() {
+            registry.pin_transaction_targets(&batch_written_targets);
+        }
         self.rdp_state = next_state;
         self.pending_raw_dpc_task_batch = Some(PlannedRawDpcTaskBatch { members });
         Ok(planned)
@@ -4046,6 +4059,9 @@ impl RawDpcBackend for WgpuBackend {
                     &bytes,
                 );
                 self.rdram_stale_color_targets.remove(&key);
+                if let Some(registry) = self.color_targets.as_mut() {
+                    registry.mark_resident_rdram_committed(key);
+                }
                 self.committed_vi
                     .lock()
                     .invalidate_gpu_color_overlapping(key.range());
@@ -4389,6 +4405,17 @@ impl RawDpcBackend for WgpuBackend {
                         zk.address() == addr && zk.extent() == depth.extent
                     });
                     session.invalidate_z_overlapping_range_except(range, keep);
+                }
+            }
+            // A published target overlapping any RDRAM-stale key may hold
+            // bytes guest RDRAM lacks, so capacity eviction must keep it.
+            for &key in prior_keys.iter().chain(core::iter::once(&target_key)) {
+                if self
+                    .rdram_stale_color_targets
+                    .iter()
+                    .any(|stale| crate::targets::physical_ranges_overlap(stale.range(), key.range()))
+                {
+                    registry.mark_resident_ahead_of_rdram(key);
                 }
             }
             let mut committed = self.committed_vi.lock();

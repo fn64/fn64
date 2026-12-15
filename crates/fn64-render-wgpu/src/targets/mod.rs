@@ -812,6 +812,7 @@ impl<'registry> ResidentPublication<'registry> {
                 device_bytes: self.initialized.device_bytes,
                 coverage: self.initialized.coverage,
             },
+            rdram: ResidentRdram::Committed,
         };
         let rect = self.initialized.rectangle;
         self.hidden
@@ -874,6 +875,7 @@ impl<'registry> DeferredGpuResidentPublication<'registry> {
                 surface_generation: self.deferred.surface_generation,
                 claimed_rectangle: rect,
             },
+            rdram: ResidentRdram::AheadOfRdram,
         };
         let index = self.registry.install_resident_index(next);
         &self.registry.residents[index]
@@ -1207,12 +1209,25 @@ pub(crate) enum ResidentColorStorage {
     },
 }
 
+/// Whether guest RDRAM already holds every byte one resident holds.
+///
+/// Capacity eviction drops only a resident whose bytes RDRAM holds, so the
+/// key's next generation can seed from guest memory. A resident published
+/// under [`crate::DpcReadbackMode::DeferredGpuResident`] can be the only
+/// copy of its bytes until the backend writes them back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResidentRdram {
+    Committed,
+    AheadOfRdram,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentColorTarget {
     key: ColorTargetKey,
     generation: TargetGeneration,
     initialized: InitializedRegionProof,
     storage: ResidentColorStorage,
+    rdram: ResidentRdram,
 }
 
 impl ResidentColorTarget {
@@ -1226,6 +1241,13 @@ impl ResidentColorTarget {
 
     pub const fn initialized_region(&self) -> InitializedRegionProof {
         self.initialized
+    }
+
+    /// A GPU-resident target is never evictable: the registry holds no host
+    /// copy of its bytes to prove RDRAM matches.
+    const fn evictable(&self) -> bool {
+        matches!(self.rdram, ResidentRdram::Committed)
+            && matches!(self.storage, ResidentColorStorage::HostMaterialized { .. })
     }
 
     /// Returns host-materialized device bytes when available, or `None` if
@@ -1493,20 +1515,162 @@ pub(crate) struct StagedDepthSurface {
 /// copy of every byte it published is already in RDRAM, so the next
 /// generation of that key seeds from guest memory instead.
 ///
-/// `retired_watermark` is the highest generation any evicted resident held.
-/// A candidate without a predecessor is minted above it and is accepted only
-/// while it stays above it: a predecessor-less candidate planned before an
-/// eviction may predate the evicted generation's writes, so its key being
-/// absent again does not make it current. One integer bounds this for every
-/// key, and a returning key still continues past every generation it had.
+/// The hardware has no target registry: any RDRAM address can be a color
+/// image, and guest RDRAM is the only framebuffer (paraLLEl-RDP
+/// `Renderer::set_color_framebuffer` binds any address, and its submit path
+/// marks and locks the bound address's RDRAM pages). Residency here is a
+/// bounded cache over RDRAM. A key that needs a slot while `capacity`
+/// residents are installed evicts the least recently installed resident
+/// that is evictable: its bytes are already in guest RDRAM, and no target
+/// the current transaction writes is pinned to it. `residents` is kept in
+/// install order, oldest first, and that order is the eviction order. Only
+/// a transaction that itself holds every slot, or a full registry whose
+/// unpinned residents are all ahead of RDRAM, is refused, by
+/// [`TargetError::RegistryFull`] with a [`RegistryFullCause`].
+///
+/// `retired_watermark` is the highest generation any evicted resident held,
+/// whether an overlap superseded it or capacity evicted it. A candidate
+/// without a predecessor is minted above it and is accepted only while it
+/// stays above it: a predecessor-less candidate planned before an eviction
+/// may predate the evicted generation's writes, so its key being absent
+/// again does not make it current. One integer bounds this for every key,
+/// and a returning key still continues past every generation it had.
 #[derive(Clone, Debug)]
 pub struct ColorTargetRegistry {
     layout: PhysicalMemoryLayout,
     capacity: NonZeroUsize,
     residents: Vec<ResidentColorTarget>,
     retired_watermark: u64,
+    /// Every key the transaction being planned and executed writes. The
+    /// decoder planned those writes' guest seed reads against the residency
+    /// it saw (`RdpState::known_resident_targets`), so a pinned resident
+    /// must survive until its writes install. The next transaction's plan
+    /// replaces the set.
+    transaction_pins: Vec<ColorTargetKey>,
     hidden_coverage: Arc<RdramHiddenCoverage>,
     depth_buffers: Arc<RdramDepthBuffers>,
+}
+
+/// Why a full registry could not evict a resident for a new key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryFullCause {
+    /// Every resident is a target the current transaction writes or has
+    /// already reserved: the transaction alone needs more than `capacity`
+    /// distinct, non-overlapping targets.
+    TransactionHoldsEveryResident,
+    /// The least recently installed unpinned resident holds bytes guest
+    /// RDRAM does not have yet, and no committed resident is unpinned.
+    ResidentAheadOfRdram { resident: ColorTargetKey },
+}
+
+impl core::fmt::Display for RegistryFullCause {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TransactionHoldsEveryResident => {
+                f.write_str("the current transaction holds every resident")
+            }
+            Self::ResidentAheadOfRdram { resident } => {
+                write!(f, "unpinned resident {resident:?} is ahead of guest RDRAM")
+            }
+        }
+    }
+}
+
+/// The resident set after a sequence of installs, as publication will
+/// leave it. Planning replays reservations through it so generations,
+/// the watermark, and capacity eviction agree with the installs that
+/// redeem them.
+struct ResidencyProjection {
+    residents: Vec<ProjectedResident>,
+    watermark: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectedResident {
+    key: ColorTargetKey,
+    generation: TargetGeneration,
+    evictable: bool,
+}
+
+/// The least recently installed resident that `held` does not name and
+/// that is evictable. `residents` is oldest first.
+fn capacity_victim(
+    residents: impl IntoIterator<Item = (ColorTargetKey, bool)>,
+    held: impl Fn(ColorTargetKey) -> bool,
+) -> Result<usize, RegistryFullCause> {
+    let mut ahead_of_rdram = None;
+    for (index, (key, evictable)) in residents.into_iter().enumerate() {
+        if held(key) {
+            continue;
+        }
+        if evictable {
+            return Ok(index);
+        }
+        ahead_of_rdram.get_or_insert(key);
+    }
+    Err(ahead_of_rdram.map_or(
+        RegistryFullCause::TransactionHoldsEveryResident,
+        |resident| RegistryFullCause::ResidentAheadOfRdram { resident },
+    ))
+}
+
+impl ResidencyProjection {
+    fn generation_of(&self, key: ColorTargetKey) -> Option<TargetGeneration> {
+        self.residents
+            .iter()
+            .find(|resident| resident.key == key)
+            .map(|resident| resident.generation)
+    }
+
+    /// Installs `install` as `ColorTargetRegistry::install_resident_index`
+    /// will: supersede overlapping residents of other keys, evict the
+    /// capacity victim if `install`'s key is new and the set is full, then
+    /// make `install` the most recently installed resident.
+    fn install(
+        &mut self,
+        capacity: NonZeroUsize,
+        install: ReservedColorTargetGeneration,
+        held: impl Fn(ColorTargetKey) -> bool,
+    ) -> Result<(), RegistryFullCause> {
+        let watermark = &mut self.watermark;
+        self.residents.retain(|resident| {
+            if resident.key == install.key || !ranges_overlap(resident.key.range, install.key.range)
+            {
+                return true;
+            }
+            *watermark = (*watermark).max(resident.generation.get());
+            false
+        });
+        match self
+            .residents
+            .iter()
+            .position(|resident| resident.key == install.key)
+        {
+            Some(index) => {
+                self.residents.remove(index);
+            }
+            None if self.residents.len() >= capacity.get() => {
+                let victim = capacity_victim(
+                    self.residents
+                        .iter()
+                        .map(|resident| (resident.key, resident.evictable)),
+                    |key| key == install.key || held(key),
+                )?;
+                let evicted = self.residents.remove(victim);
+                self.watermark = self.watermark.max(evicted.generation.get());
+            }
+            None => {}
+        }
+        // A reservation's bytes are not committed while it is planned; the
+        // transaction pins its key, so evictability only matters after the
+        // transaction, when the live registry decides it.
+        self.residents.push(ProjectedResident {
+            key: install.key,
+            generation: install.generation,
+            evictable: false,
+        });
+        Ok(())
+    }
 }
 
 /// Private generation planner for one ordered renderer transaction.
@@ -1739,15 +1903,21 @@ impl ColorTargetExecutionBatch {
     ) -> Result<(CandidateColorTarget, TaskColorInput), TargetError> {
         registry.ensure_layout(key)?;
         // Publication redeems reservations in order, so a predecessor-less
-        // candidate is checked against the watermark its earlier
-        // reservations leave behind, not the registry's current one.
+        // candidate is checked against the watermark and resident set its
+        // earlier reservations leave behind, not the registry's current ones.
+        let mut projection = registry.projection();
+        for (index, reserved) in self.reserved.iter().enumerate() {
+            let earlier = &self.reserved[..=index];
+            projection
+                .install(registry.capacity, *reserved, |held| {
+                    registry.is_pinned(held) || earlier.iter().any(|r| r.key == held)
+                })
+                .map_err(|cause| registry.full(reserved.key, cause))?;
+        }
         let fresh = || -> Result<CandidateColorTarget, TargetError> {
             Ok(CandidateColorTarget {
                 key,
-                generation: fresh_generation_above(
-                    registry.retired_watermark_after(self.reserved.iter().copied()),
-                    key,
-                )?,
+                generation: fresh_generation_above(projection.watermark, key)?,
                 predecessor: None,
             })
         };
@@ -1771,11 +1941,11 @@ impl ColorTargetExecutionBatch {
                 fresh()?,
                 TaskColorInput::SupersededInTask { by: previous.key },
             ),
-            // No reservation overlaps `key`, so none can evict its resident.
-            // Capacity is checked below against the projected resident set,
-            // never the pre-reservation registry.
+            // No reservation overlaps `key`, so none supersedes its resident;
+            // an earlier reservation's capacity eviction may still have
+            // dropped it, and then the candidate seeds from guest memory.
             None => (
-                match registry.resident_generation(key) {
+                match projection.generation_of(key) {
                     Some(resident) => CandidateColorTarget {
                         key,
                         generation: resident.successor(key)?,
@@ -1786,17 +1956,17 @@ impl ColorTargetExecutionBatch {
                 TaskColorInput::DurableRegistry,
             ),
         };
-        let installed = self
-            .reserved
-            .iter()
-            .map(|reserved| reserved.key)
-            .chain(core::iter::once(key));
-        if registry.resident_count_after(installed) > registry.capacity.get() {
-            return Err(TargetError::RegistryFull {
-                capacity: registry.capacity.get(),
-                candidate: key,
-            });
-        }
+        let reserved = &self.reserved;
+        projection
+            .install(
+                registry.capacity,
+                ReservedColorTargetGeneration {
+                    key,
+                    generation: candidate.generation,
+                },
+                |held| registry.is_pinned(held) || reserved.iter().any(|r| r.key == held),
+            )
+            .map_err(|cause| registry.full(key, cause))?;
         Ok((candidate, input))
     }
 }
@@ -1817,6 +1987,7 @@ impl ColorTargetRegistry {
             capacity,
             residents: Vec::with_capacity(capacity.get()),
             retired_watermark: 0,
+            transaction_pins: Vec::new(),
             hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout)),
             depth_buffers: Arc::new(RdramDepthBuffers::default()),
         })
@@ -1839,38 +2010,58 @@ impl ColorTargetRegistry {
         Ok(())
     }
 
-    /// The retired watermark after installing `reserved` in order, each
-    /// superseding every overlapping resident of a different key. Already
-    /// installed reservations replay idempotently or over-estimate, and an
-    /// over-estimate only skips generation numbers.
-    fn retired_watermark_after(
-        &self,
-        reserved: impl IntoIterator<Item = ReservedColorTargetGeneration>,
-    ) -> u64 {
-        let mut after: Vec<ReservedColorTargetGeneration> = self
-            .residents
-            .iter()
-            .map(|resident| ReservedColorTargetGeneration {
-                key: resident.key,
-                generation: resident.generation,
-            })
-            .collect();
-        let mut watermark = self.retired_watermark;
-        for install in reserved {
-            after.retain(|resident| {
-                if resident.key == install.key || !ranges_overlap(resident.key.range, install.key.range)
-                {
-                    return true;
-                }
-                watermark = watermark.max(resident.generation.get());
-                false
-            });
-            match after.iter_mut().find(|resident| resident.key == install.key) {
-                Some(resident) => resident.generation = install.generation,
-                None => after.push(install),
+    fn projection(&self) -> ResidencyProjection {
+        ResidencyProjection {
+            residents: self
+                .residents
+                .iter()
+                .map(|resident| ProjectedResident {
+                    key: resident.key,
+                    generation: resident.generation,
+                    evictable: resident.evictable(),
+                })
+                .collect(),
+            watermark: self.retired_watermark,
+        }
+    }
+
+    fn is_pinned(&self, key: ColorTargetKey) -> bool {
+        self.transaction_pins.contains(&key)
+    }
+
+    const fn full(&self, candidate: ColorTargetKey, cause: RegistryFullCause) -> TargetError {
+        TargetError::RegistryFull {
+            capacity: self.capacity.get(),
+            candidate,
+            cause,
+        }
+    }
+
+    /// Pins every key the transaction just planned writes, replacing the
+    /// previous transaction's pins. Capacity eviction never drops a pinned
+    /// resident.
+    pub(crate) fn pin_transaction_targets(&mut self, keys: &[ColorTargetKey]) {
+        self.transaction_pins.clear();
+        for &key in keys {
+            if !self.transaction_pins.contains(&key) {
+                self.transaction_pins.push(key);
             }
         }
-        watermark
+    }
+
+    /// Records that `key`'s resident holds bytes guest RDRAM does not have
+    /// yet, so capacity eviction must not drop it.
+    pub(crate) fn mark_resident_ahead_of_rdram(&mut self, key: ColorTargetKey) {
+        if let Some(resident) = self.residents.iter_mut().find(|resident| resident.key == key) {
+            resident.rdram = ResidentRdram::AheadOfRdram;
+        }
+    }
+
+    /// Records that guest RDRAM now holds every byte of `key`'s resident.
+    pub(crate) fn mark_resident_rdram_committed(&mut self, key: ColorTargetKey) {
+        if let Some(resident) = self.residents.iter_mut().find(|resident| resident.key == key) {
+            resident.rdram = ResidentRdram::Committed;
+        }
     }
 
     /// Rejects a candidate that no longer chains from the live registry: its
@@ -1898,34 +2089,32 @@ impl ColorTargetRegistry {
         Ok(())
     }
 
-    /// Resident count after installing `keys` in order, each superseding
-    /// every overlapping resident of a different key.
-    fn resident_count_after(&self, keys: impl IntoIterator<Item = ColorTargetKey>) -> usize {
-        let mut keys_after: Vec<ColorTargetKey> =
-            self.residents.iter().map(|resident| resident.key).collect();
-        for key in keys {
-            keys_after.retain(|resident| *resident == key || !ranges_overlap(resident.range, key.range));
-            if !keys_after.contains(&key) {
-                keys_after.push(key);
-            }
-        }
-        keys_after.len()
-    }
-
+    /// Proves `key` can be installed: it is resident, a resident it
+    /// supersedes frees a slot, a slot is free, or an unpinned committed
+    /// resident can be evicted for it.
     fn ensure_capacity_for(&self, key: ColorTargetKey) -> Result<(), TargetError> {
-        if self.resident_count_after(core::iter::once(key)) > self.capacity.get() {
-            return Err(TargetError::RegistryFull {
-                capacity: self.capacity.get(),
-                candidate: key,
-            });
+        let survivors = || {
+            self.residents
+                .iter()
+                .filter(move |resident| {
+                    resident.key == key || !ranges_overlap(resident.key.range, key.range)
+                })
+        };
+        if survivors().any(|resident| resident.key == key)
+            || survivors().count() < self.capacity.get()
+        {
+            return Ok(());
         }
-        Ok(())
+        capacity_victim(
+            survivors().map(|resident| (resident.key, resident.evictable())),
+            |held| held == key || self.is_pinned(held),
+        )
+        .map(|_| ())
+        .map_err(|cause| self.full(key, cause))
     }
 
-    /// Removes every resident of a different key overlapping `key`, raising
-    /// the retired watermark past each, and returns `key`'s slot if it is
-    /// resident. Each evicted RGBA16 resident leaves its bytes as the depth
-    /// source for its footprint when no depth surface already covers it.
+    /// Removes every resident of a different key overlapping `key` and
+    /// returns `key`'s slot if it is resident.
     fn supersede_overlapping(&mut self, key: ColorTargetKey) -> Option<usize> {
         let mut index = 0;
         while index < self.residents.len() {
@@ -1934,13 +2123,22 @@ impl ColorTargetRegistry {
                 index += 1;
                 continue;
             }
-            let evicted = self.residents.remove(index);
-            self.retired_watermark = self.retired_watermark.max(evicted.generation.get());
-            self.retain_depth_source(&evicted);
+            self.retire_resident(index);
         }
         self.residents
             .iter()
             .position(|resident| resident.key == key)
+    }
+
+    /// Drops one resident whose bytes guest RDRAM already holds, raising the
+    /// retired watermark past it. An RGBA16 resident leaves its bytes as the
+    /// depth source for its footprint when no depth surface already covers
+    /// it. Hidden coverage lives in `hidden_coverage`, keyed by RDRAM
+    /// address, so it outlives the resident.
+    fn retire_resident(&mut self, index: usize) {
+        let evicted = self.residents.remove(index);
+        self.retired_watermark = self.retired_watermark.max(evicted.generation.get());
+        self.retain_depth_source(&evicted);
     }
 
     fn retain_depth_source(&mut self, evicted: &ResidentColorTarget) {
@@ -1963,23 +2161,36 @@ impl ColorTargetRegistry {
         );
     }
 
-    /// Installs `next`, superseding overlapping residents of other keys.
-    /// Callers have already validated predecessor and capacity.
+    /// Installs `next` as the most recently installed resident, superseding
+    /// overlapping residents of other keys and, if `next`'s key is new and
+    /// the registry is full, evicting the capacity victim. Callers have
+    /// already validated predecessor and capacity (`ensure_capacity_for`),
+    /// with the same victim rule `ResidencyProjection::install` planned.
     fn install_resident_index(&mut self, next: ResidentColorTarget) -> usize {
         match self.supersede_overlapping(next.key) {
             Some(index) => {
-                self.residents[index] = next;
-                index
+                self.residents.remove(index);
             }
-            None => {
-                assert!(
-                    self.residents.len() < self.capacity.get(),
-                    "color-target install preflight must have proven capacity"
-                );
-                self.residents.push(next);
-                self.residents.len() - 1
+            None if self.residents.len() >= self.capacity.get() => {
+                let key = next.key;
+                let victim = capacity_victim(
+                    self.residents
+                        .iter()
+                        .map(|resident| (resident.key, resident.evictable())),
+                    |held| held == key || self.is_pinned(held),
+                )
+                .unwrap_or_else(|cause| {
+                    panic!(
+                        "color-target install preflight must have proven an evictable resident \
+                         for {key:?}: {cause}"
+                    )
+                });
+                self.retire_resident(victim);
             }
+            None => {}
         }
+        self.residents.push(next);
+        self.residents.len() - 1
     }
 
     pub(crate) fn depth_surface(
@@ -2031,8 +2242,14 @@ impl ColorTargetRegistry {
         self.hidden_coverage.project(key, bytes)
     }
 
+    /// Residents in install order, least recently installed first.
     pub fn residents(&self) -> &[ResidentColorTarget] {
         &self.residents
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn retired_watermark(&self) -> u64 {
+        self.retired_watermark
     }
 
     /// Commits an HLE-executed target write against this registry: evicts every
@@ -2142,6 +2359,7 @@ impl ColorTargetRegistry {
                 device_bytes: initialized.device_bytes.clone(),
                 coverage: initialized.coverage.clone(),
             },
+            rdram: ResidentRdram::Committed,
         };
         let index = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
@@ -2177,6 +2395,7 @@ impl ColorTargetRegistry {
                 surface_generation: deferred.surface_generation,
                 claimed_rectangle: rect,
             },
+            rdram: ResidentRdram::AheadOfRdram,
         };
         let index = self.install_resident_index(next);
         Ok(&self.residents[index])
@@ -2213,6 +2432,7 @@ impl ColorTargetRegistry {
                 device_bytes: initialized.device_bytes,
                 coverage: initialized.coverage,
             },
+            rdram: ResidentRdram::Committed,
         };
         Ok(PreparedOwnedTaskShadowInstall {
             expected_resident: actual,
@@ -2315,6 +2535,7 @@ impl ColorTargetRegistry {
                 },
                 coverage,
             },
+            rdram: ResidentRdram::Committed,
         };
         let installed = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
@@ -2520,10 +2741,13 @@ pub enum TargetError {
         expected: u64,
         actual: u64,
     },
-    #[error("color-target registry is full at {capacity} residents; candidate={candidate:?}")]
+    #[error(
+        "color-target registry is full at {capacity} residents and cannot evict one: {cause}; candidate={candidate:?}"
+    )]
     RegistryFull {
         capacity: usize,
         candidate: ColorTargetKey,
+        cause: RegistryFullCause,
     },
     #[error(
         "color-target generation exhausted for {key:?} at {}",

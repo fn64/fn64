@@ -958,7 +958,10 @@ pub struct RdpState {
     /// backend's `ColorTargetRegistry` (or written by an earlier member of the
     /// same `plan_raw_dpc_task_batch`), so brand-new target guest-RDRAM seed
     /// reads are emitted only once for genuinely non-resident targets. Never
-    /// holds two overlapping keys, matching the registry it mirrors.
+    /// holds two overlapping keys, matching the registry it mirrors. It does
+    /// not replay capacity eviction: the registry pins every key the planned
+    /// transaction writes (`ColorTargetRegistry::pin_transaction_targets`),
+    /// so a key this set calls resident stays resident until written.
     known_resident_targets: Vec<crate::targets::ColorTargetKey>,
 }
 
