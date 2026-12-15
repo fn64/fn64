@@ -2829,6 +2829,21 @@ DMA's resampled payload and resulting ring depth. These are host measurements,
 not N64 clock parameters. The adapter does not invent a guest-independent
 padding span or use callback observations to retime emulated AI.
 
+A CPU access to a device region stalls the guest by one shared table,
+`fn64_runtime::device::access_cost::BUS_COST_TABLE`, in every CPU lane. RCP
+register reads cost 6 cycles and MI reads 2 (n64brew Memory map: "5-6
+PClock" and "about 2"). Cartridge reads cost the live PI domain's
+`RcpPiTiming::direct_word_read_cycles`, which is 194 cycles at retail DOM1
+timing. RDRAM-register and PIF reads use the RCP floor because no public
+source measures them. Writes cost 0 because the VR4300 posts them, and RDRAM
+is free until guest instructions are costed (#357). The generated-C lane
+suspends with the stall as `Yield::InstructionCheckpoint { stall_cycles }`.
+A free access does not suspend, but it is still a legacy-C interrupt sample
+point.
+The Rust lanes record it in `fn64_cpu_runtime::charge_mmio_stall_cycles`. That
+value counts against the slice budget, is included in interior CP0 Count reads,
+and is charged at the runner's next checkpoint.
+
 `FN64_PRESENTATION_TRACE` plus a unique `FN64_PRESENTATION_TRACE_ID` writes a
 separate bounded JSONL stream at clean exit. It correlates continuity changes,
 complete AI DMA playback anchors, and successfully presented VI fields using

@@ -624,6 +624,37 @@ fn typed_interrupt_masks_return_each_contexts_own_previous_value() {
 }
 
 #[test]
+fn rust_lane_device_accesses_record_the_shared_region_table() {
+    use crate::test_support::{MMIO_COST_PROBES, RETAIL_PI_DOM1};
+    crate::load_rom(vec![0; 0x1000]);
+    with_host(|host| {
+        host.device_fabric
+            .set_pi_domain_timing(fn64_runtime::PiDomain::Domain1, RETAIL_PI_DOM1)
+    });
+    let previous = fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    let _ = fn64_cpu_runtime::take_mmio_stall_cycles();
+    let mut bytes = [0; 4];
+    let mut mem = Rdram::new(&mut bytes);
+
+    for &(vaddr, cycles) in MMIO_COST_PROBES {
+        let _ = mem.load_w(vaddr);
+        assert_eq!(fn64_cpu_runtime::take_mmio_stall_cycles(), cycles, "{vaddr:#018x}");
+    }
+    let _ = mem.load_bu(0xFFFF_FFFF_A430_0009);
+    assert_eq!(
+        fn64_cpu_runtime::take_mmio_stall_cycles(),
+        2,
+        "a byte read is one word transaction"
+    );
+    mem.store_w(0xFFFF_FFFF_A450_000C, 0);
+    assert_eq!(fn64_cpu_runtime::take_mmio_stall_cycles(), 0, "writes are posted");
+    let _ = mem.load_w(0xFFFF_FFFF_A000_0000);
+    assert_eq!(fn64_cpu_runtime::take_mmio_stall_cycles(), 0, "RDRAM is not a device access");
+
+    fn64_cpu_runtime::set_mmio_hooks(previous.0, previous.1);
+}
+
+#[test]
 fn typed_raw_word_accesses_and_sp_shims_share_one_device_fabric_state() {
     crate::load_rom_with_fixed_pi_latency(vec![0; 0x100], 1);
     let previous = fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));

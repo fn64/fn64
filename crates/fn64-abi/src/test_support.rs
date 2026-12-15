@@ -274,3 +274,27 @@ fn subprocess_abort_stderr(test_name: &str, export: &str) -> String {
     );
     stderr.into_owned()
 }
+
+/// One readable register per device region and the CPU cycles a word read
+/// stalls the VR4300 there (`fn64_runtime::device::access_cost`), with the
+/// retail cartridge PI timing [`RETAIL_PI_DOM1`] installed.
+pub(crate) const MMIO_COST_PROBES: &[(u64, u32)] = &[
+    (0xFFFF_FFFF_A3F0_0000, 6),   // RDRAM registers (floor)
+    (0xFFFF_FFFF_A400_0000, 6),   // SP DMEM
+    (0xFFFF_FFFF_A404_0010, 6),   // SP_STATUS
+    (0xFFFF_FFFF_A410_000C, 6),   // DP_STATUS
+    (0xFFFF_FFFF_A430_0008, 2),   // MI_INTR
+    (0xFFFF_FFFF_A450_000C, 6),   // AI_STATUS
+    (0xFFFF_FFFF_A460_0010, 6),   // PI_STATUS
+    (0xFFFF_FFFF_A480_0018, 6),   // SI_STATUS
+    (0xFFFF_FFFF_B000_0000, 194), // cartridge ROM, PI domain 1
+    (0xFFFF_FFFF_BFC0_07FC, 6),   // PIF RAM (floor)
+];
+
+/// LAT 64, PWD 18, PGS 7, RLS 3: the retail cartridge header values.
+pub(crate) const RETAIL_PI_DOM1: fn64_runtime::PiDomainTiming = fn64_runtime::PiDomainTiming {
+    latency: 0x40,
+    pulse_width: 0x12,
+    page_size: 0x07,
+    release: 0x03,
+};

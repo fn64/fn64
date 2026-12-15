@@ -376,6 +376,7 @@ thread_local! {
     static MMIO_WRITE: std::cell::Cell<Option<MmioWrite>> = const {
         std::cell::Cell::new(None)
     };
+    static MMIO_STALL_CYCLES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static READ_OBSERVER: std::cell::Cell<Option<ReadObserver>> = const {
         std::cell::Cell::new(None)
     };
@@ -487,13 +488,50 @@ fn describe_claimants(claimants: &[(usize, &'static str, RecompFunc)]) -> String
 /// Install the raw word-MMIO boundary used by emitted `lw`/`sw` operations.
 /// The hooks are thread-local like host lookup because guest execution is
 /// single-threaded; ordinary RDRAM accesses remain direct checked slice I/O.
+/// Installing or clearing them starts a new run, so it also discards any
+/// device stall an earlier run left uncharged.
 pub fn set_mmio_hooks(
     read: Option<MmioRead>,
     write: Option<MmioWrite>,
 ) -> (Option<MmioRead>, Option<MmioWrite>) {
+    MMIO_STALL_CYCLES.with(|stall| stall.set(0));
     let previous_read = MMIO_READ.with(|slot| slot.replace(read));
     let previous_write = MMIO_WRITE.with(|slot| slot.replace(write));
     (previous_read, previous_write)
+}
+
+/// Record CPU cycles a device access stalled the guest. The runner charges
+/// them with the slice's retired instructions at its next checkpoint
+/// ([`take_mmio_stall_cycles`]); until then interior Count reads include
+/// them ([`mmio_stall_cycles`]).
+pub fn charge_mmio_stall_cycles(cycles: u32) {
+    MMIO_STALL_CYCLES.with(|stall| {
+        stall.set(
+            stall
+                .get()
+                .checked_add(cycles)
+                .expect("MMIO stall cycle count overflow"),
+        )
+    });
+}
+
+/// Device-access stall cycles not yet charged to the executor.
+pub fn mmio_stall_cycles() -> u32 {
+    MMIO_STALL_CYCLES.with(std::cell::Cell::get)
+}
+
+/// Drain the device-access stall cycles for the runner's checkpoint.
+pub fn take_mmio_stall_cycles() -> u32 {
+    MMIO_STALL_CYCLES.with(|stall| stall.replace(0))
+}
+
+/// Run host-side work that reads guest memory through the MMIO hooks (an
+/// image hash, say) without charging its device accesses to the guest.
+pub fn without_mmio_stall_charges<R>(host_work: impl FnOnce() -> R) -> R {
+    let owed = mmio_stall_cycles();
+    let result = host_work();
+    MMIO_STALL_CYCLES.with(|stall| stall.set(owed));
+    result
 }
 
 pub fn set_write_observer(observer: Option<WriteObserver>) -> Option<WriteObserver> {

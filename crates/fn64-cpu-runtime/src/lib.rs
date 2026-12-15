@@ -432,6 +432,8 @@ pub use runtime::{
     resolve_banked_function, resolve_host_function, round_ties_even_f32, round_ties_even_f64,
     set_function_entry_observer, set_guest_write_boundary_observer, set_host_lookup,
     set_host_pause, set_host_section_resident, set_mmio_hooks, set_read_observer,
+    charge_mmio_stall_cycles, mmio_stall_cycles, take_mmio_stall_cycles,
+    without_mmio_stall_charges,
     set_unsupported_observer, set_write_observer, take_executable_write_boundary, trap_unsupported,
     DataAccessError, DataAccessKind, FpuException, FunctionEntryObservationSchema,
     FunctionEntryObserver, GuestReadEvent, GuestWriteBoundary, GuestWriteBoundaryObserver,

@@ -1662,9 +1662,14 @@ impl RecompContext {
     /// every interior instruction count while remaining a read-only offset;
     /// the executor still performs the sole persistent post-block advance.
     #[inline]
+    ///
+    /// Device-access stalls not yet charged ([`host::mmio_stall_cycles`])
+    /// advance the clock the same way retired instructions do.
     pub fn read_cop0_count_interior(&self, retired_since_entry: u32) -> u32 {
-        self.cop0_count
-            .wrapping_add((u32::from(self.cop0_count_phase) + retired_since_entry) / 2)
+        let cycles = u32::from(self.cop0_count_phase)
+            .wrapping_add(retired_since_entry)
+            .wrapping_add(host::mmio_stall_cycles());
+        self.cop0_count.wrapping_add(cycles / 2)
     }
 
     /// Read one architecturally 64-bit COP0 address register for DMFC0.

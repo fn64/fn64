@@ -160,11 +160,12 @@ pub enum Yield {
     /// impossible fall-through execution.
     StopSelf,
     /// A translated block exhausted its deterministic instruction slice.
-    /// The executor charges these guest instructions to virtual time only
-    /// after the coroutine has suspended, when its exclusive `&mut Executor`
-    /// is available again. Device deadlines are therefore serviced before
-    /// this thread (or any other) can execute the next block.
-    InstructionCheckpoint { instructions: u32 },
+    /// The executor charges these guest instructions, plus the CPU cycles
+    /// their device accesses stalled (`device::access_cost`), to virtual time
+    /// only after the coroutine has suspended, when its exclusive
+    /// `&mut Executor` is available again. Device deadlines are therefore
+    /// serviced before this thread (or any other) can execute the next block.
+    InstructionCheckpoint { instructions: u32, stall_cycles: u32 },
     /// A HostKernel interrupt route was sampled while this coroutine owned
     /// the CPU. Suspending transfers the occurrence and adapter policy to the
     /// executor, which binds the interrupted `ThreadId` and acceptance time

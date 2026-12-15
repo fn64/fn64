@@ -1074,12 +1074,27 @@ fn pause_active_recompiled_thread() {
     crate::suspend_active_coroutine(fn64_runtime::Yield::PauseSelf);
 }
 
+/// The Rust lanes' word-MMIO hooks. Each handled access records its device
+/// stall (`fn64_runtime::device::access_cost`), which the runner charges at
+/// the slice's checkpoint; the generated-C lane charges the same table.
 pub(super) fn read_raw_mmio(vaddr: u64) -> Option<u32> {
-    crate::pi::read_raw_mmio_word(vaddr)
+    let value = crate::pi::read_raw_mmio_word(vaddr)?;
+    fn64_cpu_runtime::charge_mmio_stall_cycles(crate::pi::mmio_access_cycles(
+        vaddr,
+        fn64_runtime::device::access_cost::MmioAccess::Read,
+    ));
+    Some(value)
 }
 
 pub(super) fn write_raw_mmio(vaddr: u64, value: u32) -> bool {
-    crate::pi::write_raw_mmio_word(vaddr, value)
+    let handled = crate::pi::write_raw_mmio_word(vaddr, value);
+    if handled {
+        fn64_cpu_runtime::charge_mmio_stall_cycles(crate::pi::mmio_access_cycles(
+            vaddr,
+            fn64_runtime::device::access_cost::MmioAccess::Write,
+        ));
+    }
+    handled
 }
 
 pub(super) fn record_recompiled_unsupported(context: &str) {

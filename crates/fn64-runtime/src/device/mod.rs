@@ -723,6 +723,22 @@ impl PiTimingModel for RcpPiTiming {
     }
 }
 
+impl RcpPiTiming {
+    /// CPU cycles one direct 32-bit CPU read from a PI domain takes: the same
+    /// bus equation as a 4-byte transfer within one page. With retail header
+    /// timing this is 194 cycles, inside n64-systemtest's "Reading from cart
+    /// takes about 130-200 cycles" (`src/tests/cart_memory/write.rs`).
+    pub fn direct_word_read_cycles(timing: PiDomainTiming) -> u64 {
+        let request = PiDmaRequest {
+            direction: DmaDirection::ToRdram,
+            dram_addr: RdramAddr::from_offset(0),
+            device: PiDeviceAddress::RomOffset(0),
+            len: 4,
+        };
+        Self.completion_latency(request, timing).get()
+    }
+}
+
 /// OS-facing work produced after a device event is fully committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceNotification {
@@ -1364,6 +1380,7 @@ pub struct DeviceEvidenceSnapshot {
 }
 
 /// One authoritative device state machine.
+pub mod access_cost;
 mod fabric;
 mod fabric_ops;
 mod pif_dma;

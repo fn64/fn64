@@ -228,6 +228,18 @@ fn trap_absent_pi_domain1_device(vaddr: u64) {
     }
 }
 
+/// CPU cycles one guest word access at the direct-mapped `vaddr` stalls the
+/// VR4300, from the shared device table and the live PI domain registers.
+pub(crate) fn mmio_access_cycles(
+    vaddr: u64,
+    access: fn64_runtime::device::access_cost::MmioAccess,
+) -> u32 {
+    let physical = (vaddr as u32) & 0x1FFF_FFFF;
+    fn64_runtime::device::access_cost::mmio_access_cycles(physical, access, |domain| {
+        with_host(|host| host.device_fabric.pi_domain_timing(domain))
+    })
+}
+
 pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
     let value = read_raw_mmio_word_inner(vaddr);
     #[cfg(feature = "recomp-rs")]
