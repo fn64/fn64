@@ -18,10 +18,13 @@
         // waits for the next boundary.
         crate::runtime::request_interrupt_window_boundary();
         assert_eq!(post_straight_instruction_exit(bank, resume, 1, budget, false), None);
+        // The dispatcher serves it at its next loop turn, where it can pin the
+        // transfer's provenance before the checkpoint.
         assert_eq!(
             finalize_executable_write_exit(bank, BlockExit::Transfer(key)),
-            BlockExit::Checkpoint(key)
+            BlockExit::Transfer(key)
         );
+        assert!(crate::runtime::take_interrupt_window_boundary());
 
         let resolve = BlockExit::ResolveTransfer {
             source_bank: bank,

@@ -675,6 +675,23 @@ pub(crate) fn rcp_interrupt_line_level() -> bool {
     RCP_INTERRUPT_LINE.with(|slot| slot.get().is_some_and(|probe| probe()))
 }
 
+/// Run one modeled register store and record an interrupt-window request if
+/// it takes the live RCP line from low to high (an MI_MASK unmask or an
+/// MI_INTR set); the sample decides takeability. RDRAM is never an RCP
+/// register and skips the probe.
+#[inline]
+pub(crate) fn mmio_store_with_rcp_edge<R>(vaddr: u64, write: impl FnOnce() -> R) -> R {
+    if Rdram::physical_rdram_offset(vaddr).is_some() {
+        return write();
+    }
+    let line_before = rcp_interrupt_line_level();
+    let result = write();
+    if !line_before && rcp_interrupt_line_level() {
+        request_interrupt_window_boundary();
+    }
+    result
+}
+
 /// Requests an instruction boundary may owe its runner, drained together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PostInstructionBoundaries(u8);
@@ -1128,14 +1145,7 @@ impl<'a> Rdram<'a> {
         let Some(write) = MMIO_WRITE.with(std::cell::Cell::get) else {
             return false;
         };
-        // A write that raises IP2 (an MI_MASK unmask, or an MI_INTR set) can
-        // open the gate with Status already enabled; the sample decides.
-        let line_before = rcp_interrupt_line_level();
-        let handled = write(vaddr, value);
-        if !line_before && rcp_interrupt_line_level() {
-            request_interrupt_window_boundary();
-        }
-        handled
+        mmio_store_with_rcp_edge(vaddr, || write(vaddr, value))
     }
 
     #[inline]

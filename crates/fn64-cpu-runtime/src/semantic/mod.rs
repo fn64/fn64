@@ -608,9 +608,9 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
                     retired,
                 ));
             }
-            if pending.interrupt_window() {
-                return Ok(BlockRun::new(BlockExit::Checkpoint(interp.key(next)), retired));
-            }
+            // The continuation is unproven here; the dispatcher serves an
+            // interrupt-window request once it has resolved it.
+            pending.restore();
             Ok(BlockRun::new(
                 BlockExit::ResolveTransfer {
                     source_bank: bank,
@@ -726,9 +726,12 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                         retired,
                     ));
                 }
-                if pending.interrupt_window() {
+                if pending.interrupt_window() && i + 1 < instrs.len() {
                     return Ok(BlockRun::new(BlockExit::Checkpoint(interp.key(pc)), retired));
                 }
+                // Past the block's last word the continuation is unproven; the
+                // dispatcher serves the request once it has resolved it.
+                pending.interrupt_window_only().restore();
                 // SMC guard: if this straight instruction wrote guest memory,
                 // revalidate the ENTIRE remaining suffix of this block (including
                 // PC+8 and any trailing delay slot) against live RDRAM before
@@ -1038,11 +1041,8 @@ impl Interp<'_> {
                             executed,
                         ));
                     }
-                    if pending.interrupt_window() {
-                        return Ok(BlockRun::new(BlockExit::Checkpoint(self.key(next)), executed));
-                    }
                     if self.contains(next) {
-                        if executed >= budget.get() {
+                        if pending.interrupt_window() || executed >= budget.get() {
                             return Ok(BlockRun::new(
                                 BlockExit::Checkpoint(self.key(next)),
                                 executed,
@@ -1051,7 +1051,9 @@ impl Interp<'_> {
                         pc = next;
                     } else {
                         // Fell out of the admitted interval: hand the virtual PC
-                        // to the active mapping layer (never guess a bank).
+                        // to the active mapping layer (never guess a bank). The
+                        // dispatcher serves any interrupt window after resolving.
+                        pending.restore();
                         return Ok(BlockRun::new(
                             BlockExit::ResolveTransfer {
                                 source_bank: self.bank,
@@ -1616,7 +1618,9 @@ impl Interp<'_> {
                     }
                 };
                 match mmio_addr.map_or(MmioOutcome::NotMmio, |address| {
-                    port.mmio.write_w(address, ctx.r_u32(rt))
+                    crate::runtime::mmio_store_with_rcp_edge(address, || {
+                        port.mmio.write_w(address, ctx.r_u32(rt))
+                    })
                 }) {
                     MmioOutcome::Handled(()) => {
                         ctx.advance_cop0_random(1);

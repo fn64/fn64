@@ -978,6 +978,77 @@ fn canonical_unified_transfer_probe_stops_before_static_code_and_rejects_misalig
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]
+fn opens_an_interrupt_window_then_leaves_the_static_program(
+    entry: ExecutionKey,
+    _budget: InstructionBudget,
+    ctx: &mut RsContext,
+    _mem: &mut Rdram<'_>,
+) -> BlockRun {
+    const STATUS_IE: u32 = 1;
+    const STATUS_IM0: u32 = 1 << 8;
+    assert_eq!(entry.pc, INSTALL_PC, "nothing after the window may run");
+    ctx.cop0_status = STATUS_IE | STATUS_IM0;
+    ctx.write_cop0(13, 1 << 8);
+    BlockRun::new(
+        BlockExit::ResolveTransfer {
+            source_bank: entry.bank,
+            target_pc: GuestPc::new(INSTALL_PC.get() + 0x10),
+        },
+        1,
+    )
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
+fn an_interrupt_window_is_served_before_a_static_miss_falls_back_to_dynamic_code() {
+    let bank = BankId::new(0xca7e);
+    let dynamic_pc = GuestPc::new(INSTALL_PC.get() + 0x10);
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::from_spans(bank, vec![CodeSpan::new(bank, INSTALL_PC, vec![0]).unwrap()])
+                .unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                bank,
+                opens_an_interrupt_window_then_leaves_the_static_program,
+                ProgramArtifactIdentity::new([0x7e; 32]),
+            ),
+        )
+        .unwrap();
+    let install = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(bank, INSTALL_PC),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xde; 32]),
+    );
+    let live = set_catalog_block_program(install, 0x8000);
+    live.enable_dynamic_mapped_execution();
+
+    let mut storage = vec![0; 0x8000];
+    // addiu $v1,$zero,1 ; then nothing: a dynamic instruction that must not retire.
+    put_physical_word(&mut storage, dynamic_pc.get() & 0x1fff_ffff, 0x2403_0001);
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RsContext::new();
+
+    let run = dispatch_unified_catalog_slice(
+        &live,
+        UnifiedCatalogTargetV1::Static(ExecutionKey::new(bank, INSTALL_PC)),
+        InstructionBudget::new(8).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+
+    assert_eq!(run.exit, BlockExit::Checkpoint(ExecutionKey::new(bank, dynamic_pc)));
+    assert_eq!(run.instructions, 1);
+    assert_eq!(ctx.r_u32(3), 0, "the dynamic destination ran before the sample");
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
 #[test]
 fn canonical_unified_budget_static_miss_dynamic_static_no_replay() {
     let bank = BankId::new(0xca7d);

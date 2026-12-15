@@ -830,14 +830,10 @@ pub enum BlockExit {
 pub fn finalize_executable_write_exit(source_bank: BankId, exit: BlockExit) -> BlockExit {
     let pending = crate::runtime::take_post_instruction_boundaries();
     if !pending.executable_write() {
-        return match exit {
-            BlockExit::Transfer(next) if pending.interrupt_window() => BlockExit::Checkpoint(next),
-            exit => {
-                // The dispatcher serves it once it resolves the continuation.
-                pending.restore();
-                exit
-            }
-        };
+        // A dispatcher serves an interrupt-window request at its next loop
+        // turn, where it can pin the continuation's provenance.
+        pending.restore();
+        return exit;
     }
     pending.interrupt_window_only().restore();
     match exit {
@@ -1277,7 +1273,11 @@ where
         let remaining = budget
             .get()
             .saturating_sub(instructions.saturating_add(stalled));
-        if remaining < InstructionBudget::MIN {
+        // An interrupt-window request is served before the next block runs;
+        // every way the loop picks its next block (resolved transfer, guest call, generation retry, dynamic fallback) passes here.
+        if remaining < InstructionBudget::MIN
+            || (instructions > 0 && crate::runtime::take_interrupt_window_boundary())
+        {
             return Ok(DispatchRun {
                 exit: BlockExit::Checkpoint(entry),
                 instructions,
@@ -1384,16 +1384,7 @@ where
                 source_bank,
                 target_pc,
             } => match resolver.resolve(source_bank, target_pc) {
-                Ok(next) => {
-                    if crate::runtime::take_interrupt_window_boundary() {
-                        return Ok(DispatchRun {
-                            exit: BlockExit::Checkpoint(next),
-                            instructions,
-                            blocks,
-                        });
-                    }
-                    entry = next;
-                }
+                Ok(next) => entry = next,
                 Err(fault) => {
                     return Ok(DispatchRun {
                         exit: BlockExit::Fault(fault),
@@ -1407,16 +1398,7 @@ where
                 target_pc,
                 resume,
             } => match resolver.resolve_call(source_bank, target_pc, resume) {
-                Ok(CallResolution::Guest(next)) => {
-                    if crate::runtime::take_interrupt_window_boundary() {
-                        return Ok(DispatchRun {
-                            exit: BlockExit::Checkpoint(next),
-                            instructions,
-                            blocks,
-                        });
-                    }
-                    entry = next;
-                }
+                Ok(CallResolution::Guest(next)) => entry = next,
                 Ok(CallResolution::Host) => {
                     return Ok(DispatchRun {
                         exit: BlockExit::HostCall {

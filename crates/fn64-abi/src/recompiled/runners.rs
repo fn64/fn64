@@ -86,13 +86,15 @@ pub(super) enum RunnersDispatchError {
     IndivisibleUnitExceedsBudget(String),
 }
 
-/// The RCP interrupt output as guest code sees it on IP2: the live MI level
-/// under GuestKernel, never under HostKernel (which owns RCP delivery).
-pub(super) fn guest_rcp_interrupt_line() -> bool {
+/// The IP2 probe a booting guest thread installs: the live MI level under
+/// GuestKernel, and none under HostKernel, which owns RCP delivery. Kernel
+/// authority is fixed before boot, so the choice holds for the session.
+pub(super) fn guest_rcp_interrupt_line() -> Option<fn64_cpu_runtime::RcpInterruptLine> {
     matches!(
         with_executor(|executor| executor.kernel_authority_evidence_snapshot()),
         fn64_runtime::KernelAuthorityEvidenceSnapshot::GuestKernel
-    ) && crate::pi::cpu_interrupt_pending()
+    )
+    .then_some(crate::pi::cpu_interrupt_pending)
 }
 
 /// Bring the context's COP0 timing and interrupt lines up to the executor's
@@ -774,7 +776,11 @@ pub(super) fn dispatch_unified_catalog_slice(
         // instructions.
         let remaining = remaining
             .saturating_sub(fn64_cpu_runtime::mmio_stall_cycles().saturating_sub(stall_at_entry));
-        if remaining < InstructionBudget::MIN {
+        // An interrupt-window request is served before the next block runs;
+        // every way the loop picks its next block (resolved transfer, guest call, generation retry, dynamic fallback) passes here.
+        if remaining < InstructionBudget::MIN
+            || (instructions > 0 && fn64_cpu_runtime::take_interrupt_window_boundary())
+        {
             finish_slice!(fn64_cpu_runtime::DispatchRun {
                 exit: BlockExit::Checkpoint(target.key()),
                 instructions,
@@ -959,13 +965,6 @@ pub(super) fn dispatch_unified_catalog_slice(
                 target_pc,
             } => {
                 target = resolve_unified_catalog_target(live, source_bank, target_pc, ctx, mem)?;
-                if fn64_cpu_runtime::take_interrupt_window_boundary() {
-                    finish_slice!(fn64_cpu_runtime::DispatchRun {
-                        exit: BlockExit::Checkpoint(target.key()),
-                        instructions,
-                        blocks,
-                    });
-                }
             }
             BlockExit::ResolveCall {
                 source_bank,
@@ -982,16 +981,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                         blocks,
                     });
                 }
-                UnifiedCatalogCallV1::Guest(next) => {
-                    target = next;
-                    if fn64_cpu_runtime::take_interrupt_window_boundary() {
-                        finish_slice!(fn64_cpu_runtime::DispatchRun {
-                            exit: BlockExit::Checkpoint(target.key()),
-                            instructions,
-                            blocks,
-                        });
-                    }
-                }
+                UnifiedCatalogCallV1::Guest(next) => target = next,
             },
             exit @ (BlockExit::ExecutableWrite { .. }
             | BlockExit::ExecutableWriteResolveCall { .. }) => {

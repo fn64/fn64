@@ -1454,6 +1454,36 @@ use crate::{measure_cpu_run, CpuRunCounts};
     }
 
     #[test]
+    fn dispatcher_checkpoints_a_proven_transfer_owed_an_interrupt_window() {
+        let first = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let target = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1100));
+        let mut runner = |entry: ExecutionKey, _budget: InstructionBudget| {
+            assert_eq!(entry, first, "the transfer target must not run");
+            crate::runtime::request_interrupt_window_boundary();
+            BlockRun::new(BlockExit::Transfer(target), 1)
+        };
+        let mut resolver = |_: BankId, _: GuestPc| -> Result<ExecutionKey, CpuFault> {
+            unreachable!("a proven transfer is not resolved")
+        };
+
+        assert_eq!(
+            dispatch_until_boundary(
+                first,
+                InstructionBudget::new(64).unwrap(),
+                &mut runner,
+                &mut resolver,
+            )
+            .unwrap(),
+            DispatchRun {
+                exit: BlockExit::Checkpoint(target),
+                instructions: 1,
+                blocks: 1,
+            }
+        );
+        assert!(!crate::runtime::take_interrupt_window_boundary());
+    }
+
+    #[test]
     fn dispatcher_hands_back_a_call_its_resolver_asks_to_revalidate() {
         struct Revalidating;
         impl TransferResolver for Revalidating {

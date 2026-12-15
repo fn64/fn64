@@ -499,6 +499,35 @@
         assert!(!crate::runtime::take_interrupt_window_boundary());
     }
 
+    /// An MTC0 at the bank's last admitted word cannot name its continuation:
+    /// the next word may belong to another bank. The interpreter hands the PC
+    /// to the resolver and leaves the request for the dispatcher.
+    #[test]
+    fn an_interrupt_window_opened_at_the_bank_edge_waits_for_the_resolved_continuation() {
+        let mtc0_status = 0x4080_0000 | (2 << 16) | (12 << 11);
+        let catalog = catalog_of(&[mtc0_status]);
+        let mut ctx = RecompContext::new();
+        ctx.cop0_cause = CAUSE_IP2;
+        ctx.set_r(2, u64::from(STATUS_IE_IM2));
+
+        let run = run(&catalog, VA, 100, &mut ctx).unwrap();
+
+        assert_eq!(
+            run,
+            BlockRun::new(
+                BlockExit::ResolveTransfer {
+                    source_bank: BANK,
+                    target_pc: GuestPc::new(VA + 4),
+                },
+                1
+            )
+        );
+        assert!(
+            crate::runtime::take_interrupt_window_boundary(),
+            "the dispatcher must still owe the sample"
+        );
+    }
+
     #[test]
     fn a_status_write_that_leaves_the_latched_interrupt_gated_runs_on() {
         for (status, cause) in [
@@ -1188,6 +1217,68 @@
         assert_eq!(ctx.r(2), 0xFFFF_FFFF_DEAD_BEEF);
         assert!(matches!(run.exit, BlockExit::ResolveTransfer { .. }));
         assert!(OBSERVED_READS.with(|reads| reads.borrow().is_empty()));
+    }
+
+    thread_local! {
+        static PORT_IP2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn port_ip2() -> bool {
+        PORT_IP2.with(std::cell::Cell::get)
+    }
+
+    /// A modeled MI whose MI_MASK store exposes an already-pending source.
+    struct UnmaskingMiPort;
+
+    impl MmioPort for UnmaskingMiPort {
+        fn read_w(&mut self, _vaddr: u64) -> MmioOutcome<u32> {
+            MmioOutcome::NotMmio
+        }
+
+        fn write_w(&mut self, vaddr: u64, _value: u32) -> MmioOutcome<()> {
+            assert_eq!(vaddr, 0xffff_ffff_a430_000c);
+            PORT_IP2.with(|level| level.set(true));
+            MmioOutcome::Handled(())
+        }
+    }
+
+    #[test]
+    fn an_interpreted_store_through_an_mmio_port_that_raises_ip2_opens_the_window() {
+        let catalog = catalog_of(&[
+            0x3C08_A430, // lui $t0,0xA430
+            0x3402_0200, // ori $v0,$zero,0x200 (MI_MASK set PI)
+            0xAD02_000C, // sw $v0,0xC($t0)
+            0x2403_0001, // addiu $v1,$zero,1
+            0x03E0_0008, // jr $ra
+            0x0000_0000,
+        ]);
+        PORT_IP2.with(|level| level.set(false));
+        let previous = crate::runtime::set_rcp_interrupt_line(Some(port_ip2));
+        let mut storage = vec![0u8; 64];
+        let mut mem = Rdram::new(&mut storage);
+        let mut ctx = RecompContext::new();
+        ctx.cop0_status = STATUS_IE_IM2;
+
+        let run = run_bank_with_mmio(
+            &catalog,
+            BANK,
+            ExecutionKey::new(BANK, GuestPc::new(VA)),
+            InstructionBudget::new(16).unwrap(),
+            &mut ctx,
+            &mut mem,
+            &mut UnmaskingMiPort,
+        )
+        .unwrap();
+        crate::runtime::set_rcp_interrupt_line(previous);
+
+        assert_eq!(
+            run,
+            BlockRun::new(
+                BlockExit::Checkpoint(ExecutionKey::new(BANK, GuestPc::new(VA + 12))),
+                3
+            )
+        );
+        assert_eq!(ctx.r(3), 0, "no instruction after the unmasking store retired");
     }
 
     #[test]

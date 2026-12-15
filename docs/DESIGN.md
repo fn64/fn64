@@ -2331,15 +2331,19 @@ guest-owned variant; CP0 timer/IP7 remains architectural CPU state in either
 variant. A runner samples at slice start and again at the first instruction
 boundary after an interrupt becomes takeable (VR4300 User's Manual 6.3:
 Status.IE set, EXL and ERL clear, and IM unmasking a latched Cause.IP bit or
-the live RCP line). ERET and MTC0 Status/Cause that open that gate, and an
-MMIO write that raises the live RCP line, record an interrupt-window request;
-every Rust runner lane and dispatcher ends its run with `Checkpoint` at the
-next boundary that can serve it, and the sample discards the request. The live
-line is a probe fn64-abi installs beside the MMIO hooks
-(`fn64_cpu_runtime::set_rcp_interrupt_line`): MI pending & mask under
-`GuestKernel`, never under `HostKernel`. It matters because a context's
-Cause.IP2 is a copy refreshed only at a sample. An IP7 compare crossing inside
-a slice is still sampled at the next slice start. The two RCP routes cannot
+the live RCP line). ERET and MTC0 Status/Cause that open that gate, and a
+modeled register store that raises the live RCP line, record an
+interrupt-window request. A block runner checkpoints at the next instruction
+when that continuation is proven inside its own code; otherwise it hands the
+continuation back, and each dispatcher serves the request at the top of its
+loop, before the next block of any kind runs (resolved transfer, guest call,
+generation retry or dynamic fallback). The sample discards the request. The
+live line is a probe fn64-abi installs beside the MMIO hooks under
+`GuestKernel` only (`fn64_cpu_runtime::set_rcp_interrupt_line`): MI pending &
+mask. It matters because a context's Cause.IP2 is a copy refreshed only at a
+sample. Not covered: a host shim reached by a call runs before the sample (#414), the
+whole-function boot lane has no block boundaries, and an IP7 compare crossing
+inside a slice is still sampled at the next slice start. The two RCP routes cannot
 run together. Hosts may opt into
 `GuestKernel` before boot via `fn64_abi::configure_kernel_authority`
 (`Executor::set_kernel_authority_before_boot`), which preserves pre-boot

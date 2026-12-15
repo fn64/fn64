@@ -1454,7 +1454,11 @@ impl BlockProgram {
             let remaining = budget
                 .get()
                 .saturating_sub(instructions.saturating_add(stalled));
-            if remaining < InstructionBudget::MIN {
+            // An interrupt-window request is served before the next block runs;
+            // every way the loop picks its next block (resolved transfer, guest call, generation retry, dynamic fallback) passes here.
+            if remaining < InstructionBudget::MIN
+                || (instructions > 0 && crate::runtime::take_interrupt_window_boundary())
+            {
                 ctx.provenance.resolved(entry);
                 return Ok(DispatchRun {
                     exit: BlockExit::Checkpoint(entry),
@@ -1589,14 +1593,6 @@ impl BlockProgram {
                     resume,
                 } => match resolver.resolve_call_in(source_bank, target_pc, resume, ctx, mem) {
                     Ok(CallResolution::Guest(next)) => {
-                        if crate::runtime::take_interrupt_window_boundary() {
-                            ctx.provenance.resolved(next);
-                            return Ok(DispatchRun {
-                                exit: BlockExit::Checkpoint(next),
-                                instructions,
-                                blocks,
-                            });
-                        }
                         entry = next;
                         continue;
                     }
@@ -1651,17 +1647,7 @@ impl BlockProgram {
             };
 
             match resolution {
-                Ok(next) => {
-                    if crate::runtime::take_interrupt_window_boundary() {
-                        ctx.provenance.resolved(next);
-                        return Ok(DispatchRun {
-                            exit: BlockExit::Checkpoint(next),
-                            instructions,
-                            blocks,
-                        });
-                    }
-                    entry = next;
-                }
+                Ok(next) => entry = next,
                 Err(fault) => {
                     if fault.kind != CpuFaultKind::NoActiveGeneration {
                         crate::run_evidence::unsupported(ctx, fault);
