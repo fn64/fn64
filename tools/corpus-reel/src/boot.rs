@@ -139,6 +139,9 @@ pub struct BootOptions {
     pub log_tag: &'static str,
     /// Execution-destination history plus spin telemetry, for wait-PC sampling.
     pub wait_pc_telemetry: bool,
+    /// Diagnostic: select GuestKernel even when discovery found kernel
+    /// bindings, dropping every boot binding and the dynamic recognizer.
+    pub force_guest_kernel: bool,
 }
 
 pub fn boot(
@@ -153,6 +156,7 @@ pub fn boot(
             audio: Some(audio),
             log_tag: "corpus-reel",
             wait_pc_telemetry: false,
+            force_guest_kernel: false,
         },
     )
 }
@@ -179,6 +183,7 @@ pub fn boot_with_program(
         audio,
         log_tag,
         wait_pc_telemetry,
+        force_guest_kernel,
     } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
@@ -293,7 +298,8 @@ pub fn boot_with_program(
         }
     };
 
-    let has_host_kernel = timer_family_fallback.is_none()
+    let has_host_kernel = !force_guest_kernel
+        && timer_family_fallback.is_none()
         && bindings.iter().any(|b| {
             matches!(
                 b.shim,
@@ -310,6 +316,9 @@ pub fn boot_with_program(
         bindings.clear();
         fn64_abi::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
         match &timer_family_fallback {
+            _ if force_guest_kernel => {
+                eprintln!("[{log_tag}] kernel_authority=GuestKernel (forced; dropped {dropped})")
+            }
             Some(error) => eprintln!(
                 "[{log_tag}] kernel_authority=GuestKernel (timer family fallback: osStopTimer {error:?} beside a host osSetTimer; dropped {dropped})"
             ),
