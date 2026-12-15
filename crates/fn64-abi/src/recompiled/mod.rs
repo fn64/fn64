@@ -1885,12 +1885,19 @@ impl CatalogResolverInstallV1 {
         ctx: &mut RsContext,
         mem: &mut Rdram<'_>,
     ) -> Result<fn64_cpu_runtime::DispatchRun, fn64_cpu_runtime::DispatchError> {
-        self.dispatch_exposing_exceptions_at_budget(entry, self.budget(), ctx, mem)
+        self.dispatch_exposing_exceptions_at_budget(
+            entry,
+            &fn64_cpu_runtime::NoLateHostBindings,
+            self.budget(),
+            ctx,
+            mem,
+        )
     }
 
     fn dispatch_exposing_exceptions_at_budget(
         &self,
         entry: ExecutionKey,
+        late_hosts: &dyn fn64_cpu_runtime::LateHostBindings,
         budget: InstructionBudget,
         ctx: &mut RsContext,
         mem: &mut Rdram<'_>,
@@ -1898,6 +1905,7 @@ impl CatalogResolverInstallV1 {
         self.program.dispatch_exposing_exceptions_at_budget(
             entry,
             &self.host_functions,
+            late_hosts,
             budget,
             ctx,
             mem,
@@ -1948,6 +1956,7 @@ impl CatalogResolverInstallV1 {
     fn dispatch_exposing_exceptions_with_generations_at_budget(
         &self,
         entry: ExecutionKey,
+        late_hosts: &dyn fn64_cpu_runtime::LateHostBindings,
         generations: &BackedPrecompiledGenerationCatalogV1,
         budget: InstructionBudget,
         ctx: &mut RsContext,
@@ -1957,6 +1966,7 @@ impl CatalogResolverInstallV1 {
             .dispatch_exposing_exceptions_with_generations_at_budget(
                 entry,
                 &self.host_functions,
+                late_hosts,
                 generations,
                 budget,
                 ctx,

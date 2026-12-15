@@ -1468,6 +1468,55 @@ impl CanonicalExecutableMutationStateV1 {
     }
 }
 
+/// The inner AOT dispatch consumes `ResolveCall` itself, so a call to a
+/// routine whose host binding was recognized after install would run its
+/// guest copy. This asks the same question the dynamic lane does
+/// (`resolve_unified_catalog_call`): revalidate the binding that owns the
+/// target, then whether it reaches a host function now. With no recognizer
+/// installed the answer is `Unbound` without touching the target.
+///
+/// A scan this call triggers can move the running-thread global. Guest code
+/// must not run before the unified loop publishes the handle there
+/// (DESIGN.md, dynamic host bindings), so that case hands the call back.
+#[cfg(feature = "dynamic-mapped-runtime")]
+impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
+    fn late_call(
+        &self,
+        target_pc: GuestPc,
+        ctx: &RsContext,
+        mem: &Rdram<'_>,
+    ) -> fn64_cpu_runtime::LateCall {
+        use fn64_cpu_runtime::LateCall;
+        if !self.dynamic_host_bindings_installed() {
+            return LateCall::Unbound;
+        }
+        self.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
+        if self.running_thread_publish_pending() {
+            return LateCall::Revalidate;
+        }
+        if self
+            .resolve_active_host_beyond_catalog(target_pc.get(), ctx)
+            .is_some()
+        {
+            LateCall::Host
+        } else {
+            LateCall::Unbound
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic-mapped-runtime"))]
+impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
+    fn late_call(
+        &self,
+        _: GuestPc,
+        _: &RsContext,
+        _: &Rdram<'_>,
+    ) -> fn64_cpu_runtime::LateCall {
+        fn64_cpu_runtime::LateCall::Unbound
+    }
+}
+
 impl CanonicalLiveBlockProgramV1 {
     pub(super) fn charge_canonical_instructions(&self, instructions: u32) {
         assert!(
@@ -2573,6 +2622,7 @@ impl CanonicalLiveBlockProgramV1 {
                 .install
                 .dispatch_exposing_exceptions_with_generations_at_budget(
                     entry,
+                    self,
                     &generations.borrow(),
                     budget,
                     ctx,
@@ -2580,7 +2630,7 @@ impl CanonicalLiveBlockProgramV1 {
                 );
         }
         self.install
-            .dispatch_exposing_exceptions_at_budget(entry, budget, ctx, mem)
+            .dispatch_exposing_exceptions_at_budget(entry, self, budget, ctx, mem)
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]

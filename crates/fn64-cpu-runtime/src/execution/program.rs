@@ -1592,7 +1592,7 @@ impl BlockProgram {
                     source_bank,
                     target_pc,
                     resume,
-                } => match resolver.resolve_call(source_bank, target_pc, resume) {
+                } => match resolver.resolve_call_in(source_bank, target_pc, resume, ctx, mem) {
                     Ok(CallResolution::Guest(next)) => {
                         entry = next;
                         continue;
@@ -1602,6 +1602,17 @@ impl BlockProgram {
                         return Ok(DispatchRun {
                             exit: BlockExit::HostCall {
                                 vram: target_pc,
+                                resume,
+                            },
+                            instructions,
+                            blocks,
+                        });
+                    }
+                    Ok(CallResolution::Revalidate) => {
+                        return Ok(DispatchRun {
+                            exit: BlockExit::ResolveCall {
+                                source_bank,
+                                target_pc,
                                 resume,
                             },
                             instructions,

@@ -1032,6 +1032,16 @@ impl CanonicalLiveBlockProgramV1 {
         if let Some(host) = self.install.resolve_host(target_pc) {
             return Some(host);
         }
+        self.resolve_active_host_beyond_catalog(target_pc, ctx)
+    }
+
+    /// [`Self::resolve_active_host`] for a target the installed catalog
+    /// already failed to list: static aliases and dynamic bindings.
+    pub(super) fn resolve_active_host_beyond_catalog(
+        &self,
+        target_pc: u32,
+        ctx: &RsContext,
+    ) -> Option<RecompFunc> {
         // Only KSEG0 has an alias for a physical address; one past its 512
         // MiB window is not RDRAM code and reaches no binding.
         let physical = code_physical(target_pc, ctx).filter(|&pa| pa < 0x2000_0000)?;
@@ -1044,6 +1054,12 @@ impl CanonicalLiveBlockProgramV1 {
         let state_ref = self.dynamic_host_bindings.borrow();
         let active = state_ref.as_ref()?.active_bindings.get(&physical)?;
         active.reached_from(target_pc, ctx).then_some(active.callable)
+    }
+
+    /// A scan moved the running-thread global; the next block boundary
+    /// publishes the running thread's handle there.
+    pub(super) fn running_thread_publish_pending(&self) -> bool {
+        RUNNING_THREAD_PUBLISH_PENDING.with(Cell::get)
     }
 
     pub(super) fn dynamic_host_bindings_installed(&self) -> bool {
@@ -2988,5 +3004,236 @@ mod tests {
 
         with_executor(|executor| *executor = fn64_runtime::Executor::new());
         with_host(|host| *host = crate::HostState::default());
+    }
+
+    const AOT_CALLER_BANK: BankId = BankId::new(0xd002);
+    const AOT_GUEST_COPY_BANK: BankId = BankId::new(0xd003);
+    const AOT_CALLER_PC: u32 = 0x8000_6000;
+    const AOT_RESUME_PC: u32 = AOT_CALLER_PC + 4;
+
+    const AOT_THREAD_HANDLE: u32 = 0x8000_4000;
+    const AOT_GLOBAL_PA: u32 = 0x8800;
+    /// An ordinary routine on the same dirty page as the recognized one.
+    const AOT_ORDINARY_PC: u32 = DYNAMIC_SHIM_PC + 0x100;
+
+    thread_local! {
+        static AOT_TRACE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static AOT_TARGET: Cell<u32> = const { Cell::new(DYNAMIC_SHIM_PC) };
+    }
+
+    #[derive(Clone, Copy)]
+    enum AotScenario {
+        /// The call target's live bytes are recognized as a host routine.
+        TargetRecognizedAfterInstall,
+        /// No recognizer: the static guest copy is the routine.
+        NoRecognizer,
+        /// The call target is ordinary guest code, but its scan recognizes
+        /// another routine on the page that names a running-thread global.
+        ScanMovesRunningThreadGlobal,
+    }
+
+    struct KsegGlobalRecognizer;
+
+    impl DynamicHostBindingRecognizerV1 for KsegGlobalRecognizer {
+        fn recognizer_id(&self) -> &'static str {
+            "test.kseg-global-recognizer.v1"
+        }
+
+        fn recognize(
+            &self,
+            input: &DynamicHostBindingScanInputV1<'_>,
+        ) -> Result<DynamicHostBindingScanOutcomeV1, String> {
+            let mut outcome = SentinelRecognizer {
+                shim: AbiHostShimV1::OsGetThreadPri,
+                backing_bytes: 0x44,
+            }
+            .recognize(input)?;
+            outcome.running_thread_global = Some(0x8000_0000 | AOT_GLOBAL_PA);
+            Ok(outcome)
+        }
+    }
+
+    fn aot_caller_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        ctx: &mut RsContext,
+        _mem: &mut Rdram<'_>,
+    ) -> fn64_cpu_runtime::BlockRun {
+        if entry.pc.get() == AOT_CALLER_PC {
+            ctx.set_r(2, 0xdead);
+            return fn64_cpu_runtime::BlockRun::new(
+                BlockExit::ResolveCall {
+                    source_bank: AOT_CALLER_BANK,
+                    target_pc: GuestPc::new(AOT_TARGET.with(Cell::get)),
+                    resume: ExecutionKey::new(AOT_CALLER_BANK, GuestPc::new(AOT_RESUME_PC)),
+                },
+                1,
+            );
+        }
+        AOT_TRACE.with(|t| {
+            t.borrow_mut()
+                .push(format!("resumed v0={:#x}", ctx.r_u32(2)))
+        });
+        fn64_cpu_runtime::BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    fn aot_guest_copy_runner(
+        _entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> fn64_cpu_runtime::BlockRun {
+        let global = mem.load_w(fn64_cpu_runtime::RDRAM_VBASE + u64::from(AOT_GLOBAL_PA)) as u32;
+        AOT_TRACE.with(|t| {
+            t.borrow_mut()
+                .push(format!("guest copy saw global={global:#x}"))
+        });
+        fn64_cpu_runtime::BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    /// An AOT caller whose call target is also a static guest bank. The
+    /// live bytes at the target match a recognizer only after install, so
+    /// the installed host catalog cannot list it. `generations` boots the
+    /// way the reel does, with a (here empty) precompiled-generation catalog.
+    fn install_aot_caller_program(storage: &mut [u8], target: u32, generations: bool) {
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
+        crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+        put_word_storage(storage, DYNAMIC_SHIM_PA, SENTINEL_UNSUPPORTED_WORD);
+        let target_word = if target == DYNAMIC_SHIM_PC {
+            SENTINEL_UNSUPPORTED_WORD
+        } else {
+            0
+        };
+        let mut program = BlockProgram::new();
+        program
+            .register(
+                CodeBank::new(AOT_CALLER_BANK, GuestPc::new(AOT_CALLER_PC), vec![0, 0]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    AOT_CALLER_BANK,
+                    aot_caller_runner,
+                    ProgramArtifactIdentity::new([0x55; 32]),
+                ),
+            )
+            .unwrap();
+        program
+            .register(
+                CodeBank::new(AOT_GUEST_COPY_BANK, GuestPc::new(target), vec![target_word])
+                    .unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    AOT_GUEST_COPY_BANK,
+                    aot_guest_copy_runner,
+                    ProgramArtifactIdentity::new([0x66; 32]),
+                ),
+            )
+            .unwrap();
+        let entry = ExecutionKey::new(AOT_CALLER_BANK, GuestPc::new(AOT_CALLER_PC));
+        let catalog_program =
+            CatalogBlockProgramV1::new(program, entry, InstructionBudget::new(64).unwrap())
+                .unwrap();
+        let host_catalog = issue_abi_host_function_catalog_v1(Vec::new()).unwrap();
+        let resolver = CatalogResolverInstallV1::new_with_abi_host_catalog(
+            catalog_program,
+            host_catalog,
+            ProgramArtifactIdentity::new([0x77; 32]),
+        );
+        // SAFETY: `storage` lives for the entire duration of the test below.
+        unsafe {
+            if generations {
+                let empty = BackedPrecompiledGenerationCatalogV1::new(
+                    PrecompiledGenerationCatalog::new(),
+                    Vec::new(),
+                )
+                .unwrap();
+                boot_thread0_catalog_generation_program_with_dynamic_mapped_v1(
+                    storage.as_mut_ptr(),
+                    storage.len(),
+                    CatalogGenerationInstallV1::new(resolver, empty).unwrap(),
+                    test_boot_context(AOT_CALLER_PC),
+                    0xd100,
+                    10,
+                );
+            } else {
+                boot_thread0_catalog_program_with_dynamic_mapped_v1(
+                    storage.as_mut_ptr(),
+                    storage.len(),
+                    resolver,
+                    test_boot_context(AOT_CALLER_PC),
+                    0xd100,
+                    10,
+                );
+            }
+        }
+    }
+
+    fn run_aot_caller(scenario: AotScenario, generations: bool) -> Vec<String> {
+        AOT_TRACE.with(|t| t.borrow_mut().clear());
+        let target = match scenario {
+            AotScenario::ScanMovesRunningThreadGlobal => AOT_ORDINARY_PC,
+            _ => DYNAMIC_SHIM_PC,
+        };
+        AOT_TARGET.with(|t| t.set(target));
+        let mut storage = vec![0u8; 0x10000];
+        install_aot_caller_program(&mut storage, target, generations);
+        with_host(|host| host.thread_handle_vrams.insert(0xd100, AOT_THREAD_HANDLE));
+        match scenario {
+            AotScenario::NoRecognizer => {}
+            AotScenario::TargetRecognizedAfterInstall => {
+                install_dynamic_host_binding_recognizer_v1(Box::new(SentinelRecognizer {
+                    shim: AbiHostShimV1::OsSiDeviceBusy,
+                    backing_bytes: 0x44,
+                }));
+            }
+            AotScenario::ScanMovesRunningThreadGlobal => {
+                install_dynamic_host_binding_recognizer_v1(Box::new(KsegGlobalRecognizer));
+            }
+        }
+        if !matches!(scenario, AotScenario::NoRecognizer) {
+            // The routine's bytes arrived through a code-producing channel
+            // after the program was installed.
+            mark_line_dirty(target & 0x1fff_ffff);
+        }
+        crate::run_to_idle();
+        assert!(crate::is_thread_dead(0xd100));
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
+        AOT_TRACE.with(|t| t.borrow().clone())
+    }
+
+    fn assert_aot_target_recognized(generations: bool) {
+        assert_eq!(
+            run_aot_caller(AotScenario::TargetRecognizedAfterInstall, generations),
+            vec!["resumed v0=0x0".to_string()],
+            "the static guest copy at the target must not run once a recognizer binds it"
+        );
+    }
+
+    #[test]
+    fn an_aot_call_resolves_to_a_host_binding_recognized_after_install() {
+        assert_aot_target_recognized(false);
+    }
+
+    #[test]
+    fn an_aot_call_through_a_generation_catalog_resolves_to_a_late_host_binding() {
+        assert_aot_target_recognized(true);
+    }
+
+    #[test]
+    fn an_aot_call_without_a_recognizer_runs_the_static_guest_copy() {
+        assert_eq!(
+            run_aot_caller(AotScenario::NoRecognizer, false),
+            vec!["guest copy saw global=0x0".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_aot_call_whose_scan_moves_the_running_thread_global_publishes_it_before_guest_code() {
+        for generations in [false, true] {
+            assert_eq!(
+                run_aot_caller(AotScenario::ScanMovesRunningThreadGlobal, generations),
+                vec![format!("guest copy saw global={AOT_THREAD_HANDLE:#x}")],
+                "the callee must see the running thread's handle (generations: {generations})"
+            );
+        }
     }
 }

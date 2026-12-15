@@ -1418,6 +1418,50 @@ use crate::{measure_cpu_run, CpuRunCounts};
     }
 
     #[test]
+    fn dispatcher_hands_back_a_call_its_resolver_asks_to_revalidate() {
+        struct Revalidating;
+        impl TransferResolver for Revalidating {
+            fn resolve(&mut self, _: BankId, _: GuestPc) -> Result<ExecutionKey, CpuFault> {
+                unreachable!("a revalidated call is not resolved here")
+            }
+
+            fn resolve_call(
+                &mut self,
+                _: BankId,
+                _: GuestPc,
+                _: ExecutionKey,
+            ) -> Result<CallResolution, CpuFault> {
+                Ok(CallResolution::Revalidate)
+            }
+        }
+
+        let first = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let resume = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1008));
+        let target = GuestPc::new(0x8000_2000);
+        let call = BlockExit::ResolveCall {
+            source_bank: first.bank,
+            target_pc: target,
+            resume,
+        };
+        let mut runner = |_: ExecutionKey, _: InstructionBudget| BlockRun::new(call, 2);
+
+        assert_eq!(
+            dispatch_until_boundary(
+                first,
+                InstructionBudget::new(6).unwrap(),
+                &mut runner,
+                &mut Revalidating,
+            )
+            .unwrap(),
+            DispatchRun {
+                exit: call,
+                instructions: 2,
+                blocks: 1,
+            }
+        );
+    }
+
+    #[test]
     fn dispatcher_reports_an_indivisible_unit_in_the_final_one_instruction_slice() {
         let first = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
         let next = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1004));

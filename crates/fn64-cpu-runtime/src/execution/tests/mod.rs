@@ -774,6 +774,104 @@ use programs::mapped_observation_bank;
     }
 
     #[test]
+    fn catalog_block_dispatch_asks_late_host_bindings_before_guest_code() {
+        struct LateAt(GuestPc);
+        impl LateHostBindings for LateAt {
+            fn late_call(&self, target: GuestPc, _: &RecompContext, _: &Rdram<'_>) -> LateCall {
+                if target == self.0 {
+                    LateCall::Host
+                } else {
+                    LateCall::Unbound
+                }
+            }
+        }
+
+        let bank = BankId::new(0xc007);
+        let entry = ExecutionKey::new(bank, VA);
+        let mut block_program = BlockProgram::new();
+        block_program
+            .register(
+                CodeBank::new(bank, VA, vec![0, 0, 0]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    catalog_dispatch_runner,
+                    ProgramArtifactIdentity::new([0x56; 32]),
+                ),
+            )
+            .unwrap();
+        let program =
+            CatalogBlockProgramV1::new(block_program, entry, InstructionBudget::new(4).unwrap())
+                .unwrap();
+        let target = GuestPc::new(VA.get() + 4);
+        let resume = ExecutionKey::new(bank, GuestPc::new(VA.get() + 8));
+        let no_hosts = HostFunctionCatalogV1::new(Vec::new()).unwrap();
+        let mut storage = [];
+        let mut mem = Rdram::new(&mut storage);
+        let mut ctx = RecompContext::new();
+        let budget = InstructionBudget::new(4).unwrap();
+
+        assert_eq!(
+            program
+                .dispatch_exposing_exceptions_at_budget(
+                    entry,
+                    &no_hosts,
+                    &LateAt(target),
+                    budget,
+                    &mut ctx,
+                    &mut mem,
+                )
+                .unwrap()
+                .exit,
+            BlockExit::HostCall {
+                vram: target,
+                resume,
+            },
+            "a binding recognized after install owns the call, though the target is also guest code"
+        );
+        assert_eq!(
+            program
+                .dispatch_exposing_exceptions_at_budget(
+                    entry,
+                    &no_hosts,
+                    &LateAt(GuestPc::new(0)),
+                    budget,
+                    &mut ctx,
+                    &mut mem,
+                )
+                .unwrap()
+                .exit,
+            BlockExit::Yield(ExecutionKey::new(bank, target)),
+            "a binding elsewhere leaves the call guest-resolved"
+        );
+
+        struct Revalidate;
+        impl LateHostBindings for Revalidate {
+            fn late_call(&self, _: GuestPc, _: &RecompContext, _: &Rdram<'_>) -> LateCall {
+                LateCall::Revalidate
+            }
+        }
+        assert_eq!(
+            program
+                .dispatch_exposing_exceptions_at_budget(
+                    entry,
+                    &no_hosts,
+                    &Revalidate,
+                    budget,
+                    &mut ctx,
+                    &mut mem,
+                )
+                .unwrap()
+                .exit,
+            BlockExit::ResolveCall {
+                source_bank: bank,
+                target_pc: target,
+                resume,
+            },
+            "a revalidating binding hands the unconsumed call back to the caller"
+        );
+    }
+
+    #[test]
     fn catalog_block_dispatch_accepts_an_explicit_slice_budget() {
         let bank = BankId::new(0xc006);
         let entry = ExecutionKey::new(bank, VA);
@@ -792,6 +890,7 @@ use programs::mapped_observation_bank;
             .dispatch_exposing_exceptions_at_budget(
                 entry,
                 &hosts,
+                &NoLateHostBindings,
                 InstructionBudget::new(2).unwrap(),
                 &mut ctx,
                 &mut mem,

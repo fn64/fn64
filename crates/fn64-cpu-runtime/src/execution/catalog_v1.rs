@@ -438,7 +438,14 @@ impl CatalogBlockProgramV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> Result<DispatchRun, DispatchError> {
-        self.dispatch_exposing_exceptions_at_budget(entry, hosts, self.budget, ctx, mem)
+        self.dispatch_exposing_exceptions_at_budget(
+            entry,
+            hosts,
+            &NoLateHostBindings,
+            self.budget,
+            ctx,
+            mem,
+        )
     }
 
     /// Dispatch with a caller-owned slice budget. This is the budget-preserving
@@ -448,6 +455,7 @@ impl CatalogBlockProgramV1 {
         &self,
         entry: ExecutionKey,
         hosts: &HostFunctionCatalogV1,
+        late_hosts: &dyn LateHostBindings,
         budget: InstructionBudget,
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
@@ -455,6 +463,7 @@ impl CatalogBlockProgramV1 {
         let mut resolver = CatalogStaticTransferResolverV1 {
             program: self,
             hosts,
+            late_hosts,
         };
         self.program
             .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
@@ -471,6 +480,7 @@ impl CatalogBlockProgramV1 {
         self.dispatch_exposing_exceptions_with_generations_at_budget(
             entry,
             hosts,
+            &NoLateHostBindings,
             generations,
             self.budget,
             ctx,
@@ -482,6 +492,7 @@ impl CatalogBlockProgramV1 {
         &self,
         entry: ExecutionKey,
         hosts: &HostFunctionCatalogV1,
+        late_hosts: &dyn LateHostBindings,
         generations: &BackedPrecompiledGenerationCatalogV1,
         budget: InstructionBudget,
         ctx: &mut RecompContext,
@@ -490,6 +501,7 @@ impl CatalogBlockProgramV1 {
         let mut resolver = CatalogGenerationTransferResolverV1 {
             program: self,
             hosts,
+            late_hosts,
             generations,
         };
         self.program
@@ -523,6 +535,7 @@ impl CatalogBlockProgramV1 {
 struct CatalogStaticTransferResolverV1<'a> {
     program: &'a CatalogBlockProgramV1,
     hosts: &'a HostFunctionCatalogV1,
+    late_hosts: &'a dyn LateHostBindings,
 }
 
 impl TransferResolver for CatalogStaticTransferResolverV1<'_> {
@@ -547,11 +560,32 @@ impl TransferResolver for CatalogStaticTransferResolverV1<'_> {
                 .map(CallResolution::Guest)
         }
     }
+
+    fn resolve_call_in(
+        &mut self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        _resume: ExecutionKey,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+    ) -> Result<CallResolution, CpuFault> {
+        if self.hosts.resolve(target_pc.get()).is_some() {
+            return Ok(CallResolution::Host);
+        }
+        match self.late_hosts.late_call(target_pc, ctx, mem) {
+            LateCall::Host => Ok(CallResolution::Host),
+            LateCall::Revalidate => Ok(CallResolution::Revalidate),
+            LateCall::Unbound => self
+                .resolve(source_bank, target_pc)
+                .map(CallResolution::Guest),
+        }
+    }
 }
 
 struct CatalogGenerationTransferResolverV1<'a> {
     program: &'a CatalogBlockProgramV1,
     hosts: &'a HostFunctionCatalogV1,
+    late_hosts: &'a dyn LateHostBindings,
     generations: &'a BackedPrecompiledGenerationCatalogV1,
 }
 
@@ -576,6 +610,26 @@ impl TransferResolver for CatalogGenerationTransferResolverV1<'_> {
         } else {
             self.resolve(source_bank, target_pc)
                 .map(CallResolution::Guest)
+        }
+    }
+
+    fn resolve_call_in(
+        &mut self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        _resume: ExecutionKey,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+    ) -> Result<CallResolution, CpuFault> {
+        if self.hosts.resolve(target_pc.get()).is_some() {
+            return Ok(CallResolution::Host);
+        }
+        match self.late_hosts.late_call(target_pc, ctx, mem) {
+            LateCall::Host => Ok(CallResolution::Host),
+            LateCall::Revalidate => Ok(CallResolution::Revalidate),
+            LateCall::Unbound => self
+                .resolve(source_bank, target_pc)
+                .map(CallResolution::Guest),
         }
     }
 }

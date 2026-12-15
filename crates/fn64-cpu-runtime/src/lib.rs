@@ -364,7 +364,7 @@ pub use execution::{
     generated_runner_runtime_source_receipt_v2, post_straight_instruction_exit,
     verify_precompiled_image, verify_precompiled_instruction_word, AotMiss, BankError, BankId,
     BankWordKind, BlockExit, BlockProgram, BlockProgramEvidenceSnapshot, BlockRun, BlockRunner,
-    CallResolution, CargoGeneratedProgramSourceAttestationV2, CargoGeneratedRunnerSourceBindingV1,
+    CallResolution, CargoGeneratedProgramSourceAttestationV2, CargoGeneratedRunnerSourceBindingV1, LateCall, LateHostBindings, NoLateHostBindings,
     CatalogBlockProgramErrorV1, CatalogBlockProgramV1, CatalogResolverPolicyEvidenceV1, CodeBank,
     CodeBankEvidenceSnapshot, CodeCatalog, CodeSpan, CodeSpanEvidenceSnapshot, CpuException,
     CpuFault, CpuFaultKind, CpuInterruptLine, DispatchError, DispatchRun, ExecutableRegion,

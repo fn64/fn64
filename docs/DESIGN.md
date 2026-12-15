@@ -1586,9 +1586,12 @@ codegen takes an explicit `LinkCallLowering` per image. `RuntimeResolved`,
 for images run beside the runtime host catalog, makes every link call exit
 `ResolveCall` (an in-bank one included), because the runtime, not the emitter,
 owns host bindings. The block program's inner dispatch resolves that call
-against the host functions installed with the program; only the
-dynamic-mapped unified lane refreshes dynamic host bindings first, so a binding
-recognized late is not yet seen by inner-dispatch calls. `Pinned` emits direct `HostCall` boundaries for a fixed host-JAL
+against the host functions installed with the program, then asks the live
+program's `LateHostBindings` (a binding recognized after install, revalidated
+exactly as the dynamic-mapped unified lane does), so a late binding wins there
+too. When that revalidation moves the running-thread global, the call is
+handed back to the unified loop instead, which publishes the handle before any
+guest code runs. `Pinned` emits direct `HostCall` boundaries for a fixed host-JAL
 set and direct transfers for other in-image calls. JALR always exits
 `ResolveCall`. The live resolver types
 those as either an installed host function or a bank-qualified guest target;

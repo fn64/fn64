@@ -1103,6 +1103,53 @@ pub trait TransferResolver {
         self.resolve(source_bank, target_pc)
             .map(CallResolution::Guest)
     }
+
+    /// `resolve_call` with the machine state the call executes against, for
+    /// resolvers whose host bindings can change while the program runs. The
+    /// block dispatcher calls this one.
+    fn resolve_call_in(
+        &mut self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        resume: ExecutionKey,
+        _ctx: &RecompContext,
+        _mem: &Rdram<'_>,
+    ) -> Result<CallResolution, CpuFault> {
+        self.resolve_call(source_bank, target_pc, resume)
+    }
+}
+
+/// Host bindings recognized after a program was installed (a routine
+/// decompressed or copied into RDRAM, recognized by its bytes). The installed
+/// host catalog cannot list them, so a call resolver asks this before
+/// treating a call target as guest code.
+pub trait LateHostBindings {
+    /// What a call to `target_pc` is now. The implementor revalidates
+    /// whatever binding owns the target against the current memory first;
+    /// this runs once per call whose target the installed catalog does not
+    /// list.
+    fn late_call(&self, target_pc: GuestPc, ctx: &RecompContext, mem: &Rdram<'_>) -> LateCall;
+}
+
+/// Answer of [`LateHostBindings::late_call`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateCall {
+    /// No late binding owns the target: resolve it as guest code.
+    Unbound,
+    /// A late binding owns the target.
+    Host,
+    /// Revalidating the target changed state the caller must apply before
+    /// guest code runs; hand the call back to the caller's own resolver.
+    Revalidate,
+}
+
+/// No bindings beyond the installed catalog.
+pub struct NoLateHostBindings;
+
+impl LateHostBindings for NoLateHostBindings {
+    fn late_call(&self, _: GuestPc, _: &RecompContext, _: &Rdram<'_>) -> LateCall {
+        LateCall::Unbound
+    }
 }
 
 /// Typed result of resolving a call destination. Host functions are not fake
@@ -1111,6 +1158,9 @@ pub trait TransferResolver {
 pub enum CallResolution {
     Guest(ExecutionKey),
     Host,
+    /// The caller resolves this call itself: `ResolveCall` leaves the
+    /// dispatcher unconsumed.
+    Revalidate,
 }
 
 impl<F> TransferResolver for F
@@ -1325,6 +1375,17 @@ where
                     return Ok(DispatchRun {
                         exit: BlockExit::HostCall {
                             vram: target_pc,
+                            resume,
+                        },
+                        instructions,
+                        blocks,
+                    });
+                }
+                Ok(CallResolution::Revalidate) => {
+                    return Ok(DispatchRun {
+                        exit: BlockExit::ResolveCall {
+                            source_bank,
+                            target_pc,
                             resume,
                         },
                         instructions,

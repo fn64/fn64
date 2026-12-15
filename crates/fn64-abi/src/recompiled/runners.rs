@@ -329,6 +329,9 @@ pub(super) fn run_block_program(
                 );
                 let mut resolver = LiveTransferResolver { live: live.clone() };
                 match resolver.resolve_call(source_bank, target_pc, resume) {
+                    Ok(CallResolution::Revalidate) => {
+                        unreachable!("the live transfer resolver never asks to revalidate")
+                    }
                     Ok(CallResolution::Guest(next)) => entry = next,
                     Ok(CallResolution::Host) => {
                         let host = fn64_cpu_runtime::resolve_host_function(target_pc.get())
