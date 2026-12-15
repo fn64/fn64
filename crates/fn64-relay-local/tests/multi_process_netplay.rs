@@ -24,8 +24,8 @@ use fn64_abi::{
 };
 use fn64_relay_local::{
     DirectLanTransport, FaultProfile, FaultProxy, LocalRelayServer, LockstepNetplaySession,
-    NetplayPolicyInputs, NetplaySessionError, RelayConfig, RelayRole, TransportError,
-    WsRelayTransport,
+    ManualClock, NetplayPolicyInputs, NetplaySessionError, RelayConfig, RelayRole,
+    TransportError, WsRelayTransport,
 };
 use fn64_render::{RenderBackend, RenderConfig};
 use fn64_render_reference::ReferenceBackend;
@@ -45,6 +45,7 @@ use std::cell::Cell;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SESSION_ID: NetplaySessionId = NetplaySessionId::from_bytes([
@@ -781,7 +782,10 @@ fn multi_room_memory_bound_soak_enforces_caps_tokens_and_idle_ttl() {
         max_msgs_per_sec: 240,
         idle_room_ttl: Duration::from_millis(80),
     };
-    let relay = LocalRelayServer::bind("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+    let clock = ManualClock::new();
+    let relay =
+        LocalRelayServer::bind_with_clock("127.0.0.1:0".parse().unwrap(), cfg, Arc::new(clock.clone()))
+            .unwrap();
     let url = relay.ws_base_url();
 
     // Open 3 rooms (reaches `max_rooms == 3`).
@@ -798,13 +802,19 @@ fn multi_room_memory_bound_soak_enforces_caps_tokens_and_idle_ttl() {
     let bad_tok = WsRelayTransport::connect(&url, "R2A3B4", RelayRole::Join, "wrong");
     assert!(matches!(bad_tok, Err(TransportError::Ws(_))));
 
+    // A loaded host can spend longer than the TTL on the connects above. Rooms age only by the
+    // relay's clock, so that wall time must not evict room 1 before its valid join.
+    std::thread::sleep(Duration::from_millis(100));
+    relay.sweep_idle_now();
+    assert_eq!(relay.metrics().active_rooms, 3);
+
     // Valid join fills room 1 to `max_peers_per_room == 2`; 3rd peer must be rejected.
     let g1 = WsRelayTransport::connect(&url, "R2A3B4", RelayRole::Join, "tok1").unwrap();
     let over_peers = WsRelayTransport::connect(&url, "R2A3B4", RelayRole::Join, "tok1");
     assert!(matches!(over_peers, Err(TransportError::Ws(_))));
 
-    // Wait past `idle_room_ttl` and force sweep: all idle rooms evicted cleanly.
-    std::thread::sleep(Duration::from_millis(120));
+    // Move past `idle_room_ttl` and force sweep: all idle rooms evicted cleanly.
+    clock.advance(Duration::from_millis(120));
     relay.sweep_idle_now();
     assert_eq!(relay.metrics().active_rooms, 0);
     assert_eq!(relay.metrics().active_peers, 0);

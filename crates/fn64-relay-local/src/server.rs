@@ -54,6 +54,47 @@ impl Default for RelayConfig {
     }
 }
 
+/// The time the relay uses for room activity and idle-room eviction. Production reads the
+/// system clock; a test passes a [`ManualClock`] so a room's age is what the test says it is,
+/// not how fast the host ran the steps in between.
+pub trait RelayClock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+pub struct SystemClock;
+
+impl RelayClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// A clock that moves only when [`ManualClock::advance`] is called.
+#[derive(Clone)]
+pub struct ManualClock(Arc<Mutex<Instant>>);
+
+impl ManualClock {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelayClock for ManualClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
 pub fn is_valid_room_code(code: &str) -> bool {
     code.len() == 6
         && code.bytes().all(|b| {
@@ -98,12 +139,14 @@ struct RoomState {
 
 struct RelayState {
     config: RelayConfig,
+    clock: Arc<dyn RelayClock>,
     rooms: HashMap<String, RoomState>,
     ip_counts: HashMap<String, usize>,
 }
 
 impl RelayState {
-    fn evict_idle_rooms(&mut self, now: Instant) {
+    fn evict_idle_rooms(&mut self) {
+        let now = self.clock.now();
         let ttl = self.config.idle_room_ttl;
         let expired: Vec<String> = self
             .rooms
@@ -151,12 +194,21 @@ pub struct LocalRelayServer {
 
 impl LocalRelayServer {
     pub fn bind(addr: SocketAddr, config: RelayConfig) -> io::Result<Self> {
+        Self::bind_with_clock(addr, config, Arc::new(SystemClock))
+    }
+
+    pub fn bind_with_clock(
+        addr: SocketAddr,
+        config: RelayConfig,
+        clock: Arc<dyn RelayClock>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let bound_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(RelayState {
             config,
+            clock,
             rooms: HashMap::new(),
             ip_counts: HashMap::new(),
         }));
@@ -170,7 +222,7 @@ impl LocalRelayServer {
                 while !stop_bg.load(Ordering::Acquire) {
                     if last_sweep.elapsed() >= Duration::from_millis(250) {
                         if let Ok(mut guard) = state_bg.lock() {
-                            guard.evict_idle_rooms(Instant::now());
+                            guard.evict_idle_rooms();
                         }
                         last_sweep = Instant::now();
                     }
@@ -220,7 +272,7 @@ impl LocalRelayServer {
     /// Force an immediate idle-room eviction pass (useful for deterministic TTL tests).
     pub fn sweep_idle_now(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.evict_idle_rooms(Instant::now());
+            guard.evict_idle_rooms();
         }
     }
 
@@ -337,8 +389,8 @@ fn handle_connection(
 
     let (peer_id, existing_writers, max_payload, max_msgs_per_sec) = {
         let mut guard = state.lock().unwrap();
-        let now = Instant::now();
-        guard.evict_idle_rooms(now);
+        let now = guard.clock.now();
+        guard.evict_idle_rooms();
 
         let ip_count = guard.ip_counts.get(&ip_bucket).copied().unwrap_or(0);
         if ip_count >= guard.config.max_conns_per_ip {
@@ -479,10 +531,11 @@ fn handle_connection(
 
                 let targets: Vec<Arc<Mutex<TcpStream>>> = {
                     let mut guard = state.lock().unwrap();
+                    let active_at = guard.clock.now();
                     let Some(room) = guard.rooms.get_mut(&room_code) else {
                         break;
                     };
-                    room.last_activity = now;
+                    room.last_activity = active_at;
                     if dest == BROADCAST_PEER {
                         room.peers
                             .iter()
