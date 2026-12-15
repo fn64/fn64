@@ -317,6 +317,15 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: s
     regs = [r for r in regs if r not in held]
     for r in held:
         print(f"withdrawn by hand, not logged again: {r['rom'][:12]} {r['regression']}")
+    if run["kind"] in views.EARLY_WARNING_KINDS:
+        # Short of the canonical horizon: a drop here is a warning to confirm
+        # at 600 fields, never a regression, so it goes to its own log.
+        for r in regs:
+            print(f"EARLY WARNING {r['rom'][:12]} {r['regression']} (run #{r['prev_run_id']} -> #{r['run_id']}, "
+                  f"{run['kind']}; not a regression until census-600f shows it); now: {r['signature'] or 'no signature'}")
+            if write:
+                store.append_private(ldir / "early-warnings.jsonl", json.dumps({**r, "detected_at": now_iso()}, sort_keys=True))
+        return []
     for r in regs:
         line = (f"REGRESSION {r['rom'][:12]} {titles.get(r['rom'], '')!s:.40} {r['regression']} "
                 f"(run #{r['prev_run_id']} @{(r['prev_fn64_sha'] or '?')[:8]} -> #{r['run_id']} @{(r['fn64_sha'] or '?')[:8]}); "
@@ -328,12 +337,17 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: s
 
 
 # Fields the ledger owns in latest-summary.json, on the basis each already
-# had: stage_a_passed/total and stage_b_live_vi count index rows, and
-# stage_a_distinct's passed/total count distinct ROMs (its note stays the
-# lane's). Stage C (a union over named sweeps), stage_d_* (Lead 2C), the
-# headline and every other field stay with the lanes that write them.
+# had: stage_a_passed/total, stage_b_live_vi and the Stage C counts count index
+# rows, and stage_a_distinct's passed/total count distinct ROMs. Stage C reads
+# census-600f, the canonical horizon (it was a lane's union over named
+# sweeps). stage_d_* (Lead 2C), stage_c_audio, the headline and every other
+# field stay with the lanes that write them.
 SUMMARY_OWNED = ("stage_a_passed", "stage_a_total", "stage_a_distinct.passed", "stage_a_distinct.total",
-                 "stage_a_distinct.note", "stage_b_live_vi")
+                 "stage_a_distinct.note", "stage_b_live_vi", "stage_c_rendered_gfx", "stage_c_nonuniform",
+                 "stage_c_definition")
+STAGE_C_DEFINITION = ("latest main-scope census-600f result per index row (600 fields is the canonical horizon): "
+                      "rendered_gfx = gfx_tasks > 0 or a raw-kick gfx start; nonuniform = ever presented a non-uniform "
+                      "image; sweep-60f is an early-warning column only (ledger.rows.*_60f)")
 # Owned only while every latest-main Stage A pass records its gate_input; the
 # lane's hand-kept split stands until then. Counts are over index rows, the
 # basis the lane's stage_a_provenance used.
@@ -380,6 +394,8 @@ def owned_values(board: dict) -> dict:
             "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
             "stage_a_distinct.note": distinct_note(board),
             "stage_b_live_vi": r["stage_b_live_vi"],
+            "stage_c_rendered_gfx": r["stage_c_rendered_gfx"], "stage_c_nonuniform": r["stage_c_nonuniform"],
+            "stage_c_definition": STAGE_C_DEFINITION,
             **({"stage_a_provenance.cold": r["stage_a_cold"], "stage_a_provenance.boot_captured": r["stage_a_captured"]}
                if r["stage_a_input_unknown"] == 0 else {})}
 
@@ -1000,6 +1016,9 @@ def cmd_scoreboard(args) -> None:
         if k == "stage_a_passed":
             unknown = f" + gate input unknown {d['stage_a_input_unknown']} [{r['stage_a_input_unknown']}]" if r["stage_a_input_unknown"] else ""
             print(f"    = cold {d['stage_a_cold']} [{r['stage_a_cold']}] + capture {d['stage_a_captured']} [{r['stage_a_captured']}]{unknown}")
+        if k == "stage_c_nonuniform":
+            print(f"    early warning, sweep-60f: gfx {d['stage_c_rendered_gfx_60f']} [{r['stage_c_rendered_gfx_60f']}], "
+                  f"NU {d['stage_c_nonuniform_60f']} [{r['stage_c_nonuniform_60f']}]")
         if k == "stage_c_nonuniform" and (d["stage_c_nonuniform_fallback"] or r["stage_c_nonuniform_fallback"]):
             print(f"    of which read without first_nonuniform_field: "
                   f"{d['stage_c_nonuniform_fallback']} [{r['stage_c_nonuniform_fallback']}]")

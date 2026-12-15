@@ -232,15 +232,21 @@ def run_name(run) -> str:
 STAGE_COLUMNS = ("A", "B", "C", "NU", "D")
 # The matrix and funnel read each stage from one run kind so a longer or shorter
 # horizon never flips a ROM; other kinds show in history and diff.
-STAGE_KINDS = {"A": "aot-gate", "B": "sweep-60f", "C": "sweep-60f", "NU": "sweep-60f", "D": "stage-d"}
+# 600 fields is the canonical horizon: C and NU come from census-600f.
+# sweep-60f stays as an early-warning column (EARLY_KINDS) and, being short of
+# the horizon, is never a regression basis on its own (EARLY_WARNING_KINDS).
+STAGE_KINDS = {"A": "aot-gate", "B": "sweep-60f", "C": "census-600f", "NU": "census-600f", "D": "stage-d"}
+EARLY_KINDS = {**STAGE_KINDS, "C": "sweep-60f", "NU": "sweep-60f"}
+EARLY_WARNING_KINDS = frozenset({"sweep-60f"})
 
 
-def latest_matrix(state: State, roms: list[str]) -> dict[str, dict]:
+def latest_matrix(state: State, roms: list[str], kinds: dict[str, str] = STAGE_KINDS) -> dict[str, dict]:
     """Per ROM, per stage: the latest measured result among main-scope runs of
-    that stage's kind. `signature` is the latest sweep-60f failure, else the
-    Stage D blocker; `refusal` is the latest Stage A refusal."""
+    that stage's kind in `kinds`. `signature` is the latest census-600f
+    failure, else the latest sweep-60f one, else the Stage D blocker;
+    `refusal` is the latest Stage A refusal."""
     def blank():
-        return {"stages": {}, "signature": None, "sig_run": None, "refusal": None, "refusal_run": None, "d_sig": None, "d_run": None}
+        return {"stages": {}, "signature": None, "sig_run": None, "sig60": None, "sig60_run": None, "refusal": None, "refusal_run": None, "d_sig": None, "d_run": None}
 
     out = {rom: blank() for rom in roms}
     for run in state.main_runs():
@@ -248,7 +254,7 @@ def latest_matrix(state: State, roms: list[str]) -> dict[str, dict]:
         for rom, row in state.results[run["run_id"]].items():
             cell = out.setdefault(rom, blank())
             for stage in STAGE_COLUMNS:
-                if STAGE_KINDS[stage] != kind:
+                if kinds[stage] != kind:
                     continue
                 if stage == "D":
                     if measured_tier(row) is not None:
@@ -257,13 +263,17 @@ def latest_matrix(state: State, roms: list[str]) -> dict[str, dict]:
                 value = metric(row, stage, kind)
                 if value is not None:
                     cell["stages"][stage] = (value, run["run_id"])
-            if kind == "sweep-60f":
+            if kind == "census-600f":
                 cell["signature"], cell["sig_run"] = row["signature"], run["run_id"]
+            elif kind == "sweep-60f":
+                cell["sig60"], cell["sig60_run"] = row["signature"], run["run_id"]
             elif kind == "aot-gate" and row["stage_a"] is not None:
                 cell["refusal"], cell["refusal_run"] = (row["signature"] if row["stage_a"] == "refuse" else None), run["run_id"]
             elif kind == "stage-d" and measured_tier(row) is not None:
                 cell["d_sig"], cell["d_run"] = row["signature"], run["run_id"]
     for cell in out.values():
+        if cell["sig_run"] is None and cell["sig60_run"] is not None:
+            cell["signature"], cell["sig_run"] = cell["sig60"], cell["sig60_run"]
         if cell["signature"] is None and cell["d_sig"]:
             cell["signature"], cell["sig_run"] = cell["d_sig"], cell["d_run"]
     return out
@@ -592,10 +602,12 @@ SCOREBOARD_DEFINITIONS = {
     "stage_b_clean": "stage_b_live_vi ROMs whose result exited 0",
     "stage_b_crashed_after_boot": "stage_b_live_vi ROMs that booted and then panicked; the probe's panic hook printed their counters",
     "stage_b_other": "stage_b_live_vi ROMs that exited nonzero without panic-hook counters",
-    "stage_c_rendered_gfx": "ROMs whose latest main-scope sweep-60f result has gfx_tasks > 0 or a raw-kick gfx start",
-    "stage_c_nonuniform": "ROMs whose latest main-scope sweep-60f result ever presented a non-uniform image "
+    "stage_c_rendered_gfx": "ROMs whose latest main-scope census-600f result has gfx_tasks > 0 or a raw-kick gfx start",
+    "stage_c_nonuniform": "ROMs whose latest main-scope census-600f result ever presented a non-uniform image "
                           "(first_nonuniform_field >= 0; a row without it falls back to its other NU fields)",
     "stage_c_nonuniform_fallback": "stage_c_nonuniform ROMs whose row carries no first_nonuniform_field",
+    "stage_c_rendered_gfx_60f": "early warning, not the canonical count: stage_c_rendered_gfx read from the latest main-scope sweep-60f",
+    "stage_c_nonuniform_60f": "early warning, not the canonical count: stage_c_nonuniform read from the latest main-scope sweep-60f",
     "stage_d_measured": "ROMs with a Stage D verdict in a main-scope stage-d run",
     "stage_d1_input_responsive": "ROMs whose latest Stage D tier is D1 or D2",
     "stage_d_playable": "ROMs whose latest Stage D tier is D2",
@@ -622,6 +634,8 @@ def scoreboard(state: State, index: list[dict]) -> dict:
         m = latest_matrix(st, roms)
         cells = [m[r] for r in roms]
         stage = lambda name: sum(1 for c in cells if name in c["stages"] and c["stages"][name][0] is True)
+        early = latest_matrix(st, roms, EARLY_KINDS)
+        early_stage = lambda name: sum(1 for r in roms if early[r]["stages"].get(name, (None,))[0] is True)
         b_rows = [st.results[m[r]["stages"]["B"][1]][r] for r in roms if m[r]["stages"].get("B", (None,))[0] is True]
         crashed_after_boot = sum(1 for row in b_rows if row["rc"] != 0 and counters_from(row) == store.PANIC_HOOK)
         clean = sum(1 for row in b_rows if row["rc"] == 0)
@@ -636,6 +650,7 @@ def scoreboard(state: State, index: list[dict]) -> dict:
                 "stage_c_nonuniform_fallback": sum(
                     1 for r in roms if m[r]["stages"].get("NU", (None,))[0] is True
                     and st.results[m[r]["stages"]["NU"][1]][r]["nu_basis"] == "fallback"),
+                "stage_c_rendered_gfx_60f": early_stage("C"), "stage_c_nonuniform_60f": early_stage("NU"),
                 "stage_d_measured": len(tiers), "stage_d1_input_responsive": sum(D_RANK[t] >= 2 for t in tiers),
                 "stage_d_playable": sum(t == "D2" for t in tiers),
                 "runs": sorted({v[1] for c in cells for v in c["stages"].values()})}

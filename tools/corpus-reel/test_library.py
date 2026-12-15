@@ -160,6 +160,9 @@ def synthetic_ledger(root: Path) -> tuple[Path, Path]:
     run("aot-gate", [store.Result(A, stage_a="pass"), store.Result(B, stage_a="refuse", signature="refuse:2 destinations")])
     run("sweep-60f", [store.Result(A, rc=0, vi_irqs=5, gfx_tasks=3, non_uniform=True),
                       store.Result(B, rc=0, vi_irqs=0, gfx_tasks=0, non_uniform=False, signature="stall:pi-no-rsp-task")])
+    # C and NU are read at the canonical 600-field horizon (docs/CORPUS-LEDGER.md).
+    run("census-600f", [store.Result(A, rc=0, vi_irqs=600, gfx_tasks=30, non_uniform=True),
+                        store.Result(B, rc=0, vi_irqs=0, gfx_tasks=0, non_uniform=False, signature="stall:pi-no-rsp-task")])
     run("stage-d", [store.Result(A, d_tier="D1", d_blocker="late_input_ignored", signature="stage-d:late_input_ignored")])
     store.add_aliases(conn, {TWIN: A}, {A, B, TWIN}, "test", "2026-01-01T00:00:00+00:00")
     conn.close()

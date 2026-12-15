@@ -48,6 +48,12 @@ earlier runs of its new kind.
 included it, prints the regressions, appends them to `regressions.jsonl`, and
 regenerates `ledger.html`. Recording the same file again is refused.
 
+A `sweep-60f` run is short of the 600-field horizon, so it is never a
+regression basis on its own: its drops print as `EARLY WARNING` and go to
+`early-warnings.jsonl`, to be confirmed by the next census-600f. A `recheck`
+of a sweep-60f run therefore retracts the regressions logged for it before
+this rule.
+
 - A main run is compared with the latest earlier main run, in main-history order.
 - A candidate run is compared only with main runs measured at its base: the
   main commit its tree was built on, read as `git merge-base <sha>
@@ -148,7 +154,7 @@ Runs that feed the same-build chain also say what ran:
   `--mode dynamic` is refused for them. They are their own series: a
   regression compares an `aot-60f` result only with an earlier `aot-60f`
   result, `diff` pairs only runs of one kind, and the matrix and funnel read
-  B, C and NU from dynamic `sweep-60f` alone. The same-build chain takes them
+  B from dynamic `sweep-60f` and C and NU from dynamic `census-600f` alone. The same-build chain takes them
   as image runs, and `chain --mode aot` keeps only them.
 - `--binary`: a path is hashed by `record`, or pass the sha256 itself.
 - `--flags`: the runtime flags, verbatim. Pass `""` for none, and pass the
@@ -261,6 +267,8 @@ directory 0700, files 0600:
   to route. A line carrying `retracted` withdraws the earlier line for the
   same run, ROM and regression, and says why; `"manual": true` marks one made
   with `retract`.
+- `early-warnings.jsonl`: sweep-60f stage drops, one line each, in the
+  regression shape; not regressions (see the rule above).
 - `reconciliation.json`: the last `ledger reconcile` output.
 
 ## Queries
@@ -337,6 +345,14 @@ on the basis it already had:
   `gate_input` (below); until then the lanes' values stand. The rest of
   `stage_a_provenance` stays Lane 7's. `scoreboard` always prints the split,
   with the passes whose input is unknown.
+- `stage_c_rendered_gfx`, `stage_c_nonuniform`, `stage_c_definition`: index
+  rows whose latest main census-600f result rendered gfx (`gfx_tasks > 0` or a
+  raw-kick gfx start) or ever presented a non-uniform image. 600 fields is the
+  canonical horizon. The `ledger` block also stores both counts read from the
+  latest sweep-60f (`*_60f`) as an early-warning column, and `scoreboard`
+  prints them; they never feed a summary field. These fields had been a lane's
+  union over five named sweeps; the first ledger write replaced them
+  (2026-12-15, CoS: 170 rendered-gfx rows under the union, 230 at 600 fields).
 - `stage_b_live_vi`: index rows with `vi_irqs > 0` in the latest main
   sweep-60f, whatever the exit code. `scoreboard` prints it, and the `ledger`
   block stores it, as clean (rc 0) plus crashed after boot (counters from
@@ -346,10 +362,7 @@ on the basis it already had:
   crash (measurement fix, not runtime progress)", with the step it causes.
   Later scoreboards keep that note as written.
 
-Stage C stays out: the summary's `stage_c_rendered_gfx` is a union over five
-named sweeps, the ledger's a latest-run count, and the definitions for every
-stage are to be settled together after the Stage D pass. The `stage_d_*`
-fields stay Lead 2C's; the headline and `live_vi_remaining` stay hand-kept.
+`stage_c_audio` and the `stage_d_*` fields stay Lead 2C's; the headline and `live_vi_remaining` stay hand-kept.
 The ledger's own headline and its full tallies go under `ledger`, merged
 with whatever else that block holds.
 
@@ -428,8 +441,8 @@ with whatever else that block holds.
   `audio_tasks` and NU (its `first_nonuniform_field=`, else its `blank=`
   flag) from that line when the row lacks them, stores
   `counters_from`, and refuses a `panic_hook` row that exited 0.
-- The matrix and funnel read A from `aot-gate`, B, C and NU from `sweep-60f`,
-  and D from `stage-d`, always from main-scope runs, so a longer or shorter
+- The matrix and funnel read A from `aot-gate`, B from `sweep-60f`, C and NU
+  from `census-600f` (the canonical horizon), and D from `stage-d`, always from main-scope runs, so a longer or shorter
   horizon never flips a ROM. The latest result per ROM wins: runs order by
   the measured sha's commit time, then by start time, so a late upload of an
   older measurement at the same sha does not supersede a newer one. Every

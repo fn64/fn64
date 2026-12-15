@@ -220,17 +220,17 @@ class RecordTests(unittest.TestCase):
         good = [{"sha256": r, "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False} for r in ROMS]
         worse = [dict(g) for g in good]
         worse[2] = {"sha256": ROMS[2], "rc": -6, "panic_loc": "fn64-render/src/lib.rs:4:2", "panic_msg": "boom 7"}
-        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("a.jsonl", good)))
+        rc, out = self.cli("record", "--kind", "census-600f", "--sha", self.sha_a, str(self.sweep("a.jsonl", good)))
         self.assertEqual(rc, 0, out)
         self.assertIn("0 regression", out)
-        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("b.jsonl", worse)))
+        rc, out = self.cli("record", "--kind", "census-600f", "--sha", self.sha_b, str(self.sweep("b.jsonl", worse)))
         self.assertEqual(rc, 0, out)
         self.assertIn(f"REGRESSION {ROMS[2][:12]}", out)
         regs = [json.loads(line) for line in (self.ldir / "regressions.jsonl").read_text().splitlines()]
         self.assertEqual([r["rom"] for r in regs], [ROMS[2]])
         self.assertEqual(regs[0]["regression"], "stage NU -> none")
 
-        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.root / "b.jsonl"))
+        rc, out = self.cli("record", "--kind", "census-600f", "--sha", self.sha_b, str(self.root / "b.jsonl"))
         self.assertEqual(rc, 2)
         self.assertIn("already recorded as run 2", out)
 
@@ -262,23 +262,23 @@ class RecordTests(unittest.TestCase):
     def test_a_candidate_is_compared_only_with_main_runs_at_its_base(self):
         dead = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 0, "blank": True}]
         live = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
-        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("m1.jsonl", dead)))[0], 0)
-        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("m2.jsonl", live)))[0], 0)
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_a, str(self.sweep("m1.jsonl", dead)))[0], 0)
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, str(self.sweep("m2.jsonl", live)))[0], 0)
         # Built on sha_a: main run #2 at sha_b is a different base, so its live row is no baseline.
-        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--scope", "candidate",
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, "--scope", "candidate",
                            "--base", self.sha_a, str(self.sweep("c1.jsonl", dead)))
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"compared with main sweep-60f run(s) at its base {self.sha_a[:10]}: #1", out)
+        self.assertIn(f"compared with main census-600f run(s) at its base {self.sha_a[:10]}: #1", out)
         self.assertIn("0 regression", out)
-        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--scope", "candidate",
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, "--scope", "candidate",
                            "--base", self.sha_b, str(self.sweep("c2.jsonl", dead + [{"sha256": ROMS[3], "rc": 0}])))
         self.assertEqual(rc, 0, out)
         self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
         other = git_sha("HEAD~2")
-        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--scope", "candidate",
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, "--scope", "candidate",
                            "--base", other, str(self.sweep("c3.jsonl", dead + [{"sha256": ROMS[1], "rc": 0}])))
-        self.assertIn(f"no main sweep-60f run at its base {other[:10]}; no regression check", out)
-        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, "--base", self.sha_a,
+        self.assertIn(f"no main census-600f run at its base {other[:10]}; no regression check", out)
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, "--base", self.sha_a,
                            str(self.sweep("m3.jsonl", live + [{"sha256": ROMS[2], "rc": 0}])))
         self.assertEqual(rc, 2, out)
         self.assertIn("--base is for a candidate run", out)
@@ -333,9 +333,9 @@ class RecordTests(unittest.TestCase):
                      {"sha256": ROMS[1], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
             later = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": True},
                      {"sha256": ROMS[1], "rc": 0, "vi_irqs": 0, "gfx_tasks": 0, "blank": True}]
-            self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a,
+            self.assertEqual(self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_a,
                                       "--knobs", "press-a@60", str(self.sweep("p1.jsonl", shown)))[0], 0)
-            rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b,
+            rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b,
                                "--knobs", "press-a@60", str(self.sweep("p2.jsonl", later)))
             self.assertEqual(rc, 0, out)
             self.assertIn(f"input boundary, not compared: {ROMS[0][:12]} stage NU -> C (run #1 -> #2 straddle "
@@ -349,9 +349,9 @@ class RecordTests(unittest.TestCase):
             self.assertIn("run #2: 1 logged regression(s) retracted, 1 found now", out)
             self.assertEqual(sorted(k[1] for k in ledger.logged_regressions(log)), [ROMS[1]])
             # Without a press past the change, the same drop is a regression.
-            rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_a,
+            rc, out = self.cli("--no-summary", "record", "--kind", "census-1800f", "--sha", self.sha_a,
                                "--knobs", "press-a@60", str(self.sweep("q1.jsonl", shown[:1])))
-            rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b,
+            rc, out = self.cli("--no-summary", "record", "--kind", "census-1800f", "--sha", self.sha_b,
                                str(self.sweep("q2.jsonl", later[:1])))
             self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
 
@@ -373,8 +373,8 @@ class RecordTests(unittest.TestCase):
         # Both crash during a fade: the last frame is uniform.
         faded = [{"sha256": ROMS[0], "rc": 101, "vi_irqs": 50, "gfx_tasks": 3, "blank": True, "first_nonuniform_field": 30},
                  {"sha256": ROMS[1], "rc": 101, "vi_irqs": 50, "gfx_tasks": 3, "blank": True}]
-        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("n1.jsonl", shown)))[0], 0)
-        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("n2.jsonl", faded)))
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_a, str(self.sweep("n1.jsonl", shown)))[0], 0)
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, str(self.sweep("n2.jsonl", faded)))
         self.assertEqual(rc, 0, out)
         self.assertNotIn(f"REGRESSION {ROMS[0][:12]}", out)
         self.assertIn(f"REGRESSION {ROMS[1][:12]}", out)
@@ -394,6 +394,21 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(len(normalize.parse_jsonl("x", json.dumps([rec, rec]))), 2)
         with self.assertRaisesRegex(normalize.SourceError, "x:2: not JSON"):
             normalize.parse_jsonl("x", json.dumps(rec) + "\n{broken\n")
+
+    def test_600_fields_is_the_canonical_horizon_and_60f_only_warns(self):
+        shown = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False, "first_nonuniform_field": 9}]
+        lost = [{"sha256": ROMS[0], "rc": 101, "vi_irqs": 60, "gfx_tasks": 0, "blank": True, "first_nonuniform_field": -1}]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("e1.jsonl", shown)))[0], 0)
+        rc, out = self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("e2.jsonl", lost)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"EARLY WARNING {ROMS[0][:12]} stage NU -> B", out)
+        self.assertNotIn("REGRESSION", out)
+        self.assertFalse((self.ldir / "regressions.jsonl").exists() and (self.ldir / "regressions.jsonl").read_text().strip())
+        self.assertEqual(len((self.ldir / "early-warnings.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, str(self.sweep("e3.jsonl", shown)))[0], 0)
+        board = views.scoreboard(ledger.state_of(store.connect(self.ldir), []), [{"sha256": ROMS[0]}])
+        self.assertEqual((board["rows"]["stage_c_rendered_gfx"], board["rows"]["stage_c_nonuniform"]), (1, 1))
+        self.assertEqual((board["rows"]["stage_c_rendered_gfx_60f"], board["rows"]["stage_c_nonuniform_60f"]), (0, 0))
 
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"
@@ -490,13 +505,13 @@ class RecordTests(unittest.TestCase):
             {"sha256": ROMS[3], "rc": 0, "vi_irqs": 60, "gfx_tasks": 0, "rsp_task_starts": starts(0, 4)},
             {"sha256": ROMS[4], "rc": 0, "vi_irqs": 60},
         ]
-        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("k.jsonl", rows)))
+        rc, out = self.cli("record", "--kind", "census-600f", "--sha", self.sha_a, str(self.sweep("k.jsonl", rows)))
         self.assertEqual(rc, 0, out)
         state = views.load_state(store.connect(self.ldir), self.index_rows())
         matrix = views.latest_matrix(state, ROMS)
         self.assertEqual([matrix[r]["stages"].get("C", (None,))[0] for r in ROMS], [False, True, True, False, None])
         bad = self.sweep("bad.jsonl", [{"sha256": ROMS[0], "rc": 0, "rsp_task_starts": {"shim": {"gfx": 1}}}])
-        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(bad))
+        rc, out = self.cli("record", "--kind", "census-600f", "--sha", self.sha_b, str(bad))
         self.assertNotEqual(rc, 0)
         self.assertIn("rsp_task_starts", out)
 
@@ -758,15 +773,15 @@ class RecordTests(unittest.TestCase):
     def test_twins_collapse_to_one_rom_and_both_counts_show(self):
         entries, twin_key, lone_key = self.write_roms()
         rows = [{"sha256": e["sha256"], "rc": 0, "vi_irqs": 5, "blank": False} for e in entries]
-        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("t.jsonl", rows)))[0], 0)
+        self.assertEqual(self.cli("record", "--kind", "census-600f", "--sha", self.sha_a, str(self.sweep("t.jsonl", rows)))[0], 0)
         rc, out = self.cli("alias", "--compute")
         self.assertEqual(rc, 0, out)
         self.assertIn("3 rows are 2 distinct ROMs", out)
         rc, out = self.cli("funnel")
         self.assertRegex(out, r"distinct ROMs \(of 2\), then \[index rows \(of 3\)\]")
-        self.assertRegex(out, r"\s+0\s+2\s+0\s+2\s+0\s+0\s+\[\s*0\s+3\s+0\s+3\s+0\s+0\]")
+        self.assertRegex(out, r"\s+0\s+0\s+0\s+2\s+0\s+0\s+\[\s*0\s+0\s+0\s+3\s+0\s+0\]")
         later = [{"sha256": lone_key, "rc": 0, "vi_irqs": 0, "blank": True}, {"sha256": entries[1]["sha256"], "rc": 0, "vi_irqs": 0, "blank": True}]
-        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("u.jsonl", later)))
+        rc, out = self.cli("record", "--kind", "census-600f", "--sha", self.sha_b, str(self.sweep("u.jsonl", later)))
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("REGRESSION"), 2, out)
         rc, out = self.cli("rom", "Lone")
@@ -1527,8 +1542,12 @@ class RecordTests(unittest.TestCase):
         # The note is regenerated: a hand-kept split in it went stale.
         self.assertEqual(data["stage_a_distinct"], {"passed": 2, "total": 5, "note": "5 index rows dedupe to 5 distinct ROMs by "
                                                     "normalized-byte-order sha256 (written by ledger scoreboard)"})
-        for k in ("stage_a_provenance", "stage_c_rendered_gfx", "stage_d_playable", "status_summary"):
+        for k in ("stage_a_provenance", "stage_d_playable", "status_summary"):
             self.assertEqual(data[k], hand[k], k)
+        # Stage C is ledger-owned at the 600-field horizon: no census-600f run yet, so 0; the 60f column is only a warning.
+        self.assertEqual((data["stage_c_rendered_gfx"], data["stage_c_nonuniform"]), (0, 0))
+        self.assertIn("census-600f", data["stage_c_definition"])
+        self.assertGreater(data["ledger"]["rows"]["stage_c_rendered_gfx_60f"], 0)
         self.assertEqual(data["ledger"]["other"], "keep")
         self.assertEqual(set(data["ledger"]["owned_fields"]), set(ledger.SUMMARY_OWNED))
         self.assertEqual(json.loads((self.ldir / "latest-summary.before-ledger.json").read_text()), hand)
