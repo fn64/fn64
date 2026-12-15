@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>corpus grid</title>
+<style>
+  :root { color-scheme: dark; --bg:#14161a; --panel:#1d2026; --line:#2c313a; --text:#d9dde3; --dim:#8b93a1;
+          --ok:#3fb27f; --bad:#d9645a; --warn:#d9a441; --blue:#5b9bd5; --flag:#f0b429; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:13px/1.4 -apple-system, system-ui, sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:var(--panel); border-bottom:1px solid var(--line); padding:8px 12px;
+           display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; }
+  header h1 { font-size:14px; margin:0 6px 0 0; font-weight:600; }
+  header label { color:var(--dim); display:flex; gap:4px; align-items:center; }
+  select, input[type=search], textarea { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:3px 6px; font:inherit; }
+  input[type=search] { width:160px; }
+  .chips { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
+  button { font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:2px 8px; cursor:pointer; }
+  button:hover { border-color:var(--dim); }
+  .stagebtn[data-v="yes"] { border-color:var(--ok); color:var(--ok); }
+  .stagebtn[data-v="no"] { border-color:var(--bad); color:var(--bad); }
+  #count { margin-left:auto; color:var(--dim); }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(210px, 1fr)); gap:10px; padding:12px; }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:6px; overflow:hidden; cursor:pointer; position:relative; }
+  .tile.flagged { border-color:var(--flag); }
+  .shot { position:relative; aspect-ratio:4/3; background:#000; display:flex; align-items:center; justify-content:center; color:var(--dim); font-size:12px; }
+  .shot img { width:100%; height:100%; object-fit:contain; display:block; }
+  .shot .inset { position:absolute; right:4px; bottom:4px; width:36%; height:auto; aspect-ratio:4/3; border:1px solid #fff6; border-radius:2px; }
+  .meta { padding:5px 7px 6px; display:flex; flex-direction:column; gap:4px; }
+  .row { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+  .id { font:12px ui-monospace, Menlo, monospace; color:var(--dim); }
+  .pill { font-size:11px; padding:0 5px; border-radius:8px; border:1px solid var(--line); color:var(--dim); }
+  .pill.ok { color:var(--ok); border-color:var(--ok); } .pill.bad { color:var(--bad); border-color:var(--bad); }
+  .pill.d0 { color:var(--warn); border-color:var(--warn); } .pill.d1 { color:var(--blue); border-color:var(--blue); }
+  .pill.d2 { color:var(--ok); border-color:var(--ok); background:#3fb27f22; }
+  .tag { font-size:11px; padding:0 5px; border-radius:3px; background:#f0b42922; color:var(--flag); }
+  .flagbtn { position:absolute; top:4px; left:4px; background:#000a; border-color:#fff3; padding:0 6px; font-size:15px; line-height:20px; }
+  .flagged .flagbtn { color:var(--flag); border-color:var(--flag); }
+  #modal { position:fixed; inset:0; background:#000d; z-index:10; display:none; overflow:auto; padding:18px; }
+  #modal.open { display:block; }
+  .card { max-width:1180px; margin:0 auto; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; }
+  .card h2 { margin:0 0 8px; font-size:15px; display:flex; gap:10px; align-items:baseline; }
+  .card h2 .title { color:var(--dim); font-weight:400; font-size:13px; }
+  .card h2 button { margin-left:auto; }
+  .big { display:flex; gap:10px; flex-wrap:wrap; }
+  .big figure { margin:0; flex:0 1 540px; }
+  .big img { width:100%; max-height:46vh; object-fit:contain; background:#000; display:block; border-radius:3px; }
+  .big figcaption { color:var(--dim); font-size:12px; margin-top:2px; }
+  .strip { display:flex; gap:6px; overflow-x:auto; padding:10px 0; }
+  .strip figure { margin:0; flex:0 0 150px; cursor:pointer; }
+  .strip img { width:150px; aspect-ratio:4/3; background:#000; display:block; border:2px solid transparent; border-radius:3px; }
+  .strip figure.on img { border-color:var(--blue); }
+  .strip figcaption { font-size:11px; color:var(--dim); }
+  .info { color:var(--dim); font-size:12px; word-break:break-word; margin:6px 0; }
+  .flagpanel { border-top:1px solid var(--line); padding-top:10px; display:flex; flex-direction:column; gap:8px; }
+  .tagbtn.on { background:#f0b42933; border-color:var(--flag); color:var(--flag); }
+  textarea { width:100%; min-height:54px; }
+  .hint { color:var(--dim); font-size:11px; }
+  #err { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>corpus grid</h1>
+  <div class="chips" id="stagechips"></div>
+  <label>Blocker <select id="blocker"></select></label>
+  <label>Frame <select id="frame"><option value="">any</option><option value="frame">has a frame</option><option value="blank">blank capture</option><option value="none">no frame yet</option></select></label>
+  <label>Flag <select id="flag"></select></label>
+  <label>Sort <select id="sort">
+    <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
+    <option value="blocker">blocker</option><option value="title">title</option><option value="flagged">flagged first</option><option value="noframe">frameless first</option>
+  </select></label>
+  <input type="search" id="q" placeholder="sha prefix or title">
+  <span id="err"></span><span id="count"></span>
+</header>
+<main id="grid"></main>
+<div id="modal"><div class="card" id="card"></div></div>
+<script>
+"use strict";
+const STAGES = [["A","A"],["B","B"],["C","C"],["NU","NU"],["D0","D0+"],["D1","D1+"],["D2","D2"]];
+const D_RANK = {none:0, D0:1, D1:2, D2:3};
+const S = { tiles: [], tags: [], stage: {}, shown: [], open: null, pick: null };
+const $ = id => document.getElementById(id);
+const esc = t => String(t ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const img = (t, n) => `/img/${t.id}/${n}.jpg`;
+const rank = t => t.d_tier == null ? -1 : D_RANK[t.d_tier];
+
+function stageValue(t, s) {
+  if (s === "D0") return rank(t) >= 1;
+  if (s === "D1") return rank(t) >= 2;
+  if (s === "D2") return rank(t) >= 3;
+  return t.stages[s];
+}
+const depth = t => ["A","B","C","NU"].filter(s => t.stages[s] === true).length + Math.max(rank(t), 0);
+const blockerOf = t => t.blocker || "";
+const mainFrame = t => t.steady || t.first || (t.frames.length ? t.frames[t.frames.length - 1].name : null);
+
+function passes(t) {
+  for (const [s] of STAGES) {
+    const want = S.stage[s]; if (!want) continue;
+    const v = stageValue(t, s);
+    if (want === "yes" && v !== true) return false;
+    if (want === "no" && v === true) return false;
+  }
+  const b = $("blocker").value;
+  if (b === "__none__" ? blockerOf(t) !== "" : b && blockerOf(t) !== b) return false;
+  const f = $("frame").value; if (f && t.frame_state !== f) return false;
+  const fl = $("flag").value;
+  if (fl === "any" && !t.flag) return false;
+  if (fl === "none" && t.flag) return false;
+  if (fl.startsWith("tag:") && !(t.flag && t.flag.tags.includes(fl.slice(4)))) return false;
+  const q = $("q").value.trim().toLowerCase();
+  return !q || t.id.startsWith(q) || t.key.startsWith(q) || t.title.toLowerCase().includes(q);
+}
+
+const SORTS = {
+  sha: (a, b) => a.key.localeCompare(b.key),
+  depth: (a, b) => depth(b) - depth(a) || a.key.localeCompare(b.key),
+  d: (a, b) => rank(b) - rank(a) || a.key.localeCompare(b.key),
+  blocker: (a, b) => blockerOf(a).localeCompare(blockerOf(b)) || a.key.localeCompare(b.key),
+  title: (a, b) => a.title.localeCompare(b.title),
+  flagged: (a, b) => (!!b.flag - !!a.flag) || a.key.localeCompare(b.key),
+  noframe: (a, b) => (mainFrame(a) ? 1 : 0) - (mainFrame(b) ? 1 : 0) || a.key.localeCompare(b.key),
+};
+
+function pills(t) {
+  const st = ["A","B","C","NU"].map(s => `<span class="pill ${t.stages[s] === true ? "ok" : t.stages[s] === false ? "bad" : ""}">${s}</span>`);
+  const d = t.d_tier == null ? `<span class="pill">D?</span>` : `<span class="pill ${t.d_tier === "none" ? "bad" : t.d_tier.toLowerCase()}">${t.d_tier === "none" ? "D–" : t.d_tier}</span>`;
+  return st.join("") + d;
+}
+const tagChips = t => t.flag ? t.flag.tags.map(g => `<span class="tag">${esc(g)}</span>`).join("") : "";
+
+function shotHtml(t) {
+  const m = mainFrame(t);
+  if (!m) return `<div class="shot">${t.frame_state === "blank" ? "blank capture" : "no frame yet"}</div>`;
+  const inset = t.first && t.first !== m ? `<img class="inset" loading="lazy" src="${img(t, t.first)}" alt="">` : "";
+  return `<div class="shot"><img loading="lazy" src="${img(t, m)}" alt="">${inset}</div>`;
+}
+
+function tileHtml(t) {
+  return `<div class="tile${t.flag ? " flagged" : ""}" data-key="${t.key}">
+    <button class="flagbtn" data-act="flag" title="flag (f)">⚑</button>${shotHtml(t)}
+    <div class="meta"><div class="row"><span class="id">${t.id}</span>${pills(t)}</div>
+    ${t.flag ? `<div class="row">${tagChips(t) || '<span class="hint">flagged</span>'}</div>` : ""}</div></div>`;
+}
+
+function render() {
+  S.shown = S.tiles.filter(passes).sort(SORTS[$("sort").value]);
+  $("grid").innerHTML = S.shown.map(tileHtml).join("");
+  $("count").textContent = `${S.shown.length} of ${S.tiles.length} · ${S.tiles.filter(t => t.flag).length} flagged`;
+}
+
+function refreshTile(t) {
+  const old = document.querySelector(`.tile[data-key="${t.key}"]`);
+  if (old) { const n = document.createElement("div"); n.innerHTML = tileHtml(t); old.replaceWith(n.firstElementChild); }
+  $("count").textContent = $("count").textContent.replace(/· \d+ flagged/, `· ${S.tiles.filter(x => x.flag).length} flagged`);
+}
+
+async function post(t, action, tags, note) {
+  $("err").textContent = "";
+  try {
+    const r = await fetch("/api/flag", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rom: t.key, action, tags, note }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    const e = j.event;
+    t.flag = e.action === "set" ? { tags: e.tags, note: e.note, ts: e.ts } : null;
+    refreshTile(t);
+    if (S.open === t) drawFlagPanel(t);
+  } catch (err) { $("err").textContent = `flag failed: ${err.message}`; }
+}
+
+function toggleQuickFlag(t) { return t.flag ? post(t, "clear", [], "") : post(t, "set", [], ""); }
+
+function drawFlagPanel(t) {
+  const f = t.flag, on = f ? f.tags : [];
+  $("flagpanel").innerHTML = `
+    <div class="row">${S.tags.map(g => `<button class="tagbtn${on.includes(g) ? " on" : ""}" data-tag="${g}">${g}</button>`).join("")}</div>
+    <textarea id="note" placeholder="optional note">${esc(f ? f.note : "")}</textarea>
+    <div class="row"><button id="savenote">${f ? "Save note" : "Flag with note"}</button>
+      ${f ? `<button id="clearflag">Clear flag</button><span class="hint">saved ${esc(f.ts)}</span>` : `<span class="hint">tags save on click · f toggles the flag · ← → move · Esc closes</span>`}</div>`;
+}
+
+function pickFrame(t, name) {
+  S.pick = name;
+  const label = (t.frames.find(s => s.name === name) || {}).label || "";
+  $("bigimg").src = img(t, name);
+  $("bigcap").textContent = label;
+  document.querySelectorAll(".strip figure").forEach(f => f.classList.toggle("on", f.dataset.n === name));
+}
+
+function openModal(t) {
+  S.open = t;
+  const big = mainFrame(t);
+  const lab = n => (t.frames.find(s => s.name === n) || {}).label || "";
+  const second = t.first && t.first !== big ? `<figure><img src="${img(t, t.first)}" alt=""><figcaption>${esc(lab(t.first))}</figcaption></figure>` : "";
+  $("card").innerHTML = `
+    <h2><span class="id">${t.id}</span>${pills(t)}<span class="title">${esc(t.title)}</span><button id="close">Close</button></h2>
+    <div class="big">${big ? `<figure><img id="bigimg" src="${img(t, big)}" alt=""><figcaption id="bigcap">${esc(lab(big))}</figcaption></figure>${second}`
+      : `<div class="info">${t.frame_state === "blank" ? "The capture was black throughout." : "No capture has a frame for this ROM yet."}</div>`}</div>
+    ${t.frames.length ? `<div class="strip">${t.frames.map(s => `<figure data-n="${s.name}" class="${s.name === big ? "on" : ""}"><img loading="lazy" src="${img(t, s.name)}" alt=""><figcaption>${esc(s.label)}</figcaption></figure>`).join("")}</div>` : ""}
+    <div class="info">${esc(t.key)}<br>blocker: ${esc(t.blocker || "none recorded")}</div>
+    <div class="flagpanel" id="flagpanel"></div>`;
+  drawFlagPanel(t);
+  $("modal").classList.add("open");
+}
+
+function closeModal() { $("modal").classList.remove("open"); S.open = null; }
+function step(delta) {
+  if (!S.open) return;
+  const i = S.shown.indexOf(S.open), n = S.shown[i + delta];
+  if (n) openModal(n);
+}
+const byKey = key => S.tiles.find(t => t.key === key);
+
+$("grid").addEventListener("click", e => {
+  const tile = e.target.closest(".tile"); if (!tile) return;
+  const t = byKey(tile.dataset.key);
+  if (e.target.closest("[data-act=flag]")) toggleQuickFlag(t); else openModal(t);
+});
+$("modal").addEventListener("click", e => {
+  const t = S.open; if (!t) return;
+  if (e.target === $("modal") || e.target.id === "close") return closeModal();
+  const fig = e.target.closest(".strip figure"); if (fig) return pickFrame(t, fig.dataset.n);
+  const tb = e.target.closest(".tagbtn");
+  if (tb) {
+    const cur = t.flag ? t.flag.tags : [], g = tb.dataset.tag;
+    const next = cur.includes(g) ? cur.filter(x => x !== g) : [...cur, g];
+    return post(t, "set", next, $("note").value);
+  }
+  if (e.target.id === "savenote") return post(t, "set", t.flag ? t.flag.tags : [], $("note").value);
+  if (e.target.id === "clearflag") return post(t, "clear", [], "");
+});
+document.addEventListener("keydown", e => {
+  if (!S.open || e.target.tagName === "TEXTAREA") { if (e.key === "Escape") closeModal(); return; }
+  if (e.key === "Escape") closeModal();
+  else if (e.key === "ArrowRight") step(1);
+  else if (e.key === "ArrowLeft") step(-1);
+  else if (e.key === "f") toggleQuickFlag(S.open);
+});
+for (const id of ["blocker", "frame", "flag", "sort"]) $(id).addEventListener("change", render);
+$("q").addEventListener("input", render);
+
+function buildControls() {
+  $("stagechips").innerHTML = STAGES.map(([s, label]) => `<button class="stagebtn" data-s="${s}" title="click: must pass, again: must not, again: off">${label}</button>`).join("");
+  $("stagechips").addEventListener("click", e => {
+    const b = e.target.closest(".stagebtn"); if (!b) return;
+    const next = { undefined: "yes", yes: "no", no: undefined }[S.stage[b.dataset.s]];
+    if (next) S.stage[b.dataset.s] = next; else delete S.stage[b.dataset.s];
+    b.dataset.v = next || ""; render();
+  });
+  const counts = new Map();
+  for (const t of S.tiles) counts.set(blockerOf(t), (counts.get(blockerOf(t)) || 0) + 1);
+  const opts = [...counts].filter(([b]) => b).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  $("blocker").innerHTML = `<option value="">any</option>` + (counts.get("") ? `<option value="__none__">none recorded (${counts.get("")})</option>` : "")
+    + opts.map(([b, n]) => `<option value="${esc(b)}">${esc(b.slice(0, 70))} (${n})</option>`).join("");
+  $("flag").innerHTML = `<option value="">any</option><option value="any">flagged</option><option value="none">unflagged</option>`
+    + S.tags.map(g => `<option value="tag:${g}">${g}</option>`).join("");
+}
+
+(async () => {
+  try {
+    const r = await fetch("/api/tiles");
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    S.tiles = j.tiles; S.tags = j.tags;
+    buildControls(); render();
+  } catch (err) { $("err").textContent = `load failed: ${err.message}`; }
+})();
+</script>
+</body>
+</html>

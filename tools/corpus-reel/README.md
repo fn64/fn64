@@ -39,6 +39,45 @@ On the Studio each capture runs inside a slot of the `run` pool
 backstop starts at the capture's first log line, so queue time never counts against
 it, and each record carries `run_slot_wait_secs`.
 
+## Grid
+
+A private browser view of the whole corpus for spot-checking and labelling: one tile per
+distinct ROM (the ledger's normalized sha256, shown as its 12-hex prefix) with a first
+non-uniform frame, a steady-screen frame at about 25 to 30 s, stage badges (A, B, C, NU, D tier),
+filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
+
+    python3 tools/corpus-reel/grid.py build            # frames from earlier captures + library.json; reruns skip finished frames
+    python3 tools/corpus-reel/grid.py capture-missing --bin CACHED-BIN   # live-VI ROMs no earlier run has a frame for
+    python3 tools/corpus-reel/grid.py serve --lan      # prints the URL, with its access token
+    python3 tools/corpus-reel/grid.py status
+
+- `library.py` is the data layer and `grid.py` is the web UI over it. The index,
+  `<root>/library.json` (`fn64.corpus-library.v1`), holds per ROM: the key, a local display name,
+  stage badges, the Stage D tier, the blocker, and frame paths relative to the root. A launcher
+  reads that file and `flags.jsonl`; it needs nothing from the grid.
+- Stage badges and the blocker come from the corpus ledger, opened read-only (`mode=ro`); the grid
+  never records anything. Rerun `build` to pick up new ledger runs.
+- Frames come only from earlier captures: the full runs here, Stage D snapshots, and the
+  `capture-missing` pass. `build` pulls them out with ffmpeg at `nice 10`, one at a time, and waits
+  while the load average is over 24. `capture-missing` uses a cached capture binary
+  (`scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA`, never a build), at most two
+  captures at once, each in a `run` pool slot through `reel.capture_one`.
+- A flag click appends one event to `<root>/flags.jsonl` (`fn64.corpus-reel.flag.v1`): the ROM key,
+  `set` or `clear`, tags from `wrong-colors`, `garbage`, `title-ok`, `not-title`, `frozen`, an
+  optional note, and the stage context the labeller saw. The latest event per ROM wins. These are
+  the human labels for the Stage D accuracy calibration.
+- Private. The root is `~/.local/state/pm/fn64-corpus-audit/reel/` (dirs 0700, files 0600). The
+  server binds 127.0.0.1 unless `--lan`, every request needs the token it prints (stored in
+  `<root>/token`, sent as a strict cookie), and frames, titles and ROM paths never enter git.
+
+Not there yet: a Play button. `fn64-shell` (the `fn64` binary) is the windowed runner, but it
+plays a game only when one is linked at build time (`build.rs` reads `ROM` plus `RECOMPILED_DIR`,
+or an emitted Rust crate with `FN64_RECOMP=rs`); an unlinked build runs `--demo` and `--settings`
+only. The dynamic runtime that boots an arbitrary ROM at run time is headless (`k10-probe`,
+`corpus-reel`, `stage-d`). A Play button needs a windowed dynamic boot that takes `--rom PATH`,
+with window input feeding `fn64_abi::set_controller_state` and audio out. The library index already
+carries the tier, so the button can key off D1 and D2 once that exists.
+
 ## Portability
 
 No platform APIs: `std::path`/`pathlib` throughout, `ffmpeg`/`ffprobe` found on
