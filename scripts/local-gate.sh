@@ -92,6 +92,16 @@ while IFS= read -r cmd; do
   count=$((count + 1))
 done <<< "$listing"
 
+# The workspace nextest above just built every test target, so building them again must
+# compile nothing. A crate that rebuilds has a build script whose rerun inputs never
+# settle, and every gate step that touches it pays again (scripts/check-fresh-build.py).
+if [[ $fast -eq 0 ]]; then
+  python3 scripts/check-fresh-build.py --self-test >/dev/null
+  printf '\n== no-op rebuild check\n'
+  step "no-op rebuild check" python3 scripts/check-fresh-build.py -- cargo test --workspace --no-run
+  count=$((count + 1))
+fi
+
 # Portable feature-configuration lanes (portable-tests.yml), on this host:
 # scripts/ci-feature-lanes.py reads .github/ci/feature-lanes.json, the same data
 # CI fans out, so a lane added there runs here. --fast is the cheap subset.

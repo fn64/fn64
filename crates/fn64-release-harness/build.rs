@@ -92,6 +92,7 @@ fn main() {
     // directories. Unset, it is the in-repo `examples/`, so today's build is
     // reproduced byte-for-byte and nothing downstream changes yet.
     println!("cargo:rerun-if-env-changed={SHARD_ROOT_ENV}");
+    let explicit_root = env::var_os(SHARD_ROOT_ENV).is_some();
     let shard_root = match env::var_os(SHARD_ROOT_ENV) {
         Some(root) => PathBuf::from(root),
         None => {
@@ -110,7 +111,24 @@ fn main() {
         "{SHARD_ROOT_ENV} must be an absolute path, got {shard_root:?}"
     );
     let inventory = shard_root.join(&shard_dir).join("shard_inventory.in");
-    println!("cargo:rerun-if-changed={}", inventory.display());
+    // Cargo treats a `rerun-if-changed` path that does not exist as changed on every
+    // build, which reran this script and rebuilt every dependent on every build of a
+    // checkout without the game packages. Watch the nearest existing of the inventory,
+    // its title directory and the shard root (a directory watch sees a file created in
+    // it). An explicit FN64_SHARD_ROOT that does not exist yet keeps the missing-path
+    // watch: populating it later without touching the env must still be seen. With the
+    // default in-repo `examples/` absent, only the env vars trigger a rerun, so creating
+    // it later needs FN64_SHARD_ROOT set or a clean of this package.
+    let candidates = [
+        inventory.clone(),
+        shard_root.join(&shard_dir),
+        shard_root.clone(),
+    ];
+    match candidates.iter().find(|path| path.exists()) {
+        Some(watched) => println!("cargo:rerun-if-changed={}", watched.display()),
+        None if explicit_root => println!("cargo:rerun-if-changed={}", inventory.display()),
+        None => {}
+    }
     let staged = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must set OUT_DIR"))
         .join("shard_inventory.in");
     // A MISSING inventory is the ordinary case now, not an error: the game

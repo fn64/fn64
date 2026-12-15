@@ -123,6 +123,15 @@ Kill only your own PIDs or process group.
 
 Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
 
+## No-op rebuild check
+
+A full `local-gate.sh` run ends its ci.yml steps with `scripts/check-fresh-build.py --
+cargo test --workspace --no-run`. The workspace nextest step has just built those
+targets, so this second build must compile nothing. A workspace crate that rebuilds has a
+build script whose rerun inputs never settle. The usual cause is a `rerun-if-changed`
+path that does not exist, which Cargo treats as changed on every build. The step fails
+and names the crate. Watch only paths that exist, or the nearest existing directory.
+
 ## Not covered, and why
 
 * `rt64` and the `*-evidence` features of `fn64-render-rt64`, `fn64-certification`, `fn64-shell`,
