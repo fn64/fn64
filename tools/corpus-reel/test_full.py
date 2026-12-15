@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 
 import full
@@ -152,10 +154,13 @@ class RerunTests(unittest.TestCase):
             full.gh_close_issue = orig
         self.assertFalse(any(r["closed"] for r in report))
         full.gh_close_issue = lambda issue, body: (False, "state after close: OPEN")
+        stderr = io.StringIO()
         try:
-            report = full.close_fixed(self.make_sigs(), "b" * 40, "a" * 40, set("abcdef"), self.records(), False)
+            with contextlib.redirect_stderr(stderr):
+                report = full.close_fixed(self.make_sigs(), "b" * 40, "a" * 40, set("abcdef"), self.records(), False)
         finally:
             full.gh_close_issue = orig
+        self.assertIn("[close] FAILED to close #11: state after close: OPEN", stderr.getvalue())
         fixed = next(r for r in report if r["issue"] == 11)
         self.assertFalse(fixed["closed"])
         self.assertIn("OPEN", fixed["detail"])
