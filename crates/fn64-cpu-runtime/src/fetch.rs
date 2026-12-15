@@ -1307,13 +1307,13 @@ fn translate_instruction_site(
                 epc: site.epc(),
                 branch_delay: site.branch_delay(),
                 instruction_code: 0,
-                bad_vaddr: Some(u64::from(pc.get())),
+                bad_vaddr: Some(pc.sign_extended()),
                 coprocessor: None,
             },
         });
     }
     let translated = ctx
-        .translate_instruction_address(u64::from(pc.get()))
+        .translate_instruction_address(pc.sign_extended())
         .map_err(|error| CpuFault {
             at,
             kind: match error {

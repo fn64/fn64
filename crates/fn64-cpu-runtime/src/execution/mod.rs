@@ -300,6 +300,13 @@ impl GuestPc {
     pub const fn is_instruction_aligned(self) -> bool {
         self.0 & 3 == 0
     }
+
+    /// The 64-bit virtual address this 32-bit PC denotes. The VR4300 PC is
+    /// 64 bits and 32-bit code sign-extends it, so kseg0/kseg1 are
+    /// ckseg0/ckseg1 rather than xkuseg when Status.KX=1.
+    pub const fn sign_extended(self) -> u64 {
+        self.0 as i32 as i64 as u64
+    }
 }
 
 impl fmt::Display for GuestPc {
