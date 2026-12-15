@@ -397,6 +397,34 @@ mod tests {
         }
     }
 
+    /// A still, polled prompt whose cursor starts on an option that returns
+    /// to the same prompt (a missing-accessory "retry") is left only by
+    /// moving the cursor before confirming. Both tap cycles must do that.
+    #[test]
+    fn a_static_prompt_gets_a_cursor_move_then_a_confirm() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        let dpad = ["DUP", "DDOWN", "DLEFT", "DRIGHT"]
+            .into_iter()
+            .fold(0, |mask, name| mask | button_mask(name).unwrap());
+        let confirm = button_mask("A").unwrap();
+        let moves_then_confirms = |holds: &[&Hold]| {
+            holds
+                .windows(2)
+                .any(|w| w[0].pad.buttons & dpad != 0 && w[1].pad.buttons == confirm)
+        };
+        let holds = run(&p, p.menu_until_field + 3600, |_| FieldObservation {
+            polled: true,
+            frame_changed: false,
+        });
+        let (menu, wander): (Vec<&Hold>, Vec<&Hold>) =
+            holds.iter().partition(|h| h.from_field < p.menu_until_field);
+        assert!(moves_then_confirms(&menu), "menu phase: {menu:?}");
+        // Wander holds interleave with waiting taps on a still screen.
+        let waiting: Vec<&Hold> =
+            wander.into_iter().filter(|h| h.reason == Reason::Waiting).collect();
+        assert!(moves_then_confirms(&waiting), "wander-phase waiting taps: {waiting:?}");
+    }
+
     #[test]
     fn animated_polled_screen_gets_backed_off_nudges() {
         let p = Policy::parse(EXPLORE).unwrap();
