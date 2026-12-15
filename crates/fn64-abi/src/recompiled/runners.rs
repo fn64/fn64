@@ -803,7 +803,8 @@ pub(super) fn dispatch_unified_catalog_slice(
                     |bank| live.reserves_bank(bank),
                 );
                 match result {
-                    Ok(dynamic) => {
+                    // Keep the activation view in the result slot through evidence recording.
+                    Ok(ref dynamic) => {
                         if dynamic.run.instructions > remaining {
                             return Err(RunnersDispatchError::DynamicMappedUnitOverBudget {
                                 attempted,
@@ -835,7 +836,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                                 .to_string(),
                             ));
                         }
-                        live.record_dynamic_block_execution_fast(attempted, &dynamic);
+                        live.record_dynamic_block_execution_fast(attempted, dynamic);
                         if dynamic.run.instructions > 0
                             && live.dynamic_withheld_static_key.get() == Some(attempted)
                         {
