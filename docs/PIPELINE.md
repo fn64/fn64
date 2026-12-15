@@ -162,9 +162,13 @@ head it last reported and which still carries a commit main lacks. A commit coun
 origin/main <ref>` marks it `-`, or when main holds a commit with the same author time and subject (a rebase keeps
 both, so a landing that re-resolved generated files still matches). The baseline is "not on main and not excluded",
 never "pushed since the poller started": the first scan reports every unlanded branch. Reported heads live in
-`<git-common-dir>/fn64-mbp-poll/seen.json`; a branch is reported again only after its next push. `watch` loops `scan`
-for a Monitor. `land <ref>` makes a worktree beside the checkout, runs `sync-main.sh`, then
-`land.sh --holder mbp-<lane>-<sha7>`, so a MacBook branch takes the same gate and merge train as any other.
+`<git-common-dir>/fn64-mbp-poll/seen.json`; a branch is reported again only after its next push. `watch` loops `scan` for a Monitor. `land <ref>` leases the lane's persistent intake worktree (`mbp-intake-laneN`
+beside the checkout, else `mbp-intake-spare`; an exclusive flock in the poll state dir, released when the process
+dies), refuses it if it is not clean, switches it to a fresh local branch at the exact incoming sha, runs
+`sync-main.sh`, then `land.sh --holder mbp-<lane>-<sha7>`, so a MacBook branch takes the same gate and merge train
+as any other. The worktree path, and so its cargo target dir, outlives the branch: a worktree per branch gated
+cold (325-432 non-fn64 crates recompiled, 100-210 s each); the intake worktree builds warm after its first run.
+`land` ends with a `Compiling` line count and wall time. Never copy a live target dir into a new worktree.
 A branch whose name ends in `-diag` or `-hold`, or that `.github/ci/mbp-poll.json` lists under `exclude` (read from
 `origin/main`), is never reported; `land <ref>` still lands any ref named explicitly.
 A MacBook receipt is never reused: the Studio gates the rebased tree itself.

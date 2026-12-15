@@ -16,6 +16,7 @@ A branch is never reported when its name ends in `-diag` or `-hold`, or when `.g
 lists it under "exclude" ({"mbp/laneN/name": "why"}); `land` still takes any ref by name.
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -109,19 +110,69 @@ def holder_for(ref: str, sha: str) -> str:
     return f"mbp-{lane.group(1) if lane else 'x'}-{sha[:7]}"
 
 
+LANE = re.compile(r"origin/mbp/(lane\d+)/")
+COMPILING = re.compile(r"^\s*Compiling ")
+
+
+def lease_intake(repo: Path, ref: str) -> tuple[str, int]:
+    """Exclusively lease the intake worktree for the ref's lane, else the spare. The flock dies with this process."""
+    lane = LANE.match(ref)
+    lease_dir = state_path(repo).parent
+    lease_dir.mkdir(parents=True, exist_ok=True)
+    for name in dict.fromkeys([lane.group(1) if lane else "spare", "spare"]):
+        fd = os.open(lease_dir / f"lease-{name}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            continue
+        return name, fd
+    raise SystemExit("mbp-poll: every intake worktree for this lane is leased; retry when a landing finishes")
+
+
+def prepare_intake(repo: Path, name: str, ref: str) -> Path:
+    """Point the lane's persistent intake worktree at the exact incoming sha on a fresh local branch.
+
+    The worktree path, hence its cargo target dir (docs/PIPELINE.md build root), outlives the branch, so each intake
+    after the first builds warm. A dirty worktree is refused, never cleaned."""
+    full = f"origin/{ref.removeprefix('origin/')}"
+    sha = git(repo, "rev-parse", full)
+    branch = full.removeprefix("origin/")
+    tree = repo.parent / f"mbp-intake-{name}"
+    if not tree.exists():
+        git(repo, "worktree", "add", "-q", "--detach", str(tree), sha)
+    dirty = git(tree, "status", "--porcelain")
+    if dirty:
+        raise SystemExit(f"mbp-poll: {tree} is not clean; resolve it by hand, then retry:\n{dirty}")
+    previous = git(tree, "symbolic-ref", "-q", "--short", "HEAD", check=False)
+    git(tree, "switch", "-q", "-C", branch, sha)
+    if previous and previous != branch and "+" not in git(repo, "cherry", "origin/main", previous, check=False).split():
+        git(repo, "branch", "-D", previous, check=False)
+    return tree
+
+
 def land(repo: Path, ref: str) -> int:
     full = f"origin/{ref.removeprefix('origin/')}"
     sha = git(repo, "rev-parse", full)
-    slug = full.removeprefix("origin/mbp/").replace("/", "-")
-    tree = repo.parent / f"mbp-{slug}"
-    branch = full.removeprefix("origin/")
-    if not tree.exists():
-        git(repo, "worktree", "add", "-q", str(tree), "-b", branch, full)
-    sync = subprocess.run([str(SCRIPTS / "sync-main.sh")], cwd=tree)
-    if sync.returncode != 0:
-        print(f"mbp-poll: sync-main failed in {tree}; resolve there, then run scripts/land.sh --holder {holder_for(full, sha)}")
-        return sync.returncode
-    return subprocess.run(["scripts/land.sh", "--holder", holder_for(full, sha)], cwd=tree).returncode
+    name, lease = lease_intake(repo, full)
+    try:
+        tree = prepare_intake(repo, name, full)
+        started = time.monotonic()
+        sync = subprocess.run([str(SCRIPTS / "sync-main.sh")], cwd=tree)
+        if sync.returncode != 0:
+            print(f"mbp-poll: sync-main failed in {tree}; resolve there, then run scripts/land.sh --holder {holder_for(full, sha)}")
+            return sync.returncode
+        gate = subprocess.Popen(["scripts/land.sh", "--holder", holder_for(full, sha)], cwd=tree,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        compiled = 0
+        for line in gate.stdout:
+            compiled += bool(COMPILING.match(line))
+            sys.stdout.write(line)
+        code = gate.wait()
+        print(f"mbp-poll: intake {tree.name}: {compiled} Compiling lines, {time.monotonic() - started:.0f}s, exit {code}")
+        return code
+    finally:
+        os.close(lease)
 
 
 def self_test() -> None:
@@ -200,6 +251,34 @@ def self_test() -> None:
         run(work, "push", "-q", "origin", "main")
         assert scan(studio) == [], "a branch listed in the exclude file is never reported"
         assert holder_for("origin/mbp/lane2/c", later) == f"mbp-lane2-{later[:7]}"
+        sha_a = git(studio, "rev-parse", "origin/mbp/lane2/c")
+        sha_b = git(studio, "rev-parse", "origin/mbp/lane1/a")
+        name, lease = lease_intake(studio, "origin/mbp/lane2/c")
+        assert name == "lane2", "a lane leases its own intake worktree"
+        other, spare_lease = lease_intake(studio, "origin/mbp/lane2/c2")
+        assert other == "spare", "a second intake for a leased lane takes the spare"
+        try:
+            lease_intake(studio, "origin/mbp/lane2/c3")
+            raise AssertionError("no free intake worktree must be refused")
+        except SystemExit:
+            pass
+        os.close(spare_lease)
+        os.close(lease)
+        tree = prepare_intake(studio, "lane2", "origin/mbp/lane2/c")
+        assert git(tree, "rev-parse", "HEAD") == sha_a and git(tree, "branch", "--show-current") == "mbp/lane2/c"
+        (studio / ".git" / "info" / "exclude").write_text("target-marker\n")
+        (tree / "target-marker").write_text("warm")
+        again = prepare_intake(studio, "lane2", "origin/mbp/lane1/a")
+        assert again == tree, "the second intake reuses the same worktree path"
+        assert git(tree, "rev-parse", "HEAD") == sha_b and git(tree, "branch", "--show-current") == "mbp/lane1/a"
+        assert (tree / "target-marker").exists(), "untracked build state survives an intake"
+        (tree / "target-marker").unlink()
+        (tree / "a1").write_text("dirty")
+        try:
+            prepare_intake(studio, "lane2", "origin/mbp/lane2/c")
+            raise AssertionError("a dirty intake worktree must be refused")
+        except SystemExit as err:
+            assert "not clean" in str(err)
     print("mbp-poll self-test: ok")
 
 
