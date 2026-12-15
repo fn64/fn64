@@ -325,5 +325,11 @@ files the binary under the commit it was built from, and refuses (exit 3) a `k10
 that does not carry that commit's sha. A cherry-picked candidate is a local commit, so `--ref`
 takes it; the cache is shared across worktrees.
 
+Take a main baseline only from `probe-at-main.sh`. It builds each tool once per main sha for
+every lane: of 43 baseline builds on 2026-12-15 none was repeated. A probe from a plain `cargo build`
+carries no `FN64_BUILD_SHA`, so nothing ties it to a commit. It is not a baseline, and a diff
+against it is not evidence. A build with its own profile (an AOT gate build, say) is the
+candidate side; build its baseline with the same script and profile, and record the sha.
+
 Record the baseline sha and the candidate's base in the run record. A diff whose two
 sides do not share a base is not evidence for or against the candidate.
