@@ -737,42 +737,28 @@ fn a_texrects_shade_evaluates_to_the_hardwares_zero_not_a_neighbouring_register(
     );
 }
 
-/// **An UNSHADED raw triangle keeps its `Shade` refusal.** The texrect
-/// admission above must not leak into the triangle path, where the
-/// hardware interpolates a real non-zero shade this executor cannot
-/// reconstruct. Kills the mutant that widens `shade_available` to `true`
-/// everywhere instead of only for rectangles.
+/// **An UNSHADED raw triangle reads the same zero shade as a texrect.**
+/// The program is `G_CC_DECALRGB` in one-cycle mode (`0xFCFFFFFF` /
+/// `0xFFFCF87C`): color `TEXEL0`, alpha `D = SHADE`. A raw-DPC texture
+/// triangle with no shade coefficients used to be refused here, which
+/// aborted the whole render task.
 #[test]
-fn an_unshaded_raw_triangle_still_refuses_shade() {
-    let shade_in_color = pack_second_cycle([4, 8, 16, 7], [7, 7, 7, 7]);
-    assert_eq!(
-        TexrectShading::new(
-            shade_in_color,
-            Color4::from_wire(0),
-            PrimColor::from_wire(0, 0)
-        )
-        .validate_combiner_program_with_shade(CombinerProgramCycles::OnlySecondSlice, false,),
-        Err(TexrectExecutionError::UnsupportedColorInput {
-            primitive: CombinerPrimitive::Triangle,
-            slot: ColorInputSlot::A,
-            input: ColorInput::Shade,
-        }),
-        "an unshaded triangle has a real interpolated shade this executor cannot supply, so \
-         it must still refuse"
-    );
-    // The message still names the selector, so a future title's log says
-    // what is missing rather than only that something is.
-    let message = TexrectShading::new(
-        shade_in_color,
-        Color4::from_wire(0),
-        PrimColor::from_wire(0, 0),
+fn an_unshaded_raw_triangle_reads_zero_shade() {
+    let decal_rgb = CombineParams::from_wire(0x00FF_FFFF, 0xFFFC_F87C);
+    let shading = TexrectShading::new(
+        decal_rgb,
+        Color4::from_wire(0x1122_3344),
+        PrimColor::from_wire(0, 0x5566_7788),
     )
-    .validate_combiner_program_with_shade(CombinerProgramCycles::OnlySecondSlice, false)
-    .unwrap_err()
-    .to_string();
+    .validate_combiner_program_for(CombinerProgramCycles::OnlySecondSlice, true)
+    .expect("an unshaded textured triangle reading SHADE alpha is admitted");
+    assert_eq!(shading.base_inputs().shade_color, [0.0; 4]);
+    let shade_in_color = pack_second_cycle([4, 8, 16, 7], [7, 7, 7, 7]);
     assert!(
-        message.contains("Shade"),
-        "the refusal must name the selector: {message}"
+        TexrectShading::new(shade_in_color, Color4::from_wire(0), PrimColor::from_wire(0, 0))
+            .validate_combiner_program_for(CombinerProgramCycles::OnlySecondSlice, false)
+            .is_ok(),
+        "an untextured unshaded triangle reading SHADE color is admitted"
     );
 }
 
@@ -1546,7 +1532,7 @@ fn texel1_is_admitted_for_texrect_with_tile1_gate_and_refused_for_single_tile_pr
             "TEXEL1 in {slice} must require tile1 binding"
         );
         assert_eq!(
-            shading.validate_combiner_program_for(CombinerProgramCycles::BothSlices, true, true),
+            shading.validate_combiner_program_for(CombinerProgramCycles::BothSlices, true),
             Err(TexrectExecutionError::UnsupportedColorInput {
                 primitive: CombinerPrimitive::Triangle,
                 slot: ColorInputSlot::A,

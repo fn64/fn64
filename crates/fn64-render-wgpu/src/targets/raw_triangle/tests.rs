@@ -594,43 +594,6 @@ fn fill_and_copy_cycle_are_both_refused_by_name() {
 }
 
 #[test]
-fn a_program_reading_shade_is_refused_rather_than_combined_against_zero() {
-    // An unshaded triangle has no vertex colour. A program selecting Shade
-    // must refuse: silently combining against zero is the substitution every
-    // refusal in this executor exists to prevent.
-    //
-    // `Shade = 4` in `colorInputA`. Program: (Shade - Zero) * Zero + Zero.
-    let key = key_at(8, 4);
-    let resident = sentinel_resident(key);
-    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
-    let candidate = registry.begin_candidate(key).unwrap();
-    let low = (4u32 << 5) | 16;
-    let high = (8u32 << 24) | (7 << 6) | (7 << 21) | (7 << 3) | (7 << 18) | 7;
-    let result = execute_raw_triangle(
-        &candidate,
-        one_cycle_other_mode(),
-        &box_triangle(),
-        TexrectShading::new(
-            CombineParams::from_wire(low, high),
-            Color4::from_wire(ENV_WIRE),
-            PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
-        ),
-        TexrectBlendRegisters::default(),
-        &resident,
-        &declared_accesses(key, &box_triangle(), Some(3)),
-        NO_TEXTURE,
-        None,
-    );
-    assert!(
-        matches!(
-            result,
-            Err(TexrectExecutionError::UnsupportedColorInput { .. })
-        ),
-        "a Shade-reading program must refuse, got {result:?}"
-    );
-}
-
-#[test]
 fn a_resident_buffer_of_the_wrong_length_is_refused_before_any_pixel() {
     let key = key_at(8, 4);
     let short = vec![0x5A; 8 * 4 * 2 - 2];
@@ -867,36 +830,25 @@ fn the_along_edge_derivative_varies_the_shade_colour_down_the_triangle() {
     assert_eq!(down.len(), 3, "the shade colour must vary down Y");
 }
 
-/// An UNSHADED triangle whose program reads `Shade` is still refused.
+/// An UNSHADED triangle whose program reads `Shade` combines against zero.
 ///
-/// The widening is per-triangle, driven by the wire opcode's own shade bit,
-/// not a blanket admission -- so the substitution `base_inputs`' zeroed
-/// shade field would make is still prevented where there is nothing to read.
+/// The command carries no shade coefficient words, the same as a texture
+/// rectangle, so it reads `base_inputs`' zero shade instead of refusing.
 #[test]
-fn an_unshaded_triangle_reading_shade_is_still_refused() {
+fn an_unshaded_triangle_reading_shade_draws_zero() {
     let key = key_at(8, 4);
     let resident = sentinel_resident(key);
-    let declared = declared_accesses(key, &box_triangle(), None);
-    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
-    let candidate = registry.begin_candidate(key).unwrap();
-    let result = execute_raw_triangle(
-        &candidate,
-        one_cycle_other_mode(),
-        &box_triangle(),
-        shaded_shading(),
-        TexrectBlendRegisters::default(),
-        &resident,
-        &declared,
-        NO_TEXTURE,
-        None,
-    );
-    assert!(
-        matches!(
-            result,
-            Err(TexrectExecutionError::UnsupportedColorInput { .. })
-        ),
-        "an unshaded triangle reading Shade must refuse, got {result:?}"
-    );
+    let bytes = run_shaded(key, &box_triangle(), &resident)
+        .expect("an unshaded triangle reading Shade draws");
+    let at = |x: usize, y: usize| {
+        let offset = (y * 8 + x) * 2;
+        u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+    };
+    for x in 2..6usize {
+        assert_eq!(at(x, 0) >> 1, 0, "zero shade has zero RGB at x={x}");
+    }
+    assert_eq!(at(1, 0), 0x5A5A);
+    assert_eq!(at(6, 0), 0x5A5A);
 }
 
 /// **An untextured triangle whose program reads `Texel0` is refused.**

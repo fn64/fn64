@@ -334,11 +334,7 @@ fn build_hle_rdp_batches(
                             };
                             let ignores_tex = cycles.is_some_and(|c| {
                                 shading
-                                    .validate_combiner_program_for(
-                                        c,
-                                        triangle.flags().shaded(),
-                                        false,
-                                    )
+                                    .validate_combiner_program_for(c, false)
                                     .is_ok()
                             });
                             if ignores_tex {

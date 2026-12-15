@@ -330,7 +330,7 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
         }
         let texel_available = textured && texture.is_some();
         let base_inputs = shading
-            .validate_combiner_program_for(cycles, triangle.flags().shaded(), texel_available)
+            .validate_combiner_program_for(cycles, texel_available)
             .map_err(|err| {
                 if textured && !texel_available {
                     TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {

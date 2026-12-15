@@ -458,10 +458,9 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     let cycles = evaluation
         .validated_cycles()
         .expect("Copy cycle was refused above, and Fill by admitted_cycle_evaluation");
-    // A shaded triangle may read `Shade`; an unshaded one may not, because
-    // there is nothing to read and `base_inputs`' zeroed field would be a
-    // silent substitution. The flag is the wire opcode's own shade bit, not
-    // a policy.
+    // A shaded triangle reads `Shade` from its coefficient planes; an
+    // unshaded one reads `base_inputs`' zero, the same rule as a texture
+    // rectangle (see `TexrectShading::base_inputs`).
     // **`texel_available` is the wire opcode's own texture bit AND a
     // resolved binding**, never one without the other. A textured triangle
     // whose caller passed no `RawTriangleTexture` would combine against a
@@ -490,7 +489,6 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         .validate_combiner_program_for_tiles(
             CombinerPrimitive::Triangle,
             cycles,
-            triangle.flags().shaded(),
             texel_available,
             texel_available,
             if lod_stage.is_some() {
@@ -880,8 +878,7 @@ fn execute_raw_triangle_fog_noise_generic_terminal_oracle<'a, S: TmemByteSource 
 /// table -- see this module's `Nonclaim` below.
 ///
 /// A SHADED triangle's `Shade` comes from real per-pixel interpolation of
-/// its own coefficient planes; an unshaded one's stays zero and is refused
-/// by `validate_combiner_program_with_shade` before any pixel is produced.
+/// its own coefficient planes; an unshaded one's is zero.
 fn prepared_combiner_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(
@@ -2060,10 +2057,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         shade_alpha_u8,
                     )
                 }
-                // An unshaded triangle keeps `base_inputs`' zeroed shade.
-                // That is not a substitution: `validate_combiner_program`
-                // refuses every Shade-reading selector for an unshaded
-                // triangle, so nothing reads it.
+                // An unshaded triangle reads `base_inputs`' zero shade.
                 None => (base_inputs, 0),
             };
             // **The texel, sampled through the shared prepared sampler.** It

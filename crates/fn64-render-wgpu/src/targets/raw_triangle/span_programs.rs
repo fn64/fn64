@@ -623,7 +623,7 @@ fn walk<S: TmemByteSource + ?Sized, P: SpanProgram>(
     coverage: Option<&mut [u8]>,
     program: P,
 ) -> Option<Result<(), TexrectExecutionError>> {
-    // An unshaded triangle under a Shade-reading program keeps the zeroed
+    // An unshaded triangle under a Shade-reading program reads the zero
     // shade the scalar loop gives it; that path stays there.
     let shade = match (P::SHADE, draw.shade) {
         (ShadeReads::None, _) => [triangle_span::AttributePlane::default(); 4],

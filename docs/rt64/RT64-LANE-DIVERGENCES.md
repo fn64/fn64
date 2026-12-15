@@ -1510,8 +1510,7 @@ same stated reason. Listed so a later lane does not re-audit them.
   With the hardware's zero shade this is `color = 0, alpha = texel0` — a
   black silhouette masked by the texture's own alpha, which is a meaningful
   image rather than a degenerate one. **The refusal was a wiring gap.** An
-  UNSHADED raw *triangle* keeps its refusal: there the hardware interpolates
-  a real non-zero shade this executor cannot reconstruct.
+  UNSHADED raw *triangle* now reads the same zero (RT64-GUARD-AUDIT C1).
 - **`DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment`**
   (`depth_mode.rs:126`). The reference leaves the same case an explicit
   `unimplemented!` panic (`raster/coverage.rs:36,46-48`), and wgpu's module

@@ -192,7 +192,7 @@ fn env_texel_lerp_combiner_matches_generic_across_domain() {
         )
         .unwrap();
         let base = shading
-            .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true, true)
+            .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true)
             .unwrap()
             .base_inputs();
         for tex_a in 0u8..=255 {
@@ -234,7 +234,7 @@ fn env_texel_lerp_combiner_matches_generic_across_domain() {
             )
             .unwrap();
             let base = shading
-                .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true, true)
+                .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true)
                 .unwrap()
                 .base_inputs();
             for tex in 0u8..=255 {
@@ -259,7 +259,7 @@ fn env_texel_lerp_terminals_match_generic_for_exact_and_non_exact_coverage() {
         PrimColor::from_wire(0, 0x73c9_41e5),
     );
     let base = shading
-        .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true, true)
+        .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true)
         .unwrap()
         .base_inputs();
 

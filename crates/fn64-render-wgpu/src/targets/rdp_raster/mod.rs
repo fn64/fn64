@@ -624,7 +624,6 @@ impl CombinerProgram {
     pub(crate) fn try_new_for_triangle(
         other_mode: OtherMode,
         shading: TexrectShading,
-        shade_available: bool,
         texel0_available: bool,
     ) -> Result<Self, RdpRasterError> {
         let cycle_type = other_mode.cycle_type();
@@ -637,7 +636,6 @@ impl CombinerProgram {
             .validate_combiner_program_for_tiles(
                 CombinerPrimitive::Triangle,
                 cycles,
-                shade_available,
                 texel0_available,
                 false,
                 LodFractionSource::Unavailable,
@@ -1009,7 +1007,6 @@ impl RdpRawTriangleOp {
         let combiner = CombinerProgram::try_new_for_triangle(
             other_mode,
             shading,
-            triangle.shade().is_some(),
             texel0_available,
         )?;
         let cycles = admitted_cycle_evaluation(other_mode.cycle_type())

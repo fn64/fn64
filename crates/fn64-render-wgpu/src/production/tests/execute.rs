@@ -2358,7 +2358,6 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_unbound()
     let gpu_err = crate::targets::rdp_raster::CombinerProgram::try_new_for_triangle(
         two_cycle_mode,
         second_pass_shading,
-        false,
         true,
     )
     .expect_err("GPU triangle combiner must reject 2-cycle second-pass TEXEL0 (tile1 swap)");

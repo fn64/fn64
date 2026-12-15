@@ -305,25 +305,36 @@ fn the_harness_reaches_unsupported_cycle_type_for_a_copy_cycle_triangle() {
     );
 }
 
-/// An UNSHADED triangle whose combiner reads `Shade` reaches
-/// `UnsupportedColorInput`. There is nothing to read -- the flag is the wire
-/// opcode's own shade bit -- and a zero substituted here would draw
-/// plausible-looking wrong pixels, which is the failure mode the refusal
-/// exists to prevent.
-///
-/// This is also the TDD case the design doc names: a test for a feature that
-/// does not exist yet can be written today and watched to fail by name.
+/// An UNSHADED triangle whose combiner reads `Shade` draws zero shade. The
+/// command carries no shade coefficient words, so it follows the texture
+/// rectangle's zero-shade rule rather than refusing the whole task.
 #[test]
-fn the_harness_reaches_unsupported_color_input_for_shade_on_an_unshaded_triangle() {
-    let refusal = Rdp::new(16, 8)
+fn the_harness_draws_zero_shade_on_an_unshaded_triangle() {
+    let frame = Rdp::new(16, 8)
         .cycle(CycleType::One)
         .combine_shade_passthrough()
         .prim_color(PRIM_WIRE)
         .triangle(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3))
+        .run();
+    let covered = frame.pixel(3, 1);
+    assert_ne!(covered, CLEAR_COLOR_RGBA16, "the triangle must draw");
+    assert_eq!(covered >> 1, 0, "zero shade has zero RGB, got {covered:#06x}");
+}
+
+/// An UNTEXTURED triangle whose combiner reads `Texel0` reaches
+/// `UnsupportedColorInput`: there is no texel, and a zero substituted here
+/// would draw plausible-looking wrong pixels.
+#[test]
+fn the_harness_reaches_unsupported_color_input_for_texel0_on_an_untextured_triangle() {
+    let refusal = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine_texel_passthrough()
+        .prim_color(PRIM_WIRE)
+        .triangle(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3))
         .try_run()
-        .expect_err("an unshaded triangle may not read Shade");
+        .expect_err("an untextured triangle may not read Texel0");
     assert!(
-        refusal.message().contains("Shade") || refusal.message().contains("Input"),
+        refusal.message().contains("color inputs") && refusal.message().contains("Texel0"),
         "expected a named combiner-input refusal, got: {}",
         refusal.message()
     );
@@ -343,7 +354,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     /// that drives it.
     const REACHED_BY_THIS_HARNESS: &[&str] = &[
         "UnsupportedCycleType",  // copy cycle; fill never reaches the executor
-        "UnsupportedColorInput", // Shade read by an unshaded triangle
+        "UnsupportedColorInput", // Texel0 read by an untextured triangle
         // two-cycle memory blend with IM_RD clear (fn64/fn64#354)
         "UnsupportedTwoCycleMemoryBlendHandoff",
     ];
