@@ -197,6 +197,23 @@ The self-hosted macOS runner (`studio-fn64`) is covered by a `cargo` shim ahead
 of the real one on the runner's job PATH, so the desktop job takes a slot per
 cargo call without editing `ci.yml`. Install or repair it with
 `scripts/pipeline-install-runner-slot.sh --restart` (restart only when idle).
+The shim queues as `--class ci`: in the shared build pool a CI waiter is served after every
+lane gate that is waiting (and only takes capacity they cannot use), and after 30 minutes of
+waiting it is served like any other waiter. Post-push CI is a signal, not the landing critical
+path. The shim is replaced by rename, so re-installing it never rewrites a shim a running job is
+reading, and no runner restart is needed for it to take effect.
+
+## Utilization log
+
+`scripts/pipeline-install-util-log.sh` loads a per-user LaunchAgent that runs
+`scripts/pipeline-util-log.py` once a minute and appends one record to
+`~/.local/state/pm/fn64-util.jsonl` (0600): 1/5/15-minute load, build and run pool
+`{active, capacity, waiting}`, the ship-lock holder, its age and waiters, running gates, the
+merge-train queue, cores used by rustc, and free GiB on the Data and External volumes. A sample
+below 50 GiB free on Data also prints a warning line to the agent's stderr file. The aim,
+"only more hardware would help", is CPU near capacity with queue wait near zero:
+`python3 scripts/pipeline-util-log.py summary --hours 1` prints load, the share of samples
+above 24, slot waiting, lock hold time and minimum free disk.
 
 ## Build output lives on the External volume
 
