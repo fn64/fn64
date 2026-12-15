@@ -391,10 +391,13 @@ sha>`), not by date.
 | d97e510ed | With FS=1, a tiny (subnormal) COP1 result flushes to signed zero and sets U and I instead of raising E (#382). Shared by the AOT and interpreter contexts, so it applies corpus-wide. The lane reports its 185-ROM A/B at 60 fields as neutral. | any stage in dynamic and AOT runtime kinds |
 | 5b7579ec5 | An RSP DMA past installed RDRAM zero-fills reads and drops writes instead of panicking (#384). Each such transfer is counted in the unmodeled census. | rows signed `RSP DMA validator produced range ... beyond backing length`: on 2026-12-15, two ROMs in Stage D run #159 |
 | 13d9823c1 | Boot capture answers SI reads with the runtime PIF executor, sharing its DMA latch and fixed V1 neutral device profile; it isolates live polls and rejects unsupported packets and unbacked save devices (Lane 7's commit message). Interrupt timing, receipt schema and admission are unchanged. Lane 7 reports 2 of 19 receipts recovered in a same-binary differential at b74c7a5e5b. | Stage A rows that pass only after boot capture |
+| b24dcf5c8 | With IM_RD clear, the renderer reads the destination color and treats memory coverage as full, instead of refusing a framebuffer blend term (Lead 2C, PR 19, #272). | Stage C and D rows blocked on #272's `texture rectangle blender refused ... blender selects framebuffer color` signature: 13 ROMs at latest main on 2026-12-15 |
 
-When these entries were added (2026-12-15, through run #282), the only run
-measuring f625add92, d97e510ed or 5b7579ec5 or later was Stage D run #282,
-and none measured 13d9823c1 or later.
+The ledger itself does not record which run first measured each change. On
+2026-12-15, through run #282, only Stage D run #282 measured f625add92,
+d97e510ed or 5b7579ec5 or later, and no run measured 13d9823c1 or later. Runs
+#283 to #290 (`diag`) measure b24dcf5c8 or later, and #285 to #290 also
+measure 13d9823c1.
 
 ## Failure signatures
 
