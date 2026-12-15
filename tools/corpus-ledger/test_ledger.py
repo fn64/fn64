@@ -49,9 +49,9 @@ def _old_reel_normalize_location(location: str) -> str:
 
 
 def _old_reel_crash_signature(capture: dict) -> str:
-    """tools/corpus-reel full.crash_signature as of f63312ec."""
+    """tools/corpus-reel full.crash_signature as of f99d143d (line-free keys)."""
     crash = capture["crash"]
-    where = re.sub(r"(:\d+):\d+$", r"\1", _old_reel_normalize_location(crash.get("location") or ""))
+    where = re.sub(r":\d+(:\d+)?$", "", _old_reel_normalize_location(crash.get("location") or ""))
     message = (crash.get("message") or "").splitlines()[0] if crash.get("message") else ""
     message = re.sub(r"\b[0-9a-f]{32,}\b", "H", message)
     message = re.sub(r"0x[0-9a-fA-F]+", "0xN", message)
@@ -530,12 +530,36 @@ class RecordTests(unittest.TestCase):
         crash = {"location": "fn64-abi/src/task_dispatch/a.rs:969:33", "message": "panic 1"}
         (rec / "record.json").write_text(json.dumps({"rom_sha256": ROMS[0], "fn64_commit": self.sha_a, "capture": {"crash": crash}}))
         key = full.crash_signature({"crash": crash})
+        self.assertEqual(key, "a.rs | panic N")
         (self.root / "full-r/signatures.json").write_text(json.dumps({key: {"issue": 42, "roms": ["abc"]}}))
         self.assertEqual(self.cli("record", "--kind", "reel", str(self.root / "full-r"))[0], 0)
         rc, out = self.cli("sig", "42")
         self.assertIn("issue #42", out)
         conn = store.connect(self.ldir)
-        self.assertEqual(conn.execute("SELECT signature FROM results").fetchone()[0], key)
+        stored = conn.execute("SELECT signature FROM results").fetchone()[0]
+        self.assertEqual((stored, sig.line_free(stored)), ("a.rs:969 | panic N", key))
+        meta = conn.execute("SELECT issue, source FROM signature_meta WHERE signature=?", (stored,)).fetchone()
+        self.assertEqual((meta["issue"], meta["source"]), (42, ledger.LINE_FREE_SOURCE))
+
+    def test_a_line_free_reel_key_links_only_when_one_issue_matches(self):
+        rec = self.root / "full-l/roms"
+        for rom, line, msg in ((ROMS[0], 10, "boom"), (ROMS[1], 20, "boom"), (ROMS[2], 30, "other")):
+            (rec / rom[:4] / "play").mkdir(parents=True)
+            (rec / rom[:4] / "play/record.json").write_text(json.dumps(
+                {"rom_sha256": rom, "fn64_commit": self.sha_a, "capture": {"crash": {"location": f"/w/crates/fn64-abi/src/q.rs:{line}:1", "message": msg}}}))
+        (self.root / "full-l/signatures.json").write_text(json.dumps({
+            "crates/fn64-abi/src/q.rs | boom": {"issue": 5}, "crates/fn64-abi/src/q.rs:30 | other": {"issue": 6}}))
+        self.assertEqual(self.cli("record", "--kind", "reel", str(self.root / "full-l"))[0], 0)
+        conn = store.connect(self.ldir)
+        got = {r["signature"]: (r["issue"], r["source"]) for r in conn.execute("SELECT * FROM signature_meta WHERE issue IS NOT NULL")}
+        self.assertEqual(got["crates/fn64-abi/src/q.rs:10 | boom"], (5, ledger.LINE_FREE_SOURCE))
+        self.assertEqual(got["crates/fn64-abi/src/q.rs:20 | boom"], (5, ledger.LINE_FREE_SOURCE))
+        self.assertEqual(got["crates/fn64-abi/src/q.rs:30 | other"], (6, "reel:full-l"))
+        self.assertEqual(self.cli("issue", "crates/fn64-abi/src/q.rs:10 | boom", "#9")[0], 0)
+        got = {r["signature"]: (r["issue"], r["source"]) for r in conn.execute("SELECT * FROM signature_meta WHERE issue IS NOT NULL")}
+        self.assertEqual(got["crates/fn64-abi/src/q.rs:10 | boom"], (9, "manual"))
+        self.assertEqual(got["crates/fn64-abi/src/q.rs:20 | boom"], (5, ledger.LINE_FREE_SOURCE))
+        self.assertNotEqual(self.cli("issue", "crates/fn64-abi/src/q.rs | boom", "#9")[0], 0)
 
     def test_out_of_range_reel_issue_is_refused_before_anything_is_written(self):
         rec = self.root / "full-o/roms/abc/play"
@@ -1034,6 +1058,7 @@ class RecordTests(unittest.TestCase):
     def test_a_manual_issue_outranks_the_reel_and_survives_relinks(self):
         src, key = self.reel_dir("full-m", None)
         self.assertEqual(self.cli("record", "--kind", "reel", str(src))[0], 0)
+        key = "r.rs:5 | boom"
         self.assertEqual(self.cli("issue", key, "#7")[0], 0)
         src2, _ = self.reel_dir("full-m2", 42)
         (src2 / "roms/abc/play/record.json").write_text(json.dumps({"rom_sha256": ROMS[1], "fn64_commit": self.sha_b,

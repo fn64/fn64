@@ -214,13 +214,15 @@ preferring main-scope runs; name runs as `#<id>` to choose exactly.
 
 ## Failure signatures
 
-`tools/corpus-ledger/signature.py` is the one normalizer; the corpus reel
-imports it, so a panic signature here is the reel's GitHub-issue key. The
-reel's keys are byte-identical to its pre-ledger output (`test_ledger.py`
-checks them against a frozen copy), and the ledger stores reel rows under
-those exact keys so they match the pass's signatures.json. One difference
-applies to other kinds only: sweep probes print locations relative to
-`crates/` (`fn64-abi/src/x.rs:1:2`), which the ledger reads as
+`tools/corpus-ledger/signature.py` is the one normalizer. The corpus reel
+imports its location normalizer, and its issue keys are byte-identical to
+`full.crash_signature` as of f99d143d (`test_ledger.py` checks them against a
+frozen copy). Since f99d143d the reel keys a crash by panic file and message,
+with no line number, so a refactor that moves lines does not refile a bug.
+Ledger panic signatures keep the line (`a.rs:969 | panic N`); a reel key is
+their `signature.line_free` form (`a.rs | panic N`). Older reel passes, and
+their signatures.json, used the ledger's form. Sweep probes print locations
+relative to `crates/` (`fn64-abi/src/x.rs:1:2`), which the ledger reads as
 `crates/fn64-abi/...` where the reel, as before, cuts to the file name. Ledger
 signatures also remove absolute paths from a message, so no signature carries a
 host path, a user name, a worktree or a ROM file name, and the same panic reads
@@ -259,8 +261,11 @@ Stall classes follow the Lane 2C census: `no-vi/no-pi`, `no-vi/pi`, `no-pi`,
 `pi-no-rsp-task`, `audio-no-gfx`, `gfx-uniform` (plus `no-vi` and
 `vi-no-rsp-task` when the probe printed no PI counter). `waits:` names the
 libultra event sources feeding the queues that game threads block on.
-Sweep probes cut panic messages short. Such a signature inherits a reel issue
-number only when exactly one filed signature at the same site begins with it.
+Sweep probes cut panic messages short, and reel passes from f99d143d file
+line-free keys. A signature inherits a reel issue number only when exactly one
+filed signature, at the same site or at its line-free site, begins with its
+message (stored with source `prefix-of-filed` or `line-free-of-filed`).
+`ledger issue` takes a signature a result carries, never a line-free key.
 Inherited links are recomputed from filed ones on every record and every
 `ledger issue`, so they never seed further links, drop when a second filed
 signature matches (even one carrying the same issue), and never overwrite a

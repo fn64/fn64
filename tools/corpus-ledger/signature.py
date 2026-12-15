@@ -91,6 +91,12 @@ def panic_signature(location: str, message: str, *, crate_relative: bool = False
     return f"{panic_site(location, crate_relative=crate_relative)} | {_normalize_message(first)[:160]}"
 
 
+def line_free(signature: str) -> str:
+    """The reel's issue key for a ledger panic signature: since f99d143d the
+    reel keys a crash by panic file and message, without the line."""
+    return re.sub(r"^(.*?):\d+ \| ", r"\1 | ", signature)
+
+
 def _reason(text: str, limit: int = 120) -> str:
     first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
     first = scrub_paths(first)

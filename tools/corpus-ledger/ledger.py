@@ -36,6 +36,7 @@ sys.path.insert(0, str(TOOL_DIR))
 
 import normalize  # noqa: E402
 import romkey  # noqa: E402
+import signature  # noqa: E402
 import store  # noqa: E402
 import views  # noqa: E402
 
@@ -121,16 +122,19 @@ def read_reel_issues(snap: normalize.Snapshot) -> dict[str, int]:
 
 
 PREFIX_SOURCE = "prefix-of-filed"
+LINE_FREE_SOURCE = "line-free-of-filed"
 
 
 def link_issue_prefixes(conn) -> None:
     """A probe that truncates panic messages yields a prefix of the reel's
-    signature. Share the issue number only when exactly one filed signature
-    at the same site extends the truncated message. Inferred links are
-    recomputed from filed ones each time (inside the caller's write_txn), so
-    they never seed further links, drop out when a second filed signature
-    matches, and never overwrite a filed or manual issue."""
-    conn.execute("UPDATE signature_meta SET issue=NULL WHERE source=?", (PREFIX_SOURCE,))
+    signature, and reel passes from f99d143d on key a crash without its line
+    (signature.line_free). A ledger signature shares an issue number only when
+    exactly one filed signature, at its site or its line-free site, carries
+    the same message or one it is a prefix of. Inferred links are recomputed
+    from filed ones each time (inside the caller's write_txn), so they never
+    seed further links, drop out when a second filed signature matches, and
+    never overwrite a filed or manual issue."""
+    conn.execute("UPDATE signature_meta SET issue=NULL WHERE source IN (?, ?)", (PREFIX_SOURCE, LINE_FREE_SOURCE))
     filed = [(r["signature"], r["issue"]) for r in conn.execute("SELECT signature, issue FROM signature_meta WHERE issue IS NOT NULL").fetchall()]
     by_site: dict[str, list[tuple[str, str, int]]] = {}
     for sig, issue in filed:
@@ -142,9 +146,12 @@ def link_issue_prefixes(conn) -> None:
         if sig in known or " | " not in sig:
             continue
         site, msg = sig.split(" | ", 1)
-        hits = [issue for _, fmsg, issue in by_site.get(site, []) if msg and fmsg.startswith(msg)]
+        free_site = signature.line_free(sig).split(" | ", 1)[0]
+        hits = [(issue, PREFIX_SOURCE) for _, fmsg, issue in by_site.get(site, []) if msg and fmsg.startswith(msg)]
+        if free_site != site:
+            hits += [(issue, LINE_FREE_SOURCE) for _, fmsg, issue in by_site.get(free_site, []) if msg and fmsg.startswith(msg)]
         if len(hits) == 1:
-            store.set_signature_meta(conn, sig, hits[0], None, PREFIX_SOURCE)
+            store.set_signature_meta(conn, sig, hits[0][0], None, hits[0][1])
 
 
 def state_of(conn, index: list[dict]) -> views.State:

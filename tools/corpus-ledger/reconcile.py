@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import signature
 import views
 
 
@@ -154,11 +155,14 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
         check("reel crashed", at(rp, "results", "crashed"), _count(state, reel, lambda r: r["signature_class"] == "panic"), rsrc + " progress.json")
         check("reel timed out", at(rp, "results", "timed_out"), _count(state, reel, lambda r: r["signature_class"] == "timeout"), rsrc + " progress.json")
         sigs = json.loads((reel_dir / "signatures.json").read_text(encoding="utf-8"))
+        sigs = sigs if isinstance(sigs, dict) else {}
+        # A pass from f99d143d on keys crashes without the line (signature.line_free).
         ledger_sigs = {}
         for row in state.results[reel["run_id"]].values():
             if row["signature_class"] == "panic":
-                ledger_sigs[row["signature"]] = ledger_sigs.get(row["signature"], 0) + 1
-        sigs = sigs if isinstance(sigs, dict) else {}
+                key = row["signature"]
+                key = key if key in sigs or signature.line_free(key) not in sigs else signature.line_free(key)
+                ledger_sigs[key] = ledger_sigs.get(key, 0) + 1
         for sig, e in sigs.items():
             if at(e, "roms") or ledger_sigs.get(sig):
                 check(f"reel signature #{at(e, 'issue')} ROM count", len(at(e, "roms") or []), ledger_sigs.get(sig, 0), rsrc + " signatures.json")
