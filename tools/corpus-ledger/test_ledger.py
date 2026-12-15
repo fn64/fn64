@@ -1427,6 +1427,24 @@ class RecordTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("exited 0", out)
 
+    def test_lead_2c_hooked_rows_split_b_even_when_recorded_without_the_column(self):
+        # The shape of Lead 2C's first panic-hook sweep (ledger run #104), ROM key synthetic.
+        hooked = {"sha256": ROMS[0], "fn64_sha": self.sha_a, "rc": 128, "vi_fields": 34, "vi_irqs": 34, "blank": True,
+                  "unique_presents": 0, "gfx_tasks": 0, "audio_tasks": 4, "first_gfx_field": -1,
+                  "first_nonuniform_field": -1, "counters_from": "panic_hook", "diag": [], "census": [],
+                  "panic_loc": "fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:505:45",
+                  "panic_msg": "plan_raw_dpc_task_batch: render-wgpu/raw-dpc-task-batch-plan backend error: raw-DPC plan decode failed"}
+        done = {"sha256": ROMS[1], "fn64_sha": self.sha_a, "rc": 0, "vi_fields": 60, "vi_irqs": 42, "blank": True,
+                "gfx_tasks": 0, "audio_tasks": 13, "counters_from": "done", "diag": ["diag: vi_irqs=42 pi_dma=47"]}
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--no-html",
+                                  str(self.sweep("h.jsonl", [hooked, done])))[0], 0)
+        board = views.scoreboard(views.load_state(store.connect(self.ldir), self.index_rows()), json.loads(self.index.read_text())["entries"])
+        self.assertEqual([board["rows"][k] for k in ("stage_b_live_vi", "stage_b_clean", "stage_b_crashed_after_boot", "stage_b_other")],
+                         [2, 1, 1, 0])
+        stored = normalize.runtime_result(ROMS[0], hooked, "sweep-60f")
+        stored.raw, stored.counters_from = normalize._raw(hooked), None
+        self.assertEqual(views.counters_from({c: getattr(stored, c) for c in store.RESULT_COLUMNS}), store.PANIC_HOOK)
+
     def test_the_scoreboard_refuses_a_summary_edited_while_it_ran(self):
         self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html",
                                   str(self.sweep("g.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)

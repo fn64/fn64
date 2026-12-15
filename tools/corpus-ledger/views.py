@@ -498,6 +498,16 @@ SCOREBOARD_DEFINITIONS = {
 }
 
 
+def counters_from(row) -> str | None:
+    """A row recorded by a ledger older than schema 5, or by an older checkout
+    writing into a newer ledger, has no counters_from column value; its stored
+    source row still names it."""
+    if row["counters_from"] is not None:
+        return row["counters_from"]
+    raw = json.loads(row["raw"]) if row["raw"] else {}
+    return raw.get("counters_from") if isinstance(raw, dict) else None
+
+
 def scoreboard(state: State, index: list[dict]) -> dict:
     """Headline numbers over distinct ROMs (normalized sha256), with the same
     counts over index rows beside them, each naming the runs it reads."""
@@ -509,7 +519,7 @@ def scoreboard(state: State, index: list[dict]) -> dict:
         cells = [m[r] for r in roms]
         stage = lambda name: sum(1 for c in cells if name in c["stages"] and c["stages"][name][0] is True)
         b_rows = [st.results[m[r]["stages"]["B"][1]][r] for r in roms if m[r]["stages"].get("B", (None,))[0] is True]
-        crashed_after_boot = sum(1 for row in b_rows if row["rc"] != 0 and row["counters_from"] == store.PANIC_HOOK)
+        crashed_after_boot = sum(1 for row in b_rows if row["rc"] != 0 and counters_from(row) == store.PANIC_HOOK)
         clean = sum(1 for row in b_rows if row["rc"] == 0)
         tiers = [c["stages"]["D"][0] for c in cells if "D" in c["stages"]]
         return {"total": len(roms), "stage_a_passed": stage("A"), "stage_b_live_vi": stage("B"),
