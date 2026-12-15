@@ -299,6 +299,9 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
 
 def gate_result(rom: str, row: dict) -> Result:
     report = row.get("report") or row.get("gate_report") or {}
+    # Lane 7's modeled gate stores `report` as a path to report.json; the row
+    # itself carries the counts, so only an inline report is read.
+    report = report if isinstance(report, dict) else {}
     rc = _int(row.get("rc", row.get("gate_rc")))
     unsup = row.get("unsupported_destinations", row.get("unsupported", row.get("unsup", report.get("unsupported_destinations"))))
     timed_out = bool(row.get("timeout") or row.get("gate_timeout"))

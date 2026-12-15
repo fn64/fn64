@@ -959,6 +959,14 @@ class RecordTests(unittest.TestCase):
             rc, out = self.cli("record", "--kind", "stage-d", "--sha", (self.sha_a, self.sha_b)[i], str(d))
         self.assertIn("stage D1 -> D0", out)
 
+    def test_a_gate_row_whose_report_is_a_path_reads_the_row(self):
+        rows = [{"sha256": ROMS[0], "rc": 0, "unsupported_destinations": 0, "report": "lane7/transfers/x/report.json"},
+                {"sha256": ROMS[1], "rc": 0, "unsupported_destinations": 2, "report": "lane7/transfers/y/report.json"}]
+        rc, out = self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html", str(self.sweep("m.jsonl", rows)))
+        self.assertEqual(rc, 0, out)
+        got = {r["rom_sha256"]: r["stage_a"] for r in store.connect(self.ldir).execute("SELECT rom_sha256, stage_a FROM results")}
+        self.assertEqual((got[ROMS[0]], got[ROMS[1]]), ("pass", "refuse"))
+
     def test_scrub_ignores_rs_and_error_text_inside_a_file_name(self):
         for message, want in {
             "open /vault/cache.rs/PRIVATE.z64: Permission denied": "refuse:open <path>: Permission denied",
