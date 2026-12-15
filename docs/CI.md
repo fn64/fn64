@@ -96,7 +96,8 @@ Kill only your own PIDs or process group.
   their own steps), written by `scripts/gate-timings.py`. The file is emptied when a run
   starts and kept after it ends; `local-gate.sh` prints the ten slowest steps on exit. Timing
   is best effort: a record that cannot be written prints a warning and never changes a gate result.
-  A holder with characters the file name replaces gets a hash suffix, so two holders never share it.
+  A holder with characters the file name replaces gets a hash suffix, so `feat/a` and `feat_a`
+  get separate files (holder names differing only in case still share one on APFS).
 
 Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
 

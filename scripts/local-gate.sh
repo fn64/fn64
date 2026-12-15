@@ -53,12 +53,13 @@ export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
 mode=full; [[ $fast -eq 1 ]] && mode=fast
 export FN64_GATE_MODE=$mode FN64_GATE_RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
 export FN64_GATE_TIMINGS="${FN64_GATE_TIMINGS:-$(git rev-parse --git-common-dir)/fn64-gate-runs/$(printf %s "$holder" | tr -c 'A-Za-z0-9._-' _).timings.jsonl}"
-mkdir -p "$(dirname "$FN64_GATE_TIMINGS")"
+mkdir -p "$(dirname "$FN64_GATE_TIMINGS")" 2>/dev/null || echo "local-gate: step timings unavailable at $FN64_GATE_TIMINGS" >&2
 gate_started=$(date +%s)
 gate_passed=0
 gate_report() {
   local rc=$? verdict=pass
   set +e
+  trap '' PIPE
   [[ $gate_passed -eq 1 ]] || verdict="did not pass (status $rc; a signal stop can show 0)"
   python3 scripts/gate-timings.py top
   printf '== gate wall %ds, %s gate %s\n' "$(( $(date +%s) - gate_started ))" "$mode" "$verdict"

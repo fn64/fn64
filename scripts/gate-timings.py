@@ -60,7 +60,7 @@ def read(path, run):
         if not Path(path).is_file():
             return out
         lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         warn(f"cannot read {path}: {e}")
         return out
     for line in lines:
