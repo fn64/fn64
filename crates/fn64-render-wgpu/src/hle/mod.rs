@@ -185,6 +185,10 @@ pub enum HleFallbackReason {
     UnsupportedRdpOpcode { opcode: u8 },
     /// Display-list pointer or command read fell outside installed RDRAM.
     DisplayListOutOfBounds { pc: u32 },
+    /// A colour image with fewer resident rows than the configured target
+    /// height (#374). HLE draws clip to the key, so LLE plans the task and
+    /// refuses any row past installed RDRAM by name.
+    ColorTargetPastInstalledRdram { address: u32 },
     /// `G_DL` call depth exceeded the 18-level N64 RSP stack limit.
     CallStackOverflow,
     /// `G_MTX` modelview stack depth exceeded the 10-level N64 RSP stack limit.

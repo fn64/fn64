@@ -146,13 +146,20 @@ fn key_from_color_image(
     ci: ColorImage,
     configured_extent: TriangleTargetExtent,
     rdram_len: usize,
-) -> Option<ColorTargetKey> {
-    let fmt = ColorTargetFormat::try_from_rdp(ci.format(), ci.size()).ok()?;
-    let extent = ColorTargetExtent::try_new(ci.width(), configured_extent.height).ok()?;
-    let key = ColorTargetKey::try_new(ci.address(), extent, fmt).ok()?;
+) -> Result<Option<ColorTargetKey>, HleFallbackReason> {
+    let Ok(key) = ColorTargetKey::bind_color_image(ci, configured_extent.height) else {
+        return Ok(None);
+    };
+    if key.extent().height() != configured_extent.height {
+        return Err(HleFallbackReason::ColorTargetPastInstalledRdram {
+            address: ci.address().get(),
+        });
+    }
     let range = key.range();
-    let end = (range.start().get() as usize).checked_add(range.len() as usize)?;
-    (end <= rdram_len).then_some(key)
+    let Some(end) = (range.start().get() as usize).checked_add(range.len() as usize) else {
+        return Ok(None);
+    };
+    Ok((end <= rdram_len).then_some(key))
 }
 
 fn z_key_physical_range(z_key: ZBufferKey) -> Option<PhysicalRange> {
@@ -223,9 +230,10 @@ fn build_hle_rdp_batches(
     let mut working_physical_tmem = durable_tmem.snapshot_for_hle();
     let mut cached_tmem_snapshot: Option<TmemSnapshot> = None;
 
-    let mut current_key: Option<ColorTargetKey> = working_state
-        .color_image()
-        .and_then(|ci| key_from_color_image(ci, configured_extent, rdram_len));
+    let mut current_key: Option<ColorTargetKey> = match working_state.color_image() {
+        Some(ci) => key_from_color_image(ci, configured_extent, rdram_len)?,
+        None => None,
+    };
     let mut current_scissor: Option<RdpScissorRect> = working_state.scissor();
     let mut current_other_mode = working_state.other_mode();
     let mut current_fill_color: Option<FillColor> = working_state.fill_color();
@@ -692,12 +700,17 @@ fn build_hle_rdp_batches(
                 let Ok(addr) = layout.address(raw_addr) else {
                     return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                 };
-                let Ok(extent) = ColorTargetExtent::try_new(width, configured_extent.height) else {
+                let image = ColorImage::from_wire(fmt, size, width, addr);
+                let Ok(key) = ColorTargetKey::bind_color_image(image, configured_extent.height)
+                else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
-                let Ok(key) = ColorTargetKey::try_new(addr, extent, target_fmt) else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
-                };
+                debug_assert_eq!(key.format(), target_fmt);
+                if key.extent().height() != configured_extent.height {
+                    return Err(HleFallbackReason::ColorTargetPastInstalledRdram {
+                        address: raw_addr,
+                    });
+                }
                 let range = key.range();
                 let Some(end) = (range.start().get() as usize).checked_add(range.len() as usize)
                 else {
@@ -708,7 +721,7 @@ fn build_hle_rdp_batches(
                 }
                 current_key = Some(key);
                 let mut delta = RdpStateDelta::default();
-                delta.set_color_image(ColorImage::from_wire(fmt, size, width, addr));
+                delta.set_color_image(image);
                 working_state.apply(&delta);
             }
             // Any other RDP command declines atomically before any RDRAM or GPU state is mutated.

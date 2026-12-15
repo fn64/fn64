@@ -1884,20 +1884,32 @@ fn plan_fill(
     let zero_target_height = state
         .color_target_height()
         .is_some_and(|height| height == 0);
+    let key = match state.color_target_height().filter(|&height| height > 0) {
+        Some(height) => Some(derive_color_target_key(location, image, height, layout)?),
+        None => None,
+    };
+    if let Some(key) = key {
+        refuse_rows_past_key(location, rectangle, key)?;
+        refuse_unmatched_scissor_on_short_key(location, state, key)?;
+    }
+    // Against the key's rows, not the configured height: a buffer flush
+    // against the end of RDRAM keys fewer rows (#374), and a fill of all of
+    // them leaves nothing to seed.
+    let covers_rows = match (state.color_target_height(), key) {
+        (None, _) => true,
+        (Some(_), Some(key)) => rectangle.y1 + 1 == key.extent().height(),
+        (Some(_), None) => false,
+    };
     let covers_target = rectangle.x0 == 0
         && rectangle.y0 == 0
         && rectangle.x1 + 1 == image.width()
-        && state
-            .color_target_height()
-            .is_none_or(|height| rectangle.y1 + 1 == height);
+        && covers_rows;
     // Only CycleType::Fill guarantees every pixel in the target is overwritten
     // unconditionally. OneCycle/TwoCycle combined fills run through alpha
     // compare, coverage, and blending, so alpha-rejected or blended pixels must
     // still observe pre-existing guest RDRAM bytes instead of fabricated zeros.
     let guaranteed_full_overwrite = covers_target && other_mode.cycle_type() == CycleType::Fill;
-    let seed = if let Some(target_height) = state.color_target_height().filter(|&height| height > 0)
-    {
-        let key = derive_color_target_key(location, image, target_height, layout)?;
+    let seed = if let Some(key) = key {
         let already_resident = seeded_targets.holds_current_bytes(state, key);
         seeded_targets.record(key);
         if guaranteed_full_overwrite || already_resident {
@@ -1939,51 +1951,94 @@ fn plan_fill(
     )
 }
 
+/// The key stops at the last whole row resident in RDRAM (#374), so a
+/// scissor-clipped rectangle reaching past it -- a missing row, or the
+/// partial one the end of RDRAM cuts -- is refused by name before any access
+/// is planned. Hardware discards those writes (N64brew, RDRAM Interface) and
+/// `fn64-render-reference` commits only resident pixels, so this is a lane
+/// gap, not a shared rejection.
+fn refuse_rows_past_key(
+    location: RawDpcCommandLocation,
+    rectangle: RenderTargetRectangle,
+    key: crate::targets::ColorTargetKey,
+) -> Result<(), RawDpcDecodeError> {
+    if rectangle.y1 >= key.extent().height() {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "destination rectangle covers a row past the last row resident in RDRAM",
+        });
+    }
+    Ok(())
+}
+
+/// **Temporary lane gap (#399): remove when wgpu clips field parity and
+/// fractional fill edges as the reference does.**
+///
+/// On a key cut short by the end of RDRAM (#374) -- every draw on such an
+/// image was refused before -- a fill or texture rectangle is drawn only
+/// under a scissor this executor clips exactly as `fn64-render-reference`
+/// does (`raster/draw.rs`): whole-pixel edges, which every cycle type rounds
+/// alike, and no field mode. Fractional fill edges and field parity are not
+/// matched yet (#399), so a short key keeps those draws refused, not drawn
+/// wrong.
+fn refuse_unmatched_scissor_on_short_key(
+    location: RawDpcCommandLocation,
+    state: &RdpState,
+    key: crate::targets::ColorTargetKey,
+) -> Result<(), RawDpcDecodeError> {
+    let short = state
+        .color_target_height()
+        .is_some_and(|height| key.extent().height() < height);
+    let unmatched = state.scissor().is_some_and(|scissor| {
+        scissor.mode() & 0b10 != 0
+            || [
+                scissor.upper_left_x(),
+                scissor.upper_left_y(),
+                scissor.lower_right_x(),
+                scissor.lower_right_y(),
+            ]
+            .iter()
+            .any(|edge| edge % 4 != 0)
+    });
+    if short && unmatched {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "destination rectangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not match",
+        });
+    }
+    Ok(())
+}
+
 fn derive_color_target_key(
     location: RawDpcCommandLocation,
     image: ColorImage,
     height: u32,
     layout: fn64_render_ir::PhysicalMemoryLayout,
 ) -> Result<crate::targets::ColorTargetKey, RawDpcDecodeError> {
-    let format = crate::targets::ColorTargetFormat::try_from_rdp(image.format(), image.size())
-        .map_err(|_| RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "color image size has no byte width",
-        })?;
-    let extent =
-        crate::targets::ColorTargetExtent::try_new(image.width(), height).map_err(|_| {
-            RawDpcDecodeError::InvalidCommand {
-                location,
-                reason: "color image pixel count overflows",
-            }
-        })?;
-    let bytes_per_pixel = format.bytes_per_pixel();
-    let start = image.address().get();
-    let end = extent
-        .pixels()
-        .checked_mul(bytes_per_pixel)
-        .and_then(|bytes| start.checked_add(bytes))
-        .ok_or(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "color image byte range overflows",
-        })?;
-    let _ = layout
-        .range(start, end)
-        .map_err(|_| RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "color image lies outside installed RDRAM",
-        })?;
-    let address = layout
-        .address(start)
-        .map_err(|_| RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "color image lies outside installed RDRAM",
-        })?;
-    crate::targets::ColorTargetKey::try_new(address, extent, format).map_err(|_| {
+    use crate::targets::TargetError;
+    // An inherited `SetColorImage` carries the layout it was decoded under;
+    // the key and its resident rows belong to this packet's RDRAM.
+    let address = layout.address(image.address().get()).map_err(|_| {
         RawDpcDecodeError::InvalidCommand {
             location,
             reason: "color image lies outside installed RDRAM",
         }
+    })?;
+    let image = ColorImage::from_wire(image.format(), image.size(), image.width(), address);
+    crate::targets::ColorTargetKey::bind_color_image(image, height).map_err(|error| {
+        let reason = match error {
+            TargetError::UnsupportedColorTargetFormat { .. } => "color image size has no byte width",
+            TargetError::ZeroExtent { .. } | TargetError::ExtentOverflow { .. } => {
+                "color image pixel count overflows"
+            }
+            TargetError::TargetByteLengthOverflow { .. }
+            | TargetError::TargetAddressOverflow { .. } => "color image byte range overflows",
+            TargetError::NoRowInInstalledRdram { .. } => {
+                "color image has no whole row inside installed RDRAM"
+            }
+            _ => "color image lies outside installed RDRAM",
+        };
+        RawDpcDecodeError::InvalidCommand { location, reason }
     })
 }
 
@@ -2240,6 +2295,8 @@ fn plan_texture_rectangle(
     };
     let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
         let key = derive_color_target_key(location, image, target_height, layout)?;
+        refuse_rows_past_key(location, rectangle, key)?;
+        refuse_unmatched_scissor_on_short_key(location, state, key)?;
         let already_resident = seeded_targets.holds_current_bytes(state, key);
         let planned_rows = if rectangle.x0 == 0 && rectangle.x1 + 1 == image.width() {
             1
@@ -2307,7 +2364,8 @@ pub mod raw_triangle_drop_stats {
     /// (`depth_bit_set`) is retained at 0 for backward-compatible index layout
     /// now that all eight opcodes `0x08..=0x0f` are executable; index 1
     /// (`no_other_mode`) likewise, now that the other-modes register always
-    /// holds a value (its power-on value before any `SetOtherMode`).
+    /// holds a value (its power-on value before any `SetOtherMode`); index 7
+    /// (`row_outside_rdram`) likewise, now that such a row is refused (#374).
     pub const REASONS: [&str; 9] = [
         "depth_bit_set",
         "no_other_mode",
@@ -2455,11 +2513,14 @@ pub mod raw_triangle_drop_stats {
 /// visits that is not here.
 ///
 /// Declares nothing (and does not fail) when the triangle is outside the
-/// admitted subset, when no compatible `SetColorImage` is staged, or when
-/// any covered row would fall outside installed RDRAM -- the same
-/// "decode succeeds, journal stays silent" shape `plan_texture_rectangle`
-/// uses, because a triangle that declares no write is exactly today's
-/// behaviour and must stay decodable.
+/// admitted subset or when no compatible `SetColorImage` is staged -- the
+/// same "decode succeeds, journal stays silent" shape
+/// `plan_texture_rectangle` uses, because a triangle that declares no write
+/// is exactly today's behaviour and must stay decodable. A scissor-visible
+/// covered row past the colour key's last resident row (#374) is refused by
+/// name, because this executor cannot place it. Hardware discards those
+/// writes (N64brew, RDRAM Interface); modelling that is a lane gap, and
+/// `fn64-render-reference` does not refuse here (its commit drops them).
 #[allow(clippy::too_many_arguments)]
 fn plan_raw_triangle(
     location: RawDpcCommandLocation,
@@ -2531,12 +2592,82 @@ fn plan_raw_triangle(
         raw_triangle_drop_stats::bump(6);
         return Ok(());
     }
-    // Every row's range is derived and validated BEFORE any is pushed, so a
-    // triangle whose last row leaves installed RDRAM declares nothing at all
-    // rather than a truncated prefix that the rasterizer would then overrun.
+    let key = derive_color_target_key(location, image, height, layout)?;
+    // The key stops at the last whole row resident in RDRAM (#374). A row
+    // past it that the scissor still admits is a write this executor cannot
+    // place, so it is refused by name. One the scissor removes writes
+    // nothing on hardware or in `fn64-render-reference`
+    // (`raster/draw.rs` clips spans to the scissor), so it is dropped from
+    // the declaration with every other row past the key -- the executor
+    // walks `covered_rows` against the same key height and visits exactly
+    // the rows kept here.
+    let key_rows = key.extent().height();
+    // **Temporary lane gap (#403): remove when depth surfaces are keyed by
+    // the Z image's own extent.** The depth workspace and durable Z surfaces
+    // are looked up by the colour key's extent, so a key cut short by the end
+    // of RDRAM would miss a full-height Z clear and seed zero depth. Every
+    // draw on such a key was refused before #374; depth-tested ones still are.
+    let wants_depth = other_mode.depth_compare_enabled() || other_mode.depth_update_enabled();
+    if key_rows < height && wants_depth {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "raw depth-tested triangle on a colour image cut short by the end of RDRAM is not executed yet",
+        });
+    }
+    // **Temporary lane gap (#380, #403).** A Z image that runs past the end
+    // of RDRAM at the configured height can now have been cleared by a
+    // short colour key, whose surface the full-height depth lookup never
+    // matches, so it would seed zero depth where the reference reloads the
+    // resident clear. Depth-tested draws against such a Z image are refused.
+    let z_overhangs = state.z_image().is_some_and(|z| {
+        u64::from(z.address().get()) + u64::from(image.width()) * u64::from(height) * 2
+            > u64::from(layout.bytes())
+    });
+    if wants_depth && z_overhangs {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "raw depth-tested triangle whose Z image runs past the end of RDRAM is not executed yet",
+        });
+    }
+    let scissor = state.scissor();
+    if rows.iter().any(|row| {
+        row.y >= key_rows
+            && scissor.is_none_or(|scissor| scissor_may_admit_row(scissor, triangle, *row))
+    }) {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "raw triangle covers a row past the last row resident in RDRAM",
+        });
+    }
+    // **Temporary lane gap (#391): remove when the CPU raw-triangle raster
+    // and this declaration clip to the scissor.**
+    //
+    // On a key cut short by the end of RDRAM, rows past it reach here only
+    // when the scissor removes them, and the CPU raster draws the kept rows
+    // without a scissor (#391). Before #374 every triangle on such a target
+    // was refused, so unless the scissor leaves every kept row whole -- it
+    // would also clip pixels this executor writes -- it stays refused,
+    // never drawn unclipped. A full-height key is untouched.
+    let rows: Vec<_> = rows.into_iter().filter(|row| row.y < key_rows).collect();
+    if key_rows < height
+        && scissor.is_some_and(|scissor| {
+            !rows
+                .iter()
+                .all(|row| scissor_contains_row(scissor, triangle, *row))
+        })
+    {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "raw triangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not apply",
+        });
+    }
+    if rows.is_empty() {
+        raw_triangle_drop_stats::bump(6);
+        return Ok(());
+    }
     let mut ranges = Vec::with_capacity(rows.len());
     for row in &rows {
-        let Some(range) = row
+        let range = row
             .y
             .checked_mul(image.width())
             .and_then(|pixel| pixel.checked_add(row.x0))
@@ -2547,13 +2678,12 @@ fn plan_raw_triangle(
                 let end = start.checked_add(bytes)?;
                 layout.range(start, end).ok()
             })
-        else {
-            raw_triangle_drop_stats::bump(7);
-            return Ok(());
-        };
+            .ok_or(RawDpcDecodeError::InvalidCommand {
+                location,
+                reason: "raw triangle covers a row outside installed RDRAM",
+            })?;
         ranges.push(range);
     }
-    let key = derive_color_target_key(location, image, height, layout)?;
     let already_resident = seeded_targets.holds_current_bytes(state, key);
     let needs_seed = !already_resident;
     if planned
@@ -2620,6 +2750,65 @@ fn plan_raw_triangle(
     raw_triangle_drop_stats::note_textured(triangle.flags().textured());
     raw_triangle_drop_stats::bump(8);
     Ok(())
+}
+
+/// Whether `scissor` can admit any sample of one covered triangle row, the
+/// row test `fn64-render-reference`'s raw triangle walk makes
+/// (`raster/draw.rs`, `draw_raw_rdp_triangle_impl`): field mode drops the
+/// other parity, and a row counts only when one of its four sample rows lies
+/// inside both the triangle's and the scissor's Y range, all compared in
+/// eighth-pixel units. Horizontally a row is out only when its whole pixel
+/// span misses the scissor, so a partly covered edge pixel still counts and
+/// any doubt ends in a refusal rather than a dropped row.
+fn scissor_may_admit_row(
+    scissor: crate::targets::RdpScissorRect,
+    triangle: &triangle::RawTriangle,
+    row: triangle_span::CoveredRow,
+) -> bool {
+    let field = scissor.mode() & 0b10 != 0;
+    let keep_odd = u32::from(scissor.mode() & 1);
+    if field && row.y % 2 != keep_odd {
+        return false;
+    }
+    let triangle_top = i64::from(triangle.yh()) * 2;
+    let triangle_bottom = i64::from(triangle.yl()) * 2;
+    let scissor_top = i64::from(scissor.upper_left_y()) * 2;
+    let scissor_bottom = i64::from(scissor.lower_right_y()) * 2;
+    let sampled = [1, 3, 5, 7].into_iter().any(|offset| {
+        let sample = i64::from(row.y) * 8 + offset;
+        (triangle_top..triangle_bottom).contains(&sample)
+            && (scissor_top..scissor_bottom).contains(&sample)
+    });
+    let left = (u64::from(row.x0) * 4).max(u64::from(scissor.upper_left_x()));
+    let right = (u64::from(row.x1) * 4).min(u64::from(scissor.lower_right_x()));
+    sampled && left < right
+}
+
+/// Whether `scissor` leaves one covered triangle row whole: its parity is
+/// kept in field mode, every sample row the triangle covers lies inside the
+/// scissor's Y range, and every pixel of `[x0, x1)` lies inside its X range,
+/// all in the units [`scissor_may_admit_row`] uses. When this holds, drawing
+/// the row without a scissor writes exactly what the RDP would.
+fn scissor_contains_row(
+    scissor: crate::targets::RdpScissorRect,
+    triangle: &triangle::RawTriangle,
+    row: triangle_span::CoveredRow,
+) -> bool {
+    let field = scissor.mode() & 0b10 != 0;
+    let keep_odd = u32::from(scissor.mode() & 1);
+    if field && row.y % 2 != keep_odd {
+        return false;
+    }
+    let triangle_rows = i64::from(triangle.yh()) * 2..i64::from(triangle.yl()) * 2;
+    let scissor_rows =
+        i64::from(scissor.upper_left_y()) * 2..i64::from(scissor.lower_right_y()) * 2;
+    let samples_inside = [1, 3, 5, 7].into_iter().all(|offset| {
+        let sample = i64::from(row.y) * 8 + offset;
+        !triangle_rows.contains(&sample) || scissor_rows.contains(&sample)
+    });
+    samples_inside
+        && u64::from(row.x0) * 4 >= u64::from(scissor.upper_left_x())
+        && u64::from(row.x1) * 4 <= u64::from(scissor.lower_right_x())
 }
 
 /// One admitted command's whole-pixel destination rectangle in the staged

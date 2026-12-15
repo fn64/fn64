@@ -1013,8 +1013,9 @@ fn wgpu_backend_hle_rejects_misaligned_cimg_12bit_width_and_staging_budget() {
     assert_eq!(rdram, snap1);
 
     // 2. 12-bit SetColorImage width = 1025 (w0 & 0xfff == 1024) must NOT silently
-    //    truncate to width=1; at 1025x8x2 = 16400 bytes starting at 0x1e000 it
-    //    exceeds 0x20000 RDRAM and declines with DisplayListOutOfBounds.
+    //    truncate to width=1; at 1025x2 = 2050-byte rows starting at 0x1e000
+    //    only 3 of the 8 configured rows fit in 0x20000 RDRAM, so it declines
+    //    with the named #374 reason instead of clipping draws to 3 rows.
     let w0_1025 = (0xffu32 << 24) | (2 << 19) | 1024;
     write_dl_words(
         &mut rdram,
@@ -1038,6 +1039,13 @@ fn wgpu_backend_hle_rejects_misaligned_cimg_12bit_width_and_staging_budget() {
         FrameStatus::NeedsLle {
             ucode_sha256: digest.as_bytes(),
         }
+    );
+    assert_eq!(
+        backend.last_hle_outcome(),
+        Some(&GraphicsHleOutcome::FallbackToLle {
+            digest,
+            reason: HleFallbackReason::ColorTargetPastInstalledRdram { address: 0x1e000 },
+        })
     );
     assert_eq!(rdram, snap2);
 

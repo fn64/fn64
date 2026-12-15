@@ -265,14 +265,42 @@ impl ColorTargetKey {
         })
     }
 
-    pub(crate) fn try_from_color_image(
+    /// The key for a bound `SetColorImage`, given the host's configured target
+    /// height. Every key derived from a colour image goes through here, so
+    /// the decoder, executor and HLE agree on it.
+    ///
+    /// A colour image has a width and no height on hardware; the RDP writes
+    /// whatever the scissor admits. Rows past installed RDRAM do not exist
+    /// (writes there are discarded by the bus: N64brew, RDRAM Interface,
+    /// "Accesses outside of mapped RDRAM chips"), so the key keeps only the
+    /// rows that fit. Retail games park a 220- or 224-row buffer flush
+    /// against the top of 8 MiB with a 240-row host target (#374). A draw
+    /// that reaches a row past the key is refused by the planner, not cut
+    /// here. A configured height of zero stays [`TargetError::ZeroExtent`].
+    pub(crate) fn bind_color_image(
         image: ColorImage,
-        height: u32,
+        configured_height: u32,
     ) -> Result<Self, TargetError> {
         let format = ColorTargetFormat::try_from_rdp(image.format(), image.size())?;
+        let configured = ColorTargetExtent::try_new(image.width(), configured_height)?;
+        let address = image.address();
+        let row_bytes = image
+            .width()
+            .checked_mul(format.bytes_per_pixel())
+            .ok_or(TargetError::TargetByteLengthOverflow {
+                extent: configured,
+                format,
+            })?;
+        let resident_rows = (address.layout().bytes() - address.get()) / row_bytes;
+        if resident_rows == 0 {
+            return Err(TargetError::NoRowInInstalledRdram {
+                start: address.get(),
+                row_bytes,
+            });
+        }
         Self::try_new(
-            image.address(),
-            ColorTargetExtent::try_new(image.width(), height)?,
+            address,
+            ColorTargetExtent::try_new(image.width(), configured_height.min(resident_rows))?,
             format,
         )
     }
@@ -2437,6 +2465,10 @@ pub enum TargetError {
     },
     #[error("color-target extent is empty: {width}x{height}")]
     ZeroExtent { width: u32, height: u32 },
+    #[error(
+        "color image at {start:#010x} has no complete {row_bytes}-byte row inside installed RDRAM"
+    )]
+    NoRowInInstalledRdram { start: u32, row_bytes: u32 },
     #[error("color-target pixel count overflows u32: {width}x{height}")]
     ExtentOverflow { width: u32, height: u32 },
     #[error(

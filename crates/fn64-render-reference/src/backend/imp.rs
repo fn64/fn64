@@ -296,10 +296,10 @@ impl ReferenceBackend {
             });
         }
         self.last_dp_full_sync = fn64_render::DpFullSyncStatus::Unidentified;
-        let (fb_width, fb_height) = self
+        let fb_width = self
             .fb
             .as_ref()
-            .map(|fb| (fb.width, fb.height))
+            .map(|fb| fb.width)
             .ok_or(RenderError::NotReady("create() not called"))?;
 
         // The public OSTask field is an end pointer, not a byte count.
@@ -466,7 +466,7 @@ impl ReferenceBackend {
             let fb = self.fb.as_mut().expect("framebuffer checked above");
             if self.decode_mode != DecodeMode::Simple {
                 if let Some(target) = active_target {
-                    validate_reference_color_image(rdram, fb_height, target)?;
+                    validate_reference_color_image(rdram, target)?;
                     load_color_image(rdram, target, fb, &mut self.rdram_hidden_bits);
                 }
             }
@@ -773,7 +773,7 @@ impl ReferenceBackend {
                                 &mut self.rdram_hidden_bits,
                             )?;
                             trace_ir_depth_image_write(
-                                &mut self.ir_rdram_write_trace,
+                                &mut self.ir_rdram_write_trace, rdram.len(),
                                 depth_target,
                                 fb,
                             );
@@ -784,7 +784,7 @@ impl ReferenceBackend {
                         if let Some(previous) = state.active_target {
                             commit_color_image(rdram, previous, fb, &mut self.rdram_hidden_bits);
                             trace_ir_color_image_write(
-                                &mut self.ir_rdram_write_trace,
+                                &mut self.ir_rdram_write_trace, rdram.len(),
                                 previous,
                                 fb,
                             );
@@ -795,7 +795,7 @@ impl ReferenceBackend {
                     // unloaded; the pending work for the PREVIOUS target was
                     // still committed above, so nothing already drawn is lost.
                     if supported {
-                        validate_reference_color_image(rdram, fb.height, *target)?;
+                        validate_reference_color_image(rdram, *target)?;
                         load_color_image(rdram, *target, fb, &mut self.rdram_hidden_bits);
                     }
                     if let Some(depth_target) = state.active_depth_image {
@@ -818,7 +818,7 @@ impl ReferenceBackend {
                                 &mut self.rdram_hidden_bits,
                             )?;
                             trace_ir_depth_image_write(
-                                &mut self.ir_rdram_write_trace,
+                                &mut self.ir_rdram_write_trace, rdram.len(),
                                 previous,
                                 fb,
                             );
@@ -958,7 +958,7 @@ impl ReferenceBackend {
                     {
                         commit_color_image(rdram, target, fb, &mut self.rdram_hidden_bits);
                         trace_ir_color_image_write(
-                            &mut self.ir_rdram_write_trace,
+                            &mut self.ir_rdram_write_trace, rdram.len(),
                             target,
                             fb,
                         );
@@ -969,7 +969,7 @@ impl ReferenceBackend {
                     if let Some(target) = state.active_depth_image {
                         commit_rdp_depth_image(rdram, target, fb, &mut self.rdram_hidden_bits)?;
                         trace_ir_depth_image_write(
-                            &mut self.ir_rdram_write_trace,
+                            &mut self.ir_rdram_write_trace, rdram.len(),
                             target,
                             fb,
                         );
@@ -996,13 +996,13 @@ impl ReferenceBackend {
             // latched target is rejected before it can dirty anything.
             if let Some(target) = state.active_target.filter(|t| t.layout().is_some() && !t.is_unbacked_rdram(rdram.len())) {
                 commit_color_image(rdram, target, fb, &mut self.rdram_hidden_bits);
-                trace_ir_color_image_write(&mut self.ir_rdram_write_trace, target, fb);
+                trace_ir_color_image_write(&mut self.ir_rdram_write_trace, rdram.len(), target, fb);
             }
         }
         if state.depth_dirty {
             if let Some(target) = state.active_depth_image {
                 commit_rdp_depth_image(rdram, target, fb, &mut self.rdram_hidden_bits)?;
-                trace_ir_depth_image_write(&mut self.ir_rdram_write_trace, target, fb);
+                trace_ir_depth_image_write(&mut self.ir_rdram_write_trace, rdram.len(), target, fb);
             }
         }
         Ok(())

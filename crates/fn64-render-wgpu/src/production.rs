@@ -73,7 +73,7 @@ use crate::tmem::{
 #[cfg(test)]
 use crate::RawDpcDecodeError;
 use crate::{
-    AlphaCompare, BlendColorInput, BlendModeState, Color4, ColorImage, ColorTargetExtent,
+    AlphaCompare, BlendColorInput, BlendModeState, Color4, ColorImage,
     ColorTargetFormat, ColorTargetKey, ColorTargetRegistry, CombineParams, CycleType, FillColor,
     FillExecutionError, FillRectangle, HeadlessBackend, InitializedCandidateColorTarget, OtherMode,
     PhysicalTmemError, PhysicalTmemPacketTransaction, PhysicalTmemState, PrimColor, RdpState,

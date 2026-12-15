@@ -6,6 +6,21 @@ use fn64_render::RenderError;
 
 use super::hidden_bits::*;
 
+/// How many of an image's `total` pixels lie inside installed RDRAM. Only
+/// the first row is validated at bind (#374); the rest of a buffer flush
+/// against the end of RDRAM is not loaded, and commits stop here too, which
+/// is the hardware's dropped write (N64brew, RDRAM Interface, "Accesses
+/// outside of mapped RDRAM chips").
+fn resident_pixels(rdram: &[u8], start: u32, bytes_per_pixel: usize, total: usize) -> usize {
+    (rdram.len().saturating_sub(start as usize) / bytes_per_pixel).min(total)
+}
+
+/// Pixels past the end of RDRAM hold nothing a guest could read back.
+fn clear_unbacked_pixels(fb: &mut Framebuffer, resident: usize) {
+    fb.pixels[resident * 4..].fill(0);
+    fb.coverage[resident..].fill(raster::Coverage::from_stored(0));
+}
+
 /// Load an RGBA16 color image into the software surface before ordered work
 /// continues on that target. Depth is deliberately not reset: the RDP depth
 /// image is independent of color-image switches and persists across tasks.
@@ -20,7 +35,9 @@ pub(super) fn load_rgba5551_framebuffer(
     }
     let view = fn64_runtime::RdramView::from_storage(rdram);
     let start = fn64_runtime::RdramAddr::from_offset(target.address);
-    for index in 0..(fb.width * fb.height) as usize {
+    let resident = resident_pixels(rdram, target.address, 2, (fb.width * fb.height) as usize);
+    clear_unbacked_pixels(fb, resident);
+    for index in 0..resident {
         let offset = u32::try_from(index * 2).expect("color-image byte offset exceeds u32");
         let address = start
             .checked_add(offset)
@@ -73,7 +90,9 @@ pub(super) fn load_intensity8_framebuffer(rdram: &[u8], target: gbi::ColorImage,
     }
     let view = fn64_runtime::RdramView::from_storage(rdram);
     let start = fn64_runtime::RdramAddr::from_offset(target.address);
-    for index in 0..(fb.width * fb.height) as usize {
+    let resident = resident_pixels(rdram, target.address, 1, (fb.width * fb.height) as usize);
+    clear_unbacked_pixels(fb, resident);
+    for index in 0..resident {
         let address = start
             .checked_add(u32::try_from(index).expect("I8 color-image offset exceeds u32"))
             .expect("I8 color-image logical address overflow");
@@ -91,7 +110,9 @@ pub(super) fn load_rgba8888_framebuffer(rdram: &[u8], target: gbi::ColorImage, f
     }
     let view = fn64_runtime::RdramView::from_storage(rdram);
     let start = fn64_runtime::RdramAddr::from_offset(target.address);
-    for index in 0..(fb.width * fb.height) as usize {
+    let resident = resident_pixels(rdram, target.address, 4, (fb.width * fb.height) as usize);
+    clear_unbacked_pixels(fb, resident);
+    for index in 0..resident {
         let offset = u32::try_from(index * 4).expect("color-image byte offset exceeds u32");
         let address = start
             .checked_add(offset)
@@ -226,6 +247,7 @@ pub(super) fn commit_color_image(
 
 pub(super) fn trace_ir_color_image_write(
     trace: &mut Option<Vec<(usize, usize)>>,
+    rdram_len: usize,
     target: gbi::ColorImage,
     fb: &Framebuffer,
 ) {
@@ -244,7 +266,7 @@ pub(super) fn trace_ir_color_image_write(
         })
         .expect("validated color-image write range overflowed host usize");
     let start = target.address as usize;
-    trace.push((start, start + bytes));
+    trace.push((start, (start + bytes).min(rdram_len)));
 }
 
 /// Commit the color pipeline's intensity component to the public one-byte
@@ -325,24 +347,19 @@ pub(super) fn validate_rdp_depth_image(
             ),
         });
     }
-    let byte_len = (fb.width as usize)
-        .checked_mul(fb.height as usize)
-        .and_then(|pixels| pixels.checked_mul(2))
-        .ok_or_else(|| RenderError::Backend {
-            backend: "reference",
-            reason: "G_SETZIMG dimensions overflow host address space".to_string(),
-        })?;
-    let end = (target.address as usize)
-        .checked_add(byte_len)
+    // Like the colour image, only the first row must be resident (#374).
+    let row_end = (fb.width as usize)
+        .checked_mul(2)
+        .and_then(|row_bytes| (target.address as usize).checked_add(row_bytes))
         .ok_or_else(|| RenderError::Backend {
             backend: "reference",
             reason: "G_SETZIMG address range overflows host address space".to_string(),
         })?;
-    if end > rdram.len() {
+    if row_end > rdram.len() {
         return Err(RenderError::Backend {
             backend: "reference",
             reason: format!(
-                "G_SETZIMG target [{:#010x}, {end:#010x}) exceeds RDRAM length {}",
+                "G_SETZIMG target [{:#010x}, {row_end:#010x}) has no complete row inside RDRAM length {}",
                 target.address,
                 rdram.len()
             ),
@@ -364,7 +381,10 @@ pub(super) fn load_rdp_depth_image(
     validate_rdp_depth_image(rdram, target, fb)?;
     let view = fn64_runtime::RdramView::from_storage(rdram);
     let start = fn64_runtime::RdramAddr::from_offset(target.address);
-    for index in 0..fb.depth.len() {
+    let resident = resident_pixels(rdram, target.address, 2, fb.depth.len());
+    fb.depth[resident..].fill(f32::INFINITY);
+    fb.encoded_depth[resident..].fill(None);
+    for index in 0..resident {
         let offset = u32::try_from(index.checked_mul(2).expect("depth image size overflow"))
             .expect("depth image byte offset exceeds u32");
         let address = start
@@ -392,8 +412,9 @@ pub(super) fn commit_rdp_depth_image(
 ) -> Result<(), RenderError> {
     validate_rdp_depth_image(rdram, target, fb)?;
     let start = fn64_runtime::RdramAddr::from_offset(target.address);
+    let resident = resident_pixels(rdram, target.address, 2, fb.encoded_depth.len());
     let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
-    for (index, encoded) in fb.encoded_depth.iter().copied().enumerate() {
+    for (index, encoded) in fb.encoded_depth[..resident].iter().copied().enumerate() {
         let Some(encoded) = encoded else {
             continue;
         };
@@ -415,6 +436,7 @@ pub(super) fn commit_rdp_depth_image(
 
 pub(super) fn trace_ir_depth_image_write(
     trace: &mut Option<Vec<(usize, usize)>>,
+    rdram_len: usize,
     target: gbi::DepthImage,
     fb: &Framebuffer,
 ) {
@@ -424,7 +446,9 @@ pub(super) fn trace_ir_depth_image_write(
     for (index, encoded) in fb.encoded_depth.iter().enumerate() {
         if encoded.is_some() {
             let start = target.address as usize + index * 2;
-            trace.push((start, start + 2));
+            if start + 2 <= rdram_len {
+                trace.push((start, start + 2));
+            }
         }
     }
 }

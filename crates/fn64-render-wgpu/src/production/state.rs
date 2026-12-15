@@ -2071,7 +2071,7 @@ impl WgpuBackend {
                 "geometry span width differs from the guest color image",
             ));
         }
-        let key = ColorTargetKey::try_from_color_image(image, guest.height).map_err(|e| {
+        let key = ColorTargetKey::bind_color_image(image, guest.height).map_err(|e| {
             RenderError::Backend {
                 backend: "render-wgpu/geometry-replay",
                 reason: e.to_string(),
@@ -2080,6 +2080,11 @@ impl WgpuBackend {
         if key.range().end() as usize > memory.len() {
             return Err(RenderError::NotReady(
                 "geometry span color seed exceeds supplied RDRAM",
+            ));
+        }
+        if key.extent().height() != guest.height {
+            return Err(RenderError::NotReady(
+                "geometry span color target is cut short by the end of installed RDRAM",
             ));
         }
         self.enable_geometry_replay(scale)?;

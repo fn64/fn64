@@ -544,7 +544,7 @@ impl MemberPlan {
                 _ => continue,
             }
             let key =
-                image.and_then(|image| ColorTargetKey::try_from_color_image(image, height).ok());
+                image.and_then(|image| ColorTargetKey::bind_color_image(image, height).ok());
             if key.is_none() || target.is_some() && target != key {
                 return Self {
                     stamp,

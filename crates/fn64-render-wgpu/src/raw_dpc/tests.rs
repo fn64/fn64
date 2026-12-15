@@ -278,6 +278,24 @@ fn packet_with_tmem_sources_in_layout(
     words: Vec<u32>,
     source_ranges: &[(u32, u32)],
 ) -> WorkloadPacket {
+    packet_in_layout_planned_from(
+        &RdpState::default(),
+        layout_bytes,
+        transaction_sequence,
+        words,
+        source_ranges,
+    )
+}
+
+/// `packet_with_tmem_sources_in_layout`, with the journal planned against
+/// inherited `state` rather than power-on state.
+fn packet_in_layout_planned_from(
+    state: &RdpState,
+    layout_bytes: u32,
+    transaction_sequence: u64,
+    words: Vec<u32>,
+    source_ranges: &[(u32, u32)],
+) -> WorkloadPacket {
     let layout = PhysicalMemoryLayout::try_new(layout_bytes).unwrap();
     let bytes = u32::try_from(words.len() * 4).unwrap();
     let command_range = layout.range(COMMAND_START, COMMAND_START + bytes).unwrap();
@@ -334,7 +352,7 @@ fn packet_with_tmem_sources_in_layout(
         preflight.finalize(capture).unwrap()
     };
     let probe = finalize(accesses.clone());
-    let final_accesses = match decode_raw_dpc(submit(probe), &RdpState::default()) {
+    let final_accesses = match decode_raw_dpc(submit(probe), state) {
         Err(RawDpcDecodeError::JournalMismatch { expected, .. }) => expected.into_vec(),
         Ok(_) => accesses,
         Err(error) => {
@@ -4642,39 +4660,6 @@ fn a_flat_triangle_in_fill_cycle_or_without_a_colour_image_declares_no_write() {
     assert_eq!(decoded.resource_plan().accesses().len(), 1);
 }
 
-#[test]
-fn a_flat_triangle_reaching_outside_installed_rdram_declares_nothing_at_all() {
-    // Not a truncated prefix: a partially-declarable triangle must
-    // declare NO row, because the rasterizer walks every row the span
-    // claims and a prefix would leave it writing rows nobody declared.
-    //
-    // Same vertical edges as `flat_triangle_words`, but 200 scanlines
-    // tall (YL = 200<<2) against an RGBA16 image 8 pixels wide parked at
-    // 0x3fc0, the last 64-byte-aligned address in the 0x4000 layout. Row
-    // 0 fits (bytes 0x3fc4..0x3fcc); row 4 already needs 0x4000, which is
-    // past installed RDRAM. So SOME rows are placeable and the whole
-    // triangle must still declare nothing.
-    let base = LAYOUT_BYTES - 64;
-    let mut words = vec![word(0, SET_OTHER_MODE, 0), 0];
-    words.extend([word(0, SET_COLOR_IMAGE, 2 << 19 | 7), base]);
-    words.extend([
-        word(0, 0x08, 1 << 23 | (200 << 2)),
-        (200u32 << 2) << 16,
-        6 << 16,
-        0,
-        2 << 16,
-        0,
-        6 << 16,
-        0,
-    ]);
-    let submitted = submit(packet(7, words, &[]));
-    let decoded = decode_raw_dpc(submitted, &RdpState::default()).unwrap();
-    assert_eq!(
-        decoded.resource_plan().accesses().len(),
-        1,
-        "one command-decode read and no render-target write"
-    );
-}
 
 #[test]
 fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_cover() {
@@ -4849,74 +4834,368 @@ fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_
     }
 }
 
-/// An 8x8 RGBA16 color target placed 64 bytes before the end of installed RDRAM
-/// has 4 addressable initial rows (64 bytes) while the full target seed (128
-/// bytes) overhangs installed RDRAM. A visible `RawTriangle` or
-/// `TextureRectangle` covering addressable rows must propagate the named
-/// `derive_color_target_key` error instead of silently dropping the visible draw.
+/// #374/#301: a fill-cycle fill that covers every row of a key cut short by
+/// the end of RDRAM covers the target, so it plans no seed read; one that
+/// leaves a resident row unpainted still seeds the whole key.
 #[test]
-fn overhanging_color_target_visible_triangle_and_texrect_refuse_instead_of_silently_dropping() {
-    let fb_addr = LAYOUT_BYTES - 0x40;
+fn fill_covering_every_resident_key_row_plans_no_seed() {
     let mut state = RdpState::default();
     state.set_color_target_height(8);
-
-    // 1. Visible non-textured one-cycle RawTriangle covering rows y = 0..2, x = 0..4.
-    {
-        let mut words = vec![
-            word(0, SET_OTHER_MODE, 0),
-            0,
-            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
-            fb_addr,
-        ];
-        words.extend(
-            crate::wire_words::EdgeWords {
-                lft: true,
-                yl: crate::wire_words::line(2),
-                ym: crate::wire_words::line(2),
-                yh: crate::wire_words::line(0),
-                xl: crate::wire_words::px(4),
-                xh: crate::wire_words::px(0),
-                xm: crate::wire_words::px(4),
-                ..crate::wire_words::EdgeWords::zeroed()
-            }
-            .words(0, 0x08),
-        );
-        let result = decode_raw_dpc(submit(packet(7, words, &[])), &state);
-        assert!(
-            matches!(
-                result,
-                Err(RawDpcDecodeError::InvalidCommand {
-                    reason: "color image lies outside installed RDRAM",
-                    ..
-                })
-            ),
-            "visible RawTriangle on an overhanging target must fail loudly, got {result:?}"
-        );
-    }
-
-    // 2. Visible Copy-cycle TextureRectangle covering rows y = 0..2, x = 0..4.
-    {
+    let seed_reads = |last_row: u32| {
         let words = vec![
-            word(0, SET_OTHER_MODE, 2 << 20),
+            word(0, SET_OTHER_MODE, 3 << 20),
             0,
             word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
-            fb_addr,
-            // TextureRectangle (0x24): lrx = 4<<2, lry = 2<<2, tile = 0, ulx = 0, uly = 0.
-            word(0, 0x24, ((4 << 2) << 12) | (2 << 2)),
+            LAYOUT_BYTES - 0x40,
+            word(0, SET_FILL_COLOR, 0),
             0,
-            0,
+            word(0, FILL_RECTANGLE, ((7 << 2) << 12) | (last_row << 2)),
             0,
         ];
-        let result = decode_raw_dpc(submit(packet(8, words, &[])), &state);
+        decode_raw_dpc_for_planning(submit(packet(7, words, &[])), &state)
+            .unwrap_or_else(|error| panic!("rows 0..={last_row} must plan: {error}"))
+            .resource_plan()
+            .accesses()
+            .iter()
+            .filter(|access| {
+                access.mode() == AccessMode::Read
+                    && access.purpose() == AccessPurpose::TmemLoadSource
+            })
+            .count()
+    };
+    assert_eq!(seed_reads(3), 0, "all four resident rows painted");
+    assert_eq!(seed_reads(2), 1, "row 3 left unpainted");
+}
+
+/// #374: a depth-tested triangle on a colour key cut short by the end of
+/// RDRAM is refused by name (#403), while the same triangle on a full-height
+/// key still plans.
+#[test]
+fn depth_tested_triangle_on_a_short_key_is_refused_by_name() {
+    let mut state = RdpState::default();
+    state.set_color_target_height(8);
+    let triangle = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: crate::wire_words::line(2),
+        ym: crate::wire_words::line(2),
+        yh: crate::wire_words::line(0),
+        xl: crate::wire_words::px(4),
+        xh: crate::wire_words::px(0),
+        xm: crate::wire_words::px(4),
+        ..crate::wire_words::EdgeWords::zeroed()
+    }
+    .words(0, 0x08)
+    .to_vec();
+    // Z_CMP is OtherMode lo bit 4.
+    let plan_with_z = |fb: u32, z: u32| {
+        let mut words = vec![word(0, SET_OTHER_MODE, 0), 1 << 4];
+        words.extend([word(0, SET_Z_IMAGE, 0), z]);
+        words.extend([word(0, SET_COLOR_IMAGE, (2 << 19) | 7), fb]);
+        words.extend(triangle.clone());
+        decode_raw_dpc_for_planning(submit(packet(7, words, &[])), &state)
+    };
+    let plan = |fb: u32| plan_with_z(fb, 0x2000);
+    // A Z image running past the end of RDRAM (#380) may hold a clear made
+    // through a short colour key: refused even with a full-height colour key.
+    let result = plan_with_z(0x1000, LAYOUT_BYTES - 0x40);
+    assert!(
+        matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
+            if reason == "raw depth-tested triangle whose Z image runs past the end of RDRAM is not executed yet"),
+        "got {:?}",
+        result.as_ref().err()
+    );
+    let result = plan(LAYOUT_BYTES - 0x40);
+    assert!(
+        matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
+            if reason == "raw depth-tested triangle on a colour image cut short by the end of RDRAM is not executed yet"),
+        "got {:?}",
+        result.as_ref().err()
+    );
+    let full = plan(0x1000);
+    assert!(
+        !matches!(&full, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
+            if reason.contains("cut short")),
+        "a full-height key must not take the short-key refusal, got {:?}",
+        full.as_ref().err()
+    );
+}
+
+/// #374: a colour image staged under a larger capture and inherited by a
+/// triangle in a smaller one keys rows the smaller capture does not hold.
+/// The row ranges are checked against the current capture and refused by
+/// name, never assumed.
+#[test]
+fn triangle_inheriting_an_image_from_a_larger_capture_is_refused_not_panicked() {
+    let big = LAYOUT_BYTES * 2;
+    let staged = {
+        let words = vec![
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
+            LAYOUT_BYTES + 0x1000,
+        ];
+        let submitted = submit(packet_with_tmem_sources_in_layout(big, 7, words, &[]));
+        decode_raw_dpc(submitted, &RdpState::default())
+            .expect("the image fits the larger capture")
+            .staged_state()
+            .color_image()
+            .expect("staged")
+    };
+    let mut state = RdpState::default();
+    state.set_color_target_height(8);
+    let mut delta = RdpStateDelta::default();
+    delta.set_color_image(staged);
+    state.apply(&delta);
+    let words = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: crate::wire_words::line(2),
+        ym: crate::wire_words::line(2),
+        yh: crate::wire_words::line(0),
+        xl: crate::wire_words::px(4),
+        xh: crate::wire_words::px(0),
+        xm: crate::wire_words::px(4),
+        ..crate::wire_words::EdgeWords::zeroed()
+    }
+    .words(0, 0x08)
+    .to_vec();
+    let result = decode_raw_dpc_for_planning(submit(packet(8, words, &[])), &state);
+    assert!(
+        matches!(result, Err(RawDpcDecodeError::InvalidCommand { .. })),
+        "must refuse by name, got {:?}",
+        result.as_ref().err()
+    );
+}
+
+/// #374: an inherited colour image is keyed against the RDRAM of the packet
+/// that draws, not the capture that staged it. Staged 0x40 bytes below the end
+/// of a smaller capture (four resident rows there), the same image has eight
+/// resident rows in a larger one, so a full-width fill over all eight rows
+/// plans as one span.
+#[test]
+fn inherited_color_image_is_keyed_against_the_drawing_packets_rdram() {
+    const FILL: u32 = 3 << 20;
+    const ROW_BYTES: u32 = 16;
+    let big = LAYOUT_BYTES * 2;
+    let fb = LAYOUT_BYTES - 0x40;
+    let staged = {
+        let words = vec![word(0, SET_COLOR_IMAGE, (2 << 19) | 7), fb];
+        decode_raw_dpc(submit(packet(7, words, &[])), &RdpState::default())
+            .expect("the image's first rows fit the smaller capture")
+            .staged_state()
+            .color_image()
+            .expect("staged")
+    };
+    let mut state = RdpState::default();
+    state.set_color_target_height(8);
+    let mut delta = RdpStateDelta::default();
+    delta.set_color_image(staged);
+    state.apply(&delta);
+    let words = vec![
+        word(0, SET_OTHER_MODE, FILL),
+        0,
+        word(0, SET_FILL_COLOR, 0),
+        0,
+        word(0, FILL_RECTANGLE, ((7 << 2) << 12) | (7 << 2)),
+        0,
+    ];
+    let decoded = decode_raw_dpc_for_planning(
+        submit(packet_in_layout_planned_from(&state, big, 8, words, &[])),
+        &state,
+    )
+    .unwrap_or_else(|error| panic!("all eight rows are resident in this packet: {error}"));
+    let writes = decoded
+        .resource_plan()
+        .accesses()
+        .iter()
+        .filter(|access| access.mode() == AccessMode::Write)
+        .map(|access| match access.region() {
+            ResourceRegion::Rdram { range, .. } => {
+                assert_eq!(range.start().layout().bytes(), big, "keyed in the drawing packet's RDRAM");
+                range.start().get()..range.end()
+            }
+            region => panic!("unexpected region {region:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(writes, vec![fb..fb + 8 * ROW_BYTES], "one full-width span over all eight rows");
+}
+
+/// #374: an 8-pixel RGBA16 image 0x40 bytes below the end of RDRAM has four
+/// resident rows against a configured height of eight. The key stops at the
+/// last resident row, so a draw inside those rows writes exactly its own rows
+/// and seeds exactly the key, a scissor-visible draw reaching row 4 or later
+/// is refused by name for each primitive kind, and triangle rows the scissor
+/// removes are not refused.
+#[test]
+fn overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram() {
+    const ROW_BYTES: u32 = 16;
+    const COPY: u32 = 2 << 20;
+    const FILL: u32 = 3 << 20;
+    let fb = LAYOUT_BYTES - 0x40;
+    let mut state = RdpState::default();
+    state.set_color_target_height(8);
+    let plan = |id: u64, mode: u32, fb: u32, prelude: Vec<u32>, draw: Vec<u32>| {
+        let mut words = vec![word(0, SET_OTHER_MODE, mode), 0];
+        words.extend(prelude);
+        words.extend([word(0, SET_COLOR_IMAGE, (2 << 19) | 7), fb]);
+        words.extend(draw);
+        decode_raw_dpc_for_planning(submit(packet(id, words, &[])), &state)
+    };
+    let accesses = |decoded: &PlanningDecodedRawDpc, mode: AccessMode| {
+        decoded
+            .resource_plan()
+            .accesses()
+            .iter()
+            .filter(|access| access.mode() == mode)
+            .map(|access| match access.region() {
+                ResourceRegion::Rdram { range, .. } => range.start().get()..range.end(),
+                region => panic!("unexpected region {region:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let triangle = |first: i16, end: i16| {
+        crate::wire_words::EdgeWords {
+            lft: true,
+            yl: crate::wire_words::line(end),
+            ym: crate::wire_words::line(end),
+            yh: crate::wire_words::line(first),
+            xl: crate::wire_words::px(4),
+            xh: crate::wire_words::px(0),
+            xm: crate::wire_words::px(4),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, 0x08)
+        .to_vec()
+    };
+    // Copy-mode TextureRectangle (0x24) and FillRectangle over columns 0..=3
+    // and rows first..=last, both corners inclusive in these cycle types.
+    let texrect = |first: u32, last: u32| {
+        vec![
+            word(0, 0x24, ((3 << 2) << 12) | (last << 2)),
+            first << 2,
+            0,
+            0,
+        ]
+    };
+    let fill = |first: u32, last: u32| {
+        vec![
+            word(0, SET_FILL_COLOR, 0),
+            0,
+            word(0, FILL_RECTANGLE, ((3 << 2) << 12) | (last << 2)),
+            first << 2,
+        ]
+    };
+    let rows_0_and_1 = vec![fb..fb + 8, fb + ROW_BYTES..fb + ROW_BYTES + 8];
+    for (name, mode, draw) in [
+        ("triangle", 0, triangle(0, 2)),
+        ("texrect", COPY, texrect(0, 1)),
+        ("fill", FILL, fill(0, 1)),
+    ] {
+        let decoded = plan(7, mode, fb, Vec::new(), draw)
+            .unwrap_or_else(|error| panic!("{name} inside the resident rows must plan: {error}"));
+        assert_eq!(
+            accesses(&decoded, AccessMode::Write),
+            rows_0_and_1,
+            "{name} writes exactly rows 0 and 1, columns 0..=3"
+        );
+        let seeds = accesses(&decoded, AccessMode::Read)
+            .into_iter()
+            .filter(|range| range.start == fb)
+            .collect::<Vec<_>>();
+        assert_eq!(seeds, vec![fb..LAYOUT_BYTES], "{name} seeds the four-row key");
+    }
+
+    let triangle_reason = "raw triangle covers a row past the last row resident in RDRAM";
+    let rectangle_reason = "destination rectangle covers a row past the last row resident in RDRAM";
+    // 0x48 below the end leaves four whole rows and four pixels of row 4:
+    // touching only those resident pixels is still a row past the key.
+    for (name, mode, image, draw, expected) in [
+        ("triangle", 0, fb, triangle(0, 6), triangle_reason),
+        ("texrect", COPY, fb, texrect(0, 5), rectangle_reason),
+        ("fill", FILL, fb, fill(0, 5), rectangle_reason),
+        ("partial-row triangle", 0, LAYOUT_BYTES - 0x48, triangle(4, 5), triangle_reason),
+        ("partial-row texrect", COPY, LAYOUT_BYTES - 0x48, texrect(4, 4), rectangle_reason),
+        ("partial-row fill", FILL, LAYOUT_BYTES - 0x48, fill(4, 4), rectangle_reason),
+    ] {
+        let result = plan(8, mode, image, Vec::new(), draw);
         assert!(
-            matches!(
-                result,
-                Err(RawDpcDecodeError::InvalidCommand {
-                    reason: "color image lies outside installed RDRAM",
-                    ..
-                })
-            ),
-            "visible TextureRectangle on an overhanging target must fail loudly, got {result:?}"
+            matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason == expected),
+            "{name} past the resident rows must refuse with {expected:?}, got {:?}",
+            result.as_ref().err()
         );
     }
+
+    // Scissor rows 0..4: the rows past the key are scissored away, so the
+    // triangle writes rows 0..=3 only, and one wholly below it writes none.
+    let scissor = || set_scissor_words(0, 0, 0, 0, 8 << 2, 4 << 2);
+    let decoded = plan(9, 0, fb, scissor(), triangle(0, 6))
+        .unwrap_or_else(|error| panic!("scissored triangle must plan: {error}"));
+    let writes = accesses(&decoded, AccessMode::Write);
+    assert_eq!(writes.len(), 4, "rows 0..=3 declared: {writes:?}");
+    assert!(writes.iter().all(|range| range.end <= LAYOUT_BYTES));
+    let decoded = plan(10, 0, fb, scissor(), triangle(4, 6))
+        .unwrap_or_else(|error| panic!("fully scissored triangle must plan: {error}"));
+    assert!(accesses(&decoded, AccessMode::Write).is_empty());
+
+    // Rows 4-5 are scissored away, but columns [5, 8) would also clip rows
+    // 0-3, which the CPU raster draws without a scissor (#391): refused
+    // rather than writing pixels the RDP would not.
+    // The same holds for a triangle wholly inside the resident rows: on a
+    // key cut short by the end of RDRAM, every triangle was refused before.
+    for (name, draw) in [("rows 0..6", triangle(0, 6)), ("rows 0..2", triangle(0, 2))] {
+        let result = plan(14, 0, fb, set_scissor_words(0, 0, 5 << 2, 0, 8 << 2, 8 << 2), draw);
+        assert!(
+            matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
+                if reason == "raw triangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not apply"),
+            "{name}: a scissor that also clips kept rows must refuse, got {:?}",
+            result.as_ref().err()
+        );
+    }
+
+    // On the short key a fill or texrect is drawn only under a scissor this
+    // executor clips as the reference does: whole-pixel edges, no field mode
+    // (#399). A full-height key is unaffected.
+    let rectangle_scissor_reason = "destination rectangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not match";
+    for (name, mode, draw) in [("texrect", COPY, texrect(0, 1)), ("fill", FILL, fill(0, 1))] {
+        for (case, scissor) in [
+            ("odd field", set_scissor_words(0, 0b11, 0, 0, 8 << 2, 4 << 2)),
+            ("fractional right edge", set_scissor_words(0, 0, 0, 0, 13, 4 << 2)),
+        ] {
+            let result = plan(15, mode, fb, scissor.clone(), draw.clone());
+            assert!(
+                matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason == rectangle_scissor_reason),
+                "{name} under a {case} scissor on the short key must refuse, got {:?}",
+                result.as_ref().err()
+            );
+            plan(16, mode, 0x1000, scissor, draw.clone()).unwrap_or_else(|error| {
+                panic!("{name} under a {case} scissor on a full-height key must plan: {error}")
+            });
+        }
+        let decoded = plan(17, mode, fb, set_scissor_words(0, 0, 0, 0, 8 << 2, 4 << 2), draw)
+            .unwrap_or_else(|error| panic!("{name} under a whole-pixel scissor must plan: {error}"));
+        assert_eq!(accesses(&decoded, AccessMode::Write), rows_0_and_1, "{name}");
+    }
+
+    // The row test is the reference's, per sample row and field parity. Row 4
+    // of the image 0x48 below the end holds four resident pixels.
+    let partial = LAYOUT_BYTES - 0x48;
+    // Scissor top at 4.25 still admits row 4's samples at 4.375 and later.
+    let result = plan(11, 0, partial, set_scissor_words(0, 0, 0, 17, 8 << 2, 8 << 2), triangle(4, 5));
+    assert!(
+        matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason == triangle_reason),
+        "fractional scissor top must still refuse row 4, got {:?}",
+        result.as_ref().err()
+    );
+    // Odd-field scissor (mode 0b11) drops even row 4; an empty X range
+    // [2, 2) or a reversed one admits no pixel. None of these refuse.
+    for (name, scissor) in [
+        ("odd field", set_scissor_words(0, 0b11, 0, 0, 8 << 2, 8 << 2)),
+        ("empty columns", set_scissor_words(0, 0, 2 << 2, 0, 2 << 2, 8 << 2)),
+        ("reversed columns", set_scissor_words(0, 0, 6 << 2, 0, 2 << 2, 8 << 2)),
+    ] {
+        let decoded = plan(12, 0, partial, scissor, triangle(4, 5))
+            .unwrap_or_else(|error| panic!("{name}: row 4 is not admitted, must plan: {error}"));
+        assert!(accesses(&decoded, AccessMode::Write).is_empty(), "{name}");
+    }
+    // Columns [5, 8) miss the triangle's [0, 4) span on row 4.
+    let decoded = plan(13, 0, partial, set_scissor_words(0, 0, 5 << 2, 0, 8 << 2, 8 << 2), triangle(4, 5))
+        .unwrap_or_else(|error| panic!("horizontally scissored row must plan: {error}"));
+    assert!(accesses(&decoded, AccessMode::Write).is_empty());
 }

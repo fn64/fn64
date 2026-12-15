@@ -341,12 +341,14 @@ pub use state::{
 };
 pub use targets::TargetGeneration;
 pub(crate) use targets::{
-    resolve_fill_pixel_rectangle, ColorTargetExtent, ColorTargetFormat, ColorTargetKey,
+    resolve_fill_pixel_rectangle, ColorTargetFormat, ColorTargetKey,
     ColorTargetRegistry, DeviceColorBytes, FillExecutionError, InitializedCandidateColorTarget,
     PrimitiveClip, RasterVertex, TargetError, TriangleDrawOutput, TrianglePipelineDeviceOutcome,
     TrianglePipelineError, TrianglePipelineRenderer, TriangleRasterParams, TriangleTargetExtent,
     UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_OK,
 };
+#[cfg(test)]
+pub(crate) use targets::ColorTargetExtent;
 #[cfg(all(test, feature = "host-gpu-tests"))]
 pub(crate) use targets::{
     ComputeCoverageTriangle, TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING,

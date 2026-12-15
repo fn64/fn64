@@ -380,6 +380,111 @@ fn reference_backend_auto_dump_can_skip_to_a_late_task_window() {
 }
 
 
+/// #374: a colour or depth image flush against the end of RDRAM with fewer
+/// rows than the host framebuffer binds; only resident pixels are loaded and
+/// committed (writes past the end are dropped, as on hardware), and a base
+/// with no complete row inside RDRAM is still refused.
+#[test]
+fn images_overhanging_rdram_bind_and_touch_only_resident_pixels() {
+    const RDRAM: usize = 64;
+    const POISON: u8 = 0xa5;
+    let mut storage = [0x5au8; RDRAM];
+    let mut hidden_bits = RdramHiddenBits::new();
+    let color = |format, size, width, address| gbi::ColorImage {
+        format,
+        size,
+        width,
+        address,
+    };
+    // Each image has 8-byte rows; from 0x28 three fit below 64, from 0x30
+    // two. Pixels past the end load as zero over a poisoned surface, and the
+    // traced write stops at the end of RDRAM.
+    for (name, target, framebuffer_width, resident) in [
+        ("RGBA16", color(0, 2, 4, 0x28), 4, 12),
+        ("RGBA32", color(0, 3, 2, 0x30), 2, 4),
+        ("I8", color(4, 1, 8, 0x30), 8, 16),
+    ] {
+        validate_reference_color_image(&storage, target)
+            .unwrap_or_else(|error| panic!("{name}: first row is resident: {error:?}"));
+        let mut framebuffer = Framebuffer::new(framebuffer_width, 8);
+        framebuffer.pixels.fill(POISON);
+        match name {
+            "RGBA16" => load_color_image(&storage, target, &mut framebuffer, &mut hidden_bits),
+            "RGBA32" => load_rgba8888_framebuffer(&storage, target, &mut framebuffer),
+            _ => load_intensity8_framebuffer(&storage, target, &mut framebuffer),
+        }
+        assert!(
+            framebuffer.pixels[resident * 4..].iter().all(|&byte| byte == 0),
+            "{name}: unbacked pixels cleared"
+        );
+        assert!(
+            framebuffer.pixels[..resident * 4].iter().any(|&byte| byte != POISON),
+            "{name}: resident pixels loaded"
+        );
+        let mut trace = Some(Vec::new());
+        trace_ir_color_image_write(&mut trace, RDRAM, target, &framebuffer);
+        assert_eq!(
+            trace.unwrap(),
+            vec![(target.address as usize, RDRAM)],
+            "{name}: trace stops at RDRAM"
+        );
+    }
+
+    let target = color(0, 2, 4, 0x28);
+    let mut framebuffer = Framebuffer::new(4, 8);
+    for pixel in framebuffer.pixels.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[255, 0, 0, 255]);
+    }
+    commit_color_image(&mut storage, target, &framebuffer, &mut hidden_bits);
+    assert!(storage[..0x28].iter().all(|&byte| byte == 0x5a));
+    let view = fn64_runtime::RdramView::from_storage(&storage);
+    for offset in (0x28..RDRAM as u32).step_by(2) {
+        assert_eq!(
+            view.read_u16(fn64_runtime::RdramAddr::from_offset(offset)) & 0xfffe,
+            0xf800,
+            "{offset:#x}"
+        );
+    }
+    // Aligned, but a 16-byte row from 0x38 leaves RDRAM.
+    let error = validate_reference_color_image(&storage, color(0, 2, 8, 0x38))
+        .expect_err("no whole colour row is resident");
+    assert!(format!("{error:?}").contains("no complete row"), "{error:?}");
+
+    // 4-wide depth from 0x30: two 8-byte rows, eight samples, resident.
+    let depth = gbi::DepthImage { address: 0x30 };
+    let mut framebuffer = Framebuffer::new(4, 8);
+    load_rdp_depth_image(&storage, depth, &mut framebuffer, &mut hidden_bits)
+        .expect("first depth row is resident");
+    let sample = framebuffer.encoded_depth[0];
+    assert!(sample.is_some());
+    framebuffer.depth.fill(1.0);
+    framebuffer.encoded_depth.fill(sample);
+    load_rdp_depth_image(&storage, depth, &mut framebuffer, &mut hidden_bits)
+        .expect("first depth row is resident");
+    assert!(framebuffer.encoded_depth[..8].iter().all(Option::is_some));
+    assert!(framebuffer.encoded_depth[8..].iter().all(Option::is_none));
+    assert!(framebuffer.depth[8..].iter().all(|&depth| depth == f32::INFINITY));
+    // Samples past RDRAM that a draw would have written are dropped.
+    framebuffer.encoded_depth[8..].fill(sample);
+    let before = storage;
+    commit_rdp_depth_image(&mut storage, depth, &framebuffer, &mut hidden_bits)
+        .expect("depth commit stays inside RDRAM");
+    assert_eq!(storage, before, "reloaded depth commits back unchanged");
+    let mut trace = Some(Vec::new());
+    trace_ir_depth_image_write(&mut trace, RDRAM, depth, &framebuffer);
+    let trace = trace.unwrap();
+    assert_eq!(trace.len(), 8);
+    assert!(trace.iter().all(|&(_, end)| end <= RDRAM));
+    let error = load_rdp_depth_image(
+        &storage,
+        gbi::DepthImage { address: 0x38 },
+        &mut Framebuffer::new(8, 8),
+        &mut hidden_bits,
+    )
+    .expect_err("no whole depth row is resident");
+    assert!(format!("{error:?}").contains("no complete row"), "{error:?}");
+}
+
 #[test]
 fn framebuffer_writer_and_runtime_view_agree_on_logical_pixel_order() {
     let mut framebuffer = Framebuffer::new(2, 1);

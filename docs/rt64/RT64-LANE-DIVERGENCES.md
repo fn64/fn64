@@ -586,6 +586,71 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   `dsdx = -1040` at `s = 97` and `s = -32703`), `OneCycle`, `TwoCycle`
   (`Bilinear`), `Copy` cycle, and `G_TEXRECTFLIP`.
 
+### D32 — colour images flush against the end of RDRAM · **MULTI-TITLE BOOT (#373, #374)**
+
+- **wgpu.** `SetColorImage` now needs an 8-byte-aligned base, not a
+  64-byte-aligned one (`raw_dpc/mod.rs`, `hle/execute.rs`). `ColorTargetKey::bind_color_image`
+  (`targets/mod.rs`) caps the key at the last whole row inside installed RDRAM.
+  The host-configured height is still the upper bound. Fill, texrect and raw
+  triangle planning then refuse any row past the key that the scissor still
+  admits. That covers a missing row and the partial row that the end of RDRAM
+  cuts. Fill and texrect refuse with
+  `destination rectangle covers a row past the last row resident in RDRAM`.
+  Triangles refuse with
+  `raw triangle covers a row past the last row resident in RDRAM`. A triangle
+  row that the scissor removes is dropped from the declaration and never
+  refused. In Y, whether the scissor removes a row is decided with the
+  reference's own test: per sample row, in eighth-pixel units, with field
+  parity. In X the planner tests the row's whole covered span, a conservative
+  superset of the reference's per-sample test, so doubt ends in a refusal. The
+  CPU triangle raster still ignores the scissor inside the key (#391). As a
+  temporary lane gap until #391 is fixed, a triangle on a key cut short this
+  way is drawn only when the scissor leaves every row it keeps whole. Otherwise it is refused with
+  `raw triangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not apply`.
+  As a temporary lane gap until #399 is fixed, fills and texrects on such a
+  key are refused under a field-mode scissor or one with a fractional edge.
+  Wgpu ignores field parity and rounds fractional fill-scissor edges
+  differently from the reference (#399); whole-pixel scissor edges match in
+  every cycle type. A short key can still reach the pre-existing fill and
+  texrect edge-rounding divergences in #402 (fractional combined-fill
+  rectangle edges, a fractional scissor that clips a fill to empty, Fill-cycle
+  texrect with UL == LR). Those already happen on full-height keys on main,
+  so #374 tracks them there rather than adding refusals. Depth-tested
+  triangles on such a key are refused by name as a temporary lane gap
+  (#403). Depth surfaces are looked up by the colour key's extent, so a
+  short key would miss a full-height Z clear. For the same reason,
+  depth-tested triangles whose Z image runs past the end of RDRAM at the
+  configured height are refused too (#380, #403). Such a Z image may hold a
+  clear made through a short colour key. Graphics HLE falls back to LLE with
+  `HleFallbackReason::ColorTargetPastInstalledRdram`.
+- **reference.** `validate_reference_color_image` and `validate_rdp_depth_image`
+  (`backend/validate.rs`, `backend/framebuffer_io.rs`) need only the first row
+  resident. Loads leave non-resident pixels clear, at depth INFINITY with no
+  encoded sample. Commits and IR traces stop at the end of RDRAM, which is the
+  hardware's discarded write (N64brew, RDRAM Interface, "Accesses outside of
+  mapped RDRAM chips").
+- **Disagreement.** The two lanes agree on the base alignment and on every row
+  that fits whole. They differ on a draw that reaches past the key. The
+  reference writes the resident pixels of a partial last row and drops the
+  rest. Wgpu refuses the command by name. This is a **wgpu lane gap**, not a
+  shared rejection. A base that is not 8-byte aligned is refused by both lanes
+  (#381).
+- **Which lane was right: REFERENCE**, for the partial row and for rows past
+  RDRAM. paraLLEl-RDP and RT64 each take `words[1] & 0xffffff` with no
+  alignment check, so every 8-byte-aligned base both fn64 lanes now accept is
+  one they accept too. A base that is not 8-byte aligned is accepted by both
+  of them and refused by both fn64 lanes: a shared lane gap (#381), not a
+  match.
+- **Status: PARTLY FIXED.** The retail buffers that motivated this, 220 or 224
+  rows ending exactly at 8 MiB, now bind and draw. Pinned by
+  `raw_dpc::tests::overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram`,
+  `raw_dpc::tests::fill_covering_every_resident_key_row_plans_no_seed`,
+  `targets::tests::bound_color_image_key_stops_at_the_last_resident_row`,
+  `raw_dpc::tests::inherited_color_image_is_keyed_against_the_drawing_packets_rdram` and
+  the reference's
+  `images_overhanging_rdram_bind_and_touch_only_resident_pixels`. The
+  `ZBufferKey` overhang is #380.
+
 ---
 
 **Method note for the next lane.** Three descriptions of one guard disagreed,

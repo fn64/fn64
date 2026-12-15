@@ -714,6 +714,39 @@ fn initialization_plan_cannot_cross_target_or_generation() {
     ));
 }
 
+/// #374: two retail buffers sit flush against the top of 8 MiB with fewer
+/// rows than the 240-row host target. The key keeps exactly the resident
+/// rows; a buffer with room for the whole target keeps the configured
+/// height; a base with no complete row left is refused by name, and a zero
+/// configured height stays `ZeroExtent`.
+#[test]
+fn bound_color_image_key_stops_at_the_last_resident_row() {
+    let layout = PhysicalMemoryLayout::try_new(0x80_0000).unwrap();
+    let bind = |address: u32, height: u32| {
+        let image = ColorImage::from_wire(
+            ImageFormat::Rgba,
+            PixelSize::Bits16,
+            320,
+            layout.address(address).unwrap(),
+        );
+        ColorTargetKey::bind_color_image(image, height)
+    };
+    for (address, rows) in [(0x7d_da00, 220), (0x7d_d000, 224), (0x6b_a000, 240)] {
+        let key = bind(address, 240).unwrap();
+        assert_eq!(key.extent(), ColorTargetExtent::try_new(320, rows).unwrap());
+        assert!(key.range().end() <= 0x80_0000, "{address:#x}");
+    }
+    assert_eq!(bind(0x7d_da00, 240).unwrap().range().end(), 0x80_0000);
+    assert_eq!(
+        bind(0x80_0000 - 0x200, 240),
+        Err(TargetError::NoRowInInstalledRdram {
+            start: 0x80_0000 - 0x200,
+            row_bytes: 640,
+        })
+    );
+    assert!(matches!(bind(0x7d_da00, 0), Err(TargetError::ZeroExtent { .. })));
+}
+
 #[test]
 fn m3_2_color_image_maps_without_losing_its_physical_layout() {
     let image = ColorImage::from_wire(
@@ -722,7 +755,7 @@ fn m3_2_color_image_maps_without_losing_its_physical_layout() {
         4,
         layout().address(FIXTURE_START).unwrap(),
     );
-    let key = ColorTargetKey::try_from_color_image(image, 2).unwrap();
+    let key = ColorTargetKey::bind_color_image(image, 2).unwrap();
     assert_eq!(key.address(), image.address());
     assert_eq!(key.extent(), ColorTargetExtent::try_new(4, 2).unwrap());
     assert_eq!(key.format(), ColorTargetFormat::Rgba16);

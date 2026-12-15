@@ -664,7 +664,7 @@ pub(super) fn validate_geometry_after_clear(
     for (index, command) in decoded.commands().iter().enumerate() {
         let unsupported = match command.kind() {
             Cmd::SetColorImage(image)
-                if ColorTargetKey::try_from_color_image(image, guest.height()).ok()
+                if ColorTargetKey::bind_color_image(image, guest.height()).ok()
                     != Some(target) =>
             {
                 Some("color target rebind")
