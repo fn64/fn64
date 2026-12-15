@@ -388,9 +388,11 @@ sha>`), not by date.
 | 8537284e7 | `gfx_tasks` counts raw-kick RSP tasks (#363) | Stage C; see [What the columns mean](#what-the-columns-mean) |
 | e6e4d4d17 | `shim.audio` no longer counts each audio StartGo twice | stored `raw` only; no metric reads it |
 | f625add92 | Link calls resolve host-first (Lane 3). Dynamic: a taken BLTZAL, BGEZAL or likely form goes through ResolveCall instead of a plain transfer. Field and reel AOT (live images): every JAL and taken BxxAL exits through ResolveCall. Lane 3 reports probe and pinned images byte-unchanged and the shipped shell unaffected. | any stage in dynamic and AOT runtime kinds |
+| d97e510ed | With FS=1, a tiny (subnormal) COP1 result flushes to signed zero and sets U and I instead of raising E (#382). Shared by the AOT and interpreter contexts, so it applies corpus-wide. The lane reports its 185-ROM A/B at 60 fields as neutral. | any stage in dynamic and AOT runtime kinds |
+| 5b7579ec5 | An RSP DMA past installed RDRAM zero-fills reads and drops writes instead of panicking (#384). Each such transfer is counted in the unmodeled census. | rows signed `RSP DMA validator produced range ... beyond backing length`: on 2026-12-15, two ROMs in Stage D run #159 |
 
-On 2026-12-15, when the f625add92 entry was added, no runtime run in the
-ledger measured f625add92 or later.
+On 2026-12-15, when these entries were added, no run in the ledger measured
+f625add92, d97e510ed, 5b7579ec5 or a later commit.
 
 ## Failure signatures
 
