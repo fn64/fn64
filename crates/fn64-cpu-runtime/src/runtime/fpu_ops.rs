@@ -1150,6 +1150,33 @@ impl RecompContext {
         self.fpr.set_doubleword(idx, bits, fr);
     }
 
+    /// Doubleword named by a COP1 transfer (SDC1, DMFC1). Under FR=0 the
+    /// VR4300 ignores the low bit of a transfer's register index, so an odd
+    /// index reads its even pair. The manual leaves odd FR=0 doublewords
+    /// undefined; n64-systemtest (MIT) `SDC1InHalfMode` and `HalfMode` record
+    /// the hardware result. Arithmetic operands keep the strict [`Self::d_bits`].
+    #[inline]
+    pub fn d_transfer_bits(&self, idx: u8) -> u64 {
+        self.d_bits(self.transfer_index(idx))
+    }
+
+    /// Doubleword write for a COP1 transfer (LDC1, DMTC1); see
+    /// [`Self::d_transfer_bits`]. n64-systemtest `LDC1InHalfMode` and
+    /// `DMTC1InHalfMode` record an odd FR=0 index writing its even pair.
+    #[inline]
+    pub fn set_d_transfer_bits(&mut self, idx: u8, bits: u64) {
+        self.set_d_bits(self.transfer_index(idx), bits);
+    }
+
+    #[inline]
+    fn transfer_index(&self, idx: u8) -> u8 {
+        if self.fpu_fr() {
+            idx
+        } else {
+            idx & !1
+        }
+    }
+
     /// Complete physical FGR state for deterministic state/evidence snapshots.
     /// This is view-independent: unlike 32 single reads it retains every upper
     /// word that FR=0 makes temporarily inaccessible.
