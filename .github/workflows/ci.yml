@@ -175,6 +175,10 @@ jobs:
       # rust-toolchain.toml pins one exact rustc and CI installs that same one (#306).
       - run: python3 scripts/lint-toolchain-pin.py --self-test
       - run: python3 scripts/lint-toolchain-pin.py
+      # Which CARGO_TARGET_DIR a worktree gets (External volume; a migrated worktree's
+      # ./target symlink must resolve to its physical path or the release harness
+      # rejects the executable path).
+      - run: python3 scripts/test-pipeline-build-root.py
       # Every improvement is generic hardware/OS behavior, never a per-ROM or
       # per-title special case: no digest/header conditionals in product code
       # (docs/CLEAN-ROOM.md#generic-behavior-only).
