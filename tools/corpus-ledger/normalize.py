@@ -12,6 +12,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 import signature as sig
+import store
 from store import Result
 
 RUNTIME_KINDS = {"sweep-60f", "sweep-180f", "census-600f", "census-1800f", "aot-60f", "aot-600f", "reel", "diag"}
@@ -185,8 +186,8 @@ def _int(value) -> int | None:
         return None
 
 
-def diag_counters(row: dict) -> dict[str, int]:
-    text = row.get("diag")
+def diag_counters(row: dict, key: str = "diag") -> dict[str, int]:
+    text = row.get(key)
     lines = text if isinstance(text, list) else [text] if isinstance(text, str) else []
     out: dict[str, int] = {}
     for line in lines:
@@ -268,9 +269,19 @@ def raw_kick_starts(record: dict) -> dict[str, int]:
 
 def runtime_result(rom: str, row: dict, kind: str) -> Result:
     d = diag_counters(row)
+    counters_from = row.get("counters_from")
+    if counters_from is not None and (not isinstance(counters_from, str) or not counters_from):
+        raise SourceError(f"counters_from must name where the counters came from; got {counters_from!r}")
+    hook = diag_counters(row, "panic_counters")
     vi = _int(row.get("vi_irqs", row.get("vi", row.get("new_vi"))))
     gfx = _int(row.get("gfx_tasks", row.get("gfx", row.get("new_gfx"))))
     audio = _int(row.get("audio_tasks", row.get("audio", row.get("new_aud"))))
+    if vi is None:
+        vi = d.get("vi_irqs", hook.get("vi_irqs"))
+    if gfx is None:
+        gfx = hook.get("gfx_tasks")
+    if audio is None:
+        audio = hook.get("audio_tasks")
     fields = _int(row.get("vi_fields"))
     secs = row.get("cpu", row.get("elapsed", row.get("elapsed_s", row.get("secs"))))
     secs = float(secs) if isinstance(secs, (int, float)) else None
@@ -283,9 +294,11 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     outcome = str(row.get("outcome") or "")
     if rc is None and outcome.startswith(("live_vi", "no_panic")):
         rc = 0
+    if counters_from == store.PANIC_HOOK and rc == 0:
+        raise SourceError(f"{rom[:12]}: counters_from={store.PANIC_HOOK} on a row that exited 0")
     res = Result(
         rom_sha256=rom, rc=rc, timed_out=None if timed_out is None else bool(timed_out),
-        vi_irqs=vi if vi is not None else d.get("vi_irqs"),
+        vi_irqs=vi, counters_from=counters_from,
         vi_fields=fields, pi_dma=d.get("pi_dma"), gfx_tasks=gfx,
         audio_tasks=audio, audio_nonzero=None if aud_nz is None else bool(aud_nz),
         non_uniform=_non_uniform(row), fields_per_sec=fps, cpu_s=secs, **raw_kick_starts(row),

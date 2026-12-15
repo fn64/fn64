@@ -204,7 +204,8 @@ directory 0700, files 0600:
   it. The triggers stop accidental rewrites, not `DROP TABLE` or deleting the
   file. The schema carries a version (`PRAGMA user_version`). Opening an older
   ledger replaces its guards and adds `results.index_row`, the
-  `results.raw_kick_*` counts and the build identity columns of `runs`. If the old ledger
+  `results.raw_kick_*` counts, `results.counters_from` and the build identity
+  columns of `runs`. If the old ledger
   holds a rowid at or below zero, the tool refuses to open it until someone
   inspects that row. `signature_meta` holds
   issue numbers and owner overrides.
@@ -273,7 +274,14 @@ on the basis it already had:
 - `stage_a_passed`, `stage_a_total`: index rows.
 - `stage_a_distinct.passed`, `stage_a_distinct.total`: distinct ROMs. The
   rest of `stage_a_distinct` (its note) and `stage_a_provenance` stay Lane 3's.
-- `stage_b_live_vi`: index rows with `vi_irqs > 0` in the latest main sweep-60f.
+- `stage_b_live_vi`: index rows with `vi_irqs > 0` in the latest main
+  sweep-60f, whatever the exit code. `scoreboard` prints it, and the `ledger`
+  block stores it, as clean (rc 0) plus crashed after boot (counters from
+  the probe's panic hook) plus other (nonzero exit, no panic-hook counters).
+  The first scoreboard that counts a panic-hook row adds
+  `ledger.stage_b_panic_hook_note`: "B now counts ROMs that boot and later
+  crash (measurement fix, not runtime progress)", with the step it causes.
+  Later scoreboards keep that note as written.
 
 Stage C stays out: the summary's `stage_c_rendered_gfx` is a union over five
 named sweeps, the ledger's a latest-run count, and the definitions for every
@@ -323,7 +331,12 @@ with whatever else that block holds.
 - A crashed row that printed no counters counts as not having shown B, C, NU
   or audio in that run, the convention every sweep report has used. A row is
   crashed if it exited nonzero or carries a panic or signal record, with or
-  without an exit code.
+  without an exit code. A crashed row with counters is read like any other:
+  B is `vi_irqs > 0` whatever the exit code. The sweep probe's panic hook
+  prints those counters on a `panic_counters:` line and marks the row
+  `counters_from: panic_hook`. The ledger reads `vi_irqs`, `gfx_tasks` and
+  `audio_tasks` from that line when the row lacks them, stores
+  `counters_from`, and refuses a `panic_hook` row that exited 0.
 - The matrix and funnel read A from `aot-gate`, B, C and NU from `sweep-60f`,
   and D from `stage-d`, always from main-scope runs, so a longer or shorter
   horizon never flips a ROM. The latest result per ROM wins: runs order by

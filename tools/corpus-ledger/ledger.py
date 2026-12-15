@@ -311,6 +311,9 @@ def _field(data: dict, dotted: str):
     return data
 
 
+PANIC_HOOK_NOTE = "stage_b_panic_hook_note"
+
+
 def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow_drop: bool = False) -> None:
     """Rewrite only the fields the ledger owns; every other field, and any
     unknown key under "ledger", stays as the lanes wrote it. The first rewrite
@@ -339,9 +342,19 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
             data[head][tail] = v
         else:
             data[k] = v
+    crashed = (f", {r['stage_b_crashed_after_boot']} of them booted and later crashed"
+               if r["stage_b_crashed_after_boot"] else "")
     headline = (f"Stage A {r['stage_a_passed']}/{r['total']} rows, {d['stage_a_passed']}/{d['total']} distinct; "
-                f"Stage B {r['stage_b_live_vi']}/{r['total']} rows vi_irqs>0 (latest main 60f). Corpus ledger {generated_at}.")
+                f"Stage B {r['stage_b_live_vi']}/{r['total']} rows vi_irqs>0{crashed} (latest main 60f). "
+                f"Corpus ledger {generated_at}.")
     ledger_block = data.get("ledger") if isinstance(data.get("ledger"), dict) else {}
+    if r["stage_b_crashed_after_boot"] and PANIC_HOOK_NOTE not in ledger_block:
+        # Written once, by the first scoreboard that counts panic-hook rows, so
+        # the step in stage_b_live_vi it causes stays explained.
+        ledger_block = {**ledger_block, PANIC_HOOK_NOTE: {
+            "note": "B now counts ROMs that boot and later crash (measurement fix, not runtime progress)",
+            "delta": f"+{r['stage_b_crashed_after_boot']} rows (+{d['stage_b_crashed_after_boot']} distinct) in stage_b_live_vi",
+            "first_counted": generated_at}}
     data["ledger"] = {**ledger_block, "generated_at": generated_at, "owned_fields": list(SUMMARY_OWNED), "headline": headline,
                       "basis": "rows = index rows; distinct = normalized-byte-order sha256",
                       "distinct": {k: v for k, v in d.items() if k != "runs"}, "rows": {k: v for k, v in r.items() if k != "runs"},
@@ -675,6 +688,10 @@ def cmd_scoreboard(args) -> None:
     for k in ("stage_a_passed", "stage_b_live_vi", "stage_c_rendered_gfx", "stage_c_nonuniform", "stage_d_measured",
               "stage_d1_input_responsive", "stage_d_playable"):
         print(f"  {k:28s} {d[k]:4d} of {d['total']}   [{r[k]} of {r['total']} rows]")
+        if k == "stage_b_live_vi":
+            other = f" + other {d['stage_b_other']} [{r['stage_b_other']}]" if d["stage_b_other"] or r["stage_b_other"] else ""
+            print(f"    = clean {d['stage_b_clean']} [{r['stage_b_clean']}] + crashed after boot "
+                  f"{d['stage_b_crashed_after_boot']} [{r['stage_b_crashed_after_boot']}]{other}")
     print(f"scoreboard: {ldir / 'scoreboard.json'}" + (f"; owned fields written to {target}" if target else "; latest-summary.json untouched"))
 
 

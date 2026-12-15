@@ -1278,12 +1278,20 @@ class RecordTests(unittest.TestCase):
 
     def test_a_version_3_ledger_gains_the_raw_kick_columns(self):
         self.old_store("8623266e1").connect(self.ldir).close()
+        self.assert_migrates_to_current()
+
+    def test_a_version_4_ledger_gains_counters_from(self):
+        self.old_store("c6afd41b4").connect(self.ldir).close()
+        self.assert_migrates_to_current()
+
+    def assert_migrates_to_current(self):
         rows = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 1, "gfx_tasks": 0,
                  "rsp_task_starts": {"raw_kick": {"gfx": 2, "audio": 0, "other": 0}}}]
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("v3.jsonl", rows)))[0], 0)
         conn = store.connect(self.ldir)
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
         self.assertEqual(conn.execute("SELECT raw_kick_gfx FROM results").fetchall()[0][0], 2)
+        self.assertTrue(set(store.RESULT_ADDED_COLUMNS) <= {r[1] for r in conn.execute("PRAGMA table_info(results)")})
 
     def test_a_ledger_from_before_build_columns_migrates_in_place(self):
         old = self.old_store("afbf43c4").connect(self.ldir)
@@ -1382,6 +1390,42 @@ class RecordTests(unittest.TestCase):
         rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), json.loads(self.index.read_text())["entries"],
                              self.root, summary)
         self.assertFalse([r for r in rows if r["check"].startswith(("Stage A passed", "Stage B live"))])
+
+    def test_stage_b_counts_panic_hook_rows_and_the_summary_says_so_once(self):
+        def crash(rom, **extra):
+            return {"sha256": rom, "rc": 134, "panic_loc": "fn64-abi/src/a.rs:1:2", "panic_msg": "boom", **extra}
+        rows = [
+            {"sha256": ROMS[0], "rc": 0, "vi_irqs": 5, "blank": False},
+            crash(ROMS[1], counters_from="panic_hook", panic_counters="vi_irqs=40 gfx_tasks=2"),
+            crash(ROMS[2], counters_from="panic_hook", panic_counters="vi_irqs=0"),
+            crash(ROMS[3]),
+        ]
+        summary = self.root / "latest-summary.json"
+        summary.write_text(json.dumps({"stage_b_live_vi": 0}))
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--no-html", str(self.sweep("p.jsonl", rows)))[0], 0)
+        matrix = views.latest_matrix(views.load_state(store.connect(self.ldir), self.index_rows()), ROMS)
+        self.assertEqual([matrix[r]["stages"].get("B", (None,))[0] for r in ROMS], [True, True, False, False, None])
+        rc, out = self.cli("--summary", str(summary), "scoreboard")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("= clean 1 [1] + crashed after boot 1 [1]", out)
+        data = json.loads(summary.read_text())
+        self.assertEqual(data["stage_b_live_vi"], 2)
+        self.assertEqual([data["ledger"]["rows"][k] for k in ("stage_b_clean", "stage_b_crashed_after_boot", "stage_b_other")], [1, 1, 0])
+        note = data["ledger"][ledger.PANIC_HOOK_NOTE]
+        self.assertEqual(note["note"], "B now counts ROMs that boot and later crash (measurement fix, not runtime progress)")
+        self.assertEqual(note["delta"], "+1 rows (+1 distinct) in stage_b_live_vi")
+
+        later = [crash(ROMS[3], counters_from="panic_hook", panic_counters=["vi_irqs=9"])]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, "--no-html", str(self.sweep("q.jsonl", later)))[0], 0)
+        self.assertEqual(self.cli("--summary", str(summary), "scoreboard")[0], 0)
+        data = json.loads(summary.read_text())
+        self.assertEqual((data["stage_b_live_vi"], data["ledger"]["rows"]["stage_b_crashed_after_boot"]), (3, 2))
+        self.assertEqual(data["ledger"][ledger.PANIC_HOOK_NOTE], note)
+
+        bad = self.sweep("bad.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 1, "counters_from": "panic_hook"}])
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, "--no-html", str(bad))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("exited 0", out)
 
     def test_the_scoreboard_refuses_a_summary_edited_while_it_ran(self):
         self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html",

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from normalize import RUNTIME_KINDS
+import store
 from store import EXACT_SHA, write_private
 
 D_RANK = {"none": 0, "D0": 1, "D1": 2, "D2": 3}
@@ -485,7 +486,10 @@ def chain(state: State, sha: str, roms: list[str], mode: str | None = None) -> d
 
 SCOREBOARD_DEFINITIONS = {
     "stage_a_passed": "ROMs whose latest main-scope aot-gate result passed (rc == 0, no unsupported destinations)",
-    "stage_b_live_vi": "ROMs whose latest main-scope sweep-60f result has vi_irqs > 0",
+    "stage_b_live_vi": "ROMs whose latest main-scope sweep-60f result has vi_irqs > 0, whatever its exit code",
+    "stage_b_clean": "stage_b_live_vi ROMs whose result exited 0",
+    "stage_b_crashed_after_boot": "stage_b_live_vi ROMs that booted and then panicked; the probe's panic hook printed their counters",
+    "stage_b_other": "stage_b_live_vi ROMs that exited nonzero without panic-hook counters",
     "stage_c_rendered_gfx": "ROMs whose latest main-scope sweep-60f result has gfx_tasks > 0 or a raw-kick gfx start",
     "stage_c_nonuniform": "ROMs whose latest main-scope sweep-60f image is not uniform",
     "stage_d_measured": "ROMs with a Stage D verdict in a main-scope stage-d run",
@@ -504,8 +508,13 @@ def scoreboard(state: State, index: list[dict]) -> dict:
         m = latest_matrix(st, roms)
         cells = [m[r] for r in roms]
         stage = lambda name: sum(1 for c in cells if name in c["stages"] and c["stages"][name][0] is True)
+        b_rows = [st.results[m[r]["stages"]["B"][1]][r] for r in roms if m[r]["stages"].get("B", (None,))[0] is True]
+        crashed_after_boot = sum(1 for row in b_rows if row["rc"] != 0 and row["counters_from"] == store.PANIC_HOOK)
+        clean = sum(1 for row in b_rows if row["rc"] == 0)
         tiers = [c["stages"]["D"][0] for c in cells if "D" in c["stages"]]
         return {"total": len(roms), "stage_a_passed": stage("A"), "stage_b_live_vi": stage("B"),
+                "stage_b_clean": clean, "stage_b_crashed_after_boot": crashed_after_boot,
+                "stage_b_other": len(b_rows) - clean - crashed_after_boot,
                 "stage_c_rendered_gfx": stage("C"), "stage_c_nonuniform": stage("NU"),
                 "stage_d_measured": len(tiers), "stage_d1_input_responsive": sum(D_RANK[t] >= 2 for t in tiers),
                 "stage_d_playable": sum(t == "D2" for t in tiers),

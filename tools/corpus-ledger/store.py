@@ -43,6 +43,11 @@ BUILD_COLUMNS = {"exec_mode": "TEXT", "binary_sha256": "TEXT", "flags": "TEXT", 
 # RSP task starts from a raw SP_STATUS kick rather than osSpTaskLoad (#363);
 # NULL in a row whose source predates the count.
 RAW_KICK_COLUMNS = {"raw_kick_gfx": "INTEGER", "raw_kick_audio": "INTEGER", "raw_kick_other": "INTEGER"}
+# results columns added after databases existed, in the order they were added.
+RESULT_ADDED_COLUMNS = {"index_row": "TEXT", **RAW_KICK_COLUMNS, "counters_from": "TEXT"}
+# counters_from of a row whose counters the sweep probe's panic hook printed
+# after the guest booted and then panicked.
+PANIC_HOOK = "panic_hook"
 # How the fn64 sha of a run is known, strongest first.
 SHA_CONFIDENCE = ("recorded", "filename", "report", "landed-pr", "worktree-base", "mtime-main", "unknown")
 # The classes that name the measured tree itself; the rest are attributions.
@@ -94,6 +99,7 @@ CREATE TABLE IF NOT EXISTS results (
   raw_kick_gfx INTEGER,
   raw_kick_audio INTEGER,
   raw_kick_other INTEGER,
+  counters_from TEXT,
   PRIMARY KEY (run_id, rom_sha256)
 );
 CREATE INDEX IF NOT EXISTS results_rom ON results(rom_sha256);
@@ -130,7 +136,7 @@ CREATE TRIGGER IF NOT EXISTS results_append_only_d BEFORE DELETE ON results
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
 """
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # Guards whose definitions changed after databases existed: CREATE TRIGGER IF
 # NOT EXISTS keeps an old definition, so connect() replaces these by version.
 # INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
@@ -187,6 +193,7 @@ class Result:
     raw_kick_gfx: int | None = None
     raw_kick_audio: int | None = None
     raw_kick_other: int | None = None
+    counters_from: str | None = None
 
 
 RESULT_COLUMNS = [f.name for f in fields(Result)]
@@ -319,7 +326,7 @@ def _upgrade(conn: sqlite3.Connection) -> None:
             raise StoreError(f"{', '.join(bad)} hold rows with rowid <= 0, which the ledger never writes; "
                              "inspect them by hand before this tool opens the database")
         have = {r[1] for r in conn.execute("PRAGMA table_info(results)")}
-        for col, decl in {"index_row": "TEXT", **RAW_KICK_COLUMNS}.items():
+        for col, decl in RESULT_ADDED_COLUMNS.items():
             if col not in have:
                 conn.execute(f"ALTER TABLE results ADD COLUMN {col} {decl}")
         have = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
