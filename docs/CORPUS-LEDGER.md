@@ -59,6 +59,11 @@ regenerates `ledger.html`. Recording the same file again is refused.
   appends a retraction for each logged regression the rule no longer finds,
   and logs any it finds that are not logged. `rekind` does the same for the
   run it re-kinds.
+- `ledger retract --run N --rom <prefix> --reason '<why>' [--regression
+  '<text>']` withdraws a logged regression the rule cannot see is wrong,
+  such as a measurement artifact the stored rows still show. The retraction
+  is marked `manual`, and `recheck` never logs that regression for that run
+  again.
 
 A regression is a drop in the highest stage a ROM reaches, not a pass turning
 into a panic:
@@ -243,7 +248,8 @@ directory 0700, files 0600:
   come from the private ROM index's file names.
 - `regressions.jsonl`: one line per regression (see the rule above), for CoS
   to route. A line carrying `retracted` withdraws the earlier line for the
-  same run, ROM and regression, and says why.
+  same run, ROM and regression, and says why; `"manual": true` marks one made
+  with `retract`.
 - `reconciliation.json`: the last `ledger reconcile` output.
 
 ## Queries
@@ -257,6 +263,7 @@ directory 0700, files 0600:
     ledger.py rekind --run N --kind K --reason '<why>'
     ledger.py gate-input <file>             # attribute cold/capture to stored aot-gate results
     ledger.py recheck --reason '<why>' [--run N ...] [--base <sha>]
+    ledger.py retract --run N --rom <prefix> --reason '<why>' [--regression '<text>']
     ledger.py owner '<signature>' '<lane>'
     ledger.py alias --compute | <map.json>
     ledger.py reconcile
@@ -433,6 +440,8 @@ sha>`), not by date.
 | 581fc417c | Interpreted RSP work (LLE and rspboot) is timed by n64brew's pipeline rules on the 62.5 MHz RCP clock, not one 93.75 MHz master cycle per interpreter step, so RSP tasks no longer finish about 1.9-2.5x sooner than hardware (MacBook Lane 6, #346). DMA busy time, the HLE route (#345) and the offline RSP recompiler are unchanged. The commit reports RSP task spans 1.3-3.0x longer on a 31-ROM sample and CPU per field +1.9% geomean. In the synthetic-native golden only the TimingTrace artifact and the hashes that follow it change. | timing and census fields (`rcp.task_turnaround`, `ai.no_underrun`, `rcp.rdp_tail`) in runtime and Stage D runs; late-field frame and gfx counts in a few ROMs; d42bf9fd1a49 now hits its load-while-busy panic at field 47 instead of 779 (#357) |
 | 0f0c513f6 | `osStopTimer` binds beside a host `osSetTimer` (19 of 341 ROMs): it cancels a pending host timer and returns 0, or -1 when inactive. A host-armed OSTimer linked into a guest timer list now panics loudly (`timer.stop.guest_linked`, #390) (#372). The commit reports the 341-ROM probe output unchanged, and efb1365b3ae3 going from a crash at field 31 to 600/600 fields with unchanged frame hashes. Mixed guest/host timer ownership is detected, not handled; re-arming a pending OSTimer is #386. | boot, timer and panic rows in runtime and Stage D runs for the 19 binding ROMs |
 | 045525901 | AOT inner call dispatch sends a call to a routine recognized as a host function after install to the host, through LateHostBindings, revalidating the running thread as the unified loop does, instead of running its guest copy (#383). The commit's A/B (lane report, not a gate): frame traces identical in 8 runs on 2 Stage D ROMs, emulation time within run-to-run spread. Two ordering gaps it can now reach are tracked in #400. | AOT runtime and Stage D rows of ROMs that decompress or copy host routines into RDRAM |
+| 476b3bdcf | Device accesses are charged from one per-region table in every CPU lane: RCP register reads 6 cycles, MI reads 2, cartridge-bus reads the live PI domain's direct word read (194 at retail DOM1), RDRAM-register and PIF reads the RCP floor, writes free. The generated-C lane drops its flat 32 cycles per access and suspends with the stall; the Rust block, AOT and dynamic lanes, which charged nothing, now spend the slice budget on it. The host-libultra busy-retry keeps 32 cycles until #357. Lane 6's MacBook A/B (lane report, not in the commit): 68 of 74 rows identical, 6ac38612aaae and b440ff2e3bdc reach first frame 14 fields earlier, CPU +0.04%. | Runtime and Stage D rows of ROMs that poll device registers, in every lane |
+| 35ee23a71 | Performance only (#336): transfer dispatch rejects targets no bank owns from the span index's bounds before any bank lookup. The commit's A/B: median of five inputs' mean CPU ms per VI 49.80 → 47.60; K10 traces byte-identical for 25 inputs and 3,033 VI fields (ledger runs 297–300). | None expected: a row that moves across it points at a bug in it |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs

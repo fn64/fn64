@@ -298,8 +298,18 @@ class RecordTests(unittest.TestCase):
         rc, out = self.cli("--no-summary", "recheck", "--run", "4", "--base", self.sha_b, "--reason", "baseline")
         self.assertIn("run #4: 1 logged regression(s) retracted, 1 found now", out)
         self.assertEqual([r["prev_run_id"] for r in ledger.logged_regressions(log).values()], [2])
+        # Withdrawn by hand: the stored rows still read as a regression, and recheck leaves it withdrawn.
+        rc, out = self.cli("--no-summary", "retract", "--run", "4", "--rom", ROMS[0][:12], "--reason", "measurement artifact")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"retracted run #4 {ROMS[0][:12]} stage NU -> none", out)
+        self.assertIn("no logged, unretracted regression", self.cli("--no-summary", "retract", "--run", "4", "--rom", ROMS[0][:12], "--reason", "x")[1])
+        rc, out = self.cli("--no-summary", "recheck", "--run", "4", "--base", self.sha_b, "--reason", "after retract")
+        self.assertIn("run #4: 0 logged regression(s) retracted, 0 found now", out)
+        self.assertIn(f"withdrawn by hand, not logged again: {ROMS[0][:12]} stage NU -> none", out)
+        self.assertNotIn("REGRESSION", out)
+        self.assertEqual(ledger.logged_regressions(log), {})
         self.assertEqual([json.loads(l)["retracted"] for l in log.read_text().splitlines() if "retracted" in l],
-                         ["recheck: same-base rule", "recheck: baseline"])
+                         ["recheck: same-base rule", "recheck: baseline", "measurement artifact"])
 
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"

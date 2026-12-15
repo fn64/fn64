@@ -278,8 +278,10 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
     return run_id
 
 
-def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: str | None = None) -> list[dict]:
-    """`base` is a candidate run's main commit; None reads it from git."""
+def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: str | None = None,
+          withdrawn: frozenset = frozenset()) -> list[dict]:
+    """`base` is a candidate run's main commit; None reads it from git. Keys in
+    `withdrawn` (run_id, rom, regression) were retracted by hand and are left out."""
     state = state_of(conn, index)
     titles = views.key_titles(state, index)
     run = state.run(run_id)
@@ -294,6 +296,10 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: s
             print(f"candidate run #{run_id}: compared with main {run['kind']} run(s) at its base {base[:10]}: "
                   + ", ".join(f"#{r}" for r in at_base))
     regs = views.regressions_vs_previous(state, run_id, base)
+    held = [r for r in regs if (r["run_id"], r["rom"], r["regression"]) in withdrawn]
+    regs = [r for r in regs if r not in held]
+    for r in held:
+        print(f"withdrawn by hand, not logged again: {r['rom'][:12]} {r['regression']}")
     for r in regs:
         line = (f"REGRESSION {r['rom'][:12]} {titles.get(r['rom'], '')!s:.40} {r['regression']} "
                 f"(run #{r['prev_run_id']} @{(r['prev_fn64_sha'] or '?')[:8]} -> #{r['run_id']} @{(r['fn64_sha'] or '?')[:8]}); "
@@ -744,16 +750,23 @@ def cmd_rekind(args) -> None:
     print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
 
 
-def logged_regressions(log: Path) -> dict[tuple[int, str, str], dict]:
-    """Regressions logged and not retracted since, keyed (run_id, rom, regression)."""
+def logged_regressions(log: Path, manual: set | None = None) -> dict[tuple[int, str, str], dict]:
+    """Regressions logged and not retracted since, keyed (run_id, rom, regression).
+    `manual`, if given, receives the keys whose latest line is a retraction made
+    by hand (`ledger retract`)."""
     live: dict[tuple[int, str, str], dict] = {}
+    by_hand: set[tuple[int, str, str]] = set()
     for line in log.read_text().splitlines() if log.exists() else []:
         r = json.loads(line)
         key = (r["run_id"], r["rom"], r["regression"])
         if "retracted" in r:
             live.pop(key, None)
+            (by_hand.add if r.get("manual") else by_hand.discard)(key)
         else:
             live[key] = r
+            by_hand.discard(key)
+    if manual is not None:
+        manual |= by_hand
     return live
 
 
@@ -763,8 +776,11 @@ def recheck_regressions(conn, ldir: Path, run_id: int, index: list[dict], why: s
     `run_id`: retract each logged regression it no longer finds, and log the
     ones it finds that are not logged. Returns (retracted, current)."""
     log = ldir / "regressions.jsonl"
-    logged = {k: r for k, r in logged_regressions(log).items() if k[0] == run_id}
-    regs = alert(conn, ldir, run_id, index, write=False, base=base)
+    by_hand: set[tuple[int, str, str]] = set()
+    logged = {k: r for k, r in logged_regressions(log, by_hand).items() if k[0] == run_id}
+    # A retraction made by hand outranks the rule: the stored rows it was
+    # made against still read the same, so the rule would log it again.
+    regs = alert(conn, ldir, run_id, index, write=False, base=base, withdrawn=frozenset(by_hand))
     now = {(r["run_id"], r["rom"], r["regression"]): r for r in regs}
     # A logged regression against another baseline than the rule now picks is
     # retracted and logged again, so each live line names its real baseline.
@@ -777,6 +793,29 @@ def recheck_regressions(conn, ldir: Path, run_id: int, index: list[dict], why: s
         if k not in logged or k in stale:
             store.append_private(log, json.dumps({**r, "detected_at": now_iso()}, sort_keys=True))
     return len(stale), regs
+
+
+def cmd_retract(args) -> None:
+    """Withdraw logged regressions the rule cannot see are wrong (the stored
+    rows still read that way). `recheck` never logs them again."""
+    ldir = ledger_dir(args)
+    if not args.reason.strip():
+        raise LedgerError("--reason must say why the regression is not one")
+    prefix = args.rom.lower()
+    if len(prefix) < 12 or not all(c in "0123456789abcdef" for c in prefix):
+        raise LedgerError("--rom must be 12+ hex characters of the ROM's sha256")
+    log = ldir / "regressions.jsonl"
+    hits = [r for (run, rom, reg), r in logged_regressions(log).items()
+            if run == args.run and rom.startswith(prefix) and args.regression in (None, reg)]
+    if not hits:
+        raise LedgerError(f"no logged, unretracted regression for run #{args.run} ROM {prefix}"
+                          + (f" reading {args.regression!r}" if args.regression else ""))
+    for r in hits:
+        store.append_private(log, json.dumps({
+            "rom": r["rom"], "run_id": r["run_id"], "regression": r["regression"], "rule": r.get("rule"),
+            "prev_run_id": r.get("prev_run_id"), "retracted": args.reason.strip(), "manual": True,
+            "detected_at": now_iso()}, sort_keys=True))
+        print(f"retracted run #{r['run_id']} {r['rom'][:12]} {r['regression']}")
 
 
 def cmd_recheck(args) -> None:
@@ -1026,6 +1065,13 @@ def main(argv=None) -> int:
     p = sub.add_parser("gate-input", help="attribute cold or capture to stored aot-gate results from a lane's file")
     p.add_argument("file", help="lines of `<run_id> <ROM sha256 prefix | *> <cold|capture>`")
     p.set_defaults(func=cmd_gate_input)
+
+    p = sub.add_parser("retract", help="withdraw a logged regression by hand; recheck never logs it again")
+    p.add_argument("--run", type=int, required=True)
+    p.add_argument("--rom", required=True, help="12+ hex characters of the ROM's sha256")
+    p.add_argument("--regression", help="only the logged regression with this text (default: all for that ROM in the run)")
+    p.add_argument("--reason", required=True, help="why it is not a regression")
+    p.set_defaults(func=cmd_retract)
 
     p = sub.add_parser("recheck", help="re-run the regression rule for runs with logged regressions; retract what it no longer finds")
     p.add_argument("--run", type=int, action="append", help="only this run (repeatable); default: every run with a logged regression")
