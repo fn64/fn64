@@ -79,6 +79,10 @@ def stream(commands, log, rc_file):
 
 
 def self_test():
+    # The gate runs this with its own timings file in the environment; the fixture steps below,
+    # two of them failing on purpose, must not land there as the gate's own step records.
+    for name in ("FN64_GATE_TIMINGS", "FN64_GATE_RUN_ID", "FN64_GATE_MODE"):
+        os.environ.pop(name, None)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         log, rc = tmp / "log", tmp / "rc"

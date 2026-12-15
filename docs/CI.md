@@ -163,6 +163,9 @@ worktree match once SIGKILLed every process of the user on Studio.
   is best effort: a record that cannot be written prints a warning and never changes a gate result.
   A holder with characters the file name replaces gets a hash suffix, so `feat/a` and `feat_a`
   get separate files (holder names differing only in case still share one on APFS).
+  A self-test the gate runs clears these variables first, so its fixture steps never land in
+  the gate's file; `scripts/test-gate-self-test-timings.py` runs every one with a live file and
+  checks it stays empty.
 
 Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
 
