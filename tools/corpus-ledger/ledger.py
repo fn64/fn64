@@ -286,7 +286,8 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool) -> list
 # stage_a_distinct's passed/total count distinct ROMs (its note stays the
 # lane's). Stage C (a union over named sweeps), stage_d_* (Lead 2C), the
 # headline and every other field stay with the lanes that write them.
-SUMMARY_OWNED = ("stage_a_passed", "stage_a_total", "stage_a_distinct.passed", "stage_a_distinct.total", "stage_b_live_vi")
+SUMMARY_OWNED = ("stage_a_passed", "stage_a_total", "stage_a_distinct.passed", "stage_a_distinct.total",
+                 "stage_a_distinct.note", "stage_b_live_vi")
 # Owned only while every latest-main Stage A pass records its gate_input; the
 # lane's hand-kept split stands until then. Counts are over index rows, the
 # basis the lane's stage_a_provenance used.
@@ -318,10 +319,20 @@ def _field(data: dict, dotted: str):
 PANIC_HOOK_NOTE = "stage_b_panic_hook_note"
 
 
+def distinct_note(board: dict) -> str:
+    """Only numbers the ledger computes: a hand-kept split in this note went stale."""
+    d, r = board["distinct"], board["rows"]
+    split = (f"; {d['stage_a_cold']} cold + {d['stage_a_captured']} boot-captured"
+             if d["stage_a_input_unknown"] == 0 else "")
+    return (f"{r['total']} index rows dedupe to {d['total']} distinct ROMs by normalized-byte-order sha256 "
+            f"(written by ledger scoreboard){split}")
+
+
 def owned_values(board: dict) -> dict:
     d, r = board["distinct"], board["rows"]
     return {"stage_a_passed": r["stage_a_passed"], "stage_a_total": r["total"],
             "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
+            "stage_a_distinct.note": distinct_note(board),
             "stage_b_live_vi": r["stage_b_live_vi"],
             **({"stage_a_provenance.cold": r["stage_a_cold"], "stage_a_provenance.boot_captured": r["stage_a_captured"]}
                if r["stage_a_input_unknown"] == 0 else {})}

@@ -1388,7 +1388,9 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         data = json.loads(summary.read_text())
         self.assertEqual((data["stage_a_passed"], data["stage_a_total"], data["stage_b_live_vi"]), (2, 5, 4))
-        self.assertEqual(data["stage_a_distinct"], {"passed": 2, "total": 5, "note": "lane note"})
+        # The note is regenerated: a hand-kept split in it went stale.
+        self.assertEqual(data["stage_a_distinct"], {"passed": 2, "total": 5, "note": "5 index rows dedupe to 5 distinct ROMs by "
+                                                    "normalized-byte-order sha256 (written by ledger scoreboard)"})
         for k in ("stage_a_provenance", "stage_c_rendered_gfx", "stage_d_playable", "status_summary"):
             self.assertEqual(data[k], hand[k], k)
         self.assertEqual(data["ledger"]["other"], "keep")
@@ -1603,6 +1605,7 @@ class RecordTests(unittest.TestCase):
         rc, out = self.cli("--summary", str(summary), "scoreboard")
         self.assertEqual(rc, 0, out)
         self.assertIn("= cold 0 [0] + capture 1 [1] + gate input unknown 3 [3]", out)
+        self.assertTrue(json.loads(summary.read_text())["stage_a_distinct"]["note"].endswith("(written by ledger scoreboard)"))
         self.assertEqual(json.loads(summary.read_text())["stage_a_provenance"], {"cold": 9, "boot_captured": 9, "source": "lane"})
 
         attrs = self.root / "attr.txt"
@@ -1627,6 +1630,8 @@ class RecordTests(unittest.TestCase):
         self.assertIn("= cold 2 [2] + capture 2 [2]\n", out)
         data = json.loads(summary.read_text())
         self.assertEqual(data["stage_a_provenance"], {"cold": 2, "boot_captured": 2, "source": "lane"})
+        self.assertEqual(data["stage_a_distinct"]["note"], "5 index rows dedupe to 5 distinct ROMs by normalized-byte-order "
+                                                           "sha256 (written by ledger scoreboard); 2 cold + 2 boot-captured")
         self.assertIn("stage_a_provenance.cold", data["ledger"]["owned_fields"])
         with self.assertRaises(sqlite3.DatabaseError):
             conn.execute("UPDATE gate_input_attr SET gate_input='capture'")

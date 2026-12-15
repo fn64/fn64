@@ -294,8 +294,11 @@ In the audit's `latest-summary.json` the ledger owns only these fields, each
 on the basis it already had:
 
 - `stage_a_passed`, `stage_a_total`: index rows.
-- `stage_a_distinct.passed`, `stage_a_distinct.total`: distinct ROMs. The
-  rest of `stage_a_distinct` (its note) stays the lanes'.
+- `stage_a_distinct.passed`, `stage_a_distinct.total`: distinct ROMs.
+  `stage_a_distinct.note` is regenerated from the same counts: index rows,
+  distinct ROMs, and the distinct cold/boot-captured split once every pass
+  records its `gate_input`. It carries no other number, so it cannot go
+  stale; a hand edit is replaced at the next `scoreboard`.
 - `stage_a_provenance.cold`, `stage_a_provenance.boot_captured`: index rows
   whose latest main Stage A pass compiled the cold ROM or a boot-capture
   receipt. The ledger owns these only while every such pass records its
