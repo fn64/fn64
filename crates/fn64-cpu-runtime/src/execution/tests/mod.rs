@@ -1098,8 +1098,443 @@ use programs::mapped_observation_bank;
         assert!(!program.reserves_bank(BankId::new(0xc009)));
     }
 
+mod successors {
+    use super::*;
+
+    fn dispatch(program: &CatalogBlockProgramV1, mem: &mut Rdram<'_>) -> DispatchRun {
+        program
+            .dispatch_exposing_exceptions_at(
+                program.entry(),
+                &HostFunctionCatalogV1::new(vec![]).unwrap(),
+                &mut RecompContext::new(),
+                mem,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn successor_link_stops_at_self_modifying_store_and_rechecks_live_word() {
+        fn write(_: crate::runtime::GuestWriteEvent) -> crate::runtime::GuestWriteBoundary {
+            crate::runtime::GuestWriteBoundary::ExecutableChanged
+        }
+        fn runner(
+            entry: ExecutionKey,
+            _: InstructionBudget,
+            ctx: &mut RecompContext,
+            mem: &mut Rdram<'_>,
+        ) -> BlockRun {
+            if let Err(miss) = verify_precompiled_instruction_word(entry.bank, entry.pc, 0, mem) {
+                return BlockRun::new(BlockExit::ImageChanged { at: entry, miss }, 0);
+            }
+            ctx.set_r32(2, ctx.r_s32(2) + 1);
+            if ctx.r_u32(2) == 3 {
+                mem.store_w(0xffff_ffff_8000_1000, 1);
+            }
+            BlockRun::new(BlockExit::Transfer(entry), 1)
+        }
+        let bank = BankId::new(1);
+        let entry = ExecutionKey::new(bank, VA);
+        let program = CatalogBlockProgramV1::new(
+            catalog_test_program(bank, runner, 1),
+            entry,
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap();
+        let mut bytes = [0u8; 0x1004];
+        let mut mem = Rdram::new(&mut bytes);
+        let prior = crate::runtime::set_guest_write_boundary_observer(Some(write));
+        program::ENTRY_LOOKUPS.set(0);
+        let first = dispatch(&program, &mut mem);
+        crate::runtime::set_guest_write_boundary_observer(prior);
+        assert_eq!(
+            first.exit,
+            BlockExit::ExecutableWrite {
+                source_bank: bank,
+                resume: entry
+            }
+        );
+        assert_eq!((first.blocks, first.instructions), (3, 3));
+        let next = dispatch(&program, &mut mem);
+        assert!(matches!(next.exit, BlockExit::ImageChanged { at, .. } if at == entry));
+        assert_eq!(next.instructions, 0);
+        assert_eq!(program.copy_execution_destinations().len(), 3);
+        assert_eq!(
+            program::ENTRY_LOOKUPS.get(),
+            2,
+            "the executable write must force readmission"
+        );
+        let third = dispatch(&program, &mut mem);
+        assert!(matches!(third.exit, BlockExit::ImageChanged { at, .. } if at == entry));
+        assert_eq!(third.instructions, 0);
+        assert_eq!(
+            program::ENTRY_LOOKUPS.get(),
+            3,
+            "ImageChanged must evict its link independently of ExecutableWrite"
+        );
+    }
+
+    #[test]
+    fn successor_link_switches_runner_at_same_pc_in_another_bank() {
+        fn runner(
+            entry: ExecutionKey,
+            _: InstructionBudget,
+            ctx: &mut RecompContext,
+            _: &mut Rdram<'_>,
+        ) -> BlockRun {
+            ctx.set_r32(2, ctx.r_s32(2) + 1);
+            let next = if ctx.r_u32(2) == 3 {
+                ExecutionKey::new(BankId::new(2), VA)
+            } else {
+                entry
+            };
+            BlockRun::new(BlockExit::Transfer(next), 1)
+        }
+        let entry = ExecutionKey::new(BankId::new(1), VA);
+        let other = ExecutionKey::new(BankId::new(2), VA);
+        let mut blocks = catalog_test_program(entry.bank, runner, 1);
+        let id = ProgramArtifactIdentity::new([2; 32]);
+        blocks
+            .register(
+                CodeBank::new(other.bank, VA, vec![1]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(other.bank, second_runner, id),
+            )
+            .unwrap();
+        let program =
+            CatalogBlockProgramV1::new(blocks, entry, InstructionBudget::new(8).unwrap()).unwrap();
+        program::ENTRY_LOOKUPS.set(0);
+        let result = dispatch(&program, &mut Rdram::new(&mut []));
+        assert_eq!(result.exit, BlockExit::Yield(other));
+        let observed = program.copy_execution_destinations();
+        assert_eq!(observed.len(), 4);
+        assert_eq!(observed[3].runner_artifact_identity, Some(id));
+        assert_eq!(program::ENTRY_LOOKUPS.get(), 2, "one admission per bank");
+    }
+
+    #[test]
+    fn successor_link_survives_yield_but_not_reusing_a_retired_bank_id() {
+        let entry = ExecutionKey::new(BankId::new(42), VA);
+        let mut blocks = catalog_test_program(entry.bank, first_runner, 1);
+        let mut ctx = RecompContext::new();
+        let run = |blocks: &BlockProgram, ctx: &mut RecompContext| {
+            let result = blocks
+                .dispatch(
+                    entry,
+                    InstructionBudget::new(4).unwrap(),
+                    ctx,
+                    &mut Rdram::new(&mut []),
+                    &mut |_, _| unreachable!(),
+                )
+                .unwrap();
+            assert_eq!(result.exit, BlockExit::Yield(entry));
+        };
+        program::ENTRY_LOOKUPS.set(0);
+        run(&blocks, &mut ctx);
+        run(&blocks, &mut ctx);
+        assert_eq!(program::ENTRY_LOOKUPS.get(), 1);
+        assert_eq!(ctx.r_u32(2), 1);
+        assert!(blocks.unregister(entry.bank));
+        blocks
+            .register(
+                CodeBank::new(entry.bank, VA, vec![1]).unwrap(),
+                GeneratedBankRunner::new(entry.bank, second_runner),
+            )
+            .unwrap();
+        run(&blocks, &mut ctx);
+        assert_eq!(ctx.r_u32(2), 2);
+        assert_eq!(program::ENTRY_LOOKUPS.get(), 2);
+    }
+
+    #[test]
+    fn successor_link_empty_generation_inventory_respects_host_precedence_and_source_bank_shortcut() {
+        struct FixedLate(GuestPc, LateCall);
+        impl LateHostBindings for FixedLate {
+            fn late_call(&self, target: GuestPc, _: &RecompContext, _: &Rdram<'_>) -> LateCall {
+                if target == self.0 {
+                    self.1
+                } else {
+                    LateCall::Unbound
+                }
+            }
+        }
+
+        const BANK_A: BankId = BankId::new(11);
+        const BANK_B: BankId = BankId::new(12);
+        let entry_pc = VA;
+        let target_pc = GuestPc::new(VA.get() + 4);
+        let resume_pc = GuestPc::new(VA.get() + 8);
+        let resume = ExecutionKey::new(BANK_A, resume_pc);
+
+        // ctx.r_u32(4): 0 = warm target directly, 1 = ResolveTransfer, 2 = ResolveCall.
+        fn runner_a(
+            entry: ExecutionKey,
+            _: InstructionBudget,
+            ctx: &mut RecompContext,
+            _: &mut Rdram<'_>,
+        ) -> BlockRun {
+            let target_pc = GuestPc::new(VA.get() + 4);
+            let resume_pc = GuestPc::new(VA.get() + 8);
+            if entry.pc == target_pc {
+                ctx.set_r32(2, 0xA001);
+                return BlockRun::new(BlockExit::Yield(entry), 1);
+            }
+            match ctx.r_u32(4) {
+                1 => BlockRun::new(
+                    BlockExit::ResolveTransfer {
+                        source_bank: BANK_A,
+                        target_pc,
+                    },
+                    1,
+                ),
+                2 => BlockRun::new(
+                    BlockExit::ResolveCall {
+                        source_bank: BANK_A,
+                        target_pc,
+                        resume: ExecutionKey::new(BANK_A, resume_pc),
+                    },
+                    1,
+                ),
+                _ => unreachable!("unexpected mode {}", ctx.r_u32(4)),
+            }
+        }
+
+        fn runner_b(
+            entry: ExecutionKey,
+            _: InstructionBudget,
+            _: &mut RecompContext,
+            _: &mut Rdram<'_>,
+        ) -> BlockRun {
+            panic!("overlapping secondary bank {entry} must not win over warmed source bank")
+        }
+
+        fn host_fn(_: &mut RecompContext, _: &mut Rdram<'_>) {}
+
+        let mut blocks = BlockProgram::new();
+        blocks
+            .register(
+                CodeBank::new(BANK_A, entry_pc, vec![0, 0, 0]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    BANK_A,
+                    runner_a,
+                    ProgramArtifactIdentity::new([0x31; 32]),
+                ),
+            )
+            .unwrap();
+        blocks
+            .register(
+                CodeBank::new(BANK_B, target_pc, vec![0]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    BANK_B,
+                    runner_b,
+                    ProgramArtifactIdentity::new([0x32; 32]),
+                ),
+            )
+            .unwrap();
+        let program = CatalogBlockProgramV1::new(
+            blocks,
+            ExecutionKey::new(BANK_A, entry_pc),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap();
+        let generations = std::cell::RefCell::new(
+            crate::generation::BackedPrecompiledGenerationCatalogV1::new(
+                crate::generation::PrecompiledGenerationCatalog::new(),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let no_hosts = HostFunctionCatalogV1::new(Vec::new()).unwrap();
+        let installed_hosts =
+            HostFunctionCatalogV1::new(vec![(target_pc.get(), host_fn)]).unwrap();
+        let mut storage = [];
+        let mut mem = Rdram::new(&mut storage);
+        let budget = InstructionBudget::new(8).unwrap();
+
+        // Warm source-bank target link `(BANK_A, target_pc)` directly first.
+        program::ENTRY_LOOKUPS.set(0);
+        let mut ctx = RecompContext::new();
+        let warm = program
+            .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                ExecutionKey::new(BANK_A, target_pc),
+                &no_hosts,
+                &NoLateHostBindings,
+                &generations,
+                budget,
+                &mut ctx,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(warm.exit, BlockExit::Yield(ExecutionKey::new(BANK_A, target_pc)));
+        assert_eq!(ctx.r_u32(2), 0xA001);
+        assert_eq!(program::ENTRY_LOOKUPS.get(), 1);
+
+        // 1. ResolveTransfer takes the warmed source-bank link despite overlapping BANK_B.
+        ctx.set_r32(2, 0);
+        ctx.set_r32(4, 1);
+        let transfer = program
+            .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                ExecutionKey::new(BANK_A, entry_pc),
+                &no_hosts,
+                &NoLateHostBindings,
+                &generations,
+                budget,
+                &mut ctx,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(transfer.exit, BlockExit::Yield(ExecutionKey::new(BANK_A, target_pc)));
+        assert_eq!(ctx.r_u32(2), 0xA001);
+        assert_eq!(
+            program::ENTRY_LOOKUPS.get(),
+            2,
+            "warmed source-bank target must reuse its link without another lookup"
+        );
+
+        // 2. Installed host binding wins over the warmed source-bank guest link.
+        ctx.set_r32(2, 0);
+        ctx.set_r32(4, 2);
+        let installed = program
+            .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                ExecutionKey::new(BANK_A, entry_pc),
+                &installed_hosts,
+                &NoLateHostBindings,
+                &generations,
+                budget,
+                &mut ctx,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(
+            installed.exit,
+            BlockExit::HostCall {
+                vram: target_pc,
+                resume,
+            }
+        );
+        assert_eq!(ctx.r_u32(2), 0);
+
+        // 3. LateCall::Host wins over the warmed source-bank guest link.
+        let late_host = FixedLate(target_pc, LateCall::Host);
+        ctx.set_r32(2, 0);
+        ctx.set_r32(4, 2);
+        let late = program
+            .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                ExecutionKey::new(BANK_A, entry_pc),
+                &no_hosts,
+                &late_host,
+                &generations,
+                budget,
+                &mut ctx,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(
+            late.exit,
+            BlockExit::HostCall {
+                vram: target_pc,
+                resume,
+            }
+        );
+        assert_eq!(ctx.r_u32(2), 0);
+
+        // 4. LateCall::Revalidate returns ResolveCall without entering the warmed link.
+        let late_reval = FixedLate(target_pc, LateCall::Revalidate);
+        ctx.set_r32(2, 0);
+        ctx.set_r32(4, 2);
+        let reval = program
+            .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                ExecutionKey::new(BANK_A, entry_pc),
+                &no_hosts,
+                &late_reval,
+                &generations,
+                budget,
+                &mut ctx,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(
+            reval.exit,
+            BlockExit::ResolveCall {
+                source_bank: BANK_A,
+                target_pc,
+                resume,
+            }
+        );
+        assert_eq!(ctx.r_u32(2), 0);
+
+        // 5. LateCall::Unbound takes the warmed source-bank guest link via the shortcut.
+        let late_unbound = FixedLate(target_pc, LateCall::Unbound);
+        ctx.set_r32(2, 0);
+        ctx.set_r32(4, 2);
+        let unbound = program
+            .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                ExecutionKey::new(BANK_A, entry_pc),
+                &no_hosts,
+                &late_unbound,
+                &generations,
+                budget,
+                &mut ctx,
+                &mut mem,
+            )
+            .unwrap();
+        assert_eq!(unbound.exit, BlockExit::Yield(ExecutionKey::new(BANK_A, target_pc)));
+        assert_eq!(ctx.r_u32(2), 0xA001);
+        assert_eq!(program::ENTRY_LOOKUPS.get(), 2);
+    }
+
+    #[test]
+    fn successor_link_collision_cannot_admit_a_sparse_hole() {
+        fn runner(
+            entry: ExecutionKey,
+            _: InstructionBudget,
+            _: &mut RecompContext,
+            _: &mut Rdram<'_>,
+        ) -> BlockRun {
+            let next = ExecutionKey::new(entry.bank, GuestPc::new(entry.pc.get() + 0x400));
+            BlockRun::new(BlockExit::Transfer(next), 1)
+        }
+        let bank = BankId::new(1);
+        let entry = ExecutionKey::new(bank, VA);
+        let mut blocks = BlockProgram::new();
+        let spans = [0, 0x800]
+            .map(|offset| CodeSpan::new(bank, GuestPc::new(VA.get() + offset), vec![0]).unwrap());
+        blocks
+            .register(
+                CodeBank::from_spans(bank, spans.to_vec()).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    runner,
+                    ProgramArtifactIdentity::new([1; 32]),
+                ),
+            )
+            .unwrap();
+        let program =
+            CatalogBlockProgramV1::new(blocks, entry, InstructionBudget::new(4).unwrap()).unwrap();
+        let run = dispatch(&program, &mut Rdram::new(&mut []));
+        assert!(matches!(run.exit, BlockExit::Fault(CpuFault {
+            at, kind: CpuFaultKind::UnmappedPc { .. }
+        }) if at.pc.get() == VA.get() + 0x400));
+        assert_eq!(program.copy_execution_destinations().len(), 1);
+    }
+}
+
     #[test]
     fn catalog_resolution_reserves_inactive_generation_banks_until_digest_activation() {
+        fn cycle(
+            entry: ExecutionKey,
+            _: InstructionBudget,
+            _: &mut RecompContext,
+            _: &mut Rdram<'_>,
+        ) -> BlockRun {
+            let exit = if entry.pc == VA {
+                BlockExit::Transfer(ExecutionKey::new(
+                    BankId::new(0xc103),
+                    GuestPc::new(VA.get() + 0x100),
+                ))
+            } else {
+                BlockExit::ResolveTransfer { source_bank: entry.bank, target_pc: VA }
+            };
+            BlockRun::new(exit, 1)
+        }
         let first = BankId::new(0xc101);
         let second = BankId::new(0xc102);
         let static_bank = BankId::new(0xc103);
@@ -1117,7 +1552,7 @@ use programs::mapped_observation_bank;
                     CodeBank::new(bank, pc, vec![word]).unwrap(),
                     GeneratedBankRunner::new_with_artifact_identity(
                         bank,
-                        first_runner,
+                        cycle,
                         ProgramArtifactIdentity::new([identity; 32]),
                     ),
                 )
@@ -1221,6 +1656,39 @@ use programs::mapped_observation_bank;
                 .unwrap(),
             ExecutionKey::new(static_bank, static_pc)
         );
+
+        // The resident exit can point into either generation at the same VA.
+        let dispatch = |generations: &crate::generation::BackedPrecompiledGenerationCatalogV1| {
+            program
+                .dispatch_exposing_exceptions_with_generations_at(
+                    program.entry(),
+                    &HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+                    generations,
+                    &mut RecompContext::new(),
+                    &mut Rdram::new(&mut []),
+                )
+                .unwrap()
+        };
+        assert_eq!(dispatch(&generations).blocks, 4);
+        assert_eq!(program.copy_execution_destinations()[3].destination.bank, first);
+        assert_eq!(
+            generations.invalidate_physical_write(0x103, 0x104).unwrap(),
+            vec![crate::generation::GenerationId::new(1)]
+        );
+        assert!(matches!(
+            dispatch(&generations).exit,
+            BlockExit::Fault(CpuFault { kind: CpuFaultKind::NoActiveGeneration, .. })
+        ));
+        generations
+            .activate_for_fetch_with_physical(VA, |physical| {
+                image_b[usize::try_from(physical - 0x100).unwrap()]
+            })
+            .unwrap();
+        assert_eq!(dispatch(&generations).blocks, 4);
+        let observed = program.copy_execution_destinations();
+        assert_eq!(observed.len(), 9);
+        assert_eq!(observed[6].destination.bank, second);
+        assert_eq!(observed[8].destination.bank, second);
     }
 
     fn zero_progress_executable_write_runner(

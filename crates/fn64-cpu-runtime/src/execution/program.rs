@@ -4,6 +4,11 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ENTRY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One owned, contiguous executable span within a bank.
 ///
 /// Construction binds the span to its bank identity and proves nonempty,
@@ -716,6 +721,8 @@ impl CodeCatalog {
     }
 
     pub fn resolve(&self, key: ExecutionKey) -> Result<ResolvedInstruction, CpuFault> {
+        #[cfg(test)]
+        ENTRY_LOOKUPS.set(ENTRY_LOOKUPS.get() + 1);
         if !key.pc.is_instruction_aligned() {
             return Err(CpuFault::instruction_address_error(key));
         }
@@ -929,6 +936,51 @@ pub enum ProgramError {
     },
 }
 
+type RunnerBinding = (GeneratedBankFn, Option<ProgramArtifactIdentity>);
+
+type LinkSlot = std::cell::Cell<Option<(ExecutionKey, RunnerBinding)>>;
+
+/// A link proves admission to an immutable bank, never residency of guest
+/// bytes. The live runner must still verify its words on every entry.
+#[derive(Default)]
+struct Successors(std::cell::OnceCell<Box<[LinkSlot]>>);
+
+impl Successors {
+    const SLOTS: usize = 256;
+
+    #[inline]
+    fn index(key: ExecutionKey) -> usize {
+        (key.pc.get() >> 2) as usize % Self::SLOTS
+    }
+
+    #[inline]
+    fn lookup(&self, key: ExecutionKey) -> Option<RunnerBinding> {
+        let (tag, binding) = self.0.get()?[Self::index(key)].get()?;
+        (tag == key).then_some(binding)
+    }
+
+    fn insert(&self, key: ExecutionKey, binding: RunnerBinding) {
+        let slots = self
+            .0
+            .get_or_init(|| vec![LinkSlot::new(None); Self::SLOTS].into_boxed_slice());
+        slots[Self::index(key)].set(Some((key, binding)));
+    }
+
+    fn forget(&self, entry: ExecutionKey) {
+        if let Some(slots) = self.0.get() {
+            slots[Self::index(entry)].set(None);
+        }
+    }
+
+    fn invalidate(&self) {
+        if let Some(slots) = self.0.get() {
+            for slot in slots {
+                slot.set(None);
+            }
+        }
+    }
+}
+
 /// Immutable-code catalog and generated callables registered as one program.
 ///
 /// The maps are private and registration validates both identities before
@@ -938,7 +990,8 @@ pub enum ProgramError {
 #[derive(Default)]
 pub struct BlockProgram {
     pub(super) code: CodeCatalog,
-    pub(super) runners: BTreeMap<BankId, (GeneratedBankFn, Option<ProgramArtifactIdentity>)>,
+    pub(super) runners: BTreeMap<BankId, RunnerBinding>,
+    links: Successors,
     pub(super) physical_code: PhysicalCodeCatalog,
     pub(super) mapped_aot: BTreeMap<ExecutionKey, MappedAotBlock>,
     execution_destinations: RefCell<VecDeque<ExecutionDestinationObservation>>,
@@ -1218,6 +1271,9 @@ impl BlockProgram {
         }
         let code = self.code.unregister(bank);
         let runner = self.runners.remove(&bank);
+        if runner.is_some() {
+            self.links.invalidate();
+        }
         assert_eq!(
             code.is_some(),
             runner.is_some(),
@@ -1332,13 +1388,30 @@ impl BlockProgram {
             let attempted_fetch = u32::from(matches!(fault.kind, CpuFaultKind::Exception { .. }));
             return BlockRun::new(BlockExit::Fault(fault), attempted_fetch);
         }
-        let (run, runner_artifact_identity) =
-            self.runners.get(&entry.bank).copied().unwrap_or_else(|| {
-                panic!(
-                    "block program invariant violated: admitted {} has no generated runner",
-                    entry.bank
-                )
-            });
+        let binding = self.runners.get(&entry.bank).copied().unwrap_or_else(|| {
+            panic!(
+                "block program invariant violated: admitted {} has no generated runner",
+                entry.bank
+            )
+        });
+        self.links.insert(entry, binding);
+        self.run_generated(entry, budget, ctx, mem, binding)
+    }
+
+    #[inline]
+    pub(super) fn has_link(&self, key: ExecutionKey) -> bool {
+        self.links.lookup(key).is_some()
+    }
+
+    #[inline]
+    fn run_generated(
+        &self,
+        entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        (run, runner_artifact_identity): RunnerBinding,
+    ) -> BlockRun {
         let result =
             crate::run_evidence::generated(ctx, entry, runner_artifact_identity.is_some(), |ctx| {
                 run(entry, budget, ctx, mem)
@@ -1469,6 +1542,9 @@ impl BlockProgram {
             let turn_budget = InstructionBudget::new(remaining)
                 .expect("remaining budget was checked against InstructionBudget::MIN");
             let run = crate::with_mmio_turn(instructions, || {
+                if let Some(binding) = self.links.lookup(entry) {
+                    return self.run_generated(entry, turn_budget, ctx, mem, binding);
+                }
                 #[cfg(feature = "dev-interpreter")]
                 if let Some(port) = port.as_deref_mut() {
                     return self.run_with_memory_port(entry, turn_budget, ctx, mem, port);
@@ -1479,6 +1555,13 @@ impl BlockProgram {
                 finalize_executable_write_exit(entry.bank, run.exit),
                 run.instructions,
             );
+            match run.exit {
+                BlockExit::ExecutableWrite { .. }
+                | BlockExit::ExecutableWriteResolveCall { .. }
+                | BlockExit::ExecutableWriteFault(_) => self.links.invalidate(),
+                BlockExit::ImageChanged { .. } => self.links.forget(entry),
+                _ => {}
+            }
             if run.instructions > remaining {
                 return Err(DispatchError::RunnerExceededBudget {
                     at: entry,

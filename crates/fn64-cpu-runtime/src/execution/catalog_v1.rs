@@ -660,6 +660,12 @@ impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferR
         target_pc: GuestPc,
     ) -> Result<ExecutionKey, CpuFault> {
         self.generations.with_generations(|generations| {
+            // Without an overlay inventory, an admitted source-bank word wins
+            // even if a second bank also owns this PC. Otherwise recheck ownership.
+            let same_bank = ExecutionKey::new(source_bank, target_pc);
+            if generations.generations().is_empty() && self.program.program.has_link(same_bank) {
+                return Ok(same_bank);
+            }
             self.program
                 .resolve_transfer_with_generations(source_bank, target_pc, generations)
         })

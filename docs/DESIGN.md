@@ -2333,6 +2333,18 @@ automatic executable detection, and a real translator/pack plus boot
 registration remain open, so this does not make real-ROM transplant/resume
 available by itself.
 
+Each block program allocates successor links on first use. A link caches the
+runner and artifact for an admitted PC in one immutable bank. The bank ID
+identifies its code generation. Links survive checkpoints, so a short visit
+from dynamic code need not initialize a table. Retiring a generated bank or
+taking a dispatcher-observed executable write exit clears all links. A live
+image mismatch evicts the
+entry that encountered it. Live runners still check the instruction words
+on entry. With an overlay inventory the resolver always rechecks active
+generation ownership. Without one, a link for the source bank proves the
+usual same-bank preference. Calls first check installed and late host
+bindings.
+
 `BlockProgram::dispatch` therefore has two explicit exception ownership modes.
 The ordinary API vectors architectural faults inside the guest program. The
 live host-scheduled lane asks dispatch to expose faults to its owner instead.
