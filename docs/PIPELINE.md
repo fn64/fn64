@@ -154,6 +154,17 @@ Gates and landings run under `scripts/pipeline-gate-run.py` (own process group, 
 `<git-common-dir>/fn64-gate-runs/<holder>.pid`, a logged line when a signal killed the run). Kill only your
 own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
 
+### MacBook lane branches
+
+MacBook lanes cannot message the Studio, so a finished `mbp/*` branch used to wait for someone to read the lane's
+thread. `scripts/mbp-poll.py scan` fetches `origin` and prints each `origin/mbp/*` branch whose head differs from the
+head it last reported and which still carries patches main lacks (`git cherry origin/main <ref>` has a `+`; a
+rebase-landed branch has none). Reported heads live in `<git-common-dir>/fn64-mbp-poll/seen.json`; a branch is
+reported again only after its next push. `scan --seed` records the current heads without reporting, for the first run.
+`watch` loops `scan` for a Monitor. `land <ref>` makes a worktree beside the checkout, runs `sync-main.sh`, then
+`land.sh --holder mbp-<lane>-<sha7>`, so a MacBook branch takes the same gate and merge train as any other.
+A MacBook receipt is never reused: the Studio gates the rebased tree itself.
+
 ## Post-land full gate (main-watch)
 
 `scripts/main-watch.py loop` runs `local-gate.sh --full` on each new `origin/main` head
