@@ -74,9 +74,13 @@ The gate also type-checks every standalone tool workspace (`tools/*/Cargo.toml`,
 `scripts/check-tool-workspaces.sh`, which runs `cargo check --locked` on each), so a landing that breaks a probe or the corpus reel fails
 here and not in every lane's `probe-at-main` build.
 
-A full `local-gate.sh` pass on a clean tree records the receipt `land.sh` checks
-(`<git-common-dir>/fn64-gate-receipts/<tree>`, content `full v2`; empty receipt files from
-older scripts, some written by `--fast` passes, are not trusted), so a branch gated once
+A full `local-gate.sh` pass on a clean tree records the receipt `land.sh` and the merge train check
+(`<git-common-dir>/fn64-gate-receipts/<tree>`). The receipt is a JSON record the gate writes: tree, head,
+step count, exit status 0, the path of this run's log (`<git-common-dir>/fn64-gate-logs/`, kept 7 days) and
+an HMAC under a per-host key. A receipt that does not parse, names another tree, has no log or fails the
+HMAC is rejected, so a hand-typed file never counts; any real full pass on the identical tree does, however
+it was started. Plain `full v2` files from the previous format count only if written before the cutoff in
+`land-train.py`; empty files, and files left by `--fast` passes, are not trusted, so a branch gated once
 lands without a second full gate. Do not rebase between the gate and `land.sh`: a rebase changes the
 tree and voids the receipt, and the merge train already rebases under the lock.
 

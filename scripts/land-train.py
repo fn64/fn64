@@ -19,9 +19,13 @@ a lane's checkout: a lane may keep editing while it waits, and a killed train le
 nothing behind in anyone's branch. The train worktree keeps its build cache between
 trains, and each train starts by resetting it to origin/main.
 
-Receipts: an entry needs a full-gate receipt for its own tree (fn64-gate-receipts/, content
-`full v2`, written only by a passing full local-gate.sh) to queue or be claimed; the empty
-files older scripts wrote, some by --fast passes, are not trusted. A receipt covers the
+Receipts: an entry needs a full-gate receipt for its own tree (fn64-gate-receipts/, a JSON
+record with the tree, head, step count, exit status 0, gate log path and an HMAC under a
+per-host key, written only by a passing full local-gate.sh) to queue or be claimed. A
+receipt that does not parse, names another tree, has no log, or fails the HMAC is rejected,
+so a hand-written file does not count. The plain `full v2` files of the previous format
+count only if they were written before RECEIPT_V2_CUTOFF; the empty files older scripts
+wrote, some by --fast passes, are not trusted. A receipt covers the
 queued commit's whole tree, so commits under it that were never queued land with it, as
 with rebase-and-push. A tip that passes the train's --fast gate gets a train receipt
 (fn64-train-receipts/), which skips the gate for the same tree in a later train but never
@@ -75,9 +79,11 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -149,6 +155,10 @@ def pid_alive(pid):
 
 
 
+
+
+RECEIPT_SCHEMA = "fn64.gate-receipt.v3"
+RECEIPT_V2_CUTOFF = 1797312845  # `full v2` files written before this (the old format) still count
 
 
 class Train:
@@ -250,24 +260,72 @@ class Train:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", holder)
         return f"{safe}-{hashlib.sha1(holder.encode()).hexdigest()[:8]}-{sha[:12]}-{pid}"
 
-    def full_receipt(self, tree):
-        """Receipts are versioned by content; the empty files older scripts wrote (some from
-        --fast passes) are not trusted."""
+    def receipt_key(self):
+        """The per-host HMAC key, created once (0600) by the first gate that records a receipt."""
+        path = self.receipts / ".key"
         try:
-            return (self.receipts / tree).read_text().strip() == "full v2"
-        except (OSError, ValueError):
+            key = path.read_bytes()
+            if key:
+                return key
+        except OSError:
+            pass
+        tmp = self.receipts / f".key.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(secrets.token_bytes(32))
+        try:
+            os.link(tmp, path)  # the first writer wins; a loser reads the winner's key
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink()
+        return path.read_bytes()
+
+    @staticmethod
+    def receipt_mac(key, doc):
+        body = json.dumps({k: v for k, v in doc.items() if k != "mac"}, sort_keys=True, separators=(",", ":"))
+        return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
+
+    def full_receipt(self, tree):
+        """A receipt counts only if the gate wrote it: it parses, names this tree, records a
+        passing full run whose log exists, and carries a valid HMAC. A hand-typed file fails the
+        MAC. The previous `full v2` format counts only from before RECEIPT_V2_CUTOFF; the empty
+        files older scripts wrote (some from --fast passes) are not trusted."""
+        path = self.receipts / tree
+        try:
+            text = path.read_text()
+            if text.strip() == "full v2":
+                return path.stat().st_mtime < RECEIPT_V2_CUTOFF
+            doc = json.loads(text)
+            key = (self.receipts / ".key").read_bytes()
+            return (
+                doc.get("schema") == RECEIPT_SCHEMA
+                and doc.get("tree") == tree
+                and doc.get("mode") == "full"
+                and doc.get("exit") == 0
+                and isinstance(doc.get("log"), str)
+                and Path(doc["log"]).is_file()
+                and hmac.compare_digest(str(doc.get("mac", "")), self.receipt_mac(key, doc))
+            )
+        except (OSError, ValueError, TypeError):
             return False
 
-    def stage_receipt(self, tree, tag):
+    def stage_receipt(self, tree, tag, meta):
+        doc = {
+            "schema": RECEIPT_SCHEMA, "tree": tree, "mode": "full", "exit": 0,
+            "head": meta["head"], "steps": meta["steps"], "holder": meta["holder"],
+            "run_id": meta["run_id"], "log": meta["log"], "recorded": int(time.time()),
+        }
+        doc["mac"] = self.receipt_mac(self.receipt_key(), doc)
         tmp = self.receipts / f".{tree}.{tag}.tmp"
-        tmp.write_text("full v2\n")
+        tmp.write_text(json.dumps(doc, indent=1) + "\n")
         return tmp
 
-    def record_receipt(self, tree, tag=None):
+    def record_receipt(self, tree, meta, tag=None):
         # Two full gates on one tree (two worktrees at the same commit) both stage and then
         # rename; a shared temp name lets the first rename take the second writer's file, so
         # the second rename fails and a passing gate exits 1. The tag keeps them apart.
-        os.replace(self.stage_receipt(tree, os.getpid() if tag is None else tag), self.receipts / tree)
+        os.replace(self.stage_receipt(tree, os.getpid() if tag is None else tag, meta), self.receipts / tree)
 
     def write_json(self, path, obj):
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -932,8 +990,15 @@ def self_test():
         main = tmp / "main"
         t = Train(main)
 
+        gate_log = tmp / "gate.log"
+        gate_log.write_text("== local gate PASS\n")
+
+        def meta(tree="t"):
+            return dict(head=tree, steps=55, holder="selftest", run_id="r", log=str(gate_log))
+
         def receipt(wt):
-            (t.receipts / git("rev-parse", "HEAD^{tree}", cwd=wt)).write_text("full v2\n")
+            tree = git("rev-parse", "HEAD^{tree}", cwd=wt)
+            t.record_receipt(tree, meta(tree))
 
         def lane(name, content, fname=None, start="origin/main"):
             wt = tmp / name
@@ -1130,10 +1195,10 @@ def self_test():
         # Two receipt writers on one tree, forced to interleave stage A, stage B, rename A,
         # rename B: both renames succeed with distinct tags; a shared tag loses B's file.
         tree = "f" * 40
-        a, b = t.stage_receipt(tree, "a"), t.stage_receipt(tree, "b")
+        a, b = t.stage_receipt(tree, "a", meta(tree)), t.stage_receipt(tree, "b", meta(tree))
         os.replace(a, t.receipts / tree); os.replace(b, t.receipts / tree)
         assert t.full_receipt(tree)
-        a, b = t.stage_receipt(tree, "same"), t.stage_receipt(tree, "same")
+        a, b = t.stage_receipt(tree, "same", meta(tree)), t.stage_receipt(tree, "same", meta(tree))
         os.replace(a, t.receipts / tree)
         try:
             os.replace(b, t.receipts / tree)
@@ -1141,8 +1206,39 @@ def self_test():
         except FileNotFoundError:
             pass
         (t.receipts / tree).unlink()
-        assert subprocess.run(me + ["record-receipt", "--tree", tree], cwd=main, capture_output=True).returncode == 0
+        cli = me + ["record-receipt", "--tree", tree, "--head", tree, "--steps", "55",
+                    "--holder", "selftest", "--run-id", "r", "--log", str(gate_log)]
+        assert subprocess.run(cli, cwd=main, capture_output=True).returncode == 0
         assert t.full_receipt(tree) and not list(t.receipts.glob(".*.tmp"))
+
+        # A receipt counts only if the gate wrote it: hand-made files, edited fields, another
+        # tree's receipt, a missing log, a missing key and a post-cutoff `full v2` all fail.
+        good = (t.receipts / tree).read_text()
+        for label, text in (
+            ("hand-typed v2", "full v2\n"),
+            ("empty", ""),
+            ("no mac", json.dumps({k: v for k, v in json.loads(good).items() if k != "mac"})),
+            ("edited step count", good.replace('"steps": 55', '"steps": 56')),
+            ("exit not zero", good.replace('"exit": 0', '"exit": 1')),
+            ("forged mac", good.replace(json.loads(good)["mac"], "0" * 64)),
+            ("fast mode", good.replace('"mode": "full"', '"mode": "fast"')),
+        ):
+            (t.receipts / tree).write_text(text)
+            assert not t.full_receipt(tree), f"{label} receipt accepted"
+        (t.receipts / tree).write_text(good)
+        assert t.full_receipt(tree)
+        other = "e" * 40
+        (t.receipts / other).write_text(good)
+        assert not t.full_receipt(other), "another tree's receipt accepted"
+        (t.receipts / other).unlink()
+        gate_log.rename(gate_log.with_name("gone.log"))
+        assert not t.full_receipt(tree), "receipt with a missing log accepted"
+        gate_log.with_name("gone.log").rename(gate_log)
+        assert t.full_receipt(tree)
+        (t.receipts / tree).write_text("full v2\n")
+        os.utime(t.receipts / tree, (RECEIPT_V2_CUTOFF - 10, RECEIPT_V2_CUTOFF - 10))
+        assert t.full_receipt(tree), "pre-cutoff v2 receipt rejected"
+        (t.receipts / tree).write_text(good)
 
         def move_main(name):
             m = lane(name, "1")
@@ -1730,7 +1826,13 @@ def main(argv):
     en.add_argument("--sha", required=True)
     en.add_argument("--pid", type=int, default=os.getppid())
     sub.add_parser("has-receipt").add_argument("--sha", required=True)
-    sub.add_parser("record-receipt").add_argument("--tree", required=True)
+    rr = sub.add_parser("record-receipt")
+    rr.add_argument("--tree", required=True)
+    rr.add_argument("--head", required=True)
+    rr.add_argument("--steps", type=int, required=True)
+    rr.add_argument("--holder", required=True)
+    rr.add_argument("--run-id", required=True)
+    rr.add_argument("--log", required=True)
     for name in ("run", "withdraw", "status"):
         sub.add_parser(name).add_argument("--key", required=True)
     fin = sub.add_parser("finish")
@@ -1746,7 +1848,9 @@ def main(argv):
     if ns.cmd == "record-receipt":
         if not re.fullmatch(r"[0-9a-f]{40,64}", ns.tree):
             raise SystemExit(f"land-train: not a tree id: {ns.tree!r}")
-        t.record_receipt(ns.tree)
+        if not Path(ns.log).is_file():
+            raise SystemExit(f"land-train: gate log not found: {ns.log}")
+        t.record_receipt(ns.tree, dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve())))
         return 0
     if ns.cmd == "withdraw":
         t.withdraw(ns.key)

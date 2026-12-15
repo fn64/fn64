@@ -38,7 +38,9 @@ if [[ -z "${FN64_BUILD_SLOT_HELD:-}" && "${FN64_BUILD_SLOT:-}" != "off" ]]; then
 fi
 
 # A full pass on a clean tree records the same receipt land.sh checks, so gating a branch
-# and then landing it runs the full gate once, not twice. Never write receipts by hand.
+# and then landing it runs the full gate once, not twice. The receipt carries the tree, step count,
+# exit status, this run's log path and an HMAC; land-train.py rejects a receipt that lacks them,
+# so never write one by hand.
 gate_tree=""
 if [[ $fast -eq 0 && -z "$(git status --porcelain --untracked-files=no)" ]]; then
   gate_tree="$(git rev-parse 'HEAD^{tree}')"
@@ -54,6 +56,14 @@ mode=full; [[ $fast -eq 1 ]] && mode=fast
 export FN64_GATE_MODE=$mode FN64_GATE_RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
 export FN64_GATE_TIMINGS="${FN64_GATE_TIMINGS:-$(git rev-parse --git-common-dir)/fn64-gate-runs/$(printf %s "$holder" | tr -c 'A-Za-z0-9._-' _).timings.jsonl}"
 mkdir -p "$(dirname "$FN64_GATE_TIMINGS")" 2>/dev/null || echo "local-gate: step timings unavailable at $FN64_GATE_TIMINGS" >&2
+gate_log_dir="$(git rev-parse --git-common-dir)/fn64-gate-logs"
+gate_log="$gate_log_dir/$(printf %s "$holder" | tr -c 'A-Za-z0-9._-' _)-$FN64_GATE_RUN_ID.log"
+if mkdir -p "$gate_log_dir" 2>/dev/null && : >"$gate_log" 2>/dev/null; then
+  find "$gate_log_dir" -name '*.log' -mtime +7 -delete 2>/dev/null || true
+  exec > >(tee -a "$gate_log") 2>&1
+else
+  gate_log=""
+fi
 gate_started=$(date +%s)
 gate_passed=0
 gate_report() {
@@ -106,7 +116,9 @@ fi
 printf '\n== local gate steps passed at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"
 if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
       && -z "$(git status --porcelain --untracked-files=no)" ]]; then
-  python3 scripts/land-train.py record-receipt --tree "$gate_tree" \
+  [[ -n "$gate_log" ]] || { echo "local-gate: no gate log, so no receipt can be recorded" >&2; exit 1; }
+  python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)" \
+    --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log" \
     || { echo "local-gate: could not record the receipt" >&2; exit 1; }
   printf '== receipt recorded for tree %s\n' "$gate_tree"
 fi
