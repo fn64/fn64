@@ -688,8 +688,15 @@ def self_test():
             assert w.once() == "unchanged" and w.alive()
             write_json(w.heartbeat, {"pid": 2 ** 22 + 7, "at": time.time()})
             assert not w.alive()
-            # A recycled pid: a live process, but not the one that wrote the heartbeat.
+            # A recycled pid: a live process, but not the one that wrote the heartbeat. ps prints
+            # start times to the second, so a stand-in started in the writer's second would pass:
+            # start it again until its second differs. A pid reused within that second goes undetected.
             other = subprocess.Popen(["sleep", "30"])
+            while proc_start(other.pid) == w.started:
+                other.kill()
+                other.wait()
+                time.sleep(0.2)
+                other = subprocess.Popen(["sleep", "30"])
             try:
                 write_json(w.heartbeat, {"pid": other.pid, "started": w.started, "at": time.time()})
                 assert not w.alive(), "alive on a recycled pid"
