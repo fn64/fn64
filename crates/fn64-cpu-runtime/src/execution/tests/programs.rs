@@ -1501,6 +1501,105 @@ use crate::{measure_cpu_run, CpuRunCounts};
     }
 
     #[test]
+    fn device_access_stalls_spend_the_dispatch_slice() {
+        let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let mut runner = |_entry, _budget| {
+            crate::charge_mmio_stall_cycles(3);
+            BlockRun::new(BlockExit::Transfer(entry), 1)
+        };
+        let mut resolver = |_source_bank, _target_pc| unreachable!();
+
+        // Each block retires one instruction and stalls three cycles on a
+        // device read, so a ten-cycle slice holds three blocks, not ten.
+        assert_eq!(
+            dispatch_until_boundary(
+                entry,
+                InstructionBudget::new(10).unwrap(),
+                &mut runner,
+                &mut resolver,
+            ),
+            Ok(DispatchRun {
+                exit: BlockExit::Checkpoint(entry),
+                instructions: 3,
+                blocks: 3,
+            })
+        );
+        assert_eq!(crate::take_mmio_stall_cycles(), 9);
+    }
+
+    #[test]
+    fn a_dispatch_leaves_stalls_its_caller_already_counted_to_the_caller() {
+        let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let mut runner = |_entry, _budget| BlockRun::new(BlockExit::Transfer(entry), 1);
+        let mut resolver = |_source_bank, _target_pc| unreachable!();
+
+        // A unified slice passes its remaining budget, already net of the
+        // stall it owes, into the static dispatcher.
+        crate::charge_mmio_stall_cycles(5);
+        assert_eq!(
+            dispatch_until_boundary(
+                entry,
+                InstructionBudget::new(10).unwrap(),
+                &mut runner,
+                &mut resolver,
+            ),
+            Ok(DispatchRun {
+                exit: BlockExit::Checkpoint(entry),
+                instructions: 10,
+                blocks: 10,
+            })
+        );
+        assert_eq!(crate::take_mmio_stall_cycles(), 5);
+    }
+
+    #[test]
+    fn installing_mmio_hooks_discards_an_earlier_run_s_stall() {
+        crate::charge_mmio_stall_cycles(7);
+        let previous = crate::set_mmio_hooks(None, None);
+        assert_eq!(crate::mmio_stall_cycles(), 0);
+        crate::set_mmio_hooks(previous.0, previous.1);
+    }
+
+    #[test]
+    fn host_work_through_the_hooks_charges_no_guest_stall() {
+        crate::charge_mmio_stall_cycles(4);
+        crate::without_mmio_stall_charges(|| crate::charge_mmio_stall_cycles(194));
+        assert_eq!(crate::take_mmio_stall_cycles(), 4);
+    }
+
+    #[test]
+    fn device_access_stalls_spend_the_block_program_slice() {
+        fn stalling_runner(
+            entry: ExecutionKey,
+            _budget: InstructionBudget,
+            _ctx: &mut RecompContext,
+            _mem: &mut Rdram<'_>,
+        ) -> BlockRun {
+            crate::charge_mmio_stall_cycles(3);
+            BlockRun::new(BlockExit::Transfer(entry), 1)
+        }
+        let bank = BankId::new(0xc0de);
+        let entry = ExecutionKey::new(bank, VA);
+        let program = catalog_test_program(bank, stalling_runner, 0x57);
+        let mut storage = [];
+        let mut mem = Rdram::new(&mut storage);
+        let mut ctx = RecompContext::new();
+        let mut resolver = |_source_bank: BankId, _target_pc: GuestPc| unreachable!();
+
+        let run = program
+            .dispatch(
+                entry,
+                InstructionBudget::new(10).unwrap(),
+                &mut ctx,
+                &mut mem,
+                &mut resolver,
+            )
+            .unwrap();
+        assert_eq!((run.exit, run.instructions, run.blocks), (BlockExit::Checkpoint(entry), 3, 3));
+        assert_eq!(crate::take_mmio_stall_cycles(), 9);
+    }
+
+    #[test]
     fn dispatcher_rejects_non_progress_and_budget_violations() {
         let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
         let budget = InstructionBudget::new(2).unwrap();

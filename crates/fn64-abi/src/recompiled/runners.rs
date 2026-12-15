@@ -204,8 +204,10 @@ pub(super) fn run_block_program(
         });
         let image_changed_entry = match dispatched.exit {
             BlockExit::ImageChanged { at, miss } => Some(
-                activate_fetch_generation(live, at, miss, |offset| {
-                    mem.load_b(0xFFFF_FFFF_8000_0000u64 + u64::from(offset)) as u8
+                fn64_cpu_runtime::without_mmio_stall_charges(|| {
+                    activate_fetch_generation(live, at, miss, |offset| {
+                        mem.load_b(0xFFFF_FFFF_8000_0000u64 + u64::from(offset)) as u8
+                    })
                 })
                 .unwrap_or_else(|error| recompiled_gap_panic(error.to_string())),
             ),
@@ -223,9 +225,12 @@ pub(super) fn run_block_program(
                 .borrow_mut()
                 .as_mut()
                 .and_then(|catalog| {
-                    match catalog.activate_for_fault_with(fault, ctx, |vaddr| {
-                        mem.load_bu(0xffff_ffff_0000_0000u64 | u64::from(vaddr))
-                    }) {
+                    let activated = fn64_cpu_runtime::without_mmio_stall_charges(|| {
+                        catalog.activate_for_fault_with(fault, ctx, |vaddr| {
+                            mem.load_bu(0xffff_ffff_0000_0000u64 | u64::from(vaddr))
+                        })
+                    });
+                    match activated {
                         Ok(resolution) => Some(resolution.entry),
                         Err(GenerationLookupError::UnmappedPc { .. }) => None,
                         Err(error) => recompiled_gap_panic(format!(
@@ -283,6 +288,7 @@ pub(super) fn run_block_program(
         if dispatched.instructions > 0 {
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
+                stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
             });
         }
         match dispatched.exit {
@@ -709,6 +715,7 @@ pub(super) fn dispatch_unified_catalog_slice(
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) -> Result<fn64_cpu_runtime::DispatchRun, RunnersDispatchError> {
+    let stall_at_entry = fn64_cpu_runtime::mmio_stall_cycles();
     let mut instructions = 0u32;
     let mut blocks = 0u32;
     let census = dispatch_census::enabled();
@@ -739,6 +746,10 @@ pub(super) fn dispatch_unified_catalog_slice(
             .get()
             .checked_sub(instructions)
             .ok_or(RunnersDispatchError::UnifiedSliceBudgetExceeded)?;
+        // Device-access stalls this slice incurs spend it like retired
+        // instructions.
+        let remaining = remaining
+            .saturating_sub(fn64_cpu_runtime::mmio_stall_cycles().saturating_sub(stall_at_entry));
         if remaining < InstructionBudget::MIN {
             finish_slice!(fn64_cpu_runtime::DispatchRun {
                 exit: BlockExit::Checkpoint(target.key()),
@@ -1020,15 +1031,15 @@ fn retire_inert_idle_spin(
         dispatch_census::record_idle_spin(dispatch_census::IdleSpin::Declined);
         return;
     };
-    let reached = crate::host::sim_time() + u64::from(dispatched.instructions);
+    // The checkpoint after this call also charges the pending device stalls.
+    let charged = dispatched
+        .instructions
+        .saturating_add(fn64_cpu_runtime::mmio_stall_cycles());
+    let reached = crate::host::sim_time() + u64::from(charged);
     let wanted = horizon
         .saturating_sub(reached)
         .div_ceil(u64::from(IDLE_SPIN_ITERATION_INSTRUCTIONS));
-    let room = budget
-        .get()
-        .checked_sub(dispatched.instructions)
-        .expect("a dispatch slice never retires more than its budget")
-        / IDLE_SPIN_ITERATION_INSTRUCTIONS;
+    let room = budget.get().saturating_sub(charged) / IDLE_SPIN_ITERATION_INSTRUCTIONS;
     let iterations = u32::try_from(wanted).map_or(room, |wanted| wanted.min(room));
     if iterations == 0 {
         dispatch_census::record_idle_spin(dispatch_census::IdleSpin::AtHorizon);
@@ -1293,6 +1304,7 @@ fn run_catalog_block_program_dynamic(
             }
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
+                stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
             });
             // Resolution below translates through the TLB other threads
             // may have changed while this one was parked.
@@ -1584,6 +1596,7 @@ pub(super) fn run_catalog_block_program(
             }
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
+                stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
             });
             // The ON-STACK cost of suspending: the journal flush and the switch
             // itself, with the time this stack spent PARKED subtracted by

@@ -2838,14 +2838,17 @@ impl Executor {
                 // resumed at the following host statement and corrupted state.
                 self.stop_thread(id);
             }
-            Yield::InstructionCheckpoint { instructions } => {
+            Yield::InstructionCheckpoint {
+                instructions,
+                stall_cycles,
+            } => {
                 assert!(
-                    instructions > 0,
+                    instructions > 0 || stall_cycles > 0,
                     "translated instruction checkpoint must make guest progress"
                 );
                 let now = self
                     .sim_time
-                    .checked_add(Cycles::new(u64::from(instructions)))
+                    .checked_add(Cycles::new(u64::from(instructions) + u64::from(stall_cycles)))
                     .expect("translated instruction checkpoint overflows virtual time");
                 // Interleaving closed here: checkpoint yield -> intermediate
                 // device deadline -> equal-cycle timer -> later resume. The

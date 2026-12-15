@@ -419,6 +419,19 @@ fn interior_count_reads_include_the_live_half_rate_phase() {
 }
 
 #[test]
+fn interior_count_reads_include_uncharged_device_stalls() {
+    let mut ctx = RecompContext::new();
+    ctx.synchronize_cop0_timing(100, 0, 0);
+
+    // Four retired instructions plus a six-cycle RCP register read: ten
+    // CPU cycles, five Count ticks.
+    crate::charge_mmio_stall_cycles(6);
+    assert_eq!(ctx.read_cop0_count_interior(4), 105);
+    assert_eq!(crate::take_mmio_stall_cycles(), 6);
+    assert_eq!(ctx.read_cop0_count_interior(4), 102);
+}
+
+#[test]
 #[should_panic(expected = "CP0 Count half-rate phase must be zero or one")]
 fn cop0_timing_sync_rejects_an_invalid_half_rate_phase() {
     let mut ctx = RecompContext::new();

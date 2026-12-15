@@ -319,7 +319,8 @@ impl ExecutorYieldCensus {
     }
 
     fn arm_checkpoint_followup(&mut self, thread: ThreadId, result: &CoroutineResult<Yield, ()>) {
-        let CoroutineResult::Yield(Yield::InstructionCheckpoint { instructions }) = result else {
+        let CoroutineResult::Yield(Yield::InstructionCheckpoint { instructions, .. }) = result
+        else {
             return;
         };
         let Some(row) = self.threads.iter_mut().find(|row| row.thread == thread) else {
@@ -513,7 +514,10 @@ mod tests {
         census.record(
             6,
             Resume::Continue,
-            &CoroutineResult::Yield(Yield::InstructionCheckpoint { instructions: 250 }),
+            &CoroutineResult::Yield(Yield::InstructionCheckpoint {
+                instructions: 250,
+                stall_cycles: 0,
+            }),
             Duration::ZERO,
         );
         census.record(
@@ -549,7 +553,10 @@ mod tests {
         census.record(
             6,
             Resume::Continue,
-            &CoroutineResult::Yield(Yield::InstructionCheckpoint { instructions: 250 }),
+            &CoroutineResult::Yield(Yield::InstructionCheckpoint {
+                instructions: 250,
+                stall_cycles: 0,
+            }),
             Duration::ZERO,
         );
         census.record(
@@ -587,7 +594,10 @@ mod tests {
             census.record(
                 6,
                 Resume::Continue,
-                &CoroutineResult::Yield(Yield::InstructionCheckpoint { instructions }),
+                &CoroutineResult::Yield(Yield::InstructionCheckpoint {
+                    instructions,
+                    stall_cycles: 0,
+                }),
                 Duration::ZERO,
             );
         }
@@ -613,7 +623,7 @@ mod tests {
             (Resume::Continue, Yield::StopSelf),
             (
                 Resume::Delivered(7),
-                Yield::InstructionCheckpoint { instructions: 1 },
+                Yield::InstructionCheckpoint { instructions: 1, stall_cycles: 0 },
             ),
             (
                 Resume::Continue,

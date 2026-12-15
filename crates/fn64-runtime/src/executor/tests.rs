@@ -1044,10 +1044,34 @@ fn saved_mask(bits: u8) -> SavedRcpInterruptMask {
 }
 
 #[test]
+fn a_checkpoint_charges_retired_instructions_plus_device_stalls() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |yielder, _| {
+        let _ = yielder.suspend(Yield::InstructionCheckpoint {
+            instructions: 3,
+            stall_cycles: 194,
+        });
+        let _ = yielder.suspend(Yield::InstructionCheckpoint {
+            instructions: 0,
+            stall_cycles: 6,
+        });
+    });
+    exec.start_thread(1);
+
+    assert!(exec.run_one_step());
+    let first = exec.take_pending_time_target().expect("first checkpoint target");
+    assert_eq!(first.get(), 197);
+    exec.advance_clock_to(first.get());
+    assert!(exec.run_one_step());
+    let second = exec.take_pending_time_target().expect("stall-only checkpoint target");
+    assert_eq!(second.get(), 203);
+}
+
+#[test]
 fn same_thread_checkpoint_resume_is_not_a_logical_switch() {
     let mut exec = Executor::new();
     exec.create_thread_with_saved_rcp_interrupt_mask(1, 10, saved_mask(0x12), |yielder, _| {
-        let _ = yielder.suspend(Yield::InstructionCheckpoint { instructions: 3 });
+        let _ = yielder.suspend(Yield::InstructionCheckpoint { instructions: 3, stall_cycles: 0 });
     });
     exec.start_thread(1);
 
@@ -1769,7 +1793,7 @@ fn idle_spin_horizon_refuses_under_the_compatibility_retrace_ticker() {
 
 fn checkpoint_then_stop(yielder: &corosensei::Yielder<Resume, Yield>, checkpoints: usize) {
     for _ in 0..checkpoints {
-        let _ = yielder.suspend(Yield::InstructionCheckpoint { instructions: 3 });
+        let _ = yielder.suspend(Yield::InstructionCheckpoint { instructions: 3, stall_cycles: 0 });
     }
     let _ = yielder.suspend(Yield::StopSelf);
 }

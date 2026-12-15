@@ -17,6 +17,8 @@ thread_local! {
     /// `MTC0 Status` just ahead of the loop would.
     static STATUS_ON_ENTRY: Cell<Option<u32>> = const { Cell::new(None) };
     static VECTORED_AT: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Device-read stall the spin's entry slice takes before `b self`.
+    static STALL_ON_ENTRY: Cell<u32> = const { Cell::new(0) };
 }
 
 fn spin_runner(
@@ -30,6 +32,7 @@ fn spin_runner(
             if let Some(status) = STATUS_ON_ENTRY.with(Cell::take) {
                 ctx.cop0_status = status;
             }
+            fn64_cpu_runtime::charge_mmio_stall_cycles(STALL_ON_ENTRY.with(Cell::take));
             ctx.advance_cop0_random(2);
             BlockRun::new(BlockExit::Yield(ExecutionKey::new(SPIN_BANK, SPIN_ENTRY)), 2)
         }
@@ -129,6 +132,18 @@ fn an_inert_idle_spin_reaches_the_next_deadline_in_one_step() {
         reached, FIRST_ITERATION_AT_OR_PAST_DEADLINE,
         "the batch ends where the per-iteration run first crosses the deadline"
     );
+}
+
+#[test]
+fn an_inert_idle_spin_batch_counts_the_entry_slice_device_stall() {
+    // An even (RCP register read) stall keeps the per-iteration crossing at
+    // the same cycle; the batch must not land a whole stall past it.
+    STALL_ON_ENTRY.with(|stall| {
+        stall.set(fn64_runtime::device::access_cost::RCP_REGISTER_READ_CYCLES)
+    });
+    let (steps, reached) = steps_to_timer_deadline(NOP, 4096);
+    assert_eq!(steps, 1);
+    assert_eq!(reached, FIRST_ITERATION_AT_OR_PAST_DEADLINE);
 }
 
 #[test]

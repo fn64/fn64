@@ -432,6 +432,51 @@ unsafe extern "C" fn legacy_c_direct_pif_interrupt_entry(rdram: *mut u8, ctx: *m
 
 #[test]
 #[cfg(not(feature = "recomp-rs"))]
+fn c_lane_device_accesses_charge_the_shared_region_table() {
+    thread_local! {
+        static CHARGED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+    unsafe extern "C" fn entry(_rdram: *mut u8, _ctx: *mut RecompContext) {
+        let charge = |access: &dyn Fn()| {
+            let before = crate::sim_time();
+            access();
+            CHARGED.with(|charged| charged.borrow_mut().push(crate::sim_time() - before));
+        };
+        for &(vaddr, _) in MMIO_COST_PROBES {
+            charge(&|| {
+                let _ = crate::fn64_c_mmio_read_w(vaddr);
+            });
+        }
+        charge(&|| {
+            let _ = crate::fn64_c_mmio_read_subword(0xFFFF_FFFF_A430_0009, 1);
+        });
+        charge(&|| crate::fn64_c_mmio_write_w(0xFFFF_FFFF_A450_000C, 0));
+    }
+
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x1000]);
+    with_host(|host| {
+        host.device_fabric
+            .set_pi_domain_timing(fn64_runtime::PiDomain::Domain1, RETAIL_PI_DOM1)
+    });
+    let mut rdram = vec![0u8; 0x1000];
+    unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
+    let mut steps = 0;
+    while crate::run_one_step() {
+        steps += 1;
+        assert!(steps < 100, "probe thread did not finish");
+    }
+
+    let mut expected = MMIO_COST_PROBES
+        .iter()
+        .map(|&(_, cycles)| u64::from(cycles))
+        .collect::<Vec<_>>();
+    expected.extend([2, 0]);
+    assert_eq!(CHARGED.with(|charged| charged.borrow().clone()), expected);
+}
+
+#[test]
+#[cfg(not(feature = "recomp-rs"))]
 fn raw_si_status_retires_masked_direct_pif_before_second_boot_command() {
     use fn64_runtime::{
         DeviceTraceKind, EmulatedInstant, InterruptOccurrence, InterruptSource::Si,
@@ -468,7 +513,8 @@ fn raw_si_status_retires_masked_direct_pif_before_second_boot_command() {
     let mut steps = 0;
     while crate::run_one_step() {
         steps += 1;
-        assert!(steps < 600, "boot polling did not finish");
+        // One step per 6-cycle SI_STATUS poll read across two 4616-cycle commands.
+        assert!(steps < 2_000, "boot polling did not finish");
         let current = with_host(|host| {
             host.pending_host_interrupt_routes
                 .iter()
@@ -493,19 +539,31 @@ fn raw_si_status_retires_masked_direct_pif_before_second_boot_command() {
         .filter(|event| event.kind == DeviceTraceKind::MiInterruptCleared(Si))
         .map(|event| event.at.get())
         .collect::<Vec<_>>();
+    // Writes post free and each SI_STATUS read stalls one RCP register read,
+    // so a command issued at `t` completes at `t + PIF` and is first seen by
+    // the poll read that ends on or after it.
+    const PIF: u64 = 4_616;
+    const ACCEPTED_SERVICE: u64 = 536;
+    let read = u64::from(fn64_runtime::device::access_cost::RCP_REGISTER_READ_CYCLES);
+    let seen_at =
+        |completion: u64, issued: u64| issued + (completion - issued).div_ceil(read) * read;
+    let first_seen = seen_at(PIF, 0);
     let first = InterruptOccurrence {
         source: Si,
-        at: EmulatedInstant::new(4648),
+        at: EmulatedInstant::new(PIF),
         event_sequence: 0,
     };
     let second = InterruptOccurrence {
         source: Si,
-        at: EmulatedInstant::new(9352),
+        at: EmulatedInstant::new(first_seen + PIF),
         event_sequence: 1,
     };
     assert_eq!(routes, [vec![], vec![first], vec![], vec![second], vec![]]);
     assert_eq!(accepted, [second]);
-    assert_eq!(clears, [4704, 9912]);
+    assert_eq!(
+        clears,
+        [first_seen, seen_at(first_seen + PIF, first_seen) + ACCEPTED_SERVICE]
+    );
     assert_eq!(device_snapshot().si_status, 0);
     assert_eq!(with_executor(|exec| exec.queue_valid_count(queue)), Some(0));
 }
@@ -549,7 +607,8 @@ fn masked_double_direct_pif_coalesces_to_single_retained_route_until_ack() {
     let mut steps = 0;
     while crate::run_one_step() {
         steps += 1;
-        assert!(steps < 900, "double direct-PIF boot polling did not finish");
+        // One step per 6-cycle SI_STATUS poll read across three 4616-cycle commands.
+        assert!(steps < 3_000, "double direct-PIF boot polling did not finish");
         let current = with_host(|host| {
             host.pending_host_interrupt_routes
                 .iter()
@@ -623,13 +682,8 @@ fn legacy_c_lane_samples_direct_pif_before_guest_continuation() {
         )
     };
 
-    assert!(crate::run_one_step());
-    assert_eq!(
-        LEGACY_C_DIRECT_PIF_MARKER.with(std::cell::Cell::get),
-        1,
-        "the charged write checkpoint must precede the PIF command"
-    );
-
+    // The PIF command write posts without a stall; the MI read after it
+    // parks the guest once the command has completed.
     assert!(crate::run_one_step());
     assert_eq!(
         LEGACY_C_DIRECT_PIF_MARKER.with(std::cell::Cell::get),
@@ -699,7 +753,6 @@ fn first_typed_resume_cannot_sample_parked_legacy_c_status() {
         )
     };
 
-    assert!(crate::run_one_step());
     assert!(crate::run_one_step());
     assert_eq!(LEGACY_C_DIRECT_PIF_MARKER.with(std::cell::Cell::get), 2);
     assert!(host_interrupt_occurrence_ready().is_some());
@@ -783,8 +836,7 @@ fn generated_c_mi_mask_command_survives_thread_switch_round_trip() {
         executor.start_thread(81);
     });
 
-    assert!(crate::run_one_step());
-    assert_eq!(a_marker.get(), 0, "raw MMIO charge did not checkpoint");
+    // An MI register write posts without stalling the CPU, so A runs to its pause.
     assert!(crate::run_one_step());
     assert_eq!(a_marker.get(), 1);
     assert_eq!(

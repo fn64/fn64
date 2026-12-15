@@ -297,27 +297,35 @@ pub enum RspRdpObservationKind {
     },
 }
 
-/// Guest cycles charged per generated-C raw RCP register access. Uncached
-/// MMIO stalls the real VR4300 for tens of cycles, and charging that time is
-/// also what keeps a raw `while (AI_STATUS & FULL)`-style poll loop live:
-/// device deadlines (AI drain, PI completion, VI retrace) only fire as
-/// virtual time advances, and the C lane has no instruction checkpoints of
-/// its own, so an uncharged poll would spin forever inside one scheduling
-/// slice (observed: WM2000's audio manager polling `0xA450000C`).
-/// ponytail: one flat cost, calibrate per-register timing if a title's
-/// faithful-rate work (docs/ROADMAP.md R5) ever needs it.
-const C_LANE_RAW_MMIO_ACCESS_CYCLES: u32 = 32;
-
-/// Charge the raw-access stall iff a guest coroutine is executing. Host-side
-/// callers (the c_smoke proxy binary, diagnostics) have no coroutine to
-/// suspend and no virtual clock to keep honest.
-fn charge_c_lane_mmio_access() {
-    if ACTIVE_YIELDER.with(|cell| cell.get()).is_some() {
-        suspend_active_coroutine(Yield::InstructionCheckpoint {
-            instructions: C_LANE_RAW_MMIO_ACCESS_CYCLES,
-        });
+/// Charge the stall one generated-C device access costs
+/// (`fn64_runtime::device::access_cost`, the table every CPU lane shares),
+/// iff a guest coroutine is executing. Suspending on each read is also what
+/// keeps a raw `while (AI_STATUS & FULL)`-style poll loop live: device
+/// deadlines (AI drain, PI completion, VI retrace) only fire as virtual time
+/// advances, and the C lane has no instruction checkpoints of its own
+/// (observed: WM2000's audio manager polling `0xA450000C`). Host-side callers
+/// (the c_smoke proxy binary, diagnostics) have no coroutine to suspend and
+/// no virtual clock to keep honest. A free access (a posted write) does not
+/// suspend, but it is still a legacy-C interrupt sample point.
+fn charge_c_lane_mmio_access(vaddr: u64, access: fn64_runtime::device::access_cost::MmioAccess) {
+    if ACTIVE_YIELDER.with(|cell| cell.get()).is_none() {
+        return;
+    }
+    match pi::mmio_access_cycles(vaddr, access) {
+        0 => sample_legacy_c_host_interrupt_boundary(),
+        stall_cycles => {
+            suspend_active_coroutine(Yield::InstructionCheckpoint {
+                instructions: 0,
+                stall_cycles,
+            });
+        }
     }
 }
+
+/// Guest cycles one retry of a host-run libultra call that found its device
+/// busy stands for: the call's own instructions as well as its status read.
+/// ponytail: one flat cost until host-run libultra calls are costed (#357).
+const GUEST_DEVICE_BUSY_RETRY_CYCLES: u32 = 32;
 
 /// Charge the stall a guest device-busy retry costs and give the executor a
 /// checkpoint, iff a guest coroutine is executing. This keeps a
@@ -325,7 +333,12 @@ fn charge_c_lane_mmio_access() {
 /// is genuinely full: completions only commit as virtual time advances, while
 /// a shim-level retry has no instruction checkpoint of its own.
 pub(crate) fn charge_guest_device_busy_retry() {
-    charge_c_lane_mmio_access();
+    if ACTIVE_YIELDER.with(|cell| cell.get()).is_some() {
+        suspend_active_coroutine(Yield::InstructionCheckpoint {
+            instructions: 0,
+            stall_cycles: GUEST_DEVICE_BUSY_RETRY_CYCLES,
+        });
+    }
 }
 
 /// How many generated-C loop back-edges one thread may take within a single
@@ -407,6 +420,7 @@ fn backedge_checkpoint() {
         // frames) crawling forward one checkpoint at a time.
         suspend_active_coroutine(Yield::InstructionCheckpoint {
             instructions: C_LANE_BACKEDGE_CHECKPOINT_THRESHOLD,
+            stall_cycles: 0,
         });
     });
 }
@@ -461,7 +475,7 @@ pub(crate) fn debug_boot_enabled() -> bool {
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_read_w(vaddr: u64) -> i32 {
     crate::guest_crash::guest_boundary("fn64_c_mmio_read_w", || {
-        charge_c_lane_mmio_access();
+        charge_c_lane_mmio_access(vaddr, fn64_runtime::device::access_cost::MmioAccess::Read);
         pi::read_raw_mmio_word(vaddr).unwrap_or_else(|| {
             panic!("generated-C raw MMIO read is outside the modeled RCP window: {vaddr:#018X}")
         }) as i32
@@ -471,7 +485,7 @@ pub extern "C" fn fn64_c_mmio_read_w(vaddr: u64) -> i32 {
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_write_w(vaddr: u64, value: u32) {
     crate::guest_crash::guest_boundary("fn64_c_mmio_write_w", || {
-        charge_c_lane_mmio_access();
+        charge_c_lane_mmio_access(vaddr, fn64_runtime::device::access_cost::MmioAccess::Write);
         assert!(
             pi::write_raw_mmio_word(vaddr, value),
             "generated-C raw MMIO write is outside the modeled RCP window: {vaddr:#018X}"
@@ -499,7 +513,7 @@ pub extern "C" fn fn64_c_mmio_read_subword(vaddr: u64, width: u32) -> u32 {
             width == 1 || vaddr & 1 == 0,
             "generated-C unaligned MMIO halfword read at {vaddr:#018X}"
         );
-        charge_c_lane_mmio_access();
+        charge_c_lane_mmio_access(vaddr, fn64_runtime::device::access_cost::MmioAccess::Read);
         let word_addr = vaddr & !3;
         let word = pi::read_raw_mmio_word(word_addr).unwrap_or_else(|| {
             panic!("generated-C raw MMIO read is outside the modeled RCP window: {vaddr:#018X}")
@@ -528,7 +542,7 @@ pub extern "C" fn fn64_c_mmio_write_subword(vaddr: u64, width: u32, value: u32) 
             width == 1 || vaddr & 1 == 0,
             "generated-C unaligned MMIO halfword write at {vaddr:#018X}"
         );
-        charge_c_lane_mmio_access();
+        charge_c_lane_mmio_access(vaddr, fn64_runtime::device::access_cost::MmioAccess::Write);
         let shift = if width == 1 {
             24 - ((vaddr as u32 & 3) * 8)
         } else {
@@ -2479,6 +2493,7 @@ fn suspend_active_coroutine_inner(yield_value: Yield, audited_clean_prefix: bool
             }
             let _ = suspend_and_sample(Yield::InstructionCheckpoint {
                 instructions: C_LANE_OS_CALL_CYCLES,
+                stall_cycles: 0,
             });
             #[cfg(feature = "recomp-rs")]
             {

@@ -1246,9 +1246,15 @@ where
 {
     let mut instructions = 0u32;
     let mut blocks = 0u32;
+    let stall_at_entry = crate::mmio_stall_cycles();
 
     loop {
-        let remaining = budget.get() - instructions;
+        // Device-access stalls this dispatch incurs spend its budget like
+        // retired instructions; a caller has already counted earlier ones.
+        let stalled = crate::mmio_stall_cycles().saturating_sub(stall_at_entry);
+        let remaining = budget
+            .get()
+            .saturating_sub(instructions.saturating_add(stalled));
         if remaining < InstructionBudget::MIN {
             return Ok(DispatchRun {
                 exit: BlockExit::Checkpoint(entry),

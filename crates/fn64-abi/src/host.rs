@@ -1830,8 +1830,10 @@ mod tests {
             executor.set_event_mesg(fn64_runtime::executor::OS_EVENT_VI, queue, 0x41);
             executor.set_timer(10, 0, queue, 0x42, 1);
             executor.create_thread(1, 1, |yielder, _| {
-                let _ = yielder
-                    .suspend(fn64_runtime::Yield::InstructionCheckpoint { instructions: 10 });
+                let _ = yielder.suspend(fn64_runtime::Yield::InstructionCheckpoint {
+                    instructions: 10,
+                    stall_cycles: 0,
+                });
             });
             executor.start_thread(1);
         });
@@ -1863,8 +1865,10 @@ mod tests {
             executor.set_event_mesg(fn64_runtime::executor::OS_EVENT_VI, queue, 0x51);
             executor.set_timer(20, 0, queue, 0x52, 1);
             executor.create_thread(1, 1, |yielder, _| {
-                let _ = yielder
-                    .suspend(fn64_runtime::Yield::InstructionCheckpoint { instructions: 30 });
+                let _ = yielder.suspend(fn64_runtime::Yield::InstructionCheckpoint {
+                    instructions: 30,
+                    stall_cycles: 0,
+                });
             });
             executor.start_thread(1);
         });
