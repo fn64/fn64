@@ -390,12 +390,12 @@ pub fn discover_guest_thread_globals(
     if !resident_vram.is_multiple_of(4) {
         return Err(HostBindingDiscoveryError::UnalignedImage);
     }
-    let get = unique_match(
+    let get = unique_entry_match(
         resident_words,
         resident_vram,
         GET_THREAD_PRI_WORDS,
         HostBindingSymbol::OsGetThreadPri,
-        is_get_thread_pri,
+        |body, _| is_get_thread_pri(body),
     )?;
     let set = unique_match(
         resident_words,

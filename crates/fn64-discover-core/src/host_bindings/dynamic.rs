@@ -821,7 +821,7 @@ fn running_thread_global_of_new_bindings(
     let body = |symbol: HostBindingSymbol, len: usize| {
         let binding = bindings.iter().find(|b| b.symbol == symbol)?;
         let index = ((binding.vram - image.va_start) / 4) as usize;
-        image.words.get(index..index + len)
+        image.words.get(index..(index + len).min(image.words.len()))
     };
     let get = body(HostBindingSymbol::OsGetThreadPri, GET_THREAD_PRI_WORDS)
         .map(get_thread_pri_running_thread_global);

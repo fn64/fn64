@@ -721,7 +721,7 @@ fn is_start_thread_register_resident(words: &[u32]) -> bool {
 }
 
 pub(super) const CREATE_THREAD_MAX_WORDS: usize = 128;
-pub(super) const GET_THREAD_PRI_WORDS: usize = 6;
+pub(super) const GET_THREAD_PRI_WORDS: usize = 7;
 pub(super) const SET_THREAD_PRI_WORDS: usize = 20;
 pub(super) const START_THREAD_WORDS: usize = 84;
 pub(super) const STOP_THREAD_WORDS: usize = 80;
@@ -953,16 +953,24 @@ fn stop_thread_path(
     None
 }
 
+/// `osGetThreadPri(OSThread* t = a0)`: a null `t` loads the running-thread
+/// global, then the routine returns `t->priority` (`+4`). The return load sits
+/// in the `jr ra` delay slot, or, in builds that leave delay slots unfilled,
+/// just before `jr ra; nop`.
 pub(super) fn is_get_thread_pri(words: &[u32]) -> bool {
-    words.len() >= 6
-        && op(words[0]) == 5
+    let load_priority = |word| is_lw_at(word, 2, 4, 4);
+    let filled = words.len() >= 6 && is_jr_ra(words[4]) && load_priority(words[5]);
+    let unfilled = words.len() >= 7
+        && load_priority(words[4])
+        && is_jr_ra(words[5])
+        && words[6] == 0;
+    op(words[0]) == 5
         && rs(words[0]) == 4
         && rt(words[0]) == 0
         && words[1] == 0
         && is_lui(words[2], 4)
         && is_lw(words[3], 4, 4)
-        && is_jr_ra(words[4])
-        && is_lw_at(words[5], 2, 4, 4)
+        && (filled || unfilled)
 }
 
 pub(super) fn is_set_thread_pri(words: &[u32]) -> bool {

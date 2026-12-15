@@ -417,12 +417,12 @@ pub fn discover_overlay_loader_host_bindings(
         HostBindingSymbol::OsEPiStartDma,
         |body, _| is_epi_start_dma(body),
     )?;
-    let get_thread_pri = unique_match(
+    let get_thread_pri = unique_entry_match(
         words,
         va_start,
         GET_THREAD_PRI_WORDS,
         HostBindingSymbol::OsGetThreadPri,
-        is_get_thread_pri,
+        |body, _| is_get_thread_pri(body),
     )?;
     let send = unique_entry_match(
         words,
