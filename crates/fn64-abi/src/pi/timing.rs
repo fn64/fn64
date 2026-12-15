@@ -780,7 +780,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                         sections.plan_static_mirror(rom_offset, completion.len)
                     {
                         let mut bytes = vec![0u8; completion.len as usize];
-                        pi_dma.read_rom_bytes(rom_offset, &mut bytes);
+                        pi_dma.read_rom_dma_bytes(rom_offset, &mut bytes);
                         let storage =
                             unsafe { fn64_runtime::RdramPtr::from_storage_ptr(pending.rdram) };
                         let mirror = RdramAddr::from_offset(static_off);

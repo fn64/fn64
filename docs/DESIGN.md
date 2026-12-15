@@ -3839,8 +3839,8 @@ scheduler's own contract.
   in PI Domain 1 Address 2 (`0x1000_0000..=0x1FBF_FFFF`, AD16 open-bus while
   partial EOF straddles stay strict; a PI DMA starting wholly beyond ROM reads
   each halfword as its own low 16 bus-address bits, per ISC ares `pi/bus.hpp`
-  `busRead<Half>`, while a DMA straddling the end of ROM stays strict in
-  `InMemoryRom::read_into`), direct
+  `busRead<Half>`, and a DMA straddling the end of ROM reads ROM up to the end
+  and those open-bus halfwords after it, `PiDma::read_rom_dma_bytes`), direct
   PI Domain 2 Address 2 (`0x0800_0000..=0x0FFF_FFFF`) SRAM reads/writes (with
   save-operation recording), 128 KiB FlashRAM hardware CIR/status/ID/buffer/array
   MMIO and mode-aware PI DMA (`DEVICE_TYPE_FLASH = 8` admitted on `PI_DOM2_ADDR2`,

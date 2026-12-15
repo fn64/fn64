@@ -215,8 +215,8 @@ impl PiDeviceAddress {
 /// ares `n64/pi/bus.hpp` `busRead<Half>`: `unmapped = (address & 0xFFFF) |
 /// (address << 16)`, truncated to 16 bits; `n64/pi/dma.cpp` advances
 /// `pbusAddress` by two per halfword). A DMA that straddles the end of ROM
-/// still traps in [`RomStorage::read_into`], matching the CPU read path's
-/// policy.
+/// reads ROM bytes up to the end and these halfwords after it; see
+/// [`PiDma::read_rom_dma_bytes`].
 fn fill_open_bus_dma(bus_start: u32, buf: &mut [u8]) {
     // AD16 bus cycles address whole halfwords.
     let bus_start = bus_start & !1;
@@ -646,6 +646,23 @@ impl<R: RomStorage> PiDma<R> {
         self.rom.read_into(rom_offset, buf);
     }
 
+    /// The bytes a ROM-to-RDRAM PI DMA of `buf.len()` bytes from `rom_offset`
+    /// delivers: mask ROM where the cart populates the address, and AD16 open
+    /// bus ([`fill_open_bus_dma`]) for every byte at or past the end of ROM.
+    /// The cart does not fault an over-read, so a DMA that starts inside ROM
+    /// and runs past its end completes with the open-bus tail.
+    pub fn read_rom_dma_bytes(&self, rom_offset: u32, buf: &mut [u8]) {
+        fill_open_bus_dma(0x1000_0000u32.wrapping_add(rom_offset), buf);
+        let in_rom = self
+            .rom
+            .len()
+            .saturating_sub(rom_offset as usize)
+            .min(buf.len());
+        if in_rom > 0 {
+            self.rom.read_into(rom_offset, &mut buf[..in_rom]);
+        }
+    }
+
     /// `osEPiStartDma(handle, mb, direction)`'s core transfer, once the
     /// caller (`fn64-abi`'s shim) has decoded the `OSIoMesg`, formed the
     /// public `handle->baseAddress | devAddr`, and classified the supported
@@ -714,11 +731,7 @@ impl<R: RomStorage> PiDma<R> {
             // native-word storage (dma_write_bytes does the swizzle).
             (DmaDirection::ToRdram, PiDeviceAddress::RomOffset(rom_offset)) => {
                 let mut buf = vec![0u8; len as usize];
-                if rom_offset as usize >= self.rom.len() {
-                    fill_open_bus_dma(0x1000_0000u32.wrapping_add(rom_offset), &mut buf);
-                } else {
-                    self.rom.read_into(rom_offset, &mut buf);
-                }
+                self.read_rom_dma_bytes(rom_offset, &mut buf);
                 rdram.dma_write_bytes(DmaWriterChannel::Pi, base, &buf);
             }
             // Domain-2 Address-2 READ (device -> RDRAM): consult any installed
@@ -979,17 +992,35 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "exceeds ROM length")]
-    fn dma_straddling_rom_end_still_traps() {
+    fn dma_straddling_rom_end_reads_rom_then_open_bus() {
         let mut dma = PiDma::new(InMemoryRom::new(vec![0xAAu8; 0x100]));
         let mut rdram = Rdram::new(64);
-        let _ = dma.start_dma(
+        let completion = dma.start_dma(
             &mut rdram,
             DmaDirection::ToRdram,
             RdramAddr::from_offset(0),
-            PiDeviceAddress::RomOffset(0xF8),
-            0x10,
+            PiDeviceAddress::RomOffset(0xFC),
+            8,
         );
+
+        assert_eq!(completion.len, 8);
+        // ROM 0xFC..0x100, then bus 0x1000_0100 and 0x1000_0102.
+        let read: Vec<u8> = (0..8)
+            .map(|k| rdram.read_bu(RdramAddr::from_offset(k)))
+            .collect();
+        assert_eq!(read, [0xAA, 0xAA, 0xAA, 0xAA, 0x01, 0x00, 0x01, 0x02]);
+
+        let mut direct = [0u8; 8];
+        dma.read_rom_dma_bytes(0xFC, &mut direct);
+        assert_eq!(direct.as_slice(), read.as_slice());
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds ROM length")]
+    fn programmed_rom_read_straddling_rom_end_still_traps() {
+        let dma = PiDma::new(InMemoryRom::new(vec![0xAAu8; 0x100]));
+        let mut buf = [0u8; 8];
+        dma.read_rom_bytes(0xFC, &mut buf);
     }
 
     #[test]
