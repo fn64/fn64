@@ -12,19 +12,25 @@ command per line, in gate order:
   desktop  `cargo build|nextest ...` steps of desktop-platforms (the macOS leg)
   full     any step whose line above is `# local-gate: full-only` (slow Metal suites,
            the merge train's self-test): skipped by `local-gate.sh --fast`
+  light    any step whose line above is `# local-gate: light`: a Python check that starts no
+           cargo. local-gate.sh runs these one after another in a background stream
+           (scripts/gate-light.py) while the cargo steps run; the stream puts failing cargo,
+           rustc, rustup and sccache stubs first on PATH, so a light step that starts a build
+           fails loudly. `light` plus `full-only` is family `lightfull`.
 
 Unknown step shapes fail loudly: a `run:` that is a block scalar, a `run:` that
 is not a recognised family, or a `uses:` that is neither ignored nor mapped.
 Linux-only package installs (`sudo apt-get`) are skipped.
 
-Usage: pipeline-ci-steps.py [--skip FAMILY]... [--self-test]
+Usage: pipeline-ci-steps.py [--skip FAMILY]... [--only FAMILY]... [--self-test]
 """
 import re
 import sys
 from pathlib import Path
 
 CI = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
-ORDER = ["python", "deny", "clippy", "test", "desktop", "full"]
+ORDER = ["python", "deny", "clippy", "test", "desktop", "full", "light", "lightfull"]
+OPTIONAL = {"full", "light", "lightfull"}
 JOB_FAMILY = {"docs": "python", "lint": "clippy", "test": "test", "desktop-platforms": "desktop"}
 USES_MAPPED = {"EmbarkStudios/cargo-deny-action": ("deny", "cargo deny check")}
 USES_IGNORED = (
@@ -41,6 +47,7 @@ RUN_PREFIX = {
     "desktop": ("cargo nextest ", "cargo build "),
 }
 FULL_ONLY_MARK = "# local-gate: full-only"
+LIGHT_MARK = "# local-gate: light"
 
 
 def steps(text):
@@ -49,9 +56,13 @@ def steps(text):
     in_jobs = False
     pending_block = None
     full_only = False
+    light = False
     for n, line in enumerate(text.splitlines(), 1):
         if line.strip() == FULL_ONLY_MARK:
             full_only = True
+            continue
+        if line.strip() == LIGHT_MARK:
+            light = True
             continue
         if re.match(r"^jobs:\s*$", line):
             in_jobs = True
@@ -70,13 +81,13 @@ def steps(text):
             kind, value = m.groups()
             if kind == "run" and value in ("|", ">", "|-", ">-"):
                 raise SystemExit(f"ci.yml:{n}: block-scalar run in job {job!r}; teach pipeline-ci-steps.py")
-            yield job, kind, value, full_only
-            full_only = False
+            yield job, kind, value, full_only, light
+            full_only = light = False
 
 
 def commands(text):
     out = {k: [] for k in ORDER}
-    for job, kind, value, full_only in steps(text):
+    for job, kind, value, full_only, light in steps(text):
         family = JOB_FAMILY.get(job)
         if kind == "uses":
             action = value.split("@")[0]
@@ -92,9 +103,14 @@ def commands(text):
             continue
         if not value.startswith(RUN_PREFIX[family]):
             raise SystemExit(f"ci.yml: unrecognised `run: {value}` in job {job!r}; teach pipeline-ci-steps.py")
-        out["full" if full_only else family].append(value)
+        if light:
+            if family != "python":
+                raise SystemExit(f"ci.yml: `# local-gate: light` on `{value}` in job {job!r}; only python steps can be light")
+            out["lightfull" if full_only else "light"].append(value)
+        else:
+            out["full" if full_only else family].append(value)
     for fam in ORDER:
-        if fam != "full" and not out[fam]:
+        if fam not in OPTIONAL and not out[fam]:
             raise SystemExit(f"ci.yml yielded no {fam!r} commands; parser out of step with the workflow")
     return out
 
@@ -126,6 +142,17 @@ def self_test():
         except SystemExit:
             continue
         raise AssertionError(f"{what} was accepted")
+    two = sample.replace("      - run: python3 scripts/a.py --self-test\n", "      - run: python3 scripts/a.py --self-test\n      # local-gate: light\n      - run: python3 scripts/b.py\n")
+    got = commands(two)
+    assert got["light"] == ["python3 scripts/b.py"] and got["python"] == ["python3 scripts/a.py --self-test"], got
+    got = commands(two.replace("      # local-gate: full-only\n      - run: python3 scripts/slow.py", "      # local-gate: light\n      # local-gate: full-only\n      - run: python3 scripts/slow.py"))
+    assert got["lightfull"] == ["python3 scripts/slow.py --self-test"] and got["full"] == ["cargo nextest run -p slow"], got
+    try:
+        commands(two.replace("      - run: cargo clippy --workspace", "      # local-gate: light\n      - run: cargo clippy --workspace"))
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("a cargo step was accepted as light")
     print("pipeline-ci-steps self-test ok")
 
 
@@ -133,9 +160,10 @@ def main(argv):
     if "--self-test" in argv:
         return self_test()
     skip = {argv[i + 1] for i, a in enumerate(argv) if a == "--skip"}
+    only = {argv[i + 1] for i, a in enumerate(argv) if a == "--only"}
     cmds = commands(CI.read_text())
     for fam in ORDER:
-        if fam not in skip:
+        if fam not in skip and (not only or fam in only):
             print("\n".join(cmds[fam]))
 
 

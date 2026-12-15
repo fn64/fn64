@@ -144,70 +144,98 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ripgrep zsh
       - run: python3 scripts/lint-docs.py
       # lint-docs anchor and symbol-citation checks (follow-up to CLEANUP-2026-09).
+      # local-gate: light
       - run: python3 scripts/test-lint-docs-anchors.py
       # lint-docs.py already runs this in check mode via check_knob_registry;
       # a separate step gives it its own CI log section and a failure that
       # names the registry specifically rather than "lint-docs failed".
+      # local-gate: light
       - run: python3 scripts/knob-registry.py
       # The lint itself is checked first: it enforces a whole-crate rule
       # ("only diag_env may read the environment"), so a checker that silently
       # stopped matching would report clean over 300 unexamined files.
+      # local-gate: light
       - run: python3 scripts/lint-hot-path-env.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-hot-path-env.py
       # A panic inside a destructor during unwinding aborts the process; the
       # self-test runs first so a checker that stopped matching cannot pass.
+      # local-gate: light
       - run: python3 scripts/lint-drop-unwind.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-drop-unwind.py
       # A panic out of an `extern "C"` export aborts at the FFI frame; every
       # fn64-abi export must sit behind the guest panic boundary.
+      # local-gate: light
       - run: python3 scripts/lint-abi-boundary.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-abi-boundary.py
       # Task 4.7. Same "check the checker first" reason as above, and for the
       # same reason it matters more here: this one runs in WARN mode against a
       # four-figure backlog, so a checker that silently stopped matching would
       # report a falling count as progress. It exits 0 today; Step 3 flips it
       # to `--fail` once the count reaches zero.
+      # local-gate: light
       - run: python3 scripts/lint-unsafe-safety.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-unsafe-safety.py
       # crates/fn64-shell/rs is a standalone workspace, so NOTHING else in CI
       # builds it: a dependency added to crates/fn64-shell/Cargo.toml alone is
       # invisible until someone runs scripts/play-wm2000.sh. That is exactly
       # how the thiserror conversion left the WM2000 play lane unbuildable.
       # Self-test first, same reason as lint-hot-path-env above.
+      # local-gate: light
       - run: python3 scripts/lint-rs-lane-manifest.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-rs-lane-manifest.py
       # A test that quotes its own crate's source with `include_str!` and
       # asserts a literal needle still occurs in it (task 2.4 broke one such
       # pin and silently widened another in the same PR). Turns that class of
       # break into a lint message naming the test and the moved needle.
+      # local-gate: light
       - run: python3 scripts/lint-source-pins.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-source-pins.py
       # rust-toolchain.toml pins one exact rustc and CI installs that same one (#306).
+      # local-gate: light
       - run: python3 scripts/lint-toolchain-pin.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-toolchain-pin.py
       # Which CARGO_TARGET_DIR a worktree gets (External volume; a migrated worktree's
       # ./target symlink must resolve to its physical path or the release harness
       # rejects the executable path).
+      # local-gate: light
       - run: python3 scripts/test-pipeline-build-root.py
       # sync-main.sh, the stale-base refusal and the adaptive build-jobs wrapper
       # (docs/PIPELINE.md#stay-on-the-latest-landing).
+      # local-gate: light
       - run: python3 scripts/test-sync-main.py
+      # local-gate: light
       - run: python3 scripts/test-pipeline-slot-jobs.py
+      # local-gate: light
       - run: python3 scripts/pipeline-landed-signal.py --self-test
+      # local-gate: light
       - run: python3 scripts/pipeline-util-log.py --self-test
+      # local-gate: light
       - run: python3 scripts/test-pipeline-install-runner-slot.py
+      # local-gate: light
       - run: python3 scripts/test-pipeline-install-util-log.py
       # Every improvement is generic hardware/OS behavior, never a per-ROM or
       # per-title special case: no digest/header conditionals in product code
       # (docs/CLEAN-ROOM.md#generic-behavior-only).
+      # local-gate: light
       - run: python3 scripts/lint-per-rom.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-per-rom.py
       # The scheduled-main.yml `report` job's failure filter (known-failing lanes are not a failure).
+      # local-gate: light
       - run: python3 scripts/ci-scheduled-report.py --self-test
       # No retail titles in tracked files. The title list is private, so this
       # skips with a notice on hosted runners and fails closed on the Studio
       # (docs/CLEAN-ROOM.md#no-retail-titles-in-git).
+      # local-gate: light
       - run: python3 scripts/lint-clean-room-names.py --self-test
+      # local-gate: light
       - run: python3 scripts/lint-clean-room-names.py
       # Task 4.6's invariant: the RT64 characterization crate is a one-way
       # leaf (nothing depends on it), so no literal port can reach a rendered
@@ -215,31 +243,44 @@ jobs:
       - run: python3 scripts/lint-rt64-ports-inert.py
       # Every workspace crate and feature is tested by a portable lane (Linux;
       # Windows is paused) or excluded with a reason; see docs/CI.md.
+      # local-gate: light
       - run: python3 scripts/ci-feature-lanes.py --self-test
       - run: python3 scripts/ci-feature-lanes.py lint
       # play-wm2000.sh's artifact-path and failure-propagation tests (#184).
+      # local-gate: light
       - run: python3 scripts/test-play-wm2000-artifact-paths.py
       # benchmark-wm2000 contention guard (foreign GPU processes, 2026-09-06).
+      # local-gate: light
       - run: python3 scripts/test-benchmark-wm2000-guard.py
       # 5.5b: the two lints below were orphaned by the 2026-08-15 crate rename
       # (paths moved, no CI job ran them, so nobody noticed for three weeks).
+      # local-gate: light
       - run: python3 scripts/lint-writer-channel-topology.py
+      # local-gate: light
       - run: python3 scripts/lint-compiler-memory-safety.py
+      # local-gate: light
       - run: python3 scripts/test-lint-input-presence.py
+      # local-gate: light
       - run: python3 scripts/test-pgo-release.py
       # gate-canaries.py: loud failure on a missing or malformed canary set.
+      # local-gate: light
       - run: python3 scripts/test-gate-canaries.py
       # Corpus ledger and reel: one failure-signature normalizer feeds both, so
       # run both suites. The ledger's tests read git history (fetch-depth 0 above).
+      # local-gate: light
       - run: python3 tools/corpus-ledger/test_ledger.py
+      # local-gate: light
       - run: python3 -m unittest discover -s tools/corpus-reel -q
       # The train's generated-docs map against the tree (cheap; two lanes can break it together).
+      # local-gate: light
       - run: python3 scripts/land-train.py --check-map
       # land.sh's merge train: stacking, bisect-and-eject, conflicts, receipts, orphaned claims.
       # Full gate only: a self-contained script every lane's full gate already ran.
       # local-gate: full-only
+      # local-gate: light
       - run: python3 scripts/land-train.py --self-test
       # main-watch.py: post-land full gate, bisect, revert, lane notice, liveness (a few seconds).
+      # local-gate: light
       - run: python3 scripts/main-watch.py --self-test
       # probe-at-main.sh: one cached, sha-stamped build of an in-tree run tool per commit.
       - run: python3 scripts/test-probe-at-main.py
@@ -250,10 +291,14 @@ jobs:
       # the gate is honest about it, per gates-must-fail-on-unusable-input.
       # Without the flag a missing frame is a hard failure (task 5.5), which
       # is the behavior a local run without FN64_SHARD_ROOT now gets.
+      # local-gate: light
       - run: python3 scripts/check-reference-frame-digests.py --self-test
+      # local-gate: light
       - run: python3 scripts/check-reference-frame-digests.py --allow-missing
       # Clean-IP bundle scanner & cross-platform standalone packager self-tests.
+      # local-gate: light
       - run: python3 scripts/clean-ip-bundle-audit.py --self-test
+      # local-gate: light
       - run: python3 scripts/fn64-pack.py --self-test
       # Mechanizes deny.toml's license/advisory policy (task 1.5).
       # `cargo deny check` is green: crossbeam-epoch bumped to 0.9.21

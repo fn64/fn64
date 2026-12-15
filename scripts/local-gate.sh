@@ -66,10 +66,14 @@ else
 fi
 gate_started=$(date +%s)
 gate_passed=0
+light_pid="" light_log="" light_rc="" light_steps=0
 gate_report() {
   local rc=$? verdict=pass
   set +e
   trap '' PIPE
+  if [[ -n "$light_pid" ]] && kill -0 "$light_pid" 2>/dev/null; then
+    pkill -TERM -P "$light_pid" 2>/dev/null; kill -TERM "$light_pid" 2>/dev/null
+  fi
   [[ $gate_passed -eq 1 ]] || verdict="did not pass (status $rc; a signal stop can show 0)"
   python3 scripts/gate-timings.py top
   printf '== gate wall %ds, %s gate %s\n' "$(( $(date +%s) - gate_started ))" "$mode" "$verdict"
@@ -81,15 +85,44 @@ step() { python3 scripts/gate-timings.py run --step "$1" -- "${@:2}"; }
 python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
 python3 scripts/pipeline-gate-run.py --self-test >/dev/null
 python3 scripts/gate-timings.py --self-test >/dev/null
-if [[ $fast -eq 1 ]]; then listing=$(python3 scripts/pipeline-ci-steps.py --skip test --skip full)
-else listing=$(python3 scripts/pipeline-ci-steps.py); fi
+python3 scripts/gate-light.py --self-test >/dev/null
+# Light steps (`# local-gate: light` in ci.yml) are Python checks that start no cargo. They run
+# one after another in a background stream while the cargo steps hold the build slot, so their
+# CPU-light wall time overlaps the builds. FN64_GATE_LIGHT=off runs them inline, in order.
+if [[ $fast -eq 1 ]]; then
+  skip=(--skip test --skip full --skip lightfull); light_families=(--only light)
+else
+  skip=(); light_families=(--only light --only lightfull)
+fi
+if [[ "${FN64_GATE_LIGHT:-on}" == "off" ]]; then
+  listing=$(python3 scripts/pipeline-ci-steps.py ${skip[@]+"${skip[@]}"})
+  light_listing=""
+else
+  listing=$(python3 scripts/pipeline-ci-steps.py ${skip[@]+"${skip[@]}"} --skip light --skip lightfull)
+  light_listing=$(python3 scripts/pipeline-ci-steps.py "${light_families[@]}")
+fi
 [[ -n "$listing" ]] || { echo "local-gate: no steps parsed from ci.yml" >&2; exit 1; }
+
+light_poll() {
+  [[ -n "$light_rc" && -s "$light_rc" ]] || return 0
+  printf '\n== light step failed: %s' "$(cat "$light_rc")"
+  cat "$light_log"
+  exit 1
+}
+if [[ -n "$light_listing" ]]; then
+  light_dir="$(mktemp -d)"; light_log="$light_dir/log"; light_rc="$light_dir/rc"
+  light_steps=$(grep -c . <<< "$light_listing")
+  printf '\n== %d light steps start in the background (scripts/gate-light.py)\n' "$light_steps"
+  python3 scripts/gate-light.py stream --log "$light_log" --rc "$light_rc" <<< "$light_listing" &
+  light_pid=$!
+fi
 
 count=0
 while IFS= read -r cmd; do
   printf '\n== %s\n' "$cmd"
   step "$cmd" bash -c "$cmd" </dev/null
   count=$((count + 1))
+  light_poll
 done <<< "$listing"
 
 # The workspace nextest above just built every test target, so building them again must
@@ -121,6 +154,15 @@ if [[ $fast -eq 0 ]]; then
   printf '\n== cargo check --workspace --target %s\n' "$win_target"
   step "cargo check --workspace --target $win_target" cargo check --workspace --target "$win_target" -q
   count=$((count + 1))
+fi
+
+if [[ -n "$light_pid" ]]; then
+  printf '\n== waiting for the light steps\n'
+  wait "$light_pid" || true
+  light_pid=""
+  light_poll
+  cat "$light_log"
+  count=$((count + light_steps))
 fi
 
 printf '\n== local gate steps passed at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"
