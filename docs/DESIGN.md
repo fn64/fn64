@@ -2328,7 +2328,19 @@ one immutable `KernelAuthority`: `HostKernel` keeps libultra event tables,
 queues, and scheduling on the executor, while `GuestKernel` exposes MI/IP2 to
 the guest exception vector. Block runners sample RCP interrupts only for the
 guest-owned variant; CP0 timer/IP7 remains architectural CPU state in either
-variant. The two RCP routes cannot run together. Hosts may opt into
+variant. A runner samples at slice start and again at the first instruction
+boundary after an interrupt becomes takeable (VR4300 User's Manual 6.3:
+Status.IE set, EXL and ERL clear, and IM unmasking a latched Cause.IP bit or
+the live RCP line). ERET and MTC0 Status/Cause that open that gate, and an
+MMIO write that raises the live RCP line, record an interrupt-window request;
+every Rust runner lane and dispatcher ends its run with `Checkpoint` at the
+next boundary that can serve it, and the sample discards the request. The live
+line is a probe fn64-abi installs beside the MMIO hooks
+(`fn64_cpu_runtime::set_rcp_interrupt_line`): MI pending & mask under
+`GuestKernel`, never under `HostKernel`. It matters because a context's
+Cause.IP2 is a copy refreshed only at a sample. An IP7 compare crossing inside
+a slice is still sampled at the next slice start. The two RCP routes cannot
+run together. Hosts may opt into
 `GuestKernel` before boot via `fn64_abi::configure_kernel_authority`
 (`Executor::set_kernel_authority_before_boot`), which preserves pre-boot
 peripheral and trace configuration while trapping loudly if any control state

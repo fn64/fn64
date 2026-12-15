@@ -86,6 +86,15 @@ pub(super) enum RunnersDispatchError {
     IndivisibleUnitExceedsBudget(String),
 }
 
+/// The RCP interrupt output as guest code sees it on IP2: the live MI level
+/// under GuestKernel, never under HostKernel (which owns RCP delivery).
+pub(super) fn guest_rcp_interrupt_line() -> bool {
+    matches!(
+        with_executor(|executor| executor.kernel_authority_evidence_snapshot()),
+        fn64_runtime::KernelAuthorityEvidenceSnapshot::GuestKernel
+    ) && crate::pi::cpu_interrupt_pending()
+}
+
 /// Bring the context's COP0 timing and interrupt lines up to the executor's
 /// state; returns whether GuestKernel owns RCP delivery.
 fn latch_authorized_interrupt_lines(ctx: &mut RsContext) -> bool {

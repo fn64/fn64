@@ -386,6 +386,9 @@ thread_local! {
     static POST_INSTRUCTION_BOUNDARIES: std::cell::Cell<u8> = const {
         std::cell::Cell::new(0)
     };
+    static RCP_INTERRUPT_LINE: std::cell::Cell<Option<RcpInterruptLine>> = const {
+        std::cell::Cell::new(None)
+    };
     static UNSUPPORTED_OBSERVER: std::cell::Cell<Option<UnsupportedObserver>> = const {
         std::cell::Cell::new(None)
     };
@@ -650,6 +653,26 @@ pub fn take_interrupt_window_boundary() -> bool {
 #[inline]
 pub fn discard_interrupt_window_boundary() {
     clear_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);
+}
+
+/// Level of the RCP interrupt output the guest CPU sees on IP2 right now.
+/// The host owns MI and its delivery policy, so translated code only samples
+/// it; `false` when the host does not expose RCP interrupts to the guest.
+pub type RcpInterruptLine = fn() -> bool;
+
+/// Install (or clear) the current thread's IP2 level probe, returning the
+/// previous one and dropping any interrupt-window request made under it.
+pub fn set_rcp_interrupt_line(probe: Option<RcpInterruptLine>) -> Option<RcpInterruptLine> {
+    clear_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);
+    RCP_INTERRUPT_LINE.with(|slot| slot.replace(probe))
+}
+
+/// The live IP2 level. Cause.IP2 in a context is a copy refreshed only at the
+/// runner's interrupt sample, so a line raised since then is visible here and
+/// not there.
+#[inline]
+pub(crate) fn rcp_interrupt_line_level() -> bool {
+    RCP_INTERRUPT_LINE.with(|slot| slot.get().is_some_and(|probe| probe()))
 }
 
 /// Requests an instruction boundary may owe its runner, drained together.
@@ -1102,7 +1125,17 @@ impl<'a> Rdram<'a> {
             return false;
         }
         let vaddr = Self::sp_memory_alias(vaddr).map_or(vaddr, |alias| alias.canonical);
-        MMIO_WRITE.with(|slot| slot.get().is_some_and(|write| write(vaddr, value)))
+        let Some(write) = MMIO_WRITE.with(std::cell::Cell::get) else {
+            return false;
+        };
+        // A write that raises IP2 (an MI_MASK unmask, or an MI_INTR set) can
+        // open the gate with Status already enabled; the sample decides.
+        let line_before = rcp_interrupt_line_level();
+        let handled = write(vaddr, value);
+        if !line_before && rcp_interrupt_line_level() {
+            request_interrupt_window_boundary();
+        }
+        handled
     }
 
     #[inline]

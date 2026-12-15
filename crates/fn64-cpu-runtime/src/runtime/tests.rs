@@ -1884,3 +1884,82 @@ fn kseg0_fast_path_rdram_accessors_match_independent_big_endian_oracle() {
     super::set_guest_write_boundary_observer(previous_boundary);
     super::set_write_observer(previous_observer);
 }
+
+thread_local! {
+    static IP2_LEVEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn ip2_level() -> bool {
+    IP2_LEVEL.with(std::cell::Cell::get)
+}
+
+/// An MI_MASK write that exposes an already-pending source raises IP2.
+fn unmask_raises_ip2(_vaddr: u64, _value: u32) -> bool {
+    IP2_LEVEL.with(|level| level.set(true));
+    true
+}
+
+const STATUS_IE: u32 = 1;
+const STATUS_EXL: u32 = 1 << 1;
+const STATUS_IM2: u32 = 1 << 10;
+const STATUS_IM7: u32 = 1 << 15;
+
+/// ERET from an exception frame into `status` with nothing latched in Cause,
+/// so only the live RCP line can open the window.
+fn eret_into_live_line(status: u32, line: bool) -> bool {
+    IP2_LEVEL.with(|level| level.set(line));
+    let previous = super::set_rcp_interrupt_line(Some(ip2_level));
+    let mut ctx = RecompContext::new();
+    ctx.cop0_status = status | STATUS_EXL;
+    ctx.cop0_epc = 0x8000_0300;
+    assert_eq!(ctx.exception_return_pc(), 0x8000_0300);
+    let requested = super::take_interrupt_window_boundary();
+    super::set_rcp_interrupt_line(previous);
+    requested
+}
+
+#[test]
+fn eret_into_an_enabled_context_with_the_live_rcp_line_high_opens_the_window() {
+    assert!(eret_into_live_line(STATUS_IE | STATUS_IM2, true));
+}
+
+#[test]
+fn the_live_rcp_line_opens_no_window_unless_status_admits_it() {
+    assert!(!eret_into_live_line(STATUS_IE | STATUS_IM2, false), "line low");
+    assert!(!eret_into_live_line(STATUS_IM2, true), "Status.IE clear");
+    assert!(!eret_into_live_line(STATUS_IE | STATUS_IM7, true), "IP2 masked by Status.IM");
+}
+
+#[test]
+fn mtc0_status_opens_the_window_on_the_live_rcp_line() {
+    IP2_LEVEL.with(|level| level.set(true));
+    let previous = super::set_rcp_interrupt_line(Some(ip2_level));
+    let mut ctx = RecompContext::new();
+    ctx.write_cop0(12, STATUS_IM2);
+    assert!(!super::take_interrupt_window_boundary(), "IE still clear");
+    ctx.write_cop0(12, STATUS_IM2 | STATUS_IE);
+    assert!(super::take_interrupt_window_boundary(), "MTC0 Status opened IP2");
+    super::set_rcp_interrupt_line(previous);
+}
+
+#[test]
+fn an_mmio_write_that_raises_the_rcp_line_opens_the_window() {
+    const MI_MASK: u64 = 0xffff_ffff_a430_000c;
+    IP2_LEVEL.with(|level| level.set(false));
+    let previous_line = super::set_rcp_interrupt_line(Some(ip2_level));
+    let previous_mmio = super::set_mmio_hooks(Some(read_mmio), Some(unmask_raises_ip2));
+    let mut bytes = [0u8; 16];
+    let mut mem = Rdram::new(&mut bytes);
+    let ctx = RecompContext::new();
+
+    assert_eq!(mem.try_store_w_translated(&ctx, MI_MASK, 0x10), Ok(()));
+    assert!(super::take_interrupt_window_boundary(), "IP2 rose across the write");
+    assert_eq!(mem.try_store_w_translated(&ctx, MI_MASK, 0x10), Ok(()));
+    assert!(
+        !super::take_interrupt_window_boundary(),
+        "a write that leaves IP2 high is not a new edge"
+    );
+
+    super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
+    super::set_rcp_interrupt_line(previous_line);
+}

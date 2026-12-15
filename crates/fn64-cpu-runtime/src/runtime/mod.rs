@@ -1124,11 +1124,26 @@ impl RecompContext {
             && self.cop0_status & self.cop0_cause & IP_MASK != 0
     }
 
-    /// A Status/Cause write or ERET that opens the gate on a latched interrupt
-    /// asks the running slice to return at the next instruction boundary.
+    /// Whether Status admits the live RCP line on IP2, which the context's
+    /// Cause copy may not show yet: IE set, EXL and ERL clear, IM2 set and
+    /// the host's line probe high.
+    #[inline]
+    fn live_rcp_interrupt_deliverable(&self) -> bool {
+        const STATUS_IE: u32 = 1;
+        const STATUS_EXL_ERL: u32 = 0b110;
+        let im2 = crate::execution::CpuInterruptLine::RCP.cause_bit();
+        self.cop0_status & STATUS_IE != 0
+            && self.cop0_status & STATUS_EXL_ERL == 0
+            && self.cop0_status & im2 != 0
+            && rcp_interrupt_line_level()
+    }
+
+    /// A Status/Cause write or ERET that opens the gate on a latched interrupt,
+    /// or on the live RCP line, asks the running slice to return at the next
+    /// instruction boundary.
     #[inline]
     fn note_interrupt_window(&self) {
-        if self.latched_interrupt_deliverable() {
+        if self.latched_interrupt_deliverable() || self.live_rcp_interrupt_deliverable() {
             request_interrupt_window_boundary();
         }
     }

@@ -1336,6 +1336,7 @@ unsafe fn boot_thread0_config(
     unsafe { crate::register_process_rdram(rdram, rdram_len) };
     fn64_cpu_runtime::set_host_pause(Some(pause_active_recompiled_thread));
     fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    fn64_cpu_runtime::set_rcp_interrupt_line(Some(super::runners::guest_rcp_interrupt_line));
 
     let rdram_addr = rdram as usize;
     let boot_clock = boot_context.as_ref().map(|context| {
@@ -1771,6 +1772,7 @@ unsafe fn boot_thread0_catalog_live_v1(
     unsafe { crate::register_process_rdram(rdram, rdram_len) };
     fn64_cpu_runtime::set_host_pause(Some(pause_active_recompiled_thread));
     fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    fn64_cpu_runtime::set_rcp_interrupt_line(Some(super::runners::guest_rcp_interrupt_line));
 
     let rdram_addr = rdram as usize;
     let boot_return_pc = boot_context.gprs[31] as u32;
@@ -1886,6 +1888,7 @@ unsafe fn boot_thread0_block_program_config(
     unsafe { crate::register_process_rdram(rdram, rdram_len) };
     fn64_cpu_runtime::set_host_pause(Some(pause_active_recompiled_thread));
     fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    fn64_cpu_runtime::set_rcp_interrupt_line(Some(super::runners::guest_rcp_interrupt_line));
     fn64_cpu_runtime::set_write_observer(Some(record_executable_and_renderer_write));
 
     let rdram_addr = rdram as usize;

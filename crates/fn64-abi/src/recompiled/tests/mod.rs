@@ -1581,6 +1581,7 @@ mod evidence_live_a;
 mod exceptions_fabric;
 mod guest_exception;
 mod idle_spin;
+mod interrupt_sampling;
 mod live_program_b;
 mod mutation_state;
 mod resident_boundary;
