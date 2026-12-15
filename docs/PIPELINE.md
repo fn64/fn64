@@ -163,6 +163,8 @@ rebase-landed branch has none). Reported heads live in `<git-common-dir>/fn64-mb
 reported again only after its next push. `scan --seed` records the current heads without reporting, for the first run.
 `watch` loops `scan` for a Monitor. `land <ref>` makes a worktree beside the checkout, runs `sync-main.sh`, then
 `land.sh --holder mbp-<lane>-<sha7>`, so a MacBook branch takes the same gate and merge train as any other.
+A branch whose name ends in `-diag` or `-hold`, or that `.github/ci/mbp-poll.json` lists under `exclude` (read from
+`origin/main`), is never reported; `land <ref>` still lands any ref named explicitly.
 A MacBook receipt is never reused: the Studio gates the rebased tree itself.
 
 ## Post-land full gate (main-watch)

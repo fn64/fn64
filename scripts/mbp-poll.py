@@ -10,6 +10,9 @@ kept in <git-common-dir>/fn64-mbp-poll/seen.json, so a branch is reported again 
   mbp-poll.py watch [--interval SECS]      scan in a loop, one line per new head (for a Monitor)
   mbp-poll.py land <ref>                   worktree + sync-main + land.sh --holder mbp-<lane>-<sha7>
   mbp-poll.py --self-test
+
+A branch is never reported when its name ends in `-diag` or `-hold`, or when `.github/ci/mbp-poll.json` on origin/main
+lists it under "exclude" ({"mbp/laneN/name": "why"}); `land` still takes any ref by name.
 """
 import argparse
 import json
@@ -22,6 +25,8 @@ import time
 from pathlib import Path
 
 PREFIX = "refs/remotes/origin/mbp/"
+HOLD_SUFFIXES = ("-diag", "-hold")
+EXCLUDE_FILE = ".github/ci/mbp-poll.json"
 SCRIPTS = Path(__file__).resolve().parent
 
 
@@ -63,14 +68,24 @@ def mbp_heads(repo: Path) -> dict[str, str]:
     return heads
 
 
+def excluded_refs(repo: Path) -> set[str]:
+    text = git(repo, "show", f"origin/main:{EXCLUDE_FILE}", check=False)
+    return {f"origin/{name}" for name in json.loads(text).get("exclude", {})} if text else set()
+
+
+def held(ref: str, excluded: set[str]) -> bool:
+    return ref in excluded or ref.endswith(HOLD_SUFFIXES)
+
+
 def scan(repo: Path, seed: bool = False, fetch: bool = True) -> list[tuple[str, str, str]]:
     if fetch:
         git(repo, "fetch", "--quiet", "--prune", "origin")
     path = state_path(repo)
     seen = load_seen(path)
+    excluded = excluded_refs(repo)
     fresh = []
     for ref, sha in sorted(mbp_heads(repo).items()):
-        if seen.get(ref) == sha or not carries_unlanded_work(repo, ref):
+        if held(ref, excluded) or seen.get(ref) == sha or not carries_unlanded_work(repo, ref):
             continue
         seen[ref] = sha
         fresh.append((ref, sha, git(repo, "log", "-1", "--format=%s", sha)))
@@ -153,6 +168,17 @@ def self_test() -> None:
         assert scan(studio) == [], "seeded head stays quiet"
         later = push_branch("mbp/lane2/c", ["c1", "c2"])
         assert [r[:2] for r in scan(studio)] == [("origin/mbp/lane2/c", later)], "push after seeding is picked up"
+        push_branch("mbp/lane3/probe-diag", ["d1"])
+        assert scan(studio) == [], "a -diag branch is never reported"
+        push_branch("mbp/lane3/stack", ["s1"])
+        run(work, "checkout", "-q", "main")
+        run(work, "pull", "-q", "--ff-only", "origin", "main")
+        (work / ".github/ci").mkdir(parents=True)
+        (work / EXCLUDE_FILE).write_text(json.dumps({"exclude": {"mbp/lane3/stack": "lands as a stack"}}))
+        run(work, "add", EXCLUDE_FILE)
+        run(work, "commit", "-qm", "exclude")
+        run(work, "push", "-q", "origin", "main")
+        assert scan(studio) == [], "a branch listed in the exclude file is never reported"
         assert holder_for("origin/mbp/lane2/c", later) == f"mbp-lane2-{later[:7]}"
     print("mbp-poll self-test: ok")
 
