@@ -67,6 +67,11 @@ if [[ $manifest != Cargo.toml ]]; then
   # Use one runtime for every field preset, including final cross-crate ThinLTO.
   flags="$flags"$'\x1f''-Cembed-bitcode=yes'
 fi
+# Only this controlled non-PGO build can participate in field executable reuse.
+export FN64_AOT_CACHE_REVISION=
+if [[ ${FN64_BUILD_DIRTY:-} == false && $flags != *profile-generate* && $flags != *profile-use* ]]; then
+  export FN64_AOT_CACHE_REVISION="${FN64_BUILD_SHA:-}"
+fi
 export CARGO_ENCODED_RUSTFLAGS="$flags"
 exec scripts/cargo-slot.sh build --locked --release --manifest-path "$manifest" \
   "${targets[@]}" --message-format=json-render-diagnostics

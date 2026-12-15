@@ -16,6 +16,9 @@ pub(super) struct Args {
     /// Direct rustc preset for the generated shards and driver.
     #[arg(long, value_enum, default_value = "gate")]
     pub(super) profile: BuildProfile,
+    /// Reuse exact clean, non-PGO driver links in the private shard cache's parent.
+    #[arg(long)]
+    pub(super) driver_cache: bool,
     /// A new private executable outside the checkout.
     #[arg(long)]
     pub(super) out: PathBuf,

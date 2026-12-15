@@ -34,11 +34,12 @@ parallel shard rustc 10.12/52.38 and driver 0.46/1.64 **including** linker
 | 3. Shape and scheduling | Already capped at 2,048 words/function and 4,096/unit. Test one parameter at a time. Budget for [645–875% rustc CPU](PIPELINE.md#build-slots-the-studio-cpu-cap) before splitting independent ROMs onto MacBook. |
 | 4. Linker | Even eliminating the p90 example's entire link saves only 0.13 s. Deprioritize lld versus ld-prime. |
 
-Cache only exact clean field builds. Bind source revision, normalized ROM,
-generated source, runtime, dependency and native link digests, compiler,
-target, flags, profile and PGO state. Verify receipt and executable digest.
-Serialize publication per key, cap private storage and measure cold builds
-separately from hits. Never cache performance results.
+[Opt-in field reuse](FAST-LOOP.md#reuse-an-exact-field-link) at 2a1cd3c4b
+hit 4/4 deliberate repeats after two misses on ranks 2 and 5 (`play-o3-thin`).
+With warm shards, one uncached link per ROM versus mean of two hits took
+35.9 → 5.8 s and 44.7 → 14.2 s end to end. Summed CPU fell from 499 to 18 s.
+Miss overhead was 6.6 and 4.3 s. Measure ordinary hit rate before making this
+the default. Never cache performance results.
 
 **Deferred until misses and break-even are measured** — stable per-function
 buckets, ABI relinking, default LTO and PGO. Concrete Rust `RecompContext`,

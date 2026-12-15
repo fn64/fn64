@@ -1,10 +1,10 @@
 //! Link the gate's live-word-checked bank dispatchers to the K10 field loop.
 
 use super::{
-    cargo_artifacts, compile_shards, emit_bank_shards, link_driver, plan_compile_units,
-    prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed, BankShard, BuildProfile,
-    CompileUnit, ExecutionImage, MaterializedPackedBank, TempDirGuard, MAX_ROM_BYTES,
-    MAX_SHARD_WORDS,
+    cargo_artifacts, compile_shards, driver_cache, emit_bank_shards, link_driver,
+    plan_compile_units, prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed,
+    BankShard, BuildProfile, CompileUnit, ExecutionImage, MaterializedPackedBank, TempDirGuard,
+    MAX_ROM_BYTES, MAX_SHARD_WORDS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -105,6 +105,9 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     })?;
     let dirty =
         option_env!("FN64_BUILD_DIRTY").ok_or_else(|| "missing build tree state".to_owned())?;
+    if args.driver_cache {
+        driver_cache::check_revision(revision, dirty, option_env!("FN64_AOT_CACHE_REVISION"))?;
+    }
     let parent = args
         .out
         .parent()
@@ -117,7 +120,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         .join("../..")
         .canonicalize()
         .map_err(|e| format!("workspace root: {e}"))?;
-    if parent.starts_with(root) || args.out.exists() {
+    if parent.starts_with(&root) || args.out.exists() {
         return Err(BuildError::Failed(
             "choose a new field probe output outside the checkout".into(),
         ));
@@ -155,9 +158,12 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         &prepared.resident,
         &prepared.materialized,
     )?;
+    let preparation_secs = started.elapsed().as_secs_f64();
+    let emit_start = Instant::now();
     let shards = emit_bank_shards(bank, 0, MAX_SHARD_WORDS, ExecutionImage::Live)?;
     let units = plan_compile_units(&shards);
     let flags = args.profile.flags();
+    let emission_secs = emit_start.elapsed().as_secs_f64();
     let compile_start = Instant::now();
     let compiled = compile_shards(&units, &shards, &flags, &link.runtime)?;
     let shard_secs = compile_start.elapsed().as_secs_f64();
@@ -167,7 +173,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             .map_err(|e| format!("measuring shard archive: {e}"))?
             .len();
     }
-    let source = render_field_driver(
+    let mut source = render_field_driver(
         &units,
         &shards,
         bank,
@@ -177,9 +183,28 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         dirty,
     );
     let temp = TempDirGuard::create(&parent, "fn64-field-probe")?;
-    let link_start = Instant::now();
-    let binary = link_driver(&temp, &source, &compiled.rlibs, &flags.driver, &link.driver)?;
-    let driver_secs = link_start.elapsed().as_secs_f64();
+    let build =
+        |source: &str| link_driver(&temp, source, &compiled.rlibs, &flags.driver, &link.driver);
+    let (binary, driver_secs, cache) = if args.driver_cache {
+        writeln!(source, r#"const _: () = assert!(matches!(fn64_k10_probe::CACHE_REVISION, b"{revision}"), "expected clean matching K10 build without PGO");"#).unwrap();
+        let inputs = || {
+            driver_cache::Inputs::new(
+                revision,
+                &discovery.rom.bytes,
+                &source,
+                args.profile,
+                &link.driver,
+                &compiled.rlibs,
+            )
+        };
+        driver_cache::reuse(&std::env::temp_dir(), &root, temp.path(), inputs, || {
+            build(&source)
+        })?
+    } else {
+        let link_start = Instant::now();
+        let binary = build(&source)?;
+        (binary, link_start.elapsed().as_secs_f64(), Value::Null)
+    };
     let binary_bytes = fs::metadata(&binary)
         .map_err(|e| format!("measuring field binary: {e}"))?
         .len();
@@ -204,6 +229,9 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         "cache_hits": compiled.hits,
         "shard_archive_bytes": archive_bytes,
         "executable_bytes": binary_bytes,
+        "preparation_secs": preparation_secs,
+        "emission_secs": emission_secs,
+        "driver_cache": cache,
         "shard_secs": shard_secs,
         "driver_secs": driver_secs,
         "build_secs": started.elapsed().as_secs_f64(),

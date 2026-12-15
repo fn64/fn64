@@ -30,7 +30,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 
 ## Environment variables
 
-295 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+296 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -121,6 +121,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-cpu-runtime-codegen | `FN64_CONFIG` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 8 | runtime | user | recompile_rom CLI: path to the recompiler config TOML; a normal invocation sets this. |
 | fn64-cpu-runtime-codegen | `FN64_OUT` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 3 | runtime | user | recompile_rom CLI: output directory for generated code; a normal invocation sets this. |
 | fn64-cpu-runtime-codegen | `FN64_ROM` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 11 | runtime | user | recompile_rom CLI: input ROM path; a normal invocation sets this. |
+| fn64-discover | `FN64_AOT_CACHE_REVISION` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 1 | build-time | build-time | The AOT build script stamps clean non-PGO builds. Cached field drivers require a matching stamp in the generator and K10 library. |
 | fn64-discover | `FN64_BOOT_CAPTURE_RECEIPT` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 7 | runtime | test-only | Recompile gate input: optional deterministic boot-capture receipt JSON path consumed by gate-rom-recompile. |
 | fn64-discover | `FN64_BUILD_DIRTY` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 2 | build-time | build-time | Records whether the checkout had local changes when the AOT generator and K10 probe were built. The field driver checks both stamps before boot. |
 | fn64-discover | `FN64_BUILD_SHA` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 2 | build-time | build-time | Records the checkout revision used to build the AOT generator and K10 probe. The field driver requires matching revisions and includes the revision in run records. |

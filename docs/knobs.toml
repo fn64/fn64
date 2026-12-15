@@ -393,6 +393,10 @@ note = "Platform-certification provenance: raw cargo path, read only via env!() 
 class = "build-time"
 note = "Platform-certification provenance: cargo binary content hash, read only via env!() -- baked into the binary at compile time, never a runtime knob."
 
+[FN64_AOT_CACHE_REVISION]
+class = "build-time"
+note = "The AOT build script stamps clean non-PGO builds. Cached field drivers require a matching stamp in the generator and K10 library."
+
 [FN64_BUILD_DIRTY]
 class = "build-time"
 note = "Records whether the checkout had local changes when the AOT generator and K10 probe were built. The field driver checks both stamps before boot."

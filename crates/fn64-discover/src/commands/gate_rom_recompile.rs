@@ -34,6 +34,7 @@
 
 pub(super) mod build_profile;
 mod cargo_artifacts;
+mod driver_cache;
 pub(super) mod field_probe;
 
 use build_profile::{BuildProfile, CompilerFlags};

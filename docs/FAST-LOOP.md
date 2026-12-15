@@ -147,6 +147,30 @@ records whether any frame was non-uniform, even if the final frame was blank.
 The summary reports the two rates separately. The untraced pair measures throughput for one run
 of each binary. Repeat and interleave timings before drawing conclusions.
 
+### Reuse an exact field link
+
+Build discover and K10 once from the same clean revision as above. With
+`fn64_aot_env` active, add `--driver-cache` to `build-aot-probe` and use a
+new `--out` each time. Without the flag the driver always links. Use a
+fresh private `TMPDIR` for a completely cold study. Stage A always uses
+the O1 gate preset and never reads this executable cache.
+
+The opt-in cache requires a clean non-PGO stamp from both tools. It runs
+after discovery, live emission and shard validation. Its key covers the
+revision, normalized ROM, driver and ordered shard content, preset and
+flags, linked runtime, K10 and dependency libraries, native inputs and host
+toolchain. Changing a library search path or adding an unrelated archive
+there may conservatively miss. Boot captures remain ineligible.
+
+On Unix, `$TMPDIR/fn64.aot-driver.v1` holds the newest 32 published
+executables and their receipts, private to the owner. A key lock covers
+lookup through publication. A verified copy goes to the requested output.
+A missing or corrupt receipt or digest forces a new link. Measure
+`driver_cache.hit` separately from shard `cache_hits`: `driver_secs` is zero
+on a hit, and `driver_cache.cache_secs` includes validation and lock wait.
+The build receipt also reports preparation, shard emission and compilation
+times. Always run the resulting binary for current performance evidence.
+
 ### Field build census
 
 After argument parsing, `build-aot-probe` writes a

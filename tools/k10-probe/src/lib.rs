@@ -29,6 +29,12 @@ const FN64_DIRTY: &str = match option_env!("FN64_BUILD_DIRTY") {
     None => "unknown",
 };
 
+/// Checked at compile time by cache-enabled field drivers, before publication.
+pub const CACHE_REVISION: &[u8] = match option_env!("FN64_AOT_CACHE_REVISION") {
+    Some(revision) => revision.as_bytes(),
+    None => b"",
+};
+
 const VI_FIELD_NS: u64 = 16_666_667;
 const PRESENT_BUDGET_MS: f64 = VI_FIELD_NS as f64 / 1_000_000.0;
 const RECORD_SCHEMA: &str = "fn64.k10-probe.run.v1";
