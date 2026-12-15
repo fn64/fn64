@@ -105,9 +105,16 @@ fails the gate. GitHub-hosted CI cannot hold the list and skips with a notice;
 `FN64_TITLE_LINT=skip` does the same on a host without the index and the Studio gate still enforces
 it when the branch lands.
 
+The denylist also holds each ROM's 4-character cart ID (header game code), matched as a whole token
+ignoring case. A cart ID identifies a title as well as its name does, so it stays out of tracked files
+and out of GitHub issues; the lint reads git only, so issue text is the author's job. IDs that are
+ordinary words (found in `/usr/share/dict/words`, or listed in the private `cart-id-exclusions.txt`) are
+left out. Adding them raised the baseline once (`--allow-raise`, a new kind of name, never a way past a
+new hit); the compatibility registry, the one exempt place, still lists them.
+
 Hits that predate the rule sit in a ratchet, `.github/ci/clean-room-names-baseline.json`
 (`sha256(path)[:16]` to allowed count, so the file holds no titles). It only goes down: a new hit
-fails, and `--write-baseline` after a scrub refuses to raise any count. Do not add baseline entries
+fails, and `--write-baseline` after a scrub refuses to raise any count (only `--allow-raise`, used when the denylist gains a new kind of name). Do not add baseline entries
 to get a change through.
 
 ## Excluded tools

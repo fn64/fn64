@@ -17,7 +17,11 @@ Missing denylist: fails closed (exit 2) on any host, except on GitHub-hosted CI
 live in a public repository. FN64_TITLE_LINT=skip skips on a host without the list
 (a MacBook lane) and says so loudly; the Studio gate does not set it.
 
-    lint-clean-room-names.py [--denylist PATH] [--write-baseline] [--self-test]
+    lint-clean-room-names.py [--denylist PATH] [--write-baseline [--allow-raise]] [--self-test]
+
+The denylist also holds the 4-character cart IDs (header game codes). They identify a title as well
+as its name does, so they match as whole tokens, ignoring case (`NXXX`, `nxxx_boot`, not `NXXXS`).
+Cart IDs that are ordinary words are listed in the private cart-id-exclusions.txt.
 """
 from __future__ import annotations
 
@@ -51,6 +55,20 @@ def normalize(text: str) -> str:
     return NON_ALNUM.sub("", text.lower())
 
 
+class Denylist:
+    """Normalized title names plus whole-token cart IDs."""
+
+    def __init__(self, names: re.Pattern[str], ids: re.Pattern[str] | None) -> None:
+        self.names = names
+        self.ids = ids
+
+    def mentions(self, text: str) -> bool:
+        return bool(self.names.search(normalize(text)) or (self.ids and self.ids.search(text)))
+
+    def count(self, text: str) -> int:
+        return count_hits(self.names, text) + (len(self.ids.findall(text)) if self.ids else 0)
+
+
 def count_hits(pattern: re.Pattern[str], text: str) -> int:
     """Count title matches in `text` that start and end on word boundaries.
 
@@ -74,12 +92,18 @@ def path_key(path: str) -> str:
     return hashlib.sha256(path.encode()).hexdigest()[:16]
 
 
-def load_denylist(path: Path) -> re.Pattern[str]:
+def load_denylist(path: Path) -> Denylist:
     doc = json.loads(path.read_text())
     if doc.get("schema") != SCHEMA or not doc.get("names"):
         raise ValueError(f"{path}: not a {SCHEMA} file with names")
     names = sorted(doc["names"], key=len, reverse=True)
-    return re.compile("|".join(map(re.escape, names)))
+    ids = sorted({i for i in doc.get("cart_ids", []) if re.fullmatch(r"[A-Za-z0-9]{4}", i)})
+    id_pattern = (
+        re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, ids)) + r")(?![A-Za-z0-9])", re.IGNORECASE)
+        if ids
+        else None
+    )
+    return Denylist(re.compile("|".join(map(re.escape, names))), id_pattern)
 
 
 def load_exempt() -> set[str]:
@@ -93,16 +117,16 @@ def tracked_files() -> list[str]:
     return [f for f in out.split("\0") if f]
 
 
-def scan_text(pattern: re.Pattern[str], path: str, data: bytes) -> list[int]:
+def scan_text(pattern: Denylist, path: str, data: bytes) -> list[int]:
     """Line numbers (0 = the path itself) of every hit; one entry per hit."""
-    hits = [0] * count_hits(pattern, path)
+    hits = [0] * pattern.count(path)
     if b"\0" in data[:4096]:
         return hits
     text = data.decode("utf-8", "ignore")
-    if not pattern.search(normalize(text)):
+    if not pattern.mentions(text):
         return hits
     for number, line in enumerate(text.splitlines(), 1):
-        hits.extend([number] * count_hits(pattern, line))
+        hits.extend([number] * pattern.count(line))
     return hits
 
 
@@ -111,7 +135,7 @@ def content_key(data: bytes) -> str:
 
 
 def scan_tree(
-    pattern: re.Pattern[str],
+    pattern: Denylist,
     files: list[str],
     exempt: set[str],
     cache: dict[str, list[int]] | None = None,
@@ -130,7 +154,7 @@ def scan_tree(
         key = content_key(data)
         if key not in cache:
             cache[key] = [n for n in scan_text(pattern, "", data)]
-        hits = [0] * count_hits(pattern, rel) + cache[key]
+        hits = [0] * pattern.count(rel) + cache[key]
         if hits:
             found[rel] = hits
     return found
@@ -165,11 +189,12 @@ def excess(found: dict[str, list[int]], baseline: dict[str, int]) -> dict[str, l
     return over
 
 
-def write_baseline(found: dict[str, list[int]], baseline: dict[str, int]) -> int:
+def write_baseline(found: dict[str, list[int]], baseline: dict[str, int], allow_raise: bool = False) -> int:
     counts = {path_key(rel): len(hits) for rel, hits in found.items()}
     raised = [k for k, v in counts.items() if v > baseline.get(k, 0)]
-    if baseline and raised:
-        print(f"refusing to raise the baseline for {len(raised)} file(s); scrub them instead", file=sys.stderr)
+    if baseline and raised and not allow_raise:
+        print(f"refusing to raise the baseline for {len(raised)} file(s); scrub them instead "
+              "(--allow-raise only when the denylist gained a new kind of name)", file=sys.stderr)
         return 1
     doc = {
         "_doc": "Ratchet for scripts/lint-clean-room-names.py: sha256(path)[:16] -> allowed title hits. "
@@ -181,7 +206,7 @@ def write_baseline(found: dict[str, list[int]], baseline: dict[str, int]) -> int
     return 0
 
 
-def run(denylist: Path, rewrite: bool) -> int:
+def run(denylist: Path, rewrite: bool, allow_raise: bool = False) -> int:
     if not denylist.is_file():
         if os.environ.get("GITHUB_ACTIONS") == "true":
             print(f"::notice::title lint skipped: no denylist on a hosted runner ({denylist.name})")
@@ -207,7 +232,7 @@ def run(denylist: Path, rewrite: bool) -> int:
         pass
     baseline = load_baseline()
     if rewrite:
-        return write_baseline(found, baseline)
+        return write_baseline(found, baseline, allow_raise)
     over = excess(found, baseline)
     if not over:
         print(f"title lint: ok ({sum(map(len, found.values()))} baselined hits in {len(found)} files)")
@@ -222,7 +247,7 @@ def run(denylist: Path, rewrite: bool) -> int:
 def self_test() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         deny = Path(tmp) / "d.json"
-        deny.write_text(json.dumps({"schema": SCHEMA, "names": ["zzfakegame", "qqotherfake"]}))
+        deny.write_text(json.dumps({"schema": SCHEMA, "names": ["zzfakegame", "qqotherfake"], "cart_ids": ["NZQX", "Nq9e"]}))
         pattern = load_denylist(deny)
         cases = [
             ("a.rs", b"// ZZ-Fake Game boots\n", [1]),
@@ -233,6 +258,9 @@ def self_test() -> int:
             ("a.rs", b"fn testZzFakeGame() {}\n", [1]),
             ("zz-fake-game.md", b"clean\n", [0]),
             ("blob.bin", b"\0\0zzfakegame", []),
+            ("a.rs", b"// NZQX boots; also nzqx_rom and (NQ9E)\n", [1, 1, 1]),
+            ("a.rs", b"// NZQXS and XNZQX and NZQX2 are other words\n", []),
+            ("nzqx-trace.md", b"clean\n", [0]),
         ]
         bad = 0
         for path, data, want in cases:
@@ -269,11 +297,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--denylist", default=os.environ.get("FN64_TITLE_DENYLIST", str(DEFAULT_DENYLIST)))
     parser.add_argument("--write-baseline", action="store_true")
+    parser.add_argument("--allow-raise", action="store_true", help="with --write-baseline: accept higher counts (a new kind of name joined the denylist)")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
-    return run(Path(args.denylist), args.write_baseline)
+    return run(Path(args.denylist), args.write_baseline, args.allow_raise)
 
 
 if __name__ == "__main__":

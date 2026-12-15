@@ -11,7 +11,9 @@ title. The output stays outside git: titles must never enter the repository
 Default index: $FN64_AUTHORIZED_INDEX or the corpus-audit wave2 index.
 Default out:   $FN64_TITLE_DENYLIST or ~/.local/state/pm/fn64-corpus-audit/clean-room/title-denylist.json
 Common-word names that are not worth a lint hit go in title-exclusions.txt next to the
-output (one normalized name per line, `#` comments), also private.
+output (one normalized name per line, `#` comments), also private. The index's 4-character `cart_id`
+values go in as `cart_ids`; the ones that are ordinary English words (found in /usr/share/dict/words)
+or listed in cart-id-exclusions.txt are left out.
 The file is written 0600 in a 0700 directory. Prints counts only, never names.
 """
 from __future__ import annotations
@@ -67,11 +69,27 @@ def load_exclusions(out: Path) -> set[str]:
     return {normalize(line) for line in lines if line}
 
 
-def build(index: Path, excluded: set[str]) -> dict:
+def load_id_exclusions(out: Path) -> set[str]:
+    path = out.parent / "cart-id-exclusions.txt"
+    excluded: set[str] = set()
+    if path.is_file():
+        lines = (line.split("#", 1)[0].strip().upper() for line in path.read_text().splitlines())
+        excluded = {line for line in lines if line}
+    words = Path("/usr/share/dict/words")
+    if words.is_file():
+        excluded |= {w.strip().upper() for w in words.read_text(errors="ignore").splitlines() if len(w.strip()) == 4}
+    return excluded
+
+
+def build(index: Path, excluded: set[str], excluded_ids: set[str] = frozenset()) -> dict:
     entries = json.loads(index.read_text())["entries"]
     names: set[str] = set()
+    cart_ids: set[str] = set()
     unreadable = 0
     for entry in entries:
+        cart = str(entry.get("cart_id", ""))
+        if re.fullmatch(r"[A-Za-z0-9]{4}", cart) and cart.upper() not in excluded_ids:
+            cart_ids.add(cart.upper())
         path = Path(entry["path"])
         candidates = [filename_title(path)]
         try:
@@ -92,6 +110,7 @@ def build(index: Path, excluded: set[str]) -> dict:
         "roms": len(entries),
         "unreadable": unreadable,
         "names": sorted(names),
+        "cart_ids": sorted(cart_ids),
     }
 
 
@@ -104,13 +123,13 @@ def main() -> int:
     if not index.is_file():
         print(f"authorized index not found: {index}", file=sys.stderr)
         return 2
-    doc = build(index, load_exclusions(out))
+    doc = build(index, load_exclusions(out), load_id_exclusions(out))
     out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as handle:
         json.dump(doc, handle, indent=1)
     os.chmod(out, 0o600)
-    print(f"wrote {out}: {len(doc['names'])} names from {doc['roms']} ROMs ({doc['unreadable']} unreadable)")
+    print(f"wrote {out}: {len(doc['names'])} names and {len(doc['cart_ids'])} cart IDs from {doc['roms']} ROMs ({doc['unreadable']} unreadable)")
     return 0
 
 
