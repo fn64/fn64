@@ -8,9 +8,14 @@
 #      on a failure bisect, eject the breaking commit and land the rest.
 # GitHub CI still runs on the push as a Linux signal (Windows is paused, docs/CI.md); nothing waits on it.
 #
-# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate]
+# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
 #   --skip-full-gate  the full gate already passed on this exact tree (a receipt exists)
+#   --stale-ok  land a branch whose merge-base is more than FN64_LAND_MAX_BEHIND (10) commits or
+#          FN64_LAND_MAX_AGE_S (7200 s) behind origin/main. Without it land.sh refuses: run
+#          scripts/sync-main.sh and gate again (the rebase changes the tree, so sync before the gate).
+#   After a successful landing it appends {sha, main, time, holder, subject} to
+#   ~/.local/state/pm/fn64-main-landings.jsonl and updates ~/.local/state/pm/fn64-main-head.
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
@@ -21,10 +26,12 @@ branch="$(git rev-parse --abbrev-ref HEAD)"
 [[ "$branch" == HEAD ]] && branch="HEAD-$(git rev-parse --short=12 HEAD)-$$"
 holder="${USER}-$branch"
 skip_full=0
+stale_ok=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --holder) holder="$2"; shift 2 ;;
     --skip-full-gate) skip_full=1; shift ;;
+    --stale-ok) stale_ok=1; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -33,12 +40,23 @@ done
 if [[ -z "${FN64_GATE_RUN:-}" ]]; then
   relaunch=(--holder "$holder")
   [[ $skip_full -eq 1 ]] && relaunch+=(--skip-full-gate)
+  [[ $stale_ok -eq 1 ]] && relaunch+=(--stale-ok)
   exec python3 "$root/scripts/pipeline-gate-run.py" --holder "$holder" -- "$root/scripts/land.sh" "${relaunch[@]}"
 fi
 
 ship_lock="${FN64_SHIP_LOCK:-/Volumes/External/Code/pm/scripts/ship-lock.mjs}"
 
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "land: commit or discard tracked changes first" >&2; exit 1; }
+
+# A branch that sits on an old base lands on a main that has moved under it, and the train
+# re-stacks and re-gates it for that. Refuse before spending a gate; the fix is to sync first.
+if ! git fetch -q origin +refs/heads/main:refs/remotes/origin/main; then
+  echo "land: warning: could not fetch origin/main; the stale-base check used the last fetch" >&2
+fi
+if [[ $stale_ok -eq 0 ]] && ! "$root/scripts/check-base-fresh.sh"; then
+  echo "land: run scripts/sync-main.sh, then gate again (a rebase changes the tree, so an older gate no longer counts); --stale-ok overrides." >&2
+  exit 1
+fi
 
 head="$(git rev-parse HEAD)"
 tree="$(git rev-parse "$head^{tree}")"
@@ -70,6 +88,10 @@ python3 "$root/scripts/land-train.py" lock-run --key "$key" --ship-lock "$ship_l
 # claim it withdraws the entry first (reports err towards failure: see land-train.py).
 rc=0
 python3 "$root/scripts/land-train.py" finish --key "$key" --lock-rc "$lock_rc" || rc=$?
+if [[ $rc -eq 0 ]]; then
+  python3 "$root/scripts/pipeline-landed-signal.py" --key "$key" --holder "$holder" \
+    || echo "land: landed, but the post-land signal was not written (see above)" >&2
+fi
 # The lane's branch is left as it is: main holds copies of its commits, and later
 # trains never replay a commit that already landed (land-train.py, landed.jsonl).
 exit "$rc"

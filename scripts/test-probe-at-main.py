@@ -29,12 +29,13 @@ TOOL_MAIN = """fn main() {{
     }}
 }}
 """
-# Stands in for build-slot.mjs: logs `--pool P --holder H` per call (and, for
+# Stands in for build-slot.mjs: answers `status` without logging; logs `--pool P --holder H` per call (and, for
 # the run pool, whether the cache build lock is free while the tool runs), then
 # runs the command after `--` and passes its exit status through.
 FAKE_SLOT_CLI = """import {{ spawnSync }} from "node:child_process";
 import fs from "node:fs";
 const argv = process.argv.slice(2);
+if (argv[0] === "status") {{ console.log(JSON.stringify({{ active: 1, capacity: 3 }})); process.exit(0); }}
 if (process.env.FAKE_SLOT_EXIT) process.exit(Number(process.env.FAKE_SLOT_EXIT));
 const at = (flag) => argv[argv.indexOf(flag) + 1];
 let lock = "";
@@ -75,7 +76,7 @@ class ProbeAtMain(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="probe-at-main-")).resolve()
         self.repo = self.tmp / "repo"
         (self.repo / "scripts").mkdir(parents=True)
-        for name in ("probe-at-main.sh", "pipeline-slot.sh", "pipeline-build-root.sh", "with-file-lock.py"):
+        for name in ("probe-at-main.sh", "pipeline-slot.sh", "pipeline-build-root.sh", "pipeline-slot-jobs.sh", "with-file-lock.py"):
             shutil.copy2(SCRIPTS / name, self.repo / "scripts" / name)
         git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
         git(self.repo, "config", "user.email", "test@example.invalid")

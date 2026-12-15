@@ -189,6 +189,11 @@ jobs:
       # ./target symlink must resolve to its physical path or the release harness
       # rejects the executable path).
       - run: python3 scripts/test-pipeline-build-root.py
+      # sync-main.sh, the stale-base refusal and the adaptive build-jobs wrapper
+      # (docs/PIPELINE.md#stay-on-the-latest-landing).
+      - run: python3 scripts/test-sync-main.py
+      - run: python3 scripts/test-pipeline-slot-jobs.py
+      - run: python3 scripts/pipeline-landed-signal.py --self-test
       # Every improvement is generic hardware/OS behavior, never a per-ROM or
       # per-title special case: no digest/header conditionals in product code
       # (docs/CLEAN-ROOM.md#generic-behavior-only).

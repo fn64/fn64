@@ -2,6 +2,8 @@
 # Run a command while holding one Studio `build` slot (FactoryOS build-slot pool,
 # capacity 3 across every project). CARGO_BUILD_JOBS is per invocation, so without
 # a shared cap 7+ concurrent builds oversubscribe the 18 cores; a slot is the cap.
+# Once it holds the slot the build gets CARGO_BUILD_JOBS=6, or 4 when all three build slots
+# are held (scripts/pipeline-slot-jobs.sh); an explicit value wins.
 # `--pool run` takes a `run` slot instead: heavy non-cargo work (probes, sweeps,
 # captures), one process per slot; the pool admits a holder only under a load cap.
 #
@@ -36,7 +38,6 @@ done
 case "$pool" in
   build)
     held_var=FN64_BUILD_SLOT_HELD
-    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
     # shellcheck source=pipeline-build-root.sh
     source "$(dirname "${BASH_SOURCE[0]}")/pipeline-build-root.sh"
     fn64_build_root_setup
@@ -46,6 +47,7 @@ case "$pool" in
 esac
 
 if [[ -n "${!held_var:-}" || "${FN64_BUILD_SLOT:-}" == "off" ]]; then
+  [[ "$pool" == build ]] && export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
   exec "$@"
 fi
 
@@ -56,5 +58,7 @@ done
 [[ -n "$slot_cli" ]] || { echo "pipeline-slot: build-slot.mjs not found; set FN64_BUILD_SLOT_CLI or FN64_BUILD_SLOT=off" >&2; exit 1; }
 
 echo "pipeline-slot: waiting for $pool slot (holder $holder)" >&2
+wrapped=("$@")
+[[ "$pool" == build ]] && wrapped=("$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pipeline-slot-jobs.sh" "$slot_cli" -- "$@")
 exec node "$slot_cli" exec --pool "$pool" --holder "$holder" --wait-sec "$wait_sec" -- \
-  env "$held_var=1" "$@"
+  env "$held_var=1" "${wrapped[@]}"

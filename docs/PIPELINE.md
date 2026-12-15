@@ -75,11 +75,24 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
    - A receipt covers the queued commit's whole tree, so commits under it that were never
      queued themselves land with it, as they did with rebase-and-push.
 
-**Do not rebase before `land.sh`.** Gate receipts are keyed by the tree, so a
+### Stay on the latest landing
+
+Measure and gate on a base no older than the latest landing, and record `fn64_sha` (the `origin/main` sha you
+measured on) in every run record. Run `scripts/sync-main.sh` before every measurement batch and before every gate:
+with a clean tracked tree it fetches and rebases the branch onto `origin/main`. On a conflict it aborts the rebase,
+restores the branch exactly as it was, and prints the conflicting files; it never leaves a half-rebased tree. Its last
+line is `fn64_sha=<sha>`.
+
+`land.sh` refuses a branch whose merge-base is more than 10 commits (`FN64_LAND_MAX_BEHIND`) or 2 hours
+(`FN64_LAND_MAX_AGE_S`) behind `origin/main`, before it spends a gate: sync, then gate again. `--stale-ok` overrides.
+After each landing `land.sh` appends `{sha, main, time, holder, subject}` to
+`~/.local/state/pm/fn64-main-landings.jsonl` and writes the new head to `~/.local/state/pm/fn64-main-head`, so a lane or a
+corpus run can tell when main moved.
+
+**Sync before the gate, never between the gate and `land.sh`.** Gate receipts are keyed by the tree, so a
 manual rebase changes the tree, discards a passing full gate and forces a second
-one; `land.sh` already rebases in the lock and re-runs only `--fast`. Gate on your
-branch, then run `land.sh` as it is. Rebase before measurement or development
-work, never right before landing.
+one; `land.sh` already rebases in the lock and re-runs only `--fast`. Run `sync-main.sh`, gate, then run `land.sh`
+as it is; the staleness refusal above is the only reason to sync again.
 
 The gate also type-checks every standalone tool workspace (`tools/*/Cargo.toml`,
 `scripts/check-tool-workspaces.sh`, which runs `cargo check --locked` on each), so a landing that breaks a probe or the corpus reel fails
@@ -119,8 +132,14 @@ capacity 3, shared by every project; policy in `pm/src/lib/capacity-policy.json`
   (corpus shards, probe builds).
 - `local-gate.sh` takes one slot for the whole gate; `land.sh` gets its slot
   through the gate.
-- Holding a slot sets `CARGO_BUILD_JOBS=6` (3 slots x 6 jobs = 18, the core
-  count, since rustc adds its own threads). Set it explicitly to override.
+- Holding a slot sets `CARGO_BUILD_JOBS` once, when the slot is acquired
+  (`scripts/pipeline-slot-jobs.sh`): 6 while at most two build slots are held, 4 when all three are, so
+  the sum stays near 14 cores instead of 21. One cargo at `-j6` already fills 6 cores through the jobserver
+  (a single rustc was measured at 645% CPU), so three busy slots at 6 saturate the 18-core Studio before
+  nextest, links or the `run` pool add anything. The value stays fixed for the build's life. Set
+  `CARGO_BUILD_JOBS` explicitly to override, or `FN64_BUILD_JOBS_ADAPTIVE=off`.
+- Every heavy command goes through a pool: probes, captures and sweeps use `--pool run` (capacity 6, load-gated
+  at 24), cargo uses `build`. A sweep with `--jobs N` takes a `run` slot per child.
 - Re-entrant: `FN64_BUILD_SLOT_HELD` marks a tree that already owns a slot.
   `FN64_BUILD_SLOT=off` opts out on hosts without the Studio pm tooling.
 - Lock order: `ship-lock` before a slot, never wait for `ship-lock` while holding
