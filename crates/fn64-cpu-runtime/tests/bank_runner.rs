@@ -279,6 +279,69 @@ set_guest_write_boundary_observer(None);
     );
 }
 
+/// A control instruction that follows another control instruction is that
+/// instruction's delay slot only when reached through it. Entered directly,
+/// for instance as a branch target, it is an ordinary fetch with a delay slot
+/// of its own. The dense and sparse runners must agree.
+#[test]
+fn sparse_and_dense_runners_execute_a_directly_entered_control_word_in_a_delay_slot_position() {
+    let jal_target = BASE + 0x40;
+    let words = [
+        0x1000_0002,                                  // beq $zero,$zero,+2
+        0x0c00_0000 | ((jal_target >> 2) & 0x03ff_ffff), // jal jal_target
+        0x2404_0007,                                  // addiu $a0,$zero,7 (jal's delay slot)
+    ];
+    let bank = BankId::new(0xC400);
+    let dense = emit_bank_runner(
+        &BankInput {
+            name: "run_entry_dense",
+            bank,
+            vram: BASE,
+            words: &words,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
+    let sparse = emit_sparse_bank_runner(
+        &SparseBankInput {
+            name: "run_entry_sparse",
+            bank,
+            blocks: &[BankBlockInput {
+                vram: BASE,
+                words: &words,
+            }],
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
+    let emitted = format!("{dense}\n{sparse}");
+    compile_and_run(
+        &emitted,
+        &format!(
+            r#"
+let mut bytes = vec![0u8; 0x100];
+let mut mem = Rdram::new(&mut bytes);
+let entry = ExecutionKey::new(BankId::new({bank}), GuestPc::new({jal_pc:#010x}));
+
+let mut dense_ctx = RecompContext::new();
+let dense = run_entry_dense(entry, InstructionBudget::new(8).unwrap(), &mut dense_ctx, &mut mem);
+let mut sparse_ctx = RecompContext::new();
+let sparse = run_entry_sparse(entry, InstructionBudget::new(8).unwrap(), &mut sparse_ctx, &mut mem);
+
+assert_eq!(dense.instructions, 2, "dense: jal and its delay slot retire");
+assert_eq!(dense_ctx.r_u32(31), {link:#010x});
+assert_eq!(dense_ctx.r_u32(4), 7);
+assert!(!matches!(dense.exit, BlockExit::Fault(..)), "dense: {{:?}}", dense.exit);
+assert_eq!(sparse.instructions, dense.instructions);
+assert_eq!(sparse.exit, dense.exit);
+assert_eq!(sparse_ctx.r_u32(31), dense_ctx.r_u32(31));
+assert_eq!(sparse_ctx.r_u32(4), dense_ctx.r_u32(4));
+"#,
+            bank = bank.get(),
+            jal_pc = BASE + 4,
+            link = BASE + 12,
+        ),
+    );
+}
+
 #[test]
 fn emitted_and_interpreted_delay_slot_store_choose_the_same_boundary() {
     let words = [

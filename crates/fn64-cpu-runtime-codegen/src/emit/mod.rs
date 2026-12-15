@@ -856,7 +856,6 @@ fn emit_sparse_bank_runner_inner(
     blocks.sort_by_key(|block| block.vram);
     let mut ranges = Vec::with_capacity(blocks.len());
     let mut instrs = BTreeMap::new();
-    let mut delay_slots = BTreeSet::new();
     let mut previous_end = None;
     for block in blocks {
         assert!(
@@ -879,15 +878,6 @@ fn emit_sparse_bank_runner_inner(
             .vram
             .checked_add(byte_len)
             .expect("sparse bank virtual span exceeds u32");
-        let mut index = 0usize;
-        while index < block.words.len() {
-            if decode(block.words[index]).has_delay_slot() && index + 1 < block.words.len() {
-                delay_slots.insert(block.vram + (index as u32 + 1) * 4);
-                index += 2;
-            } else {
-                index += 1;
-            }
-        }
         if let Some(previous_end) = previous_end {
             assert!(
                 block.vram >= previous_end,
@@ -985,10 +975,10 @@ fn emit_sparse_bank_runner_inner(
         emit_bank_cop1_guard(&mut out, instr, vram, vram, false, bank.bank, false);
         let delay_vram = vram.checked_add(4);
         let delay = delay_vram.and_then(|address| instrs.get(&address).copied());
-        if instr.has_delay_slot() && !delay_slots.contains(&vram) && delay.is_none() {
+        if instr.has_delay_slot() && delay.is_none() {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
             emit_data_control_word(&mut out, vram);
-        } else if instr.has_delay_slot() && !delay_slots.contains(&vram) {
+        } else if instr.has_delay_slot() {
             let delay_vram = delay_vram.expect("sparse bank delay-slot address exceeds u32");
             let _ = writeln!(
                 out,
@@ -1004,9 +994,6 @@ fn emit_sparse_bank_runner_inner(
             emit_bank_control_transfer(
                 &mut out, instr, vram, delay, delay_vram, bank.bank, &domain,
             );
-        } else if instr.has_delay_slot() {
-            emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
-            emit_data_control_word(&mut out, vram);
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
             if !emit_bank_eret(&mut out, instr, bank.bank)
