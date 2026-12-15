@@ -489,6 +489,21 @@ mod tests {
     }
 
     #[test]
+    fn sync_mmio_into_rdram_mirrors_the_live_dpc_counters() {
+        crate::load_rom_with_fixed_pi_latency(vec![0; 0x100], 1);
+        seed_live_dpc_counters();
+        let mut buf = vec![0u8; fn64_runtime::RDRAM_MMIO_WINDOW_END as usize];
+        unsafe { crate::ai::sync_mmio_into_rdram(buf.as_mut_ptr()) };
+        let mirrored = [0xA410_0010u64, 0xA410_0014, 0xA410_0018, 0xA410_001C].map(|vaddr| {
+            let offset = fn64_runtime::RdramAddr::from_gpr(vaddr).offset() as usize;
+            u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap())
+        });
+        let (clock, busy, pipe, tmem) = live_dpc_counters();
+        assert_eq!(mirrored, [clock, busy, pipe, tmem]);
+        assert_eq!(mirrored, [1, 2, 3, 4]);
+    }
+
+    #[test]
     fn dp_counter_clear_commands_converge_between_shim_and_raw_mmio() {
         // (command bit, expected (clock, busy, pipe, tmem) after clearing from 1,2,3,4)
         let cases = [

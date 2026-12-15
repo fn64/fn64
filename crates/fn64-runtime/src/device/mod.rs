@@ -1076,9 +1076,8 @@ pub(crate) struct QueuedAi {
     request: AiDmaRequest,
 }
 
-/// Public DPC performance counters expose a 24-bit modulo domain. The current
-/// model imports counter values and honors the STATUS counter-clear commands,
-/// but does not fabricate increments.
+/// Public DPC performance counters expose a 24-bit modulo domain. See
+/// [`DpcRegisters::accrue`] for how device time advances them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DpcCounter24(u32);
 
@@ -1092,6 +1091,22 @@ impl DpcCounter24 {
     const fn get(self) -> u32 {
         self.0
     }
+
+    const fn advanced(self, rdp_clocks: u64) -> Self {
+        let wrapped = (rdp_clocks & DPC_COUNTER_MASK as u64) as u32;
+        Self(self.0.wrapping_add(wrapped) & DPC_COUNTER_MASK)
+    }
+}
+
+/// RDP clocks elapsed on the absolute device timeline through `instant`.
+///
+/// Nintendo's published clock table gives 93.75 MHz for the CPU master clock
+/// and 62.5 MHz for the RCP, so one RDP clock is 3/2 master cycles. Counting
+/// from the absolute origin keeps the fractional phase: the clocks between two
+/// instants are the difference of their projections, which is additive across
+/// any split of the interval.
+pub(crate) const fn rdp_clocks_through(instant: crate::EmulatedInstant) -> u64 {
+    instant.get() / 3 * 2 + instant.get() % 3 * 2 / 3
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1104,6 +1119,35 @@ pub(crate) struct DpcRegisters {
     busy: DpcCounter24,
     pipe_busy: DpcCounter24,
     tmem_busy: DpcCounter24,
+}
+
+impl DpcRegisters {
+    /// Advance the performance counters across `[from, to)`, during which the
+    /// DP busy state was constant.
+    ///
+    /// The *RSP Programmer's Guide* register descriptions (`$c12`-`$c15`,
+    /// pp. 91-93; see the DPC counter paragraph in `docs/DESIGN.md`) define CLOCK as
+    /// advancing every RDP clock and BUFBUSY, PIPEBUSY, and TMEM as advancing
+    /// only while the command buffer, pipeline, or TMEM load is busy. fn64 has
+    /// no RDP-internal timing, so all three busy counters advance across the
+    /// whole modeled DP busy interval. Between two samples with no clear or
+    /// wrap in between, each busy delta is therefore at most the CLOCK delta.
+    /// That interval's length is fn64's scheduling policy, not measured RDP
+    /// time, so the busy values are not a hardware bound.
+    fn accrue(
+        &mut self,
+        from: crate::EmulatedInstant,
+        to: crate::EmulatedInstant,
+        dp_busy: bool,
+    ) {
+        let elapsed = rdp_clocks_through(to) - rdp_clocks_through(from);
+        self.clock = self.clock.advanced(elapsed);
+        if dp_busy {
+            self.busy = self.busy.advanced(elapsed);
+            self.pipe_busy = self.pipe_busy.advanced(elapsed);
+            self.tmem_busy = self.tmem_busy.advanced(elapsed);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

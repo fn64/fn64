@@ -187,6 +187,26 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.now
     }
 
+    /// A parked tail is architecturally busy: hardware reads DP busy
+    /// mid-command, and reporting idle would let software issue a
+    /// conflicting START/END believing the pipe is free.
+    pub(crate) fn dp_busy(&self) -> bool {
+        self.pending_dp.is_some()
+            || self.pending_dpc.is_some()
+            || self.stalled_dpc.is_some()
+            || !self.pending_dpc_retirements.is_empty()
+    }
+
+    /// The one way device time moves. DP busy state changes only at the
+    /// current instant, so it is constant across `[now, to)` and the DPC
+    /// counters accrue exactly before the clock moves.
+    pub(crate) fn move_now_to(&mut self, to: crate::EmulatedInstant) {
+        assert!(to >= self.now, "device time cannot move backwards");
+        let dp_busy = self.dp_busy();
+        self.dpc.accrue(self.now, to, dp_busy);
+        self.now = to;
+    }
+
     /// Mutable access to the one PI storage engine for synchronous save-chip
     /// protocols and host configuration. Timed transfers still enter through
     /// [`Self::start_pi_dma`] or [`Self::write_mmio`].
@@ -314,13 +334,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             sp_mem_addr: self.sp_mem_addr,
             sp_dram_addr: self.sp_dram_addr,
             sp_imem_generation: self.rsp_memory.imem_generation(),
-            // A parked tail is architecturally busy: hardware reads DP busy
-            // mid-command, and reporting idle would let software issue a
-            // conflicting START/END believing the pipe is free.
-            dp_busy: self.pending_dp.is_some()
-                || self.pending_dpc.is_some()
-                || self.stalled_dpc.is_some()
-                || !self.pending_dpc_retirements.is_empty(),
+            dp_busy: self.dp_busy(),
             dpc_start: self.dpc.start,
             dpc_end: self.dpc.end,
             dpc_current: self.dpc.current,

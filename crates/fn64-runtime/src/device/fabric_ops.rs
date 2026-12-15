@@ -977,7 +977,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         {
             return false;
         }
-        self.now = requested;
+        self.move_now_to(requested);
         true
     }
 
@@ -1134,7 +1134,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
             }
             self.events.remove(&key);
-            self.now = key.0;
+            self.move_now_to(key.0);
             self.pi_dma.advance_eeprom_to(Cycles::new(self.now.get()));
             match event {
                 DeviceEvent::Pi { token } => {
@@ -1466,7 +1466,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if held_at_gate {
             return Ok(notifications);
         }
-        self.now = requested;
+        self.move_now_to(requested);
         self.pi_dma.advance_eeprom_to(Cycles::new(self.now.get()));
         Ok(notifications)
     }

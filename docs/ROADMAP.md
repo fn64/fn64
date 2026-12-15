@@ -724,8 +724,8 @@ and deterministic output traces.
   submission through one identity-only `Complete` acknowledgment before shadow
   publication, while retaining the existing single backend call and every
   device/interrupt/rollback/digest owner. It enables no scheduled timing.
-  Atomic backends and their digests are unchanged. Exact silicon AI/DPC timing and DPC
-  counter increments, other silicon AI-interrupt causes and the sub-cycle phase
+  Atomic backends and their digests are unchanged. Exact silicon AI/DPC timing and exact DPC
+  busy-counter decomposition, other silicon AI-interrupt causes and the sub-cycle phase
   of the documented edge, mid-transfer AI control, FREEZE/FLUSH, subword raw
   access, native-C
   mid-task visibility, and silicon behavior remain open. SI now has a scheduled 64-byte DRAM/PIF

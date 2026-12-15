@@ -204,8 +204,11 @@ Raw kicks emit no `fn64.rsp-rdp-observations.v2` records, because that wire
 types `task_address` as non-optional. DeviceState v15 additionally requires
 all four public DPC performance counters to be canonical 24-bit values before
 encoding. DeviceState v16 retains that constraint and types each pending PI
-address as a ROM or SRAM offset. It does not claim counter increments or STATUS
-counter-clear/transaction interleavings that the runtime does not yet model.
+address as a ROM or SRAM offset. The runtime advances the counters from device
+time (CLOCK at the 2:3 RCP:CPU clock ratio; the busy counters across the
+modeled DP busy interval). It does not claim exact busy-counter
+decomposition or STATUS counter-clear/transaction interleavings that the
+runtime does not yet model.
 Report construction freezes the same policy
 at the committed VI edge and accepts only `LleAccuracy`; unconfigured,
 translated, and diagnostic-skip execution cannot satisfy a fixed-cycle release
@@ -827,6 +830,12 @@ artifact digest, `closure`, `rsp_rdp` and the cycle were byte-identical in the f
 The V1 boot capture change on 2026-12-15 added the `abi.si.capture-pif-command`
 refusal. Comparing the full synthetic fingerprint again showed changes only to
 `unsupported_instrumentation.sha256` and its derived `report_sha256`.
+On 2026-12-15 (#415) the DPC performance counters began advancing with device
+time, so the DeviceState artifact now carries a nonzero DPC CLOCK at the release
+boundary. Only the DeviceState digest and the derived `artifact_root_sha256` and
+`report_sha256` changed; every other fingerprint field, including the cycle,
+`closure`, `rsp_rdp` and the other four artifact digests, was byte-identical in
+the failing run on the Studio.
 The synthetic-only incomplete assessment satisfies five project-owned rows, including
 `rsp_rdp_mechanism:xbus-dpc`; the report label does not supply that credit.
 Because this identified-native series is generic public evidence, it has no

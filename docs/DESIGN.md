@@ -3562,9 +3562,25 @@ scheduler's own contract.
   `START == END` as the public empty-FIFO initialization and emits only each
   newly exposed `[CURRENT, END)` span, advancing `CURRENT` after consumption;
   repeated `END` writes cannot replay an already-rendered prefix. Exact
-  hardware DPC counters and latency, FREEZE/FLUSH interaction, subword register
-  access, native execution paused mid-transaction, and silicon bus behavior
-  remain open. An additive phase-A scheduling seam can represent future
+  hardware DPC latency and busy-counter decomposition, FREEZE/FLUSH
+  interaction, subword register access, native execution paused
+  mid-transaction, and silicon bus behavior remain open. The four DPC
+  performance counters advance whenever device time moves (#415): CLOCK by
+  `floor(2t/3)` RDP clocks of the absolute master-cycle timeline (93.75 MHz
+  CPU, 62.5 MHz RCP, per Nintendo's published clock table), and BUFBUSY,
+  PIPEBUSY, and TMEM by the same clocks while the DP is busy (a pending or
+  parked submission, an outstanding retirement, or a reserved DP completion).
+  The *RSP Programmer's Guide* (`$c12`-`$c15`, pp. 91-93) has each busy counter
+  advance only while its own unit is busy; with no RDP-internal timing model,
+  fn64 credits all three across the whole busy interval. Between two samples
+  with no clear or wrap in between, each busy delta is therefore at most the
+  CLOCK delta. The busy interval's length is fn64's scheduling policy (a raw
+  FullSync, for example, retires after one compatibility cycle), not measured
+  RDP time, so the busy values are not a hardware bound. A guest read sees the counters
+  as of the fabric's last time step, so their resolution is the device
+  synchronization granularity, not a single CPU instruction. Before this,
+  every counter read a frozen 0, and a guest computing RDP utilization divided
+  0 by 0 and took an Invalid floating-point exception. An additive phase-A scheduling seam can represent future
   evidence-derived progress without changing that production model: runtime-owned
   transaction/quantum/cursor types stop at an exact external-work barrier and
   accept only the matching acknowledgment, while the ABI owns any renderer
@@ -4689,8 +4705,8 @@ generation and the next process-monotonic generation so task-address reuse
 cannot alias a prior commit authority.
 DeviceState v15 narrows DPC CLOCK, BUFBUSY, PIPEBUSY, and TMEM to their public
 24-bit domains at the runtime import boundary and rejects a noncanonical value
-at release encoding. It does not claim modeled counter increments or close the
-still-open STATUS counter-clear/transaction interleavings.
+at release encoding. It does not close the still-open STATUS
+counter-clear/transaction interleavings.
 DeviceState v16 distinguishes pending PI ROM and SRAM requests with a typed
 device-relative address. Live timing v2 applies the same identity to PI DMA
 rows, so equal offsets in different devices cannot alias in either channel.
