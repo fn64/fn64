@@ -48,7 +48,7 @@ capacity 3, shared by every project; policy in `pm/src/lib/capacity-policy.json`
   (corpus shards, probe builds).
 - `local-gate.sh` takes one slot for the whole gate; `land.sh` gets its slot
   through the gate.
-- Holding a slot sets `CARGO_BUILD_JOBS=8` (3 slots x 8 jobs is about the core
+- Holding a slot sets `CARGO_BUILD_JOBS=6` (3 slots x 6 jobs = 18, the core
   count, since rustc adds its own threads). Set it explicitly to override.
 - Re-entrant: `FN64_BUILD_SLOT_HELD` marks a tree that already owns a slot.
   `FN64_BUILD_SLOT=off` opts out on hosts without the Studio pm tooling.

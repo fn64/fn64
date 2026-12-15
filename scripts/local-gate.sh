@@ -45,7 +45,7 @@ if [[ $fast -eq 0 && -z "$(git status --porcelain --untracked-files=no)" ]]; the
 fi
 
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
 
 python3 scripts/pipeline-ci-steps.py --self-test >/dev/null

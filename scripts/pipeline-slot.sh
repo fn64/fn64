@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ $# -gt 0 ]] || { echo "pipeline-slot: no command given" >&2; exit 2; }
 
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 # shellcheck source=pipeline-build-root.sh
 source "$(dirname "${BASH_SOURCE[0]}")/pipeline-build-root.sh"
 fn64_build_root_setup

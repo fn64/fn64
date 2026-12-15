@@ -41,7 +41,7 @@ if ! grep -q "^$shim_dir:" "$runner/.path"; then
   printf '%s:%s' "$shim_dir" "$(cat "$runner/.path")" > "$runner/.path.new"
   mv "$runner/.path.new" "$runner/.path"
 fi
-sed -i '' -E 's/^CARGO_BUILD_JOBS=.*/CARGO_BUILD_JOBS=8/' "$runner/.env"
+sed -i '' -E 's/^CARGO_BUILD_JOBS=.*/CARGO_BUILD_JOBS=6/' "$runner/.env"
 echo "installed shim at $shim_dir/cargo; .path and .env updated"
 
 if [[ $restart -eq 1 ]]; then
