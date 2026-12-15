@@ -461,6 +461,87 @@
         assert_eq!(run.instructions, 1);
     }
 
+    const STATUS_IE_IM2: u32 = 0x0000_0401;
+    const CAUSE_IP2: u32 = 0x0000_0400;
+
+    fn status_write_then_straight_code() -> CodeCatalog {
+        let mtc0_status = 0x4080_0000 | (2 << 16) | (12 << 11);
+        catalog_of(&[
+            mtc0_status,
+            0x2403_0001, // addiu $v1,$zero,1
+            0x2463_0001, // addiu $v1,$v1,1
+            0x03E0_0008, // jr $ra
+            0x0000_0000,
+        ])
+    }
+
+    /// The VR4300 takes an interrupt at the first instruction boundary after
+    /// the MTC0 that sets IE over a latched, unmasked Cause.IP bit, so the
+    /// slice returns there for the dispatcher's interrupt sample instead of
+    /// running on to its budget.
+    #[test]
+    fn opening_ie_on_a_latched_interrupt_checkpoints_at_the_next_instruction() {
+        let catalog = status_write_then_straight_code();
+        let mut ctx = RecompContext::new();
+        ctx.cop0_cause = CAUSE_IP2;
+        ctx.set_r(2, u64::from(STATUS_IE_IM2));
+
+        let run = run(&catalog, VA, 100, &mut ctx).unwrap();
+
+        assert_eq!(
+            run,
+            BlockRun::new(
+                BlockExit::Checkpoint(ExecutionKey::new(BANK, GuestPc::new(VA + 4))),
+                1
+            )
+        );
+        assert_eq!(ctx.r(3), 0, "no instruction after the MTC0 retired");
+        assert!(!crate::runtime::take_interrupt_window_boundary());
+    }
+
+    #[test]
+    fn a_status_write_that_leaves_the_latched_interrupt_gated_runs_on() {
+        for (status, cause) in [
+            (STATUS_IE_IM2, 0),                // nothing latched
+            (0x0000_0801, CAUSE_IP2),          // IP2 masked (only IM3 set)
+            (0x0000_0400, CAUSE_IP2),          // IE clear
+            (STATUS_IE_IM2 | 0b10, CAUSE_IP2), // EXL set
+        ] {
+            let catalog = status_write_then_straight_code();
+            let mut ctx = RecompContext::new();
+            ctx.cop0_cause = cause;
+            ctx.set_r(2, u64::from(status));
+
+            let run = run(&catalog, VA, 100, &mut ctx).unwrap();
+
+            assert_eq!(run.instructions, 5, "status={status:#x} cause={cause:#x}");
+            assert_eq!(ctx.r(3), 2);
+            assert!(!crate::runtime::take_interrupt_window_boundary());
+        }
+    }
+
+    /// ERET's target is resolved by the mapping layer, so the request stays
+    /// pending and the first boundary of the resumed code returns.
+    #[test]
+    fn eret_into_a_latched_interrupt_leaves_the_boundary_for_the_resumed_code() {
+        let catalog = catalog_of(&[ERET, 0x0000_0000]);
+        let mut ctx = RecompContext::new();
+        ctx.cop0_status = STATUS_IE_IM2 | 0b10;
+        ctx.cop0_cause = CAUSE_IP2;
+        ctx.cop0_epc = 0x8000_2004;
+
+        let run = run(&catalog, VA, 8, &mut ctx).unwrap();
+
+        assert_eq!(
+            run.exit,
+            BlockExit::ResolveTransfer {
+                source_bank: BANK,
+                target_pc: GuestPc::new(0x8000_2004),
+            }
+        );
+        assert!(crate::runtime::take_interrupt_window_boundary());
+    }
+
     #[test]
     fn budget_checkpoints_before_a_branch_delay_pair_without_splitting_it() {
         // Two straight ops, then a branch: a 2-instruction budget must stop at

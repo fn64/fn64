@@ -149,17 +149,19 @@ fn sample_authorized_pending_interrupt(ctx: &mut RsContext, resume_pc: GuestPc) 
     if let (Some(_), Some(lines)) = (guest_vector, census_lines) {
         note_guest_interrupt(lines);
     }
-    if guest_vector.is_some() || guest_owns_rcp {
-        return guest_vector;
+    if guest_vector.is_none() && !guest_owns_rcp {
+        if let Some(occurrence) = host_interrupt_acceptable(ctx) {
+            crate::suspend_active_coroutine(fn64_runtime::Yield::HostInterruptAccepted {
+                occurrence,
+                profile: fn64_runtime::HostKernelAdapterProfile::N64RecompLibultraV1,
+                service_class: fn64_runtime::HostKernelServiceClass::DirectPifSi,
+            });
+        }
     }
-    if let Some(occurrence) = host_interrupt_acceptable(ctx) {
-        crate::suspend_active_coroutine(fn64_runtime::Yield::HostInterruptAccepted {
-            occurrence,
-            profile: fn64_runtime::HostKernelAdapterProfile::N64RecompLibultraV1,
-            service_class: fn64_runtime::HostKernelServiceClass::DirectPifSi,
-        });
-    }
-    None
+    // This sample serves any interrupt-window request, including one another
+    // coroutine left while this one was parked above.
+    fn64_cpu_runtime::discard_interrupt_window_boundary();
+    guest_vector
 }
 
 /// Census only: which asserted lines the guest exception entry just took.
@@ -948,6 +950,13 @@ pub(super) fn dispatch_unified_catalog_slice(
                 target_pc,
             } => {
                 target = resolve_unified_catalog_target(live, source_bank, target_pc, ctx, mem)?;
+                if fn64_cpu_runtime::take_interrupt_window_boundary() {
+                    finish_slice!(fn64_cpu_runtime::DispatchRun {
+                        exit: BlockExit::Checkpoint(target.key()),
+                        instructions,
+                        blocks,
+                    });
+                }
             }
             BlockExit::ResolveCall {
                 source_bank,
@@ -964,7 +973,16 @@ pub(super) fn dispatch_unified_catalog_slice(
                         blocks,
                     });
                 }
-                UnifiedCatalogCallV1::Guest(next) => target = next,
+                UnifiedCatalogCallV1::Guest(next) => {
+                    target = next;
+                    if fn64_cpu_runtime::take_interrupt_window_boundary() {
+                        finish_slice!(fn64_cpu_runtime::DispatchRun {
+                            exit: BlockExit::Checkpoint(target.key()),
+                            instructions,
+                            blocks,
+                        });
+                    }
+                }
             },
             exit @ (BlockExit::ExecutableWrite { .. }
             | BlockExit::ExecutableWriteResolveCall { .. }) => {

@@ -139,6 +139,7 @@ pub(crate) fn reset_for_session() {
     fn64_cpu_runtime::set_function_entry_observer(None);
     fn64_cpu_runtime::set_backed_generation_activation_observer_v1(None);
     fn64_cpu_runtime::discard_executable_write_boundary();
+    fn64_cpu_runtime::discard_interrupt_window_boundary();
 }
 
 // Interleaving closed: thread A may retain a move-only epoch while thread B

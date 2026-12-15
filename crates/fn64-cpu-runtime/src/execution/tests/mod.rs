@@ -1,5 +1,37 @@
     use super::*;
 
+    #[test]
+    fn generated_lane_post_steps_return_at_an_opened_interrupt_window() {
+        let bank = BankId::new(0x1234);
+        let resume = GuestPc::new(0x8000_1004);
+        let key = ExecutionKey::new(bank, resume);
+        let budget = InstructionBudget::new(32).unwrap();
+
+        crate::runtime::request_interrupt_window_boundary();
+        assert_eq!(
+            post_straight_instruction_exit(bank, resume, 1, budget, true),
+            Some(BlockExit::Checkpoint(key))
+        );
+        assert_eq!(post_straight_instruction_exit(bank, resume, 2, budget, true), None);
+
+        // A runner at its artifact edge keeps its proven transfer; the request
+        // waits for the next boundary.
+        crate::runtime::request_interrupt_window_boundary();
+        assert_eq!(post_straight_instruction_exit(bank, resume, 1, budget, false), None);
+        assert_eq!(
+            finalize_executable_write_exit(bank, BlockExit::Transfer(key)),
+            BlockExit::Checkpoint(key)
+        );
+
+        let resolve = BlockExit::ResolveTransfer {
+            source_bank: bank,
+            target_pc: resume,
+        };
+        crate::runtime::request_interrupt_window_boundary();
+        assert_eq!(finalize_executable_write_exit(bank, resolve), resolve);
+        assert!(crate::runtime::take_interrupt_window_boundary());
+    }
+
     #[cfg(feature = "diagnostic-targeted-checkpoint")]
     #[test]
     fn diagnostic_straight_checkpoint_is_bank_qualified_persistent_and_receipted() {

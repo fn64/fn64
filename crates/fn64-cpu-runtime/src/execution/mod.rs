@@ -828,9 +828,18 @@ pub enum BlockExit {
 /// exit after the indivisible branch/delay pair; this conversion makes direct
 /// runner invocation just as leak-free as dispatcher-driven invocation.
 pub fn finalize_executable_write_exit(source_bank: BankId, exit: BlockExit) -> BlockExit {
-    if !crate::runtime::take_executable_write_boundary() {
-        return exit;
+    let pending = crate::runtime::take_post_instruction_boundaries();
+    if !pending.executable_write() {
+        return match exit {
+            BlockExit::Transfer(next) if pending.interrupt_window() => BlockExit::Checkpoint(next),
+            exit => {
+                // The dispatcher serves it once it resolves the continuation.
+                pending.restore();
+                exit
+            }
+        };
     }
+    pending.interrupt_window_only().restore();
     match exit {
         BlockExit::Transfer(next) => BlockExit::ExecutableWrite {
             source_bank,
@@ -951,7 +960,9 @@ pub fn post_straight_instruction_exit(
     may_continue_locally: bool,
 ) -> Option<BlockExit> {
     let resume = ExecutionKey::new(source_bank, next_pc);
-    if crate::runtime::take_executable_write_boundary() {
+    let pending = crate::runtime::take_post_instruction_boundaries();
+    if pending.executable_write() {
+        pending.interrupt_window_only().restore();
         return Some(BlockExit::ExecutableWrite {
             source_bank,
             resume,
@@ -960,12 +971,16 @@ pub fn post_straight_instruction_exit(
     #[cfg(feature = "diagnostic-targeted-checkpoint")]
     if may_continue_locally {
         if let Some(exit) = record_diagnostic_straight_instruction_checkpoint(resume) {
+            pending.restore();
             return Some(exit);
         }
     }
-    if may_continue_locally && executed >= budget.get() {
+    if may_continue_locally && (pending.interrupt_window() || executed >= budget.get()) {
         return Some(BlockExit::Checkpoint(resume));
     }
+    // A runner at its artifact edge keeps its proven transfer; an
+    // interrupt-window request waits for the next boundary.
+    pending.restore();
     None
 }
 
@@ -1369,7 +1384,16 @@ where
                 source_bank,
                 target_pc,
             } => match resolver.resolve(source_bank, target_pc) {
-                Ok(next) => entry = next,
+                Ok(next) => {
+                    if crate::runtime::take_interrupt_window_boundary() {
+                        return Ok(DispatchRun {
+                            exit: BlockExit::Checkpoint(next),
+                            instructions,
+                            blocks,
+                        });
+                    }
+                    entry = next;
+                }
                 Err(fault) => {
                     return Ok(DispatchRun {
                         exit: BlockExit::Fault(fault),
@@ -1383,7 +1407,16 @@ where
                 target_pc,
                 resume,
             } => match resolver.resolve_call(source_bank, target_pc, resume) {
-                Ok(CallResolution::Guest(next)) => entry = next,
+                Ok(CallResolution::Guest(next)) => {
+                    if crate::runtime::take_interrupt_window_boundary() {
+                        return Ok(DispatchRun {
+                            exit: BlockExit::Checkpoint(next),
+                            instructions,
+                            blocks,
+                        });
+                    }
+                    entry = next;
+                }
                 Ok(CallResolution::Host) => {
                     return Ok(DispatchRun {
                         exit: BlockExit::HostCall {

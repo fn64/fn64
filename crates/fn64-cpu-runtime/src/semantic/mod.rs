@@ -597,7 +597,9 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
         0,
     ) {
         Ok(Step::Fallthrough { next, retired }) => {
-            if crate::runtime::take_executable_write_boundary() {
+            let pending = crate::runtime::take_post_instruction_boundaries();
+            if pending.executable_write() {
+                pending.interrupt_window_only().restore();
                 return Ok(BlockRun::new(
                     BlockExit::ExecutableWrite {
                         source_bank: bank,
@@ -605,6 +607,9 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
                     },
                     retired,
                 ));
+            }
+            if pending.interrupt_window() {
+                return Ok(BlockRun::new(BlockExit::Checkpoint(interp.key(next)), retired));
             }
             Ok(BlockRun::new(
                 BlockExit::ResolveTransfer {
@@ -710,7 +715,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             }) => {
                 retired = retired.saturating_add(step_retired);
                 pc = next;
-                if crate::runtime::take_executable_write_boundary() {
+                let pending = crate::runtime::take_post_instruction_boundaries();
+                if pending.executable_write() {
+                    pending.interrupt_window_only().restore();
                     return Ok(BlockRun::new(
                         BlockExit::ExecutableWrite {
                             source_bank: bank,
@@ -718,6 +725,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                         },
                         retired,
                     ));
+                }
+                if pending.interrupt_window() {
+                    return Ok(BlockRun::new(BlockExit::Checkpoint(interp.key(pc)), retired));
                 }
                 // SMC guard: if this straight instruction wrote guest memory,
                 // revalidate the ENTIRE remaining suffix of this block (including
@@ -1017,7 +1027,9 @@ impl Interp<'_> {
             ) {
                 Ok(Step::Fallthrough { next, retired }) => {
                     executed += retired;
-                    if crate::runtime::take_executable_write_boundary() {
+                    let pending = crate::runtime::take_post_instruction_boundaries();
+                    if pending.executable_write() {
+                        pending.interrupt_window_only().restore();
                         return Ok(BlockRun::new(
                             BlockExit::ExecutableWrite {
                                 source_bank: self.bank,
@@ -1025,6 +1037,9 @@ impl Interp<'_> {
                             },
                             executed,
                         ));
+                    }
+                    if pending.interrupt_window() {
+                        return Ok(BlockRun::new(BlockExit::Checkpoint(self.key(next)), executed));
                     }
                     if self.contains(next) {
                         if executed >= budget.get() {
