@@ -1541,6 +1541,21 @@ fn os_sp_task_start_go_routes_unknown_task_through_lle() {
             "LLE BREAK schedules externally visible SP completion"
         );
     });
+    let starts = crate::rsp_task_starts();
+    assert_eq!(
+        starts.shim,
+        fn64_runtime::TaskStartCounts {
+            gfx: 0,
+            audio: 0,
+            other: 1
+        },
+        "the shim start is counted once, under its unknown type"
+    );
+    assert_eq!(
+        starts.raw_kick,
+        fn64_runtime::TaskStartCounts::default(),
+        "a shim start must not also count as a raw kick"
+    );
 }
 
 #[test]
@@ -1601,6 +1616,158 @@ fn raw_sp_status_clear_halt_runs_the_rsp_without_the_task_shim() {
             "a raw kick must never fabricate a task lineage"
         );
     });
+}
+
+/// Raw-kick `rdram`, DMEM `0xfc0` holding an `OSTask` whose type word is
+/// `task_type`, and IMEM holding a program that overwrites that word with
+/// `0x3456` before BREAK, so only a pre-run read sees `task_type`; then clear
+/// HALT through raw `SP_STATUS` MMIO.
+fn raw_kick_with_dmem_task_type(rdram: &mut [u8], task_type: u32) {
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let program = [0x2402_3456u32, 0xAC02_0FC0, 0x0000_000D];
+        let bytes: Vec<u8> = program.into_iter().flat_map(u32::to_be_bytes).collect();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
+                &bytes,
+            )
+            .unwrap();
+        memory
+            .write_word(
+                fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
+                ),
+                task_type,
+            )
+            .unwrap();
+    });
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(
+        0xFFFF_FFFF_A404_0010,
+        1 << 0
+    ));
+}
+
+#[test]
+fn raw_kick_counts_as_a_started_graphics_run_from_the_dmem_ostask() {
+    // #363: a guest running its own libultra loads and kicks the RSP without
+    // either task shim. Admission counts stay at zero, which is true; the
+    // run must still be counted as a started graphics task.
+    let mut rdram = vec![0u8; 0x1000];
+    raw_kick_with_dmem_task_type(&mut rdram, fn64_runtime::M_GFXTASK);
+    with_host(|host| {
+        assert_eq!(
+            host.device_fabric
+                .rsp_memory()
+                .read_word(fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
+                ))
+                .unwrap(),
+            0x3456,
+            "the program ran and overwrote the task type after classification"
+        );
+    });
+
+    let starts = crate::rsp_task_starts();
+    assert_eq!(
+        starts.raw_kick,
+        fn64_runtime::TaskStartCounts {
+            gfx: 1,
+            audio: 0,
+            other: 0
+        }
+    );
+    assert_eq!(starts.shim, fn64_runtime::TaskStartCounts::default());
+    assert_eq!(starts.gfx(), 1);
+    assert_eq!(
+        crate::task_counts(),
+        (1, 0),
+        "an unadmitted raw kick is a submitted graphics task"
+    );
+}
+
+#[test]
+fn raw_kick_of_a_shim_loaded_task_is_not_counted_twice() {
+    // A ROM may bind the osSpTaskLoad shim yet kick from its own
+    // osSpTaskStartGo: the load already counted the task.
+    let mut rdram = vec![0u8; 0x1000];
+    with_executor(|exec| {
+        exec.admit_task(OsTaskHeader {
+            task_type: fn64_runtime::M_GFXTASK,
+            ..Default::default()
+        })
+    });
+    retain_loaded_rsp_task(PendingLoadedRspTask {
+        task_addr: RdramAddr::from_offset(0x40),
+        header: OsTaskHeader {
+            task_type: fn64_runtime::M_GFXTASK,
+            ..Default::default()
+        },
+        resumed_data_identity: None,
+    });
+    raw_kick_with_dmem_task_type(&mut rdram, fn64_runtime::M_GFXTASK);
+
+    assert_eq!(crate::task_counts(), (1, 0));
+    assert_eq!(crate::rsp_task_starts().raw_kick.gfx, 1);
+}
+
+#[test]
+fn a_stale_shim_token_for_another_image_does_not_hide_a_raw_submission() {
+    // A shim-loaded audio task the guest kicked itself leaves its token behind;
+    // a later raw-loaded graphics task is a new submission.
+    let mut rdram = vec![0u8; 0x1000];
+    retain_loaded_rsp_task(PendingLoadedRspTask {
+        task_addr: RdramAddr::from_offset(0x40),
+        header: OsTaskHeader {
+            task_type: fn64_runtime::M_AUDTASK,
+            ..Default::default()
+        },
+        resumed_data_identity: None,
+    });
+    raw_kick_with_dmem_task_type(&mut rdram, fn64_runtime::M_GFXTASK);
+
+    assert_eq!(crate::task_counts(), (1, 0));
+}
+
+#[test]
+fn shim_start_counts_only_when_the_start_returns_without_panicking() {
+    let header = OsTaskHeader {
+        task_type: fn64_runtime::M_GFXTASK,
+        ..Default::default()
+    };
+    let rejected = std::panic::catch_unwind(|| {
+        let _count = CountShimStartOnSuccess(header);
+        panic!("interpreter rejected the task before its first instruction");
+    });
+    assert!(rejected.is_err());
+    assert_eq!(crate::rsp_task_starts().shim.gfx, 0);
+
+    drop(CountShimStartOnSuccess(header));
+    assert_eq!(crate::rsp_task_starts().shim.gfx, 1);
+}
+
+#[test]
+fn raw_kick_with_an_unknown_dmem_task_type_is_counted_as_other() {
+    let mut rdram = vec![0u8; 0x1000];
+    raw_kick_with_dmem_task_type(&mut rdram, 0x1234_5678);
+
+    let starts = crate::rsp_task_starts();
+    assert_eq!(
+        starts.raw_kick,
+        fn64_runtime::TaskStartCounts {
+            gfx: 0,
+            audio: 0,
+            other: 1
+        },
+        "an unclassifiable raw kick must stay visible"
+    );
+    assert_eq!(starts.gfx() + starts.audio(), 0);
+    assert_eq!(crate::task_counts(), (0, 0));
 }
 
 #[test]

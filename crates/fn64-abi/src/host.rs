@@ -1187,9 +1187,44 @@ pub fn is_thread_dead(id: ThreadId) -> bool {
     with_executor(|exec| exec.is_thread_dead(id))
 }
 
-/// Gfx/audio task admission counts observed so far (`Executor::task_log`).
+/// Gfx/audio tasks submitted so far (`Executor::task_log`): every
+/// `osSpTaskLoad_recomp` admission, plus every raw `SP_STATUS` kick that
+/// started a task no shim admitted, classified from DMEM `0xfc0`. See
+/// [`rsp_task_starts`] for the split by origin.
 pub fn task_counts() -> (u64, u64) {
     with_executor(|exec| (exec.task_log().gfx_count(), exec.task_log().audio_count()))
+}
+
+/// RSP runs started so far, split by how they began.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RspTaskStarts {
+    /// Started by `osSpTaskStartGo_recomp`.
+    pub shim: fn64_runtime::TaskStartCounts,
+    /// Started by guest code clearing SP HALT through raw `SP_STATUS` MMIO,
+    /// classified from the `OSTask` at DMEM `0xfc0`.
+    pub raw_kick: fn64_runtime::TaskStartCounts,
+}
+
+impl RspTaskStarts {
+    /// Graphics runs started by either path.
+    pub fn gfx(&self) -> u64 {
+        self.shim.gfx + self.raw_kick.gfx
+    }
+
+    /// Audio runs started by either path.
+    pub fn audio(&self) -> u64 {
+        self.shim.audio + self.raw_kick.audio
+    }
+}
+
+pub fn rsp_task_starts() -> RspTaskStarts {
+    with_executor(|exec| {
+        let log = exec.task_log();
+        RspTaskStarts {
+            shim: log.starts(fn64_runtime::TaskStartOrigin::Shim),
+            raw_kick: log.starts(fn64_runtime::TaskStartOrigin::RawKick),
+        }
+    })
 }
 
 /// RSP-interpreter and raw-DPC running totals, as

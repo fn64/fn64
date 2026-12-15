@@ -3172,6 +3172,12 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
         if header.task_type != M_AUDTASK {
             with_executor(|exec| exec.start_task(header));
         }
+        let _count_on_success = (header.task_type != M_AUDTASK
+            && shim_start_runs_non_audio_task(
+                is_gfx,
+                GRAPHICS_TASK_EXECUTION_POLICY.with(Cell::get),
+            ))
+        .then_some(CountShimStartOnSuccess(header));
 
         // Kicking the RSP is where the selected task effect runs, so the work
         // happens here -- this is the path OoT uses (Load then
@@ -3456,7 +3462,10 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                         .with(Cell::get)
                         .expect("translated audio execution lost its atomically registered callback");
                     unsafe { dispatch_audio_task(rdram, o, &hle_header, callback) };
-                    with_executor(|exec| exec.start_task(header));
+                    with_executor(|exec| {
+                        exec.start_task(header);
+                        exec.count_shim_start(header);
+                    });
                     fn64_render::DpFullSyncStatus::NotReached
                 }
                 AudioTaskExecutionPolicy::LleAccuracy => {
@@ -3489,7 +3498,10 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     .unwrap_or_else(|error| {
                         panic!("osSpTaskStartGo_recomp audio accuracy LLE completion: {error}")
                     });
-                    with_executor(|exec| exec.start_task(header));
+                    with_executor(|exec| {
+                        exec.start_task(header);
+                        exec.count_shim_start(header);
+                    });
                     retire_rsp_task_lineage_after_synchronous_result(task_addr, "audio accuracy LLE");
                     return;
                 }
@@ -3951,6 +3963,28 @@ mod host_execution_phase_tests {
     }
 }
 
+/// Counts a non-audio shim start when `osSpTaskStartGo_recomp` leaves by any
+/// of its returns. A start the interpreter rejects panics into the guest crash
+/// boundary instead, and is not counted.
+pub(crate) struct CountShimStartOnSuccess(pub(crate) OsTaskHeader);
+
+impl Drop for CountShimStartOnSuccess {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            with_executor(|exec| exec.count_shim_start(self.0));
+        }
+    }
+}
+
+/// A graphics diagnostic skip synthesizes completion without running the
+/// microcode, so it must not count as an executed RSP start.
+pub(crate) fn shim_start_runs_non_audio_task(
+    is_gfx: bool,
+    policy: GraphicsTaskExecutionPolicy,
+) -> bool {
+    !is_gfx || diagnostic_graphics_dp_full_sync(policy).is_none()
+}
+
 pub(crate) fn diagnostic_graphics_dp_full_sync(
     policy: GraphicsTaskExecutionPolicy,
 ) -> Option<fn64_render::DpFullSyncStatus> {
@@ -3994,7 +4028,28 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
         !rdram.is_null(),
         "raw SP_STATUS clear-halt at SP_PC {pc:#06x} has no registered process RDRAM"
     );
+    // Read before the run: the program may overwrite DMEM 0xfc0. The
+    // osSpTaskLoad shim already counted this task only if its unconsumed token
+    // still describes the image in DMEM; a raw DMA may have replaced it.
+    let (header, admission) = with_host(|host| {
+        let header = fn64_runtime::OsTaskHeader::from_dmem(
+            host.device_fabric
+                .rsp_memory()
+                .bank(fn64_runtime::RspMemoryBank::Dmem),
+        );
+        let admission = match host.loaded_rsp_task.as_ref() {
+            Some(loaded) if loaded.header == header => {
+                fn64_runtime::RawKickAdmission::ShimAdmissionPending {
+                    generation: loaded.admission_generation.get(),
+                }
+            }
+            _ => fn64_runtime::RawKickAdmission::Unadmitted,
+        };
+        (header, admission)
+    });
     let mut lle = unsafe { dispatch_lle_task(rdram, None, false, None, None, None, None) };
+    // Counted only once the interpreter accepted and ran the kick.
+    with_executor(|exec| exec.start_raw_kick(header, admission));
     if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
         crate::pi::start_live_rcp_task_with_latency(
             fn64_runtime::RcpTaskCompletionPlan::SpOnly,

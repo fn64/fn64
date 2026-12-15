@@ -288,7 +288,42 @@ pub const M_AUDTASK: u32 = 2;
 /// Public `OSYieldResult` value installed in `OSTask.t.flags` after a yield.
 pub const OS_TASK_YIELDED: u32 = 1;
 
+/// DMEM offset where libultra's `osSpTaskLoad` places the 64-byte `OSTask`
+/// for rspboot (public libultra manual, RSP task-submission ABI).
+pub const OS_TASK_DMEM_OFFSET: usize = 0xfc0;
+
 impl OsTaskHeader {
+    /// Decode the big-endian `OSTask` a guest wrote at DMEM
+    /// [`OS_TASK_DMEM_OFFSET`]. A raw kick of a non-libultra program leaves
+    /// arbitrary words here; the result is then whatever DMEM holds.
+    pub fn from_dmem(dmem: &[u8; RSP_MEMORY_BANK_SIZE]) -> Self {
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            let at = OS_TASK_DMEM_OFFSET + index * 4;
+            *word = u32::from_be_bytes(dmem[at..at + 4].try_into().expect("one DMEM word"));
+        }
+        let [task_type, flags, ucode_boot, ucode_boot_size, ucode, ucode_size, ucode_data, ucode_data_size, dram_stack, dram_stack_size, output_buff, output_buff_size, data_ptr, data_size, yield_data_ptr, yield_data_size] =
+            words;
+        Self {
+            task_type,
+            flags,
+            ucode_boot,
+            ucode_boot_size,
+            ucode,
+            ucode_size,
+            ucode_data,
+            ucode_data_size,
+            dram_stack,
+            dram_stack_size,
+            output_buff,
+            output_buff_size,
+            data_ptr,
+            data_size,
+            yield_data_ptr,
+            yield_data_size,
+        }
+    }
+
     pub fn kind(&self) -> Option<TaskKind> {
         match self.task_type {
             M_GFXTASK => Some(TaskKind::Graphics),
@@ -298,7 +333,12 @@ impl OsTaskHeader {
     }
 }
 
-/// Host-side counters/log for every RSP task image admitted by `osSpTaskLoad`.
+/// Host-side counters/log for every RSP task image admitted by `osSpTaskLoad`,
+/// plus per-origin counts of RSP runs actually started (shim or raw kick).
+///
+/// `gfx_count`/`audio_count` count submitted tasks: every shim admission, and
+/// every raw kick that started without one (a guest running its own
+/// `osSpTaskLoad`). `submissions` holds only shim-admitted headers.
 /// This stays separate from the shared `TraceLog`, whose lighter
 /// `TaskSubmit{task_kind, ucode}` event records the later `osSpTaskStartGo`
 /// kickoff, so a harness can inspect complete admitted headers without
@@ -308,6 +348,51 @@ pub struct TaskLog {
     submissions: Vec<OsTaskHeader>,
     gfx_count: u64,
     audio_count: u64,
+    shim_starts: TaskStartCounts,
+    raw_kick_starts: TaskStartCounts,
+    raw_kick_claimed_admission: Option<u64>,
+}
+
+/// How an RSP run began. Admission (`osSpTaskLoad`) and start are separate
+/// boundaries: a ROM may bind the load shim yet kick the RSP from its own
+/// `osSpTaskStartGo`, so execution evidence is counted at the start.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TaskStartOrigin {
+    /// `osSpTaskStartGo_recomp` ran the admitted task.
+    Shim,
+    /// Guest code cleared SP HALT through raw `SP_STATUS` MMIO; the kind
+    /// comes from the `OSTask` the guest left at DMEM `0xfc0`.
+    RawKick,
+}
+
+/// Whether a raw `SP_STATUS` kick started a task the `osSpTaskLoad` shim had
+/// already admitted (a ROM binding the load shim but kicking from its own
+/// `osSpTaskStartGo`), or one no shim saw. `generation` names that admission,
+/// so one admission covers at most one raw kick.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RawKickAdmission {
+    ShimAdmissionPending { generation: u64 },
+    Unadmitted,
+}
+
+/// RSP runs started, by the `OSTask.t.type` seen at the start. `other`
+/// counts every type that is neither `M_GFXTASK` nor `M_AUDTASK`, so an
+/// unclassifiable raw kick stays visible instead of vanishing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskStartCounts {
+    pub gfx: u64,
+    pub audio: u64,
+    pub other: u64,
+}
+
+impl TaskStartCounts {
+    fn record(&mut self, header: &OsTaskHeader) {
+        match header.kind() {
+            Some(TaskKind::Graphics) => self.gfx += 1,
+            Some(TaskKind::Audio) => self.audio += 1,
+            None => self.other += 1,
+        }
+    }
 }
 
 impl TaskLog {
@@ -316,12 +401,33 @@ impl TaskLog {
     }
 
     pub fn record(&mut self, header: OsTaskHeader) {
+        self.count_submission(&header);
+        self.submissions.push(header);
+    }
+
+    fn count_submission(&mut self, header: &OsTaskHeader) {
         match header.kind() {
             Some(TaskKind::Graphics) => self.gfx_count += 1,
             Some(TaskKind::Audio) => self.audio_count += 1,
             None => {}
         }
-        self.submissions.push(header);
+    }
+
+    /// A raw kick is always a start; it is also a submission unless the shim
+    /// already counted this task at `osSpTaskLoad`.
+    pub fn record_raw_kick(&mut self, header: &OsTaskHeader, admission: RawKickAdmission) {
+        self.raw_kick_starts.record(header);
+        let already_counted = match admission {
+            RawKickAdmission::ShimAdmissionPending { generation } => {
+                let first_kick = self.raw_kick_claimed_admission != Some(generation);
+                self.raw_kick_claimed_admission = Some(generation);
+                first_kick
+            }
+            RawKickAdmission::Unadmitted => false,
+        };
+        if !already_counted {
+            self.count_submission(header);
+        }
     }
 
     pub fn gfx_count(&self) -> u64 {
@@ -334,6 +440,17 @@ impl TaskLog {
 
     pub fn submissions(&self) -> &[OsTaskHeader] {
         &self.submissions
+    }
+
+    pub fn record_shim_start(&mut self, header: &OsTaskHeader) {
+        self.shim_starts.record(header);
+    }
+
+    pub fn starts(&self, origin: TaskStartOrigin) -> TaskStartCounts {
+        match origin {
+            TaskStartOrigin::Shim => self.shim_starts,
+            TaskStartOrigin::RawKick => self.raw_kick_starts,
+        }
     }
 }
 
@@ -475,6 +592,107 @@ mod tests {
         assert_eq!(log.gfx_count(), 1);
         assert_eq!(log.audio_count(), 2);
         assert_eq!(log.submissions().len(), 3);
+    }
+
+    #[test]
+    fn starts_are_counted_by_origin_and_unknown_types_stay_visible() {
+        let mut log = TaskLog::new();
+        let gfx = OsTaskHeader {
+            task_type: M_GFXTASK,
+            ..Default::default()
+        };
+        log.record_shim_start(&gfx);
+        log.record_raw_kick(
+            &gfx,
+            RawKickAdmission::ShimAdmissionPending { generation: 7 },
+        );
+        log.record_raw_kick(
+            &OsTaskHeader {
+                task_type: 0x1234_5678,
+                ..Default::default()
+            },
+            RawKickAdmission::Unadmitted,
+        );
+        assert_eq!(
+            log.starts(TaskStartOrigin::Shim),
+            TaskStartCounts {
+                gfx: 1,
+                audio: 0,
+                other: 0
+            }
+        );
+        assert_eq!(
+            log.starts(TaskStartOrigin::RawKick),
+            TaskStartCounts {
+                gfx: 1,
+                audio: 0,
+                other: 1
+            }
+        );
+        assert_eq!(
+            log.gfx_count(),
+            0,
+            "a shim start or a raw kick of a shim-admitted task is not a new submission"
+        );
+    }
+
+    #[test]
+    fn one_shim_admission_covers_at_most_one_raw_kick() {
+        let mut log = TaskLog::new();
+        let gfx = OsTaskHeader {
+            task_type: M_GFXTASK,
+            ..Default::default()
+        };
+        log.record(gfx);
+        log.record_raw_kick(
+            &gfx,
+            RawKickAdmission::ShimAdmissionPending { generation: 3 },
+        );
+        log.record_raw_kick(
+            &gfx,
+            RawKickAdmission::ShimAdmissionPending { generation: 3 },
+        );
+        assert_eq!(
+            log.gfx_count(),
+            2,
+            "a second kick reusing a claimed admission is a new submission"
+        );
+        log.record(gfx);
+        log.record_raw_kick(
+            &gfx,
+            RawKickAdmission::ShimAdmissionPending { generation: 4 },
+        );
+        assert_eq!(log.gfx_count(), 3);
+        assert_eq!(log.starts(TaskStartOrigin::RawKick).gfx, 3);
+    }
+
+    #[test]
+    fn an_unadmitted_raw_kick_is_also_a_submission() {
+        let mut log = TaskLog::new();
+        let audio = OsTaskHeader {
+            task_type: M_AUDTASK,
+            ..Default::default()
+        };
+        log.record_raw_kick(&audio, RawKickAdmission::Unadmitted);
+        assert_eq!(log.audio_count(), 1);
+        assert_eq!(log.starts(TaskStartOrigin::RawKick).audio, 1);
+        assert!(
+            log.submissions().is_empty(),
+            "submissions holds shim-admitted headers only"
+        );
+    }
+
+    #[test]
+    fn os_task_decodes_big_endian_from_dmem_0xfc0() {
+        let mut dmem = [0u8; RSP_MEMORY_BANK_SIZE];
+        dmem[OS_TASK_DMEM_OFFSET..OS_TASK_DMEM_OFFSET + 4]
+            .copy_from_slice(&M_AUDTASK.to_be_bytes());
+        dmem[OS_TASK_DMEM_OFFSET + 60..OS_TASK_DMEM_OFFSET + 64]
+            .copy_from_slice(&0x0000_0c00u32.to_be_bytes());
+        let header = OsTaskHeader::from_dmem(&dmem);
+        assert_eq!(header.task_type, M_AUDTASK);
+        assert_eq!(header.yield_data_size, 0x0c00);
+        assert_eq!(header.kind(), Some(TaskKind::Audio));
     }
 
     #[test]

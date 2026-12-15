@@ -46,7 +46,7 @@
 use crate::device::Cycles;
 use crate::pfs::{ControllerPak, ControllerPakEvidenceSnapshot};
 use crate::rdram::RdramAddr;
-use crate::rsp::{OsTaskHeader, TaskLog};
+use crate::rsp::{OsTaskHeader, RawKickAdmission, TaskLog};
 use crate::si::{PifEvidenceSnapshot, PifModel, PortState, RumbleError};
 use crate::transfer_pak::{
     HostUnixNanos, Mbc3BatteryMetadata, Mbc3BatteryRestore, TransferPak, TransferPakError,
@@ -413,6 +413,14 @@ impl Peripherals {
     /// only when `osSpTaskStartGo` actually kicks the admitted task.
     pub fn admit_task(&mut self, header: OsTaskHeader) {
         self.tasks.record(header);
+    }
+
+    pub fn record_shim_task_start(&mut self, header: &OsTaskHeader) {
+        self.tasks.record_shim_start(header);
+    }
+
+    pub fn record_raw_kick(&mut self, header: &OsTaskHeader, admission: RawKickAdmission) {
+        self.tasks.record_raw_kick(header, admission);
     }
 }
 

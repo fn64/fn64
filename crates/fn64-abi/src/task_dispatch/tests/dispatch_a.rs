@@ -19,6 +19,26 @@ fn session_stream_dump_serializes_canonical_big_endian_words() {
 }
 
 #[test]
+fn diagnostic_graphics_skip_is_not_an_executed_shim_start() {
+    assert!(!shim_start_runs_non_audio_task(
+        true,
+        GraphicsTaskExecutionPolicy::DiagnosticSkip
+    ));
+    assert!(shim_start_runs_non_audio_task(
+        true,
+        GraphicsTaskExecutionPolicy::LleAccuracy
+    ));
+    assert!(shim_start_runs_non_audio_task(
+        true,
+        GraphicsTaskExecutionPolicy::HleOptimized
+    ));
+    assert!(
+        shim_start_runs_non_audio_task(false, GraphicsTaskExecutionPolicy::DiagnosticSkip),
+        "an unknown-type task runs on LLE whatever the graphics policy"
+    );
+}
+
+#[test]
 fn diagnostic_graphics_skip_advances_the_sp_then_dp_scheduler() {
     let full_sync = diagnostic_graphics_dp_full_sync(GraphicsTaskExecutionPolicy::DiagnosticSkip)
         .expect("diagnostic skip must publish its synthetic completion");

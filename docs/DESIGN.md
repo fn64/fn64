@@ -4592,6 +4592,16 @@ The complete `TaskLog` records synchronous `osSpTaskLoad` admission, while
 token. A later Load can replace an unstarted task image without fabricating an
 execution trace or satisfying an RSP task-execution closure path.
 
+A guest running its own libultra skips both shims and starts the RSP by
+clearing HALT through raw `SP_STATUS` MMIO. `TaskLog` classifies such a kick
+from the `OSTask` libultra leaves at DMEM `0xfc0`, read before the run, and
+counts it once the interpreter has run it: as a start (`RawKick`) always, and
+as a submitted gfx/audio task unless an unconsumed shim admission describes the
+same DMEM image and no earlier kick claimed it. Shim starts are counted only
+when the start returns without the interpreter rejecting it, so a graphics
+diagnostic skip is not one. `fn64_abi::task_counts()` reports submissions; `rsp_task_starts()` splits
+starts by origin. No `TaskSubmit` is emitted for a raw kick.
+
 Each event names *what changed*, not implementation-internal state, so it's
 comparable across two structurally different implementations (OS-thread
 model vs. coroutine model) — a `ThreadSwitch` event is meaningful whether

@@ -2299,6 +2299,23 @@ impl Executor {
         }
     }
 
+    /// Count an RSP run `osSpTaskStartGo_recomp` actually executes. Kept apart
+    /// from [`Self::start_task`]'s trace, which a diagnostic skip still emits.
+    pub fn count_shim_start(&mut self, header: OsTaskHeader) {
+        self.peripherals.record_shim_task_start(&header);
+    }
+
+    /// Count an RSP run a guest started by clearing SP HALT through raw MMIO.
+    /// `header` is the `OSTask` decoded from DMEM `0xfc0` at the kick. No
+    /// `TaskSubmit` trace is emitted: that event marks a shim-admitted task.
+    pub fn start_raw_kick(
+        &mut self,
+        header: OsTaskHeader,
+        admission: crate::rsp::RawKickAdmission,
+    ) {
+        self.peripherals.record_raw_kick(&header, admission);
+    }
+
     /// `osSetTimer(t, countdown, interval, mq, msg)`.
     #[allow(clippy::too_many_arguments)]
     pub fn set_timer(

@@ -141,8 +141,9 @@ pub use rom::{
     PiDom2DmaHandling, ProcessDmaMemory, RomStorage,
 };
 pub use rsp::{
-    OsTaskHeader, RspMemAddr, RspMemory, RspMemoryBank, RspMemoryError, TaskLog, M_AUDTASK,
-    M_GFXTASK, OS_TASK_YIELDED, RSP_MEMORY_BANK_SIZE,
+    OsTaskHeader, RspMemAddr, RspMemory, RspMemoryBank, RspMemoryError, RawKickAdmission, TaskLog,
+    TaskStartCounts, TaskStartOrigin, M_AUDTASK, M_GFXTASK, OS_TASK_DMEM_OFFSET, OS_TASK_YIELDED,
+    RSP_MEMORY_BANK_SIZE,
 };
 pub use save::{
     load_mbc3_battery_sidecar, store_mbc3_battery_sidecar, EepromError, EepromKind, EepromStatus,
