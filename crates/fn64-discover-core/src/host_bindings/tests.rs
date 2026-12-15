@@ -1908,6 +1908,29 @@ mod running_thread_global {
     }
 
     #[test]
+    fn recognizes_get_thread_pri_with_an_unfilled_return_delay_slot() {
+        let get = [GET[0], GET[1], GET[2], GET[3], 0x8c82_0004, 0x03e0_0008, 0];
+        let resolved = (
+            HostBindingSymbol::OsGetThreadPri,
+            HostBindingProbeOutcome::Resolved { vram: BASE },
+        );
+        let words = [&get[..], &SET[..]].concat();
+        assert!(probe_wm_block_runtime_host_bindings(&words, BASE).contains(&resolved));
+        assert_eq!(
+            discover_guest_thread_globals(&words, BASE),
+            Ok(GuestThreadGlobals {
+                running_thread_vram: CURRENT
+            })
+        );
+
+        // A delay slot that changes the returned value is a different routine.
+        let mut busy_slot = get;
+        busy_slot[6] = 0x2442_0001; // addiu v0, v0, 1
+        let words = [&busy_slot[..], &SET[..]].concat();
+        assert!(!probe_wm_block_runtime_host_bindings(&words, BASE).contains(&resolved));
+    }
+
+    #[test]
     fn follows_scheduled_null_load_past_decoy_queue() {
         for shift in 0..=4 {
             let mut set = SET;
