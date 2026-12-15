@@ -231,6 +231,12 @@ def _non_uniform(row: dict) -> bool | None:
         return True
     if outcome in ("live_vi_uniform", "no_panic_no_vi"):
         return False
+    # A probe that panicked before its `done:` line prints the same `blank=`
+    # flag on its `panic_counters:` line.
+    hook = row.get("panic_counters")
+    for line in hook if isinstance(hook, list) else [hook] if isinstance(hook, str) else []:
+        if m := re.search(r"\bblank=(true|false)\b", line or ""):
+            return m.group(1) == "false"
     return None
 
 

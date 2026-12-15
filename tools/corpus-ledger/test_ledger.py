@@ -1445,6 +1445,14 @@ class RecordTests(unittest.TestCase):
                              self.root, summary)
         self.assertFalse([r for r in rows if r["check"].startswith(("Stage A passed", "Stage B live"))])
 
+    def test_panic_hook_blank_flag_is_the_non_uniform_stage(self):
+        crash = {"rc": 128, "panic_loc": "fn64-runtime/src/a.rs:1:2", "panic_msg": "boom", "counters_from": "panic_hook"}
+        lit = "vi_fields=488 vi_irqs=488 blank=false unique_presents=450 gfx_tasks=227 first_gfx_field=38 first_nonuniform_field=39"
+        dark = "vi_fields=34 vi_irqs=34 blank=true unique_presents=0 gfx_tasks=0 first_gfx_field=-1 first_nonuniform_field=-1"
+        self.assertIs(normalize.runtime_result(ROMS[0], {**crash, "panic_counters": lit}, "census-600f").non_uniform, True)
+        self.assertIs(normalize.runtime_result(ROMS[0], {**crash, "panic_counters": [dark]}, "census-600f").non_uniform, False)
+        self.assertIsNone(normalize.runtime_result(ROMS[0], crash, "census-600f").non_uniform)
+
     def test_stage_b_counts_panic_hook_rows_and_the_summary_says_so_once(self):
         def crash(rom, **extra):
             return {"sha256": rom, "rc": 134, "panic_loc": "fn64-abi/src/a.rs:1:2", "panic_msg": "boom", **extra}

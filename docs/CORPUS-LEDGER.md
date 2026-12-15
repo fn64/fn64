@@ -402,8 +402,9 @@ with whatever else that block holds.
   without an exit code. A crashed row with counters is read like any other:
   B is `vi_irqs > 0` whatever the exit code. The sweep probe's panic hook
   prints those counters on a `panic_counters:` line and marks the row
-  `counters_from: panic_hook`. The ledger reads `vi_irqs`, `gfx_tasks` and
-  `audio_tasks` from that line when the row lacks them, stores
+  `counters_from: panic_hook`. The ledger reads `vi_irqs`, `gfx_tasks`,
+  `audio_tasks` and NU (its `blank=` flag) from that line when the row lacks
+  them, stores
   `counters_from`, and refuses a `panic_hook` row that exited 0.
 - The matrix and funnel read A from `aot-gate`, B, C and NU from `sweep-60f`,
   and D from `stage-d`, always from main-scope runs, so a longer or shorter
