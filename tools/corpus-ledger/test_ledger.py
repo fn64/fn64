@@ -852,7 +852,7 @@ class RecordTests(unittest.TestCase):
                             sig.refusal_signature("open /r/A.z64: no such file or directory"))
 
     def test_rows_recorded_before_index_row_keep_their_counts_and_show_as_a_gap(self):
-        old = self.old_store("05fa72f9")
+        old = self.old_store("afbf43c4")
         z = self.rom_image(5)
         v64 = bytearray(len(z)); v64[0::2], v64[1::2] = z[1::2], z[0::2]
         (self.root / "Only.v64").write_bytes(bytes(v64))
@@ -1155,6 +1155,10 @@ class RecordTests(unittest.TestCase):
                                   str(self.sweep("s.jsonl", [{"sha256": entries[0]["sha256"], "rc": 0}])))[0], 0)
 
     def old_store(self, rev):
+        # A pinned rev must be on main's history: a rebase that rewrites it
+        # leaves a commit a fresh CI clone does not have.
+        on_head = subprocess.run(["git", "-C", str(TOOL), "merge-base", "--is-ancestor", rev, "HEAD"], capture_output=True)
+        self.assertEqual(on_head.returncode, 0, f"{rev} is not an ancestor of HEAD; pin the commit main carries")
         src = subprocess.run(["git", "-C", str(TOOL), "show", f"{rev}:tools/corpus-ledger/store.py"],
                              capture_output=True, text=True, check=True).stdout
         mod = self.root / f"store_{rev}"
@@ -1167,7 +1171,7 @@ class RecordTests(unittest.TestCase):
             sys.path.remove(str(mod))
 
     def test_an_older_ledger_gets_the_current_guards_and_index_row_column(self):
-        old = self.old_store("03343f23").connect(self.ldir)
+        old = self.old_store("403b26e3").connect(self.ldir)
         old.close()
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a,
                                   str(self.sweep("u.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
@@ -1182,7 +1186,7 @@ class RecordTests(unittest.TestCase):
             plain.execute("INSERT INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (-1, ?, ?, 't', 't')", (ROMS[1], ROMS[2]))
 
     def test_an_older_ledger_holding_a_nonpositive_rowid_is_refused_loudly(self):
-        old = self.old_store("03343f23").connect(self.ldir)
+        old = self.old_store("403b26e3").connect(self.ldir)
         old.execute("INSERT INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (-1, ?, ?, 't', 't')", (ROMS[0], ROMS[1]))
         old.commit()
         old.close()
