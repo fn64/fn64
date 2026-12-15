@@ -958,15 +958,16 @@ fn stop_thread_path(
 /// in the `jr ra` delay slot, or, in builds that leave delay slots unfilled,
 /// just before `jr ra; nop`.
 pub(super) fn is_get_thread_pri(words: &[u32]) -> bool {
+    if words.len() < 6 {
+        return false;
+    }
     let load_priority = |word| is_lw_at(word, 2, 4, 4);
-    let filled = words.len() >= 6 && is_jr_ra(words[4]) && load_priority(words[5]);
-    let unfilled = words.len() >= 7
-        && load_priority(words[4])
-        && is_jr_ra(words[5])
-        && words[6] == 0;
-    op(words[0]) == 5
-        && rs(words[0]) == 4
-        && rt(words[0]) == 0
+    let filled = is_jr_ra(words[4]) && load_priority(words[5]);
+    let unfilled =
+        words.len() >= 7 && load_priority(words[4]) && is_jr_ra(words[5]) && words[6] == 0;
+    // `bnez a0` skips the null load and lands on word 4 in both shapes.
+    is_bne(words[0], 4, 0)
+        && imm(words[0]) == 3
         && words[1] == 0
         && is_lui(words[2], 4)
         && is_lw(words[3], 4, 4)
