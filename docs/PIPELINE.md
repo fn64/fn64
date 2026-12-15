@@ -40,14 +40,25 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
      fails, moves HEAD or the index, writes another file, or changes a byte outside its
      region. List a new generated doc there; the train's self-test checks that each
      listed doc and marker exists.
-   - An ejected lane's `land.sh` prints the reason and exits 1. A lane whose commit an
-     earlier train resolved learns that once it gets the lock. If its lock wait fails
-     while another holder's train has its commit, `land.sh` waits for that train's result;
-     with no result and no claim it withdraws the commit before reporting the failure.
+   - An ejected lane's `land.sh` prints the reason and exits 1. While it waits for the
+     lock (`land-train.py lock-run`), `land.sh` leaves the lock queue as soon as another
+     holder's train resolves its commit, and reports that result. It has no fixed wait:
+     it gives up only when nothing has moved (queue, claims, results, the running gate,
+     the lock holder) for 30 minutes. If it gives up while another holder's train has
+     its commit, it waits for that train's result; with no result and no claim it
+     withdraws the commit before reporting the failure.
    - Reports err on the side of failure: a commit is reported landed only after its push
      succeeded. A train stopped or killed mid-push, or racing a lock-wait failure, can
      leave a commit reported as failed that is on `main`; landing it again is safe (the
      train finds nothing new and reports it landed). The train runner needs Python 3.10+.
+   - The train always runs `origin/main`'s `scripts/land-train.py` (`land-train.py
+     run-main`, from the fetched `refs/remotes/origin/main`), never the holder's checkout
+     copy: it judges every lane's queued entry, so a branch's train change takes effect
+     only once it lands.
+   - `--fast` skips any ci.yml step marked `# local-gate: full-only`, including the
+     train's own self-test, which every lane's full gate already ran. The cheap check that
+     `scripts/generated-docs.json` matches the tree (`land-train.py --check-map`) stays
+     in `--fast`, since two lanes can break it together.
    - Each train cleans the train worktree (untracked files, a leftover rebase) before it
      stacks or gates. Stopping a train forwards the signal to its gate and waits for the
      gate to exit before the lock is released. The gate and git inherit a lock on the

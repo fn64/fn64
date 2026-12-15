@@ -56,12 +56,15 @@ key="$(python3 "$root/scripts/land-train.py" enqueue --holder "$holder" --sha "$
 trap 'python3 "$root/scripts/land-train.py" withdraw --key "$key"' EXIT
 
 lock_repo="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
-# A train with a bisect runs several --fast gates under the lock; wait long enough for it.
 # The train records each commit's result (landed or ejected, with the reason); `status`
 # reports this one's whoever ran the train, and still finds it after a failed lock wait.
 lock_rc=0
-node "$ship_lock" exec --repo "$lock_repo" --holder "$holder" --wait-sec 3600 --ttl-sec 1800 -- \
-  python3 "$root/scripts/land-train.py" run --key "$key" || lock_rc=$?
+# lock-run waits for ship-lock, then runs the train with origin/main's land-train.py
+# (run-main), never this checkout's: the train judges every lane's queued entry. It stops
+# waiting once another holder's train resolves this commit, and gives up only when trains
+# stop making progress, not after a fixed time.
+python3 "$root/scripts/land-train.py" lock-run --key "$key" --ship-lock "$ship_lock" \
+  --repo "$lock_repo" --holder "$holder" || lock_rc=$?
 # After the lock, `finish` reports this commit's result. If another holder's train has it
 # (this land.sh lost its lock wait, say) it waits for that train; with no result and no
 # claim it withdraws the entry first (reports err towards failure: see land-train.py).

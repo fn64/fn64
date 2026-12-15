@@ -10,8 +10,8 @@ command per line, in gate order:
   clippy   `cargo clippy ...` steps of the lint job
   test     `cargo nextest run --workspace` of the test job
   desktop  `cargo build|nextest ...` steps of desktop-platforms (the macOS leg)
-  full     the same steps when the line above them is `# local-gate: full-only`
-           (slow Metal suites: skipped by `local-gate.sh --fast`)
+  full     any step whose line above is `# local-gate: full-only` (slow Metal suites,
+           the merge train's self-test): skipped by `local-gate.sh --fast`
 
 Unknown step shapes fail loudly: a `run:` that is a block scalar, a `run:` that
 is not a recognised family, or a `uses:` that is neither ignored nor mapped.
@@ -92,7 +92,7 @@ def commands(text):
             continue
         if not value.startswith(RUN_PREFIX[family]):
             raise SystemExit(f"ci.yml: unrecognised `run: {value}` in job {job!r}; teach pipeline-ci-steps.py")
-        out["full" if full_only and family == "desktop" else family].append(value)
+        out["full" if full_only else family].append(value)
     for fam in ORDER:
         if fam != "full" and not out[fam]:
             raise SystemExit(f"ci.yml yielded no {fam!r} commands; parser out of step with the workflow")
@@ -103,6 +103,7 @@ def self_test():
     sample = (
         "jobs:\n  docs:\n    steps:\n      - uses: actions/checkout@v7\n"
         "      - run: sudo apt-get install -y x\n      - run: python3 scripts/a.py --self-test\n"
+        "      # local-gate: full-only\n      - run: python3 scripts/slow.py --self-test\n"
         "      - uses: EmbarkStudios/cargo-deny-action@v2\n"
         "  lint:\n    steps:\n      - run: cargo clippy --workspace\n"
         "  test:\n    steps:\n      - run: cargo nextest run --workspace\n"
@@ -111,7 +112,7 @@ def self_test():
         "      - run: cargo build -p x\n"
     )
     got = commands(sample)
-    assert got["full"] == ["cargo nextest run -p slow"], got
+    assert got["full"] == ["python3 scripts/slow.py --self-test", "cargo nextest run -p slow"], got
     assert got["desktop"][-1] == "cargo build -p x", got
     assert got["python"] == ["python3 scripts/a.py --self-test"], got
     assert got["deny"] == ["cargo deny check"], got

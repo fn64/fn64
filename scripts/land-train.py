@@ -98,6 +98,11 @@ MAX_TRAIN = 8
 PUSH_RETRIES = 2
 RESULT_TTL_S = 7 * 24 * 3600
 GENERATED_DOCS = "scripts/generated-docs.json"
+RUNNER_PATH = "scripts/land-train.py"
+LOCK_POLL_S = 5
+FETCH_TIMEOUT_S = 300  # a fetch that hangs under ship-lock would hold every lane's landing
+STALL_S = 1800  # a waiting land.sh gives up when the train state has not moved for this long
+LOCK_WAIT_CAP_S = 6 * 3600  # ship-lock's own backstop; the stall check normally decides
 STOP_GRACE_S = 3  # under ship-lock's 5 s SIGKILL of its child, so the runner reaps its gate first
 MAX_PID = 2**31 - 1
 WORKTREE_WAIT_S = 600
@@ -118,8 +123,11 @@ def log(msg):
     print(f"[land-train] {msg}", file=sys.stderr, flush=True)
 
 
-def git(*args, cwd, check=True):
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, pass_fds=_INHERIT)
+def git(*args, cwd, check=True, timeout=None):
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, pass_fds=_INHERIT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git {' '.join(args)} did not finish in {timeout} s") from None
     if r.returncode < 0:
         # Killed by a signal (a group stop reaches git too): never read that as a conflict
         # or "not an ancestor", which would eject a clean commit.
@@ -719,7 +727,8 @@ class Train:
     def fetch_main(self):
         # Explicit refspec: a single-branch clone's default would not update origin/main.
         # No FETCH_HEAD: that file belongs to whichever checkout runs this.
-        git("fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=self.cwd)
+        git("fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=self.cwd,
+            timeout=FETCH_TIMEOUT_S)
         return git("rev-parse", "refs/remotes/origin/main", cwd=self.cwd)
 
     def on_main(self, commit, main):
@@ -882,6 +891,128 @@ class Train:
                 self.record_landed(tips[:good], base, tip)
             entries = rest
 
+    def progress(self):
+        """Anything that moves while trains make progress: queue, claims, results, the
+        current gate, and who holds ship-lock."""
+        listing = lambda d: tuple(sorted(os.listdir(d)))
+        try:
+            gate = self.gate_record.stat().st_mtime_ns
+        except OSError:
+            gate = None
+        return listing(self.queue), listing(self.claimed), listing(self.results), gate
+
+    def lock_owner(self, node, ship_lock, repo):
+        """ship-lock's current owner (holder, pid), or None when unknown or unlocked."""
+        r = subprocess.run([node, ship_lock, "status", "--repo", repo], capture_output=True, text=True)
+        try:
+            owner = json.loads(r.stdout).get("owner") or {}
+            return owner.get("holder"), owner.get("pid"), owner.get("ticket")
+        except (ValueError, AttributeError):
+            return None
+
+    def lock_run(self, key, ship_lock, repo, holder, node="node", poll_s=LOCK_POLL_S, stall_s=STALL_S, signals=True):
+        """Wait for ship-lock, then run the train (run-main). While waiting, stop as soon as
+        another holder's train has resolved KEY (0; `finish` reports it), and give up only
+        when nothing has moved for stall_s (124), not after a fixed wait: a deep queue of
+        short trains is progress. Never stops the wait once this land.sh holds the lock, so
+        a train it runs is never cut short by its own entry being resolved."""
+        child = subprocess.Popen([node, ship_lock, "exec", "--repo", repo, "--holder", holder,
+                                  "--wait-sec", str(LOCK_WAIT_CAP_S), "--ttl-sec", "1800", "--",
+                                  sys.executable, os.path.abspath(__file__), "run-main", "--key", key])
+        stopped = []
+
+        def forward(signum, _frame):
+            stopped.append(signum)
+            with contextlib.suppress(ProcessLookupError):
+                child.send_signal(signum)
+        for sig in (signal.SIGINT, signal.SIGTERM) if signals else ():
+            signal.signal(sig, forward)
+
+        def give_up(rc, why):
+            # Cancel only while holding the attempt lock: run-main takes it before anything
+            # else and keeps it for the whole train, so holding it here proves no train of
+            # this child's has started (a status read alone can be stale: the lock can pass
+            # to this child between the read and the terminate). If run-main has it, keep
+            # waiting; the train it runs reports for itself.
+            fd = os.open(self.attempt_path(key), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return None
+                log(why)
+                child.terminate()  # still waiting: ship-lock drops a dead waiter from its queue
+                child.wait()
+                return rc
+            finally:
+                os.close(fd)
+
+        last, moved = None, time.monotonic()
+        while True:
+            try:
+                rc = child.wait(timeout=poll_s)
+                return 128 + stopped[0] if stopped else rc
+            except subprocess.TimeoutExpired:
+                pass
+            if stopped:
+                continue
+            owner = self.lock_owner(node, ship_lock, repo)
+            mine = owner is not None and owner[0] == holder and owner[1] == child.pid
+            now = (self.progress(), owner)
+            if now != last:
+                last, moved = now, time.monotonic()
+            if mine or owner is None:
+                continue  # holding it (or cannot tell): never cut a running train short
+            rc = None
+            if self.result(key) is not None:
+                rc = give_up(0, f"{key}: another holder's train resolved it; leaving the lock queue")
+            elif time.monotonic() - moved > stall_s:
+                rc = give_up(124, f"{key}: no train progress for {stall_s:.0f} s; giving up the lock wait")
+            if rc is not None:
+                return rc
+
+    def attempt_path(self, key):
+        d = self.root / "attempts"
+        d.mkdir(exist_ok=True)
+        return d / f"{key}.lock"
+
+    def run_main(self, key):
+        """Exec `run` with origin/main's land-train.py. This checkout's copy may be the
+        holder's unlanded change, and the train judges every lane's queued entry, so only
+        landed train code may run it. exec keeps this pid, so ship-lock's signals still
+        reach the runner."""
+        # The attempt lock, held through exec for the whole train: lock-run cancels a wait
+        # only while it holds this, so it can never stop a train that has started.
+        fd = os.open(self.attempt_path(key), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.set_inheritable(fd, True)
+        if self.result(key) is not None:
+            log(f"{key} was resolved while this land.sh waited; no train to run")
+            raise SystemExit(0)
+        git("fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=self.cwd,
+            timeout=FETCH_TIMEOUT_S)
+        # The full ref: a local branch named origin/main would win a bare `origin/main`.
+        main = git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}", cwd=self.cwd)
+        r = git("show", f"{main}:{RUNNER_PATH}", cwd=self.cwd, check=False)
+        if r.returncode != 0:
+            raise SystemExit(f"land-train: origin/main {main[:12]} has no {RUNNER_PATH}: {r.stderr.strip()}")
+        # Named by content and never rewritten, so another land.sh writing its runner can
+        # never change the file this one is about to exec.
+        runner = self.root / f"runner-{hashlib.sha256(r.stdout.encode()).hexdigest()[:20]}.py"
+        if not runner.exists():
+            tmp = self.root / f".runner.{os.getpid()}.tmp"
+            tmp.write_text(r.stdout)
+            os.replace(tmp, runner)
+        os.utime(runner)
+        for old in self.root.glob("runner-*.py"):
+            with contextlib.suppress(OSError):
+                if old != runner and time.time() - old.stat().st_mtime > 86400:
+                    old.unlink()
+        log(f"running the train with {RUNNER_PATH} from origin/main {main[:12]}")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, str(runner), "run", "--key", key])
+
     def run(self, key):
         if self.result(key) is not None:
             return 0
@@ -969,13 +1100,21 @@ def quiet():
             os.close(saved[0]); os.close(saved[1])
 
 
-def self_test():
+def check_map():
+    """GENERATED_DOCS matches the tree: each listed doc, marker and generator exists. Cheap,
+    and two lanes can break it together, so --fast runs it on the train's tip."""
     repo = Path(__file__).resolve().parent.parent
     for d in json.loads((repo / GENERATED_DOCS).read_text())["docs"]:
         doc = repo / d["path"]
         assert doc.is_file(), f"{GENERATED_DOCS}: {d['path']} does not exist"
         assert Train.blank_region(doc.read_text(), d["region"]) is not None, f"{GENERATED_DOCS}: markers of {d['path']} not found once each"
         assert (repo / d["command"][1]).is_file(), f"{GENERATED_DOCS}: generator {d['command'][1]} does not exist"
+    print(f"land-train: {GENERATED_DOCS} matches the tree")
+    return 0
+
+
+def self_test():
+    check_map()
     if not hasattr(os, "waitid"):
         raise SystemExit("land-train: the self-test needs Python 3.10+ (os.waitid)")
     import threading
@@ -1812,6 +1951,125 @@ def self_test():
         pull()
         assert (main / "gen.md").read_bytes().startswith(b"top A\r\n<!-- B -->\na.txt\nb.txt\nh.txt\nz.txt\n"), (main / "gen.md").read_bytes()
 
+        # run-main runs origin/main's land-train.py, never the holder's checkout copy: here
+        # the holder's copy refuses every train, and the landing still goes through.
+        rms = glane("rmsetup", {RUNNER_PATH: Path(__file__).read_text()}, regen=False)
+        land(rms, enqueue(rms, "rmsetup"), 0)
+        rmh = lane("rmh", "1")
+        (rmh / "scripts").mkdir(exist_ok=True)
+        sabotaged = Path(__file__).read_text().replace("    def run(self, key):\n", "    def run(self, key):\n        raise SystemExit(77)\n", 1)
+        assert sabotaged != Path(__file__).read_text()
+        (rmh / RUNNER_PATH).write_text(sabotaged)
+        krm = enqueue(rmh, "rmh")
+        r = subprocess.run([sys.executable, str(rmh / RUNNER_PATH), "run-main", "--key", krm], cwd=rmh, capture_output=True, text=True)
+        assert r.returncode == 0 and "from origin/main" in r.stderr, (r.returncode, r.stderr[-800:])
+        # A local branch named origin/main (here at the sabotaged copy's commit) must not be
+        # what runs: run-main reads the fetched remote-tracking ref.
+        rmh2 = lane("rmh2", "1")
+        krm2 = enqueue(rmh2, "rmh2")
+        sh("git checkout -q -b decoy && git add -A && git commit -qm decoy && git branch -f origin/main decoy && git checkout -q -", rmh)
+        r = subprocess.run([sys.executable, str(rmh / RUNNER_PATH), "run-main", "--key", krm2], cwd=rmh, capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stderr[-800:])
+        assert t.result(krm2)["status"] == "landed", t.result(krm2)
+        assert len(list(t.root.glob("runner-*.py"))) == 1, "the same main wrote a second runner file"
+        sh("git branch -D origin/main decoy", rmh)
+        # A waiter whose entry was resolved while it queued exits before any fetch: with
+        # the remote unreachable, run-main still returns 0 at once.
+        url = git("remote", "get-url", "origin", cwd=rmh)
+        sh(f"git remote set-url origin {tmp / 'nowhere.git'}", rmh)
+        try:
+            r = subprocess.run([sys.executable, str(rmh / RUNNER_PATH), "run-main", "--key", krm2], cwd=rmh, capture_output=True, text=True, timeout=60)
+        finally:
+            sh(f"git remote set-url origin {url}", rmh)
+        assert r.returncode == 0 and "no train to run" in r.stderr, (r.returncode, r.stderr[-500:])
+        assert t.result(krm)["status"] == "landed", t.result(krm)
+
+        # lock-run against a fake ship-lock: leave the queue once another train resolves
+        # the entry, never stop a lock it holds, and give up only on a stall.
+        fake = tmp / "fake-ship-lock.py"
+        fake.write_text(
+            "import json, os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "d = Path(os.environ['FAKE_LOCK']); cmd = sys.argv[1]\n"
+            "if cmd == 'status':\n"
+            "    o = d / 'owner.json'\n"
+            "    print(json.dumps({'owner': json.loads(o.read_text()) if o.exists() else None})); sys.exit(0)\n"
+            "holder = sys.argv[sys.argv.index('--holder') + 1]\n"
+            "if os.environ.get('FAKE_ATTEMPT'):  # behave as a run-main that has started\n"
+            "    import fcntl; fa = os.open(os.environ['FAKE_ATTEMPT'], os.O_CREAT | os.O_RDWR); fcntl.flock(fa, fcntl.LOCK_EX)\n"
+            "    (d / 'started').touch()\n"
+            "signal.signal(signal.SIGTERM, lambda *_: ((d / 'terminated').touch(), sys.exit(143)))\n"
+            "while not os.environ.get('FAKE_ATTEMPT') and not (d / 'grant').exists():\n"
+            "    time.sleep(0.02)\n"
+            "if not os.environ.get('FAKE_ATTEMPT'):  # else the status stays stale: another holder\n"
+            "    (d / 'owner.json').write_text(json.dumps({'holder': holder, 'pid': os.getpid()}))\n"
+            "while not (d / 'done').exists():\n"
+            "    time.sleep(0.02)\n"
+            "(d / 'owner.json').unlink(missing_ok=True); sys.exit(0)\n")
+
+        def lockrun(name, act, stall_s=60):
+            d = tmp / f"lock-{name}"
+            d.mkdir()
+            os.environ["FAKE_LOCK"] = str(d)
+            wt = lane(f"lr{name}", "1")
+            k = enqueue(wt, f"lr{name}")
+            (d / "owner.json").write_text(json.dumps({"holder": "someone-else", "pid": 1}))
+            box = {}
+            th = threading.Thread(target=lambda: box.update(rc=Train(wt).lock_run(
+                k, str(fake), str(main), f"lr{name}", node=sys.executable, poll_s=0.05, stall_s=stall_s, signals=False)))
+            with quiet():
+                th.start()
+                act(d, wt, k)
+                th.join(timeout=30)
+            assert not th.is_alive(), f"lock-run {name} did not return"
+            Train(main).withdraw(k)  # out of the queue, so no later train here claims it
+            return box["rc"], d, k
+
+        def resolved_elsewhere(d, wt, k):
+            time.sleep(0.3)
+            Train(wt).resolve(json.loads((t.queue / f"{k}.json").read_text()), "landed", main="0" * 40, commit=None, note="test")
+        rc, d, _ = lockrun("a", resolved_elsewhere)
+        assert rc == 0 and (d / "terminated").exists(), rc
+
+        def held_then_resolved(d, wt, k):
+            (d / "owner.json").unlink()
+            (d / "grant").touch()
+            while not (d / "owner.json").exists():
+                time.sleep(0.02)
+            Train(wt).resolve(json.loads((t.queue / f"{k}.json").read_text()), "landed", main="0" * 40, commit=None, note="test")
+            time.sleep(0.5)  # several polls with the entry resolved while this lane holds the lock
+            (d / "done").touch()
+        rc, d, _ = lockrun("b", held_then_resolved)
+        assert rc == 0 and not (d / "terminated").exists(), "lock-run stopped a lock it held"
+
+        def moving_then_still(d, wt, k):
+            for i in range(10):  # progress (a new result) every 0.15 s outlives stall_s=0.5
+                (t.results / f"zz-progress-{i}.json").write_text("{}")
+                time.sleep(0.15)
+            assert not (d / "terminated").exists(), "gave up while trains were moving"
+        rc, d, k = lockrun("c", moving_then_still, stall_s=0.5)
+        assert rc == 124 and (d / "terminated").exists(), rc
+
+        # The lock passed to this child after a status read said another holder had it:
+        # run-main holds the attempt lock, so a resolved entry or a stall must not stop it.
+        def started_under_stale_status(d, wt, k):
+            while not (d / "started").exists():
+                time.sleep(0.02)
+            Train(wt).resolve(json.loads((t.queue / f"{k}.json").read_text()), "landed", main="0" * 40, commit=None, note="test")
+            time.sleep(1.0)  # many polls, past stall_s, with a stale owner and a resolved entry
+            (d / "done").touch()
+        os.environ["FAKE_ATTEMPT"] = str(Train(main).attempt_path("sg-lrd"))
+        orig_attempt = Train.attempt_path
+        Train.attempt_path = lambda self, key: Path(os.environ["FAKE_ATTEMPT"])
+        try:
+            rc, d, _ = lockrun("d", started_under_stale_status, stall_s=0.3)
+        finally:
+            Train.attempt_path = orig_attempt
+            del os.environ["FAKE_ATTEMPT"]
+        assert rc == 0 and not (d / "terminated").exists(), "lock-run stopped a child whose train had started"
+        for f in t.results.glob("zz-progress-*.json"):
+            f.unlink()
+
         # A queue entry whose tree is not a hex id is dropped, not read as a path.
         (t.queue / "nul.json").write_text(json.dumps(dict(good, key="nul", sha=git("rev-parse", "origin/main", cwd=main), pid=os.getpid(), tree="a\u0000b")))
         nl = lane("nl", "1")
@@ -1824,6 +2082,8 @@ def self_test():
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
+    if argv == ["--check-map"]:
+        return check_map()
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     en = sub.add_parser("enqueue")
@@ -1838,8 +2098,11 @@ def main(argv):
     rr.add_argument("--holder", required=True)
     rr.add_argument("--run-id", required=True)
     rr.add_argument("--log", required=True)
-    for name in ("run", "withdraw", "status"):
+    for name in ("run", "run-main", "withdraw", "status"):
         sub.add_parser(name).add_argument("--key", required=True)
+    lr = sub.add_parser("lock-run")
+    for flag in ("--key", "--ship-lock", "--repo", "--holder"):
+        lr.add_argument(flag, required=True)
     fin = sub.add_parser("finish")
     fin.add_argument("--key", required=True)
     fin.add_argument("--lock-rc", type=int, required=True)
@@ -1864,6 +2127,10 @@ def main(argv):
         return t.status(ns.key)
     if ns.cmd == "finish":
         return t.finish(ns.key, ns.lock_rc)
+    if ns.cmd == "lock-run":
+        return t.lock_run(ns.key, ns.ship_lock, ns.repo, ns.holder)
+    if ns.cmd == "run-main":
+        t.run_main(ns.key)  # does not return
     if ns.cmd == "run":
         if not hasattr(os, "waitid"):
             raise SystemExit("land-train: `run` needs Python 3.10+ (os.waitid) to stop a gate's leftovers")
