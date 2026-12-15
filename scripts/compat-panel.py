@@ -197,6 +197,11 @@ class Results:
                      "runner_sha256", "rustc_compiles", "harness_runs", *counts}
         has_bank_breakdown = "emitted_banks" in report or "unreached_overlay_banks" in report
         expected_keys = {*base_keys, "emitted_banks", "unreached_overlay_banks"} if has_bank_breakdown else base_keys
+        current = "boot_capture_rsp_modeled_tasks" in report
+        if current:
+            check(has_bank_breakdown)
+            cold.require_u64(report["boot_capture_rsp_modeled_tasks"], "modeled tasks")
+            expected_keys.add("boot_capture_rsp_modeled_tasks")
         cold.exact_keys(report, expected_keys, "gate")
         check(report["schema"] == "fn64.rom-recompile-report.v1")
         check(cold.require_u64(report["schema_version"], "gate version") == 1)
@@ -218,8 +223,12 @@ class Results:
         check(report["emitted_code_bytes"] == 4 * report["pack_words"])
         check(report["dynamic_mips_destinations"] + report["unsupported_destinations"]
               <= report["total_destinations"])
-        # The v1 writer returns before publication if compilation or the harness fails.
-        check(report["rustc_compiles"] is True and report["harness_runs"] is True)
+        # Skipped execution is valid only on a current preflight refusal.
+        ran = report["rustc_compiles"] is True and report["harness_runs"] is True
+        if not ran:
+            check(current and report["unsupported_destinations"] > 0)
+            check(report["banks"] > 0 and report["pack_blocks"] > 0 and report["pack_words"] > 0)
+            check(report["rustc_compiles"] is False and report["harness_runs"] is False)
         self.record(key, Stage.NORMALIZATION, PASS)
         if not report["banks"]:
             self.record(key, Stage.DISCOVERY, "no_proven_mappings")
@@ -229,7 +238,8 @@ class Results:
             self.record(key, Stage.MATERIALIZATION, "empty_pack")
             return
         self.record(key, Stage.MATERIALIZATION, PASS)
-        self.record(key, Stage.GENERATED_RUST, PASS)
+        if ran:
+            self.record(key, Stage.GENERATED_RUST, PASS)
         result = "unsupported_destinations" if report["unsupported_destinations"] else PASS
         self.record(key, Stage.PROBE, result)
 

@@ -159,6 +159,22 @@ class CompatPanelTests(unittest.TestCase):
         for stage in STAGES[5:]:
             self.assertEqual(report["stages"][stage]["untested"], 1)
 
+    def test_capture_preflight_does_not_credit_an_unbuilt_runner(self):
+        current = dict(emitted_banks=1, unreached_overlay_banks=[], boot_capture_rsp_modeled_tasks=0)
+        refused = dict(unsupported_destinations=1, rustc_compiles=False, harness_runs=False)
+        for change in ({"unsupported_destinations": 0}, {"rustc_compiles": True},
+                       {"harness_runs": True}, {"rustc_compiles": 0}, {"harness_runs": 0},
+                       {"boot_capture_rsp_modeled_tasks": -1}, {"banks": 0, "emitted_banks": 0},
+                       {"pack_blocks": 0}, {"pack_words": 0, "emitted_code_bytes": 0}):
+            self.report("--gate", self.gate("alpha", **(current | refused | change)), ok=False)
+        self.report("--gate", self.gate("alpha", **refused), ok=False)
+        public = self.report("--gate", self.gate("alpha", **current, **refused),
+                             "--gate", self.gate("beta", **current))
+        self.assertEqual(public["stages"]["probe"]["causes"], {"unsupported_destinations": 1})
+        self.assertEqual(public["stages"]["generated_rust"]["pass"], 1)
+        self.assertEqual(public["stages"]["generated_rust"]["untested"], 5)
+        self.assertEqual(public["stages"]["probe"]["passed_through"], 1)
+
     def test_gate_exit_frontier_and_independent_compile_probe_evidence(self):
         public = self.report(
             "--gate", self.gate("alpha", unsupported_destinations=1),

@@ -16,6 +16,9 @@
 //! skipped (matching `gate_closure`), while `boot` returning `NoProvenBlocks`
 //! remains strictly fatal.
 //!
+//! Captured runs with unsupported destinations emit the source digest and
+//! refusal report but skip compilation and arbitrary-PC execution.
+//!
 //! This is a CPU-recompilation milestone, not a booting game: RSP audio and
 //! RDP graphics are separate runtime subsystems, and the boot harness needs
 //! host-binding recognizers this gate never consults.
@@ -273,26 +276,28 @@ fn run_impl() -> Result<(), String> {
                 .map_err(|error| format!("sharding bank {}: {error}", bank.bank))?,
         );
     }
-    let runner_sha256 = sha256_hex(
-        bank_shards
-            .iter()
-            .flatten()
-            .map(|shard| shard.source.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .as_bytes(),
-    );
-    let harness_report = compile_and_run_harness(&bank_shards, &materialized, &runtime_link_args)?;
+    let runner_sha256 = runner_digest(&bank_shards);
+    let harness =
+        run_unless_capture_refused(boot_capture_receipt.is_some(), board.unsupported, || {
+            compile_and_run_harness(&bank_shards, &materialized, &runtime_link_args)
+        })?;
+    let ran = harness.is_some();
     println!(
-        "generated runners: banks={} sha256={runner_sha256} rustc_compiles=true harness_runs=true",
+        "generated runners: banks={} sha256={runner_sha256} rustc_compiles={ran} harness_runs={ran}",
         materialized.len(),
     );
-    for line in harness_report.lines() {
-        println!("runner: {line}");
+    if let Some(harness_report) = harness {
+        for line in harness_report.lines() {
+            println!("runner: {line}");
+        }
+        println!(
+            "scope=CPU recompilation milestone: all discovered code banks emitted, digest-verified, compiled, and arbitrary-PC probed"
+        );
+    } else {
+        println!(
+            "scope=boot-capture preflight refused unsupported destinations before compilation"
+        );
     }
-    println!(
-        "scope=CPU recompilation milestone: all discovered code banks emitted, digest-verified, compiled, and arbitrary-PC probed"
-    );
     println!(
         "not_a_booting_game=true (RSP audio and RDP graphics are separate runtime subsystems)"
     );
@@ -318,8 +323,8 @@ fn run_impl() -> Result<(), String> {
                 .as_ref()
                 .map_or(0, |receipt| receipt.rsp_modeled_tasks),
             runner_sha256,
-            rustc_compiles: true,
-            harness_runs: true,
+            rustc_compiles: ran,
+            harness_runs: ran,
         };
         std::fs::write(
             &path,
@@ -336,6 +341,29 @@ fn run_impl() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+// Preserve the pinned newline-separated stream without copying the entire emitted ROM.
+fn runner_digest(banks: &[Vec<BankShard>]) -> String {
+    let mut digest = Sha256::new();
+    for (index, shard) in banks.iter().flatten().enumerate() {
+        if index != 0 {
+            digest.update(b"\n");
+        }
+        digest.update(shard.source.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn run_unless_capture_refused(
+    captured: bool,
+    unsupported: u64,
+    build_and_run: impl FnOnce() -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    if captured && unsupported > 0 {
+        return Ok(None);
+    }
+    build_and_run().map(Some)
 }
 
 struct CollectedWholeRomPack {
@@ -2134,6 +2162,26 @@ mod tests {
     use fn64_discover::block_pack::MaterializedPackedBlock;
 
     #[test]
+    fn only_unsupported_captures_skip_the_runner_build() {
+        for count in [1, u64::MAX] {
+            assert_eq!(
+                run_unless_capture_refused(true, count, || panic!("unexpected runner build")),
+                Ok(None)
+            );
+        }
+        for (captured, unsupported) in [(false, 0), (false, 1), (true, 0)] {
+            assert_eq!(
+                run_unless_capture_refused(captured, unsupported, || Ok("probe".into())),
+                Ok(Some("probe".into()))
+            );
+            assert_eq!(
+                run_unless_capture_refused(captured, unsupported, || Err("build error".into())),
+                Err("build error".into())
+            );
+        }
+    }
+
+    #[test]
     fn recompile_jobs_accepts_only_positive_integers() {
         assert_eq!(parse_recompile_jobs("6"), Ok(6));
         assert_eq!(parse_recompile_jobs("1"), Ok(1));
@@ -2184,6 +2232,25 @@ mod tests {
                 start_va,
                 words: body,
             }],
+        }
+    }
+
+    #[test]
+    fn runner_digest_preserves_shard_and_bank_separators() {
+        let mut banks: Vec<Vec<BankShard>> = Vec::new();
+        for index in 0..=2 {
+            if index > 0 {
+                banks.push(
+                    plan_bank_shards_with_bound(&bank(0x8000_0400, 16), index - 1, 8).unwrap(),
+                );
+            }
+            let joined = banks
+                .iter()
+                .flatten()
+                .map(|shard| shard.source.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(runner_digest(&banks), sha256_hex(joined.as_bytes()));
         }
     }
 

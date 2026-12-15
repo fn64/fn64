@@ -20,7 +20,16 @@ FN64_RECOMPILE_REPORT="$run_dir/receipt.json" \
 cargo run --locked --release -p fn64-discover --bin fn64-discover -- gate-rom-recompile
 ```
 
-The receipt covers discovered CPU code and bounded native execution probes.
+For a validated boot capture with unsupported destinations, the gate emits
+the same source digest, scoreboard and version 1 refusal report, then exits
+1 without compiling, linking or running probes. Both `rustc_compiles` and
+`harness_runs` are false. The compatibility panel counts the unsupported
+verdict and leaves generated Rust untested. This can leave compile errors
+in a refused capture undiscovered until its unsupported count reaches zero.
+Cold runs and captures with zero unsupported destinations still compile
+and run the probes.
+
+A completed probe receipt covers discovered CPU code and bounded native execution probes.
 Its runner hash identifies emitted source. Comparing final executables also
 requires the same compiler, runtime artifacts, target and flags. The gate
 remaps its per-run temporary source directory before compiling shards and the
