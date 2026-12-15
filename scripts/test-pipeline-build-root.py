@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for scripts/pipeline-build-root.sh: which CARGO_TARGET_DIR a worktree gets."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "pipeline-build-root.sh"
+EXTERNAL = Path("/Volumes/External")
 
 
 def exported(cwd: Path, root: Path, **env) -> tuple[str, str]:
@@ -18,6 +20,16 @@ def exported(cwd: Path, root: Path, **env) -> tuple[str, str]:
         cwd=cwd, env=full, capture_output=True, text=True, check=True,
     )
     return out.stdout, out.stderr
+
+
+def exported_rc(cwd: Path, root: Path, **env) -> tuple[str, str, int]:
+    full = {k: v for k, v in os.environ.items() if k not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")}
+    full.update(FN64_BUILD_ROOT=str(root), **env)
+    out = subprocess.run(
+        ["bash", "-c", f'source "{SCRIPT}"; fn64_build_root_setup; rc=$?; printf %s "${{CARGO_TARGET_DIR:-}}"; exit $rc'],
+        cwd=cwd, env=full, capture_output=True, text=True,
+    )
+    return out.stdout, out.stderr, out.returncode
 
 
 class BuildRoot(unittest.TestCase):
@@ -69,12 +81,61 @@ class BuildRoot(unittest.TestCase):
         self.assertEqual(got, "")
         self.assertIn("dangling symlink", err)
 
-    def test_real_nonempty_target_is_left_alone(self):
+    def test_real_nonempty_target_on_the_same_volume_is_left_alone(self):
         (self.wt / "target").mkdir()
         (self.wt / "target" / "x").write_text("warm")
         got, err = exported(self.wt, self.root)
         self.assertEqual(got, "")
-        self.assertIn("pipeline-migrate-targets", err)
+        self.assertNotIn("refusing", err)
+        self.assertEqual((self.wt / "target" / "x").read_text(), "warm")
+
+    @unittest.skipUnless(EXTERNAL.is_dir() and os.stat(EXTERNAL).st_dev != os.stat(tempfile.gettempdir()).st_dev,
+                         "needs a second volume at /Volumes/External")
+    def test_real_nonempty_target_on_the_system_volume_is_refused(self):
+        ext = Path(tempfile.mkdtemp(dir=EXTERNAL))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(ext)]))
+        (self.wt / "target").mkdir()
+        (self.wt / "target" / "x").write_text("warm")
+        got, err, rc = exported_rc(self.wt, ext)
+        self.assertEqual((got, rc), ("", 1))
+        self.assertIn("refusing", err)
+        self.assertIn("pipeline-migrate-targets.sh --idle-min 0 --worktree", err)
+        self.assertEqual((self.wt / "target" / "x").read_text(), "warm")
+        got, err, rc = exported_rc(self.wt, ext, FN64_TARGET_ON_DATA="allow")
+        self.assertEqual((got, rc), ("", 0))
+        self.assertNotIn("refusing", err)
+
+    def test_post_checkout_hook_links_a_new_worktree(self):
+        repo = self.tmp / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        for name in ("pipeline-build-root.sh", "pipeline-post-checkout.sh", "pipeline-install-hooks.sh"):
+            shutil.copy(SCRIPT.parent / name, repo / "scripts" / name)
+        env = {**os.environ, "FN64_BUILD_ROOT": str(self.root), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        def git(*a, cwd=repo):
+            return subprocess.run(["git", *a], cwd=cwd, env=env, capture_output=True, text=True, check=True)
+        git("init", "-q"); git("add", "-A"); git("commit", "-qm", "x")
+        install = ["bash", str(repo / "scripts" / "pipeline-install-hooks.sh")]
+        subprocess.run(install, cwd=repo, env=env, check=True, capture_output=True)
+        subprocess.run(install, cwd=repo, env=env, check=True, capture_output=True)  # idempotent
+        git("worktree", "add", "-q", "-b", "lane", str(self.tmp / "newwt"))
+        link = self.tmp / "newwt" / "target"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.path.realpath(link), str(self.root / "targets" / "newwt" / "target"))
+        git("checkout", "-q", "-b", "other", cwd=self.tmp / "newwt")  # a later checkout keeps it
+        self.assertTrue(link.is_symlink())
+
+    def test_install_hooks_leaves_a_foreign_hook_alone(self):
+        repo = self.tmp / "repo2"
+        (repo / "scripts").mkdir(parents=True)
+        shutil.copy(SCRIPT.parent / "pipeline-install-hooks.sh", repo / "scripts")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        hook = repo / ".git" / "hooks" / "post-checkout"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\n# someone else\n")
+        out = subprocess.run(["bash", str(repo / "scripts" / "pipeline-install-hooks.sh")], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(hook.read_text(), "#!/bin/sh\n# someone else\n")
 
     def test_callers_choice_wins(self):
         got, _ = exported(self.wt, self.root, CARGO_BUILD_TARGET_DIR="/somewhere")

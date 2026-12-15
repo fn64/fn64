@@ -140,8 +140,15 @@ The Data volume is small and a gate writes about 0.7 GB a minute into `target/`.
 one target dir per worktree, only on another disk.
 
 - A caller that sets `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` keeps its own.
-- A real, non-empty `./target` is left alone until it is migrated, because redirecting it would throw
-  away a warm build. `scripts/pipeline-migrate-targets.sh [--dry-run]` moves each *idle* worktree's
+- A new worktree gets `./target` as a symlink to its External dir when it is created: the shared
+  `post-checkout` hook (`scripts/pipeline-install-hooks.sh`, run once per host) calls
+  `scripts/pipeline-post-checkout.sh`, so `git worktree add` by T3, a lane or the train links it before
+  anything builds. A bare `cargo` (or a lint that shells out to it) in an unlinked worktree is what
+  used to start a cold build on the internal disk.
+- A real, non-empty `./target` on the system volume makes `pipeline-slot.sh` (so the gate, `land.sh` and
+  `cargo-slot.sh`) refuse with the migrate command, because a cold workspace build is about 8 GB per worktree;
+  `FN64_TARGET_ON_DATA=allow` overrides it. On the same volume as the build root it is left alone. Migrate it,
+  rather than redirecting it, so a warm build isn't thrown away. `scripts/pipeline-migrate-targets.sh [--dry-run]` moves each *idle* worktree's
   `target/` to the External path and leaves a `target` symlink for tools that hard-code it. Idle means
   no process has the worktree path in its command line and nothing in `target/` changed in the last
   10 minutes; it skips the rest and reports them. It deletes no worktree, branch or source file.
