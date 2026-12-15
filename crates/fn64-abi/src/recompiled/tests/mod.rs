@@ -1570,6 +1570,7 @@ mod canonical_install;
 mod dynamic_execution;
 mod evidence_live_a;
 mod exceptions_fabric;
+mod guest_exception;
 mod idle_spin;
 mod live_program_b;
 mod mutation_state;

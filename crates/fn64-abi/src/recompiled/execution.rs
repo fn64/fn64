@@ -1935,7 +1935,7 @@ pub(super) fn park_host_scheduled_exception(
         return false;
     }
 
-    fault.enter_exception(ctx).unwrap_or_else(|| {
+    super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
         unreachable!("typed Exception fault must enter architectural exception state")
     });
     // Public libultra event numbering: BREAK is 10 and FAULT is 12. Missing

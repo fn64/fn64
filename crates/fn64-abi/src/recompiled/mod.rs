@@ -2069,6 +2069,30 @@ mod validation;
 // error under `-D warnings` ("glob import doesn't reexport anything with
 // visibility `pub`", then "unused import"), caught only once CI started
 // building the feature (5.3b).
+/// [`fn64_cpu_runtime::CpuFault::enter_exception`] plus the census count of
+/// the guest exception it entered. Every recompiled-path exception entry goes
+/// through here, so a guest that handles its own fault is still visible.
+pub(crate) fn enter_guest_exception(
+    fault: fn64_cpu_runtime::CpuFault,
+    ctx: &mut RsContext,
+) -> Option<fn64_cpu_runtime::GuestPc> {
+    let vector = fault.enter_exception(ctx);
+    if vector.is_some() {
+        if let fn64_cpu_runtime::CpuFaultKind::Exception {
+            exception,
+            epc,
+            bad_vaddr,
+            ..
+        } = fault.kind
+        {
+            fn64_diag::guest_exception(exception.cause_code(), epc.get(), bad_vaddr, || {
+                crate::ACTIVE_THREAD_ID.with(|cell| cell.get())
+            });
+        }
+    }
+    vector
+}
+
 pub(crate) use host_memory::write_guest_physical_from_executor_queue_mirror;
 pub(crate) use live_program::clean_handoff;
 #[cfg(feature = "dynamic-mapped-runtime")]

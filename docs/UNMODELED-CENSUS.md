@@ -31,9 +31,11 @@ counter only notes that it happened.
 | `never_written` | `fn64-render-wgpu` CPU-side TMEM byte reads that find no defined value | `tmem.texel_byte`, `tmem.rank_one_*` |
 | `render_mode` | `fn64-render-wgpu` raw-DPC plan of each fill, texrect and triangle | `rdp.draw:<op<<32 \| othermode_hi>:<othermode_lo>:<combine_lo>:<combine_hi>` |
 | `os_call` | `fn64-abi` `call_c`, the one host-shim adapter | the C shim name, e.g. `osRecvMesg_recomp` |
+| `guest_exception` | `fn64-abi` `recompiled::enter_guest_exception`, the one wrapper around every recompiled-path `CpuFault::enter_exception` | `exc:<ExcCode>`, `exc.epc:<ExcCode>:<EPC>` for the first 8 distinct EPCs of a code, then `exc.epc_other:<ExcCode>`; one `exc.first:<ExcCode>:<EPC>:<thread>[:<BadVAddr>]` sample when each EPC is first counted (`exc.first.host` without the thread word when no guest thread is active) |
 | `message` | `fn64_runtime::Executor` delivery seam and registrations | `deliver.<os_event\|direct\|vi_manager\|timer>.<woke\|enqueued\|full>:<queue>[:<event>]`, `register.os_event:<event>:<queue>`, `register.vi_manager:<queue>:<retrace count>` |
 
-Addresses are physical, so cached and uncached aliases share an id.
+Memory and MMIO addresses are physical, so cached and uncached aliases
+share an id. `guest_exception` EPCs and BadVAddrs are virtual.
 Unpopulated RDRAM is keyed by 1 MiB region, so a guest memory sweep adds a
 few keys, not one per word. Accesses served by `MmioSpace`, the RCP register
 file, are not counted as unmodeled: it stores values, applies MI and DP
@@ -67,6 +69,28 @@ queue with no `deliver.*` entry received nothing from an OS or host source;
 guest threads may still have sent to it. A registration is counted only once
 it took effect. When disarmed, the delivery seam checks the arm gate once for
 this counter and once for the timing record, one load per hook.
+
+`guest_exception` counts synchronous CPU exceptions entered into guest state
+(TLB misses, address errors, breaks, syscalls, reserved instructions), keyed
+by Cause.ExcCode and EPC. The EPC is the fault's reported EPC
+(`CpuFaultKind::Exception.epc`): the faulting instruction, or the branch
+before it when the fault is in a delay slot. When EXL is already set the CPU
+leaves CP0 EPC unchanged, so the handler reads the outer EPC while the census
+keys the inner fault. A
+game that runs its own exception handler can take a fault, park the faulting
+thread and keep running, so the run ends rc 0 with a blank screen; this is
+the only record of that fault. Interrupts are not counted. Some games use breaks, syscalls or TLB refills on purpose, so a count
+is evidence to read, not a defect by itself.
+
+The `exc.first` sample keeps the first BadVAddr and executor thread id seen
+at each counted EPC; join the thread id to the probe's end-of-run
+`census.thread` lines to see whether the handler left that thread parked. A
+game whose thread scheduling runs as guest code rather than through the
+runtime's OS bindings shows the executor only thread 0, which stays runnable
+while the guest parks its own faulting thread; for those games read a nonzero
+count on a blank run as the signal, not the thread state. BadVAddr is the
+64-bit value the CPU latched, so a sign-extended KSEG address prints all 16
+digits.
 
 Each render mode is tagged by its own draw's plan: `admitted` when the raw-DPC
 planner accepted it, `refused` when that draw's plan returned the error that
@@ -116,10 +140,12 @@ adds it to every output it writes.
 
 ## Nonclaims
 
-- The k10 probe runs the dynamic-mapped runtime with the static entry withheld.
-  A census from it describes that path, not AOT-compiled runs; every census
-  output carries this label. Run it again on the AOT field harness once that
-  exists.
+- `fn64-k10-probe` (`run()`) runs the dynamic-mapped runtime with the static
+  entry withheld; the AOT driver built by `build-aot-gate.sh --k10`
+  (`run_generated()`) takes the same flags and writes the same census from
+  generated code. The census JSON has no path label: the run's `--record`
+  `path` field (`dynamic` or `aot`) says which, and the ranker copies it to
+  every output it writes.
 - Uninitialized RDRAM reads are not counted: that needs a shadow bitmap on
   every guest load.
 - TMEM reads made by GPU shaders are not counted; only CPU-side reads are.

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn canonical_publication_static_break_replaces_exact_with_parked_fault() {
+pub(super) fn canonical_publication_static_break_replaces_exact_with_parked_fault() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
     let mut bytes = vec![0u8; 0x1000];

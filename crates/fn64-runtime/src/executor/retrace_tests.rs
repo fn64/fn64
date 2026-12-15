@@ -290,7 +290,7 @@ fn delivery_census_matches_every_debug_send_post() {
     }
     let census: Vec<(String, u64)> = stdout
         .lines()
-        .filter_map(|l| l.strip_prefix("CENSUS "))
+        .filter_map(|l| l.split_once("CENSUS ").map(|(_, row)| row))
         .map(|l| {
             let (id, count) = l.rsplit_once(' ').unwrap();
             (id.to_owned(), count.parse().unwrap())

@@ -1,10 +1,11 @@
 //! Opt-in diagnostic census shared by fn64 probes: one arm gate, one record.
 //!
 //! Probes call [`arm`] before boot and write [`snapshot_json`] next to their
-//! run record. Unarmed, every recording call is one relaxed atomic load and
-//! returns. Recording never changes the caller's control flow or values: a
-//! call site that would trap, return an error, or substitute a default still
-//! does exactly that. Kinds:
+//! run record, through a [`CensusFile`] when a panic hook also writes it.
+//! Unarmed, every recording call is one relaxed atomic load and returns.
+//! Recording never changes the caller's control flow or values: a call site
+//! that would trap, return an error, or substitute a default still does
+//! exactly that. Kinds:
 //!
 //! - [`timing`]: per-emulated-second event rates checked against
 //!   `docs/timing-invariants.toml` (`docs/TIMING-FIDELITY.md`).
@@ -19,7 +20,10 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+mod output;
 pub mod timing;
+
+pub use output::CensusFile;
 
 pub const SCHEMA: &str = "fn64.diag-census.v1";
 
@@ -45,16 +49,20 @@ pub enum Kind {
     /// An executor message delivery or delivery registration, keyed by
     /// source, outcome and queue. Activity, not a defect.
     Message,
+    /// A synchronous CPU exception entered into guest state (Cause.ExcCode
+    /// and EPC). A guest that handles its own fault leaves no other trace.
+    GuestException,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Refusal,
         Kind::Unmodeled,
         Kind::NeverWritten,
         Kind::RenderMode,
         Kind::OsCall,
         Kind::Message,
+        Kind::GuestException,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -65,6 +73,7 @@ impl Kind {
             Kind::RenderMode => "render_mode",
             Kind::OsCall => "os_call",
             Kind::Message => "message",
+            Kind::GuestException => "guest_exception",
         }
     }
 }
@@ -202,6 +211,69 @@ pub fn refusal(id: &'static str, message: &str) {
             Tag::Hit,
         );
     }
+}
+
+/// Distinct EPCs kept per exception code; later EPCs count under
+/// `exc.epc_other:<code>`, so a guest that faults everywhere adds a bounded
+/// number of keys.
+pub const MAX_EXCEPTION_EPCS: usize = 8;
+
+/// Count one guest exception: `exc:<code>` always, plus `exc.epc:<code>:<epc>`
+/// for the first [`MAX_EXCEPTION_EPCS`] distinct EPCs of that code. When an
+/// EPC is first admitted, one sample records who faulted and on what address:
+/// `exc.first:<code>:<epc>:<thread>[:<badvaddr>]`, or `exc.first.host` with
+/// no thread word when no guest thread was active. `epc` is the fault's
+/// reported EPC: the faulting instruction, or the branch before it for a
+/// delay-slot fault, even when EXL was already set and the CPU left CP0 EPC
+/// unchanged. `thread` is only called when armed.
+pub fn guest_exception(
+    code: u32,
+    epc: u32,
+    bad_vaddr: Option<u64>,
+    thread: impl FnOnce() -> Option<u32>,
+) {
+    if !armed() {
+        return;
+    }
+    let thread = thread();
+    let code = u64::from(code);
+    let epc = u64::from(epc);
+    let key = |id, words: &[u64]| Key {
+        kind: Kind::GuestException,
+        id,
+        detail: Detail::Words(pack(words)),
+        tag: Tag::Hit,
+    };
+    let total = key("exc", &[code]);
+    let site = key("exc.epc", &[code, epc]);
+    let low = key("exc.epc", &[code, 0]);
+    let high = key("exc.epc", &[code, u64::from(u32::MAX)]);
+    let other = key("exc.epc_other", &[code]);
+    let mut sample = Vec::with_capacity(4);
+    sample.extend([code, epc]);
+    sample.extend(thread.map(u64::from));
+    sample.extend(bad_vaddr);
+    let first = key(
+        if thread.is_some() {
+            "exc.first"
+        } else {
+            "exc.first.host"
+        },
+        &sample,
+    );
+    let mut table = table();
+    let count = table.entry(total).or_insert(0);
+    *count = count.saturating_add(1);
+    let site = if table.contains_key(&site) {
+        site
+    } else if table.range(low..=high).count() < MAX_EXCEPTION_EPCS {
+        table.insert(first, 1);
+        site
+    } else {
+        other
+    };
+    let count = table.entry(site).or_insert(0);
+    *count = count.saturating_add(1);
 }
 
 // Nothing that can panic runs while TABLE is held: callers build detail text

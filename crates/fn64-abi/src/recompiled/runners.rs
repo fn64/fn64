@@ -243,7 +243,7 @@ pub(super) fn run_block_program(
                     "live BlockProgram returned {:?} without guest progress",
                     dispatched.exit
                 );
-                let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
+                let vector = super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
                     let destinations = live.program.borrow().copy_execution_destinations();
                     recompiled_gap_panic(format_non_architectural_fault_telemetry(
                         format!(
@@ -404,7 +404,7 @@ pub(super) fn run_block_program(
                 // resolved as an ordinary transfer. Only a genuinely
                 // non-architectural fault (a real lane gap) stays loud.
                 let fault_bank = fault.at.bank;
-                let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
+                let vector = super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
                     let destinations = live.program.borrow().copy_execution_destinations();
                     recompiled_gap_panic(format_non_architectural_fault_telemetry(
                         format!(
@@ -1358,7 +1358,7 @@ fn run_catalog_block_program_dynamic(
                 if park_host_scheduled_exception(Some(live), fault, ctx) {
                     unreachable!("parking a faulted host-scheduled thread does not return")
                 }
-                let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
+                let vector = super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
                     let destinations = live.install.copy_execution_destinations();
                     recompiled_gap_panic(format_non_architectural_fault_telemetry(
                         format!(
@@ -1377,7 +1377,7 @@ fn run_catalog_block_program_dynamic(
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::ExecutableWriteFault(fault) => {
-                let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
+                let vector = super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
                     let destinations = live.install.copy_execution_destinations();
                     recompiled_gap_panic(format_non_architectural_fault_telemetry(
                         format!(
@@ -1668,7 +1668,7 @@ pub(super) fn run_catalog_block_program(
                     unreachable!("parking a faulted host-scheduled thread does not return")
                 }
                 let fault_bank = fault.at.bank;
-                let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
+                let vector = super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
                     let destinations = live.install.copy_execution_destinations();
                     recompiled_gap_panic(format_non_architectural_fault_telemetry(
                         format!(
@@ -1720,7 +1720,7 @@ pub(super) fn run_catalog_block_program(
                 }
             }
             BlockExit::ExecutableWriteFault(fault) if live.generations.is_some() => {
-                let vector = fault.enter_exception(ctx).unwrap_or_else(|| {
+                let vector = super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
                     recompiled_gap_panic(format!(
                         "canonical generation executable-write boundary retained a non-architectural fault: {fault:?}"
                     ))
