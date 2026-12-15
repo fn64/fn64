@@ -1832,6 +1832,7 @@ mod tests {
                 let _ = yielder.suspend(fn64_runtime::Yield::InstructionCheckpoint {
                     instructions: 10,
                     stall_cycles: 0,
+                    preemption: fn64_runtime::CheckpointPreemption::Interruptible,
                 });
             });
             executor.start_thread(1);
@@ -1867,6 +1868,7 @@ mod tests {
                 let _ = yielder.suspend(fn64_runtime::Yield::InstructionCheckpoint {
                     instructions: 30,
                     stall_cycles: 0,
+                    preemption: fn64_runtime::CheckpointPreemption::Interruptible,
                 });
             });
             executor.start_thread(1);
@@ -2454,6 +2456,7 @@ mod simulation_digest {
         event_table,
         running,
         continuing,
+        continuing_masked,
         host_kernel_work,
         sim_time,
         os_time_bias,

@@ -27,7 +27,7 @@ use crate::rdram::RdramAddr;
 use crate::rsp::{OsTaskHeader, TaskLog};
 use crate::si::PifModel;
 use crate::thread::{
-    GameThread, Priority, Resume, RunToken, SavedRcpInterruptMask,
+    CheckpointPreemption, GameThread, Priority, Resume, RunToken, SavedRcpInterruptMask,
     ThreadRcpInterruptMaskEvidenceSnapshot, ThreadState, Yield,
 };
 use crate::timer::{TimerWheel, TimerWheelEvidenceSnapshot};
@@ -277,6 +277,9 @@ pub struct ExecutorControlEvidenceSnapshot {
     pub running: ExecutorRunningEvidenceSnapshot,
     /// The thread that keeps the CPU unless a higher priority is dispatched.
     pub continuing: Option<ThreadId>,
+    /// The continuing thread checkpointed with every interrupt masked, so it
+    /// keeps the CPU over higher priorities too.
+    pub continuing_masked: bool,
     pub host_kernel_work: Option<HostKernelWorkEvidenceSnapshot>,
     pub sim_time: u64,
     pub os_time_bias: u64,
@@ -464,6 +467,10 @@ pub struct Executor {
     /// that did not block). It waits at the front of its priority band; see
     /// [`Self::requeue_continuing`].
     continuing: Option<ThreadId>,
+    /// [`Self::continuing`] reached its checkpoint with interrupts masked:
+    /// no interrupt could have switched threads, so it is dispatched next
+    /// whatever became ready meanwhile. Meaningful only with `continuing`.
+    continuing_interrupts_masked: bool,
     /// MIPS CP0 Count register. It advances by the same deterministic guest
     /// cycle delta as `sim_time`, but `osSetTime` does not rewrite it: the OS
     /// time base and the hardware free-running Count register are distinct
@@ -951,6 +958,7 @@ impl Executor {
                 ExecutorRunningEvidenceSnapshot::Active,
             ),
             continuing: self.continuing,
+            continuing_masked: self.continuing_masked(),
             host_kernel_work: self.host_kernel_work,
             sim_time: self.sim_time.get(),
             os_time_bias: self.os_time_bias,
@@ -1753,10 +1761,29 @@ impl Executor {
     /// `osStartThread`) joins the back of its band.
     fn requeue_continuing(&mut self, id: ThreadId) {
         self.run_queue.push(id);
+        self.continuing_interrupts_masked = false;
         if self.running == Some(id) {
             self.continuing = Some(id);
         }
         self.sort_run_queue();
+    }
+
+    /// Re-queue a thread suspended at an instruction checkpoint. With every
+    /// interrupt masked it keeps the CPU even over a higher priority made
+    /// ready by the time this checkpoint charged: the interrupt that would
+    /// dispatch that thread is not taken until the guest unmasks it. The
+    /// bootstrap context is excluded; it is never an `OSThread` a dispatch
+    /// returns to, so its masked spin must not hold off the threads it
+    /// started.
+    fn requeue_checkpointed(&mut self, id: ThreadId, preemption: CheckpointPreemption) {
+        self.requeue_continuing(id);
+        self.continuing_interrupts_masked = preemption == CheckpointPreemption::Masked
+            && self.continuing == Some(id)
+            && self.thread_pri(id) != crate::BOOTSTRAP_THREAD_PRIORITY;
+    }
+
+    fn continuing_masked(&self) -> bool {
+        self.continuing.is_some() && self.continuing_interrupts_masked
     }
 
     /// Settle [`Self::continuing`] as `next` is dispatched: a continuing
@@ -1766,6 +1793,7 @@ impl Executor {
         let Some(preempted) = self.continuing.take() else {
             return;
         };
+        self.continuing_interrupts_masked = false;
         if preempted == next {
             return;
         }
@@ -2617,6 +2645,9 @@ impl Executor {
         if let GuestCrashState::Crashed { .. } = self.guest_crash {
             return None;
         }
+        if self.continuing_masked() {
+            return self.continuing;
+        }
         self.run_queue.first().copied()
     }
 
@@ -2841,6 +2872,7 @@ impl Executor {
             Yield::InstructionCheckpoint {
                 instructions,
                 stall_cycles,
+                preemption,
             } => {
                 assert!(
                     instructions > 0 || stall_cycles > 0,
@@ -2860,7 +2892,7 @@ impl Executor {
                 if let Some(thread) = self.threads.get_mut(&id) {
                     thread.set_state(ThreadState::Runnable);
                 }
-                self.requeue_continuing(id);
+                self.requeue_checkpointed(id, preemption);
                 if crate::timing_census::armed() {
                     crate::timing_census::note(now, crate::timing_census::TimingEvent::CheckpointYield);
                     self.census_checkpoint_yielder = Some(id);

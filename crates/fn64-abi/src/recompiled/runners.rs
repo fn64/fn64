@@ -109,6 +109,18 @@ fn latch_authorized_interrupt_lines(ctx: &mut RsContext) -> bool {
     guest_owns_rcp
 }
 
+/// Whether an interrupt could switch threads at this checkpoint. Thread
+/// dispatch reaches a running `OSThread` only through an RCP or timer
+/// interrupt, so with both gated by Status the thread keeps the CPU.
+fn checkpoint_preemption(ctx: &RsContext) -> fn64_runtime::CheckpointPreemption {
+    if CpuInterruptLine::RCP.enabled_by_status(ctx) || CpuInterruptLine::TIMER.enabled_by_status(ctx)
+    {
+        fn64_runtime::CheckpointPreemption::Interruptible
+    } else {
+        fn64_runtime::CheckpointPreemption::Masked
+    }
+}
+
 /// The HostKernel occurrence the next sample would accept, if any.
 fn host_interrupt_acceptable(ctx: &RsContext) -> Option<fn64_runtime::InterruptOccurrence> {
     CpuInterruptLine::RCP
@@ -289,6 +301,7 @@ pub(super) fn run_block_program(
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
                 stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
+                preemption: checkpoint_preemption(ctx),
             });
         }
         match dispatched.exit {
@@ -1301,6 +1314,7 @@ fn run_catalog_block_program_dynamic(
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
                 stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
+                preemption: checkpoint_preemption(ctx),
             });
             // Resolution below translates through the TLB other threads
             // may have changed while this one was parked.
@@ -1593,6 +1607,7 @@ pub(super) fn run_catalog_block_program(
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
                 stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
+                preemption: checkpoint_preemption(ctx),
             });
             // The ON-STACK cost of suspending: the journal flush and the switch
             // itself, with the time this stack spent PARKED subtracted by
@@ -2604,6 +2619,23 @@ mod shared_tlb_tests {
             entry_lo0: 0x207,
             entry_lo1: 0x247,
         }
+    }
+
+    #[test]
+    fn a_checkpoint_is_preemptible_only_while_an_rcp_or_timer_interrupt_is_admissible() {
+        use fn64_runtime::CheckpointPreemption::{Interruptible, Masked};
+        let at = |status: u32| {
+            let mut ctx = RsContext::new();
+            ctx.cop0_status = status;
+            checkpoint_preemption(&ctx)
+        };
+        assert_eq!(at(0x0000_ff01), Interruptible, "an OSThread's live Status");
+        assert_eq!(at(0x0000_ff00), Masked, "__osDisableInt cleared IE");
+        assert_eq!(at(0x0000_ff03), Masked, "EXL holds off every interrupt");
+        assert_eq!(at(0x0000_ff05), Masked, "ERL holds off every interrupt");
+        assert_eq!(at(0x0000_7b01), Masked, "IP2 and IP7 both masked");
+        assert_eq!(at(0x0000_0401), Interruptible, "IP2 alone admits RCP");
+        assert_eq!(at(0x0000_8001), Interruptible, "IP7 alone admits the timer");
     }
 
     #[test]
