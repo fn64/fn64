@@ -330,16 +330,17 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     if audio is None:
         audio = hook.get("audio_tasks")
     fields = _int(row.get("vi_fields"))
-    secs = row.get("cpu", row.get("elapsed", row.get("elapsed_s", row.get("secs"))))
+    secs = row.get("cpu", row.get("elapsed", row.get("elapsed_s", row.get("elapsed_secs", row.get("secs")))))
     secs = float(secs) if isinstance(secs, (int, float)) else None
-    fps = row.get("fields_per_s", row.get("fields_per_wall_s"))
+    fps = row.get("fields_per_s", row.get("fields_per_wall_s", row.get("fields_per_second")))
     if fps is None and fields and secs:
         fps = round(fields / secs, 3)
     aud_nz = row.get("audio_nonzero", row.get("aud_nz"))
     rc = _int(row.get("rc", row.get("k10_rc")))
     timed_out = row.get("timeout", row.get("timed_out"))
     outcome = str(row.get("outcome") or "")
-    if rc is None and outcome.startswith(("live_vi", "no_panic")):
+    # k10-probe's record.json (fn64.k10-probe.run.v1) says "completed" for a run that exited 0.
+    if rc is None and (outcome.startswith(("live_vi", "no_panic")) or outcome == "completed"):
         rc = 0
     if counters_from == store.PANIC_HOOK and rc == 0:
         raise SourceError(f"{rom[:12]}: counters_from={store.PANIC_HOOK} on a row that exited 0")
@@ -455,6 +456,16 @@ def read_jsonl(path: Path) -> list[dict]:
 
 
 def parse_jsonl(name: str, text: str) -> list[dict]:
+    """One JSON object per line, or a file holding one JSON value: an object
+    (k10-probe's multiline record.json) or a list of objects."""
+    try:
+        whole = json.loads(text)
+    except json.JSONDecodeError:
+        whole = None
+    if isinstance(whole, dict):
+        return [whole]
+    if isinstance(whole, list) and whole and all(isinstance(r, dict) for r in whole):
+        return whole
     rows = []
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():

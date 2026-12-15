@@ -381,6 +381,20 @@ class RecordTests(unittest.TestCase):
         board = views.scoreboard(ledger.state_of(store.connect(self.ldir), []), [{"sha256": r} for r in ROMS[:2]])
         self.assertEqual((board["rows"]["stage_c_nonuniform"], board["rows"]["stage_c_nonuniform_fallback"]), (1, 0))
 
+    def test_a_multiline_record_json_is_one_row(self):
+        rec = {"schema": "fn64.k10-probe.run.v1", "rom_sha256": ROMS[0], "outcome": "completed", "timed_out": False,
+               "vi_irqs": 60, "vi_fields": 60, "gfx_tasks": 28, "audio_tasks": 63, "blank": False,
+               "first_nonuniform_field": 5, "elapsed_secs": 2.5, "fields_per_second": 24.0, "requested": {"fields": 60}}
+        src = self.root / "record.json"
+        src.write_text(json.dumps(rec, indent=2))
+        rc, out = self.cli("--no-summary", "record", "--kind", "aot-60f", "--sha", self.sha_a, "--scope", "candidate", str(src))
+        self.assertEqual(rc, 0, out)
+        row = store.connect(self.ldir).execute("SELECT rc, vi_irqs, non_uniform, cpu_s, fields_per_sec FROM results").fetchone()
+        self.assertEqual(tuple(row), (0, 60, 1, 2.5, 24.0))
+        self.assertEqual(len(normalize.parse_jsonl("x", json.dumps([rec, rec]))), 2)
+        with self.assertRaisesRegex(normalize.SourceError, "x:2: not JSON"):
+            normalize.parse_jsonl("x", json.dumps(rec) + "\n{broken\n")
+
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"
         d.mkdir()

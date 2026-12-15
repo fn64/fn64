@@ -11,7 +11,9 @@ After every corpus run, record it:
     python3 tools/corpus-ledger/ledger.py record --kind <kind> --sha <fn64 sha> [--scope candidate] [--lane "<lane>"] [--knobs "<fields, timeout, env>"] <results>
 
 `<results>` is the run's JSONL (one row per ROM, naming it by `sha256` or a
-unique hex prefix in `rom`), a corpus-reel `full-<sha>[-<tag>]/` directory, or
+unique hex prefix in `rom`), a file holding one JSON object or a list of
+them (k10-probe's multiline `record.json`, whose `completed` outcome reads
+as exit 0), a corpus-reel `full-<sha>[-<tag>]/` directory, or
 a Stage D output directory. `--sha` is the fn64 commit the binary was built at;
 the ledger refuses a sha it cannot find in git, so fetch first. Use
 `--scope candidate` for a PR or branch tree: candidate runs show in history and
@@ -458,6 +460,7 @@ sha>`), not by date.
 | 3b7d4c91f | The PIF runs the Joybus frame on every read DMA, not only on the write (#326), so pad state refreshes at the game's poll rate; the commit measured port-1 reads on one ROM going from 1/s to 60/s. **Input boundary:** before it, a `--press-a-at` press never reached the game, so every earlier census, sweep or reel run with a press measured the attract or title loop, the same as a run without one. Lane 10's bisect (lane report, not in the commit) traced the G1 "NU → C regressions" to this change, with ledger runs #372 (press) and #373 (no press) at a5fde2f3e. | Every runtime, Stage D and reel row of a run with a press. Stage drops across it are not compared (see the rule above) |
 | 79f5f494b | Discovery ends a control-flow graph at ERET, which the runtime resolves through COP0 with no delay slot, and keeps independently proven entries after it (Lane 7). The commit's A/B on dad07c438: 341 preparations, 281 unit sets changed, 32/32 capture controls byte-identical; full gates on 41 pairs (30 stratified samples) gave one new pass and zero losses; median and p90 generated code each shed 66 words. | Discover rows and Stage A (aot-gate) rows. Lane 7's full 341-ROM Stage A sweep at 79f5f494b is the measurement; Stage A totals move only when it is recorded |
 | ledger NU definition | Not a runtime change: the ledger reads NU as ever reached (`first_nonuniform_field >= 0`) instead of k10-probe's last-frame `blank`, for every stored row that carries the field, so it applies to runs of any sha. Measured on a copy of the ledger when it changed: latest-main sweep-60f NU 151 → 152 distinct (152 → 153 rows), census-600f 183 → 202, census-1800f 124 → 130, C unchanged; the 1800f still-uniform reconciliation now matches. | Every NU count and every regression read from NU, for all runs; rows without the field are marked `nu_basis: fallback` |
+| 3f0a774fa | The sparse bank runner no longer builds one global set of delay-slot addresses (#387): a control word entered directly, for instance as a branch target right after another control word, runs as an ordinary fetch with its own delay slot, as the dense runner does, instead of the UNPREDICTABLE delay-slot trap. Generated sparse-bank source changes where one control word follows another, so those banks' AOT build-cache keys change. The commit ran no ROM differential; its repro is a synthetic bank_runner test. | AOT runtime and Stage D rows of ROMs whose sparse banks enter a control word that follows another; a row that stops trapping there is this change |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
