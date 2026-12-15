@@ -1,5 +1,8 @@
 use super::*;
 
+mod boot_capture;
+pub use boot_capture::{BootCapturePif, BootDeviceProfile, BootPifError};
+
 const EEPROM_CHANNEL: usize = 4;
 const EEPROM_BLOCK_BYTES: usize = 8;
 const PIF_CHANNEL_NO_RESPONSE: u8 = 0x80;
@@ -81,15 +84,19 @@ fn trap_raw_pif(command: u8, port: usize, tx_size: u8, rx_size: u8, now: Cycles)
 }
 
 fn accessory_address(pif_ram: &[u8; 64], cursor: usize, command: u8, port: usize) -> u16 {
-    let encoded = u16::from_be_bytes([pif_ram[cursor + 3], pif_ram[cursor + 4]]);
-    let address = encoded & ACCESSORY_ADDR_MASK;
-    let supplied_crc = (encoded & !ACCESSORY_ADDR_MASK) as u8;
-    let expected_crc = accessory_address_crc(address);
+    let (address, supplied_crc, expected_crc) = accessory_address_parts(pif_ram, cursor);
     assert_eq!(
         supplied_crc, expected_crc,
         "SI PIF accessory command {command:#04x} on channel {port} has address CRC {supplied_crc:#04x} for {address:#06x}; expected {expected_crc:#04x}"
     );
     address
+}
+
+fn accessory_address_parts(pif_ram: &[u8; 64], cursor: usize) -> (u16, u8, u8) {
+    let encoded = u16::from_be_bytes([pif_ram[cursor + 3], pif_ram[cursor + 4]]);
+    let address = encoded & ACCESSORY_ADDR_MASK;
+    let supplied_crc = (encoded & !ACCESSORY_ADDR_MASK) as u8;
+    (address, supplied_crc, accessory_address_crc(address))
 }
 
 fn voice_zero_address(
@@ -356,8 +363,23 @@ fn standard_controller_read_ports(
     pif_ram: &[u8; 64],
     port_state: impl Fn(usize) -> fn64_runtime::PortState,
 ) -> fn64_runtime::ControllerPortSet {
+    preflight_frame(pif_ram, port_state, PifInput::Live)
+        .unwrap_or_else(|_| fn64_runtime::ControllerPortSet::empty())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PifInput {
+    Live,
+    BootCapture,
+}
+
+fn preflight_frame(
+    pif_ram: &[u8; 64],
+    port_state: impl Fn(usize) -> fn64_runtime::PortState,
+    input: PifInput,
+) -> Result<fn64_runtime::ControllerPortSet, BootPifError> {
     if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
-        return fn64_runtime::ControllerPortSet::empty();
+        return Ok(fn64_runtime::ControllerPortSet::empty());
     }
     let mut reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
@@ -375,7 +397,7 @@ fn standard_controller_read_ports(
             }
             Ok(PifWalkStep::End) => break,
             Ok(PifWalkStep::Command(header)) => header,
-            Err(_) => return fn64_runtime::ControllerPortSet::empty(),
+            Err(_) => return Err(BootPifError::MalformedFrame { cursor }),
         };
         let state = if port < EEPROM_CHANNEL {
             port_state(port)
@@ -383,7 +405,31 @@ fn standard_controller_read_ports(
             fn64_runtime::PortState::Absent
         };
         if !preflight_command_shape_valid(pif_ram, cursor, port, &header, state) {
-            return fn64_runtime::ControllerPortSet::empty();
+            // Live preflight only decides whether to poll. The live command
+            // executor records its own trap at the actual execution deadline.
+            if input == PifInput::Live {
+                return Err(BootPifError::MalformedFrame { cursor });
+            }
+            let error = BootPifError::UnsupportedCommand {
+                port,
+                command: header.command,
+                tx: header.tx_size,
+                rx: header.rx_size,
+            };
+            fn64_runtime::record_unsupported_event(
+                fn64_runtime::UnsupportedSubsystem::Abi,
+                "abi.si.capture-pif-command",
+                error.to_string(),
+                None,
+                fn64_runtime::UnsupportedDisposition::ReturnedError,
+            );
+            return Err(error);
+        }
+        if input == PifInput::BootCapture && matches!(header.command, 0x02 | 0x03) {
+            let (_, supplied, expected) = accessory_address_parts(pif_ram, cursor);
+            if supplied != expected {
+                return Err(BootPifError::AccessoryCrc { port });
+            }
         }
         if header.command == 0x01 && port < EEPROM_CHANNEL && is_standard_controller(state) {
             reads.insert(
@@ -394,7 +440,7 @@ fn standard_controller_read_ports(
         cursor = header.next;
         port += 1;
     }
-    reads
+    Ok(reads)
 }
 
 fn execute_pif_commands<R: fn64_runtime::RomStorage>(
@@ -403,6 +449,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     executor: &mut fn64_runtime::Executor,
     pi_dma: &mut fn64_runtime::PiDma<R>,
     observations: &mut PifExecutionObservations,
+    input: PifInput,
 ) {
     executor.advance_transfer_paks_to(now);
     if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
@@ -479,12 +526,15 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         let physical = fn64_runtime::ControllerPort::try_from(port)
                             .expect("standard controller must occupy a physical port");
                         executed_reads.insert(physical);
-                        let response = match authoritative_input(physical) {
-                            Some(input) => input.read_data_response(),
-                            None => CONTROLLER_READ_SOURCE.with_borrow_mut(|source| match source {
-                                Some(read) => read(physical).read_data_response(),
-                                None => executor.pif().read_data_response(port),
-                            }),
+                        let response = match input {
+                            PifInput::BootCapture => executor.pif().read_data_response(port),
+                            PifInput::Live => match authoritative_input(physical) {
+                                Some(input) => input.read_data_response(),
+                                None => CONTROLLER_READ_SOURCE.with_borrow_mut(|source| match source {
+                                    Some(read) => read(physical).read_data_response(),
+                                    None => executor.pif().read_data_response(port),
+                                }),
+                            },
                         };
                         pif_ram[rx_off..next].copy_from_slice(&response);
                         observations.record_controller(
@@ -827,6 +877,9 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     // the whole byte here too, since hand-rolled joybus code (AKI titles)
     // polls it for completion and a stale bit reads as "PIF still busy".
     pif_ram[PIF_CONTROLLER_CONTROL] = 0;
+    if input == PifInput::BootCapture {
+        return;
+    }
     fn64_runtime::timing_census::note_pif_walk(
         fn64_runtime::EmulatedInstant::new(now.get()),
         u64::from(executed_reads.bits().count_ones()),
@@ -841,7 +894,7 @@ pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
 ) -> PifExecutionObservations {
     let mut observations = PifExecutionObservations::default();
     with_executor(|executor| {
-        execute_pif_commands(now, pif_ram, executor, pi_dma, &mut observations)
+        execute_pif_commands(now, pif_ram, executor, pi_dma, &mut observations, PifInput::Live)
     });
     observations
 }

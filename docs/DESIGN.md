@@ -70,7 +70,7 @@ fn64-render-conformance ──> fn64-render*, fn64-render-ir, fn64-render-refere
 fn64-certification ──> fn64-release-harness, fn64-render, fn64-render-rt64, fn64-runtime
 fn64-discover ──> fn64-cpu-runtime, fn64-cpu-runtime-codegen, fn64-discover-core,
                    fn64-release-harness*, fn64-runtime
-fn64-discover-core ──> fn64-abi*, fn64-cpu-runtime, fn64-cpu-runtime-codegen,
+fn64-discover-core ──> fn64-abi, fn64-cpu-runtime, fn64-cpu-runtime-codegen,
                         fn64-release-harness*, fn64-timing-trace
 fn64-cpu-runtime-codegen ──> fn64-cpu-runtime, fn64-recomp
 fn64-timing-trace ──> fn64-runtime
@@ -79,6 +79,10 @@ fn64-relay-local ──> fn64-runtime
 fn64-runtime, fn64-render-ir, fn64-cpu-runtime, fn64-recomp, fn64-diff, fn64-ui, fn64-app
                have no normal workspace dependencies
 ```
+
+Deterministic boot capture calls the ABI’s SI command executor directly so that
+the runtime and discovery answer the same PIF frames. This requires the base
+`fn64-abi` dependency. Dynamic host bindings remain feature-gated.
 
 ### Interactive inspection
 

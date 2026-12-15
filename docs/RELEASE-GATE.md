@@ -303,7 +303,7 @@ The source inventory is checked by
 `tools/check_unsupported_event_sites.py` against
 `fn64.unsupported-event-sites.v2`. It scans the production Rust paths in the
 runtime, ABI, audio/RSP, Rust CPU recompiler, shared renderer, and RT64 adapter.
-Twenty-six exact record sites, the reference renderer's 46 literal
+Thirty-five exact record sites (including the capture-only PIF command refusal), the reference renderer's 46 literal
 helper-routed operation identities, and the ABI's two command-indexed SI
 operation families must remain registered. Balanced multiline macro scanning
 and inline `cfg(test)` removal ensure test-oracle panics neither create false
@@ -824,6 +824,9 @@ and fails closed on drift from here. Compiler or SDK drift still fails the golde
 On 2026-12-15 (#326) only `unsupported_instrumentation.sha256` and the derived
 `report_sha256` changed: the registry gained the `runtime.device.dma-pif-control` site. Every
 artifact digest, `closure`, `rsp_rdp` and the cycle were byte-identical in the failing run.
+The V1 boot capture change on 2026-12-15 added the `abi.si.capture-pif-command`
+refusal. Comparing the full synthetic fingerprint again showed changes only to
+`unsupported_instrumentation.sha256` and its derived `report_sha256`.
 The synthetic-only incomplete assessment satisfies five project-owned rows, including
 `rsp_rdp_mechanism:xbus-dpc`; the report label does not supply that credit.
 Because this identified-native series is generic public evidence, it has no

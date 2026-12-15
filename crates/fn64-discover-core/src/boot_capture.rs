@@ -1061,6 +1061,20 @@ struct PendingPiDma {
     len: u32,
 }
 
+fn boot_pif(boot: &[u8], start: u32) -> Result<fn64_abi::BootCapturePif, fn64_abi::BootPifError> {
+    use crate::host_bindings::{discover_flash_host_bindings, discover_programmed_io_host_bindings};
+
+    let words: Vec<_> = boot
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_be_bytes(*w))
+        .collect();
+    let pio = discover_programmed_io_host_bindings(&words, start);
+    let flash = discover_flash_host_bindings(&words, start, &pio);
+    fn64_abi::BootCapturePif::new(fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty()))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingSiDma {
     dram_phys: u32,
@@ -1087,7 +1101,7 @@ struct CaptureThreadState {
     sp_regs: SpRegisterFile,
     sp_scratchpad: SpScratchpad,
     rsp_model_fault: Option<RspModelFault>,
-    pif_ram: [u32; 16],
+    pif_ram: [u8; 64],
     hit_rsp_or_rdp_launch: bool,
 }
 
@@ -1181,7 +1195,7 @@ impl CaptureThreadState {
         }
         if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
             let idx = ((phys - 0x1fc0_07c0) >> 2) as usize;
-            return Some(self.pif_ram[idx]);
+            return Some(u32::from_be_bytes(self.pif_ram.as_chunks::<4>().0[idx]));
         }
         if (0x1fd0_0000..=0x1fff_ffff).contains(&phys) {
             // Absent PI_DOM1_ADDR3 (IS-Viewer / devkit): AD16 open-bus.
@@ -1264,7 +1278,7 @@ impl CaptureThreadState {
         }
         if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
             let idx = ((phys - 0x1fc0_07c0) >> 2) as usize;
-            self.pif_ram[idx] = value;
+            self.pif_ram.as_chunks_mut::<4>().0[idx] = value.to_be_bytes();
             return true;
         }
         match phys {
@@ -1734,7 +1748,7 @@ fn execute_boot_capture_run_isolated(
         sp_regs: SpRegisterFile::new(),
         sp_scratchpad: SpScratchpad::new(),
         rsp_model_fault: None,
-        pif_ram: [0u32; 16],
+        pif_ram: [0; 64],
         hit_rsp_or_rdp_launch: false,
     });
 
@@ -1749,6 +1763,8 @@ fn execute_boot_capture_run_isolated(
     let mut mmio_port = BootCaptureMmioPort;
     let mut cartridge_port = BootCaptureCartridgePort;
 
+    let mut pif_latch = fn64_runtime::device::PifDmaLatch::default();
+    let mut pif = None;
     let mut pc = boot_va_start;
     let mut retired_instructions = 0u32;
     let mut cop0_count_phase = 0u8;
@@ -2016,32 +2032,48 @@ fn execute_boot_capture_run_isolated(
                     ),
                 });
             }
+            let now = fn64_runtime::Cycles::new(u64::from(retired_instructions));
+            let mut ram = ACTIVE_BOOT_CAPTURE
+                .with(|slot| slot.borrow().as_ref().expect("active state").pif_ram);
+            let base = 0xffff_ffff_8000_0000 | u64::from(si.dram_phys);
             if si.to_rdram {
-                let pif_words = ACTIVE_BOOT_CAPTURE
-                    .with(|slot| slot.borrow().as_ref().expect("active state").pif_ram);
-                for (i, &word) in pif_words.iter().enumerate() {
-                    let vaddr = 0xffff_ffff_8000_0000 | u64::from(si.dram_phys + (i as u32) * 4);
-                    mem.store_w(vaddr, word);
+                if pif_latch.runs_pif(fn64_runtime::SiDmaKind::PifToDram, &ram) {
+                    // Defer the flash probe until a read actually executes the PIF.
+                    let device = pif.get_or_insert_with(|| {
+                        boot_pif(&rom.bytes[rom_boot_start..rom_boot_end], boot_va_start)
+                    });
+                    let fault = |e: &fn64_abi::BootPifError| BootCaptureError::ExecutionFault {
+                        pc,
+                        detail: e.to_string(),
+                    };
+                    device
+                        .as_mut()
+                        .map_err(|e| fault(e))?
+                        .execute(now, &mut ram)
+                        .map_err(|e| fault(&e))?;
                 }
-                ACTIVE_BOOT_CAPTURE.with(|slot| {
-                    if let Some(state) = slot.borrow_mut().as_mut() {
-                        state.record_write(si.dram_phys, 64);
-                        state.mi_intr |= MI_INTR_SI;
-                    }
-                });
+                // The write observer re-enters ACTIVE_BOOT_CAPTURE.
+                for (i, word) in ram.as_chunks::<4>().0.iter().enumerate() {
+                    mem.store_w(base + i as u64 * 4, u32::from_be_bytes(*word));
+                }
             } else {
-                let mut pif_words = [0u32; 16];
-                for (i, dst) in pif_words.iter_mut().enumerate() {
-                    let vaddr = 0xffff_ffff_8000_0000 | u64::from(si.dram_phys + (i as u32) * 4);
-                    *dst = mem.load_w(vaddr) as u32;
+                let mut request = [0; 64];
+                for (i, word) in request.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *word = (mem.load_w(base + i as u64 * 4) as u32).to_be_bytes();
                 }
-                ACTIVE_BOOT_CAPTURE.with(|slot| {
-                    if let Some(state) = slot.borrow_mut().as_mut() {
-                        state.pif_ram = pif_words;
-                        state.mi_intr |= MI_INTR_SI;
-                    }
-                });
+                pif_latch.store(&mut ram, &request, now).map_err(|e| {
+                    BootCaptureError::ExecutionFault { pc, detail: e.to_string() }
+                })?;
             }
+            ACTIVE_BOOT_CAPTURE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let state = slot.as_mut().expect("active state");
+                state.pif_ram = ram;
+                if si.to_rdram {
+                    state.record_write(si.dram_phys, 64);
+                }
+                state.mi_intr |= MI_INTR_SI;
+            });
         }
 
         if let Some(overwritten_pa) =
@@ -3343,6 +3375,52 @@ mod tests {
             validate_boot_capture_receipt(&receipt, &rom),
             Err(BootCaptureError::InsufficientDeterministicRuns { actual: 1 })
         );
+    }
+
+    #[test]
+    fn si_eeprom_probe_releases_a_waiting_loader() {
+        // Boot cannot reach the PI DMA if SI just echoes the request's 0x03.
+        let mut raw = vec![0u8; 0x112000];
+        put_u32(&mut raw, 0, 0x8037_1240);
+        put_u32(&mut raw, 8, 0x8000_0400);
+        // Four channel skips, dummy, EEPROM status query, terminator.
+        raw[0x1204..0x120d].copy_from_slice(&[0xff, 1, 3, 0, 0xff, 0xff, 0xff, 0xff, 0xfe]);
+        raw[0x123f] = 1;
+        let boot = [
+            0x3c08_a480, // SI registers
+            0x3409_0600, // frame at boot + 0x200
+            0xad09_0000,
+            0x340a_07c0,
+            0xad0a_0010, // DRAM -> PIF
+            0xad0a_0004, // PIF -> DRAM
+            0x3c0b_8000,
+            0x916c_0606, // lbu t4, 0x606(t3)
+            0x340d_0083, // rx length 3 | no response
+            0x158d_ffff, // bne t4, t5, wait
+            0x0000_0000,
+            0x3c08_a460, // PI registers
+            0x3c09_0020,
+            0xad09_0000,
+            0x3c09_1011,
+            0xad09_0004,
+            0x2409_000f,
+            0xad09_000c, // 16 bytes to 0x8020_0000
+            0x0808_0000, // j 0x8020_0000
+            0x0000_0000,
+        ];
+        for (i, word) in boot.into_iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, word);
+        }
+        put_u32(&mut raw, 0x110000, 0x2402_002a);
+        put_u32(&mut raw, 0x110004, 0x03e0_0008);
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(2048),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].seed_roots, [0x8020_0000]);
     }
 
     #[test]

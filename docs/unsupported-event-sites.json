@@ -59,6 +59,13 @@
   ],
   "sites": [
     {
+      "operation": "abi.si.capture-pif-command",
+      "subsystem": "abi",
+      "disposition": "returned_error",
+      "path": "crates/fn64-abi/src/si/mod.rs",
+      "trigger": "abi.si.capture-pif-command"
+    },
+    {
       "operation": "abi.pi.absent-domain1-device",
       "subsystem": "abi",
       "disposition": "loud_trap",
@@ -90,7 +97,7 @@
       "operation": "runtime.device.dma-pif-control",
       "subsystem": "runtime",
       "disposition": "returned_error",
-      "path": "crates/fn64-runtime/src/device/fabric_ops.rs",
+      "path": "crates/fn64-runtime/src/device/pif_dma.rs",
       "trigger": "SI DMA write PIF control byte {command:#04x} is not admitted"
     },
     {

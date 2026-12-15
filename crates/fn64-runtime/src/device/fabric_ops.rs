@@ -1244,35 +1244,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         SiDmaKind::DramToPif => {
                             let bytes =
                                 rdram.dma_read_bytes_flat(request.dram_addr.offset() as usize, 64);
-                            let command = bytes[63];
-                            // Boot-sequence commands (0x08 terminate, 0x10/0x20/0x40
-                            // checksum handshake) are admitted only as the direct
-                            // CPU store path models them; a DMA carrying them is
-                            // not modeled and must not be silently copied.
-                            if command
-                                & !(PIF_COMMAND_CONFIGURE_JOYBUS | PIF_COMMAND_CIC_CHALLENGE)
-                                != 0
-                            {
-                                crate::record_unsupported_event(
-                                    crate::UnsupportedSubsystem::Runtime,
-                                    "runtime.device.dma-pif-control",
-                                    format!("SI DMA write PIF control byte {command:#04x} is not admitted"),
-                                    Some(Cycles::new(self.now.get())),
-                                    crate::UnsupportedDisposition::ReturnedError,
-                                );
-                                return Err(DeviceFault::UnsupportedPifControl { control: command });
-                            }
-                            self.pif_ram.copy_from_slice(&bytes);
-                            if command & PIF_COMMAND_CIC_CHALLENGE != 0 {
-                                // The challenge response is not a Joybus frame.
-                                // A combined 0x03 keeps both bits so the read
-                                // reaches the executor's unsupported-combination
-                                // trap instead of answering as a plain 0x02.
-                                self.joybus_frame_configured = false;
-                            } else if command & PIF_COMMAND_CONFIGURE_JOYBUS != 0 {
-                                self.joybus_frame_configured = true;
-                                self.pif_ram[63] &= !PIF_COMMAND_CONFIGURE_JOYBUS;
-                            }
+                            self.pif_latch.store(
+                                &mut self.pif_ram,
+                                bytes.as_slice().try_into().expect("64-byte SI DMA"),
+                                Cycles::new(self.now.get()),
+                            )?;
                         }
                         SiDmaKind::PifToDram => {
                             if self.si_dma_runs_pif(request.kind) {

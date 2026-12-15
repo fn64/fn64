@@ -265,11 +265,8 @@ pub fn boot_with_program(
             }
         }
     }
-    let save_type = save_type.unwrap_or(if flash.is_empty() {
-        fn64_runtime::SaveType::SramBanked
-    } else {
-        fn64_runtime::SaveType::FlashRam
-    });
+    let profile = fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty());
+    let save_type = save_type.unwrap_or(profile.save_type());
 
     let running_thread_global = match discover_guest_thread_globals(&boot_words, boot_va_start) {
         Ok(g) => {
@@ -321,7 +318,7 @@ pub fn boot_with_program(
     if let Some(handle) = flash_handle_vram {
         fn64_abi::set_flash_handle_vram(handle);
     }
-    fn64_boot_harness::attach_controllers_for_driven_ports([true, false, false, false]);
+    fn64_boot_harness::attach_controllers_for_driven_ports(profile.driven_ports());
 
     let (mut backend, session) =
         fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new");

@@ -1366,8 +1366,10 @@ pub struct DeviceEvidenceSnapshot {
 /// One authoritative device state machine.
 mod fabric;
 mod fabric_ops;
+mod pif_dma;
 pub use fabric::*;
 pub use fabric_ops::ReadyDpcFabricCommit;
+pub use pif_dma::PifDmaLatch;
 
 #[cfg(test)]
 #[allow(unused_must_use)]
