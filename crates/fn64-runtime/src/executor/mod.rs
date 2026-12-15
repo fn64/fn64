@@ -2442,9 +2442,9 @@ impl Executor {
         self.timers.next_deadline().map(crate::EmulatedInstant::get)
     }
 
-    /// `osStopTimer(t)`.
-    pub fn stop_timer(&mut self, id: crate::timer::TimerId) {
-        self.timers.stop_timer(id);
+    /// `osStopTimer(t)`: whether `id` was still pending.
+    pub fn stop_timer(&mut self, id: crate::timer::TimerId) -> bool {
+        self.timers.stop_timer(id)
     }
 
     /// Shared delivery logic for both a guest `osSendMesg` and an external

@@ -448,6 +448,7 @@ pub enum HostBindingSymbolV1 {
     OsFlashAllErase,
     OsFlashWriteBuffer,
     OsFlashWriteArray,
+    OsStopTimer,
 }
 
 impl From<crate::host_bindings::HostBindingSymbol> for HostBindingSymbolV1 {
@@ -483,6 +484,7 @@ impl From<crate::host_bindings::HostBindingSymbol> for HostBindingSymbolV1 {
             Source::OsFlashAllErase => Self::OsFlashAllErase,
             Source::OsFlashWriteBuffer => Self::OsFlashWriteBuffer,
             Source::OsFlashWriteArray => Self::OsFlashWriteArray,
+            Source::OsStopTimer => Self::OsStopTimer,
         }
     }
 }

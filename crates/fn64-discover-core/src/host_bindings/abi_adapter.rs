@@ -54,6 +54,7 @@ pub const fn host_binding_symbol_to_abi_shim(symbol: HostBindingSymbol) -> Optio
         HostBindingSymbol::OsFlashWriteBuffer => Some(AbiHostShimV1::OsFlashWriteBuffer),
         HostBindingSymbol::OsFlashWriteArray => Some(AbiHostShimV1::OsFlashWriteArray),
         HostBindingSymbol::OsFlashReadArray => Some(AbiHostShimV1::OsFlashReadArray),
+        HostBindingSymbol::OsStopTimer => Some(AbiHostShimV1::OsStopTimer),
     }
 }
 
@@ -88,6 +89,7 @@ pub const fn abi_shim_to_host_binding_symbol(shim: AbiHostShimV1) -> HostBinding
         AbiHostShimV1::OsFlashWriteBuffer => HostBindingSymbol::OsFlashWriteBuffer,
         AbiHostShimV1::OsFlashWriteArray => HostBindingSymbol::OsFlashWriteArray,
         AbiHostShimV1::OsFlashReadArray => HostBindingSymbol::OsFlashReadArray,
+        AbiHostShimV1::OsStopTimer => HostBindingSymbol::OsStopTimer,
     }
 }
 
@@ -244,6 +246,7 @@ mod tests {
             HostBindingSymbol::OsSpTaskYielded,
             HostBindingSymbol::OsStartThread,
             HostBindingSymbol::OsStopThread,
+            HostBindingSymbol::OsStopTimer,
             HostBindingSymbol::OsEPiWriteIo,
             HostBindingSymbol::OsEPiReadIo,
             HostBindingSymbol::OsFlashInit,

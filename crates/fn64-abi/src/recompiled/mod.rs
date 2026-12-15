@@ -1658,6 +1658,8 @@ pub enum AbiHostShimV1 {
     OsFlashWriteBuffer,
     /// `osFlashWriteArray(u32 page_num) -> s32`.
     OsFlashWriteArray,
+    /// `osStopTimer(OSTimer *) -> s32`, the partner of `OsSetTimer`.
+    OsStopTimer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

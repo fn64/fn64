@@ -21,7 +21,7 @@ use super::thread::{
     unique_create_thread_match, GET_THREAD_PRI_WORDS, SET_THREAD_PRI_WORDS, START_THREAD_WORDS,
     STOP_THREAD_WORDS,
 };
-use super::timer::{is_set_timer, SET_TIMER_WORDS};
+use super::timer::{is_set_timer, is_stop_timer, SET_TIMER_WORDS, STOP_TIMER_WORDS};
 
 pub(super) const DRIVE_ROM_INIT_WORDS: usize = 20;
 pub(super) const SI_DEVICE_BUSY_WORDS: usize = 11;
@@ -551,6 +551,49 @@ pub fn discover_stop_thread_host_binding(
         HostBindingSymbol::OsStopThread,
         is_stop_thread,
     )
+}
+
+/// Discover the optional `osStopTimer` entry in one resident image.
+pub fn discover_stop_timer_host_binding(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
+    discover_optional_host_binding(
+        words,
+        va_start,
+        STOP_TIMER_WORDS,
+        HostBindingSymbol::OsStopTimer,
+        |body, _| is_stop_timer(body),
+    )
+}
+
+/// What a resident image with a host-bound `osSetTimer` does about
+/// `osStopTimer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopTimerBesideHostSetTimer {
+    /// Bind the one recognized routine.
+    Bind(HostBinding),
+    /// The image does not link a routine with the recognized shape.
+    Absent,
+    /// Discovery found several candidates or failed. The host timer never
+    /// links the guest `OSTimer`, so a guest `osStopTimer` would unlink
+    /// through stale words (#372). A guest timer family cannot stand in
+    /// either: its timers expire through the guest's own list and interrupt
+    /// handler and post onto message queues the host kernel owns. The whole
+    /// kernel falls back to GuestKernel.
+    GuestKernel(HostBindingDiscoveryError),
+}
+
+/// Decide `osStopTimer` for an image whose `osSetTimer` is host-bound.
+pub fn stop_timer_beside_host_set_timer(
+    words: &[u32],
+    va_start: u32,
+) -> StopTimerBesideHostSetTimer {
+    match discover_stop_timer_host_binding(words, va_start) {
+        Ok(Some(binding)) => StopTimerBesideHostSetTimer::Bind(binding),
+        Ok(None) => StopTimerBesideHostSetTimer::Absent,
+        Err(error) => StopTimerBesideHostSetTimer::GuestKernel(error),
+    }
 }
 
 fn discover_optional_host_binding(

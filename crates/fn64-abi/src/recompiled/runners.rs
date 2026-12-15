@@ -2390,6 +2390,7 @@ pub fn abi_host_shim_callable(shim: AbiHostShimV1) -> RecompFunc {
         AbiHostShimV1::OsFlashWriteBuffer => os_flash_write_buffer,
         AbiHostShimV1::OsFlashWriteArray => os_flash_write_array,
         AbiHostShimV1::OsFlashReadArray => os_flash_read_array,
+        AbiHostShimV1::OsStopTimer => os_stop_timer,
     }
 }
 
@@ -2461,6 +2462,7 @@ pub(super) fn abi_host_shim_writer_effects(shim: AbiHostShimV1) -> Vec<WriterCha
         | AbiHostShimV1::OsSiDeviceBusy
         | AbiHostShimV1::OsSetThreadPri
         | AbiHostShimV1::OsSetTimer
+        | AbiHostShimV1::OsStopTimer
         | AbiHostShimV1::OsSpTaskLoad
         | AbiHostShimV1::OsSpTaskYielded => vec![WriterChannel::HostAbi],
     }

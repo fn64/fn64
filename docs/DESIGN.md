@@ -2953,6 +2953,30 @@ durations back to master cycles exactly once at the ABI boundary; overflow is
 a named trap. This separation prevents a title's game clock from advancing at
 twice its documented rate while VI and AI remain correctly configured.
 
+The host timer wheel owns every timer `osSetTimer_recomp` arms and never links
+the guest `OSTimer`, so its `next`/`prev` words keep whatever the guest left
+there. A guest-resident `osStopTimer` would unlink through those stale words:
+in #372 they were display-list pointers, and the unlink overwrote the list's
+`G_ENDDL`. Discovery therefore binds `osStopTimer` beside `osSetTimer` (an
+optional structural recognizer over the documented `OSTimer` layout), and
+`osStopTimer_recomp` returns what the guest's compiled routine leaves in `$v0`
+(the manual declares it `void`; the values come from the routine's disassembly
+in the #372 titles and the recognizer requires both): 0 when it cancelled a
+pending timer, -1 when the timer was not active. A linked timer the host never
+armed is a named trap. When `osSetTimer` is host-bound and discovery finds
+more than one `osStopTimer` candidate (or fails), boot falls back to
+GuestKernel for the whole kernel. A guest timer family cannot run beside the
+host scheduler: CP0 timer/IP7 reaches the guest under either authority, so its
+timers would expire through the guest's own list and interrupt handler and
+post onto message queues the host kernel owns. When discovery finds none, the
+image is taken not to link `osStopTimer`, and boot keeps HostKernel. Dynamic
+discovery binds `osStopTimer` only beside a host `osSetTimer` and records
+every such setter as a dependency, so evicting one evicts the stop. A stop on
+an `OSTimer` that a guest list links (its neighbours point back at it by
+physical address, self-links excluded) is an unmodeled-census hit and a
+guest crash, not an answer: mixed guest/host timer ownership is detected, not
+handled (#390).
+
 The host asks one deadline projection for the next runnable HLE continuation,
 device-fabric event, or OS timer. Both idle host advancement and translated
 instruction checkpoints walk every intervening combined deadline while the

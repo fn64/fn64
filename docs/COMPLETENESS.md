@@ -308,8 +308,8 @@ Live headline: **116/116 canonical shims are exported** — 116 implemented, 0 p
 | message queue | `osSetEventMesg_recomp` | **implemented** | `crates/fn64-abi/src/mesgqueue.rs:209` |
 | timer | `osGetTime_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:146` |
 | timer | `osSetTime_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:224` |
-| timer | `osSetTimer_recomp` | **implemented** | `crates/fn64-abi/src/timer.rs:30` |
-| timer | `osStopTimer_recomp` | **implemented** | `crates/fn64-abi/src/timer.rs:89` |
+| timer | `osSetTimer_recomp` | **implemented** | `crates/fn64-abi/src/timer.rs:29` |
+| timer | `osStopTimer_recomp` | **implemented** | `crates/fn64-abi/src/timer.rs:105` |
 | PI/ROM DMA | `osCartRomInit_recomp` | **implemented** | `crates/fn64-abi/src/pi/timing.rs:1172` |
 | PI/ROM DMA | `osCreatePiManager_recomp` | **implemented** | `crates/fn64-abi/src/pi/timing.rs:1456` |
 | PI/ROM DMA | `osPiReadIo_recomp` | **implemented** | `crates/fn64-abi/src/pi/timing.rs:1598` |

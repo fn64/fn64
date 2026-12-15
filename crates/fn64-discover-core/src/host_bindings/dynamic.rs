@@ -21,7 +21,7 @@
 //!     `osSpTaskStartGo`/`osSpTaskYield`, `osEPiWriteIo`/`osEPiReadIo` for
 //!     command-issuing FlashRAM routines, and `osCreateMesgQueue`/
 //!     `osEPiStartDma` when `osRecvMesg` relied on the overlay call-chain
-//!     anchor), enabling transitive eviction if an anchor is overwritten.
+//!     anchor, every host `osSetTimer` for `osStopTimer`), enabling transitive eviction if an anchor is overwritten.
 //! - Ambiguous matches (2+ candidates) are never guessed; they are reported in
 //!   `DynamicHostBindingRecognition::ambiguities` and left unbound.
 //! - Address collisions (two distinct symbols claiming the same address, either
@@ -49,8 +49,8 @@ use super::flash::{
 };
 use super::io::{
     discover_pi_start_dma_host_binding, discover_recv_mesg, discover_recv_mesg_host_binding,
-    discover_stop_thread_host_binding,
-    overlay_recv_call_chains, overlay_recv_targets, DRIVE_ROM_INIT_WORDS, SI_DEVICE_BUSY_WORDS,
+    discover_stop_thread_host_binding, discover_stop_timer_host_binding, overlay_recv_call_chains,
+    overlay_recv_targets, DRIVE_ROM_INIT_WORDS, SI_DEVICE_BUSY_WORDS,
 };
 use super::mesg::{
     CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, PI_START_DMA_WORDS, RECV_MESG_WORDS,
@@ -65,7 +65,7 @@ use super::thread::{
     create_thread_matched_word_count, set_thread_pri_global, CREATE_THREAD_MAX_WORDS,
     GET_THREAD_PRI_WORDS, SET_THREAD_PRI_WORDS, START_THREAD_WORDS, STOP_THREAD_WORDS,
 };
-use super::timer::SET_TIMER_WORDS;
+use super::timer::{SET_TIMER_WORDS, STOP_TIMER_WORDS};
 
 /// Read-only view of one newly installed RDRAM code generation together with
 /// the host bindings already active across earlier generations.
@@ -192,6 +192,7 @@ pub const fn host_binding_recognizer_window_words(symbol: HostBindingSymbol) -> 
         }
         HostBindingSymbol::OsPiStartDma => PI_START_DMA_WORDS,
         HostBindingSymbol::OsStopThread => STOP_THREAD_WORDS,
+        HostBindingSymbol::OsStopTimer => STOP_TIMER_WORDS,
     }
 }
 
@@ -237,6 +238,7 @@ fn trimmed_body_words(window: &[u32], symbol: HostBindingSymbol) -> usize {
         | HostBindingSymbol::OsSpTaskYielded
         | HostBindingSymbol::OsStartThread
         | HostBindingSymbol::OsStopThread
+        | HostBindingSymbol::OsStopTimer
         | HostBindingSymbol::OsFlashInit
         | HostBindingSymbol::OsFlashReadId
         | HostBindingSymbol::OsFlashReadStatus
@@ -498,6 +500,45 @@ fn probe_generation(
             vram: binding.vram,
             auxiliary_backing: Vec::new(),
             depends_on_bindings: Vec::new(),
+        }),
+        Ok(None) => {}
+        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+            symbol,
+            mut candidates,
+        }) if candidates.len() > 1 => {
+            candidates.sort_unstable();
+            candidates.dedup();
+            ambiguities_by_symbol.insert(symbol, candidates);
+        }
+        Err(error) => return Err(error),
+    }
+
+    // 2b. Optional `osStopTimer`, only beside a host `osSetTimer` (already
+    //     bound or found in this generation): the host timer never links the
+    //     guest `OSTimer` (#372), and a host stop beside a guest setter would
+    //     answer for timers the host does not own. The setters are its
+    //     dependencies: evicting any of them evicts the stop.
+    let mut host_set_timers: Vec<u32> = existing_by_symbol
+        .get(&HostBindingSymbol::OsSetTimer)
+        .cloned()
+        .unwrap_or_default();
+    host_set_timers.extend(
+        raw_matches
+            .iter()
+            .filter(|matched| matched.symbol == HostBindingSymbol::OsSetTimer)
+            .map(|matched| matched.vram),
+    );
+    host_set_timers.sort_unstable();
+    host_set_timers.dedup();
+    match (!host_set_timers.is_empty())
+        .then(|| discover_stop_timer_host_binding(words, va_start))
+        .unwrap_or(Ok(None))
+    {
+        Ok(Some(binding)) => raw_matches.push(RawDynamicMatch {
+            symbol: binding.symbol,
+            vram: binding.vram,
+            auxiliary_backing: Vec::new(),
+            depends_on_bindings: host_set_timers,
         }),
         Ok(None) => {}
         Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {

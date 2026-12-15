@@ -20,7 +20,8 @@ use fn64_discover_core::host_bindings::{
     discover_flash_host_bindings, discover_guest_thread_globals,
     discover_pi_start_dma_host_binding, discover_programmed_io_host_bindings,
     discover_stop_thread_host_binding, extract_flash_handle_vram,
-    probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome, HostBindingSymbol,
+    probe_wm_block_runtime_host_bindings, stop_timer_beside_host_set_timer,
+    HostBindingProbeOutcome, HostBindingSymbol, StopTimerBesideHostSetTimer,
 };
 use fn64_render::RenderBackend as _;
 use sha2::{Digest, Sha256};
@@ -83,6 +84,7 @@ fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
         HostBindingSymbol::OsFlashAllErase => Shim::OsFlashAllErase,
         HostBindingSymbol::OsFlashWriteBuffer => Shim::OsFlashWriteBuffer,
         HostBindingSymbol::OsFlashWriteArray => Shim::OsFlashWriteArray,
+        HostBindingSymbol::OsStopTimer => Shim::OsStopTimer,
         HostBindingSymbol::OsDriveRomInit => return None,
     })
 }
@@ -237,6 +239,18 @@ pub fn boot_with_program(
             shim: Shim::OsStopThread,
         });
     }
+    // Without a host `osSetTimer` the guest's own timer pair stays consistent.
+    let mut timer_family_fallback = None;
+    if bindings.iter().any(|b| b.shim == Shim::OsSetTimer) {
+        match stop_timer_beside_host_set_timer(&boot_words, boot_va_start) {
+            StopTimerBesideHostSetTimer::Bind(stop) => bindings.push(Binding {
+                target_pc: stop.vram,
+                shim: Shim::OsStopTimer,
+            }),
+            StopTimerBesideHostSetTimer::Absent => {}
+            StopTimerBesideHostSetTimer::GuestKernel(error) => timer_family_fallback = Some(error),
+        }
+    }
     if let Ok(Some(pi)) = discover_pi_start_dma_host_binding(&boot_words, boot_va_start) {
         bindings.push(Binding {
             target_pc: pi.vram,
@@ -279,22 +293,30 @@ pub fn boot_with_program(
         }
     };
 
-    let has_host_kernel = bindings.iter().any(|b| {
-        matches!(
-            b.shim,
-            Shim::OsCreateThread
-                | Shim::OsStartThread
-                | Shim::OsSetEventMesg
-                | Shim::OsRecvMesg
-                | Shim::OsSendMesg
-                | Shim::OsCreateMesgQueue
-        )
-    });
+    let has_host_kernel = timer_family_fallback.is_none()
+        && bindings.iter().any(|b| {
+            matches!(
+                b.shim,
+                Shim::OsCreateThread
+                    | Shim::OsStartThread
+                    | Shim::OsSetEventMesg
+                    | Shim::OsRecvMesg
+                    | Shim::OsSendMesg
+                    | Shim::OsCreateMesgQueue
+            )
+        });
     if !has_host_kernel {
         let dropped = bindings.len();
         bindings.clear();
         fn64_abi::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
-        eprintln!("[{log_tag}] kernel_authority=GuestKernel (0 kernel bindings; dropped {dropped})");
+        match &timer_family_fallback {
+            Some(error) => eprintln!(
+                "[{log_tag}] kernel_authority=GuestKernel (timer family fallback: osStopTimer {error:?} beside a host osSetTimer; dropped {dropped})"
+            ),
+            None => eprintln!(
+                "[{log_tag}] kernel_authority=GuestKernel (0 kernel bindings; dropped {dropped})"
+            ),
+        }
     } else {
         eprintln!("[{log_tag}] kernel_authority=HostKernel ({} host bindings)", bindings.len());
     }

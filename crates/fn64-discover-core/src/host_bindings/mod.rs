@@ -79,7 +79,9 @@ pub use io::{
     discover_overlay_loader_host_bindings, discover_pi_start_dma_host_binding,
     discover_recv_mesg_host_binding, discover_rsp_task_host_bindings,
     discover_si_device_busy_host_binding, discover_start_thread_host_binding,
-    discover_stop_thread_host_binding, discover_timer_host_bindings,
+    discover_stop_thread_host_binding, discover_stop_timer_host_binding,
+    stop_timer_beside_host_set_timer, StopTimerBesideHostSetTimer,
+    discover_timer_host_bindings,
     discover_wm_block_runtime_host_bindings, DriveRomInitBinding,
 };
 pub use mesg::classify_os_pi_start_dma_candidate;

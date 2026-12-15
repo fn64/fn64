@@ -4,9 +4,8 @@ use super::*;
 /// *mq, OSMesg msg)` -- M1-WORKLIST.md #23, T2, "verify empirically before
 /// trusting without a donor cite" per the ladder. `t`=r4 (unused, same
 /// OSId-style non-issue as thread shims -- this crate has no per-`OSTimer`
-/// struct state, `TimerWheel::set_timer` returns its own `TimerId`, and no
-/// shim here yet needs to map a `t` address back to that id, since nothing
-/// calls `osStopTimer_recomp` in this milestone's undefined-symbol set).
+/// struct state; `TimerWheel::set_timer` returns its own `TimerId`, which
+/// `osStopTimer_recomp` finds again through `timer_handles`).
 /// `countdown` is a 64-bit `OSTime`, passed as the o32 register pair a2:a3
 /// (`ctx.r6`=HIGH word, `ctx.r7`=LOW word -- MIPS big-endian even/odd pair
 /// alignment for a 64-bit 2nd argument). Reassembled as `(r6 << 32) | r7`.
@@ -77,31 +76,92 @@ pub unsafe extern "C" fn osSetTimer_recomp(rdram: *mut u8, ctx: *mut RecompConte
 /// `osStopTimer(OSTimer *t) -> s32` -- `a0`=`ctx->r4`, resolved via
 /// `HostState::timer_handles` (same `OSTimer*`-handle-lookup convention as
 /// `resolve_thread_arg`/`thread_handles`, see that field's doc comment).
-/// Function-table slot only (`recomp_overlays.inl:2930`), reached from
-/// IrqMgr's PRENMI timer-cancellation path per BOOT-PLAN.md. A handle
-/// never registered by `osSetTimer_recomp` is a loud, named panic rather
-/// than a silent no-op, matching `resolve_thread_arg`'s existing "never
-/// silently guess" precedent for the identical class of lookup-miss.
+///
+/// Returns 0 when it cancelled a pending timer and -1 when `t` was not active.
+/// The public manual declares `osStopTimer` `void`; these values are what the
+/// guest's compiled routine leaves in `$v0` (read from its disassembly in the
+/// #372 titles: -1 when `t->next` is NULL, 0 after the unlink), and the
+/// discovery recognizer requires both. A one-shot that already fired is not
+/// active.
+///
+/// This must be bound whenever `osSetTimer_recomp` is: the host keeps timers in
+/// its own wheel and never writes the guest `OSTimer`, so a guest `osStopTimer`
+/// would unlink through whatever stale words `t->next`/`t->prev` hold (#372).
+///
+/// A handle this crate never armed is inactive only if the guest left it
+/// unlinked (`t->next == NULL`). Any other `next` means a timer armed through a
+/// path this crate does not model, which is a loud panic, not a guess.
+///
+/// Before either answer, a `t` that is a member of a guest timer list
+/// (`t->next->prev == t` and `t->prev->next == t`) was armed by a guest
+/// `osSetTimer` this crate does not own: an unmodeled-census hit and a named
+/// crash, because neither -1 nor a host cancel would be true (#390). Stale
+/// words, such as #372's display-list pointers, do not form that membership,
+/// and neither does a self-link.
 ///
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
-pub unsafe extern "C" fn osStopTimer_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
+pub unsafe extern "C" fn osStopTimer_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osStopTimer_recomp", || {
         let ctx = unsafe { &mut *ctx };
         let handle = RdramAddr::from_gpr(ctx.r4).offset();
-        let id = with_host(|host| {
-            host.timer_handles.get(&handle).copied().unwrap_or_else(|| {
-                panic!(
-                    "osStopTimer_recomp: OSTimer* handle {handle:#010x} was never registered by \
-                 osSetTimer_recomp -- either this handle is garbage, or a timer was armed \
-                 through a path this crate doesn't yet model."
-                )
-            })
-        });
-        with_executor(|exec| exec.stop_timer(id));
-        ctx.r2 = 0;
+        let timer = ctx.r4 as u32;
+        if let Some((next, prev)) = unsafe { guest_timer_list_membership(rdram, timer) } {
+            let ra = ctx.r31 as u32;
+            fn64_diag::hit_words(
+                fn64_diag::Kind::Unmodeled,
+                "timer.stop.guest_linked",
+                &[timer.into(), next.into(), prev.into(), ra.into()],
+            );
+            panic!(
+                "osStopTimer_recomp: OSTimer* {timer:#010x} is linked into a guest timer list \
+                 (next {next:#010x}, prev {prev:#010x}; called from ra {ra:#010x}): a guest \
+                 osSetTimer this crate does not own armed it, so the host can neither cancel \
+                 it nor report it inactive (#390)"
+            );
+        }
+        let registered = with_host(|host| host.timer_handles.get(&handle).copied());
+        let stopped = match registered {
+            Some(id) => with_executor(|exec| exec.stop_timer(id)),
+            None => {
+                let next = unsafe { read_stack_word(rdram, ctx.r4, 0) };
+                assert_eq!(
+                    next, 0,
+                    "osStopTimer_recomp: OSTimer* {handle:#010x} was never armed by \
+                     osSetTimer_recomp, yet its next link is {next:#010x} -- a timer armed \
+                     through a path this crate does not model"
+                );
+                false
+            }
+        };
+        ctx.r2 = if stopped { 0 } else { u64::MAX };
     })
+}
+
+/// `(next, prev)` when `timer`'s guest links make it a member of a doubly
+/// linked list. Links are compared as physical addresses, so a KSEG0 list
+/// still names a timer passed through KSEG1. A self-link is the shape of an
+/// empty list head, not of a member. Words outside physical RDRAM are not
+/// followed. Two unrelated stale words that happen to point back at `timer`
+/// are indistinguishable from membership; that reads as a guest timer.
+unsafe fn guest_timer_list_membership(rdram: *mut u8, timer: u32) -> Option<(u32, u32)> {
+    let physical = |vram: u32| vram & 0x1fff_ffff;
+    let word = |vram: u32, offset: u32| {
+        let address = vram.wrapping_add(offset);
+        ((0x8000_0000..0xc000_0000).contains(&address)
+            && physical(address) as usize + 4 <= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
+            .then(|| unsafe { read_stack_word(rdram, u64::from(address), 0) })
+    };
+    let this = physical(timer);
+    let next = word(timer, 0)?;
+    let prev = word(timer, 4)?;
+    let member = next != 0
+        && physical(next) != this
+        && physical(prev) != this
+        && physical(word(next, 4)?) == this
+        && physical(word(prev, 0)?) == this;
+    member.then_some((next, prev))
 }
 
 #[cfg(test)]
@@ -202,5 +262,176 @@ mod tests {
                 "the timer must fire at its true 64-bit deadline"
             );
         });
+    }
+
+    const STOP_SP: u64 = 0xFFFF_FFFF_8000_5000;
+
+    /// Physical RDRAM only: every address these tests touch is below 8 MiB.
+    fn test_rdram() -> Vec<u8> {
+        vec![0u8; 8 << 20]
+    }
+
+    fn put_word(rdram: *mut u8, vram: u64, value: u32) {
+        let o = RdramAddr::from_gpr(vram).offset() as usize;
+        let bytes = value.to_ne_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), rdram.add(o), 4) };
+    }
+
+    /// Arm `timer` through the host shim with a `countdown`-count one-shot
+    /// posting to `mq_vram`.
+    fn arm_one_shot(rdram_ptr: *mut u8, timer: u64, mq_vram: u64, countdown: u32) {
+        put_word(rdram_ptr, STOP_SP + 0x10, 0);
+        put_word(rdram_ptr, STOP_SP + 0x14, 0);
+        put_word(rdram_ptr, STOP_SP + 0x18, mq_vram as u32);
+        put_word(rdram_ptr, STOP_SP + 0x1C, 0x77);
+        let rdram_addr = rdram_ptr as usize;
+        spawn_test_thread(201, 1, move || {
+            let mut ctx = ctx_zeroed();
+            ctx.r4 = timer;
+            ctx.r7 = u64::from(countdown);
+            ctx.r29 = STOP_SP;
+            unsafe { osSetTimer_recomp(rdram_addr as *mut u8, &mut ctx as *mut _) };
+        });
+        run_to_idle();
+    }
+
+    fn stop(rdram: *mut u8, timer: u64) -> u64 {
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = timer;
+        ctx.r2 = 0x5555;
+        unsafe { osStopTimer_recomp(rdram, &mut ctx as *mut _) };
+        ctx.r2
+    }
+
+    /// #372: the host never links the guest `OSTimer`, so its `next`/`prev`
+    /// words keep whatever the stack held -- here two display-list pointers.
+    /// Stopping the elapsed one-shot must report -1 and write nothing, where
+    /// the guest's own unlink would have stored through those stale links.
+    #[test]
+    fn os_stop_timer_on_an_elapsed_one_shot_returns_minus_one_and_writes_nothing() {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        let mut rdram = test_rdram();
+        let rdram_ptr = rdram.as_mut_ptr();
+        let timer: u64 = 0xFFFF_FFFF_801F_9BA8;
+        let mq_vram: u64 = 0xFFFF_FFFF_8006_2000;
+        with_executor(|exec| exec.create_mesg_queue(RdramAddr::from_gpr(mq_vram), 4));
+        put_word(rdram_ptr, timer, 0x8021_0DB0);
+        put_word(rdram_ptr, timer + 4, 0x8021_0DC0);
+        put_word(rdram_ptr, 0xFFFF_FFFF_8021_0DC0, 0xDF00_0000);
+        arm_one_shot(rdram_ptr, timer, mq_vram, 100);
+        advance_virtual_time(1000);
+        with_executor(|exec| {
+            assert_eq!(
+                exec.recv_mesg(0, RdramAddr::from_gpr(mq_vram), false),
+                RecvMesgOutcome::Delivered(0x77)
+            );
+        });
+        let before = rdram.to_vec();
+        assert_eq!(
+            stop(rdram_ptr, timer),
+            u64::MAX,
+            "an elapsed one-shot is not active"
+        );
+        assert!(
+            before.as_slice() == &rdram[..],
+            "stopping an inactive timer must not write guest memory"
+        );
+    }
+
+    #[test]
+    fn os_stop_timer_on_a_pending_timer_returns_zero_and_cancels_it() {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        let mut rdram = test_rdram();
+        let rdram_ptr = rdram.as_mut_ptr();
+        let timer: u64 = 0xFFFF_FFFF_8006_3000;
+        let mq_vram: u64 = 0xFFFF_FFFF_8006_3100;
+        let mq = RdramAddr::from_gpr(mq_vram);
+        with_executor(|exec| exec.create_mesg_queue(mq, 4));
+        arm_one_shot(rdram_ptr, timer, mq_vram, 100);
+        assert_eq!(stop(rdram_ptr, timer), 0, "a pending timer is cancelled");
+        advance_virtual_time(1000);
+        with_executor(|exec| {
+            assert_eq!(exec.recv_mesg(0, mq, false), RecvMesgOutcome::WouldBlock);
+        });
+        assert_eq!(
+            stop(rdram_ptr, timer),
+            u64::MAX,
+            "a cancelled timer is not active"
+        );
+    }
+
+    /// #390: host arm, expiry, then a guest `osSetTimer` links the same
+    /// `OSTimer` into its own list. The host's stale handle must not answer -1
+    /// for a timer the guest owns; the stop fails closed instead, whichever
+    /// KSEG the caller names the timer through.
+    #[test]
+    fn os_stop_timer_refuses_a_timer_a_guest_os_set_timer_relinked() {
+        let timer: u64 = 0xFFFF_FFFF_8006_5000;
+        let list_head: u64 = 0xFFFF_FFFF_8006_5100;
+        let mq_vram: u64 = 0xFFFF_FFFF_8006_5200;
+        for stopped_as in [timer, timer | 0x2000_0000] {
+            with_executor(|exec| *exec = fn64_runtime::Executor::new());
+            let mut rdram = test_rdram();
+            let rdram_ptr = rdram.as_mut_ptr();
+            with_executor(|exec| exec.create_mesg_queue(RdramAddr::from_gpr(mq_vram), 4));
+            arm_one_shot(rdram_ptr, timer, mq_vram, 100);
+            advance_virtual_time(1000);
+            for (at, link) in [
+                (list_head, timer),
+                (list_head + 4, timer),
+                (timer, list_head),
+                (timer + 4, list_head),
+            ] {
+                put_word(rdram_ptr, at, link as u32);
+            }
+            let rdram_addr = rdram_ptr as usize;
+            spawn_test_thread(202, 1, move || {
+                let mut ctx = ctx_zeroed();
+                ctx.r4 = stopped_as;
+                ctx.r31 = 0xFFFF_FFFF_8004_0000;
+                unsafe { osStopTimer_recomp(rdram_addr as *mut u8, &mut ctx as *mut _) };
+            });
+            let report =
+                crate::try_run_to_idle().expect_err("a guest-linked timer must fail closed");
+            assert_eq!(report.export, "osStopTimer_recomp");
+            assert!(
+                report.message.contains("is linked into a guest timer list")
+                    && report
+                        .message
+                        .contains(&format!("{:#010x}", stopped_as as u32))
+                    && report.message.contains("ra 0x80040000"),
+                "{report}"
+            );
+            assert_eq!(crate::teardown_and_reset_session().reclaimed_coroutines, 1);
+        }
+    }
+
+    /// A self-link is an empty list head's shape, so stale self-linked words
+    /// in a host timer's storage leave the host's answer standing.
+    #[test]
+    fn os_stop_timer_ignores_stale_self_links_on_a_host_timer() {
+        for elapsed in [false, true] {
+            with_executor(|exec| *exec = fn64_runtime::Executor::new());
+            let mut rdram = test_rdram();
+            let rdram_ptr = rdram.as_mut_ptr();
+            let timer: u64 = 0xFFFF_FFFF_8006_6000;
+            let mq_vram: u64 = 0xFFFF_FFFF_8006_6100;
+            with_executor(|exec| exec.create_mesg_queue(RdramAddr::from_gpr(mq_vram), 4));
+            put_word(rdram_ptr, timer, timer as u32);
+            put_word(rdram_ptr, timer + 4, timer as u32);
+            arm_one_shot(rdram_ptr, timer, mq_vram, 100);
+            if elapsed {
+                advance_virtual_time(1000);
+            }
+            let expected = if elapsed { u64::MAX } else { 0 };
+            assert_eq!(stop(rdram_ptr, timer), expected, "elapsed={elapsed}");
+        }
+    }
+
+    #[test]
+    fn os_stop_timer_on_a_never_armed_unlinked_timer_returns_minus_one() {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        let mut rdram = test_rdram();
+        assert_eq!(stop(rdram.as_mut_ptr(), 0xFFFF_FFFF_8006_4000), u64::MAX);
     }
 }

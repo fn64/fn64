@@ -21,6 +21,7 @@ use fn64_discover::facts::{Fact, FactDb};
 use fn64_discover::host_bindings::{
     discover_flash_host_bindings, discover_pi_start_dma_host_binding,
     discover_programmed_io_host_bindings, discover_stop_thread_host_binding,
+    discover_stop_timer_host_binding,
     probe_wm_block_runtime_host_bindings, HostBinding, HostBindingDiscoveryError,
     HostBindingProbeOutcome, HostBindingSymbol, FLASH_HOST_SYMBOLS, LEGACY_PI_HOST_SYMBOLS,
     PROGRAMMED_IO_HOST_SYMBOLS, WM_BLOCK_RUNTIME_HOST_SYMBOLS,
@@ -71,6 +72,7 @@ fn symbol_name(symbol: HostBindingSymbol) -> &'static str {
         HostBindingSymbol::OsFlashWriteBuffer => "osFlashWriteBuffer",
         HostBindingSymbol::OsFlashWriteArray => "osFlashWriteArray",
         HostBindingSymbol::OsFlashReadArray => "osFlashReadArray",
+        HostBindingSymbol::OsStopTimer => "osStopTimer",
     }
 }
 
@@ -91,6 +93,7 @@ struct ProbedRom {
     va_start: u32,
     pi: HostBindingProbeOutcome,
     stop_thread: HostBindingProbeOutcome,
+    stop_timer: HostBindingProbeOutcome,
     programmed_io: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
     flash: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
     outcomes: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
@@ -181,6 +184,7 @@ fn main() {
             va_start,
             pi: optional_outcome(discover_pi_start_dma_host_binding(&words, va_start)),
             stop_thread: optional_outcome(discover_stop_thread_host_binding(&words, va_start)),
+            stop_timer: optional_outcome(discover_stop_timer_host_binding(&words, va_start)),
             programmed_io: binding_outcomes(&PROGRAMMED_IO_HOST_SYMBOLS, &pio_bindings),
             flash: binding_outcomes(&FLASH_HOST_SYMBOLS, &flash_bindings),
             outcomes,
@@ -200,6 +204,7 @@ fn main() {
         for (symbol, outcome) in [
             (HostBindingSymbol::OsPiStartDma, &rom.pi),
             (HostBindingSymbol::OsStopThread, &rom.stop_thread),
+            (HostBindingSymbol::OsStopTimer, &rom.stop_timer),
         ] {
             println!("  {:<18} {} (optional)", symbol_name(symbol), cell(outcome));
         }
@@ -207,7 +212,7 @@ fn main() {
             println!("  {:<18} {} (optional)", symbol_name(*symbol), cell(outcome));
         }
         let flash_resolved = rom.flash.iter().filter(|(_, o)| o.is_resolved()).count();
-        let total_optional_resolved = [(&rom.pi), (&rom.stop_thread)]
+        let total_optional_resolved = [(&rom.pi), (&rom.stop_thread), (&rom.stop_timer)]
             .into_iter()
             .filter(|o| o.is_resolved())
             .count()
@@ -264,7 +269,7 @@ fn main() {
     for symbol in WM_BLOCK_RUNTIME_HOST_SYMBOLS
         .into_iter()
         .chain(LEGACY_PI_HOST_SYMBOLS)
-        .chain([HostBindingSymbol::OsStopThread])
+        .chain([HostBindingSymbol::OsStopThread, HostBindingSymbol::OsStopTimer])
         .chain(PROGRAMMED_IO_HOST_SYMBOLS)
         .chain(FLASH_HOST_SYMBOLS)
     {
@@ -277,6 +282,7 @@ fn main() {
                 .chain([
                     (HostBindingSymbol::OsPiStartDma, &rom.pi),
                     (HostBindingSymbol::OsStopThread, &rom.stop_thread),
+                    (HostBindingSymbol::OsStopTimer, &rom.stop_timer),
                 ])
                 .chain(rom.programmed_io.iter().map(|(s, o)| (*s, o)))
                 .chain(rom.flash.iter().map(|(s, o)| (*s, o)))

@@ -55,6 +55,10 @@ pub enum HostBindingSymbol {
     OsFlashWriteBuffer,
     /// `osFlashWriteArray(u32 page_num) -> s32`.
     OsFlashWriteArray,
+    /// Optional `osStopTimer(OSTimer *) -> s32`, bound beside `osSetTimer`:
+    /// the host timer never links the guest `OSTimer`, so the guest's own
+    /// unlink would follow stale pointers.
+    OsStopTimer,
 }
 
 /// Optional legacy PI DMA, discovered independently of the WM catalog.
@@ -153,6 +157,7 @@ impl HostBindingSymbol {
             | Self::OsSpTaskYielded
             | Self::OsStartThread
             | Self::OsStopThread
+            | Self::OsStopTimer
             | Self::OsEPiWriteIo
             | Self::OsEPiReadIo
             | Self::OsFlashInit
@@ -187,6 +192,7 @@ impl HostBindingSymbol {
             | Self::OsSpTaskYielded
             | Self::OsStartThread
             | Self::OsStopThread
+            | Self::OsStopTimer
             | Self::OsEPiWriteIo
             | Self::OsEPiReadIo
             | Self::OsFlashInit

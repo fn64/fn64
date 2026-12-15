@@ -139,11 +139,15 @@ impl TimerWheel {
         id
     }
 
-    /// `osStopTimer(t)`. No-op if the timer already fired (one-shot) or was
-    /// never registered -- matching real hardware, where stopping an
-    /// already-elapsed one-shot timer is a documented no-op, not an error.
-    pub fn stop_timer(&mut self, id: TimerId) {
+    /// `osStopTimer(t)`. Returns whether `id` was still pending. A one-shot
+    /// timer that already fired, or an id never registered, is left alone and
+    /// reports `false`. The guest's compiled `osStopTimer` (the manual declares
+    /// it `void`) returns -1 for a timer that is not linked and touches
+    /// nothing.
+    pub fn stop_timer(&mut self, id: TimerId) -> bool {
+        let before = self.timers.len();
         self.timers.retain(|(tid, _)| *tid != id);
+        self.timers.len() != before
     }
 
     /// Advance the virtual clock to `now`, firing (and, for repeating
@@ -275,8 +279,23 @@ mod tests {
         let mut wheel = TimerWheel::default();
         let id = wheel.set_timer(at(0), span(10), span(10), addr(0x300), 1, 1);
         assert_eq!(wheel.advance(at(10)).len(), 1);
-        wheel.stop_timer(id);
+        assert!(
+            wheel.stop_timer(id),
+            "a repeating timer stays pending after firing"
+        );
         assert!(wheel.advance(at(20)).is_empty());
+        assert!(
+            !wheel.stop_timer(id),
+            "a stopped timer is no longer pending"
+        );
+    }
+
+    #[test]
+    fn stop_timer_reports_an_elapsed_one_shot_as_not_pending() {
+        let mut wheel = TimerWheel::default();
+        let id = wheel.set_timer(at(0), span(10), span(0), addr(0x300), 1, 1);
+        assert_eq!(wheel.advance(at(10)).len(), 1);
+        assert!(!wheel.stop_timer(id));
     }
 
     #[test]

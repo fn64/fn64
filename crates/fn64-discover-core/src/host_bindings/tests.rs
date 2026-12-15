@@ -5376,3 +5376,660 @@ mod os_create_thread_forward_cfg_and_window {
         );
     }
 }
+
+mod os_stop_timer {
+    use super::*;
+
+    const BASE: u32 = 0x8000_2000;
+    const SYMBOL: HostBindingSymbol = HostBindingSymbol::OsStopTimer;
+    const FRAME: i16 = 40;
+    const JR_RA: u32 = 0x03e0_0008;
+
+    fn i(opcode: u32, rt: u32, rs: u32, imm: i16) -> u32 {
+        opcode << 26 | rs << 21 | rt << 16 | u32::from(imm as u16)
+    }
+
+    fn r(funct: u32, rd: u32, rs: u32, rt: u32) -> u32 {
+        rs << 21 | rt << 16 | rd << 11 | funct
+    }
+
+    fn mov(dst: u32, src: u32) -> u32 {
+        r(0x25, dst, src, 0)
+    }
+
+    fn jal(slot: u32) -> u32 {
+        0x0c00_1000 | slot
+    }
+
+    fn branch(words: &mut [u32], at: usize, target: usize) {
+        words[at] |= (target - at - 1) as u32;
+    }
+
+    #[derive(Clone, Copy)]
+    struct Shape {
+        /// `t` spilled to the caller's argument slot and reloaded
+        /// (unoptimized), rather than held in `$s1`.
+        spilled: bool,
+        /// The interrupt mask is restored before the unlink instead of after.
+        restore_before_unlink: bool,
+        /// The frame is torn down before `jr $ra` instead of in its delay slot.
+        frame_restored_before_return: bool,
+        /// One word placed just before the value carry.
+        before_carry: Option<u32>,
+    }
+
+    const PLAIN: Shape = Shape {
+        spilled: false,
+        restore_before_unlink: false,
+        frame_restored_before_return: false,
+        before_carry: None,
+    };
+
+    fn stop_timer(shape: Shape) -> Vec<u32> {
+        let timer = if shape.spilled { 8 } else { 17 };
+        let mut words = vec![
+            i(9, 29, 29, -FRAME),
+            i(0x2b, 31, 29, 28),
+            i(0x2b, 16, 29, 24),
+            if shape.spilled {
+                i(0x2b, 4, 29, FRAME)
+            } else {
+                mov(timer, 4)
+            },
+        ];
+        if shape.spilled {
+            words.push(i(0x23, timer, 29, FRAME));
+        }
+        words.push(i(0x23, 15, timer, 0));
+        let null_check = words.len();
+        words.extend([i(5, 0, 15, 0), 0]);
+        let early_return = words.len();
+        words.extend([i(4, 0, 0, 0), i(9, 2, 0, -1)]);
+        let unlink = words.len();
+        words.extend([jal(0), 0, mov(16, 2)]);
+        let restore = [jal(1), mov(4, 16)];
+        if shape.restore_before_unlink {
+            words.extend(restore);
+        }
+        if shape.spilled {
+            words.push(i(0x23, timer, 29, FRAME));
+        }
+        words.extend([i(0x23, 25, timer, 0), i(0x23, 24, timer, 4)]);
+        words.extend(shape.before_carry);
+        words.extend([
+            // t->next->value += t->value, as two 32-bit halves with a carry.
+            i(9, 9, 25, 16),
+            i(0x23, 11, 9, 4),
+            i(0x23, 13, timer, 20),
+            i(0x23, 10, 9, 0),
+            i(0x23, 12, timer, 16),
+            r(0x21, 15, 11, 13),
+            r(0x2b, 1, 15, 13),
+            r(0x21, 14, 1, 10),
+            r(0x21, 14, 14, 12),
+            i(0x2b, 14, 9, 0),
+            i(0x2b, 15, 9, 4),
+            // Unlink and clear.
+            i(0x2b, 25, 24, 0),
+            i(0x2b, 24, 25, 4),
+            i(0x2b, 0, timer, 0),
+            i(0x2b, 0, timer, 4),
+        ]);
+        if !shape.restore_before_unlink {
+            words.extend(restore);
+        }
+        words.push(i(9, 2, 0, 0));
+        let epilogue = words.len();
+        words.extend([i(0x23, 31, 29, 28), i(0x23, 16, 29, 24)]);
+        if shape.frame_restored_before_return {
+            words.extend([i(9, 29, 29, FRAME), JR_RA, 0]);
+        } else {
+            words.extend([JR_RA, i(9, 29, 29, FRAME)]);
+        }
+        branch(&mut words, null_check, unlink);
+        branch(&mut words, early_return, epilogue);
+        words
+    }
+
+    /// The 75-word `osSetTimer` fixture the probe tests bind.
+    fn set_timer() -> Vec<u32> {
+        let mut words = vec![0u32; 75];
+        for (at, word) in [
+            (0, 0x27bd_ffe0),
+            (1, 0x8fa2_0030),
+            (2, 0x8fa3_0034),
+            (4, 0x0080_8021),
+            (8, 0xae00_0000),
+            (9, 0xae00_0004),
+            (10, 0xae06_0010),
+            (11, 0xae07_0014),
+            (12, 0xae02_0008),
+            (13, 0xae03_000c),
+            (14, 0x8fa4_0038),
+            (15, 0x8fa5_003c),
+            (17, 0xae04_0018),
+            (19, 0xae04_0018),
+            (20, 0xae02_0010),
+            (21, 0xae03_0014),
+            (22, 0xae04_0018),
+            (23, jal(0)),
+            (24, 0xae05_001c),
+            (30, jal(1)),
+            (58, jal(2)),
+            (59, 0x0200_2021),
+            (64, jal(3)),
+            (66, jal(4)),
+            (68, 0x0000_1021),
+            (73, JR_RA),
+            (74, 0x27bd_0020),
+        ] {
+            words[at] = word;
+        }
+        words
+    }
+
+    #[test]
+    fn os_stop_timer_matches_register_resident_and_spilled_paths() {
+        assert!(!WM_BLOCK_RUNTIME_HOST_SYMBOLS.contains(&SYMBOL));
+        assert_eq!(discover_stop_timer_host_binding(&[], BASE), Ok(None));
+        for spilled in [false, true] {
+            for frame_restored_before_return in [false, true] {
+                let shape = Shape {
+                    spilled,
+                    frame_restored_before_return,
+                    ..PLAIN
+                };
+                let words = stop_timer(shape);
+                assert_eq!(
+                    discover_stop_timer_host_binding(&words, BASE),
+                    Ok(Some(HostBinding {
+                        symbol: SYMBOL,
+                        vram: BASE
+                    })),
+                    "spilled={spilled} frame_restored_before_return={frame_restored_before_return}"
+                );
+                let double = [words.as_slice(), words.as_slice()].concat();
+                assert_eq!(
+                    discover_stop_timer_host_binding(&double, BASE),
+                    Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                        symbol: SYMBOL,
+                        candidates: vec![BASE, BASE + words.len() as u32 * 4],
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn os_stop_timer_requires_every_contract_clause() {
+        let words = stop_timer(PLAIN);
+        for (clause, expected, replacement) in [
+            ("t->next is tested against NULL", i(5, 0, 15, 3), 0),
+            (
+                "the not-linked side of the NULL test returns -1",
+                i(5, 0, 15, 3),
+                i(4, 0, 15, 3),
+            ),
+            (
+                "an inactive timer reports -1",
+                i(9, 2, 0, -1),
+                i(9, 2, 0, 0),
+            ),
+            (
+                "the remaining value is carried into t->next",
+                i(9, 9, 25, 16),
+                i(9, 9, 24, 16),
+            ),
+            ("the carried high word is stored", i(0x2b, 14, 9, 0), 0),
+            ("the carried low word is stored", i(0x2b, 15, 9, 4), 0),
+            (
+                "the low-word carry reaches the high word",
+                r(0x2b, 1, 15, 13),
+                0,
+            ),
+            ("t->prev->next = t->next", i(0x2b, 25, 24, 0), 0),
+            (
+                "t->next->prev = t->prev",
+                i(0x2b, 24, 25, 4),
+                i(0x2b, 24, 25, 8),
+            ),
+            ("t->next is cleared", i(0x2b, 0, 17, 0), 0),
+            ("t->prev is cleared", i(0x2b, 0, 17, 4), 0),
+            (
+                "the saved interrupt mask is restored",
+                mov(4, 16),
+                mov(4, 0),
+            ),
+            ("an active stop returns 0", i(9, 2, 0, 0), i(9, 2, 0, 1)),
+            (
+                "the frame is restored",
+                i(9, 29, 29, FRAME),
+                i(9, 29, 29, 32),
+            ),
+        ] {
+            let mut wrong = words.clone();
+            let at = wrong
+                .iter()
+                .position(|&word| word == expected)
+                .unwrap_or_else(|| panic!("fixture lacks the word for: {clause}"));
+            wrong[at] = replacement;
+            assert_eq!(
+                discover_stop_timer_host_binding(&wrong, BASE),
+                Ok(None),
+                "accepted a routine without: {clause}"
+            );
+        }
+    }
+
+    /// Each control-flow rewrite keeps every instruction the linear text
+    /// needs, so only path-following rejects it.
+    #[test]
+    fn os_stop_timer_facts_must_hold_on_the_paths_that_execute() {
+        let words = stop_timer(PLAIN);
+        let at = |word: u32| words.iter().position(|&w| w == word).unwrap();
+        let null_check = at(i(5, 0, 15, 3));
+        let early_return = at(i(9, 2, 0, -1)) - 1;
+        let unlink = null_check + 4;
+        let success = at(i(9, 2, 0, 0));
+        let offset = |from: usize, to: usize| (to - from - 1) as i16;
+
+        let mut inactive_enters_unlink = words.clone();
+        inactive_enters_unlink[early_return] = i(4, 0, 0, offset(early_return, unlink));
+
+        let mut linked_skips_the_work = words.clone();
+        linked_skips_the_work[null_check] = i(5, 0, 15, offset(null_check, success));
+
+        let mut return_slot_overwrites_v0 = stop_timer(Shape {
+            frame_restored_before_return: true,
+            ..PLAIN
+        });
+        *return_slot_overwrites_v0.last_mut().unwrap() = i(9, 2, 0, 1);
+
+        let mut no_return_delay_slot = stop_timer(Shape {
+            frame_restored_before_return: true,
+            ..PLAIN
+        });
+        no_return_delay_slot.pop();
+
+        // `beq` polarity whose not-linked block sits past the first return,
+        // outside the span a dynamic binding would back.
+        let mut inactive_after_return = words.clone();
+        let tail = inactive_after_return.len();
+        inactive_after_return[null_check] = i(4, 0, 15, offset(null_check, tail));
+        inactive_after_return[early_return] = 0;
+        inactive_after_return[early_return + 1] = 0;
+        inactive_after_return.extend([i(9, 2, 0, -1), JR_RA, i(9, 29, 29, FRAME)]);
+
+        for (case, wrong) in [
+            (
+                "the not-linked side jumps into the unlink",
+                inactive_enters_unlink,
+            ),
+            (
+                "the linked side skips the masked unlink",
+                linked_skips_the_work,
+            ),
+            (
+                "the return delay slot overwrites v0",
+                return_slot_overwrites_v0,
+            ),
+            ("the return has no delay slot", no_return_delay_slot),
+            (
+                "the not-linked block lies past the first return",
+                inactive_after_return,
+            ),
+        ] {
+            assert!(
+                !super::super::timer::is_stop_timer(&wrong),
+                "accepted: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn os_stop_timer_requires_value_provenance_widths_and_feasible_paths() {
+        use super::super::timer::is_stop_timer;
+        let words = stop_timer(PLAIN);
+        let at = |word: u32| words.iter().position(|&w| w == word).unwrap();
+        let replaced = |pairs: &[(u32, u32)]| {
+            let mut wrong = words.clone();
+            for &(from, to) in pairs {
+                let index = at(from);
+                wrong[index] = to;
+            }
+            wrong
+        };
+        let high_store = i(0x2b, 14, 9, 0);
+        let low_store = i(0x2b, 15, 9, 4);
+        let carry = r(0x2b, 1, 15, 13);
+        let null_load = i(0x23, 15, 17, 0);
+        let null_check = at(i(5, 0, 15, 3));
+        let skip_value = |before_carry| {
+            stop_timer(Shape {
+                before_carry: Some(before_carry),
+                ..PLAIN
+            })
+        };
+        let mut torn_down_late = stop_timer(Shape {
+            frame_restored_before_return: true,
+            ..PLAIN
+        });
+        let early_return = torn_down_late
+            .iter()
+            .position(|&w| w == i(9, 2, 0, -1))
+            .unwrap()
+            - 1;
+        let jr = torn_down_late.iter().position(|&w| w == JR_RA).unwrap();
+        torn_down_late[early_return] = i(4, 0, 0, (jr - early_return - 1) as i16);
+        let mut stores_outside_frame = words.clone();
+        stores_outside_frame[null_check + 1] = i(0x2b, 0, 29, 0x400);
+
+        assert!(
+            is_stop_timer(&skip_value(0)),
+            "a nop before the carry is harmless"
+        );
+        for (case, wrong) in [
+            (
+                "the carry compares the low sum with itself",
+                replaced(&[(carry, r(0x2b, 1, 15, 15))]),
+            ),
+            (
+                "the high word stores the carry alone",
+                replaced(&[(high_store, i(0x2b, 1, 9, 0))]),
+            ),
+            (
+                "the low sum is stored as a doubleword",
+                replaced(&[(high_store, i(0x3f, 15, 9, 0)), (low_store, 0)]),
+            ),
+            (
+                "t->next is loaded as a doubleword",
+                replaced(&[(null_load, i(0x37, 15, 17, 0))]),
+            ),
+            (
+                "a coprocessor branch leaves the span",
+                skip_value(0x4501_0040),
+            ),
+            (
+                "an always-taken branch skips the value carry",
+                skip_value(i(4, 17, 17, 11)),
+            ),
+            (
+                "the not-linked side skips the frame teardown",
+                torn_down_late,
+            ),
+            ("a path stores outside its frame", stores_outside_frame),
+        ] {
+            assert!(!is_stop_timer(&wrong), "accepted: {case}");
+        }
+    }
+
+    /// Round-4 review mutations: doubleword widths, spill widths, exception
+    /// transfers, constant branches and stack displacement.
+    #[test]
+    fn os_stop_timer_tracks_widths_constant_branches_and_the_stack() {
+        use super::super::timer::is_stop_timer;
+        let words = stop_timer(PLAIN);
+        let carry_start = words.iter().position(|&w| w == i(9, 9, 25, 16)).unwrap();
+        let with_carry = |block: &[u32]| {
+            let mut changed = words.clone();
+            let mut block = block.to_vec();
+            block.resize(11, 0);
+            changed[carry_start..carry_start + 11].copy_from_slice(&block);
+            changed
+        };
+        let ld = |rt, base| i(0x37, rt, base, 16);
+        let sd_sum = i(0x3f, 15, 25, 16);
+        let skip_value = |before_carry| {
+            stop_timer(Shape {
+                before_carry: Some(before_carry),
+                ..PLAIN
+            })
+        };
+        let spilled = stop_timer(Shape {
+            spilled: true,
+            ..PLAIN
+        });
+        let spill = spilled
+            .iter()
+            .position(|&w| w == i(0x2b, 4, 29, FRAME))
+            .unwrap();
+        let spilled_with = |at: usize, word: Option<u32>, replace: bool| {
+            let mut changed = spilled.clone();
+            match (word, replace) {
+                (Some(word), true) => changed[at] = word,
+                (Some(word), false) => changed.insert(at, word),
+                (None, _) => {}
+            }
+            changed
+        };
+        let torn_down_with_slot = |slot: u32| {
+            let mut changed = stop_timer(Shape {
+                frame_restored_before_return: true,
+                ..PLAIN
+            });
+            *changed.last_mut().unwrap() = slot;
+            changed
+        };
+
+        for (case, right) in [
+            (
+                "ld, ld, daddu, sd",
+                with_carry(&[ld(11, 25), ld(13, 17), r(0x2d, 15, 11, 13), sd_sum]),
+            ),
+            (
+                "a doubleword sum spilled and reloaded as a doubleword",
+                with_carry(&[
+                    ld(11, 25),
+                    ld(13, 17),
+                    r(0x2d, 15, 11, 13),
+                    i(0x3f, 15, 29, 16),
+                    i(0x37, 15, 29, 16),
+                    sd_sum,
+                ]),
+            ),
+            (
+                "a word store beside the spill slot",
+                spilled_with(spill + 1, Some(i(0x2b, 0, 29, FRAME + 4)), false),
+            ),
+            ("bltz $zero never branches", skip_value(i(1, 0, 0, 11))),
+            (
+                "the caller's argument area after teardown",
+                torn_down_with_slot(i(0x2b, 0, 29, 0)),
+            ),
+        ] {
+            assert!(is_stop_timer(&right), "rejected: {case}");
+        }
+        for (case, wrong) in [
+            (
+                "addu truncates the doubleword sum",
+                with_carry(&[ld(11, 25), ld(13, 17), r(0x21, 15, 11, 13), sd_sum]),
+            ),
+            (
+                "an addu move truncates a doubleword addend",
+                with_carry(&[
+                    ld(11, 25),
+                    ld(13, 17),
+                    r(0x21, 14, 11, 0),
+                    r(0x2d, 15, 14, 13),
+                    sd_sum,
+                ]),
+            ),
+            (
+                "a word spill truncates the doubleword sum",
+                with_carry(&[
+                    ld(11, 25),
+                    ld(13, 17),
+                    r(0x2d, 15, 11, 13),
+                    i(0x2b, 15, 29, 16),
+                    i(0x23, 15, 29, 16),
+                    sd_sum,
+                ]),
+            ),
+            (
+                "daddu sums words",
+                with_carry(&[
+                    i(0x23, 11, 25, 20),
+                    i(0x23, 13, 17, 20),
+                    r(0x2d, 15, 11, 13),
+                    sd_sum,
+                ]),
+            ),
+            (
+                "t is spilled as a doubleword and reloaded as a word",
+                spilled_with(spill, Some(i(0x3f, 4, 29, FRAME)), true),
+            ),
+            (
+                "a halfword store overwrites the spill slot",
+                spilled_with(spill + 1, Some(i(0x29, 0, 29, FRAME + 2)), false),
+            ),
+            ("eret", skip_value(0x4200_0018)),
+            ("syscall", skip_value(0x0000_000c)),
+            ("break", skip_value(0x0000_000d)),
+            ("teq", skip_value(r(0x34, 0, 0, 0))),
+            ("teqi", skip_value(i(1, 0x0c, 0, 0))),
+            ("bgez $zero skips the carry", skip_value(i(1, 1, 0, 11))),
+            ("bgezl $zero skips the carry", skip_value(i(1, 3, 0, 11))),
+            ("blez $zero skips the carry", skip_value(i(6, 0, 0, 11))),
+            (
+                "the frame is torn down twice",
+                torn_down_with_slot(i(9, 29, 29, FRAME)),
+            ),
+            (
+                "a store past the argument area after teardown",
+                torn_down_with_slot(i(0x2b, 0, 29, 16)),
+            ),
+            ("$sp written by a move", skip_value(mov(29, 16))),
+        ] {
+            assert!(!is_stop_timer(&wrong), "accepted: {case}");
+        }
+    }
+
+    #[test]
+    fn os_stop_timer_path_cap_counts_every_path() {
+        use super::super::timer::is_stop_timer_within;
+        let words = stop_timer(PLAIN);
+        assert!(is_stop_timer_within(&words, 2));
+        assert!(!is_stop_timer_within(&words, 1));
+    }
+
+    #[test]
+    fn an_unlink_outside_the_interrupt_mask_is_not_os_stop_timer() {
+        let unmasked = stop_timer(Shape {
+            restore_before_unlink: true,
+            ..PLAIN
+        });
+        assert_eq!(discover_stop_timer_host_binding(&unmasked, BASE), Ok(None));
+    }
+
+    #[test]
+    fn os_set_timer_and_os_stop_timer_are_not_confused_in_either_direction() {
+        let stop = stop_timer(PLAIN);
+        let set = set_timer();
+        assert!(super::super::timer::is_stop_timer(&stop));
+        assert!(super::super::timer::is_set_timer(&set));
+        assert!(!super::super::timer::is_set_timer(&stop));
+        assert!(!super::super::timer::is_stop_timer(&set));
+    }
+
+    #[test]
+    fn an_ambiguous_os_stop_timer_beside_a_host_os_set_timer_falls_back_to_guest_kernel() {
+        let words = stop_timer(PLAIN);
+        assert_eq!(
+            stop_timer_beside_host_set_timer(&words, BASE),
+            StopTimerBesideHostSetTimer::Bind(HostBinding {
+                symbol: SYMBOL,
+                vram: BASE
+            })
+        );
+        assert_eq!(
+            stop_timer_beside_host_set_timer(&set_timer(), BASE),
+            StopTimerBesideHostSetTimer::Absent
+        );
+        let double = [words.as_slice(), words.as_slice()].concat();
+        assert_eq!(
+            stop_timer_beside_host_set_timer(&double, BASE),
+            StopTimerBesideHostSetTimer::GuestKernel(
+                HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                    symbol: SYMBOL,
+                    candidates: vec![BASE, BASE + words.len() as u32 * 4],
+                }
+            )
+        );
+    }
+
+    const HOST_SET_TIMER: HostBinding = HostBinding {
+        symbol: HostBindingSymbol::OsSetTimer,
+        vram: 0x8000_0400,
+    };
+
+    /// The stop is admitted only beside a host setter, and depends on every
+    /// one, so the eviction cascade drops it with a setter it relied on.
+    #[test]
+    fn dynamic_os_stop_timer_is_bound_only_beside_a_host_os_set_timer() {
+        let stop_dependencies = |image: &[u32], already_bound: &[HostBinding]| {
+            super::super::dynamic::recognize_dynamic_code_generation_host_bindings(
+                &super::super::dynamic::DynamicCodeGenerationImage {
+                    va_start: BASE,
+                    words: image,
+                    already_bound,
+                },
+            )
+            .unwrap()
+            .bindings
+            .into_iter()
+            .find(|b| b.symbol == SYMBOL)
+            .map(|b| b.depends_on_bindings)
+        };
+        let mut image = vec![0u32; 4];
+        image.extend(stop_timer(PLAIN));
+        assert_eq!(
+            stop_dependencies(&image, &[]),
+            None,
+            "a guest osSetTimer keeps its own osStopTimer"
+        );
+        assert_eq!(
+            stop_dependencies(&image, &[HOST_SET_TIMER]),
+            Some(vec![HOST_SET_TIMER.vram])
+        );
+
+        let setter_vram = BASE + image.len() as u32 * 4;
+        image.extend(set_timer());
+        assert_eq!(stop_dependencies(&image, &[]), Some(vec![setter_vram]));
+    }
+
+    /// A dynamic binding's invalidation span is the recognized body: it ends
+    /// at the first `jr $ra` and its delay slot, whichever schedule tears the
+    /// frame down, and never reaches the live words that follow.
+    #[test]
+    fn dynamic_os_stop_timer_backing_ends_after_the_return_delay_slot() {
+        for frame_restored_before_return in [false, true] {
+            let words = stop_timer(Shape {
+                frame_restored_before_return,
+                ..PLAIN
+            });
+            let mut image = vec![0u32; 4];
+            image.extend(&words);
+            image.extend([i(9, 8, 0, 1); 64]);
+            let recognized =
+                super::super::dynamic::recognize_dynamic_code_generation_host_bindings(
+                    &super::super::dynamic::DynamicCodeGenerationImage {
+                        va_start: BASE,
+                        words: &image,
+                        already_bound: &[HOST_SET_TIMER],
+                    },
+                )
+                .unwrap();
+            let binding = recognized
+                .bindings
+                .iter()
+                .find(|b| b.symbol == SYMBOL)
+                .expect("dynamic recognition binds osStopTimer");
+            assert_eq!(binding.vram, BASE + 16);
+            assert_eq!(
+                binding.backing_words as usize,
+                words.len(),
+                "frame_restored_before_return={frame_restored_before_return}"
+            );
+        }
+    }
+}
