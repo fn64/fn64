@@ -12,6 +12,7 @@ use super::decode::{
     decode, AluImmOp, AluRegOp, BranchOp, BranchZOp, Instr, LoadOp, ShiftOp, StoreOp,
 };
 use super::ops::{dispatch, OpInvocation, OpStatus};
+use super::pipeline::{OpTiming, Slot};
 use super::recomp::runtime::{RspDpEndStep, RspMachine};
 use super::recomp::{trap_delay_slot_control, trap_imem_overrun, trap_unknown, trap_unknown_vu};
 use std::sync::{
@@ -86,6 +87,9 @@ pub struct InterpreterResult {
     pub reason: RspExitReason,
     pub pc: u32,
     pub steps: u64,
+    /// RCP clock cycles the executed instructions take on hardware issue
+    /// rules ([`super::pipeline`]); DMA time is not included.
+    pub rsp_cycles: u64,
 }
 
 /// Byte length of one complete RSP IMEM bank (4 KiB).
@@ -100,6 +104,7 @@ pub struct CachedImemProgram {
     raw_bytes: Box<[u8; IMEM_BYTES]>,
     words: Box<[u32; IMEM_WORDS]>,
     decoded: Box<[Instr; IMEM_WORDS]>,
+    timings: Box<[OpTiming]>,
     fast_hash: u64,
 }
 
@@ -115,10 +120,12 @@ impl CachedImemProgram {
         for (i, (&word, dst)) in words.iter().zip(decoded.iter_mut()).enumerate() {
             *dst = decode(word, 0x1000 + (i as u32) * 4);
         }
+        let timings = predecode_timings(decoded.as_slice()).into_boxed_slice();
         Self {
             raw_bytes: Box::new(*imem),
             words,
             decoded,
+            timings,
             fast_hash,
         }
     }
@@ -228,6 +235,7 @@ pub fn run_cached_imem(
     run_predecoded_imem(
         program.words.as_slice(),
         program.decoded.as_slice(),
+        |idx| program.timings.get(idx).copied(),
         pc,
         machine,
         step_budget,
@@ -247,12 +255,16 @@ pub fn run_imem(
         "RSP IMEM image must contain 1..=1024 words"
     );
     let decoded = predecode_imem(words);
-    run_predecoded_imem(words, &decoded, pc, machine, step_budget)
+    // One-shot callers time each executed instruction rather than the whole
+    // image: rspboot runs a handful of steps per call.
+    let timing_at = |idx: usize| decoded.get(idx).map(OpTiming::of);
+    run_predecoded_imem(words, &decoded, timing_at, pc, machine, step_budget)
 }
 
 fn run_predecoded_imem(
     words: &[u32],
     decoded: &[Instr],
+    timing_at: impl Fn(usize) -> Option<OpTiming>,
     pc: u32,
     machine: &mut RspMachine<'_>,
     step_budget: u64,
@@ -277,6 +289,7 @@ fn run_predecoded_imem(
         0x1000 | (pc & 0x0fff)
     };
     let step_base = machine.ctx.steps;
+    let cycle_base = machine.pipeline.cycles();
     let mut steps = 0u64;
     let trace = match (
         crate::rsp::recomp::content_safe_diagnostics(),
@@ -299,6 +312,7 @@ fn run_predecoded_imem(
                 reason: RspExitReason::StepLimit,
                 pc,
                 steps,
+                rsp_cycles: machine.pipeline.cycles() - cycle_base,
             };
         }
         let idx = ((pc & 0x0fff) / 4) as usize;
@@ -308,6 +322,7 @@ fn run_predecoded_imem(
                 reason: trap_imem_overrun(pc),
                 pc,
                 steps,
+                rsp_cycles: machine.pipeline.cycles() - cycle_base,
             };
         };
         steps += 1;
@@ -316,10 +331,10 @@ fn run_predecoded_imem(
         // `decoded.len() == words.len()`.
         let instr = decoded[idx];
         // `Some` iff `delay_word` is `Some`, by construction of the table.
-        let delay = decoded.get(idx + 1).copied();
+        let delay = decoded.get(idx + 1).copied().zip(timing_at(idx + 1));
         debug_assert_eq!(instr, decode(word, pc));
         debug_assert_eq!(
-            delay,
+            delay.map(|(instr, _)| instr),
             delay_word.map(|delay_word| decode(delay_word, pc.wrapping_add(4)))
         );
         if let Some((trace_limit, trace_gprs)) = trace {
@@ -340,6 +355,8 @@ fn run_predecoded_imem(
                 }
             }
         }
+        let timing = timing_at(idx).expect("in-bounds: `decoded[idx]` exists");
+        machine.pipeline.issue(&timing, pc, Slot::Sequential);
         let reason = match instr {
             Instr::Break => {
                 machine.break_rsp();
@@ -582,7 +599,12 @@ fn run_predecoded_imem(
 
         if let Some(reason) = reason {
             machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
-            return InterpreterResult { reason, pc, steps };
+            return InterpreterResult {
+                reason,
+                pc,
+                steps,
+                rsp_cycles: machine.pipeline.cycles() - cycle_base,
+            };
         }
     }
 }
@@ -613,17 +635,27 @@ pub fn predecode_imem(words: &[u32]) -> Vec<Instr> {
         .collect()
 }
 
+/// The pipeline timing of each entry of a [`predecode_imem`] table.
+fn predecode_timings(decoded: &[Instr]) -> Vec<OpTiming> {
+    decoded.iter().map(OpTiming::of).collect()
+}
+
 fn next_pc(pc: u32) -> u32 {
     0x1000 | (pc.wrapping_add(4) & 0x0fff)
 }
 
 fn run_delay(
     machine: &mut RspMachine<'_>,
-    delay: Option<Instr>,
+    delay: Option<(Instr, OpTiming)>,
     delay_pc: u32,
     resume_pc: u32,
     step: RspDpEndStep,
 ) -> Option<RspExitReason> {
+    let delay = delay.map(|(instr, timing)| {
+        let taken = resume_pc != next_pc(delay_pc);
+        machine.pipeline.issue(&timing, delay_pc, Slot::Delay { taken });
+        instr
+    });
     match delay {
         None | Some(Instr::Nop) => None,
         Some(Instr::AluImm { op, rt, rs, imm }) => {

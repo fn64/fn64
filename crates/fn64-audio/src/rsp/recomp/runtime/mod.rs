@@ -800,6 +800,9 @@ pub trait RspRdramCoherenceHook {
 pub struct RspMachine<'a> {
     /// Scalar regs, DMA addresses, jump/resume, and the VU state.
     pub ctx: RspContext,
+    /// Issue timing of everything this machine has executed (not part of
+    /// the architectural state; a restored machine starts a fresh count).
+    pub(crate) pipeline: crate::rsp::pipeline::RspPipeline,
     /// The 4 KiB data memory the compute ops read/write.
     pub dmem: Dmem,
     /// Main memory (rdram), for DMA. Bounds-checked on every access.
@@ -846,6 +849,7 @@ impl<'a> RspMachine<'a> {
         ctx.r[1] = 0xFC0;
         RspMachine {
             ctx,
+            pipeline: crate::rsp::pipeline::RspPipeline::default(),
             dmem: Dmem::new(),
             rdram,
             dma_rdram_ranges: std::iter::once(0..rdram_len).collect(),

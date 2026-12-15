@@ -1224,19 +1224,18 @@ impl Drop for ScheduledRawDpcTaskBatch {
 /// Hand a just-dispatched graphics batch to the fabric and park it.
 ///
 /// Called right after the task's SP completion is scheduled at
-/// `now + sp_steps.max(1)`. The batch retires at
+/// `now + rsp_cycles_to_master(sp_rsp_cycles)`. The batch retires at
 /// `now + clamp(estimate, sp + 1, vi_field_interval)`: the RDP cannot retire
 /// before the RSP finished producing its commands, and one batch never spans
 /// a whole VI field. Without a configured VI field there is no presentation
 /// period to bound, so the estimate stands. The handoff also completes
 /// command fetch, so a following RSP boot never waits on this batch.
-pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_steps: u64) {
+pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rsp_cycles: u64) {
     let estimate = fn64_render::estimate_rdp_retirement_cycles(
         fn64_render::RdpRetirementPolicyId::DEFAULT.model(),
         &pending.retirement_workload(),
     );
-    let floor = sp_steps
-        .max(1)
+    let floor = fn64_audio::rsp::rsp_cycles_to_master(sp_rsp_cycles)
         .checked_add(1)
         .expect("raw-DPC retirement floor overflow");
     let cap = with_host(|host| host.device_fabric.vi_field_interval())
@@ -3242,7 +3241,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             let entry = hle_entry
                 .take()
                 .expect("gfx accuracy LLE requires an admitted HLE entry");
-            let pre_ucode_steps = entry.pre_ucode_steps();
+            let pre_ucode_rsp_cycles = entry.pre_ucode_rsp_cycles();
             let microcode_data = initial_microcode_data
                 .expect("gfx accuracy LLE requires admitted microcode-data identity");
             let mut lle = unsafe {
@@ -3257,15 +3256,15 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                 )
             };
             if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
-                let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
+                let sp_rsp_cycles = pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles);
                 crate::pi::start_live_rcp_task_with_latency(
                     fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                    sp_steps,
+                    sp_rsp_cycles,
                 )
                 .unwrap_or_else(|error| {
                     panic!("osSpTaskStartGo_recomp threaded gfx SP completion: {error}")
                 });
-                schedule_raw_dpc_task_batch(pending, sp_steps);
+                schedule_raw_dpc_task_batch(pending, sp_rsp_cycles);
                 retire_rsp_task_lineage_after_synchronous_result(
                     task_addr,
                     "threaded gfx RSP completion",
@@ -3274,7 +3273,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             }
             crate::pi::start_live_rcp_task_with_latency(
                 rcp_completion_plan(lle.dp_full_sync, "gfx accuracy LLE"),
-                pre_ucode_steps.saturating_add(lle.steps),
+                pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles),
             )
             .unwrap_or_else(|error| {
                 panic!("osSpTaskStartGo_recomp gfx accuracy LLE completion: {error}")
@@ -3335,7 +3334,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             let chunk_completion_latency = hle_entry
                 .as_ref()
                 .expect("gfx HLE chunk requires an admitted entry")
-                .pre_ucode_steps()
+                .pre_ucode_rsp_cycles()
                 .saturating_add(1);
             let result = unsafe { dispatch_gfx_task_chunk(rdram, &hle_header, step, output_addr) };
             match result.status {
@@ -3403,7 +3402,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     let entry = hle_entry
                         .take()
                         .expect("gfx LLE fallback requires an admitted HLE entry");
-                    let pre_ucode_steps = entry.pre_ucode_steps();
+                    let pre_ucode_rsp_cycles = entry.pre_ucode_rsp_cycles();
                     let microcode_data = initial_microcode_data
                         .expect("gfx LLE fallback requires admitted microcode-data identity");
                     let mut lle = unsafe {
@@ -3418,17 +3417,17 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                         )
                     };
                     if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
-                        let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
+                        let sp_rsp_cycles = pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles);
                         crate::pi::start_live_rcp_task_with_latency(
                             fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                            sp_steps,
+                            sp_rsp_cycles,
                         )
                         .unwrap_or_else(|error| {
                             panic!(
                                 "osSpTaskStartGo_recomp threaded gfx fallback SP completion: {error}"
                             )
                         });
-                        schedule_raw_dpc_task_batch(pending, sp_steps);
+                        schedule_raw_dpc_task_batch(pending, sp_rsp_cycles);
                         retire_rsp_task_lineage_after_synchronous_result(
                             task_addr,
                             "threaded gfx fallback RSP completion",
@@ -3437,7 +3436,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     }
                     crate::pi::start_live_rcp_task_with_latency(
                         rcp_completion_plan(lle.dp_full_sync, "gfx LLE fallback"),
-                        pre_ucode_steps.saturating_add(lle.steps),
+                        pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles),
                     )
                     .unwrap_or_else(|error| {
                         panic!("osSpTaskStartGo_recomp gfx LLE completion: {error}")
@@ -3463,7 +3462,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     let entry = hle_entry
                         .take()
                         .expect("audio accuracy LLE requires an admitted task entry");
-                    let pre_ucode_steps = entry.pre_ucode_steps();
+                    let pre_ucode_rsp_cycles = entry.pre_ucode_rsp_cycles();
                     let audio_task_index = audio_task_diagnostic_index();
                     unsafe { audio_task_diagnostic_dump(audio_task_index, rdram, header, "pre") };
                     let lle = unsafe {
@@ -3484,7 +3483,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     unsafe { audio_task_diagnostic_dump(audio_task_index, rdram, header, "post") };
                     crate::pi::start_live_rcp_task_with_latency(
                         rcp_completion_plan(lle.dp_full_sync, "audio accuracy LLE"),
-                        pre_ucode_steps.saturating_add(lle.steps),
+                        pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles),
                     )
                     .unwrap_or_else(|error| {
                         panic!("osSpTaskStartGo_recomp audio accuracy LLE completion: {error}")
@@ -3513,19 +3512,19 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             );
             crate::pi::start_live_rcp_task_with_latency(
                 rcp_completion_plan(lle.dp_full_sync, "custom-task LLE"),
-                lle.steps,
+                lle.rsp_cycles,
             )
             .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp LLE completion: {error}"));
             retire_rsp_task_lineage_after_synchronous_result(task_addr, "custom-task LLE");
             return;
         };
 
-        let pre_ucode_steps = hle_entry
+        let pre_ucode_rsp_cycles = hle_entry
             .expect("known HLE task must have an admitted entry")
-            .pre_ucode_steps();
+            .pre_ucode_rsp_cycles();
         crate::pi::start_live_rcp_task_with_latency(
             rcp_completion_plan(dp_full_sync, "known HLE task"),
-            pre_ucode_steps.saturating_add(1),
+            pre_ucode_rsp_cycles.saturating_add(1),
         )
         .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp: {error}"));
         // LLEAccuracy commits an exact terminal image inside dispatch_lle_task.
@@ -3998,17 +3997,17 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
     if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
         crate::pi::start_live_rcp_task_with_latency(
             fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-            lle.steps,
+            lle.rsp_cycles,
         )
         .unwrap_or_else(|error| {
             panic!("raw SP_STATUS clear-halt at SP_PC {pc:#06x} threaded SP completion: {error}")
         });
-        schedule_raw_dpc_task_batch(pending, lle.steps);
+        schedule_raw_dpc_task_batch(pending, lle.rsp_cycles);
         return;
     }
     crate::pi::start_live_rcp_task_with_latency(
         rcp_completion_plan(lle.dp_full_sync, "raw SP kick"),
-        lle.steps,
+        lle.rsp_cycles,
     )
     .unwrap_or_else(|error| {
         panic!("raw SP_STATUS clear-halt at SP_PC {pc:#06x} completion: {error}")

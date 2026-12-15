@@ -338,17 +338,21 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("non-string panic")
 }
 
-/// Install a minimal public-protocol rspboot which DMA-loads eight bytes
-/// at IMEM 0x1080 and jumps there, then admit the task through the real
-/// `osSpTaskLoad` shim. Words use the native backing representation which
-/// `RdramPtr` exposes as guest big-endian logical bytes.
-fn admit_synthetic_hle_task(rdram: &mut Vec<u8>, header_off: usize, ctx: &mut RecompContext) {
+/// RCP cycles the synthetic rspboot below takes: seven issue slots, a
+/// store-after-load stall on each later `mtc0` (n64brew counts `mtc0` as both),
+/// and the jump's bubble. Pinned against the pipeline model by
+/// `synthetic_rspboot_cycles_match_the_pipeline_model`.
+pub(super) const SYNTHETIC_RSPBOOT_RSP_CYCLES: u64 = 11;
+
+/// Master cycles from `osSpTaskStartGo` of a synthetic HLE task to its SP
+/// completion: the rspboot plus the one RCP cycle charged for the HLE ucode.
+/// DP completion follows one master cycle later.
+pub(super) const SYNTHETIC_HLE_SP_LATENCY: u64 =
+    fn64_audio::rsp::rsp_cycles_to_master(SYNTHETIC_RSPBOOT_RSP_CYCLES + 1);
+
+fn synthetic_rspboot_words(ucode_off: usize) -> [u32; 8] {
     let mtc0 = |rt: u32, rd: u32| (0x10 << 26) | (0x04 << 21) | (rt << 16) | (rd << 11);
-    let boot_off = (rdram.len() + 7) & !7;
-    let ucode_off = boot_off + 32;
-    assert!(ucode_off <= i16::MAX as usize);
-    rdram.resize(ucode_off + 8, 0);
-    let boot = [
+    [
         0x2402_0000 | ucode_off as u32,
         mtc0(2, 1),
         0x2403_1080,
@@ -357,7 +361,36 @@ fn admit_synthetic_hle_task(rdram: &mut Vec<u8>, header_off: usize, ctx: &mut Re
         mtc0(4, 2),
         0x0800_0020,
         0x2407_7777,
-    ];
+    ]
+}
+
+#[test]
+fn synthetic_rspboot_cycles_match_the_pipeline_model() {
+    use fn64_audio::rsp::{decode::decode, OpTiming, RspPipeline, Slot};
+    let words = synthetic_rspboot_words(0x40);
+    let mut pipe = RspPipeline::default();
+    for (index, word) in words.iter().enumerate() {
+        let pc = 0x1000 + 4 * index as u32;
+        let slot = if index == words.len() - 1 {
+            Slot::Delay { taken: true }
+        } else {
+            Slot::Sequential
+        };
+        pipe.issue(&OpTiming::of(&decode(*word, pc)), pc, slot);
+    }
+    assert_eq!(pipe.cycles(), SYNTHETIC_RSPBOOT_RSP_CYCLES);
+}
+
+/// Install a minimal public-protocol rspboot which DMA-loads eight bytes
+/// at IMEM 0x1080 and jumps there, then admit the task through the real
+/// `osSpTaskLoad` shim. Words use the native backing representation which
+/// `RdramPtr` exposes as guest big-endian logical bytes.
+fn admit_synthetic_hle_task(rdram: &mut Vec<u8>, header_off: usize, ctx: &mut RecompContext) {
+    let boot_off = (rdram.len() + 7) & !7;
+    let ucode_off = boot_off + 32;
+    assert!(ucode_off <= i16::MAX as usize);
+    rdram.resize(ucode_off + 8, 0);
+    let boot = synthetic_rspboot_words(ucode_off);
     for (index, word) in boot.into_iter().enumerate() {
         let offset = boot_off + index * 4;
         rdram[offset..offset + 4].copy_from_slice(&word.to_ne_bytes());

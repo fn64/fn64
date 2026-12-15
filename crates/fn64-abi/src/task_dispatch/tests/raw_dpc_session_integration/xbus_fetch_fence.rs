@@ -25,7 +25,7 @@
 use super::audio_priority_join::{
     device_now, dispatch_and_park_gated_task, dp_pending, forbid_blocking_join,
     register_gated_threaded_backend, start_gated_batch, wait_for_batch_body, write_imem_program,
-    GateHandles, ParkedBatch, PUBLISHED_TMEM_LEN, SP_STEPS,
+    GateHandles, ParkedBatch, PUBLISHED_TMEM_LEN, SP_MASTER_CYCLES, SP_RSP_CYCLES,
 };
 use super::*;
 
@@ -179,11 +179,11 @@ fn check_immediate(case: ImmediateCase) {
         }
 
         let now = device_now();
-        let sp_at = now + SP_STEPS;
+        let sp_at = now + SP_MASTER_CYCLES;
         let dp_at = sp_at + 1;
         crate::pi::start_live_rcp_task_with_latency(
             rcp_completion_plan(result.dp_full_sync, "immediate XBUS"),
-            SP_STEPS,
+            SP_RSP_CYCLES,
         )
         .unwrap();
         retire_rsp_task_lineage_after_synchronous_result(task, "immediate XBUS");
@@ -298,11 +298,11 @@ fn run_on_this_thread(finish: WorkerFinish, writes: PendingGuestWrites) -> RunOb
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
-    assert!(SP_STEPS > LATE_WORKER_CYCLES);
+    let parked = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
+    assert!(SP_MASTER_CYCLES > LATE_WORKER_CYCLES);
     assert_eq!(
         parked.deadline,
-        parked.handoff_at + SP_STEPS + 1,
+        parked.handoff_at + SP_MASTER_CYCLES + 1,
         "the SP floor dominates this fixture's workload estimate"
     );
 
@@ -551,7 +551,7 @@ fn assert_batched_later_graphics() {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    let parked = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
     let forbidden = forbid_blocking_join("before the later graphics task");
     crate::advance_virtual_time(parked.handoff_at + 1_000);
     forbidden.disarm();
@@ -745,7 +745,7 @@ fn run_overlap_on_this_thread(stores: &[GuestStore]) -> OverlapObservation {
         overlap_member0_words(),
         one_load_block_then_full_sync_words(),
     ]);
-    let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_STEPS);
+    let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_RSP_CYCLES);
 
     let pending = guest_dpc();
     for store in stores {

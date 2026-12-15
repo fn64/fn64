@@ -14,7 +14,7 @@
 
 use super::audio_priority_join::{
     device_now, dp_pending, forbid_blocking_join, register_gated_threaded_backend,
-    start_gated_batch, SP_STEPS,
+    rsp_cycles_landing_at, start_gated_batch, SP_MASTER_CYCLES, SP_RSP_CYCLES,
 };
 use super::*;
 use fn64_runtime::{
@@ -94,11 +94,11 @@ fn a_missing_si_poll_at_a_raw_dpc_retirement_deadline_leaves_the_renderer_untouc
         &crate::test_support::port1_read_buttons_frame(),
     );
 
-    // The retirement lands `SP_STEPS + 1` cycles after the handoff (asserted
+    // The retirement lands `SP_MASTER_CYCLES + 1` cycles after the handoff (asserted
     // against the real deadline below); start the SI transaction first, with a
     // latency that lands on exactly that cycle, so it is ordered first there.
     let start = device_now();
-    let predicted = start + SP_STEPS + 1;
+    let predicted = start + SP_MASTER_CYCLES + 1;
     with_host(|host| {
         host.device_fabric
             .set_si_latency(fn64_runtime::Cycles::new(predicted - start))
@@ -108,7 +108,7 @@ fn a_missing_si_poll_at_a_raw_dpc_retirement_deadline_leaves_the_renderer_untouc
     dma.r5 = 0x8000_0000 | u64::from(PIF_PACKET);
     unsafe { crate::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut dma) };
     assert_eq!(dma.r2, 0);
-    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    let parked = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
     assert_eq!(
         parked.deadline, predicted,
         "SI and the retirement share one cycle"
@@ -237,7 +237,7 @@ fn a_missing_si_read_poll_after_a_same_cycle_sp_dma_holds_before_the_dpc_retirem
     dma.r5 = 0x8000_0000 | u64::from(PIF_PACKET);
     unsafe { crate::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut dma) };
     assert_eq!(dma.r2, 0);
-    let parked = start_gated_batch(&mut rdram, &gate, predicted - start - 1);
+    let parked = start_gated_batch(&mut rdram, &gate, rsp_cycles_landing_at(predicted - start - 1));
     assert_eq!(
         parked.deadline, predicted,
         "SP DMA, SI and the retirement share one cycle"

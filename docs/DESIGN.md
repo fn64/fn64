@@ -2772,6 +2772,13 @@ task calls out:
 The executor owns one monotonic hardware-time domain measured in 93.75 MHz CPU
 master cycles. VI, AI, PI, SI, RSP/RDP, CP0 Count, and timer deadlines are
 derived from that deterministic time; the core never reads host wall time.
+Interpreted RSP work is timed in 62.5 MHz RCP cycles by the table-driven
+pipeline model in `fn64_audio::rsp::pipeline` (n64brew
+`Reality_Signal_Processor/CPU_Pipeline`: dual issue, result latencies, the
+store-after-load stall, the taken-branch bubble). `rsp_cycles_to_master` is the
+one 3/2 conversion to master cycles at the SP-completion boundary. RSP DMA is
+still instantaneous, and the HLE task route still charges one cycle for its
+microcode (#345).
 The shell may wait against wall time to avoid presenting emulated work early,
 but it does not advance an independent audio, video, or game clock.
 `EmulatedInstant` represents a position on this monotonic timeline, while
