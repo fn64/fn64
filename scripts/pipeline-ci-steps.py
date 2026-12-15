@@ -36,7 +36,7 @@ USES_IGNORED = (
 )
 RUN_PREFIX = {
     "python": "python3 ",
-    "clippy": "cargo clippy ",
+    "clippy": ("cargo clippy ", "scripts/check-tool-workspaces.sh"),
     "test": "cargo nextest ",
     "desktop": ("cargo nextest ", "cargo build "),
 }

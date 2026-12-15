@@ -16,6 +16,16 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
    rebases under `ship-lock`, re-runs `--fast` only if `main` moved, then
    fast-forwards `main`.
 
+**Do not rebase before `land.sh`.** Gate receipts are keyed by the tree, so a
+manual rebase changes the tree, discards a passing full gate and forces a second
+one; `land.sh` already rebases in the lock and re-runs only `--fast`. Gate on your
+branch, then run `land.sh` as it is. Rebase before measurement or development
+work, never right before landing.
+
+The gate also type-checks every standalone tool workspace (`tools/*/Cargo.toml`,
+`scripts/check-tool-workspaces.sh`, which runs `cargo check --locked` on each), so a landing that breaks a probe or the corpus reel fails
+here and not in every lane's `probe-at-main` build.
+
 A full `local-gate.sh` pass on a clean tree records the receipt `land.sh` checks
 (`<git-common-dir>/fn64-gate-receipts/<tree>`), so a branch gated once lands without a
 second full gate. Do not rebase between the gate and `land.sh`: a rebase changes the

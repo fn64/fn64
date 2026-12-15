@@ -116,6 +116,11 @@ jobs:
       # Keep fn64-release-harness under the same recomp-rs check after the split.
       - run: cargo clippy -p fn64-boot-harness --no-default-features --all-targets --features recomp-rs -- -D warnings -A clippy::all
       - run: cargo clippy -p fn64-release-harness --no-default-features --all-targets --features recomp-rs -- -D warnings -A clippy::all
+      # Standalone tool workspaces (tools/*/Cargo.toml: probes, corpus reel, stage-d, evidence
+      # tools) are not workspace members, so nothing above compiles them; a landing could
+      # break them and then every lane's probe-at-main build. A glob, so a new tool is
+      # covered without an edit here.
+      - run: scripts/check-tool-workspaces.sh
 
   docs:
     name: doc-drift lint
