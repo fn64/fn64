@@ -213,8 +213,8 @@ reading, and no runner restart is needed for it to take effect.
 
 ## Utilization log
 
-`scripts/pipeline-install-util-log.sh` loads a per-user LaunchAgent that runs
-`scripts/pipeline-util-log.py` once a minute and appends one record to
+The pm repo installs a per-user LaunchAgent (`dev.fn64.pipeline-util-log`, via its Studio daemon sync) that runs
+`scripts/pipeline-util-log.py` from the main-watch checkout once a minute and appends one record to
 `~/.local/state/pm/fn64-util.jsonl` (0600): 1/5/15-minute load, build and run pool
 `{active, capacity, waiting}`, the ship-lock holder, its age and waiters, running gates, the
 merge-train queue, cores used by rustc, and free GiB on the Data and External volumes. A sample
