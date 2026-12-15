@@ -1,6 +1,7 @@
-//! Dynamic-mapped cold boot of one ROM, mirroring the K10 probe's wiring.
-//! Host audio is replaced by a caller-supplied backend so capture is silent
-//! on the host and independent of the audio device.
+//! Dynamic-mapped cold boot of one ROM: the one boot path shared by the
+//! corpus reel, the Stage D probe and the K10 probe (`tools/k10-probe`, which
+//! includes this file). Capture tools pass their own audio backend so output
+//! is silent on the host and independent of the audio device.
 
 use fn64_abi::recompiled::{
     AbiHostShimBindingV1 as Binding, AbiHostShimV1 as Shim, CatalogGenerationInstallV1,
@@ -29,6 +30,10 @@ pub struct BootInfo {
     pub cart_id: String,
     pub rom_sha256_hex: String,
     pub save_type: String,
+    /// Discovery bound the libultra thread/message calls to host shims.
+    /// Read by `tools/k10-probe --only-guest-kernel`; the capture tools ignore it.
+    #[allow(dead_code)]
+    pub host_kernel: bool,
 }
 
 fn withheld_entry_runner(
@@ -120,11 +125,41 @@ fn derive_cic_boot_context(rom: &[u8], entry_pc: u32) -> BootContext {
     }
 }
 
+pub struct BootOptions {
+    /// `None` keeps the flash-binding inference (FlashRam when osFlash* is
+    /// bound, else SramBanked).
+    pub save_type: Option<fn64_runtime::SaveType>,
+    /// `None` installs no audio backend; AI DMA still runs.
+    pub audio: Option<Box<dyn fn64_audio::AudioBackend>>,
+    /// Prefix of this module's stderr lines, e.g. `corpus-reel`.
+    pub log_tag: &'static str,
+    /// Execution-destination history plus spin telemetry, for wait-PC sampling.
+    pub wait_pc_telemetry: bool,
+}
+
 pub fn boot(
     rom_path: &Path,
     save_type: Option<fn64_runtime::SaveType>,
     audio: Box<dyn fn64_audio::AudioBackend>,
 ) -> BootInfo {
+    boot_with(
+        rom_path,
+        BootOptions {
+            save_type,
+            audio: Some(audio),
+            log_tag: "corpus-reel",
+            wait_pc_telemetry: false,
+        },
+    )
+}
+
+pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
+    let BootOptions {
+        save_type,
+        audio,
+        log_tag,
+        wait_pc_telemetry,
+    } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
     let cart_id = String::from_utf8_lossy(&rom.bytes[0x3b..0x3f]).into_owned();
@@ -213,11 +248,11 @@ pub fn boot(
 
     let running_thread_global = match discover_guest_thread_globals(&boot_words, boot_va_start) {
         Ok(g) => {
-            eprintln!("[corpus-reel] running_thread_global=ok");
+            eprintln!("[{log_tag}] running_thread_global=ok");
             Some(g.running_thread_vram)
         }
         Err(e) => {
-            eprintln!("[corpus-reel] running_thread_global=err({e:?})");
+            eprintln!("[{log_tag}] running_thread_global=err({e:?})");
             None
         }
     };
@@ -237,9 +272,9 @@ pub fn boot(
         let dropped = bindings.len();
         bindings.clear();
         fn64_abi::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
-        eprintln!("[corpus-reel] kernel_authority=GuestKernel (0 kernel bindings; dropped {dropped})");
+        eprintln!("[{log_tag}] kernel_authority=GuestKernel (0 kernel bindings; dropped {dropped})");
     } else {
-        eprintln!("[corpus-reel] kernel_authority=HostKernel ({} host bindings)", bindings.len());
+        eprintln!("[{log_tag}] kernel_authority=HostKernel ({} host bindings)", bindings.len());
     }
     fn64_abi::configure_tv_type(fn64_runtime::TvType::Ntsc);
     fn64_abi::load_rom(rom.bytes.clone());
@@ -252,7 +287,9 @@ pub fn boot(
     fn64_abi::set_trace_enabled(false);
     fn64_abi::set_device_trace_enabled(false);
     fn64_abi::set_audio_task_lle_accuracy();
-    fn64_abi::set_audio_backend(audio, fn64_cpu_runtime::RDRAM_LEN);
+    if let Some(audio) = audio {
+        fn64_abi::set_audio_backend(audio, fn64_cpu_runtime::RDRAM_LEN);
+    }
     fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
         save_type,
     )));
@@ -276,7 +313,7 @@ pub fn boot(
     let entry_word = boot_words[entry_word_idx];
     let entry_bank = BankId::new(0x0000_0000_0000_b007);
     let mut program = BlockProgram::new();
-    program.set_execution_destination_history_enabled(false);
+    program.set_execution_destination_history_enabled(wait_pc_telemetry);
     program
         .register(
             CodeBank::new(entry_bank, GuestPc::new(entry_pc), vec![entry_word]).unwrap(),
@@ -342,7 +379,7 @@ pub fn boot(
     }
     fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
     fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
-    fn64_abi::recompiled::set_spin_telemetry_enabled(false);
+    fn64_abi::recompiled::set_spin_telemetry_enabled(wait_pc_telemetry);
 
     BootInfo {
         cart_id,
@@ -351,5 +388,6 @@ pub fn boot(
             .map(|b| format!("{b:02x}"))
             .collect(),
         save_type: format!("{save_type:?}"),
+        host_kernel: has_host_kernel,
     }
 }

@@ -1,0 +1,727 @@
+//! Headless dynamic-mapped boot of one ROM: field pump, per-field trace, run
+//! record and stall diagnostics. A library so other drivers reuse the pump.
+
+// Shared with tools/corpus-reel and tools/stage-d; the probe calls only boot_with.
+#[allow(dead_code)]
+#[path = "../../corpus-reel/src/boot.rs"]
+mod boot;
+
+use sha2::{Digest, Sha256};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Checkout this binary was built from, as stamped by `scripts/probe-at-main.sh`.
+/// Any other build is `unstamped`: a build script cannot see edits in path
+/// dependencies, so it could not truthfully claim a clean tree.
+const FN64_SHA: &str = match option_env!("FN64_BUILD_SHA") {
+    Some(sha) => sha,
+    None => "unstamped",
+};
+const FN64_DIRTY: &str = match option_env!("FN64_BUILD_DIRTY") {
+    Some(dirty) => dirty,
+    None => "unknown",
+};
+
+const VI_FIELD_NS: u64 = 16_666_667;
+const PRESENT_BUDGET_MS: f64 = VI_FIELD_NS as f64 / 1_000_000.0;
+const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
+const RECORD_SCHEMA: &str = "fn64.k10-probe.run.v1";
+
+#[derive(Clone, Copy)]
+enum RunOutcome {
+    Completed,
+    TimedOut,
+    SkippedHostKernel,
+}
+
+impl RunOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::TimedOut => "timed_out",
+            Self::SkippedHostKernel => "skipped_host_kernel",
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Opens `path` for writing without truncating it and refuses it when it is the
+/// same file as anything in `claimed` (compared by open handle, so hard links,
+/// symlinks and `..` spellings all match). The caller truncates only after
+/// every output has been checked.
+fn claim_output(
+    flag: &'static str,
+    path: &Path,
+    claimed: &mut Vec<(&'static str, same_file::Handle)>,
+) -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap_or_else(|err| panic!("open {flag} {}: {err}", path.display()));
+    let handle = same_file::Handle::from_file(file.try_clone().expect("clone output handle"))
+        .unwrap_or_else(|err| panic!("identify {flag} {}: {err}", path.display()));
+    if let Some((other, _)) = claimed.iter().find(|(_, seen)| *seen == handle) {
+        panic!(
+            "{flag} {} is the same file as {other}; refusing to overwrite it",
+            path.display()
+        );
+    }
+    claimed.push((flag, handle));
+    file
+}
+
+fn write_record(file: &mut std::fs::File, record: &serde_json::Value) {
+    use std::io::Seek as _;
+    file.set_len(0).expect("truncate --record");
+    file.rewind().expect("rewind --record");
+    file.write_all(&serde_json::to_vec_pretty(record).expect("serialize --record"))
+        .expect("write --record");
+}
+
+#[derive(Default)]
+struct TimingWindow {
+    samples_ms: Vec<f64>,
+}
+
+struct TimingStats {
+    samples: usize,
+    median_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+}
+
+impl TimingWindow {
+    fn record(&mut self, dur: Duration) {
+        self.samples_ms.push(dur.as_secs_f64() * 1000.0);
+    }
+
+    fn take_stats(&mut self) -> Option<TimingStats> {
+        if self.samples_ms.is_empty() {
+            return None;
+        }
+        self.samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let n = self.samples_ms.len();
+        let pct = |num: usize, den: usize| -> f64 {
+            let idx = ((n - 1) * num) / den;
+            self.samples_ms[idx]
+        };
+        let stats = TimingStats {
+            samples: n,
+            median_ms: pct(50, 100),
+            p95_ms: pct(95, 100),
+            p99_ms: pct(99, 100),
+            max_ms: self.samples_ms[n - 1],
+        };
+        self.samples_ms.clear();
+        Some(stats)
+    }
+}
+
+fn format_stats(stats: &Option<TimingStats>) -> String {
+    stats.as_ref().map_or_else(
+        || "none".to_string(),
+        |s| {
+            format!(
+                "n={} p50={:.1} p95={:.1} p99={:.1} max={:.1}{}",
+                s.samples,
+                s.median_ms,
+                s.p95_ms,
+                s.p99_ms,
+                s.max_ms,
+                if s.max_ms <= PRESENT_BUDGET_MS {
+                    String::new()
+                } else {
+                    format!(" OVER-{PRESENT_BUDGET_MS:.1}ms")
+                },
+            )
+        },
+    )
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// One row per pump, written after the post-VI drain so a field's final
+/// present is in its own row. `field` advances by `max(1, vi)` per pump, so
+/// `vi` (the interrupt count) is the continuity check. Unbuffered: rows
+/// written before a panic or abort survive it.
+fn write_field_trace_row(
+    trace: &mut std::fs::File,
+    pump: u64,
+    field: u64,
+    presents: u64,
+    present_hash: u64,
+) {
+    let (gfx, aud) = fn64_abi::task_counts();
+    let dts = fn64_abi::device_trace_summary();
+    let rdram = fn64_abi::copy_registered_physical_rdram_logical()
+        .map(|bytes| fnv1a_64(&bytes))
+        .expect("--field-trace needs registered physical RDRAM");
+    writeln!(
+        trace,
+        "pump={pump} field={field} vi={} sim={} pi={} si={} ai={} sp={} gfx={gfx} aud={aud} presents={presents} present_hash={present_hash:016x} rdram={rdram:016x}",
+        dts.vi_interrupts,
+        fn64_abi::sim_time(),
+        dts.pi_dma_started,
+        dts.si_dma_started,
+        dts.ai_dma_started,
+        dts.sp_tasks_admitted,
+    )
+    .expect("--field-trace write");
+}
+
+fn is_uniform_rgba(rgba: &[u8]) -> bool {
+    if rgba.len() < 4 {
+        return true;
+    }
+    let first = &rgba[..4];
+    rgba.chunks_exact(4).all(|px| px == first)
+}
+
+fn audio_disabled_by_request() -> bool {
+    std::env::var_os("FN64_NO_AUDIO").is_some()
+}
+
+/// The host's audio device, or `None` under `FN64_NO_AUDIO`.
+fn host_audio() -> Option<Box<dyn fn64_audio::AudioBackend>> {
+    if audio_disabled_by_request() {
+        println!("[fn64-k10-probe] FN64_NO_AUDIO set -- audio output disabled");
+        return None;
+    }
+    use fn64_audio::{AudioBackend as _, AudioConfig, CpalBackend};
+    const N64_BOOT_AI_RATE_HZ: u32 = 32_000;
+    let mut backend = CpalBackend::new();
+    match backend.create(&AudioConfig::new(N64_BOOT_AI_RATE_HZ, 2)) {
+        Ok(()) => {
+            let stream_rate = backend
+                .stream_rate_hz()
+                .unwrap_or_else(|| fn64_audio::HostSampleRateHz::new(N64_BOOT_AI_RATE_HZ));
+            println!(
+                "[fn64-k10-probe] audio output wired (cpal, guest {N64_BOOT_AI_RATE_HZ} Hz -> stream {stream_rate} Hz stereo)"
+            );
+            Some(Box::new(backend))
+        }
+        Err(e) => {
+            eprintln!("[fn64-k10-probe] audio output unavailable ({e})");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Runs one probe from the process arguments; `src/main.rs` is only this call.
+pub fn run() {
+    let mut rom_path: Option<PathBuf> = None;
+    let mut target_fields: u64 = 600;
+    let mut save_type_explicit = false;
+    let mut save_type = fn64_runtime::SaveType::SramBanked;
+    let mut pace_60hz = false;
+    let mut press_a_at: Option<u64> = None;
+    let mut timeout_secs: u64 = 120;
+    let mut sample_wait_pc = false;
+    let mut only_guest_kernel = false;
+    let mut device_trace = false;
+    let mut field_trace_path: Option<PathBuf> = None;
+    let mut record_path: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rom" => rom_path = Some(PathBuf::from(args.next().expect("--rom path"))),
+            "--fields" => target_fields = args.next().expect("--fields").parse().unwrap(),
+            "--pace-60hz" => pace_60hz = true,
+            "--sample-wait-pc" => sample_wait_pc = true,
+            "--only-guest-kernel" => only_guest_kernel = true,
+            "--device-trace" => device_trace = true,
+            "--field-trace" => {
+                field_trace_path = Some(PathBuf::from(args.next().expect("--field-trace path")))
+            }
+            "--record" => record_path = Some(PathBuf::from(args.next().expect("--record path"))),
+            "--press-a-at" => {
+                press_a_at = Some(args.next().expect("--press-a-at").parse().unwrap())
+            }
+            "--timeout-secs" => {
+                timeout_secs = args.next().expect("--timeout-secs").parse().unwrap()
+            }
+            "--save-type" => {
+                save_type_explicit = true;
+                save_type = match args.next().expect("--save-type").as_str() {
+                    "sram" => fn64_runtime::SaveType::SramBanked,
+                    "eeprom4k" => fn64_runtime::SaveType::Eeprom4k,
+                    "eeprom16k" => fn64_runtime::SaveType::Eeprom16k,
+                    "flash" => fn64_runtime::SaveType::FlashRam,
+                    other => panic!("unknown save-type {other}"),
+                };
+            }
+            other => panic!("unknown arg {other}"),
+        }
+    }
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--device-trace] [--field-trace PATH] [--record PATH]");
+
+    // Claim the output paths before booting: a skipped, panicked or killed run
+    // must never leave an earlier run's record or trace for a sweep to read,
+    // and no output may be the ROM or the other output.
+    let mut claimed = vec![(
+        "--rom",
+        same_file::Handle::from_path(&rom_path)
+            .unwrap_or_else(|err| panic!("open --rom {}: {err}", rom_path.display())),
+    )];
+    let mut record_file = record_path
+        .as_deref()
+        .map(|path| claim_output("--record", path, &mut claimed));
+    let mut field_trace = field_trace_path
+        .as_deref()
+        .map(|path| claim_output("--field-trace", path, &mut claimed));
+    for file in record_file.iter().chain(field_trace.iter()) {
+        file.set_len(0).expect("truncate output");
+    }
+    drop(claimed);
+
+    let raw_bytes = std::fs::read(&rom_path).expect("read rom");
+    let file_sha256_hex = sha256_hex(&raw_bytes);
+    let normalized_sha256_hex = fn64_discover_core::rom::normalize(&raw_bytes)
+        .expect("normalize rom")
+        .sha256;
+    drop(raw_bytes);
+    let booted = boot::boot_with(
+        &rom_path,
+        boot::BootOptions {
+            save_type: save_type_explicit.then_some(save_type),
+            audio: host_audio(),
+            log_tag: "fn64-k10-probe",
+            wait_pc_telemetry: sample_wait_pc,
+        },
+    );
+    let cart_id = booted.cart_id;
+    let save_type = booted.save_type;
+    let rom_sha256_hex = booted.rom_sha256_hex;
+    assert_eq!(
+        rom_sha256_hex,
+        normalized_sha256_hex,
+        "--rom {} changed between the probe's read and boot's",
+        rom_path.display()
+    );
+    if device_trace {
+        fn64_abi::set_device_trace_enabled(true);
+    }
+    let requested = serde_json::json!({
+        "fields": target_fields,
+        "timeout_secs": timeout_secs,
+        "pace_60hz": pace_60hz,
+        "press_a_at": press_a_at,
+        "save_type": save_type,
+    });
+    println!(
+        "[fn64-k10-probe] fn64_sha={FN64_SHA} dirty={FN64_DIRTY} cart={cart_id} fields={target_fields} pace_60hz={pace_60hz} save={save_type}"
+    );
+    if only_guest_kernel && booted.host_kernel {
+        println!("[fn64-k10-probe] --only-guest-kernel: HostKernel boot, not run");
+        if let Some(file) = record_file.as_mut() {
+            write_record(
+                file,
+                &serde_json::json!({
+                    "schema": RECORD_SCHEMA,
+                    "fn64_sha": FN64_SHA,
+                    "dirty": FN64_DIRTY,
+                    "rom_sha256": rom_sha256_hex,
+                    "file_sha256": file_sha256_hex,
+                    "requested": requested,
+                    "outcome": RunOutcome::SkippedHostKernel.as_str(),
+                }),
+            );
+        }
+        let _ = fn64_abi::prepare_process_exit();
+        return;
+    }
+
+    let run_start = Instant::now();
+    let deadline = Duration::from_secs(timeout_secs);
+    let field_interval = Duration::from_nanos(VI_FIELD_NS);
+    let mut next_deadline = Instant::now();
+    let mut last_tick: Option<Instant> = None;
+
+    let mut drain = fn64_boot_harness::GuestDrain::default();
+    let mut vi_fields_pumped: u64 = 0;
+    let mut last_heartbeat_field: u64 = 0;
+    let mut pumps: u64 = 0;
+    let mut timed_out = false;
+    let mut unsupported_presents: u64 = 0;
+    let mut presented_frames: u64 = 0;
+    let mut last_heartbeat_presented: u64 = 0;
+    let mut last_published_rgba: Vec<u8> = Vec::new();
+    let mut last_published_size: (u32, u32) = (0, 0);
+    let mut last_hash: u64 = 0;
+    let mut last_blank = true;
+    let mut first_gfx_field: Option<u64> = None;
+    let mut first_nonuniform_field: Option<u64> = None;
+    let mut last_audio_requested: u64 = 0;
+    let mut last_audio_underrun: u64 = 0;
+    let mut pump_times = TimingWindow::default();
+    let mut frame_intervals = TimingWindow::default();
+
+    while vi_fields_pumped < target_fields && run_start.elapsed() < deadline {
+        if pace_60hz {
+            let now = Instant::now();
+            if now < next_deadline {
+                std::thread::sleep(next_deadline - now);
+            }
+            let tick = Instant::now();
+            if let Some(prev) = last_tick {
+                frame_intervals.record(tick.saturating_duration_since(prev));
+            }
+            last_tick = Some(tick);
+            next_deadline = if tick > next_deadline + field_interval {
+                tick + field_interval
+            } else {
+                next_deadline + field_interval
+            };
+        }
+
+        let pump_started = Instant::now();
+        let start_vi_interrupts = fn64_abi::device_trace_summary().vi_interrupts;
+        let mut device_advances: u32 = 0;
+        let mut inner_steps: u32 = 0;
+        loop {
+            inner_steps = inner_steps.wrapping_add(1);
+            if (inner_steps & 0x3ff) == 0 && run_start.elapsed() >= deadline {
+                timed_out = true;
+                break;
+            }
+            if let Some(at) = press_a_at {
+                let btn = if (vi_fields_pumped >= at && vi_fields_pumped < at + 10)
+                    || (vi_fields_pumped >= at + 60 && vi_fields_pumped < at + 70)
+                {
+                    0x9000
+                } else {
+                    0
+                };
+                fn64_abi::set_controller_state(0, btn, 0, 0);
+            }
+            let next_priority = fn64_abi::next_runnable_priority();
+            let guest_thread_started = fn64_abi::has_started_guest_thread();
+            match drain.before_step(next_priority, guest_thread_started) {
+                fn64_boot_harness::DrainDecision::Step => {
+                    assert!(fn64_abi::run_one_step());
+                    drain.record_step(
+                        next_priority.expect("runnable priority"),
+                        guest_thread_started,
+                    );
+                    if fn64_abi::device_trace_summary().vi_interrupts > start_vi_interrupts {
+                        break;
+                    }
+                }
+                fn64_boot_harness::DrainDecision::AdvanceField => {
+                    if fn64_abi::next_vi_deadline().is_some() {
+                        let adv = drain.advance_to_next_device_event();
+                        device_advances += 1;
+                        if matches!(adv, fn64_boot_harness::DeviceAdvance::ViFields { .. }) {
+                            break;
+                        }
+                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                            break;
+                        }
+                    } else if let Some(target) = fn64_abi::next_device_deadline() {
+                        let current = fn64_abi::sim_time();
+                        fn64_abi::advance_virtual_time(target.max(current));
+                        drain.begin_field();
+                        device_advances += 1;
+                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                            break;
+                        }
+                    } else {
+                        drain.begin_field();
+                        break;
+                    }
+                }
+            }
+        }
+        // A pump cut short by the deadline is not a field: counting or tracing
+        // it would let a timeout reach the requested field count.
+        if timed_out {
+            break;
+        }
+        let delta_vi = fn64_abi::device_trace_summary()
+            .vi_interrupts
+            .saturating_sub(start_vi_interrupts);
+        vi_fields_pumped = vi_fields_pumped.saturating_add(delta_vi.max(1));
+        pump_times.record(pump_started.elapsed());
+
+        pumps += 1;
+        while let Some(delivery) = fn64_abi::take_presented_post_vi_field() {
+            let field = match delivery {
+                fn64_abi::PresentedPostViFieldDelivery::Ready { field, .. } => field,
+                fn64_abi::PresentedPostViFieldDelivery::Unsupported { .. } => {
+                    unsupported_presents += 1;
+                    continue;
+                }
+            };
+            {
+                let w = field.width();
+                let h = field.height();
+                let rgba = field.rgba8();
+                let size = (w, h);
+                if size != last_published_size || rgba != last_published_rgba.as_slice() {
+                    last_published_size = size;
+                    last_published_rgba.clear();
+                    last_published_rgba.extend_from_slice(rgba);
+                    last_hash = fnv1a_64(rgba);
+                    last_blank = is_uniform_rgba(rgba);
+                    presented_frames += 1;
+                    if !last_blank && first_nonuniform_field.is_none() {
+                        first_nonuniform_field = Some(vi_fields_pumped as u64);
+                    }
+                }
+            }
+        }
+
+        if let Some(trace) = field_trace.as_mut() {
+            write_field_trace_row(trace, pumps, vi_fields_pumped, presented_frames, last_hash);
+        }
+        if first_gfx_field.is_none() && fn64_abi::task_counts().0 > 0 {
+            first_gfx_field = Some(vi_fields_pumped as u64);
+        }
+        if vi_fields_pumped >= last_heartbeat_field.saturating_add(60) {
+            let state = if last_blank { "uniform" } else { "non-uniform" };
+            let scanout = fn64_abi::scanout_vi_framebuffer();
+            let audio = fn64_abi::audio_output_stats();
+            let stream_health = fn64_abi::audio_stream_health().unwrap_or_default();
+            let requested_delta = stream_health
+                .requested_sample_slots
+                .get()
+                .saturating_sub(last_audio_requested);
+            let underrun_delta = stream_health
+                .underrun_sample_slots
+                .get()
+                .saturating_sub(last_audio_underrun);
+            let interval = frame_intervals.take_stats();
+            let pump = pump_times.take_stats();
+            let unique_delta = presented_frames.saturating_sub(last_heartbeat_presented);
+            let audio_note = if audio_disabled_by_request() {
+                " (DISABLED by FN64_NO_AUDIO -- zeros below are the flag, not the guest)"
+            } else {
+                ""
+            };
+            let underrun_pct = if requested_delta == 0 {
+                0.0
+            } else {
+                underrun_delta as f64 * 100.0 / requested_delta as f64
+            };
+            let (w, h) = last_published_size;
+            println!(
+                "[fn64-shell] heartbeat: vi_field #{} unique_presents=+{} (total #{}) post_vi={}x{} ({}, rgba_hash={:016x}); scanout={:?}; vi_interval_ms[{}] pump_ms[{}]; audio{}: ai_buffers={} samples={} nonzero={} backend_buffers={} underrun_window={}/{} slots ({:.2}% STARVED); cumulative={}/{}",
+                vi_fields_pumped,
+                unique_delta,
+                presented_frames,
+                w,
+                h,
+                state,
+                last_hash,
+                scanout,
+                format_stats(&interval),
+                format_stats(&pump),
+                audio_note,
+                audio.ai_buffers,
+                audio.samples,
+                audio.nonzero_samples,
+                audio.backend_buffers,
+                underrun_delta,
+                requested_delta,
+                underrun_pct,
+                stream_health.underrun_sample_slots,
+                stream_health.requested_sample_slots,
+            );
+            let _ = std::io::stdout().flush();
+            last_heartbeat_field = vi_fields_pumped;
+            last_heartbeat_presented = presented_frames;
+            last_audio_requested = stream_health.requested_sample_slots.get();
+            last_audio_underrun = stream_health.underrun_sample_slots.get();
+        }
+    }
+
+    let (gfx, aud) = fn64_abi::task_counts();
+    let dts = fn64_abi::device_trace_summary();
+    let ds = fn64_abi::device_snapshot();
+    let ec = fn64_abi::executor_control_evidence_snapshot();
+    let dyn_telem = fn64_abi::recompiled::copy_dynamic_mapped_execution_telemetry_v1();
+    let dyn_units = dyn_telem.aggregates.len();
+    let dyn_activations: u64 = dyn_telem
+        .aggregates
+        .iter()
+        .map(|a| a.activations)
+        .sum::<u64>()
+        .saturating_add(dyn_telem.dropped_identity_activations);
+    if vi_fields_pumped < 60 || dts.vi_interrupts == 0 || last_blank {
+        let blocked_queues = ec
+            .queues
+            .iter()
+            .filter(|q| {
+                !q.queue.blocked_receivers.is_empty() || !q.queue.blocked_senders.is_empty()
+            })
+            .count();
+        println!(
+            "[fn64-k10-probe] diag: vi_irqs={} pi_dma={} si_dma={} ai_dma={} sp_dma={} sp_tasks={} rcp_started={} rcp_done={} mi_pending=0x{:02x} mi_mask=0x{:02x} vi_vsync=0x{:x} vi_intr=0x{:x} sp_status=0x{:x} dpc_status=0x{:x} pi_status=0x{:x} si_status=0x{:x} threads={} runq={} blocked_q={} events={} timers={} cp0_cnt=0x{:x} cp0_cmp=0x{:x} sim_time={} next_pri={:?} next_vi={:?} next_dev={:?}",
+            dts.vi_interrupts,
+            dts.pi_dma_started,
+            dts.si_dma_started,
+            dts.ai_dma_started,
+            dts.sp_dma_started,
+            dts.sp_tasks_admitted,
+            dts.rcp_tasks_started,
+            dts.rcp_tasks_completed,
+            ds.mi_pending,
+            ds.mi_mask,
+            ds.vi_v_sync,
+            ds.vi_intr,
+            ds.sp_status,
+            ds.dpc_status,
+            ds.pi_status,
+            ds.si_status,
+            ec.threads.len(),
+            ec.run_queue.len(),
+            blocked_queues,
+            ec.event_table.len(),
+            ec.timers.firing_order.len(),
+            ec.cp0_count,
+            ec.cp0_compare,
+            ec.sim_time,
+            fn64_abi::next_runnable_priority(),
+            fn64_abi::next_vi_deadline(),
+            fn64_abi::next_device_deadline(),
+        );
+        for t in &ec.threads {
+            println!(
+                "[fn64-k10-probe] census.thread: id={:?} pri={:?} state={:?} started={}",
+                t.id, t.priority, t.state, t.started
+            );
+        }
+        println!("[fn64-k10-probe] census.running: {:?}", ec.running);
+        for q in &ec.queues {
+            let events: Vec<u32> = ec
+                .event_table
+                .iter()
+                .filter(|e| e.queue_addr == q.address)
+                .map(|e| e.event)
+                .collect();
+            let timers = ec
+                .timers
+                .firing_order
+                .iter()
+                .filter(|t| t.queue_addr == q.address)
+                .count();
+            if q.queue.blocked_receivers.is_empty() && q.queue.blocked_senders.is_empty() {
+                continue;
+            }
+            println!(
+                "[fn64-k10-probe] census.blocked_queue: addr={:?} cap={} msgs={} events={:?} timers={} receivers={:?} senders={:?}",
+                q.address, q.queue.capacity, q.queue.messages.len(), events, timers,
+                q.queue.blocked_receivers, q.queue.blocked_senders
+            );
+        }
+        for w in ec.stopped_waits.iter().chain(ec.orphaned_waits.iter()) {
+            println!("[fn64-k10-probe] census.wait: {w:?}");
+        }
+        println!(
+            "[fn64-k10-probe] census.events: {:?}",
+            ec.event_table
+                .iter()
+                .map(|e| (e.event, e.queue_addr))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "[fn64-k10-probe] census.timers: {}",
+            ec.timers.firing_order.len()
+        );
+        if device_trace {
+            use fn64_runtime::{DeviceTraceKind, InterruptSource};
+            let trace = fn64_abi::copy_device_trace();
+            let tail: Vec<String> = trace
+                .iter()
+                .rev()
+                .filter(|e| {
+                    !matches!(
+                        e.kind,
+                        DeviceTraceKind::ViInterrupt
+                            | DeviceTraceKind::MiInterruptRaised(InterruptSource::Vi)
+                            | DeviceTraceKind::MiInterruptCleared(InterruptSource::Vi)
+                    )
+                })
+                .take(12)
+                .map(|e| format!("{e:?}"))
+                .collect();
+            println!(
+                "[fn64-k10-probe] census.device_tail: total={} {:?}",
+                trace.len(),
+                tail
+            );
+        } else {
+            println!("[fn64-k10-probe] census.device_tail: retention off (--device-trace)");
+        }
+        if sample_wait_pc {
+            let spin = fn64_abi::recompiled::copy_spin_telemetry_snapshot();
+            println!("[fn64-k10-probe] spin_telemetry: {}", spin.format_compact());
+        }
+    }
+    fn64_abi::recompiled::report_dispatch_census();
+    if fn64_abi::executor_yield_census_armed() {
+        println!(
+            "[fn64-k10-probe] census.yields: {:?} names={:?}",
+            fn64_abi::executor_yield_census_totals(),
+            fn64_runtime::YIELD_KIND_NAMES
+        );
+    }
+    let elapsed = run_start.elapsed().as_secs_f64();
+    let outcome = if timed_out || vi_fields_pumped < target_fields {
+        RunOutcome::TimedOut
+    } else {
+        RunOutcome::Completed
+    };
+    let first_gfx = first_gfx_field.map_or(-1, |f| f as i64);
+    let first_nonuniform = first_nonuniform_field.map_or(-1, |f| f as i64);
+    println!(
+        "[fn64-k10-probe] done: cart={cart_id} vi_fields={vi_fields_pumped} vi_irqs={} blank={last_blank} unique_presents={presented_frames} gfx_tasks={gfx} audio_tasks={aud} dyn_units={dyn_units} dyn_activations={dyn_activations} first_gfx_field={first_gfx} first_nonuniform_field={first_nonuniform} elapsed={elapsed:.2}s fn64_sha={FN64_SHA} dirty={FN64_DIRTY} unsupported_presents={unsupported_presents} outcome={}",
+        dts.vi_interrupts,
+        outcome.as_str(),
+    );
+    if let Some(file) = record_file.as_mut() {
+        let record = serde_json::json!({
+            "schema": RECORD_SCHEMA,
+            "fn64_sha": FN64_SHA,
+            "dirty": FN64_DIRTY,
+            "rom_sha256": rom_sha256_hex,
+            "file_sha256": file_sha256_hex,
+            "requested": requested,
+            "outcome": outcome.as_str(),
+            "unsupported_presents": unsupported_presents,
+            "vi_fields": vi_fields_pumped,
+            "vi_irqs": dts.vi_interrupts,
+            "pumps": pumps,
+            "unique_presents": presented_frames,
+            "blank": last_blank,
+            "gfx_tasks": gfx,
+            "audio_tasks": aud,
+            "dyn_units": dyn_units,
+            "dyn_activations": dyn_activations,
+            "first_gfx_field": first_gfx,
+            "first_nonuniform_field": first_nonuniform,
+            "timed_out": matches!(outcome, RunOutcome::TimedOut),
+            "elapsed_secs": elapsed,
+        });
+        write_record(file, &record);
+    }
+    let _ = fn64_abi::prepare_process_exit();
+}

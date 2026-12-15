@@ -2,12 +2,15 @@
 # Run a command while holding one Studio `build` slot (FactoryOS build-slot pool,
 # capacity 3 across every project). CARGO_BUILD_JOBS is per invocation, so without
 # a shared cap 7+ concurrent builds oversubscribe the 18 cores; a slot is the cap.
+# `--pool run` takes a `run` slot instead: heavy non-cargo work (probes, sweeps,
+# captures), one process per slot; the pool admits a holder only under a load cap.
 #
-# Usage: scripts/pipeline-slot.sh [--holder NAME] [--wait-sec N] -- <command...>
+# Usage: scripts/pipeline-slot.sh [--pool build|run] [--holder NAME] [--wait-sec N] -- <command...>
 #        scripts/pipeline-slot.sh <command...>
 #
-# Re-entrant: FN64_BUILD_SLOT_HELD marks a process tree that already owns a slot,
-# so nested calls (land.sh -> local-gate.sh -> cargo-slot.sh) run straight through.
+# Re-entrant per pool: FN64_BUILD_SLOT_HELD (FN64_RUN_SLOT_HELD) marks a process
+# tree that already owns a slot of that pool, so nested calls
+# (land.sh -> local-gate.sh -> cargo-slot.sh) run straight through.
 # Lock order (pm/scripts/lib/slot-lock.mjs): take ship-lock before a slot, never
 # wait for ship-lock while holding one.
 # FN64_BUILD_SLOT=off opts out (hosts without the Studio pm tooling).
@@ -16,22 +19,33 @@ set -euo pipefail
 
 holder="fn64-${FN64_LANE:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)}"
 wait_sec=3600
+pool=build
+value() {
+  [[ $# -ge 2 && -n "$2" ]] || { echo "pipeline-slot: $1 needs a value" >&2; exit 2; }
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --holder) holder="$2"; shift 2 ;;
-    --wait-sec) wait_sec="$2"; shift 2 ;;
+    --pool) value "$@"; pool="$2"; shift 2 ;;
+    --holder) value "$@"; holder="$2"; shift 2 ;;
+    --wait-sec) value "$@"; wait_sec="$2"; shift 2 ;;
     --) shift; break ;;
     *) break ;;
   esac
 done
 [[ $# -gt 0 ]] || { echo "pipeline-slot: no command given" >&2; exit 2; }
+case "$pool" in
+  build)
+    held_var=FN64_BUILD_SLOT_HELD
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+    # shellcheck source=pipeline-build-root.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/pipeline-build-root.sh"
+    fn64_build_root_setup
+    ;;
+  run) held_var=FN64_RUN_SLOT_HELD ;;
+  *) echo "pipeline-slot: unknown pool '$pool' (build, run)" >&2; exit 2 ;;
+esac
 
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
-# shellcheck source=pipeline-build-root.sh
-source "$(dirname "${BASH_SOURCE[0]}")/pipeline-build-root.sh"
-fn64_build_root_setup
-
-if [[ -n "${FN64_BUILD_SLOT_HELD:-}" || "${FN64_BUILD_SLOT:-}" == "off" ]]; then
+if [[ -n "${!held_var:-}" || "${FN64_BUILD_SLOT:-}" == "off" ]]; then
   exec "$@"
 fi
 
@@ -41,6 +55,6 @@ for c in "${FN64_BUILD_SLOT_CLI:-}" "$HOME/.config/pm/bin/build-slot.mjs" /Volum
 done
 [[ -n "$slot_cli" ]] || { echo "pipeline-slot: build-slot.mjs not found; set FN64_BUILD_SLOT_CLI or FN64_BUILD_SLOT=off" >&2; exit 1; }
 
-echo "pipeline-slot: waiting for build slot (holder $holder)" >&2
-exec node "$slot_cli" exec --pool build --holder "$holder" --wait-sec "$wait_sec" -- \
-  env FN64_BUILD_SLOT_HELD=1 "$@"
+echo "pipeline-slot: waiting for $pool slot (holder $holder)" >&2
+exec node "$slot_cli" exec --pool "$pool" --holder "$holder" --wait-sec "$wait_sec" -- \
+  env "$held_var=1" "$@"

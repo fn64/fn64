@@ -1,0 +1,54 @@
+[package]
+name = "fn64-k10-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Headless dynamic-mapped boot of one ROM: per-field trace, run record, stall diagnostics"
+
+# Standalone workspace: the dynamic-mapped-runtime feature must not leak into
+# the root workspace's feature unification.
+[workspace]
+resolver = "2"
+
+[dependencies]
+fn64-abi = { path = "../../crates/fn64-abi", features = ["recomp-rs", "dynamic-mapped-runtime"] }
+fn64-audio = { path = "../../crates/fn64-audio" }
+fn64-boot-harness = { path = "../../crates/fn64-boot-harness", features = ["recomp-rs"] }
+fn64-cpu-runtime = { path = "../../crates/fn64-cpu-runtime", default-features = false, features = ["dynamic-mapped-runtime"] }
+fn64-discover-core = { path = "../../crates/fn64-discover-core", features = ["dynamic-host-binding-adapter"] }
+fn64-render = { path = "../../crates/fn64-render" }
+fn64-render-wgpu = { path = "../../crates/fn64-render-wgpu" }
+fn64-runtime = { path = "../../crates/fn64-runtime" }
+same-file = "1.0.6"
+serde_json = "1"
+sha2 = "0.10"
+
+[patch.crates-io]
+wgpu-hal = { path = "../../vendor/wgpu-hal-30.0.0" }
+
+# Line tables on the runtime crates keep `sample`/perf stacks symbolized.
+[profile.release]
+debug = false
+
+[profile.release.package.fn64-k10-probe]
+debug = 1
+
+[profile.release.package.fn64-cpu-runtime]
+codegen-units = 1
+debug = 1
+
+[profile.release.package.fn64-runtime]
+codegen-units = 1
+debug = 1
+
+[profile.release.package.fn64-abi]
+codegen-units = 1
+debug = 1
+
+[profile.release.package.fn64-audio]
+codegen-units = 1
+debug = 1
+
+[profile.release.package.fn64-render-wgpu]
+codegen-units = 1
+debug = 1

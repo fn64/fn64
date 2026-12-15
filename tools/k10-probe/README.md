@@ -1,0 +1,84 @@
+# k10-probe
+
+Headless dynamic-mapped boot of one ROM, stepped in virtual time, for corpus
+measurement: speed, per-field differential traces, and stall diagnostics. It
+boots through the same `tools/corpus-reel/src/boot.rs` as the corpus reel and
+the Stage D probe, with static recompiled code withheld: every block runs on the
+dynamic-mapped path.
+
+Nothing here names a title or holds a ROM. Write outputs outside git (for corpus
+work, `~/.local/state/pm/fn64-corpus-audit/`, dirs 0700, files 0600).
+
+## Get a binary
+
+    bin=$(scripts/probe-at-main.sh)                 # origin/main, fetched first
+    bin=$(scripts/probe-at-main.sh --ref my-branch) # any commit-ish in this clone
+
+`probe-at-main.sh` builds from a fresh `git archive` export of exactly that commit,
+holding one build slot, and caches one binary per commit under
+`<git-common-dir>/fn64-tool-cache/`. Every run line and record then names the
+commit it measured. Use it instead of a private copy of this crate: copies drift
+from main (one out-of-tree copy kept a hand-written IPL3 table after main
+replaced it). `--tool corpus-reel` and `--tool stage-d` build those tools the
+same way.
+
+Or build and run in one step, holding one `run` slot (on Studio the run pool
+caps heavy non-cargo processes and admits them only under a load limit):
+
+    scripts/probe-at-main.sh --holder <lane> -- --rom ROM --fields 300 --record run.json
+
+Everything after `--` goes to the probe and the exit status is the probe's.
+Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
+
+## Flags
+
+    --rom PATH            required
+    --fields N            VI fields to pump (default 600)
+    --timeout-secs S      wall-clock cap (default 120)
+    --pace-60hz           sleep to real time between fields
+    --press-a-at FIELD    hold START+A for 10 fields at FIELD and FIELD+60
+    --save-type sram|eeprom4k|eeprom16k|flash   (default: flash if osFlash* is bound, else sram)
+    --sample-wait-pc      execution-destination history and spin telemetry
+    --only-guest-kernel   exit without running when discovery binds a HostKernel
+    --device-trace        retain device events for the stall census tail (memory grows with run length)
+    --field-trace PATH    one row per pump (below)
+    --record PATH         JSON run record, schema fn64.k10-probe.run.v1
+
+Environment: `FN64_NO_AUDIO` (no host audio device), plus the runtime's own
+knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
+`FN64_EXECUTOR_YIELD_CENSUS`, ... in `docs/RUNTIME-KNOBS.md`).
+
+## Output
+
+- `[fn64-k10-probe] fn64_sha=… dirty=… cart=… fields=…` at start, a
+  `[fn64-shell] heartbeat: vi_field #N …` line every 60 fields, and a final
+  `done:` line. Sweeps parse `done:` by key; its existing keys keep their
+  order, and new keys (`fn64_sha= dirty= unsupported_presents= outcome=`) are
+  appended. A binary not built by
+  `probe-at-main.sh` reports `fn64_sha=unstamped dirty=unknown`.
+- `--field-trace` rows, written after the post-VI drain and unbuffered (rows
+  before a crash survive it):
+  `pump= field= vi= sim= pi= si= ai= sp= gfx= aud= presents= present_hash= rdram=`.
+  `field` advances by `max(1, vi delta)` per pump, so `vi` is the continuity
+  check. `rdram` is FNV-1a over all of RDRAM. Two runs of one commit match row
+  for row; a diff between commits is a behavior change.
+- `--record` JSON: `outcome` is `completed`, `timed_out` (the deadline cut a
+  pump short or fewer fields ran than requested; a cut pump is never counted
+  or traced) or `skipped_host_kernel`. `rom_sha256` is the byte-order-normalized
+  ROM the run booted, matching the reel and Stage D; `file_sha256` is the file
+  as given. Both come from one read, and the probe panics if boot saw different
+  bytes. `unsupported_presents` counts unsupported post-VI deliveries the probe
+  observed; the presenter holds one pending delivery, so one overwritten
+  between pumps is not seen. Once the ROM opens and both output paths are
+  validated (refused if either names the ROM or the other), both are
+  truncated before boot, so a skipped or crashed run never leaves an earlier
+  run's files behind; a run refused earlier leaves them untouched.
+- Runs that stall (fewer than 60 fields, no VI, or a uniform last frame) also
+  print a `diag:` line and `census.*` lines for threads, queues and devices.
+  The device tail needs `--device-trace`; without it the line says retention
+  is off.
+
+`Cargo.lock` starts as a copy of the workspace lock so versions match; the crate
+is its own workspace to keep `dynamic-mapped-runtime` out of root feature
+unification. `src/lib.rs` holds the probe as `fn64_k10_probe::run()` so other
+drivers can reuse the pump.

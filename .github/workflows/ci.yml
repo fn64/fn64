@@ -220,6 +220,8 @@ jobs:
       - run: python3 -m unittest discover -s tools/corpus-reel -q
       # land.sh's merge train: stacking, bisect-and-eject, conflicts, receipts, orphaned claims.
       - run: python3 scripts/land-train.py --self-test
+      # probe-at-main.sh: one cached, sha-stamped build of an in-tree run tool per commit.
+      - run: python3 scripts/test-probe-at-main.py
       # Owns the frame digests the docs cite, so lint-docs.py's "a hash needs a
       # test" rule has a test to point at. --allow-missing: a plain CI clone
       # has no game checkout beside it (the frames were extracted to their
