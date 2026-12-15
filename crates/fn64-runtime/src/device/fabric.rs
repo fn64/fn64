@@ -1521,6 +1521,30 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.events.first_key_value().map(|(key, _)| key.0)
     }
 
+    /// What a CPU polling `SP_STATUS` for HALT -- the first step of the
+    /// public `osSpTaskLoad` sequence -- is waiting on. Task admission
+    /// requires both the HALT bit and no in-flight completion token.
+    pub fn sp_halt_wait(&self) -> SpHaltWait {
+        let Some(token) = self.pending_sp else {
+            return if self.sp_status & SP_STATUS_HALT != 0 {
+                SpHaltWait::Halted
+            } else {
+                SpHaltWait::NoTaskInFlight {
+                    status: self.sp_status(),
+                }
+            };
+        };
+        self.events
+            .iter()
+            .find_map(|(&(at, _), event)| match event {
+                DeviceEvent::Sp { token: event } if *event == token => {
+                    Some(SpHaltWait::CompletesAt(at))
+                }
+                _ => None,
+            })
+            .unwrap_or(SpHaltWait::RunningUnscheduled)
+    }
+
     /// Exact pending VI interrupt deadline. Hosts use this rather than adding
     /// a cached interval to an older host tick: instruction checkpoints may
     /// advance the shared clock between quiescent field pumps, and VI timing

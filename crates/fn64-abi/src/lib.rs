@@ -341,6 +341,29 @@ pub(crate) fn charge_guest_device_busy_retry() {
     }
 }
 
+/// Spend guest time inside a shim that models a libultra poll loop, toward
+/// `until` but no further than the first event the polling thread could be
+/// preempted by: the poll is charged as one checkpoint, and every deadline
+/// inside a checkpoint commits before any thread resumes. When the executor
+/// cannot name that horizon (see [`Executor::idle_spin_horizon`]) one charge
+/// is at most a back-edge stall budget, the bound any other guest spin has.
+/// Returns `false` without spending anything when no guest coroutine is
+/// executing: host-side callers have no virtual clock to advance.
+pub(crate) fn charge_guest_poll_wait(until: u64) -> bool {
+    if ACTIVE_YIELDER.with(|cell| cell.get()).is_none() {
+        return false;
+    }
+    let now = crate::host::sim_time();
+    let horizon = crate::host::idle_spin_horizon(current_thread_id("guest poll wait"))
+        .unwrap_or(now + u64::from(C_LANE_BACKEDGE_CHECKPOINT_THRESHOLD));
+    let cycles = until.min(horizon).saturating_sub(now).max(1);
+    suspend_active_coroutine(Yield::InstructionCheckpoint {
+        instructions: u32::try_from(cycles).unwrap_or(u32::MAX),
+        stall_cycles: 0,
+    });
+    true
+}
+
 /// How many generated-C loop back-edges one thread may take within a single
 /// `run_one_step` resume before fn64 forces an instruction checkpoint. Real
 /// VR4300 hardware preempts any spin with the ~60 Hz VI interrupt; fn64's

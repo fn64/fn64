@@ -533,6 +533,20 @@ impl RcpTaskCompletionPlan {
     }
 }
 
+/// See [`DeviceFabric::sp_halt_wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpHaltWait {
+    /// HALT is set and no task completion is outstanding.
+    Halted,
+    /// The in-flight task halts the RSP at this instant.
+    CompletesAt(crate::EmulatedInstant),
+    /// A chunked task is running; its completion is scheduled at a later
+    /// host boundary once its final chunk commits.
+    RunningUnscheduled,
+    /// HALT is clear with no task in flight: nothing will ever set it.
+    NoTaskInFlight { status: u32 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PiDomain {
     Domain1,

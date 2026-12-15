@@ -72,7 +72,6 @@ fn next_central_deadline() -> Option<u64> {
 /// one checkpoint: the first central deadline or Compare match, or `None`
 /// when the next checkpoint could switch threads. See
 /// [`fn64_runtime::Executor::idle_spin_horizon`].
-#[cfg(feature = "recomp-rs")]
 pub(crate) fn idle_spin_horizon(thread: fn64_runtime::ThreadId) -> Option<u64> {
     let executor = with_executor(|exec| exec.idle_spin_horizon(thread))?.get();
     let device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));

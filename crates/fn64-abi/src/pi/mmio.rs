@@ -1177,6 +1177,10 @@ pub(crate) fn live_sp_status() -> u32 {
     with_host(|host| host.device_fabric.sp_status())
 }
 
+pub(crate) fn live_sp_halt_wait() -> fn64_runtime::SpHaltWait {
+    with_host(|host| host.device_fabric.sp_halt_wait())
+}
+
 pub(crate) fn live_vi_field() -> u32 {
     with_host(|host| host.device_fabric.vi_field())
 }

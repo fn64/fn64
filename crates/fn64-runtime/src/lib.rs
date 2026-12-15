@@ -56,7 +56,7 @@ pub use device::{
     PifControlCommand, PreparedHostInterruptService, QueuedAiSnapshot,
     RcpPiTiming, RcpTaskCompletion, RcpTaskCompletionPlan, RspExecutionState,
     ScheduledDeviceEventKind, ScheduledDeviceEventSnapshot, ServicedHostInterrupt, SiDmaKind,
-    SiDmaRequest, SpDmaDirection, SpDmaRequest, DPC_STATUS_CLEAR_CLOCK_COUNTER_COMMAND,
+    SiDmaRequest, SpDmaDirection, SpDmaRequest, SpHaltWait, DPC_STATUS_CLEAR_CLOCK_COUNTER_COMMAND,
     DPC_STATUS_CLEAR_CMD_COUNTER_COMMAND, DPC_STATUS_CLEAR_PIPE_COUNTER_COMMAND,
     DPC_STATUS_CLEAR_TMEM_COUNTER_COMMAND, DPC_STATUS_CMD_BUSY, DPC_STATUS_DMA_BUSY,
     DPC_STATUS_END_VALID, DPC_STATUS_FLUSH, DPC_STATUS_FREEZE, DPC_STATUS_START_VALID,

@@ -62,6 +62,327 @@ fn every_legacy_env_var_names_its_replacement() {
     }
 }
 
+/// Interleaving closed: a scheduler loads its next task while the previous
+/// task's SP completion is still scheduled. The public load sequence polls
+/// `SP_STATUS` for HALT, so guest time passes to that completion -- delivering
+/// its `OS_EVENT_SP` -- before the new task is admitted.
+#[test]
+fn os_sp_task_load_polls_for_halt_until_the_running_task_completes() {
+    const TASK_OFFSET: usize = 0x100;
+    const BOOT_OFFSET: u32 = 0x200;
+    const SP_DONE_MSG: u32 = 0x44;
+    const SP_LATENCY: u64 = 500;
+    const OS_EVENT_SP: u32 = 4;
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    crate::load_rom_with_fixed_pi_latency(vec![0; 0x100], 1);
+    let rdram = process_lifetime_rdram();
+    write_test_task_header(
+        rdram,
+        TASK_OFFSET,
+        OsTaskHeader {
+            task_type: fn64_runtime::M_GFXTASK,
+            ucode_boot: 0x8000_0000 | BOOT_OFFSET,
+            ucode_boot_size: 8,
+            ..OsTaskHeader::default()
+        },
+    );
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let queue = RdramAddr::from_offset(0x300);
+    with_executor(|exec| {
+        exec.create_mesg_queue(queue, 2);
+        exec.set_event_mesg(OS_EVENT_SP, queue, SP_DONE_MSG);
+    });
+    crate::pi::start_live_rcp_task_with_latency(
+        fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+        SP_LATENCY,
+    )
+    .unwrap();
+    let fn64_runtime::SpHaltWait::CompletesAt(halts_at) = crate::pi::live_sp_halt_wait() else {
+        panic!("the running task's completion is scheduled")
+    };
+    let observed = Rc::new(RefCell::new(None));
+    let rdram_ptr = rdram.as_mut_ptr() as usize;
+    spawn_test_thread(1, 10, {
+        let observed = Rc::clone(&observed);
+        move || {
+            let mut ctx = ctx_zeroed();
+            ctx.r4 = 0x8000_0000 + TASK_OFFSET as u64;
+            unsafe { osSpTaskLoad_recomp(rdram_ptr as *mut u8, &mut ctx) };
+            let loaded_at = crate::sim_time();
+            let sp_event = with_executor(|exec| exec.recv_mesg(1, queue, false));
+            let second = with_executor(|exec| exec.recv_mesg(1, queue, false));
+            *observed.borrow_mut() = Some((loaded_at, sp_event, second));
+        }
+    });
+    run_to_idle();
+
+    let (loaded_at, sp_event, second) = observed
+        .borrow_mut()
+        .take()
+        .expect("osSpTaskLoad returned to its guest caller");
+    assert_eq!(
+        loaded_at,
+        halts_at.get(),
+        "the HALT poll ends on the cycle the running task halts"
+    );
+    assert_eq!(
+        sp_event,
+        RecvMesgOutcome::Delivered(SP_DONE_MSG),
+        "the previous task's SP interrupt is delivered before the load returns"
+    );
+    assert_eq!(
+        second,
+        RecvMesgOutcome::WouldBlock,
+        "the SP completion posts its event exactly once"
+    );
+    assert_eq!(
+        crate::pi::live_sp_halt_wait(),
+        fn64_runtime::SpHaltWait::Halted
+    );
+}
+
+/// Interleaving closed: two OS timers expire, then the running task halts,
+/// all while a load polls for HALT, and all three post to the one-slot queue
+/// a higher-priority thread drains. Each poll charge ends at the next
+/// deadline, so the receiver runs between them; one charge spanning the whole
+/// SP latency would commit all three at once, filling the queue and dropping
+/// the SP message.
+#[test]
+fn os_sp_task_load_poll_lets_a_woken_higher_priority_thread_run_between_deadlines() {
+    const TASK_OFFSET: usize = 0x100;
+    const BOOT_OFFSET: u32 = 0x200;
+    const MQ_VRAM: u64 = 0xFFFF_FFFF_8000_0300;
+    const MSG_OUT_VRAM: u64 = 0xFFFF_FFFF_8000_0400;
+    const MSG_OUT_OFFSET: usize = 0x400;
+    const SP_LATENCY: u64 = 20_000;
+    const OS_EVENT_SP: u32 = 4;
+    const MESSAGES: [u32; 3] = [0x11, 0x22, 0x44];
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    crate::load_rom_with_fixed_pi_latency(vec![0; 0x100], 1);
+    let rdram = process_lifetime_rdram();
+    write_test_task_header(
+        rdram,
+        TASK_OFFSET,
+        OsTaskHeader {
+            task_type: fn64_runtime::M_GFXTASK,
+            ucode_boot: 0x8000_0000 | BOOT_OFFSET,
+            ucode_boot_size: 8,
+            ..OsTaskHeader::default()
+        },
+    );
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let queue = RdramAddr::from_gpr(MQ_VRAM);
+    crate::pi::start_live_rcp_task_with_latency(
+        fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+        SP_LATENCY,
+    )
+    .unwrap();
+    let fn64_runtime::SpHaltWait::CompletesAt(halts_at) = crate::pi::live_sp_halt_wait() else {
+        panic!("the running task's completion is scheduled")
+    };
+    let start = crate::sim_time();
+    let timer_deadlines = [start + 1_000, start + 2_000];
+    assert!(timer_deadlines[1] < halts_at.get());
+    with_executor(|exec| {
+        exec.create_mesg_queue(queue, 1);
+        exec.set_event_mesg(OS_EVENT_SP, queue, MESSAGES[2]);
+        for (deadline, msg) in timer_deadlines.iter().zip(MESSAGES) {
+            exec.set_timer(deadline - start, 0, queue, msg, 1);
+        }
+    });
+    let rdram_ptr = rdram.as_mut_ptr() as usize;
+    let received = Rc::new(RefCell::new(Vec::new()));
+    spawn_test_thread(2, 20, {
+        let received = Rc::clone(&received);
+        move || {
+            for _ in MESSAGES {
+                let mut ctx = ctx_with(MQ_VRAM, MSG_OUT_VRAM, 1);
+                unsafe { crate::osRecvMesg_recomp(rdram_ptr as *mut u8, &mut ctx) };
+                let rdram = unsafe {
+                    std::slice::from_raw_parts(rdram_ptr as *const u8, MSG_OUT_OFFSET + 4)
+                };
+                let msg = u32::from_ne_bytes(
+                    rdram[MSG_OUT_OFFSET..MSG_OUT_OFFSET + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                received.borrow_mut().push((crate::sim_time(), msg));
+            }
+        }
+    });
+    let loaded = Rc::new(Cell::new(false));
+    spawn_test_thread(1, 10, {
+        let loaded = Rc::clone(&loaded);
+        move || {
+            let mut ctx = ctx_zeroed();
+            ctx.r4 = 0x8000_0000 + TASK_OFFSET as u64;
+            unsafe { osSpTaskLoad_recomp(rdram_ptr as *mut u8, &mut ctx) };
+            loaded.set(true);
+        }
+    });
+    run_to_idle();
+
+    assert!(loaded.get(), "osSpTaskLoad returned to its guest caller");
+    assert_eq!(
+        *received.borrow(),
+        vec![
+            (timer_deadlines[0], MESSAGES[0]),
+            (timer_deadlines[1], MESSAGES[1]),
+            (halts_at.get(), MESSAGES[2]),
+        ],
+        "the receiver runs at each deadline the poll stops on, so no message finds the queue full"
+    );
+}
+
+/// Interleaving closed: a load polls for HALT while a chunked HLE task is
+/// still mid-display-list with no completion scheduled. Its chunks advance
+/// only at a host boundary, which a runnable poller never yields to; the
+/// poll steps them itself until the completion is scheduled.
+#[test]
+fn os_sp_task_load_steps_the_chunked_hle_task_it_polls_on() {
+    use fn64_render_reference::{gbi, ReferenceBackend};
+    const VTX_ADDR: usize = 0x1000;
+    const DL_ADDR: usize = 0x2000;
+    const HEADER_OFF: usize = 0x10;
+    const NEXT_TASK_OFF: usize = 0x3000;
+    const NEXT_BOOT_OFF: u32 = 0x3100;
+    const STEP_BOUND: usize = 64;
+
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; 0x4000];
+    for (i, (xy, rgba)) in [
+        ([8i16, 8], [255u8, 0, 0, 255]),
+        ([56, 8], [0, 255, 0, 255]),
+        ([32, 56], [0, 0, 255, 255]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let off = VTX_ADDR + i * 16;
+        rdram[off..off + 2].copy_from_slice(&xy[0].to_be_bytes());
+        rdram[off + 2..off + 4].copy_from_slice(&xy[1].to_be_bytes());
+        rdram[off + 12..off + 16].copy_from_slice(rgba);
+    }
+    let mut dl = Vec::new();
+    dl.extend_from_slice(&(((gbi::G_VTX as u32) << 24) | (3u32 << 12)).to_be_bytes());
+    dl.extend_from_slice(&(VTX_ADDR as u32).to_be_bytes());
+    for _ in 0..2 {
+        dl.extend_from_slice(&((gbi::G_TRI1 as u32) << 24).to_be_bytes());
+        dl.extend_from_slice(&((1u32 << 8) | 2u32).to_be_bytes());
+    }
+    dl.extend_from_slice(&((gbi::G_ENDDL as u32) << 24).to_be_bytes());
+    dl.extend_from_slice(&0u32.to_be_bytes());
+    rdram[DL_ADDR..DL_ADDR + dl.len()].copy_from_slice(&dl);
+    rdram[HEADER_OFF..HEADER_OFF + 4].copy_from_slice(&fn64_runtime::M_GFXTASK.to_ne_bytes());
+    rdram[HEADER_OFF + 0x30..HEADER_OFF + 0x34].copy_from_slice(&(DL_ADDR as u32).to_ne_bytes());
+
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x8000_0000 + HEADER_OFF as u64;
+    admit_synthetic_hle_task(&mut rdram, HEADER_OFF, &mut ctx);
+    let mut backend = ReferenceBackend::new().with_clear_color([1, 2, 3, 255]);
+    backend.create(&RenderConfig::ntsc(64, 64)).unwrap();
+    prepare_renderer_rdram(&mut rdram);
+    write_test_task_header(
+        &mut rdram,
+        NEXT_TASK_OFF,
+        OsTaskHeader {
+            task_type: fn64_runtime::M_GFXTASK,
+            ucode_boot: 0x8000_0000 | NEXT_BOOT_OFF,
+            ucode_boot_size: 8,
+            ..OsTaskHeader::default()
+        },
+    );
+    set_render_backend(Box::new(backend), rdram.len());
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(
+        crate::pi::live_sp_halt_wait(),
+        fn64_runtime::SpHaltWait::RunningUnscheduled,
+        "the first chunk leaves the task running with no completion scheduled"
+    );
+
+    let rdram_ptr = rdram.as_mut_ptr() as usize;
+    let loaded = Rc::new(Cell::new(false));
+    spawn_test_thread(1, 10, {
+        let loaded = Rc::clone(&loaded);
+        move || {
+            let mut ctx = ctx_zeroed();
+            ctx.r4 = 0x8000_0000 + NEXT_TASK_OFF as u64;
+            unsafe { osSpTaskLoad_recomp(rdram_ptr as *mut u8, &mut ctx) };
+            loaded.set(true);
+        }
+    });
+    for _ in 0..STEP_BOUND {
+        if loaded.get() || !run_one_step() {
+            break;
+        }
+    }
+
+    assert!(
+        loaded.get(),
+        "the load's HALT poll did not finish within {STEP_BOUND} scheduling steps"
+    );
+    assert!(!hle_render_needs_progress());
+    assert_eq!(last_render_error(), None);
+}
+
+/// `SP_STATUS` write command bit 0: clear HALT.
+const SP_CLR_HALT: u32 = 1 << 0;
+
+#[test]
+fn os_sp_task_load_traps_when_halt_is_clear_with_no_task_in_flight() {
+    assert_subprocess_aborts_with(
+        "task_dispatch::tests::dispatch_b::__os_sp_task_load_halt_clear_no_task_abort_subprocess_entry",
+        "osSpTaskLoad_recomp",
+        "has HALT clear with no RSP task in flight",
+    );
+}
+
+#[test]
+#[ignore]
+fn __os_sp_task_load_halt_clear_no_task_abort_subprocess_entry() {
+    if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
+        crate::load_rom(Vec::new());
+        let rdram = process_lifetime_rdram();
+        crate::pi::write_live_sp_status(SP_CLR_HALT);
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x8000_0100;
+        unsafe { osSpTaskLoad_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    }
+}
+
+#[test]
+fn os_sp_task_load_of_a_busy_rsp_traps_without_a_guest_coroutine() {
+    assert_subprocess_aborts_with(
+        "task_dispatch::tests::dispatch_b::__os_sp_task_load_busy_without_coroutine_abort_subprocess_entry",
+        "osSpTaskLoad_recomp",
+        "with no guest coroutine running",
+    );
+}
+
+#[test]
+#[ignore]
+fn __os_sp_task_load_busy_without_coroutine_abort_subprocess_entry() {
+    if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
+        crate::load_rom(Vec::new());
+        let rdram = process_lifetime_rdram();
+        crate::pi::start_live_rcp_task_with_latency(
+            fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+            500,
+        )
+        .unwrap();
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x8000_0100;
+        unsafe { osSpTaskLoad_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    }
+}
+
 #[test]
 fn os_sp_task_load_admits_complete_header_and_rspboot_to_persistent_rsp_memory() {
     const TASK_OFFSET: usize = 0x100;

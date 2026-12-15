@@ -3331,7 +3331,18 @@ scheduler's own contract.
   Scalar DMEM halfword/word accesses walk architectural big-endian bytes at
   the complete 12-bit effective address, including unaligned and bank-wrapped
   accesses; native-word backing is only a storage representation, never an
-  unaligned host integer view. The public `osSpTaskLoad` sequence copies all 64 OSTask bytes
+  unaligned host integer view. The public `osSpTaskLoad` sequence first polls
+  `SP_STATUS` until HALT: a load issued while the previous task still runs
+  spends guest time up to that task's scheduled completion, so its SP
+  interrupt is raised and the kernel posts `OS_EVENT_SP` before admission.
+  Each charge ends at the first deadline that could preempt the poll
+  (`idle_spin_horizon`, or one back-edge stall budget when the executor names
+  none), so a higher-priority thread woken mid-wait runs first; a chunked HLE
+  task with no completion scheduled yet is stepped by the poll itself, one
+  chunk per iteration. The poll needs a running guest coroutine and traps
+  when HALT is clear with no task in flight, or with a task in flight that
+  has neither a scheduled completion nor an HLE chunk left to step. It then
+  copies all 64 OSTask bytes
   to DMEM `0xfc0`, aligned rspboot bytes to IMEM zero, resets PC, and clears a
   preceding task's SIG0/SIG1 yield handshake. `osSpTaskYield` writes the public
   `SP_SET_YIELD`/SIG0 command and returns immediately. After SP completion,

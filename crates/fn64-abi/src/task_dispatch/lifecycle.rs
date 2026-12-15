@@ -2955,8 +2955,64 @@ pub(crate) fn retire_rsp_task_lineage_after_synchronous_result(
     }
 }
 
+/// Guest cycles one `SP_STATUS` poll iteration spends while a chunked HLE
+/// task runs with no completion scheduled; each iteration then steps that
+/// task's next chunk.
+const SP_HALT_POLL_CYCLES: u64 = 4096;
+
+/// The HALT poll that opens `osSpTaskLoad`: a CPU that loads a task while the
+/// previous one still runs spins on `SP_STATUS` until the RSP halts. Guest
+/// time passes in that loop, so the in-flight task's SP completion -- its MI
+/// interrupt and the `OS_EVENT_SP` message the kernel posts for it -- happens
+/// before the load proceeds. Each charge stops at the first event that could
+/// preempt the poll (see [`crate::charge_guest_poll_wait`]), so a higher-priority
+/// thread woken during the wait runs before the poll resumes, as it would on
+/// hardware. A chunked HLE task advances only at a host boundary, which a
+/// runnable poller never yields to, so the poll steps that task itself.
+/// This runs before any status write so the in-flight task's SIG0/SIG1 yield
+/// handshake is still intact when it completes. It needs a running guest
+/// coroutine: a host-side load of a busy RSP traps, since no guest time can
+/// pass.
+fn wait_for_sp_halt() {
+    loop {
+        let wait = crate::pi::live_sp_halt_wait();
+        let until = match wait {
+            fn64_runtime::SpHaltWait::Halted => return,
+            fn64_runtime::SpHaltWait::CompletesAt(at) => at.get(),
+            fn64_runtime::SpHaltWait::RunningUnscheduled => {
+                assert!(
+                    hle_render_needs_progress(),
+                    "osSpTaskLoad_recomp: an RSP task is in flight with no completion \
+                     scheduled and no HLE chunk left to step; the load's HALT poll can \
+                     never finish"
+                );
+                crate::sim_time() + SP_HALT_POLL_CYCLES
+            }
+            fn64_runtime::SpHaltWait::NoTaskInFlight { status } => panic!(
+                "osSpTaskLoad_recomp: SP_STATUS {status:#010x} has HALT clear with no RSP \
+                 task in flight; the load's HALT poll can never finish"
+            ),
+        };
+        if crate::diag_env::diag_env_present("RSP_TRACE_TASK") {
+            eprintln!(
+                "[fn64-rsp-task] load polls for HALT: {wait:?} at {} -> until {until}",
+                crate::sim_time()
+            );
+        }
+        assert!(
+            crate::charge_guest_poll_wait(until),
+            "osSpTaskLoad_recomp: RSP busy ({wait:?}) with no guest coroutine running, \
+             so no guest time can pass for the HALT poll"
+        );
+        if wait == fn64_runtime::SpHaltWait::RunningUnscheduled && hle_render_needs_progress() {
+            advance_hle_render_task();
+        }
+    }
+}
+
 /// `osSpTaskLoad(OSSpTask *sptask)` -- performs the public RSP guide's
-/// CPU-side admission algorithm: with SP halted, copy the complete 64-byte
+/// CPU-side admission algorithm: wait for SP to halt (see
+/// [`wait_for_sp_halt`]), then copy the complete 64-byte
 /// `OSTask` to DMEM `0xfc0`, copy aligned rspboot bytes to IMEM `0`, and set
 /// PC to zero. The raw SP DMA registers use timed active/pending slots; this
 /// synchronous OS call represents its documented DMA-and-poll loops as
@@ -2968,6 +3024,7 @@ pub(crate) fn retire_rsp_task_lineage_after_synchronous_result(
 #[no_mangle]
 pub unsafe extern "C" fn osSpTaskLoad_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osSpTaskLoad_recomp", || {
+        wait_for_sp_halt();
         let ctx = unsafe { &*ctx };
         let task_addr = RdramAddr::from_gpr(ctx.r4);
         let o = task_addr.offset() as usize;

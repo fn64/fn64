@@ -999,6 +999,33 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         );
     }
 
+    #[test]
+    fn sp_halt_wait_names_what_a_halt_poll_is_waiting_on() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::Halted);
+
+        fabric.begin_rcp_task().unwrap();
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::RunningUnscheduled);
+        fabric
+            .finish_rcp_task(RcpTaskCompletionPlan::SpOnly, Cycles::new(5))
+            .unwrap();
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(5)));
+        fabric.write_sp_status(1 << 1);
+        assert_eq!(
+            fabric.sp_halt_wait(),
+            SpHaltWait::CompletesAt(at(5)),
+            "a raw SET_HALT does not retire the in-flight completion token"
+        );
+        fabric.advance_to(at(5), &mut rdram).unwrap();
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::Halted);
+
+        fabric.write_sp_status(1 << 0);
+        assert!(matches!(
+            fabric.sp_halt_wait(),
+            SpHaltWait::NoTaskInFlight { status } if status & SP_STATUS_HALT == 0
+        ));
+    }
 
     #[test]
     fn raw_dp_full_sync_completes_dp_without_starting_sp() {
