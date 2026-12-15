@@ -156,6 +156,13 @@ worktree match once SIGKILLed every process of the user on Studio.
   (the gate was signalled without going through the supervisor: an external kill, OOM, timeout), or
   "exited 128+N" (a process inside the gate was killed). None of these is a test failure.
 * Leftover children of a killed gate are SIGKILLed; the pidfile is removed on exit.
+* The light-step stream (`scripts/gate-light.py`) leads its own process group and is the one
+  owner of what its steps start. It ends that group (SIGTERM, then SIGKILL after 3 s) when it
+  finishes, when the gate's exit trap creates its stop file, or when the gate shell is gone
+  (a SIGKILLed shell runs no trap). The gate never signals the stream by pid; its exit trap
+  waits for the stream to exit, which happens only once that group is swept. A missing rc file
+  fails the gate (`gate-light.py verdict`). A step that starts its own session or process group is outside
+  the sweep.
 * Per-step wall time goes to `<holder>.timings.jsonl` beside the pidfile, one
   `{"run", "mode", "step", "wall_s", "exit"}` line per step (feature-lane commands count as
   their own steps), written by `scripts/gate-timings.py`. The file is emptied when a run

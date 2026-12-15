@@ -80,8 +80,12 @@ gate_report() {
   set +e
   rm -f "${affected_plan:-}"
   trap '' PIPE
-  if [[ -n "$light_pid" ]] && kill -0 "$light_pid" 2>/dev/null; then
-    pkill -TERM -P "$light_pid" 2>/dev/null; kill -TERM "$light_pid" 2>/dev/null
+  # The light stream ends its own process group, what its steps started included; the gate
+  # only asks, by file, and never signals it by pid (kill -0 is a probe). The stream exits
+  # only once that group is swept: its last SIGKILL takes the stream along.
+  if [[ -n "$light_pid" ]]; then
+    : > "$light_dir/stop"
+    for _ in {1..80}; do kill -0 "$light_pid" 2>/dev/null || break; sleep 0.1; done
   fi
   [[ $gate_passed -eq 1 ]] || verdict="did not pass (status $rc; a signal stop can show 0)"
   python3 scripts/gate-timings.py top
@@ -156,7 +160,8 @@ if [[ -n "$light_listing" ]]; then
   light_dir="$(mktemp -d)"; light_log="$light_dir/log"; light_rc="$light_dir/rc"
   light_steps=$(grep -c . <<< "$light_listing")
   printf '\n== %d light steps start in the background (scripts/gate-light.py)\n' "$light_steps"
-  python3 scripts/gate-light.py stream --log "$light_log" --rc "$light_rc" <<< "$light_listing" &
+  python3 scripts/gate-light.py stream --log "$light_log" --rc "$light_rc" --parent $$ \
+    --stop-file "$light_dir/stop" <<< "$light_listing" &
   light_pid=$!
 fi
 
@@ -214,6 +219,7 @@ if [[ -n "$light_pid" ]]; then
   wait "$light_pid" || true
   light_pid=""
   light_poll
+  python3 scripts/gate-light.py verdict --rc "$light_rc" || { cat "$light_log"; exit 1; }
   cat "$light_log"
   count=$((count + light_steps))
 fi

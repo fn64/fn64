@@ -215,6 +215,9 @@ jobs:
       # A self-test the gate runs must not write its fixture steps into the gate's timings file.
       # local-gate: light
       - run: python3 scripts/test-gate-self-test-timings.py
+      # A light step's own subprocesses die with the gate, on a failed gate and a killed one.
+      # local-gate: light
+      - run: python3 scripts/test-gate-light-stop.py
       # local-gate: light
       - run: python3 scripts/pipeline-landed-signal.py --self-test
       # local-gate: light
