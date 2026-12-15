@@ -260,5 +260,13 @@ Observed 2026-12-15 (2C, corpus ledger #160): two unrelated PRs on old bases eac
 the same 7 "regressions" (0 gfx tasks) against `c6afd41b4`. The cause was the boot fixes
 that landed after `c8c2e41fb`, which the old-base branches lacked. Neither PR touched them.
 
+Build each side's probe with `scripts/probe-at-main.sh --ref <sha-or-local-branch>`, never by
+copying `./target/...`: a worktree's target dir lives under the build root, so a copy from
+`./target` can be an old build (2C copied two "rebased" probes that were byte-identical to an
+earlier one). `probe-at-main.sh` takes the path from cargo's own JSON `executable` message,
+files the binary under the commit it was built from, and refuses (exit 3) a `k10-probe` binary
+that does not carry that commit's sha. A cherry-picked candidate is a local commit, so `--ref`
+takes it; the cache is shared across worktrees.
+
 Record the baseline sha and the candidate's base in the run record. A diff whose two
 sides do not share a base is not evidence for or against the candidate.

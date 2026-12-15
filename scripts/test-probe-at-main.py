@@ -166,6 +166,23 @@ class ProbeAtMain(unittest.TestCase):
         self.assertEqual(self.exports(), [])
         self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD"), "main")
 
+    def test_a_binary_filed_under_another_commit_is_refused(self) -> None:
+        second = self.commit_tool("second")
+        old = self.probe("--ref", self.first).stdout.strip()
+        new = self.probe("--ref", "main").stdout.strip()
+        self.assertEqual(Path(new).parent.name, second)
+        shutil.copy2(old, new)  # the stale copy: right path, another commit's binary
+        refused = self.probe("--ref", "main")
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertEqual(refused.stdout, "", "a refused binary must not print a path")
+        self.assertIn(f"does not carry build sha {second}", refused.stderr)
+        ran = self.probe("--ref", "main", "--", "--version")
+        self.assertEqual(ran.returncode, 3, "a refused binary must not run either")
+
+    def test_a_good_binary_reports_its_commit_and_digest_on_stderr(self) -> None:
+        built = self.probe("--ref", "HEAD")
+        self.assertRegex(built.stderr, rf"probe-at-main: {self.first[:12]} -> .* \(sha256 [0-9a-f]{{16}}\)")
+
     def test_stdout_is_only_the_binary_path(self) -> None:
         built = self.probe("--ref", "HEAD")
         self.assertEqual(len(built.stdout.splitlines()), 1)

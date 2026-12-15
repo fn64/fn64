@@ -58,8 +58,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+stamped=0 # 1 when the tool embeds FN64_BUILD_SHA, so the binary can be checked against its commit
 case "$tool" in
-  k10-probe) package="fn64-k10-probe" ;;
+  k10-probe) package="fn64-k10-probe"; stamped=1 ;;
   corpus-reel) package="fn64-corpus-reel" ;;
   stage-d) package="fn64-stage-d" ;;
   *) echo "probe-at-main: unknown tool '$tool' (k10-probe, corpus-reel, stage-d)" >&2; exit 2 ;;
@@ -141,6 +142,19 @@ if [[ ! -x "$bin" ]]; then
       "${BASH:-bash}" "${BASH_SOURCE[0]}" --locked-build --no-fetch --ref "$sha" --tool "$tool" >/dev/null
   fi
 fi
+# A binary is keyed by the commit it was built from, and cargo's own JSON names the file, so a
+# binary copied from some other target dir cannot get here by that path. This is the check for
+# the rest: a tool that embeds its build sha must carry the sha of the commit it is filed under.
+"$python" - "$bin" "$sha" "$stamped" <<'PY' >&2 || exit 3
+import hashlib, sys
+path, sha, stamped = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+data = open(path, "rb").read()
+print(f"probe-at-main: {sha[:12]} -> {path} (sha256 {hashlib.sha256(data).hexdigest()[:16]})")
+if stamped and sha.encode() not in data:
+    print(f"probe-at-main: {path} does not carry build sha {sha}: it was not built from that commit "
+          "(a stale copy, or a target dir that moved under pipeline-slot); remove it and rebuild")
+    sys.exit(1)
+PY
 if [[ "$run" == 1 ]]; then
   exec "$script_dir/pipeline-slot.sh" --pool run ${holder:+--holder "$holder"} -- "$bin" "$@"
 fi
