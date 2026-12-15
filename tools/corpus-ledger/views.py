@@ -18,7 +18,7 @@ METRIC_LABEL = {
     "rc0": "rc==0",
     "A": "Stage A (gate pass)",
     "B": "Stage B (vi_irqs>0)",
-    "C": "Stage C (gfx_tasks>0)",
+    "C": "Stage C (gfx_tasks>0 or raw-kick gfx>0)",
     "NU": "non-uniform image",
     "audio": "nonzero audio",
     "D1": "Stage D1+ (input-responsive)",
@@ -49,7 +49,9 @@ def _metric(row, name: str) -> bool | None:
     if name == "B":
         return None if row["vi_irqs"] is None else row["vi_irqs"] > 0
     if name == "C":
-        return None if row["gfx_tasks"] is None else row["gfx_tasks"] > 0
+        if row["gfx_tasks"] is None and row["raw_kick_gfx"] is None:
+            return None
+        return (row["gfx_tasks"] or 0) > 0 or (row["raw_kick_gfx"] or 0) > 0
     if name == "NU":
         return None if row["non_uniform"] is None else bool(row["non_uniform"])
     if name == "audio":
@@ -484,7 +486,7 @@ def chain(state: State, sha: str, roms: list[str], mode: str | None = None) -> d
 SCOREBOARD_DEFINITIONS = {
     "stage_a_passed": "ROMs whose latest main-scope aot-gate result passed (rc == 0, no unsupported destinations)",
     "stage_b_live_vi": "ROMs whose latest main-scope sweep-60f result has vi_irqs > 0",
-    "stage_c_rendered_gfx": "ROMs whose latest main-scope sweep-60f result has gfx_tasks > 0",
+    "stage_c_rendered_gfx": "ROMs whose latest main-scope sweep-60f result has gfx_tasks > 0 or a raw-kick gfx start",
     "stage_c_nonuniform": "ROMs whose latest main-scope sweep-60f image is not uniform",
     "stage_d_measured": "ROMs with a Stage D verdict in a main-scope stage-d run",
     "stage_d1_input_responsive": "ROMs whose latest Stage D tier is D1 or D2",

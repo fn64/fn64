@@ -203,8 +203,8 @@ directory 0700, files 0600:
   tool's own connections turn on `recursive_triggers`; the guards hold without
   it. The triggers stop accidental rewrites, not `DROP TABLE` or deleting the
   file. The schema carries a version (`PRAGMA user_version`). Opening an older
-  ledger replaces its guards and adds `results.index_row` and the build
-  identity columns of `runs`. If the old ledger
+  ledger replaces its guards and adds `results.index_row`, the
+  `results.raw_kick_*` counts and the build identity columns of `runs`. If the old ledger
   holds a rowid at or below zero, the tool refuses to open it until someone
   inspects that row. `signature_meta` holds
   issue numbers and owner overrides.
@@ -302,9 +302,21 @@ with whatever else that block holds.
 ## What the columns mean
 
 - **A**: the AOT gate passed (`rc == 0`, no unsupported destinations).
-- **B**: `vi_irqs > 0`. **C**: `gfx_tasks > 0`. **NU**: the image is not
-  uniform (`non_uniform`, else `blank == false`, else
-  `first_nonuniform_field >= 0`). **audio**: nonzero PCM.
+- **B**: `vi_irqs > 0`. **C**: `gfx_tasks > 0`, or a graphics task started
+  by a raw SP kick (`rsp_task_starts.raw_kick.gfx > 0`, #363). `gfx_tasks`
+  counts only `osSpTaskLoad` admissions, so a game running its own libultra
+  that clears SP HALT through SP_STATUS never reached C under it. A row
+  without `rsp_task_starts` keeps the old rule, so past runs read as before.
+  Raw-kick audio or other starts do not count. The ledger stores the raw-kick
+  gfx, audio and other counts per result, and refuses a row whose
+  `rsp_task_starts` has no `raw_kick` with all three. Lane 3's offline
+  estimate, not measured: Stage C at 89aee26c (1800 fields) goes from 122 to
+  about 143, and at c8c2e41f (60 fields) from 183 to about 197. Exact counts
+  need a census run that writes the new fields. The census stall signatures
+  (`stall:*`) still follow Lane 2C's vocabulary, which reads `gfx_tasks`
+  alone. **NU**: the image is not uniform (`non_uniform`, else
+  `blank == false`, else `first_nonuniform_field >= 0`). **audio**: nonzero
+  PCM.
 - **D**: the Stage D tier, from `none` up through D0, D1 and D2. `diff`
   reports tier moves as `Stage D tier`. A `no_record` verdict is unmeasured:
   the matrix, chain and scoreboard skip it, so an earlier measured tier stands.

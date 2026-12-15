@@ -253,6 +253,19 @@ def _top_spin_pc(row: dict) -> str | None:
     return m.group(1) if m else None
 
 
+def raw_kick_starts(record: dict) -> dict[str, int]:
+    """`rsp_task_starts.raw_kick` of a census row or capture (#363), as Result
+    fields; empty when the record predates the count."""
+    starts = record.get("rsp_task_starts")
+    if starts is None:
+        return {}
+    kick = starts.get("raw_kick") if isinstance(starts, dict) else None
+    counts = {k: kick.get(k) for k in ("gfx", "audio", "other")} if isinstance(kick, dict) else {}
+    if len(counts) != 3 or any(type(v) is not int or v < 0 for v in counts.values()):
+        raise SourceError(f"rsp_task_starts needs raw_kick with gfx, audio and other counts; got {starts!r}")
+    return {f"raw_kick_{k}": v for k, v in counts.items()}
+
+
 def runtime_result(rom: str, row: dict, kind: str) -> Result:
     d = diag_counters(row)
     vi = _int(row.get("vi_irqs", row.get("vi", row.get("new_vi"))))
@@ -275,7 +288,7 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
         vi_irqs=vi if vi is not None else d.get("vi_irqs"),
         vi_fields=fields, pi_dma=d.get("pi_dma"), gfx_tasks=gfx,
         audio_tasks=audio, audio_nonzero=None if aud_nz is None else bool(aud_nz),
-        non_uniform=_non_uniform(row), fields_per_sec=fps, cpu_s=secs,
+        non_uniform=_non_uniform(row), fields_per_sec=fps, cpu_s=secs, **raw_kick_starts(row),
     )
     panic = _panic(row)
     if panic:
@@ -402,6 +415,7 @@ def reel_results(snap: Snapshot) -> tuple[list[Result], set[str | None]]:
             audio_tasks=cap.get("audio_tasks", 0), audio_nonzero=cap.get("audio_nonzero_samples", 0) > 0,
             non_uniform=cap.get("non_black_frames", 0) > 0, cpu_s=secs,
             fields_per_sec=round(cap["vi_fields"] / secs, 3) if secs and cap.get("vi_fields") else None,
+            **raw_kick_starts(cap),
         )
         if crash:
             # The reel's own key, byte for byte, so it matches the pass's signatures.json.

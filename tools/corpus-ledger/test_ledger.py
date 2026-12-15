@@ -344,6 +344,26 @@ class RecordTests(unittest.TestCase):
         state = views.load_state(store.connect(self.ldir), self.index_rows())
         self.assertIs(views.latest_matrix(state, [ROMS[0]])[ROMS[0]]["stages"]["B"][0], True)
 
+    def test_stage_c_counts_raw_kick_gfx_starts_and_keeps_old_rows(self):
+        def starts(gfx, audio):
+            return {"shim": {"gfx": 0, "audio": 0, "other": 0}, "raw_kick": {"gfx": gfx, "audio": audio, "other": 0}}
+        rows = [
+            {"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 0},
+            {"sha256": ROMS[1], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3},
+            {"sha256": ROMS[2], "rc": 0, "vi_irqs": 60, "gfx_tasks": 0, "rsp_task_starts": starts(5, 0)},
+            {"sha256": ROMS[3], "rc": 0, "vi_irqs": 60, "gfx_tasks": 0, "rsp_task_starts": starts(0, 4)},
+            {"sha256": ROMS[4], "rc": 0, "vi_irqs": 60},
+        ]
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("k.jsonl", rows)))
+        self.assertEqual(rc, 0, out)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        matrix = views.latest_matrix(state, ROMS)
+        self.assertEqual([matrix[r]["stages"].get("C", (None,))[0] for r in ROMS], [False, True, True, False, None])
+        bad = self.sweep("bad.jsonl", [{"sha256": ROMS[0], "rc": 0, "rsp_task_starts": {"shim": {"gfx": 1}}}])
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(bad))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("rsp_task_starts", out)
+
     def test_diff_reports_stage_d_tier_drops(self):
         for name, sha, tier in (("d1", self.sha_a, {"d0": True, "d1": True, "d2": True}), ("d2", self.sha_b, {"d0": True, "d1": True, "d2": False})):
             d = self.root / name
@@ -1255,6 +1275,15 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main", label="x",
                       started_at="t", recorded_at="t", source_file="f", source_digest="d", exec_mode="jit")
+
+    def test_a_version_3_ledger_gains_the_raw_kick_columns(self):
+        self.old_store("8623266e1").connect(self.ldir).close()
+        rows = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 1, "gfx_tasks": 0,
+                 "rsp_task_starts": {"raw_kick": {"gfx": 2, "audio": 0, "other": 0}}}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("v3.jsonl", rows)))[0], 0)
+        conn = store.connect(self.ldir)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
+        self.assertEqual(conn.execute("SELECT raw_kick_gfx FROM results").fetchall()[0][0], 2)
 
     def test_a_ledger_from_before_build_columns_migrates_in_place(self):
         old = self.old_store("afbf43c4").connect(self.ldir)
