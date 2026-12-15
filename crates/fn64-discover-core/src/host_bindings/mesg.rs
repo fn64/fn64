@@ -2,9 +2,9 @@
 //! candidate-classification support), `osPiStartDma`, and message queue recognizers.
 
 use super::core::{
-    absolute_from_lui_offset, authoritative_root, image_words, imm, is_addiu, is_jr_ra, is_lui,
-    is_lw, is_lw_at, is_move_addu, is_store_opcode, is_sw, jal_field, jal_target, join_registers,
-    op, proven_code_interval, rd, rs, rt, BranchCarry, OsPiCandidateLimitKind,
+    absolute_from_lui_offset, authoritative_root, framed_entry, image_words, imm, is_addiu,
+    is_jr_ra, is_lui, is_lw, is_lw_at, is_move_addu, is_store_opcode, is_sw, jal_field, jal_target,
+    join_registers, op, proven_code_interval, rd, rs, rt, BranchCarry, OsPiCandidateLimitKind,
     OsPiDeviceBasePrerequisite, OsPiStartDmaCandidateClassification,
     OsPiStartDmaCandidateOpenReason, OsPiStartDmaShapeCandidate,
 };
@@ -851,12 +851,6 @@ impl MesgAbiState {
             self.registers[register as usize] = value;
         }
     }
-}
-
-fn framed_entry(words: &[u32]) -> Option<i16> {
-    let &first = words.first()?;
-    let frame = imm(first);
-    (frame < 0 && is_addiu(first, 29, 29, frame)).then_some(frame)
 }
 
 fn equality_branch(word: u32) -> bool {

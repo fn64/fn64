@@ -443,6 +443,14 @@ pub(super) fn is_move_addu(word: u32, target: u32, source: u32) -> bool {
         && ((rs(word) == source && rt(word) == 0) || (rt(word) == source && rs(word) == 0))
 }
 
+/// The negative frame size a routine opens with (`addiu $sp, $sp, -N`), or
+/// `None` for an empty slice or any other first word.
+pub(super) fn framed_entry(words: &[u32]) -> Option<i16> {
+    let &first = words.first()?;
+    let frame = imm(first);
+    (frame < 0 && is_addiu(first, 29, 29, frame)).then_some(frame)
+}
+
 pub(super) fn is_jr_ra(word: u32) -> bool {
     op(word) == 0 && word & 0x3f == 8 && rs(word) == 31
 }

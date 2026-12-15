@@ -5526,3 +5526,59 @@ mod branch_carry {
         assert_eq!(value, 1);
     }
 }
+
+mod matcher_prefixes {
+    use crate::host_bindings::{flash::*, io::*, mesg::*, sp_task::*, thread::*, timer::*};
+
+    /// Every matcher, fed every prefix of a routine that passes its entry
+    /// checks, answers without indexing past the slice: end-clamped windows
+    /// hand predicates arbitrarily short tails.
+    #[test]
+    fn every_matcher_rejects_short_prefixes_without_panicking() {
+        let tail = |entry: &[u32], filler: u32| {
+            let mut words = entry.to_vec();
+            words.resize(160, filler);
+            words
+        };
+        let seeds = [
+            tail(&[0x27bd_ffe8], 0xafbf_0014), // addiu sp, sp, -24; sw ra, 20(sp)...
+            tail(&[0x27bd_ffe8], 0x0000_0000),
+            tail(&[0x3c0e_8000, 0x8dce_0000, 0x15c0_0003], 0x3c0e_a600),
+            tail(&[0x3c0e_a480], 0x8dce_0018),
+            tail(&[0x1480_0003, 0, 0x3c04_8000, 0x8c84_0000], 0x8c82_0004),
+        ];
+        for seed in &seeds {
+            for len in 0..=seed.len() {
+                let words = &seed[..len];
+                let _ = is_create_mesg_queue(words)
+                    | is_epi_start_dma(words)
+                    | is_recv_mesg(words)
+                    | is_pi_start_dma(words, 0x8000_0400)
+                    | is_send_mesg(words)
+                    | is_set_event_mesg(words)
+                    | is_si_device_busy(words)
+                    | is_raw_epi_device_io(words)
+                    | is_drive_rom_init(words)
+                    | is_sp_task_load(words)
+                    | is_sp_task_start_go(words, 0x8000_1000, 0x8000_2000)
+                    | is_sp_task_yield(words, 0x8000_2000)
+                    | is_sp_task_yielded(words)
+                    | is_create_thread(words)
+                    | is_start_thread(words)
+                    | is_stop_thread(words, 0x8000_0400)
+                    | is_get_thread_pri(words)
+                    | is_set_thread_pri(words)
+                    | is_set_timer(words)
+                    | is_flash_init(words)
+                    | is_flash_read_id(words, 0x8000_3000)
+                    | is_flash_read_status(words, 0x8000_3000, 0x8000_4000)
+                    | is_flash_clear_status(words, 0x8000_3000, 0x8000_4000)
+                    | is_flash_all_erase(words, 0x8000_3000, 0x8000_4000)
+                    | is_flash_write_buffer(words, 0x8000_3000, 0x8000_4000)
+                    | is_flash_write_array(words, 0x8000_3000, 0x8000_4000)
+                    | is_flash_sector_erase(words, 0x8000_3000, 0x8000_4000)
+                    | is_flash_read_array(words, 0x8000_3000, 0x8000_4000);
+            }
+        }
+    }
+}

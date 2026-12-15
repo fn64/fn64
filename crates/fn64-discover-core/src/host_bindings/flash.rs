@@ -2,7 +2,7 @@
 //! recognizers, and the programmed-IO discovery entry point.
 
 use super::core::{
-    collapse_overlapping_runs, imm, is_addiu, is_jr_ra, jal_field, op, rs, rt, HostBinding,
+    collapse_overlapping_runs, framed_entry, imm, is_jr_ra, jal_field, op, rs, rt, HostBinding,
     HostBindingSymbol,
 };
 use super::io::{epi_io_wrapper_targets, is_raw_epi_device_io};
@@ -12,8 +12,8 @@ use super::io::{epi_io_wrapper_targets, is_raw_epi_device_io};
 /// Public N64 FlashRAM Programming Manual: the device is placed in Silicon ID
 /// mode by writing command `0xE1` through `osEPiWriteIo`, followed by an
 /// 8-byte PI DMA read of `(flash_type, flash_maker)` and completion wait.
-fn is_flash_read_id(words: &[u32], epi_write: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_read_id(words: &[u32], epi_write: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {
@@ -43,8 +43,8 @@ fn is_flash_read_id(words: &[u32], epi_write: u32) -> bool {
 /// Public manual: status-read mode is selected with command `0xD2` through
 /// `osEPiWriteIo`, read back through `osEPiReadIo`, and stored as a single
 /// status byte (`sb`) without a busy-poll loop or other Flash commands.
-fn is_flash_read_status(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_read_status(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {
@@ -73,8 +73,8 @@ fn is_flash_read_status(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
 /// Public manual: selects status mode with command `0xD2` through
 /// `osEPiWriteIo`, then writes zero through a second `osEPiWriteIo` without
 /// reading back status or issuing any erase/program/read-array command.
-fn is_flash_clear_status(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_clear_status(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {
@@ -100,8 +100,8 @@ fn is_flash_clear_status(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
 /// command `0x78` through `osEPiWriteIo`, then polls status through
 /// `osEPiReadIo` in a loop with a backward branch (which separates the
 /// blocking `osFlashAllErase` from the non-blocking `osFlashAllEraseThrough`).
-fn is_flash_all_erase(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_all_erase(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {
@@ -132,8 +132,8 @@ fn is_flash_all_erase(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
 /// Public manual: enters page-buffer write mode with command `0xB4` through
 /// `osEPiWriteIo`, then starts a 128-byte (`0x80`) PI DMA write without
 /// issuing page-program (`0xA5`) or polling status.
-fn is_flash_write_buffer(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_write_buffer(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {
@@ -161,8 +161,8 @@ fn is_flash_write_buffer(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
 /// command `0xA5` through `osEPiWriteIo` (observed: some builds also issue
 /// `0xB4` before `0xA5`), then polls status through `osEPiReadIo` in a loop
 /// with a backward branch.
-fn is_flash_write_array(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_write_array(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {
@@ -197,8 +197,8 @@ fn is_flash_write_array(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
 /// discriminating: the two command constants alone co-occur in fourteen corpus
 /// titles, but only a routine that issues them through *this* title's
 /// programmed-IO seam is that title's sector erase.
-fn is_flash_sector_erase(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_sector_erase(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {
@@ -230,8 +230,8 @@ fn is_flash_sector_erase(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
 /// Public manual: the device is placed in read-array mode with command `0xF0`
 /// before any transfer, and pages are moved in a loop. The fifth and sixth o32
 /// arguments arrive on the caller's frame, above this routine's own.
-fn is_flash_read_array(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_read_array(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let frame = -imm(words[0]);
@@ -270,8 +270,8 @@ fn is_flash_read_array(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
 /// whole 287-ROM corpus originally yielded exactly the titles that genuinely
 /// link the routine (each verified by disassembly), and a post-change 222-ROM
 /// local NTSC before/after sweep yielded identical `osFlashInit` matches.
-fn is_flash_init(words: &[u32]) -> bool {
-    if !(is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0) {
+pub(super) fn is_flash_init(words: &[u32]) -> bool {
+    if framed_entry(words).is_none() {
         return false;
     }
     let Some(body) = flash_body_to_return(words) else {

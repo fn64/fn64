@@ -253,7 +253,10 @@ pub(super) fn epi_io_wrapper_targets(words: &[u32]) -> Option<(u32, u32, u32)> {
 /// Window is 20 words. Measured on WM2000: the guard `lui`/`lw` sits at
 /// +0x00/+0x04 and the `lui $r, 0xA600` at +0x34, i.e. 13 words later, with
 /// register setup and the handle-pointer construction in between.
-fn is_drive_rom_init(words: &[u32]) -> bool {
+pub(super) fn is_drive_rom_init(words: &[u32]) -> bool {
+    if words.len() < DRIVE_ROM_INIT_WORDS {
+        return false;
+    }
     // lui/lw pair loading the once-only guard.
     if !(is_lui(words[0], 14) && is_lw(words[1], 14, 14)) {
         return false;
