@@ -170,9 +170,132 @@ fn main() {{
         UNCACHED_WORD = UNCACHED_WORD,
     );
 
+    run_harness("fn64_cpi_parity", &source, "cpi parity ok");
+}
+
+/// A turn that ends early books what it attempted, identically: a data
+/// fault charges the faulting load (as the dynamic lane's `attempted` count
+/// does), and a checkpoint before a branch pair charges no interlock into it.
+#[test]
+fn early_exits_book_the_same_guest_time_in_every_cpu_lane() {
+    // (name, offset, words, budget, retired, static stall)
+    let cases: [(&str, u32, &[u32], u32, u32, u32); 2] = [
+        (
+            "fault",
+            0x1000,
+            &[
+                0x8FA8_0000, // lw    t0, 0(sp)
+                0x0108_4821, // addu  t1, t0, t0   load-use interlock: 1
+                0x0109_0018, // mult  t0, t1       4 extra
+                0x8D6A_0000, // lw    t2, 0(t3)    TLB refill: t3 is unmapped KUSEG
+            ],
+            64,
+            4,
+            1 + 4,
+        ),
+        (
+            "pair_checkpoint",
+            0x1100,
+            &[
+                0x8FA8_0000, // lw    t0, 0(sp)
+                0x1100_0004, // beq   t0, zero, +0x14   would interlock: 1
+                0x0000_0000, // nop
+            ],
+            2,
+            1,
+            0,
+        ),
+    ];
+    let mut emitted = String::new();
+    let mut checks = String::new();
+    for (name, offset, words, budget, retired, stall) in cases {
+        emitted.push_str(&emit_bank_runner(
+            &BankInput {
+                name: &format!("dense_{name}"),
+                bank: BankId::new(1),
+                vram: 0x8000_0000 | offset,
+                words,
+            },
+            LinkCallLowering::RuntimeResolved,
+        ));
+        emitted.push_str(&emit_sparse_bank_runner(
+            &SparseBankInput {
+                name: &format!("sparse_{name}"),
+                bank: BankId::new(1),
+                blocks: &[BankBlockInput {
+                    vram: 0x8000_0000 | offset,
+                    words,
+                }],
+            },
+            LinkCallLowering::RuntimeResolved,
+        ));
+        checks.push_str(&format!(
+            "    check(\"{name}\", {offset:#X}, &{words:?}, {budget}, ({retired}, {stall} + {LINE_MISS}), dense_{name}, sparse_{name});\n"
+        ));
+    }
+    let source = format!(
+        r#"#![allow(unused_imports)]
+use fn64_cpu_runtime::{{
+    BankId, BlockExit, BlockProgram, BlockRun, CodeBank, CpuException, CpuFault, CpuFaultKind,
+    DynamicMappedUnitCatalogV1, ExecutionKey, GeneratedBankRunner, GuestPc, InstructionBudget,
+    ProgramError, Rdram, RecompContext,
+}};
+
+{emitted}
+
+type AotRunner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;
+
+fn stop_pc(exit: &BlockExit) -> u32 {{
+    match exit {{
+        BlockExit::Checkpoint(key) => key.pc.get(),
+        BlockExit::Fault(fault) => fault.at.pc.get(),
+        other => panic!("expected an early exit, got {{other:?}}"),
+    }}
+}}
+
+fn lane(offset: u32, words: &[u32], budget: u32, aot: Option<AotRunner>) -> (u32, u32, u32) {{
+    let mut storage = vec![0u8; 0x4000];
+    for (k, word) in words.iter().enumerate() {{
+        let at = offset as usize + 4 * k;
+        storage[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }}
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RecompContext::new();
+    ctx.set_r(29, 0xFFFF_FFFF_8000_0100);
+    ctx.set_r(11, 0x0040_0000);
+    let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_0000 | offset));
+    let budget = InstructionBudget::new(budget).unwrap();
+    fn64_cpu_runtime::cpi::reset_icache();
+    let run = match aot {{
+        Some(runner) => runner(entry, budget, &mut ctx, &mut mem),
+        None => DynamicMappedUnitCatalogV1::new([0x5A; 32])
+            .unwrap()
+            .activate_and_run_basic_block_view(entry, budget, &mut ctx, &mut mem, |_| false, |_| false)
+            .expect("the dynamic lane admits the block")
+            .run,
+    }};
+    (stop_pc(&run.exit), run.instructions, fn64_cpu_runtime::take_mmio_stall_cycles())
+}}
+
+fn check(name: &str, offset: u32, words: &[u32], budget: u32, expected: (u32, u32), dense: AotRunner, sparse: AotRunner) {{
+    let dynamic = lane(offset, words, budget, None);
+    assert_eq!((dynamic.1, dynamic.2), expected, "{{name}} dynamic");
+    assert_eq!(lane(offset, words, budget, Some(dense)), dynamic, "{{name}} dense");
+    assert_eq!(lane(offset, words, budget, Some(sparse)), dynamic, "{{name}} sparse");
+}}
+
+fn main() {{
+{checks}    println!("cpi early exits ok");
+}}
+"#
+    );
+    run_harness("fn64_cpi_early_exits", &source, "cpi early exits ok");
+}
+
+fn run_harness(name: &str, source: &str, ok: &str) {
     let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let source_path = out_dir.join("fn64_cpi_parity.rs");
-    let binary_path = out_dir.join("fn64_cpi_parity");
+    let source_path = out_dir.join(format!("{name}.rs"));
+    let binary_path = out_dir.join(name);
     std::fs::write(&source_path, source).expect("write parity harness source");
     let mut compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
     compile.arg("--edition=2021").arg(&source_path);
@@ -191,7 +314,7 @@ fn main() {{
         .output()
         .expect("run the parity harness");
     assert!(
-        run.status.success() && String::from_utf8_lossy(&run.stdout).contains("cpi parity ok"),
+        run.status.success() && String::from_utf8_lossy(&run.stdout).contains(ok),
         "parity harness failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
