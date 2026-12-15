@@ -5,11 +5,13 @@
 #[allow(dead_code)]
 #[path = "../../corpus-reel/src/boot.rs"]
 mod boot;
+mod panic_counters;
 pub use boot::GeneratedProgram;
 
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Checkout stamped by probe-at-main.sh or build-aot-gate.sh.
@@ -44,6 +46,34 @@ impl RunOutcome {
             Self::SkippedHostKernel => "skipped_host_kernel",
         }
     }
+}
+
+static PUBLISHED: panic_counters::Published = panic_counters::Published::new();
+static PANIC_PRINTED: AtomicBool = AtomicBool::new(false);
+static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+
+/// Prints one `panic_counters:` line on the first panic, then chains to the
+/// previous hook (so `panicked at` and the nonzero exit stay). The hook reads
+/// only the lock-free [`PUBLISHED`] snapshot: the panic may have fired with a
+/// runtime lock held.
+fn install_counter_panic_hook() {
+    HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !PANIC_PRINTED.swap(true, Relaxed) {
+                // Best effort: a failed stderr write must not stop the chain to
+                // `prev`, which keeps the original message and exit status.
+                let _ = match PUBLISHED.read() {
+                    Some(counters) => writeln!(std::io::stderr(), "{counters}"),
+                    None => writeln!(
+                        std::io::stderr(),
+                        "[fn64-k10-probe] panic_counters: unavailable (counters mid-update)"
+                    ),
+                };
+            }
+            prev(info);
+        }));
+    });
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -191,8 +221,8 @@ fn is_uniform_rgba(rgba: &[u8]) -> bool {
     if rgba.len() < 4 {
         return true;
     }
-    let first = &rgba[..4];
-    rgba.chunks_exact(4).all(|px| px == first)
+    let (pixels, _) = rgba.as_chunks::<4>();
+    pixels.iter().all(|px| *px == pixels[0])
 }
 
 fn audio_disabled_by_request() -> bool {
@@ -254,6 +284,7 @@ pub fn run_generated(probe: GeneratedProbe) {
 }
 
 fn run_probe(generated: Option<GeneratedProbe>) {
+    install_counter_panic_hook();
     let mut rom_path: Option<PathBuf> = None;
     let mut target_fields: u64 = 600;
     let mut save_type_explicit = false;
@@ -409,6 +440,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut last_blank = true;
     let mut first_gfx_field: Option<u64> = None;
     let mut first_nonuniform_field: Option<u64> = None;
+    let mut counter_publisher = PUBLISHED.publisher();
     let mut last_audio_requested: u64 = 0;
     let mut last_audio_underrun: u64 = 0;
     let mut pump_times = TimingWindow::default();
@@ -524,7 +556,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
                     last_blank = is_uniform_rgba(rgba);
                     presented_frames += 1;
                     if !last_blank && first_nonuniform_field.is_none() {
-                        first_nonuniform_field = Some(vi_fields_pumped as u64);
+                        first_nonuniform_field = Some(vi_fields_pumped);
                     }
                 }
                 delivered_hash = Some(last_hash);
@@ -534,11 +566,23 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             hashes.push(delivered_hash.map(|hash| format!("{hash:016x}")));
         }
 
+        let (snap_gfx, snap_aud) = fn64_abi::task_counts();
+        if first_gfx_field.is_none() && snap_gfx > 0 {
+            first_gfx_field = Some(vi_fields_pumped);
+        }
+        // Before the trace write, which can fail after this field was pumped.
+        counter_publisher.publish(&panic_counters::Counters {
+            vi_fields: vi_fields_pumped,
+            vi_irqs: start_vi_interrupts.saturating_add(delta_vi) as u64,
+            blank: last_blank,
+            unique_presents: presented_frames,
+            gfx_tasks: snap_gfx,
+            audio_tasks: snap_aud,
+            first_gfx_field,
+            first_nonuniform_field,
+        });
         if let Some(trace) = field_trace.as_mut() {
             write_field_trace_row(trace, pumps, vi_fields_pumped, presented_frames, last_hash);
-        }
-        if first_gfx_field.is_none() && fn64_abi::task_counts().0 > 0 {
-            first_gfx_field = Some(vi_fields_pumped as u64);
         }
         if vi_fields_pumped >= last_heartbeat_field.saturating_add(60) {
             let state = if last_blank { "uniform" } else { "non-uniform" };
@@ -675,8 +719,13 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             }
             println!(
                 "[fn64-k10-probe] census.blocked_queue: addr={:?} cap={} msgs={} events={:?} timers={} receivers={:?} senders={:?}",
-                q.address, q.queue.capacity, q.queue.messages.len(), events, timers,
-                q.queue.blocked_receivers, q.queue.blocked_senders
+                q.address,
+                q.queue.capacity,
+                q.queue.messages.len(),
+                events,
+                timers,
+                q.queue.blocked_receivers,
+                q.queue.blocked_senders
             );
         }
         for w in ec.stopped_waits.iter().chain(ec.orphaned_waits.iter()) {

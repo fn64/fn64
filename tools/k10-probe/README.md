@@ -80,6 +80,16 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   validated (refused if either names the ROM or the other), both are
   truncated before boot, so a skipped or crashed run never leaves an earlier
   run's files behind; a run refused earlier leaves them untouched.
+- A panic prints one stderr line before the usual `panicked at` (exit status
+  unchanged):
+  `[fn64-k10-probe] panic_counters: vi_fields= vi_irqs= blank= unique_presents= gfx_tasks= audio_tasks= first_gfx_field= first_nonuniform_field=`
+  with the `done:` counters as of the last pumped field (the start values --
+  zero counts, `blank=true`, `-1` first fields -- if it panics before the
+  first field completes, so `vi_irqs=0` alone does not mean boot never
+  finished). The counters are read as one consistent snapshot; if the
+  pump thread is mid-update for too long the line is
+  `panic_counters: unavailable (counters mid-update)` instead. `run()` and
+  `run_generated()` install this process-wide panic hook once.
 - Runs that stall (fewer than 60 fields, no VI, or a uniform last frame) also
   print a `diag:` line and `census.*` lines for threads, queues and devices.
   The device tail needs `--device-trace`; without it the line says retention
