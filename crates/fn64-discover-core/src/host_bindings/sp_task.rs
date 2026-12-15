@@ -2,8 +2,8 @@
 
 use super::core::{
     imm, is_addiu, is_andi, is_beq, is_jr_ra, is_lui, is_lw_at, is_move_addu, is_store_opcode,
-    is_sw, jal_field, op, rd, rs, rt, unique_entry_match_map, HostBindingDiscoveryError,
-    HostBindingSymbol,
+    is_sw, jal_field, join_registers, op, rd, rs, rt, unique_entry_match_map, BranchCarry,
+    HostBindingDiscoveryError, HostBindingSymbol,
 };
 use crate::resolve::written_gpr;
 use std::collections::BTreeMap;
@@ -139,8 +139,10 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
     let mut boot_dma = false;
     let mut returned = false;
 
+    let mut carry = BranchCarry::new();
     let mut index = 1;
     while index < words.len() {
+        carry.enter(words, index, &mut regs, join_registers(V::Unknown));
         let word = words[index];
         if is_jr_ra(word) {
             returned = true;
@@ -438,8 +440,10 @@ pub(super) fn is_sp_task_yielded(words: &[u32]) -> bool {
     let mut cleared = false;
     let mut returned_bool = false;
     let mut returned = false;
+    let mut carry = BranchCarry::new();
     let mut index = 1;
     while index < words.len() {
+        carry.enter(words, index, &mut regs, join_registers(V::Unknown));
         let word = words[index];
         if is_jr_ra(word) {
             returned = true;

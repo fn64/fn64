@@ -3,8 +3,8 @@
 
 use super::core::{
     absolute_from_lui_offset, imm, is_addiu, is_bne, is_jr_ra, is_lui, is_lw, is_lw_at,
-    is_move_addu, is_sh, is_store_opcode, jal_field, op, rd, rs, rt, HostBindingDiscoveryError,
-    HostBindingSymbol,
+    is_move_addu, is_sh, is_store_opcode, jal_field, join_registers, op, rd, rs, rt, BranchCarry,
+    HostBindingDiscoveryError, HostBindingSymbol,
 };
 use crate::cfg::{classify_control, region_target, ControlOp};
 use crate::resolve::written_gpr;
@@ -535,8 +535,10 @@ pub(super) fn is_start_thread(words: &[u32]) -> bool {
     let mut restored_interrupts = false;
     let mut returned = false;
 
+    let mut carry = BranchCarry::new();
     let mut index = 1;
     while index < words.len() {
+        carry.enter(words, index, &mut regs, join_registers(V::Unknown));
         let word = words[index];
         if is_jr_ra(word) {
             returned = true;

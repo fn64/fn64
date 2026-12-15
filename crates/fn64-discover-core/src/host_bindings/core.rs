@@ -8,8 +8,8 @@ use super::thread::{
     is_get_thread_pri, is_set_thread_pri, set_thread_pri_global, GET_THREAD_PRI_WORDS,
     SET_THREAD_PRI_WORDS,
 };
-use crate::cfg::{Cfg, WordClass};
-use std::collections::BTreeSet;
+use crate::cfg::{classify_control, Cfg, ControlOp, WordClass};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HostBindingSymbol {
@@ -465,6 +465,81 @@ pub(super) fn jal_target(word: u32, pc: u32) -> Option<u32> {
 
 pub(super) fn jal_field(word: u32) -> Option<u32> {
     (op(word) == 3).then_some(word & 0x03ff_ffff)
+}
+
+/// Carries a register-dataflow matcher's state along forward branches.
+///
+/// The matchers walk a routine in address order. A compiler may hoist a
+/// branch-target input into the branch's delay slot (`beq s4,s3,L` /
+/// `addiu a0,s0,4`), and the not-taken path then overwrites it before the walk
+/// reaches `L`. At a word that only branches reach, because it follows an
+/// unconditional transfer, the walk resumes from the joined state those
+/// branches carried; a word that fallthrough also reaches keeps the
+/// address-order state.
+pub(super) struct BranchCarry<S> {
+    pending: BTreeMap<usize, S>,
+}
+
+impl<S: Clone> BranchCarry<S> {
+    pub(super) fn new() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+        }
+    }
+
+    /// Call before interpreting `words[index]`, once the delay slot at
+    /// `index - 1` has been interpreted.
+    pub(super) fn enter(
+        &mut self,
+        words: &[u32],
+        index: usize,
+        state: &mut S,
+        join: impl Fn(&S, &S) -> S,
+    ) {
+        let Some(control) = index
+            .checked_sub(2)
+            .and_then(|at| words.get(at))
+            .map(|&word| classify_control(word))
+        else {
+            return;
+        };
+        if let ControlOp::Branch { target: offset, .. }
+        | ControlOp::UnconditionalBranch { target: offset } = control
+        {
+            let offset = offset as i32;
+            if offset > 0 {
+                let target = index - 1 + offset as usize;
+                let carried = match self.pending.remove(&target) {
+                    Some(earlier) => join(&earlier, state),
+                    None => state.clone(),
+                };
+                self.pending.insert(target, carried);
+            }
+        }
+        let carried = self.pending.remove(&index);
+        let only_branches_reach = matches!(
+            control,
+            ControlOp::J { .. } | ControlOp::UnconditionalBranch { .. } | ControlOp::Jr { .. }
+        );
+        if let (true, Some(carried)) = (only_branches_reach, carried) {
+            *state = carried;
+        }
+    }
+}
+
+/// Joins two register files: a register keeps its value only where both agree.
+pub(super) fn join_registers<V: Copy + PartialEq>(
+    unknown: V,
+) -> impl Fn(&[V; 32], &[V; 32]) -> [V; 32] {
+    move |left, right| {
+        std::array::from_fn(|register| {
+            if left[register] == right[register] {
+                left[register]
+            } else {
+                unknown
+            }
+        })
+    }
 }
 
 pub(super) fn proven_code_interval(

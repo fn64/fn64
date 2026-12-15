@@ -5376,3 +5376,153 @@ mod os_create_thread_forward_cfg_and_window {
         );
     }
 }
+
+mod branch_carry {
+    use super::*;
+    use crate::host_bindings::core::BranchCarry;
+    use crate::host_bindings::mesg::SEND_MESG_WORDS;
+
+    const BASE: u32 = 0x8030_0000;
+
+    fn jal(target: u32) -> u32 {
+        0x0c00_0000 | (target >> 2 & 0x03ff_ffff)
+    }
+
+    fn j(target: u32) -> u32 {
+        0x0800_0000 | (target >> 2 & 0x03ff_ffff)
+    }
+
+    /// `osSendMesg` whose blocking path takes `&mq->fullqueue` from the delay
+    /// slot of the `flag == OS_MESG_BLOCK` branch; the not-taken path restores
+    /// interrupts with `a0 = mask` before the walk reaches the blocking call.
+    fn send_with_hoisted_wait_queue() -> Vec<u32> {
+        let at = |index: usize| BASE + 4 * index as u32;
+        vec![
+            0x27bd_ffd0,      // 0  addiu sp, sp, -48
+            0xafb0_0010,      // 1  sw s0, 16(sp)
+            0x0080_8021,      // 2  move s0, a0          (queue)
+            0xafb5_0024,      // 3  sw s5, 36(sp)
+            0x00a0_a821,      // 4  move s5, a1          (message)
+            0xafb4_0020,      // 5  sw s4, 32(sp)
+            0x00c0_a021,      // 6  move s4, a2          (flag)
+            0xafbf_0028,      // 7  sw ra, 40(sp)
+            jal(0x8031_0000), // 8  __osDisableInt
+            0xafb1_0014,      // 9  sw s1, 20(sp)
+            0x8e03_0008,      // 10 lw v1, 8(s0)         (validCount)
+            0x8e04_0010,      // 11 lw a0, 16(s0)        (msgCount)
+            0x0064_182a,      // 12 slt v1, v1, a0
+            0x1460_000d,      // 13 bnez v1, 27
+            0x0040_8821,      // 14 move s1, v0          (mask)
+            0x2413_0001,      // 15 li s3, OS_MESG_BLOCK
+            0x1293_0005,      // 16 beq s4, s3, 22
+            0x2604_0004,      // 17 addiu a0, s0, 4      (fullqueue, both paths)
+            jal(0x8031_0040), // 18 __osRestoreInt
+            0x0220_2021,      // 19 move a0, s1
+            j(at(50)),        // 20 j return
+            0x2402_ffff,      // 21 li v0, -1
+            0x3c02_8031,      // 22 lui v0, %hi(running)
+            0x8c42_0100,      // 23 lw v0, %lo(running)(v0)
+            jal(0x8031_0080), // 24 __osEnqueueAndYield(a0 = fullqueue)
+            0,                // 25
+            0,                // 26
+            0x8e03_000c,      // 27 lw v1, 12(s0)        (first)
+            0x8e04_0008,      // 28 lw a0, 8(s0)         (validCount)
+            0x8e02_0010,      // 29 lw v0, 16(s0)        (msgCount)
+            0x0064_1821,      // 30 addu v1, v1, a0
+            0x0062_001a,      // 31 div zero, v1, v0
+            0x0000_1010,      // 32 mfhi v0
+            0x8e03_0014,      // 33 lw v1, 20(s0)        (msg)
+            0x0002_1080,      // 34 sll v0, v0, 2
+            0x0043_1021,      // 35 addu v0, v0, v1
+            0xac55_0000,      // 36 sw s5, 0(v0)
+            0x8e02_0008,      // 37 lw v0, 8(s0)
+            0x8e03_0000,      // 38 lw v1, 0(s0)         (mtqueue)
+            0x2442_0001,      // 39 addiu v0, v0, 1
+            0xae02_0008,      // 40 sw v0, 8(s0)
+            0x8c62_0000,      // 41 lw v0, 0(v1)
+            0x1040_0005,      // 42 beqz v0, 48
+            0,                // 43
+            jal(0x8031_00c0), // 44 __osPopThread
+            0x0200_2021,      // 45 move a0, s0
+            jal(0x8031_0100), // 46 osStartThread
+            0x0040_2021,      // 47 move a0, v0
+            jal(0x8031_0040), // 48 __osRestoreInt
+            0x0220_2021,      // 49 move a0, s1
+            0x0000_1021,      // 50 move v0, zero
+            0x8fbf_0028,      // 51 lw ra, 40(sp)
+            0x8fb0_0010,      // 52 lw s0, 16(sp)
+            0x03e0_0008,      // 53 jr ra
+            0x27bd_0030,      // 54 addiu sp, sp, 48
+        ]
+    }
+
+    fn send_outcome(words: &[u32]) -> HostBindingProbeOutcome {
+        let mut image = words.to_vec();
+        image.resize(words.len() + SEND_MESG_WORDS, 0);
+        probe_wm_block_runtime_host_bindings(&image, BASE)
+            .into_iter()
+            .find(|(symbol, _)| *symbol == HostBindingSymbol::OsSendMesg)
+            .map(|(_, outcome)| outcome)
+            .expect("osSendMesg is probed")
+    }
+
+    #[test]
+    fn send_mesg_wait_queue_carried_from_a_branch_delay_slot() {
+        assert_eq!(
+            send_outcome(&send_with_hoisted_wait_queue()),
+            HostBindingProbeOutcome::Resolved { vram: BASE }
+        );
+    }
+
+    #[test]
+    fn send_mesg_without_a_wait_queue_on_the_blocking_path_is_not_matched() {
+        let mut words = send_with_hoisted_wait_queue();
+        words[17] = 0;
+        assert_ne!(
+            send_outcome(&words),
+            HostBindingProbeOutcome::Resolved { vram: BASE }
+        );
+    }
+
+    #[test]
+    fn a_join_that_fallthrough_reaches_keeps_the_address_order_state() {
+        // beq at 0 targets 3; the delay slot sets r4; word 2 overwrites it and
+        // falls through to 3, so 3 sees the overwrite.
+        let words = [0x1000_0002u32 | (5 << 21), 0x2404_0001, 0x2404_0002, 0];
+        let mut carry = BranchCarry::new();
+        let mut value = 0u32;
+        for index in 0..words.len() {
+            carry.enter(
+                &words,
+                index,
+                &mut value,
+                |&a, &b| if a == b { a } else { 0 },
+            );
+            match index {
+                1 => value = 1,
+                2 => value = 2,
+                _ => {}
+            }
+        }
+        assert_eq!(value, 2);
+
+        // After an unconditional jump at 2, word 4 is reached only by the branch.
+        let words = [0x1000_0003u32 | (5 << 21), 0, 0x0800_0000, 0, 0];
+        let mut carry = BranchCarry::new();
+        let mut value = 0u32;
+        for index in 0..words.len() {
+            carry.enter(
+                &words,
+                index,
+                &mut value,
+                |&a, &b| if a == b { a } else { 0 },
+            );
+            match index {
+                1 => value = 1,
+                3 => value = 3,
+                _ => {}
+            }
+        }
+        assert_eq!(value, 1);
+    }
+}

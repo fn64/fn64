@@ -3,10 +3,10 @@
 
 use super::core::{
     absolute_from_lui_offset, authoritative_root, image_words, imm, is_addiu, is_jr_ra, is_lui,
-    is_lw, is_lw_at, is_move_addu, is_store_opcode, is_sw, jal_field, jal_target, op,
-    proven_code_interval, rd, rs, rt, OsPiCandidateLimitKind, OsPiDeviceBasePrerequisite,
-    OsPiStartDmaCandidateClassification, OsPiStartDmaCandidateOpenReason,
-    OsPiStartDmaShapeCandidate,
+    is_lw, is_lw_at, is_move_addu, is_store_opcode, is_sw, jal_field, jal_target, join_registers,
+    op, proven_code_interval, rd, rs, rt, BranchCarry, OsPiCandidateLimitKind,
+    OsPiDeviceBasePrerequisite, OsPiStartDmaCandidateClassification,
+    OsPiStartDmaCandidateOpenReason, OsPiStartDmaShapeCandidate,
 };
 use crate::cfg::{classify_control, BlockTerminator, Cfg, ControlOp, WordClass};
 use crate::facts::FactDb;
@@ -1143,8 +1143,10 @@ pub(super) fn is_send_mesg(words: &[u32]) -> bool {
     let mut restored_frame = false;
     let mut returned = false;
 
+    let mut carry = BranchCarry::new();
     let mut index = 1;
     while index < words.len() {
+        carry.enter(words, index, &mut regs, join_registers(V::Unknown));
         let word = words[index];
         if is_jr_ra(word) {
             if let Some(&slot) = words.get(index + 1) {
@@ -1423,8 +1425,10 @@ pub(super) fn is_set_event_mesg(words: &[u32]) -> bool {
     let mut saw_return = false;
     let mut frame_restored = false;
 
+    let mut carry = BranchCarry::new();
     let mut index = 1;
     while index < words.len() {
+        carry.enter(words, index, &mut registers, join_registers(V::Unknown));
         let word = words[index];
         if is_jr_ra(word) {
             // 1997 restores the frame before `jr`; 1998 may use the delay slot.

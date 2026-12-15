@@ -1,6 +1,9 @@
 //! `osSetTimer` recognizer.
 
-use super::core::{imm, is_addiu, is_jr_ra, is_store_opcode, jal_field, op, rd, rs, rt};
+use super::core::{
+    imm, is_addiu, is_jr_ra, is_store_opcode, jal_field, join_registers, op, rd, rs, rt,
+    BranchCarry,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const SET_TIMER_WORDS: usize = 100;
@@ -77,8 +80,10 @@ pub(super) fn is_set_timer(words: &[u32]) -> bool {
     let mut frame_restored_at: Option<usize> = None;
     let mut post_init_call = false;
 
+    let mut carry = BranchCarry::new();
     let mut index = 1;
     while index < words.len() {
+        carry.enter(words, index, &mut registers, join_registers(V::Unknown));
         let word = words[index];
         if is_jr_ra(word) {
             // Require a pre-return frame restore within 2 words of `jr $ra` so
