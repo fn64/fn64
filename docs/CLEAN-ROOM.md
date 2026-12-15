@@ -88,6 +88,28 @@ The one allowlisted exception is the IPL3 boot-chip digest table. It identifies 
 (a handful of CIC variants), not a ROM. It is listed in `.github/ci/per-rom-allowlist.json` and
 lives in a single module (`fn64-runtime` `boot_globals.rs`); a second copy anywhere else fails the lint.
 
+## No retail titles in git
+
+Retail game titles, cartridge ids and ROM file names do not appear in tracked files, in code,
+comments, test or fixture names, strings, docs or paths. Refer to a ROM by a neutral id: a role id
+(`rom-6fcc`, a prefix of its content digest recorded in the private index) or a description of the
+behavior under test. The compatibility registry (`docs/compat.toml` and the doc generated from it)
+is the one place that names titles, by the owner's decision.
+
+`scripts/lint-clean-room-names.py` (CI docs job and `local-gate.sh`) matches every tracked file's
+content and path against a private denylist, ignoring case and punctuation, on word boundaries. The
+denylist is built by `scripts/gen-title-denylist.py` from the authorized ROM index and lives
+outside git (`~/.local/state/pm/fn64-corpus-audit/clean-room/`, mode 0600), like the gate canaries
+file; common-word names go in `title-exclusions.txt` beside it. On the Studio a missing denylist
+fails the gate. GitHub-hosted CI cannot hold the list and skips with a notice;
+`FN64_TITLE_LINT=skip` does the same on a host without the index and the Studio gate still enforces
+it when the branch lands.
+
+Hits that predate the rule sit in a ratchet, `.github/ci/clean-room-names-baseline.json`
+(`sha256(path)[:16]` to allowed count, so the file holds no titles). It only goes down: a new hit
+fails, and `--write-baseline` after a scrub refuses to raise any count. Do not add baseline entries
+to get a change through.
+
 ## Excluded tools
 
 - **m2c is excluded from this toolchain:** do not install, invoke, vendor,

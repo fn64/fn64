@@ -189,6 +189,11 @@ jobs:
       # (docs/CLEAN-ROOM.md#generic-behavior-only).
       - run: python3 scripts/lint-per-rom.py --self-test
       - run: python3 scripts/lint-per-rom.py
+      # No retail titles in tracked files. The title list is private, so this
+      # skips with a notice on hosted runners and fails closed on the Studio
+      # (docs/CLEAN-ROOM.md#no-retail-titles-in-git).
+      - run: python3 scripts/lint-clean-room-names.py --self-test
+      - run: python3 scripts/lint-clean-room-names.py
       # Task 4.6's invariant: the RT64 characterization crate is a one-way
       # leaf (nothing depends on it), so no literal port can reach a rendered
       # frame. Cargo metadata also verifies its workspace selection.

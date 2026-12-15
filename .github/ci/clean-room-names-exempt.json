@@ -1,0 +1,4 @@
+{
+  "_doc": "Paths scripts/lint-clean-room-names.py does not scan. The public compatibility registry exists to name titles (owner-approved); its generated doc is the same data.",
+  "paths": ["docs/compat.toml", "docs/COMPATIBILITY.md"]
+}

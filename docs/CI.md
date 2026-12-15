@@ -28,6 +28,15 @@ not allowed; fix the hardware/OS model generically (see docs/CLEAN-ROOM.md)". Ve
 `.github/ci/per-rom-allowlist.json`; do not add another entry to get a change through. The rule and
 its reasoning are in `docs/CLEAN-ROOM.md#generic-behavior-only`.
 
+## No retail titles (title lint)
+
+`ci.yml`'s `doc-drift lint` job and the local gate run `scripts/lint-clean-room-names.py`. It matches
+tracked file content and paths against a private title denylist (not in git) and fails on any hit
+beyond the ratchet in `.github/ci/clean-room-names-baseline.json`. It fails closed when the denylist is
+missing on the Studio; on GitHub-hosted runners it skips with a notice. Cold run about 35 s, warm 0.2 s
+(a per-content cache sits beside the denylist). `docs/compat.toml` and `docs/COMPATIBILITY.md` are exempt.
+Rule, generator and ratchet: `docs/CLEAN-ROOM.md#no-retail-titles-in-git`.
+
 ## Windows CI
 
 Windows CI paused (Jeremy 2026-12-14); Windows runs only in the local Studio VM until ready, then re-enabled on the fn64-studio-win runner.
