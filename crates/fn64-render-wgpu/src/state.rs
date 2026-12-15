@@ -332,6 +332,18 @@ impl OtherMode {
         self.high & (1 << 19) != 0
     }
 
+    /// The same mode without perspective correction, for a triangle whose
+    /// texture coefficients are all zero
+    /// ([`crate::raw_dpc::RawTriangle::with_zero_texture_coefficients`]).
+    /// Its W is 0, and 0/0 has no defined quotient, so it keeps S = T = 0
+    /// undivided.
+    pub(crate) const fn without_texture_perspective(self) -> Self {
+        Self {
+            high: self.high & !(1 << 19),
+            low: self.low,
+        }
+    }
+
     /// Other-mode high bit 23. Not present in RT64's `OtherMode` struct;
     /// carried over from the admitted reference's public `ultra64/gbi.h`
     /// provenance only (see module doc).

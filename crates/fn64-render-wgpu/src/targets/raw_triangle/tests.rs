@@ -860,6 +860,11 @@ fn an_unshaded_triangle_reading_shade_draws_zero() {
 /// is the silent substitution every other refusal in this executor exists to
 /// prevent, and it was reachable.
 ///
+/// The production plan never hands this executor such a triangle: it gives an
+/// untextured triangle that samples a tile zero texture coefficients first
+/// (`RawTriangle::with_zero_texture_coefficients`). This guard covers callers
+/// that skip the plan.
+///
 /// Program: `(Zero - Zero) * Zero + Texel0`. `Texel0 = 1` in `colorInputD`'s
 /// shared common table and in `alphaInputABD`.
 #[test]

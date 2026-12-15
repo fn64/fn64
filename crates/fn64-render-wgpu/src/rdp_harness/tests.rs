@@ -321,20 +321,80 @@ fn the_harness_draws_zero_shade_on_an_unshaded_triangle() {
     assert_eq!(covered >> 1, 0, "zero shade has zero RGB, got {covered:#06x}");
 }
 
-/// An UNTEXTURED triangle whose combiner reads `Texel0` reaches
-/// `UnsupportedColorInput`: there is no texel, and a zero substituted here
-/// would draw plausible-looking wrong pixels.
+/// **An untextured triangle whose combiner reads `Texel0` samples its tile at
+/// S = T = 0.** Its command carries no texture coefficients, and an attribute
+/// without coefficients interpolates as zero, as an unshaded triangle's shade
+/// does. Every covered pixel is the tile's first texel; the passthrough reads
+/// `Texel0` in both colour D and alpha D.
+///
+/// FAILS BEFORE: admission refused the program with `UnsupportedColorInput`
+/// (`Texel0`), which panicked the raw-DPC task batch.
 #[test]
-fn the_harness_reaches_unsupported_color_input_for_texel0_on_an_untextured_triangle() {
+fn an_untextured_triangle_reading_texel0_samples_its_tile_at_the_origin() {
+    let frame = four_texel_frame(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3));
+    for y in 0..3 {
+        for x in 2..6 {
+            frame.assert_pixel(x, y, TEXELS[0]);
+        }
+    }
+    frame.assert_outside_untouched(2..6, 0..3);
+}
+
+/// Under texture perspective the untextured triangle's W is zero as well, and
+/// 0/0 has no quotient, so S = T = 0 are sampled undivided: the same texel 0.
+///
+/// FAILS BEFORE: the same `UnsupportedColorInput` refusal.
+#[test]
+fn an_untextured_triangle_under_perspective_samples_its_tile_undivided() {
+    let frame = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .texture_perspective()
+        .combine_texel_passthrough()
+        .texture(0, 4, 1, TEXELS.to_vec())
+        .triangle(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3))
+        .run();
+    for y in 0..3 {
+        for x in 2..6 {
+            frame.assert_pixel(x, y, TEXELS[0]);
+        }
+    }
+    frame.assert_outside_untouched(2..6, 0..3);
+}
+
+/// An untextured triangle reading `Texel0` from a tile nothing ever set still
+/// refuses by name: zero coefficients say WHERE to sample, not WHAT.
+#[test]
+fn an_untextured_triangle_reading_an_unset_tile_refuses_by_name() {
     let refusal = Rdp::new(16, 8)
         .cycle(CycleType::One)
         .combine_texel_passthrough()
+        .triangle(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3))
+        .try_run()
+        .expect_err("an unset tile has no texels to sample");
+    assert!(
+        refusal.message().contains("no SetTile/SetTileSize staged"),
+        "expected the unset-tile refusal, got: {}",
+        refusal.message()
+    );
+}
+
+/// A combiner input the raw-triangle seam cannot supply still reaches
+/// `UnsupportedColorInput`: `LOD_FRACTION` in colour C with no per-pixel LOD
+/// stage.
+#[test]
+fn the_harness_reaches_unsupported_color_input_for_lod_fraction_without_a_lod_stage() {
+    let refusal = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine(crate::wire_words::combine_wire(
+            [8, 8, 13, D_SLOT_PRIMITIVE],
+            [7, 7, 7, D_SLOT_PRIMITIVE],
+        ))
         .prim_color(PRIM_WIRE)
         .triangle(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3))
         .try_run()
-        .expect_err("an untextured triangle may not read Texel0");
+        .expect_err("LOD_FRACTION has no source without a LOD stage");
     assert!(
-        refusal.message().contains("color inputs") && refusal.message().contains("Texel0"),
+        refusal.message().contains("color inputs") && refusal.message().contains("LodFraction"),
         "expected a named combiner-input refusal, got: {}",
         refusal.message()
     );
@@ -354,7 +414,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     /// that drives it.
     const REACHED_BY_THIS_HARNESS: &[&str] = &[
         "UnsupportedCycleType",  // copy cycle; fill never reaches the executor
-        "UnsupportedColorInput", // Texel0 read by an untextured triangle
+        "UnsupportedColorInput", // LOD_FRACTION without a per-pixel LOD stage
         // two-cycle memory blend with IM_RD clear (fn64/fn64#354)
         "UnsupportedTwoCycleMemoryBlendHandoff",
     ];

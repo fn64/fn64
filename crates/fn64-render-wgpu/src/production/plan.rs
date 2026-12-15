@@ -433,6 +433,27 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                                     .map_err(ScheduledRawTriangleDecodeError::Decode)
                             },
                         );
+                        // An untextured triangle whose combiner samples a
+                        // tile samples it at S = T = W = 0, undivided.
+                        let draw = &mut self
+                            .triangles
+                            .last_mut()
+                            .expect("this triangle was pushed above")
+                            .draw;
+                        let samples_a_tile = crate::targets::TexrectShading::new(
+                            draw.combine_params,
+                            draw.env_color,
+                            draw.prim_color,
+                        )
+                        .tile_usage_for_combined_cycle(draw.other_mode.cycle_type())
+                        .needs_any();
+                        let decoded = decoded.map(|triangle| {
+                            if triangle.texture().is_some() || !samples_a_tile {
+                                return triangle;
+                            }
+                            draw.other_mode = draw.other_mode.without_texture_perspective();
+                            triangle.with_zero_texture_coefficients()
+                        });
                         self.raw_triangle_commands.push(ScheduledRawTriangle {
                             span,
                             triangle_index: TriangleIndex::new(triangle_index),

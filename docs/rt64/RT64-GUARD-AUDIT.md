@@ -386,6 +386,19 @@ against a fabricated zero texel; an UNTEXTURED one with a binding has no S/T/W
 coefficient block, so any texel produced is invented. Both directions are real.
 **Keep.**
 
+An untextured triangle whose combiner reads `Texel0` or `Texel1` no longer
+reaches this guard or `UnsupportedColorInput`/`UnsupportedAlphaInput`.
+Before, such a triangle refused and aborted the whole raw-DPC task. Now
+the plan gives it zero texture coefficients
+(`RawTriangle::with_zero_texture_coefficients`): S, T and W interpolate as
+zero, the same rule as an unshaded triangle's shade in C1, and the triangle
+samples its current tile at S = T = 0. W = 0 under perspective has no defined
+quotient (0/0), so the plan also clears perspective for that triangle and
+samples undivided. No allowed source settles the hardware value. n64brew
+documents only the coefficient layout, and libdragon's `rdpq_tri.h` calls a
+mode used without its component undefined behavior. A tile that was never
+set still refuses by name.
+
 ### C3. `TriangleRowCountDisagreesWithJournal` / `TriangleRowRangeDisagreesWithJournal`
 Not a hardware question at all — it is the declared-vs-drawn contract.
 `fill_completed_writes` slices and digests the full-extent buffer for every
