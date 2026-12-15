@@ -390,9 +390,11 @@ sha>`), not by date.
 | f625add92 | Link calls resolve host-first (Lane 3). Dynamic: a taken BLTZAL, BGEZAL or likely form goes through ResolveCall instead of a plain transfer. Field and reel AOT (live images): every JAL and taken BxxAL exits through ResolveCall. Lane 3 reports probe and pinned images byte-unchanged and the shipped shell unaffected. | any stage in dynamic and AOT runtime kinds |
 | d97e510ed | With FS=1, a tiny (subnormal) COP1 result flushes to signed zero and sets U and I instead of raising E (#382). Shared by the AOT and interpreter contexts, so it applies corpus-wide. The lane reports its 185-ROM A/B at 60 fields as neutral. | any stage in dynamic and AOT runtime kinds |
 | 5b7579ec5 | An RSP DMA past installed RDRAM zero-fills reads and drops writes instead of panicking (#384). Each such transfer is counted in the unmodeled census. | rows signed `RSP DMA validator produced range ... beyond backing length`: on 2026-12-15, two ROMs in Stage D run #159 |
+| 13d9823c1 | Boot capture answers SI reads with the runtime PIF executor, sharing its DMA latch and fixed V1 neutral device profile; it isolates live polls and rejects unsupported packets and unbacked save devices (Lane 7's commit message). Interrupt timing, receipt schema and admission are unchanged. Lane 7 reports 2 of 19 receipts recovered in a same-binary differential at b74c7a5e5b. | Stage A rows that pass only after boot capture |
 
-On 2026-12-15, when these entries were added, no run in the ledger measured
-f625add92, d97e510ed, 5b7579ec5 or a later commit.
+When these entries were added (2026-12-15, through run #282), the only run
+measuring f625add92, d97e510ed or 5b7579ec5 or later was Stage D run #282,
+and none measured 13d9823c1 or later.
 
 ## Failure signatures
 
