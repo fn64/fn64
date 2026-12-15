@@ -1325,11 +1325,17 @@ fn decode_stream(
                     2 => PixelSize::Bits16,
                     _ => PixelSize::Bits32,
                 };
+                // paraLLEl-RDP (`op_set_color_image`) and RT64
+                // (`RDP::setColorImage`) take any 24-bit address; retail games
+                // bind 8- and 16-byte aligned framebuffers (#373). Below 8
+                // bytes is a lane gap shared with `fn64-render-reference`
+                // (`validate_reference_color_image`), whose RGBA16 hidden-bit pairs
+                // and RGBA32 writes are word-addressed from the base.
                 let address = w1 & 0x00ff_ffff;
-                if !address.is_multiple_of(64) {
+                if !address.is_multiple_of(8) {
                     return Err(RawDpcDecodeError::InvalidCommand {
                         location,
-                        reason: "SetColorImage address is not 64-byte aligned",
+                        reason: "SetColorImage address is not 8-byte aligned (lane gap shared with fn64-render-reference)",
                     });
                 }
                 let address =

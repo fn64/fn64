@@ -1129,7 +1129,7 @@ fn fill_cycle_other_mode(low: u32) -> [u32; 2] {
 /// `SetColorImage` staging an RGBA16 image of `FILL_TARGET_WIDTH` at
 /// `FILL_TARGET_ADDRESS`. Wire `format` is 0 (`Rgba`), wire `size` is 2
 /// (`Bits16`), and the wire `width` field is width-1 (the decoder adds
-/// one back). `FILL_TARGET_ADDRESS` is 64-byte aligned, which
+/// one back). `FILL_TARGET_ADDRESS` is 8-byte aligned, which
 /// `SetColorImage`'s own decode requires.
 fn set_color_image_rgba16() -> [u32; 2] {
     [

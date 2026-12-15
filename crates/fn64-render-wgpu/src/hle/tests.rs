@@ -986,7 +986,7 @@ fn wgpu_backend_hle_rejects_misaligned_cimg_12bit_width_and_staging_budget() {
     let mut rsp_mem = make_rsp_memory(&imem);
     let mut rdram = vec![0x22u8; 0x20_000];
 
-    // 1. Misaligned SetColorImage address (0x10004, not 64-byte aligned) declines.
+    // 1. Misaligned SetColorImage address (0x10004, not 8-byte aligned) declines.
     write_dl_words(
         &mut rdram,
         0x2000,

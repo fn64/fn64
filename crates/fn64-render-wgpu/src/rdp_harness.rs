@@ -40,7 +40,7 @@ use fn64_render_ir::{
 const LAYOUT_BYTES: u32 = 0x4000;
 const COMMAND_START: u32 = 0x1000;
 
-/// The RGBA16 colour image every harness frame targets. 64-byte aligned, as
+/// The RGBA16 colour image every harness frame targets. 8-byte aligned, as
 /// `SetColorImage`'s own decode requires.
 pub(crate) const TARGET_ADDRESS: u32 = 0x2000;
 

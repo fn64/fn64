@@ -679,14 +679,14 @@ fn build_hle_rdp_batches(
                 delta.set_z_image(ZImage::from_wire(addr));
                 working_state.apply(&delta);
             }
-            // SetColorImage (0x3f) — matches raw_dpc/mod.rs: 12-bit width + 64B alignment + installed layout.
+            // SetColorImage (0x3f) — matches raw_dpc/mod.rs: 12-bit width + 8-byte alignment + installed layout.
             0x3f => {
                 let width = (w0 & 0x0fff) + 1;
                 let Some((fmt, size, target_fmt)) = decode_rdp_image_format_and_size(w0) else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
                 let raw_addr = w1 & 0x00ff_ffff;
-                if !raw_addr.is_multiple_of(64) {
+                if !raw_addr.is_multiple_of(8) {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 }
                 let Ok(addr) = layout.address(raw_addr) else {

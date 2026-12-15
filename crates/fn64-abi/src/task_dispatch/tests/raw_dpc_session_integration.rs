@@ -1257,7 +1257,7 @@ const SET_COLOR_IMAGE: u8 = 0x3f;
 const SET_FILL_COLOR: u8 = 0x37;
 const FILL_RECTANGLE: u8 = 0x36;
 
-/// Where every fill fixture's `SetColorImage` points. 64-byte aligned (the
+/// Where every fill fixture's `SetColorImage` points. 8-byte aligned (the
 /// decoder requires it) and clear of both the command stream at 0x1000 and
 /// `TEXTURE_SOURCE_ADDR`.
 const FILL_TARGET_ADDR: u32 = 0x4000;

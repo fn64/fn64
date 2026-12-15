@@ -505,7 +505,7 @@ fn every_public_width_is_used_before_subset_rejection() {
 /// `SetZImage` kind carrying the same address.
 #[test]
 fn set_mask_image_and_set_z_image_both_decode_to_a_z_image_binding() {
-    // 0x40 is a legal, 64-byte-aligned, in-bounds address for the
+    // 0x40 is a legal, aligned, in-bounds address for the
     // 16 KiB fixture layout the `decode` helper uses.
     let address = 0x40u32;
     for wire in [0xfeu8, 0x3e] {
@@ -521,6 +521,44 @@ fn set_mask_image_and_set_z_image_both_decode_to_a_z_image_binding() {
             "wire {wire:#04x} must bind the z-image at w1 & 0x00ffffff"
         );
     }
+}
+
+/// #373: retail games bind framebuffers on 8- and 16-byte boundaries (a
+/// Z buffer right after a 0x30-byte entry stub at 0x430; allocator blocks
+/// behind an 8-byte header). paraLLEl-RDP and RT64 accept any 24-bit
+/// address, so these must decode and plan a fill instead of refusing; an
+/// address that is 4 mod 8 stays the loud lane gap `fn64-render-reference`
+/// shares.
+#[test]
+fn set_color_image_accepts_eight_byte_aligned_retail_framebuffers() {
+    let fill = |address: u32| {
+        vec![
+            word(0, SET_OTHER_MODE, 3 << 20),
+            0,
+            word(0, SET_COLOR_IMAGE, 2 << 19 | 3),
+            address,
+            word(0, SET_FILL_COLOR, 0),
+            0,
+            word(0, FILL_RECTANGLE, 4 << 12),
+            0,
+        ]
+    };
+    let plan = |words| {
+        decode_raw_dpc_for_planning(submit(packet(7, words, &[])), &RdpState::default())
+    };
+    for address in [0x430u32, 0x1008, 0x2030, LAYOUT_BYTES - 8] {
+        let decoded = plan(fill(address))
+            .unwrap_or_else(|error| panic!("{address:#x} must decode: {error}"));
+        let RawDpcCommandKind::SetColorImage(image) = decoded.commands()[1].kind() else {
+            panic!("{address:#x}: second command must be SetColorImage");
+        };
+        assert_eq!(image.address().get(), address);
+    }
+    let error = plan(fill(0x434)).err().expect("0x434 must refuse");
+    assert!(
+        error.to_string().contains("not 8-byte aligned"),
+        "0x434: {error}"
+    );
 }
 
 /// The eight triangle opcodes are no longer part of the "still
