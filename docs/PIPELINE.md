@@ -12,9 +12,44 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
    workspace nextest). A check added to `ci.yml` runs locally with no edit to the
    gate. A `run:` or `uses:` step the extractor does not recognise fails the gate
    with the line to teach, so the two cannot drift silently.
-2. `scripts/land.sh --holder <lane>` runs the full gate (outside the lock),
-   rebases under `ship-lock`, re-runs `--fast` only if `main` moved, then
-   fast-forwards `main`.
+2. `scripts/land.sh --holder <lane>` runs the full gate (outside the lock), queues
+   the gated commit, and waits for `ship-lock`. The holder runs a merge train
+   (`scripts/land-train.py`) in the train's own worktree
+   (`<git-common-dir>/fn64-land-train/worktree`), never in a lane's checkout. It stacks
+   every queued commit on `origin/main`, runs one `--fast` gate on the tip, and
+   fast-forwards `main` to it, so N waiting lanes pay for one gate instead of N.
+   - The gate is skipped when the tip's tree already has a receipt (one commit on an
+     unmoved `main`).
+   - On a failure the train binary-searches the prefixes (an empty prefix, plain
+     `origin/main`, counts as passing) for an adjacent pair where adding one commit turns
+     a passing prefix into a failing one. It lands the passing prefix and ejects that
+     commit; the commits behind it run as the next train.
+   - It also ejects a commit that does not rebase onto the train, one that contains an
+     ejected commit, and one with a merge commit that cannot fast-forward (a rebase would
+     drop the merge's own changes).
+   - An ejected lane's `land.sh` prints the reason and exits 1. A lane whose commit an
+     earlier train resolved learns that once it gets the lock. If its lock wait fails
+     while another holder's train has its commit, `land.sh` waits for that train's result;
+     with no result and no claim it withdraws the commit before reporting the failure.
+   - Reports err on the side of failure: a commit is reported landed only after its push
+     succeeded. A train stopped or killed mid-push, or racing a lock-wait failure, can
+     leave a commit reported as failed that is on `main`; landing it again is safe (the
+     train finds nothing new and reports it landed). The train runner needs Python 3.10+.
+   - Each train cleans the train worktree (untracked files, a leftover rebase) before it
+     stacks or gates. Stopping a train forwards the signal to its gate and waits for the
+     gate to exit before the lock is released. The gate and git inherit a lock on the
+     train worktree, so if the runner is killed outright the next train waits for its
+     leftovers instead of sharing the worktree with them, then kills them: the
+     earlier gate's process group, and any process whose current directory is in the
+     train worktree (so do not `cd` into it). A train that fails drops its own holder's
+     commit, which that `land.sh` reports, and puts the others back in the queue.
+   - `land.sh` leaves the lane's branch where it is; `main` holds rebased copies of its
+     commits. Trains record every commit they land and never replay one, so landing
+     more work from the same branch is safe; rebasing the branch onto `origin/main` is
+     still the tidy thing to do. Pushes are
+     fast-forwards only.
+   - A receipt covers the queued commit's whole tree, so commits under it that were never
+     queued themselves land with it, as they did with rebase-and-push.
 
 **Do not rebase before `land.sh`.** Gate receipts are keyed by the tree, so a
 manual rebase changes the tree, discards a passing full gate and forces a second
@@ -27,9 +62,10 @@ The gate also type-checks every standalone tool workspace (`tools/*/Cargo.toml`,
 here and not in every lane's `probe-at-main` build.
 
 A full `local-gate.sh` pass on a clean tree records the receipt `land.sh` checks
-(`<git-common-dir>/fn64-gate-receipts/<tree>`), so a branch gated once lands without a
-second full gate. Do not rebase between the gate and `land.sh`: a rebase changes the
-tree and voids the receipt, and `land.sh` already rebases under the lock.
+(`<git-common-dir>/fn64-gate-receipts/<tree>`, content `full v2`; empty receipt files from
+older scripts, some written by `--fast` passes, are not trusted), so a branch gated once
+lands without a second full gate. Do not rebase between the gate and `land.sh`: a rebase changes the
+tree and voids the receipt, and the merge train already rebases under the lock.
 
 Gates and landings run under `scripts/pipeline-gate-run.py` (own process group, pidfile
 `<git-common-dir>/fn64-gate-runs/<holder>.pid`, a logged line when a signal killed the run). Kill only your

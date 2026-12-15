@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
 # Land the current branch on origin/main without a PR.
 #   1. Full local gate on the branch (outside the lock, so lanes don't queue on it).
-#   2. Under ship-lock: rebase onto origin/main; if main moved, rerun the --fast
-#      gate on the rebased tree; fast-forward push HEAD to main.
+#   2. Queue the gated commit for the merge train (scripts/land-train.py).
+#   3. Under ship-lock: unless an earlier train already landed or ejected this commit, run
+#      the train in its own worktree: stack every queued commit on origin/main, gate the
+#      tip with --fast (skipped when its tree has a receipt), fast-forward main to it;
+#      on a failure bisect, eject the breaking commit and land the rest.
 # GitHub CI still runs on the push as a Linux signal (Windows is paused, docs/CI.md); nothing waits on it.
 #
 # Usage: scripts/land.sh [--holder NAME] [--skip-full-gate]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
-#   --skip-full-gate  the full gate already passed on this exact tree (recorded below)
+#   --skip-full-gate  the full gate already passed on this exact tree (a receipt exists)
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
-holder="${USER}-$(git rev-parse --abbrev-ref HEAD)"
+branch="$(git rev-parse --abbrev-ref HEAD)"
+# ship-lock refuses a second waiter with the same holder, so a detached HEAD adds its sha
+# and this process's pid (two detached worktrees can sit at one commit).
+[[ "$branch" == HEAD ]] && branch="HEAD-$(git rev-parse --short=12 HEAD)-$$"
+holder="${USER}-$branch"
 skip_full=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,35 +37,36 @@ if [[ -z "${FN64_GATE_RUN:-}" ]]; then
 fi
 
 ship_lock="${FN64_SHIP_LOCK:-/Volumes/External/Code/pm/scripts/ship-lock.mjs}"
-receipts="$(git rev-parse --git-common-dir)/fn64-gate-receipts"
-mkdir -p "$receipts"
 
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "land: commit or discard tracked changes first" >&2; exit 1; }
 
-tree="$(git rev-parse 'HEAD^{tree}')"
-if [[ $skip_full -eq 1 && ! -f "$receipts/$tree" ]]; then
-  echo "land: --skip-full-gate but no gate receipt for tree $tree" >&2; exit 1
+head="$(git rev-parse HEAD)"
+tree="$(git rev-parse "$head^{tree}")"
+# local-gate.sh records the (versioned) receipt itself, only for the tree it actually gated.
+have_receipt() { python3 "$root/scripts/land-train.py" has-receipt --sha "$head"; }
+if [[ $skip_full -eq 1 ]] && ! have_receipt; then
+  echo "land: --skip-full-gate but no full-gate receipt for tree $tree" >&2; exit 1
 fi
-if [[ ! -f "$receipts/$tree" ]]; then
+if ! have_receipt; then
   scripts/local-gate.sh
-  touch "$receipts/$tree"
+  have_receipt || { echo "land: the gate passed but not on tree $tree (did HEAD move?); land again" >&2; exit 1; }
 fi
 
-land_locked() {
-  set -euo pipefail
-  git fetch -q origin main
-  git rebase -q origin/main
-  local rebased
-  rebased="$(git rev-parse 'HEAD^{tree}')"
-  if [[ "$rebased" != "$tree" && ! -f "$receipts/$rebased" ]]; then
-    scripts/local-gate.sh --fast
-    touch "$receipts/$rebased"
-  fi
-  git push -q origin HEAD:main
-  echo "landed $(git rev-parse --short HEAD) on main"
-}
-export -f land_locked
-export receipts tree
+key="$(python3 "$root/scripts/land-train.py" enqueue --holder "$holder" --sha "$head" --pid $$)"
+trap 'python3 "$root/scripts/land-train.py" withdraw --key "$key"' EXIT
 
 lock_repo="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
-node "$ship_lock" exec --repo "$lock_repo" --holder "$holder" --wait-sec 1800 --ttl-sec 1800 -- bash -c land_locked
+# A train with a bisect runs several --fast gates under the lock; wait long enough for it.
+# The train records each commit's result (landed or ejected, with the reason); `status`
+# reports this one's whoever ran the train, and still finds it after a failed lock wait.
+lock_rc=0
+node "$ship_lock" exec --repo "$lock_repo" --holder "$holder" --wait-sec 3600 --ttl-sec 1800 -- \
+  python3 "$root/scripts/land-train.py" run --key "$key" || lock_rc=$?
+# After the lock, `finish` reports this commit's result. If another holder's train has it
+# (this land.sh lost its lock wait, say) it waits for that train; with no result and no
+# claim it withdraws the entry first (reports err towards failure: see land-train.py).
+rc=0
+python3 "$root/scripts/land-train.py" finish --key "$key" --lock-rc "$lock_rc" || rc=$?
+# The lane's branch is left as it is: main holds copies of its commits, and later
+# trains never replay a commit that already landed (land-train.py, landed.jsonl).
+exit "$rc"

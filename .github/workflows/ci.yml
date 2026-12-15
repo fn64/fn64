@@ -213,6 +213,8 @@ jobs:
       # run both suites. The ledger's tests read git history (fetch-depth 0 above).
       - run: python3 tools/corpus-ledger/test_ledger.py
       - run: python3 -m unittest discover -s tools/corpus-reel -q
+      # land.sh's merge train: stacking, bisect-and-eject, conflicts, receipts, orphaned claims.
+      - run: python3 scripts/land-train.py --self-test
       # Owns the frame digests the docs cite, so lint-docs.py's "a hash needs a
       # test" rule has a test to point at. --allow-missing: a plain CI clone
       # has no game checkout beside it (the frames were extracted to their

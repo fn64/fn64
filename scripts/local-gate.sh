@@ -103,11 +103,12 @@ if [[ $fast -eq 0 ]]; then
   count=$((count + 1))
 fi
 
-gate_passed=1
-printf '\n== local gate PASS at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"
+printf '\n== local gate steps passed at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"
 if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
       && -z "$(git status --porcelain --untracked-files=no)" ]]; then
-  receipts="$(git rev-parse --git-common-dir)/fn64-gate-receipts"
-  mkdir -p "$receipts" && touch "$receipts/$gate_tree"
+  python3 scripts/land-train.py record-receipt --tree "$gate_tree" \
+    || { echo "local-gate: could not record the receipt" >&2; exit 1; }
   printf '== receipt recorded for tree %s\n' "$gate_tree"
 fi
+gate_passed=1
+printf '== local gate PASS\n'

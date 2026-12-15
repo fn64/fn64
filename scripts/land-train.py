@@ -1,0 +1,1510 @@
+#!/usr/bin/env python3
+"""Merge train for scripts/land.sh: lanes waiting on ship-lock land together on one gate.
+
+    land-train.py enqueue --holder NAME --sha SHA [--pid PID]   queue SHA (needs a full-gate receipt); prints the key
+    land-train.py run --key KEY        under ship-lock: run a train unless KEY is already resolved
+    land-train.py status --key KEY     print KEY's result: exit 0 landed, 1 ejected, 2 none, 3 claimed by a running train
+    land-train.py withdraw --key KEY   drop KEY if no train has claimed it (land.sh's exit path)
+    land-train.py finish --key KEY --lock-rc N   after the lock: wait for KEY's result, or withdraw it
+    land-train.py --self-test
+
+Every landing used to rebase and gate alone under ship-lock, so N waiting lanes paid N
+serial `--fast` gates. Now each land.sh queues the commit its full gate passed, then
+waits for the lock. The holder claims every live queued entry (oldest first, at most
+MAX_TRAIN), stacks them on origin/main, gates the tip once, and fast-forwards main to it.
+A lane whose entry an earlier train resolved finds the result once it gets the lock.
+
+The train works in its own worktree, <git-common-dir>/fn64-land-train/worktree, never in
+a lane's checkout: a lane may keep editing while it waits, and a killed train leaves
+nothing behind in anyone's branch. The train worktree keeps its build cache between
+trains, and each train starts by resetting it to origin/main.
+
+Receipts: an entry needs a full-gate receipt for its own tree (fn64-gate-receipts/, content
+`full v2`, written only by a passing full local-gate.sh) to queue or be claimed; the empty
+files older scripts wrote, some by --fast passes, are not trusted. A receipt covers the
+queued commit's whole tree, so commits under it that were never queued land with it, as
+with rebase-and-push. A tip that passes the train's --fast gate gets a train receipt
+(fn64-train-receipts/), which skips the gate for the same tree in a later train but never
+stands in for a full one. The tip is gated unless its tree has a full or train receipt (a
+lone entry on an unmoved main is its own, fully gated tree).
+
+Stacking rebases each entry's commits since its merge-base with main. An entry is ejected
+(its land.sh prints the reason and exits 1) when it does not rebase cleanly; when it
+contains a merge commit and cannot fast-forward (a rebase would drop the merge's own
+changes); when it contains an entry this train ejected; or when the gate fails.
+On a failing tip, binary search over the prefixes (the empty prefix, origin/main, is taken
+as passing) finds an adjacent pair where one entry turns a passing prefix into a failing
+one; the passing prefix lands, that entry is ejected, and the entries behind it form the
+next train. With flaky or non-monotonic failures this boundary need not be the first. Pushes are plain
+fast-forwards, never forced.
+
+State: <git-common-dir>/fn64-land-train/{queue,claimed,results}/, one JSON file per entry.
+Only the ship-lock holder claims, so a claim is an atomic rename. A claim with no result
+(a train that died) goes back to the queue on the next run, except the runner's own entry
+when its train fails: that land.sh reports the failure, so no later train may land it.
+Results stay until the same key is queued again, and are pruned after RESULT_TTL_S.
+
+Stopping: ship-lock releases the lock as soon as this process exits, so on SIGTERM,
+SIGINT or SIGHUP the runner forwards the signal to the gate's session, waits for it
+(SIGKILL after STOP_GRACE_S), finishes the git command in flight, and exits 128+signal.
+The runner holds an flock on fn64-land-train/worktree.lock and passes that descriptor to
+the gate and to git, so the lock is held while any of them lives. A train takes it before
+it touches the worktree: if a runner is killed outright (ship-lock's SIGKILL 5 s after it
+forwards a stop) and its gate or git outlives it, the next train waits for them, and fails
+loudly after WORKTREE_WAIT_S, instead of sharing the worktree with them.
+
+Replays: a train cherry-picks only commits that never landed. landed.jsonl (never pruned,
+written only after a confirmed push) maps every original commit a train replayed to its
+copy; commits whose patch main already has are skipped as a plain rebase would. So a retry,
+an entry queued twice, or a lane landing more work from its un-rebased branch never replays
+a landed original, which, where its copy dropped hunks main already had, would bring back
+lines a later commit removed. Before a push the train writes inflight.json; a push that
+reports failure but is on main counts as landed; one that fails without a clear rejection
+stops the train, and the next train records it once main shows it, or waits up to
+UNCONFIRMED_PUSH_S for that. After it takes the worktree lock a train kills what an earlier,
+killed runner's gate left: its recorded process group (gate.json) and any process whose
+cwd is in the train worktree (lsof; if lsof fails the train fails).
+
+Reporting is conservative: a result says "landed" only after the push succeeded, and
+"ejected" only for a commit no train pushed. A train stopped or killed between the remote
+taking its push and recording the result leaves those commits without a result, so their
+land.sh may report a failure for a commit that is on main. Landing it again is safe: the
+next train finds nothing new in it and reports it landed.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+FAST_GATE = "scripts/local-gate.sh --fast"
+MAX_TRAIN = 8
+PUSH_RETRIES = 2
+RESULT_TTL_S = 7 * 24 * 3600
+STOP_GRACE_S = 3  # under ship-lock's 5 s SIGKILL of its child, so the runner reaps its gate first
+MAX_PID = 2**31 - 1
+WORKTREE_WAIT_S = 600
+UNCONFIRMED_PUSH_S = 600
+EVICT_ROUNDS = 20
+REJECTED = ("[rejected]", "non-fast-forward", "fetch first", "stale info", "[remote rejected]")
+_INHERIT = ()  # the worktree lock, passed to every git and gate child while it is held
+ENTRY_FIELDS = {"key": str, "holder": str, "sha": str, "tree": str, "pid": int, "enqueued": (int, float)}
+
+
+class Stopped(Exception):
+    def __init__(self, signum):
+        super().__init__(f"stopped by signal {signum}")
+        self.signum = signum
+
+
+def log(msg):
+    print(f"[land-train] {msg}", file=sys.stderr, flush=True)
+
+
+def git(*args, cwd, check=True):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, pass_fds=_INHERIT)
+    if r.returncode < 0:
+        # Killed by a signal (a group stop reaches git too): never read that as a conflict
+        # or "not an ancestor", which would eject a clean commit.
+        raise Stopped(-r.returncode)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({r.returncode}): {r.stderr.strip()}")
+    return r.stdout.strip() if check else r
+
+
+def proc_start(pid):
+    """A process's start time as a sortable string, or None if it is gone."""
+    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                         env=dict(os.environ, LC_ALL="C")).stdout.strip()
+    if not out:
+        return None
+    return time.strftime("%Y%m%d%H%M%S", time.strptime(out, "%a %b %d %H:%M:%S %Y"))
+
+
+def valid_entry(e):
+    return (isinstance(e, dict) and all(isinstance(e.get(k), t) and not isinstance(e.get(k), bool)
+                                        for k, t in ENTRY_FIELDS.items())
+            and 0 < e["pid"] <= MAX_PID
+            and all(re.fullmatch(r"[0-9a-f]{40,64}", e[k]) for k in ("sha", "tree")))
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+
+
+
+
+
+class Train:
+    def __init__(self, cwd, gate=None):
+        self.fixed_gate = gate  # only the self-test passes a command
+        self.stop_grace_s = STOP_GRACE_S
+        self.cwd = Path(cwd)
+        common = (self.cwd / git("rev-parse", "--git-common-dir", cwd=cwd)).resolve()
+        self.receipts = common / "fn64-gate-receipts"
+        self.train_receipts = common / "fn64-train-receipts"
+        self.root = common / "fn64-land-train"
+        self.wt = self.root / "worktree"
+        self.lockfile = self.root / "worktree.lock"
+        self.inflight = self.root / "inflight.json"
+        self.landed_log = self.root / "landed.jsonl"
+        self.gate_record = self.root / "gate.json"
+        self.pairs = {}
+        self.push_err = ""
+        self.gate_memo = {}
+        self.queue, self.claimed, self.results = (self.root / d for d in ("queue", "claimed", "results"))
+        for d in (self.queue, self.claimed, self.results, self.receipts, self.train_receipts):
+            d.mkdir(parents=True, exist_ok=True)
+        self.resolved = set()
+        self.stop = None  # (signum, monotonic time) once a stop signal arrives
+        self.child = None  # the gate's Popen; it runs in its own session
+
+    # -- stopping -------------------------------------------------------------------
+    def on_signal(self, signum, _frame):
+        if self.stop is None:
+            self.stop = (signum, time.monotonic())
+        if self.child is not None:  # never reaped while set, so its pgid is still ours
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.child.pid, signum)
+
+    def install_handlers(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, self.on_signal)
+
+    def checkpoint(self):
+        if self.stop is not None:
+            raise Stopped(self.stop[0])
+
+    def run_gate(self):
+        child = subprocess.Popen(["bash", "-c", self.gate], cwd=self.wt, start_new_session=True, pass_fds=_INHERIT)
+        # The gate's process group, for the next train to sweep if this runner is killed
+        # before its final killpg; removed once that killpg has run.
+        self.write_json(self.gate_record, {"pgid": child.pid, "started": proc_start(child.pid)})
+        self.child = child
+        if self.stop is not None:  # the signal came before there was a child to forward it to
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(child.pid, self.stop[0])
+        # WNOWAIT leaves the exited leader a zombie, so its pid, and the group id, cannot be
+        # reused before the final killpg; only then is it reaped. Steps run under
+        # gate-timings.py's subprocess.run, which does not pass the worktree lock on, so this
+        # killpg, not the lock, is what stops a step that outlived its shell.
+        try:
+            while os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                time.sleep(0.1)
+                if self.stop is not None and time.monotonic() - self.stop[1] > self.stop_grace_s:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(child.pid, signal.SIGKILL)
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(child.pid, signal.SIGKILL)  # leftovers of the gate's session
+            self.child = None
+            rc = child.wait()
+            self.gate_record.unlink(missing_ok=True)
+        return rc
+
+    def lock_worktree(self, wait_s=WORKTREE_WAIT_S):
+        global _INHERIT
+        fd = os.open(self.lockfile, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline, told = time.monotonic() + wait_s, False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    os.close(fd)
+                    raise RuntimeError(f"the train worktree is still in use by a process an earlier train left (see `lsof {self.lockfile}`)")
+                if not told:
+                    log("waiting for processes an earlier train left in the train worktree")
+                    told = True
+                self.checkpoint()
+                time.sleep(0.5)
+        os.set_inheritable(fd, True)
+        _INHERIT = (fd,)
+        return fd
+
+    def unlock_worktree(self, fd):
+        global _INHERIT
+        _INHERIT = ()
+        os.close(fd)  # the lock stays held while any child that inherited it lives
+
+    # -- state ------------------------------------------------------------------
+    @staticmethod
+    def key_for(holder, sha, pid):
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", holder)
+        return f"{safe}-{hashlib.sha1(holder.encode()).hexdigest()[:8]}-{sha[:12]}-{pid}"
+
+    def full_receipt(self, tree):
+        """Receipts are versioned by content; the empty files older scripts wrote (some from
+        --fast passes) are not trusted."""
+        try:
+            return (self.receipts / tree).read_text().strip() == "full v2"
+        except (OSError, ValueError):
+            return False
+
+    def stage_receipt(self, tree, tag):
+        tmp = self.receipts / f".{tree}.{tag}.tmp"
+        tmp.write_text("full v2\n")
+        return tmp
+
+    def record_receipt(self, tree, tag=None):
+        # Two full gates on one tree (two worktrees at the same commit) both stage and then
+        # rename; a shared temp name lets the first rename take the second writer's file, so
+        # the second rename fails and a passing gate exits 1. The tag keeps them apart.
+        os.replace(self.stage_receipt(tree, os.getpid() if tag is None else tag), self.receipts / tree)
+
+    def write_json(self, path, obj):
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(obj, indent=1) + "\n")
+        os.replace(tmp, path)
+
+    def enqueue(self, holder, sha, pid):
+        sha = git("rev-parse", "--verify", f"{sha}^{{commit}}", cwd=self.cwd)
+        tree = git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd)
+        if not self.full_receipt(tree):
+            raise SystemExit(f"land-train: no full-gate receipt for tree {tree} of {sha[:12]}; run the full gate first")
+        key = self.key_for(holder, sha, pid)
+        (self.results / f"{key}.json").unlink(missing_ok=True)
+        self.write_json(self.queue / f"{key}.json", {
+            "key": key, "holder": holder, "sha": sha, "tree": tree,
+            "pid": pid, "enqueued": time.time(), "worktree": str(self.cwd)
+        })
+        return key
+
+    def withdraw(self, key):
+        """True when KEY was still queued: no train can claim it after this returns."""
+        try:
+            (self.queue / f"{key}.json").unlink()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def result(self, key):
+        p = self.results / f"{key}.json"
+        return json.loads(p.read_text()) if p.is_file() else None
+
+    def resolve(self, entry, status, **extra):
+        self.write_json(self.results / f"{entry['key']}.json", dict(extra, status=status, holder=entry["holder"], sha=entry["sha"], at=time.time()))
+        self.resolved.add(entry["key"])
+        (self.claimed / f"{entry['key']}.json").unlink(missing_ok=True)
+        if status == "landed":
+            log(f"{entry['holder']} {entry['sha'][:12]}: {self.describe(extra)}")
+        else:
+            log(f"{entry['holder']} {entry['sha'][:12]}: EJECTED: {extra['reason']}")
+
+    @staticmethod
+    def describe(done):
+        if done.get("commit") is None:
+            return f"nothing new to land ({done.get('note', '')}); main is {done['main'][:12]}"
+        return f"landed as {done['commit'][:12]} (main {done['main'][:12]})"
+
+    def recover(self, failed_own=None):
+        for p in self.claimed.glob("*.json"):
+            if (self.results / p.name).exists():
+                p.unlink(missing_ok=True)
+            elif p.stem == failed_own:
+                log(f"dropping {p.stem}: its own train failed, and its land.sh reports that")
+                p.unlink(missing_ok=True)
+            else:
+                log(f"re-queueing {p.stem}: claimed by a train that did not finish")
+                os.replace(p, self.queue / p.name)
+        now = time.time()
+        for p in self.results.glob("*.json"):
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                if now - json.loads(p.read_text())["at"] > RESULT_TTL_S:
+                    p.unlink()
+
+    def claim(self, own_key):
+        entries = []
+        for p in self.queue.glob("*.json"):
+            try:
+                e = json.loads(p.read_text())
+            except (OSError, ValueError):
+                log(f"skipping unreadable queue entry {p.name}")
+                continue
+            if not valid_entry(e) or e["key"] != p.stem:
+                log(f"dropping malformed queue entry {p.name}")
+                p.unlink(missing_ok=True)
+                continue
+            if e["key"] != own_key and not pid_alive(e["pid"]):
+                log(f"dropping {e['key']}: its land.sh (pid {e['pid']}) is gone")
+                p.unlink(missing_ok=True)
+                continue
+            entries.append(e)
+        entries.sort(key=lambda e: e["enqueued"])
+        own = [e for e in entries if e["key"] == own_key]
+        picked = own + [e for e in entries if e["key"] != own_key][: MAX_TRAIN - len(own)]
+        picked.sort(key=lambda e: e["enqueued"])
+        claimed, ejected = [], []
+        for e in picked:
+            try:
+                os.replace(self.queue / f"{e['key']}.json", self.claimed / f"{e['key']}.json")
+            except FileNotFoundError:
+                continue  # withdrawn between listing and claim
+            r = git("rev-parse", "--verify", "-q", f"{e['sha']}^{{tree}}", cwd=self.cwd, check=False)
+            if r.returncode != 0:
+                self.resolve(e, "ejected", reason=f"commit {e['sha'][:12]} is not in this repository any more")
+                continue
+            if not self.full_receipt(e["tree"]) or r.stdout.strip() != e["tree"]:
+                self.resolve(e, "ejected", reason=f"no full-gate receipt for tree {e['tree']} of {e['sha'][:12]}")
+                ejected.append(e["sha"])
+                continue
+            claimed.append(e)
+        # Ancestors first, whatever the queue order, so a descendant never lands an
+        # ancestor's commits before the ancestor's own fate is known.
+        def ancestors(e):
+            return sum(git("merge-base", "--is-ancestor", o["sha"], e["sha"], cwd=self.cwd, check=False).returncode == 0
+                       for o in claimed if o is not e and o["sha"] != e["sha"])
+        # sorted(), not list.sort(): during an in-place sort CPython shows the list as
+        # empty, so ancestors() would count nothing.
+        claimed = sorted(claimed, key=lambda e: (ancestors(e), e["enqueued"]))
+        return claimed, ejected
+
+    # -- the train worktree ---------------------------------------------------------
+    def prepare(self, base):
+        if not (self.wt / ".git").is_file():
+            # Only this script writes under fn64-land-train/, so a train worktree without its
+            # .git file is a leftover of an interrupted add or a deleted registration.
+            if self.wt.exists():
+                shutil.rmtree(self.wt)
+            # --force re-adds this one path if a deleted train worktree is still registered;
+            # no repository-wide prune, which could drop other worktrees' registrations.
+            git("worktree", "add", "-q", "--force", "--detach", str(self.wt), base, cwd=self.cwd)
+        self.abort_rebase()
+        self.checkout(base)
+
+    def checkout(self, rev):
+        """Detach the train worktree at rev with no tracked changes and no untracked files.
+        Ignored files (the build cache) stay. A file a gate or a killed rebase left behind
+        would otherwise ride into the next gate, or block a rebase that adds that path."""
+        git("checkout", "-q", "--detach", "--force", rev, cwd=self.wt)
+        git("reset", "-q", "--hard", rev, cwd=self.wt)
+        git("clean", "-q", "-fd", cwd=self.wt)
+
+    def abort_rebase(self):
+        if Path(self.wt, git("rev-parse", "--git-path", "CHERRY_PICK_HEAD", cwd=self.wt)).exists() or \
+                Path(self.wt, git("rev-parse", "--git-path", "sequencer", cwd=self.wt)).exists():
+            if git("cherry-pick", "--abort", cwd=self.wt, check=False).returncode != 0:
+                git("cherry-pick", "--quit", cwd=self.wt, check=False)
+            shutil.rmtree(Path(self.wt, git("rev-parse", "--git-path", "sequencer", cwd=self.wt)), ignore_errors=True)
+        for state in ("rebase-merge", "rebase-apply"):
+            path = Path(self.wt, git("rev-parse", "--git-path", state, cwd=self.wt))
+            if path.exists():
+                # --abort resets the worktree and refuses when an untracked file is in the
+                # way; --quit only drops the state, and checkout() then cleans up.
+                if git("rebase", "--abort", cwd=self.wt, check=False).returncode != 0:
+                    git("rebase", "--quit", cwd=self.wt, check=False)
+                shutil.rmtree(path, ignore_errors=True)
+
+    def gated(self, tip, receipts=True):
+        tree = git("rev-parse", f"{tip}^{{tree}}", cwd=self.wt)
+        if receipts and (self.full_receipt(tree) or (self.train_receipts / tree).is_file()):
+            log(f"tip {tip[:12]}: tree {tree[:12]} already has a receipt; no gate")
+            return True
+        if tree in self.gate_memo:
+            # One verdict per tree per run: under a flaky gate, bisect could otherwise pass
+            # a prefix whose tree is identical to the failing tip and eject an entry whose
+            # content it then pushes.
+            return self.gate_memo[tree]
+        self.checkpoint()
+        self.checkout(tip)
+        log(f"gating {tip[:12]} in {self.wt}: {self.gate}")
+        ok = self.run_gate() == 0
+        self.checkpoint()  # a gate stopped by our own signal did not fail
+        self.gate_memo[tree] = ok
+        if ok:
+            (self.train_receipts / tree).touch()
+        return ok
+
+    def stack(self, entries, base, ejected_shas):
+        """Put each entry on the running tip. Returns [(entry, tip)]; others are ejected.
+
+        Only commits that never landed are replayed. landed.jsonl maps every original commit
+        a train replayed to its copy (or "" when its change was already on main), and this
+        pass adds its own picks, so a retry, a repeated or overlapping entry, or a lane that
+        lands more work from its un-rebased branch never replays a landed commit. Patch-id
+        matching alone misses a copy whose rebase dropped hunks main already had, and
+        replaying the original would bring back what a later commit removed. Commits whose
+        patch main already has (`git cherry`, as a plain rebase would skip, which keeps a
+        landed-then-reverted change reverted) are skipped too."""
+        tips, tip, self.pairs = [], base, {}
+        copies = dict(self.landed_copies())
+        for e in entries:
+            self.checkpoint()  # never eject against a train that is being stopped
+            sha = e["sha"]
+            bad = [s for s in ejected_shas if git("merge-base", "--is-ancestor", s, sha, cwd=self.wt, check=False).returncode == 0
+                   and git("merge-base", "--is-ancestor", s, base, cwd=self.wt, check=False).returncode != 0]
+            if bad:
+                self.resolve(e, "ejected", reason=f"contains {bad[0][:12]}, which this train ejected")
+                ejected_shas.append(sha)
+                continue
+            if git("merge-base", "--is-ancestor", tip, sha, cwd=self.wt, check=False).returncode == 0:
+                new, pairs = sha, []  # fast-forward: keeps the exact gated commits, merges included
+            else:
+                commits = git("rev-list", "--reverse", f"{tip}..{sha}", cwd=self.wt).split()
+                merges = git("rev-list", "--merges", f"{tip}..{sha}", cwd=self.wt).split()
+                if merges:
+                    self.resolve(e, "ejected", reason=f"has merge commit {merges[0][:12]} and cannot fast-forward onto {tip[:12]}; replaying it would drop the merge's own changes. Rebase it linearly onto origin/main and land again")
+                    ejected_shas.append(sha)
+                    continue
+                on_main = {line[2:] for line in git("cherry", tip, sha, cwd=self.wt).splitlines() if line.startswith("- ")}
+                landed = lambda c: c in copies and (copies[c] == "" or git(
+                    "merge-base", "--is-ancestor", copies[c], tip, cwd=self.wt, check=False).returncode == 0)
+                self.checkout(tip)
+                new, pairs, failed = tip, [(c, "") for c in commits if c in on_main and c not in copies], None
+                for c in commits:
+                    if c in on_main or landed(c):
+                        continue
+                    picked = self.pick(c)
+                    if picked is None:
+                        failed = c
+                        break
+                    pairs.append((c, "" if picked == new else picked))
+                    new = picked
+                if failed:
+                    self.abort_rebase()
+                    self.resolve(e, "ejected", reason=f"commit {failed[:12]} does not apply onto the train at {tip[:12]}; rebase it on origin/main and land again")
+                    ejected_shas.append(sha)
+                    continue
+            copies.update(pairs)
+            self.pairs[e["key"]] = pairs
+            # new == tip: nothing new (already on main or earlier in the train); it rides
+            # with the prefix and is resolved only when that prefix lands.
+            tip = new
+            tips.append((e, tip))
+        return tips
+
+    def pick(self, commit):
+        """Cherry-pick commit onto the train worktree's HEAD: the new HEAD, or None on a
+        conflict. A pick that turns out empty (its change is already there) is dropped."""
+        r = git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "cherry-pick", "--allow-empty-message",
+                commit, cwd=self.wt, check=False)
+        if r.returncode != 0:
+            unmerged = git("diff", "--name-only", "--diff-filter=U", cwd=self.wt)
+            staged = git("diff", "--cached", "--quiet", cwd=self.wt, check=False).returncode
+            if unmerged or staged != 0:
+                return None
+            git("cherry-pick", "--skip", cwd=self.wt, check=False)
+        return git("rev-parse", "HEAD", cwd=self.wt)
+
+    def landed_copies(self):
+        """original commit -> landed copy ("" = its change was already on main). Written only
+        by this script, after a confirmed push, and never pruned."""
+        copies = {}
+        with contextlib.suppress(OSError):
+            for line in self.landed_log.read_text().splitlines():
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    r = json.loads(line)
+                    if re.fullmatch(r"[0-9a-f]{40,64}", r["orig"]) and re.fullmatch(r"([0-9a-f]{40,64})?", r["copy"]):
+                        copies[r["orig"]] = r["copy"]
+        return copies
+
+    def log_landed(self, pairs):
+        if pairs:
+            with open(self.landed_log, "a") as f:
+                f.write("".join(json.dumps({"orig": o, "copy": c}) + "\n" for o, c in pairs))
+                f.flush()
+                os.fsync(f.fileno())
+
+    def fetch_main(self):
+        # Explicit refspec: a single-branch clone's default would not update origin/main.
+        # No FETCH_HEAD: that file belongs to whichever checkout runs this.
+        git("fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=self.cwd)
+        return git("rev-parse", "refs/remotes/origin/main", cwd=self.cwd)
+
+    def on_main(self, commit, main):
+        return git("merge-base", "--is-ancestor", commit, main, cwd=self.cwd, check=False).returncode == 0
+
+    def record_landed(self, pushed, base, tip):
+        self.log_landed([pair for e, _ in pushed for pair in self.pairs.get(e["key"], [])])
+        prev = base
+        for e, landed in pushed:
+            if landed == prev:
+                self.resolve(e, "landed", main=tip, commit=None, note="every change in it was already on main or earlier in this train")
+            else:
+                self.resolve(e, "landed", main=tip, commit=landed)
+            prev = landed
+        self.inflight.unlink(missing_ok=True)
+
+    def reconcile_inflight(self):
+        """A train killed between its push and its results left inflight.json. If main took
+        that push, record its entries as landed now, so no later train replays them."""
+        try:
+            rec = json.loads(self.inflight.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as err:
+            raise RuntimeError(f"land-train: cannot read {self.inflight} ({err}); check origin/main against it, then delete it")
+        if not (isinstance(rec, dict) and isinstance(rec.get("tip"), str) and isinstance(rec.get("entries"), list)):
+            raise RuntimeError(f"land-train: {self.inflight} is malformed; check origin/main against it, then delete it")
+        if self.on_main(rec["tip"], self.fetch_main()):
+            log(f"an earlier train pushed {rec['tip'][:12]} without recording it; recording its entries as landed")
+            self.log_landed([tuple(pair) for e in rec["entries"] for pair in e.get("pairs", [])])
+            prev = rec["base"]
+            for e in rec["entries"]:
+                if self.result(e["key"]) is None:
+                    self.resolve(e, "landed", main=rec["tip"], commit=None if e["landed"] == prev else e["landed"],
+                                 note="recorded after the train that pushed it was stopped")
+                (self.queue / f"{e['key']}.json").unlink(missing_ok=True)
+                prev = e["landed"]
+        elif time.time() - rec.get("at", 0) < UNCONFIRMED_PUSH_S:
+            raise RuntimeError(f"land-train: an earlier train's push of {rec['tip'][:12]} failed without a clear rejection and "
+                               f"main does not show it yet; trains wait {UNCONFIRMED_PUSH_S}s for it to appear (or check "
+                               f"origin/main and delete {self.inflight})")
+        self.inflight.unlink(missing_ok=True)
+
+    def evict_worktree(self):
+        """Kill any process still working in the train worktree. The lock covers the gate and
+        git; a step that closed the inherited descriptor (gate-timings.py runs steps with
+        subprocess.run) and survived a runner killed outright is found by its process group
+        (gate.json) or its cwd. Scans repeat until one finds nothing, so a leftover that
+        forks during a scan is caught by the next."""
+        if shutil.which("lsof") is None:
+            raise RuntimeError("land-train: lsof is needed to clear the train worktree of an earlier train's processes")
+        if not self.wt.exists():
+            self.gate_record.unlink(missing_ok=True)
+            return
+        killed = set()
+        for _ in range(EVICT_ROUNDS):
+            pids = [p for p in self.squatters() if pid_alive(p)]
+            if not pids:
+                self.gate_record.unlink(missing_ok=True)
+                return
+            for pid in pids:
+                if pid not in killed:
+                    log(f"killing pid {pid}, left working in the train worktree by an earlier train")
+                killed.add(pid)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            deadline = time.monotonic() + 5
+            while any(pid_alive(p) for p in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        raise RuntimeError(f"land-train: processes keep appearing in the train worktree after {EVICT_ROUNDS} sweeps: {sorted(killed)}")
+
+    def squatters(self):
+        ls = subprocess.run(["lsof", "-n", "-w", "-d", "cwd", "-F", "pn"], capture_output=True, text=True)
+        if ls.returncode not in (0, 1) or (ls.returncode == 1 and ls.stderr.strip()):
+            raise RuntimeError(f"land-train: lsof failed ({ls.returncode}), so the train worktree cannot be checked: {ls.stderr.strip()}")
+        root, pids, pid = str(self.wt.resolve()), self.gate_leftovers(), None
+        for line in ls.stdout.splitlines():
+            if line.startswith("p"):
+                pid = int(line[1:])
+            elif line.startswith("n") and pid not in (None, os.getpid()) \
+                    and (line[1:] == root or line[1:].startswith(root + "/")):
+                pids.append(pid)
+        return pids
+
+    def gate_leftovers(self):
+        """Members of the process group of a gate whose runner was killed before its final
+        killpg. A group id cannot be reused while the group has members, and its leader's pid
+        while that pid is live; so the group is ours if no live process now holds the
+        leader's pid with a different start time, and each member started after the gate."""
+        try:
+            rec = json.loads(self.gate_record.read_text())
+            pgid, started = int(rec["pgid"]), rec["started"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+        lead = proc_start(pgid)
+        if lead is not None and lead != started:
+            return []  # the leader's pid now belongs to another process: not our group
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True).stdout
+        members = [int(a) for a, b in (line.split() for line in ps.splitlines() if line.strip()) if int(b) == pgid]
+        return [m for m in members if m != os.getpid() and (proc_start(m) or "") >= started]
+
+    def push(self, tip):
+        r = git("push", "-q", "origin", f"{tip}:refs/heads/main", cwd=self.wt, check=False)
+        self.push_err = r.stderr
+        if r.returncode != 0:
+            log(f"push of {tip[:12]} refused: {r.stderr.strip()}")
+        return r.returncode == 0
+
+    def land(self, entries, ejected_shas):
+        failed_pushes = 0
+        while entries:
+            self.checkpoint()
+            base = self.fetch_main()
+            self.gate = self.fixed_gate or FAST_GATE
+            self.prepare(base)
+            tips = self.stack(entries, base, ejected_shas)
+            if not tips:
+                return
+            log(f"train of {len(tips)} on main {base[:12]}: " + ", ".join(e["holder"] for e, _ in tips))
+            if self.gated(tips[-1][1]):
+                good, rest = len(tips), []
+            else:
+                lo, hi = -1, len(tips) - 1
+                while hi - lo > 1:
+                    mid = (lo + hi) // 2
+                    if self.gated(tips[mid][1]):
+                        lo = mid
+                    else:
+                        hi = mid
+                if hi == 0 and not self.gated(base, receipts=False):
+                    # Bisect only ever proved prefixes bad; an empty prefix is main itself. A
+                    # receipt for main's tree proves a pass in another worktree, not in this one.
+                    raise RuntimeError(f"main {base[:12]} itself fails `{self.gate}` in the train worktree; nothing was ejected. Fix main, then land again")
+                culprit = tips[hi][0]
+                above = f" on top of {', '.join(e['holder'] for e, _ in tips[:hi])}" if hi else ""
+                self.resolve(culprit, "ejected", reason=f"`{self.gate}` failed with this commit{above} on main {base[:12]} (the prefix without it passed); the train runner's landing log has the gate output")
+                ejected_shas.append(culprit["sha"])
+                good, rest = lo + 1, [e for e, _ in tips[hi + 1:]]
+            if good:
+                tip = tips[good - 1][1]
+                self.checkpoint()
+                self.write_json(self.inflight, {"tip": tip, "base": base, "at": time.time(), "entries": [
+                    dict(e, landed=landed, pairs=self.pairs.get(e["key"], [])) for e, landed in tips[:good]]})
+                self.push_err = ""
+                pushed = self.push(tip)
+                if not pushed and self.on_main(tip, self.fetch_main()):
+                    log(f"push of {tip[:12]} reported a failure, but main has it")
+                    pushed = True  # the remote took it and the acknowledgement was lost
+                if not pushed and not any(m in self.push_err for m in REJECTED):
+                    # Not a clear rejection: the remote may yet show it. inflight.json stays,
+                    # and the next train records it or waits for it (reconcile_inflight).
+                    raise RuntimeError(f"push of {tip[:12]} failed without a clear rejection: {self.push_err.strip()}")
+                if not pushed:
+                    self.inflight.unlink(missing_ok=True)
+                    failed_pushes += 1
+                    if failed_pushes > PUSH_RETRIES:
+                        raise RuntimeError("main kept moving under the train; the other entries go back to the queue")
+                    entries = [e for e, _ in tips if e["key"] not in self.resolved]  # tips holds `rest` too
+                    continue
+                self.record_landed(tips[:good], base, tip)
+            entries = rest
+
+    def run(self, key):
+        if self.result(key) is not None:
+            return 0
+        fd = self.lock_worktree()
+        try:
+            self.reconcile_inflight()
+            self.evict_worktree()
+            self.recover()
+            try:
+                self.land(*self.claim(key))
+            except BaseException:
+                self.recover(failed_own=key)  # the others go back to the queue
+                raise
+            self.recover()
+        finally:
+            self.unlock_worktree(fd)
+        self.checkpoint()  # a stop during the last push: the result stands, the exit says stopped
+        if self.result(key) is None:
+            raise SystemExit(f"land-train: this train did not resolve {key}; it is queued again")
+        return 0
+
+    def state(self, key):
+        """(code, message): 0 landed, 1 ejected, 2 no result and not claimed, 3 claimed by a
+        running train. A train writes the result before it drops the claim, so the result is
+        read again after a missing claim."""
+        done = self.result(key)
+        if done is None:
+            if (self.claimed / f"{key}.json").exists():
+                return 3, f"land: {key} is in a train that is still running"
+            done = self.result(key)
+        if done is None:
+            return 2, f"land: {key} has no merge-train result"
+        if done["status"] == "landed":
+            return 0, f"land: {done['sha'][:12]} {self.describe(done)}"
+        return 1, f"land: {done['holder']} {done['sha'][:12]} was ejected from the merge train: {done['reason']}"
+
+    def status(self, key):
+        code, msg = self.state(key)
+        print(msg, file=sys.stdout if code == 0 else sys.stderr)
+        return code
+
+    def finish(self, key, lock_rc, poll_s=5.0, limit_s=7200.0):
+        """land.sh after its lock: report KEY's result. A train that claimed KEY (this
+        land.sh lost its lock wait, say) may yet land it, so wait for that train. With no
+        result and no claim, withdraw KEY so no later train can take it; if a train claimed
+        it, or put it back in the queue, first, keep waiting. A train can still claim it
+        in the instant between the last look and the return; that, like a stop mid-push,
+        can only turn a landing into a reported failure, never the reverse (see the
+        module docstring)."""
+        started = time.monotonic()
+        while True:
+            code, msg = self.state(key)
+            if code == 2:
+                if not self.withdraw(key):
+                    code, msg = self.state(key)
+                    if code == 2 and (self.queue / f"{key}.json").exists():
+                        continue  # a failed train put it back between the two looks
+            if code == 3:
+                if time.monotonic() - started > limit_s:
+                    print(f"land: {key} is still claimed by a train after {limit_s:.0f}s; check origin/main before landing again", file=sys.stderr)
+                    return 1
+                time.sleep(poll_s)
+                continue
+            if code == 2:
+                print(f"{msg}; ship-lock or the train failed (exit {lock_rc}) before it had one. A train "
+                      "stopped mid-push may still have put it on main; landing again is safe", file=sys.stderr)
+                return lock_rc or 1
+            print(msg, file=sys.stdout if code == 0 else sys.stderr)
+            return code
+
+
+# -- self-test ------------------------------------------------------------------
+@contextlib.contextmanager
+def quiet():
+    """Silence fd 1/2 for this process and its children."""
+    sys.stdout.flush(); sys.stderr.flush()
+    saved = (os.dup(1), os.dup(2))
+    with open(os.devnull, "w") as null:
+        os.dup2(null.fileno(), 1); os.dup2(null.fileno(), 2)
+        try:
+            yield
+        finally:
+            sys.stdout.flush(); sys.stderr.flush()
+            os.dup2(saved[0], 1); os.dup2(saved[1], 2)
+            os.close(saved[0]); os.close(saved[1])
+
+
+def self_test():
+    if not hasattr(os, "waitid"):
+        raise SystemExit("land-train: the self-test needs Python 3.10+ (os.waitid)")
+    import threading
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                         GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1").items():
+            os.environ[k] = v
+        gate = ["test ! -e bad"]  # the gate fails on any tree with a file named `bad`
+
+        def sh(cmd, cwd):
+            subprocess.run(cmd, cwd=cwd, shell=True, check=True, capture_output=True)
+
+        sh("git init -q --bare -b main origin.git", tmp)
+        sh(f"git clone -q {tmp/'origin.git'} main && cd main && echo 0 > base && git add . && git commit -qm base && git push -q origin main", tmp)
+        main = tmp / "main"
+        t = Train(main)
+
+        def receipt(wt):
+            (t.receipts / git("rev-parse", "HEAD^{tree}", cwd=wt)).write_text("full v2\n")
+
+        def lane(name, content, fname=None, start="origin/main"):
+            wt = tmp / name
+            sh(f"git fetch -q origin && git worktree add -q -b {name} {wt} {start}", main)
+            (wt / (fname or name)).write_text(content)
+            sh(f"git add . && git commit -qm {name}", wt)
+            receipt(wt)
+            return wt
+
+        def enqueue(wt, holder):
+            return Train(wt).enqueue(holder, git("rev-parse", "HEAD", cwd=wt), os.getpid())
+
+        def land(wt, key, expect):
+            with quiet():
+                assert Train(wt, gate[0]).run(key) == 0
+                got = Train(wt).status(key)
+            assert got == expect, (key, got, expect)
+
+        def main_files():
+            sh("git fetch -q origin", main)
+            return sorted(git("ls-tree", "--name-only", "origin/main", cwd=main).split())
+
+        # A lone entry on an unmoved main fast-forwards with no gate (its own receipt).
+        z = lane("z", "1")
+        gate[0] = "false"
+        land(z, enqueue(z, "z"), 0)
+        gate[0] = "test ! -e bad"
+        assert git("rev-parse", "origin/main", cwd=main) == git("rev-parse", "HEAD", cwd=z)
+
+        # Four lanes: the tip fails; bisect lands a+b, ejects `bad`, and d lands in the next train.
+        a, b, c, d = lane("a", "1"), lane("b", "1"), lane("bad", "1"), lane("d", "1")
+        ka, kb, kc, kd = enqueue(a, "a"), enqueue(b, "b"), enqueue(c, "c"), enqueue(d, "d")
+        (b / "wip").write_text("lane keeps working")  # a lane's checkout is never touched
+        land(b, kb, 0); land(a, ka, 0); land(c, kc, 1); land(d, kd, 0)
+        assert main_files() == ["a", "b", "base", "d", "z"], main_files()
+        assert (b / "wip").exists() and git("rev-parse", "--abbrev-ref", "HEAD", cwd=b) == "b"
+        assert not list(t.queue.iterdir()) and not list(t.claimed.iterdir())
+        with quiet():
+            assert Train(a).status(ka) == 0  # results persist until the key is queued again
+
+        # Conflict: e and f edit one file; f is ejected, e lands.
+        e, f = lane("e", "x", "base"), lane("f", "y", "base")
+        ke, kf = enqueue(e, "e"), enqueue(f, "f")
+        land(f, kf, 1); land(e, ke, 0)
+        assert git("show", "origin/main:base", cwd=main) == "x"
+
+        # A commit stacked on an ejected one is ejected too, not landed through it.
+        # (main moves first, so the stacked trees are new and must be gated)
+        g = lane("g", "1", "bad")
+        h = lane("h", "1", start="g")
+        w = lane("w", "1")
+        land(w, enqueue(w, "w"), 0)
+        kg, kh = enqueue(g, "g"), enqueue(h, "h")
+        land(h, kh, 1); land(g, kg, 1)
+        assert "bad" not in main_files() and "h" not in main_files()
+
+        # A merge commit lands only by fast-forward; a moved main ejects it.
+        m = lane("m", "1")
+        sh("git checkout -q -b side HEAD~1 && echo s > s && git add s && git commit -qm s && git checkout -q m && git merge -q --no-ff side -m merge && echo r > r && git add r && git commit -qm r", m)
+        receipt(m)
+        n = lane("n", "1")
+        kn, km = enqueue(n, "n"), enqueue(m, "m")
+        land(m, km, 1); land(n, kn, 0)
+
+        # No receipt: enqueue refuses; a fast/train receipt is not a full one.
+        p = lane("p", "1")
+        tree = git("rev-parse", "HEAD^{tree}", cwd=p)
+        (t.receipts / tree).unlink()
+        (t.train_receipts / tree).touch()
+        try:
+            enqueue(p, "p")
+            raise AssertionError("enqueue without a full receipt accepted")
+        except SystemExit:
+            pass
+
+        # Dead holder: dropped, not landed. Withdraw removes a queued entry.
+        q, r = lane("q", "1"), lane("r", "1")
+        kq = Train(q).enqueue("q", "HEAD", 2 ** 22 + 12345)
+        kr = enqueue(r, "r")
+        Train(r).withdraw(kr)
+        assert not (t.queue / f"{kr}.json").exists()
+        kr = enqueue(r, "r")
+        land(r, kr, 0)
+        assert "r" in main_files() and "q" not in main_files() and not (t.queue / f"{kq}.json").exists()
+
+        # Orphaned claim goes back to the queue; a claim with a result is just cleared.
+        s = lane("s", "1")
+        ks = enqueue(s, "s")
+        os.replace(t.queue / f"{ks}.json", t.claimed / f"{ks}.json")
+        land(s, ks, 0)
+        (t.claimed / f"{ks}.json").write_text("{}")
+        t.recover()
+        assert not (t.claimed / f"{ks}.json").exists() and not (t.queue / f"{ks}.json").exists()
+
+        # Keys: holders that sanitize alike stay distinct.
+        assert Train.key_for("feat/a", "0" * 40, 1) != Train.key_for("feat_a", "0" * 40, 1)
+        assert Train.key_for("a", "0" * 40, 1) != Train.key_for("a", "0" * 40, 2)
+
+        # Identical patches from two lanes: the second has nothing new and says so.
+        x1, x2 = lane("x1", "same", "same"), lane("x2", "same", "same")
+        k1, k2 = enqueue(x1, "x1"), enqueue(x2, "x2")
+        land(x2, k2, 0); land(x1, k1, 0)
+        assert t.result(k1)["commit"] and t.result(k2)["commit"] is None, (t.result(k1), t.result(k2))
+        # A host rebase.updateRefs=true never moves lane branches.
+        y = lane("y", "1")
+        y2 = lane("y2", "1", start="y")
+        w2 = lane("w2", "1")
+        land(w2, enqueue(w2, "w2"), 0)  # main moves, so y2 is rebased
+        sh("git config rebase.updateRefs true && git branch yref y", main)  # a ref no worktree protects
+        yb = git("rev-parse", "yref", cwd=main)
+        k = enqueue(y2, "y2")
+        land(y2, k, 0)
+        assert git("rev-parse", "yref", cwd=main) == yb
+        assert t.result(k)["commit"] != git("rev-parse", "y2", cwd=main)  # a rebased copy landed
+        sh("git config --unset rebase.updateRefs", main)
+        # A refused push (main moved meanwhile) retries the same entries once each: with
+        # [aa, bad2, cc], bad2 ejected and the push of [aa] refused, the retry is [aa, cc].
+        class Racing(Train):
+            raced = False
+
+            def push(self, tip):
+                if not Racing.raced:
+                    Racing.raced = True
+                    other = tmp / "racer"
+                    sh(f"git worktree add -q --detach {other} origin/main && cd {other} && echo r > racer && git add racer && git commit -qm racer && git push -q origin HEAD:main", main)
+                    return super().push(tip)
+                return super().push(tip)
+
+        aa, bad2, cc = lane("aa", "1"), lane("bad2", "1", "bad"), lane("cc", "1")
+        kaa, kb2, kcc = enqueue(aa, "aa"), enqueue(bad2, "bad2"), enqueue(cc, "cc")
+        with quiet():
+            assert Racing(cc, gate[0]).run(kcc) == 0
+        got = {k: t.result(k)["status"] for k in (kaa, kb2, kcc)}
+        assert got == {kaa: "landed", kb2: "ejected", kcc: "landed"}, got
+        assert t.result(kcc)["commit"] is not None, t.result(kcc)  # cc was not stacked twice
+        assert {"racer", "aa", "cc"} <= set(main_files()) and "bad" not in main_files()
+        # Identical failing patches on a moved main: neither lands, neither reports landed.
+        m1 = lane("mv1", "1")
+        d1, d2 = lane("dup1", "x", "bad"), lane("dup2", "x", "bad")
+        land(m1, enqueue(m1, "mv1"), 0)
+        kd1, kd2 = enqueue(d1, "dup1"), enqueue(d2, "dup2")
+        land(d2, kd2, 1); land(d1, kd1, 1)
+        assert "bad" not in main_files()
+
+        # A descendant queued before its failing ancestor is ejected with it.
+        an = lane("anc", "1", "bad")
+        de = lane("desc", "1", start="anc")
+        m2 = lane("mv2", "1")
+        land(m2, enqueue(m2, "mv2"), 0)
+        kde, kan = enqueue(de, "desc"), enqueue(an, "anc")
+        land(de, kde, 1); land(an, kan, 1)
+        assert "desc" not in main_files() and "bad" not in main_files()
+
+        # A landed commit reverted on main does not come back with a later child.
+        ra = lane("ra", "1")
+        m3 = lane("mv3", "1")
+        land(m3, enqueue(m3, "mv3"), 0)
+        land(ra, enqueue(ra, "ra"), 0)  # lands as a rebased copy
+        assert "ra" in main_files()
+        rv = tmp / "rv"
+        sh(f"git worktree add -q --detach {rv} origin/main && cd {rv} && git rm -q ra && git commit -qm 'revert ra' && git push -q origin HEAD:main", main)
+        (ra / "rb").write_text("1")
+        sh("git add rb && git commit -qm rb", ra)
+        receipt(ra)
+        land(ra, enqueue(ra, "ra"), 0)
+        assert "rb" in main_files() and "ra" not in main_files(), main_files()
+        # The CLI: withdraw only removes the entry, it never runs a train.
+        cw = lane("cw", "1")
+        kcw = enqueue(cw, "cw")
+        before = git("rev-parse", "origin/main", cwd=main)
+        me = [sys.executable, os.path.abspath(__file__)]
+        assert subprocess.run(me + ["withdraw", "--key", kcw], cwd=cw, capture_output=True).returncode == 0
+        sh("git fetch -q origin", main)
+        assert git("rev-parse", "origin/main", cwd=main) == before and not (t.queue / f"{kcw}.json").exists()
+        assert subprocess.run(me + ["status", "--key", kcw], cwd=cw, capture_output=True).returncode == 2
+
+        # A child queued before its parent still stacks after it: with a peer editing the
+        # child's file, the peer and parent land and the child conflicts.
+        par = lane("par", "1")
+        chi = lane("chi", "c", "shared", start="par")
+        peer = lane("peer", "p", "shared")
+        m4 = lane("mv4", "1")
+        land(m4, enqueue(m4, "mv4"), 0)
+        kchi, kpar, kpeer = enqueue(chi, "chi"), enqueue(par, "par"), enqueue(peer, "peer")
+        q = t.queue / f"{kpeer}.json"
+        e = json.loads(q.read_text()); e["enqueued"] = json.loads((t.queue / f"{kchi}.json").read_text())["enqueued"] + 0.5
+        q.write_text(json.dumps(e))
+        q = t.queue / f"{kpar}.json"
+        e = json.loads(q.read_text()); e["enqueued"] = e["enqueued"] + 1.0
+        q.write_text(json.dumps(e))  # enqueue order: chi, peer, par
+        land(par, kpar, 0); land(peer, kpeer, 0); land(chi, kchi, 1)
+        assert git("show", "origin/main:shared", cwd=main) == "p"
+
+        # Two receipt writers on one tree, forced to interleave stage A, stage B, rename A,
+        # rename B: both renames succeed with distinct tags; a shared tag loses B's file.
+        tree = "f" * 40
+        a, b = t.stage_receipt(tree, "a"), t.stage_receipt(tree, "b")
+        os.replace(a, t.receipts / tree); os.replace(b, t.receipts / tree)
+        assert t.full_receipt(tree)
+        a, b = t.stage_receipt(tree, "same"), t.stage_receipt(tree, "same")
+        os.replace(a, t.receipts / tree)
+        try:
+            os.replace(b, t.receipts / tree)
+            raise AssertionError("a shared temp name should lose the second writer's file")
+        except FileNotFoundError:
+            pass
+        (t.receipts / tree).unlink()
+        assert subprocess.run(me + ["record-receipt", "--tree", tree], cwd=main, capture_output=True).returncode == 0
+        assert t.full_receipt(tree) and not list(t.receipts.glob(".*.tmp"))
+
+        def move_main(name):
+            m = lane(name, "1")
+            land(m, enqueue(m, name), 0)
+
+        # Leftovers in the train worktree: an untracked file that a later lane adds as a
+        # tracked path, a stale rebase-merge dir, then a train worktree with no .git file.
+        move_main("mv5")
+        late = lane("late", "tracked", "stray", start="mv5~1")
+        (t.wt / "stray").write_text("left by a gate")
+        gate[0] = "test ! -e bad && test \"$(cat stray 2>/dev/null)\" != 'left by a gate'"
+        land(late, enqueue(late, "late"), 0)
+        assert git("show", "origin/main:stray", cwd=main) == "tracked"
+        Path(t.wt, git("rev-parse", "--git-path", "rebase-merge", cwd=t.wt)).mkdir()
+        move_main("mv6")
+        late2 = lane("late2", "1", start="mv6~1")
+        land(late2, enqueue(late2, "late2"), 0)
+        (t.wt / ".git").unlink()
+        move_main("mv7")
+        late3 = lane("late3", "1", start="mv7~1")
+        land(late3, enqueue(late3, "late3"), 0)
+        gate[0] = "test ! -e bad"
+
+        # Malformed or unresolvable queue entries are dropped or ejected, not crashed on.
+        (t.queue / "bogus.json").write_text(json.dumps({"key": "bogus"}))
+        good = {"holder": "g", "tree": "0" * 40, "enqueued": time.time()}
+        (t.queue / "pid0.json").write_text(json.dumps(dict(good, key="pid0", sha="1" * 40, pid=0)))
+        (t.queue / "gone.json").write_text(json.dumps(dict(good, key="gone", sha="2" * 40, pid=os.getpid())))
+        ok = lane("ok", "1")
+        land(ok, enqueue(ok, "ok"), 0)
+        assert not (t.queue / "bogus.json").exists() and not (t.queue / "pid0.json").exists()
+        assert t.result("gone")["status"] == "ejected"
+
+        # A key another train has claimed reports 3 (land.sh waits for it), not 2.
+        cl = lane("cl", "1")
+        kcl = enqueue(cl, "cl")
+        os.replace(t.queue / f"{kcl}.json", t.claimed / f"{kcl}.json")
+        with quiet():
+            assert Train(cl).status(kcl) == 3
+        os.replace(t.claimed / f"{kcl}.json", t.queue / f"{kcl}.json")
+        land(cl, kcl, 0)
+
+        # A failing train drops its own entry (its land.sh reports the failure) and puts
+        # the others back.
+        class Broken(Train):
+            def land(self, entries, ejected):
+                raise RuntimeError("fetch failed")
+        o1, o2 = lane("o1", "1"), lane("o2", "1")
+        k1, k2 = enqueue(o1, "o1"), enqueue(o2, "o2")
+        try:
+            with quiet():
+                Broken(o1, gate[0]).run(k1)
+            raise AssertionError("Broken.run should raise")
+        except RuntimeError:
+            pass
+        assert not (t.queue / f"{k1}.json").exists() and not (t.claimed / f"{k1}.json").exists()
+        assert (t.queue / f"{k2}.json").exists()
+        land(o2, k2, 0)
+
+        # SIGTERM to the runner: it stops the gate's whole session (SIGKILL after the grace
+        # when the gate ignores TERM) and exits 143 only once the gate is gone, so ship-lock
+        # cannot hand the train worktree to the next holder while the gate still runs in it.
+        move_main("mv8")
+        sg = lane("sg", "1", start="mv8~1")
+        ksg = enqueue(sg, "sg")
+        pidfile = tmp / "gatepid"
+        runner = tmp / "runner.py"
+        runner.write_text(
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('lt', {os.path.abspath(__file__)!r})\n"
+            "lt = importlib.util.module_from_spec(spec); spec.loader.exec_module(lt)\n"
+            f"t = lt.Train({str(sg)!r}, gate=sys.argv[1]); t.stop_grace_s = float(sys.argv[3]); t.install_handlers()\n"
+            "try:\n    t.run(sys.argv[2])\nexcept lt.Stopped as s:\n    sys.exit(128 + s.signum)\n")
+
+        def stop_gate(key, gate_cmd, grace):
+            pidfile.unlink(missing_ok=True)
+            proc = subprocess.Popen([sys.executable, str(runner), gate_cmd, key, str(grace)], stderr=subprocess.DEVNULL)
+            deadline = time.time() + 20
+            while not pidfile.exists() or not pidfile.read_text().strip():
+                assert time.time() < deadline and proc.poll() is None, "the gate never started"
+                time.sleep(0.05)
+            gate_pid = int(pidfile.read_text())
+            sent = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=20) == 128 + signal.SIGTERM
+            assert not pid_alive(gate_pid), "the runner exited while its gate still ran"
+            assert not (t.queue / f"{key}.json").exists() and not (t.claimed / f"{key}.json").exists()
+            return time.monotonic() - sent
+
+        # A gate that ignores TERM is killed after the grace.
+        stop_gate(ksg, f"echo $$ > {pidfile}; trap '' TERM; sleep 30", 1)
+        # A gate that honours TERM gets it forwarded and stops well inside a long grace.
+        ksg = enqueue(sg, "sg")
+        assert stop_gate(ksg, f"echo $$ > {pidfile}; sleep 30", 60) < 10
+        assert git("rev-parse", "origin/main", cwd=main) == git("rev-parse", "refs/remotes/origin/main", cwd=main)
+
+        # The runner killed outright (ship-lock's SIGKILL): its gate still holds the worktree
+        # lock, so the next train waits for it, and fails loudly past the wait, rather
+        # than sharing the worktree with it.
+        ksg = enqueue(sg, "sg")
+        pidfile.unlink(missing_ok=True)
+        proc = subprocess.Popen([sys.executable, str(runner), f"echo $$ > {pidfile}; trap '' TERM; sleep 30", ksg, "60"],
+                                stderr=subprocess.DEVNULL)
+        deadline = time.time() + 20
+        while not pidfile.exists() or not pidfile.read_text().strip():
+            assert time.time() < deadline and proc.poll() is None, "the gate never started"
+            time.sleep(0.05)
+        gate_pid = int(pidfile.read_text())
+        proc.kill(); proc.wait()
+        assert pid_alive(gate_pid)
+        nxt = Train(sg, gate[0])
+        try:
+            with quiet():
+                nxt.lock_worktree(wait_s=1)
+            raise AssertionError("the next train took the worktree while a gate still ran in it")
+        except RuntimeError:
+            pass
+        os.killpg(gate_pid, signal.SIGKILL)
+        deadline = time.time() + 5
+        while pid_alive(gate_pid):
+            assert time.time() < deadline
+            time.sleep(0.05)
+        nxt.unlock_worktree(nxt.lock_worktree(wait_s=5))
+        t.recover()  # the killed runner left its claim
+        t.withdraw(ksg)
+
+        # A stop that arrives before the gate starts still reaches it.
+        early = Train(sg, f"echo $$ > {pidfile}; sleep 30")
+        early.stop, early.stop_grace_s, early.gate = (signal.SIGTERM, time.monotonic()), 60, f"sleep 30"
+        early.wt = sg
+        began = time.monotonic()
+        early.run_gate()
+        assert time.monotonic() - began < 10
+
+        # A stop during the final push: the result stands and the run reports the stop.
+        class StopAtPush(Train):
+            def push(self, tip):
+                self.stop = (signal.SIGTERM, time.monotonic())
+                return super().push(tip)
+        sp = lane("sp", "1")
+        ksp = enqueue(sp, "sp")
+        try:
+            with quiet():
+                StopAtPush(sp, gate[0]).run(ksp)
+            raise AssertionError("a stop during the push should surface")
+        except Stopped:
+            pass
+        assert t.result(ksp)["status"] == "landed"
+
+        # An absurd pid in a queue entry is dropped, not a crash in os.kill.
+        (t.queue / "huge.json").write_text(json.dumps(dict(good, key="huge", sha="3" * 40, pid=2**65)))
+        hp = lane("hp", "1")
+        land(hp, enqueue(hp, "hp"), 0)
+        assert not (t.queue / "huge.json").exists()
+
+        # status: a train publishes the result, then drops the claim. A reader that saw no
+        # result and then no claim reads the result again instead of reporting none.
+        rc_ = lane("rc", "1")
+        krc = enqueue(rc_, "rc")
+        os.replace(t.queue / f"{krc}.json", t.claimed / f"{krc}.json")
+        entry = json.loads((t.claimed / f"{krc}.json").read_text())
+
+        class Racy(Train):
+            first = True
+            def result(self, key):
+                if self.first:
+                    self.first = False
+                    t.resolve(entry, "landed", main="0" * 40, commit="0" * 40)  # also drops the claim
+                    return None
+                return super().result(key)
+        with quiet():
+            assert Racy(rc_).state(krc)[0] == 0
+
+        # finish: with no result and no claim it withdraws the entry and fails with the lock's
+        # exit; with a claim it waits for the claiming train's result.
+        fq = lane("fq", "1")
+        kfq = enqueue(fq, "fq")
+        with quiet():
+            assert Train(fq).finish(kfq, 7, poll_s=0.05) == 7
+        assert not (t.queue / f"{kfq}.json").exists()
+        kfq = enqueue(fq, "fq")
+        os.replace(t.queue / f"{kfq}.json", t.claimed / f"{kfq}.json")
+        fentry = json.loads((t.claimed / f"{kfq}.json").read_text())
+        timer = threading.Timer(0.3, lambda: t.resolve(fentry, "ejected", reason="test"))
+        timer.start()
+        with quiet():
+            assert Train(fq).finish(kfq, 1, poll_s=0.05) == 1
+        timer.join()
+        kfq = enqueue(fq, "fq")
+        os.replace(t.queue / f"{kfq}.json", t.claimed / f"{kfq}.json")
+        fentry = json.loads((t.claimed / f"{kfq}.json").read_text())
+        timer = threading.Timer(0.3, lambda: t.resolve(fentry, "landed", main="0" * 40, commit="0" * 40))
+        timer.start()
+        with quiet():
+            assert Train(fq).finish(kfq, 1, poll_s=0.05) == 0
+        timer.join()
+
+        # A git command killed by a signal is a stop, never a conflict or "not an ancestor".
+        try:
+            git("-c", "alias.die=!kill -TERM $PPID", "die", cwd=main, check=False)
+            raise AssertionError("a git killed by a signal should raise Stopped")
+        except Stopped as st:
+            assert st.signum == signal.SIGTERM
+
+        # A TERM-ignoring gate under the default grace is gone before ship-lock's 5 s SIGKILL.
+        ksg = enqueue(sg, "sg")
+        assert stop_gate(ksg, f"echo $$ > {pidfile}; trap '' TERM; sleep 30", STOP_GRACE_S) < 5
+
+        # finish: a train claims the entry between finish's first look and its withdraw,
+        # fails, and puts it back in the queue. finish looks again and withdraws it before
+        # it reports the failure (a claim in the instant after that last look can still
+        # land it: the accepted false-failure case).
+        rq = lane("rq", "1")
+        krq = enqueue(rq, "rq")
+        qf, cf = t.queue / f"{krq}.json", t.claimed / f"{krq}.json"
+
+        class Requeue(Train):
+            looks = 0
+            def withdraw(self, key):
+                os.replace(qf, cf)  # claimed just before the withdraw
+                ok = super().withdraw(key)
+                os.replace(cf, qf)  # the train failed and recovery put it back
+                Requeue.withdraw = Train.withdraw
+                return ok
+        with quiet():
+            assert Requeue(rq).finish(krq, 9, poll_s=0.05) == 9
+        assert not qf.exists() and not cf.exists()
+
+        # A stop after the remote took the push but before the result was written: no result,
+        # so finish reports a failure (conservative); landing again finds nothing new.
+        class StopAfterPush(Train):
+            def push(self, tip):
+                assert super().push(tip)
+                raise Stopped(signal.SIGTERM)
+        ap = lane("ap", "1")
+        kap = enqueue(ap, "ap")
+        try:
+            with quiet():
+                StopAfterPush(ap, gate[0]).run(kap)
+            raise AssertionError("expected a stop")
+        except Stopped:
+            pass
+        with quiet():
+            assert Train(ap).finish(kap, 143, poll_s=0.05) == 143
+        assert git("show", "origin/main:ap", cwd=main) == "1"
+        kap = enqueue(ap, "ap")
+        land(ap, kap, 0)
+        assert t.result(kap)["status"] == "landed" and not t.inflight.exists()
+
+        # Main already has A; a lane adds A+B, then removes B and adds C. The train lands
+        # A-less copies (B, then -B+C). Neither a lost push acknowledgement, nor a train
+        # killed after its push, nor the lane landing more work on its un-rebased branch may
+        # replay the originals and bring B back.
+        class LostAck(Train):
+            def push(self, tip):
+                assert super().push(tip)
+                return False  # the remote took it; the acknowledgement was lost
+        r1 = lane("r1", "1")  # starts below main's A
+        sh(f"git fetch -q origin && git worktree add -q --detach {tmp/'ma'} origin/main && cd {tmp/'ma'} && echo A > r1-a && git add . "
+           "&& git commit -qm a && git push -q origin HEAD:main", main)
+        sh(f"echo A > r1-a && echo B > r1-b && git add . && git commit -qm ab && git rm -q r1-b && echo C > r1-c && git add . && git commit -qm c", r1)
+        receipt(r1)
+        kr1 = enqueue(r1, "r1")
+        with quiet():
+            assert LostAck(r1, gate[0]).run(kr1) == 0
+        assert main_files().count("r1-b") == 0 and "r1-c" in main_files(), main_files()
+        assert t.result(kr1)["status"] == "landed"
+
+        # The lane lands more work on its un-rebased branch: only the new commit is replayed.
+        sh("echo D > r1-d && git add . && git commit -qm d", r1)
+        receipt(r1)
+        land(r1, enqueue(r1, "r1"), 0)
+        assert "r1-b" not in main_files() and "r1-d" in main_files(), main_files()
+
+        # A train killed after its push (inflight.json left behind): the next train records
+        # the entry as landed and does not replay it.
+        r2 = lane("r2", "1")  # starts below main's A
+        sh(f"git fetch -q origin && git worktree add -q --detach {tmp/'mb'} origin/main && cd {tmp/'mb'} && echo A > r2-a && git add . "
+           "&& git commit -qm a2 && git push -q origin HEAD:main", main)
+        sh("echo A > r2-a && echo B > r2-b && git add . && git commit -qm ab2 && git rm -q r2-b && echo C > r2-c && git add . && git commit -qm c2", r2)
+        receipt(r2)
+        kr2 = enqueue(r2, "r2")
+        try:
+            with quiet():
+                StopAfterPush(r2, gate[0]).run(kr2)
+            raise AssertionError("expected a stop")
+        except Stopped:
+            pass
+        assert t.inflight.exists()
+        kr2 = enqueue(r2, "r2-again")
+        land(r2, kr2, 0)
+        assert "r2-b" not in main_files() and "r2-c" in main_files() and not t.inflight.exists()
+
+        # A process left working in the train worktree is killed before the next train.
+        squatter = subprocess.Popen(["sleep", "30"], cwd=t.wt)
+        reaper = threading.Thread(target=squatter.wait)  # an orphan in real use; launchd reaps it
+        reaper.start()
+        ev = lane("ev", "1")
+        land(ev, enqueue(ev, "ev"), 0)
+        reaper.join(timeout=5)
+        assert squatter.returncode == -signal.SIGKILL
+
+        # Replay safety, continued. Each lane starts below a commit main gets independently
+        # (X), adds X+B, then removes B and adds C; main must never get B back.
+        def xb_lane(name):
+            wt = lane(name, "1")
+            sh(f"git fetch -q origin && git worktree add -q --detach {tmp/(name + '-x')} origin/main && cd {tmp/(name + '-x')} "
+               f"&& echo X > {name}-x && git add . && git commit -qm x && git push -q origin HEAD:main", main)
+            sh(f"echo X > {name}-x && echo B > {name}-b && git add . && git commit -qm xb && git rm -q {name}-b "
+               f"&& echo C > {name}-c && git add . && git commit -qm c", wt)
+            receipt(wt)
+            return wt
+
+        # Two holders queue the same commit in one train: the second has nothing new.
+        dup = xb_lane("dup")
+        kd1, kd2 = enqueue(dup, "dup1"), enqueue(dup, "dup2")
+        land(dup, kd2, 0); land(dup, kd1, 0)
+        assert "dup-b" not in main_files() and "dup-c" in main_files(), main_files()
+
+        # Results expire after RESULT_TTL_S; landed.jsonl does not, so later work from the
+        # same un-rebased branch still replays only what is new.
+        for r_ in t.results.glob("*.json"):
+            r_.unlink()
+        sh("echo D > dup-d && git add . && git commit -qm d", dup)
+        receipt(dup)
+        land(dup, enqueue(dup, "dup3"), 0)
+        assert "dup-b" not in main_files() and "dup-d" in main_files(), main_files()
+
+        # A landed change that main then reverted stays reverted when the intermediate
+        # commit that carried it is queued on its own later.
+        rv = lane("rvb", "1")
+        sh("echo B > rvb-b && git add . && git commit -qm b && echo D > rvb-d && git add . && git commit -qm d", rv)
+        receipt(rv)
+        move_main("mvr")  # so B and D land as copies, not by fast-forward
+        land(rv, enqueue(rv, "rvb"), 0)
+        assert git("rev-parse", "HEAD", cwd=rv) not in git("rev-list", "origin/main", cwd=main).split()
+        sh(f"git fetch -q origin && git worktree add -q --detach {tmp/'rvbr'} origin/main && cd {tmp/'rvbr'} && git rm -q rvb-b "
+           "&& git commit -qm revert-b && git push -q origin HEAD:main", main)
+        sh("git checkout -q HEAD~1", rv)  # the intermediate commit, never queued itself
+        receipt(rv)
+        land(rv, enqueue(rv, "rvb2"), 0)
+        assert "rvb-b" not in main_files() and "rvb-d" in main_files(), main_files()
+
+        # Another lane landed the identical change, and main then reverted it: like a plain
+        # rebase, the train skips a commit whose patch main already has.
+        p1, p2 = lane("p1", "P", "same-p"), lane("p2", "P", "same-p")
+        land(p2, enqueue(p2, "p2"), 0)
+        sh(f"git fetch -q origin && git worktree add -q --detach {tmp/'pr'} origin/main && cd {tmp/'pr'} && git rm -q same-p "
+           "&& git commit -qm revert-p && git push -q origin HEAD:main", main)
+        land(p1, enqueue(p1, "p1"), 0)
+        assert "same-p" not in main_files(), main_files()
+
+        # A push that fails without a clear rejection keeps inflight.json: the next train
+        # waits while main does not show it, and records it once main does.
+        class Ambiguous(Train):
+            def push(self, tip):
+                self.ambiguous_tip = tip
+                self.push_err = "fatal: the remote end hung up unexpectedly"
+                return False
+        am = lane("am", "1")
+        kam = enqueue(am, "am")
+        amb = Ambiguous(am, gate[0])
+        try:
+            with quiet():
+                amb.run(kam)
+            raise AssertionError("an ambiguous push must stop the train")
+        except RuntimeError:
+            pass
+        assert t.inflight.exists()
+        kam = enqueue(am, "am")
+        try:
+            with quiet():
+                Train(am, gate[0]).run(kam)
+            raise AssertionError("an unconfirmed push must hold the next train")
+        except RuntimeError:
+            pass
+        sh(f"git push -q origin {amb.ambiguous_tip}:refs/heads/main", main)  # the remote shows it now
+        land(am, kam, 0)
+        assert "am" in main_files() and not t.inflight.exists()
+
+        # Leftovers of a killed runner's gate group are swept even with their cwd elsewhere;
+        # a process in another directory and group is not touched.
+        stray = subprocess.Popen(["sleep", "30"], cwd=tmp, start_new_session=True)
+        bystander = subprocess.Popen(["sleep", "30"], cwd=tmp, start_new_session=True)
+        reap = [threading.Thread(target=x.wait) for x in (stray, bystander)]
+        for th in reap:
+            th.start()
+        t.write_json(t.gate_record, {"pgid": stray.pid, "started": proc_start(stray.pid)})
+        gl = lane("gl", "1")
+        land(gl, enqueue(gl, "gl"), 0)
+        reap[0].join(timeout=5)
+        assert stray.returncode == -signal.SIGKILL and bystander.poll() is None
+        bystander.kill(); reap[1].join(timeout=5)
+
+        # A flaky gate (fails once, then passes) on two entries with the same commit: one
+        # verdict per tree, so they share a fate; never one pushed and its twin ejected.
+        move_main("mvf")
+        fl = lane("fl", "1", start="mvf~1")
+        kf1, kf2 = enqueue(fl, "fl1"), enqueue(fl, "fl2")
+        flag = tmp / "flaky-once"
+        flag.unlink(missing_ok=True)
+        with quiet():
+            Train(fl, f"if [ -e {flag} ]; then true; else touch {flag}; false; fi").run(kf1)
+            Train(fl).finish(kf2, 1, poll_s=0.05)
+        assert t.result(kf1)["status"] == t.result(kf2)["status"], (t.result(kf1), t.result(kf2))
+
+        # A leftover that forks while the sweep runs is caught by the next scan.
+        class Forky(Train):
+            first = True
+            def squatters(self):
+                found = super().squatters()
+                if Forky.first:
+                    Forky.first = False
+                    late = subprocess.Popen(["sleep", "30"], cwd=self.wt)  # appears after this scan
+                    threading.Thread(target=late.wait).start()
+                    Forky.late = late
+                return found
+        fk = lane("fk", "1")
+        early = subprocess.Popen(["sleep", "30"], cwd=t.wt)
+        threading.Thread(target=early.wait).start()
+        with quiet():
+            assert Forky(fk, gate[0]).run(enqueue(fk, "fk")) == 0
+        deadline = time.time() + 5
+        while (early.returncode is None or Forky.late.returncode is None) and time.time() < deadline:
+            time.sleep(0.05)
+        assert early.returncode == -signal.SIGKILL and Forky.late.returncode == -signal.SIGKILL
+
+        # Main itself failing the gate is not the first entry's fault: nothing is ejected.
+        move_main("mainbad")
+        redm = lane("redm", "1", start="mainbad~1")
+        kmb = enqueue(redm, "redm")
+        with quiet():
+            try:
+                Train(redm, "test ! -e mainbad").run(kmb)
+                raise AssertionError("a train on a red main reported success")
+            except RuntimeError as err:
+                assert "itself fails" in str(err), err
+        assert (t.result(kmb) or {}).get("status") != "ejected", t.result(kmb)
+        with quiet():
+            Train(redm, gate[0]).finish(kmb, 1, poll_s=0.05)
+
+        # A queue entry whose tree is not a hex id is dropped, not read as a path.
+        (t.queue / "nul.json").write_text(json.dumps(dict(good, key="nul", sha=git("rev-parse", "origin/main", cwd=main), pid=os.getpid(), tree="a\u0000b")))
+        nl = lane("nl", "1")
+        land(nl, enqueue(nl, "nl"), 0)
+        assert not (t.queue / "nul.json").exists()
+    print("land-train self-test ok")
+    return 0
+
+
+def main(argv):
+    if argv == ["--self-test"]:
+        return self_test()
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    en = sub.add_parser("enqueue")
+    en.add_argument("--holder", required=True)
+    en.add_argument("--sha", required=True)
+    en.add_argument("--pid", type=int, default=os.getppid())
+    sub.add_parser("has-receipt").add_argument("--sha", required=True)
+    sub.add_parser("record-receipt").add_argument("--tree", required=True)
+    for name in ("run", "withdraw", "status"):
+        sub.add_parser(name).add_argument("--key", required=True)
+    fin = sub.add_parser("finish")
+    fin.add_argument("--key", required=True)
+    fin.add_argument("--lock-rc", type=int, required=True)
+    ns = ap.parse_args(argv)
+    t = Train(os.getcwd())
+    if ns.cmd == "enqueue":
+        print(t.enqueue(ns.holder, ns.sha, ns.pid))
+        return 0
+    if ns.cmd == "has-receipt":
+        return 0 if t.full_receipt(git("rev-parse", f"{ns.sha}^{{tree}}", cwd=t.cwd)) else 1
+    if ns.cmd == "record-receipt":
+        if not re.fullmatch(r"[0-9a-f]{40,64}", ns.tree):
+            raise SystemExit(f"land-train: not a tree id: {ns.tree!r}")
+        t.record_receipt(ns.tree)
+        return 0
+    if ns.cmd == "withdraw":
+        t.withdraw(ns.key)
+        return 0
+    if ns.cmd == "status":
+        return t.status(ns.key)
+    if ns.cmd == "finish":
+        return t.finish(ns.key, ns.lock_rc)
+    if ns.cmd == "run":
+        if not hasattr(os, "waitid"):
+            raise SystemExit("land-train: `run` needs Python 3.10+ (os.waitid) to stop a gate's leftovers")
+        t.install_handlers()
+        try:
+            return t.run(ns.key)
+        except Stopped as stop:
+            log(f"stopped by signal {stop.signum}; the gate and git have finished")
+            return 128 + stop.signum
+        except Exception:
+            if t.stop is None:
+                raise
+            log(f"stopped by signal {t.stop[0]} (a git command it interrupted failed)")
+            return 128 + t.stop[0]
+    raise SystemExit(f"land-train: no handler for {ns.cmd!r}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
