@@ -143,7 +143,7 @@ def link_issue_prefixes(conn) -> None:
             site, msg = sig.split(" | ", 1)
             by_site.setdefault(site, []).append((sig, msg, issue))
     known = {s for s, _ in filed}
-    for (sig,) in conn.execute("SELECT DISTINCT signature FROM results WHERE signature_class='panic'").fetchall():
+    for (sig,) in conn.execute("SELECT signature FROM results WHERE signature_class='panic' UNION SELECT signature FROM resign").fetchall():
         if sig in known or " | " not in sig:
             continue
         site, msg = sig.split(" | ", 1)
@@ -587,7 +587,8 @@ def cmd_funnel(args) -> None:
 
 def cmd_annotate(args) -> None:
     conn = store.connect(ledger_dir(args))
-    known = conn.execute("SELECT 1 FROM results WHERE signature=? LIMIT 1", (args.signature,)).fetchone()
+    known = conn.execute("SELECT 1 FROM results WHERE signature=? UNION ALL SELECT 1 FROM resign WHERE signature=? LIMIT 1",
+                         (args.signature, args.signature)).fetchone()
     if not known:
         raise LedgerError("no result carries that exact signature (copy it from `ledger sig`)")
     try:
@@ -600,6 +601,65 @@ def cmd_annotate(args) -> None:
     except ValueError as err:
         raise LedgerError(str(err)) from err
     print("ok")
+
+
+_WIRE_OPCODE = re.compile(r"wire opcode 0x[0-9a-fA-F]+: ")
+
+
+def resigns_from_reasons(conn, run_id: int, path: Path) -> list[tuple[int, str, str, str]]:
+    """A lane's per-ROM reasons for one run whose stored rows were cut before
+    them: lines of `<ROM sha256 prefix> <text>`, the text holding the refusal
+    after its raw-DPC location (`... wire opcode 0x..: <detail>`, or the
+    detail alone)."""
+    rows = {r["rom_sha256"]: r["signature"] for r in conn.execute("SELECT rom_sha256, signature FROM results WHERE run_id=?", (run_id,))}
+    if not rows:
+        raise LedgerError(f"run #{run_id} holds no results")
+    out = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        prefix, _, text = line.strip().partition(" ")
+        hits = [rom for rom in rows if len(prefix) >= 12 and rom.startswith(prefix.lower())]
+        if len(hits) != 1:
+            raise LedgerError(f"{path.name}:{n}: {prefix[:12]} names {len(hits)} ROMs of run #{run_id}, not one")
+        m = _WIRE_OPCODE.search(text)
+        detail = (text[m.end():] if m else text).strip()
+        new = signature.command_signature(rows[hits[0]], [], detail)
+        if not detail or new == rows[hits[0]]:
+            raise LedgerError(f"{path.name}:{n}: no reason, or run #{run_id}'s row for {prefix[:12]} carries no raw-DPC location")
+        out.append((run_id, hits[0], new, f"reasons:{path.name}"))
+    return out
+
+
+def cmd_resign(args) -> None:
+    """Re-sign stored results the signing rule now reads differently: from
+    each row's own stored text, or for one run from a lane's reasons file.
+    Appends to `resign`; a result whose latest signature already matches is
+    left alone."""
+    conn = store.connect(ledger_dir(args))
+    index = load_index(Path(args.index))
+    current = {(r["run_id"], r["rom_sha256"]): r["signature"]
+               for r in conn.execute("SELECT run_id, rom_sha256, signature FROM resign ORDER BY resign_id")}
+    if args.reasons:
+        if args.run is None:
+            raise LedgerError("--reasons needs --run")
+        todo = resigns_from_reasons(conn, args.run, Path(args.reasons))
+    else:
+        todo = []
+        for r in conn.execute("SELECT run_id, rom_sha256, signature, raw FROM results WHERE signature_class='panic'"):
+            raw = json.loads(r["raw"]) if r["raw"] else None
+            new = signature.command_signature(r["signature"], normalize.strings(raw))
+            # Stored text cut before the reason never undoes a reason a lane supplied.
+            unknown = new.endswith(signature.REASON_UNKNOWN) and (r["run_id"], r["rom_sha256"]) in current
+            if new != r["signature"] and not unknown:
+                todo.append((r["run_id"], r["rom_sha256"], new, "stored-text"))
+    stored = {(r["run_id"], r["rom_sha256"]): r["signature"] for r in conn.execute("SELECT run_id, rom_sha256, signature FROM results")}
+    todo = [t for t in todo if current.get(t[:2], stored[t[:2]]) != t[2]]
+    with store.write_txn(conn):
+        store.add_resigns(conn, todo, now_iso())
+        link_issue_prefixes(conn)
+    print(f"{len(todo)} results re-signed")
+    print(f"dashboard: {render(conn, ledger_dir(args), index, summary_target(args))}")
 
 
 def cmd_alias(args) -> None:
@@ -759,6 +819,11 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_rom)
 
     sub.add_parser("funnel", help="350 -> A -> B -> C -> D per main sha").set_defaults(func=cmd_funnel)
+
+    p = sub.add_parser("resign", help="re-sign stored results from their stored text, or one run from a lane's reasons file")
+    p.add_argument("--run", type=int, help="the run a --reasons file describes")
+    p.add_argument("--reasons", help="lines of `<ROM sha256 prefix> <refusal text>` for --run")
+    p.set_defaults(func=cmd_resign)
 
     for name in ("issue", "owner"):
         p = sub.add_parser(name, help=f"set the {name} of a signature")

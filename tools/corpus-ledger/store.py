@@ -134,9 +134,23 @@ CREATE TRIGGER IF NOT EXISTS results_append_only_u BEFORE UPDATE ON results
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS results_append_only_d BEFORE DELETE ON results
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
+-- A later signature for a stored result, from its own stored text or a lane's
+-- evidence, when the signing rule outgrew what was stored. The latest wins.
+CREATE TABLE IF NOT EXISTS resign (
+  resign_id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL REFERENCES runs(run_id),
+  rom_sha256 TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  source TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS resign_append_only_u BEFORE UPDATE ON resign
+  BEGIN SELECT RAISE(ABORT, 'resigns are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS resign_append_only_d BEFORE DELETE ON resign
+  BEGIN SELECT RAISE(ABORT, 'resigns are append-only'); END;
 """
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # Guards whose definitions changed after databases existed: CREATE TRIGGER IF
 # NOT EXISTS keeps an old definition, so connect() replaces these by version.
 # INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
@@ -155,9 +169,12 @@ GUARDS = {
     "rom_alias_no_rowid_replace": """CREATE TRIGGER rom_alias_no_rowid_replace BEFORE INSERT ON rom_alias
   WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM rom_alias WHERE rowid = NEW.rowid)
   BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END""",
+    "resign_no_rowid_replace": """CREATE TRIGGER resign_no_rowid_replace BEFORE INSERT ON resign
+  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM resign WHERE rowid = NEW.rowid)
+  BEGIN SELECT RAISE(ABORT, 'resigns are append-only'); END""",
     **{f"{t}_positive_rowid": f"""CREATE TRIGGER {t}_positive_rowid AFTER INSERT ON {t}
   WHEN NEW.rowid <= 0 BEGIN SELECT RAISE(ABORT, '{t} rowids are assigned by the ledger'); END"""
-       for t in ("runs", "results", "rom_alias")},
+       for t in ("runs", "results", "rom_alias", "resign")},
 }
 
 
@@ -321,7 +338,7 @@ def _upgrade(conn: sqlite3.Connection) -> None:
     with write_txn(conn):
         if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
             return
-        bad = [t for t in ("runs", "results", "rom_alias") if conn.execute(f"SELECT 1 FROM {t} WHERE rowid <= 0 LIMIT 1").fetchone()]
+        bad = [t for t in ("runs", "results", "rom_alias", "resign") if conn.execute(f"SELECT 1 FROM {t} WHERE rowid <= 0 LIMIT 1").fetchone()]
         if bad:
             raise StoreError(f"{', '.join(bad)} hold rows with rowid <= 0, which the ledger never writes; "
                              "inspect them by hand before this tool opens the database")
@@ -447,3 +464,9 @@ def results_for(conn: sqlite3.Connection, run_id: int) -> dict[str, sqlite3.Row]
 
 def raw_json(row: sqlite3.Row) -> dict:
     return json.loads(row["raw"]) if row["raw"] else {}
+
+
+def add_resigns(conn: sqlite3.Connection, resigns: list[tuple[int, str, str, str]], recorded_at: str) -> None:
+    """(run_id, rom_sha256, signature, source) rows, inside the caller's write_txn."""
+    conn.executemany("INSERT INTO resign (run_id, rom_sha256, signature, source, recorded_at) VALUES (?,?,?,?,?)",
+                     [(*r, recorded_at) for r in resigns])

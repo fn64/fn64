@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
@@ -267,6 +267,30 @@ def raw_kick_starts(record: dict) -> dict[str, int]:
     return {f"raw_kick_{k}": v for k, v in counts.items()}
 
 
+# A probe field carrying the text after a raw-DPC command location, for rows
+# whose panic_msg is cut before it.
+RAW_DPC_DETAIL = "raw_dpc_detail"
+
+
+def strings(obj) -> Iterator[str]:
+    """Every string inside a decoded JSON value."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from strings(v)
+
+
+def _detail_field(row: dict) -> str | None:
+    detail = row.get(RAW_DPC_DETAIL)
+    if detail is not None and (not isinstance(detail, str) or not detail.strip()):
+        raise SourceError(f"{RAW_DPC_DETAIL} must be the text after the raw-DPC command location; got {detail!r}")
+    return detail
+
+
 def runtime_result(rom: str, row: dict, kind: str) -> Result:
     d = diag_counters(row)
     counters_from = row.get("counters_from")
@@ -305,7 +329,7 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     )
     panic = _panic(row)
     if panic:
-        res.signature = sig.panic_signature(*panic, crate_relative=True)
+        res.signature = sig.command_signature(sig.panic_signature(*panic, crate_relative=True), strings(row), _detail_field(row))
         res.panic_site = sig.panic_site(panic[0], crate_relative=True)
     elif outcome == "sigbus":
         res.signature = "signal:SIGBUS"
@@ -431,8 +455,10 @@ def reel_results(snap: Snapshot) -> tuple[list[Result], set[str | None]]:
             **raw_kick_starts(cap),
         )
         if crash:
-            # The reel's own key, byte for byte, so it matches the pass's signatures.json.
-            res.signature = sig.panic_signature(crash.get("location") or "", crash.get("message") or "")
+            # The reel's own key, byte for byte, so it matches the pass's signatures.json,
+            # except that a raw-DPC command refusal keeps its reason (the reel's key cuts it).
+            res.signature = sig.command_signature(sig.panic_signature(crash.get("location") or "", crash.get("message") or ""),
+                                                  strings([crash, rec.get("crash_reason")]))
             res.panic_site = sig.panic_site(crash.get("location") or "") or None
         elif res.timed_out:
             res.signature = sig.timeout_signature(cap.get("cap_kind") or "unknown")
@@ -454,14 +480,16 @@ def stage_d_results(snap: Snapshot) -> list[Result]:
         tier = "D2" if v.get("d2") else "D1" if v.get("d1") else "D0" if v.get("d0") else "none"
         res = Result(rom_sha256=rom, d_tier=tier, d_blocker=v.get("blocker"), timed_out=bool(v.get("timed_out")), vi_fields=v.get("fields"))
         driven = f"runs/{rom[:12]}/driven/run.json"
-        if snap.has(driven):
-            run = snap.json(driven)
+        run = snap.json(driven) if snap.has(driven) else None
+        if run is not None:
             res.cpu_s = run.get("emulation_secs")
             if res.cpu_s and run.get("vi_fields"):
                 res.fields_per_sec = round(run["vi_fields"] / res.cpu_s, 3)
         crash = v.get("crash")
         if crash:
-            res.signature = sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "", crate_relative=True)
+            res.signature = sig.command_signature(
+                sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "", crate_relative=True),
+                strings([crash, run]))
             res.panic_site = sig.panic_site(crash.get("site") or crash.get("location") or "", crate_relative=True) or None
         elif v.get("blocker"):
             res.signature = f"stage-d:{v['blocker']}"

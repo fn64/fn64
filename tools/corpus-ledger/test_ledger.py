@@ -1445,6 +1445,77 @@ class RecordTests(unittest.TestCase):
         stored.raw, stored.counters_from = normalize._raw(hooked), None
         self.assertEqual(views.counters_from({c: getattr(stored, c) for c in store.RESULT_COLUMNS}), store.PANIC_HOOK)
 
+    RAW_DPC_HEAD = "plan_raw_dpc_task_batch: render-wgpu/raw-dpc-task-batch-plan backend error: raw-DPC plan decode failed: "
+    RAW_DPC_LOC = ("workload " + "ab" * 32 + " stream " + "cd" * 32 + " (index 0) chunk 0 source byte offset 0x1c9940 "
+                   "stream byte offset 0x2d0 wire opcode 0xf4: ")
+
+    def raw_dpc_crash(self, rom, reason=None, **extra):
+        msg = self.RAW_DPC_HEAD + self.RAW_DPC_LOC + (f"state-invalid command: {reason}" if reason else "")
+        return {"sha256": rom, "rc": 128, "panic_loc": "fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:505:45",
+                "panic_msg": msg if reason else msg[:300], **extra}
+
+    def test_one_raw_dpc_site_signs_each_refusal_reason_apart(self):
+        rows = [self.raw_dpc_crash(ROMS[0], "LoadTile source bounds are inverted"),
+                self.raw_dpc_crash(ROMS[1], "SetColorImage address is not 64-byte aligned"),
+                self.raw_dpc_crash(ROMS[2], "LoadTile source bounds are inverted"),
+                self.raw_dpc_crash(ROMS[3]),
+                self.raw_dpc_crash(ROMS[4], raw_dpc_detail="state-invalid command: color image lies outside installed RDRAM")]
+        sigs = [normalize.runtime_result(r["sha256"], r, "sweep-60f").signature for r in rows]
+        site = "crates/fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:505 | " + self.RAW_DPC_HEAD
+        self.assertEqual(sigs, [site + "state-invalid command: LoadTile source bounds are inverted",
+                                site + "state-invalid command: SetColorImage address is not N-byte aligned",
+                                site + "state-invalid command: LoadTile source bounds are inverted",
+                                site + sig.REASON_UNKNOWN,
+                                site + "state-invalid command: color image lies outside installed RDRAM"])
+        self.assertNotEqual(sigs[0], sigs[1])
+
+    def test_a_cut_raw_dpc_row_is_not_linked_to_the_one_filed_reason(self):
+        filed = sig.panic_signature("crates/fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:505:45",
+                                          self.RAW_DPC_HEAD + self.RAW_DPC_LOC + "state-invalid command: LoadTile source bounds are inverted")
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--no-html",
+                                  str(self.sweep("c.jsonl", [self.raw_dpc_crash(ROMS[0])])))[0], 0)
+        conn = store.connect(self.ldir)
+        with store.write_txn(conn):
+            store.set_signature_meta(conn, filed, 273, None, "reel:test")
+            ledger.link_issue_prefixes(conn)
+        unknown = conn.execute("SELECT signature FROM results").fetchone()[0]
+        self.assertTrue(unknown.endswith(sig.REASON_UNKNOWN))
+        self.assertIsNone(conn.execute("SELECT issue FROM signature_meta WHERE signature=?", (unknown,)).fetchone())
+
+    def test_resign_reads_stored_text_and_a_lane_reasons_file_and_appends_only(self):
+        site = "fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:505:45"
+        full = self.raw_dpc_crash(ROMS[0], "TMEM load exceeds the bounded resource-plan access count")
+        cut = self.raw_dpc_crash(ROMS[1])
+        old_sig = sig.panic_signature(site, full["panic_msg"], crate_relative=True)
+        results = []
+        for row in (full, cut):
+            res = normalize.runtime_result(row["sha256"], row, "sweep-60f")
+            res.signature, res.raw = old_sig, normalize._raw(row)
+            res.signature_class = "panic"
+            results.append(res)
+        conn = store.connect(self.ldir)
+        with store.write_txn(conn):
+            run_id = store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main",
+                                                      label="pre-reason", started_at="2026-12-01T00:00:00+00:00", recorded_at="t",
+                                                      source_file="f", source_digest="d"), results)
+        rc, out = self.cli("--no-summary", "resign")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 results re-signed", out)
+        reasons = self.root / "reasons.txt"
+        reasons.write_text(f"{ROMS[1][:12]} stream byte offset 0x90 wire opcode 0xff: state-invalid command: SetColorImage address is not 64-byte aligned\n")
+        rc, out = self.cli("--no-summary", "resign", "--run", str(run_id), "--reasons", str(reasons))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.cli("--no-summary", "resign")[1].splitlines()[0], "0 results re-signed")
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        got = {rom: row["signature"].split(" | ", 1)[1].rsplit(": ", 1)[1] for rom, row in state.results[run_id].items()}
+        self.assertEqual(got, {ROMS[0]: "TMEM load exceeds the bounded resource-plan access count",
+                               ROMS[1]: "SetColorImage address is not N-byte aligned"})
+        sig1 = state.results[run_id][ROMS[1]]["signature"]
+        self.assertEqual(self.cli("--no-summary", "issue", sig1, "373")[0], 0)
+        self.assertIn("issue #373", self.cli("--no-summary", "sig", "373")[1])
+        with self.assertRaises(sqlite3.DatabaseError):
+            store.connect(self.ldir).execute("UPDATE resign SET signature='x'")
+
     def test_the_scoreboard_refuses_a_summary_edited_while_it_ran(self):
         self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html",
                                   str(self.sweep("g.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)

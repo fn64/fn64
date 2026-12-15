@@ -208,7 +208,8 @@ directory 0700, files 0600:
   columns of `runs`. If the old ledger
   holds a rowid at or below zero, the tool refuses to open it until someone
   inspects that row. `signature_meta` holds
-  issue numbers and owner overrides.
+  issue numbers and owner overrides. `resign` holds later signatures for
+  stored results (see [Failure signatures](#failure-signatures)).
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
   come from the private ROM index's file names.
 - `regressions.jsonl`: one line per regression (see the rule above), for CoS to route.
@@ -221,6 +222,7 @@ directory 0700, files 0600:
     ledger.py rom <sha prefix | title text>
     ledger.py funnel
     ledger.py issue '<signature>' <n>     # file an issue number against a signature
+    ledger.py resign [--run N --reasons FILE]
     ledger.py owner '<signature>' '<lane>'
     ledger.py alias --compute | <map.json>
     ledger.py reconcile
@@ -386,6 +388,36 @@ old text and later runs carry the new one.
 | `stall:<class>[ waits:<events>]` | exited with `rc == 0` but stayed uniform (no exit code: no stall signature) |
 | `timeout:<cap>` | a wall or CPU cap ended the run (the reel names its `cap_kind`) |
 | `stage-d:<blocker>` | Stage D blocker with no crash record |
+
+A raw-DPC command refusal (fn64-render-wgpu's `{location}: {detail}`, e.g.
+the `task_batch.rs:505` plan-decode panic) prints the command's stream
+position (content hashes and offsets, different for every ROM) before why
+the command was refused (`state-invalid command: <reason>`, or a truncated,
+unsupported or unknown-width command). The 160-character cut kept the
+position and lost the reason, so every refusal at one site read as one
+signature. The ledger signs such a panic as its site, the text before the
+position, and the refusal detail with hex and digits collapsed:
+`...task_batch.rs:505 | ... raw-DPC plan decode failed: state-invalid
+command: LoadTile source bounds are inverted`. The detail comes from the
+probe's `raw_dpc_detail` field (the text after the position's `: `) when the
+row has one, else from the full message anywhere in the record (a reel's
+`crash_reason`, a Stage D `run.json`). A row whose every copy of the message
+stops before the detail signs `... (reason unknown)`, never the reason of
+another ROM, and is never linked to an issue by prefix. Map each reason to
+its issue with `ledger issue`.
+
+Results are append-only, so `ledger resign` re-signs stored rows into the
+`resign` table (append-only too; the latest entry for a result wins, and
+every view reads it in place of the stored signature):
+
+- `ledger resign` reads each stored panic row's own stored text.
+- `ledger resign --run N --reasons FILE` takes a lane's reasons for one run
+  whose stored rows were cut: lines of `<ROM sha256 prefix, 12+ characters>
+  <text>`, the text ending `wire opcode 0x..: <detail>` or holding the
+  detail alone. Each prefix must name exactly one ROM of that run, and the
+  row must carry a raw-DPC position. Its source is `reasons:<file name>`.
+- A stored-text pass that finds only `(reason unknown)` never replaces an
+  earlier re-sign.
 
 Two rules read exit status from older outputs. A row with no `rc` whose
 `outcome` is `live_vi*` or `no_panic*` (the early sweep scripts' clean-exit

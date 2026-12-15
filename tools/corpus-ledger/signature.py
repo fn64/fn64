@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import signal as _signal
+from collections.abc import Iterable
 
 _LOCATION_ROOTS = re.compile(
     r"^.*?(?:^|/)((?:crates|tools|vendor|examples)/.*)$|^.*?/\.cargo/registry/src/[^/]+/(.*)$|^.*?/rustc/[0-9a-f]+/(.*)$"
@@ -89,6 +90,45 @@ def panic_signature(location: str, message: str, *, crate_relative: bool = False
     if crate_relative:
         first = scrub_paths(first)
     return f"{panic_site(location, crate_relative=crate_relative)} | {_normalize_message(first)[:160]}"
+
+
+# fn64-render-wgpu's raw-DPC command errors print the command's stream
+# position, then why the command was refused (`{location}: {detail}`, e.g.
+# `state-invalid command: <reason>`). The position is per-ROM (content hashes,
+# offsets); the detail is what tells failures at one panic site apart.
+_RAW_DPC_LOCATION = re.compile(r"workload [0-9a-fA-F]+ stream [0-9a-fA-F]+ \(index \d+\) chunk \d+ source byte offset "
+                               r"0x[0-9a-fA-F]+ stream byte offset 0x[0-9a-fA-F]+ wire opcode 0x[0-9a-fA-F]+: ")
+# The same position after _normalize_message, as a signature carries it.
+_SIGNED_LOCATION = re.compile(r"workload (?:H|[0-9a-fA-F]+) stream")
+REASON_UNKNOWN = "(reason unknown)"
+
+
+def raw_dpc_detail(text: str) -> str | None:
+    """The detail after a raw-DPC command location in `text`, to the end of its line."""
+    m = _RAW_DPC_LOCATION.search(text or "")
+    if m is None:
+        return None
+    detail = text[m.end():].splitlines()[0].strip() if text[m.end():].strip() else ""
+    return detail or None
+
+
+def command_signature(signature: str, texts: Iterable[str], detail: str | None = None) -> str:
+    """A panic signature whose message names a raw-DPC command location keeps
+    the refusal detail instead of the location: from `detail` (a probe field
+    carrying it), else from the first of `texts` that holds the full message.
+    When every text was cut before the detail, the signature says
+    REASON_UNKNOWN, so a truncated row never groups under one reason. Any
+    other signature is returned unchanged."""
+    if not signature or " | " not in signature:
+        return signature
+    site, message = signature.split(" | ", 1)
+    m = _SIGNED_LOCATION.search(message)
+    if m is None:
+        return signature
+    head = message[:m.start()].rstrip()
+    if detail is None:
+        detail = next((d for d in map(raw_dpc_detail, texts) if d), None)
+    return f"{site} | {head} {_normalize_message(scrub_paths(detail))[:160].rstrip() if detail else REASON_UNKNOWN}"
 
 
 def line_free(signature: str) -> str:

@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import signature as sig
 from normalize import RUNTIME_KINDS
 import store
 from store import EXACT_SHA, write_private
@@ -121,9 +122,15 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
         for row in conn.execute("SELECT * FROM results"):
             raw[row["run_id"]][row["rom_sha256"]] = row
         meta = {r["signature"]: dict(r) for r in conn.execute("SELECT * FROM signature_meta")}
+        resigned = {(r["run_id"], r["rom_sha256"]): r["signature"]
+                    for r in conn.execute("SELECT run_id, rom_sha256, signature FROM resign ORDER BY resign_id")}
         aliases = {r["raw_sha256"]: r["rom_key"] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
     finally:
         conn.commit()
+    for (run_id, rom), signature in resigned.items():
+        if rom not in raw.get(run_id, {}):
+            raise ValueError(f"resign names run #{run_id} ROM {rom[:12]}, which the ledger never recorded")
+        raw[run_id][rom] = {**dict(raw[run_id][rom]), "signature": signature, "signature_class": sig.signature_class(signature)}
     order = {r["run_id"]: run_order(r) for r in runs}
     rows = set(index_rows)
     inferred: dict[str, str] = {}
