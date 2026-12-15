@@ -331,7 +331,11 @@ with whatever else that block holds.
   need a run at 8537284e7 or later. A row without `rsp_task_starts` keeps
   `gfx_tasks > 0`. Raw-kick audio or other starts do not count. The ledger
   stores the raw-kick gfx, audio and other counts per result, and refuses a
-  row whose `rsp_task_starts` has no `raw_kick` with all three. The census
+  row whose `rsp_task_starts` has no `raw_kick` with all three. The ledger
+  reads no `rsp_task_starts.shim` count, but a result's stored source row
+  (`raw`) keeps it: in rows from builds before e6e4d4d17, `shim.audio`
+  counts each audio StartGo twice (Lane 3's #363 guard bug). `shim.gfx`,
+  `raw_kick` and `gfx_tasks`/`audio_tasks` were never affected. The census
   stall signatures (`stall:*`) follow Lane 2C's vocabulary, which reads
   `gfx_tasks`, so they see raw kicks from 8537284e7 on. **NU**: the image is not uniform (`non_uniform`, else
   `blank == false`, else `first_nonuniform_field >= 0`). **audio**: nonzero
