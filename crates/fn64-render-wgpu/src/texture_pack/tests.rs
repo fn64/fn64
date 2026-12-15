@@ -891,13 +891,19 @@ fn presentation_gpu_hd_texture_dump_and_override_round_trip() {
     .unwrap();
     assert_eq!(pack.reload_overrides().unwrap(), 1);
 
-    // First draw schedules async decode off-thread and renders native red without stalling.
+    // First draw schedules the async decode off-thread and does not wait for it. The loader is
+    // polled once per triangle, so the second triangle may bind a decode that finished during
+    // this same draw: each pixel is native red (decode pending) or the exact HD texel (decode
+    // done), never anything else. Waiting for the decode here would hide a stalled draw; the
+    // fixed-order checks below cover the decoded state.
     let first_frame = read_presentation(&mut pipeline, Some(&pack));
-    for px in first_frame.chunks_exact(4) {
-        assert_eq!(
-            px,
-            &[255, 0, 0, 255],
-            "initial frame while override decodes asynchronously must render native red"
+    for (i, px) in first_frame.chunks_exact(4).enumerate() {
+        let (x, y) = ((i % 8) as u8, (i / 8) as u8);
+        let hd_texel = [x * 32, y * 32, 128, 255];
+        assert!(
+            px == [255, 0, 0, 255] || px == hd_texel,
+            "initial frame pixel ({x},{y}) is {px:?}: must be native red while the override \
+             decodes, or HD texel {hd_texel:?} once it has"
         );
     }
     assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
