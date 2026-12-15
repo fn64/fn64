@@ -50,6 +50,27 @@ missing on the Studio; on GitHub-hosted runners it skips with a notice. Cold run
 (a per-content cache sits beside the denylist). `docs/compat.toml` and `docs/COMPATIBILITY.md` are exempt.
 Rule, generator and ratchet: `docs/CLEAN-ROOM.md#no-retail-titles-in-git`.
 
+## Worktrees: keep one per lane, switch branches inside it
+
+A new worktree starts with an empty `target/`, so its first gate is a cold build of the whole workspace (6 to 13 GB
+and most of a gate's wall time). A lane keeps **one long-lived worktree** and moves between tasks with
+`git switch -c <branch> origin/main` inside it; `target/` stays warm and an incremental gate rebuilds only
+what changed. Create a new worktree only for a task that must run beside another (for example one worktree
+is gating in `land.sh` and you need to keep editing: a gate holds its worktree for 15 to 25 minutes, so do not edit or
+switch branches there until it prints `landed`). Keep that second worktree too and reuse it, instead of making one
+per task. Remove a worktree only after checking it is clean, its commits are on `origin/main` (patch-equivalent counts:
+`git cherry origin/main HEAD` shows no `+` lines) and nothing runs in it; never delete one by age.
+
+Why sccache does not cover this (measured on the Studio, 2026-12-15, one 5-crate `cargo check` per worktree into a
+fresh target dir against the shared cache): registry crates are shared across worktrees (about 135 hits per
+run), but each run still missed about 8 workspace crates that were unchanged, because the compile key includes the
+worktree's absolute source path, plus about 16 more when the target dir path differed. `-C metadata` is the
+same across worktrees, so the path is the whole cause. `--remap-path-prefix=$PWD=...` in `RUSTFLAGS` does not help: the
+flag carries the worktree path, so it changes the key per worktree and every request missed. `profile.*.trim-paths` would,
+but it is unstable in the pinned toolchain (1.100.0). Warm per-lane targets are the fix that exists today; the overall
+sccache hit rate (about 55%) is also lowered by the 53k calls sccache cannot cache (bin, proc-macro and
+build-script crates).
+
 ## Windows CI
 
 Windows CI paused (Jeremy 2026-12-14); Windows runs only in the local Studio VM until ready, then re-enabled on the fn64-studio-win runner.
