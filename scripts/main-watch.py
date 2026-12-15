@@ -30,8 +30,9 @@ exact command its timing record holds:
 Every outcome is a JSON line in fn64-main-watch/notices.jsonl.
 
 `alive` is what the train asks before it accepts an affected-scope receipt: it needs a
-live loop whose last completed pass is recent, so a stuck or failing watcher stops
-vouching and landings fall back to the full gate.
+live loop whose last completed pass is recent and that has seen main green recently, so a
+stuck or failing watcher, or one that has only seen main red, stops vouching and landings
+fall back to the full gate.
 """
 import argparse
 import contextlib
@@ -88,6 +89,13 @@ def pid_alive(pid):
     return True
 
 
+def proc_start(pid):
+    """The process's start time as ps prints it, or "" when no such process runs: with the
+    pid it names one process, since a recycled pid starts later."""
+    r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
 def read_jsonl(path):
     out = []
     try:
@@ -134,6 +142,10 @@ class Inconclusive(Exception):
     """A re-run that cannot say pass or fail: no revert may rest on it."""
 
 
+class GateKilled(Exception):
+    """The gate was stopped by a signal from outside: not a verdict on the head."""
+
+
 class Watch:
     def __init__(self, cwd, gate=GATE, land=LAND, step_runner=None, has_receipt=None):
         self.cwd = Path(cwd)
@@ -154,6 +166,7 @@ class Watch:
         self.step_runner = step_runner or self.run_step
         self.has_receipt = has_receipt or self.receipt_for
         self.lock_fd = None
+        self.started = None
 
     # -- exclusion and liveness -------------------------------------------------------
 
@@ -197,17 +210,20 @@ class Watch:
             self.lock_fd = None
 
     def beat(self):
-        write_json(self.heartbeat, {"pid": os.getpid(), "at": time.time()})
+        if self.started is None:
+            self.started = proc_start(os.getpid())
+        write_json(self.heartbeat, {"pid": os.getpid(), "started": self.started, "at": time.time()})
 
     def alive(self, now=None):
         now = now or time.time()
         try:
             hb = json.loads(self.heartbeat.read_text())
-            pid, at = int(hb["pid"]), float(hb["at"])
+            pid, started, at = int(hb["pid"]), str(hb["started"]), float(hb["at"])
         except (OSError, ValueError, KeyError, TypeError):
             return False
-        last = self.state().get("last_pass_at") or 0
-        return pid_alive(pid) and now - at < ALIVE_S and now - last < PASS_MAX_S
+        st = self.state()
+        last, green = st.get("last_pass_at") or 0, st.get("last_green_at") or 0
+        return pid_alive(pid) and proc_start(pid) == started and now - at < ALIVE_S and now - last < PASS_MAX_S and now - green < PASS_MAX_S
 
     # -- state ------------------------------------------------------------------------
 
@@ -279,6 +295,10 @@ class Watch:
         with open(out, "w") as fh:
             rc = self.run(["bash", "-c", self.gate], GATE_TIMEOUT_S, env=env, stdout=fh, stderr=subprocess.STDOUT)
         failed = [r for r in read_jsonl(self.timings) if r.get("exit") not in (0, None)]
+        # Killed itself (negative), or a signal exit (128+N, pipeline-gate-run's report of a
+        # direct kill) with no step recording a failure: an outside stop, not a red head.
+        if rc < 0 or (rc > 128 and not failed):
+            raise GateKilled(f"the gate on {head[:12]} was stopped by a signal (exit {rc}); see {out}")
         return rc == 0, failed, str(out)
 
     def run_step(self, argv):
@@ -356,7 +376,12 @@ class Watch:
         if self.has_receipt(head):
             ok, failed, out = True, [], "full-gate receipt"
         else:
-            ok, failed, out = self.run_gate(head)
+            try:
+                ok, failed, out = self.run_gate(head)
+            except GateKilled as err:
+                # Not checked, not a pass: the next pass gates this head again.
+                self.notify("inconclusive", f"{err}; no verdict, gating {head[:12]} again", head=head)
+                return "killed"
         if ok:
             if self.red.exists():
                 self.red.unlink()
@@ -375,6 +400,8 @@ class Watch:
 
     def passed(self, st, outcome):
         st["last_pass_at"] = time.time()
+        if st["last_green"] == st["last_checked"]:
+            st["last_green_at"] = st["last_pass_at"]
         self.save(st)
         return outcome
 
@@ -589,7 +616,12 @@ def self_test():
 
         # Fake gate: the step is labelled, and its record carries the command to re-run.
         argv = ["test", "!", "-e", "bad"]
-        gate = ("test ! -e boom && python3 -c \"import json,os,subprocess; a=" + repr(argv).replace('"', "'") +
+        once_flag = tmp / "signal-once"  # holds the signal exit to fake on the next gate only
+        gate = (f"if [ -e {once_flag} ]; then rc=$(cat {once_flag}); rm {once_flag}; "
+                f"[ \"$rc\" = kill ] && kill -KILL $$; "
+                f"[ \"$rc\" = step137 ] && {{ echo '{{\"step\":\"s137\",\"exit\":137,\"argv\":[\"true\"]}}' "
+                f">> \"$FN64_GATE_TIMINGS\"; exit 137; }}; exit $rc; fi; "
+                "test ! -e boom && python3 -c \"import json,os,subprocess; a=" + repr(argv).replace('"', "'") +
                 "; rc=subprocess.run(a).returncode; open(os.environ['FN64_GATE_TIMINGS'],'a').write("
                 "json.dumps({'step':'label, not a command','exit':rc,'argv':a})+chr(10)); raise SystemExit(rc)\"")
         receipts, script = set(), []
@@ -639,6 +671,44 @@ def self_test():
             assert w.once() == "unchanged" and w.alive()
             write_json(w.heartbeat, {"pid": 2 ** 22 + 7, "at": time.time()})
             assert not w.alive()
+            # A recycled pid: a live process, but not the one that wrote the heartbeat.
+            other = subprocess.Popen(["sleep", "30"])
+            try:
+                write_json(w.heartbeat, {"pid": other.pid, "started": w.started, "at": time.time()})
+                assert not w.alive(), "alive on a recycled pid"
+                write_json(w.heartbeat, {"pid": other.pid, "started": proc_start(other.pid), "at": time.time()})
+                assert w.alive(), "the recycled-pid check rejects the real process"
+            finally:
+                other.kill()
+                other.wait()
+            w.beat()
+            # A pass that saw only red keeps passes recent but vouches for nothing.
+            st = w.state()
+            st["last_green_at"] = time.time() - PASS_MAX_S - 1
+            w.save(st)
+            commit("boom")
+            assert w.once() == "red" and w.state()["last_pass_at"] > time.time() - 60
+            assert not w.alive(), "alive on a red pass"
+            assert w.once() == "unchanged" and not w.alive(), "alive on a re-check of a red head"
+            undo("boom")
+            assert w.once() == "green" and w.alive()
+
+            # A gate stopped from outside (its bash killed, or pipeline-gate-run's 128+N for a
+            # direct kill) is no verdict: no red marker, the head stays unchecked, no pass is
+            # counted, and the next pass gates the same head again.
+            for how in ("kill", "143"):
+                head = commit(f"sig{how}")
+                once_flag.write_text(how)
+                st0 = w.state()
+                assert w.once() == "killed" and not w.red.exists(), how
+                st1 = w.state()
+                assert (st1["last_checked"], st1.get("last_pass_at")) == (st0["last_checked"], st0.get("last_pass_at")), how
+                assert read_jsonl(w.notices)[-1]["kind"] == "inconclusive", how
+                assert w.once() == "green" and w.state()["last_checked"] == head, how
+            # A step that itself died of a signal (OOM's 137, recorded) is a step failure.
+            commit("sig137")
+            once_flag.write_text("step137")
+            assert w.once() == "flaky", "a recorded step failure read as an outside stop"
 
             # A gate that fails before any step is red, never "flaky".
             commit("boom")

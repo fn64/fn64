@@ -132,6 +132,10 @@ has a full-gate receipt counts as green without a run.
   watcher worktree, so a killed watcher's gate or `land.sh` is never reset underneath.
   A timed-out step's whole process group is killed, and the worktree is never reset
   while any process still runs in it.
+- A gate stopped by a signal from outside (its shell killed, or `pipeline-gate-run`'s
+  128+N for a direct kill) with no step recording a failure is no verdict: an
+  `inconclusive` notice, no red marker, the head stays unchecked and no pass is counted, so
+  the next pass gates it again. A step that itself died of a signal is a step failure.
 - On a failure it writes `<git-common-dir>/fn64-main-red.json` (status only) and re-runs
   the failing step. Each step's timing record carries the exact command
   (`scripts/gate-timings.py`, `argv`); a step's name is only a label.
@@ -162,7 +166,9 @@ has a full-gate receipt counts as green without a run.
   head. A head is marked checked only once its diagnosis is complete, so an error part
   way through means the next pass gates it again.
 - `main-watch.py alive` exits 0 while a loop runs, its heartbeat is under 10 minutes old
-  and its last completed pass is under 3 hours old. A gate run is stopped after 2 hours.
+  its last completed pass is under 3 hours old, and a pass under 3 hours old found main
+  green (a red or flaky head, or a re-check of one, does not count). A gate run is stopped
+  after 2 hours.
   An affected-scope pre-land receipt is safe only while the watcher is alive, so with no
   watcher, or a stuck one, landings fall back to the full gate. `main-watch.py status`
   prints the last green and last checked heads and the red marker.
