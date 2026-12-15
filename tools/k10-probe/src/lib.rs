@@ -8,6 +8,9 @@ mod boot;
 mod panic_counters;
 pub use boot::GeneratedProgram;
 
+use fn64_boot_harness::field_replay::{
+    delivery_hash, fnv1a_64, pump_to_vi, Deliveries, FieldScript,
+};
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -28,7 +31,6 @@ const FN64_DIRTY: &str = match option_env!("FN64_BUILD_DIRTY") {
 
 const VI_FIELD_NS: u64 = 16_666_667;
 const PRESENT_BUDGET_MS: f64 = VI_FIELD_NS as f64 / 1_000_000.0;
-const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
 const RECORD_SCHEMA: &str = "fn64.k10-probe.run.v1";
 
 #[derive(Clone, Copy)]
@@ -211,15 +213,6 @@ fn format_stats(stats: &Option<TimingStats>) -> String {
     )
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 /// One row per pump, written after the post-VI drain so a field's final
 /// present is in its own row. `field` advances by `max(1, vi)` per pump, so
 /// `vi` (the interrupt count) is the continuity check. Unbuffered: rows
@@ -247,14 +240,6 @@ fn write_field_trace_row(
         dts.sp_tasks_admitted,
     )
     .expect("--field-trace write");
-}
-
-fn is_uniform_rgba(rgba: &[u8]) -> bool {
-    if rgba.len() < 4 {
-        return true;
-    }
-    let (pixels, _) = rgba.as_chunks::<4>();
-    pixels.iter().all(|px| *px == pixels[0])
 }
 
 fn audio_disabled_by_request() -> bool {
@@ -328,6 +313,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut only_guest_kernel = false;
     let mut device_trace = false;
     let mut field_trace_path: Option<PathBuf> = None;
+    let mut field_replay_path = None;
     let mut record_path: Option<PathBuf> = None;
     let mut diag_census_path: Option<PathBuf> = None;
     let mut thread_pcs = false;
@@ -347,6 +333,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             }
             "--field-trace" => {
                 field_trace_path = Some(PathBuf::from(args.next().expect("--field-trace path")))
+            }
+            "--field-replay" => {
+                field_replay_path = Some(PathBuf::from(args.next().expect("--field-replay path")))
             }
             "--record" => record_path = Some(PathBuf::from(args.next().expect("--record path"))),
             "--press-a-at" => {
@@ -368,7 +357,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             other => panic!("unknown arg {other}"),
         }
     }
-    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--record PATH]");
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--field-replay PATH] [--record PATH]");
 
     // Claim the output paths before booting: a skipped, panicked or killed run
     // must never leave an earlier run's record or trace for a sweep to read,
@@ -378,6 +367,23 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         same_file::Handle::from_path(&rom_path)
             .unwrap_or_else(|err| panic!("open --rom {}: {err}", rom_path.display())),
     )];
+    let script = field_replay_path.as_deref().map(|path| {
+        assert!(
+            record_path.is_some() && press_a_at.is_none(),
+            "--field-replay requires --record and conflicts with --press-a-at"
+        );
+        claimed.push((
+            "--field-replay",
+            same_file::Handle::from_path(path).expect("open --field-replay"),
+        ));
+        let script = FieldScript::load(path).expect("invalid --field-replay");
+        assert_eq!(
+            script.fields(),
+            target_fields,
+            "--fields must equal replay length"
+        );
+        script
+    });
     let mut record_file = record_path
         .as_deref()
         .map(|path| claim_output("--record", path, &mut claimed));
@@ -474,6 +480,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         return;
     }
 
+    let mut replay = script.map(FieldScript::install);
     let initial_vi = fn64_abi::device_trace_summary().vi_interrupts;
     let run_start = Instant::now();
     let deadline = Duration::from_secs(timeout_secs);
@@ -484,18 +491,12 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut drain = fn64_boot_harness::GuestDrain::default();
     let mut vi_fields_pumped: u64 = 0;
     let mut last_heartbeat_field: u64 = 0;
-    let mut frame_hashes = field_trace.as_ref().map(|_| Vec::new());
+    let mut frame_hashes = (field_trace.is_some() || replay.is_some()).then(Vec::new);
     let mut pumps: u64 = 0;
     let mut timed_out = false;
-    let mut unsupported_presents: u64 = 0;
-    let mut presented_frames: u64 = 0;
+    let mut deliveries = Deliveries::default();
     let mut last_heartbeat_presented: u64 = 0;
-    let mut last_published_rgba: Vec<u8> = Vec::new();
-    let mut last_published_size: (u32, u32) = (0, 0);
-    let mut last_hash: u64 = 0;
-    let mut last_blank = true;
     let mut first_gfx_field: Option<u64> = None;
-    let mut first_nonuniform_field: Option<u64> = None;
     let mut counter_publisher = PUBLISHED.publisher();
     let mut last_audio_requested: u64 = 0;
     let mut last_audio_underrun: u64 = 0;
@@ -521,14 +522,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         }
 
         let pump_started = Instant::now();
-        let start_vi_interrupts = fn64_abi::device_trace_summary().vi_interrupts;
-        let mut device_advances: u32 = 0;
-        let mut inner_steps: u32 = 0;
-        loop {
-            inner_steps = inner_steps.wrapping_add(1);
+        let Some(pump) = pump_to_vi(&mut drain, replay.as_mut(), |inner_steps| {
             if (inner_steps & 0x3ff) == 0 && run_start.elapsed() >= deadline {
-                timed_out = true;
-                break;
+                return true;
             }
             if let Some(at) = press_a_at {
                 let btn = if (vi_fields_pumped >= at && vi_fields_pumped < at + 10)
@@ -540,87 +536,27 @@ fn run_probe(generated: Option<GeneratedProbe>) {
                 };
                 fn64_abi::set_controller_state(0, btn, 0, 0);
             }
-            let next_priority = fn64_abi::next_runnable_priority();
-            let guest_thread_started = fn64_abi::has_started_guest_thread();
-            match drain.before_step(next_priority, guest_thread_started) {
-                fn64_boot_harness::DrainDecision::Step => {
-                    assert!(fn64_abi::run_one_step());
-                    drain.record_step(
-                        next_priority.expect("runnable priority"),
-                        guest_thread_started,
-                    );
-                    if fn64_abi::device_trace_summary().vi_interrupts > start_vi_interrupts {
-                        break;
-                    }
-                }
-                fn64_boot_harness::DrainDecision::AdvanceField => {
-                    if fn64_abi::next_vi_deadline().is_some() {
-                        let adv = drain.advance_to_next_device_event();
-                        device_advances += 1;
-                        if matches!(adv, fn64_boot_harness::DeviceAdvance::ViFields { .. }) {
-                            break;
-                        }
-                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
-                            break;
-                        }
-                    } else if let Some(target) = fn64_abi::next_device_deadline() {
-                        let current = fn64_abi::sim_time();
-                        fn64_abi::advance_virtual_time(target.max(current));
-                        drain.begin_field();
-                        device_advances += 1;
-                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
-                            break;
-                        }
-                    } else {
-                        drain.begin_field();
-                        break;
-                    }
-                }
-            }
-        }
-        // A pump cut short by the deadline is not a field: counting or tracing
-        // it would let a timeout reach the requested field count.
-        if timed_out {
+            false
+        }) else {
+            timed_out = true;
             break;
-        }
-        let delta_vi = fn64_abi::device_trace_summary()
-            .vi_interrupts
-            .saturating_sub(start_vi_interrupts);
-        vi_fields_pumped = vi_fields_pumped.saturating_add(delta_vi.max(1));
+        };
+        vi_fields_pumped = vi_fields_pumped.saturating_add(pump.delta_vi.max(1));
         pump_times.record(pump_started.elapsed());
 
         pumps += 1;
-        let mut delivered_hash = None;
-        while let Some(delivery) = fn64_abi::take_presented_post_vi_field() {
-            let field = match delivery {
-                fn64_abi::PresentedPostViFieldDelivery::Ready { field, .. } => field,
-                fn64_abi::PresentedPostViFieldDelivery::Unsupported { .. } => {
-                    unsupported_presents += 1;
-                    continue;
-                }
-            };
-            {
-                let w = field.width();
-                let h = field.height();
-                let rgba = field.rgba8();
-                let size = (w, h);
-                if size != last_published_size || rgba != last_published_rgba.as_slice() {
-                    last_published_size = size;
-                    last_published_rgba.clear();
-                    last_published_rgba.extend_from_slice(rgba);
-                    last_hash = fnv1a_64(rgba);
-                    last_blank = is_uniform_rgba(rgba);
-                    presented_frames += 1;
-                    if !last_blank && first_nonuniform_field.is_none() {
-                        first_nonuniform_field = Some(vi_fields_pumped);
-                    }
-                }
-                delivered_hash = Some(last_hash);
-            }
-        }
+        let delivered = deliveries.drain(vi_fields_pumped);
         if let Some(hashes) = &mut frame_hashes {
-            hashes.push(delivered_hash.map(|hash| format!("{hash:016x}")));
+            hashes.push(delivery_hash(delivered));
         }
+        let Deliveries {
+            unique: presented_frames,
+            last_hash,
+            blank: last_blank,
+            first_nonuniform: first_nonuniform_field,
+            size: last_published_size,
+            ..
+        } = deliveries;
 
         let (snap_gfx, snap_aud) = fn64_abi::task_counts();
         if first_gfx_field.is_none() && snap_gfx > 0 {
@@ -629,7 +565,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         // Before the trace write, which can fail after this field was pumped.
         counter_publisher.publish(&panic_counters::Counters {
             vi_fields: vi_fields_pumped,
-            vi_irqs: start_vi_interrupts.saturating_add(delta_vi) as u64,
+            vi_irqs: pump.vi_interrupts,
             blank: last_blank,
             unique_presents: presented_frames,
             gfx_tasks: snap_gfx,
@@ -698,6 +634,14 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         }
     }
 
+    let Deliveries {
+        unique: presented_frames,
+        last_hash,
+        blank: last_blank,
+        first_nonuniform: first_nonuniform_field,
+        unsupported: unsupported_presents,
+        ..
+    } = deliveries;
     let pump_elapsed = run_start.elapsed().as_secs_f64();
     let (gfx, aud) = fn64_abi::task_counts();
     let dts = fn64_abi::device_trace_summary();
@@ -896,7 +840,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         last_present_hash.as_deref().unwrap_or("none"),
     );
     if let Some(file) = record_file.as_mut() {
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "schema": RECORD_SCHEMA,
             "path": execution_path,
             "profile": profile,
@@ -928,8 +872,13 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             "timed_out": matches!(outcome, RunOutcome::TimedOut),
             "elapsed_secs": elapsed,
         });
+        if let Some(replay) = &replay {
+            record["field_cpu_ns"] = serde_json::json!(replay.cpu_ns());
+            record["field_replay_sha256"] = serde_json::json!(replay.input_sha256());
+        }
         write_record(file, &record);
     }
+    drop(replay);
     // After the render worker is joined, so its last hits are in the census.
     let _ = fn64_abi::prepare_process_exit();
     write_diag_census();

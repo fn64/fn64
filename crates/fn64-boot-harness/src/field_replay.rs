@@ -1,0 +1,361 @@
+//! Shared field-indexed inputs and post-VI observations for headless diagnostics.
+
+use fn64_runtime::ContInput;
+use sha2::{Digest, Sha256};
+use std::{cell::Cell, io, path::Path, rc::Rc, time::Duration};
+
+/// Port one, indexed by the zero-based VI field, independent of Joybus read count.
+pub struct FieldScript {
+    pads: Vec<(u16, i8, i8)>,
+    sha256: String,
+}
+
+impl FieldScript {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Self::parse(&std::fs::read(path)?)
+    }
+
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let pads: Vec<(u16, i8, i8)> = serde_json::from_slice(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if pads.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty field replay",
+            ));
+        }
+        Ok(Self {
+            pads,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+
+    pub fn fields(&self) -> u64 {
+        self.pads.len() as u64
+    }
+
+    pub fn install(self) -> Replay {
+        let pad = Rc::new(Cell::new(ContInput::default()));
+        let held = pad.clone();
+        let guard =
+            fn64_abi::ControllerReadOverride::install([true, false, false, false], move |port| {
+                if port.index() == 0 {
+                    held.get()
+                } else {
+                    ContInput::default()
+                }
+            });
+        Replay {
+            script: self,
+            pad,
+            _guard: guard,
+            field_cpu_ns: Vec::new(),
+        }
+    }
+}
+
+pub struct Replay {
+    script: FieldScript,
+    pad: Rc<Cell<ContInput>>,
+    _guard: fn64_abi::ControllerReadOverride,
+    field_cpu_ns: Vec<u64>,
+}
+
+fn cpu() -> Duration {
+    fn64_abi::thread_cpu_time().expect("field replay requires the emulation thread CPU clock")
+}
+
+impl Replay {
+    /// A dropped sample (e.g. timeout in the pump) records no field.
+    fn begin(&mut self) -> FieldSample<'_> {
+        let (button, stick_x, stick_y) = self.script.pads[self.field_cpu_ns.len()];
+        self.pad.set(ContInput {
+            button,
+            stick_x,
+            stick_y,
+        });
+        FieldSample {
+            replay: self,
+            start: cpu(),
+        }
+    }
+
+    pub fn cpu_ns(&self) -> &[u64] {
+        &self.field_cpu_ns
+    }
+
+    pub fn input_sha256(&self) -> &str {
+        &self.script.sha256
+    }
+}
+
+struct FieldSample<'a> {
+    replay: &'a mut Replay,
+    start: Duration,
+}
+
+impl FieldSample<'_> {
+    fn finish(self, vi_delta: u64) {
+        let elapsed = cpu()
+            .checked_sub(self.start)
+            .expect("thread CPU clock regressed");
+        assert_eq!(vi_delta, 1, "field replay requires one VI per pump");
+        self.replay.field_cpu_ns.push(
+            elapsed
+                .as_nanos()
+                .try_into()
+                .expect("field CPU duration overflow"),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PumpResult {
+    pub delta_vi: u64,
+    pub vi_interrupts: u64,
+}
+
+/// Drain guest work up to the next VI edge. Both diagnostic runners stop
+/// *before* dispatching work awakened by that edge, so those reads see the
+/// next pad. The interactive shell instead drains work after its retrace.
+/// A stopped pump has no sample. A zero delta is allowed only outside replay.
+pub fn pump_to_vi(
+    drain: &mut crate::GuestDrain,
+    replay: Option<&mut Replay>,
+    mut interrupt: impl FnMut(u32) -> bool,
+) -> Option<PumpResult> {
+    const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
+    let start_vi_interrupts = fn64_abi::device_trace_summary().vi_interrupts;
+    let sample = replay.map(Replay::begin);
+    let mut device_advances: u32 = 0;
+    let mut inner_steps: u32 = 0;
+    loop {
+        inner_steps = inner_steps.wrapping_add(1);
+        if interrupt(inner_steps) {
+            return None;
+        }
+        let next_priority = fn64_abi::next_runnable_priority();
+        let guest_thread_started = fn64_abi::has_started_guest_thread();
+        match drain.before_step(next_priority, guest_thread_started) {
+            crate::DrainDecision::Step => {
+                assert!(fn64_abi::run_one_step());
+                drain.record_step(
+                    next_priority.expect("runnable priority"),
+                    guest_thread_started,
+                );
+                if fn64_abi::device_trace_summary().vi_interrupts > start_vi_interrupts {
+                    break;
+                }
+            }
+            crate::DrainDecision::AdvanceField => {
+                if fn64_abi::next_vi_deadline().is_some() {
+                    let adv = drain.advance_to_next_device_event();
+                    device_advances += 1;
+                    if matches!(adv, crate::DeviceAdvance::ViFields { .. }) {
+                        break;
+                    }
+                    if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                        break;
+                    }
+                } else if let Some(target) = fn64_abi::next_device_deadline() {
+                    let current = fn64_abi::sim_time();
+                    fn64_abi::advance_virtual_time(target.max(current));
+                    drain.begin_field();
+                    device_advances += 1;
+                    if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                        break;
+                    }
+                } else {
+                    drain.begin_field();
+                    break;
+                }
+            }
+        }
+    }
+    let delta_vi = fn64_abi::device_trace_summary()
+        .vi_interrupts
+        .saturating_sub(start_vi_interrupts);
+    if let Some(sample) = sample {
+        sample.finish(delta_vi);
+    }
+    Some(PumpResult {
+        delta_vi,
+        vi_interrupts: start_vi_interrupts.saturating_add(delta_vi),
+    })
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+pub struct Deliveries {
+    rgba: Vec<u8>,
+    pub size: (u32, u32),
+    pub last_hash: u64,
+    pub blank: bool,
+    pub unique: u64,
+    pub unsupported: u64,
+    pub first_nonuniform: Option<u64>,
+}
+
+impl Default for Deliveries {
+    fn default() -> Self {
+        Self {
+            rgba: Vec::new(),
+            size: (0, 0),
+            last_hash: 0,
+            blank: true,
+            unique: 0,
+            unsupported: 0,
+            first_nonuniform: None,
+        }
+    }
+}
+
+impl Deliveries {
+    /// A repeated ready field still has a hash. No ready delivery this pump is null.
+    pub fn drain(&mut self, field_number: u64) -> Option<u64> {
+        let mut delivered = None;
+        while let Some(delivery) = fn64_abi::take_presented_post_vi_field() {
+            match delivery {
+                fn64_abi::PresentedPostViFieldDelivery::Ready { field, .. } => {
+                    delivered = Some(self.observe(
+                        field_number,
+                        (field.width(), field.height()),
+                        field.rgba8(),
+                    ));
+                }
+                fn64_abi::PresentedPostViFieldDelivery::Unsupported { .. } => self.unsupported += 1,
+            }
+        }
+        delivered
+    }
+
+    fn observe(&mut self, field_number: u64, size: (u32, u32), rgba: &[u8]) -> u64 {
+        if size != self.size || rgba != self.rgba.as_slice() {
+            self.size = size;
+            self.rgba.clear();
+            self.rgba.extend_from_slice(rgba);
+            self.last_hash = fnv1a_64(rgba);
+            let (pixels, _) = rgba.as_chunks::<4>();
+            self.blank = pixels.iter().all(|px| *px == pixels[0]);
+            self.unique += 1;
+            if !self.blank {
+                self.first_nonuniform.get_or_insert(field_number);
+            }
+        }
+        self.last_hash
+    }
+}
+
+pub fn delivery_hash(hash: Option<u64>) -> Option<String> {
+    hash.map(|value| format!("{value:016x}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_script_is_nonempty_and_preserves_edges() {
+        for bad in [
+            "[]",
+            "[[65536,0,0]]",
+            "[[0,-129,0]]",
+            "[[0,0,128]]",
+            "[[1,2]]",
+        ] {
+            assert!(FieldScript::parse(bad.as_bytes()).is_err());
+        }
+        let pads = FieldScript::parse(b"[[65535,-128,127],[0,0,0]]").unwrap();
+        assert_eq!(pads.fields(), 2);
+        assert_eq!(pads.pads[0], (65535, -128, 127));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_completed_fields_advance_the_pad_and_cpu_vector() {
+        let script = FieldScript::parse(b"[[32768,-20,8],[1,2,3]]").unwrap();
+        let mut replay = script.install();
+        let read = replay.pad.clone();
+        let first = ContInput {
+            button: 32768,
+            stick_x: -20,
+            stick_y: 8,
+        };
+        {
+            let _interrupted = replay.begin();
+            assert_eq!(read.get(), first);
+        }
+        assert!(replay.cpu_ns().is_empty());
+        let sample = replay.begin();
+        assert_eq!(read.get(), first);
+        assert_eq!(read.get(), first);
+        sample.finish(1);
+        let sample = replay.begin();
+        assert_eq!(
+            read.get(),
+            ContInput {
+                button: 1,
+                stick_x: 2,
+                stick_y: 3
+            }
+        );
+        sample.finish(1);
+        assert_eq!(replay.cpu_ns().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_turn_after_vi_uses_the_next_pad() {
+        fn64_abi::load_rom(Vec::new());
+        crate::tests::configure_test_vi();
+        crate::tests::install_boundary_render_backend();
+        let mut replay = FieldScript::parse(b"[[1,0,0],[2,0,0]]").unwrap().install();
+        let port = replay.pad.clone();
+        let mut drain = crate::GuestDrain::default();
+        let initial = fn64_abi::device_trace_summary().vi_interrupts;
+        let mut reads = Vec::new();
+        for _ in 0..2 {
+            let delta = pump_to_vi(&mut drain, Some(&mut replay), |step| {
+                if step == 1 {
+                    let edge = fn64_abi::device_trace_summary().vi_interrupts - initial;
+                    reads.push((edge, port.get().button));
+                }
+                false
+            });
+            assert_eq!(delta.unwrap().delta_vi, 1);
+        }
+        assert_eq!(reads, [(0, 1), (1, 2)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "one VI per pump")]
+    fn missing_vi_cannot_advance_a_script() {
+        FieldScript::parse(b"[[0,0,0]]")
+            .unwrap()
+            .install()
+            .begin()
+            .finish(0);
+    }
+
+    #[test]
+    fn no_delivery_differs_from_repeated_pixels() {
+        let mut d = Deliveries::default();
+        assert_eq!(d.drain(0), None);
+        assert_eq!(d.observe(0, (0, 0), &[]), 0);
+        assert_eq!(d.unique, 0);
+        let pixels = [0, 0, 0, 255, 255, 255, 255, 255];
+        let first = d.observe(1, (2, 1), &pixels);
+        assert_eq!(d.drain(2), None);
+        assert_eq!(first, d.observe(3, (2, 1), &pixels));
+        assert_eq!(d.unique, 1);
+        assert_eq!(d.first_nonuniform, Some(1));
+        assert_eq!(delivery_hash(None), None);
+        assert_eq!(delivery_hash(Some(0)).as_deref(), Some("0000000000000000"));
+        assert_eq!(fnv1a_64(b"hello"), 0xa430d84680aabd0b);
+    }
+}

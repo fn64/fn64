@@ -218,6 +218,46 @@ A canary that fails its gate fails the run. Runner-digest drift against the
 pinned value is reported but does not fail the run, because a commit that
 changes codegen changes runner bytes on purpose.
 
+### Field-indexed replay
+
+A linked shell and K10 accept the same nonempty JSON array of port-one
+inputs. Each row is `[buttons, stick_x, stick_y]` with an unsigned 16-bit
+button mask and signed 8-bit axes. For example, `[[0,0,0],[32768,20,-10],[0,0,0]]`
+drives three fields. The pad stays fixed across all reads in a field, even
+when the game polls more than once or skips a poll. Both diagnostics use the
+K10 pump. It stops at the VI edge, so guest work awakened by that edge
+sees the following row. The interactive shell retains its own pacing and
+post-retrace drain. The shell's separate
+`--controller-replay` advances on successful reads.
+
+Run these commands from the repository root with matching private inputs
+and a linked shell. Use a new output path for the shell. K10 requires
+`--fields` to match the array length and rejects `--press-a-at` during replay.
+
+```sh
+scripts/pipeline-slot.sh --pool run -- "$SHELL_BIN" --rom "$ROM" --boot-context "$BOOT" \
+  --render wgpu --field-replay "$PADS" --field-record "$OUT/shell.json"
+scripts/pipeline-slot.sh --pool run -- "$K10_BIN" --rom "$ROM" --fields 3 \
+  --field-replay "$PADS" --record "$OUT/probe.json"
+```
+
+For each completed field, `field_cpu_ns` records the calling emulation
+thread's CPU nanoseconds around the pump. Boot, pacing sleeps, render-worker
+CPU, hashing and JSON output are excluded. The diagnostic requires a thread
+CPU clock and one VI interrupt per pump. Compare only complete runs with
+matching normalized ROM and input file digests (`rom_sha256` and
+`field_replay_sha256`), equal field counts and zero unsupported presents.
+Each `frame_hashes` entry is the last ready post-VI RGBA FNV-1a hash from
+that pump or `null` if none arrived. As in K10, an initial ready field with
+zero extent keeps the initial hash `0000000000000000`. Compare the full vector before using
+timings. Two all-null vectors alone establish no visual parity.
+
+On a wgpu host, `python3 -I scripts/test-shell-field-replay.py` builds and
+runs the synthetic cold shell. Its guest returns without rendering, so the
+test expects three ready fields with zero extent. The fixture has no recognized IPL3
+and cannot pass K10 boot discovery. Stage A block receipts do not supply
+the linked shell inputs described in [DESIGN.md](DESIGN.md).
+
 ## Mechanical discovery feedback
 
 For a previously built `fn64-discover` binary, use the compact feedback path

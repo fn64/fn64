@@ -272,6 +272,10 @@ fn main() {
     // Unconditional, and FIRST: a content-free build is itself a stack fact
     // worth naming, and the demo path opens a window with no game behind it.
     println!("{}", stack::banner(&knobs, None));
+    if knobs.field_replay.is_some() {
+        eprintln!("[fn64-shell] --field-replay requires a linked game");
+        std::process::exit(2);
+    }
     if knobs.controller_replay.is_some() {
         eprintln!(
             "[fn64-shell] --controller-replay requires a linked game; {}",
@@ -603,6 +607,7 @@ const SHELL_BOOT_THREAD_PRIORITY: fn64_runtime::Priority = fn64_runtime::BOOTSTR
 /// build never references an unresolved `recomp_entrypoint`.
 #[cfg(fn64_game_linked)]
 mod game {
+    mod field_replay;
     mod protocol;
     mod window;
     mod wm2000_capture;
@@ -4114,6 +4119,13 @@ mod game {
     }
 
     pub fn run(knobs: &crate::cli::Knobs) {
+        if let Some(paths) = &knobs.field_replay {
+            if let Err(error) = field_replay::run(knobs, paths) {
+                eprintln!("[fn64-shell] field replay failed: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         // Headless entrypoints stay single-threaded on the calling thread and
         // never build an event loop: there is no window to keep responsive.
         if let (Some(bundle_path), Some(output_path)) = (

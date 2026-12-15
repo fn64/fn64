@@ -196,7 +196,8 @@ functions = {funcs}
 
 def fixture(root: Path, variant: str = "control") -> None:
     words = create_thread_words(BASE + 0x100, corrupt_osid=(variant == "missing"))
-    rom = bytearray(0x1800)
+    # Headless execution performs the full IPL3 DMA before entering the synthetic function.
+    rom = bytearray(0x101000 if variant == "field-replay" else 0x1800)
     struct.pack_into(">III", rom, 0, 0x80371240, 0, BASE)
     rom[0x3E] = 69
     struct.pack_into(">I", rom, 0x1000, JR_RA)
@@ -208,6 +209,12 @@ def fixture(root: Path, variant: str = "control") -> None:
     if variant == "omitted":
         struct.pack_into(">I", rom, 0x1040, 0x0000000C)  # syscall without a host adapter
     entry = f'[{{name="entry", vram={BASE}, size=8}}]'
+    if variant == "field-replay":
+        # Program VI_V_SYNC and VI_H_SYNC as in fn64-runtime device_b, with no scanout.
+        program = [lui(8, 0xA440), addiu(9, 0, 525), sw(9, 0x18, 8),
+                   addiu(9, 0, 3093), sw(9, 0x1C, 8), JR_RA, NOP]
+        struct.pack_into(f">{len(program)}I", rom, 0x1000, *program)
+        entry = f'[{{name="entry", vram={BASE}, size={4 * len(program)}}}]'
     if variant == "omitted":
         entry = entry[:-1] + f', {{name="trap", vram={BASE + 64}, size=4}}]'
     sections = [(0, 256, entry), (256, 1024, "[]"), (1280, 256, "[]")]

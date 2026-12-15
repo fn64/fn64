@@ -54,7 +54,7 @@ fn boundary_rdram() -> (*mut u8, usize) {
     })
 }
 
-fn install_boundary_render_backend() {
+pub(super) fn install_boundary_render_backend() {
     let (rdram, rdram_len) = boundary_rdram();
     // SAFETY: BOUNDARY_RDRAM owns a fixed-size boxed allocation for the
     // lifetime of this test thread. The allocation is never resized or
@@ -63,7 +63,7 @@ fn install_boundary_render_backend() {
     fn64_abi::set_render_backend(Box::new(BoundaryRenderBackend), rdram_len);
 }
 
-fn configure_test_vi() {
+pub(super) fn configure_test_vi() {
     assert_eq!(
         fn64_abi::configure_tv_type(fn64_runtime::TvType::Ntsc),
         None

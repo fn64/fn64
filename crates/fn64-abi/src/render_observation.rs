@@ -161,7 +161,7 @@ pub struct ViScanoutObservation {
 /// can include voluntary blocking as well as host descheduling; identifying
 /// either cause requires a scheduler or sampling trace.
 #[cfg(unix)]
-pub(crate) fn thread_cpu_time() -> Option<Duration> {
+pub fn thread_cpu_time() -> Option<Duration> {
     let mut value = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -176,7 +176,7 @@ pub(crate) fn thread_cpu_time() -> Option<Duration> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn thread_cpu_time() -> Option<Duration> {
+pub fn thread_cpu_time() -> Option<Duration> {
     None
 }
 

@@ -61,12 +61,19 @@ pub fn process_env_os(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldReplayPaths {
+    pub input: PathBuf,
+    pub output: PathBuf,
+}
+
 /// Two headless/alternate launch modes resolved at once. Clap rejects the
 /// flag spellings; this catches the same pairs when either side came from
 /// `fn64.toml` or an `FN64_*` variable, which would otherwise be settled by
 /// whichever mode the entrypoint happens to check first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchConflict {
+    FieldReplayWith(&'static str),
     CaptureWithDemo,
     CaptureWithInputProbe,
     NetplayWith(&'static str),
@@ -79,6 +86,9 @@ pub enum LaunchConflict {
 impl std::fmt::Display for LaunchConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let other = match self {
+            Self::FieldReplayWith(flag) => {
+                return write!(f, "--field-replay cannot be combined with {flag}")
+            }
             Self::CaptureWithDemo => "--demo",
             Self::CaptureWithInputProbe => "--input-probe (FN64_INPUT_PROBE / input-probe)",
             Self::NetplayWith(other) => {
@@ -337,6 +347,14 @@ pub struct Cli {
     /// Drive game input from a controller schedule indexed by successful reads on each port.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["demo", "input_probe", "print_config", "export_app_identity"])]
     pub controller_replay: Option<PathBuf>,
+
+    /// Headless port-one inputs indexed by VI field, one [buttons,x,y] per field.
+    #[arg(long, requires = "field_record", conflicts_with_all = ["print_config", "export_app_identity"])]
+    pub field_replay: Option<PathBuf>,
+
+    /// New JSON file for field delivery hashes and emulation-thread CPU nanoseconds.
+    #[arg(long, requires = "field_replay")]
+    pub field_record: Option<PathBuf>,
 
     #[command(flatten)]
     pub netplay: NetplayCliRaw,
@@ -734,6 +752,7 @@ pub struct Knobs {
     /// Print the resolved configuration as TOML and exit.
     pub print_config: bool,
     pub controller_replay: Option<PathBuf>,
+    pub field_replay: Option<FieldReplayPaths>,
     pub netplay: Option<NetplayConfig>,
     pub export_app_identity: Option<PathBuf>,
     /// Isolated profile root (`--profile-dir <DIR>`).
@@ -770,6 +789,7 @@ impl PartialEq for Knobs {
             && self.demo == other.demo
             && self.print_config == other.print_config
             && self.controller_replay == other.controller_replay
+            && self.field_replay == other.field_replay
             && self.netplay == other.netplay
             && self.export_app_identity == other.export_app_identity
             && self.profile_dir == other.profile_dir
@@ -1051,6 +1071,7 @@ impl Default for Knobs {
             demo: false,
             print_config: false,
             controller_replay: None,
+            field_replay: None,
             netplay: None,
             export_app_identity: None,
             profile_dir: None,
@@ -1593,6 +1614,10 @@ impl Knobs {
             demo: cli.demo,
             print_config: cli.print_config,
             controller_replay: cli.controller_replay,
+            field_replay: cli
+                .field_replay
+                .zip(cli.field_record)
+                .map(|(input, output)| FieldReplayPaths { input, output }),
             netplay,
             export_app_identity: cli.export_app_identity,
             profile_dir: cli.profile_dir,
@@ -1795,6 +1820,26 @@ impl Knobs {
     /// Reject alternate launch modes that resolved together from any mix of
     /// flag, `fn64.toml` and environment.
     pub fn check_launch_mode(&self) -> Result<(), LaunchConflict> {
+        let capture = (
+            self.diagnostics.wm2000_capture_dir.is_some(),
+            "--wm2000-capture-dir",
+        );
+        if self.field_replay.is_some() {
+            for (enabled, flag) in [
+                (self.controller_replay.is_some(), "--controller-replay"),
+                (self.netplay.is_some(), "--netplay-*"),
+                (self.debug.record_flight.is_some(), "--record-flight"),
+                (self.debug.replay_flight.is_some(), "--replay-flight"),
+                (self.demo, "--demo"),
+                (self.settings, "--settings"),
+                (self.diagnostics.input_probe.is_some(), "--input-probe"),
+                capture,
+            ] {
+                if enabled {
+                    return Err(LaunchConflict::FieldReplayWith(flag));
+                }
+            }
+        }
         if self.netplay.is_some() {
             for (enabled, flag) in [
                 (self.controller_replay.is_some(), "--controller-replay"),
@@ -1805,10 +1850,7 @@ impl Knobs {
                 (self.demo, "--demo"),
                 (self.settings, "--settings"),
                 (self.diagnostics.input_probe.is_some(), "--input-probe"),
-                (
-                    self.diagnostics.wm2000_capture_dir.is_some(),
-                    "--wm2000-capture-dir",
-                ),
+                capture,
                 (self.export_app_identity.is_some(), "--export-app-identity"),
             ] {
                 if enabled {
@@ -1841,10 +1883,7 @@ impl Knobs {
                 (self.demo, "--demo"),
                 (self.settings, "--settings"),
                 (self.diagnostics.input_probe.is_some(), "--input-probe"),
-                (
-                    self.diagnostics.wm2000_capture_dir.is_some(),
-                    "--wm2000-capture-dir",
-                ),
+                capture,
                 (self.export_app_identity.is_some(), "--export-app-identity"),
             ] {
                 if enabled {
@@ -2391,6 +2430,30 @@ pub fn import_legacy_configs_once_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_replay_requires_a_record_and_exclusive_input() {
+        assert!(Cli::try_parse_from(["fn64", "--field-replay", "input"]).is_err());
+        assert!(Cli::try_parse_from(["fn64", "--field-record", "output"]).is_err());
+        let args = [
+            "fn64",
+            "--field-replay",
+            "input",
+            "--field-record",
+            "output",
+        ];
+        let knobs = Knobs::resolve(Cli::parse_from(args), None, |_| None);
+        assert!(knobs.check_launch_mode().is_ok());
+        let knobs = Knobs::resolve(
+            Cli::parse_from(args.into_iter().chain(["--controller-replay", "other"])),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            knobs.check_launch_mode(),
+            Err(LaunchConflict::FieldReplayWith("--controller-replay"))
+        );
+    }
 
     #[test]
     fn replay_is_explicit_and_can_start_after_game_settings() {

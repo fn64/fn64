@@ -100,6 +100,7 @@ use fn64_runtime::{
 
 mod render_observation;
 mod visual_checkpoint_observation;
+pub use render_observation::thread_cpu_time;
 pub use render_observation::{
     drain_guest_task_observations, drain_render_batch_dp_completion_observations,
     drain_render_batch_dp_incomplete_observations, drain_render_batch_observations,
