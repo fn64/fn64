@@ -398,19 +398,15 @@ impl CombinerProgramSlice {
         !matches!(self, Self::FirstOfTwoCycles)
     }
 
-    /// `shade_available` is `true` when the caller can supply the shade the
-    /// RDP's edge walker would have produced. That is a SHADED raw triangle,
-    /// which interpolates it from the triangle's own shade coefficient
-    /// planes -- and **also every texture rectangle**, whose shade the
-    /// hardware defines as zero (derived in [`TexrectShading::base_inputs`]).
-    /// It is `false` for an UNSHADED raw triangle, where the coefficient
-    /// planes carry a real interpolated value this executor does not have,
-    /// and reading `base_inputs`' zeroed field would be the silent
-    /// substitution this admission exists to prevent.
+    /// `Shade` and `ShadeAlpha` are admitted for every primitive. A shaded raw
+    /// triangle interpolates them from its own coefficient planes. A primitive
+    /// that carries no shade coefficient words (a texture or fill rectangle,
+    /// or an unshaded raw triangle) reads zero, the value in
+    /// [`TexrectShading::base_inputs`]. The rectangle is internally a
+    /// triangle with zero edge slopes, so both cases get the same rule.
     fn admits_color(
         self,
         input: ColorInput,
-        shade_available: bool,
         texel0_available: bool,
         texel1_available: bool,
         lod_fraction: LodFractionSource,
@@ -421,7 +417,7 @@ impl CombinerProgramSlice {
         if matches!(input, ColorInput::Combined | ColorInput::CombinedAlpha) {
             return self.resolves_the_combined_selector();
         }
-        if shade_available && matches!(input, ColorInput::Shade | ColorInput::ShadeAlpha) {
+        if matches!(input, ColorInput::Shade | ColorInput::ShadeAlpha) {
             return true;
         }
         // An UNTEXTURED raw triangle has no texel, so a program selecting
@@ -444,7 +440,6 @@ impl CombinerProgramSlice {
     fn admits_alpha(
         self,
         input: AlphaInput,
-        shade_available: bool,
         texel0_available: bool,
         texel1_available: bool,
         lod_fraction: LodFractionSource,
@@ -455,7 +450,7 @@ impl CombinerProgramSlice {
         if matches!(input, AlphaInput::Combined) {
             return self.resolves_the_combined_selector();
         }
-        if shade_available && matches!(input, AlphaInput::Shade) {
+        if matches!(input, AlphaInput::Shade) {
             return true;
         }
         if !texel0_available && matches!(input, AlphaInput::Texel0) {
@@ -537,28 +532,14 @@ impl TexrectShading {
             cycles,
             true,
             true,
-            true,
             LodFractionSource::Unavailable,
         )
-    }
-
-    /// [`Self::validate_combiner_program`] for a raw triangle, told whether
-    /// this triangle carries a shade plane and whether it carries a texture.
-    #[cfg(test)]
-    pub fn validate_combiner_program_with_shade(
-        self,
-        cycles: CombinerProgramCycles,
-        shade_available: bool,
-    ) -> Result<Self, TexrectExecutionError> {
-        self.validate_combiner_program_for(cycles, shade_available, false)
     }
 
     /// [`Self::validate_combiner_program`] for a single-tile primitive, told
     /// which per-fragment inputs the caller can actually supply (`texel1` is
     /// unavailable).
     ///
-    /// `shade_available` is `true` only for a SHADED raw triangle, which
-    /// interpolates the value from its own shade coefficient planes.
     /// `texel_available` is `true` for textured triangles (which bind one
     /// tile) and `false` for untextured raw triangles -- so a program reading
     /// `Texel0` or `Texel1` without a bound tile is refused rather than
@@ -566,13 +547,11 @@ impl TexrectShading {
     pub fn validate_combiner_program_for(
         self,
         cycles: CombinerProgramCycles,
-        shade_available: bool,
         texel_available: bool,
     ) -> Result<Self, TexrectExecutionError> {
         self.validate_combiner_program_for_tiles(
             CombinerPrimitive::Triangle,
             cycles,
-            shade_available,
             texel_available,
             false,
             LodFractionSource::Unavailable,
@@ -586,7 +565,6 @@ impl TexrectShading {
         self,
         primitive: CombinerPrimitive,
         cycles: CombinerProgramCycles,
-        shade_available: bool,
         texel0_available: bool,
         texel1_available: bool,
         lod_fraction: LodFractionSource,
@@ -609,7 +587,6 @@ impl TexrectShading {
                 let input = combine.decode_color(slot, second_cycle);
                 if !slice.admits_color(
                     input,
-                    shade_available,
                     texel0_available,
                     texel1_available,
                     lod_fraction,
@@ -645,7 +622,6 @@ impl TexrectShading {
                 let input = combine.decode_alpha(slot, second_cycle);
                 if !slice.admits_alpha(
                     input,
-                    shade_available,
                     texel0_available,
                     texel1_available,
                     lod_fraction,
@@ -866,11 +842,11 @@ impl TexrectShading {
     /// Treat the zero-shade rule as fn64's own reading until an allowed source
     /// or differential experiment settles it.
     ///
-    /// This is why the refusal that used to stand here was a wiring gap
-    /// rather than a guard: the executor already held the right number and
-    /// declined to let the combiner read it. Contrast an UNSHADED raw
-    /// triangle, where the hardware **does** interpolate a real non-zero
-    /// shade this executor cannot reconstruct -- that refusal stays.
+    /// An unshaded raw triangle follows the same rule: its command carries
+    /// no shade coefficient words either. n64brew lists "always 0" and "the
+    /// last value from previous primitives" as the two candidates and marks
+    /// the question unverified (Reality Display Processor/Commands, Texture
+    /// Rectangle hazards).
     pub(in crate::targets) fn base_inputs(self) -> CombinerInputs {
         combiner_inputs_from_fragment_registers(
             CombinerInputs {

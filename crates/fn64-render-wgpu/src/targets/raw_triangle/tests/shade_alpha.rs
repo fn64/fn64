@@ -9,7 +9,7 @@ fn shade_alpha_combiner_matches_generic_for_every_channel_and_shade_alpha() {
         PrimColor::from_wire(0, 0xd734_6902),
     );
     let base = shading
-        .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true, true)
+        .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true)
         .unwrap()
         .base_inputs();
     let triangle = opaque_textured_strip(0.5);

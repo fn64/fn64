@@ -385,7 +385,6 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
             CombinerPrimitive::FillRectangle,
             cycles,
             true,
-            true,
             false,
             LodFractionSource::Unavailable,
         )?;

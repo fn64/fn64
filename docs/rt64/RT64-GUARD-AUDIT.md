@@ -100,10 +100,8 @@ refused.
 
 **Correct behaviour:** supply a constant zero shade for texrects and admit
 `Shade`/`ShadeAlpha`. **Cost: small** — flip `shade_available` to `true` at
-`texrect.rs:1176` and feed `Color4::from_wire(0)`. Note the contrast with the
-CORRECT case C1 below: on an *unshaded raw triangle* hardware interpolates a
-real value, so zero there would be fabricated. On a rectangle zero *is* the
-hardware value.
+`texrect.rs:1176` and feed `Color4::from_wire(0)`. Case C1 below, the unshaded raw
+triangle, was later given the same zero rule (fad992120c1e).
 
 **Why it plausibly blocks content:** a combiner selecting SHADE on a texrect
 multiplies to black or adds nothing. Games relying on that zero are common.
@@ -481,12 +479,16 @@ new device-side resource threaded through every colour-target read and write.
 
 ## C. CORRECT — real invariants; refusing is right
 
-### C1. `Shade` / `ShadeAlpha` on *unshaded raw triangles*
-Precedent from the card, re-confirmed here by contrast with A1. On a rectangle
-the shade block is memset to zero at `rasterizer.c:2665`, so zero is the
-hardware value. On an unshaded triangle no such memset happens and the edgewalker
-interpolates a real value from the wire coefficients (`rasterizer.c:2088-2103`),
-so admitting it would read a fabricated zero. **Keep.**
+### C1. `Shade` / `ShadeAlpha` on *unshaded raw triangles* (superseded)
+This audit kept the refusal, arguing that no zero-fill happens for an
+unshaded triangle, so the edgewalker produces a value other than zero. The
+refusal aborted whole raw-DPC render tasks (fad992120c1e: `G_CC_DECALRGB`,
+alpha `D = SHADE`, on a texture triangle without shade coefficients). An
+unshaded triangle now reads zero shade, the same rule as a rectangle. No
+allowed source settles the value. n64brew lists "always 0" and "the last
+value from previous primitives" and marks it unverified (Reality Display
+Processor/Commands, Texture Rectangle hazards). The blender's
+`UnsupportedBlendShadeAlpha` refusal is unchanged.
 
 ### C2. `TriangleTextureBindingDisagreesWithOpcode`
 `targets/texrect.rs`. A TEXTURED opcode with no tile binding would combine

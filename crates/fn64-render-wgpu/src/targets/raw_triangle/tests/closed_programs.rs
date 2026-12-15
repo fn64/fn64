@@ -214,7 +214,7 @@ fn closed_combiners_equal_the_generic_combiner() {
                 Color4::from_wire(u32::from_be_bytes(env)),
                 PrimColor::from_wire(0, u32::from_be_bytes(prim)),
             )
-            .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true, true)
+            .validate_combiner_program_for(evaluation.validated_cycles().unwrap(), true)
             .unwrap()
             .base_inputs();
             let inputs = crate::CombinerInputs {
@@ -281,7 +281,6 @@ fn texel_env_lerp_alpha_order_witness_matches_generic_combiner_and_packed_pixel(
     )
     .validate_combiner_program_for(
         TexrectCombinerEvaluation::TwoCycle.validated_cycles().unwrap(),
-        true,
         true,
     )
     .unwrap()

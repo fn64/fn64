@@ -329,7 +329,6 @@ impl CpuRdpRasterBackend {
         let validated = op.combiner().shading().validate_combiner_program_for_tiles(
             CombinerPrimitive::Triangle,
             cycles,
-            shade_planes.is_some(),
             op.texture().is_some(),
             false,
             LodFractionSource::Unavailable,
