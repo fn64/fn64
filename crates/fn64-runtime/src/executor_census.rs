@@ -497,7 +497,7 @@ fn checked_add(value: u64, add: u64, label: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RdramAddr;
+    use crate::{CheckpointPreemption, RdramAddr};
 
     #[test]
     fn unarmed_snapshot_is_not_a_zero_filled_report() {
@@ -517,6 +517,7 @@ mod tests {
             &CoroutineResult::Yield(Yield::InstructionCheckpoint {
                 instructions: 250,
                 stall_cycles: 0,
+                preemption: CheckpointPreemption::Interruptible,
             }),
             Duration::ZERO,
         );
@@ -556,6 +557,7 @@ mod tests {
             &CoroutineResult::Yield(Yield::InstructionCheckpoint {
                 instructions: 250,
                 stall_cycles: 0,
+                preemption: CheckpointPreemption::Interruptible,
             }),
             Duration::ZERO,
         );
@@ -597,6 +599,7 @@ mod tests {
                 &CoroutineResult::Yield(Yield::InstructionCheckpoint {
                     instructions,
                     stall_cycles: 0,
+                    preemption: CheckpointPreemption::Interruptible,
                 }),
                 Duration::ZERO,
             );
@@ -623,7 +626,11 @@ mod tests {
             (Resume::Continue, Yield::StopSelf),
             (
                 Resume::Delivered(7),
-                Yield::InstructionCheckpoint { instructions: 1, stall_cycles: 0 },
+                Yield::InstructionCheckpoint {
+                    instructions: 1,
+                    stall_cycles: 0,
+                    preemption: CheckpointPreemption::Interruptible,
+                },
             ),
             (
                 Resume::Continue,

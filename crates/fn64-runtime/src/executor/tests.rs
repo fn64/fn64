@@ -1050,10 +1050,12 @@ fn a_checkpoint_charges_retired_instructions_plus_device_stalls() {
         let _ = yielder.suspend(Yield::InstructionCheckpoint {
             instructions: 3,
             stall_cycles: 194,
+            preemption: CheckpointPreemption::Interruptible,
         });
         let _ = yielder.suspend(Yield::InstructionCheckpoint {
             instructions: 0,
             stall_cycles: 6,
+            preemption: CheckpointPreemption::Interruptible,
         });
     });
     exec.start_thread(1);
@@ -1071,7 +1073,11 @@ fn a_checkpoint_charges_retired_instructions_plus_device_stalls() {
 fn same_thread_checkpoint_resume_is_not_a_logical_switch() {
     let mut exec = Executor::new();
     exec.create_thread_with_saved_rcp_interrupt_mask(1, 10, saved_mask(0x12), |yielder, _| {
-        let _ = yielder.suspend(Yield::InstructionCheckpoint { instructions: 3, stall_cycles: 0 });
+        let _ = yielder.suspend(Yield::InstructionCheckpoint {
+            instructions: 3,
+            stall_cycles: 0,
+            preemption: CheckpointPreemption::Interruptible,
+        });
     });
     exec.start_thread(1);
 
@@ -1793,7 +1799,11 @@ fn idle_spin_horizon_refuses_under_the_compatibility_retrace_ticker() {
 
 fn checkpoint_then_stop(yielder: &corosensei::Yielder<Resume, Yield>, checkpoints: usize) {
     for _ in 0..checkpoints {
-        let _ = yielder.suspend(Yield::InstructionCheckpoint { instructions: 3, stall_cycles: 0 });
+        let _ = yielder.suspend(Yield::InstructionCheckpoint {
+            instructions: 3,
+            stall_cycles: 0,
+            preemption: CheckpointPreemption::Interruptible,
+        });
     }
     let _ = yielder.suspend(Yield::StopSelf);
 }
@@ -1841,6 +1851,80 @@ fn a_thread_preempted_at_a_checkpoint_waits_behind_its_equal_priority_peers() {
         Some(2),
         "libultra re-enqueues the preempted thread behind equal priorities"
     );
+}
+
+/// [`run_checkpoint`], committing the OS timers due by its target as the
+/// ABI's deadline walk does.
+fn run_timed_checkpoint(exec: &mut Executor) {
+    assert!(exec.run_one_step());
+    let target = exec
+        .take_pending_time_target()
+        .expect("checkpoint did not publish its time target");
+    exec.advance_time(target.get());
+}
+
+fn checkpoint_with(yielder: &corosensei::Yielder<Resume, Yield>, preemption: CheckpointPreemption) {
+    let _ = yielder.suspend(Yield::InstructionCheckpoint {
+        instructions: 3,
+        stall_cycles: 0,
+        preemption,
+    });
+}
+
+/// A timer message readies thread 3 while thread 1 checkpoints with Status
+/// masking every interrupt, then checkpoints again with interrupts open.
+fn masked_then_unmasked_with_a_waiter_readied(
+    owner_priority: Priority,
+) -> (Executor, ThreadId, ThreadId) {
+    let mut exec = Executor::new();
+    let queue = RdramAddr::from_offset(0x3000);
+    exec.create_mesg_queue(queue, 1);
+    exec.create_thread(1, owner_priority, |yielder, _| {
+        checkpoint_with(yielder, CheckpointPreemption::Masked);
+        checkpoint_with(yielder, CheckpointPreemption::Interruptible);
+        let _ = yielder.suspend(Yield::StopSelf);
+    });
+    exec.create_thread(3, 20, move |yielder, _| {
+        let _ = yielder.suspend(Yield::BlockOnRecv {
+            mq_addr: queue,
+            may_block: true,
+        });
+        let _ = yielder.suspend(Yield::StopSelf);
+    });
+    exec.start_thread(3);
+    assert!(exec.run_one_step(), "the waiter parks on its queue");
+    exec.start_thread(1);
+    exec.set_timer(1, 0, queue, 7, 1);
+    (exec, 1, 3)
+}
+
+#[test]
+fn a_checkpoint_with_interrupts_masked_keeps_the_cpu_over_a_readied_higher_priority() {
+    let (mut exec, owner, waiter) = masked_then_unmasked_with_a_waiter_readied(10);
+
+    run_timed_checkpoint(&mut exec);
+    assert_eq!(
+        exec.peek_next_thread(),
+        Some(owner),
+        "no interrupt dispatches the waiter while Status masks it"
+    );
+    assert!(exec.control_evidence_snapshot().continuing_masked);
+    run_checkpoint(&mut exec);
+    assert_eq!(
+        exec.peek_next_thread(),
+        Some(waiter),
+        "the waiter preempts at the first checkpoint with interrupts open"
+    );
+    assert!(!exec.control_evidence_snapshot().continuing_masked);
+}
+
+#[test]
+fn a_masked_bootstrap_checkpoint_still_yields_to_the_threads_it_started() {
+    let (mut exec, _, waiter) =
+        masked_then_unmasked_with_a_waiter_readied(crate::BOOTSTRAP_THREAD_PRIORITY);
+
+    run_timed_checkpoint(&mut exec);
+    assert_eq!(exec.peek_next_thread(), Some(waiter));
 }
 
 #[test]

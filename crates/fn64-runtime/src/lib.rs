@@ -155,7 +155,8 @@ pub use si::{
     CONT_TYPE_STANDARD,
 };
 pub use thread::{
-    is_idle_drain_priority, GameThread, Priority, Resume, RunToken, ThreadState, Yield,
+    is_idle_drain_priority, CheckpointPreemption, GameThread, Priority, Resume, RunToken,
+    ThreadState, Yield,
     BOOTSTRAP_THREAD_PRIORITY, OS_PRIORITY_IDLE,
 };
 pub use thread::{SavedRcpInterruptMask, ThreadRcpInterruptMaskEvidenceSnapshot};

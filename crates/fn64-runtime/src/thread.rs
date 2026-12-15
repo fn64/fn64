@@ -136,6 +136,23 @@ pub enum ThreadState {
     Dead,
 }
 
+/// Whether the thread suspending at an instruction checkpoint could have
+/// taken an interrupt there.
+///
+/// libultra switches threads only from an interrupt or an explicit OS call
+/// (Programming Manual 6.2, 7.5), so while Status masks every interrupt a
+/// thread holding the CPU keeps it even if a higher priority became ready:
+/// `__osDisableInt` critical sections such as `osGetTime`'s read of
+/// `__osBaseCounter` rely on this.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CheckpointPreemption {
+    /// An interrupt is admissible; a higher priority made ready may preempt.
+    Interruptible,
+    /// No interrupt is admissible (IE clear, EXL/ERL set, or every line
+    /// that can ready a thread masked); the thread keeps the CPU.
+    Masked,
+}
+
 /// What a coroutine's body yields back to the executor at a suspend point.
 /// This is the *entire* vocabulary of ways a `GameThread` can give up the
 /// CPU -- see `docs/DESIGN.md` section 2's yield-site inventory
@@ -165,7 +182,11 @@ pub enum Yield {
     /// only after the coroutine has suspended, when its exclusive
     /// `&mut Executor` is available again. Device deadlines are therefore
     /// serviced before this thread (or any other) can execute the next block.
-    InstructionCheckpoint { instructions: u32, stall_cycles: u32 },
+    InstructionCheckpoint {
+        instructions: u32,
+        stall_cycles: u32,
+        preemption: CheckpointPreemption,
+    },
     /// A HostKernel interrupt route was sampled while this coroutine owned
     /// the CPU. Suspending transfers the occurrence and adapter policy to the
     /// executor, which binds the interrupted `ThreadId` and acceptance time

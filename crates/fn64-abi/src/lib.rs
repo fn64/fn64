@@ -317,6 +317,7 @@ fn charge_c_lane_mmio_access(vaddr: u64, access: fn64_runtime::device::access_co
             suspend_active_coroutine(Yield::InstructionCheckpoint {
                 instructions: 0,
                 stall_cycles,
+                preemption: fn64_runtime::CheckpointPreemption::Interruptible,
             });
         }
     }
@@ -337,6 +338,7 @@ pub(crate) fn charge_guest_device_busy_retry() {
         suspend_active_coroutine(Yield::InstructionCheckpoint {
             instructions: 0,
             stall_cycles: GUEST_DEVICE_BUSY_RETRY_CYCLES,
+            preemption: fn64_runtime::CheckpointPreemption::Interruptible,
         });
     }
 }
@@ -360,6 +362,7 @@ pub(crate) fn charge_guest_poll_wait(until: u64) -> bool {
     suspend_active_coroutine(Yield::InstructionCheckpoint {
         instructions: u32::try_from(cycles).unwrap_or(u32::MAX),
         stall_cycles: 0,
+        preemption: fn64_runtime::CheckpointPreemption::Interruptible,
     });
     true
 }
@@ -444,6 +447,7 @@ fn backedge_checkpoint() {
         suspend_active_coroutine(Yield::InstructionCheckpoint {
             instructions: C_LANE_BACKEDGE_CHECKPOINT_THRESHOLD,
             stall_cycles: 0,
+            preemption: fn64_runtime::CheckpointPreemption::Interruptible,
         });
     });
 }
@@ -2517,6 +2521,7 @@ fn suspend_active_coroutine_inner(yield_value: Yield, audited_clean_prefix: bool
             let _ = suspend_and_sample(Yield::InstructionCheckpoint {
                 instructions: C_LANE_OS_CALL_CYCLES,
                 stall_cycles: 0,
+                preemption: fn64_runtime::CheckpointPreemption::Interruptible,
             });
             #[cfg(feature = "recomp-rs")]
             {
