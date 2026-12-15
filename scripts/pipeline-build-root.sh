@@ -4,6 +4,7 @@
 # (default /Volumes/External/fn64-builds), so isolation stays as it was; only the
 # disk changes. A caller that sets CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR keeps it.
 # A migrated worktree's ./target symlink is resolved to its physical path.
+# A fresh worktree gets ./target as that symlink too.
 # A real, non-empty ./target is left alone until scripts/pipeline-migrate-targets.sh
 # moves it: redirecting it here would orphan a warm build and force a cold one.
 # Volume not mounted: ./target, with a warning.
@@ -32,6 +33,12 @@ fn64_build_root_setup() {
     echo "pipeline-slot: note: $top/target is still on the system volume; run scripts/pipeline-migrate-targets.sh" >&2
     return 0
   fi
-  mkdir -p "$root/targets/$(basename "$top")"
-  export CARGO_TARGET_DIR="$root/targets/$(basename "$top")/target"
+  # A fresh worktree (no ./target, or an empty one): make ./target the symlink, so tools that
+  # hard-code `<worktree>/target/...` read what cargo wrote.
+  local dir="$root/targets/$(basename "$top")/target"
+  mkdir -p "$dir"
+  if [[ ! -e "$top/target" ]] || rmdir "$top/target" 2>/dev/null; then
+    ln -s "$dir" "$top/target" || echo "pipeline-slot: warning: could not link $top/target" >&2
+  fi
+  export CARGO_TARGET_DIR="$(cd "$dir" && pwd -P)"
 }

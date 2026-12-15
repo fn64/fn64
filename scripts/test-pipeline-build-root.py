@@ -34,6 +34,17 @@ class BuildRoot(unittest.TestCase):
         got, _ = exported(self.wt, self.root)
         self.assertEqual(got, str(self.root / "targets" / "wt" / "target"))
 
+    def test_new_worktree_target_is_a_symlink_to_it(self):
+        got, _ = exported(self.wt, self.root)
+        self.assertTrue((self.wt / "target").is_symlink())
+        self.assertEqual(os.path.realpath(self.wt / "target"), got)
+
+    def test_empty_target_dir_is_replaced_by_the_symlink(self):
+        (self.wt / "target").mkdir()
+        got, _ = exported(self.wt, self.root)
+        self.assertTrue((self.wt / "target").is_symlink())
+        self.assertEqual(os.path.realpath(self.wt / "target"), got)
+
     def test_migrated_worktree_exports_the_resolved_physical_path(self):
         phys = self.root / "targets" / "wt" / "target"
         phys.mkdir(parents=True)
