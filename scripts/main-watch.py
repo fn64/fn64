@@ -44,13 +44,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import types
 import threading
 import time
 from pathlib import Path
 
 HOLDER = "main-watch"
-GATE = f"scripts/local-gate.sh --holder {HOLDER}"  # full by default; add --full when local-gate.sh has it
-LAND = "scripts/land.sh --holder main-watch-revert"
+GATE = f"scripts/local-gate.sh --holder {HOLDER} --full"
+LAND = "scripts/land.sh --holder main-watch-revert --full"
 HEARTBEAT_S = 60
 ALIVE_S = 600
 PASS_MAX_S = 3 * 3600  # a full gate is ~25 min; a red cycle with its revert's gate fits too
@@ -282,7 +283,7 @@ class Watch:
             return TIMED_OUT
 
     def receipt_for(self, sha):
-        r = subprocess.run(["python3", "scripts/land-train.py", "has-receipt", "--sha", sha],
+        r = subprocess.run(["python3", "scripts/land-train.py", "has-receipt", "--full", "--sha", sha],
                            cwd=self.cwd, capture_output=True, text=True)
         return r.returncode == 0
 
@@ -922,6 +923,40 @@ def self_test():
             sh(f"echo v4 > {SELF} && git commit -qam v4 && git push -q origin HEAD:main", other)
             w.fetch_main()
             assert w.follow_main(["loop"], execv=None) is None
+
+            # Only a full-scope receipt stands in for this gate: an affected-scope one relies on
+            # this gate as its backstop, so counting it here would vouch for crates nobody ran.
+            rq = tmp / "rq"
+            sh(f"git clone -q {tmp / 'origin.git'} {rq}", tmp)
+            (rq / "scripts" / "land-train.py").write_bytes((Path(__file__).resolve().parent / "land-train.py").read_bytes())
+            # `alive` passes, so scope alone decides. land-train.py asks origin/main's copy.
+            (rq / SELF).write_text("raise SystemExit(0)\n")
+            sh("git commit -qam alive-stub && git push -q origin HEAD:main", rq)
+            log = tmp / "rq.log"
+            log.write_text("ok\n")
+            head = git("rev-parse", "HEAD", cwd=rq)
+            tree = git("rev-parse", "HEAD^{tree}", cwd=rq)
+
+            def record(scope):
+                sh(f"python3 scripts/land-train.py record-receipt --tree {tree} --head {head} --steps 1 "
+                   f"--holder t --run-id r --log {log} --scope {scope} --crates c", rq)
+
+            # Affected-scope receipts name the toolchain. A fixture rustc answers `-V`, since a
+            # light gate step runs with a failing rustc first on PATH (scripts/gate-light.py).
+            fake = tmp / "fake-bin"
+            fake.mkdir()
+            (fake / "rustc").write_text("#!/bin/sh\necho rustc 0.0.0-main-watch-self-test\n")
+            (fake / "rustc").chmod(0o755)
+            path = os.environ["PATH"]
+            os.environ["PATH"] = f"{fake}{os.pathsep}{path}"
+            try:
+                probe = types.SimpleNamespace(cwd=rq)
+                record("affected")
+                assert not Watch.receipt_for(probe, head), "an affected-scope receipt counted as main's full gate"
+                record("full")
+                assert Watch.receipt_for(probe, head), "a full-scope receipt did not count"
+            finally:
+                os.environ["PATH"] = path
         finally:
             sys.stderr = stderr
     print("main-watch self-test ok")

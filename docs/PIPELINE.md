@@ -154,11 +154,12 @@ own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
 
 ## Post-land full gate (main-watch)
 
-`scripts/main-watch.py loop` runs the full `local-gate.sh` on each new `origin/main` head
+`scripts/main-watch.py loop` runs `local-gate.sh --full` on each new `origin/main` head
 in its own worktree (`<git-common-dir>/fn64-main-watch/main-watch-wt`; a basename of its own, since
 `pipeline-build-root.sh` keys the cargo target dir by it). It coalesces: heads
 that land during a run are covered by the next run on the newest head. A head whose tree
-has a full-gate receipt counts as green without a run.
+has a full-scope receipt (`has-receipt --full`) counts as green without a run; an affected-scope
+receipt does not, since this gate is what backs it.
 
 - One watcher per repository. A lock file is held by the watcher and passed to every
   child. A new watcher also refuses to start while any process still has its cwd in the
@@ -184,7 +185,7 @@ has a full-gate receipt counts as green without a run.
     was just checked; a fix landing after that check is not seen, and the revert then
     lands on top of it (the lane is told either way).
   - Otherwise the watcher reverts the culprit on `origin/main` (never a force-push). The
-    revert lands with `land.sh --holder main-watch-revert`, full gate and train
+    revert lands with `land.sh --holder main-watch-revert --full`, full gate and train
     included.
 - Only a revert found on `main` afterwards, with the same patch as the watcher's own, is
   appended to
