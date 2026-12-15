@@ -3172,12 +3172,14 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
         if header.task_type != M_AUDTASK {
             with_executor(|exec| exec.start_task(header));
         }
-        let _count_on_success = (header.task_type != M_AUDTASK
-            && shim_start_runs_non_audio_task(
-                is_gfx,
-                GRAPHICS_TASK_EXECUTION_POLICY.with(Cell::get),
-            ))
-        .then_some(CountShimStartOnSuccess(header));
+        let _count_on_success = CountShimStartOnSuccess::arm(
+            header.task_type != M_AUDTASK
+                && shim_start_runs_non_audio_task(
+                    is_gfx,
+                    GRAPHICS_TASK_EXECUTION_POLICY.with(Cell::get),
+                ),
+            header,
+        );
 
         // Kicking the RSP is where the selected task effect runs, so the work
         // happens here -- this is the path OoT uses (Load then
@@ -3966,7 +3968,18 @@ mod host_execution_phase_tests {
 /// Counts a non-audio shim start when `osSpTaskStartGo_recomp` leaves by any
 /// of its returns. A start the interpreter rejects panics into the guest crash
 /// boundary instead, and is not counted.
-pub(crate) struct CountShimStartOnSuccess(pub(crate) OsTaskHeader);
+///
+/// Dropping the guard is the count, so a guard must never exist for a start
+/// that should not count: `arm` is the only constructor. An eagerly built
+/// guard (`then_some(Self(..))`) was dropped on the spot and double-counted
+/// every audio start.
+pub(crate) struct CountShimStartOnSuccess(OsTaskHeader);
+
+impl CountShimStartOnSuccess {
+    pub(crate) fn arm(counts: bool, header: OsTaskHeader) -> Option<Self> {
+        counts.then(|| Self(header))
+    }
+}
 
 impl Drop for CountShimStartOnSuccess {
     fn drop(&mut self) {

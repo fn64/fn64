@@ -1741,14 +1741,27 @@ fn shim_start_counts_only_when_the_start_returns_without_panicking() {
         ..Default::default()
     };
     let rejected = std::panic::catch_unwind(|| {
-        let _count = CountShimStartOnSuccess(header);
+        let _count = CountShimStartOnSuccess::arm(true, header);
         panic!("interpreter rejected the task before its first instruction");
     });
     assert!(rejected.is_err());
     assert_eq!(crate::rsp_task_starts().shim.gfx, 0);
 
-    drop(CountShimStartOnSuccess(header));
+    drop(CountShimStartOnSuccess::arm(true, header));
     assert_eq!(crate::rsp_task_starts().shim.gfx, 1);
+}
+
+#[test]
+fn an_unarmed_shim_start_guard_counts_nothing() {
+    let header = OsTaskHeader {
+        task_type: fn64_runtime::M_AUDTASK,
+        ..Default::default()
+    };
+    assert!(CountShimStartOnSuccess::arm(false, header).is_none());
+    assert_eq!(
+        crate::rsp_task_starts().shim,
+        fn64_runtime::TaskStartCounts::default()
+    );
 }
 
 #[test]

@@ -1386,7 +1386,13 @@ fn os_sp_task_start_go_calls_the_registered_audio_ucode_fn_for_real() {
         prior_starts,
         "audio admission alone cannot claim task execution"
     );
+    let shim_audio_before = crate::rsp_task_starts().shim.audio;
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
+    assert_eq!(
+        crate::rsp_task_starts().shim.audio,
+        shim_audio_before + 1,
+        "one audio StartGo is one shim audio start"
+    );
     let mut observations = Vec::new();
     crate::drain_guest_task_observations(&mut observations);
 
