@@ -504,6 +504,7 @@ dependencies = [
  "fn64-render",
  "fn64-render-wgpu",
  "fn64-runtime",
+ "libc",
  "same-file",
  "serde_json",
  "sha2",
