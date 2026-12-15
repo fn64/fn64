@@ -106,7 +106,8 @@ Runs that feed the same-build chain also say what ran:
 - `--flags`: the runtime flags, verbatim. Pass `""` for none, and pass the
   same string every time for the same flags.
 - `--policy`: the input policy. A Stage D source (`policy_sha256` in each
-  measured ROM's `runs/<rom>/driven/run.json`) or a reel (each record's
+  measured ROM's `runs/<rom>/driven/run.json`; a `no_record` verdict measured
+  nothing) or a reel (each record's
   `capture.input.sha256`) records its own. The run takes it only when every
   measured ROM records the same one; sidecars of ROMs the source did not
   measure are ignored. `record` refuses a `--policy` that disagrees, and a

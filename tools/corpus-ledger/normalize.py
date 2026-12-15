@@ -447,11 +447,13 @@ def stage_d_results(snap: Snapshot) -> list[Result]:
 def source_policies(snap: Snapshot, kind: str) -> dict[str, str | None] | None:
     """The input policy each measured ROM's own record names (None where it
     names none): Stage D's runs/<rom[:12]>/driven/run.json policy_sha256 for
-    each verdict, a reel record's capture.input.sha256. Sidecars of ROMs the
+    each verdict other than no_record, a reel record's capture.input.sha256. Sidecars of ROMs the
     source did not measure are ignored. None for kinds that record no policy."""
     if kind == "stage-d":
         out = {}
-        for rom in snap.json("verdicts.json"):
+        for rom, verdict in snap.json("verdicts.json").items():
+            if isinstance(verdict, dict) and verdict.get("blocker") == "no_record":
+                continue  # judged nothing: not a measured ROM, so not policy evidence
             name = f"runs/{rom[:12]}/driven/run.json"
             policy = snap.json(name).get("policy_sha256") if snap.has(name) else None
             out[rom] = str(policy) if policy else None

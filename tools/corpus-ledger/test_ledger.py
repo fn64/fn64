@@ -1392,13 +1392,14 @@ class RecordTests(unittest.TestCase):
         build = ["--mode", "aot", "--binary", hashlib.sha256(b"b").hexdigest(), "--flags", "", "--seed", "none"]
         cases = (("p1", {ROMS[0]: {"d0": True}}, {ROMS[1]: "pol"}),
                  ("p2", {ROMS[0]: {"d0": True}, ROMS[1]: {"d0": True}}, {ROMS[0]: "pol"}),
-                 ("p3", {ROMS[0]: {"d0": True, "d1": True}, ROMS[1]: {"d0": True}}, {ROMS[0]: "pol", ROMS[1]: "pol"}))
+                 ("p3", {ROMS[0]: {"d0": True, "d1": True}, ROMS[1]: {"d0": True}}, {ROMS[0]: "pol", ROMS[1]: "pol"}),
+                 ("p4", {ROMS[2]: {"blocker": "no_record"}}, {ROMS[2]: "pol"}))
         for name, verdicts, sidecars in cases:
             rc, out = self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, "--no-html", *build, str(stage_d(name, verdicts, sidecars)))
             self.assertEqual(rc, 0, out)
         runs = store.runs(store.connect(self.ldir))
-        self.assertEqual([r["policy"] for r in runs], [None, None, "pol"])
-        self.assertEqual([r["run_key"] is None for r in runs], [True, True, False])
+        self.assertEqual([r["policy"] for r in runs], [None, None, "pol", None])
+        self.assertEqual([r["run_key"] is None for r in runs], [True, True, False, True])
         with self.assertRaises(ValueError):
             store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main", label="x",
                       started_at="t", recorded_at="t", source_file="f", source_digest="d", policy=" ", seed="none")
