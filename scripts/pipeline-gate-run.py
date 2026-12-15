@@ -17,13 +17,18 @@ legible:
   someone signalled the gate directly (a `pkill`, an OOM kill, a timeout); that is
   logged so it is not mistaken for a failing test.
 
+The run also exports FN64_GATE_TIMINGS=<same dir>/<holder>.timings.jsonl, emptied at
+start and kept after exit, for scripts/gate-timings.py's per-step records.
+
 Nested use is a pass-through (FN64_GATE_RUN is set for the child), so land.sh ->
 local-gate.sh yields one pidfile, owned by the outermost run. POSIX only: the local
 gate is a macOS/Linux host tool.
 """
+import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -33,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 NESTED_ENV = "FN64_GATE_RUN"
+TIMINGS_ENV = "FN64_GATE_TIMINGS"
 GRACE_SECONDS = 15
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
@@ -50,6 +56,15 @@ def runs_dir(cwd):
 
 def pidfile_path(directory, holder):
     return Path(directory) / (re.sub(r"[^A-Za-z0-9._-]", "_", holder) + ".pid")
+
+
+def timings_path(directory, holder):
+    """Beside the pidfile; a holder the pidfile name had to rewrite gets a hash suffix, so
+    `feat/a` and `feat_a` never share (and truncate) one timings file."""
+    stem = pidfile_path(directory, holder).stem
+    if stem != holder:
+        stem += "-" + hashlib.sha1(holder.encode()).hexdigest()[:8]
+    return Path(directory) / (stem + ".timings.jsonl")
 
 
 def group_alive(pgid):
@@ -92,7 +107,14 @@ def run(holder, command, directory):
                 pass
 
     previous = {s: signal.signal(s, forward) for s in FORWARDED}
-    env = dict(os.environ, **{NESTED_ENV: holder})
+    timings = timings_path(directory, holder)
+    try:
+        if timings.exists() and not timings.is_file():
+            raise OSError("not a regular file")
+        timings.write_text("")
+    except OSError as e:
+        log(f"step timings disabled: cannot reset {timings}: {e}")
+    env = dict(os.environ, **{NESTED_ENV: holder, TIMINGS_ENV: str(timings)})
     child = subprocess.Popen(command, env=env, process_group=0)
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     pidfile.write_text(f"{child.pid}\nsupervisor={os.getpid()}\nstarted={started}\ncommand={' '.join(command)}\n")
@@ -167,8 +189,13 @@ def self_test():
                 time.sleep(0.05)
             raise AssertionError("pidfile never appeared")
 
-        p = start("ok/lane", "exit 7")
+        seen = shlex.quote(str(d / "seen"))
+        p = start("ok/lane", f'echo "$FN64_GATE_TIMINGS" > {seen}; exit 7')
         assert p.wait(10) == 7 and not pidfile_path(d, "ok/lane").exists()
+        assert (d / "seen").read_text().strip() == str(timings_path(d, "ok/lane"))
+        assert timings_path(d, "ok/lane").exists()
+        assert timings_path(d, "ok_lane").name == "ok_lane.timings.jsonl"
+        assert timings_path(d, "ok/lane").name.startswith("ok_lane-")
         assert pidfile_path(d, "ok/lane").name == "ok_lane.pid"
 
         p = start("a", "sleep 30")

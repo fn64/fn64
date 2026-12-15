@@ -27,6 +27,7 @@ Lane `local` is "fast" (feature-configuration lanes, cheap), "full", or "never".
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import subprocess
@@ -185,6 +186,14 @@ def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool
     return 1 if any(code != 0 for _, code, _, _ in results) else 0
 
 
+def record_timing(step: str, wall_s: float, code: int) -> None:
+    """One scripts/gate-timings.py record (a no-op unless local-gate.sh set FN64_GATE_TIMINGS)."""
+    spec = importlib.util.spec_from_file_location("gate_timings", ROOT / "scripts" / "gate-timings.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.append(step, wall_s, code)
+
+
 def run_local(data: dict, fast: bool) -> int:
     failed: list[str] = []
     for lane in data["lanes"]:
@@ -198,7 +207,10 @@ def run_local(data: dict, fast: bool) -> int:
             for argv in plan_command(command, "local", False, "1/1"):
                 cmd = ["cargo", *argv]
                 print(f"\n== {' '.join(cmd)}", flush=True)
-                if subprocess.run(cmd, cwd=ROOT).returncode != 0:
+                start = time.monotonic()
+                code = subprocess.run(cmd, cwd=ROOT).returncode
+                record_timing(" ".join(cmd), time.monotonic() - start, code)
+                if code != 0:
                     failed.append(f"{lane['name']}: {' '.join(cmd)}")
     for f in failed:
         print(f"ci-feature-lanes: FAILED {f}", file=sys.stderr)

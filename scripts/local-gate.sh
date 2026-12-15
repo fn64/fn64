@@ -48,8 +48,28 @@ export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
 
+# Per-step wall time: one JSON line per step in $FN64_GATE_TIMINGS (set by
+# pipeline-gate-run.py, next to the pidfile), slowest steps printed on exit.
+mode=full; [[ $fast -eq 1 ]] && mode=fast
+export FN64_GATE_MODE=$mode FN64_GATE_RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
+export FN64_GATE_TIMINGS="${FN64_GATE_TIMINGS:-$(git rev-parse --git-common-dir)/fn64-gate-runs/$(printf %s "$holder" | tr -c 'A-Za-z0-9._-' _).timings.jsonl}"
+mkdir -p "$(dirname "$FN64_GATE_TIMINGS")"
+gate_started=$(date +%s)
+gate_passed=0
+gate_report() {
+  local rc=$? verdict=pass
+  set +e
+  [[ $gate_passed -eq 1 ]] || verdict="did not pass (status $rc; a signal stop can show 0)"
+  python3 scripts/gate-timings.py top
+  printf '== gate wall %ds, %s gate %s\n' "$(( $(date +%s) - gate_started ))" "$mode" "$verdict"
+  return "$rc"
+}
+trap gate_report EXIT
+step() { python3 scripts/gate-timings.py run --step "$1" -- "${@:2}"; }
+
 python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
 python3 scripts/pipeline-gate-run.py --self-test >/dev/null
+python3 scripts/gate-timings.py --self-test >/dev/null
 if [[ $fast -eq 1 ]]; then listing=$(python3 scripts/pipeline-ci-steps.py --skip test --skip full)
 else listing=$(python3 scripts/pipeline-ci-steps.py); fi
 [[ -n "$listing" ]] || { echo "local-gate: no steps parsed from ci.yml" >&2; exit 1; }
@@ -57,7 +77,7 @@ else listing=$(python3 scripts/pipeline-ci-steps.py); fi
 count=0
 while IFS= read -r cmd; do
   printf '\n== %s\n' "$cmd"
-  bash -c "$cmd" </dev/null
+  step "$cmd" bash -c "$cmd" </dev/null
   count=$((count + 1))
 done <<< "$listing"
 
@@ -78,10 +98,11 @@ if [[ $fast -eq 0 ]]; then
   rustup target list --installed | grep -qx "$win_target" \
     || { echo "local-gate: missing rust target $win_target; run: rustup target add $win_target" >&2; exit 1; }
   printf '\n== cargo check --workspace --target %s\n' "$win_target"
-  cargo check --workspace --target "$win_target" -q
+  step "cargo check --workspace --target $win_target" cargo check --workspace --target "$win_target" -q
   count=$((count + 1))
 fi
 
+gate_passed=1
 printf '\n== local gate PASS at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"
 if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
       && -z "$(git status --porcelain --untracked-files=no)" ]]; then

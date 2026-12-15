@@ -91,6 +91,12 @@ Kill only your own PIDs or process group.
   (the gate was signalled without going through the supervisor: an external kill, OOM, timeout), or
   "exited 128+N" (a process inside the gate was killed). None of these is a test failure.
 * Leftover children of a killed gate are SIGKILLed; the pidfile is removed on exit.
+* Per-step wall time goes to `<holder>.timings.jsonl` beside the pidfile, one
+  `{"run", "mode", "step", "wall_s", "exit"}` line per step (feature-lane commands count as
+  their own steps), written by `scripts/gate-timings.py`. The file is emptied when a run
+  starts and kept after it ends; `local-gate.sh` prints the ten slowest steps on exit. Timing
+  is best effort: a record that cannot be written prints a warning and never changes a gate result.
+  A holder with characters the file name replaces gets a hash suffix, so two holders never share it.
 
 Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
 
