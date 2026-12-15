@@ -1,6 +1,6 @@
 # Sourced by pipeline-slot.sh: keep cargo's target dir off the Data volume.
 #
-# Each worktree gets its own target dir under $FN64_BUILD_ROOT/targets/<worktree>/target
+# Each worktree gets its own target dir under $FN64_BUILD_ROOT/targets/<name>-<path hash>/target
 # (default /Volumes/External/fn64-builds), so isolation stays as it was; only the
 # disk changes. A caller that sets CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR keeps it.
 # A migrated worktree's ./target symlink is resolved to its physical path.
@@ -9,6 +9,16 @@
 # A real, non-empty ./target is left alone until scripts/pipeline-migrate-targets.sh
 # moves it: redirecting it here would orphan a warm build and force a cold one.
 # Volume not mounted: ./target, with a warning.
+# The directory name for a worktree: its folder name plus a hash of its physical path, so two
+# worktrees that share a folder name (every merge-train and main-watch checkout is `worktree`)
+# never share a CARGO_TARGET_DIR. Sharing blocks each on the other's cargo lock and invalidates
+# the other's path-keyed fingerprints.
+fn64_build_root_key() {
+  local phys
+  phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
+  printf '%s-%s' "$(basename "$phys")" "$(printf %s "$phys" | cksum | cut -d' ' -f1)"
+}
+
 fn64_build_root_setup() {
   [[ -z "${CARGO_TARGET_DIR:-}" && -z "${CARGO_BUILD_TARGET_DIR:-}" ]] || return 0
   local top root
@@ -42,7 +52,7 @@ fn64_build_root_setup() {
     return 0
   fi
   fn64_build_root_link "$top" "$root" || true
-  local dir="$root/targets/$(basename "$top")/target"
+  local dir="$root/targets/$(fn64_build_root_key "$top")/target"
   export CARGO_TARGET_DIR="$(cd "$dir" && pwd -P)"
 }
 
@@ -52,7 +62,7 @@ fn64_build_root_setup() {
 # builds in it. Idempotent; never touches a non-empty ./target.
 fn64_build_root_link() {
   local top="$1" root="$2"
-  local dir="$root/targets/$(basename "$top")/target"
+  local dir="$root/targets/$(fn64_build_root_key "$top")/target"
   [[ -d "$root" ]] || return 1
   mkdir -p "$dir"
   if [[ ! -e "$top/target" && ! -L "$top/target" ]] || { [[ -d "$top/target" && ! -L "$top/target" ]] && rmdir "$top/target" 2>/dev/null; }; then

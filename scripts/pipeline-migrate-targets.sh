@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Move each idle worktree's ./target to $FN64_BUILD_ROOT/targets/<worktree>/target and leave
-# a symlink, so tools that hard-code ./target still work. One worktree at a time.
+# Move each idle worktree's ./target to $FN64_BUILD_ROOT/targets/<name>-<path hash>/target and
+# leave a symlink, so tools that hard-code ./target still work. One worktree at a time.
 #
 #   scripts/pipeline-migrate-targets.sh [--dry-run] [--worktree PATH]... [--skip NAME]... [--idle-min N]
+#   scripts/pipeline-migrate-targets.sh --fix-shared-links [--dry-run]
+#
+# --fix-shared-links: worktrees whose ./target symlinks point at the same directory (two
+# worktrees with one folder name, before the path hash existed) share a cargo lock and
+# fingerprints. All but the first (by path) get their own directory and a new symlink; they
+# build cold once. Nothing is deleted or moved.
 #
 # Idle = no build process (cargo, rustc, nextest, a gate, a land, a slot wait, a binary run from
 # target/) has the worktree path in its command line or as its working
@@ -14,13 +20,16 @@
 set -euo pipefail
 
 root="${FN64_BUILD_ROOT:-/Volumes/External/fn64-builds}"
+source "$(dirname "${BASH_SOURCE[0]}")/pipeline-build-root.sh"
 dry=0
+fix_shared=0
 only=()
 idle_min=10
 skip=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
+    --fix-shared-links) fix_shared=1; shift ;;
     --worktree) only+=("$2"); shift 2 ;;
     --skip) skip+=("$2"); shift 2 ;;
     --idle-min) idle_min="$2"; shift 2 ;;
@@ -28,6 +37,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -d "$root" ]] || { echo "migrate: $root is not mounted" >&2; exit 1; }
+
+if [[ $fix_shared -eq 1 ]]; then
+  fixed=0
+  while IFS=$'\t' read -r wt; do
+    key="$(fn64_build_root_key "$wt")"
+    dir="$root/targets/$key/target"
+    if [[ $dry -eq 1 ]]; then echo "would re-point $wt -> $dir"; continue; fi
+    mkdir -p "$dir"
+    ln -sfn "$dir" "$wt/target"
+    echo "re-pointed $wt -> $dir"
+    fixed=$((fixed + 1))
+  done < <(git worktree list --porcelain | sed -n 's/^worktree //p' | while read -r w; do
+             [[ -L "$w/target" ]] && printf '%s\t%s\n' "$(readlink "$w/target")" "$w"
+           done | sort | awk -F'\t' '$1 == prev { print $2 } { prev = $1 }')
+  echo "migrate: re-pointed $fixed shared symlinks"
+  exit 0
+fi
 
 if [[ ${#only[@]} -gt 0 ]]; then worktrees=("${only[@]}")
 else
@@ -61,13 +87,14 @@ for wt in "${worktrees[@]}"; do
   if [[ -n "$(find "$wt/target" -maxdepth 3 -mmin -"$idle_min" -print -quit 2>/dev/null)" ]]; then
     echo "busy  $name: target/ written in the last $idle_min minutes"; skipped=$((skipped + 1)); continue
   fi
-  dest="$root/targets/$name/target"
+  key="$(fn64_build_root_key "$wt")"
+  dest="$root/targets/$key/target"
   if [[ -e "$dest" || -e "$dest.partial" ]]; then
     echo "skip  $name: $dest already exists"; skipped=$((skipped + 1)); continue
   fi
   size="$(du -sh "$wt/target" 2>/dev/null | cut -f1)"
   if [[ $dry -eq 1 ]]; then echo "would move $name ($size) -> $dest"; continue; fi
-  mkdir -p "$root/targets/$name"
+  mkdir -p "$root/targets/$key"
   mv "$wt/target" "$dest.partial"
   mv "$dest.partial" "$dest"
   ln -s "$dest" "$wt/target"

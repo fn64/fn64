@@ -227,8 +227,13 @@ above 24, slot waiting, lock hold time and minimum free disk.
 
 The Data volume is small and a gate writes about 0.7 GB a minute into `target/`. `pipeline-slot.sh`
 (so `cargo-slot.sh`, `local-gate.sh` and `land.sh`) points cargo at
-`$FN64_BUILD_ROOT/targets/<worktree name>/target` (default `/Volumes/External/fn64-builds`): still
-one target dir per worktree, only on another disk.
+`$FN64_BUILD_ROOT/targets/<folder name>-<hash of the worktree's path>/target` (default
+`/Volumes/External/fn64-builds`): one target dir per worktree, only on another disk. The hash is there
+because worktrees can share a folder name (the merge train's and the post-land watcher's checkouts were
+both `worktree`), and two worktrees on one target dir block each other's cargo lock and invalidate each
+other's path-keyed fingerprints. A symlink made before the hash existed is followed as it is; if two
+symlinks point at one directory, `scripts/pipeline-migrate-targets.sh --fix-shared-links` gives the
+second its own (it then builds cold once).
 
 - A caller that sets `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` keeps its own.
 - A new worktree gets `./target` as a symlink to its External dir when it is created: the shared

@@ -12,6 +12,11 @@ SCRIPT = Path(__file__).resolve().parent / "pipeline-build-root.sh"
 EXTERNAL = Path("/Volumes/External")
 
 
+def key(path: Path) -> str:
+    return subprocess.run(["bash", "-c", f'source "{SCRIPT}"; fn64_build_root_key "$1"', "_", str(path)],
+                          capture_output=True, text=True, check=True).stdout
+
+
 def exported(cwd: Path, root: Path, **env) -> tuple[str, str]:
     full = {k: v for k, v in os.environ.items() if k not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")}
     full.update(FN64_BUILD_ROOT=str(root), **env)
@@ -44,7 +49,46 @@ class BuildRoot(unittest.TestCase):
 
     def test_new_worktree_gets_the_external_dir(self):
         got, _ = exported(self.wt, self.root)
-        self.assertEqual(got, str(self.root / "targets" / "wt" / "target"))
+        self.assertEqual(got, str(self.root / "targets" / key(self.wt) / "target"))
+
+    def test_same_folder_name_in_two_places_gets_two_target_dirs(self):
+        other = self.tmp / "elsewhere" / "wt"
+        other.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        a, _ = exported(self.wt, self.root)
+        b, _ = exported(other, self.root)
+        self.assertNotEqual(a, b, "two worktrees named alike must not share a cargo target dir")
+        self.assertTrue(Path(a).parent.name.startswith("wt-") and Path(b).parent.name.startswith("wt-"))
+        self.assertEqual(key(self.wt), key(self.wt), "the key is stable")
+
+    def test_fix_shared_links_repoints_all_but_the_first_and_deletes_nothing(self):
+        repo = self.tmp / "repo"
+        env = {**os.environ, "FN64_BUILD_ROOT": str(self.root), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        def git(*a, cwd=repo):
+            return subprocess.run(["git", *a], cwd=cwd, env=env, capture_output=True, text=True, check=True)
+        repo.mkdir()
+        git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "x")
+        first, second = self.tmp / "a" / "worktree", self.tmp / "b" / "worktree"
+        git("worktree", "add", "-q", "-b", "one", str(first)); git("worktree", "add", "-q", "-b", "two", str(second))
+        shared = self.root / "targets" / "worktree" / "target"
+        shared.mkdir(parents=True)
+        (shared / "warm").write_text("kept")
+        for wt in (first, second):
+            (wt / "target").symlink_to(shared)
+        migrate = ["bash", str(SCRIPT.parent / "pipeline-migrate-targets.sh"), "--fix-shared-links"]
+        dry = subprocess.run(migrate + ["--dry-run"], cwd=repo, env=env, capture_output=True, text=True)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(os.path.realpath(second / "target"), str(shared), "--dry-run changes nothing")
+        for _ in range(2):  # the second run is a no-op
+            done = subprocess.run(migrate, cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(os.path.realpath(first / "target"), str(shared))
+        moved = os.path.realpath(second / "target")
+        self.assertNotEqual(moved, str(shared))
+        self.assertEqual(moved, str(self.root / "targets" / key(second) / "target"))
+        self.assertEqual((shared / "warm").read_text(), "kept")
+        self.assertIn("re-pointed 0", done.stdout)
 
     def test_new_worktree_target_is_a_symlink_to_it(self):
         got, _ = exported(self.wt, self.root)
@@ -58,7 +102,7 @@ class BuildRoot(unittest.TestCase):
         self.assertEqual(os.path.realpath(self.wt / "target"), got)
 
     def test_migrated_worktree_exports_the_resolved_physical_path(self):
-        phys = self.root / "targets" / "wt" / "target"
+        phys = self.root / "targets" / key(self.wt) / "target"
         phys.mkdir(parents=True)
         (self.wt / "target").symlink_to(phys)
         got, _ = exported(self.wt, self.root)
@@ -67,7 +111,7 @@ class BuildRoot(unittest.TestCase):
         self.assertEqual(os.path.realpath(got), got)
 
     def test_chained_symlinks_resolve_fully(self):
-        phys = self.root / "targets" / "wt" / "target"
+        phys = self.root / "targets" / key(self.wt) / "target"
         phys.mkdir(parents=True)
         hop = self.tmp / "hop"
         hop.symlink_to(phys)
@@ -121,7 +165,7 @@ class BuildRoot(unittest.TestCase):
         git("worktree", "add", "-q", "-b", "lane", str(self.tmp / "newwt"))
         link = self.tmp / "newwt" / "target"
         self.assertTrue(link.is_symlink())
-        self.assertEqual(os.path.realpath(link), str(self.root / "targets" / "newwt" / "target"))
+        self.assertEqual(os.path.realpath(link), str(self.root / "targets" / key(self.tmp / "newwt") / "target"))
         git("checkout", "-q", "-b", "other", cwd=self.tmp / "newwt")  # a later checkout keeps it
         self.assertTrue(link.is_symlink())
 
