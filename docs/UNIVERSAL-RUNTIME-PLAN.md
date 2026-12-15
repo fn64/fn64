@@ -934,8 +934,14 @@ parity.
 
 S/D ADD, SUB, MUL, DIV, SQRT, ABS, and NEG use the host-independent soft-float
 path in both arbitrary-PC lanes. They honor FCSR.RM, report modeled IEEE
-conditions, reject denormal operands/results with unmaskable Cause.E, and
-return FloatingPoint/ExcCode 15 before destination commit when required.
+conditions and trap on denormal operands with unmaskable Cause.E. For
+ADD, SUB, MUL, DIV and CVT.S.D, a tiny result raises E unless FCSR.FS is set
+and both Underflow and Inexact are masked. In that case the shared context
+sets U and I in Cause and sticky Flags and writes signed zero, or signed
+minimum normal when rounding away from zero in the directed mode. An exact
+zero stays exact. SQRT of a normal operand cannot produce a subnormal.
+An enabled or unimplemented exception returns FloatingPoint/ExcCode 15 before
+destination commit (VR4300 User's Manual §§8.2.6–7, Tables 8-1 and 8-2).
 MOVF/MOVT and MOVZ/MOVN preserve raw S/D bits and predicate destination
 mutation. Float-to-float and fixed-to-float conversion boundaries, complete
 privileged/RI behavior, cache effects, cycle timing, and 64-bit instruction

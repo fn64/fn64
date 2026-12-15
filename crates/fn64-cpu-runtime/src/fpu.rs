@@ -14,16 +14,9 @@
 //! two-bit FCSR rounding mode, and returns `(result_bits, `[`Flags`]`)` — the
 //! result already materialized as MIPS register bits (including the VR4300
 //! *legacy-encoding* canonical NaN, which differs from apfloat's IEEE-2008
-//! encoding) and the exception flags the caller feeds through `raise_fpu`.
-//!
-//! # Scope (this sub-step)
-//!
-//! Add/Sub/Mul/Div/Sqrt/Abs/Neg for single and double, honoring FCSR.RM and
-//! producing Invalid/DivByZero/Overflow/Underflow/Inexact flags. This module is
-//! pure (no FCSR state, no trapping): the caller owns FCSR and the enabled-
-//! exception decision. Denormal→Unimplemented-Operation trapping and enabled-
-//! exception (ExcCode-15) vectoring are deliberately *not* here — see the
-//! module-level notes in `runtime.rs` and the design spec for the next steps.
+//! encoding). The context owns FCSR.FS and Enables, so a tiny result remains
+//! unflushed here. Its underflow flag asks the context to select the VR4300
+//! default result or trap before writing the destination.
 
 use rustc_apfloat::ieee::{Double, Single};
 use rustc_apfloat::{Float, Round, Status, StatusAnd};
@@ -31,17 +24,12 @@ use rustc_apfloat::{Float, Round, Status, StatusAnd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::OnceLock;
 
-/// The five VR4300 FPU exception conditions, in the bit order [`raise_fpu`]
-/// (`runtime.rs`) expects: index = the `exception` argument it takes.
-///
-/// A raised flag means "this op signaled this IEEE condition". The caller ORs
-/// each set flag into FCSR Cause and the sticky Flags field, and — for a later
-/// sub-step — vectors if the matching Enable bit is set.
+/// Conditions reported to the VR4300 FCSR commit path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Flags {
     /// Inexact (I) — the result was rounded. FCSR exception index 0.
     pub inexact: bool,
-    /// Underflow (U) — a tiny nonzero result. FCSR exception index 1.
+    /// Underflow (U), including tiny values rounded to zero. FCSR exception index 1.
     pub underflow: bool,
     /// Overflow (O) — magnitude exceeded the format's largest finite. Index 2.
     pub overflow: bool,
@@ -50,13 +38,8 @@ pub struct Flags {
     /// Invalid operation (V) — e.g. 0*inf, inf-inf, sqrt(-x), SNaN input.
     /// FCSR exception index 4.
     pub invalid: bool,
-    /// Unimplemented Operation (E) — the VR4300 does NOT process denormalized
-    /// (subnormal) operands or results in hardware; it raises this exception
-    /// instead (FCSR Cause bit 17, index 5). Unlike the five IEEE conditions
-    /// above, E has NO Enable bit — it ALWAYS traps to the ExcCode-15 handler
-    /// (VR4300 User's Manual section 7.4 / 7.5, "Unimplemented Operation
-    /// Exception"). It is why real N64 titles keep their FP math out of the
-    /// subnormal range: hitting one takes a trap, not a flush-to-zero.
+    /// Unimplemented Operation (E), including denormal operands. This
+    /// condition always traps regardless of FCSR.FS and the IEEE enables.
     pub unimplemented: bool,
 }
 
@@ -70,7 +53,7 @@ impl Flags {
         unimplemented: false,
     };
 
-    /// The Unimplemented-Operation-only flag set (a denormal operand or result).
+    /// The Unimplemented-Operation-only flag set (a denormal operand).
     const UNIMPL: Flags = Flags {
         unimplemented: true,
         ..Flags::NONE
@@ -88,21 +71,37 @@ pub fn is_denormal_d(bits: u64) -> bool {
     bits & 0x7FF0_0000_0000_0000 == 0 && bits & 0x000F_FFFF_FFFF_FFFF != 0
 }
 
-/// Map an apfloat [`Status`] bitset onto MIPS FCSR [`Flags`].
-///
-/// The apfloat status is IEEE-exact; the field-for-field correspondence is
-/// direct. apfloat always ORs INEXACT into OVERFLOW/UNDERFLOW results, matching
-/// the VR4300 (an overflowed or underflowed result is also inexact), so we
-/// carry INEXACT through verbatim rather than suppressing it.
-fn flags_from_status(status: Status) -> Flags {
+/// An exact subnormal has no IEEE rounding flags. The VR4300 still
+/// reports U+I on flushing it. Conversely, a tiny nonzero result rounded
+/// all the way to zero is identifiable only by apfloat's underflow status.
+fn flags_from_status(status: Status, tiny: bool) -> Flags {
+    let underflow = tiny || status.contains(Status::UNDERFLOW);
     Flags {
-        inexact: status.contains(Status::INEXACT),
-        underflow: status.contains(Status::UNDERFLOW),
+        inexact: underflow || status.contains(Status::INEXACT),
+        underflow,
         overflow: status.contains(Status::OVERFLOW),
         divbyzero: status.contains(Status::DIV_BY_ZERO),
         invalid: status.contains(Status::INVALID_OP),
         unimplemented: false,
     }
+}
+
+/// At the normal boundary, gradual underflow can round a tiny value up
+/// to MIN_NORMAL. The VR4300 checks the rounded significand with unbounded
+/// exponent (§8.2.6). Scaling the numerator by two restores the lost bit.
+/// ADD/SUB need no retry: their inputs are multiples of the subnormal unit.
+fn product_or_quotient<F: Float>(
+    a: F,
+    b: F,
+    mode: Round,
+    op: impl Fn(F, F, Round) -> StatusAnd<F>,
+) -> (F, Flags) {
+    let StatusAnd { status, value } = op(a, b, mode);
+    let tiny = value.is_denormal()
+        || (status.contains(Status::INEXACT)
+            && value.is_smallest_normalized()
+            && op(a.scalbn(1), b, mode).value.abs() < F::smallest_normalized().scalbn(1));
+    (value, flags_from_status(status, tiny))
 }
 
 /// Translate the 2-bit FCSR.RM field to apfloat's rounding attribute.
@@ -199,16 +198,7 @@ fn snan_short_circuit_d(a: u64, b: u64) -> Option<(u64, Flags)> {
 }
 
 // ---------------------------------------------------------------------------
-// Denormal → Unimplemented Operation (VR4300 User's Manual section 7.5).
-//
-// The VR4300 flushes NOTHING and computes NOTHING when a denormalized operand
-// or result is involved: it raises the Unimplemented Operation exception (E),
-// which is unmaskable and always traps to ExcCode 15. So the shim detects a
-// denormal OPERAND up front (before touching apfloat, since the hardware never
-// forms the op) and a denormal RESULT after the op (apfloat produces a proper
-// gradual-underflow subnormal that the VR4300 would instead trap on). In both
-// cases the reported flags are UNIMPL only — the destination is not committed
-// and no IEEE flag is disturbed (the caller discards the result on a trap).
+// Denormal operands always trap (VR4300 User's Manual §8.2.7).
 // ---------------------------------------------------------------------------
 
 /// Unimplemented-Operation short-circuit for a single-precision op whose
@@ -229,25 +219,6 @@ fn denorm_operand_d(a: u64, b: u64) -> Option<(u64, Flags)> {
         Some((a, Flags::UNIMPL))
     } else {
         None
-    }
-}
-
-/// If `bits` is a denormal single result, replace the computed `(bits, flags)`
-/// with an Unimplemented-Operation trap (the VR4300 never produces a subnormal
-/// result — it traps E instead of the gradual-underflow value apfloat gives).
-fn denorm_result_s(bits: u32, flags: Flags) -> (u32, Flags) {
-    if is_denormal_s(bits) {
-        (bits, Flags::UNIMPL)
-    } else {
-        (bits, flags)
-    }
-}
-
-fn denorm_result_d(bits: u64, flags: Flags) -> (u64, Flags) {
-    if is_denormal_d(bits) {
-        (bits, Flags::UNIMPL)
-    } else {
-        (bits, flags)
     }
 }
 
@@ -358,6 +329,9 @@ pub(crate) fn try_mul_s_rn_finite(a: u32, b: u32) -> Option<(u32, Flags)> {
     let bits = rounded.to_bits();
     if !finite_normal_or_zero_s(bits) {
         return None;
+    }
+    if bits & 0x7fff_ffff == f32::MIN_POSITIVE.to_bits() {
+        return None; // The soft path distinguishes rounding up from a tiny product.
     }
     let exact = f64::from(operand_a) * f64::from(operand_b);
     if bits & 0x7fff_ffff == 0 && exact != 0.0 {
@@ -522,7 +496,8 @@ pub fn add_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
     }
     let StatusAnd { status, value } =
         Single::from_bits(a as u128).add_r(Single::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_s(canon_s(value), flags_from_status(status))
+    let bits = canon_s(value);
+    (bits, flags_from_status(status, is_denormal_s(bits)))
 }
 
 /// `fd = fs - ft` (single).
@@ -535,7 +510,8 @@ pub fn sub_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
     }
     let StatusAnd { status, value } =
         Single::from_bits(a as u128).sub_r(Single::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_s(canon_s(value), flags_from_status(status))
+    let bits = canon_s(value);
+    (bits, flags_from_status(status, is_denormal_s(bits)))
 }
 
 /// `fd = fs * ft` (single).
@@ -546,9 +522,13 @@ pub fn mul_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
     if let Some(sc) = snan_short_circuit_s(a, b) {
         return sc;
     }
-    let StatusAnd { status, value } =
-        Single::from_bits(a as u128).mul_r(Single::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_s(canon_s(value), flags_from_status(status))
+    let (value, flags) = product_or_quotient(
+        Single::from_bits(a as u128),
+        Single::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Single::mul_r,
+    );
+    (canon_s(value), flags)
 }
 
 /// `fd = fs / ft` (single).
@@ -559,9 +539,13 @@ pub fn div_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
     if let Some(sc) = snan_short_circuit_s(a, b) {
         return sc;
     }
-    let StatusAnd { status, value } =
-        Single::from_bits(a as u128).div_r(Single::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_s(canon_s(value), flags_from_status(status))
+    let (value, flags) = product_or_quotient(
+        Single::from_bits(a as u128),
+        Single::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Single::div_r,
+    );
+    (canon_s(value), flags)
 }
 
 // ---------------------------------------------------------------------------
@@ -578,7 +562,8 @@ pub fn add_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
     }
     let StatusAnd { status, value } =
         Double::from_bits(a as u128).add_r(Double::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_d(canon_d(value), flags_from_status(status))
+    let bits = canon_d(value);
+    (bits, flags_from_status(status, is_denormal_d(bits)))
 }
 
 /// `fd = fs - ft` (double).
@@ -591,7 +576,8 @@ pub fn sub_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
     }
     let StatusAnd { status, value } =
         Double::from_bits(a as u128).sub_r(Double::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_d(canon_d(value), flags_from_status(status))
+    let bits = canon_d(value);
+    (bits, flags_from_status(status, is_denormal_d(bits)))
 }
 
 /// `fd = fs * ft` (double).
@@ -602,9 +588,13 @@ pub fn mul_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
     if let Some(sc) = snan_short_circuit_d(a, b) {
         return sc;
     }
-    let StatusAnd { status, value } =
-        Double::from_bits(a as u128).mul_r(Double::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_d(canon_d(value), flags_from_status(status))
+    let (value, flags) = product_or_quotient(
+        Double::from_bits(a as u128),
+        Double::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Double::mul_r,
+    );
+    (canon_d(value), flags)
 }
 
 /// `fd = fs / ft` (double).
@@ -615,9 +605,13 @@ pub fn div_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
     if let Some(sc) = snan_short_circuit_d(a, b) {
         return sc;
     }
-    let StatusAnd { status, value } =
-        Double::from_bits(a as u128).div_r(Double::from_bits(b as u128), round_of(fcsr_rm));
-    denorm_result_d(canon_d(value), flags_from_status(status))
+    let (value, flags) = product_or_quotient(
+        Double::from_bits(a as u128),
+        Double::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Double::div_r,
+    );
+    (canon_d(value), flags)
 }
 
 // ---------------------------------------------------------------------------

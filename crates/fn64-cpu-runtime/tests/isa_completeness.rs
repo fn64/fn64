@@ -903,11 +903,11 @@ fn float_to_float_raw_vectors_cover_rounding_specials_and_fs() {
         O_CAUSE | I_CAUSE
     );
 
-    // Tininess is detected after rounding: this exact halfway value rounds to
+    // Tininess is detected after full-precision rounding. This half-ULP tie rounds to
     // minimum-normal and raises only I. 2^-127 remains tiny; FS=0 raises E,
     // while FS=1 flushes according to sign/RM and raises U+I.
     ctx.write_fcr(31, 0);
-    ctx.set_d_bits(0, 0x380F_FFFF_E000_0000);
+    ctx.set_d_bits(0, 0x380F_FFFF_F000_0000);
     assert_eq!(ctx.try_cvt_s_d_bits(0), Ok(0x0080_0000));
     assert_eq!(ctx.read_fcr(31) & (U_CAUSE | I_CAUSE), I_CAUSE);
     ctx.set_d_bits(0, 0x3800_0000_0000_0000);

@@ -1714,12 +1714,7 @@ fn conditional_moves_decode() {
 }
 
 // ============================================================================
-// Denormal -> Unimplemented Operation (sub-step 3, item 3).
-//
-// The VR4300 does not process subnormal operands/results; it raises the
-// Unimplemented Operation exception (FCSR Cause bit E, bit 17), which is
-// UNMASKABLE — it always traps to ExcCode 15 regardless of the Enable field.
-// FCSR Cause.E = bit 17.
+// A subnormal input or a tiny result with FS clear raises Cause.E.
 // ============================================================================
 
 const CAUSE_E: u32 = 1 << 17;
@@ -1745,8 +1740,7 @@ fn denormal_operand_traps_unimplemented_even_with_enables_clear() {
     );
 }
 
-/// A denormal RESULT (from a normal op that underflows into subnormal range)
-/// also raises Unimplemented Operation. `MIN_POSITIVE * 0.5` is subnormal.
+/// With FS clear a denormal result raises Unimplemented Operation.
 #[test]
 fn denormal_result_traps_unimplemented() {
     let mut ctx = RecompContext::new();

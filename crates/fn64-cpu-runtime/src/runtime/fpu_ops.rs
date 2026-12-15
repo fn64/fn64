@@ -232,7 +232,6 @@ impl RecompContext {
         const S_MAX: u32 = 0x7F7F_FFFF;
         const S_INFINITY: u32 = 0x7F80_0000;
         const S_MIN_NORMAL: u32 = 0x0080_0000;
-        const FCSR_FS: u32 = 1 << 24;
         let bits = self.d_bits(fs);
         let negative = bits >> 63 != 0;
         let sign = (bits >> 32) as u32 & 0x8000_0000;
@@ -285,25 +284,34 @@ impl RecompContext {
                 | (rounded as u32 & 0x007F_FFFF));
         }
 
-        let shift = (-unbiased - 97) as u32;
-        let (rounded, inexact) = round_shift_right(significand, shift, mode, negative);
-        if rounded == 1 << 23 {
-            if inexact {
-                self.record_fpu_exception(SingleFpuCause::Inexact)?;
-            }
+        // Only exponent -127 can carry into the normal range. Round at
+        // full single precision before applying the exponent bound (§8.2.6).
+        if unbiased == -127 && round_shift_right(significand, 29, mode, negative).0 == 1 << 24 {
+            self.record_fpu_exception(SingleFpuCause::Inexact)?;
             return Ok(sign | S_MIN_NORMAL);
         }
+        self.flush_tiny_s(sign)
+    }
 
-        let enables = ((self.fcsr >> 7) & 0x1F) as u8;
-        if self.fcsr & FCSR_FS == 0 || enables & (FPU_CAUSE_U | FPU_CAUSE_I) != 0 {
+    // VR4300 User's Manual §§8.2.6–7 and Tables 8-1/8-2. The sign of the
+    // intermediate result survives even if gradual rounding produced zero.
+    fn flush_tiny_magnitude(&mut self, negative: bool, minimum: u64) -> Result<u64, FpuException> {
+        const FS: u32 = 1 << 24;
+        const UI: u8 = FPU_CAUSE_U | FPU_CAUSE_I;
+        if self.fcsr & FS == 0 || ((self.fcsr >> 7) as u8 & UI) != 0 {
             return Err(self.fpu_unimplemented());
         }
-        self.record_fpu_exceptions(FPU_CAUSE_U | FPU_CAUSE_I)?;
-        let magnitude = match (mode, negative) {
-            (2, false) | (3, true) => S_MIN_NORMAL,
+        self.fcsr &= !(0x3f << 12);
+        self.record_fpu_exceptions(UI)?;
+        Ok(match (self.fcsr_rm(), negative) {
+            (2, false) | (3, true) => minimum,
             _ => 0,
-        };
-        Ok(sign | magnitude)
+        })
+    }
+
+    fn flush_tiny_s(&mut self, sign: u32) -> Result<u32, FpuException> {
+        let magnitude = self.flush_tiny_magnitude(sign != 0, 1 << 23)?;
+        Ok(sign | magnitude as u32)
     }
 
     fn whole_function_float_to_float<T>(result: Result<T, FpuException>) -> T {
@@ -559,6 +567,39 @@ impl RecompContext {
         (self.fcsr & 3) as u8
     }
 
+    #[inline]
+    fn commit_binary_s(&mut self, fd: u8, bits: u32, flags: crate::fpu::Flags) -> bool {
+        let result = if flags.underflow {
+            let Ok(flushed) = self.flush_tiny_s(bits & 0x8000_0000) else {
+                return true;
+            };
+            flushed
+        } else if self.apply_fpu_flags(flags) {
+            return true;
+        } else {
+            bits
+        };
+        self.set_f_bits(fd, result);
+        false
+    }
+
+    #[inline]
+    fn commit_binary_d(&mut self, fd: u8, bits: u64, flags: crate::fpu::Flags) -> bool {
+        let result = if flags.underflow {
+            let sign = bits & (1 << 63);
+            let Ok(magnitude) = self.flush_tiny_magnitude(sign != 0, 1 << 52) else {
+                return true;
+            };
+            sign | magnitude
+        } else if self.apply_fpu_flags(flags) {
+            return true;
+        } else {
+            bits
+        };
+        self.set_d_bits(fd, result);
+        false
+    }
+
     // --- COP1 arithmetic routed through the IEEE soft-float shim (`fpu`). ---
     //
     // Each reads the operand bits, performs the op under FCSR.RM in `crate::fpu`
@@ -619,11 +660,7 @@ impl RecompContext {
         let (bits, flags) = fast.unwrap_or_else(|| crate::fpu::add_s(a, b, self.fcsr_rm()));
         #[cfg(feature = "cop1-fast-receipt")]
         self.note_rn_finite_selection(1, fast.is_some(), _selector_enabled);
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_f_bits(fd, bits);
-        false
+        self.commit_binary_s(fd, bits, flags)
     }
 
     /// SUB.S: `fd = fs - ft`.
@@ -661,11 +698,7 @@ impl RecompContext {
         let (bits, flags) = fast.unwrap_or_else(|| crate::fpu::sub_s(a, b, self.fcsr_rm()));
         #[cfg(feature = "cop1-fast-receipt")]
         self.note_rn_finite_selection(2, fast.is_some(), _selector_enabled);
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_f_bits(fd, bits);
-        false
+        self.commit_binary_s(fd, bits, flags)
     }
 
     /// MUL.S: `fd = fs * ft`.
@@ -703,11 +736,7 @@ impl RecompContext {
         let (bits, flags) = fast.unwrap_or_else(|| crate::fpu::mul_s(a, b, self.fcsr_rm()));
         #[cfg(feature = "cop1-fast-receipt")]
         self.note_rn_finite_selection(4, fast.is_some(), _selector_enabled);
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_f_bits(fd, bits);
-        false
+        self.commit_binary_s(fd, bits, flags)
     }
 
     #[cfg(feature = "cop1-fast-receipt")]
@@ -732,11 +761,7 @@ impl RecompContext {
     #[must_use]
     pub fn fpu_div_s(&mut self, fd: u8, fs: u8, ft: u8) -> bool {
         let (bits, flags) = crate::fpu::div_s(self.f_bits(fs), self.f_bits(ft), self.fcsr_rm());
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_f_bits(fd, bits);
-        false
+        self.commit_binary_s(fd, bits, flags)
     }
 
     /// SQRT.S: `fd = sqrt(fs)`, correctly rounded under FCSR.RM.
@@ -810,11 +835,7 @@ impl RecompContext {
         let (bits, flags) = fast.unwrap_or_else(|| crate::fpu::add_d(a, b, self.fcsr_rm()));
         #[cfg(feature = "cop1-fast-receipt")]
         self.note_rn_finite_selection(8, fast.is_some(), _selector_enabled);
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_d_bits(fd, bits);
-        false
+        self.commit_binary_d(fd, bits, flags)
     }
 
     /// SUB.D: `fd = fs - ft`.
@@ -852,11 +873,7 @@ impl RecompContext {
         let (bits, flags) = fast.unwrap_or_else(|| crate::fpu::sub_d(a, b, self.fcsr_rm()));
         #[cfg(feature = "cop1-fast-receipt")]
         self.note_rn_finite_selection(16, fast.is_some(), _selector_enabled);
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_d_bits(fd, bits);
-        false
+        self.commit_binary_d(fd, bits, flags)
     }
 
     /// MUL.D: `fd = fs * ft`.
@@ -894,11 +911,7 @@ impl RecompContext {
         let (bits, flags) = fast.unwrap_or_else(|| crate::fpu::mul_d(a, b, self.fcsr_rm()));
         #[cfg(feature = "cop1-fast-receipt")]
         self.note_rn_finite_selection(32, fast.is_some(), _selector_enabled);
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_d_bits(fd, bits);
-        false
+        self.commit_binary_d(fd, bits, flags)
     }
 
     /// DIV.D: `fd = fs / ft`.
@@ -906,11 +919,7 @@ impl RecompContext {
     #[must_use]
     pub fn fpu_div_d(&mut self, fd: u8, fs: u8, ft: u8) -> bool {
         let (bits, flags) = crate::fpu::div_d(self.d_bits(fs), self.d_bits(ft), self.fcsr_rm());
-        if self.apply_fpu_flags(flags) {
-            return true;
-        }
-        self.set_d_bits(fd, bits);
-        false
+        self.commit_binary_d(fd, bits, flags)
     }
 
     /// SQRT.D: `fd = sqrt(fs)`, correctly rounded under FCSR.RM.
