@@ -637,6 +637,7 @@ fn emit_dense_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     let _ = writeln!(out, "    let mut stall = 0u32;");
+    let _ = writeln!(out, "    let mut unfetched = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
     let _ = writeln!(
@@ -666,6 +667,7 @@ fn emit_dense_bank_runner_inner(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    if !entry.pc.is_instruction_aligned() {{");
     let _ = writeln!(out, "        executed += 1;");
+    let _ = writeln!(out, "        unfetched = 1;");
     let _ = writeln!(
         out,
         "        finish!(BlockExit::Fault(CpuFault::instruction_address_error(entry)));"
@@ -699,8 +701,13 @@ fn emit_dense_bank_runner_inner(
 
     for (index, instr) in instrs.iter().copied().enumerate() {
         let vram = base + index as u32 * 4;
+        let instr_word = words[index];
+        let dense_prev = index.checked_sub(1).map(|previous| words[previous]);
         let _ = writeln!(out, "        {vram:#010X} => {{");
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
+        if !instr.has_delay_slot() {
+            emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(instr_word), dense_prev, instr_word);
+        }
         emit_bank_cop1_guard(&mut out, instr, vram, vram, false, bank, false);
         if instr.has_delay_slot() {
             let Some(delay_word) = words.get(index + 1).copied().or(delay_lookahead) else {
@@ -750,8 +757,8 @@ fn emit_dense_bank_runner_inner(
             );
             let _ = writeln!(out, "            }}");
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
+            emit_arm_stall(&mut out, pair_stall(words[index], delay_word), dense_prev, instr_word);
             let _ = writeln!(out, "            executed += 2;");
-            emit_stall(&mut out, pair_stall(words[index], delay_word));
             emit_bank_control_transfer(&mut out, instr, vram, Some(delay), vram + 4, bank, &domain);
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
@@ -775,7 +782,6 @@ fn emit_dense_bank_runner_inner(
             }
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             let _ = writeln!(out, "            executed += 1;");
-            emit_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(words[index]));
             let next = vram + 4;
             let may_continue_locally = next < bank_end;
             let _ = writeln!(
@@ -783,10 +789,6 @@ fn emit_dense_bank_runner_inner(
                 "            if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ finish!(exit); }}"
             );
             if may_continue_locally {
-                emit_stall(
-                    &mut out,
-                    fn64_cpu_runtime::cpi::interlock_stall(words[index], words[index + 1]),
-                );
                 let _ = writeln!(out, "            pc = {next:#010X}; continue 'run;");
             } else if domain.contains(next) {
                 emit_proven_or_resolved_transfer(&mut out, bank, next, &domain, 12);
@@ -938,6 +940,7 @@ fn emit_sparse_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     let _ = writeln!(out, "    let mut stall = 0u32;");
+    let _ = writeln!(out, "    let mut unfetched = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
     let _ = writeln!(
@@ -959,6 +962,7 @@ fn emit_sparse_bank_runner_inner(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    if !entry.pc.is_instruction_aligned() {{");
     let _ = writeln!(out, "        executed += 1;");
+    let _ = writeln!(out, "        unfetched = 1;");
     let _ = writeln!(
         out,
         "        finish!(BlockExit::Fault(CpuFault::instruction_address_error(entry)));"
@@ -980,8 +984,12 @@ fn emit_sparse_bank_runner_inner(
     let _ = writeln!(out, "    'run: loop {{ match pc {{");
 
     for (&vram, &instr) in &instrs {
+        let sparse_prev = vram.checked_sub(4).and_then(|previous| raw.get(&previous).copied());
         let _ = writeln!(out, "        {vram:#010X} => {{");
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
+        if !instr.has_delay_slot() {
+            emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(raw[&vram]), sparse_prev, raw[&vram]);
+        }
         emit_bank_cop1_guard(&mut out, instr, vram, vram, false, bank.bank, false);
         let delay_vram = vram.checked_add(4);
         let delay = delay_vram.and_then(|address| instrs.get(&address).copied());
@@ -1000,8 +1008,8 @@ fn emit_sparse_bank_runner_inner(
             );
             let _ = writeln!(out, "            }}");
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
+            emit_arm_stall(&mut out, pair_stall(raw[&vram], raw[&delay_vram]), sparse_prev, raw[&vram]);
             let _ = writeln!(out, "            executed += 2;");
-            emit_stall(&mut out, pair_stall(raw[&vram], raw[&delay_vram]));
             emit_bank_control_transfer(
                 &mut out, instr, vram, delay, delay_vram, bank.bank, &domain,
             );
@@ -1029,7 +1037,6 @@ fn emit_sparse_bank_runner_inner(
             }
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             let _ = writeln!(out, "            executed += 1;");
-            emit_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(raw[&vram]));
             let next = vram
                 .checked_add(4)
                 .expect("sparse bank fallthrough address exceeds u32");
@@ -1039,10 +1046,6 @@ fn emit_sparse_bank_runner_inner(
                 "            if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ finish!(exit); }}"
             );
             if may_continue_locally {
-                emit_stall(
-                    &mut out,
-                    fn64_cpu_runtime::cpi::interlock_stall(raw[&vram], raw[&next]),
-                );
                 let _ = writeln!(out, "            pc = {next:#010X}; continue 'run;");
             } else {
                 emit_resolve_transfer(&mut out, bank.bank, next, 12);
@@ -1082,15 +1085,25 @@ fn emit_sparse_bank_runner_inner(
 }
 
 /// Book a runner turn's CPU cycle model when it exits: the static stalls its
-/// arms added to `stall`, and the I-cache lines (or KSEG1 word reads) its
-/// `executed` instructions span. Every turn runs straight from `entry` until
-/// its first control transfer, so those instructions are consecutive
+/// arms added to `stall`, and the I-cache lines (or KSEG1 word reads) of the
+/// instructions it fetched. Every turn runs straight from `entry` until its
+/// first control transfer, so those are consecutive; `unfetched` drops the
+/// unit a misaligned entry or jump target charges without a fetch
 /// ([`fn64_cpu_runtime::cpi`]).
-const CHARGE_CPI: &str = "let owed = stall + fn64_cpu_runtime::cpi::block_fetch_cost(entry.pc.get(), entry.pc.get() & 0x1FFF_FFFF, executed); if owed != 0 { fn64_cpu_runtime::charge_cpu_stall_cycles(owed); }";
+const CHARGE_CPI: &str = "fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), executed - unfetched, stall);";
 
-fn emit_stall(out: &mut String, cycles: u32) {
-    if cycles != 0 {
-        let _ = writeln!(out, "            stall += {cycles};");
+/// Charge an arm's own static stall, and the interlock with the instruction
+/// before it when the turn arrived from there. A turn reaches an arm other
+/// than its entry only by falling through from `vram - 4`, so `executed != 0`
+/// means it did. The dynamic lane counts both for every attempted
+/// instruction, including one that faults.
+fn emit_arm_stall(out: &mut String, own: u32, previous: Option<u32>, word: u32) {
+    if own != 0 {
+        let _ = writeln!(out, "            stall += {own};");
+    }
+    let interlock = previous.map_or(0, |previous| fn64_cpu_runtime::cpi::interlock_stall(previous, word));
+    if interlock != 0 {
+        let _ = writeln!(out, "            if executed != 0 {{ stall += {interlock}; }}");
     }
 }
 
@@ -1363,6 +1376,7 @@ fn emit_runtime_transfer(
     let _ = writeln!(out, "{pad}        finish!(BlockExit::Checkpoint(at));");
     let _ = writeln!(out, "{pad}    }}");
     let _ = writeln!(out, "{pad}    executed += 1;");
+    let _ = writeln!(out, "{pad}    unfetched = 1;");
     let _ = writeln!(
         out,
         "{pad}    finish!(BlockExit::Fault(CpuFault::instruction_address_error(at)));"

@@ -874,7 +874,8 @@ fn main() {{
     warm_icache(0x8000_E000);
     let fp_dispatched = fp_program.dispatch(
         ExecutionKey::new(fp_id, GuestPc::new(0x8000_E000)),
-        InstructionBudget::new(5).unwrap(),
+        // The trapping SQRT.S still pays its 28-cycle latency (crate::cpi).
+        InstructionBudget::new(5 + 28).unwrap(),
         &mut fp_dispatch_ctx,
         &mut mem,
         &mut resolve_fp,

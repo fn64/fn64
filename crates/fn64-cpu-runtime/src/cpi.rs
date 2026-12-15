@@ -103,6 +103,18 @@ pub fn fetch_lines(lines: &[ICacheLine]) -> u32 {
     ICACHE.with(|tags| lines.iter().map(|&line| fetch_line(tags, line)).sum())
 }
 
+/// Book one AOT runner turn: the static `stall` its arms added, plus the
+/// fetch cost of the `fetched` instructions it ran in order from `entry_pc`.
+/// AOT banks are KSEG0 or KSEG1 code, whose physical address is
+/// `entry_pc & 0x1FFF_FFFF`.
+#[inline(never)]
+pub fn charge_turn(entry_pc: u32, fetched: u32, stall: u32) {
+    let owed = stall + block_fetch_cost(entry_pc, entry_pc & 0x1FFF_FFFF, fetched);
+    if owed != 0 {
+        crate::charge_cpu_stall_cycles(owed);
+    }
+}
+
 /// Fetch cost of `retired` instructions run in order from `va`, whose
 /// physical address is `pa`: one uncached word read each in KSEG1, otherwise
 /// the I-cache lines they span. The AOT runners pass `va & 0x1FFF_FFFF` as

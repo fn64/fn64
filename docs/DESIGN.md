@@ -2939,7 +2939,14 @@ straight from its entry to its first control transfer, so its arms add the
 same constants and its exit charges the I-cache lines of
 `[entry, entry + 4 * executed)`; it takes the physical address as
 `entry & 0x1FFF_FFFF`, which is exact for KSEG0 code. An interior Count read
-sees only what earlier blocks charged, in both lanes. The whole-function
+sees only what earlier blocks charged, in both lanes. Both count an
+instruction that faults, as the dynamic lane's attempted count does. The
+lanes still differ by a few cycles where only one of them splits a straight
+run: the dynamic lane at 64 instructions or a 4 KiB page, AOT at a shard or
+span end. The interlock across the split is the one that goes uncharged. A
+long AOT turn also checks its budget only against retired instructions, as
+a dynamic block does within its at most 64. Booking at exit leaves a line
+valid that a `CACHE` op inside the same block invalidated. The whole-function
 Rust and generated-C lanes count no instructions (their time comes from
 back-edge and OS-call charges), so the model does not apply to them.
 
