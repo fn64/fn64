@@ -392,12 +392,11 @@ sha>`), not by date.
 | 5b7579ec5 | An RSP DMA past installed RDRAM zero-fills reads and drops writes instead of panicking (#384). Each such transfer is counted in the unmodeled census. | rows signed `RSP DMA validator produced range ... beyond backing length`: on 2026-12-15, two ROMs in Stage D run #159 |
 | 13d9823c1 | Boot capture answers SI reads with the runtime PIF executor, sharing its DMA latch and fixed V1 neutral device profile; it isolates live polls and rejects unsupported packets and unbacked save devices (Lane 7's commit message). Interrupt timing, receipt schema and admission are unchanged. Lane 7 reports 2 of 19 receipts recovered in a same-binary differential at b74c7a5e5b. | Stage A rows that pass only after boot capture |
 | b24dcf5c8 | With IM_RD clear, the renderer reads the destination color and treats memory coverage as full, instead of refusing a framebuffer blend term (Lead 2C, PR 19, #272). | Stage C and D rows blocked on #272's `texture rectangle blender refused ... blender selects framebuffer color` signature: 13 ROMs at latest main on 2026-12-15 |
+| f271ac310 | Inverted and over-limit LoadTile/LoadBlock spans are modeled as paraLLEl-RDP does, mostly as no-ops, and TMEM words a strided LoadBlock skips keep their prior validity, instead of being refused (Lead 2C, PR 22 A, #273). Covers the LoadBlock-over-2048 refusal filed as #378. | Stage C and D rows on #273's LoadTile/TMEM-word-count signatures and #378's: on 2026-12-15, 1 ROM at latest main (3 more ever). Some of the 14 ROMs on the older #273 raw-DPC signature cut before its reason may move too |
 
-The ledger itself does not record which run first measured each change. On
-2026-12-15, through run #282, only Stage D run #282 measured f625add92,
-d97e510ed or 5b7579ec5 or later, and no run measured 13d9823c1 or later. Runs
-#283 to #290 (`diag`) measure b24dcf5c8 or later, and #285 to #290 also
-measure 13d9823c1.
+The ledger does not store which runs measured each change, because that list
+grows with every run. To find them, list `runs.fn64_sha` and keep the runs
+where `git merge-base --is-ancestor <change> <fn64_sha>` succeeds.
 
 ## Failure signatures
 
