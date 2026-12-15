@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""Post-land full gate on main: find the landing that turned main red, revert it, tell its lane.
+
+    main-watch.py loop [--interval S]   gate each new origin/main head, forever (one watcher)
+    main-watch.py once                  one pass of the loop
+    main-watch.py alive                 exit 0 while a loop runs and keeps completing passes
+    main-watch.py reverts --holder H    print reverts of H's landings not yet shown to H
+    main-watch.py status
+    main-watch.py --self-test
+
+Landings may pass an affected-scope gate, so the full gate runs after the push. The watcher
+runs the full `scripts/local-gate.sh` on the newest origin/main head in its own worktree,
+<git-common-dir>/fn64-main-watch/worktree. Heads that land during a run are not gated one
+by one: the next run takes the newest head, and a failure bisects the whole range since
+the last green head. A head whose tree already holds a full-gate receipt is green without
+a run.
+
+On a failure (fn64-main-red.json records it; status only, the train's own --fast gate
+stops landings on a main that fails --fast), the watcher re-runs the failing step, by the
+exact command its timing record holds:
+- passes on the red head: a flake, nothing reverted;
+- otherwise the first-parent commits in last_green..head are bisected; the result must
+  fail again while its first parent passes, or nothing is reverted;
+- a merge, a range off the first-parent chain, or a current main that already passes the
+  step is reported, not reverted;
+- else the culprit is reverted on origin/main (never a force-push) and the revert lands
+  through `land.sh --holder main-watch-revert`, full gate and train included. Only a
+  revert found on main afterwards is recorded in fn64-land-train/reverted.jsonl with the
+  culprit's lane (from landed.jsonl); land.sh prints it to that lane at its next start.
+Every outcome is a JSON line in fn64-main-watch/notices.jsonl.
+
+`alive` is what the train asks before it accepts an affected-scope receipt: it needs a
+live loop whose last completed pass is recent, so a stuck or failing watcher stops
+vouching and landings fall back to the full gate.
+"""
+import argparse
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+HOLDER = "main-watch"
+GATE = f"scripts/local-gate.sh --holder {HOLDER}"  # full by default; add --full when local-gate.sh has it
+LAND = "scripts/land.sh --holder main-watch-revert"
+HEARTBEAT_S = 60
+ALIVE_S = 600
+PASS_MAX_S = 3 * 3600  # a full gate is ~25 min; a red cycle with its revert's gate fits too
+GATE_TIMEOUT_S = 2 * 3600
+STEP_TIMEOUT_S = 3600
+LAND_TIMEOUT_S = 6 * 3600
+FETCH_TIMEOUT_S = 300
+KILL_GRACE_S = 30
+TIMED_OUT = 124
+HERE = Path(__file__).resolve().parent
+
+
+def log(msg):
+    print(f"[main-watch] {msg}", file=sys.stderr, flush=True)
+
+
+LOCK_FDS = []  # the watcher lock, passed to every child (git included) once taken
+
+
+def git(*args, cwd, check=True, timeout=FETCH_TIMEOUT_S):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                       pass_fds=tuple(LOCK_FDS))
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({r.returncode}): {r.stderr.strip()}")
+    return r.stdout.strip() if check else r
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_jsonl(path):
+    out = []
+    try:
+        lines = Path(path).read_text().splitlines()
+    except FileNotFoundError:
+        return out
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def append_jsonl(path, rec):
+    with open(path, "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def write_json(path, obj):
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, indent=1) + "\n")
+    os.replace(tmp, path)
+
+
+def gate_timings_file(common):
+    """Where pipeline-gate-run.py puts the gate's step records for HOLDER (it resets the
+    file and overrides FN64_GATE_TIMINGS, so this is the only place to read them)."""
+    spec = importlib.util.spec_from_file_location("pipeline_gate_run", HERE / "pipeline-gate-run.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.timings_path(Path(common) / "fn64-gate-runs", HOLDER)
+
+
+class Busy(Exception):
+    pass
+
+
+class Inconclusive(Exception):
+    """A re-run that cannot say pass or fail: no revert may rest on it."""
+
+
+class Watch:
+    def __init__(self, cwd, gate=GATE, land=LAND, step_runner=None, has_receipt=None):
+        self.cwd = Path(cwd)
+        self.common = (self.cwd / git("rev-parse", "--git-common-dir", cwd=cwd)).resolve()
+        self.root = self.common / "fn64-main-watch"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.wt = self.root / "worktree"
+        self.state_file = self.root / "state.json"
+        self.heartbeat = self.root / "alive.json"
+        self.notices = self.root / "notices.jsonl"
+        self.red = self.common / "fn64-main-red.json"
+        self.train = self.common / "fn64-land-train"
+        self.reverted = self.train / "reverted.jsonl"
+        self.timings = gate_timings_file(self.common)
+        self.gate, self.land = gate, land
+        self.step_runner = step_runner or self.run_step
+        self.has_receipt = has_receipt or self.receipt_for
+        self.lock_fd = None
+
+    # -- exclusion and liveness -------------------------------------------------------
+
+    def squatters(self):
+        """Processes whose cwd is in the watcher worktree: a killed watcher's gate, bisect
+        step or land.sh. lsof lists every process's cwd; filter by path prefix."""
+        wt = os.path.realpath(self.wt)
+        r = subprocess.run(["lsof", "-d", "cwd", "-Fpn"], capture_output=True, text=True)
+        out, pid = [], None
+        for line in r.stdout.splitlines():
+            if line.startswith("p"):
+                pid = int(line[1:])
+            elif line.startswith("n") and pid and pid != os.getpid():
+                path = line[1:]
+                if path == wt or path.startswith(wt + os.sep):
+                    out.append(pid)
+        return out
+
+    def lock(self):
+        """One watcher per repository: it alone touches the watcher worktree and state. The
+        lock goes to every child (pass_fds), and a child that closed it is still found by its
+        cwd, so a watcher killed mid-gate blocks its successor until its leftovers exit."""
+        fd = os.open(self.root / "watch.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise Busy(f"another main-watch (or its leftover child) holds {self.root / 'watch.lock'}")
+        left = self.squatters()
+        if left:
+            os.close(fd)
+            raise Busy(f"processes {left} from an earlier watcher still run in {self.wt}; wait or stop them")
+        os.set_inheritable(fd, True)
+        self.lock_fd = fd
+        LOCK_FDS[:] = [fd]
+
+    def unlock(self):
+        if self.lock_fd is not None:
+            LOCK_FDS.clear()
+            os.close(self.lock_fd)
+            self.lock_fd = None
+
+    def beat(self):
+        write_json(self.heartbeat, {"pid": os.getpid(), "at": time.time()})
+
+    def alive(self, now=None):
+        now = now or time.time()
+        try:
+            hb = json.loads(self.heartbeat.read_text())
+            pid, at = int(hb["pid"]), float(hb["at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        last = self.state().get("last_pass_at") or 0
+        return pid_alive(pid) and now - at < ALIVE_S and now - last < PASS_MAX_S
+
+    # -- state ------------------------------------------------------------------------
+
+    def state(self):
+        try:
+            return json.loads(self.state_file.read_text())
+        except FileNotFoundError:
+            return {"last_green": None, "last_checked": None}
+
+    def save(self, st):
+        write_json(self.state_file, st)
+
+    def notify(self, kind, summary, **fields):
+        rec = dict(fields, kind=kind, summary=summary, at=time.time())
+        append_jsonl(self.notices, rec)
+        log(f"{kind.upper()}: {summary}")
+        return rec
+
+    # -- git and processes ------------------------------------------------------------
+
+    def fetch_main(self):
+        git("fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=self.cwd)
+        return git("rev-parse", "refs/remotes/origin/main^{commit}", cwd=self.cwd)
+
+    def checkout(self, rev):
+        left = self.squatters()
+        if left:  # a timed-out step's descendant that outlived its group kill
+            raise RuntimeError(f"processes {left} still run in {self.wt}; not resetting it under them")
+        if not (self.wt / ".git").exists():
+            git("worktree", "add", "-q", "--force", "--detach", str(self.wt), rev, cwd=self.cwd)
+        git("checkout", "-q", "--detach", "--force", rev, cwd=self.wt)
+        git("reset", "-q", "--hard", rev, cwd=self.wt)
+        git("clean", "-q", "-fd", cwd=self.wt)
+
+    def run(self, cmd, timeout, **kw):
+        """Run CMD in its own process group holding the watcher lock; on timeout kill the
+        group and return 124."""
+        fds = (self.lock_fd,) if self.lock_fd is not None else ()
+        p = subprocess.Popen(cmd, cwd=self.wt, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=fds, **kw)
+        try:
+            return p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log(f"timed out after {timeout}s, stopping: {cmd}")
+            # The whole group, even after its leader exits: a descendant may ignore TERM.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGTERM)
+            time.sleep(KILL_GRACE_S)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            return TIMED_OUT
+
+    def receipt_for(self, sha):
+        r = subprocess.run(["python3", "scripts/land-train.py", "has-receipt", "--sha", sha],
+                           cwd=self.cwd, capture_output=True, text=True)
+        return r.returncode == 0
+
+    # -- gate and bisect --------------------------------------------------------------
+
+    def run_gate(self, head):
+        """(passed, failing step records in order, log path)."""
+        self.checkout(head)
+        self.timings.parent.mkdir(parents=True, exist_ok=True)
+        self.timings.write_text("")
+        out = self.root / f"gate-{head[:12]}.log"
+        env = dict(os.environ, FN64_GATE_TIMINGS=str(self.timings))
+        env.pop("FN64_GATE_RUN", None)  # its own gate run (process group, pidfile, timings)
+        log(f"full gate on {head[:12]}, log {out}")
+        with open(out, "w") as fh:
+            rc = self.run(["bash", "-c", self.gate], GATE_TIMEOUT_S, env=env, stdout=fh, stderr=subprocess.STDOUT)
+        failed = [r for r in read_jsonl(self.timings) if r.get("exit") not in (0, None)]
+        return rc == 0, failed, str(out)
+
+    def run_step(self, argv):
+        """A failed step's exact command; cargo work takes a build slot."""
+        cmd = list(argv)
+        if any("cargo" in a for a in cmd):
+            cmd = ["scripts/pipeline-slot.sh", "--holder", "main-watch-bisect", "--", *cmd]
+        rc = self.run(cmd, STEP_TIMEOUT_S)
+        if rc == TIMED_OUT:
+            raise Inconclusive(f"{' '.join(argv)[:120]} timed out (a build-slot wait counts)")
+        return rc == 0
+
+    def step_passes(self, rev, argv):
+        self.checkout(rev)
+        return self.step_runner(argv)
+
+    def bisect(self, commits, argv):
+        """commits[-1] fails and the commit before commits[0] passed: the first one that fails."""
+        lo, hi = -1, len(commits) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            log(f"bisect: {commits[mid][:12]} ({mid + 1}/{len(commits)})")
+            if self.step_passes(commits[mid], argv):
+                lo = mid
+            else:
+                hi = mid
+        return commits[hi]
+
+    def lane_of(self, commit):
+        """The landed.jsonl record whose landed copy is COMMIT, or None (a direct push)."""
+        for rec in reversed(read_jsonl(self.train / "landed.jsonl")):
+            if rec.get("copy") == commit:
+                return rec
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            for e in json.loads((self.train / "inflight.json").read_text())["entries"]:
+                for orig, copy in e.get("pairs", []):
+                    if copy == commit:
+                        return {"orig": orig, "copy": copy, "holder": e.get("holder"), "key": e.get("key")}
+        return None
+
+    def on_main(self, commit, main):
+        return git("merge-base", "--is-ancestor", commit, main, cwd=self.cwd, check=False).returncode == 0
+
+    def patch_id(self, commit):
+        diff = git("show", "--format=", commit, cwd=self.cwd)
+        r = subprocess.run(["git", "patch-id", "--stable"], cwd=self.cwd, input=diff, capture_output=True, text=True)
+        return r.stdout.split()[0] if r.stdout.split() else None
+
+    def revert_on_main(self, culprit, local, main):
+        """The commit on MAIN that reverts CULPRIT with LOCAL's change, or None."""
+        want = self.patch_id(local)
+        for c in git("log", "--format=%H", "--fixed-strings", f"--grep=This reverts commit {culprit}.",
+                     f"{culprit}..{main}", cwd=self.cwd).split():
+            if want and self.patch_id(c) == want:
+                return c
+        return None
+
+    def queued(self, sha):
+        """True while a train entry for SHA is queued or claimed (a train may still push it)."""
+        for d in ("queue", "claimed"):
+            for f in (self.train / d).glob("*.json") if (self.train / d).is_dir() else ():
+                with contextlib.suppress(OSError, ValueError):
+                    if json.loads(f.read_text()).get("sha") == sha:
+                        return True
+        return False
+
+    # -- one pass ---------------------------------------------------------------------
+
+    def once(self):
+        self.settle_pending()
+        head = self.fetch_main()
+        st = self.state()
+        if head == st["last_checked"]:
+            return self.passed(st, "unchanged")
+        if self.has_receipt(head):
+            ok, failed, out = True, [], "full-gate receipt"
+        else:
+            ok, failed, out = self.run_gate(head)
+        if ok:
+            if self.red.exists():
+                self.red.unlink()
+                self.notify("green", f"main is green again at {head[:12]}", head=head)
+            st.update(last_checked=head, last_green=head)
+            log(f"{head[:12]} green ({out})")
+            return self.passed(st, "green")
+        write_json(self.red, {"head": head, "last_green": st["last_green"], "failed": [f.get("step") for f in failed],
+                              "log": out, "since": time.time()})
+        outcome = self.diagnose(head, st["last_green"], failed, out)
+        # Only now: an exception above leaves last_checked behind, so the next pass gates
+        # this head again instead of dropping its diagnosis.
+        st = self.state()
+        st["last_checked"] = head
+        return self.passed(st, outcome)
+
+    def passed(self, st, outcome):
+        st["last_pass_at"] = time.time()
+        self.save(st)
+        return outcome
+
+    def diagnose(self, head, good, failed, out):
+        base = dict(head=head, log=out)
+        try:
+            return self.diagnose_steps(head, good, failed, out, base)
+        except Inconclusive as err:
+            self.notify("inconclusive", f"main is red at {head[:12]}; a re-run could not decide ({err}); not "
+                        f"reverting", **base)
+            return "red"
+
+    def diagnose_steps(self, head, good, failed, out, base):
+        bare = [f for f in failed if not (isinstance(f.get("argv"), list) and f["argv"])]
+        if not failed or bare:
+            what = f"step {bare[0].get('step')!r} has no command to re-run" if bare else "no gate step recorded a failure"
+            self.notify("red", f"main is red at {head[:12]} and {what} (a self-test or setup failed, or the run was "
+                        f"killed); not bisecting; see {out}", **base)
+            return "red"
+        # Every failed step is re-run (feature lanes go on after a failure): the first that
+        # fails again is the one to bisect; if none does, the red was a flake.
+        step = next((f for f in failed if not self.step_passes(head, f["argv"])), None)
+        if step is None:
+            names = "; ".join(str(f.get("step")) for f in failed)
+            self.notify("flaky", f"{names} failed on {head[:12]} and passed when re-run; not reverting", **base)
+            return "flaky"
+        argv, name = step["argv"], step.get("step")
+        base.update(step=name, argv=argv)
+        if not good:
+            self.notify("red", f"main is red at {head[:12]} and the watcher has no green head to bisect from; "
+                        f"fix main by hand", **base)
+            return "red"
+        chain = git("rev-list", "--first-parent", "--reverse", f"{good}..{head}", cwd=self.cwd).split()
+        first_parent = git("rev-parse", "-q", "--verify", f"{chain[0]}^1", cwd=self.cwd, check=False) if chain else None
+        if not chain or first_parent.stdout.strip() != good:  # a root has no ^1: empty
+            self.notify("red", f"main is red at {head[:12]}, but the last green {good[:12]} is not on its first-parent "
+                        f"chain; not bisecting", **base)
+            return "red"
+        culprit = self.bisect(chain, argv)
+        base.update(culprit=culprit)
+        parent = git("rev-parse", f"{culprit}^1", cwd=self.cwd)
+        # A flake at a bisect midpoint would name an innocent commit: confirm both edges.
+        if self.step_passes(culprit, argv) or not self.step_passes(parent, argv):
+            self.notify("inconclusive", f"bisect named {culprit[:12]} for {name}, but it did not fail again with its "
+                        f"parent passing; not reverting", **base)
+            return "red"
+        lane = self.lane_of(culprit) or {}
+        who = f"lane {lane['holder']}" if lane.get("holder") else "a direct push (no train record)"
+        base.update(holder=lane.get("holder"))
+        if len(git("rev-list", "--parents", "-n1", culprit, cwd=self.cwd).split()) > 2:
+            self.notify("culprit", f"{culprit[:12]} from {who} breaks {name}; it is a merge, NOT reverted", **base)
+            return "red"
+        main = self.fetch_main()
+        if main != head and self.step_passes(main, argv):
+            self.notify("culprit", f"{culprit[:12]} from {who} broke {name}, but main {main[:12]} passes it now; "
+                        f"NOT reverted", **base)
+            return "red"
+        # The revert is made on MAIN as just checked. A fix that lands after this check is
+        # not seen; the revert then lands on top of it (the lane is told either way).
+        return self.revert(culprit, main, lane, name, out, who, base)
+
+    def revert(self, culprit, main, lane, name, out, who, base):
+        if not self.on_main(culprit, main):
+            self.notify("culprit", f"{culprit[:12]} from {who} is no longer on origin/main; NOT reverted", **base)
+            return "red"
+        self.checkout(main)
+        subject = git("log", "-1", "--format=%s", culprit, cwd=self.cwd)
+        r = git("revert", "--no-edit", "--no-commit", culprit, cwd=self.wt, check=False)
+        if r.returncode != 0 or not git("diff", "--cached", "--name-only", cwd=self.wt):
+            git("revert", "--abort", cwd=self.wt, check=False)
+            why = f"does not apply on {main[:12]}: {r.stderr.strip()[:300]}" if r.returncode else f"is already undone on {main[:12]}"
+            self.notify("culprit", f"{culprit[:12]} from {who} breaks {name}; its revert {why}; NOT reverted", **base)
+            return "red"
+        git("commit", "-q", "-m", f'Revert "{subject}"\n\nThis reverts commit {culprit}.\n\n'
+            f"main-watch: the full gate failed on main and bisection named this commit.\n"
+            f"Failing step: {name}\n", cwd=self.wt)
+        rev = git("rev-parse", "HEAD", cwd=self.wt)
+        git("checkout", "-q", "-B", f"main-watch/revert-{culprit[:12]}", rev, cwd=self.wt)
+        st = self.state()
+        st["pending"] = dict(culprit=culprit, lane=lane, step=name, log=out, who=who, local=rev, started=time.time())
+        self.save(st)  # before land.sh: a watcher killed while landing settles it next start
+        rc = self.run(["bash", "-c", self.land], LAND_TIMEOUT_S)
+        st = self.state()
+        st["pending"]["land_rc"] = rc
+        self.save(st)
+        return self.settle_pending()
+
+    def settle_pending(self):
+        """Report a revert this watcher started: recorded for the lane only if it is on main."""
+        st = self.state()
+        p = st.get("pending")
+        if not p:
+            return None
+        culprit, lane, rc = p["culprit"], p.get("lane") or {}, p.get("land_rc")
+        landed = self.revert_on_main(culprit, p["local"], self.fetch_main())
+        if not landed and self.queued(p["local"]) and time.time() - p.get("started", 0) < LAND_TIMEOUT_S:
+            log(f"the revert of {culprit[:12]} is still with a train; settling it later")
+            return None
+        base = dict(culprit=culprit, holder=lane.get("holder"), step=p.get("step"), log=p.get("log"), land_rc=rc)
+        if landed:
+            append_jsonl(self.reverted, {"holder": lane.get("holder"), "key": lane.get("key"), "orig": lane.get("orig"),
+                                         "landed": culprit, "revert": landed, "failing_step": p.get("step"),
+                                         "log": p.get("log"), "at": time.time()})
+            self.notify("reverted", f"{culprit[:12]} from {p.get('who')} broke {p.get('step')}; reverted by "
+                        f"{landed[:12]}", revert=landed, **base)
+            outcome = "reverted"
+        else:
+            why = "the watcher stopped while landing it" if rc is None else (
+                f"land.sh exited {rc}" if rc else "land.sh succeeded but no revert of it is on main")
+            self.notify("culprit", f"{culprit[:12]} from {p.get('who')} broke {p.get('step')}; NOT reverted: {why}",
+                        **base)
+            outcome = "red"
+        st = self.state()
+        st.pop("pending", None)
+        self.save(st)
+        return outcome
+
+    # -- lane notices -----------------------------------------------------------------
+
+    def show_reverts(self, holder, emit):
+        """EMIT each revert of HOLDER's landings not yet shown, then mark it shown: under a
+        lock, and marked only after EMIT returns, so a notice is never lost (it may repeat
+        if land.sh dies in between)."""
+        seen_file = self.train / "reverted.seen"
+        self.train.mkdir(parents=True, exist_ok=True)
+        with open(self.train / "reverted.seen.lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            seen = set(seen_file.read_text().split()) if seen_file.exists() else set()
+            new = [r for r in read_jsonl(self.reverted) if r.get("holder") == holder and r.get("revert") not in seen]
+            for r in new:
+                emit(r)
+            if new:
+                with open(seen_file, "a") as fh:
+                    fh.write("".join(f"{r['revert']}\n" for r in new))
+        return new
+
+    def loop(self, interval):
+        self.lock()
+        self.beat()
+        stop = threading.Event()
+
+        def heartbeat():
+            while not stop.wait(HEARTBEAT_S):
+                with contextlib.suppress(OSError):
+                    self.beat()
+
+        threading.Thread(target=heartbeat, daemon=True).start()
+        try:
+            while True:
+                try:
+                    print(self.once(), flush=True)
+                except Exception as err:  # keep watching; `alive` lapses after PASS_MAX_S without a pass
+                    log(f"pass failed: {err}")
+                time.sleep(interval)
+        finally:
+            stop.set()
+            self.heartbeat.unlink(missing_ok=True)
+            self.unlock()
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                         GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1").items():
+            os.environ[k] = v
+
+        def sh(cmd, cwd):
+            subprocess.run(cmd, cwd=cwd, shell=True, check=True, capture_output=True)
+
+        sh("git init -q --bare -b main origin.git", tmp)
+        sh(f"git clone -q {tmp / 'origin.git'} main && cd main && echo 0 > base && git add . && "
+           f"git commit -qm base && git push -q origin main", tmp)
+        main = tmp / "main"
+
+        def commit(name, content="1"):
+            sh(f"git pull -q --ff-only origin main && echo {content} > {name} && git add . && "
+               f"git commit -qm {name} && git push -q origin HEAD:main", main)
+            return git("rev-parse", "HEAD", cwd=main)
+
+        def undo(name):
+            sh(f"git pull -q --ff-only origin main && git rm -q {name} && git commit -qm un{name} && "
+               f"git push -q origin HEAD:main", main)
+
+        # Fake gate: the step is labelled, and its record carries the command to re-run.
+        argv = ["test", "!", "-e", "bad"]
+        gate = ("test ! -e boom && python3 -c \"import json,os,subprocess; a=" + repr(argv).replace('"', "'") +
+                "; rc=subprocess.run(a).returncode; open(os.environ['FN64_GATE_TIMINGS'],'a').write("
+                "json.dumps({'step':'label, not a command','exit':rc,'argv':a})+chr(10)); raise SystemExit(rc)\"")
+        receipts, script = set(), []
+
+        def runner(a):
+            if script:
+                return script.pop(0)
+            return subprocess.run(a, cwd=w.wt).returncode == 0
+
+        w = Watch(main, gate=gate, land="git push -q origin HEAD:main", step_runner=runner,
+                  has_receipt=lambda sha: sha in receipts)
+        w.timings = tmp / "timings.jsonl"
+        null, stderr = open(os.devnull, "w"), sys.stderr
+        sys.stderr = null
+        try:
+            # One watcher: a second cannot lock, nor can one while a leftover child runs there.
+            w.lock()
+            try:
+                Watch(main).lock()
+                raise AssertionError("second watcher took the lock")
+            except Busy:
+                pass
+            w.unlock()
+            w.checkout(git("rev-parse", "HEAD", cwd=main))
+            leftover = subprocess.Popen(["sleep", "30"], cwd=w.wt)
+            try:
+                try:
+                    w.lock()
+                    raise AssertionError("locked over a leftover child")
+                except Busy:
+                    pass
+            finally:
+                leftover.kill()
+                leftover.wait()
+            w.lock()
+
+            # alive: a live pid, a fresh heartbeat, and a recent completed pass.
+            assert not w.alive()
+            w.beat()
+            assert not w.alive(), "alive before any pass"
+            assert w.once() == "green" and w.alive()
+            assert not w.alive(now=time.time() + ALIVE_S + 1)
+            st = w.state()
+            st["last_pass_at"] = time.time() - PASS_MAX_S - 1
+            w.save(st)
+            assert not w.alive(), "alive while passes stalled"
+            assert w.once() == "unchanged" and w.alive()
+            write_json(w.heartbeat, {"pid": 2 ** 22 + 7, "at": time.time()})
+            assert not w.alive()
+
+            # A gate that fails before any step is red, never "flaky".
+            commit("boom")
+            assert w.once() == "red" and "no gate step" in read_jsonl(w.notices)[-1]["summary"]
+            undo("boom")
+            assert w.once() == "green" and not w.red.exists()
+
+            # A head whose tree has a full receipt is green without a gate run.
+            receipts.add(commit("r"))
+            w.timings.write_text("sentinel")
+            assert w.once() == "green" and w.timings.read_text() == "sentinel"
+
+            # Red, then a passing re-run: flaky, nothing reverted.
+            commit("bad")
+            script[:] = [True]
+            assert w.once() == "flaky" and not w.reverted.exists()
+            assert w.once() == "unchanged", "a diagnosed red head is gated again"
+            red_head = git("rev-parse", "HEAD", cwd=main)
+            n = len(read_jsonl(w.notices))
+            # A failed step without a command cannot be re-run, and a red with no green
+            # head has nothing to bisect from: both are reported, never bisected.
+            assert w.diagnose(red_head, None, [{"step": "x", "exit": 1}], "l") == "red"
+            assert "no command to re-run" in read_jsonl(w.notices)[-1]["summary"]
+            # The first failure flakes, the second is real: the real one is diagnosed.
+            two = [{"step": "flake", "exit": 1, "argv": ["true"]}, {"step": "x", "exit": 1, "argv": argv}]
+            assert w.diagnose(red_head, None, two, "l") == "red"
+            assert "no green head" in read_jsonl(w.notices)[-1]["summary"] and len(read_jsonl(w.notices)) == n + 2
+            # A last green that is no first parent of the range (here an unrelated root).
+            root = git("commit-tree", git("hash-object", "-t", "tree", "/dev/null", cwd=main), "-m", "root", cwd=main)
+            assert w.diagnose(red_head, root, two, "l") == "red"
+            assert "first-parent chain" in read_jsonl(w.notices)[-1]["summary"]
+            # A re-run that times out decides nothing.
+            w.step_runner = lambda a: (_ for _ in ()).throw(Inconclusive("timed out"))
+            assert w.diagnose(red_head, root, two, "l") == "red"
+            assert read_jsonl(w.notices)[-1]["kind"] == "inconclusive"
+            w.step_runner = runner
+            undo("bad")
+            assert w.once() == "green"
+
+            # A flake at a bisect midpoint names an innocent commit; confirmation refuses it.
+            good = git("rev-parse", "HEAD", cwd=main)
+            commit("a1")
+            commit("bad")
+            commit("c1")
+            script[:] = [False, False, True]  # head re-run fails, midpoint a1 "fails", a1 then passes
+            assert w.once() == "red"
+            assert read_jsonl(w.notices)[-1]["kind"] == "inconclusive" and not w.reverted.exists()
+            assert w.state()["last_green"] == good
+            undo("bad")
+            assert w.once() == "green"
+
+            # An exception mid-diagnosis leaves the head unchecked; the next pass redoes it.
+            commit("bad")
+            real = w.step_passes
+            w.step_passes = lambda *a: (_ for _ in ()).throw(RuntimeError("checkout failed"))
+            try:
+                w.once()
+                raise AssertionError("exception swallowed")
+            except RuntimeError:
+                pass
+            w.step_passes = real
+            assert w.state()["last_checked"] != git("rev-parse", "HEAD", cwd=main)
+            undo("bad")
+            assert w.once() == "green"
+
+            # A culprit in the middle: bisected, confirmed, reverted, its lane told once.
+            commit("a")
+            bad = commit("bad")
+            commit("c")
+            w.train.mkdir(exist_ok=True)
+            append_jsonl(w.train / "landed.jsonl", {"orig": "1" * 40, "copy": bad, "holder": "lane-bad", "key": "k1"})
+            assert w.once() == "reverted"
+            rec = read_jsonl(w.reverted)[-1]
+            assert rec["landed"] == bad and rec["holder"] == "lane-bad" and rec["key"] == "k1", rec
+            assert rec["failing_step"] == "label, not a command" and rec["orig"] == "1" * 40, rec
+            files = git("ls-tree", "--name-only", "refs/remotes/origin/main", cwd=main).split()
+            assert "bad" not in files and {"a", "c"} <= set(files), files
+            assert rec["revert"] == git("rev-parse", "refs/remotes/origin/main", cwd=main)
+            shown = []
+            assert [r["landed"] for r in w.show_reverts("lane-bad", shown.append)] == [bad] and len(shown) == 1
+            assert w.show_reverts("lane-bad", shown.append) == [] and w.show_reverts("other", shown.append) == []
+            try:  # a notice whose display fails is shown again next time, never lost
+                append_jsonl(w.reverted, dict(rec, revert="2" * 40))
+                w.show_reverts("lane-bad", lambda r: (_ for _ in ()).throw(OSError("closed")))
+            except OSError:
+                pass
+            assert len(w.show_reverts("lane-bad", shown.append)) == 1
+            assert w.once() == "green" and not w.red.exists()
+
+            # land.sh succeeds but no revert reaches main (only a commit quoting its message,
+            # with another change): reported, never recorded.
+            bad3 = commit("bad", "3")
+            w.land = (f"git fetch -q origin && git checkout -q origin/main && echo q > quote && git add quote && "
+                      f"git commit -qm 'This reverts commit {bad3}.' && git push -q origin HEAD:main")
+            n = len(read_jsonl(w.reverted))
+            assert w.once() == "red" and len(read_jsonl(w.reverted)) == n
+            assert "no revert of it is on main" in read_jsonl(w.notices)[-1]["summary"]
+            assert "pending" not in w.state()
+            # ... and a watcher killed while landing: the next pass settles it from main.
+            sh(f"git pull -q --ff-only origin main && git revert --no-edit {bad3}", main)
+            local = git("rev-parse", "HEAD", cwd=main)
+            st = w.state()
+            st["pending"] = dict(culprit=bad3, lane={"holder": "lane3"}, step="s", log="l", who="lane lane3",
+                                 local=local, started=time.time())
+            w.save(st)
+            # While a train still holds the revert, it is not settled as failed.
+            (w.train / "claimed").mkdir(exist_ok=True)
+            (w.train / "claimed" / "r.json").write_text(json.dumps({"sha": local}))
+            assert w.settle_pending() is None and "pending" in w.state()
+            (w.train / "claimed" / "r.json").unlink()
+            sh("git push -q origin HEAD:main", main)
+            w.land = "git push -q origin HEAD:main"
+            assert w.once() == "green"
+            assert read_jsonl(w.reverted)[-1]["holder"] == "lane3" and "pending" not in w.state()
+
+            # Fixed on main while being diagnosed: not reverted.
+            commit("bad", "4")
+            fixed = {"n": 0}
+            real_fetch = w.fetch_main
+
+            def fetch_then_fix():
+                fixed["n"] += 1
+                if fixed["n"] == 2:  # once's fetch, then the pre-revert check sees the fix
+                    undo("bad")
+                return real_fetch()
+            w.fetch_main = fetch_then_fix
+            assert w.once() == "red" and "passes it now" in read_jsonl(w.notices)[-1]["summary"]
+            w.fetch_main = real_fetch
+            assert w.once() == "green"
+
+            # A revert that conflicts with a later landing: reported, not reverted.
+            bad2 = commit("bad", "2")
+            sh("git pull -q --ff-only origin main && echo 3 > bad && git commit -qam edit && "
+               "git push -q origin HEAD:main", main)
+            n = len(read_jsonl(w.reverted))
+            assert w.once() == "red"
+            last = read_jsonl(w.notices)[-1]
+            assert last["culprit"] == bad2 and "NOT reverted" in last["summary"] and "direct push" in last["summary"], last
+            assert len(read_jsonl(w.reverted)) == n
+            assert not git("status", "--porcelain", cwd=w.wt), "revert left the worktree dirty"
+
+            # A copy whose train was killed before recording it is named from inflight.json.
+            (w.train / "inflight.json").write_text(json.dumps({"entries": [
+                {"holder": "lane-inflight", "key": "k9", "pairs": [["9" * 40, "8" * 40]]}]}))
+            assert w.lane_of("8" * 40) == {"orig": "9" * 40, "copy": "8" * 40, "holder": "lane-inflight", "key": "k9"}
+            (w.train / "inflight.json").unlink()
+
+            # A timeout kills the whole group, even a TERM-ignoring descendant whose leader
+            # already exited; checkout refuses to reset the worktree under any survivor.
+            global KILL_GRACE_S
+            KILL_GRACE_S = 0.3
+            out = w.wt / "survivor"
+            # The leader dies on TERM; its descendant ignores TERM and must die anyway.
+            rc = w.run(["bash", "-c", f"(trap '' TERM; while :; do echo x >> {out}; sleep 0.05; done) & wait"], 0.5)
+            assert rc == TIMED_OUT, rc
+            time.sleep(0.3)
+            size = out.stat().st_size
+            time.sleep(0.3)
+            assert out.stat().st_size == size, "a descendant survived the timeout kill"
+            leftover = subprocess.Popen(["sleep", "30"], cwd=w.wt)
+            try:
+                try:
+                    w.checkout("HEAD")
+                    raise AssertionError("checkout reset the worktree under a running process")
+                except RuntimeError:
+                    pass
+            finally:
+                leftover.kill()
+                leftover.wait()
+            w.unlock()
+        finally:
+            sys.stderr = stderr
+    print("main-watch self-test ok")
+    return 0
+
+
+def main(argv):
+    if argv == ["--self-test"]:
+        return self_test()
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("once")
+    sub.add_parser("loop").add_argument("--interval", type=int, default=120)
+    sub.add_parser("alive")
+    sub.add_parser("status")
+    sub.add_parser("reverts").add_argument("--holder", required=True)
+    ns = ap.parse_args(argv)
+    w = Watch(os.getcwd())
+    if ns.cmd == "alive":
+        return 0 if w.alive() else 1
+    if ns.cmd == "status":
+        print(json.dumps({"alive": w.alive(), "state": w.state(),
+                          "red": json.loads(w.red.read_text()) if w.red.exists() else None}, indent=1))
+        return 0
+    if ns.cmd == "reverts":
+        def emit(r):
+            print(f"main-watch REVERTED your landing {str(r.get('landed'))[:12]} (your commit "
+                  f"{str(r.get('orig'))[:12]}) with {str(r.get('revert'))[:12]}: the full gate on main failed "
+                  f"{r.get('failing_step')}. Log: {r.get('log')}. Fix it and land again.", flush=True)
+        w.show_reverts(ns.holder, emit)
+        return 0
+    try:
+        if ns.cmd == "once":
+            w.lock()
+            print(w.once())
+            return 0
+        w.loop(ns.interval)
+    except Busy as err:
+        print(f"main-watch: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

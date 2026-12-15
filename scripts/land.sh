@@ -46,6 +46,11 @@ fi
 
 ship_lock="${FN64_SHIP_LOCK:-/Volumes/External/Code/pm/scripts/ship-lock.mjs}"
 
+# The post-land full gate (scripts/main-watch.py) may have reverted an earlier landing of
+# this holder since its last run; say so before anything else.
+python3 "$root/scripts/main-watch.py" reverts --holder "$holder" >&2 \
+  || echo "land: could not read main-watch reverts (fn64-land-train/reverted.jsonl)" >&2
+
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "land: commit or discard tracked changes first" >&2; exit 1; }
 
 # A branch that sits on an old base lands on a main that has moved under it, and the train

@@ -525,7 +525,9 @@ class Train:
                 ejected_shas.append(sha)
                 continue
             if git("merge-base", "--is-ancestor", tip, sha, cwd=self.wt, check=False).returncode == 0:
-                new, pairs = sha, []  # fast-forward: keeps the exact gated commits, merges included
+                # Fast-forward: keeps the exact gated commits, merges included. Each is its own
+                # copy, recorded so main-watch.py can name this lane if one breaks main.
+                new, pairs = sha, [(c, c) for c in git("rev-list", "--reverse", f"{tip}..{sha}", cwd=self.wt).split()]
             else:
                 commits = git("rev-list", "--reverse", f"{tip}..{sha}", cwd=self.wt).split()
                 merges = git("rev-list", "--merges", f"{tip}..{sha}", cwd=self.wt).split()
@@ -717,10 +719,13 @@ class Train:
                         copies[r["orig"]] = r["copy"]
         return copies
 
-    def log_landed(self, pairs):
-        if pairs:
+    def log_landed(self, entries):
+        """ENTRIES: (entry, [(orig, copy)...]). holder and key let main-watch.py name the lane
+        of a landed copy after its result has expired."""
+        recs = [{"orig": o, "copy": c, "holder": e["holder"], "key": e["key"]} for e, pairs in entries for o, c in pairs]
+        if recs:
             with open(self.landed_log, "a") as f:
-                f.write("".join(json.dumps({"orig": o, "copy": c}) + "\n" for o, c in pairs))
+                f.write("".join(json.dumps(r) + "\n" for r in recs))
                 f.flush()
                 os.fsync(f.fileno())
 
@@ -735,7 +740,7 @@ class Train:
         return git("merge-base", "--is-ancestor", commit, main, cwd=self.cwd, check=False).returncode == 0
 
     def record_landed(self, pushed, base, tip):
-        self.log_landed([pair for e, _ in pushed for pair in self.pairs.get(e["key"], [])])
+        self.log_landed([(e, self.pairs.get(e["key"], [])) for e, _ in pushed])
         prev = base
         for e, landed in pushed:
             if landed == prev:
@@ -758,7 +763,7 @@ class Train:
             raise RuntimeError(f"land-train: {self.inflight} is malformed; check origin/main against it, then delete it")
         if self.on_main(rec["tip"], self.fetch_main()):
             log(f"an earlier train pushed {rec['tip'][:12]} without recording it; recording its entries as landed")
-            self.log_landed([tuple(pair) for e in rec["entries"] for pair in e.get("pairs", [])])
+            self.log_landed([(e, [tuple(pair) for pair in e.get("pairs", [])]) for e in rec["entries"]])
             prev = rec["base"]
             for e in rec["entries"]:
                 if self.result(e["key"]) is None:
@@ -1170,6 +1175,9 @@ def self_test():
         land(z, enqueue(z, "z"), 0)
         gate[0] = "test ! -e bad"
         assert git("rev-parse", "origin/main", cwd=main) == git("rev-parse", "HEAD", cwd=z)
+        zr = [json.loads(x) for x in t.landed_log.read_text().splitlines()]
+        assert {"orig": git("rev-parse", "HEAD", cwd=z), "copy": git("rev-parse", "HEAD", cwd=z), "holder": "z"} \
+            .items() <= zr[-1].items(), zr  # a fast-forward still names its lane
 
         # Four lanes: the tip fails; bisect lands a+b, ejects `bad`, and d lands in the next train.
         a, b, c, d = lane("a", "1"), lane("b", "1"), lane("bad", "1"), lane("d", "1")
@@ -1710,6 +1718,10 @@ def self_test():
         receipt(dup)
         land(dup, enqueue(dup, "dup3"), 0)
         assert "dup-b" not in main_files() and "dup-d" in main_files(), main_files()
+        # landed.jsonl names each copy's lane: main-watch.py reports a revert to it.
+        recs = [json.loads(x) for x in t.landed_log.read_text().splitlines()]
+        dup_d = [r_ for r_ in recs if r_["orig"] == git("rev-parse", "HEAD", cwd=dup)]
+        assert len(dup_d) == 1 and dup_d[0]["holder"] == "dup3" and dup_d[0]["key"], dup_d
 
         # A landed change that main then reverted stays reverted when the intermediate
         # commit that carried it is queued on its own later.

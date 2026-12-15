@@ -236,6 +236,8 @@ jobs:
       # Full gate only: a self-contained script every lane's full gate already ran.
       # local-gate: full-only
       - run: python3 scripts/land-train.py --self-test
+      # main-watch.py: post-land full gate, bisect, revert, lane notice, liveness (a few seconds).
+      - run: python3 scripts/main-watch.py --self-test
       # probe-at-main.sh: one cached, sha-stamped build of an in-tree run tool per commit.
       - run: python3 scripts/test-probe-at-main.py
       # Owns the frame digests the docs cite, so lint-docs.py's "a hash needs a

@@ -119,6 +119,53 @@ Gates and landings run under `scripts/pipeline-gate-run.py` (own process group, 
 `<git-common-dir>/fn64-gate-runs/<holder>.pid`, a logged line when a signal killed the run). Kill only your
 own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
 
+## Post-land full gate (main-watch)
+
+`scripts/main-watch.py loop` runs the full `local-gate.sh` on each new `origin/main` head
+in its own worktree (`<git-common-dir>/fn64-main-watch/worktree`). It coalesces: heads
+that land during a run are covered by the next run on the newest head. A head whose tree
+has a full-gate receipt counts as green without a run.
+
+- One watcher per repository. A lock file is held by the watcher and passed to every
+  child. A new watcher also refuses to start while any process still has its cwd in the
+  watcher worktree, so a killed watcher's gate or `land.sh` is never reset underneath.
+  A timed-out step's whole process group is killed, and the worktree is never reset
+  while any process still runs in it.
+- On a failure it writes `<git-common-dir>/fn64-main-red.json` (status only) and re-runs
+  the failing step. Each step's timing record carries the exact command
+  (`scripts/gate-timings.py`, `argv`); a step's name is only a label.
+  - Every failed step is re-run (feature lanes keep going after a failure). The first
+    one that fails again is bisected. If all of them pass, the failure is a flake and
+    nothing is reverted. A re-run that times out, a build-slot wait included, decides
+    nothing: the failure is reported as inconclusive and nothing is reverted.
+  - Otherwise it bisects the first-parent commits since the last green head. The commit
+    it names must fail again while its first parent passes, or nothing is reverted.
+  - A merge, a last green head off the first-parent chain, a step with no recorded
+    command, and a `main` that passes the step by revert time are reported, not
+    reverted. So is a revert that does not apply. The revert is made on the `main` that
+    was just checked; a fix landing after that check is not seen, and the revert then
+    lands on top of it (the lane is told either way).
+  - Otherwise the watcher reverts the culprit on `origin/main` (never a force-push). The
+    revert lands with `land.sh --holder main-watch-revert`, full gate and train
+    included.
+- Only a revert found on `main` afterwards, with the same patch as the watcher's own, is
+  appended to
+  `<git-common-dir>/fn64-land-train/reverted.jsonl`, with the lane (`holder`, `key`,
+  original commit) from `landed.jsonl`, or from `inflight.json` for a train killed
+  before recording. Fast-forward landings are recorded there too.
+  That lane's next `land.sh` prints the revert first; a notice is marked shown only after
+  it was printed. A revert in flight when the watcher stopped is settled at its next
+  start, but not while a train still holds it queued or claimed. Every outcome (green
+  again, flaky, red, inconclusive, reverted, not reverted) is a line in
+  `fn64-main-watch/notices.jsonl`. The red marker clears on the next green
+  head. A head is marked checked only once its diagnosis is complete, so an error part
+  way through means the next pass gates it again.
+- `main-watch.py alive` exits 0 while a loop runs, its heartbeat is under 10 minutes old
+  and its last completed pass is under 3 hours old. A gate run is stopped after 2 hours.
+  An affected-scope pre-land receipt is safe only while the watcher is alive, so with no
+  watcher, or a stuck one, landings fall back to the full gate. `main-watch.py status`
+  prints the last green and last checked heads and the red marker.
+
 ## Build slots (the Studio CPU cap)
 
 `CARGO_BUILD_JOBS` is per invocation, so independent cargo/nextest runs add up:

@@ -186,12 +186,12 @@ def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool
     return 1 if any(code != 0 for _, code, _, _ in results) else 0
 
 
-def record_timing(step: str, wall_s: float, code: int) -> None:
+def record_timing(step: str, wall_s: float, code: int, argv: list[str]) -> None:
     """One scripts/gate-timings.py record (a no-op unless local-gate.sh set FN64_GATE_TIMINGS)."""
     spec = importlib.util.spec_from_file_location("gate_timings", ROOT / "scripts" / "gate-timings.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mod.append(step, wall_s, code)
+    mod.append(step, wall_s, code, argv=argv)
 
 
 def run_local(data: dict, fast: bool) -> int:
@@ -209,7 +209,7 @@ def run_local(data: dict, fast: bool) -> int:
                 print(f"\n== {' '.join(cmd)}", flush=True)
                 start = time.monotonic()
                 code = subprocess.run(cmd, cwd=ROOT).returncode
-                record_timing(" ".join(cmd), time.monotonic() - start, code)
+                record_timing(" ".join(cmd), time.monotonic() - start, code, cmd)
                 if code != 0:
                     failed.append(f"{lane['name']}: {' '.join(cmd)}")
     for f in failed:

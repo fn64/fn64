@@ -6,7 +6,9 @@
     gate-timings.py --self-test
 
 Records go to $FN64_GATE_TIMINGS as JSON lines, one per step:
-    {"run": ..., "mode": "full"|"fast", "step": "...", "wall_s": 12.3, "exit": 0}
+    {"run": ..., "mode": "full"|"fast", "step": "...", "wall_s": 12.3, "exit": 0, "argv": [...]}
+`argv` is the exact command (run from the repository root), so main-watch.py can re-run a
+failed step; a step's name is only a label.
 `run` is $FN64_GATE_RUN_ID, so a landing that runs the full gate and then --fast keeps
 both in one file and `top` reports only the current gate. pipeline-gate-run.py puts the
 file next to the gate pidfile (<git-common-dir>/fn64-gate-runs/<holder>.timings.jsonl)
@@ -33,7 +35,7 @@ def warn(msg):
     print(f"gate-timings: {msg}", file=sys.stderr, flush=True)
 
 
-def append(step, wall_s, code, env=os.environ):
+def append(step, wall_s, code, env=os.environ, argv=None):
     """Best effort: a timing record that cannot be written never changes a gate result."""
     path = env.get(FILE_ENV)
     if not path:
@@ -45,6 +47,8 @@ def append(step, wall_s, code, env=os.environ):
         "wall_s": round(wall_s, 1),
         "exit": code,
     }
+    if argv is not None:
+        rec["argv"] = list(argv)
     try:
         if Path(path).exists() and not Path(path).is_file():
             raise OSError("not a regular file")
@@ -90,7 +94,7 @@ def run_step(step, command):
     # A signal death is -N here; report it as the shell would (128+N), not as N mod 256.
     if code < 0:
         code = 128 - code
-    append(step, time.monotonic() - start, code)
+    append(step, time.monotonic() - start, code, argv=command)
     return code
 
 
@@ -117,6 +121,7 @@ def self_test():
         r = subprocess.run(me + ["run", "--step", "x y", "--", "sh", "-c", "exit 3"], env=dict(os.environ, **env))
         assert r.returncode == 3
         assert read(f, "r1")[-1]["step"] == "x y" and read(f, "r1")[-1]["exit"] == 3
+        assert json.loads(f.read_text().splitlines()[-1])["argv"] == ["sh", "-c", "exit 3"]
         r = subprocess.run(me + ["run", "--step", "k", "--", "sh", "-c", "kill -TERM $$"], env=dict(os.environ, **env))
         assert r.returncode == 143 and read(f, "r1")[-1]["exit"] == 143, r.returncode
         missing = {**os.environ, **env, FILE_ENV: str(Path(tmp) / "absent" / "t.jsonl")}
