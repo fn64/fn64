@@ -304,6 +304,61 @@ use programs::mapped_observation_bank;
         );
     }
 
+    /// The VR4300 PC is 64 bits; a 32-bit kseg0/kseg1 PC is its sign
+    /// extension, so with Status.KX=1 it stays in unmapped ckseg0/ckseg1
+    /// (VR4300 User's Manual, 64-bit kernel address space). A zero-extended
+    /// PC would instead be an xkuseg address and take a TLB refill (#404).
+    #[test]
+    fn extended_kernel_fetch_of_a_kseg0_or_kseg1_pc_is_unmapped() {
+        const STATUS_KX: u32 = 1 << 7;
+        const WORD: u32 = 0x2402_0001; // addiu $v0,$zero,1
+        let bank = BankId::new(0x404);
+        let mut catalog = crate::PhysicalCodeCatalog::new();
+        catalog
+            .register(crate::PhysicalCodeBank::new(bank, 0x0000_0400, vec![WORD]).unwrap())
+            .unwrap();
+        let mut ctx = RecompContext::new();
+        ctx.initialize_invalid_tlb_entries();
+        ctx.cop0_status = STATUS_KX;
+        for pc in [0x8000_0400, 0xa000_0400] {
+            let site = crate::InstructionFetchSite::primary(GuestPc::new(pc));
+            let fetched = crate::fetch_instruction(&catalog, &ctx, bank, site)
+                .unwrap_or_else(|fault| panic!("KX=1 fetch at {pc:#x} faulted: {fault:?}"));
+            assert_eq!(fetched.word, WORD);
+            assert_eq!(fetched.virtual_pc, GuestPc::new(pc));
+        }
+
+        // A kuseg PC is still mapped: with no TLB entry it takes the XTLB refill.
+        let site = crate::InstructionFetchSite::primary(GuestPc::new(0x0000_0400));
+        let fault = crate::fetch_instruction(&catalog, &ctx, bank, site).unwrap_err();
+        assert!(matches!(
+            fault.kind,
+            CpuFaultKind::Exception {
+                exception: CpuException::XTlbRefillLoad,
+                bad_vaddr: Some(0x400),
+                ..
+            }
+        ));
+    }
+
+    /// An unaligned 32-bit kseg0 PC reports its sign-extended BadVAddr.
+    #[test]
+    fn unaligned_kseg0_fetch_reports_a_sign_extended_bad_vaddr() {
+        let bank = BankId::new(0x405);
+        let catalog = crate::PhysicalCodeCatalog::new();
+        let ctx = RecompContext::new();
+        let site = crate::InstructionFetchSite::primary(GuestPc::new(0x8000_0402));
+        let fault = crate::fetch_instruction(&catalog, &ctx, bank, site).unwrap_err();
+        assert!(matches!(
+            fault.kind,
+            CpuFaultKind::Exception {
+                exception: CpuException::AddressErrorLoad,
+                bad_vaddr: Some(0xffff_ffff_8000_0402),
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn xtlb_refill_commits_full_translation_state_and_selects_extended_vector() {
         const BAD_VADDR: u64 = 0x4000_0088_7654_2040;

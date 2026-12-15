@@ -1007,6 +1007,21 @@ fn erl_directs_only_the_low_user_segment_in_both_address_widths() {
 }
 
 #[test]
+fn diagnostic_instruction_translation_sign_extends_a_32_bit_kseg_address() {
+    const STATUS_KX: u32 = 1 << 7;
+    let mut ctx = RecompContext::new();
+    ctx.cop0_status = STATUS_KX;
+    for vaddr in [0x8000_0400, 0xa000_0400] {
+        assert_eq!(
+            ctx.translate_instruction_address_diagnostic_v1(vaddr)
+                .map(|translated| translated.get()),
+            Ok(0x400),
+            "KX=1 {vaddr:#x} is ckseg0/ckseg1, not xkuseg"
+        );
+    }
+}
+
+#[test]
 fn doubleword_cop0_moves_round_trip_entry_hi_and_xcontext() {
     let mut ctx = RecompContext::new();
     ctx.write_cop0_64(10, 0xc000_0088_7654_3051);
