@@ -90,6 +90,7 @@ FAST_GATE = "scripts/local-gate.sh --fast"
 MAX_TRAIN = 8
 PUSH_RETRIES = 2
 RESULT_TTL_S = 7 * 24 * 3600
+GENERATED_DOCS = "scripts/generated-docs.json"
 STOP_GRACE_S = 3  # under ship-lock's 5 s SIGKILL of its child, so the runner reaps its gate first
 MAX_PID = 2**31 - 1
 WORKTREE_WAIT_S = 600
@@ -491,16 +492,148 @@ class Train:
 
     def pick(self, commit):
         """Cherry-pick commit onto the train worktree's HEAD: the new HEAD, or None on a
-        conflict. A pick that turns out empty (its change is already there) is dropped."""
-        r = git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "cherry-pick", "--allow-empty-message",
-                commit, cwd=self.wt, check=False)
+        conflict. A pick that turns out empty (its change is already there) is dropped.
+        Generated docs (GENERATED_DOCS) it touches are regenerated, conflicted or not: two
+        clean edits to generated text can still merge into text no generator would write."""
+        hooks = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "core.editor=true")
+        before = git("rev-parse", "HEAD", cwd=self.wt)
+        docs = self.generated_docs(before, f"{commit}^", commit)
+        r = git(*hooks, "cherry-pick", "--allow-empty-message", commit, cwd=self.wt, check=False)
         if r.returncode != 0:
-            unmerged = git("diff", "--name-only", "--diff-filter=U", cwd=self.wt)
-            staged = git("diff", "--cached", "--quiet", cwd=self.wt, check=False).returncode
-            if unmerged or staged != 0:
+            unmerged = git("diff", "--name-only", "--diff-filter=U", cwd=self.wt).splitlines()
+            if unmerged and not self.merge_generated(unmerged, docs):
                 return None
-            git("cherry-pick", "--skip", cwd=self.wt, check=False)
+            nothing = git("diff", "--cached", "--quiet", cwd=self.wt, check=False).returncode == 0
+            if not unmerged and not nothing:
+                return None
+            if nothing:
+                git("cherry-pick", "--skip", cwd=self.wt, check=False)
+            else:
+                git(*hooks, "cherry-pick", "--continue", cwd=self.wt)
+        picked = git("rev-parse", "HEAD", cwd=self.wt)
+        if picked == before:
+            return before  # dropped as empty: HEAD is not this pick's commit, so never amend it
+        touched = [p for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", commit, cwd=self.wt).splitlines()
+                   if p in docs and git("ls-files", "--", p, cwd=self.wt)]  # a deleted doc stays deleted
+        if touched:
+            if not self.refresh_generated(commit, picked, touched, docs):
+                git("reset", "-q", "--hard", picked, cwd=self.wt)
+                return None
+            if git("diff", "--cached", "--quiet", cwd=self.wt, check=False).returncode != 0:
+                git(*hooks, "commit", "-q", "--amend", "--no-edit", "--allow-empty", "--allow-empty-message", cwd=self.wt)
+            log(f"{commit[:12]}: regenerated {', '.join(touched)}")
         return git("rev-parse", "HEAD", cwd=self.wt)
+
+    def generated_docs(self, *revs):
+        """path -> (command, region) for docs GENERATED_DOCS lists identically at every rev
+        (the train's tip, the commit's parent, the commit): a doc the commit or main
+        started or stopped generating, or regenerates differently, is not ours to resolve."""
+        maps = []
+        for rev in revs:
+            r = git("show", f"{rev}:{GENERATED_DOCS}", cwd=self.wt, check=False)
+            if r.returncode != 0:
+                return {}
+            try:
+                docs = {}
+                for d in json.loads(r.stdout)["docs"]:
+                    region = d["region"]
+                    if not (region == "file" or (isinstance(region, dict) and set(region) == {"begin", "end"}
+                                                 and all(isinstance(v, str) and v.strip() == v and v for v in region.values()))):
+                        raise ValueError(f"bad region for {d['path']}")
+                    if not (isinstance(d["command"], list) and d["command"] and all(isinstance(c, str) for c in d["command"])):
+                        raise ValueError(f"bad command for {d['path']}")
+                    docs[d["path"]] = (d["command"], region)
+            except (ValueError, KeyError, TypeError) as err:
+                raise RuntimeError(f"land-train: {GENERATED_DOCS} at {rev} is malformed ({err}); fix it on main") from err
+            maps.append(docs)
+        return {p: spec for p, spec in maps[0].items() if all(m.get(p) == spec for m in maps[1:])}
+
+    @staticmethod
+    def split_region(text, region):
+        """(before, after): text outside the generated region, markers included; None when
+        each marker is not a whole line exactly once, in order."""
+        if region == "file":
+            return "", ""
+        lines = text.splitlines(keepends=True)
+        at = lambda m: [i for i, line in enumerate(lines) if line.rstrip("\r\n") == m]
+        b, e = at(region["begin"]), at(region["end"])
+        if len(b) != 1 or len(e) != 1 or b[0] >= e[0]:
+            return None
+        return "".join(lines[:b[0] + 1]), "".join(lines[e[0]:])
+
+    @classmethod
+    def blank_region(cls, text, region):
+        parts = cls.split_region(text, region)
+        return None if parts is None else "".join(parts)
+
+    def regular(self, path):
+        """A tracked regular file (no symlink, no submodule) that resolves inside the worktree."""
+        modes = {line.split()[0] for line in git("ls-files", "-s", "--", path, cwd=self.wt).splitlines()}
+        inside = os.path.realpath(self.wt / path) == os.path.join(os.path.realpath(self.wt), path)
+        return bool(modes) and modes <= {"100644", "100755"} and inside
+
+    def merge_generated(self, unmerged, docs):
+        """Merge conflicted generated docs with their generated regions emptied, so a hand
+        edit outside the region is still merged, never dropped; pick() then regenerates them.
+        False (the caller ejects) when any conflict is in another file, a side added or
+        deleted the doc or moved its markers, or the text outside the region conflicts."""
+        if any(p not in docs or not self.regular(p) for p in unmerged):
+            return False
+        with tempfile.TemporaryDirectory() as tmp:
+            for p in unmerged:
+                stages = []
+                for n in (1, 2, 3):
+                    # Bytes, not git()'s text mode: universal newlines would turn CRLF into LF.
+                    r = subprocess.run(["git", "show", f":{n}:{p}"], cwd=self.wt, capture_output=True, pass_fds=_INHERIT)
+                    if r.returncode < 0:
+                        raise Stopped(-r.returncode)
+                    text = self.blank_region(r.stdout.decode("utf-8", "surrogateescape"), docs[p][1]) if r.returncode == 0 else None
+                    if text is None:
+                        return False
+                    stages.append(Path(tmp, str(n)))
+                    stages[-1].write_bytes(text.encode("utf-8", "surrogateescape"))
+                base, ours, theirs = stages
+                merged = subprocess.run(["git", "merge-file", "-p", str(ours), str(base), str(theirs)],
+                                        cwd=self.wt, capture_output=True, pass_fds=_INHERIT)
+                if merged.returncode < 0:
+                    raise Stopped(-merged.returncode)
+                if merged.returncode != 0:
+                    return False
+                (self.wt / p).write_bytes(merged.stdout)
+        git("add", "--", *unmerged, cwd=self.wt)
+        return True
+
+    def refresh_generated(self, commit, picked, paths, docs):
+        """Rerun the generators for paths and stage what they write. False when one fails,
+        moves HEAD or the index, writes anything but those paths, or changes a doc's text
+        outside its generated region (byte for byte)."""
+        if not all(self.regular(p) for p in paths):
+            log(f"{commit[:12]}: a generated doc is not a regular file in the worktree")
+            return False
+        read = lambda p: (self.wt / p).read_bytes().decode("utf-8", "surrogateescape")
+        outside = {p: self.split_region(read(p), docs[p][1]) for p in paths}
+        if None in outside.values():
+            return False
+        for command in dict.fromkeys(tuple(docs[p][0]) for p in paths):
+            r = subprocess.run(list(command), cwd=self.wt, capture_output=True, text=True, pass_fds=_INHERIT, timeout=600)
+            if r.returncode < 0:
+                raise Stopped(-r.returncode)
+            if r.returncode != 0:
+                log(f"{commit[:12]}: generator {' '.join(command)} failed: {r.stderr.strip()[-500:]}")
+                return False
+        if git("rev-parse", "HEAD", cwd=self.wt) != picked or git("diff", "--cached", "--quiet", cwd=self.wt, check=False).returncode != 0:
+            log(f"{commit[:12]}: a generator moved HEAD or staged changes")
+            return False
+        touched = set(git("diff", "--name-only", cwd=self.wt).splitlines())
+        stray = git("ls-files", "--others", "--exclude-standard", cwd=self.wt).splitlines()
+        if stray or not touched <= set(paths):
+            log(f"{commit[:12]}: generators wrote outside their docs: {sorted(touched - set(paths)) + stray}")
+            return False
+        if not all(self.regular(p) and self.split_region(read(p), docs[p][1]) == outside[p] for p in paths):
+            log(f"{commit[:12]}: a generator changed text outside its generated region")
+            return False
+        git("add", "--", *paths, cwd=self.wt)
+        return True
 
     def landed_copies(self):
         """original commit -> landed copy ("" = its change was already on main). Written only
@@ -775,6 +908,12 @@ def quiet():
 
 
 def self_test():
+    repo = Path(__file__).resolve().parent.parent
+    for d in json.loads((repo / GENERATED_DOCS).read_text())["docs"]:
+        doc = repo / d["path"]
+        assert doc.is_file(), f"{GENERATED_DOCS}: {d['path']} does not exist"
+        assert Train.blank_region(doc.read_text(), d["region"]) is not None, f"{GENERATED_DOCS}: markers of {d['path']} not found once each"
+        assert (repo / d["command"][1]).is_file(), f"{GENERATED_DOCS}: generator {d['command'][1]} does not exist"
     if not hasattr(os, "waitid"):
         raise SystemExit("land-train: the self-test needs Python 3.10+ (os.waitid)")
     import threading
@@ -1444,6 +1583,133 @@ def self_test():
         assert (t.result(kmb) or {}).get("status") != "ejected", t.result(kmb)
         with quiet():
             Train(redm, gate[0]).finish(kmb, 1, poll_s=0.05)
+
+        # Generated docs (GENERATED_DOCS): conflicts only in generated text are regenerated,
+        # a clean merge of generated text is refreshed, and anything else still ejects.
+        def glane(name, files, start="origin/main", regen=True, links=()):
+            wt = tmp / name
+            sh(f"git fetch -q origin && git worktree add -q -b {name} {wt} {start}", main)
+            for f, c in files.items():
+                (wt / f).parent.mkdir(parents=True, exist_ok=True)
+                if c is None:
+                    (wt / f).unlink()
+                else:
+                    (wt / f).write_bytes(c.encode())
+            for f, target in links:
+                (wt / f).unlink(missing_ok=True)
+                os.symlink(target, wt / f)
+            for g, doc in (("gen.py", "gen.md"), ("whole.py", "whole.md")):
+                if regen and (wt / g).exists() and (wt / doc).exists():
+                    sh(f"python3 {g}", wt)
+            sh(f"git add -A && git commit -qm {name}", wt)
+            receipt(wt)
+            return wt
+
+        def gland(wt, name):
+            k = enqueue(wt, name)
+            with quiet():
+                Train(wt, gate[0]).run(k)
+            return t.result(k)["status"]
+
+        def pull():
+            sh("git pull -q --ff-only origin main", main)
+
+        gen_py = ("import pathlib\n"
+                  "t = open('gen.md', newline='').read(); b, e = '<!-- B -->', '<!-- E -->'\n"
+                  "srcs = sorted(p.name for p in pathlib.Path('src').glob('*.txt'))\n"
+                  "i, j = t.index(b) + len(b), t.index(e)\n"
+                  "open('gen.md', 'w', newline='').write(t[:i] + '\\n' + ''.join(s + '\\n' for s in srcs) + t[j:])\n")
+        count = "len(list(pathlib.Path('src').glob('*.txt')))"
+        gens = {
+            "gen.py": gen_py,
+            "whole.py": f"import pathlib\npathlib.Path('whole.md').write_text(f\"{{{count}}}\\n\")\n",
+            "ret.py": f"import pathlib\npathlib.Path('ret.md').write_text(f\"gen {{{count}}}\\n\")\n",
+            "bad.py": "import pathlib\npathlib.Path('badgen.md').write_text('x\\n'); pathlib.Path('strayfile').write_text('y')\n",
+            "stage.py": "import pathlib, subprocess\npathlib.Path('stage.md').write_text('s\\n'); pathlib.Path('plain.txt').write_text('staged\\n')\n"
+                        "subprocess.run(['git', 'add', 'plain.txt'], check=True)\n",
+            "reset.py": "import pathlib, subprocess\npathlib.Path('reset.md').write_text('r\\n')\n"
+                        "subprocess.run(['git', 'reset', '-q', '--soft', 'HEAD^'], check=True)\n",
+            "trim.py": "t = open('trim.md').read()\nopen('trim.md', 'w').write(''.join(l.rstrip() + '\\n' for l in t.splitlines()))\n",
+        }
+        block = lambda b, e: {"begin": b, "end": e}
+        gdocs = [
+            {"path": "gen.md", "command": ["python3", "gen.py"], "region": block("<!-- B -->", "<!-- E -->")},
+            {"path": "whole.md", "command": ["python3", "whole.py"], "region": "file"},
+            {"path": "ret.md", "command": ["python3", "ret.py"], "region": "file"},
+            {"path": "badgen.md", "command": ["python3", "bad.py"], "region": "file"},
+            {"path": "stage.md", "command": ["python3", "stage.py"], "region": "file"},
+            {"path": "reset.md", "command": ["python3", "reset.py"], "region": "file"},
+            {"path": "trim.md", "command": ["python3", "trim.py"], "region": block("<!-- B2 -->", "<!-- E2 -->")}]
+        gs = glane("gsetup", {GENERATED_DOCS: json.dumps({"docs": gdocs}), **gens,
+                              "gen.md": "top\n<!-- B -->\n<!-- E -->\nbottom\n", "whole.md": "0\n", "ret.md": "gen 0\n",
+                              "badgen.md": "x\n", "stage.md": "s\n", "reset.md": "r\n",
+                              "trim.md": "hand\n<!-- B2 -->\n<!-- E2 -->\n", "plain.txt": "p\n"})
+        land(gs, enqueue(gs, "gsetup"), 0)
+        assert Train.split_region("x <!-- B --> y\n<!-- E -->\n", block("<!-- B -->", "<!-- E -->")) is None  # markers are whole lines
+        ga = glane("ga", {"src/a.txt": "a", "gen.md": "top A\n<!-- B -->\n<!-- E -->\nbottom\n", "plain.txt": "pa\n"}, start="gsetup")
+        gb = glane("gb", {"src/b.txt": "b", "gen.md": "top\n<!-- B -->\n<!-- E -->\nbottom B\n"}, start="gsetup")
+        bad = {  # each ejects: a hand-text conflict, a conflict in an unlisted file, then generators that
+                 # write a stray file, stage another file, move HEAD, or change text outside their region
+            "gc": {"src/c.txt": "c", "gen.md": "top C\n<!-- B -->\n<!-- E -->\nbottom\n"},
+            "gd": {"src/d.txt": "d", "plain.txt": "pd\n"},
+            "ge": {"badgen.md": "hand\n"}, "gs": {"stage.md": "hand\n"}, "gr": {"reset.md": "hand\n"},
+            "gt": {"trim.md": "hand  \n<!-- B2 -->\n<!-- E2 -->\n"}}
+        lanes = {"ga": ga, "gb": gb, **{n: glane(n, f, start="gsetup") for n, f in bad.items()}}
+        keys = {n: enqueue(w, n) for n, w in lanes.items()}
+        with quiet():
+            assert Train(ga, gate[0]).run(keys["ga"]) == 0
+        got = {n: t.result(k)["status"] for n, k in keys.items()}
+        assert got == {"ga": "landed", "gb": "landed", **{n: "ejected" for n in bad}}, got
+        pull()
+        assert (main / "gen.md").read_text() == "top A\n<!-- B -->\na.txt\nb.txt\n<!-- E -->\nbottom B\n", (main / "gen.md").read_text()
+        assert (main / "whole.md").read_text() == "2\n", (main / "whole.md").read_text()  # both lanes wrote 1
+        assert not (main / "strayfile").exists() and (main / "plain.txt").read_text() == "pa\n"
+        assert git("status", "--porcelain", cwd=t.wt) == "", "the train worktree was left dirty"
+
+        # A pick that turns out empty leaves HEAD on the previous commit (here main's tip,
+        # whose gen.md is stale because gstale fast-forwarded without regenerating): never
+        # regenerate into it, which would amend main's own commit.
+        gstale = glane("gstale", {"src/z.txt": "z"}, regen=False)
+        land(gstale, enqueue(gstale, "gstale"), 0)
+        stale_tip = git("rev-parse", "origin/main", cwd=gstale)
+        gg = glane("gg", {"gen.md": (ga / "gen.md").read_text()}, start="gsetup")  # main already has this change
+        assert gland(gg, "gg") == "landed"
+        sh("git fetch -q origin", main)
+        assert git("rev-parse", "origin/main", cwd=main) == stale_tip, "the train rewrote main's own commit"
+
+        # A deleted generated doc stays deleted (main moved, so this is a real pick).
+        gf = glane("gf", {"whole.md": None})
+        move_main("gmv")
+        assert gland(gf, "gf") == "landed"
+        pull()
+        assert not (main / "whole.md").exists()
+
+        # Retiring: a lane that drops a doc from the map and hand-writes it, against a main
+        # that regenerated it, must not have its text emptied: the doc is no longer listed
+        # identically at the tip, the lane's base and the lane, so the conflict ejects.
+        retired = json.dumps({"docs": [d for d in gdocs if d["path"] != "ret.md"]})
+        gq = glane("gq", {GENERATED_DOCS: retired, "ret.md": "hand guidance\n"}, regen=False)
+        gm = glane("gm", {"ret.md": "gen 9\n"}, regen=False)
+        land(gm, enqueue(gm, "gm"), 0)
+        assert gland(gq, "gq") == "ejected"
+        pull()
+        assert (main / "ret.md").read_text() == "gen 9\n"
+
+        # A symlinked doc is never regenerated (the generator would write through it).
+        outside = tmp / "outside.md"
+        outside.write_text("top\n<!-- B -->\n<!-- E -->\n")
+        gsym = glane("gsym", {}, regen=False, links=[("gen.md", str(outside))])
+        move_main("gmv2")
+        assert gland(gsym, "gsym") == "ejected"
+        assert outside.read_text() == "top\n<!-- B -->\n<!-- E -->\n"
+
+        # A CRLF line in the hand-written text keeps its bytes through a merge of the block.
+        gh1 = glane("gh1", {"gen.md": (main / "gen.md").read_text().replace("top A\n", "top A\r\n").replace("b.txt\n", "hand.txt\n")}, regen=False)
+        gh2 = glane("gh2", {"src/h.txt": "h"})
+        land(gh1, enqueue(gh1, "gh1"), 0)
+        assert gland(gh2, "gh2") == "landed"
+        pull()
+        assert (main / "gen.md").read_bytes().startswith(b"top A\r\n<!-- B -->\na.txt\nb.txt\nh.txt\nz.txt\n"), (main / "gen.md").read_bytes()
 
         # A queue entry whose tree is not a hex id is dropped, not read as a path.
         (t.queue / "nul.json").write_text(json.dumps(dict(good, key="nul", sha=git("rev-parse", "origin/main", cwd=main), pid=os.getpid(), tree="a\u0000b")))

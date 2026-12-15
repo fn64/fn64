@@ -1,0 +1,10 @@
+{
+  "comment": "Generated docs the merge train regenerates instead of ejecting on a conflict (scripts/land-train.py). region \"file\": the generator writes the whole file; {begin, end}: only the text between those marker lines. command runs from the repository root and must write only its own path.",
+  "docs": [
+    {"path": "docs/COMPLETENESS.md", "command": ["python3", "scripts/check-nmr-surface.py", "--write-doc"],
+     "region": {"begin": "<!-- BEGIN GENERATED NMR SURFACE -->", "end": "<!-- END GENERATED NMR SURFACE -->"}},
+    {"path": "docs/COMPATIBILITY.md", "command": ["python3", "scripts/compat-registry.py", "--write"], "region": "file"},
+    {"path": "docs/RUNTIME-KNOBS.md", "command": ["python3", "scripts/knob-registry.py", "--write"], "region": "file"},
+    {"path": "docs/BASE-RENDERER-BEHAVIOR-MATRIX.md", "command": ["python3", "tools/check_base_renderer_matrix.py", "--write-doc"], "region": "file"}
+  ]
+}

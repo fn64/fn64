@@ -20,13 +20,26 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
    fast-forwards `main` to it, so N waiting lanes pay for one gate instead of N.
    - The gate is skipped when the tip's tree already has a receipt (one commit on an
      unmoved `main`).
-   - On a failure the train binary-searches the prefixes (an empty prefix, plain
-     `origin/main`, counts as passing) for an adjacent pair where adding one commit turns
-     a passing prefix into a failing one. It lands the passing prefix and ejects that
-     commit; the commits behind it run as the next train.
+   - On a failure the train binary-searches the prefixes for an adjacent pair where
+     adding one commit turns a passing prefix into a failing one. It lands the passing
+     prefix and ejects that commit; the commits behind it run as the next train. Before
+     it blames the first commit it gates plain `origin/main` there, receipts ignored; if
+     `main` fails too, the train stops with an error and ejects nothing.
    - It also ejects a commit that does not rebase onto the train, one that contains an
      ejected commit, and one with a merge commit that cannot fast-forward (a rebase would
      drop the merge's own changes).
+   - Generated docs listed in `scripts/generated-docs.json` (path, generator, and either
+     the whole file or the text between two whole-line markers) do not eject a commit.
+     When a commit's only conflicts are in such docs, the train merges them with the
+     generated text emptied, so hand edits around it still merge, then reruns the
+     generator. It reruns the generator after any commit that changes one of these docs,
+     conflict or not. This applies only to a doc listed identically at the train's tip,
+     the commit's parent and the commit, so a branch cut before a doc was listed gets the
+     old behaviour. Still ejected: a conflict in hand-written text or another file, a doc
+     added or deleted on one side or that is not a regular file, and a generator that
+     fails, moves HEAD or the index, writes another file, or changes a byte outside its
+     region. List a new generated doc there; the train's self-test checks that each
+     listed doc and marker exists.
    - An ejected lane's `land.sh` prints the reason and exits 1. A lane whose commit an
      earlier train resolved learns that once it gets the lock. If its lock wait fails
      while another holder's train has its commit, `land.sh` waits for that train's result;
