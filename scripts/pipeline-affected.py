@@ -197,7 +197,10 @@ def self_test() -> int:
         assert plan_for("crates/d/a", trigger)["mode"] == "full", trigger
     assert plan_for("scripts/runs-b.zsh")["crates"] == ["b", "c"], "a script a crate names must affect it and its dependents"
     assert plan_for("scripts/runs-b.md")["crates"] == [], "markdown is never a test input"
-    assert plan_for(".github/ci/feature-lanes.json", ".github/ci/tracked/1.txt")["crates"] == []
+    inert = plan_for(".github/ci/tracked/1.txt", ".github/ci/per-rom-allowlist.json")
+    assert (inert["mode"], inert["crates"]) == ("affected", []), "data no cargo step reads must stay inert"
+    assert plan_for(".github/ci/feature-lanes.json")["mode"] == "full", "feature-lanes.json decides which cargo commands run"
+    assert plan_for(".github/ci/affected-rules.json")["mode"] == "full"
     assert plan_for(".github/ci/feature-lanes.json", ".github/workflows/ci.yml")["mode"] == "full"
     pl = {"mode": "affected", "crates": ["a", "b"]}
     full = {"mode": "full", "crates": []}
