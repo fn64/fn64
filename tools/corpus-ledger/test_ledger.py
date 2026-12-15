@@ -1371,7 +1371,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(json.loads(summary.read_text()), hand)
         rc, out = self.cli("--summary", str(summary), "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("d.jsonl", [{"sha256": ROMS[0], "rc": 0}])))
         self.assertEqual(rc, 0, out)
-        self.assertIn("WARNING: latest-summary.json not updated", out)
+        self.assertIn("WARNING: latest-summary.json is stale (stage_a_passed 999 -> 2", out)
         self.assertEqual(json.loads(summary.read_text()), hand)
 
         rc, out = self.cli("--summary", str(summary), "scoreboard", "--allow-drop")
@@ -1505,7 +1505,8 @@ class RecordTests(unittest.TestCase):
         reasons.write_text(f"{ROMS[1][:12]} stream byte offset 0x90 wire opcode 0xff: state-invalid command: SetColorImage address is not 64-byte aligned\n")
         rc, out = self.cli("--no-summary", "resign", "--run", str(run_id), "--reasons", str(reasons))
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.cli("--no-summary", "resign")[1].splitlines()[0], "0 results re-signed")
+        # A garbage-collected test connection can print a ResourceWarning first.
+        self.assertIn("0 results re-signed", self.cli("--no-summary", "resign")[1].splitlines())
         state = views.load_state(store.connect(self.ldir), self.index_rows())
         got = {rom: row["signature"].split(" | ", 1)[1].rsplit(": ", 1)[1] for rom, row in state.results[run_id].items()}
         self.assertEqual(got, {ROMS[0]: "TMEM load exceeds the bounded resource-plan access count",
@@ -1515,6 +1516,25 @@ class RecordTests(unittest.TestCase):
         self.assertIn("issue #373", self.cli("--no-summary", "sig", "373")[1])
         with self.assertRaises(sqlite3.DatabaseError):
             store.connect(self.ldir).execute("UPDATE resign SET signature='x'")
+
+    def test_only_scoreboard_writes_the_owned_fields(self):
+        summary = self.root / "latest-summary.json"
+        hand = {"stage_a_passed": 0, "stage_b_live_vi": 0, "ledger": {"other": "keep"}}
+        summary.write_text(json.dumps(hand))
+        before = summary.read_bytes()
+        rows = [{"sha256": r, "rc": 0, "vi_irqs": 5} for r in ROMS[:3]]
+        rc, out = self.cli("--summary", str(summary), "record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("r.jsonl", rows)))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(summary.read_bytes(), before)
+        self.assertIn("stage_b_live_vi 0 -> 3", out)
+        self.assertIn("scoreboard` to update it", out)
+        self.assertEqual(self.cli("--summary", str(summary), "render")[0], 0)
+        self.assertEqual(summary.read_bytes(), before)
+        rc, out = self.cli("--summary", str(summary), "scoreboard")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(summary.read_text())["stage_b_live_vi"], 3)
+        rc, out = self.cli("--summary", str(summary), "render")
+        self.assertNotIn("is stale", out)
 
     def test_the_scoreboard_refuses_a_summary_edited_while_it_ran(self):
         self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html",

@@ -314,6 +314,28 @@ def _field(data: dict, dotted: str):
 PANIC_HOOK_NOTE = "stage_b_panic_hook_note"
 
 
+def owned_values(board: dict) -> dict:
+    d, r = board["distinct"], board["rows"]
+    return {"stage_a_passed": r["stage_a_passed"], "stage_a_total": r["total"],
+            "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
+            "stage_b_live_vi": r["stage_b_live_vi"]}
+
+
+def warn_if_stale(path: Path, board: dict) -> None:
+    """`scoreboard` is the summary's one writer; every other command only says
+    when the owned fields no longer match the ledger."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        print(f"WARNING: {path} unreadable ({err}); the ledger did not check it", file=sys.stderr)
+        return
+    stale = [f"{k} {_field(data, k)} -> {v}" for k, v in owned_values(board).items() if _field(data, k) != v]
+    if stale:
+        target = "" if path == DEFAULT_SUMMARY else f" --summary {path}"
+        print(f"WARNING: {path.name} is stale ({', '.join(stale)}); "
+              f"run `ledger.py{target} scoreboard` to update it", file=sys.stderr)
+
+
 def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow_drop: bool = False) -> None:
     """Rewrite only the fields the ledger owns; every other field, and any
     unknown key under "ledger", stays as the lanes wrote it. The first rewrite
@@ -322,9 +344,7 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
     text = path.read_text(encoding="utf-8")
     data = json.loads(text)
     d, r = board["distinct"], board["rows"]
-    new = {"stage_a_passed": r["stage_a_passed"], "stage_a_total": r["total"],
-           "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
-           "stage_b_live_vi": r["stage_b_live_vi"]}
+    new = owned_values(board)
     drops = [f"{k} {_field(data, k)} -> {new[k]}" for k in SUMMARY_NO_DROP
              if isinstance(_field(data, k), int) and new[k] < _field(data, k)]
     if drops and not allow_drop:
@@ -368,6 +388,7 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
 
 
 def render(conn, ldir: Path, index: list[dict], summary: Path | None = None, allow_drop: bool = False, strict: bool = False) -> Path:
+    """Writes the summary's owned fields only when strict (`scoreboard`); otherwise warns if they are stale."""
     # Snapshot and write under one lock: two lanes recording at once otherwise
     # race, and the one holding the older snapshot can write last.
     out = ldir / "ledger.html"
@@ -379,14 +400,10 @@ def render(conn, ldir: Path, index: list[dict], summary: Path | None = None, all
         views.render_html(state, index, views.key_titles(state, index), out, generated)
         board = views.scoreboard(state, index)
         store.write_private(ldir / "scoreboard.json", json.dumps({"generated_at": generated, **board}, indent=2) + "\n")
-        if summary is not None:
-            try:
-                update_summary(summary, board, ldir, generated, allow_drop)
-            except LedgerError as err:
-                if strict:
-                    raise
-                # A record must not fail over the summary: the run is stored.
-                print(f"WARNING: latest-summary.json not updated: {err}", file=sys.stderr)
+        if summary is not None and strict:
+            update_summary(summary, board, ldir, generated, allow_drop)
+        elif summary is not None:
+            warn_if_stale(summary, board)
     finally:
         os.close(lock)
     return out

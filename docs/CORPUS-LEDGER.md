@@ -292,11 +292,15 @@ fields stay Lead 2C's; the headline and `live_vi_remaining` stay hand-kept.
 The ledger's own headline and its full tallies go under `ledger`, merged
 with whatever else that block holds.
 
-- The ledger never lowers `stage_a_passed`, `stage_a_distinct.passed` or
+- `scoreboard` is the only command that writes the summary. `record`,
+  `render`, `alias` and `resign` leave it alone and print a WARNING naming
+  each owned field that no longer matches the ledger, with the `scoreboard`
+  command to run. A lane checkout from before 2026-12-15 still writes the
+  owned fields from `record`; the next `scoreboard` corrects them.
+- `scoreboard` never lowers `stage_a_passed`, `stage_a_distinct.passed` or
   `stage_b_live_vi` on its own: a lower number means evidence a lane has not
-  recorded yet, or a real regression. `scoreboard` refuses and names the
-  fields; a `record` prints a WARNING and leaves the summary alone. Record the
-  missing evidence, or pass `scoreboard --allow-drop` once the drop is
+  recorded yet, or a real regression. It refuses and names the fields. Record
+  the missing evidence, or pass `scoreboard --allow-drop` once the drop is
   understood.
 - The first rewrite keeps the file it found as
   `latest-summary.before-ledger.json` in the ledger directory.
@@ -304,8 +308,9 @@ with whatever else that block holds.
   replacing it and refuses if it changed. A write landing in between can
   still be lost; run `scoreboard` again after a lane edits the file.
 - No run label reaches `scoreboard.json` or the summary.
-- Only the default ledger writes the audit's file. A scratch or test ledger
-  writes it only with `--summary <file>`; `--no-summary` stops the write.
+- Only the default ledger writes or checks the audit's file. A scratch or
+  test ledger uses it only with `--summary <file>`; `--no-summary` stops
+  both the write and the check.
   `reconcile` reads `--summary` or the audit's file and skips the fields the
   ledger owns.
 
