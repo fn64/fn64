@@ -6,7 +6,7 @@ only fans it out over runners.
 
     ci-feature-lanes.py matrix [--kind required|tracked]   JSON for a workflow matrix
     ci-feature-lanes.py run LANE --os OS [--shard I/N] [--tracked]
-    ci-feature-lanes.py local [--fast]                     run the lanes on this host (scripts/local-gate.sh)
+    ci-feature-lanes.py local [--fast] [--plan FILE]        run the lanes on this host (scripts/local-gate.sh)
     ci-feature-lanes.py lint                               coverage check
     ci-feature-lanes.py --self-test
 
@@ -194,7 +194,18 @@ def record_timing(step: str, wall_s: float, code: int, argv: list[str]) -> None:
     mod.append(step, wall_s, code, argv=argv)
 
 
-def run_local(data: dict, fast: bool) -> int:
+def load_affected():
+    spec = importlib.util.spec_from_file_location("pipeline_affected", ROOT / "scripts" / "pipeline-affected.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_local(data: dict, fast: bool, plan_path: str | None = None) -> int:
+    """Run the lanes on this host. With a scripts/pipeline-affected.py plan, only the commands
+    whose crates the plan covers run; the others are listed as skipped."""
+    pa = load_affected() if plan_path else None
+    plan = json.loads(Path(plan_path).read_text()) if plan_path else None
     failed: list[str] = []
     for lane in data["lanes"]:
         scope = lane.get("local", "full")
@@ -206,6 +217,12 @@ def run_local(data: dict, fast: bool) -> int:
                 continue
             for argv in plan_command(command, "local", False, "1/1"):
                 cmd = ["cargo", *argv]
+                if pa is not None:
+                    scoped = pa.rewrite_tokens(cmd, plan)
+                    if scoped is None:
+                        print(f"\n== skipped (no affected crate): {' '.join(cmd)}", flush=True)
+                        continue
+                    cmd = scoped
                 print(f"\n== {' '.join(cmd)}", flush=True)
                 start = time.monotonic()
                 code = subprocess.run(cmd, cwd=ROOT).returncode
@@ -431,6 +448,7 @@ def main() -> int:
     r.add_argument("--tracked", action="store_true")
     loc = sub.add_parser("local")
     loc.add_argument("--fast", action="store_true")
+    loc.add_argument("--plan", help="scripts/pipeline-affected.py plan file: run only the commands it covers")
     sub.add_parser("lint")
     ns = parser.parse_args()
     if ns.self_test:
@@ -442,7 +460,7 @@ def main() -> int:
     if ns.cmd == "run":
         return run_lane(data, ns.lane, ns.os, ns.shard, ns.tracked)
     if ns.cmd == "local":
-        return run_local(data, ns.fast)
+        return run_local(data, ns.fast, ns.plan)
     if ns.cmd == "lint":
         problems = lint(data, cargo_metadata())
         for p in problems:

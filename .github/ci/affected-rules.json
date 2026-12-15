@@ -1,0 +1,39 @@
+{
+  "_doc": "Path rules for scripts/pipeline-affected.py, which narrows the local gate's cargo steps to the crates a change can affect. A changed path is classified in this order: `inert_first` (data files under .github/ that no cargo step reads; checked before `full`), `full` (any hit makes the gate run everything), a workspace crate directory (the crate and everything that depends on it), `inert` (the python lints still run; a non-markdown file that a crate's source names as a literal path, such as a script a test runs, makes that crate affected), and anything else is `full`. Globs: `**` crosses directories, `*` does not.",
+  "inert_first": [
+    ".github/ci/feature-lanes.json",
+    ".github/ci/clean-room-names-*.json",
+    ".github/ci/per-rom-allowlist.json",
+    ".github/ci/tracked/**"
+  ],
+  "full": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "deny.toml",
+    ".cargo/**",
+    ".config/**",
+    ".github/**",
+    "scripts/local-gate.sh",
+    "scripts/land*",
+    "scripts/pipeline-*",
+    "scripts/ci-*",
+    "scripts/gate-*",
+    "scripts/check-tool-workspaces.sh",
+    "docs/rt64/**",
+    "docs/compat.toml",
+    "examples/**",
+    "reference/**",
+    "evidence/**",
+    "vendor/**"
+  ],
+  "inert": [
+    "docs/**",
+    "keel/**",
+    "tools/**",
+    "scripts/**",
+    ".claude/**",
+    "*.md",
+    ".gitignore"
+  ]
+}

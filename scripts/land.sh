@@ -8,8 +8,9 @@
 #      on a failure bisect, eject the breaking commit and land the rest.
 # GitHub CI still runs on the push as a Linux signal (Windows is paused, docs/CI.md); nothing waits on it.
 #
-# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok]
+# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
+#   --full  gate every crate, not just the changed ones and their reverse dependencies
 #   --skip-full-gate  the full gate already passed on this exact tree (a receipt exists)
 #   --stale-ok  land a branch whose merge-base is more than FN64_LAND_MAX_BEHIND (10) commits or
 #          FN64_LAND_MAX_AGE_S (7200 s) behind origin/main. Without it land.sh refuses: run
@@ -27,11 +28,13 @@ branch="$(git rev-parse --abbrev-ref HEAD)"
 holder="${USER}-$branch"
 skip_full=0
 stale_ok=0
+whole=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --holder) holder="$2"; shift 2 ;;
     --skip-full-gate) skip_full=1; shift ;;
     --stale-ok) stale_ok=1; shift ;;
+    --full) whole=1; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -41,6 +44,7 @@ if [[ -z "${FN64_GATE_RUN:-}" ]]; then
   relaunch=(--holder "$holder")
   [[ $skip_full -eq 1 ]] && relaunch+=(--skip-full-gate)
   [[ $stale_ok -eq 1 ]] && relaunch+=(--stale-ok)
+  [[ $whole -eq 1 ]] && relaunch+=(--full)
   exec python3 "$root/scripts/pipeline-gate-run.py" --holder "$holder" -- "$root/scripts/land.sh" "${relaunch[@]}"
 fi
 
@@ -66,12 +70,14 @@ fi
 head="$(git rev-parse HEAD)"
 tree="$(git rev-parse "$head^{tree}")"
 # local-gate.sh records the (versioned) receipt itself, only for the tree it actually gated.
-have_receipt() { python3 "$root/scripts/land-train.py" has-receipt --sha "$head"; }
+receipt_args=(--sha "$head")
+[[ $whole -eq 1 ]] && receipt_args+=(--full)
+have_receipt() { python3 "$root/scripts/land-train.py" has-receipt "${receipt_args[@]}"; }
 if [[ $skip_full -eq 1 ]] && ! have_receipt; then
   echo "land: --skip-full-gate but no full-gate receipt for tree $tree" >&2; exit 1
 fi
 if ! have_receipt; then
-  scripts/local-gate.sh
+  if [[ $whole -eq 1 ]]; then scripts/local-gate.sh --full; else scripts/local-gate.sh; fi
   have_receipt || { echo "land: the gate passed but not on tree $tree (did HEAD move?); land again" >&2; exit 1; }
 fi
 

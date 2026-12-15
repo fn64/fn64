@@ -98,6 +98,38 @@ The gate also type-checks every standalone tool workspace (`tools/*/Cargo.toml`,
 `scripts/check-tool-workspaces.sh`, which runs `cargo check --locked` on each), so a landing that breaks a probe or the corpus reel fails
 here and not in every lane's `probe-at-main` build.
 
+### Affected-crates scope
+
+`local-gate.sh` gates the crates the branch changed plus everything that depends on them, not the whole
+workspace. `scripts/pipeline-affected.py` compares the working tree with the merge base against `origin/main`,
+maps each changed path to a workspace crate (`cargo metadata`, path dependencies) and closes the set over
+reverse dependencies. Each cargo step from `ci.yml` is then rewritten: `--workspace` becomes `-p <crate>` per
+affected crate, a command that names crates runs only if one of them is affected, and the feature lanes
+(`ci-feature-lanes.py local --plan`) are filtered the same way. A step with nothing to run prints
+`skipped (no affected crate)`. The python lints, `cargo deny` and the tool-workspace check always run.
+
+The whole workspace is gated (`== gate scope: full: <reason>`) when a changed path matches `full` in
+`.github/ci/affected-rules.json` (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `.github/workflows/`,
+the gate and landing scripts, `docs/rt64/`, `docs/compat.toml`, `examples/`) or is unclassified, and on
+`local-gate.sh --full` / `land.sh --full`. A script, tool or data file that a crate's source names as a literal
+path (a test that runs `scripts/memory-guard.zsh`) makes that crate affected; markdown never does. GitHub CI,
+`portable-tests.yml` and the scheduled main run stay full: the scope narrows only the local gate, and
+the train's `--fast` gate inherits it.
+
+The affected scope depends on the post-land full gate. `local-gate.sh` gates every crate, and says so, whenever
+`python3 scripts/main-watch.py alive` exits non-zero (no heartbeat, a dead pid, a heartbeat older than its limit, or
+no full pass recently). `land-train.py has-receipt` and the train count an affected-scope receipt only while that check
+passes and `rustc -V` equals the version recorded in the receipt; otherwise the tree is gated again, in full. If the
+watcher dies, the next gate is full with no flag.
+
+The receipt records `scope` (`full` or `affected`), the affected crates and the toolchain, under the HMAC. Any receipt lets
+`land.sh` queue the commit; `land-train.py has-receipt --full` (used by `land.sh --full`) accepts only a
+full-scope one. An affected-scope gate proves the changed crates and their dependents on this tree, not the
+others: a crate that no changed crate reaches through a Cargo dependency is not re-run. Cross-crate coupling
+that Cargo does not see (a file a test reads, a socket, an environment variable) is what the literal-path
+rule and the full-scope triggers exist for; a coupling neither catches is a gap to file, then close with a
+`full` rule or `--full`.
+
 A full `local-gate.sh` pass on a clean tree records the receipt `land.sh` and the merge train check
 (`<git-common-dir>/fn64-gate-receipts/<tree>`). The receipt is a JSON record the gate writes: tree, head,
 step count, exit status 0, the path of this run's log (`<git-common-dir>/fn64-gate-logs/`, kept 7 days) and

@@ -22,7 +22,8 @@ Unknown step shapes fail loudly: a `run:` that is a block scalar, a `run:` that
 is not a recognised family, or a `uses:` that is neither ignored nor mapped.
 Linux-only package installs (`sudo apt-get`) are skipped.
 
-Usage: pipeline-ci-steps.py [--skip FAMILY]... [--only FAMILY]... [--self-test]
+Usage: pipeline-ci-steps.py [--skip FAMILY]... [--only FAMILY]... [--with-family] [--self-test]
+  --with-family  print `family<TAB>command`, for scripts/local-gate.sh affected-crates scoping
 """
 import re
 import sys
@@ -164,7 +165,8 @@ def main(argv):
     cmds = commands(CI.read_text())
     for fam in ORDER:
         if fam not in skip and (not only or fam in only):
-            print("\n".join(cmds[fam]))
+            for cmd in cmds[fam]:
+                print(f"{fam}	{cmd}" if "--with-family" in argv else cmd)
 
 
 if __name__ == "__main__":

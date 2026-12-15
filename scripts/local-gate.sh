@@ -7,20 +7,28 @@
 # check added to CI runs here without editing this file. Order: python lints
 # and cargo deny (cheap, fail fast), clippy, workspace nextest, desktop tests.
 #
-# Usage: scripts/local-gate.sh [--fast] [--holder NAME]
+# Usage: scripts/local-gate.sh [--fast] [--full] [--base REF] [--holder NAME]
 #   --holder  name for the gate's pidfile (default $FN64_LANE, else the branch); the gate
 #          runs in its own process group, see scripts/pipeline-gate-run.py
+#   --full  gate every crate. The default gates the crates this branch changed plus their reverse
+#          dependencies (scripts/pipeline-affected.py), and everything when a workspace-wide
+#          file changed (.github/ci/affected-rules.json); GitHub CI and the scheduled run stay full
+#   --base  compare against REF instead of the merge-base with origin/main
 #   --fast  skip the full workspace nextest and the Metal GPU suite (python lints + clippy +
 #          desktop tests + the fast feature lanes)
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 fast=0
+force_full=0
+plan_base=""
 holder="${FN64_LANE:-$(git rev-parse --abbrev-ref HEAD)}"
 args=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --fast) fast=1; shift ;;
+    --full) force_full=1; shift ;;
+    --base) plan_base="$2"; shift 2 ;;
     --holder) holder="$2"; shift 2 ;;
     *) echo "local-gate: unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -70,6 +78,7 @@ light_pid="" light_log="" light_rc="" light_steps=0
 gate_report() {
   local rc=$? verdict=pass
   set +e
+  rm -f "${affected_plan:-}"
   trap '' PIPE
   if [[ -n "$light_pid" ]] && kill -0 "$light_pid" 2>/dev/null; then
     pkill -TERM -P "$light_pid" 2>/dev/null; kill -TERM "$light_pid" 2>/dev/null
@@ -81,6 +90,30 @@ gate_report() {
 }
 trap gate_report EXIT
 step() { python3 scripts/gate-timings.py run --step "$1" -- "${@:2}"; }
+
+# Scope: the changed crates plus their reverse dependencies, or the whole workspace. The plan
+# file also goes to scripts/ci-feature-lanes.py, so every cargo step sees the same crate set.
+python3 scripts/pipeline-affected.py --self-test >/dev/null
+affected_plan="$(mktemp "${TMPDIR:-/tmp}/fn64-gate-plan.XXXXXX")"
+if [[ -n "${FN64_GATE_PLAN:-}" ]]; then
+  # Replay a saved plan, to time what a past commit's scope would have cost on this tree.
+  # Such a run proves nothing about the tree, so it records no receipt.
+  cp "$FN64_GATE_PLAN" "$affected_plan"
+  gate_tree=""
+else
+  if [[ $force_full -eq 0 ]] && ! python3 scripts/main-watch.py alive >/dev/null 2>&1; then
+    echo "local-gate: main-watch is not running, so nothing re-gates main in full after a landing: gating every crate" >&2
+    force_full=1
+  fi
+  plan_args=(plan --out "$affected_plan")
+  [[ $force_full -eq 1 ]] && plan_args+=(--full)
+  [[ -n "$plan_base" ]] && plan_args+=(--base "$plan_base")
+  python3 scripts/pipeline-affected.py "${plan_args[@]}" >/dev/null
+fi
+gate_scope="$(python3 scripts/pipeline-affected.py describe --plan "$affected_plan")"
+gate_crates="$(python3 scripts/pipeline-affected.py describe --plan "$affected_plan" --crates)"
+printf '== gate scope: %s\n' "$gate_scope"
+scope_cmd() { python3 scripts/pipeline-affected.py rewrite --plan "$affected_plan" --family "$1" -- "${@:2}"; }
 
 python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
 python3 scripts/pipeline-gate-run.py --self-test >/dev/null
@@ -95,10 +128,10 @@ else
   skip=(); light_families=(--only light --only lightfull)
 fi
 if [[ "${FN64_GATE_LIGHT:-on}" == "off" ]]; then
-  listing=$(python3 scripts/pipeline-ci-steps.py ${skip[@]+"${skip[@]}"})
+  listing=$(python3 scripts/pipeline-ci-steps.py --with-family ${skip[@]+"${skip[@]}"})
   light_listing=""
 else
-  listing=$(python3 scripts/pipeline-ci-steps.py ${skip[@]+"${skip[@]}"} --skip light --skip lightfull)
+  listing=$(python3 scripts/pipeline-ci-steps.py --with-family ${skip[@]+"${skip[@]}"} --skip light --skip lightfull)
   light_listing=$(python3 scripts/pipeline-ci-steps.py "${light_families[@]}")
 fi
 [[ -n "$listing" ]] || { echo "local-gate: no steps parsed from ci.yml" >&2; exit 1; }
@@ -118,7 +151,9 @@ if [[ -n "$light_listing" ]]; then
 fi
 
 count=0
-while IFS= read -r cmd; do
+while IFS=$'\t' read -r family ci_cmd; do
+  cmd="$(scope_cmd "$family" "$ci_cmd")"
+  if [[ -z "$cmd" ]]; then printf '\n== skipped (no affected crate): %s\n' "$ci_cmd"; continue; fi
   printf '\n== %s\n' "$cmd"
   step "$cmd" bash -c "$cmd" </dev/null
   count=$((count + 1))
@@ -130,15 +165,19 @@ done <<< "$listing"
 # settle, and every gate step that touches it pays again (scripts/check-fresh-build.py).
 if [[ $fast -eq 0 ]]; then
   python3 scripts/check-fresh-build.py --self-test >/dev/null
-  printf '\n== no-op rebuild check\n'
-  step "no-op rebuild check" python3 scripts/check-fresh-build.py -- cargo test --workspace --no-run
-  count=$((count + 1))
+  fresh_cmd="$(scope_cmd test cargo test --workspace --no-run)"
+  if [[ -n "$fresh_cmd" ]]; then
+    printf '\n== no-op rebuild check\n'
+    # shellcheck disable=SC2086 -- the rewritten command is shell-quoted tokens
+    step "no-op rebuild check" python3 scripts/check-fresh-build.py -- $fresh_cmd
+    count=$((count + 1))
+  fi
 fi
 
 # Portable feature-configuration lanes (portable-tests.yml), on this host:
 # scripts/ci-feature-lanes.py reads .github/ci/feature-lanes.json, the same data
 # CI fans out, so a lane added there runs here. --fast is the cheap subset.
-lane_args=(local)
+lane_args=(local --plan "$affected_plan")
 [[ $fast -eq 1 ]] && lane_args+=(--fast)
 printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"
 python3 scripts/ci-feature-lanes.py "${lane_args[@]}"
@@ -151,9 +190,12 @@ if [[ $fast -eq 0 ]]; then
   win_target=x86_64-pc-windows-msvc
   rustup target list --installed | grep -qx "$win_target" \
     || { echo "local-gate: missing rust target $win_target; run: rustup target add $win_target" >&2; exit 1; }
-  printf '\n== cargo check --workspace --target %s\n' "$win_target"
-  step "cargo check --workspace --target $win_target" cargo check --workspace --target "$win_target" -q
-  count=$((count + 1))
+  win_cmd="$(scope_cmd clippy cargo check --workspace --target "$win_target" -q)"
+  if [[ -n "$win_cmd" ]]; then
+    printf '\n== %s\n' "$win_cmd"
+    step "$win_cmd" bash -c "$win_cmd" </dev/null
+    count=$((count + 1))
+  fi
 fi
 
 if [[ -n "$light_pid" ]]; then
@@ -171,6 +213,7 @@ if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
   [[ -n "$gate_log" ]] || { echo "local-gate: no gate log, so no receipt can be recorded" >&2; exit 1; }
   python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)" \
     --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log" \
+    --scope "${gate_scope%%:*}" --crates "$gate_crates" \
     || { echo "local-gate: could not record the receipt" >&2; exit 1; }
   printf '== receipt recorded for tree %s\n' "$gate_tree"
 fi

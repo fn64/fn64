@@ -159,6 +159,13 @@ def valid_entry(e):
             and all(re.fullmatch(r"[0-9a-f]{40,64}", e[k]) for k in ("sha", "tree")))
 
 
+def rustc_version():
+    try:
+        return subprocess.run(["rustc", "-V"], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -358,11 +365,21 @@ class Train:
         body = json.dumps({k: v for k, v in doc.items() if k != "mac"}, sort_keys=True, separators=(",", ":"))
         return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
 
-    def full_receipt(self, tree):
+    def watcher_alive(self):
+        """The post-land full gate (scripts/main-watch.py) is the backstop for an affected-scope
+        receipt: it re-gates main in full after every landing. Without a live watcher nothing
+        covers the crates an affected-scope gate skipped."""
+        return subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("main-watch.py")), "alive"],
+                              cwd=self.cwd, capture_output=True).returncode == 0
+
+    def full_receipt(self, tree, require_full_scope=False):
         """A receipt counts only if the gate wrote it: it parses, names this tree, records a
         passing full run whose log exists, and carries a valid HMAC. A hand-typed file fails the
         MAC. The previous `full v2` format counts until RECEIPT_V2_ACCEPT_UNTIL; the empty
-        files older scripts wrote (some from --fast passes) are not trusted."""
+        files older scripts wrote (some from --fast passes) are not trusted. `scope` is "full" or
+        "affected" (scripts/pipeline-affected.py); a receipt without one is full. A caller that
+        wants the whole workspace gated passes require_full_scope. An affected-scope receipt
+        also needs a live main-watch (watcher_alive) and the toolchain it was gated with."""
         path = self.receipts / tree
         try:
             text = path.read_text()
@@ -370,11 +387,15 @@ class Train:
                 return time.time() < self.v2_until
             doc = json.loads(text)
             key = (self.receipts / ".key").read_bytes()
+            scope = doc.get("scope", "full")
+            if scope != "full" and not (doc.get("rustc") == rustc_version() and self.watcher_alive()):
+                return False
             return (
                 doc.get("schema") == RECEIPT_SCHEMA
                 and doc.get("tree") == tree
                 and doc.get("mode") == "full"
                 and doc.get("exit") == 0
+                and (not require_full_scope or doc.get("scope", "full") == "full")
                 and isinstance(doc.get("log"), str)
                 and Path(doc["log"]).is_file()
                 and hmac.compare_digest(str(doc.get("mac", "")), self.receipt_mac(key, doc))
@@ -388,6 +409,12 @@ class Train:
             "head": meta["head"], "steps": meta["steps"], "holder": meta["holder"],
             "run_id": meta["run_id"], "log": meta["log"], "recorded": int(time.time()),
         }
+        if meta.get("scope", "full") != "full":
+            doc["scope"] = meta["scope"]
+            doc["crates"] = meta.get("crates", "")
+            doc["rustc"] = rustc_version()
+            if not doc["rustc"]:
+                raise SystemExit("land-train: cannot read `rustc -V`, so an affected-scope receipt cannot name its toolchain")
         doc["mac"] = self.receipt_mac(self.receipt_key(), doc)
         tmp = self.receipts / f".{tree}.{tag}.tmp"
         tmp.write_text(json.dumps(doc, indent=1) + "\n")
@@ -1359,6 +1386,15 @@ def self_test():
                          GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1").items():
             os.environ[k] = v
         gate = ["test ! -e bad"]  # the gate fails on any tree with a file named `bad`
+        # A fake toolchain: the light-step stream puts a failing `rustc` first on PATH, and the
+        # receipt code compares `rustc -V` output, so the self-test names its own.
+        fake_bin = tmp / "fake-bin"
+        fake_bin.mkdir()
+        fake_rustc_version = tmp / "fake-rustc-version"
+        fake_rustc_version.write_text("rustc 0.0.0-selftest\n")
+        (fake_bin / "rustc").write_text(f'#!/bin/sh\ncat "{fake_rustc_version}"\n')
+        (fake_bin / "rustc").chmod(0o755)
+        os.environ["PATH"] = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
 
         def sh(cmd, cwd):
             subprocess.run(cmd, cwd=cwd, shell=True, check=True, capture_output=True)
@@ -1620,6 +1656,26 @@ def self_test():
         t.v2_until = 0
         assert not t.full_receipt(tree), "v2 receipt accepted after the grace window"
         t.v2_until = RECEIPT_V2_ACCEPT_UNTIL
+        (t.receipts / tree).write_text(good)
+        assert t.full_receipt(tree, True), "a full-scope receipt failed the --full check"
+        scoped = subprocess.run(me + ["record-receipt", "--tree", tree, "--head", tree, "--steps", "20", "--holder", "selftest",
+                                      "--run-id", "r", "--log", str(gate_log), "--scope", "affected", "--crates", "a,b"],
+                                cwd=main, capture_output=True)
+        assert scoped.returncode == 0, scoped.stderr
+        assert not t.full_receipt(tree), "an affected-scope receipt counted though no main-watch heartbeat exists in this repo"
+        t.watcher_alive = lambda: True
+        assert t.full_receipt(tree) and not t.full_receipt(tree, True), "an affected-scope receipt counted as a full-workspace one"
+        t.watcher_alive = lambda: False
+        assert not t.full_receipt(tree), "an affected-scope receipt counted with no live main-watch"
+        t.watcher_alive = lambda: True
+        scoped_doc = json.loads((t.receipts / tree).read_text())
+        assert scoped_doc.get("rustc"), "an affected-scope receipt did not record the toolchain"
+        fake_rustc_version.write_text("rustc 0.0.0-other\n")
+        assert not t.full_receipt(tree), "an affected-scope receipt counted after the toolchain changed"
+        fake_rustc_version.write_text("rustc 0.0.0-selftest\n")
+        assert t.full_receipt(tree), "an affected-scope receipt rejected under its own toolchain"
+        (t.receipts / tree).write_text((t.receipts / tree).read_text().replace('"affected"', '"full"'))
+        assert not t.full_receipt(tree), "a receipt edited from affected to full was accepted"
         (t.receipts / tree).write_text(good)
 
         def move_main(name):
@@ -2341,7 +2397,9 @@ def main(argv):
     en.add_argument("--holder", required=True)
     en.add_argument("--sha", required=True)
     en.add_argument("--pid", type=int, default=os.getppid())
-    sub.add_parser("has-receipt").add_argument("--sha", required=True)
+    hr = sub.add_parser("has-receipt")
+    hr.add_argument("--sha", required=True)
+    hr.add_argument("--full", action="store_true", help="only a receipt whose gate covered the whole workspace")
     rr = sub.add_parser("record-receipt")
     rr.add_argument("--tree", required=True)
     rr.add_argument("--head", required=True)
@@ -2349,6 +2407,8 @@ def main(argv):
     rr.add_argument("--holder", required=True)
     rr.add_argument("--run-id", required=True)
     rr.add_argument("--log", required=True)
+    rr.add_argument("--scope", choices=["full", "affected"], default="full")
+    rr.add_argument("--crates", default="")
     for name in ("run", "run-main", "withdraw", "status"):
         sub.add_parser(name).add_argument("--key", required=True)
     lr = sub.add_parser("lock-run")
@@ -2363,13 +2423,13 @@ def main(argv):
         print(t.enqueue(ns.holder, ns.sha, ns.pid))
         return 0
     if ns.cmd == "has-receipt":
-        return 0 if t.full_receipt(git("rev-parse", f"{ns.sha}^{{tree}}", cwd=t.cwd)) else 1
+        return 0 if t.full_receipt(git("rev-parse", f"{ns.sha}^{{tree}}", cwd=t.cwd), ns.full) else 1
     if ns.cmd == "record-receipt":
         if not re.fullmatch(r"[0-9a-f]{40,64}", ns.tree):
             raise SystemExit(f"land-train: not a tree id: {ns.tree!r}")
         if not Path(ns.log).is_file():
             raise SystemExit(f"land-train: gate log not found: {ns.log}")
-        t.record_receipt(ns.tree, dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve())))
+        t.record_receipt(ns.tree, dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve()), scope=ns.scope, crates=ns.crates))
         return 0
     if ns.cmd == "withdraw":
         t.withdraw(ns.key)
