@@ -3,10 +3,11 @@
 
 MacBook lanes cannot message the Studio, so a finished branch used to wait for someone to read the lane's thread.
 `scan` fetches origin and prints each origin/mbp/* branch whose head differs from the head last reported and whose
-patches are not all on origin/main yet (a rebase-landed branch has none left, per `git cherry`). Reported heads are
-kept in <git-common-dir>/fn64-mbp-poll/seen.json, so a branch is reported again only after its next push.
+commits are not all on origin/main yet (matched by patch-id, or by author time + subject when a landing re-resolved
+generated files). The baseline is "not on main and not excluded", never "pushed since the poller started": the first
+scan reports every unlanded branch. Reported heads are kept in <git-common-dir>/fn64-mbp-poll/seen.json, so a branch is reported again only after its next push.
 
-  mbp-poll.py scan [--seed] [--no-fetch]   print `<ref> <sha> <subject>` per new head; --seed records without printing
+  mbp-poll.py scan [--no-fetch]            print `<ref> <sha> <subject>` per new head
   mbp-poll.py watch [--interval SECS]      scan in a loop, one line per new head (for a Monitor)
   mbp-poll.py land <ref>                   worktree + sync-main + land.sh --holder mbp-<lane>-<sha7>
   mbp-poll.py --self-test
@@ -53,10 +54,19 @@ def save_seen(path: Path, seen: dict[str, str]) -> None:
     os.replace(tmp, path)
 
 
-def carries_unlanded_work(repo: Path, ref: str) -> bool:
+def landed_keys(repo: Path) -> set[str]:
+    return set(git(repo, "log", "-n", "5000", "--format=%at %s", "origin/main").splitlines())
+
+
+def carries_unlanded_work(repo: Path, ref: str, landed: set[str]) -> bool:
+    """A commit counts as landed when its patch is on main (`git cherry`) or main holds a commit with its author
+    time and subject: a rebase keeps both, so a landing whose generated files were re-resolved still matches."""
     if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ref, "origin/main"]).returncode == 0:
         return False
-    return any(line.startswith("+") for line in git(repo, "cherry", "origin/main", ref).splitlines())
+    for line in git(repo, "cherry", "origin/main", ref).splitlines():
+        if line.startswith("+") and git(repo, "log", "-1", "--format=%at %s", line.split()[1]) not in landed:
+            return True
+    return False
 
 
 def mbp_heads(repo: Path) -> dict[str, str]:
@@ -77,20 +87,21 @@ def held(ref: str, excluded: set[str]) -> bool:
     return ref in excluded or ref.endswith(HOLD_SUFFIXES)
 
 
-def scan(repo: Path, seed: bool = False, fetch: bool = True) -> list[tuple[str, str, str]]:
+def scan(repo: Path, fetch: bool = True) -> list[tuple[str, str, str]]:
     if fetch:
         git(repo, "fetch", "--quiet", "--prune", "origin")
     path = state_path(repo)
     seen = load_seen(path)
     excluded = excluded_refs(repo)
+    landed = landed_keys(repo)
     fresh = []
     for ref, sha in sorted(mbp_heads(repo).items()):
-        if held(ref, excluded) or seen.get(ref) == sha or not carries_unlanded_work(repo, ref):
+        if held(ref, excluded) or seen.get(ref) == sha or not carries_unlanded_work(repo, ref, landed):
             continue
         seen[ref] = sha
         fresh.append((ref, sha, git(repo, "log", "-1", "--format=%s", sha)))
     save_seen(path, seen)
-    return [] if seed else fresh
+    return fresh
 
 
 def holder_for(ref: str, sha: str) -> str:
@@ -163,11 +174,20 @@ def self_test() -> None:
         run(work, "push", "-q", "origin", "main")
         assert scan(studio) == [], "a branch whose patches are all on main is not reported"
 
-        push_branch("mbp/lane2/c", ["c1"])
-        assert scan(studio, seed=True) == [], "--seed records without reporting"
-        assert scan(studio) == [], "seeded head stays quiet"
+        early = push_branch("mbp/lane2/c", ["c1"])
+        assert [r[:2] for r in scan(studio)] == [("origin/mbp/lane2/c", early)], "a head pushed before any scan is reported"
         later = push_branch("mbp/lane2/c", ["c1", "c2"])
-        assert [r[:2] for r in scan(studio)] == [("origin/mbp/lane2/c", later)], "push after seeding is picked up"
+        assert [r[:2] for r in scan(studio)] == [("origin/mbp/lane2/c", later)], "the next push is reported again"
+
+        branch_head = push_branch("mbp/lane4/resolved", ["r1"])
+        run(work, "checkout", "-q", "main")
+        run(work, "pull", "-q", "--ff-only", "origin", "main")
+        run(work, "cherry-pick", branch_head)
+        (work / "generated").write_text("re-resolved")
+        run(work, "add", "generated")
+        run(work, "commit", "-q", "--amend", "--no-edit")
+        run(work, "push", "-q", "origin", "main")
+        assert scan(studio) == [], "a landing with a different patch-id but the same author time and subject is landed"
         push_branch("mbp/lane3/probe-diag", ["d1"])
         assert scan(studio) == [], "a -diag branch is never reported"
         push_branch("mbp/lane3/stack", ["s1"])
@@ -188,7 +208,6 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
     s = sub.add_parser("scan")
-    s.add_argument("--seed", action="store_true")
     s.add_argument("--no-fetch", action="store_true")
     w = sub.add_parser("watch")
     w.add_argument("--interval", type=int, default=120)
@@ -200,7 +219,7 @@ def main() -> int:
         return 0
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     if args.cmd == "scan":
-        for ref, sha, subject in scan(repo, args.seed, not args.no_fetch):
+        for ref, sha, subject in scan(repo, not args.no_fetch):
             print(f"{ref} {sha[:12]} {subject}")
     elif args.cmd == "watch":
         while True:

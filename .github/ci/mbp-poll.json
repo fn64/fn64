@@ -2,6 +2,8 @@
   "_doc": "Branches scripts/mbp-poll.py never reports (docs/PIPELINE.md#macbook-lane-branches). Key: branch name under origin/, value: why. A name ending -diag or -hold is excluded without an entry.",
   "exclude": {
     "mbp/lane5/interrupt-window-boundary": "Lane 3 lands the interrupt fix as a stack",
-    "mbp/lane5/gk-gfxstop-combined": "diagnostic only"
+    "mbp/lane5/gk-gfxstop-combined": "diagnostic only",
+    "mbp/lane5/force-guest-kernel-diag": "diagnostic only",
+    "mbp/lane5/force-guest-kernel-diag-v2": "diagnostic only"
   }
 }

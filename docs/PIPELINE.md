@@ -158,10 +158,12 @@ own PIDs or group, never `pkill -f` on a shared name; see `docs/CI.md`.
 
 MacBook lanes cannot message the Studio, so a finished `mbp/*` branch used to wait for someone to read the lane's
 thread. `scripts/mbp-poll.py scan` fetches `origin` and prints each `origin/mbp/*` branch whose head differs from the
-head it last reported and which still carries patches main lacks (`git cherry origin/main <ref>` has a `+`; a
-rebase-landed branch has none). Reported heads live in `<git-common-dir>/fn64-mbp-poll/seen.json`; a branch is
-reported again only after its next push. `scan --seed` records the current heads without reporting, for the first run.
-`watch` loops `scan` for a Monitor. `land <ref>` makes a worktree beside the checkout, runs `sync-main.sh`, then
+head it last reported and which still carries a commit main lacks. A commit counts as landed when `git cherry
+origin/main <ref>` marks it `-`, or when main holds a commit with the same author time and subject (a rebase keeps
+both, so a landing that re-resolved generated files still matches). The baseline is "not on main and not excluded",
+never "pushed since the poller started": the first scan reports every unlanded branch. Reported heads live in
+`<git-common-dir>/fn64-mbp-poll/seen.json`; a branch is reported again only after its next push. `watch` loops `scan`
+for a Monitor. `land <ref>` makes a worktree beside the checkout, runs `sync-main.sh`, then
 `land.sh --holder mbp-<lane>-<sha7>`, so a MacBook branch takes the same gate and merge train as any other.
 A branch whose name ends in `-diag` or `-hold`, or that `.github/ci/mbp-poll.json` lists under `exclude` (read from
 `origin/main`), is never reported; `land <ref>` still lands any ref named explicitly.
