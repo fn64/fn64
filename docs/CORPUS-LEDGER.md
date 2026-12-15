@@ -376,6 +376,22 @@ with whatever else that block holds.
   older measurement at the same sha does not supersede a newer one. Every
   other kind shows in history and diff.
 
+## Behavior changes
+
+Commits that move rows without a ROM changing. When a `diff` or regression
+spans one, attribute the shift to it unless a run measures otherwise. Run
+shas are compared by ancestry (`git merge-base --is-ancestor <change> <run
+sha>`), not by date.
+
+| from | what changed | rows it moves |
+|---|---|---|
+| 8537284e7 | `gfx_tasks` counts raw-kick RSP tasks (#363) | Stage C; see [What the columns mean](#what-the-columns-mean) |
+| e6e4d4d17 | `shim.audio` no longer counts each audio StartGo twice | stored `raw` only; no metric reads it |
+| f625add92 | Link calls resolve host-first (Lane 3). Dynamic: a taken BLTZAL, BGEZAL or likely form goes through ResolveCall instead of a plain transfer. Field and reel AOT (live images): every JAL and taken BxxAL exits through ResolveCall. Lane 3 reports probe and pinned images byte-unchanged and the shipped shell unaffected. | any stage in dynamic and AOT runtime kinds |
+
+On 2026-12-15, when the f625add92 entry was added, no runtime run in the
+ledger measured f625add92 or later.
+
 ## Failure signatures
 
 `tools/corpus-ledger/signature.py` is the one normalizer. The corpus reel
