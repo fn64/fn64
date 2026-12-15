@@ -2858,6 +2858,27 @@ The Rust lanes record it in `fn64_cpu_runtime::charge_mmio_stall_cycles`. That
 value counts against the slice budget, is included in interior CP0 Count reads,
 and is charged at the runner's next checkpoint.
 
+Guest CPU time follows `fn64_cpu_runtime::cpi` (#357), charged into the same
+stall account. The base cost is one PCycle per instruction. On top of that,
+each block pays two kinds of stall:
+
+- Static stalls, from the VR4300 User's Manual and computed once when a block
+  is admitted:
+  - a load-use interlock, with n64brew's field-match quirk;
+  - a store followed by another memory operation;
+  - multiply and divide latency (Table 3-12);
+  - FPU latency and dependent use (Table 7-14).
+- Instruction-cache misses, from a 16 KiB direct-mapped, 32-byte-line tag model.
+  A block checks it once per line it spans. A miss costs 19 PCycles of refill
+  plus the RDRAM access time M. M has no public measurement, so the model uses
+  30 PCycles, the upper end of n64brew's "10-20+" MasterClocks. KSEG1 fetches
+  pay an uncached word read per instruction instead.
+
+`CACHE` I-cache invalidates clear the modeled tags; a Hit Invalidate on a
+TLB-mapped address has no physical tag to match and leaves them alone. The data cache, uncached data
+accesses and FPU early-out are not modeled. The dynamic lane charges this
+model; the AOT and generated-C lanes still charge one cycle per instruction.
+
 `FN64_PRESENTATION_TRACE` plus a unique `FN64_PRESENTATION_TRACE_ID` writes a
 separate bounded JSONL stream at clean exit. It correlates continuity changes,
 complete AI DMA playback anchors, and successfully presented VI fields using

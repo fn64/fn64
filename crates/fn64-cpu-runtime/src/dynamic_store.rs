@@ -186,6 +186,10 @@ pub struct DynamicBasicBlockRef<'a> {
     pub identity: DynamicMappedUnitIdentityV1,
     pub instrs: &'a [DecodedDynamicInstr],
     pub terminator: BlockTerminatorKind,
+    /// `static_stalls[k]`: [`crate::cpi`] static stall of `instrs[..=k]`.
+    pub static_stalls: &'a [u32],
+    /// The I-cache lines the block fetches, in order.
+    pub icache_lines: &'a [crate::cpi::ICacheLine],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +200,8 @@ struct SlabBlockHeader {
     slab_offset: u32,
     len: u8,
     terminator: BlockTerminatorKind,
+    line_offset: u32,
+    line_len: u8,
 }
 
 /// Strongly-typed storage seam for decoded dynamic basic blocks.
@@ -238,6 +244,8 @@ pub trait DynamicUnitStore {
 /// `BlockKey64` L2 map.
 pub struct SlabDynamicUnitStore {
     instr_slab: Vec<DecodedDynamicInstr>,
+    stall_slab: Vec<u32>,
+    line_slab: Vec<crate::cpi::ICacheLine>,
     headers: Vec<SlabBlockHeader>,
     l1_by_pa0: Box<[Option<UnitIndex>; DYNAMIC_BLOCK_L1_SLOTS]>,
     l2_by_key: HashMap<BlockKey64, UnitIndex>,
@@ -248,6 +256,8 @@ impl SlabDynamicUnitStore {
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
             instr_slab: Vec::new(),
+            stall_slab: Vec::new(),
+            line_slab: Vec::new(),
             headers: Vec::new(),
             l1_by_pa0: vec![None; DYNAMIC_BLOCK_L1_SLOTS]
                 .into_boxed_slice()
@@ -285,6 +295,7 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
         let header = *self.headers.get(index.as_usize())?;
         let start = header.slab_offset as usize;
         let end = start + header.len as usize;
+        let lines = header.line_offset as usize;
         Some(DynamicBasicBlockRef {
             index,
             key: header.key,
@@ -292,6 +303,8 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
             identity: header.identity,
             instrs: &self.instr_slab[start..end],
             terminator: header.terminator,
+            static_stalls: &self.stall_slab[start..end],
+            icache_lines: &self.line_slab[lines..lines + header.line_len as usize],
         })
     }
 
@@ -311,7 +324,12 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
         }
         let slab_offset = u32::try_from(self.instr_slab.len()).ok()?;
         let index = UnitIndex::new(u32::try_from(self.headers.len()).ok()?);
+        let lines = crate::cpi::block_lines(instrs.iter().map(|item| item.pa.get()));
+        let line_offset = u32::try_from(self.line_slab.len()).ok()?;
+        let line_len = u8::try_from(lines.len()).ok()?;
         self.instr_slab.extend_from_slice(instrs);
+        self.stall_slab
+            .extend(crate::cpi::cumulative_static_stalls(instrs.iter().map(|item| item.word)));
         self.headers.push(SlabBlockHeader {
             key,
             bank,
@@ -319,7 +337,10 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
             slab_offset,
             len: instrs.len() as u8,
             terminator,
+            line_offset,
+            line_len,
         });
+        self.line_slab.extend(lines);
         self.l2_by_key.insert(key, index);
         self.l1_by_pa0[instrs[0].pa.l1_slot()] = Some(index);
         Some(index)

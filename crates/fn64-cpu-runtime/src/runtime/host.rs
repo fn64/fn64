@@ -489,12 +489,13 @@ fn describe_claimants(claimants: &[(usize, &'static str, RecompFunc)]) -> String
 /// The hooks are thread-local like host lookup because guest execution is
 /// single-threaded; ordinary RDRAM accesses remain direct checked slice I/O.
 /// Installing or clearing them starts a new run, so it also discards any
-/// device stall an earlier run left uncharged.
+/// stall an earlier run left uncharged and starts with a cold I-cache.
 pub fn set_mmio_hooks(
     read: Option<MmioRead>,
     write: Option<MmioWrite>,
 ) -> (Option<MmioRead>, Option<MmioWrite>) {
     MMIO_STALL_CYCLES.with(|stall| stall.set(0));
+    crate::cpi::reset_icache();
     let previous_read = MMIO_READ.with(|slot| slot.replace(read));
     let previous_write = MMIO_WRITE.with(|slot| slot.replace(write));
     (previous_read, previous_write)
@@ -513,6 +514,12 @@ pub fn charge_mmio_stall_cycles(cycles: u32) {
                 .expect("MMIO stall cycle count overflow"),
         )
     });
+}
+
+/// Record CPU pipeline and instruction-fetch stalls ([`crate::cpi`]) in the
+/// same account as device-access stalls.
+pub fn charge_cpu_stall_cycles(cycles: u32) {
+    charge_mmio_stall_cycles(cycles);
 }
 
 /// Device-access stall cycles not yet charged to the executor.
