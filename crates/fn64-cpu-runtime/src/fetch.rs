@@ -978,10 +978,6 @@ impl DynamicMappedUnitCatalogV1 {
 
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
-        let uncached_fetch = crate::cpi::fetch_is_uncached(attempted_entry.pc.get());
-        if !uncached_fetch {
-            crate::charge_cpu_stall_cycles(crate::cpi::fetch_lines(block.icache_lines));
-        }
         let run = run_predecoded_basic_block_with_memory_port(
             bank,
             attempted_entry.pc,
@@ -995,13 +991,16 @@ impl DynamicMappedUnitCatalogV1 {
         .unwrap_or_else(|unsupported| {
             BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
         });
-        if let Some(retired) = run.instructions.checked_sub(1) {
-            let retired = (retired as usize).min(block.static_stalls.len() - 1);
-            let mut stall = block.static_stalls[retired];
-            if uncached_fetch {
-                stall += run.instructions * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES;
-            }
-            crate::charge_cpu_stall_cycles(stall);
+        // The block's CPU cycle model, charged at exit for what it retired,
+        // as the AOT runners do (`crate::cpi`).
+        if let Some(last) = run.instructions.checked_sub(1) {
+            let last = (last as usize).min(block.static_stalls.len() - 1);
+            let fetch = if crate::cpi::fetch_is_uncached(attempted_entry.pc.get()) {
+                run.instructions * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
+            } else {
+                crate::cpi::fetch_lines(&block.icache_lines[..usize::from(block.lines_spanned[last])])
+            };
+            crate::charge_cpu_stall_cycles(block.static_stalls[last] + fetch);
         }
 
         Ok(DynamicMappedBlockViewV1 {

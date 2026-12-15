@@ -2899,22 +2899,33 @@ Guest CPU time follows `fn64_cpu_runtime::cpi` (#357), charged into the same
 stall account. The base cost is one PCycle per instruction. On top of that,
 each block pays two kinds of stall:
 
-- Static stalls, from the VR4300 User's Manual and computed once when a block
-  is admitted:
+- Static stalls, from the VR4300 User's Manual, a pure function of the
+  instruction words:
   - a load-use interlock, with n64brew's field-match quirk;
   - a store followed by another memory operation;
   - multiply and divide latency (Table 3-12);
   - FPU latency and dependent use (Table 7-14).
-- Instruction-cache misses, from a 16 KiB direct-mapped, 32-byte-line tag model.
-  A block checks it once per line it spans. A miss costs 19 PCycles of refill
+- Instruction-cache misses, from a 16 KiB direct-mapped, 32-byte-line tag model,
+  checked once per line the block's retired instructions span. A miss costs 19 PCycles of refill
   plus the RDRAM access time M. M has no public measurement, so the model uses
   30 PCycles, the upper end of n64brew's "10-20+" MasterClocks. KSEG1 fetches
   pay an uncached word read per instruction instead.
 
 `CACHE` I-cache invalidates clear the modeled tags; a Hit Invalidate on a
 TLB-mapped address has no physical tag to match and leaves them alone. The data cache, uncached data
-accesses and FPU early-out are not modeled. The dynamic lane charges this
-model; the AOT and generated-C lanes still charge one cycle per instruction.
+accesses and FPU early-out are not modeled.
+
+The dynamic lane and the AOT bank runners (dense and sparse) charge the model
+identically, when a block exits, for what it retired; `tests/cpi_parity.rs`
+runs one block through all three and requires the same Count. The dynamic
+lane precomputes each admitted block's stall prefix. An AOT runner turn runs
+straight from its entry to its first control transfer, so its arms add the
+same constants and its exit charges the I-cache lines of
+`[entry, entry + 4 * executed)`; it takes the physical address as
+`entry & 0x1FFF_FFFF`, which is exact for KSEG0 code. An interior Count read
+sees only what earlier blocks charged, in both lanes. The whole-function
+Rust and generated-C lanes count no instructions (their time comes from
+back-edge and OS-call charges), so the model does not apply to them.
 
 `FN64_PRESENTATION_TRACE` plus a unique `FN64_PRESENTATION_TRACE_ID` writes a
 separate bounded JSONL stream at clean exit. It correlates continuity changes,

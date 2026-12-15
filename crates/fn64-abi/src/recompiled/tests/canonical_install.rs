@@ -861,6 +861,8 @@ fn dynamic_attempted_alias_with_zero_charge_cannot_borrow_aggregate_work() {
 #[cfg(feature = "dynamic-mapped-runtime")]
 #[test]
 fn canonical_unified_exact_static_key_withhold_preserves_branch_delay_budget() {
+    // A cold I-cache refill would spend this test's few-instruction budget.
+    warm_icache(&(0..16).map(|k| GuestPc::new(INSTALL_PC.get() + 4 * k)).collect::<Vec<_>>());
     let bank = BankId::new(0xca7a);
     let selected = ExecutionKey::new(bank, INSTALL_PC);
     let target = ExecutionKey::new(bank, GuestPc::new(INSTALL_PC.get() + 8));
@@ -980,6 +982,8 @@ fn canonical_unified_transfer_probe_stops_before_static_code_and_rejects_misalig
 #[cfg(feature = "dynamic-mapped-runtime")]
 #[test]
 fn canonical_unified_budget_static_miss_dynamic_static_no_replay() {
+    // A cold I-cache refill would spend this test's few-instruction budget.
+    warm_icache(&(0..16).map(|k| GuestPc::new(INSTALL_PC.get() + 4 * k)).collect::<Vec<_>>());
     let bank = BankId::new(0xca7d);
     let dynamic_pc = GuestPc::new(INSTALL_PC.get() + 0x10);
     let static_resume = GuestPc::new(INSTALL_PC.get() + 0x20);

@@ -636,11 +636,12 @@ fn emit_dense_bank_runner_inner(
         name
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
+    let _ = writeln!(out, "    let mut stall = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
     let _ = writeln!(
         out,
-        "        ($exit:expr) => {{ return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }};",
+        "        ($exit:expr) => {{{{ {CHARGE_CPI} return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }}}};",
         bank.get()
     );
     let _ = writeln!(out, "    }}");
@@ -750,6 +751,7 @@ fn emit_dense_bank_runner_inner(
             let _ = writeln!(out, "            }}");
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
             let _ = writeln!(out, "            executed += 2;");
+            emit_stall(&mut out, pair_stall(words[index], delay_word));
             emit_bank_control_transfer(&mut out, instr, vram, Some(delay), vram + 4, bank, &domain);
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
@@ -773,6 +775,7 @@ fn emit_dense_bank_runner_inner(
             }
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             let _ = writeln!(out, "            executed += 1;");
+            emit_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(words[index]));
             let next = vram + 4;
             let may_continue_locally = next < bank_end;
             let _ = writeln!(
@@ -780,6 +783,10 @@ fn emit_dense_bank_runner_inner(
                 "            if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ finish!(exit); }}"
             );
             if may_continue_locally {
+                emit_stall(
+                    &mut out,
+                    fn64_cpu_runtime::cpi::interlock_stall(words[index], words[index + 1]),
+                );
                 let _ = writeln!(out, "            pc = {next:#010X}; continue 'run;");
             } else if domain.contains(next) {
                 emit_proven_or_resolved_transfer(&mut out, bank, next, &domain, 12);
@@ -856,6 +863,7 @@ fn emit_sparse_bank_runner_inner(
     blocks.sort_by_key(|block| block.vram);
     let mut ranges = Vec::with_capacity(blocks.len());
     let mut instrs = BTreeMap::new();
+    let mut raw = BTreeMap::new();
     let mut previous_end = None;
     for block in blocks {
         assert!(
@@ -888,6 +896,7 @@ fn emit_sparse_bank_runner_inner(
         }
         for (index, word) in block.words.iter().copied().enumerate() {
             let pc = block.vram + index as u32 * 4;
+            raw.insert(pc, word);
             assert!(
                 instrs.insert(pc, decode(word)).is_none(),
                 "sparse bank {} contains duplicate instruction at {pc:#010X}",
@@ -928,11 +937,12 @@ fn emit_sparse_bank_runner_inner(
         bank.name
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
+    let _ = writeln!(out, "    let mut stall = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
     let _ = writeln!(
         out,
-        "        ($exit:expr) => {{ return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }};",
+        "        ($exit:expr) => {{{{ {CHARGE_CPI} return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }}}};",
         bank.bank.get()
     );
     let _ = writeln!(out, "    }}");
@@ -991,6 +1001,7 @@ fn emit_sparse_bank_runner_inner(
             let _ = writeln!(out, "            }}");
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
             let _ = writeln!(out, "            executed += 2;");
+            emit_stall(&mut out, pair_stall(raw[&vram], raw[&delay_vram]));
             emit_bank_control_transfer(
                 &mut out, instr, vram, delay, delay_vram, bank.bank, &domain,
             );
@@ -1018,6 +1029,7 @@ fn emit_sparse_bank_runner_inner(
             }
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             let _ = writeln!(out, "            executed += 1;");
+            emit_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(raw[&vram]));
             let next = vram
                 .checked_add(4)
                 .expect("sparse bank fallthrough address exceeds u32");
@@ -1027,6 +1039,10 @@ fn emit_sparse_bank_runner_inner(
                 "            if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ finish!(exit); }}"
             );
             if may_continue_locally {
+                emit_stall(
+                    &mut out,
+                    fn64_cpu_runtime::cpi::interlock_stall(raw[&vram], raw[&next]),
+                );
                 let _ = writeln!(out, "            pc = {next:#010X}; continue 'run;");
             } else {
                 emit_resolve_transfer(&mut out, bank.bank, next, 12);
@@ -1063,6 +1079,26 @@ fn emit_sparse_bank_runner_inner(
         let _ = writeln!(out, "}}");
     }
     out
+}
+
+/// Book a runner turn's CPU cycle model when it exits: the static stalls its
+/// arms added to `stall`, and the I-cache lines (or KSEG1 word reads) its
+/// `executed` instructions span. Every turn runs straight from `entry` until
+/// its first control transfer, so those instructions are consecutive
+/// ([`fn64_cpu_runtime::cpi`]).
+const CHARGE_CPI: &str = "let owed = stall + fn64_cpu_runtime::cpi::block_fetch_cost(entry.pc.get(), entry.pc.get() & 0x1FFF_FFFF, executed); if owed != 0 { fn64_cpu_runtime::charge_cpu_stall_cycles(owed); }";
+
+fn emit_stall(out: &mut String, cycles: u32) {
+    if cycles != 0 {
+        let _ = writeln!(out, "            stall += {cycles};");
+    }
+}
+
+/// A branch and its delay slot: their own latencies and the interlock
+/// between them. The pair retires together, as in the dynamic lane.
+fn pair_stall(branch: u32, delay: u32) -> u32 {
+    use fn64_cpu_runtime::cpi::{interlock_stall, own_stall};
+    own_stall(branch) + interlock_stall(branch, delay) + own_stall(delay)
 }
 
 struct ExecutionDomain<'a> {
