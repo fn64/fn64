@@ -139,6 +139,9 @@ pub struct BootOptions {
     pub log_tag: &'static str,
     /// Execution-destination history plus spin telemetry, for wait-PC sampling.
     pub wait_pc_telemetry: bool,
+    /// Diagnostic: select GuestKernel even when discovery found kernel
+    /// bindings, dropping every boot binding and the dynamic recognizer.
+    pub force_guest_kernel: bool,
 }
 
 pub fn boot(
@@ -153,6 +156,7 @@ pub fn boot(
             audio: Some(audio),
             log_tag: "corpus-reel",
             wait_pc_telemetry: false,
+            force_guest_kernel: false,
         },
     )
 }
@@ -179,6 +183,7 @@ pub fn boot_with_program(
         audio,
         log_tag,
         wait_pc_telemetry,
+        force_guest_kernel,
     } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
@@ -293,27 +298,31 @@ pub fn boot_with_program(
         }
     };
 
-    let has_host_kernel = timer_family_fallback.is_none()
-        && bindings.iter().any(|b| {
-            matches!(
-                b.shim,
-                Shim::OsCreateThread
-                    | Shim::OsStartThread
-                    | Shim::OsSetEventMesg
-                    | Shim::OsRecvMesg
-                    | Shim::OsSendMesg
-                    | Shim::OsCreateMesgQueue
-            )
-        });
+    let binds_host_kernel = bindings.iter().any(|b| {
+        matches!(
+            b.shim,
+            Shim::OsCreateThread
+                | Shim::OsStartThread
+                | Shim::OsSetEventMesg
+                | Shim::OsRecvMesg
+                | Shim::OsSendMesg
+                | Shim::OsCreateMesgQueue
+        )
+    });
+    let has_host_kernel =
+        binds_host_kernel && timer_family_fallback.is_none() && !force_guest_kernel;
     if !has_host_kernel {
         let dropped = bindings.len();
         bindings.clear();
         fn64_abi::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
-        match &timer_family_fallback {
-            Some(error) => eprintln!(
+        match (&timer_family_fallback, force_guest_kernel) {
+            (_, true) => eprintln!(
+                "[{log_tag}] kernel_authority=GuestKernel (forced; dropped {dropped})"
+            ),
+            (Some(error), false) => eprintln!(
                 "[{log_tag}] kernel_authority=GuestKernel (timer family fallback: osStopTimer {error:?} beside a host osSetTimer; dropped {dropped})"
             ),
-            None => eprintln!(
+            (None, false) => eprintln!(
                 "[{log_tag}] kernel_authority=GuestKernel (0 kernel bindings; dropped {dropped})"
             ),
         }
