@@ -386,7 +386,7 @@ def funnel(state: State, total: int) -> list[dict]:
 
 # --- same-build A->D chain -----------------------------------------------------------
 
-IMAGE_KINDS = ("sweep-60f", "sweep-180f", "census-600f", "census-1800f", "reel")
+IMAGE_KINDS = ("sweep-60f", "sweep-180f", "census-600f", "census-1800f", "aot-60f", "aot-600f", "reel")
 CHAIN_STEPS = ("A", "image", "D0", "D1", "D2")
 
 

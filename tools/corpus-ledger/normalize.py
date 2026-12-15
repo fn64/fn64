@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 import signature as sig
 from store import Result
 
-RUNTIME_KINDS = {"sweep-60f", "sweep-180f", "census-600f", "census-1800f", "reel", "diag"}
+RUNTIME_KINDS = {"sweep-60f", "sweep-180f", "census-600f", "census-1800f", "aot-60f", "aot-600f", "reel", "diag"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 # libultra OS_EVENT_* numbering (public libultra headers), used to name what a blocked queue waits for.
 OS_EVENTS = {0: "SW1", 1: "SW2", 2: "CART", 3: "COUNTER", 4: "SP", 5: "SI", 6: "AI", 7: "VI", 8: "PI", 9: "DP",

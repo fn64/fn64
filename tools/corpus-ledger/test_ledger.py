@@ -968,6 +968,28 @@ class RecordTests(unittest.TestCase):
         got = {r["rom_sha256"]: r["stage_a"] for r in store.connect(self.ldir).execute("SELECT rom_sha256, stage_a FROM results")}
         self.assertEqual((got[ROMS[0]], got[ROMS[1]]), ("pass", "refuse"))
 
+    def test_aot_field_kinds_are_their_own_series(self):
+        live = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 5, "gfx_tasks": 2, "blank": False}]
+        dead = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 0, "gfx_tasks": 0, "blank": True}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--no-html", str(self.sweep("s.jsonl", live)))[0], 0)
+        rc, out = self.cli("record", "--kind", "aot-60f", "--sha", self.sha_b, "--no-html", str(self.sweep("a1.jsonl", dead)))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("REGRESSION", out)
+        rc, out = self.cli("record", "--kind", "aot-600f", "--sha", self.sha_b, "--no-html", str(self.sweep("a6.jsonl", live)))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.cli("record", "--kind", "aot-600f", "--sha", self.sha_b, "--no-html", str(self.sweep("a7.jsonl", dead)))
+        self.assertIn("REGRESSION", out)
+        runs = store.runs(store.connect(self.ldir))
+        self.assertEqual([r["exec_mode"] for r in runs], [None, "aot", "aot", "aot"])
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertIs(views.latest_matrix(state, list(ROMS))[ROMS[0]]["stages"]["B"][0], True)
+        rc, out = self.cli("diff", f"#{runs[0]['run_id']}", f"#{runs[1]['run_id']}")
+        self.assertNotEqual(rc, 0)
+        rc, out = self.cli("record", "--kind", "aot-60f", "--sha", self.sha_a, "--mode", "dynamic", "--no-html",
+                           str(self.sweep("a8.jsonl", [{"sha256": ROMS[1], "rc": 0}])))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("contradicts", out)
+
     def test_scrub_ignores_rs_and_error_text_inside_a_file_name(self):
         for message, want in {
             "open /vault/cache.rs/PRIVATE.z64: Permission denied": "refuse:open <path>: Permission denied",

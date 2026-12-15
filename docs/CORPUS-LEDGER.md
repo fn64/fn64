@@ -24,6 +24,7 @@ diff but never in the latest-main matrix or the funnel. Kinds:
 | `boot-capture` | boot capture before the gate |
 | `sweep-60f`, `sweep-180f` | runtime probe at that horizon |
 | `census-600f`, `census-1800f` | long-window probe with blocked-state census |
+| `aot-60f`, `aot-600f` | Lane 8's AOT field harness at that horizon (exec mode `aot`) |
 | `reel` | corpus reel pass (records its own fn64 commit; `--sha` optional) |
 | `stage-d` | Stage D verdicts (`docs/STAGE-D.md`) |
 | `diag` | anything else per ROM (spin telemetry, slow lists) |
@@ -100,8 +101,13 @@ Runs that feed the same-build chain also say what ran:
 
     ... record ... --mode dynamic|aot --binary <executable or its sha256> --flags "<runtime flags>" --policy <input policy id> --seed <seed|none> <results>
 
-- `--mode`: `dynamic` (the runtime) or `aot` (an AOT binary). Lane 8's AOT
-  field harness records `aot`.
+- `--mode`: `dynamic` (the runtime) or `aot` (an AOT binary). The `aot-60f`
+  and `aot-600f` kinds (Lane 8's AOT field harness) are always `aot`, and
+  `--mode dynamic` is refused for them. They are their own series: a
+  regression compares an `aot-60f` result only with an earlier `aot-60f`
+  result, `diff` pairs only runs of one kind, and the matrix and funnel read
+  B, C and NU from dynamic `sweep-60f` alone. The same-build chain takes them
+  as image runs, and `chain --mode aot` keeps only them.
 - `--binary`: a path is hashed by `record`, or pass the sha256 itself.
 - `--flags`: the runtime flags, verbatim. Pass `""` for none, and pass the
   same string every time for the same flags.

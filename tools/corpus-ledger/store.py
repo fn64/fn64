@@ -24,10 +24,16 @@ KINDS = (
     "sweep-180f",
     "census-600f",
     "census-1800f",
+    "aot-60f",
+    "aot-600f",
     "reel",
     "stage-d",
     "diag",
 )
+# Lane 8's AOT field harness: the same probe fields as sweep-60f/census-600f,
+# run by an AOT binary. Separate kinds, so AOT and dynamic results never form
+# one series (regressions, diff and the matrix compare a kind with itself).
+AOT_KINDS = ("aot-60f", "aot-600f")
 SCOPES = ("main", "candidate")
 # How a run executed guest code: the dynamic runtime, or an AOT-recompiled binary.
 EXEC_MODES = ("dynamic", "aot")
@@ -202,6 +208,10 @@ class Run:
     run_key: str | None = None
 
     def __post_init__(self) -> None:
+        if self.kind in AOT_KINDS:
+            if self.exec_mode == "dynamic":
+                raise ValueError(f"{self.kind} is an AOT run; --mode dynamic contradicts it")
+            self.exec_mode = "aot"
         if self.exec_mode is not None and self.exec_mode not in EXEC_MODES:
             raise ValueError(f"unknown exec mode {self.exec_mode!r}; expected one of {', '.join(EXEC_MODES)}")
         if self.binary_sha256 is not None and not HEX64.fullmatch(self.binary_sha256):
