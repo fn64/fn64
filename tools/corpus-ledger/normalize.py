@@ -409,6 +409,12 @@ def from_rows(rows: list[dict], kind: str, resolve: RomResolver) -> list[Result]
         elif kind == "discover":
             res = discover_result(rom, row)
         elif kind in RUNTIME_KINDS:
+            mode = row.get("mode")
+            # A capture's rc is the capture tool's: read as a runtime row, a failed
+            # capture looks like a guest that crashed before any VI interrupt.
+            if mode is not None and mode not in store.EXEC_MODES:
+                raise SourceError(f"row {n}: mode {mode!r} is not a runtime exec mode ({', '.join(store.EXEC_MODES)}); "
+                                  f"{kind} reads it as a runtime result. Record a capture-only row with --kind boot-capture")
             res = runtime_result(rom, row, kind)
         else:
             raise SourceError(f"kind {kind} does not take JSONL rows")

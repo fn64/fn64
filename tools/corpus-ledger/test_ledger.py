@@ -1280,6 +1280,10 @@ class RecordTests(unittest.TestCase):
         self.old_store("8623266e1").connect(self.ldir).close()
         self.assert_migrates_to_current()
 
+    def test_a_version_6_ledger_gains_the_rekind_guard(self):
+        self.old_store("d731b19a0").connect(self.ldir).close()
+        self.assert_migrates_to_current()
+
     def test_a_version_4_ledger_gains_counters_from(self):
         self.old_store("c6afd41b4").connect(self.ldir).close()
         self.assert_migrates_to_current()
@@ -1292,6 +1296,8 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
         self.assertEqual(conn.execute("SELECT raw_kick_gfx FROM results").fetchall()[0][0], 2)
         self.assertTrue(set(store.RESULT_ADDED_COLUMNS) <= {r[1] for r in conn.execute("PRAGMA table_info(results)")})
+        triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        self.assertTrue(set(store.GUARDS) <= triggers, set(store.GUARDS) - triggers)
 
     def test_a_ledger_from_before_build_columns_migrates_in_place(self):
         old = self.old_store("afbf43c4").connect(self.ldir)
@@ -1516,6 +1522,46 @@ class RecordTests(unittest.TestCase):
         self.assertIn("issue #373", self.cli("--no-summary", "sig", "373")[1])
         with self.assertRaises(sqlite3.DatabaseError):
             store.connect(self.ldir).execute("UPDATE resign SET signature='x'")
+
+    def test_record_refuses_a_capture_row_under_a_runtime_kind(self):
+        row = {"sha256": ROMS[0], "rc": 1, "mode": "capture-plain", "no_bank": True, "running": ["0x80000400"]}
+        rc, out = self.cli("--no-summary", "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("cap.jsonl", [row])))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("mode 'capture-plain' is not a runtime exec mode", out)
+        self.assertIn("--kind boot-capture", out)
+        self.assertEqual(store.runs(store.connect(self.ldir)), [])
+        rc, out = self.cli("--no-summary", "record", "--kind", "boot-capture", "--sha", self.sha_a, str(self.root / "cap.jsonl"))
+        self.assertEqual(rc, 0, out)
+
+    def test_rekind_moves_a_misrecorded_run_and_retracts_its_regressions(self):
+        good = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("a.jsonl", good)))[0], 0)
+        # A capture row from before record checked mode: rc is the capture tool's.
+        rc, out = self.cli("--no-summary", "record", "--kind", "diag", "--scope", "candidate", "--sha", self.sha_b,
+                           str(self.sweep("cap.jsonl", [{"sha256": ROMS[0], "rc": 1}])))
+        self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
+        log = self.ldir / "regressions.jsonl"
+        self.assertEqual([json.loads(line)["regression"] for line in log.read_text().splitlines()], ["stage NU -> none"])
+
+        rc, out = self.cli("--no-summary", "rekind", "--run", "2", "--kind", "boot-capture", "--reason", "capture-only diagnostic")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("run #2: diag -> boot-capture; 1 logged regression(s) retracted", out)
+        lines = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1]["retracted"], "run #2 re-kinded diag -> boot-capture: capture-only diagnostic")
+        conn = store.connect(self.ldir)
+        self.assertEqual(store.runs(conn)[1]["kind"], "diag")
+        state = views.load_state(conn, self.index_rows())
+        self.assertEqual((state.run(2)["kind"], state.run(2)["recorded_kind"]), ("boot-capture", "diag"))
+        self.assertEqual(views.regressions_vs_previous(state, 2), [])
+
+        self.assertIn("already boot-capture", self.cli("--no-summary", "rekind", "--run", "2", "--kind", "boot-capture", "--reason", "x")[1])
+        self.assertIn("no run #9", self.cli("--no-summary", "rekind", "--run", "9", "--kind", "diag", "--reason", "x")[1])
+        self.assertEqual(self.cli("--no-summary", "rekind", "--run", "2", "--kind", "diag", "--reason", " ")[0], 2)
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("UPDATE rekind SET kind='diag'")
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("DELETE FROM rekind")
 
     def test_only_scoreboard_writes_the_owned_fields(self):
         summary = self.root / "latest-summary.json"

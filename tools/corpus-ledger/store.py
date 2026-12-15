@@ -148,9 +148,23 @@ CREATE TRIGGER IF NOT EXISTS resign_append_only_u BEFORE UPDATE ON resign
   BEGIN SELECT RAISE(ABORT, 'resigns are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS resign_append_only_d BEFORE DELETE ON resign
   BEGIN SELECT RAISE(ABORT, 'resigns are append-only'); END;
+-- A later kind for a stored run that was recorded under the wrong one. The
+-- latest wins; runs.kind keeps what the lane recorded.
+CREATE TABLE IF NOT EXISTS rekind (
+  rekind_id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL REFERENCES runs(run_id),
+  kind TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS rekind_append_only_u BEFORE UPDATE ON rekind
+  BEGIN SELECT RAISE(ABORT, 'rekinds are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS rekind_append_only_d BEFORE DELETE ON rekind
+  BEGIN SELECT RAISE(ABORT, 'rekinds are append-only'); END;
 """
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+APPEND_ONLY_TABLES = ("runs", "results", "rom_alias", "resign", "rekind")
 # Guards whose definitions changed after databases existed: CREATE TRIGGER IF
 # NOT EXISTS keeps an old definition, so connect() replaces these by version.
 # INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
@@ -172,9 +186,12 @@ GUARDS = {
     "resign_no_rowid_replace": """CREATE TRIGGER resign_no_rowid_replace BEFORE INSERT ON resign
   WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM resign WHERE rowid = NEW.rowid)
   BEGIN SELECT RAISE(ABORT, 'resigns are append-only'); END""",
+    "rekind_no_rowid_replace": """CREATE TRIGGER rekind_no_rowid_replace BEFORE INSERT ON rekind
+  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM rekind WHERE rowid = NEW.rowid)
+  BEGIN SELECT RAISE(ABORT, 'rekinds are append-only'); END""",
     **{f"{t}_positive_rowid": f"""CREATE TRIGGER {t}_positive_rowid AFTER INSERT ON {t}
   WHEN NEW.rowid <= 0 BEGIN SELECT RAISE(ABORT, '{t} rowids are assigned by the ledger'); END"""
-       for t in ("runs", "results", "rom_alias", "resign")},
+       for t in APPEND_ONLY_TABLES},
 }
 
 
@@ -338,7 +355,7 @@ def _upgrade(conn: sqlite3.Connection) -> None:
     with write_txn(conn):
         if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
             return
-        bad = [t for t in ("runs", "results", "rom_alias", "resign") if conn.execute(f"SELECT 1 FROM {t} WHERE rowid <= 0 LIMIT 1").fetchone()]
+        bad = [t for t in APPEND_ONLY_TABLES if conn.execute(f"SELECT 1 FROM {t} WHERE rowid <= 0 LIMIT 1").fetchone()]
         if bad:
             raise StoreError(f"{', '.join(bad)} hold rows with rowid <= 0, which the ledger never writes; "
                              "inspect them by hand before this tool opens the database")
@@ -464,6 +481,13 @@ def results_for(conn: sqlite3.Connection, run_id: int) -> dict[str, sqlite3.Row]
 
 def raw_json(row: sqlite3.Row) -> dict:
     return json.loads(row["raw"]) if row["raw"] else {}
+
+
+def add_rekind(conn: sqlite3.Connection, run_id: int, kind: str, reason: str, recorded_at: str) -> None:
+    """Inside the caller's write_txn."""
+    if kind not in KINDS:
+        raise ValueError(f"unknown kind {kind!r}")
+    conn.execute("INSERT INTO rekind (run_id, kind, reason, recorded_at) VALUES (?,?,?,?)", (run_id, kind, reason, recorded_at))
 
 
 def add_resigns(conn: sqlite3.Connection, resigns: list[tuple[int, str, str, str]], recorded_at: str) -> None:

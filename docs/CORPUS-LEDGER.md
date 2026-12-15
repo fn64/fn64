@@ -29,6 +29,19 @@ diff but never in the latest-main matrix or the funnel. Kinds:
 | `stage-d` | Stage D verdicts (`docs/STAGE-D.md`) |
 | `diag` | anything else per ROM (spin telemetry, slow lists) |
 
+The runtime kinds (sweeps, censuses, `aot-*`, `reel`, `diag`) read `rc` as
+the guest's exit. A row whose `mode` is set to anything but an exec mode
+(`dynamic`, `aot`), such as a capture tool's `capture-plain`, is refused
+there: its `rc` is the capture's, and a failed capture would read as a guest
+that crashed before its first VI interrupt. Record it as `boot-capture`.
+
+A run recorded under the wrong kind keeps its row; `ledger rekind --run N
+--kind K --reason '<why>'` appends to the `rekind` table (append-only; the
+latest entry wins; `runs.kind` keeps what the lane recorded), and every view
+reads the new kind. It appends a retraction line to `regressions.jsonl` for
+each regression logged for that run, then logs any the run shows against
+earlier runs of its new kind.
+
 `record` compares each ROM with the latest earlier main-scope run of the same
 kind that included it, prints the regressions, appends them to
 `regressions.jsonl`, and regenerates `ledger.html`. Recording the same file
@@ -209,10 +222,13 @@ directory 0700, files 0600:
   holds a rowid at or below zero, the tool refuses to open it until someone
   inspects that row. `signature_meta` holds
   issue numbers and owner overrides. `resign` holds later signatures for
-  stored results (see [Failure signatures](#failure-signatures)).
+  stored results (see [Failure signatures](#failure-signatures)); `rekind`
+  holds later kinds for stored runs (see the kinds table above).
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
   come from the private ROM index's file names.
-- `regressions.jsonl`: one line per regression (see the rule above), for CoS to route.
+- `regressions.jsonl`: one line per regression (see the rule above), for CoS
+  to route. A line carrying `retracted` withdraws the earlier line for the
+  same run, ROM and regression, and says why.
 - `reconciliation.json`: the last `ledger reconcile` output.
 
 ## Queries
@@ -223,6 +239,7 @@ directory 0700, files 0600:
     ledger.py funnel
     ledger.py issue '<signature>' <n>     # file an issue number against a signature
     ledger.py resign [--run N --reasons FILE]
+    ledger.py rekind --run N --kind K --reason '<why>'
     ledger.py owner '<signature>' '<lane>'
     ledger.py alias --compute | <map.json>
     ledger.py reconcile

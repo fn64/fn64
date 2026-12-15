@@ -70,7 +70,8 @@ class State:
     run collapse to one row (the one written under the normalized key, else the
     lowest raw key). `raw` is the same snapshot uncollapsed, one row per index
     entry, the way lanes counted before the index was deduplicated."""
-    runs: list[sqlite3.Row]
+    # Run rows with any rekind applied to `kind`; `recorded_kind` keeps the lane's.
+    runs: list[dict]
     order: dict[int, tuple]
     results: dict[int, dict[str, sqlite3.Row]]
     sig_meta: dict[str, dict] = field(default_factory=dict)
@@ -82,10 +83,10 @@ class State:
     def key_of(self, rom: str) -> str:
         return self.aliases.get(rom, rom)
 
-    def run(self, run_id: int) -> sqlite3.Row:
+    def run(self, run_id: int) -> dict:
         return next(r for r in self.runs if r["run_id"] == run_id)
 
-    def main_runs(self) -> list[sqlite3.Row]:
+    def main_runs(self) -> list[dict]:
         return sorted((r for r in self.runs if r["scope"] == "main"), key=lambda r: self.order[r["run_id"]])
 
 
@@ -125,8 +126,13 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
         resigned = {(r["run_id"], r["rom_sha256"]): r["signature"]
                     for r in conn.execute("SELECT run_id, rom_sha256, signature FROM resign ORDER BY resign_id")}
         aliases = {r["raw_sha256"]: r["rom_key"] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
+        rekinded = {r["run_id"]: r["kind"] for r in conn.execute("SELECT run_id, kind FROM rekind ORDER BY rekind_id")}
     finally:
         conn.commit()
+    known = {r["run_id"] for r in runs}
+    if missing := sorted(set(rekinded) - known):
+        raise ValueError(f"rekind names run #{missing[0]}, which the ledger never recorded")
+    runs = [{**dict(r), "kind": rekinded.get(r["run_id"], r["kind"]), "recorded_kind": r["kind"]} for r in runs]
     for (run_id, rom), signature in resigned.items():
         if rom not in raw.get(run_id, {}):
             raise ValueError(f"resign names run #{run_id} ROM {rom[:12]}, which the ledger never recorded")

@@ -679,6 +679,38 @@ def cmd_resign(args) -> None:
     print(f"dashboard: {render(conn, ledger_dir(args), index, summary_target(args))}")
 
 
+def cmd_rekind(args) -> None:
+    """Give a stored run the kind it should have been recorded under. Appends
+    to `rekind`; retracts the regressions record logged for the run under its
+    old kind and logs any it shows under the new one."""
+    ldir = ledger_dir(args)
+    conn = store.connect(ldir)
+    index = load_index(Path(args.index))
+    if not args.reason.strip():
+        raise LedgerError("--reason must say why the recorded kind was wrong")
+    try:
+        old = state_of(conn, index).run(args.run)["kind"]
+    except StopIteration:
+        raise LedgerError(f"no run #{args.run}") from None
+    if old == args.kind:
+        raise LedgerError(f"run #{args.run} is already {old}")
+    with store.write_txn(conn):
+        store.add_rekind(conn, args.run, args.kind, args.reason.strip(), now_iso())
+    log = ldir / "regressions.jsonl"
+    lines = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    retracted = {(r["rom"], r["regression"]) for r in lines if r["run_id"] == args.run and "retracted" in r}
+    stale = [r for r in lines if r["run_id"] == args.run and "retracted" not in r and (r["rom"], r["regression"]) not in retracted]
+    for r in stale:
+        store.append_private(log, json.dumps({
+            "rom": r["rom"], "run_id": r["run_id"], "regression": r["regression"], "rule": r.get("rule"),
+            "retracted": f"run #{args.run} re-kinded {old} -> {args.kind}: {args.reason.strip()}", "detected_at": now_iso(),
+        }, sort_keys=True))
+    print(f"run #{args.run}: {old} -> {args.kind}; {len(stale)} logged regression(s) retracted")
+    regs = alert(conn, ldir, args.run, index, write=True)
+    print(f"{len(regs)} regression(s) vs the previous {args.kind} run")
+    print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
+
+
 def cmd_alias(args) -> None:
     """Key ROMs by their normalized-byte-order sha256 (rom.rs). --compute hashes
     the index's ROM files; a map file (raw sha256 -> normalized sha256, as
@@ -841,6 +873,12 @@ def main(argv=None) -> int:
     p.add_argument("--run", type=int, help="the run a --reasons file describes")
     p.add_argument("--reasons", help="lines of `<ROM sha256 prefix> <refusal text>` for --run")
     p.set_defaults(func=cmd_resign)
+
+    p = sub.add_parser("rekind", help="give a stored run the kind it should have been recorded under")
+    p.add_argument("--run", type=int, required=True)
+    p.add_argument("--kind", choices=store.KINDS, required=True)
+    p.add_argument("--reason", required=True, help="why the recorded kind was wrong")
+    p.set_defaults(func=cmd_rekind)
 
     for name in ("issue", "owner"):
         p = sub.add_parser(name, help=f"set the {name} of a signature")
