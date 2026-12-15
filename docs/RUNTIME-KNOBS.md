@@ -30,7 +30,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 
 ## Environment variables
 
-294 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+295 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -104,7 +104,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-abi | `FN64_TASK_GUEST_READ_ARENA` | `crates/fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs` | 1 | runtime | diagnostic | Sizes/selects the guest-read arena for task dispatch measurement. |
 | fn64-abi | `FN64_TRACE_AI_BUFFERS` | `crates/fn64-abi/src/task_dispatch/setup.rs` | 1 | runtime | diagnostic | Traces AI (audio interface) buffer delivery. |
 | fn64-abi | `FN64_TRACE_CONT` | `crates/fn64-abi/src/si/mod.rs` | 2 | runtime | diagnostic | Traces controller (CONT) command activity. |
-| fn64-abi | `FN64_TRACE_PI_DMA` | `crates/fn64-abi/src/pi/mmio.rs` | 2 | runtime | diagnostic | Traces PI DMA activity. |
+| fn64-abi | `FN64_TRACE_PI_DMA` | `crates/fn64-abi/src/pi/mmio.rs` | 3 | runtime | diagnostic | Traces PI DMA activity. |
 | fn64-abi | `FN64_XBUS_DIFF_TRACE` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 1 | runtime | diagnostic | Traces XBUS diff activity. |
 | fn64-abi | `FN64_XBUS_STREAM_DUMP_DIR` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 2 | runtime | diagnostic | Output directory for the XBUS stream dump. |
 | fn64-abi | `FN64_XBUS_STREAM_DUMP_RDRAM` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 1 | unknown | diagnostic | Includes rdram context in the XBUS stream dump. |
@@ -293,6 +293,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-render-wgpu | `FN64_WGPU_SOFTWARE_ADAPTER` | `crates/fn64-render-wgpu/src/device/adapter_selection.rs` | 5 | runtime | user | Forces wgpu's software (Lavapipe/warp) adapter; a developer/CI setting to run without a real GPU, but user-facing in the sense of controlling which adapter is used. |
 | fn64-runtime | `FN64_DEBUG_SEND` | `crates/fn64-runtime/src/diagnostics.rs` | 2 | runtime | diagnostic | fn64-runtime debug logging of MMIO/queue sends. |
 | fn64-runtime | `FN64_EXECUTOR_YIELD_CENSUS` | `crates/fn64-runtime/src/executor_census.rs` | 2 | unknown | diagnostic | Census of executor yield points. |
+| fn64-runtime | `FN64_TRACE_PI_RAW` | `crates/fn64-runtime/src/device/pi_raw_trace.rs` | 2 | runtime | diagnostic | Traces register-level PI DMA starts, PI_STATUS commands and completions. |
 | fn64-shell | `FN64_APP_TITLE` | `crates/fn64-shell/src/app_identity.rs` | 1 | build-time | build-time | Build-time display title override for the linked game window, generated icon and app bundle. Without an override, the shell reads the title from the validated ROM. |
 | fn64-shell | `FN64_AUDIO_PRIORITY` | `crates/fn64-shell/src/cli.rs` | 5 | unknown | user | Retained for command-line and fn64.toml compatibility only; selects nothing. A VI edge before a raw-DPC retirement deadline never joins the renderer; it scans out committed RDRAM through the backend's concurrent presenter, or keeps the previous field when the backend has none (fn64-abi task_dispatch module doc). |
 | fn64-shell | `FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Retained for command-line and fn64.toml compatibility only: fn64-shell still resolves it (--audio-priority-join-budget-ms > fn64.toml > this variable) but only prints that it is ignored. Raw-DPC retirement is a deterministic emulated deadline with no host join budget (fn64-abi task_dispatch module doc). |

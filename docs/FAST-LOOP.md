@@ -1189,6 +1189,11 @@ range. Pair it with `RSP_TRACE_DMA=1`, since bulk SP DMA uses the backing image
 directly and is reported by the DMA trace instead.
 `FN64_TRACE_PI_DMA=1` logs every managed/raw PI request at the shared timing
 boundary with direction, cartridge address, RDRAM destination, and length.
+`FN64_TRACE_PI_RAW=1` logs the PI device itself: every `PI_WR_LEN`/`PI_RD_LEN`
+start the device admits, every accepted `PI_STATUS` command (naming the
+in-flight transfer whose completion a reset cancels), and every live
+completion, shim-started or raw. Use it when the guest writes the PI length
+registers directly, which `FN64_TRACE_PI_DMA` cannot see.
 
 `FN64_DISCOVER_REPORT_PROJECTION_STATS=1` prints the bank count, aggregate
 bank-indexed fact rows, compact serialized fact bytes, and truly global rows

@@ -1397,6 +1397,7 @@ pub struct DeviceEvidenceSnapshot {
 pub mod access_cost;
 mod fabric;
 mod fabric_ops;
+mod pi_raw_trace;
 mod pif_dma;
 pub use fabric::*;
 pub use fabric_ops::ReadyDpcFabricCommit;

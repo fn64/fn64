@@ -333,6 +333,10 @@ note = "Traces controller (CONT) command activity."
 class = "diagnostic"
 note = "Traces PI DMA activity."
 
+[FN64_TRACE_PI_RAW]
+class = "diagnostic"
+note = "Traces register-level PI DMA starts, PI_STATUS commands and completions."
+
 [FN64_XBUS_DIFF_TRACE]
 class = "diagnostic"
 note = "Traces XBUS diff activity."

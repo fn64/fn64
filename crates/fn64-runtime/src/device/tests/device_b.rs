@@ -1236,6 +1236,76 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
 
 
     #[test]
+    fn raw_pi_trace_names_starts_resets_and_only_live_completions() {
+        use crate::device::pi_raw_trace::{capture, PiLengthRegister, PiRawTraceEvent};
+
+        let written = PiDmaRequest {
+            direction: DmaDirection::ToRdram,
+            dram_addr: RdramAddr::from_offset(0x20),
+            device: PiDeviceAddress::RomOffset(0x10),
+            len: 4,
+        };
+        let read = PiDmaRequest {
+            direction: DmaDirection::FromRdram,
+            dram_addr: RdramAddr::from_offset(0x20),
+            device: PiDeviceAddress::SramOffset(0x10),
+            len: 4,
+        };
+        let events = capture::events_during(|| {
+            let mut fabric = fabric();
+            let mut rdram = Rdram::new(0x100);
+            fabric.write_mmio(PI_DRAM_ADDR_REG, 0x20).unwrap();
+            fabric.write_mmio(PI_CART_ADDR_REG, 0x1000_0010).unwrap();
+            fabric.write_mmio(PI_WR_LEN_REG, 3).unwrap();
+            fabric.write_mmio(PI_STATUS_REG, 0b11).unwrap();
+            assert!(fabric.advance_to(at(12), &mut rdram).unwrap().is_empty());
+
+            fabric.write_mmio(PI_CART_ADDR_REG, 0x0800_0010).unwrap();
+            fabric.write_mmio(PI_RD_LEN_REG, 3).unwrap();
+            fabric.write_mmio(PI_STATUS_REG, 0b1).unwrap();
+
+            fabric.start_pi_dma(written).unwrap();
+            fabric.advance_to(at(24), &mut rdram).unwrap();
+            fabric.write_mmio(PI_STATUS_REG, 0b10).unwrap();
+        });
+        assert_eq!(
+            events,
+            vec![
+                PiRawTraceEvent::Start {
+                    at: at(0),
+                    register: PiLengthRegister::Write,
+                    request: written,
+                },
+                PiRawTraceEvent::StatusCommand {
+                    at: at(0),
+                    value: 0b11,
+                    aborted: Some(written),
+                },
+                PiRawTraceEvent::Start {
+                    at: at(12),
+                    register: PiLengthRegister::Read,
+                    request: read,
+                },
+                PiRawTraceEvent::StatusCommand {
+                    at: at(12),
+                    value: 0b1,
+                    aborted: Some(read),
+                },
+                PiRawTraceEvent::Complete {
+                    at: at(24),
+                    request: written,
+                },
+                PiRawTraceEvent::StatusCommand {
+                    at: at(24),
+                    value: 0b10,
+                    aborted: None,
+                },
+            ]
+        );
+    }
+
+
+    #[test]
     fn vi_half_line_interrupt_latches_mi_before_notification_and_ack_preserves_line() {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(0);

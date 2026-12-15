@@ -845,31 +845,46 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.pi_cart_addr = value;
                 Ok(())
             }
-            PI_RD_LEN_REG => {
+            PI_RD_LEN_REG | PI_WR_LEN_REG => {
                 let len = value
                     .checked_add(1)
                     .ok_or(DeviceFault::PiLengthOverflow { encoded: value })?;
                 let device = decode_raw_pi_device_address(self.pi_cart_addr)?;
-                self.start_latched_pi_dma(PiDmaRequest {
-                    direction: DmaDirection::FromRdram,
+                let (register, direction) = if addr == PI_RD_LEN_REG {
+                    (
+                        pi_raw_trace::PiLengthRegister::Read,
+                        DmaDirection::FromRdram,
+                    )
+                } else {
+                    (pi_raw_trace::PiLengthRegister::Write, DmaDirection::ToRdram)
+                };
+                let request = PiDmaRequest {
+                    direction,
                     dram_addr: self.pi_dram_addr,
                     device,
                     len,
-                })
-            }
-            PI_WR_LEN_REG => {
-                let len = value
-                    .checked_add(1)
-                    .ok_or(DeviceFault::PiLengthOverflow { encoded: value })?;
-                let device = decode_raw_pi_device_address(self.pi_cart_addr)?;
-                self.start_latched_pi_dma(PiDmaRequest {
-                    direction: DmaDirection::ToRdram,
-                    dram_addr: self.pi_dram_addr,
-                    device,
-                    len,
-                })
+                };
+                self.start_latched_pi_dma(request)?;
+                if pi_raw_trace::enabled() {
+                    pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::Start {
+                        at: self.now,
+                        register,
+                        request,
+                    });
+                }
+                Ok(())
             }
             PI_STATUS_REG if value & !0b11 == 0 => {
+                if pi_raw_trace::enabled() {
+                    pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::StatusCommand {
+                        at: self.now,
+                        value,
+                        aborted: (value & 0b1 != 0)
+                            .then_some(self.pending_pi)
+                            .flatten()
+                            .map(|pending| pending.request),
+                    });
+                }
                 // Public PI_STATUS command bits: bit 0 resets/aborts PI and
                 // bit 1 clears the PI interrupt. An aborted event remains in
                 // the heap but its token no longer owns `pending_pi`, so it
@@ -1158,6 +1173,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     };
                     self.pending_pi = None;
                     self.pi_status &= !PI_STATUS_DMA_BUSY;
+                    if pi_raw_trace::enabled() {
+                        pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::Complete {
+                            at: self.now,
+                            request,
+                        });
+                    }
                     self.record(DeviceTraceKind::PiBusyCleared);
                     self.raise_interrupt(InterruptSource::Pi);
                     on_pi_complete(completion, &self.pi_dma);
