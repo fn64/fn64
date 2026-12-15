@@ -622,7 +622,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 } else {
                     self.dpc.current
                 };
-                if start == end {
+                // The RDP fetches while CURRENT < END, so an END at or below
+                // the effective start accepts the write and runs no commands.
+                if end <= start {
                     self.dpc.end = end;
                     self.dpc.current = start;
                     self.dpc.status &= !DPC_STATUS_START_VALID;
@@ -2279,6 +2281,43 @@ mod ready_dpc_fabric_commit_tests {
         assert_eq!(fabric.dpc.current, 0x2028);
         assert_eq!(fabric.dpc.end, 0x2028);
         assert_ne!(fabric.dpc.status & DPC_STATUS_START_VALID, 0);
+    }
+
+    #[test]
+    fn mmio_end_at_or_below_the_effective_start_runs_no_commands() {
+        let mut fabric = fabric();
+        assert_eq!(
+            fabric.write_mmio(DPC_START_REG, 0x2000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        let submission = match fabric.write_mmio(DPC_END_REG, 0x2028).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("expected DpcSubmissionRequested, got {other:?}"),
+        };
+        fabric.prepare_dpc_commit(submission.token).unwrap().commit();
+
+        assert_eq!(
+            fabric.write_mmio(DPC_END_REG, 0).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!((fabric.dpc.current, fabric.dpc.end), (0x2028, 0));
+        assert!(fabric.pending_dpc_submission().is_none());
+
+        assert_eq!(
+            fabric.write_mmio(DPC_START_REG, 0x3000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            fabric.write_mmio(DPC_END_REG, 0x1000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!((fabric.dpc.current, fabric.dpc.end), (0x3000, 0x1000));
+        assert_eq!(fabric.dpc.status & DPC_STATUS_START_VALID, 0);
+
+        assert!(matches!(
+            fabric.write_mmio(DPC_END_REG, 0x3028).unwrap(),
+            DeviceMmioWriteEffect::DpcSubmissionRequested { .. }
+        ));
     }
 
     #[test]

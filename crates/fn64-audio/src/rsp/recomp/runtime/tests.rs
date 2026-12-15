@@ -748,14 +748,37 @@ fn xbus_captures_first_and_last_words_once_at_end() {
 }
 
 #[test]
-#[should_panic(
-    expected = "RSP DPC range [0x00000020, 0x00000010) must be ordered and 8-byte aligned"
-)]
-fn xbus_reversed_range_is_not_a_wrap() {
-    let mut m = RspMachine::new(&mut []);
-    m.write_cp0(11, 2);
-    m.write_cp0(8, 0x20);
-    m.write_cp0(9, 0x10);
+fn a_reversed_range_is_neither_a_wrap_nor_a_submission() {
+    for status in [1, 2] {
+        let mut rdram = vec![0u8; 0x100];
+        let mut m = RspMachine::new(&mut rdram);
+        m.write_cp0(11, status);
+        m.write_cp0(8, 0x20);
+        assert_eq!(m.write_cp0(9, 0x10), None);
+        assert_eq!((m.read_cp0(8), m.read_cp0(9), m.read_cp0(10)), (0x20, 0x10, 0x20));
+        assert!(m.take_dp_submissions().is_empty());
+    }
+}
+
+/// A boot that writes END below the previous task's CURRENT (here END=0)
+/// runs no commands; the next START/END pair opens a fresh stream.
+#[test]
+fn an_end_below_current_runs_nothing_and_the_next_stream_still_submits() {
+    let mut rdram = vec![0u8; 0x400];
+    let mut m = RspMachine::new(&mut rdram);
+    m.write_cp0(8, 0x100);
+    m.write_cp0(9, 0x108);
+    assert_eq!(m.take_dp_submissions().len(), 1);
+
+    assert_eq!(m.write_cp0(9, 0), None);
+    assert_eq!((m.read_cp0(9), m.read_cp0(10)), (0, 0x108));
+    assert!(m.take_dp_submissions().is_empty());
+
+    m.write_cp0(8, 0x200);
+    m.write_cp0(9, 0x208);
+    let submissions = m.take_dp_submissions();
+    assert_eq!(submissions.len(), 1);
+    assert_eq!((submissions[0].start, submissions[0].end), (0x200, 0x208));
 }
 
 #[test]
