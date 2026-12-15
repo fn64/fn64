@@ -513,7 +513,7 @@ fn renderer_tracker_watches_guard_ranges_not_just_thread_local_ranges() {
     );
     assert_ne!(
         watched,
-        EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().clone()),
+        EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().registered().to_vec()),
         "this test is only meaningful while the two sets differ"
     );
     assert!(
@@ -524,7 +524,7 @@ fn renderer_tracker_watches_guard_ranges_not_just_thread_local_ranges() {
     );
     assert!(
         !EXECUTABLE_WRITE_RANGES
-            .with(|ranges| ranges.borrow().clone())
+            .with(|ranges| ranges.borrow().registered().to_vec())
             .iter()
             .any(|(start, end)| *start <= 0x44 && 0x44 < *end),
         "0x44 must be outside the thread-local set, or the bug cannot occur"
@@ -1603,7 +1603,8 @@ fn barrier_restricted_changed_ranges_match_the_full_scan() {
             ] {
                 let mut restricted = Vec::new();
                 let mut ok = true;
-                for range in &state.watched {
+                let dirty = crate::write_barrier::DirtySpanSet::try_new(spans).unwrap();
+                for range in state.dirty_candidates(dirty) {
                     let clipped = crate::write_barrier::guard::clip(
                         spans,
                         range.physical_start,
@@ -2827,4 +2828,20 @@ fn host_flush_with_an_unanswering_view_still_advances_the_baseline() {
     );
     state.borrow_mut().finish_host_transaction(token);
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+}
+
+#[test]
+fn dirty_bounds_include_unsorted_and_crossing_spans_but_exclude_touching_ranges() {
+    let state = CanonicalExecutableMutationStateV1::new(&[(1, 4), (8, 10), (20, 22), (26, 30)]);
+    let candidates = |spans: &[(u32, u32)]| {
+        state
+            .dirty_candidates(crate::write_barrier::DirtySpanSet::try_new(spans).unwrap())
+            .iter()
+            .map(|range| range.physical_start)
+            .collect::<Vec<_>>()
+    };
+    assert!(candidates(&[]).is_empty());
+    assert!(candidates(&[(10, 20)]).is_empty());
+    assert_eq!(candidates(&[(21, 26), (4, 9)]), [8, 20]);
+    assert_eq!(candidates(&[(0, 2), (21, 27)]), [1, 8, 20, 26]);
 }

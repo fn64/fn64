@@ -1346,12 +1346,8 @@ pub(super) fn record_executable_and_renderer_write(event: GuestWriteEvent) {
         });
     }
     let end = offset.saturating_add(len);
-    let intersects_executable = EXECUTABLE_WRITE_RANGES.with(|ranges| {
-        ranges
-            .borrow()
-            .iter()
-            .any(|&(physical_start, physical_end)| offset < physical_end && end > physical_start)
-    });
+    let intersects_executable =
+        EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().overlaps(offset, end));
     PENDING_EXECUTABLE_WRITES.with(|writes| writes.borrow_mut().push((offset, len)));
     if intersects_executable {
         PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|writes| writes.borrow_mut().push(event));
@@ -1400,12 +1396,7 @@ fn resident_boundary_disabled() -> bool {
 pub(super) fn classify_live_executable_write(event: GuestWriteEvent) -> GuestWriteBoundary {
     let (start, len) = event.range();
     let end = start.saturating_add(len);
-    if !EXECUTABLE_WRITE_RANGES.with(|ranges| {
-        ranges
-            .borrow()
-            .iter()
-            .any(|&(physical_start, physical_end)| start < physical_end && end > physical_start)
-    }) {
+    if !EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end)) {
         return GuestWriteBoundary::Continue;
     }
     if resident_boundary_disabled() {
@@ -1485,7 +1476,9 @@ fn track_catalog_nested_mutation<R>(
                 .as_ref()
                 .map(|state| state.borrow().watched_ranges())
         })
-        .unwrap_or_else(|| EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().clone()));
+        .unwrap_or_else(|| {
+            EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().registered().to_vec())
+        });
     let before = {
         let view = fn64_runtime::RdramView::from_storage(rdram);
         ranges

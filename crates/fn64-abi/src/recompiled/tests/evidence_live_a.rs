@@ -391,7 +391,7 @@ fn executable_write_preflight_test_scope_restores_on_unwind() {
         let _inner =
             scoped_test_executable_write_preflight_state(vec![(0x100, 0x180)], vec![(0x120, 8)]);
         assert_eq!(
-            EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().clone()),
+            EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().registered().to_vec()),
             vec![(0x100, 0x180)]
         );
         assert_eq!(
@@ -403,7 +403,7 @@ fn executable_write_preflight_test_scope_restores_on_unwind() {
 
     assert!(panic.is_err());
     assert_eq!(
-        EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().clone()),
+        EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().registered().to_vec()),
         vec![(0x20, 0x40)]
     );
     assert_eq!(
@@ -469,6 +469,7 @@ fn typed_halfword_write_multiplexes_invalidation_and_renderer_once() {
     impl fn64_render::RawDpcBackend for CountBackend {}
     impl fn64_render::SettingsSink for CountBackend {}
 
+    let _scope = scoped_test_executable_write_preflight_state(vec![(0x80, 0x90)], vec![]);
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     let renderer_calls = Rc::new(Cell::new(0));
@@ -476,13 +477,20 @@ fn typed_halfword_write_multiplexes_invalidation_and_renderer_once() {
     let previous = fn64_cpu_runtime::set_write_observer(Some(record_executable_and_renderer_write));
     let mut bytes = [0u8; 0x100];
     Rdram::new(&mut bytes).store_h(0xffff_ffff_a000_0040, 0x1235);
-    fn64_cpu_runtime::set_write_observer(previous);
 
     assert_eq!(
         PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow().clone()),
         vec![(0x40, 2)]
     );
+    assert!(PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow().is_empty()));
     assert_eq!(renderer_calls.get(), 1);
+    Rdram::new(&mut bytes).store_h(0xffff_ffff_a000_0080, 0x4567);
+    assert_eq!(renderer_calls.get(), 2);
+    assert_eq!(
+        PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow().len()),
+        1
+    );
+    fn64_cpu_runtime::set_write_observer(previous);
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
 }
@@ -1164,4 +1172,60 @@ fn canonical_generation_boot_activates_explicit_physical_backing() {
     let mem = Rdram::new(&mut bytes);
     assert_eq!(mem.load_w(0xFFFF_FFFF_8000_0000), 0x1234);
     fn64_cpu_runtime::set_host_lookup(previous_host_lookup);
+}
+
+fn cpu_store(offset: u32, len: u32) -> GuestWriteEvent {
+    GuestWriteEvent::Range {
+        channel: WriterChannel::CpuInstructionStore,
+        physical_offset: offset,
+        len,
+    }
+}
+
+#[test]
+fn crossing_store_records_attribution_and_keeps_every_pending_write() {
+    let _scope = scoped_test_executable_write_preflight_state(
+        vec![(0x2000, 0x3000), (0x2800, 0x2801), (0x1100, 0x1120)],
+        vec![],
+    );
+    for (start, len) in [(0x10ff, 1), (0x10ff, 2), (0x2fff, 1), (0x3000, 4)] {
+        record_executable_and_renderer_write(cpu_store(start, len));
+    }
+    PENDING_EXECUTABLE_WRITES.with(|v| {
+        assert_eq!(
+            *v.borrow(),
+            [(0x10ff, 1), (0x10ff, 2), (0x2fff, 1), (0x3000, 4)]
+        );
+    });
+    PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|v| {
+        assert_eq!(*v.borrow(), [cpu_store(0x10ff, 2), cpu_store(0x2fff, 1)]);
+    });
+}
+
+#[test]
+fn unknown_residency_breaks_only_on_exact_executable_overlap() {
+    // No installed catalog can rule out residency in this fixture.
+    let _scope = scoped_test_executable_write_preflight_state(
+        vec![(0x2000, 0x3000), (0x5000, 0x5100)],
+        vec![],
+    );
+    for (start, len, hit) in [
+        (0x1fff, 1, false),
+        (0x1fff, 2, true),
+        (0x2000, 1, true),
+        (0x2fff, 1, true),
+        (0x3000, 4, false),
+        (0x4000, 0x1000, false),
+        (0x4000, 0x1001, true),
+    ] {
+        let expected = if hit {
+            GuestWriteBoundary::ExecutableChanged
+        } else {
+            GuestWriteBoundary::Continue
+        };
+        assert_eq!(
+            classify_live_executable_write(cpu_store(start, len)),
+            expected
+        );
+    }
 }

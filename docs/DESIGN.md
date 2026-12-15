@@ -356,6 +356,23 @@ Measurements live in the
   device is created or `fn64-render-wgpu`'s lazy `band_pool`) stay
   process-scoped.
 
+**Executable write tracking.** The ABI keeps each thread's registered
+physical ranges in publication order. A separate index sorts starts and
+records the largest end through each start. For a write `[a, b)`, the
+prefix starting before `b` overlaps the write exactly when its largest end
+exceeds `a`. The journal still receives every pending write, renderer
+notifications still include writes outside code, and only the boundary
+decision consults residency. See
+[the range index](../crates/fn64-abi/src/recompiled/ranges.rs) and
+[the write observers](../crates/fn64-abi/src/recompiled/snapshots.rs).
+
+The [write barrier](../crates/fn64-abi/src/write_barrier.rs) reuses a
+validated binding when the allocation base, length and shared immutable
+layout all match. Otherwise it checks the new binding in full. A dirty
+scan searches the canonical disjoint watch list between the lowest dirty
+start and highest dirty end, then clips against the individual spans.
+A request for a full scan still checks every watched range.
+
 **Multi-title library orchestration (Stage 8b).** Following the
 [Stage 8 plan](plans/FN64-PLATFORM-UI-EXTENSIONS-PLAN.md), `fn64-app` pairs
 each title with its launch handle in `TitleRegistry`. `LaunchPlan` selects

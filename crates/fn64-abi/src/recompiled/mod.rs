@@ -57,6 +57,8 @@ enum ExecutableActivation {
     FetchBoundary,
 }
 
+mod ranges;
+use ranges::ExecutableRanges;
 thread_local! {
     static PENDING_EXECUTABLE_WRITES: RefCell<Vec<(u32, u32)>> = const {
         RefCell::new(Vec::new())
@@ -70,8 +72,8 @@ thread_local! {
     static SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES: RefCell<Vec<GuestWriteEvent>> = const {
         RefCell::new(Vec::new())
     };
-    static EXECUTABLE_WRITE_RANGES: RefCell<Vec<(u32, u32)>> = const {
-        RefCell::new(Vec::new())
+    static EXECUTABLE_WRITE_RANGES: RefCell<ExecutableRanges> = const {
+        RefCell::new(ExecutableRanges::new())
     };
     static FUNCTION_LANE_ARTIFACT_IDENTITY: std::cell::Cell<Option<ProgramArtifactIdentity>> =
         const { std::cell::Cell::new(None) };
@@ -1491,7 +1493,7 @@ impl WatchedExecutableBytesV1 {
 
 struct CanonicalExecutableMutationStateV1 {
     watched: Vec<WatchedExecutableBytesV1>,
-    watched_ranges: Box<[(u32, u32)]>,
+    watched_ranges: std::sync::Arc<[(u32, u32)]>,
     /// The changed set in flight, parked here for the duration of one commit.
     ///
     /// `commit_changed` needs the list both to build the journal entry and to

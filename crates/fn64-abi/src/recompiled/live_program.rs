@@ -357,7 +357,7 @@ impl CanonicalExecutableMutationStateV1 {
             .iter()
             .map(|range| (range.physical_start, range.physical_end))
             .collect::<Vec<_>>()
-            .into_boxed_slice();
+            .into();
         Self {
             watched,
             watched_ranges,
@@ -787,7 +787,7 @@ impl CanonicalExecutableMutationStateV1 {
             let mut changed = Vec::new();
             match outcome {
                 DirtyCheckOutcome::DirtySpans(spans) => {
-                    for range in &self.watched {
+                    for range in self.dirty_candidates(spans) {
                         if !range.changed_ranges_within(view, spans.as_tuples(), &mut changed) {
                             return None;
                         }
@@ -803,6 +803,29 @@ impl CanonicalExecutableMutationStateV1 {
             }
             Some(changed)
         })
+    }
+
+    /// The canonical watch list is sorted and disjoint. DirtySpanSet only
+    /// guarantees valid spans, so take their envelope even for unsorted input.
+    /// The inner comparison still clips each watched range to the exact spans.
+    pub(super) fn dirty_candidates(
+        &self,
+        spans: crate::write_barrier::DirtySpanSet<'_>,
+    ) -> &[WatchedExecutableBytesV1] {
+        let spans = spans.as_tuples();
+        if spans.is_empty() {
+            return &[];
+        }
+        let (lo, hi) = spans.iter().fold((u32::MAX, 0), |(lo, hi), &(start, end)| {
+            (lo.min(start), hi.max(end))
+        });
+        let first = self
+            .watched
+            .partition_point(|range| range.physical_end <= lo);
+        let limit = self
+            .watched
+            .partition_point(|range| range.physical_start < hi);
+        &self.watched[first..limit]
     }
 
     pub(super) fn read_snapshot(
@@ -3464,7 +3487,7 @@ impl CanonicalLiveBlockProgramV1 {
         if base.is_null() {
             return;
         }
-        crate::write_barrier::guard::bind(base, len, state.watched_ranges_slice());
+        crate::write_barrier::guard::bind_shared(base, len, &state.watched_ranges);
         crate::write_barrier::guard::arm_after_proven_clean();
     }
 

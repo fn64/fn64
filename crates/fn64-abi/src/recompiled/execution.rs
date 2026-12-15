@@ -199,7 +199,7 @@ fn set_catalog_program_parts(
         EXECUTABLE_WRITE_RANGES.with(|installed| {
             installed
                 .borrow_mut()
-                .extend_from_slice(&state.borrow().watched_ranges());
+                .extend(state.borrow().watched_ranges_slice().iter().copied());
         });
         fn64_cpu_runtime::set_guest_write_boundary_observer(Some(classify_live_executable_write));
         fn64_cpu_runtime::set_write_observer(Some(record_executable_and_renderer_write));
@@ -449,7 +449,7 @@ fn register_live_executable_region_config(
         activation,
     });
     EXECUTABLE_WRITE_RANGES.with(|ranges| {
-        ranges.borrow_mut().push((physical_start, physical_end));
+        ranges.borrow_mut().extend([(physical_start, physical_end)]);
     });
 }
 
@@ -975,7 +975,7 @@ pub(crate) fn begin_catalog_nested_writer(
 #[cfg(all(test, feature = "recomp-rs"))]
 #[must_use = "dropping the guard restores the prior executable-write preflight state"]
 pub(crate) struct TestExecutableWritePreflightState {
-    prior_ranges: Vec<(u32, u32)>,
+    prior_ranges: ExecutableRanges,
     prior_pending: Vec<(u32, u32)>,
     prior_attributed: Vec<GuestWriteEvent>,
     _thread_bound: std::marker::PhantomData<Rc<()>>,
@@ -1003,12 +1003,14 @@ pub(crate) fn scoped_test_executable_write_preflight_state(
     ranges: Vec<(u32, u32)>,
     pending: Vec<(u32, u32)>,
 ) -> TestExecutableWritePreflightState {
+    let mut scoped = ExecutableRanges::new();
+    scoped.extend(ranges);
     let (prior_ranges, prior_pending) = EXECUTABLE_WRITE_RANGES.with(|current_ranges| {
         PENDING_EXECUTABLE_WRITES.with(|current_pending| {
             let mut current_ranges = current_ranges.borrow_mut();
             let mut current_pending = current_pending.borrow_mut();
             (
-                std::mem::replace(&mut *current_ranges, ranges),
+                std::mem::replace(&mut *current_ranges, scoped),
                 std::mem::replace(&mut *current_pending, pending),
             )
         })
@@ -1036,6 +1038,7 @@ pub(crate) fn preflight_non_executable_host_writes(
 ) -> Result<(), String> {
     EXECUTABLE_WRITE_RANGES.with(|ranges| {
         let ranges = ranges.borrow();
+        let ranges = ranges.registered();
         let pending = PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow().clone());
         for (start, len) in pending {
             let end = start.saturating_add(len);

@@ -1194,7 +1194,7 @@ pub struct Barrier {
     /// disjoint. Reported dirty and promoted hot pages are intersected with
     /// this set so unwatched bytes sharing a 16 KiB host page are never
     /// scanned by `matches_view` / `changed_ranges_from_view`.
-    watched: Vec<(u32, u32)>,
+    watched: std::sync::Arc<[(u32, u32)]>,
     /// Base of the allocation. Dirty page indices are relative to this, so a
     /// dirty page's physical byte range is `index * page_size()`.
     base: usize,
@@ -1323,7 +1323,7 @@ impl Barrier {
     pub fn new_ranges(base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) -> Self {
         let unusable = Self {
             spans: Vec::new(),
-            watched: Vec::new(),
+            watched: std::sync::Arc::from([]),
             base: 0,
             allocation_len: 0,
             usable: false,
@@ -1368,7 +1368,7 @@ impl Barrier {
         STATE.span_count.store(offset_spans.len(), Ordering::Release);
         Self {
             spans,
-            watched: watched_ranges,
+            watched: watched_ranges.into(),
             base: base as usize,
             allocation_len,
             usable: true,
@@ -1379,7 +1379,7 @@ impl Barrier {
     fn matches_binding(&self, base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) -> bool {
         self.base == base as usize
             && self.allocation_len == allocation_len
-            && self.watched.as_slice() == watched
+            && self.watched.as_ref() == watched
     }
 
     pub fn usable(&self) -> bool {
@@ -1859,6 +1859,79 @@ pub mod guard {
                 }
             });
         }
+    }
+
+    /// Keep the validated, immutable layout alive with the barrier. A raw
+    /// slice address alone could be reused after replacing a program.
+    pub(crate) fn bind_shared(
+        base: *mut u8,
+        allocation_len: usize,
+        watched: &std::sync::Arc<[(u32, u32)]>,
+    ) {
+        if !requested() {
+            return;
+        }
+        let unchanged = BARRIER.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|existing| {
+                existing.base == base as usize
+                    && existing.allocation_len == allocation_len
+                    && std::sync::Arc::ptr_eq(&existing.watched, watched)
+            })
+        });
+        if unchanged {
+            return;
+        }
+        bind(base, allocation_len, watched);
+        // bind can normalize or reject a layout. Only share its exact result.
+        BARRIER.with(|slot| {
+            if let Some(existing) = slot.borrow_mut().as_mut() {
+                if !watched.is_empty() && existing.matches_binding(base, allocation_len, watched) {
+                    existing.watched = watched.clone();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn shared_binding_rechecks_layout_allocation_and_length() {
+        use std::sync::Arc;
+        if !requested() {
+            return;
+        }
+        let page = page_size();
+        let a = super::PageAlignedRdram::new(4 * page).expect("mmap");
+        let b = super::PageAlignedRdram::new(4 * page).expect("mmap");
+        let first: Arc<[(u32, u32)]> = Arc::from([(4, 16)]);
+        let second: Arc<[(u32, u32)]> = Arc::from([(8, 20)]);
+        bind_shared(a.as_ptr(), a.len(), &first);
+        if !active() {
+            teardown();
+            return;
+        }
+        for (base, len, watched) in [
+            (a.as_ptr(), a.len(), &first),
+            (a.as_ptr(), a.len(), &second),
+            (a.as_ptr(), 2 * page, &second),
+            (b.as_ptr(), 2 * page, &second),
+        ] {
+            bind_shared(base, len, watched);
+            BARRIER.with(|slot| {
+                let slot = slot.borrow();
+                let barrier = slot.as_ref().unwrap();
+                assert!(barrier.matches_binding(base, len, watched));
+                assert!(Arc::ptr_eq(&barrier.watched, watched));
+            });
+        }
+        let nested: Arc<[(u32, u32)]> = Arc::from([(12, 16), (8, 20)]);
+        bind_shared(b.as_ptr(), 2 * page, &nested);
+        BARRIER.with(|slot| {
+            let slot = slot.borrow();
+            let barrier = slot.as_ref().unwrap();
+            assert!(barrier.matches_binding(b.as_ptr(), 2 * page, &second));
+            assert!(!Arc::ptr_eq(&barrier.watched, &nested));
+        });
+        eprintln!("checked active barrier across layout, length and allocation changes");
+        teardown();
     }
 
     /// Bind the barrier to the installed RDRAM and the watched region.
