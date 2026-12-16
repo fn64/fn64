@@ -20,6 +20,8 @@ ROM index's file names and exist only in these local files; nothing here is for 
 """
 from __future__ import annotations
 
+import collections
+import hashlib
 import json
 import os
 import re
@@ -28,7 +30,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "corpus-ledger"))
 import store  # noqa: E402
 import views  # noqa: E402
+import families  # noqa: E402
 
 PM_STATE = Path.home() / ".local/state/pm"
 AUDIT = PM_STATE / "fn64-corpus-audit"
@@ -59,8 +62,8 @@ LOAD_CEILING = 24.0
 PRESET_TAGS = ("wrong-colors", "garbage", "title-ok", "not-title", "frozen")
 NOTE_LIMIT = 2000
 FLAG_SCHEMA = "fn64.corpus-reel.flag.v1"
-LIBRARY_SCHEMA = "fn64.corpus-library.v2"  # v2 added FrameRef.field/fn64_sha and the tier-change fields
-READABLE_SCHEMAS = ("fn64.corpus-library.v1", LIBRARY_SCHEMA)  # v1 files parse: the added fields have defaults
+LIBRARY_SCHEMA = "fn64.corpus-library.v3"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields
+READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
 
 ID_RE = re.compile(r"[0-9a-f]{%d}" % ID_LEN)
 SNAP_RE = re.compile(r"snap-(\d+)\.png")
@@ -110,6 +113,8 @@ class RomTable:
     ids: dict[str, str]
     # ROM path by row key: private, used only to hand a ROM to the capture bin, never served or stored
     paths: dict[str, str]
+    # how many index entries (files) fold into each row key: more than one is the same ROM in another byte order or a copy
+    copies: dict[str, int] = field(default_factory=dict)
 
 
 def stage_histories(state: views.State, keys: list[str]) -> dict[str, dict]:
@@ -155,7 +160,8 @@ def rom_table(ledger_dir: Path, index_path: Path) -> RomTable:
     paths: dict[str, str] = {}
     for e in sorted(index, key=lambda e: state.key_of(e["sha256"]) != e["sha256"]):
         paths.setdefault(state.key_of(e["sha256"]), e.get("path") or "")
-    return RomTable(out, ids, paths)
+    copies = collections.Counter(state.key_of(e["sha256"]) for e in index)
+    return RomTable(out, ids, paths, dict(copies))
 
 
 # --- frames: reuse what earlier captures left behind ----------------------------------------------
@@ -323,6 +329,18 @@ class LibraryEntry:
     d_tier_prev: str | None = None
     tier_changed: bool = False
     newly_nu: bool = False
+    game_code: str = ""  # header game code: the family key; empty when the ROM could not be read
+    country: str = ""
+    revision: int = 0
+    rom_size: int = 0
+    variant_role: str = "primary"  # see families.ROLES
+    variant_of: str | None = None  # key of the ROM this one is a variant of
+    variant_note: str = ""  # why, in bytes and header fields; other ROMs by 12-hex id
+
+    @property
+    def family(self) -> str:
+        """The grid's family key: the game code, or the ROM's own id when it has none."""
+        return self.game_code or self.id
 
     def frame(self, name: str | None) -> FrameRef | None:
         return next((f for f in self.frames if f.name == name), None)
@@ -336,8 +354,64 @@ def frame_state(frames: list[FrameRef], blank_video: bool) -> str:
     return "frame" if frames else "blank" if blank_video else "none"
 
 
+def family_fields(table: RomTable, log=print) -> dict[str, dict]:
+    """Per ROM key, the header fields and the family role `families.classify` gives it. A ROM whose file cannot
+    be read gets no fields and is its own family; ROMs of a family are compared byte for byte."""
+    members = []
+    for row in table.rows:
+        path = table.paths.get(row.key, "")
+        try:
+            members.append(families.Member(row.key, families.read_header(Path(path)), path, families.is_verified_name(path)))
+        except (OSError, families.FamilyError) as err:
+            log(f"no header for {row.id}: {err}")
+    roles = families.classify(members, lambda p: Path(p).read_bytes())
+    return {m.key: {"game_code": m.header.game_code if families.GAME_CODE_RE.fullmatch(m.header.game_code) else "",
+                    "country": m.header.country, "revision": m.header.revision, "rom_size": m.header.size,
+                    "variant_role": roles[m.key].role, "variant_of": roles[m.key].of, "variant_note": roles[m.key].note}
+            for m in members}
+
+
+def normalized_hashes(table: RomTable, log=print) -> dict[str, str]:
+    """Per ROM key, the sha256 of its file normalized to big-endian: what the ledger's key should be."""
+    out = {}
+    for row in table.rows:
+        try:
+            out[row.key] = hashlib.sha256(families.normalize(Path(table.paths.get(row.key, "")).read_bytes())).hexdigest()
+        except (OSError, families.FamilyError) as err:
+            log(f"cannot hash {row.id}: {err}")
+    return out
+
+
+def family_report(table: RomTable, family: dict[str, dict], hashes: dict[str, str] | None = None) -> dict:
+    """The corpus broken down by family role, for a person to read: counts, every family with more than
+    one ROM, the ROMs the ledger already folded together from several index entries (a byte-order twin or a copy) and, when
+    `hashes` is given, the ROMs whose normalized hash collides or does not equal the ledger key."""
+    members: dict[str, list[dict]] = {}
+    for row in table.rows:
+        f = family.get(row.key)
+        members.setdefault((f or {}).get("game_code") or row.id, []).append({
+            "id": row.id, "role": (f or {}).get("variant_role", "primary"), "of": ((f or {}).get("variant_of") or "")[:12] or None,
+            "country": (f or {}).get("country", ""), "revision": (f or {}).get("revision", 0), "size": (f or {}).get("rom_size", 0),
+            "note": (f or {}).get("variant_note", "")})
+    report = {
+        "roms": len(table.rows), "families": len(members),
+        "roles": dict(sorted(collections.Counter(m["role"] for ms in members.values() for m in ms).items())),
+        "index_entries": sum(table.copies.values()),
+        "same_rom_in_several_index_entries": sorted([key[:12], n] for key, n in table.copies.items() if n > 1),
+        "multi_rom_families": {code: ms for code, ms in sorted(members.items()) if len(ms) > 1},
+    }
+    if hashes is not None:
+        by_hash: dict[str, list[str]] = {}
+        for key, h in hashes.items():
+            by_hash.setdefault(h, []).append(key[:12])
+        report["normalized_hash_collisions"] = sorted(sorted(ids) for ids in by_hash.values() if len(ids) > 1)
+        report["key_is_not_the_normalized_hash"] = sorted(k[:12] for k, h in hashes.items() if k != h)
+        report["unhashed"] = sorted(r.id for r in table.rows if r.key not in hashes)
+    return report
+
+
 def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root: Path, ffmpeg: str,
-                  limit: int | None = None, log=print) -> list[LibraryEntry]:
+                  limit: int | None = None, log=print, family: dict[str, dict] | None = None) -> list[LibraryEntry]:
     """Extract every missing frame image under `root` and return one entry per ROM."""
     thumbs = store.private_dir(root / "thumbs")
     out: list[LibraryEntry] = []
@@ -359,7 +433,7 @@ def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root
         blank = row.id in reel and reel[row.id].first_field is None
         out.append(LibraryEntry(row.key, row.id, row.title, row.stages, row.d_tier, row.blocker, frame_state(kept, blank),
                                 first if first in names else None, steady if steady in names else None, kept,
-                                row.d_tier_prev, row.tier_changed, row.newly_nu))
+                                row.d_tier_prev, row.tier_changed, row.newly_nu, **(family or {}).get(row.key, {})))
     return out
 
 

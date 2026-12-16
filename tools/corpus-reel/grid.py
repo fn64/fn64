@@ -363,9 +363,22 @@ def cmd_build(args) -> int:
     table = library.rom_table(Path(args.ledger_dir), Path(args.index))
     reel = library.scan_reel(Path(args.reel_root), table.ids, [root / "captures"])
     stage_d = library.scan_stage_d([Path(p) for p in args.stage_d_root or library.STAGE_D_ROOTS], table.ids)
-    entries = library.build_entries(table, reel, stage_d, root, ffmpeg, args.limit)
+    entries = library.build_entries(table, reel, stage_d, root, ffmpeg, args.limit, family=library.family_fields(table))
     library.write_library(root, entries)
     print(summary_line(entries))
+    return 0
+
+
+def cmd_families(args) -> int:
+    root = store.private_dir(Path(args.root))
+    table = library.rom_table(Path(args.ledger_dir), Path(args.index))
+    report = library.family_report(table, library.family_fields(table), library.normalized_hashes(table) if args.hash else None)
+    out = Path(args.out) if args.out else root / "triage" / "families.json"
+    store.private_dir(out.parent)
+    store.write_private(out, json.dumps(report, indent=1, sort_keys=True) + "\n")
+    print(f"{report['roms']} ROMs in {report['families']} families; roles {report['roles']}; "
+          f"{report['index_entries']} index entries folded into {report['roms']} ROMs by the ledger ({len(report['same_rom_in_several_index_entries'])} ROMs had several)"
+          + (f"; {len(report['normalized_hash_collisions'])} normalized-hash collisions" if args.hash else "") + f" -> {out}")
     return 0
 
 
@@ -440,6 +453,10 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--stage-d-root", action="append", help="Stage D run directory, newest first (repeatable)")
     b.add_argument("--limit", type=int, help="extract at most this many new frames")
     b.set_defaults(fn=cmd_build)
+    f = sub.add_parser("families", help="write a private report of game families, variant roles and byte-order twins")
+    f.add_argument("--hash", action="store_true", help="also hash every ROM normalized to big-endian and list collisions (reads every ROM)")
+    f.add_argument("--out", help="default: <root>/triage/families.json")
+    f.set_defaults(fn=cmd_families)
     sub.add_parser("status", help="tile and frame counts").set_defaults(fn=cmd_status)
     c = sub.add_parser("capture-missing", help="capture live-VI ROMs that have no frame, with a cached corpus-reel binary")
     c.add_argument("--bin", required=True, help="a cached fn64-corpus-reel binary (scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA)")

@@ -143,6 +143,15 @@ class PinAndApprovalTests(ServerCase):
     def approvals(self):
         return {a["id"]: a for a in json.loads(self.call("GET", "/api/approvals")[1])["approvals"]}
 
+    def test_tiles_carry_the_family_fields_and_a_v2_index_still_loads(self):
+        tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
+        self.assertEqual((tile["variant_role"], tile["game_code"], tile["variant_of"]), ("primary", "", None))
+        path = self.app.root / "library.json"
+        doc = json.loads(path.read_text())
+        doc["schema"] = "fn64.corpus-library.v2"
+        path.write_text(json.dumps(doc))
+        self.assertEqual(self.call("GET", "/api/tiles")[0].status, 200)
+
     def test_the_new_routes_need_the_token(self):
         for method, path in (("GET", "/api/pins"), ("GET", "/api/approvals"), ("GET", "/crop/pin-00000000.jpg"),
                              ("GET", "/approved/appr-00000000.jpg"), ("POST", "/api/pin"), ("POST", "/api/approve"), ("POST", "/api/revoke")):

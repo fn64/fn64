@@ -76,8 +76,33 @@ of dropping the connection. The code is read once at start, so restart it after 
 from a copy no checkout change can touch:
 `git archive <sha> tools/corpus-reel tools/corpus-ledger | tar -x -C DIR`, then
 `cd DIR/tools/corpus-reel && python3 grid.py serve --lan >> <root>/serve.log 2>&1`.
-`library.json` carries a schema version (`v2` now; `v1` files still read), and an index the running code
+`library.json` carries a schema version (`v3` now; `v1` and `v2` files still read), and an index the running code
 cannot parse is a 500 that says to restart the server or rerun `build`.
+
+### Families
+
+The grid shows one tile per game family, keyed by the three-character game code in the ROM header
+(`families.py`; the code, country and revision are read from the first 64 bytes in any byte order and
+exist only in the private index). A tile carries a "×N variants" badge; it expands into a row of
+the other variants, each a full tile with its own frame, stages, pins, approvals and flag. "Show all
+variants" in the header lists every ROM as its own tile again. A search or filter that only a variant
+matches shows that variant in place of the family's head, the review queue still walks every ROM, and
+pins and approvals stay per ROM sha. The modal lists the family and jumps between variants.
+
+Each ROM gets one role, from the header plus a byte comparison of the normalized dumps:
+`primary` (the lowest revision of the USA release, one per family), `padded` (the same image as another
+ROM, only longer: the shorter dump is an exact prefix and the rest is a repeated byte, a repeat of
+the image, or other trailing data), `region` (another country code), `revision` (the same country, another
+revision) and `modified` (the same header version, different bytes: a hack, a patch, a bad dump or a
+decompilation build, with the number of differing bytes in the note). Which of several images with one
+header version is stock is not knowable from bytes; the reference is the only one with a verified-dump
+marker (`[!]` or `(!)`) in its file name, else the only shortest one, and when neither exists the note says
+the stock image is not identifiable.
+
+`python3 tools/corpus-reel/grid.py families [--hash]` writes `<root>/triage/families.json` (private): counts
+per role, every family with more than one ROM, the ROMs the ledger already folded from several index
+entries (a byte-order twin or a copy), and with `--hash` the normalized-hash collisions between ledger keys.
+It never writes to the ledger; deduplicating the corpus counts is the ledger lane's.
 
 ### Pins, approvals, review queue
 

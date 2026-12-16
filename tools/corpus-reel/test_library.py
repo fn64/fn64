@@ -314,5 +314,86 @@ class StageHistoryTests(unittest.TestCase):
         self.assertEqual(library.stage_histories(self.state(["D1"], []), ["f" * 64]), {"f" * 64: {"tiers": [], "nu": []}})
 
 
+class FamilyFieldTests(unittest.TestCase):
+    def table(self, tmp, files):
+        """A table of rows named by their one-letter keys, each ROM written to a file under tmp."""
+        paths, rows = {}, []
+        for key, (name, data) in files.items():
+            p = Path(tmp) / name
+            p.write_bytes(data)
+            paths[key] = str(p)
+            rows.append(library.RomRow(key, "T", {"A": True, "B": True, "C": None, "NU": None}, "D1", None))
+        return library.RomTable(rows, {k[:12]: k[:12] for k in files}, paths, {k: 1 for k in files})
+
+    def rom(self, code="NXX", country="E", revision=0, size=0x2000, body=b""):
+        data = bytearray(size)
+        data[0:4] = bytes.fromhex("80371240")
+        data[0x3B:0x3E], data[0x3E], data[0x3F] = code.encode(), ord(country), revision
+        data[0x40:0x40 + len(body)] = body
+        return bytes(data)
+
+    def test_headers_and_roles_land_on_each_key_and_an_unreadable_rom_is_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            table = self.table(tmp, {A: ("a.z64", self.rom(body=b"x")), B: ("b [!].z64", self.rom(country="J", body=b"y")), TWIN: ("c.z64", b"junk")})
+            logged = []
+            got = library.family_fields(table, log=logged.append)
+        self.assertEqual(set(got), {A, B})
+        self.assertEqual((got[A]["game_code"], got[A]["variant_role"], got[B]["variant_role"], got[B]["variant_of"]), ("NXX", "primary", "region", A))
+        self.assertEqual(got[B]["country"], "J")
+        self.assertEqual(len(logged), 1)
+
+    def test_a_missing_file_is_left_out_not_fatal(self):
+        table = library.RomTable([library.RomRow(A, "T", {}, None, None)], {}, {A: "/nonexistent/x.z64"}, {A: 1})
+        self.assertEqual(library.family_fields(table, log=lambda m: None), {})
+
+    def test_entries_take_the_family_fields_and_default_to_a_family_of_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "reel"
+            table = library.RomTable([library.RomRow(A, "T", {"A": True, "B": None, "C": None, "NU": None}, None, None)], {}, {}, {})
+            fam = {A: {"game_code": "NXX", "country": "E", "revision": 1, "rom_size": 8, "variant_role": "modified", "variant_of": B, "variant_note": "n"}}
+            with_fam = library.build_entries(table, {}, {}, root, "ffmpeg", family=fam, log=lambda m: None)[0]
+            without = library.build_entries(table, {}, {}, root, "ffmpeg", log=lambda m: None)[0]
+        self.assertEqual((with_fam.family, with_fam.variant_role, with_fam.variant_of), ("NXX", "modified", B))
+        self.assertEqual((without.family, without.variant_role), (A[:12], "primary"))
+
+    def test_the_family_fields_survive_the_index_round_trip_and_older_indexes_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            e = entry()
+            library.write_library(root, [e.__class__(**{**e.__dict__, "game_code": "NXX", "variant_role": "padded", "variant_of": B})])
+            back = library.read_library(root)[0]
+            self.assertEqual((back.game_code, back.variant_role, back.variant_of), ("NXX", "padded", B))
+            doc = json.loads((root / "library.json").read_text())
+            doc["schema"] = "fn64.corpus-library.v1"
+            for r in doc["roms"]:
+                for k in ("game_code", "country", "revision", "rom_size", "variant_role", "variant_of", "variant_note"):
+                    del r[k]
+            (root / "library.json").write_text(json.dumps(doc))
+            self.assertEqual(library.read_library(root)[0].variant_role, "primary")
+
+    def test_the_report_counts_roles_lists_multi_rom_families_and_the_index_entries_folded_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            table = self.table(tmp, {A: ("a.z64", self.rom(body=b"x")), B: ("b.z64", self.rom(body=b"y")), TWIN: ("c.z64", self.rom(code="NZZ"))})
+            table = library.RomTable(table.rows, table.ids, table.paths, {A: 2, B: 1, TWIN: 1})
+            report = library.family_report(table, library.family_fields(table))
+        self.assertEqual((report["roms"], report["families"], report["index_entries"]), (3, 2, 4))
+        self.assertEqual(report["roles"], {"modified": 1, "primary": 2})
+        self.assertEqual(report["same_rom_in_several_index_entries"], [[A[:12], 2]])
+        self.assertEqual(list(report["multi_rom_families"]), ["NXX"])
+        self.assertNotIn("normalized_hash_collisions", report)
+
+    def test_the_hash_check_finds_collisions_and_keys_that_are_not_the_normalized_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            same = self.rom(body=b"x")
+            swapped = bytearray(same)
+            swapped[0::2], swapped[1::2] = same[1::2], same[0::2]
+            table = self.table(tmp, {A: ("a.z64", same), B: ("b.v64", bytes(swapped))})
+            hashes = library.normalized_hashes(table)
+            report = library.family_report(table, {}, hashes)
+        self.assertEqual(hashes[A], hashes[B])
+        self.assertEqual(report["normalized_hash_collisions"], [[A[:12], B[:12]]])
+        self.assertEqual(report["key_is_not_the_normalized_hash"], [A[:12], B[:12]])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,15 @@
   .stagebtn[data-v="yes"] { border-color:var(--ok); color:var(--ok); }
   .stagebtn[data-v="no"] { border-color:var(--bad); color:var(--bad); }
   #count { margin-left:auto; color:var(--dim); }
+  .famrow { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:10px; padding:8px; background:#14161a; border:1px dashed var(--violet); border-radius:6px; align-items:flex-start; }
+  .famrow .vhead { flex:1 1 100%; color:var(--dim); font-size:12px; }
+  .famrow .tile { flex:0 0 210px; }
+  .vnote { color:var(--dim); font-size:11px; word-break:break-word; }
+  .pill.fam { color:var(--violet); border-color:var(--violet); cursor:pointer; background:none; }
+  .pill.role-padded { color:var(--blue); border-color:var(--blue); } .pill.role-modified { color:var(--warn); border-color:var(--warn); }
+  .pill.role-region, .pill.role-revision { color:var(--violet); border-color:var(--violet); }
+  .famlist { display:flex; flex-direction:column; gap:3px; } .famlist button { text-align:left; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .famlist button.cur { border-color:var(--blue); }
   #grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(210px, 1fr)); gap:10px; padding:12px; }
   .tile { background:var(--panel); border:1px solid var(--line); border-radius:6px; overflow:hidden; cursor:pointer; position:relative; }
   .tile.flagged { border-color:var(--flag); }
@@ -90,6 +99,7 @@
   .crop { max-width:100%; border:1px solid var(--line); }
   #err { color:var(--bad); }
   @media (max-width: 800px) {
+    .famrow .tile { flex:1 1 150px; }
     #modal { padding:0; } .card { border-radius:0; border:0; padding:8px; }
     button, select, input[type=text], input[type=number] { min-height:38px; font-size:14px; }
     .bar button { flex:1 1 auto; } header { padding:6px 8px; } #grid { grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:6px; padding:6px; }
@@ -110,7 +120,8 @@
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
     <option value="blocker">blocker</option><option value="title">title</option><option value="flagged">flagged first</option><option value="noframe">frameless first</option>
   </select></label>
-  <input type="search" id="q" placeholder="sha prefix or title">
+  <label title="One tile per game family by default; this lists every ROM on its own"><input type="checkbox" id="allv"> show all variants</label>
+  <input type="search" id="q" placeholder="sha prefix, game code or title">
   <button id="review" class="primary">Review queue</button>
   <button id="approvesel">Approve selected (0)</button><button id="selshown">Select shown</button><button id="selclear">Clear</button>
   <span id="err"></span><span id="count"></span>
@@ -124,13 +135,16 @@ const D_RANK = {none:0, D0:1, D1:2, D2:3};
 const QCLASS = ["changed since approved", "tier changed", "newly non-uniform", "unapproved D1/D2", "the rest"];
 const KEYS = { a: "approve", b: "visual_bug", p: "press", e: "expect", n: "note" };
 const S = { tiles: [], tags: [], meta: {}, pins: [], appr: [], stage: {}, shown: [], selected: new Set(), open: null, pick: null,
-            kind: "note", draft: null, sel: null, queue: null, reviewed: new Set(JSON.parse(localStorage.getItem("reel.reviewed.v1") || "[]")) };
+            kind: "note", draft: null, sel: null, queue: null, fam: new Map(), expanded: new Set(), passing: [], allv: localStorage.getItem("reel.allvariants.v1") === "1", reviewed: new Set(JSON.parse(localStorage.getItem("reel.reviewed.v1") || "[]")) };
 const $ = id => document.getElementById(id);
 const esc = t => String(t ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const img = (t, n) => `/img/${t.id}/${n}.jpg`;
 const rank = t => t.d_tier == null ? -1 : D_RANK[t.d_tier];
 const mainFrame = t => t.steady || t.first || (t.frames.length ? t.frames[t.frames.length - 1].name : null);
 const frameOf = (t, n) => t.frames.find(f => f.name === n);
+const famKey = t => t.game_code || t.id;
+const famOf = t => S.fam.get(famKey(t));
+const famSize = t => (famOf(t) || { members: [t] }).members.length;
 const pinsOf = t => S.pins.filter(p => p.rom_sha12 === t.id);
 const activeAppr = t => S.appr.filter(a => a.rom_sha12 === t.id && a.status === "approved");
 const apprFor = (t, n) => activeAppr(t).find(a => a.frame === n);
@@ -167,7 +181,7 @@ function passes(t) {
   if (pf === "none" && ps.length) return false;
   const pk = $("pinkind").value; if (pk && !ps.some(p => p.kind === pk)) return false;
   const q = $("q").value.trim().toLowerCase();
-  return !q || t.id.startsWith(q) || t.key.startsWith(q) || t.title.toLowerCase().includes(q);
+  return !q || t.id.startsWith(q) || t.key.startsWith(q) || t.game_code.toLowerCase() === q || t.title.toLowerCase().includes(q);
 }
 
 const SORTS = {
@@ -187,10 +201,13 @@ function pills(t) {
 }
 const tagChips = t => t.flag ? t.flag.tags.map(g => `<span class="tag">${esc(g)}</span>`).join("") : "";
 function badges(t) {
-  const ap = tileAppr(t), n = pinsOf(t).length;
+  const ap = tileAppr(t);
+  const own = pinsOf(t).length, fam = !S.allv && famOf(t) ? famOf(t).members.reduce((n, m) => n + pinsOf(m).length, 0) : own;
   return (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
-    + (n ? `<span class="pill pin">📍${n}</span>` : "");
+    + (fam ? `<span class="pill pin" title="${fam === own ? "pins on this ROM" : `${fam} pins across the family's variants, ${own} on this ROM`}">📍${fam}</span>` : "");
 }
+const rolePill = t => t.variant_role === "primary" ? "" : `<span class="pill role-${t.variant_role}" title="${esc(t.variant_note)}">${t.variant_role}</span>`;
+const mb = t => t.rom_size ? `${(t.rom_size / 1048576).toFixed(t.rom_size % 1048576 ? 1 : 0)} MB` : "";
 
 function shotHtml(t) {
   const m = mainFrame(t);
@@ -199,28 +216,70 @@ function shotHtml(t) {
   return `<div class="shot"><img loading="lazy" src="${img(t, m)}" alt="">${inset}</div>`;
 }
 
-function tileHtml(t) {
+function famBadge(t) {
+  const n = famSize(t);
+  if (n < 2) return "";
+  return S.allv ? `<span class="pill fam" title="a family of ${n} ROMs">family ×${n}</span>${rolePill(t)}`
+                : `<button class="pill fam" data-act="fam" title="show the other ${n - 1} variants">×${n} variants ${S.expanded.has(famKey(t)) ? "▴" : "▾"}</button>`;
+}
+
+function tileHtml(t, variantNote) {
   const extra = badges(t) + tagChips(t);
   return `<div class="tile${t.flag ? " flagged" : ""}" data-key="${t.key}">
     <button class="flagbtn" data-act="flag" title="flag (f)">⚑</button>
     <input type="checkbox" class="selbox" data-act="sel" ${S.selected.has(t.key) ? "checked" : ""} title="select for bulk approve">${shotHtml(t)}
     <div class="meta"><div class="row"><span class="id">${t.id}</span>${pills(t)}</div>
-    ${extra ? `<div class="row">${extra}</div>` : ""}</div></div>`;
+    ${extra || (!variantNote && famBadge(t)) ? `<div class="row">${variantNote ? "" : famBadge(t)}${extra}</div>` : ""}
+    ${variantNote ? `<div class="row">${rolePill(t)}<span class="hint">${esc(t.country)}${t.revision} · ${mb(t)}</span></div><div class="vnote">${esc(t.variant_note)}</div>` : ""}</div></div>`;
+}
+
+function famRowHtml(t) {
+  const f = famOf(t), others = f.members.filter(m => m.key !== f.head.key);
+  return `<div class="famrow" data-fam="${esc(famKey(t))}"><div class="vhead">${others.length} other variant${others.length === 1 ? "" : "s"} of ${f.head.id}: each has its own frame, stages and pins</div>${others.map(m => tileHtml(m, true)).join("")}</div>`;
+}
+
+function buildFamilies() {
+  S.fam = new Map();
+  for (const t of S.tiles) {
+    const k = famKey(t);
+    if (!S.fam.has(k)) S.fam.set(k, { members: [], head: null });
+    S.fam.get(k).members.push(t);
+  }
+  for (const f of S.fam.values()) f.head = f.members.find(m => m.variant_role === "primary") || f.members[0];
 }
 
 function render() {
-  S.shown = S.tiles.filter(passes).sort(SORTS[$("sort").value]);
-  $("grid").innerHTML = S.shown.map(tileHtml).join("");
+  S.passing = S.tiles.filter(passes).sort(SORTS[$("sort").value]);
+  if (S.allv) S.shown = S.passing;
+  else {
+    const seen = new Set(); S.shown = [];
+    for (const t of S.passing) {
+      const f = famOf(t); if (seen.has(famKey(t))) continue;
+      seen.add(famKey(t)); S.shown.push(S.passing.includes(f.head) ? f.head : t);
+    }
+  }
+  $("grid").innerHTML = S.shown.map(t => tileHtml(t) + (!S.allv && S.expanded.has(famKey(t)) && famSize(t) > 1 ? famRowHtml(t) : "")).join("");
   counts();
 }
 function counts() {
-  $("count").textContent = `${S.shown.length} of ${S.tiles.length} · ${S.tiles.filter(t => t.flag).length} flagged · ${S.tiles.filter(t => tileAppr(t) !== "none").length} approved`;
+  const fams = S.fam.size;
+  $("count").textContent = (S.allv ? `${S.passing.length} of ${S.tiles.length} ROMs` : `${S.shown.length} of ${fams} families · ${S.passing.length} of ${S.tiles.length} ROMs`)
+    + ` · ${S.tiles.filter(t => t.flag).length} flagged · ${S.tiles.filter(t => tileAppr(t) !== "none").length} approved`;
   $("approvesel").textContent = `Approve selected (${S.selected.size})`;
 }
 function refreshTile(t) {
-  const old = document.querySelector(`.tile[data-key="${t.key}"]`);
-  if (old) { const n = document.createElement("div"); n.innerHTML = tileHtml(t); old.replaceWith(n.firstElementChild); }
+  for (const m of (famOf(t) || { members: [t] }).members) {
+    for (const old of document.querySelectorAll(`.tile[data-key="${m.key}"]`)) {
+      const n = document.createElement("div"); n.innerHTML = tileHtml(m, !!old.closest(".famrow")); old.replaceWith(n.firstElementChild);
+    }
+  }
   counts();
+}
+function toggleFamily(t) {
+  const k = famKey(t), tileEl = document.querySelector(`#grid > .tile[data-key="${t.key}"]`);
+  if (S.expanded.has(k)) { S.expanded.delete(k); document.querySelector(`.famrow[data-fam="${CSS.escape(k)}"]`)?.remove(); }
+  else if (tileEl) { S.expanded.add(k); tileEl.insertAdjacentHTML("afterend", famRowHtml(t)); }
+  refreshTile(t);
 }
 
 // ---- network ---------------------------------------------------------------------------------
@@ -449,12 +508,19 @@ function openModal(t, frame) {
         <div class="cap" id="cap"></div><div class="strip" id="strip"></div></div>
       <div class="right"><div class="box" id="apprbox"></div><div class="box" id="pinpanel"></div>
         <div class="box" id="flagpanel"></div>
-        <div class="info">${esc(t.key)}<br>blocker: ${esc(t.blocker || "none recorded")}${t.tier_changed ? `<br>tier changed: ${esc(t.d_tier_prev || "?")} → ${esc(t.d_tier || "?")}` : ""}${t.newly_nu ? "<br>newly non-uniform" : ""}</div></div></div>`
+        ${famSize(t) > 1 ? `<div class="box" id="fambox"></div>` : ""}
+        <div class="info">${esc(t.key)}${t.game_code ? `<br>${esc(t.game_code)} · country ${esc(t.country)} · revision ${t.revision} · ${mb(t)}` : ""}<br>blocker: ${esc(t.blocker || "none recorded")}${t.tier_changed ? `<br>tier changed: ${esc(t.d_tier_prev || "?")} → ${esc(t.d_tier || "?")}` : ""}${t.newly_nu ? "<br>newly non-uniform" : ""}</div></div></div>`
       : `<div class="info">${t.frame_state === "blank" ? "The capture was black throughout." : "No capture has a frame for this ROM yet."}</div><div class="box" id="flagpanel"></div>`}`;
-  drawFlagPanel(t);
+  drawFlagPanel(t); drawFamilyBox(t);
   if (big) { bindStage(); drawStage(); drawStrip(); drawApproval(); drawPinPanel(); }
   if (S.queue) drawQueueHead();
   $("modal").classList.add("open");
+}
+function drawFamilyBox(t) {
+  const el = $("fambox"); if (!el) return;
+  el.innerHTML = `<h3>Family · ${famSize(t)} ROMs with game code ${esc(t.game_code)}</h3><div class="famlist">${famOf(t).members.map(m =>
+    `<button data-var="${m.key}" class="${m.key === t.key ? "cur" : ""}"><span class="id">${m.id}</span>${m.variant_role === "primary" ? `<span class="pill">primary</span>` : rolePill(m)}${pills(m)}<span class="hint">${esc(m.country)}${m.revision} · ${mb(m)}${pinsOf(m).length ? ` · 📍${pinsOf(m).length}` : ""}${tileAppr(m) === "approved" ? " · ✓" : ""}</span></button>`).join("")}</div>
+    ${t.variant_note ? `<div class="vnote">${esc(t.variant_note)}</div>` : ""}`;
 }
 function closeModal() { $("modal").classList.remove("open"); S.open = null; S.queue = null; S.draft = null; }
 function step(delta) {
@@ -465,7 +531,7 @@ function step(delta) {
     S.queue.i = i; $("err").textContent = ""; openModal(S.tiles.find(t => t.key === S.queue.keys[i]));
     return;
   }
-  const n = S.shown[S.shown.indexOf(S.open) + delta];
+  const n = S.passing[S.passing.indexOf(S.open) + delta];
   if (n) openModal(n);
 }
 function queueClass(t) {
@@ -477,7 +543,7 @@ function queueClass(t) {
   return ap === "approved" ? -1 : 4;
 }
 function startQueue() {
-  const items = S.shown.filter(t => mainFrame(t) && queueClass(t) >= 0)
+  const items = S.passing.filter(t => mainFrame(t) && queueClass(t) >= 0)
     .sort((a, b) => queueClass(a) - queueClass(b) || rank(b) - rank(a) || a.key.localeCompare(b.key));
   if (!items.length) { $("err").textContent = "nothing to review in the current filter"; return; }
   const keys = items.map(t => t.key);
@@ -497,6 +563,7 @@ $("grid").addEventListener("click", e => {
   const tile = e.target.closest(".tile"); if (!tile) return;
   const t = S.tiles.find(x => x.key === tile.dataset.key);
   if (e.target.closest("[data-act=flag]")) return toggleQuickFlag(t);
+  if (e.target.closest("[data-act=fam]")) return toggleFamily(t);
   if (e.target.closest("[data-act=sel]")) {
     if (e.target.checked) S.selected.add(t.key); else S.selected.delete(t.key);
     return counts();
@@ -511,6 +578,7 @@ $("modal").addEventListener("click", e => {
   if (id === "qnext") return step(1);
   if (id === "qskip") return step(1);
   const fig = e.target.closest(".strip figure"); if (fig) return pickFrame(fig.dataset.n);
+  const vb = e.target.closest("[data-var]"); if (vb) { const v = S.tiles.find(x => x.key === vb.dataset.var); if (v) { S.queue = null; return openModal(v); } }
   if (id === "approve") return approveCurrent();
   if (id === "revoke") return revoke(d.id);
   if (d.reapprove) { pickFrame(d.reapprove); return approve([{ rom: t.key, frame: d.reapprove }]); }
@@ -547,6 +615,8 @@ document.addEventListener("keydown", e => {
 for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "sort"]) $(id).addEventListener("change", render);
 $("q").addEventListener("input", render);
 $("review").addEventListener("click", startQueue);
+$("allv").checked = S.allv;
+$("allv").addEventListener("change", () => { S.allv = $("allv").checked; localStorage.setItem("reel.allvariants.v1", S.allv ? "1" : "0"); render(); });
 $("selshown").addEventListener("click", () => { for (const t of S.shown) if (mainFrame(t)) S.selected.add(t.key); render(); });
 $("selclear").addEventListener("click", () => { S.selected.clear(); render(); });
 $("approvesel").addEventListener("click", async () => {
@@ -579,7 +649,7 @@ function buildControls() {
     const [tiles, pins] = await Promise.all([api("/api/tiles"), api("/api/pins")]);
     S.tiles = tiles.tiles; S.tags = tiles.tags; S.pins = pins.pins; S.meta = pins;
     await loadAppr();
-    buildControls(); render();
+    buildFamilies(); buildControls(); render();
   });
 })();
 </script>
