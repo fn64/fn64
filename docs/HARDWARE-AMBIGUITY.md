@@ -291,3 +291,27 @@ next lane doesn't argue it again and a capture can settle it later.
   any `SetConvert`/`SetKey*`, then again after writing extreme fields (`K4`
   = -256 and 255, `K5` = -256 and 255, scale 255), reading back the colour
   image.
+
+## 8. XBUS DPC_END past the end of DMEM
+
+- **Decision:** with DPC_STATUS XBUS set, a DPC_END write past DMEM's 4 KiB
+  traps (the `c9` arm of `RspMachine::write_cp0` in
+  `crates/fn64-audio/src/rsp/recomp/runtime/mod.rs`). When the value equals
+  the task's DPC_CLOCK snapshot the trap says "ucode wrote DPC_CLOCK into
+  DPC_END under XBUS", so it gets its own signature apart from an ordinary
+  out-of-bank range. This is an open differential: fn64 does not yet model
+  what the RDP fetches from such a range.
+- **Alternatives:** wrap the 24-bit `CURRENT` through DMEM modulo 4 KiB until
+  it reaches `END` (ares' behavior); mask `END` to 12 bits as a DMEM-local
+  address; drop the transfer.
+- **Sources:** n64brew "Reality Display Processor/Interface" documents the
+  XBUS bit and the 24-bit START/END/CURRENT registers but not an XBUS range
+  past DMEM. ares (ISC) was observed as a behavioral reference only, no code
+  read into fn64: its command loop runs `CURRENT` to `END` over 24 bits and
+  its DMEM read masks the address, so it wraps.
+- **ROMs:** 159dde164c47. Its restart ucode reads DPC_CLOCK and writes the
+  value to DPC_END unless the clock's low 13 bits are nonzero; in a
+  1,835-task census, exactly one task hit the zero case, the crash.
+- **Settle:** a silicon vector that sets XBUS, writes START inside DMEM and
+  END above 0x1000 (one value with low bits matching a DMEM offset, one
+  without), then reads back DPC_CURRENT/STATUS and the framebuffer.

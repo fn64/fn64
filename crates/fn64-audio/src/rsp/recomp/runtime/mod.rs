@@ -1280,6 +1280,13 @@ impl<'a> RspMachine<'a> {
                     // earlier framebuffer write aliases and overwrites this
                     // command range before deferred host rendering begins.
                     let submission = if xbus {
+                        if end as usize > DMEM_SIZE && end == self.dp_clock & 0x00FF_FFF8 {
+                            panic!(
+                                "RSP XBUS DPC_END {end:#x} equals DPC_CLOCK: ucode wrote \
+                                 DPC_CLOCK into DPC_END under XBUS (open differential, \
+                                 docs/HARDWARE-AMBIGUITY.md section 8)"
+                            );
+                        }
                         assert!(
                             end as usize <= DMEM_SIZE,
                             "RSP XBUS DPC range [{start:#05x}, {end:#05x}) exceeds DMEM"

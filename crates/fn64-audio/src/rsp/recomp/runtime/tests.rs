@@ -808,6 +808,20 @@ fn xbus_does_not_alias_a_second_bank_to_the_first() {
     m.write_cp0(9, 0x1008);
 }
 
+/// A ucode that reads DPC_CLOCK and writes it to DPC_END with XBUS set
+/// (159dde164c47 at a task start whose CLOCK has its low 13 bits clear) is
+/// signed apart from an ordinary out-of-bank range.
+#[test]
+#[should_panic(expected = "ucode wrote DPC_CLOCK into DPC_END under XBUS")]
+fn xbus_end_from_dpc_clock_is_signed_as_the_clock_write() {
+    let mut m = RspMachine::new(&mut []);
+    m.dp_clock = 0x00d8_a000;
+    m.write_cp0(11, 2);
+    m.write_cp0(8, 0xac8);
+    let clock = m.read_cp0(12);
+    m.write_cp0(9, clock);
+}
+
 #[test]
 fn rdram_dpc_can_cross_the_xbus_boundary() {
     let mut rdram = [0; 0x1008];
