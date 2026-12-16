@@ -350,9 +350,7 @@ pub(crate) use targets::{
 #[cfg(test)]
 pub(crate) use targets::ColorTargetExtent;
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub(crate) use targets::{
-    ComputeCoverageTriangle, TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING,
-};
+pub(crate) use targets::{ComputeCoverageTriangle, TMEM_SAMPLE_STATUS_NO_TILE_BINDING};
 #[cfg(test)]
 pub(crate) use targets::{TexrectDraw, TexrectTileBinding};
 pub use texture_pack::{
@@ -376,8 +374,5 @@ pub(crate) use tmem::{
     TmemTransferLayout, TmemTransferPhysicalWord, TmemTransferWord,
 };
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub(crate) use tmem::{
-    PreparedTextureSampler, TextureCellCorner, TextureCellSampleError, TextureSampleError,
-    TileBindingParams,
-};
+pub(crate) use tmem::{PreparedTextureSampler, TextureCellCorner, TileBindingParams};
 pub use vi_scanout::PresentedField;

@@ -3497,13 +3497,18 @@ fn required_host_hot_compute_color_matches_ordered_cpu_bytes_ten_times() {
         }
     }
 
-    let mut invalid_projection = projection;
-    invalid_projection.validity_words.fill(0);
+    // A reversed clamp extent is a shader-side refusal (never-loaded TMEM
+    // reads power-on zero and no longer refuses).
+    let reversed_params = crate::TileBindingParams {
+        low_s: 8,
+        high_s: 4,
+        ..tile_params
+    };
     let refusal_chain = [
         crate::targets::ComputeHotColorDispatch {
             triangles: &device_triangles[..1],
-            tmem: &invalid_projection,
-            tile: tile_params,
+            tmem: &projection,
+            tile: reversed_params,
             first_row: 0,
             row_count: height,
             first_column: 2,
@@ -3539,9 +3544,8 @@ fn required_host_hot_compute_color_matches_ordered_cpu_bytes_ten_times() {
                     "refusal run {run} must name a target pixel"
                 );
                 assert_eq!(
-                    status,
-                    crate::TMEM_SAMPLE_STATUS_INVALID_BYTE,
-                    "refusal run {run} must retain the invalid-byte status"
+                    status, 3,
+                    "refusal run {run} must retain `tmem_sample.wgsl`'s reversed-extent status"
                 );
             }
             other => panic!("refusal run {run} returned the wrong error: {other}"),

@@ -2531,8 +2531,8 @@ pub(super) fn stage_and_report(
     // draw time instead -- what this call replaces -- reads a state that
     // does not yet contain this packet's own load, which is exactly the
     // defect: a texrect whose combine references `TEXEL0` sampled invalid
-    // bytes and the fragment shader reported
-    // `TMEM_SAMPLE_STATUS_INVALID_BYTE`.
+    // bytes and the fragment shader reported the then-fatal invalid-byte
+    // status.
     if collector.project_gpu_tmem {
         collector.draw_tmem = Some(project_pending_tmem_per_triangle(
             &collector.plan.triangle_commands,
