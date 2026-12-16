@@ -82,6 +82,8 @@ if a[1] == "record":
     cmd = a[a.index("--launch") + 2:]
     os.makedirs(out)
     open(os.path.join(out, "rom"), "w").write(os.path.basename(cmd[cmd.index("--rom") + 1]))
+    with open(os.environ["FAKE_LAUNCHED"], "a") as f:
+        f.write(f"{cmd[0]} {cmd[cmd.index('--rom') + 1]} {os.path.exists(cmd[0])}\n")
     sys.exit(subprocess.run(cmd).returncode)
 src, dst = a[a.index("--input") + 1], a[a.index("--output") + 1]
 leaves = {"rom1": [("write_tracking", 60), ("0x1000", 30), ("0x2000", 10)],
@@ -490,7 +492,9 @@ class NightlyTests(unittest.TestCase):
         self.queue([{"id": "perf-aot", "kind": "perf", "priority": 60, "enabled": True, "cases": str(root / "cases.json"),
                      "work_dir": str(root / "work"), "trials": 2,
                      "record": {"kind": "perf-aot", "scope": "main", "mode": "aot"}}])
+        stage, launched = root / "stage", root / "launched.txt"
         env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(tools / "aot"), "FAKE_PRESET": nightly.PERF_PRESET, "PATH": f"{tools}:{os.environ['PATH']}",
+               "FN64_PERF_STAGE_ROOT": str(stage), "FAKE_LAUNCHED": str(launched),
                **{f"FAKE_ROMSHA_rom{i}": sha for i, sha in enumerate(ROMS, 1)}}
         for p in (mock.patch.dict(os.environ, env),
                   mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src: (tools / "discover", k10)),
@@ -507,6 +511,13 @@ class NightlyTests(unittest.TestCase):
                          [(2, 11.0, None), (3, None, "refused"), (4, 20.0, None)])
         self.assertEqual((rows[0]["trials_ms"], rows[0]["trials_match"]), ([11.0, 11.0], True))
         self.assertEqual(rows[0]["hotspots"], [{"frame": "write_tracking", "share": 0.6}, {"frame": "<unnamed code>", "share": 0.4}])
+        # The profiled target ran from staged copies of the binary and ROM, deleted afterwards.
+        runs = [line.split() for line in launched.read_text().splitlines()]
+        self.assertEqual(len(runs), 4)  # 2 nights x 2 built ranks
+        for exe, rom, existed in runs:
+            self.assertTrue(exe.startswith(str(stage) + "/") and rom.startswith(str(stage) + "/"), (exe, rom))
+            self.assertEqual(existed, "True")
+        self.assertEqual(list(stage.iterdir()), [])
         db = sqlite3.connect(self.ldir / "ledger.sqlite")
         self.assertEqual(db.execute("SELECT r.kind, r.exec_mode, COUNT(x.ms_per_vi) FROM runs r JOIN results x USING (run_id) "
                                     "GROUP BY r.run_id").fetchall(), [("perf-aot", "aot", 2)] * 2)

@@ -37,6 +37,10 @@ RUN_ENV = {"FN64_ABSENT_N64DD": "1", "FN64_MPROTECT_BARRIER": "1"}
 K10_PROFILE_ENV = {"CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1", "CARGO_PROFILE_RELEASE_OPT_LEVEL": "3",
                    "CARGO_PROFILE_RELEASE_LTO": "fat", "CARGO_PROFILE_RELEASE_PANIC": "unwind"}
 HOTSPOTS = 10
+# xctrace launches its target through its own service, which macOS privacy (TCC) attributes
+# separately from the night: on 2026-12-16 such a target blocked for an hour in dyld's open() of
+# its own binary on /Volumes/External. The profiled run therefore uses copies on the internal disk.
+STAGE_ROOT = Path.home() / ".cache" / "fn64-perf"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -239,15 +243,24 @@ class PerfJob:
         if not summary.exists():
             trace, xml = d / "cpu.trace", d / "cpu.xml"
             shutil.rmtree(trace, ignore_errors=True)
-            env_flags = [x for k, v in RUN_ENV.items() for x in ("--env", f"{k}={v}")]
-            self.night.admit()
-            cmd = self.slotted("run", f"{case['rank']}-profile",
-                               ["xcrun", "xctrace", "record", "--template", "CPU Profiler", "--output", trace,
-                                "--target-stdout", str(d / "target.log"), *env_flags, "--launch", "--",
-                                binary, *self.probe_args(rom, case, d / "record.json")], src)
-            p = subprocess.run(cmd, env=clean_env(TMPDIR=str(self.tmp), **RUN_ENV), capture_output=True, text=True,
-                               timeout=TIMEOUT_S * 3 + SLOT_WAIT_S)
-            (d / "xctrace.log").write_text((p.stdout + p.stderr).replace(str(rom), "<rom>"))
+            stage = N.private_dir(Path(os.environ.get("FN64_PERF_STAGE_ROOT") or STAGE_ROOT)
+                                  / f"{self.sha[:12]}-rank{case['rank']}-{os.getpid()}")
+            try:
+                staged_bin, staged_rom = stage / binary.name, stage / rom.name
+                shutil.copy2(binary, staged_bin)
+                shutil.copy2(rom, staged_rom)
+                env = {**RUN_ENV, "TMPDIR": str(N.private_dir(stage / "tmp"))}
+                env_flags = [x for k, v in env.items() for x in ("--env", f"{k}={v}")]
+                self.night.admit()
+                cmd = self.slotted("run", f"{case['rank']}-profile",
+                                   ["xcrun", "xctrace", "record", "--template", "CPU Profiler", "--output", trace,
+                                    "--target-stdout", str(d / "target.log"), *env_flags, "--launch", "--",
+                                    staged_bin, *self.probe_args(staged_rom, case, d / "record.json")], src)
+                p = subprocess.run(cmd, env=clean_env(TMPDIR=str(self.tmp), **RUN_ENV), capture_output=True, text=True,
+                                   timeout=TIMEOUT_S * 3 + SLOT_WAIT_S)
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+            (d / "xctrace.log").write_text((p.stdout + p.stderr).replace(str(staged_rom), "<rom>").replace(str(rom), "<rom>"))
             if p.returncode != 0 or not trace.exists():
                 raise N.NightlyError(f"perf rank {case['rank']}: xctrace record exited {p.returncode}; see {d / 'xctrace.log'}")
             p = subprocess.run(["xcrun", "xctrace", "export", "--input", str(trace), "--xpath",

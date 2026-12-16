@@ -586,7 +586,11 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     - runs it `trials` times (2 by default) for 600 fields on the replay,
       one at a time, each in a run slot. `ms_per_vi` is the mean of the
       trials' `field_cpu_ns`;
-    - runs it once more under xctrace's CPU Profiler.
+    - runs it once more under xctrace's CPU Profiler, from copies of the
+      binary and ROM in `~/.cache/fn64-perf/` that are deleted afterwards.
+      macOS privacy (TCC) judges xctrace's target apart from the night, and
+      such a target once hung for an hour opening its own binary on
+      `/Volumes/External`.
       `tools/summarize_xctrace_time_profile.py` turns that profile into self
       time, and the row keeps the top 10 frames as `hotspots`.
       Unsymbolicated frames, mostly generated shard code, count together as
