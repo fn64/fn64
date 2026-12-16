@@ -247,8 +247,9 @@ thread is idle or completed, with no background task and no pending input, for `
 fires it: a long run and a stall look alike there. The steward fills `lane-thread-status.json` from `t3_thread_list`
 (`lane-watch.py status-update`), and when that snapshot is missing or older than `status_fresh_min` for a lane that is
 also quiet in git, the finding is `status-check`, a request to refresh it; an assignment's `not_before` holds it back until
-a scheduled start), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
-**launchd-tcc** (EINTR in the last lines of a launchd job's log). Settings, lane globs, `parked` branches (deliberately
+a scheduled start; `"open": false` closes an item awaiting reassignment), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
+**launchd-tcc** (EINTR, "Interrupted system call" or "Unable to read current working directory" in a launchd job's last tick: the
+60 log lines after the job's last `launchd_ok_markers` line, on a log touched within `launchd_fresh_min` = 30 min). Settings, lane globs, `parked` branches (deliberately
 unlanded: a reason and a `parked_at` stamp; the entry stops hiding the branch `parked_hours` = 72 h later), and `known_flaky` live in
 `.github/ci/lane-watch.json`; `extra_repos` (a non-fn64 repo whose worktrees get the unlanded/idle checks, e.g. the FAKI
 repo) lives only in the untracked `lane-watch-local.json` beside the output file, whose keys override the tracked ones. MacBook lanes have no Studio worktree; their activity is the newest commit on

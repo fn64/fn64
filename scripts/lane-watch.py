@@ -20,7 +20,9 @@ past its cooldown, so a quiet loop prints nothing.
                   status-update); when it is missing or older than status_fresh_min and the lane is quiet in git and
                   processes, the finding is `status-check`, a request to refresh it. Git quiet alone never fires idle
   (f) lock-load   ship-lock held past ship_lock_min, or load1 above load_max for load_min minutes
-  (g) launchd-tcc a launchd job log shows EINTR / "Interrupted system call" in the last lines of its log (a later clean run clears it)
+  (g) launchd-tcc a launchd job's last tick logged EINTR, "Interrupted system call" or "Unable to read current working
+                  directory" (the tick is what follows the last launchd_ok_markers line of its log; a log older than
+                  launchd_fresh_min is history)
 
 Settings: .github/ci/lane-watch.json (lanes, skip_paths, parked, known_flaky, thresholds); keys in the untracked
 ~/.local/state/pm/fn64-corpus-audit/lane-watch-local.json override them (extra_repos lives there: a path that names a
@@ -55,13 +57,13 @@ COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 STATUS_FILE = STATE_DIR / "lane-thread-status.json"
-DEFAULTS = {"status_fresh_min": 30, "known_breakage": [], "ignore_holders": []}
+DEFAULTS = {"status_fresh_min": 30, "known_breakage": [], "ignore_holders": [], "launchd_fresh_min": 30, "launchd_ok_markers": {}}
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
 GATING_COMMANDS = ("land.sh", "local-gate.sh", "land-train", "cargo", "nextest", "rustc")
 NOT_LANDABLE = re.compile(r"never land|do not land|do not merge|\(local\b", re.IGNORECASE)
-TCC_PATTERN = re.compile(r"Interrupted system call|\bEINTR\b")
+TCC_PATTERN = re.compile(r"Interrupted system call|\bEINTR\b|Unable to read current working directory")
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,7 @@ class Assignment:
     assigned_at: float
     thread: str | None = None
     not_before: float = 0.0
+    open: bool = True
 
 
 @dataclass(frozen=True)
@@ -243,7 +246,7 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
 
     if snap.assignments is not None:
         for a in snap.assignments:
-            if now < a.not_before:
+            if not a.open or now < a.not_before:
                 continue
             lane_trees = [w for w in snap.worktrees if w.lane == a.lane]
             active = max([w.last_activity for w in lane_trees] + [snap.remote_activity.get(a.lane, 0.0)], default=a.assigned_at)
@@ -262,9 +265,14 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
                                      "ask the lane for status or reassign"))
 
     for job, (mtime, tail) in snap.launchd_tails.items():
-        if now - mtime < 3600 and any(TCC_PATTERN.search(line) for line in tail):
-            found.append(Finding("launchd-tcc", job, "log tail shows EINTR / Interrupted system call on the External volume",
-                                 "TCC stall: re-grant the job's access, then restart it"))
+        marker = config["launchd_ok_markers"].get(job)
+        last_tick = tail
+        if marker:
+            healthy = [i for i, line in enumerate(tail) if re.search(marker, line)]
+            last_tick = tail[healthy[-1] + 1:] if healthy else tail
+        if now - mtime <= config["launchd_fresh_min"] * 60 and any(TCC_PATTERN.search(line) for line in last_tick):
+            found.append(Finding("launchd-tcc", job, "its last tick logged EINTR / Interrupted system call / Unable to read current "
+                                 "working directory on the External volume", "TCC stall: tell the job's lane, check the plist's working directory, retry the tick"))
     return found
 
 
@@ -454,9 +462,9 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
     for job, log in config["launchd_logs"].items():
         p = Path(log)
         if p.exists():
-            snap.launchd_tails[job] = (p.stat().st_mtime, p.read_text(errors="replace").splitlines()[-8:])
+            snap.launchd_tails[job] = (p.stat().st_mtime, p.read_text(errors="replace").splitlines()[-60:])
     if ASSIGNMENTS_FILE.exists():
-        snap.assignments = [Assignment(a["lane"], a["item"], float(a["assigned_at"]), a.get("thread"), float(a.get("not_before", 0)))
+        snap.assignments = [Assignment(a["lane"], a["item"], float(a["assigned_at"]), a.get("thread"), float(a.get("not_before", 0)), bool(a.get("open", True)))
                             for a in json.loads(ASSIGNMENTS_FILE.read_text())]
     if STATUS_FILE.exists():
         raw = json.loads(STATUS_FILE.read_text())
@@ -577,10 +585,19 @@ def self_test() -> None:
     assert conds(Snapshot(now, assignments=[Assignment("lane5", "A/B", mins(120))], remote_activity={"lane5": mins(90)})) == {"idle-lane"}
     assert conds(Snapshot(now, assignments=None, worktrees=[wt(unlanded=0, last_activity=mins(50))])) == set(), "(e) unconfigured"
 
-    tcc = {"main-watch": (mins(2), ["x", "fatal: Unable to read current working directory: Interrupted system call"])}
-    assert conds(Snapshot(now, launchd_tails=tcc)) == {"launchd-tcc"}, "(g)"
-    assert conds(Snapshot(now, launchd_tails={"main-watch": (mins(300), tcc["main-watch"][1])})) == set(), "(g) stale log"
-    assert conds(Snapshot(now, launchd_tails={"main-watch": (mins(2), ["gate green"])})) == set()
+    bad = ["nightly: outside the window", "fatal: Unable to read current working directory: Interrupted system call", "Traceback (most recent call last):"]
+    nightly = {**config, "launchd_ok_markers": {"nightly": "outside the window|done"}}
+    assert conds(Snapshot(now, launchd_tails={"nightly": (mins(2), bad)})) == {"launchd-tcc"}, "(g) failure in the last tick"
+    assert evaluate(Snapshot(now, launchd_tails={"nightly": (mins(2), bad)}), nightly)[0].condition == "launchd-tcc"
+    assert evaluate(Snapshot(now, launchd_tails={"nightly": (mins(2), bad + ["x"] * 9)}), nightly)[0].condition == "launchd-tcc", "(g) deep in the tail"
+    assert conds(Snapshot(now, launchd_tails={"nightly": (mins(2), bad + ["nightly: outside the window"])})) == {"launchd-tcc"}, "(g) no marker, still in tail"
+    assert evaluate(Snapshot(now, launchd_tails={"nightly": (mins(2), bad + ["nightly: outside the window"])}), nightly) == [], "(g) a healthy tick since clears it"
+    assert evaluate(Snapshot(now, launchd_tails={"nightly": (mins(45), bad)}), nightly) == [], "(g) a stale log is history"
+    assert conds(Snapshot(now, launchd_tails={"nightly": (mins(2), ["fatal: Unable to read current working directory"])})) == {"launchd-tcc"}
+    assert conds(Snapshot(now, launchd_tails={"nightly": (mins(2), ["gate green"])})) == set()
+    closed_item = Snapshot(now, assignments=[Assignment("lane2", "awaiting CoS assignment", mins(300), "t-lane2", 0.0, False)],
+                           worktrees=[wt(unlanded=0, last_activity=mins(120))], thread_status={"t-lane2": ThreadStatus("completed", mins(90))}, thread_status_at=mins(1))
+    assert conds(closed_item) == set(), "(e) an assignment marked not open never fires"
 
     findings = evaluate(Snapshot(now, worktrees=[wt()]), config)
     assert due(findings, {}, now, 60) == findings
