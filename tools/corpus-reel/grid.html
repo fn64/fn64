@@ -55,6 +55,8 @@
   .mk.k-auto { background:#d9a441; border:2px dashed #fff; border-radius:3px; cursor:help; color:#000; }
   .autolist { display:flex; flex-direction:column; gap:3px; margin-top:6px; } .autolist div { font-size:12px; color:var(--dim); } .autolist .pill { margin-right:4px; }
   .pill.title.high { color:var(--ok); border-color:var(--ok); background:#3fb27f22; } .pill.title.weak { color:var(--dim); border-style:dashed; background:none; }
+  .pill.scr { color:var(--blue); border-color:var(--blue); background:none; } .pill.snd { color:var(--ok); border-color:var(--ok); background:none; }
+  .pill.scr.weak, .pill.snd.weak { color:var(--dim); border-style:dashed; }
   .pill.title.confirmed { color:#fff; background:#2e7dd1; border-color:#2e7dd1; }
   #titlebox { margin:0 0 10px; } #titlebox .hint { color:var(--dim); font-size:12px; }
   .cands { display:flex; gap:8px; } .cands figure { margin:0; flex:1 1 0; min-width:0; cursor:pointer; position:relative; border:2px solid transparent; border-radius:4px; padding:2px; }
@@ -95,6 +97,7 @@
   .strip figcaption { font-size:11px; color:var(--dim); }
   .strip .b { position:absolute; top:2px; left:2px; font-size:10px; background:#000b; border-radius:8px; padding:0 4px; color:var(--violet); }
   .strip .b.n { top:auto; bottom:20px; color:var(--dim); }
+  .strip .b.s { top:auto; bottom:20px; left:auto; right:2px; color:var(--blue); }
   .strip .b.a { color:var(--ok); left:auto; right:2px; } .strip .b.c { color:var(--warn); left:auto; right:2px; }
   .info { color:var(--dim); font-size:12px; word-break:break-word; }
   .box { border:1px solid var(--line); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:6px; }
@@ -132,6 +135,9 @@
   <label>Pin kind <select id="pinkind"></select></label>
   <label>Title screen <select id="title"><option value="">any</option><option value="yes">detected ✓</option><option value="no">not detected</option><option value="unknown">not analysed</option></select></label>
   <label>Title frame <select id="titleconf"><option value="">any</option><option value="high">high confidence</option><option value="medium">medium</option><option value="low">low</option><option value="unconfirmed">not yet reviewed</option><option value="confirmed">confirmed by you</option><option value="none">none of the candidates</option></select></label>
+  <label title="What the on-device language model made of the tile frame's text and measurements">Screen <select id="screen"></select></label>
+  <label title="Any frame of the strip got this label">Any frame <select id="screenany"></select></label>
+  <label title="From the captured audio track, classified on this Mac">Audio <select id="audio"><option value="">any</option><option value="alive">has sound</option><option value="silent">silent</option><option value="music">music</option><option value="sfx">sound effects</option><option value="speech">speech</option><option value="none">no audio capture</option></select></label>
   <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="flag:lopsided">content on one side</option><option value="none">none</option></select></label>
   <label>Sort <select id="sort">
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
@@ -162,6 +168,14 @@ const confirmedFrame = t => { const l = titleOf(t); return l && l.frame && frame
 const mainFrame = t => confirmedFrame(t) || t.rep_frame || t.steady || t.first || (t.frames.length ? t.frames[t.frames.length - 1].name : null);
 const REP_LABEL = { "title screen": "title screen", "best guess": "best guess" };
 const CONF_RANK = { high: 0, medium: 1, low: 2 };
+const SCREEN_LABELS = ["title", "menu", "pak_error", "game_pak_error", "attract_demo", "gameplay", "logo", "error_or_crash", "unknown"];
+const SCREEN_MIN = 50;  // a label under this confidence counts as unknown
+// The review queue looks at the likeliest problems first within a class; the ones that look healthy go last.
+const SCREEN_ORDER = { error_or_crash: 0, game_pak_error: 1, pak_error: 2, unknown: 3, gameplay: 4, attract_demo: 5, menu: 6, logo: 7, title: 8 };
+const screenName = l => l.replace(/_/g, " ");
+const screenOf = t => t.screen_label ? (t.screen_confidence >= SCREEN_MIN ? t.screen_label : "unknown") : null;
+const screenRank = t => SCREEN_ORDER[screenOf(t) || "unknown"];
+const audioWord = t => t.audio_alive == null ? null : t.audio_alive ? t.audio_class : "silent";
 const FLAG_LABEL = { bottom_half_blank: "bottom half blank", static: "static", lopsided: "content on one side" };
 const frameOf = (t, n) => t.frames.find(f => f.name === n);
 const famKey = t => t.game_code || t.id;
@@ -169,6 +183,7 @@ const famOf = t => S.fam.get(famKey(t));
 const famSize = t => (famOf(t) || { members: [t] }).members.length;
 const pinsOf = t => S.pins.filter(p => p.rom_sha12 === t.id && p.source !== "auto");
 const autoOf = t => t.auto_flags || [];
+const audioTip = t => { const d = t.audio_detail || {}, m = d.mix || {}; return `${d.audible_seconds} of ${d.seconds} s audible; windows: ` + Object.entries(m).map(([k, v]) => `${k} ${Math.round(v * 100)}%`).join(", "); };
 const activeAppr = t => S.appr.filter(a => a.rom_sha12 === t.id && a.status === "approved");
 const apprFor = (t, n) => activeAppr(t).find(a => a.frame === n);
 function tileAppr(t) {
@@ -212,6 +227,14 @@ function passes(t) {
   if (tc === "confirmed" && !(titleOf(t) && titleOf(t).frame)) return false;
   if (tc === "unconfirmed" && (titleOf(t) || !t.title_candidates.length)) return false;
   if (tc === "none" && !(titleOf(t) && titleOf(t).result === "none")) return false;
+  const sc = $("screen").value; if (sc && screenOf(t) !== sc) return false;
+  const sa = $("screenany").value;
+  if (sa && !Object.values(t.screen_labels || {}).some(l => l[1] >= SCREEN_MIN ? l[0] === sa : sa === "unknown")) return false;
+  const au = $("audio").value;
+  if (au === "alive" && t.audio_alive !== true) return false;
+  if (au === "silent" && t.audio_alive !== false) return false;
+  if (au === "none" && t.audio_alive != null) return false;
+  if ((au === "music" || au === "sfx" || au === "speech") && !(t.audio_alive && t.audio_class === au)) return false;
   const af = $("auto").value;
   if (af === "any" && !autoOf(t).length) return false;
   if (af === "none" && autoOf(t).length) return false;
@@ -245,7 +268,10 @@ function badges(t) {
     : lab ? `<span class="pill title weak" title="you said none of the candidates is the title screen">no title found</span>`
     : t.title_detected ? `<span class="pill title ${conf === "high" ? "high" : ""}" title="${esc(t.title_why)} (frame ${esc(t.title_frame)}, score ${t.title_score}); confidence ${conf}">title screen ✓ ${conf}</span>`
     : conf ? `<span class="pill title weak" title="no title text was read; the best-looking frame is a guess">title? ${conf}</span>` : "";
-  return title + auto + (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
+  const sl = screenOf(t), sound = audioWord(t);
+  const screen = sl ? `<span class="pill scr ${sl === "unknown" ? "weak" : ""}" title="${esc(`the on-device model labelled ${t.rep_frame || "the tile frame"} ${t.screen_label} (${t.screen_confidence} of 100)`)}">${esc(screenName(sl))}</span>` : "";
+  const audioPill = sound ? `<span class="pill snd ${sound === "silent" ? "weak" : ""}" title="${esc(audioTip(t))}">${sound === "silent" ? "🔇 silent" : "🔊 " + esc(sound)}</span>` : "";
+  return title + screen + audioPill + auto + (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
     + (fam ? `<span class="pill pin" title="${fam === own ? "pins on this ROM" : `${fam} pins across the family's variants, ${own} on this ROM`}">📍${fam}</span>` : "");
 }
 const rolePill = t => t.variant_role === "primary" ? "" : `<span class="pill role-${t.variant_role}" title="${esc(t.variant_note)}">${t.variant_role}</span>`;
@@ -466,7 +492,7 @@ function drawStrip() {
   $("strip").innerHTML = t.frames.map(f => {
     const n = pinsOf(t).filter(p => p.frame === f.name).length, a = apprFor(t, f.name);
     return `<figure data-n="${f.name}" class="${f.name === S.pick ? "on" : ""}"><img loading="lazy" src="${img(t, f.name)}" alt="">
-      ${(() => { const twin = (t.near_duplicates || []).filter(p => p[0] === f.name || p[1] === f.name).map(p => p[0] === f.name ? p[1] : p[0]); return twin.length ? `<span class="b n" title="the same screen as ${esc(twin.join(", "))}">≈ ${esc(twin[0])}${twin.length > 1 ? "+" : ""}</span>` : ""; })()}${(() => { const r = (t.title_candidates || []).findIndex(c => c.frame === f.name); return r >= 0 ? `<span class="b">title #${r + 1}</span>` : ""; })()}${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}<figcaption>${esc(f.label)}</figcaption></figure>`;
+      ${(() => { const twin = (t.near_duplicates || []).filter(p => p[0] === f.name || p[1] === f.name).map(p => p[0] === f.name ? p[1] : p[0]); return twin.length ? `<span class="b n" title="the same screen as ${esc(twin.join(", "))}">≈ ${esc(twin[0])}${twin.length > 1 ? "+" : ""}</span>` : ""; })()}${(() => { const r = (t.title_candidates || []).findIndex(c => c.frame === f.name); return r >= 0 ? `<span class="b">title #${r + 1}</span>` : ""; })()}${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}${(() => { const l = (t.screen_labels || {})[f.name]; return l ? `<span class="b s" title="${esc(`${l[0]}, ${l[1]} of 100`)}">${esc(screenName(l[1] >= SCREEN_MIN ? l[0] : "unknown"))}</span>` : ""; })()}<figcaption>${esc(f.label)}</figcaption></figure>`;
   }).join("");
 }
 function fieldsHtml(kind, v) {
@@ -649,7 +675,7 @@ function queueClass(t) {
 }
 function startQueue() {
   const items = S.passing.filter(t => mainFrame(t) && queueClass(t) >= 0)
-    .sort((a, b) => queueClass(a) - queueClass(b) || (CONF_RANK[a.title_confidence] ?? 3) - (CONF_RANK[b.title_confidence] ?? 3) || rank(b) - rank(a) || a.key.localeCompare(b.key));
+    .sort((a, b) => queueClass(a) - queueClass(b) || screenRank(a) - screenRank(b) || (CONF_RANK[a.title_confidence] ?? 3) - (CONF_RANK[b.title_confidence] ?? 3) || rank(b) - rank(a) || a.key.localeCompare(b.key));
   if (!items.length) { $("err").textContent = "nothing to review in the current filter"; return; }
   const keys = items.map(t => t.key);
   const first = keys.findIndex(k => !isReviewed(k));
@@ -659,7 +685,7 @@ function startQueue() {
 function drawQueueHead() {
   const q = S.queue, el = $("qhead"); if (!el) return;
   const done = q.keys.filter(isReviewed).length;
-  el.innerHTML = `<span><b>${done} of ${q.keys.length}</b> reviewed</span><span>item ${q.i + 1}/${q.keys.length}</span><span>${QCLASS[q.classes[q.keys[q.i]]]}</span>${(() => { const c = S.tiles.find(x => x.key === q.keys[q.i]).title_confidence; return c ? `<span>title: ${c}</span>` : ""; })()}
+  el.innerHTML = `<span><b>${done} of ${q.keys.length}</b> reviewed</span><span>item ${q.i + 1}/${q.keys.length}</span><span>${QCLASS[q.classes[q.keys[q.i]]]}</span>${(() => { const l = screenOf(S.tiles.find(x => x.key === q.keys[q.i])); return l ? `<span>screen: ${esc(screenName(l))}</span>` : ""; })()}${(() => { const c = S.tiles.find(x => x.key === q.keys[q.i]).title_confidence; return c ? `<span>title: ${c}</span>` : ""; })()}
     ${isReviewed(q.keys[q.i]) ? `<span style="color:var(--ok)">reviewed</span>` : ""}`;
 }
 
@@ -725,7 +751,7 @@ document.addEventListener("keydown", e => {
   else if (KEYS[k] === "approve") approveCurrent();
   else if (KEYS[k] && S.pick) { e.preventDefault(); setKind(KEYS[k]); }
 });
-for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "sort"]) $(id).addEventListener("change", render);
+for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "screen", "screenany", "audio", "sort"]) $(id).addEventListener("change", render);
 $("q").addEventListener("input", render);
 $("review").addEventListener("click", startQueue);
 $("allv").checked = S.allv;
@@ -755,6 +781,10 @@ function buildControls() {
   $("flag").innerHTML = `<option value="">any</option><option value="any">flagged</option><option value="none">unflagged</option>`
     + S.tags.map(g => `<option value="tag:${g}">${g}</option>`).join("");
   $("pinkind").innerHTML = `<option value="">any</option>` + S.meta.kinds.map(k => `<option>${k}</option>`).join("");
+  const tileCount = l => S.tiles.filter(t => screenOf(t) === l).length;
+  const anyCount = l => S.tiles.filter(t => Object.values(t.screen_labels || {}).some(x => x[1] >= SCREEN_MIN ? x[0] === l : l === "unknown")).length;
+  $("screen").innerHTML = `<option value="">any</option>` + SCREEN_LABELS.map(l => `<option value="${l}">${screenName(l)} (${tileCount(l)})</option>`).join("");
+  $("screenany").innerHTML = `<option value="">any</option>` + SCREEN_LABELS.map(l => `<option value="${l}">${screenName(l)} (${anyCount(l)})</option>`).join("");
 }
 
 (async () => {

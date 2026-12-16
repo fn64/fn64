@@ -414,6 +414,15 @@ class TitleLabelTests(ServerCase):
         self.assertEqual((tile["title_confidence"], [c["frame"] for c in tile["title_candidates"]]), ("high", ["d-0030", "r-0010"]))
 
 
+    def test_the_tiles_carry_the_audio_and_screen_fields(self):
+        doc = json.loads((self.app.root / "library.json").read_text())
+        doc["roms"][0].update({"audio_alive": True, "audio_class": "music", "audio_detail": {"seconds": 9.0, "audible_seconds": 8.5},
+                               "screen_label": "title", "screen_confidence": 90, "screen_labels": {"d-0030": ["title", 90]}})
+        (self.app.root / "library.json").write_text(json.dumps(doc))
+        tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
+        self.assertEqual((tile["audio_alive"], tile["audio_class"], tile["screen_label"], tile["screen_labels"]), (True, "music", "title", {"d-0030": ["title", 90]}))
+
+
 FAKE_VISION_DISTANCE = """#!/usr/bin/env python3
 import pathlib, sys
 a, b = (pathlib.Path(p).read_bytes() for p in sys.argv[2:4])

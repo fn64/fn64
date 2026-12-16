@@ -394,6 +394,25 @@ class FamilyFieldTests(unittest.TestCase):
             self.assertEqual((old.rep_frame, old.title_detected, old.auto_flags, old.title_confidence, old.title_candidates), (None, None, [], None, []))
             self.assertEqual(old.near_duplicates, [])
 
+    def test_the_audio_and_screen_fields_survive_the_round_trip_and_a_v6_index_reads_with_them_unset(self):
+        names = ("audio_alive", "audio_class", "audio_detail", "screen_label", "screen_confidence", "screen_labels")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            e = entry()
+            library.write_library(root, [e.__class__(**{**e.__dict__, "audio_alive": True, "audio_class": "music", "audio_detail": {"seconds": 9.0},
+                                                         "screen_label": "title", "screen_confidence": 90, "screen_labels": {"d-0030": ["title", 90]}})])
+            back = library.read_library(root)[0]
+            self.assertEqual((back.audio_alive, back.audio_class, back.audio_detail), (True, "music", {"seconds": 9.0}))
+            self.assertEqual((back.screen_label, back.screen_confidence, back.screen_labels), ("title", 90, {"d-0030": ["title", 90]}))
+            doc = json.loads((root / "library.json").read_text())
+            doc["schema"] = "fn64.corpus-library.v6"
+            for r in doc["roms"]:
+                for k in names:
+                    del r[k]
+            (root / "library.json").write_text(json.dumps(doc))
+            old = library.read_library(root)[0]
+            self.assertEqual((old.audio_alive, old.audio_class, old.audio_detail, old.screen_label, old.screen_labels), (None, None, {}, None, {}))
+
     def test_the_report_counts_roles_lists_multi_rom_families_and_the_index_entries_folded_together(self):
         with tempfile.TemporaryDirectory() as tmp:
             table = self.table(tmp, {A: ("a.z64", self.rom(body=b"x")), B: ("b.z64", self.rom(body=b"y")), TWIN: ("c.z64", self.rom(code="NZZ"))})

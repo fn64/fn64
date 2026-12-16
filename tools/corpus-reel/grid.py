@@ -39,8 +39,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import analysis  # noqa: E402
 import approvals  # noqa: E402
+import audio  # noqa: E402
 import library  # noqa: E402
 import pins  # noqa: E402
+import screens  # noqa: E402
 from approvals import ApprovalError, ApprovalStore  # noqa: E402
 from library import FlagError, FlagStore, FrameRef, LibraryEntry  # noqa: E402
 from pins import PinError, PinStore  # noqa: E402
@@ -496,7 +498,23 @@ def cmd_build(args) -> int:
             print(f"Vision feature prints skipped (the pixel rules stand in): {err}", file=sys.stderr)
     results = analysis.analyze_library(entries, root, ffmpeg, {e.key: e.header_name for e in entries}, ocr_binary=ocr_binary, vision_binary=vision_binary)
     entries = analysis.apply_analysis(entries, results)
+    if not args.no_audio:
+        try:
+            entries = audio.apply_audio(entries, audio.analyze_audio(reel, root, ffmpeg, audio.compile_audio(root)))
+        except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+            print(f"audio classification skipped: {err}", file=sys.stderr)
+    if not args.no_screens and ocr_binary is not None:
+        try:
+            entries = screens.apply_screens(entries, screens.label_library(entries, root, screens.compile_screens(root)))
+        except (screens.ScreensUnavailable, OSError, subprocess.SubprocessError) as err:
+            print(f"screen labelling skipped: {err}", file=sys.stderr)
     library.write_library(root, entries)
+    heard = [e.audio_alive for e in entries if e.audio_alive is not None]
+    if heard:
+        print(f"audio: {heard.count(True)} audible, {heard.count(False)} silent, {sum(1 for e in entries if e.audio_alive is None)} with no capture or no track")
+    seen = sum(len(e.screen_labels) for e in entries)
+    if seen:
+        print(f"screen labels: {seen} frames of {sum(1 for e in entries if e.screen_labels)} ROMs")
     if vision_binary is not None:
         similar = analysis.similar_frames(entries, root, vision_binary)
         store.write_private(store.private_dir(root / "analysis") / "similar.json", json.dumps(similar, sort_keys=True))
@@ -548,8 +566,12 @@ def cmd_families(args) -> int:
 def cmd_calibrate(args) -> int:
     root = Path(args.root)
     approved = {a.rom_sha12 for a in ApprovalStore(root / "approvals.jsonl").current() if a.status == "approved"}
-    report = analysis.calibrate(library.read_library(root), list(PinStore(root / "pins.jsonl").current().values()), approved,
-                                list(TitleStore(root / "titles.jsonl").current().values()))
+    entries = library.read_library(root)
+    pin_list = list(PinStore(root / "pins.jsonl").current().values())
+    labels = list(TitleStore(root / "titles.jsonl").current().values())
+    report = analysis.calibrate(entries, pin_list, approved, labels)
+    report["screens"] = screens.report(entries, pin_list, labels)
+    report["audio"] = audio.report(entries)
     print(json.dumps(report, indent=1, sort_keys=True))
     return 0
 
@@ -625,6 +647,8 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--stage-d-root", action="append", help="Stage D run directory, newest first (repeatable)")
     b.add_argument("--limit", type=int, help="extract at most this many new frames")
     b.add_argument("--no-ocr", action="store_true", help="skip title-screen detection (title_detected stays unset)")
+    b.add_argument("--no-audio", action="store_true", help="skip the audio classification of the captures")
+    b.add_argument("--no-screens", action="store_true", help="skip the on-device language model's screen labels")
     b.add_argument("--no-vision", action="store_true", help="skip Vision feature prints and saliency (the pixel rules stand in)")
     b.set_defaults(fn=cmd_build)
     f = sub.add_parser("families", help="write a private report of game families, variant roles and byte-order twins")

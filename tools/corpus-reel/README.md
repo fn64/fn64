@@ -137,7 +137,7 @@ and none of it is for git (a pin can hold on-screen text and titles).
 ### Frame analysis
 
 `grid.py build` also reads every frame once, locally, and writes the result into `library.json`
-(`fn64.corpus-library.v6`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
+(`fn64.corpus-library.v7`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
 thumbnails and recognised text are cached under `<root>/analysis/` (private, never for git: the text is
 what is on the games' screens); a frame is read again only if its file changed. `build --no-ocr` skips
 the text pass and leaves `title_detected` unset (null), never false.
@@ -217,6 +217,69 @@ uniform ones). Against the 8 labelled title frames the top candidate is the pers
 one of the top three for 7; high-confidence ROMs hit 2 of 3 at the top and 3 of 3 in the top three. By
 eye 30 of the first 32 high-confidence frames were title or start screens. The review labels will
 replace these small numbers.
+
+### Audio and screen labels
+
+Two more local passes in `grid.py build` (Apple frameworks through Swift scripts compiled with the
+system `swiftc` into `<root>/bin/`; no installs, no capture work, nothing leaves the machine). Each
+skips itself with a message when it cannot run, and `build --no-audio` / `--no-screens` turn them off.
+Both are slow the first time and cached after (`<root>/analysis/audio.json`, `screens.json`).
+
+- Audio (`audio.py`, `audio.swift`, `audio_classes.json`): ffmpeg decodes the AAC track of each ROM's best
+  `video.mp4` capture to a scratch WAV, and SoundAnalysis's built-in classifier returns labels per 1.5 s
+  window next to the half-second RMS loudness. A window is `silence` when no half-second in it reaches
+  -55 dBFS, `music` or `speech` when a label of that group (`audio_classes.json`) scores 0.3 or more and
+  beats the other group, and `sfx` otherwise. `audio_alive` is true when at least 2 audible seconds exist
+  and null when there is no capture or no audio track; `audio_class` is `silence` or the commonest
+  audible class; `audio_detail` holds the seconds, the audible seconds and each class's share. A capture
+  that makes a short sound and then goes quiet is not alive but its `audible_seconds` shows it. The cache
+  keeps the raw classifier output, so changing a threshold needs no new classification. Nobody has
+  labelled any audio, so there is no precision or recall: `grid.py calibrate` prints the distribution
+  (`audio`). The tiles show 🔊 or 🔇 and the grid has an Audio filter.
+- Screen labels (`screens.py`, `screens.swift`): Apple's on-device language model (Foundation Models)
+  answers into a typed enum, `title`, `menu`, `pak_error`, `game_pak_error`, `attract_demo`, `gameplay`,
+  `logo`, `error_or_crash` or `unknown`, with its own 0 to 100 confidence. The model gets text, never
+  the picture: the ROM header's internal name, the frame's place in the capture, the OCR lines with
+  their sizes, where Vision's attention sits, its aesthetics score and how many other frames look the
+  same. Greedy sampling and a fresh session per frame, so the same prompt gives the same label; the
+  cache key holds hashes of the prompt text and of `screens.swift` (the label definitions live there),
+  so editing either relabels. A frame the model refuses (its guardrails) is `unknown` with confidence 0
+  and the error kept in the cache. Every frame with OCR gets a label (`screen_labels`, frame to
+  [label, confidence]); `screen_label` and `screen_confidence` are the tile frame's. A label under 50
+  counts as `unknown` wherever the grid uses it. If the model is not available (older macOS, Apple
+  Intelligence off) `build` says so and writes no labels. About 0.7 s per frame.
+- Grid: the Screen filter takes the tile frame's label, "Any frame" takes any frame of the strip, and
+  Audio takes sound, silent, music, sound effects, speech or no audio capture. The review queue still
+  orders by class (changed since approved, tier changed, newly non-uniform, unapproved D1/D2, the rest)
+  but inside a class it now goes by the tile frame's screen label, the likeliest problems first:
+  `error_or_crash`, `game_pak_error`, `pak_error`, `unknown`, `gameplay`, `attract_demo`, `menu`,
+  `logo`, `title`; title confidence and D tier break ties as before. The queue header shows the label.
+- `grid.py calibrate` adds `screens` (the label of each frame a person called the title screen, the
+  labels of the frames pinned as visual bugs, and the label counts) and `audio`.
+
+Measured on the 341 ROMs (16 Dec 2026). Audio: 308 have a capture with an audio track and 33 have no
+capture; of the 308, 197 are digital silence all the way through (nothing between -90 and -55 dBFS, so
+the split is clean), 99 are audible for 2 seconds or more (89 music, 6 sfx, 4 speech) and 12 made 0.5 to
+1.5 audible seconds and then went quiet. The class mix is unlabelled: it is a classifier trained on
+everyday sound reading game audio, so treat `audio_alive` as a screen for the D2 audio criterion and
+the class as a hint. Screens: 1,211 frames labelled in 14.5 minutes, 2 refused
+by the model's guardrails. Tile frames (190 ROMs have a labelled tile frame): 62 title, 42 unknown, 37 pak_error, 21 logo, 15 gameplay, 11
+menu, 1 game_pak_error, 1 error_or_crash. All frames: 446 unknown, 283 pak_error, 152 title, 142 logo,
+130 gameplay, 52 menu, 4 error_or_crash, 1 attract_demo, 1 game_pak_error. Against the person's labels:
+of the 8 frames called the title screen the model says title for 6 and unknown for 2 (one with no text
+at all, one the OCR read as a few garbled letters); the 6 frames pinned as visual bugs are bottom-half
+cuts, not a screen type, so they say nothing about the labels. Without human labels for the other
+classes the check is a keyword search of the OCR text, which is not a ground truth: of the 299 frames
+whose text names a pak, a rumble pak, or says the game "cannot be saved" or "will not be saved", 277 are
+pak_error (the rest: 9 menu, 5 unknown, 4 gameplay, 3 logo, 1 error_or_crash), and 6 frames without
+those words are pak_error too. The first pass labelled 16 frames error_or_crash, 14 of them Controller Pak
+warnings by their text; sharpening the label definitions fixed most of that (4 error_or_crash now),
+and a "Press Start" with a large name was read as gameplay until the title definition said so (title
+hits among "Press Start" frames went from 42 to 53). Still wrong by their text: one title-logo frame is
+attract_demo, and a few pak warnings with garbled OCR are error_or_crash. No frame has text about a Game
+Pak problem, so `game_pak_error` is used once, for a cartridge's own "save data has been corrupted"
+message. The model sees no picture, so a frame without text is gameplay, logo or unknown only by the
+measurements, and `gameplay` is the weakest label.
 
 Not there yet: a Play button. `fn64-shell` (the `fn64` binary) is the windowed runner, but it
 plays a game only when one is linked at build time (`build.rs` reads `ROM` plus `RECOMPILED_DIR`,

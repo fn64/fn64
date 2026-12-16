@@ -1,0 +1,17 @@
+{
+  "schema": "fn64.corpus-reel.audio-classes.v1",
+  "note": "Groups of Apple's built-in sound classifier labels (SoundAnalysis, version1). A window is music or speech when a label of that group scores at least min_confidence and beats the other group; any other audible window is sfx.",
+  "min_confidence": 0.3,
+  "music": [
+    "music", "orchestra", "synthesizer", "electronic_organ", "organ", "hammond_organ", "piano", "electric_piano", "keyboard_musical",
+    "harpsichord", "acoustic_guitar", "electric_guitar", "bass_guitar", "guitar", "guitar_strum", "steel_guitar_slide_guitar",
+    "banjo", "mandolin", "ukulele", "sitar", "zither", "harp", "plucked_string_instrument", "bowed_string_instrument", "violin_fiddle", "cello",
+    "double_bass", "brass_instrument", "trumpet", "trombone", "french_horn", "saxophone", "clarinet", "oboe", "bassoon", "flute",
+    "wind_instrument", "harmonica", "accordion", "bagpipes", "glockenspiel", "vibraphone", "marimba_xylophone", "mallet_percussion",
+    "steelpan", "tabla", "drum_kit", "bass_drum", "snare_drum", "hi_hat", "cymbal", "timpani", "percussion", "singing", "choir_singing",
+    "humming", "theremin", "didgeridoo", "wind_chime", "bell", "chime", "singing_bowl", "tuning_fork"
+  ],
+  "speech": [
+    "speech", "babble", "chatter", "whispering", "shout", "yell", "battle_cry", "children_shouting", "rapping"
+  ]
+}
