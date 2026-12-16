@@ -436,9 +436,10 @@ fn the_y_neighbour_alone_selects_the_same_levels() {
 }
 
 #[test]
-fn an_unbound_base_tile_is_refused_only_when_a_pixel_selects_it() {
+fn an_undefined_base_tile_reads_power_on_state_only_where_a_pixel_selects_it() {
     // Rows 6 and 7 select tiles 1..=2 only (L1/L2 blend, then distant L2),
-    // so an unbound tile 0 is never read and the draw renders.
+    // so an undefined tile 0 is never read and those rows match the draw
+    // that binds every tile.
     let lower_rows = LodStream {
         bound_tiles: vec![1, 2, 3],
         rows: 6..8,
@@ -448,22 +449,14 @@ fn an_unbound_base_tile_is_refused_only_when_a_pixel_selects_it() {
         &wgpu_framebuffer(lower_rows.words()),
         &[(6, [4, 16, 16]), (7, [4, 4, 28])],
     );
-    // Row 1 magnifies onto tile 0: the first covered pixel refuses by name.
+    // Row 1 magnifies onto tile 0, which reads as the power-on tile rather
+    // than refusing; the rows that never select it are unchanged.
     let all_rows = LodStream {
         bound_tiles: vec![1, 2, 3],
         ..LodStream::trilinear()
     };
-    let error = wgpu_execute(all_rows.words()).expect_err("row 1 selects the unbound tile 0");
-    let expected = crate::targets::TexrectExecutionError::UnboundLodTile {
-        tile: crate::TileIndex::try_new(0).unwrap(),
-        column: 2,
-        row: 1,
-    }
-    .to_string();
-    assert!(
-        error.contains(&expected),
-        "expected {expected:?}, got {error}"
-    );
+    let framebuffer = wgpu_execute(all_rows.words()).expect("tile 0 reads power-on state");
+    assert_rows(&framebuffer, &[(6, [4, 16, 16]), (7, [4, 4, 28])]);
 }
 
 #[test]

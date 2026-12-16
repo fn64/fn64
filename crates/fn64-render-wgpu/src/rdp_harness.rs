@@ -369,6 +369,7 @@ pub(crate) struct Rdp {
     prim_color: Option<u32>,
     triangles: Vec<Tri>,
     textures: Vec<StagedTexture>,
+    cpu_raster_only: bool,
 }
 
 /// One RGBA16 texture staged into TMEM by a real `SetTextureImage` /
@@ -420,7 +421,17 @@ impl Rdp {
             prim_color: None,
             triangles: Vec::new(),
             textures: Vec::new(),
+            cpu_raster_only: false,
         }
+    }
+
+    /// Skips the diagnostic GPU triangle pipeline (forced on under
+    /// `cfg(test)`, off in play runs), so the frame is the production CPU
+    /// raster's alone. For behaviour that pipeline does not model, such as
+    /// the power-on tile.
+    pub(crate) fn cpu_raster_only(mut self) -> Self {
+        self.cpu_raster_only = true;
+        self
     }
 
     pub(crate) fn cycle(mut self, cycle_type: CycleType) -> Self {
@@ -622,6 +633,9 @@ impl Rdp {
     /// test can name which guard fired.
     pub(crate) fn try_run(self) -> Result<Frame, HarnessRefusal> {
         let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        if self.cpu_raster_only {
+            backend.disable_gpu_triangle_draw_for_test();
+        }
         configure_extent(&mut backend, self.width, self.height);
 
         // The clear is its own packet: a fill in the SAME packet as a raw

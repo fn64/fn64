@@ -616,16 +616,17 @@ impl TriangleTileTable {
 #[derive(Clone, Copy)]
 enum LodTileSampler {
     Unreachable,
-    Unbound,
     Invalid(TextureSampleError),
-    Ready(PreparedTextureSampler, TmemFirstRowParity),
+    /// `power_on` marks the all-zero tile bound for an index nothing
+    /// defined; each pixel that selects it counts a `NeverWritten` diag.
+    Ready(PreparedTextureSampler, TmemFirstRowParity, bool),
 }
 
 /// A [`LodStage`] plus a prepared sampler for every tile it can select.
 ///
-/// A tile is refused only when a pixel actually selects it, the same rule
-/// the hardware's sampler follows: a chain entry no pixel reaches is never
-/// read.
+/// A tile is refused, or counted as power-on state, only when a pixel
+/// actually selects it, the same rule the hardware's sampler follows: a
+/// chain entry no pixel reaches is never read.
 #[derive(Clone, Copy)]
 pub(crate) struct LodRaster {
     stage: LodStage,
@@ -646,17 +647,22 @@ impl LodRaster {
         // A program reading only `LOD_FRACTION` samples nothing.
         let sampled = usage.needs_any().then(|| stage.reachable_tiles());
         for index in sampled.into_iter().flatten() {
-            samplers[index.array_index()] = match tiles.get(index) {
-                None => LodTileSampler::Unbound,
-                Some(binding) => match PreparedTextureSampler::try_new(
-                    binding.descriptor(),
-                    binding.size(),
-                    lut_mode,
-                    filter,
-                ) {
-                    Ok(sampler) => LodTileSampler::Ready(sampler, first_row_parity(binding)),
-                    Err(error) => LodTileSampler::Invalid(error),
-                },
+            let defined = tiles.get(index);
+            let binding = defined.unwrap_or_else(|| {
+                let (descriptor, size) = crate::targets::POWER_ON_NEUTRAL_TILE;
+                TexrectTileBinding::try_from_neutral(descriptor, size)
+                    .expect("all-zero tile fields are in range")
+            });
+            samplers[index.array_index()] = match PreparedTextureSampler::try_new(
+                binding.descriptor(),
+                binding.size(),
+                lut_mode,
+                filter,
+            ) {
+                Ok(sampler) => {
+                    LodTileSampler::Ready(sampler, first_row_parity(binding), defined.is_none())
+                }
+                Err(error) => LodTileSampler::Invalid(error),
             };
         }
         Self {
@@ -674,11 +680,11 @@ impl LodRaster {
     fn bind<'a, S: TmemByteSource + ?Sized>(&self, tmem: &'a S) -> BoundLodSamplers<'a, S> {
         BoundLodSamplers {
             samplers: self.samplers.map(|sampler| match sampler {
-                LodTileSampler::Ready(prepared, parity) => {
-                    BoundLodTile::Ready(Box::new(prepared.bind(tmem)), parity)
+                LodTileSampler::Ready(prepared, parity, power_on) => {
+                    BoundLodTile::Ready(Box::new(prepared.bind(tmem)), parity, power_on)
                 }
                 LodTileSampler::Invalid(error) => BoundLodTile::Invalid(error),
-                LodTileSampler::Unbound | LodTileSampler::Unreachable => BoundLodTile::Unbound,
+                LodTileSampler::Unreachable => BoundLodTile::Unbound,
             }),
         }
     }
@@ -714,7 +720,7 @@ impl<'a, S: TmemByteSource + ?Sized> LodInput<'a, S> {
 enum BoundLodTile<'a, S: TmemByteSource + ?Sized> {
     Unbound,
     Invalid(TextureSampleError),
-    Ready(Box<BoundPreparedTextureSampler<'a, S>>, TmemFirstRowParity),
+    Ready(Box<BoundPreparedTextureSampler<'a, S>>, TmemFirstRowParity, bool),
 }
 
 pub(crate) struct BoundLodSamplers<'a, S: TmemByteSource + ?Sized> {
@@ -730,13 +736,18 @@ impl<S: TmemByteSource + ?Sized> BoundLodSamplers<'_, S> {
         row: u32,
     ) -> Result<[u8; 4], TexrectExecutionError> {
         match &mut self.samplers[tile.array_index()] {
-            BoundLodTile::Ready(sampler, parity) => sampler
-                .sample(PointSampleRequest::new(coordinates, *parity))
-                .map_err(|source| TexrectExecutionError::Sample {
-                    column,
-                    row,
-                    source,
-                }),
+            BoundLodTile::Ready(sampler, parity, power_on) => {
+                if *power_on {
+                    fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.tile_unset");
+                }
+                sampler
+                    .sample(PointSampleRequest::new(coordinates, *parity))
+                    .map_err(|source| TexrectExecutionError::Sample {
+                        column,
+                        row,
+                        source,
+                    })
+            }
             BoundLodTile::Invalid(source) => Err(TexrectExecutionError::Sample {
                 column,
                 row,

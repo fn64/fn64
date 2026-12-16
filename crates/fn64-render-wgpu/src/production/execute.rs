@@ -563,12 +563,11 @@ pub enum WgpuRawDpcExecutionError {
     MergedWriteUndeclared {
         access_index: u32,
     },
-    /// A `TextureRectangle` reached the executor but its own
-    /// `SetTile`/`SetTileSize` were never staged at its stream position, so
-    /// there is no tile descriptor to sample through. Never defaulted to a
-    /// zeroed tile, which would silently sample TMEM word zero and produce
-    /// plausible pixels with no proven texel fetch.
-    TexrectUnboundTile {
+    /// A textured draw's own tile, as staged at its stream position, has a
+    /// field out of the typed range (a TMEM word address past nine bits or a
+    /// coordinate past twelve). An undefined tile is not this: it binds the
+    /// power-on all-zero tile.
+    TexrectInvalidTile {
         triangle_index: usize,
     },
     /// A `TextureRectangle` reached the executor without a
@@ -893,11 +892,10 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 "a staged write claiming access #{access_index} matches no write access this \
                  packet's own journal declares"
             ),
-            Self::TexrectUnboundTile { triangle_index } => write!(
+            Self::TexrectInvalidTile { triangle_index } => write!(
                 formatter,
-                "texture-rectangle triangle #{triangle_index} (plan order) has no SetTile/\
-                 SetTileSize staged at its own stream position, so there is no tile descriptor \
-                 to sample TMEM through"
+                "textured triangle #{triangle_index} (plan order) has a SetTile/SetTileSize \
+                 field out of range at its own stream position"
             ),
             Self::TexrectMissingViewport { triangle_index } => write!(
                 formatter,

@@ -769,9 +769,7 @@ impl RdpTexRectOp {
             None => CombinerTileUsage::Tile0Only,
         };
         let active_tile0 = if tile_usage.needs_tile0() {
-            Some(tiles.tile0.ok_or(RdpRasterError::TexrectValidation(
-                TexrectExecutionError::UnboundTile,
-            ))?)
+            Some(TexrectTileBinding::or_power_on(tiles.tile0, "rdp.tile_unset"))
         } else {
             None
         };
@@ -781,9 +779,7 @@ impl RdpTexRectOp {
                     TexrectExecutionError::UnsupportedLodTexel1,
                 ));
             }
-            Some(tiles.tile1.ok_or(RdpRasterError::TexrectValidation(
-                TexrectExecutionError::UnboundTile,
-            ))?)
+            Some(TexrectTileBinding::or_power_on(tiles.tile1, "rdp.tile_unset"))
         } else {
             None
         };

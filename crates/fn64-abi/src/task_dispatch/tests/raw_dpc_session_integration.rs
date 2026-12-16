@@ -1442,14 +1442,13 @@ fn fill_and_copy_texrect_without_load_words() -> Vec<u32> {
 ///   words` above keeps its single fill-cycle mode and is used only by the
 ///   refusal test, which never executes.
 /// - The **`SetTileSize`**. `one_load_block_words` stages a `SetTile` but no
-///   `SetTileSize`; without one the tile has no S/T extent and the sample
-///   is refused with `UnboundTile`. High S/T of 7 texels in 10.2 is
+///   `SetTileSize`; without one the tile's S/T extent is the power-on zero,
+///   a single texel. High S/T of 7 texels in 10.2 is
 ///   `7 << 2`, low S/T zero.
 /// - The **order**. Load before texrect. A texrect samples TMEM at its own
 ///   stream position, so the reverse order does not observe this load's
 ///   texels at all -- it reads durable committed TMEM, which for this
-///   fixture holds nothing valid, and the texel reader refuses rather than
-///   inventing a zero.
+///   fixture holds nothing a load wrote: power-on zero.
 ///
 /// `dsdx`/`dtdy` are `0x0400`, one texel per pixel in S5.10. Copy mode
 /// halves the effective S step twice (`dsdx >>= 2`), so S runs
@@ -1473,11 +1472,10 @@ fn fill_load_and_copy_texrect_words() -> Vec<u32> {
     //
     // Both changes were forced by measurement, not chosen. The narrower
     // 8-texel load fills only row 0, and the texrect's T advancing one
-    // texel per row then reaches an unloaded row: refused, correctly and
-    // loudly, as `physical TMEM texel byte 0x014 is invalid`. And
-    // `one_load_block_words`' own `dxt = 0x800` skews so hard that even 24
-    // texels land in bytes 0..8 and 24..32 with a hole between them, which
-    // is the same refusal one byte later. `dxt = 0` is what makes three
+    // texel per row then reaches an unloaded row (TMEM byte 0x014, then a
+    // refusal; now power-on zero). And `one_load_block_words`' own
+    // `dxt = 0x800` skews so hard that even 24 texels land in bytes 0..8 and
+    // 24..32 with a hole between them. `dxt = 0` is what makes three
     // usable rows.
     words.extend([word(LOAD_BLOCK, 0), 7 << 24 | 23 << 12 | 0]);
     // Copy cycle (2).

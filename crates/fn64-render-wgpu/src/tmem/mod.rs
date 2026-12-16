@@ -78,6 +78,7 @@ pub use physical::{
 };
 #[cfg(test)]
 pub(crate) use read::proposed_identity_for_test;
+pub(crate) use read::power_on_byte;
 #[cfg(test)]
 pub(crate) use read::read_texel;
 pub use read::{
@@ -89,9 +90,11 @@ pub(crate) use sample::{
     filter_three_nearest_committed_cell, gather_committed_texture_cell, sample_committed_point,
     sample_point,
 };
+#[cfg(test)]
+pub(crate) use sample::PointSampleError;
 pub use sample::{
-    PointSampleCoordinates, PointSampleError, PointSampleRequest, PreparedTextureSampler,
-    TextureCoordinateS10_5, TextureSampleError,
+    PointSampleCoordinates, PointSampleRequest, PreparedTextureSampler, TextureCoordinateS10_5,
+    TextureSampleError,
 };
 pub(crate) use sample::BoundPreparedTextureSampler;
 #[cfg(all(test, feature = "host-gpu-tests"))]

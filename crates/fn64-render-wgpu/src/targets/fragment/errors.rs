@@ -23,8 +23,8 @@ pub enum TexrectExecutionError {
     /// `CyclePass::SecondOfTwoCycles` models the carry, and
     /// `execute_texture_rectangle` now binds `tile1 = (tile_index + 1) & 7`
     /// whenever the combiner references `Texel1`/`Texel1Alpha` (or cycle-1
-    /// swapped `Texel0`), refusing with [`Self::UnboundTile`] if `tile1` is
-    /// unbound.
+    /// swapped `Texel0`), binding the power-on tile if `tile1` is
+    /// undefined.
     ///
     /// The measurement that used to be cited here ("2,520 texrects, all
     /// one-cycle") is a boot-through-attract window
@@ -167,11 +167,6 @@ pub enum TexrectExecutionError {
         rectangle: TargetRectangle,
         scissor: RdpScissorRect,
     },
-    /// No `SetTile`/`SetTileSize` was staged for the sampled tile at this
-    /// texrect's own stream position, so there is no descriptor to sample
-    /// through. Never defaulted to a zeroed tile, which would silently
-    /// sample TMEM word zero.
-    UnboundTile,
     /// Texture-LOD tile selection (`G_TL_LOD` / `other_mode.texture_lod()`)
     /// selects the active tile pair from magnification/minification LOD level
     /// (for example repeating the base tile under clamp magnification in
@@ -432,10 +427,6 @@ impl core::fmt::Display for TexrectExecutionError {
                 formatter,
                 "texture rectangle {rectangle:?} has no pixel surviving the scissor {scissor:?} \
                  and color target {key:?}"
-            ),
-            Self::UnboundTile => formatter.write_str(
-                "execute_texture_rectangle requires a SetTile and SetTileSize staged for the \
-                 sampled tile at this texrect's own stream position",
             ),
             Self::UnsupportedLodTexel1 => formatter.write_str(
                 "execute_texture_rectangle does not yet model texture-LOD tile selection \

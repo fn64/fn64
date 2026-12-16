@@ -455,10 +455,10 @@ impl PreparedTexelReader {
                 }
             }
             PreparedReadKind::Ci4Rgba16 { palette } => {
-                let packed = read_valid_byte(
+                let packed = read_tmem_byte(
                     state,
                     prepared_index_byte_address(self.tile, addressed, self.scope, true),
-                )?;
+                );
                 let nibble = if addressed.column() & 1 == 0 {
                     packed >> 4
                 } else {
@@ -467,10 +467,10 @@ impl PreparedTexelReader {
                 read_cached_rgba16(state, (palette << 4) | nibble, cache)?
             }
             PreparedReadKind::Ci4Ia16 { palette } => {
-                let packed = read_valid_byte(
+                let packed = read_tmem_byte(
                     state,
                     prepared_index_byte_address(self.tile, addressed, self.scope, true),
-                )?;
+                );
                 let nibble = if addressed.column() & 1 == 0 {
                     packed >> 4
                 } else {
@@ -479,10 +479,10 @@ impl PreparedTexelReader {
                 read_cached_ia16(state, (palette << 4) | nibble, cache)?
             }
             PreparedReadKind::Ci8Rgba16 => {
-                let index = read_valid_byte(
+                let index = read_tmem_byte(
                     state,
                     prepared_index_byte_address(self.tile, addressed, self.scope, false),
-                )?;
+                );
                 read_cached_rgba16(state, index, cache)?
             }
         };
@@ -607,8 +607,6 @@ pub enum PhysicalTexelReadError {
     Raw(#[source] RawTexelError),
     #[error("{0}")]
     TlutEntry(#[source] TlutEntryDecodeError),
-    #[error("physical TMEM texel byte {address:#05x} is invalid")]
-    InvalidTexelByte { address: u16 },
     #[error("RGBA32 tile base {byte_address:#05x} is outside low-half TMEM")]
     Rgba32BaseOutsideLowHalf { byte_address: u16 },
 }
@@ -809,10 +807,10 @@ fn read_raw_texel<B: RawTmemBytes + ?Sized>(
         PixelSize::Bits4 => {
             let packed = RawTexel::try_new(
                 PixelSize::Bits8,
-                u32::from(read_valid_byte(
+                u32::from(read_tmem_byte(
                     state,
                     first_physical_byte(tile, addressed, scope),
-                )?),
+                )),
             )?;
             let parity = if addressed.column() & 1 == 0 {
                 TexelColumnParity::Even
@@ -823,24 +821,24 @@ fn read_raw_texel<B: RawTmemBytes + ?Sized>(
         }
         PixelSize::Bits8 => RawTexel::try_new(
             PixelSize::Bits8,
-            u32::from(read_valid_byte(
+            u32::from(read_tmem_byte(
                 state,
                 first_physical_byte(tile, addressed, scope),
-            )?),
+            )),
         )
         .map_err(Into::into),
         PixelSize::Bits16 => {
-            let bytes = read_linear_bytes::<2, B>(state, tile, addressed, scope)?;
+            let bytes = read_linear_bytes::<2, B>(state, tile, addressed, scope);
             RawTexel::try_new(PixelSize::Bits16, u32::from(u16::from_be_bytes(bytes)))
                 .map_err(Into::into)
         }
         PixelSize::Bits32 => {
             let low = rgba32_low_address(tile, addressed);
             let bytes = [
-                read_valid_byte(state, low)?,
-                read_valid_byte(state, low.wrapping_add(1))?,
-                read_valid_byte(state, low + TMEM_HIGH_HALF_BASE)?,
-                read_valid_byte(state, low + TMEM_HIGH_HALF_BASE + 1)?,
+                read_tmem_byte(state, low),
+                read_tmem_byte(state, low.wrapping_add(1)),
+                read_tmem_byte(state, low + TMEM_HIGH_HALF_BASE),
+                read_tmem_byte(state, low + TMEM_HIGH_HALF_BASE + 1),
             ];
             RawTexel::try_new(PixelSize::Bits32, u32::from_be_bytes(bytes)).map_err(Into::into)
         }
@@ -852,26 +850,41 @@ fn read_linear_bytes<const N: usize, B: RawTmemBytes + ?Sized>(
     tile: TileDescriptor,
     addressed: AddressedTmemTexel,
     scope: AddressScope,
-) -> Result<[u8; N], PhysicalTexelReadError> {
+) -> [u8; N] {
     let linear = linear_byte_address(tile, addressed);
     let exchange = odd_row_exchange(addressed);
     let mut bytes = [0; N];
     for (offset, byte) in bytes.iter_mut().enumerate() {
         let address = ((linear + offset as u64) & scope.mask()) as u16;
         let address = if exchange { address ^ 4 } else { address };
-        *byte = read_valid_byte(state, address)?;
+        *byte = read_tmem_byte(state, address);
     }
-    Ok(bytes)
+    bytes
 }
 
-fn read_valid_byte<B: RawTmemBytes + ?Sized>(
-    state: &B,
+/// A byte no load wrote reads as power-on zero (docs/HARDWARE-AMBIGUITY.md,
+/// "Power-on TMEM and tile state"), counted as a `NeverWritten` diag at
+/// `site` so a title that leans on it, or a load-emulation gap that looks
+/// like it, still ranks in the census.
+pub(crate) fn power_on_byte<S: TmemByteSource + ?Sized>(
+    state: &S,
     address: u16,
-) -> Result<u8, PhysicalTexelReadError> {
-    state.valid_byte(address).ok_or_else(|| {
-        fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.texel_byte");
-        PhysicalTexelReadError::InvalidTexelByte { address }
-    })
+    site: &'static str,
+) -> u8 {
+    state
+        .valid_byte(address)
+        .unwrap_or_else(|| power_on_zero(site))
+}
+
+fn power_on_zero(site: &'static str) -> u8 {
+    fn64_diag::hit(fn64_diag::Kind::NeverWritten, site);
+    0
+}
+
+fn read_tmem_byte<B: RawTmemBytes + ?Sized>(state: &B, address: u16) -> u8 {
+    state
+        .valid_byte(address)
+        .unwrap_or_else(|| power_on_zero("tmem.texel_byte"))
 }
 
 /// Reads one TLUT entry: the FIRST quadricated lane, and only that lane.
@@ -905,17 +918,14 @@ fn read_valid_byte<B: RawTmemBytes + ?Sized>(
 /// wrapping TLUT bases (base 511 across the bank), which writes exactly the
 /// unequal lanes this function then refused to read.
 ///
-/// What is KEPT is the rule that governs every other read in this file:
-/// a byte the reader actually addresses must have been written. Lane 0's
-/// two bytes are still required, and a missing one still raises
-/// [`PhysicalTexelReadError::InvalidTexelByte`] naming the exact address,
-/// rather than being invented as zero.
+/// Lane 0's two bytes follow the rule for every other read in this file:
+/// a byte no load wrote reads as power-on zero and counts a diag.
 fn read_tlut_entry<B: RawTmemBytes + ?Sized>(
     state: &B,
     byte_address: u16,
 ) -> Result<RawTexel, PhysicalTexelReadError> {
-    let high = read_valid_byte(state, byte_address)?;
-    let low = read_valid_byte(state, byte_address + 1)?;
+    let high = read_tmem_byte(state, byte_address);
+    let low = read_tmem_byte(state, byte_address + 1);
     RawTexel::try_new(
         PixelSize::Bits16,
         u32::from(u16::from_be_bytes([high, low])),
@@ -1151,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_ci4_ia16_matches_generic_for_every_palette_entry_and_error_order() {
+    fn prepared_ci4_ia16_matches_generic_for_every_palette_entry_and_unloaded_byte() {
         let subject = tile(ImageFormat::ColorIndex, PixelSize::Bits4, 0, 3);
         let prepared = PreparedTexelReader::try_new(subject, TextureLutMode::Ia16).unwrap();
         let mut source = SparseSource::new();
@@ -1173,19 +1183,21 @@ mod tests {
             assert_eq!(cached.texel(), generic.texel());
         }
 
+        // Unloaded index and palette bytes read as power-on zero on both
+        // paths alike.
         let missing_source = SparseSource::new();
         let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
         let generic =
-            read_texel(&missing_source, subject, addressed, TextureLutMode::Ia16).unwrap_err();
-        let cached = prepared.bind(&missing_source).read(addressed).unwrap_err();
-        assert_eq!(cached, generic);
+            read_texel(&missing_source, subject, addressed, TextureLutMode::Ia16).unwrap();
+        let cached = prepared.bind(&missing_source).read(addressed).unwrap();
+        assert_eq!(cached.texel(), generic.texel());
 
         let mut missing_palette = SparseSource::new();
         missing_palette.write(0, 0x01);
         let generic =
-            read_texel(&missing_palette, subject, addressed, TextureLutMode::Ia16).unwrap_err();
-        let cached = prepared.bind(&missing_palette).read(addressed).unwrap_err();
-        assert_eq!(cached, generic);
+            read_texel(&missing_palette, subject, addressed, TextureLutMode::Ia16).unwrap();
+        let cached = prepared.bind(&missing_palette).read(addressed).unwrap();
+        assert_eq!(cached.texel(), generic.texel());
     }
 
     #[test]
@@ -1216,13 +1228,13 @@ mod tests {
         let mut missing_palette = SparseSource::new();
         missing_palette.write(0, 0x22);
         let generic =
-            read_texel(&missing_palette, ci4, addressed, TextureLutMode::Rgba16).unwrap_err();
+            read_texel(&missing_palette, ci4, addressed, TextureLutMode::Rgba16).unwrap();
         let cached = PreparedTexelReader::try_new(ci4, TextureLutMode::Rgba16)
             .unwrap()
             .bind(&missing_palette)
             .read(addressed)
-            .unwrap_err();
-        assert_eq!(cached, generic);
+            .unwrap();
+        assert_eq!(cached.texel(), generic.texel());
     }
 
     #[test]
@@ -1286,7 +1298,7 @@ mod tests {
         assert!(matches!(
             read_committed_texel(
                 &state,
-                tile(ImageFormat::Rgba, PixelSize::Bits8, 0, 0),
+                tile(ImageFormat::Intensity, PixelSize::Bits16, 0, 0),
                 addressed,
                 TextureLutMode::Disabled,
             ),
@@ -1324,9 +1336,9 @@ mod tests {
 
     /// The RGBA32 base refusal still preempts validity, and the
     /// enabled-TLUT CI tile at the same base no longer refuses at all --
-    /// it wraps, and then reports the WRAPPED address as the unwritten
-    /// byte. The two arms are deliberately kept side by side: they used
-    /// to give the same answer, and now they must not.
+    /// it wraps, and reads its index from the WRAPPED address. The two arms
+    /// are deliberately kept side by side: they used to give the same
+    /// answer, and now they must not.
     #[test]
     fn address_scope_is_rejected_before_empty_state_validity() {
         let state = PhysicalTmemState::try_new().unwrap();
@@ -1343,46 +1355,66 @@ mod tests {
                 byte_address: 0x800,
             })
         );
-        // 0x800 & 0x7ff == 0x000: the wrap target, hand-computed.
+        // 0x800 & 0x7ff == 0x000: the wrap target, hand-computed. Index 1
+        // there selects red; the unwrapped 0x800 would read entry 0's high
+        // byte (0x07) as index 7, which no load wrote.
+        let mut source = SparseSource::new();
+        source.write(0x000, 1);
+        source.write_quadricated_entry(0, 0x07c1);
+        source.write_quadricated_entry(1, 0xf801);
         assert_eq!(
-            read_committed_texel(
-                &state,
+            read_texel(
+                &source,
                 tile(ImageFormat::ColorIndex, PixelSize::Bits8, 256, 0),
                 addressed,
                 TextureLutMode::Rgba16,
-            ),
-            Err(PhysicalTexelReadError::InvalidTexelByte { address: 0x000 })
+            )
+            .map(|sample| sample.texel().rgba8888()),
+            Ok([0xff, 0x00, 0x00, 0xff])
         );
     }
 
-    /// An empty state names the exact byte the read would have needed.
-    ///
     /// Row 0 does not exchange, so a tile based at TMEM word 0 addresses byte
     /// 0 -- and it does so for BOTH first-row parity values, because the
     /// caller-supplied parity no longer participates in the exchange (see
     /// `odd_row_exchange`). Asserting both arms is what makes a reintroduced
     /// origin term fail here: it would send the `Odd` arm to byte 4.
-    ///
-    /// This previously asserted `address: 4` for the `Odd` arm alone, which
-    /// was the removed term.
     #[test]
-    fn supported_empty_state_read_reports_the_exact_first_physical_byte() {
-        let state = PhysicalTmemState::try_new().unwrap();
+    fn row_zero_reads_the_first_physical_byte_for_either_parity() {
+        let mut source = SparseSource::new();
+        source.write(0, 0x80);
+        source.write(4, 0x10);
         for parity in [TmemFirstRowParity::Even, TmemFirstRowParity::Odd] {
-            assert!(
-                matches!(
-                    read_committed_texel(
-                        &state,
-                        tile(ImageFormat::Intensity, PixelSize::Bits8, 0, 0),
-                        AddressedTmemTexel::new(0, 0, parity),
-                        TextureLutMode::Disabled,
-                    ),
-                    Err(PhysicalTexelReadError::InvalidTexelByte { address: 0 })
-                ),
+            assert_eq!(
+                read_texel(
+                    &source,
+                    tile(ImageFormat::Intensity, PixelSize::Bits8, 0, 0),
+                    AddressedTmemTexel::new(0, 0, parity),
+                    TextureLutMode::Disabled,
+                )
+                .map(|sample| sample.texel().rgba8888()),
+                Ok([0x80; 4]),
                 "row 0 never exchanges, whatever first-row parity the caller \
                  supplies: {parity:?}"
             );
         }
+    }
+
+    /// Power-on TMEM: a byte no load wrote reads as zero rather than
+    /// refusing the draw.
+    #[test]
+    fn an_empty_state_reads_power_on_zero() {
+        let state = PhysicalTmemState::try_new().unwrap();
+        assert_eq!(
+            read_committed_texel(
+                &state,
+                tile(ImageFormat::Intensity, PixelSize::Bits8, 0, 0),
+                AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even),
+                TextureLutMode::Disabled,
+            )
+            .map(|sample| sample.texel().rgba8888()),
+            Ok([0; 4])
+        );
     }
 
     // --- WM2000's failing texrect: reader/writer odd-row parity ---------
@@ -1810,24 +1842,22 @@ mod tests {
         assert_eq!(decoded.texel().rgba8888(), [0xff, 0x00, 0x00, 0xff]);
     }
 
-    /// WALLS 4/5's kept half, and the mutation guard on the arm that
-    /// SURVIVES. Narrowing validity to lane 0 must not become "invent
-    /// missing palette bytes". A word whose lane 0 is itself unwritten
-    /// is still refused, and by the SAME `InvalidTexelByte` name every
-    /// other unloaded read in this file uses -- so the refusal cannot
-    /// have been quietly downgraded to a zero.
+    /// Only lane 0 is read, and an unwritten lane-0 byte is power-on zero
+    /// like every other unloaded read in this file -- never borrowed from
+    /// the lanes 1..3 a quadricated load would have written.
     #[test]
-    fn an_unloaded_lane_zero_is_still_refused_by_name() {
+    fn an_unloaded_lane_zero_reads_power_on_zero() {
         let subject = tile(ImageFormat::ColorIndex, PixelSize::Bits8, 0, 0);
         let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
 
         // Nothing at all in the palette.
         let mut nothing = SparseSource::new();
         nothing.write(0x000, 0x00);
-        assert_eq!(
-            read_texel(&nothing, subject, addressed, TextureLutMode::Rgba16),
-            Err(PhysicalTexelReadError::InvalidTexelByte { address: 0x800 })
-        );
+        let read = |source: &SparseSource| {
+            read_texel(source, subject, addressed, TextureLutMode::Rgba16)
+                .map(|sample| sample.texel().rgba8888())
+        };
+        assert_eq!(read(&nothing), Ok([0; 4]));
 
         // Lanes 1..3 fully written, lane 0 missing: the inverse of the
         // wall-5 fixture. If validity had merely been widened to
@@ -1838,19 +1868,72 @@ mod tests {
             tail_only.write(0x800 + lane * 2, 0xf8);
             tail_only.write(0x800 + lane * 2 + 1, 0x01);
         }
-        assert_eq!(
-            read_texel(&tail_only, subject, addressed, TextureLutMode::Rgba16),
-            Err(PhysicalTexelReadError::InvalidTexelByte { address: 0x800 })
-        );
+        assert_eq!(read(&tail_only), Ok([0; 4]));
 
-        // Lane 0's HIGH byte written but its low byte missing: the
-        // half-lane case, which must refuse at 0x801 specifically.
+        // Lane 0's HIGH byte written but its low byte missing: 0xf800,
+        // red with the coverage bit clear.
         let mut half_lane = SparseSource::new();
         half_lane.write(0x000, 0x00);
         half_lane.write(0x800, 0xf8);
+        assert_eq!(read(&half_lane), Ok([0xff, 0x00, 0x00, 0x00]));
+    }
+
+    const POWER_ON_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
+
+    /// Child half of `power_on_reads_count_never_written_diags` (the census
+    /// is process-global, so it runs alone in its own process).
+    #[test]
+    fn power_on_census_child() {
+        if !crate::diag_env::diag_env_present(POWER_ON_CENSUS_CHILD) {
+            return;
+        }
+        fn64_diag::arm();
+        let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
+        let i8_tile = tile(ImageFormat::Intensity, PixelSize::Bits8, 0, 0);
+        let mut loaded = SparseSource::new();
+        loaded.write(0, 0x80);
+        read_texel(&loaded, i8_tile, addressed, TextureLutMode::Disabled).unwrap();
+        read_texel(&SparseSource::new(), i8_tile, addressed, TextureLutMode::Disabled).unwrap();
+
+        let defined = crate::targets::TexrectTileBinding::or_power_on(None, "rdp.tile_unset");
+        crate::targets::TexrectTileBinding::or_power_on(Some(defined), "rdp.tile_unset");
+        for entry in fn64_diag::snapshot() {
+            println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
+        }
+    }
+
+    /// Power-on reads are drawn, not silent: each unloaded byte and each
+    /// undefined tile a draw binds counts one `NeverWritten` diag, and a
+    /// defined one counts nothing.
+    #[test]
+    fn power_on_reads_count_never_written_diags() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tmem::read::tests::power_on_census_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(POWER_ON_CENSUS_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut rows: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once("CENSUS ").map(|(_, row)| row.to_owned()))
+            .collect();
+        rows.sort();
         assert_eq!(
-            read_texel(&half_lane, subject, addressed, TextureLutMode::Rgba16),
-            Err(PhysicalTexelReadError::InvalidTexelByte { address: 0x801 })
+            rows,
+            [
+                "NeverWritten rdp.tile_unset 1",
+                "NeverWritten tmem.texel_byte 1"
+            ]
         );
     }
 }

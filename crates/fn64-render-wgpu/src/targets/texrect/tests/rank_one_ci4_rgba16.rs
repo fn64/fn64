@@ -213,7 +213,7 @@ fn generic_sample(
     tile: TexrectTileBinding,
     s: i16,
     t: i16,
-) -> Result<[u8; 4], PointSampleError> {
+) -> Result<[u8; 4], crate::tmem::PointSampleError> {
     sample_point(
         tmem,
         tile.descriptor(),
@@ -261,7 +261,7 @@ fn specialization_matches_the_generic_oracle_at_boundaries_and_mutations() {
     for &s in &boundaries {
         for &t in &boundaries {
             assert_eq!(
-                specialized.sample(&tmem, s, t),
+                Ok(specialized.sample(&tmem, s, t)),
                 generic_sample(&tmem, tile, s, t)
             );
         }
@@ -276,7 +276,7 @@ fn specialization_matches_the_generic_oracle_at_boundaries_and_mutations() {
         state = state.rotate_left(11).wrapping_add(0x7f4a_7c15);
         let t = state as i16;
         assert_eq!(
-            specialized.sample(&tmem, s, t),
+            Ok(specialized.sample(&tmem, s, t)),
             generic_sample(&tmem, tile, s, t)
         );
     }
@@ -286,7 +286,7 @@ fn specialization_matches_the_generic_oracle_at_boundaries_and_mutations() {
         for &s in &boundaries {
             for &t in &boundaries {
                 assert_eq!(
-                    specialized.sample(&tmem, s, t),
+                    Ok(specialized.sample(&tmem, s, t)),
                     generic_sample(&tmem, tile, s, t)
                 );
             }
@@ -307,9 +307,7 @@ fn time_samples(
         let rgba = if generic {
             generic_sample(tmem, tile, black_box(s), black_box(t)).unwrap()
         } else {
-            RankOneCi4Rgba16
-                .sample(tmem, black_box(s), black_box(t))
-                .unwrap()
+            RankOneCi4Rgba16.sample(tmem, black_box(s), black_box(t))
         };
         checksum = checksum.wrapping_add(u64::from(rgba[0]) + u64::from(rgba[3]));
     }

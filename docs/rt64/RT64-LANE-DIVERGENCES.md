@@ -1052,6 +1052,10 @@ unreachable today or blocked behind another row.
   reference cites the same lines **and** an observed OoT 250-swap C-boot trace
   that exercises the pair (`gbi/tmem.rs:461-463`), then implements it.
 - **WM2000 reach.** UNKNOWN. The census records no tile-format operand data.
+- **RESOLVED in the reference's favour.** wgpu's `decode_direct_texel`
+  (`tmem/texel.rs`) now aliases RGBA at 4/8 bit to I4/I8. The power-on tile
+  (docs/HARDWARE-AMBIGUITY.md entry 6) is all-zero, which is RGBA/4-bit, so
+  every draw over an undefined tile reaches this arm.
 
 #### D7 — Alpha-dither refused by citing the *other* module's disagreement · **REACHES WM2000: same texrect path**
 

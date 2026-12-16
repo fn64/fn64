@@ -1276,10 +1276,10 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 }
                 RdpDrawCommand::TexRect(op) => {
                     let tile0 = Self::validate_gpu_texrect(resident_key, op)?;
-                    let tile_bytes =
-                        TileBindingParams::bound(tile0.descriptor(), tile0.size())
-                            .with_lut_mode(op.lut_mode())
-                            .to_bytes();
+                    let tile = TileBindingParams::bound(tile0.descriptor(), tile0.size())
+                        .with_lut_mode(op.lut_mode());
+                    count_power_on_footprint(op.tmem().projection(), tile);
+                    let tile_bytes = tile.to_bytes();
                     let tmem_idx =
                         register_tmem(op.tmem().id(), op.tmem().projection(), tile_bytes);
                     if let Some((w, h, encoded)) =
@@ -1298,12 +1298,13 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     Self::validate_gpu_raw_triangle(op)?;
                     let tmem_idx = match op.texture() {
                         Some(tex) => {
-                            let tile_bytes = TileBindingParams::bound(
+                            let tile = TileBindingParams::bound(
                                 tex.tile().descriptor(),
                                 tex.tile().size(),
                             )
-                            .with_lut_mode(tex.lut_mode())
-                            .to_bytes();
+                            .with_lut_mode(tex.lut_mode());
+                            count_power_on_footprint(tex.tmem().projection(), tile);
+                            let tile_bytes = tile.to_bytes();
                             register_tmem(tex.tmem().id(), tex.tmem().projection(), tile_bytes)
                         }
                         None => 0u32,
@@ -1767,5 +1768,13 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             .remove(&z_buffer.id())
             .ok_or(RdpRasterError::UnknownZBuffer(z_buffer.id()))?;
         Ok(())
+    }
+}
+
+/// The GPU raster reads never-loaded TMEM as power-on zero without
+/// reporting it; count each draw whose tile footprint covers such a byte.
+fn count_power_on_footprint(projection: &crate::tmem::TmemGpuProjection, tile: TileBindingParams) {
+    if projection.tile_footprint_has_unwritten(tile) {
+        fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.gpu_tile_footprint");
     }
 }

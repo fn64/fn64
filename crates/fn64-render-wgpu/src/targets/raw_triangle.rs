@@ -57,8 +57,8 @@
 //! and detail modes are admitted, and `Texel1` under `G_TL_LOD` with them
 //! (texture rectangles still refuse it). A program reading `LOD_FRACTION`
 //! and no texel gets the fraction from the S/T/W planes alone. Every tile,
-//! the base included, is resolved per pixel, so an unbound tile is refused
-//! (`UnboundLodTile`) only when a pixel selects it. Still refused by name:
+//! the base included, is resolved per pixel, so an undefined tile counts its
+//! power-on diag only when a pixel selects it. Still refused by name:
 //! the reserved detail encoding 3 (`ReservedTextureDetail`) and a one-cycle
 //! `LOD_FRACTION` read without `G_TL_LOD`. These triangles always take the
 //! CPU raster: the GPU raster lowering marks them `TriangleLodStage`
@@ -540,15 +540,12 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         ),
         (Some(_), None) => unreachable!("a LOD stage is admitted only with a texel source"),
         (None, Some(texels)) if tile_usage.needs_any() => {
-            let tile = tiles
-                .get(triangle.tile())
-                .ok_or(TexrectExecutionError::UnboundTile)?;
+            let tile = TexrectTileBinding::or_power_on(tiles.get(triangle.tile()), "rdp.tile_unset");
             let tile1 = if tile_usage.needs_tile1() {
-                Some(
-                    tiles
-                        .get(triangle.tile().wrapping_add(1))
-                        .ok_or(TexrectExecutionError::UnboundTile)?,
-                )
+                Some(TexrectTileBinding::or_power_on(
+                    tiles.get(triangle.tile().wrapping_add(1)),
+                    "rdp.tile_unset",
+                ))
             } else {
                 None
             };

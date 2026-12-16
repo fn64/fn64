@@ -1625,44 +1625,21 @@ fn tlut_fixture_is_genuinely_a_non_ci_four_bit_tile_the_cpu_reader_palettizes() 
 // WM2000's measured tiles reach it.
 // ===================================================================
 
-/// **D-LOWBYTE: a 16-bit texel under an enabled TLUT.**
+/// **D-LOWBYTE: a 16-bit TLUT texel whose low byte no load wrote.**
 ///
 /// The CPU reader takes the whole big-endian 16-bit texel through
-/// `read_linear_bytes::<2>` (`tmem/read.rs:527-531`) and only then
-/// narrows to the high byte in `resolve_indexed_texel`
-/// (`tmem/texel.rs:376-378`). It therefore REQUIRES the low byte to be
-/// valid, even though the low byte's value is discarded. The WGSL
-/// sampler reads only the high byte
-/// (`shaders/tmem_sample.wgsl`, `tmem_sample_tlut_texel`'s
-/// `pixel_size == TMEM_PIXEL_SIZE_BITS16` arm) and never touches the
-/// low byte at all.
-///
-/// So on a tile whose 16-bit texel has a valid high byte and an INVALID
-/// low byte, the CPU refuses (`InvalidTexelByte`) and the GPU samples
-/// happily. This test pins the disagreement rather than picking a
-/// winner: it asserts the CPU's own refusal, which is the arm the GPU
-/// lacks, so a future widening of either side has to confront it.
-///
-/// **Hardware ruling needed.** The RDP fetches TMEM in 64-bit words, so
-/// the physical read almost certainly covers both bytes regardless; but
-/// "was this byte ever written" is this crate's own validity model, not
-/// a silicon property, and public documentation does not say whether a
-/// partially-loaded 16-bit texel's palette index is well-defined. Until
-/// that is settled, both behaviours are defensible and neither refusal
-/// is weakened here.
-///
-/// **Not in WM2000's path**: WM2000's measured tiles are IA4 under
-/// `G_TT_RGBA16` (4-bit, one byte per two texels) and RGBA16 with the
-/// TLUT disabled. Neither is 16-bit-under-enabled-TLUT.
-///
-/// Adapter-free: this is the CPU half of the divergence, and it is the
-/// half that has an assertable behaviour today.
+/// `read_linear_bytes::<2>` and only then narrows to the high byte in
+/// `resolve_indexed_texel`; the WGSL sampler (`shaders/tmem_sample.wgsl`,
+/// `tmem_sample_tlut_texel`'s `pixel_size == TMEM_PIXEL_SIZE_BITS16` arm)
+/// reads only the high byte. The CPU used to refuse the unwritten low byte
+/// while the shader sampled; with power-on-zero TMEM the CPU reads it as
+/// zero, discards it, and the two lanes agree.
 #[test]
-fn a_sixteen_bit_tlut_texel_with_an_invalid_low_byte_splits_the_two_lanes() {
+fn a_sixteen_bit_tlut_texel_with_an_unwritten_low_byte_reads_like_the_shader() {
     let descriptor = tlut_fixture::descriptor_sixteen_bit();
     let addressed = crate::AddressedTmemTexel::new(0, 0, crate::TmemFirstRowParity::Even);
 
-    // Byte 0 (the high byte, the index) valid; byte 1 (the low byte,
+    // Byte 0 (the high byte, the index) written; byte 1 (the low byte,
     // discarded by both sides' arithmetic) removed.
     let mut bytes = tlut_fixture::bytes();
     assert!(
@@ -1671,35 +1648,18 @@ fn a_sixteen_bit_tlut_texel_with_an_invalid_low_byte_splits_the_two_lanes() {
          asserts nothing"
     );
     let source = tlut_fixture::FixtureTmem { bytes };
-
-    // Control: with the low byte present the CPU reader succeeds, so
-    // the refusal below is caused by the low byte and nothing else.
-    assert!(
+    let read = |source: &tlut_fixture::FixtureTmem| {
         crate::read_texel(
-            &tlut_fixture::source(),
+            source,
             descriptor,
             addressed,
             crate::TextureLutMode::Rgba16,
         )
-        .is_ok(),
-        "control: the same tile with a valid low byte must read"
-    );
-
-    // The CPU arm the shader does not have.
-    assert!(
-        matches!(
-            crate::read_texel(
-                &source,
-                descriptor,
-                addressed,
-                crate::TextureLutMode::Rgba16,
-            ),
-            Err(crate::PhysicalTexelReadError::InvalidTexelByte { address: 1 }),
-        ),
-        "the CPU reader requires the discarded low byte to be valid; \
-         `tmem_sample.wgsl` never reads it. Pinned disagreement, not a \
-         fixed defect -- see this test's doc for the hardware ruling."
-    );
+        .map(|sample| sample.texel().rgba8888())
+    };
+    let control = read(&tlut_fixture::source());
+    assert!(control.is_ok(), "control: the same tile with a written low byte must read");
+    assert_eq!(read(&source), control);
 }
 
 /// **D-PALETTE-WIDTH: an out-of-range palette selector.**

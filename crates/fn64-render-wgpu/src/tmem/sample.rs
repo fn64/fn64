@@ -480,9 +480,14 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
             let sf = i64::from(fractions.s_five_bit());
             let tf = i64::from(fractions.t_five_bit());
             let read = |corner, weight| {
-                let texel = read_texel(state, tile, addressed.corner(corner), lut_mode)
-                    .map(|sample| sample.texel().rgba8888());
-                weighted_corner(texel, corner, weight)
+                weighted_corner(
+                    || {
+                        read_texel(state, tile, addressed.corner(corner), lut_mode)
+                            .map(|sample| sample.texel().rgba8888())
+                    },
+                    corner,
+                    weight,
+                )
             };
             if sf + tf <= TEXEL_FRACTION_SCALE {
                 Ok(filter_three_nearest_lower(
@@ -758,7 +763,7 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
             let sf = i64::from(fractions.s_five_bit());
             let tf = i64::from(fractions.t_five_bit());
             let mut read_corner = |corner, weight| {
-                weighted_corner(self.read(addressed.corner(corner)), corner, weight)
+                weighted_corner(|| self.read(addressed.corner(corner)), corner, weight)
             };
             return if sf + tf <= TEXEL_FRACTION_SCALE {
                 let c00 =
@@ -934,19 +939,17 @@ fn filter_three_nearest(corners: [[u8; 4]; 4], sf: i64, tf: i64) -> [u8; 4] {
 }
 
 /// The three-nearest filter multiplies each corner by `weight`, so a corner
-/// with zero weight cannot change the sample. An unwritten TMEM byte under
-/// such a corner is fetched by the RDP but contributes nothing, so it is not
-/// refused; any other read failure, or an unwritten byte under a nonzero
-/// weight, still is. The substituted value is never observable.
+/// with zero weight cannot change the sample and is not read: its texels
+/// never reach the power-on-zero census as a dependence on undefined TMEM.
 fn weighted_corner(
-    read: Result<[u8; 4], PhysicalTexelReadError>,
+    read: impl FnOnce() -> Result<[u8; 4], PhysicalTexelReadError>,
     corner: TextureCellCorner,
     weight: i64,
 ) -> Result<[u8; 4], TextureCellSampleError> {
-    match read {
-        Err(PhysicalTexelReadError::InvalidTexelByte { .. }) if weight == 0 => Ok([0; 4]),
-        read => read.map_err(|source| TextureCellSampleError::Read { corner, source }),
+    if weight == 0 {
+        return Ok([0; 4]);
     }
+    read().map_err(|source| TextureCellSampleError::Read { corner, source })
 }
 
 #[inline(always)]
@@ -1222,22 +1225,38 @@ mod tests {
     fn three_nearest_reads_only_the_selected_triangle_corners() {
         let tile = tile(mode(false, false), 1, 0, mode(false, false), 1, 0);
         let size = size(0, 0, 4, 4);
-        for (request, invalid_address) in [
+        // The unselected corner holds a poison byte: a bilinear sample that
+        // never reads it equals the clean fixture's, while the average
+        // filter, which reads all four corners, sees it.
+        struct PoisonCornerFixture {
+            source: FilterFixture,
+            poisoned_address: u16,
+        }
+        impl TmemByteSource for PoisonCornerFixture {
+            fn snapshot(&self) -> TmemSnapshotIdentity {
+                self.source.snapshot()
+            }
+            fn valid_byte(&self, address: u16) -> Option<u8> {
+                if address == self.poisoned_address {
+                    Some(0x5a)
+                } else {
+                    self.source.valid_byte(address)
+                }
+            }
+        }
+        let clean = FilterFixture(PhysicalTmemState::try_new().unwrap());
+        let sample = |source: &dyn TmemByteSource, request, filter| {
+            sample_texture(source, tile, size, request, TextureLutMode::Disabled, filter)
+        };
+        for (request, poisoned_address) in [
             (request(8, 8, TmemFirstRowParity::Even), 13),
             (request(24, 24, TmemFirstRowParity::Even), 0),
         ] {
-            let source = InvalidCornerFixture {
+            let source = PoisonCornerFixture {
                 source: FilterFixture(PhysicalTmemState::try_new().unwrap()),
-                invalid_address,
+                poisoned_address,
             };
-            let generic = sample_texture(
-                &source,
-                tile,
-                size,
-                request,
-                TextureLutMode::Disabled,
-                TextureFilter::Bilinear,
-            );
+            let generic = sample(&source, request, TextureFilter::Bilinear);
             let prepared = PreparedTextureSampler::try_new(
                 tile,
                 size,
@@ -1246,32 +1265,27 @@ mod tests {
             )
             .and_then(|sampler| sampler.bind(&source).sample(request));
             assert_eq!(prepared, generic);
-            assert!(generic.is_ok(), "unused address {invalid_address} was read");
-            assert!(sample_texture(
-                &source,
-                tile,
-                size,
-                request,
-                TextureLutMode::Disabled,
-                TextureFilter::Average,
-            )
-            .is_err());
+            assert_eq!(
+                generic,
+                sample(&clean, request, TextureFilter::Bilinear),
+                "unused address {poisoned_address} was read"
+            );
+            assert_ne!(
+                sample(&source, request, TextureFilter::Average),
+                sample(&clean, request, TextureFilter::Average)
+            );
         }
     }
 
     #[test]
-    fn three_nearest_does_not_refuse_an_unwritten_corner_it_weights_zero() {
+    fn three_nearest_reads_an_unwritten_corner_as_power_on_zero() {
         // A 1:1 bilinear texrect over a tile loaded exactly to its last row
         // or column fetches the next row/column at zero weight. Corner bytes
         // (`FilterFixture`): upper-left 0, upper-right 1, lower-left 12.
+        // Under a nonzero weight the unwritten corner contributes zero: with
+        // every byte written (0, 8) is 32 and (8, 0) is 16.
         let tile = tile(mode(false, false), 1, 0, mode(false, false), 1, 0);
         let size = size(0, 0, 4, 4);
-        let read_error = |corner, address| {
-            Err(TextureSampleError::Cell(TextureCellSampleError::Read {
-                corner,
-                source: PhysicalTexelReadError::InvalidTexelByte { address },
-            }))
-        };
         for (s, t, invalid_address, expected) in [
             (0, 0, 1, Ok([0; 4])),
             (0, 0, 12, Ok([0; 4])),
@@ -1280,9 +1294,9 @@ mod tests {
             // On the diagonal the base corner's weight is zero:
             // (16 * 64 + 16 * 128 + 16) >> 5 = 96.
             (16, 16, 0, Ok([96; 4])),
-            (0, 0, 0, read_error(TextureCellCorner::UpperLeft, 0)),
-            (0, 8, 12, read_error(TextureCellCorner::LowerLeft, 12)),
-            (8, 0, 1, read_error(TextureCellCorner::UpperRight, 1)),
+            (0, 0, 0, Ok([0; 4])),
+            (0, 8, 12, Ok([0; 4])),
+            (8, 0, 1, Ok([0; 4])),
         ] {
             let source = InvalidCornerFixture {
                 source: FilterFixture(PhysicalTmemState::try_new().unwrap()),
@@ -1308,8 +1322,9 @@ mod tests {
             assert_eq!(prepared, expected, "s={s} t={t} invalid={invalid_address}");
         }
 
-        // The excused read must not be cached: the same unwritten texel under
-        // a nonzero weight, through the same bound sampler, still refuses.
+        // The skipped zero-weight read must not be cached: the same unwritten
+        // texel under a nonzero weight, through the same bound sampler, reads
+        // its power-on zero rather than a remembered value.
         let source = InvalidCornerFixture {
             source: FilterFixture(PhysicalTmemState::try_new().unwrap()),
             invalid_address: 12,
@@ -1328,7 +1343,7 @@ mod tests {
         );
         assert_eq!(
             bound.sample(request(0, 8, TmemFirstRowParity::Even)),
-            read_error(TextureCellCorner::LowerLeft, 12)
+            Ok([0; 4])
         );
     }
 
@@ -2090,7 +2105,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_direct_byte_is_preserved_as_an_exact_nested_read_error() {
+    fn an_unwritten_direct_byte_reads_power_on_zero_without_touching_state() {
         let state = PhysicalTmemState::try_new().unwrap();
         let observe = |state: &PhysicalTmemState| {
             (
@@ -2116,35 +2131,18 @@ mod tests {
                 size(0, 0, 0, 0),
                 request(0, 0, TmemFirstRowParity::Odd),
                 TextureLutMode::Disabled,
-            ),
-            // Row 0 does not exchange, whatever first-row parity the caller
-            // supplies, so the addressed byte is 0 -- see
-            // `tmem/read.rs::odd_row_exchange`. This asserted 4 while the
-            // reader still folded the caller's parity into the exchange.
-            Err(PointSampleError::Read(
-                PhysicalTexelReadError::InvalidTexelByte { address: 0 }
-            ))
+            )
+            .map(|sample| sample.texel().rgba8888()),
+            Ok([0; 4])
         );
-        let cell_error = gather_committed_texture_cell(
+        assert!(gather_committed_texture_cell(
             &state,
             tile(mode(false, false), 0, 0, mode(false, false), 0, 0),
             size(0, 0, 4, 4),
             request(0, 0, TmemFirstRowParity::Odd),
             TextureLutMode::Disabled,
         )
-        .unwrap_err();
-        assert_eq!(
-            cell_error,
-            TextureCellSampleError::Read {
-                corner: TextureCellCorner::UpperLeft,
-                // Row 0 does not exchange; see the sibling assertion above.
-                source: PhysicalTexelReadError::InvalidTexelByte { address: 0 },
-            }
-        );
-        assert_eq!(
-            std::error::Error::source(&cell_error).unwrap().to_string(),
-            "physical TMEM texel byte 0x000 is invalid"
-        );
+        .is_ok());
         assert_eq!(observe(&state), before);
     }
 

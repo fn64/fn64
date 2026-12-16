@@ -42,9 +42,11 @@
 //! whose `sampleTMEM4b`/`sampleTMEM8b`/`sampleTMEM16b`/`sampleTMEM32b`
 //! (lines 45-58, 68-80, 99-113, 135-147) select `I*ToFloat4` for
 //! `G_IM_FMT_I` and reuse it for `G_IM_FMT_RGBA` at 4/8 bit, citing hardware
-//! observation rather than a distinct real format; that RGBA/I aliasing at
-//! 4/8 bit is out of scope here; direct RGBA decode is defined by this module
-//! only at its two real sizes, 16 and 32 bit. fn64's own prior transcription
+//! observation rather than a distinct real format. This module follows that
+//! aliasing (`docs/rt64/RT64-LANE-DIVERGENCES.md` D6, where the reference
+//! lane already does): RGBA at 4/8 bit decodes as I4/I8. An all-zero tile
+//! descriptor -- the power-on tile -- is RGBA/4-bit, so it reaches this arm.
+//! fn64's own prior transcription
 //! of the same RDP field widths lives in
 //! [`crate::tmem::wire`] (`docs/RENDER-WGPU-PORT-PLAN.md` M4.1/M4.2).
 //!
@@ -410,12 +412,10 @@ pub enum DirectTexelDecodeError {
     /// `docs/RENDER-WGPU-PORT-PLAN.md` M4.3.
     #[error("YUV texel at {size:?} requires chroma conversion, deferred per M4.3")]
     YuvConversionDeferred { size: PixelSize },
-    /// A `(format, size)` pair that is neither one of the seven direct
-    /// pairs, `ColorIndex`, nor `Yuv` (for example 4-bit or 8-bit direct
-    /// RGBA, which the console does not define as real formats).
-    #[error(
-        "(format, size) pair {format:?}/{size:?} is not one of the seven direct texel pairs"
-    )]
+    /// A `(format, size)` pair that is neither one of the direct pairs
+    /// (the seven real ones plus RGBA at 4/8 bit, aliased to I4/I8),
+    /// `ColorIndex`, nor `Yuv` -- for example 16-bit intensity.
+    #[error("(format, size) pair {format:?}/{size:?} is not a direct texel pair")]
     UnsupportedPair {
         format: ImageFormat,
         size: PixelSize,
@@ -440,8 +440,12 @@ pub fn decode_direct_texel(
         (ImageFormat::IntensityAlpha, PixelSize::Bits4) => Ok(decode_ia4(raw.value)),
         (ImageFormat::IntensityAlpha, PixelSize::Bits8) => Ok(decode_ia8(raw.value)),
         (ImageFormat::IntensityAlpha, PixelSize::Bits16) => Ok(decode_ia16(raw.value)),
-        (ImageFormat::Intensity, PixelSize::Bits4) => Ok(decode_i4(raw.value)),
-        (ImageFormat::Intensity, PixelSize::Bits8) => Ok(decode_i8(raw.value)),
+        (ImageFormat::Intensity | ImageFormat::Rgba, PixelSize::Bits4) => {
+            Ok(decode_i4(raw.value))
+        }
+        (ImageFormat::Intensity | ImageFormat::Rgba, PixelSize::Bits8) => {
+            Ok(decode_i8(raw.value))
+        }
         (ImageFormat::ColorIndex, size) => {
             Err(DirectTexelDecodeError::IndexedDecodeIsSeparate { size })
         }
@@ -770,6 +774,8 @@ mod tests {
                         | (ImageFormat::IntensityAlpha, PixelSize::Bits16)
                         | (ImageFormat::Intensity, PixelSize::Bits4)
                         | (ImageFormat::Intensity, PixelSize::Bits8)
+                        | (ImageFormat::Rgba, PixelSize::Bits4)
+                        | (ImageFormat::Rgba, PixelSize::Bits8)
                 );
                 match (format, is_direct) {
                     (_, true) => {
@@ -811,8 +817,8 @@ mod tests {
                 size: PixelSize::Bits16,
             },
             DirectTexelDecodeError::UnsupportedPair {
-                format: ImageFormat::Rgba,
-                size: PixelSize::Bits4,
+                format: ImageFormat::Intensity,
+                size: PixelSize::Bits16,
             },
         ];
         for error in direct_errors {

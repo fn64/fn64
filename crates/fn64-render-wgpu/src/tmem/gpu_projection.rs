@@ -442,6 +442,48 @@ pub fn project_committed_tmem(state: &PhysicalTmemState) -> TmemGpuProjection {
 pub const TMEM_BYTE_WORDS: usize = TMEM_LEN / 4;
 
 impl TmemGpuProjection {
+    /// Whether the texel words `tile`'s extent addresses include a byte no
+    /// load wrote. The GPU samplers read such a byte as power-on zero
+    /// without reporting it, so their callers count a `NeverWritten` diag
+    /// from this check instead: a may-read census, one hit per draw.
+    ///
+    /// Whole 64-bit words per row, so the odd-row exchange cannot move a
+    /// byte outside it. Mask and wrap past the extent, and the TLUT entries
+    /// an index selects, are not followed.
+    pub(crate) fn tile_footprint_has_unwritten(&self, tile: TileBindingParams) -> bool {
+        const TMEM_WORDS: u32 = (TMEM_LEN / 8) as u32;
+        fn extent(low: u32, high: u32, mask: u32) -> u32 {
+            let (low, high) = (low >> 2, high >> 2);
+            let texels = if high >= low { high - low + 1 } else { 1 };
+            if mask == 0 {
+                texels
+            } else {
+                texels.min(1 << mask.min(10))
+            }
+        }
+        if tile.bound == 0 {
+            return false;
+        }
+        let split_banks = tile.pixel_size == 3;
+        let low_half = split_banks || tile.lut_mode != TLUT_MODE_DISABLED;
+        let word_mask = if low_half { TMEM_WORDS / 2 - 1 } else { TMEM_WORDS - 1 };
+        let bits_per_texel = if split_banks { 16 } else { 4 << tile.pixel_size.min(2) };
+        let rows = extent(tile.low_t, tile.high_t, tile.mask_t).min(TMEM_WORDS);
+        let row_words = (extent(tile.low_s, tile.high_s, tile.mask_s) * bits_per_texel)
+            .div_ceil(64)
+            .min(TMEM_WORDS);
+        let word_written = |word: u32| {
+            let bits = self.validity_words[(word / 4) as usize] >> ((word % 4) * 8);
+            bits & 0xff == 0xff
+        };
+        (0..rows).any(|row| {
+            (0..row_words).any(|offset| {
+                let word = (tile.tmem_word_address + row * tile.line_words + offset) & word_mask;
+                !word_written(word) || (split_banks && !word_written(word + TMEM_WORDS / 2))
+            })
+        })
+    }
+
     pub fn byte_words(&self) -> [u32; TMEM_BYTE_WORDS] {
         let mut words = [0u32; TMEM_BYTE_WORDS];
         for (word, chunk) in words.iter_mut().zip(self.bytes.chunks_exact(4)) {
@@ -474,6 +516,55 @@ impl TmemGpuProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 4x2 RGBA16 tile at TMEM word 2, one word per row, line 1.
+    fn rgba16_footprint_tile() -> TileBindingParams {
+        TileBindingParams {
+            tmem_word_address: 2,
+            line_words: 1,
+            high_s: 3 << 2,
+            high_t: 1 << 2,
+            bound: 1,
+            pixel_size: PIXEL_SIZE_BITS16_CODE,
+            ..TileBindingParams::unbound()
+        }
+    }
+
+    fn written_words(words: impl IntoIterator<Item = usize>) -> TmemGpuProjection {
+        let mut projection = project_committed_tmem(&PhysicalTmemState::try_new().unwrap());
+        for word in words {
+            for byte in word * 8..word * 8 + 8 {
+                projection.validity_words[byte / 32] |= 1 << (byte % 32);
+            }
+        }
+        projection
+    }
+
+    #[test]
+    fn a_tile_footprint_reports_only_unwritten_words_it_covers() {
+        let tile = rgba16_footprint_tile();
+        assert!(!written_words([2, 3]).tile_footprint_has_unwritten(tile));
+        assert!(written_words([2]).tile_footprint_has_unwritten(tile));
+        assert!(written_words([3]).tile_footprint_has_unwritten(tile));
+        // A one-row tile covers word 2 alone; unwritten word 3 never matters.
+        assert!(!written_words([2]).tile_footprint_has_unwritten(TileBindingParams {
+            high_t: 0,
+            ..tile
+        }));
+        assert!(!written_words([]).tile_footprint_has_unwritten(TileBindingParams::unbound()));
+    }
+
+    #[test]
+    fn an_rgba32_tile_footprint_covers_both_banks() {
+        let tile = TileBindingParams {
+            pixel_size: 3,
+            ..rgba16_footprint_tile()
+        };
+        let high_bank = TMEM_LEN / 16;
+        assert!(written_words([2, 3]).tile_footprint_has_unwritten(tile));
+        assert!(!written_words([2, 3, 2 + high_bank, 3 + high_bank])
+            .tile_footprint_has_unwritten(tile));
+    }
 
     #[test]
     fn empty_state_projects_to_all_zero_bytes_and_all_zero_validity() {

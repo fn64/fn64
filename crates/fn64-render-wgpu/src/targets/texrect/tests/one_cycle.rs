@@ -999,7 +999,7 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
 
     // ADMITTED: each reads a component of a register or tile this executor
     // supplies (`Texel1`/`Texel1Alpha` sample `tile1 = (tile_index + 1) & 7`,
-    // refusing with `UnboundTile` at execution when `tile1` is unbound).
+    // binding the power-on tile at execution when `tile1` is undefined).
     for target in [
         ColorInput::Texel0Alpha,
         ColorInput::Texel1,

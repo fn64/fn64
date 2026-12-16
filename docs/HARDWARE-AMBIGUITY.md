@@ -56,22 +56,18 @@ next lane doesn't argue it again and a capture can settle it later.
 
 ## 2. TEXEL0 on an untextured raw triangle
 
-- **Decision:** refuse, loudly. `texel0_available` is false for an untextured
-  raw triangle, so a program that selects `TEXEL0`/`TEXEL0_ALPHA` fails
-  admission (`crates/fn64-render-wgpu/src/targets/fragment/shading.rs`).
+- **Decision:** sample the triangle's current tile at S = T = 0 (landed in
+  a219ede8d). The command carries no texture coefficients, so the
+  interpolants read 0, as shade does in entry 1. With perspective correction
+  on, W is also 0 and 0/0 has no quotient, so S and T are used undivided.
+  The combiner admission is in
+  `crates/fn64-render-wgpu/src/targets/fragment/shading.rs`.
 - **Alternatives:**
-  - Sample the current tile at S = T = 0. The command carries no texture
-    coefficients, so the interpolants would read 0, as shade does in entry 1.
+  - Refuse, loudly (fn64's behavior before a219ede8d).
   - Sample at the coordinates the previous primitive left.
   - Read a zero texel.
-
-  With perspective correction on, W is also 0, so S/W has no defined value.
-  The S = T = 0 reading may then hold only with perspective off.
 - **Sources:** none found that states the value.
-- **ROMs:** not established. Candidates are the #358/#359 signature ROMs
-  that still refuse at c06ce1845 or later, after entry 1 removed the shade
-  refusals. Rerun them with `--diag-census` and read the refused
-  `render_mode` ids before you name any ROM.
+- **ROMs:** 8be27129642a draws with it.
 - **Settle:** a raw-DPC silicon vector. Load a tile whose texel (0,0) differs
   from every other texel. Draw a textured triangle with distinct S/T, then an
   untextured triangle that selects `TEXEL0`. Run it with perspective
@@ -163,3 +159,43 @@ next lane doesn't argue it again and a capture can settle it later.
   silicon vector: a CI4 texrect with a known palette in TMEM, drawn once with
   encoding 0 and once with encoding 1. Matching output means TLUT is
   disabled.
+
+## 6. Power-on TMEM and tile state
+
+- **Decision:** zero. A TMEM byte no load wrote reads as 0, and a tile no
+  `SetTile`/`SetTileSize` defined reads as the all-zero descriptor and
+  extent (RGBA at 4 bits, which decodes as I4, over TMEM word 0, one texel).
+  A half-defined tile keeps its defined half and reads the other as zero.
+  Each such read counts a `NeverWritten` diag, so the census ranks the ROMs
+  that depend on it:
+  - `tmem.texel_byte` per byte the CPU texel reader reads
+    (`crates/fn64-render-wgpu/src/tmem/read.rs`, `read_tmem_byte`), and
+    `tmem.rank_one_texel`/`tmem.rank_one_palette` on the rank-one texrect
+    path (`targets/texrect/rank_one.rs`). A bilinear corner with zero weight
+    is not read.
+  - `rdp.tile_unset` per draw that binds an undefined tile
+    (`TexrectTileBinding::or_power_on` and `try_from_neutral_slot` in
+    `targets/fragment/shading.rs`), and per pixel under the LOD stage.
+  - `tmem.gpu_tile_footprint` per GPU draw whose tile rows cover a
+    never-loaded word (`TmemGpuProjection::tile_footprint_has_unwritten`).
+    `shaders/tmem_sample.wgsl` reads such bytes as 0 and does not report
+    them, so this counts draws that may read power-on bytes, not reads.
+  A real load-emulation bug looks the same as power-on state, so it shows up
+  as a ranked diag rather than a refusal.
+- **Alternatives:** refuse the draw (fn64's behavior before this entry: it
+  aborted the render task); a fixed non-zero pattern; whatever an earlier
+  power cycle left (not modelable).
+- **Sources:** n64brew (Reality Display Processor/Pipeline and /Commands)
+  says nothing about TMEM or tile descriptor contents after reset. Zero is
+  this log's choice, not a sourced value. The RGBA-at-4/8-bit decode follows
+  docs/rt64/RT64-LANE-DIVERGENCES.md D6 (RT64, MIT, "replicated by
+  observing hardware behavior"; the reference lane already did it).
+- **ROMs:** 6ac38612aaae samples a never-set tile (2-cycle TEXEL1 alpha on
+  tile + 1) in its first packet. b440ff2e3bdc reads a never-loaded TMEM byte
+  (0x17c) as a bilinear neighbour. Both drew those rows only once colour
+  images taller than the host height kept their rows.
+- **Settle:** a silicon vector run straight after a cold boot: draw a
+  textured rectangle through a tile nothing set, then one through a set tile
+  over TMEM nothing loaded, both before any load, and read back the colour
+  image. Repeat across several cold boots, because power-on SRAM may not be
+  stable.

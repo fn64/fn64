@@ -207,9 +207,8 @@ references `tile1` (including two-cycle pass-1 wire `Texel0`/`Texel0Alpha`
 under RT64's cycle-1 `TEXEL0`/`TEXEL1` swap). If `other_mode.texture_lod()`
 (`G_TL_LOD`) is enabled on a `tile1`-referencing draw, execution fails loudly
 with `TexrectExecutionError::UnsupportedLodTexel1`; if `tile1` is referenced
-without a staged `SetTile`/`SetTileSize`, execution fails loudly with
-`WgpuRawDpcExecutionError::TexrectUnboundTile` /
-`TexrectExecutionError::UnboundTile`; when unreferenced, `tile1` is not
+without a `SetTile`/`SetTileSize`, it binds the power-on all-zero tile and
+counts a `NeverWritten` diag (`rdp.tile_unset`); when unreferenced, `tile1` is not
 consulted. `TexrectDraw` retains exact `i32` S10.5 endpoints (covering
 half-open `1024.0` = `32768` endpoints and multi-wrap positive/negative spans),
 threads un-quantized wire S5.10 `(dsdx, dtdy)` gradients through production

@@ -361,21 +361,29 @@ fn an_untextured_triangle_under_perspective_samples_its_tile_undivided() {
     frame.assert_outside_untouched(2..6, 0..3);
 }
 
-/// An untextured triangle reading `Texel0` from a tile nothing ever set still
-/// refuses by name: zero coefficients say WHERE to sample, not WHAT.
+/// An untextured triangle reading `Texel0` from a tile nothing ever set reads
+/// power-on state: the all-zero tile over never-loaded TMEM, so texel zero.
+///
+/// The production CPU raster; the diagnostic GPU triangle pipeline binds no
+/// tile there and reports `NO_TILE_BINDING`.
+///
+/// FAILS BEFORE: refused by name ("no SetTile/SetTileSize staged").
 #[test]
-fn an_untextured_triangle_reading_an_unset_tile_refuses_by_name() {
-    let refusal = Rdp::new(16, 8)
+fn an_untextured_triangle_reading_an_unset_tile_samples_power_on_zero() {
+    let frame = Rdp::new(16, 8)
+        .cpu_raster_only()
         .cycle(CycleType::One)
         .combine_texel_passthrough()
         .triangle(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3))
         .try_run()
-        .expect_err("an unset tile has no texels to sample");
-    assert!(
-        refusal.message().contains("no SetTile/SetTileSize staged"),
-        "expected the unset-tile refusal, got: {}",
-        refusal.message()
-    );
+        .expect("an unset tile reads power-on state");
+    // Black from the zero texel; the low bit is the pixel's full coverage.
+    for y in 0..3 {
+        for x in 2..6 {
+            frame.assert_pixel(x, y, 0x0001);
+        }
+    }
+    frame.assert_outside_untouched(2..6, 0..3);
 }
 
 /// A combiner input the raw-triangle seam cannot supply still reaches
@@ -3446,7 +3454,8 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
             &[(TEX0_ADDR, &tex0_bytes)],
         );
 
-        // Negative control A: WgpuBackend refuses missing SetTile/SetTileSize on tile 5 with TexrectUnboundTile.
+        // Control A: TEXEL1 over tile 5 with no SetTile/SetTileSize reads the
+        // power-on tile on WgpuBackend rather than refusing.
         let bad_words = build_packet(true);
         let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
         configure_extent(&mut wgpu_backend, W, H);
@@ -3469,13 +3478,9 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
                 .collect(),
         );
         let bound = session.finalize_and_submit(planned, read_capture).unwrap();
-        let err = wgpu_backend
+        wgpu_backend
             .execute_raw_dpc(bound)
-            .expect_err("WgpuBackend must refuse TEXEL1 when tile1 has no SetTile/SetTileSize");
-        assert!(
-            err.to_string().contains("no SetTile/SetTileSize staged"),
-            "expected named TexrectUnboundTile error, got: {err}"
-        );
+            .expect("TEXEL1 over an undefined tile1 reads power-on state");
 
         // Negative control B: Reversed clamped extent on tile 5 (`uls > lrs`) makes tile 5 unbindable
         // on ReferenceBackend (`selects TEXEL1 without a decoded tile+1 image`) and fails sampling on
@@ -3595,8 +3600,8 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
             );
         }
 
-        // Negative control D: TwoCycle cycle-1 swapped TEXEL0 (even when A == B) with unbound
-        // tile1 traps loudly with TexrectUnboundTile (pinning the narrow selector-reference check).
+        // Control D: TwoCycle cycle-1 swapped TEXEL0 (even when A == B) over an undefined
+        // tile1 reads the power-on tile rather than refusing.
         {
             let mut missing_swapped = Vec::new();
             missing_swapped.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
@@ -3630,13 +3635,8 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
                     .collect(),
             );
             let bd = sess.finalize_and_submit(pl, cap).unwrap();
-            let err = wb
-                .execute_raw_dpc(bd)
-                .expect_err("TwoCycle cycle-1 wire TEXEL0 with unbound tile1 must trap loudly");
-            assert!(
-                err.to_string().contains("no SetTile/SetTileSize staged"),
-                "expected TexrectUnboundTile, got: {err}"
-            );
+            wb.execute_raw_dpc(bd)
+                .expect("TwoCycle cycle-1 wire TEXEL0 over an undefined tile1 reads power-on state");
         }
 
         // Case 4: TwoCycle Cycle-1 RT64/hardware TEXEL0->tex_val1 swap (`gbi.h` cycle-2 tile+1 convention):
@@ -4140,11 +4140,11 @@ fn cross_backend_differential_texrect_s10_5_modular_wrap() {
 ///   (invalid) TMEM succeeds and paints exact `PrimColor` pixels.
 /// - Same with a stale `SetTile`/`SetTileSize` pointing at invalid TMEM `0x000`
 ///   succeeds without reading TMEM.
-/// - Negative controls: `OneCycle` + `G_CC_DECALRGBA` (reads `TEXEL0`) with
-///   unbound tile traps loudly (`TexrectUnboundTile`), and with a stale tile
-///   pointing at invalid TMEM `0x000` traps loudly (`physical TMEM texel byte 0x000 is invalid`).
+/// - Controls: `OneCycle` + `G_CC_DECALRGBA` (reads `TEXEL0`) with an
+///   undefined tile, or a stale tile over never-loaded TMEM, reads power-on
+///   state rather than refusing.
 #[test]
-fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps() {
+fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_reads_power_on() {
     const W: u32 = 16;
     const H: u32 = 16;
     const CBUF_ADDR: u32 = TARGET_ADDRESS;
@@ -4192,9 +4192,12 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps
         ((1024u32) << 16) | 1024,
     ];
 
-    let run_wgpu = |words: &[u32]| -> Result<Vec<u8>, String> {
+    let run_on = |words: &[u32], gpu_triangle_draw: bool| -> Result<Vec<u8>, String> {
         let mut rdram = vec![0u8; LAYOUT_BYTES as usize];
         let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
+        if !gpu_triangle_draw {
+            wb.disable_gpu_triangle_draw_for_test();
+        }
         configure_extent(&mut wb, W, H);
         let plan = wb
             .plan_raw_dpc(sess.plan_request(capture(words.to_vec())))
@@ -4235,6 +4238,7 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps
         }
         Ok(rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES].to_vec())
     };
+    let run_wgpu = |words: &[u32]| run_on(words, true);
 
     // Case 1: OneCycle G_CC_PRIMITIVE with NO SetTile/SetTileSize and empty TMEM.
     let mut no_tile_words = Vec::new();
@@ -4411,7 +4415,8 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps
         }
     }
 
-    // Negative control A: OneCycle G_CC_DECALRGBA (reads TEXEL0) without SetTile traps loudly.
+    // Control A: OneCycle G_CC_DECALRGBA (reads TEXEL0) without SetTile reads
+    // the power-on tile instead of refusing.
     let mut decal_no_tile = Vec::new();
     decal_no_tile.extend(set_scissor);
     decal_no_tile.extend([0x2f30_0000, 0]);
@@ -4421,13 +4426,13 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps
     decal_no_tile.extend(g_cc_decal);
     decal_no_tile.extend(other_one_cycle);
     decal_no_tile.extend(texrect);
-    let err = run_wgpu(&decal_no_tile).expect_err("TEXEL0 texrect without SetTile must trap");
-    assert!(
-        err.contains("no SetTile/SetTileSize staged"),
-        "expected TexrectUnboundTile, got: {err}"
-    );
+    // The production CPU raster: the diagnostic GPU triangle pipeline binds no
+    // tile for an undefined one (`NO_TILE_BINDING`) and decodes no I4 tile.
+    let run_cpu = |words: &[u32]| run_on(words, false);
+    run_cpu(&decal_no_tile).expect("TEXEL0 texrect without SetTile reads power-on state");
 
-    // Negative control B: OneCycle G_CC_DECALRGBA with stale tile pointing at invalid TMEM 0x000 traps loudly.
+    // Control B: OneCycle G_CC_DECALRGBA with a stale tile over never-loaded
+    // TMEM reads power-on zero instead of refusing.
     let mut decal_invalid_tmem = Vec::new();
     decal_invalid_tmem.extend(set_scissor);
     decal_invalid_tmem.extend([0x2f30_0000, 0]);
@@ -4439,13 +4444,10 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps
     decal_invalid_tmem.extend(g_cc_decal);
     decal_invalid_tmem.extend(other_one_cycle);
     decal_invalid_tmem.extend(texrect);
-    let err = run_wgpu(&decal_invalid_tmem).expect_err("TEXEL0 texrect on invalid TMEM must trap");
-    assert!(
-        err.contains("physical TMEM texel byte 0x000 is invalid"),
-        "expected invalid TMEM trap, got: {err}"
-    );
+    run_cpu(&decal_invalid_tmem).expect("TEXEL0 texrect on never-loaded TMEM reads zero");
 
-    // Negative control C: Copy cycle without SetTile still traps loudly (Copy always samples tile0).
+    // Control C: Copy cycle without SetTile (Copy always samples tile0) reads
+    // the power-on tile too.
     let mut copy_no_tile = Vec::new();
     copy_no_tile.extend(set_scissor);
     copy_no_tile.extend([0x2f30_0000, 0]);
@@ -4460,11 +4462,7 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps
         0,
         ((4 << 10) << 16) | 1024,
     ]);
-    let err = run_wgpu(&copy_no_tile).expect_err("Copy-cycle texrect without SetTile must trap");
-    assert!(
-        err.contains("no SetTile/SetTileSize staged"),
-        "expected TexrectUnboundTile on Copy cycle, got: {err}"
-    );
+    run_cpu(&copy_no_tile).expect("Copy-cycle texrect without SetTile reads power-on state");
 }
 
 /// Differential parity test vs `ReferenceBackend`:
@@ -4876,7 +4874,7 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
     // 1) Textured-opcode triangle reading TEXEL0 with stale tile on invalid TMEM traps loudly.
     // 2) Unshaded triangle (0x08) with blender A = Shade traps loudly.
     // 3) TextureRectangle with blender A = Shade traps loudly.
-    let run_wgpu_err = |words: Vec<u32>| -> String {
+    let run_wgpu = |words: Vec<u32>| -> Result<(), String> {
         let wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
         let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
         wb.disable_gpu_triangle_draw_for_test();
@@ -4895,9 +4893,11 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
         );
         let bundle = sess.finalize_and_submit(plan, cap).unwrap();
         wb.execute_raw_dpc(bundle)
-            .expect_err("negative control must trap loudly")
-            .to_string()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     };
+    let run_wgpu_err =
+        |words: Vec<u32>| run_wgpu(words).expect_err("negative control must trap loudly");
 
     let mut bad_tmem_tri = Vec::new();
     bad_tmem_tri.extend(set_scissor);
@@ -4912,11 +4912,8 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
     bad_tmem_tri.extend(edge_words(0x0e));
     bad_tmem_tri.extend(shade_block([255 << 16; 4], [0; 4]));
     bad_tmem_tri.extend([0u32; 16]);
-    let err = run_wgpu_err(bad_tmem_tri);
-    assert!(
-        err.contains("physical TMEM texel byte 0x000 is invalid"),
-        "expected invalid TMEM trap on TEXEL0 triangle, got: {err}"
-    );
+    // A stale tile over never-loaded TMEM reads power-on zero.
+    run_wgpu(bad_tmem_tri).expect("a TEXEL0 triangle over never-loaded TMEM reads zero");
 
     let mut unshaded_fog_tri = Vec::new();
     unshaded_fog_tri.extend(set_scissor);

@@ -90,6 +90,43 @@ impl TexrectTileBinding {
         Self { descriptor, size }
     }
 
+    /// One neutral `SetTile`/`SetTileSize` slot as a draw binds it. A wholly
+    /// undefined slot is `Ok(None)`: the executor binds [`Self::or_power_on`]
+    /// only if the draw reads it. A half-defined slot reads its missing half
+    /// as power-on zero, counted as a `NeverWritten` diag at `rdp.tile_unset`.
+    /// `Err` when a defined field is out of range.
+    pub(crate) fn try_from_neutral_slot(
+        slot: (
+            Option<fn64_render::NeutralTileDescriptor>,
+            Option<fn64_render::NeutralTileSize>,
+        ),
+    ) -> Result<Option<Self>, &'static str> {
+        let (descriptor, size) = match slot {
+            (None, None) => return Ok(None),
+            (Some(descriptor), Some(size)) => (descriptor, size),
+            (descriptor, size) => {
+                fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.tile_unset");
+                (
+                    descriptor.unwrap_or(POWER_ON_NEUTRAL_TILE.0),
+                    size.unwrap_or(POWER_ON_NEUTRAL_TILE.1),
+                )
+            }
+        };
+        Self::try_from_neutral(descriptor, size).map(Some)
+    }
+
+    /// The tile a draw binds when no `SetTile`/`SetTileSize` defined it: the
+    /// all-zero descriptor and extent (docs/HARDWARE-AMBIGUITY.md,
+    /// "Power-on TMEM and tile state"), counted as a `NeverWritten` diag at
+    /// `site` so titles that lean on undefined tile state still rank.
+    pub(crate) fn or_power_on(tile: Option<Self>, site: &'static str) -> Self {
+        tile.unwrap_or_else(|| {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, site);
+            let (descriptor, size) = POWER_ON_NEUTRAL_TILE;
+            Self::try_from_neutral(descriptor, size).expect("all-zero tile fields are in range")
+        })
+    }
+
     pub const fn descriptor(self) -> TileDescriptor {
         self.descriptor
     }
@@ -99,12 +136,45 @@ impl TexrectTileBinding {
     }
 }
 
+/// The neutral `SetTile`/`SetTileSize` pair of a tile nothing defined: every
+/// field zero, which is RGBA at 4 bits (decoded as I4) over TMEM word 0.
+pub(crate) const POWER_ON_NEUTRAL_TILE: (
+    fn64_render::NeutralTileDescriptor,
+    fn64_render::NeutralTileSize,
+) = {
+    let wrap = fn64_render::NeutralTileAddressMode {
+        mirror: false,
+        clamp: false,
+    };
+    (
+        fn64_render::NeutralTileDescriptor {
+            format: fn64_render::NeutralImageFormat::Rgba,
+            size: fn64_render::NeutralPixelSize::Bits4,
+            line_words: 0,
+            tmem_word_address: 0,
+            palette: 0,
+            s_mode: wrap,
+            mask_s: 0,
+            shift_s: 0,
+            t_mode: wrap,
+            mask_t: 0,
+            shift_t: 0,
+        },
+        fn64_render::NeutralTileSize {
+            low_s: 0,
+            low_t: 0,
+            high_s: 0,
+            high_t: 0,
+        },
+    )
+};
+
 /// Candidate `SetTile`/`SetTileSize` bindings snapshotted at a
 /// `TextureRectangle`'s stream position.
 ///
 /// Either slot may be `None` when no `SetTile`/`SetTileSize` was staged; the
-/// executor validates against [`CombinerTileUsage`] so only slots actually
-/// referenced by the active cycle/combiner are required or sampled from TMEM.
+/// executor binds [`TexrectTileBinding::or_power_on`] for a slot the active
+/// cycle/combiner references, and samples no other slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TexrectTileBindings {
     pub tile0: Option<TexrectTileBinding>,
@@ -250,9 +320,8 @@ pub struct TexrectShading {
 /// `!other_mode.texture_lod()`, while a raw triangle under the per-pixel LOD
 /// stage samples the pair that stage selects), where a non-LOD executor binds
 /// and samples `tile1 = (tile_index + 1) & 7` when
-/// referenced (failing loudly with `UnboundTile` / `TexrectUnboundTile` if
-/// `tile1` has no staged `SetTile`/`SetTileSize`, matching
-/// `fn64-render-reference/src/backend/validate.rs:479-483,509-513`). Single-tile
+/// referenced (binding the power-on all-zero tile, with a `NeverWritten`
+/// diag, if `tile1` has no `SetTile`/`SetTileSize`). Single-tile
 /// and untextured primitives (combined `FillRectangle`, untextured `RawTriangle`)
 /// pass `texel1_available = false` and continue to refuse `Texel1`/`Texel1Alpha`.
 /// `Noise`, `K4`, `K5`, `KeyCenter` and `KeyScale` still read fields
@@ -527,8 +596,8 @@ impl TexrectShading {
         // `shade_color` field's own comment in [`Self::base_inputs`] for the
         // derivation. Texrects bind `tile0 = tile_index` and, whenever the
         // combiner references `Texel1` / `Texel1Alpha` (or cycle-1 swapped
-        // `Texel0`), `tile1 = (tile_index + 1) & 7`, refusing with
-        // `UnboundTile` / `TexrectUnboundTile` if `tile1` is unbound.
+        // `Texel0`), `tile1 = (tile_index + 1) & 7`, binding the power-on
+        // tile if `tile1` is undefined.
         self.validate_combiner_program_for_tiles(
             CombinerPrimitive::TextureRectangle,
             cycles,
