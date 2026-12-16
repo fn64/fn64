@@ -8,6 +8,7 @@ lives outside git. This script holds no ROM names, paths, or hashes.
     reel.py select   --sweep S.jsonl --index I.json [--n-c 6 --n-b 2 --n-crash 2]
     reel.py run      [--jobs 2] [--fields 1800]
     reel.py gallery
+    reel.py pins export [--kind K] [--status S]   (the grid's pin annotations; see grid.py)
     reel.py all      --sweep S.jsonl --index I.json
 """
 import argparse
@@ -645,6 +646,10 @@ def cmd_all(args) -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["pins"]:
+        import pins  # the grid's pin annotations; see grid.py
+
+        sys.exit(pins.main(sys.argv[2:]))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["build", "select", "run", "gallery", "all"])
     ap.add_argument("--out", default=str(DEFAULT_OUT))

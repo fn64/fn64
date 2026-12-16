@@ -70,6 +70,36 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
   server binds 127.0.0.1 unless `--lan`, every request needs the token it prints (stored in
   `<root>/token`, sent as a strict cookie), and frames, titles and ROM paths never enter git.
 
+### Pins, approvals, review queue
+
+Click a tile for its frame at native size (640 by 480) with the capture it came from and the frame
+strip beneath it; click the frame to drop a typed pin. Everything here is local: nothing is uploaded,
+and none of it is for git (a pin can hold on-screen text and titles).
+
+- Pins (`<root>/pins.jsonl`, `fn64.corpus-reel.pin.v1`, append-only create/update/delete events, parsed
+  into typed records at load). Kinds: `press` (a button, optionally after N seconds or when a screen
+  shows), `expect` (text; drag a box to keep a region crop under `<root>/pins/crops/`, cut by the
+  server), `visual_bug` (category and severity) and `note`. A pin has the ROM's 12-hex id, the capture
+  and field the frame came from, a normalized x, y, and a status of open, routed or resolved. Tiles
+  show a pin count; the header filters on has-pins and on kind.
+- `python3 tools/corpus-reel/reel.py pins export --kind visual_bug --status open` writes
+  `<root>/triage/pins-visual_bug-open.json` (`fn64.corpus-reel.triage-queue.v1`): the matching pins with
+  frame and crop paths, the fn64 commit, the ledger stages, tier and blocker, and ROMs by id only. The
+  fn64-rom-triage skill reads it. Press and expect pins are test-harness hints for a later "hinted"
+  arm; nothing feeds them to Stage D yet.
+- Approvals (`<root>/approvals.jsonl`, `fn64.corpus-reel.approval.v1`, append-only approve/revoke
+  events). Approve in the frame view, or tick tiles and "Approve selected". An approval records the
+  ROM id, capture, fn64 commit, frame, the sha256 of the exact image bytes, a 64-bit difference hash,
+  the Stage D tier and the time, and keeps a copy under `<root>/approvals/`. A later approval of the
+  same frame supersedes it; revoking appends. When the library's frame no longer matches the approved
+  bytes the tile shows "changed", with the approved and current frames side by side, and two actions:
+  re-approve or pin a visual_bug. Filters: approved, unapproved, changed since approved.
+- Review queue (header "Review queue"): one frame at a time, in the order changed since approved,
+  Stage D tier changed in the latest run (latest measurement against the one before), newly
+  non-uniform, unapproved D1 and D2, the rest. Keys: A approve, B visual_bug pin, P press pin, E
+  expect box, N note, J or right arrow next, K or left arrow previous, S skip. Progress is kept in the
+  browser. The layout works from a phone on the LAN.
+
 Not there yet: a Play button. `fn64-shell` (the `fn64` binary) is the windowed runner, but it
 plays a game only when one is linked at build time (`build.rs` reads `ROM` plus `RECOMPILED_DIR`,
 or an emitted Rust crate with `FN64_RECOMP=rs`); an unlinked build runs `--demo` and `--settings`

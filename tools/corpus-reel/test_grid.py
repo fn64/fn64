@@ -1,5 +1,7 @@
+import hashlib
 import http.client
 import json
+import stat
 import sys
 import tempfile
 import threading
@@ -15,8 +17,18 @@ import library  # noqa: E402
 
 A, B = "a" * 64, "b" * 64  # synthetic keys, not ROM hashes
 
+FAKE_FFMPEG = """#!/usr/bin/env python3
+import hashlib, pathlib, sys
+args = sys.argv[1:]
+if "rawvideo" in args:
+    seed = hashlib.sha256(pathlib.Path(args[args.index("-i") + 1]).read_bytes()).digest()
+    sys.stdout.buffer.write((seed * 3)[:72])
+else:
+    pathlib.Path(args[-1]).write_bytes(b"\\xff\\xd8crop")
+"""
 
-class ServerTests(unittest.TestCase):
+
+class ServerCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -29,6 +41,10 @@ class ServerTests(unittest.TestCase):
             library.LibraryEntry(A, A[:12], "Title A", {"A": True, "B": True, "C": True, "NU": True}, "D1", "late", "frame", None, "d-0030", [ref]),
             library.LibraryEntry(B, B[:12], "Title B", {"A": False, "B": False, "C": None, "NU": None}, None, None, "none", None, None, [])])
         self.app = grid.App(root)
+        fake = tmp / "ffmpeg"
+        fake.write_text(FAKE_FFMPEG)
+        fake.chmod(0o755)
+        self.app.ffmpeg = str(fake)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), grid.make_handler(self.app))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -48,6 +64,8 @@ class ServerTests(unittest.TestCase):
     def post_flag(self, **payload):
         return self.call("POST", "/api/flag", json.dumps({"rom": A, **payload}), headers={"Content-Type": "application/json"})
 
+
+class ServerTests(ServerCase):
     def test_every_route_needs_the_token(self):
         for path in ("/", "/api/tiles", f"/img/{A[:12]}/d-0030.jpg"):
             self.assertEqual(self.call("GET", path, cookie=False)[0].status, 403, path)
@@ -103,6 +121,138 @@ class ServerTests(unittest.TestCase):
         resp, data = self.call("GET", "/api/tiles")
         self.assertEqual(resp.status, 500)
         self.assertIn("build", json.loads(data)["error"])
+
+
+JSON = {"Content-Type": "application/json"}
+REGION = {"x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.4}
+
+
+class PinAndApprovalTests(ServerCase):
+    def post(self, path, **body):
+        resp, data = self.call("POST", path, json.dumps(body), headers=JSON)
+        return resp.status, json.loads(data)
+
+    def pin(self, kind="note", payload=None, **over):
+        payload = payload or {"text": "hi"}
+        return self.post("/api/pin", op="create", rom=A, frame="d-0030", x=0.3, y=0.6, kind=kind, payload=payload, **over)
+
+    def pins(self):
+        return json.loads(self.call("GET", "/api/pins")[1])
+
+    def approvals(self):
+        return {a["id"]: a for a in json.loads(self.call("GET", "/api/approvals")[1])["approvals"]}
+
+    def test_the_new_routes_need_the_token(self):
+        for method, path in (("GET", "/api/pins"), ("GET", "/api/approvals"), ("GET", "/crop/pin-00000000.jpg"),
+                             ("GET", "/approved/appr-00000000.jpg"), ("POST", "/api/pin"), ("POST", "/api/approve"), ("POST", "/api/revoke")):
+            self.assertEqual(self.call(method, path, "{}" if method == "POST" else None, cookie=False, headers=JSON)[0].status, 403, path)
+
+    def test_a_pin_is_created_with_the_capture_and_field_the_server_knows(self):
+        status, out = self.pin("visual_bug", {"category": "wrong-colour", "severity": "low", "note": "blue"})
+        self.assertEqual(status, 200)
+        pin = out["pin"]
+        self.assertEqual((pin["rom_sha12"], pin["capture"], pin["frame"], pin["field"], pin["status"]), (A[:12], "s", "d-0030", -1, "open"))
+        self.assertEqual(self.pins()["pins"], [pin])
+        self.assertEqual(stat_mode(self.app.root / "pins.jsonl"), 0o600)
+
+    def test_the_client_cannot_name_the_capture_or_the_field(self):
+        status, _ = self.pin(capture="evil", field=5)
+        self.assertEqual(status, 200)
+        pin = self.pins()["pins"][0]
+        self.assertEqual((pin["capture"], pin["field"]), ("s", -1))
+
+    def test_bad_pins_are_400_and_write_nothing(self):
+        bad = [dict(kind="nope"), dict(x=2), dict(payload={"text": ""}), dict(frame="d-9999"), dict(rom="d" * 64), dict(rom="x")]
+        for over in bad:
+            body = dict(op="create", rom=A, frame="d-0030", x=0.3, y=0.6, kind="note", payload={"text": "hi"})
+            body.update(over)
+            self.assertEqual(self.post("/api/pin", **body)[0], 400, str(over))
+        self.assertEqual(self.post("/api/pin", op="explode")[0], 400)
+        self.assertFalse((self.app.root / "pins.jsonl").exists())
+
+    def test_an_expect_pin_with_a_region_gets_a_server_made_crop_and_ignores_a_client_one(self):
+        status, out = self.pin("expect", {"text": "PRESS START", "region": REGION, "crop": "../../token"})
+        self.assertEqual(status, 200)
+        crop = out["pin"]["payload"]["crop"]
+        self.assertEqual(crop, f"pins/crops/{out['pin']['id']}.jpg")
+        resp, data = self.call("GET", f"/crop/{out['pin']['id']}.jpg")
+        self.assertEqual((resp.status, resp.getheader("Content-Type"), data), (200, "image/jpeg", b"\xff\xd8crop"))
+        self.assertEqual(stat_mode(self.app.root / crop), 0o600)
+
+    def test_an_expect_pin_without_a_region_has_no_crop(self):
+        _, out = self.pin("expect", {"text": "GAME OVER", "region": None, "crop": "pins/crops/pin-00000000.jpg"})
+        self.assertIsNone(out["pin"]["payload"]["crop"])
+
+    def test_crop_and_approved_image_paths_are_bound_to_their_id_shapes(self):
+        for path in ("/crop/../token", "/crop/pin-1.jpg", "/crop/%2e%2e/token", "/approved/../token", "/approved/appr-zz.jpg"):
+            self.assertEqual(self.call("GET", path)[0].status, 404, path)
+
+    def test_pins_update_and_delete(self):
+        pid = self.pin()[1]["pin"]["id"]
+        status, out = self.post("/api/pin", op="update", id=pid, changes={"status": "routed", "payload": {"text": "later"}})
+        self.assertEqual((status, out["pin"]["status"], out["pin"]["payload"]["text"]), (200, "routed", "later"))
+        self.assertEqual(self.post("/api/pin", op="update", id=pid, changes={"kind": "press"})[0], 400)
+        self.assertEqual(self.post("/api/pin", op="update", id="pin-00000000", changes={"status": "open"})[0], 400)
+        self.assertEqual(self.post("/api/pin", op="delete", id=pid)[0], 200)
+        self.assertEqual(self.pins()["pins"], [])
+
+    def test_approve_records_the_bytes_the_hash_the_tier_and_a_private_copy(self):
+        status, out = self.post("/api/approve", items=[{"rom": A, "frame": "d-0030"}])
+        self.assertEqual(status, 200)
+        a = out["approvals"][0]
+        data = b"\xff\xd8jpeg"
+        self.assertEqual((a["content_sha256"], a["d_tier"], a["capture"], a["frame"], a["status"]),
+                         (hashlib.sha256(data).hexdigest(), "D1", "s", "d-0030", "approved"))
+        self.assertRegex(a["phash"], r"^[0-9a-f]{16}$")
+        resp, body = self.call("GET", f"/approved/{a['id']}.jpg")
+        self.assertEqual((resp.status, body), (200, data))
+        self.assertEqual(stat_mode(self.app.root / "approvals" / f"{a['id']}.jpg"), 0o600)
+        self.assertFalse(self.approvals()[a["id"]]["changed"])
+
+    def test_a_frame_that_changes_after_approval_is_reported_changed_until_reapproved(self):
+        first = self.post("/api/approve", items=[{"rom": A, "frame": "d-0030"}])[1]["approvals"][0]
+        (self.app.root / "thumbs" / A[:12] / "d-0030.jpg").write_bytes(b"\xff\xd8different")
+        row = self.approvals()[first["id"]]
+        self.assertTrue(row["changed"])
+        self.assertIsInstance(row["phash_distance"], int)
+        second = self.post("/api/approve", items=[{"rom": A, "frame": "d-0030"}])[1]["approvals"][0]
+        rows = self.approvals()
+        self.assertEqual((rows[first["id"]]["status"], rows[second["id"]]["status"], rows[second["id"]]["changed"]),
+                         ("superseded", "approved", False))
+        self.assertEqual(rows[first["id"]]["content_sha256"], first["content_sha256"])
+
+    def test_a_vanished_frame_counts_as_changed(self):
+        first = self.post("/api/approve", items=[{"rom": A, "frame": "d-0030"}])[1]["approvals"][0]
+        library.write_library(self.app.root, [library.read_library(self.app.root)[1]])
+        self.assertTrue(self.approvals()[first["id"]]["changed"])
+
+    def test_bulk_approve_is_all_or_nothing(self):
+        bad = self.post("/api/approve", items=[{"rom": A, "frame": "d-0030"}, {"rom": B, "frame": "d-0030"}])
+        self.assertEqual(bad[0], 400)
+        self.assertEqual(self.approvals(), {})
+        for items in ([], "x", [1], [{"rom": A}]):
+            self.assertEqual(self.post("/api/approve", items=items)[0], 400, str(items))
+        many = [{"rom": A, "frame": "d-0030"}] * (grid.MAX_BATCH + 1)
+        self.assertEqual(self.post("/api/approve", items=many)[0], 400)
+
+    def test_revoke_appends_and_a_second_revoke_is_400(self):
+        a = self.post("/api/approve", items=[{"rom": A, "frame": "d-0030"}])[1]["approvals"][0]
+        self.assertEqual(self.post("/api/revoke", id=a["id"])[0], 200)
+        self.assertEqual(self.approvals()[a["id"]]["status"], "revoked")
+        self.assertEqual(self.post("/api/revoke", id=a["id"])[0], 400)
+        self.assertEqual(len((self.app.root / "approvals.jsonl").read_text().splitlines()), 2)
+
+    def test_tiles_carry_the_review_queue_fields(self):
+        tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
+        for field in ("tier_changed", "newly_nu", "d_tier"):
+            self.assertIn(field, tile)
+
+    def test_a_missing_unknown_post_path_is_404(self):
+        self.assertEqual(self.call("POST", "/api/nope", "{}", headers=JSON)[0].status, 404)
+
+
+def stat_mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
 
 
 if __name__ == "__main__":

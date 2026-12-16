@@ -19,6 +19,7 @@ the server binds 127.0.0.1 unless `--lan`, and every request needs the access to
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import http.server
 import json
@@ -34,12 +35,19 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import approvals  # noqa: E402
 import library  # noqa: E402
-from library import FlagError, FlagStore, LibraryEntry  # noqa: E402
+import pins  # noqa: E402
+from approvals import ApprovalError, ApprovalStore  # noqa: E402
+from library import FlagError, FlagStore, FrameRef, LibraryEntry  # noqa: E402
+from pins import PinError, PinStore  # noqa: E402
 
 store = library.store
 DEFAULT_PORT = 8764
 IMG_ROUTE = re.compile(r"/img/([0-9a-f]{%d})/([a-z]-[a-z0-9]{1,8})\.jpg" % library.ID_LEN)
+CROP_ROUTE = re.compile(r"/crop/(pin-[0-9a-f]{8})\.jpg")
+APPROVED_ROUTE = re.compile(r"/approved/(appr-[0-9a-f]{8})\.jpg")
+MAX_BATCH = 400
 
 
 # --- server ---------------------------------------------------------------------------------------
@@ -59,6 +67,10 @@ class App:
         self.token = load_token(self.root)
         self.flags = FlagStore(self.root / "flags.jsonl")
         self.html = (HERE / "grid.html").read_bytes()
+        self.pins = PinStore(self.root / "pins.jsonl")
+        self.approvals = ApprovalStore(self.root / "approvals.jsonl")
+        self.ffmpeg = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
+        self._phashes: dict[tuple[str, int, int], str] = {}
         self._entries: list[LibraryEntry] = []
         self._stamp: tuple[int, int] | None = None
         self._lock = threading.Lock()
@@ -84,6 +96,120 @@ class App:
         if rom not in entries:
             raise FlagError("unknown ROM")
         return self.flags.record(set(entries), payload, library.flag_context(entries[rom]))
+
+    def frame_of(self, rom_sha12: str, frame: str) -> tuple[LibraryEntry, FrameRef]:
+        entry = next((e for e in self.entries() if e.id == rom_sha12), None)
+        ref = entry.frame(frame) if entry else None
+        if entry is None or ref is None or not (self.root / ref.path).is_file():
+            raise ValueError(f"no frame {frame} for {rom_sha12}")
+        return entry, ref
+
+    def entry_of(self, key: object) -> LibraryEntry:
+        entry = next((e for e in self.entries() if e.key == key), None)
+        if entry is None:
+            raise ValueError("unknown ROM")
+        return entry
+
+    # pins
+
+    def pins_payload(self) -> dict:
+        return {"pins": [p.to_dict() for p in self.pins.current().values()], "kinds": list(pins.KINDS),
+                "buttons": list(pins.BUTTONS), "categories": list(pins.CATEGORIES), "severities": list(pins.SEVERITIES),
+                "statuses": list(pins.STATUSES)}
+
+    def with_crop(self, payload: object, kind: str, rom_sha12: str, frame: str, pin_id: str) -> object:
+        """An expect payload with its region cropped out of the frame; the client never supplies the crop."""
+        if kind != "expect":
+            return payload
+        if not isinstance(payload, dict):
+            raise PinError("payload must be an object")
+        payload = {**payload, "crop": None}
+        if payload.get("region") is not None:
+            region = pins.Region.parse(payload["region"])
+            _, ref = self.frame_of(rom_sha12, frame)
+            pins.make_crop(self.ffmpeg, self.root / ref.path, region, self.root / "pins" / "crops" / f"{pin_id}.jpg")
+            payload["crop"] = f"pins/crops/{pin_id}.jpg"
+        return payload
+
+    def pin_op(self, body: dict) -> dict:
+        op = body.get("op")
+        if op == "create":
+            entry = self.entry_of(body.get("rom"))
+            _, ref = self.frame_of(entry.id, str(body.get("frame")))
+            pin_id = pins.new_id()
+            payload = self.with_crop(body.get("payload"), body.get("kind"), entry.id, ref.name, pin_id)
+            pin = self.pins.create(pin_id, {"rom_sha12": entry.id, "capture": ref.source, "frame": ref.name, "field": ref.field,
+                                            "x": body.get("x"), "y": body.get("y"), "kind": body.get("kind"), "payload": payload})
+            return {"pin": pin.to_dict()}
+        pin = self.pins.current().get(str(body.get("id")))
+        if pin is None:
+            raise PinError("no such pin")
+        if op == "update":
+            changes = body.get("changes")
+            if isinstance(changes, dict) and "payload" in changes:
+                changes = {**changes, "payload": self.with_crop(changes["payload"], pin.kind, pin.rom_sha12, pin.frame, pin.id)}
+            return {"pin": self.pins.update(pin.id, changes).to_dict()}
+        if op == "delete":
+            self.pins.delete(pin.id)
+            return {"deleted": pin.id}
+        raise PinError("op must be create, update or delete")
+
+    # approvals
+
+    def phash_of(self, path: Path) -> str:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if key not in self._phashes:
+            self._phashes[key] = approvals.image_phash(self.ffmpeg, path)
+        return self._phashes[key]
+
+    def approvals_payload(self) -> dict:
+        """Every approval with its status; an approved one also says whether the library's frame has changed since."""
+        out = []
+        for a in self.approvals.current():
+            d = a.to_dict()
+            if a.status == "approved":
+                entry = next((e for e in self.entries() if e.id == a.rom_sha12), None)
+                ref = entry.frame(a.frame) if entry else None
+                path = self.root / ref.path if ref else None
+                if path is None or not path.is_file():
+                    d.update(changed=True, current=None)
+                else:
+                    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+                    d.update(changed=sha != a.content_sha256, current={"capture": ref.source, "field": ref.field, "fn64_sha": ref.fn64_sha})
+                    if d["changed"]:
+                        d["phash_distance"] = approvals.hamming(self.phash_of(path), a.phash)
+            out.append(d)
+        return {"approvals": out}
+
+    def approve(self, body: dict) -> dict:
+        items = body.get("items")
+        if not isinstance(items, list) or not 0 < len(items) <= MAX_BATCH:
+            raise ApprovalError(f"items must be a list of 1 to {MAX_BATCH}")
+        planned = []
+        for item in items:
+            entry = self.entry_of(item.get("rom") if isinstance(item, dict) else None)
+            _, ref = self.frame_of(entry.id, str(item.get("frame")))
+            planned.append((entry, ref))
+        made = []
+        for entry, ref in planned:
+            path = self.root / ref.path
+            data = path.read_bytes()
+            approval_id = approvals.new_id()
+            library.write_bytes_private(self.root / "approvals" / f"{approval_id}.jpg", data)
+            made.append(self.approvals.approve(approval_id, {
+                "rom_sha12": entry.id, "capture": ref.source, "fn64_sha": ref.fn64_sha, "frame": ref.name, "field": ref.field,
+                "content_sha256": hashlib.sha256(data).hexdigest(), "phash": self.phash_of(path), "d_tier": entry.d_tier}).to_dict())
+        return {"approvals": made}
+
+    def revoke(self, body: dict) -> dict:
+        self.approvals.revoke(str(body.get("id")))
+        return {"revoked": body.get("id")}
+
+    def post(self, path: str, body: dict) -> dict | None:
+        routes = {"/api/flag": lambda b: {"event": self.set_flag(b)}, "/api/pin": self.pin_op,
+                  "/api/approve": self.approve, "/api/revoke": self.revoke}
+        return routes[path](body) if path in routes else None
 
     def authorized(self, query: dict, headers) -> tuple[bool, bool]:
         """(ok, set_cookie): the token in the URL or in the cookie."""
@@ -134,11 +260,19 @@ def make_handler(app: App):
                 return
             if url.path == "/":
                 self.send(200, app.html, "text/html; charset=utf-8")
-            elif url.path == "/api/tiles":
+            elif url.path in ("/api/tiles", "/api/pins", "/api/approvals"):
+                feed = {"/api/tiles": app.payload, "/api/pins": app.pins_payload, "/api/approvals": app.approvals_payload}[url.path]
                 try:
-                    self.send_json(200, app.payload())
+                    self.send_json(200, feed())
                 except (OSError, ValueError, SystemExit) as err:
                     self.send_json(500, {"error": str(err)})
+            elif (m := CROP_ROUTE.fullmatch(url.path)) or (m := APPROVED_ROUTE.fullmatch(url.path)):
+                folder = Path("pins/crops") if m.re is CROP_ROUTE else Path("approvals")
+                path = app.root / folder / f"{m.group(1)}.jpg"
+                if path.is_file():
+                    self.send(200, path.read_bytes(), "image/jpeg")
+                else:
+                    self.send(404, b"no such image\n", "text/plain")
             elif m := IMG_ROUTE.fullmatch(url.path):
                 path = app.root / "thumbs" / m.group(1) / f"{m.group(2)}.jpg"
                 if path.is_file():
@@ -152,8 +286,6 @@ def make_handler(app: App):
             url = urllib.parse.urlparse(self.path)
             if not self.gate({}):
                 return
-            if url.path != "/api/flag":
-                return self.send(404, b"not found\n", "text/plain")
             if self.headers.get_content_type() != "application/json":
                 return self.send_json(415, {"error": "send application/json"})
             try:
@@ -163,8 +295,11 @@ def make_handler(app: App):
                 payload = json.loads(self.rfile.read(length))
                 if not isinstance(payload, dict):
                     raise FlagError("body must be an object")
-                self.send_json(200, {"event": app.set_flag(payload)})
-            except (FlagError, ValueError) as err:
+                result = app.post(url.path, payload)
+                if result is None:
+                    return self.send(404, b"not found\n", "text/plain")
+                self.send_json(200, result)
+            except ValueError as err:
                 self.send_json(400, {"error": str(err)})
 
     return Handler

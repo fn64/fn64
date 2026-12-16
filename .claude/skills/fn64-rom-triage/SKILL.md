@@ -26,6 +26,7 @@ owner. That is the deliverable. The fix is a separate card.
 - Fixes model generic hardware or libultra behavior. `scripts/lint-per-rom.py`
   rejects ROM-keyed product code. If a rule only works for one ROM, you have
   not found the rule yet.
+- Human-flagged frames: `python3 tools/corpus-reel/reel.py pins export --kind visual_bug --status open` writes a queue (ROMs by sha12, frame and crop paths) to `~/.local/state/pm/fn64-corpus-audit/reel/triage/`.
 - No allowed source settles the value you need? Record your choice in
   docs/HARDWARE-AMBIGUITY.md in the same commit.
 

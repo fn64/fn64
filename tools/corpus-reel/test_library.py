@@ -296,5 +296,23 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(library.ffmpeg_cmd("ff", last, Path("o.jpg"))[4:8], ["-sseof", "-0.1", "-i", "v.mp4"])
 
 
+class StageHistoryTests(unittest.TestCase):
+    def state(self, tiers, nus):
+        runs = [{"run_id": f"d{i}", "kind": "stage-d"} for i in range(len(tiers))] + [{"run_id": f"n{i}", "kind": "sweep-60f"} for i in range(len(nus))]
+        results = {f"d{i}": {A: {"d_tier": t, "d_blocker": None}} for i, t in enumerate(tiers)}
+        results.update({f"n{i}": {A: {"nu": v}} for i, v in enumerate(nus)})
+        return mock.Mock(main_runs=lambda: runs, results=results)
+
+    def histories(self, tiers, nus):
+        with mock.patch.object(library.views, "metric", lambda row, name, kind: row["nu"]):
+            return library.stage_histories(self.state(tiers, nus), [A])[A]
+
+    def test_tiers_and_nu_results_are_listed_oldest_first_and_unmeasured_tiers_are_dropped(self):
+        self.assertEqual(self.histories(["D0", None, "D1"], [False, True]), {"tiers": ["D0", "D1"], "nu": [False, True]})
+
+    def test_other_roms_are_ignored(self):
+        self.assertEqual(library.stage_histories(self.state(["D1"], []), ["f" * 64]), {"f" * 64: {"tiers": [], "nu": []}})
+
+
 if __name__ == "__main__":
     unittest.main()

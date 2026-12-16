@@ -78,6 +78,9 @@ class RomRow:
     stages: dict[str, bool | None]  # A, B, C, NU
     d_tier: str | None
     blocker: str | None
+    d_tier_prev: str | None = None  # the tier Stage D measured before the latest measurement
+    tier_changed: bool = False  # the latest Stage D measurement differs from the one before it
+    newly_nu: bool = False  # non-uniform in the latest sweep, measured uniform in the one before
 
     @property
     def id(self) -> str:
@@ -108,6 +111,21 @@ class RomTable:
     paths: dict[str, str]
 
 
+def stage_histories(state: views.State, keys: list[str]) -> dict[str, dict]:
+    """Per ROM key, its measured Stage D tiers and sweep-60f non-uniform results across main runs, oldest first."""
+    tiers: dict[str, list[str]] = {k: [] for k in keys}
+    nu: dict[str, list[bool]] = {k: [] for k in keys}
+    for run in state.main_runs():
+        for key, row in state.results[run["run_id"]].items():
+            if key not in tiers:
+                continue
+            if run["kind"] == "stage-d" and (tier := views.measured_tier(row)) is not None:
+                tiers[key].append(tier)
+            elif run["kind"] == "sweep-60f" and (value := views.metric(row, "NU", run["kind"])) is not None:
+                nu[key].append(value)
+    return {k: {"tiers": tiers[k], "nu": nu[k]} for k in keys}
+
+
 def rom_table(ledger_dir: Path, index_path: Path) -> RomTable:
     index = json.loads(index_path.read_text(encoding="utf-8"))["entries"]
     conn = open_ledger_readonly(ledger_dir)
@@ -118,6 +136,7 @@ def rom_table(ledger_dir: Path, index_path: Path) -> RomTable:
     keys = views.index_keys(state, index)
     titles = views.key_titles(state, index)
     matrix = views.latest_matrix(state, keys)
+    history = stage_histories(state, keys)
     out = []
     for key in keys:
         cell = matrix[key]
@@ -126,7 +145,10 @@ def rom_table(ledger_dir: Path, index_path: Path) -> RomTable:
             d_blocker = state.results[cell["d_run"]][key]["d_blocker"]
         stages = {name: (cell["stages"][name][0] if name in cell["stages"] else None) for name in ("A", "B", "C", "NU")}
         d = cell["stages"].get("D")
-        out.append(RomRow(key, titles.get(key, ""), stages, d[0] if d else None, blocker_of(cell, d_blocker)))
+        tiers, nus = history[key]["tiers"], history[key]["nu"]
+        out.append(RomRow(key, titles.get(key, ""), stages, d[0] if d else None, blocker_of(cell, d_blocker),
+                          tiers[-2] if len(tiers) > 1 else None, len(tiers) > 1 and tiers[-1] != tiers[-2],
+                          len(nus) > 1 and nus[-1] is True and nus[-2] is False))
     ids = {key[:ID_LEN]: key[:ID_LEN] for key in keys}
     ids.update({raw[:ID_LEN]: key[:ID_LEN] for raw, key in state.aliases.items() if key in matrix})
     paths: dict[str, str] = {}
@@ -147,6 +169,7 @@ class Shot:
     path: Path
     video: bool
     from_end: bool = False  # seek back from the end of the video: its last frame is not at a frame count
+    fn64_sha: str | None = None  # the fn64 commit the capture ran at, when its run says
 
 
 @dataclass
@@ -156,17 +179,19 @@ class ReelRun:
     first_field: int | None
     frames: int
     mtime: float
+    fn64_sha: str | None = None
 
 
-def read_capture(play: Path) -> tuple[dict, float] | None:
-    """A finished capture's record and mtime: its `record.json`, else the bin's own `capture.json` (a
-    capture whose driver died before writing the record still finished)."""
+def read_capture(play: Path) -> tuple[dict, float, str | None] | None:
+    """A finished capture's record, mtime and fn64 commit: its `record.json`, else the bin's own
+    `capture.json` (a capture whose driver died before writing the record still finished; it names no
+    commit)."""
     for name, wrapped in (("record.json", True), ("capture.json", False)):
         path = play / name
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                return (data["capture"] if wrapped else data), path.stat().st_mtime
+                return (data["capture"] if wrapped else data), path.stat().st_mtime, (data.get("fn64_commit") if wrapped else None)
             except (ValueError, KeyError):
                 continue
     return None
@@ -185,10 +210,10 @@ def scan_reel(reel_root: Path, ids: dict[str, str], extra: tuple[Path, ...] | li
             found = read_capture(play)
             if found is None or not (play / "video.mp4").is_file() or rom.name not in ids:
                 continue
-            cap, mtime = found
+            cap, mtime, commit = found
             first = cap.get("first_non_black_field")
             cand = ReelRun(run.name, play / "video.mp4", first if isinstance(first, int) else None,
-                           int(cap.get("frames_captured") or 0), mtime)
+                           int(cap.get("frames_captured") or 0), mtime, commit)
             old = best.get(ids[rom.name])
             if old is None or (cand.first_field is not None, cand.mtime) > (old.first_field is not None, old.mtime):
                 best[ids[rom.name]] = cand
@@ -214,13 +239,19 @@ def scan_stage_d(roots: tuple[Path, ...] | list[Path], ids: dict[str, str]) -> d
     return out
 
 
+def stage_d_sha(run_name: str) -> str | None:
+    """The fn64 commit prefix a Stage D run directory is named for (`stageD-f271ac31`)."""
+    tail = run_name.rsplit("-", 1)[-1]
+    return tail if re.fullmatch(r"[0-9a-f]{7,40}", tail) else None
+
+
 def shots_for(reel: ReelRun | None, stage_d: tuple[str, list[tuple[int, Path]]] | None) -> tuple[list[Shot], str | None, str | None]:
     """The shots a ROM's tile can show, in time order, with the names of its first-frame and steady-frame shots."""
     shots: list[Shot] = []
     first = steady = None
     if reel and reel.first_field is not None:
         def reel_shot(name: str, label: str, field_no: int, from_end: bool = False) -> Shot:
-            return Shot(name, label, field_no / FPS, reel.source, reel.video, True, from_end)
+            return Shot(name, label, field_no / FPS, reel.source, reel.video, True, from_end, reel.fn64_sha)
 
         shots.append(reel_shot("r-first", f"first non-uniform (field {reel.first_field})", reel.first_field))
         first = "r-first"
@@ -234,7 +265,7 @@ def shots_for(reel: ReelRun | None, stage_d: tuple[str, list[tuple[int, Path]]] 
         root_name, snaps = stage_d
         for field_no, path in snaps:
             sec = field_no / FPS
-            shots.append(Shot(f"d-{round(sec):04d}", f"stage D {sec:g} s", sec, root_name, path, False))
+            shots.append(Shot(f"d-{round(sec):04d}", f"stage D {sec:g} s", sec, root_name, path, False, False, stage_d_sha(root_name)))
         if any(f == STAGE_D_STEADY_FIELD for f, _ in snaps):
             steady = f"d-{round(STAGE_D_STEADY_FIELD / FPS):04d}"
     shots.sort(key=lambda s: (s.second, s.name))
@@ -271,7 +302,9 @@ class FrameRef:
     name: str  # r-first, r-0005, r-last (reel video); d-0030 (Stage D snapshot)
     label: str
     path: str  # relative to the library root
-    source: str  # the run directory it was taken from
+    source: str  # the run directory it was taken from: the capture key
+    field: int = -1  # VI field the frame is from
+    fn64_sha: str | None = None  # fn64 commit of that capture, when its run names one
 
 
 @dataclass(frozen=True)
@@ -286,6 +319,9 @@ class LibraryEntry:
     first: str | None  # name of the first non-uniform frame
     steady: str | None  # name of the steady-screen frame (about 20 to 30 s in)
     frames: list[FrameRef]  # every frame, in time order
+    d_tier_prev: str | None = None
+    tier_changed: bool = False
+    newly_nu: bool = False
 
     def frame(self, name: str | None) -> FrameRef | None:
         return next((f for f in self.frames if f.name == name), None)
@@ -317,11 +353,12 @@ def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root
                     continue
                 extracted += 1
             if dst.is_file():
-                kept.append(FrameRef(shot.name, shot.label, str(dst.relative_to(root)), shot.source))
+                kept.append(FrameRef(shot.name, shot.label, str(dst.relative_to(root)), shot.source, round(shot.second * FPS), shot.fn64_sha))
         names = {f.name for f in kept}
         blank = row.id in reel and reel[row.id].first_field is None
         out.append(LibraryEntry(row.key, row.id, row.title, row.stages, row.d_tier, row.blocker, frame_state(kept, blank),
-                                first if first in names else None, steady if steady in names else None, kept))
+                                first if first in names else None, steady if steady in names else None, kept,
+                                row.d_tier_prev, row.tier_changed, row.newly_nu))
     return out
 
 
@@ -352,6 +389,36 @@ def read_library(root: Path) -> list[LibraryEntry]:
 
 
 # --- flags ----------------------------------------------------------------------------------------
+
+def write_bytes_private(path: Path, data: bytes) -> None:
+    """Write a 0600 file in one step, through a temp file in the same private directory."""
+    store.private_dir(path.parent)
+    tmp = path.with_name(f".{path.name}.part")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    os.replace(tmp, path)
+
+
+class EventLog:
+    """An append-only JSONL file of events: one write per event, private files, never edited in place."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def append(self, event: dict) -> None:
+        store.private_dir(self.path.parent)
+        with self.lock:
+            store.append_private(self.path, json.dumps(event, sort_keys=True))
+
+    def read(self) -> list[dict]:
+        if not self.path.is_file():
+            return []
+        with self.lock:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines if line.strip()]
+
 
 class FlagError(ValueError):
     pass
