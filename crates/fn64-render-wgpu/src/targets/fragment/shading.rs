@@ -35,6 +35,9 @@ pub enum LodFractionSource {
 pub struct TexrectTileBinding {
     descriptor: TileDescriptor,
     size: TileSize,
+    /// Some part of this binding is power-on state, not a `SetTile`/
+    /// `SetTileSize` the stream staged.
+    power_on: bool,
 }
 
 impl TexrectTileBinding {
@@ -83,18 +86,23 @@ impl TexrectTileBinding {
                 TileCoordinate::try_new(size.high_s)?,
                 TileCoordinate::try_new(size.high_t)?,
             ),
+            power_on: false,
         })
     }
 
     pub(crate) const fn new(descriptor: TileDescriptor, size: TileSize) -> Self {
-        Self { descriptor, size }
+        Self {
+            descriptor,
+            size,
+            power_on: false,
+        }
     }
 
-    /// One neutral `SetTile`/`SetTileSize` slot as a draw binds it. A wholly
-    /// undefined slot is `Ok(None)`: the executor binds [`Self::or_power_on`]
-    /// only if the draw reads it. A half-defined slot reads its missing half
-    /// as power-on zero, counted as a `NeverWritten` diag at `rdp.tile_unset`.
-    /// `Err` when a defined field is out of range.
+    /// One neutral `SetTile`/`SetTileSize` slot. A wholly undefined slot is
+    /// `Ok(None)`; a half-defined one reads its missing half as power-on
+    /// zero. Neither counts a diag here: a draw counts one only when it
+    /// samples the tile ([`Self::or_power_on`]). `Err` when a defined field
+    /// is out of range.
     pub(crate) fn try_from_neutral_slot(
         slot: (
             Option<fn64_render::NeutralTileDescriptor>,
@@ -105,26 +113,51 @@ impl TexrectTileBinding {
             (None, None) => return Ok(None),
             (Some(descriptor), Some(size)) => (descriptor, size),
             (descriptor, size) => {
-                fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.tile_unset");
-                (
+                let binding = Self::try_from_neutral(
                     descriptor.unwrap_or(POWER_ON_NEUTRAL_TILE.0),
                     size.unwrap_or(POWER_ON_NEUTRAL_TILE.1),
-                )
+                )?;
+                return Ok(Some(Self {
+                    power_on: true,
+                    ..binding
+                }));
             }
         };
         Self::try_from_neutral(descriptor, size).map(Some)
     }
 
-    /// The tile a draw binds when no `SetTile`/`SetTileSize` defined it: the
-    /// all-zero descriptor and extent (docs/HARDWARE-AMBIGUITY.md,
-    /// "Power-on TMEM and tile state"), counted as a `NeverWritten` diag at
-    /// `site` so titles that lean on undefined tile state still rank.
+    /// The tile no `SetTile`/`SetTileSize` defined: the all-zero descriptor
+    /// and extent (docs/HARDWARE-AMBIGUITY.md, "Power-on TMEM and tile
+    /// state"). Counts nothing; see [`Self::or_power_on`].
+    pub(crate) fn power_on() -> Self {
+        let (descriptor, size) = POWER_ON_NEUTRAL_TILE;
+        Self {
+            power_on: true,
+            ..Self::try_from_neutral(descriptor, size).expect("all-zero tile fields are in range")
+        }
+    }
+
+    /// The tile a draw samples: `tile`, or [`Self::power_on`] when nothing
+    /// defined it. A binding with any power-on part counts one
+    /// `NeverWritten` diag at `site`, so titles that lean on undefined tile
+    /// state still rank. Call it once per draw, on the lane that draws.
     pub(crate) fn or_power_on(tile: Option<Self>, site: &'static str) -> Self {
-        tile.unwrap_or_else(|| {
+        let binding = tile.unwrap_or_else(Self::power_on);
+        binding.count_power_on(site);
+        binding
+    }
+
+    /// Counts the `NeverWritten` diag for a binding a draw samples, if any
+    /// part of it is power-on state.
+    pub(crate) fn count_power_on(self, site: &'static str) {
+        if self.power_on {
             fn64_diag::hit(fn64_diag::Kind::NeverWritten, site);
-            let (descriptor, size) = POWER_ON_NEUTRAL_TILE;
-            Self::try_from_neutral(descriptor, size).expect("all-zero tile fields are in range")
-        })
+        }
+    }
+
+    /// Whether any part of this binding is power-on state.
+    pub(crate) const fn reads_power_on(self) -> bool {
+        self.power_on
     }
 
     pub const fn descriptor(self) -> TileDescriptor {

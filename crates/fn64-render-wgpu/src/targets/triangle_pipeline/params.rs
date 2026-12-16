@@ -591,7 +591,7 @@ pub(crate) fn admitted_triangle_fixture(
     };
     let samples_texels = other_mode.cycle_type() == crate::CycleType::Copy
         || combine_params.references_texels_in_first_cycle();
-    if samples_texels && tmem.tile_footprint_has_unwritten(tile_binding) {
+    if fn64_diag::armed() && samples_texels && tmem.tile_footprint_has_unwritten(tile_binding) {
         fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.gpu_tile_footprint");
     }
     TriangleFixture {

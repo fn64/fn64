@@ -647,12 +647,7 @@ impl LodRaster {
         // A program reading only `LOD_FRACTION` samples nothing.
         let sampled = usage.needs_any().then(|| stage.reachable_tiles());
         for index in sampled.into_iter().flatten() {
-            let defined = tiles.get(index);
-            let binding = defined.unwrap_or_else(|| {
-                let (descriptor, size) = crate::targets::POWER_ON_NEUTRAL_TILE;
-                TexrectTileBinding::try_from_neutral(descriptor, size)
-                    .expect("all-zero tile fields are in range")
-            });
+            let binding = tiles.get(index).unwrap_or_else(TexrectTileBinding::power_on);
             samplers[index.array_index()] = match PreparedTextureSampler::try_new(
                 binding.descriptor(),
                 binding.size(),
@@ -660,7 +655,11 @@ impl LodRaster {
                 filter,
             ) {
                 Ok(sampler) => {
-                    LodTileSampler::Ready(sampler, first_row_parity(binding), defined.is_none())
+                    LodTileSampler::Ready(
+                        sampler,
+                        first_row_parity(binding),
+                        binding.reads_power_on(),
+                    )
                 }
                 Err(error) => LodTileSampler::Invalid(error),
             };

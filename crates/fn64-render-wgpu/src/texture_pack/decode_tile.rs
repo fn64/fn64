@@ -156,9 +156,13 @@ fn map_physical_read_error(
 /// into a canonical RGBA8888 [`DecodedTexture`] via the renderer's canonical
 /// [`PreparedTexelReader`].
 ///
-/// A TMEM byte no load wrote decodes as power-on zero, as it does for the
-/// renderer's own reads. An RGBA32 tile whose base address lies outside
-/// low-half TMEM returns [`TexturePackError::Rgba32BaseOutsideLowHalf`].
+/// Never hashes unwritten TMEM bytes: the first one a texel read reaches
+/// returns [`TexturePackError::InvalidTmemByte`], so a partly loaded tile has
+/// no hash that could change as its load completes. (The renderer reads
+/// such bytes as power-on zero; this presentation-side decode neither does
+/// nor counts them in the census.) An RGBA32 tile whose base address lies
+/// outside low-half TMEM returns
+/// [`TexturePackError::Rgba32BaseOutsideLowHalf`].
 pub fn decode_tmem_tile(
     tmem: &TmemGpuProjection,
     tile: TileBindingParams,
@@ -216,6 +220,9 @@ pub fn decode_tmem_tile(
             let decoded = reader
                 .read(addressed)
                 .map_err(|err| map_physical_read_error(tile, err))?;
+            if let Some(address) = reader.first_unwritten() {
+                return Err(TexturePackError::InvalidTmemByte { address });
+            }
             rgba8.extend_from_slice(&decoded.rgba8888());
         }
     }

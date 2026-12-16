@@ -2562,11 +2562,13 @@ fn lower_schedule_for_gpu_rdp_raster(
                         collector.plan.triangles[triangle_index].neutral_tiles
                             [usize::from(index)],
                     )
-                    .ok()
-                    .flatten()
                 };
-                let tile0 = slot(tile_index);
-                let tile1 = slot((tile_index + 1) & 7);
+                let (Ok(tile0), Ok(tile1)) = (slot(tile_index), slot((tile_index + 1) & 7))
+                else {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::MissingDrawOrTileState,
+                    );
+                };
                 let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
                 let upper_left = draw_state.vertices[0].texcoord;
                 let second = &collector.plan.triangles[triangle_index + 1].draw;
