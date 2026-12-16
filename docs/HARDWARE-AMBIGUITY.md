@@ -109,24 +109,31 @@ next lane doesn't argue it again and a capture can settle it later.
   IPL3 code, with no fixed value at the handoff. The mupen64plus-core
   debugger build, single-stepped, reads 12,044,508 at entry on c5b7cf3523de
   (#413). That is the core's boot model, not hardware.
-- **ROMs:** 3190fbb3e565 and c5b7cf3523de under GuestKernel (#412, #413).
+- **ROMs:** 3190fbb3e565, 88268ce770ff and c5b7cf3523de under GuestKernel,
+  the default since the #767/#768 A/B (#412, #413). The nightly watch list
+  follows all three.
   - Before timer init, `osContInit` compares raw Count with its 0.5 s
     threshold (23,437,500 ticks). Below it, `osContInit` calls `osSetTimer`
     on a timer list that is not yet initialized. A TLB fault follows, and the
     idle thread spins.
+  - The game's own order causes it, not a missed init: a write watch on the
+    list head (3190fbb3e565, GuestKernel) sees one store before the fault,
+    the zero of BSS clearing. Since the carts run on hardware, Count there
+    must already be at or above the threshold.
   - HostKernel hides this because the host `osContInit` never calls the
     guest's `osSetTimer`.
-  - Even the reference stays under the threshold at `osContInit`
-    (17,838,726). The fix may also need the time from entry to `osContInit`
-    (2.5M ticks in fn64 against 5.8M in the reference), for example IPL3 PI
-    DMA duration.
+  - The mupen debugger reads 17,838,726 at `osContInit`, under the
+    threshold. Either its HLE boot clock runs short of hardware or that read
+    was not this call; not settled. The fix may also need the time from
+    entry to `osContInit` (2.5M ticks in fn64 against 5.8M in the
+    reference), for example IPL3 PI DMA duration.
 - **Settle:** on hardware, a test ROM (libdragon, Unlicense) that reads Count
   in its first instruction, booted through each IPL3 variant. Or an ares GDB
   session (tools/ares/README.md) that breaks at the entry PC and at
   `osContInit` and reads Count at both. Tried 2026-12-15 on ares v148 with
   HLE boot (no PIF firmware) on both ROMs plus 1a4672323200. The game runs,
   but entry-PC breakpoints never fired, so no value was captured (#413). Then seed one documented value per
-  IPL3 variant and rerun the two ROMs and controls40 under GuestKernel.
+  IPL3 variant and rerun the three ROMs and controls40 under GuestKernel.
 
 ## 4. DPC counter rates (CLOCK, BUFBUSY, PIPEBUSY, TMEM)
 

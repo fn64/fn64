@@ -2359,7 +2359,14 @@ scheduler migration is incomplete. Report schema `fn64.release-gate.v35` binds
 this authority as part of executor control state.
 
 Discovery-driven boots (`tools/corpus-reel/src/boot.rs`, shared by the reel,
-`k10-probe` and Stage D) choose the authority with
+`k10-probe` and Stage D) boot GuestKernel and drop every boot binding and the
+dynamic recognizer. The nightly A/B of 341 ROMs at one sha (#767 HostKernel
+default, #768 GuestKernel) moved Stage B 332 to 334, C 285 to 309 and
+non-uniform 260 to 302; GuestKernel loses three titles whose `osContInit`
+runs before timer init and needs CP0 Count at 0.5 s or more
+(docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry). The HostKernel stays
+as a diagnostic arm (`BootOptions::host_kernel`, `k10-probe --host-kernel`)
+until it is fixed or retired, and that arm chooses with
 `host_bindings::choose_kernel_authority`. The host kernel replaces routines
 that share one state: thread queues, message queues and the event table that
 posts onto them. A routine of that set left to the guest runs its compiled
@@ -2374,8 +2381,8 @@ the same state that discovery does not bind are logged, not counted
 (`guest_only_kernel_routines`: an `osJamMesg` front insert, which rewrites
 `first` and `validCount` (#338), and an `osDestroyThread` active-list
 unlink). Nearly every boot image links `osJamMesg`, so presence alone would
-select GuestKernel for almost the whole corpus, which is the default flip
-rather than this rule. Timers, `osStopThread` and thread priorities are
+select GuestKernel for almost the whole corpus, which the default boot now
+does without this rule. Timers, `osStopThread` and thread priorities are
 optional and keep their own admission rules.
 Direct-PIF control returns an exact SI occurrence carrying its source,
 emulated instant, and device-event sequence on a `0 -> 1` rising edge of

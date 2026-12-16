@@ -335,7 +335,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut timeout_secs: u64 = 120;
     let mut sample_wait_pc = false;
     let mut only_guest_kernel = false;
-    let mut force_guest_kernel = false;
+    let mut host_kernel = false;
     let mut device_trace = false;
     let mut field_trace_path: Option<PathBuf> = None;
     let mut field_replay_path = None;
@@ -351,7 +351,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             "--pace-60hz" => pace_60hz = true,
             "--sample-wait-pc" => sample_wait_pc = true,
             "--only-guest-kernel" => only_guest_kernel = true,
-            "--force-guest-kernel" => force_guest_kernel = true,
+            "--host-kernel" => host_kernel = true,
             "--device-trace" => device_trace = true,
             "--thread-pcs" => thread_pcs = true,
             "--diag-census" => {
@@ -383,7 +383,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             other => panic!("unknown arg {other}"),
         }
     }
-    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--force-guest-kernel] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--field-replay PATH] [--record PATH]");
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--field-replay PATH] [--record PATH]");
 
     // Claim the output paths before booting: a skipped, panicked or killed run
     // must never leave an earlier run's record or trace for a sweep to read,
@@ -455,7 +455,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             audio: host_audio(),
             log_tag: "fn64-k10-probe",
             wait_pc_telemetry: sample_wait_pc,
-            force_guest_kernel,
+            host_kernel,
         },
         generated.map(|probe| probe.program),
     );
@@ -480,7 +480,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         "pace_60hz": pace_60hz,
         "press_a_at": press_a_at,
         "save_type": save_type,
-        "force_guest_kernel": force_guest_kernel,
+        "host_kernel": host_kernel,
     });
     println!(
         "[fn64-k10-probe] fn64_sha={FN64_SHA} dirty={FN64_DIRTY} cart={cart_id} fields={target_fields} pace_60hz={pace_60hz} save={save_type}"

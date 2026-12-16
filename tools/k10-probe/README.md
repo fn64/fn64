@@ -47,9 +47,10 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --press-a-at FIELD    hold START+A for 10 fields at FIELD and FIELD+60
     --save-type sram|eeprom4k|eeprom16k|flash   (default: flash if osFlash* is bound, else sram)
     --sample-wait-pc      execution-destination history and spin telemetry
-    --only-guest-kernel   exit without running when discovery binds a HostKernel
-    --force-guest-kernel  diagnostic: GuestKernel even when discovery binds a HostKernel;
-                          drops every boot binding and the dynamic recognizer
+    --only-guest-kernel   exit without running when the boot is HostKernel (only with --host-kernel)
+    --host-kernel         diagnostic: HostKernel when discovery binds a whole kernel core. The
+                          default is GuestKernel, which drops every boot binding and the
+                          dynamic recognizer
     --device-trace        retain device events for the stall census tail (memory grows with run length)
     --thread-pcs          spin telemetry only: census.thread_pc lines (last dispatch PC, last host call) on every run
     --diag-census PATH    arm fn64-diag and write its census JSON (docs/UNMODELED-CENSUS.md)

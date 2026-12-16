@@ -31,7 +31,8 @@ pub struct BootInfo {
     pub cart_id: String,
     pub rom_sha256_hex: String,
     pub save_type: String,
-    /// Discovery bound the libultra thread/message calls to host shims.
+    /// The boot kept host shims for the libultra thread/message calls
+    /// (`BootOptions::host_kernel` and a whole discovered core).
     /// Read by `tools/k10-probe --only-guest-kernel`; the capture tools ignore it.
     #[allow(dead_code)]
     pub host_kernel: bool,
@@ -139,9 +140,10 @@ pub struct BootOptions {
     pub log_tag: &'static str,
     /// Execution-destination history plus spin telemetry, for wait-PC sampling.
     pub wait_pc_telemetry: bool,
-    /// Diagnostic: select GuestKernel even when discovery found kernel
-    /// bindings, dropping every boot binding and the dynamic recognizer.
-    pub force_guest_kernel: bool,
+    /// Diagnostic: the HostKernel arm. Boots default to GuestKernel and drop
+    /// every boot binding and the dynamic recognizer (#768 A/B against #767);
+    /// this keeps the host shims when discovery binds a whole kernel core.
+    pub host_kernel: bool,
 }
 
 pub fn boot(
@@ -156,7 +158,7 @@ pub fn boot(
             audio: Some(audio),
             log_tag: "corpus-reel",
             wait_pc_telemetry: false,
-            force_guest_kernel: false,
+            host_kernel: false,
         },
     )
 }
@@ -183,7 +185,7 @@ pub fn boot_with_program(
         audio,
         log_tag,
         wait_pc_telemetry,
-        force_guest_kernel,
+        host_kernel,
     } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
@@ -302,7 +304,7 @@ pub fn boot_with_program(
         "[{log_tag}] guest_only_kernel_routines={:?}",
         guest_only_kernel_routines(&boot_words)
     );
-    let authority = if force_guest_kernel {
+    let authority = if !host_kernel {
         None
     } else {
         Some(choose_kernel_authority(
@@ -314,7 +316,7 @@ pub fn boot_with_program(
     };
     let guest_kernel_reason = match authority {
         Some(KernelAuthorityChoice::HostKernel) => None,
-        None => Some("forced".to_owned()),
+        None => Some("default".to_owned()),
         Some(KernelAuthorityChoice::GuestKernel(GuestKernelReason::NoKernelBindings)) => {
             Some("0 kernel bindings".to_owned())
         }

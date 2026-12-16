@@ -71,7 +71,8 @@ Read each tool's doc for its flags. Don't guess them.
    the last 12 device events. For scheduling, see
    docs/EXECUTOR-YIELD-CENSUS.md and the "Which post woke the boot thread?"
    section of docs/FAST-LOOP.md.
-4. **Kernel A/B.** Run the same binary again with `--force-guest-kernel`.
+4. **Kernel A/B.** Run the same binary again with `--host-kernel` (GuestKernel
+   is the default).
    - Fails only under HostKernel: suspect a host shim or the host executor.
      In #411 the executor switched threads inside an interrupt-masked window.
    - Fails only under GuestKernel: guest libultra hit a device or clock model
