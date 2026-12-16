@@ -434,9 +434,10 @@ class NightlyTests(unittest.TestCase):
         log = root / "sweep.log"
         env = {"P": str(pause), "LOG": str(log)}
 
-        def jobs(mode):
+        def jobs(mode, budget_min=60):
             return [{"id": "sweep", "kind": "command", "priority": 1, "enabled": True, "argv": ["sh", str(sweep), mode],
-                     "cwd": str(root), "env": env, "pause_file": str(pause), "done_file": str(done)},
+                     "cwd": str(root), "env": env, "pause_file": str(pause), "done_file": str(done),
+                     "budget_min": budget_min},
                     {"id": "after", "kind": "command", "priority": 2, "enabled": True, "argv": ["true"]}]
 
         for p in (mock.patch.object(nightly, "POLL_S", 0.05), mock.patch.object(nightly, "PAUSE_GRACE_S", 1)):
@@ -469,6 +470,16 @@ class NightlyTests(unittest.TestCase):
         self.assertTrue(night.run())
         st = night.state["jobs"]
         self.assertEqual((st["sweep"]["status"], st["after"]["status"]), ("paused", "done"))
+        # Its budget spent inside the window: paused, and the jobs after it still run.
+        for mode, date in (("polite", "b1"), ("stubborn", "b2")):
+            self.queue(jobs(mode, budget_min=0.01))
+            night = self.night(date)
+            night.deadline = nightly.utc_now() + nightly.timedelta(hours=1)
+            self.assertTrue(night.run())
+            st = night.state["jobs"]
+            self.assertEqual((st["sweep"]["status"], st["after"]["status"]), ("paused", "done"), mode)
+            self.assertIn("budget", st["sweep"]["note"])
+            self.assertTrue(pause.exists())
         # Once its done file exists the sweep is not started again.
         done.write_text("{}")
         log.unlink()
@@ -483,7 +494,9 @@ class NightlyTests(unittest.TestCase):
         state.write_text(json.dumps({"jobs": {"sweep": {"status": "running"}}}))
         nightly.repause(nightly.load_queue(), state)
         self.assertTrue(pause.exists())
-        for job, msg in (({"pause_file": "rel/PAUSE"}, "absolute"), ({"env": {"R": 1}}, "env")):
+        for job, msg in (({"pause_file": "rel/PAUSE"}, "absolute"), ({"env": {"R": 1}}, "env"),
+                         ({"enabled": True, "pause_file": str(pause)}, "needs budget_min"),
+                         ({"budget_min": 30}, "budget_min"), ({"pause_file": str(pause), "budget_min": 0}, "budget_min")):
             self.queue([{"id": "c", "kind": "command", "priority": 1, "argv": ["true"], **job}])
             with self.assertRaisesRegex(nightly.NightlyError, msg):
                 nightly.load_queue()

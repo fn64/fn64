@@ -573,12 +573,16 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     when the job starts. When the window closes, the night creates the file
     and allows 15 minutes for work in flight before it stops the job's
     process group. Whenever the job ends, the night creates the file again.
+    Such a job must also set `budget_min`, the minutes it may run each
+    night, counted from when it first started that night. When the budget
+    runs out inside the window, the night pauses the job the same way and
+    goes on to the jobs after it, so a sweep cannot hold the whole window.
     A job stopped this way is `paused`, not failed. The night still ends
     with its report, and the next night resumes the job. If the night dies
     mid-job, the first tick outside the window recreates the file. While
     such a job is enabled, the nightly owns its pause file. When the job's
     `done_file` exists, the job is not started again.
-  - `perf` (job 6, last in the queue): AOT ms/VI for the perf ranks listed
+  - `perf` (job 6, priority 35, before the Stage A sweep): AOT ms/VI for the perf ranks listed
     in the job's private `cases` file. Each rank names a ROM sha256 and a
     field-replay pads file with its sha256. The job does three things per
     rank:

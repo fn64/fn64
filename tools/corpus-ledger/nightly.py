@@ -76,10 +76,10 @@ DEFAULT_QUEUE = {
          "select_from": "census-default", "record": {"kind": "stage-d", "scope": "main"}},
         {"id": "stage-a-sweep", "kind": "command", "priority": 40, "enabled": False, "owner": "lane7",
          "argv": None, "note": "Lane 7: the Stage A sweep resumed from its checkpoint; fill argv, cwd, env, "
-                               "pause_file and done_file, then enable"},
+                               "pause_file, done_file and budget_min, then enable"},
         {"id": "reel-missing-tiles", "kind": "command", "priority": 50, "enabled": False, "owner": "corpus-reel",
          "argv": None, "note": "corpus-reel captures for tiles missing frames; fill argv and enable"},
-        {"id": "perf-aot", "kind": "perf", "priority": 60, "enabled": False, "owner": "lane8",
+        {"id": "perf-aot", "kind": "perf", "priority": 35, "enabled": False, "owner": "lane8",
          "cases": None, "work_dir": None, "preset": PERF_PRESET, "trials": 2,
          "record": {"kind": "perf-aot", "scope": "main", "mode": "aot"},
          "note": "AOT ms/VI and self-time hotspots for the perf ranks; fill cases (a private cases.json) and "
@@ -193,6 +193,13 @@ def load_queue(path: Path | None = None) -> dict:
             raise NightlyError(f"{path}: job {jid}: env must map names to strings")
         if (job.get("pause_file") or job.get("done_file")) and job["kind"] != "command":
             raise NightlyError(f"{path}: job {jid}: pause_file and done_file are for command jobs")
+        budget = job.get("budget_min")
+        if budget is not None and not (isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0
+                                       and job.get("pause_file")):
+            raise NightlyError(f"{path}: job {jid}: budget_min (minutes, > 0) is for a job with a pause_file")
+        if job.get("enabled") and job.get("pause_file") and budget is None:
+            raise NightlyError(f"{path}: job {jid}: an enabled job with a pause_file needs budget_min, so it "
+                               "cannot hold the window from the jobs after it")
         if job.get("enabled") and job["kind"] == "perf":
             for key in ("cases", "work_dir"):
                 if not (isinstance(job.get(key), str) and os.path.isabs(job[key])):
@@ -468,10 +475,17 @@ class Night:
 
         A job with a pause_file is a multi-night sweep that stops itself when
         that file exists: the night removes it at start, creates it when the
-        window closes (then allows PAUSE_GRACE_S for in-flight work before
-        stopping the group), and creates it again whenever the job ends, so
-        the sweep never runs outside the window on its own."""
+        window closes or its budget_min since the job first started tonight
+        runs out (then allows PAUSE_GRACE_S for in-flight work before stopping
+        the group), and creates it again whenever the job ends, so the sweep
+        never runs outside the window on its own. A budget pause lets the
+        night go on to the jobs after it."""
         pause = Path(job["pause_file"]) if job.get("pause_file") else None
+        budget_end = None
+        if pause and job.get("budget_min"):
+            started = datetime.fromisoformat(self.job_state(job["id"]).get("started_at") or utc_now().isoformat())
+            budget_end = started + timedelta(minutes=job["budget_min"])
+        stop_why = None
         logf = open(private_dir(self.dir / job["id"]) / "job.log", "a")
         if pause:
             pause.unlink(missing_ok=True)
@@ -481,14 +495,16 @@ class Night:
                                     stderr=subprocess.STDOUT, start_new_session=True)
             while proc.poll() is None:
                 now = utc_now()
-                if closed_at is None and self.deadline and now >= self.deadline:
-                    closed_at = now
+                window_closed = self.deadline is not None and now >= self.deadline
+                if closed_at is None and (window_closed or (budget_end is not None and now >= budget_end)):
+                    closed_at, stop_why = now, "window" if window_closed else "budget"
                     if not pause:
                         os.killpg(proc.pid, 15)
                         proc.wait(timeout=120)
                         raise WindowClosed()
                     pause.touch()
-                    log(self.dir, f"job {job['id']}: window closed, {pause} set; {PAUSE_GRACE_S}s to stop")
+                    why = "window closed" if window_closed else f"its {job['budget_min']} min budget is spent"
+                    log(self.dir, f"job {job['id']}: {why}, {pause} set; {PAUSE_GRACE_S}s to stop")
                 elif closed_at is not None and (now - closed_at).total_seconds() >= PAUSE_GRACE_S:
                     log(self.dir, f"job {job['id']}: still running {PAUSE_GRACE_S}s after its pause; stopping its group")
                     os.killpg(proc.pid, 15)
@@ -500,6 +516,8 @@ class Night:
             if pause:
                 pause.touch()
             logf.close()
+        if stop_why == "budget":
+            raise JobPaused(f"{job['id']}: paused at its {job['budget_min']} min budget; the night goes on")
         if closed_at is not None:
             raise WindowClosed(paused=True)
         if proc.returncode != 0:
