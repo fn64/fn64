@@ -111,14 +111,15 @@ next lane doesn't argue it again and a capture can settle it later.
 
 ## 4. DPC counter rates (CLOCK, BUFBUSY, PIPEBUSY, TMEM)
 
-- **Decision on main (c06ce1845):** all four read 0. Nothing advances them,
-  and nothing traps. This is a silent missing feature, tracked in #415.
-- **Proposed (lane3/415-dpc-counters, e31cd0faa, not landed):**
+- **Decision on main (18965621c, #415):** `DpcRegisters::accrue` in
+  `crates/fn64-runtime/src/device/mod.rs`, called from
+  `DeviceFabric::move_now_to`, the only place device time moves.
   - CLOCK advances floor(2t/3) over master-cycle time t, because the RCP
     clock is 62.5 MHz against the 93.75 MHz CPU master clock. It is 24 bits
     and keeps its phase across splits and clears.
   - BUSY, PIPEBUSY and TMEM advance at the same rate while `dp_busy()`
     holds. That window is fn64's RDP scheduling, not a hardware bound.
+  - Before it, from c06ce1845, all four read 0 and nothing trapped.
 - **Alternatives:**
   - For CLOCK: whether it runs while the RDP is idle, and its phase after a
     clear.
@@ -131,8 +132,8 @@ next lane doesn't argue it again and a capture can settle it later.
   more closely.
 - **ROMs:**
   - c12c0f6579d9 divides by a CLOCK delta, so frozen counters give a 0/0
-    FPE after its first gfx task (#415). With the proposed rates it reached
-    285 gfx tasks in an A/B.
+    FPE after its first gfx task (#415). With these rates it reached 285
+    gfx tasks in an A/B.
   - 16 more ROMs load DPC_CLOCK in a static scan. They were unchanged in the
     same A/B.
   - Any rate that avoids 0/0 boots c12c0f6579d9, so ROM behavior cannot
