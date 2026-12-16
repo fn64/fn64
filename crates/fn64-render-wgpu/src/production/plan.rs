@@ -658,6 +658,24 @@ pub(super) fn validate_geometry_span_packet(
     validate_geometry_after_clear(decoded, state, target, None)
 }
 
+/// Whether a one-cycle program (the only mode a geometry span draws) reads a
+/// color input `triangle_pipeline_fragment.wgsl` feeds as a literal zero.
+fn one_cycle_reads_unsupplied_combiner_input(combine: crate::CombineParams) -> bool {
+    use crate::combiner::{ColorInput, ColorInputSlot};
+    [ColorInputSlot::A, ColorInputSlot::B, ColorInputSlot::C, ColorInputSlot::D]
+        .into_iter()
+        .any(|slot| {
+            matches!(
+                combine.decode_color(slot, true),
+                ColorInput::Noise
+                    | ColorInput::K4
+                    | ColorInput::K5
+                    | ColorInput::KeyCenter
+                    | ColorInput::KeyScale
+            )
+        })
+}
+
 pub(super) fn validate_geometry_after_clear(
     decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
     state: &RdpState,
@@ -667,6 +685,7 @@ pub(super) fn validate_geometry_after_clear(
     use crate::RawDpcCommandKind as Cmd;
     let guest = target.extent();
     let mut mode = state.other_mode();
+    let mut combine = state.combine();
     let full_scissor = |mode, x, y, right, bottom| {
         mode == 0 && x == 0 && y == 0 && right >= guest.width() * 4 && bottom >= guest.height() * 4
     };
@@ -716,6 +735,15 @@ pub(super) fn validate_geometry_after_clear(
             Cmd::SetOtherMode(m) => {
                 mode = m;
                 None
+            }
+            Cmd::SetCombine(c) => {
+                combine = c;
+                None
+            }
+            Cmd::TextureRectangle(_) | Cmd::RawTriangle(_)
+                if one_cycle_reads_unsupplied_combiner_input(combine) =>
+            {
+                Some("combiner NOISE, K4, K5 or KEY input (the geometry shader supplies zero)")
             }
             Cmd::TextureRectangle(_) | Cmd::RawTriangle(_) if !unclipped => {
                 Some("partial, fractional, or field scissor")

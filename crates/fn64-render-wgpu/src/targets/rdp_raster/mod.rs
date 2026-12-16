@@ -614,6 +614,9 @@ impl CombinerProgram {
             let _ = shading
                 .validate_combiner_program(cycles)
                 .map_err(RdpRasterError::TexrectValidation)?;
+            if shading.reads_noise(cycles) {
+                return Err(RdpRasterError::UnsupportedCombinerNoise);
+            }
         }
         Ok(Self {
             cycle_type,
@@ -643,6 +646,9 @@ impl CombinerProgram {
             .map_err(RdpRasterError::TexrectValidation)?;
         if validated.references_tile1(cycles) {
             return Err(RdpRasterError::UnsupportedTriangleTexel1);
+        }
+        if shading.reads_noise(cycles) {
+            return Err(RdpRasterError::UnsupportedCombinerNoise);
         }
         Ok(Self {
             cycle_type,
@@ -1332,6 +1338,10 @@ pub(crate) enum RdpRasterError {
     /// must be rejected here and handled on the CPU dual-tile path.
     #[error("RawTriangle referencing secondary tile (TEXEL1 or 2-cycle second-pass TEXEL0) is not admitted by RdpRasterBackend")]
     UnsupportedTriangleTexel1,
+    /// Both batch lanes fold the combiner per draw and have no per-fragment
+    /// `NOISE` feed; the per-draw CPU executors supply it.
+    #[error("combiner NOISE is not admitted by RdpRasterBackend")]
+    UnsupportedCombinerNoise,
     /// Temporary lane gap matching `targets/raw_triangle.rs`: `Z_CMP`/`Z_UPD`
     /// with `DepthSource::Pixel` requires Z-coefficient words on `RawTriangle`,
     /// and `DepthSource::Primitive` requires `SetPrimDepth`.

@@ -329,7 +329,7 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
             );
         }
         let texel_available = textured && texture.is_some();
-        let base_inputs = shading
+        let validated = shading
             .validate_combiner_program_for(cycles, texel_available)
             .map_err(|err| {
                 if textured && !texel_available {
@@ -341,7 +341,9 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
                     err
                 }
             })?
-            .base_inputs();
+            .with_noise_target_generation(candidate.generation().get());
+        let base_inputs = validated.base_inputs();
+        let shading = validated;
         let blend_state = blend_registers.mode_state(other_mode);
         require_blendable_mode(blend_state)?;
         let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color())?;

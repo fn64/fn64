@@ -242,6 +242,7 @@ pub(super) fn execute_scheduled_fill(
             *fill_fog_color,
             rectangle,
             scissor,
+            (2 << 32) | index as u64,
             seed_ref,
             coverage,
         )?,
@@ -357,7 +358,8 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
         draw_state.env_color,
         draw_state.prim_color,
     )
-    .with_constants(draw_state.combiner_constants);
+    .with_constants(draw_state.combiner_constants)
+    .with_noise_draw((1 << 32) | triangle_index.get() as u64);
     // RSP microcode (Fast3D/F3DEX) emits textured triangle opcodes whenever
     // G_TEXTURE is enabled, even for non-textured combiners (e.g. G_CC_SHADE or
     // G_CC_PRIMITIVE), and stale SetTile/SetTileSize state may still linger in
@@ -631,7 +633,8 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         draw_state.env_color,
         draw_state.prim_color,
     )
-    .with_constants(draw_state.combiner_constants);
+    .with_constants(draw_state.combiner_constants)
+    .with_noise_draw((1 << 32) | triangle_index as u64);
     // The blender's two color registers, taken from the SAME
     // `RetrievedTriangleDraw` snapshot the combiner's registers above came
     // from -- i.e. the values current at THIS texrect's own stream

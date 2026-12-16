@@ -343,6 +343,48 @@ fn required_host_geometry_span_samples_rectangle_in_texels_and_at_point_filter()
         .contains("texture rectangle requires one-cycle point sampling"));
 }
 
+/// A geometry span's shader feeds NOISE, K4, K5 and KEY_* as literal zero, so a
+/// packet whose one-cycle program reads one is refused by name and the
+/// guest-resolution CPU path draws it instead.
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn geometry_span_refuses_combiner_inputs_its_shader_does_not_supply() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.create_inner(&test_render_config()).unwrap();
+    load_and_publish_fixture_texture(&mut backend, &mut session);
+    publish_one_fill(
+        &mut backend,
+        &mut session,
+        [
+            fill_cycle_other_mode(0),
+            [word(SET_COLOR_IMAGE, (2 << 19) | 7), FILL_TARGET_ADDRESS],
+            set_fill_color(0),
+            fill_rectangle(0, 0, 7, 7),
+        ]
+        .concat(),
+    );
+    let memory = vec![0; LAYOUT_BYTES as usize];
+    backend
+        .enable_geometry_span(1, fn64_runtime::RdramView::from_storage(&memory))
+        .unwrap();
+    let rectangle = texrect_words(TEXRECT, 0);
+    for (label, color) in [("NOISE", [7, 8, 1, 7]), ("K5", [1, 8, 15, 7])] {
+        let (lo, hi) = crate::wire_words::combine_wire(color, [7, 7, 7, 6]);
+        let mut packet = [set_other_mode(0, 0), set_combine(lo, hi)].concat();
+        packet.extend(rectangle);
+        let error = backend
+            .plan_raw_dpc(session.plan_request(capture(packet)))
+            .err()
+            .unwrap_or_else(|| panic!("{label}: the geometry span admitted the packet"));
+        assert!(
+            error
+                .to_string()
+                .contains("combiner NOISE, K4, K5 or KEY input"),
+            "{label}: {error}"
+        );
+    }
+}
+
 /// End-to-end: plan -> execute -> commit zero guest writes -> seal ->
 /// publish, driven entirely through `WgpuBackend`'s `RenderBackend`
 /// methods (`plan_raw_dpc`/`execute_raw_dpc`/`publish_raw_dpc`) plus the

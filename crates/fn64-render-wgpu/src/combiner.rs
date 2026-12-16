@@ -1037,6 +1037,7 @@ enum BoundColorOperand {
     ShadeAlpha,
     CombinedRgb,
     CombinedAlpha,
+    Noise,
 }
 
 impl BoundColorOperand {
@@ -1131,7 +1132,7 @@ impl BoundColorOperand {
             ColorInput::EnvAlpha => Self::Const([base.env_color[3]; 3]),
             ColorInput::LodFraction => Self::Const([base.lod_fraction; 3]),
             ColorInput::PrimLodFrac => Self::Const([base.prim_lod_frac; 3]),
-            ColorInput::Noise => Self::Const([base.noise; 3]),
+            ColorInput::Noise => Self::Noise,
             ColorInput::K4 => Self::Const([base.k4; 3]),
             ColorInput::K5 => Self::Const([base.k5; 3]),
             ColorInput::One => Self::Const([1.0, 1.0, 1.0]),
@@ -1186,6 +1187,7 @@ impl BoundColorOperand {
         texel0: [u8; 4],
         texel1: [u8; 4],
         shade: [f32; 4],
+        noise: f32,
         combined_rgb: [f32; 3],
         combined_a: f32,
     ) -> [f32; 3] {
@@ -1207,6 +1209,7 @@ impl BoundColorOperand {
             Self::ShadeAlpha => [shade[3]; 3],
             Self::CombinedRgb => combined_rgb,
             Self::CombinedAlpha => [combined_a; 3],
+            Self::Noise => [noise; 3],
         }
     }
 }
@@ -1381,7 +1384,7 @@ impl BoundOneCycleRgbOp {
     }
 
     #[inline(always)]
-    fn eval_u8(self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4]) -> [u8; 3] {
+    fn eval_u8(self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4], noise: f32) -> [u8; 3] {
         match self {
             Self::Const(rgb) => rgb,
             Self::Texel0Passthrough => [texel0[0], texel0[1], texel0[2]],
@@ -1415,10 +1418,10 @@ impl BoundOneCycleRgbOp {
                 (wrap_clamp(shade[2]) * 255.0).round() as u8,
             ],
             Self::General([ca, cb, cc, cd]) => {
-                let a = ca.eval(texel0, texel1, shade, [0.0; 3], 0.0);
-                let b = cb.eval(texel0, texel1, shade, [0.0; 3], 0.0);
-                let c = cc.eval(texel0, texel1, shade, [0.0; 3], 0.0);
-                let d = cd.eval(texel0, texel1, shade, [0.0; 3], 0.0);
+                let a = ca.eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
+                let b = cb.eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
+                let c = cc.eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
+                let d = cd.eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
                 [
                     (wrap_clamp((a[0] - b[0]) * c[0] + d[0]) * 255.0).round() as u8,
                     (wrap_clamp((a[1] - b[1]) * c[1] + d[1]) * 255.0).round() as u8,
@@ -1519,17 +1522,17 @@ struct BoundTwoCycleProgram {
 
 impl BoundTwoCycleProgram {
     #[inline(always)]
-    fn eval_u8(&self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4]) -> [u8; 4] {
+    fn eval_u8(&self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4], noise: f32) -> [u8; 4] {
         let mut r = 0.0f32;
         let mut g = 0.0f32;
         let mut b = 0.0f32;
         let mut a = 0.0f32;
 
         if self.need_c0_rgb {
-            let ca = self.c0_color[0].eval(texel0, texel1, shade, [0.0; 3], 0.0);
-            let cb = self.c0_color[1].eval(texel0, texel1, shade, [0.0; 3], 0.0);
-            let cc = self.c0_color[2].eval(texel0, texel1, shade, [0.0; 3], 0.0);
-            let cd = self.c0_color[3].eval(texel0, texel1, shade, [0.0; 3], 0.0);
+            let ca = self.c0_color[0].eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
+            let cb = self.c0_color[1].eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
+            let cc = self.c0_color[2].eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
+            let cd = self.c0_color[3].eval(texel0, texel1, shade, noise, [0.0; 3], 0.0);
             r = (ca[0] - cb[0]) * cc[0] + cd[0];
             g = (ca[1] - cb[1]) * cc[1] + cd[1];
             b = (ca[2] - cb[2]) * cc[2] + cd[2];
@@ -1565,10 +1568,10 @@ impl BoundTwoCycleProgram {
             ]
         } else {
             let comb = [r, g, b];
-            let ca = self.c1_color[0].eval(texel0, texel1, shade, comb, a);
-            let cb = self.c1_color[1].eval(texel0, texel1, shade, comb, a);
-            let cc = self.c1_color[2].eval(texel0, texel1, shade, comb, a);
-            let cd = self.c1_color[3].eval(texel0, texel1, shade, comb, a);
+            let ca = self.c1_color[0].eval(texel0, texel1, shade, noise, comb, a);
+            let cb = self.c1_color[1].eval(texel0, texel1, shade, noise, comb, a);
+            let cc = self.c1_color[2].eval(texel0, texel1, shade, noise, comb, a);
+            let cd = self.c1_color[3].eval(texel0, texel1, shade, noise, comb, a);
             [
                 (wrap_clamp((ca[0] - cb[0]) * cc[0] + cd[0]) * 255.0).round() as u8,
                 (wrap_clamp((ca[1] - cb[1]) * cc[1] + cd[1]) * 255.0).round() as u8,
@@ -1611,6 +1614,7 @@ pub(crate) struct PreparedCombiner {
     kind: PreparedCombinerKind,
     reads_shade_rgb: bool,
     reads_shade_alpha: bool,
+    reads_noise: bool,
 }
 
 impl PreparedCombiner {
@@ -1737,10 +1741,17 @@ impl PreparedCombiner {
                 }
                 _ => PreparedCombinerKind::OneCycle { rgb, alpha },
             };
+            let reads_noise = match rgb {
+                BoundOneCycleRgbOp::General(ops) => {
+                    ops.iter().any(|op| matches!(op, BoundColorOperand::Noise))
+                }
+                _ => false,
+            };
             return Self {
                 kind,
                 reads_shade_rgb,
                 reads_shade_alpha,
+                reads_noise,
             };
         }
 
@@ -1810,14 +1821,18 @@ impl PreparedCombiner {
                 .all(|op| matches!(op, BoundAlphaOperand::Const(_) | BoundAlphaOperand::CombinedAlpha));
 
         let kind = if all_const {
-            PreparedCombinerKind::Constant(prog.eval_u8([0; 4], [0; 4], [0.0; 4]))
+            PreparedCombinerKind::Constant(prog.eval_u8([0; 4], [0; 4], [0.0; 4], 0.0))
         } else {
             PreparedCombinerKind::TwoCycle(prog)
         };
+        let reads_noise = (need_c0_rgb
+            && color_has(&c0_color, |op| matches!(op, BoundColorOperand::Noise)))
+            || color_has(&c1_color, |op| matches!(op, BoundColorOperand::Noise));
         Self {
             kind,
             reads_shade_rgb,
             reads_shade_alpha,
+            reads_noise,
         }
     }
 
@@ -1825,7 +1840,7 @@ impl PreparedCombiner {
         self.reads_shade_rgb || self.reads_shade_alpha
     }
 
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn combine_rgba8(&self, texel: [u8; 4], shade: [f32; 4]) -> [u8; 4] {
         self.combine_rgba8_pair(texel, [0; 4], shade)
     }
@@ -1837,14 +1852,28 @@ impl PreparedCombiner {
         texel1: [u8; 4],
         shade: [f32; 4],
     ) -> [u8; 4] {
+        debug_assert!(!self.reads_noise, "a NOISE program needs combine_rgba8_pair_with_noise");
+        self.combine_rgba8_pair_with_noise(texel0, texel1, shade, 0.0)
+    }
+
+    /// [`Self::combine_rgba8_pair`] for a fragment whose `NOISE` input is
+    /// `noise`.
+    #[inline(always)]
+    pub(crate) fn combine_rgba8_pair_with_noise(
+        &self,
+        texel0: [u8; 4],
+        texel1: [u8; 4],
+        shade: [f32; 4],
+        noise: f32,
+    ) -> [u8; 4] {
         match self.kind {
             PreparedCombinerKind::Constant(rgba) => rgba,
             PreparedCombinerKind::OneCycle { rgb, alpha } => {
-                let [r, g, b] = rgb.eval_u8(texel0, texel1, shade);
+                let [r, g, b] = rgb.eval_u8(texel0, texel1, shade, noise);
                 let a = alpha.eval_u8(texel0, texel1, shade);
                 [r, g, b, a]
             }
-            PreparedCombinerKind::TwoCycle(ref prog) => prog.eval_u8(texel0, texel1, shade),
+            PreparedCombinerKind::TwoCycle(ref prog) => prog.eval_u8(texel0, texel1, shade, noise),
         }
     }
 }
@@ -2791,6 +2820,92 @@ mod tests {
     /// `C_NOISE` (color-A only, §2, §5): a caller-supplied scalar, not a
     /// PRNG draw — this module does not generate NOISE, only proves it
     /// participates in the formula once supplied.
+    /// A prepared program reading `NOISE` evaluates the per-fragment value
+    /// it is handed, exactly as the generic evaluator does with that value
+    /// in `CombinerInputs::noise`, in both cycle modes.
+    #[test]
+    fn prepared_noise_programs_match_the_generic_evaluator_per_fragment() {
+        fn quantize(c: [f32; 4]) -> [u8; 4] {
+            c.map(|v| (v * 255.0).round() as u8)
+        }
+        let base = CombinerInputs {
+            tex_val0: [0.0; 4],
+            tex_val1: [0.25, 0.5, 0.75, 0.4],
+            prim_color: [0.9, 0.4, 0.2, 0.7],
+            shade_color: [0.3, 0.6, 0.8, 0.5],
+            env_color: [0.1, 0.85, 0.35, 0.6],
+            key_center: [0.2, 0.3, 0.4],
+            key_scale: [0.5, 0.6, 0.7],
+            lod_fraction: 0.25,
+            prim_lod_frac: 0.75,
+            noise: 0.0,
+            k4: 0.125,
+            k5: 0.875,
+        };
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut checked = [0usize; 2];
+        while checked.iter().any(|&n| n < 48) {
+            let word = next();
+            let params = CombineParams::from_wire(
+                0xfc00_0000 | (word as u32 & 0x00ff_ffff),
+                (word >> 32) as u32,
+            );
+            for two_cycle in [false, true] {
+                let reads_noise = [true, false]
+                    .iter()
+                    .filter(|&&second| two_cycle || second)
+                    .any(|&second| params.decode_color(ColorInputSlot::A, second) == ColorInput::Noise);
+                if !reads_noise || checked[usize::from(two_cycle)] >= 48 {
+                    continue;
+                }
+                checked[usize::from(two_cycle)] += 1;
+                for shade_is_constant in [false, true] {
+                    let prepared = PreparedCombiner::new_with_texel1(
+                        params,
+                        base,
+                        two_cycle,
+                        shade_is_constant,
+                        false,
+                    );
+                    for (texel0, texel1, noise) in [
+                        ([0, 0, 0, 0], [255, 255, 255, 255], 0u8),
+                        ([63, 191, 42, 173], [200, 15, 99, 88], 37),
+                        ([1, 127, 128, 254], [9, 9, 9, 9], 255),
+                    ] {
+                        let noise = combiner_u8_norm_f32(noise);
+                        let inputs = CombinerInputs {
+                            tex_val0: texel0.map(|v| f32::from(v) / 255.0),
+                            tex_val1: texel1.map(|v| f32::from(v) / 255.0),
+                            noise,
+                            ..base
+                        };
+                        let expected = if two_cycle {
+                            quantize(run_two_cycle(params, inputs).0)
+                        } else {
+                            quantize(run_one_cycle(params, inputs).0)
+                        };
+                        assert_eq!(
+                            prepared.combine_rgba8_pair_with_noise(
+                                texel0,
+                                texel1,
+                                base.shade_color,
+                                noise
+                            ),
+                            expected,
+                            "params={params:?} two_cycle={two_cycle} noise={noise}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn noise_participates_in_color_a() {
         let base = ALL_INPUTS;

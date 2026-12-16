@@ -448,6 +448,202 @@ fn k4_and_k5_read_the_set_convert_current_at_each_draw() {
     assert_eq!(frame.bytes, expected.bytes);
 }
 
+/// `(NOISE - 0) * PRIMITIVE + 0` in colour, `ONE` in alpha: with a white
+/// primitive, each pixel is its fragment's noise byte.
+const NOISE_PROGRAM: ([u32; 4], [u32; 4]) = ([7, 8, D_SLOT_PRIMITIVE, 7], [7, 7, 7, 6]);
+
+/// Every pixel `frame` drew (those `covered` marks) is the gray RGBA16 of
+/// [`crate::targets::FragmentNoise`]'s byte at that position, for one draw
+/// seed: a command ordinal (kind 1 draw or 2 fill, index below 4) salted
+/// with a target generation below 64. The test does not pin which; the
+/// position hash is what it pins.
+fn assert_noise_frame(frame: &Frame, covered: &Frame, label: &str) {
+    let gray = |byte: u8| {
+        let five = u16::from(byte >> 3);
+        (five << 11) | (five << 6) | (five << 1) | 1
+    };
+    let drawn: Vec<(u32, u32)> = (0..frame.height)
+        .flat_map(|y| (0..frame.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| covered.pixel(x, y) == 0xffff)
+        .collect();
+    assert!(drawn.len() >= 8, "{label}: the reference draw covered {drawn:?}");
+    let distinct: std::collections::BTreeSet<u16> =
+        drawn.iter().map(|&(x, y)| frame.pixel(x, y)).collect();
+    assert!(distinct.len() > 2, "{label}: noise must vary per pixel, got {distinct:?}");
+    let seeds = [1u64, 2]
+        .into_iter()
+        .flat_map(|kind| (0..4u64).map(move |index| (kind << 32) | index))
+        .flat_map(|ordinal| (0..64u64).map(move |generation| (ordinal, generation)));
+    let seed = seeds.clone().find(|&(ordinal, generation)| {
+        let noise = crate::targets::FragmentNoise::seeded(ordinal).salted(generation);
+        drawn
+            .iter()
+            .all(|&(x, y)| frame.pixel(x, y) == gray(noise.byte(x, y)))
+    });
+    assert!(seed.is_some(), "{label}: no draw seed reproduces the frame");
+}
+
+/// **A triangle reading `NOISE` draws the per-fragment noise policy.** It
+/// used to be refused by name; the GPU lowering still declines it, so the
+/// CPU executor draws it.
+#[test]
+fn a_triangle_reading_noise_draws_the_per_fragment_policy() {
+    let draw = |combine| {
+        Rdp::new(16, 8)
+            .cycle(CycleType::One)
+            .dither_disabled()
+            .combine(combine)
+            .prim_color(0xFFFF_FFFF)
+            .triangle(Tri::flat().left_major().edges(2.0, 12.0).rows(0..6))
+    };
+    let frame = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
+    let covered = draw(crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE)).run();
+    assert_noise_frame(&frame, &covered, "triangle");
+    let again = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
+    assert_eq!(frame.bytes, again.bytes, "the policy is deterministic");
+}
+
+/// **A texture rectangle reading `NOISE` draws the same policy.**
+#[test]
+fn a_texture_rectangle_reading_noise_draws_the_per_fragment_policy() {
+    let draw = |combine| {
+        Rdp::new(16, 8)
+            .cycle(CycleType::One)
+            .dither_disabled()
+            .combine(combine)
+            .prim_color(0xFFFF_FFFF)
+            .texrect(0, 2, 1, 12, 6)
+    };
+    let frame = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
+    let covered = draw(crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE)).run();
+    assert_noise_frame(&frame, &covered, "texrect");
+}
+
+/// **Two `NOISE` draws in one packet get different patterns.** They share
+/// the packet's target generation, so the draw's command ordinal must reach
+/// the seed: the later of two overlapping texrects must not repeat the
+/// first's bytes.
+#[test]
+fn two_noise_draws_in_one_packet_draw_different_patterns() {
+    let noise = crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1);
+    let draw = |count| {
+        (0..count).fold(
+            Rdp::new(16, 8)
+                .cycle(CycleType::One)
+                .dither_disabled()
+                .combine(noise)
+                .prim_color(0xFFFF_FFFF),
+            |rdp, _| rdp.texrect(0, 2, 1, 12, 6),
+        )
+    };
+    let once = draw(1).run();
+    let twice = draw(2).run();
+    assert_ne!(once.bytes, twice.bytes);
+}
+
+/// **A combined `FillRectangle` reading `NOISE` draws the same policy**,
+/// per pixel, though every other input of a fill is constant.
+#[test]
+fn a_combined_fill_reading_noise_draws_the_per_fragment_policy() {
+    let draw = |combine| {
+        Rdp::new(16, 8)
+            .cycle(CycleType::One)
+            .dither_disabled()
+            .combine(combine)
+            .prim_color(0xFFFF_FFFF)
+            .fill_rect(2, 1, 12, 6)
+    };
+    let frame = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
+    let covered = draw(crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE)).run();
+    assert_noise_frame(&frame, &covered, "fill");
+}
+
+/// **A combined `FillRectangle` reading `TEXEL1` reads the zero texel**, the
+/// same one its `TEXEL0` reads: the command carries no texture coordinates
+/// for either tile. `(PRIMITIVE - 0) * TEXELn + 0` with a white primitive is
+/// the texel itself, so the fill draws black for n = 0 and n = 1.
+#[test]
+fn a_combined_fill_reading_texel1_reads_the_same_zero_texel_as_texel0() {
+    let draw = |texel_selector| {
+        Rdp::new(16, 8)
+            .cycle(CycleType::One)
+            .dither_disabled()
+            .combine(crate::wire_words::combine_wire(
+                [D_SLOT_PRIMITIVE, 8, texel_selector, 7],
+                [7, 7, 7, 6],
+            ))
+            .prim_color(0xFFFF_FFFF)
+            .fill_rect(2, 1, 12, 6)
+    };
+    let texel1 = draw(2).try_run().expect("a combined fill reading TEXEL1 is admitted");
+    let texel0 = draw(1).run();
+    assert_eq!(texel1.bytes, texel0.bytes);
+    assert_eq!(texel1.pixel(5, 3), 0x0001, "white PRIMITIVE * the zero texel");
+}
+
+const NOISE_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
+
+/// Child half of `noise_and_fill_texel_reads_count_unmodeled_diags` (the
+/// census is process-global, so it runs alone in its own process).
+#[test]
+fn noise_census_child() {
+    if !crate::diag_env::diag_env_present(NOISE_CENSUS_CHILD) {
+        return;
+    }
+    fn64_diag::arm();
+    Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1))
+        .prim_color(0xFFFF_FFFF)
+        .cpu_raster_only()
+        .triangle(upper_triangle())
+        .run();
+    Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine(crate::wire_words::combine_wire([D_SLOT_PRIMITIVE, 8, 2, 6], [7, 7, 7, 6]))
+        .fill_rect(2, 1, 12, 6)
+        .run();
+    Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine_prim_passthrough()
+        .fill_rect(2, 1, 12, 6)
+        .run();
+    for entry in fn64_diag::snapshot() {
+        println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
+    }
+}
+
+/// A draw reading `NOISE` counts the Unmodeled `rdp.combiner_noise_policy`
+/// diag, and a combined fill reading a texel counts
+/// `rdp.fill_rect_texel_zero`; draws reading neither count nothing.
+#[test]
+fn noise_and_fill_texel_reads_count_unmodeled_diags() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "rdp_harness::tests::noise_census_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(NOISE_CENSUS_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("\nCENSUS Unmodeled rdp.combiner_noise_policy 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\nCENSUS Unmodeled rdp.fill_rect_texel_zero 1\n"),
+        "{stdout}"
+    );
+}
+
 /// **A program reading `K5` before any `SetConvert` reads power-on zero.**
 #[test]
 fn k5_before_any_set_convert_reads_power_on_zero() {

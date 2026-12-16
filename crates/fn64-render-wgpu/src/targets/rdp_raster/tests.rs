@@ -2400,3 +2400,36 @@ fn gpu_decline_follows_the_constant_registers_the_evaluated_slices_read() {
     assert!(program(1).reads_constant_registers(), "two-cycle reads slice 0");
     assert!(!program(0).reads_constant_registers(), "one-cycle reads slice 1 only");
 }
+
+/// Both batch lanes fold the combiner per draw and have no per-fragment
+/// `NOISE` feed, so a program whose evaluated slices read `NOISE` is refused
+/// by name and the draw falls back to the per-draw CPU executors. A `NOISE`
+/// in the first slice only counts in two-cycle mode.
+#[test]
+fn batch_lanes_refuse_a_program_whose_evaluated_slices_read_noise() {
+    use crate::combiner::{ColorInput, ColorInputSlot, CombineParams};
+    use crate::state::{Color4, PrimColor};
+    use crate::targets::fragment::TexrectShading;
+    // First slice: (NOISE - ZERO) * ZERO + ZERO. Second slice: all ZERO,
+    // alpha ONE.
+    let low = (7 << 20) | (16 << 15) | (7 << 12) | (7 << 9) | (8 << 5) | 16;
+    let high = (8 << 28) | (8 << 24) | (7 << 21) | (7 << 18) | (7 << 15) | (7 << 12) | (7 << 9)
+        | (7 << 6)
+        | (7 << 3)
+        | 6;
+    let params = CombineParams::from_wire(low, high);
+    assert_eq!(params.decode_color(ColorInputSlot::A, false), ColorInput::Noise);
+    assert_ne!(params.decode_color(ColorInputSlot::A, true), ColorInput::Noise);
+    let shading = TexrectShading::new(params, Color4::from_wire(0), PrimColor::from_wire(0, 0));
+    let other_mode = |cycle_bits: u32| OtherMode::from_wire(cycle_bits << 20, 0);
+    assert!(super::CombinerProgram::try_new(other_mode(0), shading).is_ok());
+    assert!(super::CombinerProgram::try_new_for_triangle(other_mode(0), shading, false).is_ok());
+    assert!(matches!(
+        super::CombinerProgram::try_new(other_mode(1), shading),
+        Err(RdpRasterError::UnsupportedCombinerNoise)
+    ));
+    assert!(matches!(
+        super::CombinerProgram::try_new_for_triangle(other_mode(1), shading, false),
+        Err(RdpRasterError::UnsupportedCombinerNoise)
+    ));
+}
