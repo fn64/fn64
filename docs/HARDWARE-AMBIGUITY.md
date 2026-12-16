@@ -104,7 +104,9 @@ next lane doesn't argue it again and a capture can settle it later.
 - **Settle:** on hardware, a test ROM (libdragon, Unlicense) that reads Count
   in its first instruction, booted through each IPL3 variant. Or an ares GDB
   session (tools/ares/README.md) that breaks at the entry PC and at
-  `osContInit` and reads Count at both. Then seed one documented value per
+  `osContInit` and reads Count at both. Tried 2026-12-15 on ares v148 with
+  HLE boot (no PIF firmware) on both ROMs plus 1a4672323200. The game runs,
+  but entry-PC breakpoints never fired, so no value was captured (#413). Then seed one documented value per
   IPL3 variant and rerun the two ROMs and controls40 under GuestKernel.
 
 ## 4. DPC counter rates (CLOCK, BUFBUSY, PIPEBUSY, TMEM)

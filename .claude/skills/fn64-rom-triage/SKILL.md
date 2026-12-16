@@ -121,11 +121,23 @@ guest code.
 - **ares.** More accurate, but it has no headless mode. Its GDB stub needs a
   human to launch the GUI session (tools/ares/README.md, driver
   `tools/mupen-trace/ares_gdb_trace.py`). Ask the CoS for one. Use it to break
-  ties.
+  ties. Known traps, as of 2026-12-15:
+  - macOS must grant ares access to the External volume where the ROMs live.
+    Without it, the launch stalls and no GDB client ever connects.
+  - With no PIF firmware, use `Boot/Fast=true` and label every value HLE.
+  - The stub sends extra stop replies. Drain them before each register read,
+    or reads come back one packet late.
+  - PCs are sign-extended to 64 bits.
+  - `Z0` breakpoints at a game's entry PC never fired, with or without
+    `ForceInterpreter`, and the stub has no CP0 registers.
+  So no Count capture has worked on ares yet (#413).
 - **Hardware.** Use it when the references disagree with each other or with the
   guest's own constants. Write the capture request into the
   HARDWARE-AMBIGUITY.md entry. Raw-DPC cases go through
   docs/RDP-SILICON-VECTORS.md.
+
+Today this comparison is manual. docs/REFERENCE-ORACLE-PLAN.md designs the
+unattended runner and divergence driver that would replace it.
 
 Give the core's name, build and mode with every reference number. Compare
 values and their order, not retired-instruction positions, because the two
