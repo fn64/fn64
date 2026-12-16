@@ -103,6 +103,12 @@ parameters come from a policy file (`tools/stage-d/policy/explore.toml`):
   input") gets the next tap from `menu_taps` at once. A polled, animated screen
   (attract loops, animated titles) gets one on a timer. The timer starts at
   `nudge_initial_s` and backs off by `nudge_backoff` up to `nudge_max_s`.
+  Every `nudge_start_every`-th nudge, starting with the first, presses START
+  instead of the next menu tap, until the first still polled screen: animated
+  titles and attract loops usually answer only START, and a once-per-cycle
+  START can keep landing in a demo. After a still screen (a menu or prompt)
+  the plain cycle resumes, since START on an animated menu or in play can
+  back out or pause.
 - **Wander phase:** seeded stick holds in `directions` directions with button
   combinations from `wander.buttons`. A static polled screen (dialog, pause,
   game over) gets `wander.waiting_taps` instead.
