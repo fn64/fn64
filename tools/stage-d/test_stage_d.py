@@ -129,6 +129,36 @@ class Verdicts(unittest.TestCase):
         v = stage_d.verdict(driven, control, probe, CRIT)
         self.assertEqual(v["blocker"], "late_input_ignored")
 
+    def busy_late_window(self):
+        driven, control, _ = self.full_play()
+        p = CRIT["probe_at_s"] * FPS
+        probe = run(animated(p + CRIT["probe_len_s"] * FPS), holds=driven["trace"]["holds"], mute=p)
+        return driven, control, probe, p
+
+    def poke(self, probe, p, frames_after, polled=True):
+        frames = probe["trace"]["frame"][:p] + frames_after
+        polls = [1] * p + [1 if polled else 0] * len(frames_after)
+        r = run(frames, polls=polls, holds=probe["trace"]["holds"], mute=p)
+        r["poke_at"] = p
+        return r
+
+    def test_a_start_poke_that_changes_the_screen_marks_late_input_unused(self):
+        driven, control, probe, p = self.busy_late_window()
+        poke = self.poke(probe, p, probe["trace"]["frame"][p:p + 4] + ["paused"])
+        v = stage_d.verdict(driven, control, probe, CRIT, poke)
+        self.assertEqual((v["blocker"], v["poke"]), ("late_input_unused", "responds"))
+        self.assertFalse(v["d2"])
+
+    def test_a_start_poke_that_changes_nothing_keeps_late_input_ignored(self):
+        driven, control, probe, p = self.busy_late_window()
+        same = probe["trace"]["frame"][p:]
+        v = stage_d.verdict(driven, control, probe, CRIT, self.poke(probe, p, same))
+        self.assertEqual((v["blocker"], v["poke"]), ("late_input_ignored", "ignored"))
+        v = stage_d.verdict(driven, control, probe, CRIT, self.poke(probe, p, same, polled=False))
+        self.assertEqual((v["blocker"], v["poke"]), ("late_input_ignored", "not_read"))
+        v = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertEqual((v["blocker"], v["poke"]), ("late_input_ignored", None))
+
     def test_muted_holds_are_not_delivered(self):
         r = run(animated(600), holds=[hold(100), hold(400)], mute=300)
         self.assertEqual([d.field for d in stage_d.delivered_presses(r)], [100])

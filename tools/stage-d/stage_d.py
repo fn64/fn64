@@ -205,7 +205,36 @@ def responds(driven: dict, muted: dict, mute_from: int, crit: dict) -> dict:
     }
 
 
-def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit: dict) -> dict:
+POKE_FIELDS = 6  # the binary's --poke-at-s START tap
+
+
+def late_responds(driven: dict, probe: dict, crit: dict) -> bool:
+    p = responds(driven, probe, crit["probe_at_s"] * FPS, crit)
+    return p["verdict"] == "responds" and p["divergence_fraction"] >= crit["probe_divergence_fraction"]
+
+
+def poke_responds(poke: dict | None, probe: dict, crit: dict) -> str | None:
+    """Did one START tap at the probe point change the muted run's frames?
+
+    `responds`: input reaches the game, so a late probe that changed nothing
+    met a game state that ignores the policy's buttons (a CPU turn, a cutscene).
+    `ignored`: START was read and changed nothing either. `not_read`: the guest
+    did not poll during the tap.
+    """
+    if poke is None or "trace" not in poke or "trace" not in probe:
+        return None
+    at = poke["poke_at"]
+    a, b = poke["trace"]["frame"], probe["trace"]["frame"]
+    if first_divergence(a[:at], b[:at]) is not None:
+        return "nondeterministic"
+    if not any(poke["trace"]["polls"][at:at + POKE_FIELDS]):
+        return "not_read"
+    div = first_divergence(a, b, at)
+    return "responds" if div is not None and div - at <= crit["response_window_s"] * FPS else "ignored"
+
+
+def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit: dict,
+            poke: dict | None = None) -> dict:
     """D0/D1/D2 plus the first blocking reason, per docs/STAGE-D.md."""
     out: dict = {"d0": False, "d1": False, "d2": False}
     if driven is None or "trace" not in driven:
@@ -273,6 +302,10 @@ def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit:
         ("static_screen", late["distinct_fraction"] >= crit["distinct_fraction"]),
         ("audio_silent", late["audio_fraction"] >= crit["audio_fraction"]),
     ]
+    if not checks[0][1] and p["verdict"] in ("responds", "no_divergence"):
+        out["poke"] = poke_responds(poke, probe, crit)
+        if out["poke"] == "responds":
+            checks[0] = ("late_input_unused", False)
     if p["verdict"] == "nondeterministic":
         checks[0] = ("nondeterministic", False)
     elif p["verdict"] == "muted_run_failed":
@@ -333,7 +366,7 @@ class Gate:
 
 
 def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_from_s: float | None, snaps: bool,
-            stop_on_divergence_from: Path | None = None) -> dict | None:
+            stop_on_divergence_from: Path | None = None, poke_at_s: float | None = None) -> dict | None:
     record = out_dir / "run.json"
     if record.exists():
         return load_run(record)
@@ -344,6 +377,8 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         cmd += ["--mute-from-s", str(mute_from_s)]
     if stop_on_divergence_from is not None:
         cmd += ["--stop-on-divergence-from", str(stop_on_divergence_from)]
+    if poke_at_s is not None:
+        cmd += ["--poke-at-s", str(poke_at_s)]
     if snaps and args.ffmpeg:
         cmd += ["--snap-every-s", "30", "--ffmpeg", args.ffmpeg]
     if snaps and getattr(args, "diag_census", True):
@@ -416,7 +451,12 @@ def rom_pipeline(args, gate: Gate, crit: dict, entry: dict) -> None:
     d1 = responds(driven, control, 0, crit) if control and "trace" in control else {"verdict": "missing"}
     probe_end = crit["probe_at_s"] + crit["probe_len_s"]
     if d1["verdict"] == "responds" and len(driven["trace"]["frame"]) >= probe_end * FPS:
-        capture(args, gate, rom, root / "probe", probe_end, crit["probe_at_s"], False)
+        probe = capture(args, gate, rom, root / "probe", probe_end, crit["probe_at_s"], False)
+        # A late probe that changed nothing gets one START tap instead: it
+        # stops at the first divergence, so a responsive game costs little.
+        if probe and "trace" in probe and not late_responds(driven, probe, crit):
+            capture(args, gate, rom, root / "poke", probe_end, crit["probe_at_s"], False,
+                    root / "probe" / "run.json", crit["probe_at_s"])
 
 
 def cmd_build(_args) -> None:
@@ -497,6 +537,7 @@ def cmd_analyze(args) -> None:
             load_run(root / "control" / "run.json"),
             load_run(root / "probe" / "run.json"),
             crit,
+            load_run(root / "poke" / "run.json"),
         )
     write_json(args.out / "verdicts.json", verdicts)
     timing = timing_check([args.out / "runs" / e["sha256"][:12] / "driven" for e in sel], args.out)
