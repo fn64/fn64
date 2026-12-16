@@ -360,7 +360,6 @@ next lane doesn't argue it again and a capture can settle it later.
   END more than 4 KiB past it, once with an END offset below START and once
   above. It then reads back DPC_CURRENT, DPC_END and DPC_STATUS, and the
   framebuffer.
-||||||| parent of ba1b25490 (render: ZMODE_INTER writes a wrapping front-and-farther fragment unadjusted, counted)
 
 ## 9. `ZMODE_INTER` coverage adjustment on a wrapping fragment
 
