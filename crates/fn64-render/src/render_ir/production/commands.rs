@@ -116,6 +116,33 @@ pub enum RdpStateCommand {
         before: Option<RdpStateIdentity>,
         after: RdpStateIdentity,
     },
+    /// RDP opcode `0x2c`: the combiner's `K4`/`K5` inputs read this
+    /// register (`K0`..`K3` feed the texture filter's YUV conversion).
+    SetConvert {
+        location: RawDpcCommandLocation,
+        raw_words: Box<[u32]>,
+        convert: NeutralConvert,
+        before: Option<RdpStateIdentity>,
+        after: RdpStateIdentity,
+    },
+    /// RDP opcode `0x2b`: red channel of the combiner's `KEY_CENTER` /
+    /// `KEY_SCALE` inputs and of chroma keying.
+    SetKeyR {
+        location: RawDpcCommandLocation,
+        raw_words: Box<[u32]>,
+        key: NeutralKeyR,
+        before: Option<RdpStateIdentity>,
+        after: RdpStateIdentity,
+    },
+    /// RDP opcode `0x2a`: green and blue channels of the same key
+    /// registers.
+    SetKeyGb {
+        location: RawDpcCommandLocation,
+        raw_words: Box<[u32]>,
+        key: NeutralKeyGb,
+        before: Option<RdpStateIdentity>,
+        after: RdpStateIdentity,
+    },
     /// RDP opcode `0x2d`, admitted as **tracked state only**: the rect
     /// is carried here so a stream containing `SetScissor` parses and
     /// plans instead of dying at `UnsupportedCommand`, but no draw,

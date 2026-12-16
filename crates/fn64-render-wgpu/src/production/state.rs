@@ -78,6 +78,9 @@ pub(super) struct RdpDrawState {
         Option<fn64_render::NeutralTileDescriptor>,
         Option<fn64_render::NeutralTileSize>,
     ); 8],
+    /// `SetConvert`/`SetKeyR`/`SetKeyGB` current at this stream position,
+    /// read by the combiner's `K4`/`K5`/`KEY_CENTER`/`KEY_SCALE` inputs.
+    pub(super) combiner_constants: crate::CombinerConstantRegisters,
 }
 
 impl RdpDrawState {
@@ -95,6 +98,11 @@ impl RdpDrawState {
             color_image: state.color_image(),
             z_image_address: state.z_image().map(|z| z.address().get()),
             tiles: durable_neutral_tiles(state),
+            combiner_constants: crate::CombinerConstantRegisters {
+                convert: state.convert(),
+                key_r: state.key_r(),
+                key_gb: state.key_gb(),
+            },
         }
     }
 
@@ -159,6 +167,34 @@ impl RdpDrawState {
             }
             RdpStateCommand::SetZImage { address, .. } => {
                 self.z_image_address = Some(*address);
+            }
+            RdpStateCommand::SetConvert { convert, .. } => {
+                let [k0, k1, k2, k3, k4, k5] = convert.coefficients;
+                self.combiner_constants.convert = Some(crate::state::SetConvertState {
+                    k0,
+                    k1,
+                    k2,
+                    k3,
+                    k4,
+                    k5,
+                });
+            }
+            RdpStateCommand::SetKeyR { key, .. } => {
+                self.combiner_constants.key_r = Some(crate::state::SetKeyRState {
+                    width_r: key.width,
+                    center_r: key.center,
+                    scale_r: key.scale,
+                });
+            }
+            RdpStateCommand::SetKeyGb { key, .. } => {
+                self.combiner_constants.key_gb = Some(crate::state::SetKeyGbState {
+                    width_g: key.width_g,
+                    width_b: key.width_b,
+                    center_g: key.center_g,
+                    scale_g: key.scale_g,
+                    center_b: key.center_b,
+                    scale_b: key.scale_b,
+                });
             }
             RdpStateCommand::SetTile {
                 tile_index,

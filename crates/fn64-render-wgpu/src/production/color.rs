@@ -2629,7 +2629,8 @@ fn lower_schedule_for_gpu_rdp_raster(
                     draw_state.combine_params,
                     draw_state.env_color,
                     draw_state.prim_color,
-                );
+                )
+                .with_constants(draw_state.combiner_constants);
                 let blend_registers = crate::targets::TexrectBlendRegisters::new(
                     draw_state.blend_color,
                     draw_state.fog_color,
@@ -2714,7 +2715,8 @@ fn lower_schedule_for_gpu_rdp_raster(
                     draw_state.combine_params,
                     draw_state.env_color,
                     draw_state.prim_color,
-                );
+                )
+                .with_constants(draw_state.combiner_constants);
                 // The GPU raster has no per-pixel LOD stage; drawing such a
                 // triangle from its base tile would be a silent substitution.
                 if crate::targets::triangle_runs_lod_stage(other_mode, &triangle, shading) {

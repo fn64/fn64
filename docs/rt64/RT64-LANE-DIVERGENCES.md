@@ -969,6 +969,12 @@ unreachable today or blocked behind another row.
   staged fall through to `base_inputs`' `unwrap_or(Color4::from_wire(0))`
   and combine against black. Both matches are widened.
 
+  **Later: `K4`, `K5`, `KeyCenter` and `KeyScale` admitted.** The raw-DPC
+  plan now carries `SetConvert`/`SetKeyR`/`SetKeyGB` as state commands, and
+  each draw snapshots them (`CombinerConstantRegisters`). A caller without
+  that snapshot (HLE, the combined fill rectangle) still refuses them. Unset
+  registers read zero and count a diag (docs/HARDWARE-AMBIGUITY.md entry 7).
+
   Note for future rows: the pre-existing exhaustive sweep derived its
   expectation from `ADMITTED_COLOR_INPUTS` itself, so it could not fail
   when that constant changed. The new test

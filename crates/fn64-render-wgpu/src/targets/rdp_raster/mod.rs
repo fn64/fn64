@@ -661,6 +661,15 @@ impl CombinerProgram {
     pub(crate) const fn shading(self) -> TexrectShading {
         self.shading
     }
+
+    /// Whether the cycles this program evaluates read `K4`, `K5`,
+    /// `KEY_CENTER` or `KEY_SCALE`.
+    pub(crate) fn reads_constant_registers(self) -> bool {
+        admitted_cycle_evaluation(self.cycle_type)
+            .ok()
+            .and_then(|evaluation| evaluation.validated_cycles())
+            .is_some_and(|cycles| self.shading.reads_constant_registers(cycles))
+    }
 }
 
 /// Validated Fill-cycle `FillRectangle` operation tied to its target [`ColorTargetKey`].

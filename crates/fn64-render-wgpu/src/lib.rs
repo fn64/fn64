@@ -337,7 +337,8 @@ pub(crate) use state::{
     TextureLutMode,
 };
 pub use state::{
-    AlphaDither, Color4, CycleType, ImageFormat, OtherMode, PixelSize, PrimDepth, RgbDither,
+    AlphaDither, Color4, CombinerConstantRegisters, CycleType, ImageFormat, OtherMode, PixelSize,
+    PrimDepth, RgbDither,
 };
 pub use targets::TargetGeneration;
 pub(crate) use targets::{

@@ -199,3 +199,33 @@ next lane doesn't argue it again and a capture can settle it later.
   over TMEM nothing loaded, both before any load, and read back the colour
   image. Repeat across several cold boots, because power-on SRAM may not be
   stable.
+
+## 7. Power-on `SetConvert`/`SetKey` registers, and the `K4`/`K5` scale
+
+- **Decision:** the combiner's `K4`/`K5` read the `SetConvert` and
+  `KEY_CENTER`/`KEY_SCALE` read the `SetKeyR`/`SetKeyGB` current at the
+  draw's stream position (`RdpDrawState` in
+  `crates/fn64-render-wgpu/src/production/state.rs`). A register the guest
+  never wrote reads zero and counts a `NeverWritten` diag per draw that reads
+  it: `rdp.convert_unset`, `rdp.key_unset` (`TexrectShading::base_inputs`).
+  `K4` is its signed nine-bit field over 255 and `K5` over 256; centers and
+  scales are over 255 (`CombinerConstantRegisters` in `state.rs`). The GPU
+  tile raster uploads none of these, so such draws run on the CPU lane.
+- **Alternatives:** refuse the draw (fn64's behavior before this entry); the
+  public `gbi.h` `G_CV_K0`..`G_CV_K5` YUV defaults, which fn64-render-reference
+  uses as its starting value (a microcode convention, not a power-on value);
+  `K5` over 255 like the colour inputs.
+- **Sources:** SGI's public *RDP Command Summary* ("Set Convert", "Set Key
+  R/GB") gives the field layouts and names `K4` an offset and `K5` a scale;
+  neither it nor n64brew gives the registers' reset contents. The scales
+  follow fn64-render-reference (`gbi/types.rs` `ConvertState::k4`/`k5`,
+  `KeyState::center_unit`/`scale_unit`), which is fn64's own reading, not a
+  silicon measurement.
+- **ROMs:** b5470d259dfe reads `K5` in colour slot C on a raw triangle;
+  8ea70445136f reads `KEY_SCALE` in colour slot C on a texture rectangle.
+  Both aborted the render task on the refusal.
+- **Settle:** silicon vectors after a cold boot that draw with
+  `(PRIMITIVE - K4) * K5` and `(PRIMITIVE - KEY_CENTER) * KEY_SCALE` before
+  any `SetConvert`/`SetKey*`, then again after writing extreme fields (`K4`
+  = -256 and 255, `K5` = -256 and 255, scale 255), reading back the colour
+  image.

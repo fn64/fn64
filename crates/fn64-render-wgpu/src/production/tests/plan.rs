@@ -2395,6 +2395,7 @@ fn plan_collector_snapshots_distinct_fog_colors_through_a_and_b_triangles() {
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: seed_other_mode,
             combine: seed_combine,
             blend_color: Color4::from_wire(0),
@@ -2494,6 +2495,7 @@ fn plan_collector_snapshots_scissor_per_triangle() {
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: seed_other_mode,
             combine: seed_combine,
             blend_color: Color4::from_wire(0),
@@ -2567,6 +2569,7 @@ fn plan_collector_carries_a_seeded_scissor_into_a_packet_that_sets_none() {
     let seeded = crate::targets::RdpScissorRect::from_wire_quarter_pixels(2, 40, 44, 48, 52);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: OtherMode::from_wire(0, 0),
             combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
@@ -2712,6 +2715,7 @@ fn plan_collector_binds_the_tile_a_raw_triangle_s_own_wire_word_names() {
 
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: OtherMode::from_wire(0, 0),
             combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
@@ -2769,6 +2773,7 @@ fn plan_collector_binds_tile_zero_when_a_raw_triangle_s_wire_word_names_it() {
 
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: OtherMode::from_wire(0, 0),
             combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
@@ -2939,6 +2944,7 @@ fn plan_collector_snapshots_distinct_env_and_prim_colors_through_a_and_b_triangl
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: seed_other_mode,
             combine: seed_combine,
             blend_color: Color4::from_wire(0),
@@ -3006,6 +3012,7 @@ fn plan_collector_seeded_env_and_prim_color_resolve_a_triangle_with_no_in_plan_s
     let seed_prim_color = PrimColor::from_wire(15 | (7 << 8), 0x6666_6666);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: seed_other_mode,
             combine: seed_combine,
             blend_color: Color4::from_wire(0),
@@ -3035,6 +3042,7 @@ fn plan_collector_seeded_env_and_prim_color_resolve_a_triangle_with_no_in_plan_s
 fn plan_collector_snapshots_power_on_registers_for_a_triangle_with_no_state_command() {
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
@@ -3074,6 +3082,7 @@ fn plan_collector_seeded_resolves_a_triangle_with_no_in_plan_state_of_its_own() 
     assert_ne!(seed_combine, CombineParams::POWER_ON);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: seed_other_mode,
             combine: seed_combine,
             blend_color: Color4::from_wire(0),
@@ -3107,6 +3116,7 @@ fn plan_collector_snapshots_each_triangle_at_its_own_stream_position_not_the_fin
     let seed_combine = CombineParams::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: seed_other_mode,
             combine: seed_combine,
             blend_color: Color4::from_wire(0),
@@ -3154,6 +3164,7 @@ fn plan_collector_lets_an_in_plan_set_other_mode_override_the_seed() {
     let seed_other_mode = OtherMode::from_wire(0, 0);
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: seed_other_mode,
             combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
@@ -3191,6 +3202,7 @@ fn plan_collector_lets_an_in_plan_set_other_mode_override_the_seed() {
 fn plan_collector_walks_a_triangle_only_plan_without_panicking() {
     let mut collector = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: OtherMode::from_wire(0, 0),
             combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),

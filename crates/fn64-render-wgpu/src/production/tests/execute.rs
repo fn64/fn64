@@ -3972,6 +3972,7 @@ fn a_composed_packet_whose_fill_half_is_rejected_publishes_neither_half() {
 fn a_plan_collector_starts_from_the_durable_tile_registers() {
     let unseeded = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
@@ -4092,6 +4093,7 @@ fn a_plan_collector_starts_from_the_durable_tile_registers() {
     assert_eq!(neutral_size.high_t, 0x0789, "high_t is w1 bits 11:0");
     let seeded = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),

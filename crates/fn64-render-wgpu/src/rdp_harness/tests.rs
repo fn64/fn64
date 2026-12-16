@@ -408,6 +408,95 @@ fn the_harness_reaches_unsupported_color_input_for_lod_fraction_without_a_lod_st
     );
 }
 
+/// `(PRIMITIVE - K4) * K5 + 0` in colour, `PRIMITIVE` in alpha.
+const K4_K5_PROGRAM: ([u32; 4], [u32; 4]) = ([D_SLOT_PRIMITIVE, 7, 15, 7], [7, 7, 7, D_SLOT_PRIMITIVE]);
+
+fn upper_triangle() -> Tri {
+    Tri::flat().left_major().edges(2.0, 6.0).rows(0..3)
+}
+
+fn lower_triangle() -> Tri {
+    Tri::flat().left_major().edges(2.0, 6.0).rows(4..7)
+}
+
+/// **`K4` and `K5` read the `SetConvert` current at each draw.**
+///
+/// Prim 208 with K5 = 128 (one half): K4 = 40 gives 84, and K4 = -40 (a
+/// negative nine-bit field) gives 124. The second `SetConvert` sits between
+/// the two triangles, so the first draw must not see it. The expected frame
+/// draws the same triangles with those two primitive colours passed through.
+#[test]
+fn k4_and_k5_read_the_set_convert_current_at_each_draw() {
+    let frame = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine(crate::wire_words::combine_wire(K4_K5_PROGRAM.0, K4_K5_PROGRAM.1))
+        .prim_color(0xD0D0_D0FF)
+        .state(crate::wire_words::set_convert([0, 0, 0, 0, 40, 128]))
+        .triangle(upper_triangle())
+        .state(crate::wire_words::set_convert([0, 0, 0, 0, -40, 128]))
+        .triangle(lower_triangle())
+        .run();
+    let expected = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine_prim_passthrough()
+        .state(set_prim_color(0, 0, 0x5454_54FF))
+        .triangle(upper_triangle())
+        .state(set_prim_color(0, 0, 0x7C7C_7CFF))
+        .triangle(lower_triangle())
+        .run();
+    assert_ne!(frame.pixel(3, 1), frame.pixel(3, 5));
+    assert_eq!(frame.bytes, expected.bytes);
+}
+
+/// **A program reading `K5` before any `SetConvert` reads power-on zero.**
+#[test]
+fn k5_before_any_set_convert_reads_power_on_zero() {
+    let frame = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine(crate::wire_words::combine_wire(
+            [D_SLOT_PRIMITIVE, 8, 15, 7],
+            [7, 7, 7, D_SLOT_PRIMITIVE],
+        ))
+        .prim_color(0xC8C8_C8FF)
+        .triangle(upper_triangle())
+        .run();
+    let expected = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine_prim_passthrough()
+        .prim_color(0x0000_00FF)
+        .triangle(upper_triangle())
+        .run();
+    assert_eq!(frame.bytes, expected.bytes);
+}
+
+/// **A texture rectangle's `KEY_CENTER`/`KEY_SCALE` take red from `SetKeyR`
+/// and green/blue from `SetKeyGB`.**
+///
+/// `(PRIMITIVE - KEY_CENTER) * KEY_SCALE`, prim 212, centers (40, 16, 0),
+/// scales 255 (one): (172, 196, 212).
+#[test]
+fn a_texrects_key_center_and_scale_assemble_set_key_r_and_set_key_gb() {
+    let frame = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine(crate::wire_words::combine_wire(
+            [D_SLOT_PRIMITIVE, 6, 6, 7],
+            [7, 7, 7, D_SLOT_PRIMITIVE],
+        ))
+        .prim_color(0xD4D4_D4FF)
+        .state(crate::wire_words::set_key_r(0, 40, 255))
+        .state(crate::wire_words::set_key_gb([0, 0], [16, 0], [255, 255]))
+        .texrect(0, 8, 2, 12, 6)
+        .run();
+    let expected = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .combine_prim_passthrough()
+        .prim_color(0xACC4_D4FF)
+        .texrect(0, 8, 2, 12, 6)
+        .run();
+    assert_ne!(frame.pixel(9, 3), frame.pixel(0, 0));
+    assert_eq!(frame.bytes, expected.bytes);
+}
+
 /// **Every `TexrectExecutionError` variant is accounted for.**
 ///
 /// This is the test the design doc asks for: iterate the variants and state,

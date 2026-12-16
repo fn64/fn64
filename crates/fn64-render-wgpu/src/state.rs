@@ -865,6 +865,60 @@ impl SetKeyGbState {
     }
 }
 
+/// The `SetConvert` and `SetKeyR`/`SetKeyGB` registers current at one draw's
+/// stream position: the combiner's `K4`/`K5` and `KEY_CENTER`/`KEY_SCALE`
+/// inputs read them. `None` is a register the guest has not written; its
+/// fields read as power-on zero (`docs/HARDWARE-AMBIGUITY.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CombinerConstantRegisters {
+    pub(crate) convert: Option<SetConvertState>,
+    pub(crate) key_r: Option<SetKeyRState>,
+    pub(crate) key_gb: Option<SetKeyGbState>,
+}
+
+impl CombinerConstantRegisters {
+    pub(crate) const fn convert_written(self) -> bool {
+        self.convert.is_some()
+    }
+
+    pub(crate) const fn key_written(self) -> bool {
+        self.key_r.is_some() && self.key_gb.is_some()
+    }
+
+    /// `K4` as a combiner input: the signed nine-bit field over 255, the
+    /// scale of the 8-bit colour inputs it is subtracted from.
+    pub(crate) fn k4(self) -> f32 {
+        self.convert
+            .map_or(0.0, |convert| f32::from(signed_9(convert.k4)) / 255.0)
+    }
+
+    /// `K5` as a combiner input: the signed nine-bit field over 256, the
+    /// scale of the multiplier slot it is read in.
+    pub(crate) fn k5(self) -> f32 {
+        self.convert
+            .map_or(0.0, |convert| f32::from(signed_9(convert.k5)) / 256.0)
+    }
+
+    /// `KEY_CENTER`: red from `SetKeyR`, green and blue from `SetKeyGB`,
+    /// each over 255.
+    pub(crate) fn key_center(self) -> [f32; 3] {
+        let r = self.key_r.map_or(0, |key| key.center_r);
+        let (g, b) = self.key_gb.map_or((0, 0), |key| (key.center_g, key.center_b));
+        [r, g, b].map(|value| f32::from(value) / 255.0)
+    }
+
+    /// `KEY_SCALE`, assembled like [`Self::key_center`].
+    pub(crate) fn key_scale(self) -> [f32; 3] {
+        let r = self.key_r.map_or(0, |key| key.scale_r);
+        let (g, b) = self.key_gb.map_or((0, 0), |key| (key.scale_g, key.scale_b));
+        [r, g, b].map(|value| f32::from(value) / 255.0)
+    }
+}
+
+const fn signed_9(raw: u16) -> i16 {
+    ((raw << 7) as i16) >> 7
+}
+
 /// Durable renderer state is immutable to the decoder. A caller can publish a
 /// staged result only at a later owner-controlled commit boundary.
 #[derive(Debug, PartialEq, Eq)]
@@ -1109,17 +1163,14 @@ impl RdpState {
         self.fog_color
     }
 
-    #[cfg(test)]
     pub(crate) const fn convert(&self) -> Option<SetConvertState> {
         self.convert
     }
 
-    #[cfg(test)]
     pub(crate) const fn key_r(&self) -> Option<SetKeyRState> {
         self.key_r
     }
 
-    #[cfg(test)]
     pub(crate) const fn key_gb(&self) -> Option<SetKeyGbState> {
         self.key_gb
     }

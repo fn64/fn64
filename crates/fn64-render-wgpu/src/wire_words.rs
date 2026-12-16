@@ -39,6 +39,10 @@ pub(crate) const RAW_TRIANGLE_SHADE: u8 = 0x0c;
 pub(crate) const SET_OTHER_MODE: u8 = 0x2f;
 pub(crate) const SET_COMBINE: u8 = 0x3c;
 pub(crate) const SET_PRIM_COLOR: u8 = 0x3a;
+pub(crate) const SET_CONVERT: u8 = 0x2c;
+pub(crate) const TEXTURE_RECTANGLE: u8 = 0x24;
+pub(crate) const SET_KEY_R: u8 = 0x2b;
+pub(crate) const SET_KEY_GB: u8 = 0x2a;
 
 // --- triangle edge words ---------------------------------------------------
 
@@ -198,6 +202,37 @@ pub(crate) const fn set_combine(low: u32, high: u32) -> [u32; 2] {
 /// 7..0, and the RGBA colour in word 1.
 pub(crate) const fn set_prim_color(lod_frac: u32, lod_min: u32, color: u32) -> [u32; 2] {
     [word(SET_PRIM_COLOR, lod_min << 8 | lod_frac), color]
+}
+
+/// `SetConvert`'s two words from K0..K5, each a signed nine-bit field: K0 at
+/// payload bits 21..13, K1 at 12..4, K2 split across payload 3..0 and word 1
+/// 31..27, then K3 at 26..18, K4 at 17..9 and K5 at 8..0 of word 1.
+pub(crate) const fn set_convert(k: [i16; 6]) -> [u32; 2] {
+    const fn field(value: i16) -> u32 {
+        (value as u32) & 0x1ff
+    }
+    [
+        word(SET_CONVERT, field(k[0]) << 13 | field(k[1]) << 4 | field(k[2]) >> 5),
+        (field(k[2]) & 0x1f) << 27 | field(k[3]) << 18 | field(k[4]) << 9 | field(k[5]),
+    ]
+}
+
+/// `SetKeyR`'s two words: red width at word 1 bits 27..16, center at 15..8,
+/// scale at 7..0.
+pub(crate) const fn set_key_r(width: u32, center: u8, scale: u8) -> [u32; 2] {
+    [
+        word(SET_KEY_R, 0),
+        (width & 0xfff) << 16 | (center as u32) << 8 | scale as u32,
+    ]
+}
+
+/// `SetKeyGB`'s two words: green and blue widths in the payload, then green
+/// center/scale and blue center/scale in word 1, high byte first.
+pub(crate) const fn set_key_gb(widths: [u32; 2], center: [u8; 2], scale: [u8; 2]) -> [u32; 2] {
+    [
+        word(SET_KEY_GB, (widths[0] & 0xfff) << 12 | (widths[1] & 0xfff)),
+        (center[0] as u32) << 24 | (scale[0] as u32) << 16 | (center[1] as u32) << 8 | scale[1] as u32,
+    ]
 }
 
 /// The two packed `SetCombine` bitfield slices for a combiner program named by
