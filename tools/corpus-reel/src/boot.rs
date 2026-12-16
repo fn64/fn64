@@ -90,7 +90,7 @@ fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
     })
 }
 
-fn derive_cic_boot_context(rom: &[u8], entry_pc: u32) -> BootContext {
+fn derive_cic_boot_context(rom: &[u8], entry_pc: u32, entry_count: Option<u32>) -> BootContext {
     let rom_sha256: [u8; 32] = Sha256::digest(rom).into();
     let ipl3_sha256: [u8; 32] = Sha256::digest(&rom[fn64_runtime::IPL3_ROM_START..fn64_runtime::IPL3_ROM_END]).into();
     let cic_seed: u64 = match fn64_runtime::Ipl3Build::identify(rom) {
@@ -112,6 +112,7 @@ fn derive_cic_boot_context(rom: &[u8], entry_pc: u32) -> BootContext {
     cp0[12] = 0x3400_0000;
     cp0[15] = 0x0000_0b10;
     cp0[16] = 0x7006_e463;
+    cp0[9] = entry_count.map_or(0, u64::from);
     BootContext {
         schema: BOOT_CONTEXT_SCHEMA_V1.to_string(),
         producer: "cic-architectural-derived (non-black-box)".to_string(),
@@ -150,6 +151,9 @@ pub struct BootOptions {
     pub host_kernel: bool,
     /// `None` keeps the cartridge save in memory, gone when the process exits.
     pub save_storage: Option<SaveOpener>,
+    /// Diagnostic: CP0 Count at game entry, in Count ticks (46.875 MHz).
+    /// `None` keeps 0 (docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry).
+    pub diag_entry_count: Option<u32>,
 }
 
 pub fn boot(
@@ -166,6 +170,7 @@ pub fn boot(
             wait_pc_telemetry: false,
             host_kernel: false,
             save_storage: None,
+            diag_entry_count: None,
         },
     )
 }
@@ -194,6 +199,7 @@ pub fn boot_with_program(
         wait_pc_telemetry,
         host_kernel,
         save_storage,
+        diag_entry_count,
     } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
@@ -443,7 +449,10 @@ pub fn boot_with_program(
             .expect("publish relocated boot-bank DMA");
     }
     let validated = bootstrap.commit().expect("commit bootstrap");
-    let boot_context = derive_cic_boot_context(&rom.bytes, entry_pc);
+    let boot_context = derive_cic_boot_context(&rom.bytes, entry_pc, diag_entry_count);
+    if let Some(count) = diag_entry_count {
+        eprintln!("[{log_tag}] diag_entry_count={count}");
+    }
 
     if with_static_entry {
         fn64_abi::recompiled::boot_thread0_validated_catalog_generation_program_with_dynamic_mapped_v1(

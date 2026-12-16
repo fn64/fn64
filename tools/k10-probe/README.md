@@ -48,6 +48,8 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --save-type sram|eeprom4k|eeprom16k|flash   (default: flash if osFlash* is bound, else sram)
     --sample-wait-pc      execution-destination history and spin telemetry
     --only-guest-kernel   exit without running when the boot is HostKernel (only with --host-kernel)
+    --diag-entry-count TICKS  diagnostic: CP0 Count at game entry (default 0;
+                          docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry)
     --host-kernel         diagnostic: HostKernel when discovery binds a whole kernel core. The
                           default is GuestKernel, which drops every boot binding and the
                           dynamic recognizer

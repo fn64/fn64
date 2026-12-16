@@ -585,6 +585,7 @@ fn main() {
             wait_pc_telemetry: false,
             host_kernel: false,
             save_storage,
+            diag_entry_count: None,
         },
     );
     let pak_file = args.controller_pak.then(|| {

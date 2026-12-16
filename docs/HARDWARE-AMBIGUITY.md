@@ -131,11 +131,23 @@ next lane doesn't argue it again and a capture can settle it later.
 ## 3. CP0 Count at game entry
 
 - **Decision:** 0. `derive_cic_boot_context` (`tools/corpus-reel/src/boot.rs`)
-  leaves Count unset in the derived boot context.
+  leaves Count unset in the derived boot context. `k10-probe
+  --diag-entry-count TICKS` seeds it for diagnosis only.
 - **Alternatives:**
   - A value measured at the IPL3 handoff: one constant per IPL3 variant, since
     each CIC's IPL3 runs different code. Never one value per ROM.
   - The boot-capture context from a reference core.
+  - Run the cart's own IPL3 (ROM 0x40 to 0x1000, not PIF firmware) and
+    count its cycles. Boot capture already runs a bare-metal VR4300 with PIF
+    RAM and PI and SI DMA, so running it is feasible. It would not give the
+    hardware value alone. Count also runs during the PIF ROM's code before
+    IPL3, which fn64 may not source. IPL3's own time goes to instruction
+    fetches from SP DMEM, its checksum loop over the copied code, and the
+    1 MiB boot copy by PI DMA. Boot capture charges none of these at a
+    hardware cost: its DMA completes at once and its Count is half the
+    retired instructions. The result would come from fn64's timing model
+    and still need one measurement per IPL3 variant to
+    calibrate.
 - **Sources:** no allowed document states Count at the handoff. From ares'
   source (ISC): Count is 0 at power-on and advances through the real PIF and
   IPL3 code, with no fixed value at the handoff. The mupen64plus-core
@@ -154,6 +166,20 @@ next lane doesn't argue it again and a capture can settle it later.
     must already be at or above the threshold.
   - HostKernel hides this because the host `osContInit` never calls the
     guest's `osSetTimer`.
+  - e323fa5e4822 fails a different way for the same reason. Its controller
+    thread waits in `osContInit`'s 0.5 s timer, using the same queue it later
+    uses for SI completions. The main thread posts two commands to that
+    queue in the meantime, and `osContInit` takes them as SI completions. It
+    then starts its read DMA while the write DMA is still running, so the
+    read is dropped as SI-busy. The game's controller state machine then
+    waits forever (RDRAM dumps walked with libultra's thread list, write
+    watches on the queue).
+  - Seeding Count at 23,437,500 at entry (a local k10-probe build, 600
+    fields, nightly flags, 2026-12-16) recovers all four: 3190fbb3e565 249
+    gfx tasks, 88268ce770ff 249, c5b7cf3523de 248, e323fa5e4822 14. Control
+    515b2302fefe is unchanged; 1a4672323200 has 542 gfx tasks against 515 in
+    #768, not checked for run noise. The other 8 ROMs in the live-VI,
+    no-gfx list did not move.
   - The mupen debugger reads 17,838,726 at `osContInit`, under the
     threshold. Either its HLE boot clock runs short of hardware or that read
     was not this call; not settled. The fix may also need the time from
@@ -164,8 +190,14 @@ next lane doesn't argue it again and a capture can settle it later.
   session (tools/ares/README.md) that breaks at the entry PC and at
   `osContInit` and reads Count at both. Tried 2026-12-15 on ares v148 with
   HLE boot (no PIF firmware) on both ROMs plus 1a4672323200. The game runs,
-  but entry-PC breakpoints never fired, so no value was captured (#413). Then seed one documented value per
-  IPL3 variant and rerun the three ROMs and controls40 under GuestKernel.
+  but entry-PC breakpoints never fired, so no value was captured (#413). Then
+  seed one documented value per IPL3 variant and rerun the four ROMs and
+  controls40 under GuestKernel.
+- **Next:** the nightly arms `census-entry-count-05s` (23,437,500) and
+  `census-entry-count-10s` (46,875,000) run the whole corpus against the
+  default. If the results do not change above the lower bound, the default
+  becomes 23,437,500. That value is derived, not tuned: these carts work on
+  hardware, so Count at their `osContInit` is at least the threshold.
 
 ## 4. DPC counter rates (CLOCK, BUFBUSY, PIPEBUSY, TMEM)
 
