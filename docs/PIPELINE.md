@@ -437,7 +437,10 @@ the order it lands, each landing separately with its measured saving:
    corpus-ledger nightly for the day has finished (the trial measures landings, not the batch),
    unless the policy is byte for byte what pm's last sync installed (pool 3, unmarked), and unless
    the minute utilization sampler's launchd job is loaded and its last three records, a minute
-   apart, ran the trial's check. The sampler runs that check before it samples. That check rolls
+   apart, ran the trial's check. The sampler runs that check before it samples. The check and its reports run no git
+   binary: under launchd, git's open() of the runner worktree's gitfile, which points into
+   /Volumes/External, blocks (it stalled the sampler for two hours on 16 Dec), while the sampler's
+   own Python reads there work; `gate_measure.git_common_dir` reads the gitfile instead. That check rolls
    back to 3 and removes the flag when load1 was above 28 at ten samples in a row, when the window
    ends, when the trial's state or the policy cannot be used, or when it finds the marker with no
    active trial; a pm sync that rewrites the policy ends the trial without a write.

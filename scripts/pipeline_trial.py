@@ -42,6 +42,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -51,6 +52,9 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gate_measure import git_common_dir  # noqa: E402
 
 POLICY = Path.home() / ".config/pm/bin/capacity-policy.json"
 STATE = Path.home() / ".local/state/pm/fn64-corpus-audit/gate-speed/trial"
@@ -78,10 +82,8 @@ def now_iso(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
 
 
-def flag_path(cwd=".") -> Path:
-    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=cwd, capture_output=True,
-                            text=True, check=True).stdout.strip()
-    return (Path(cwd) / common).resolve() / "fn64-gate-runs" / FLAG_NAME
+def flag_path(start=".") -> Path:
+    return git_common_dir(start) / "fn64-gate-runs" / FLAG_NAME
 
 
 def alert(msg):
@@ -136,14 +138,27 @@ def sampler_ready(now: float, samples=SAMPLES, loaded=sampler_loaded) -> str | N
     return None
 
 
-def pm_installed_policy(installed=PM_INSTALLED, repo=PM_REPO) -> bytes:
+def pm_installed_policy(installed=PM_INSTALLED, repo=PM_REPO, cache=None) -> bytes:
     """The capacity policy bytes pm's last sync installed: from installed.json's commit, checked
-    against the hash it recorded."""
+    against the hash it recorded. `cache` keeps the last verified bytes (start fills it from a
+    shell), so a rollback from the launchd sampler needs git only when a sync changed the hash."""
     inst = json.loads(Path(installed).read_text())
+    want = inst["files"][POLICY_DEST]
+    if cache is not None:
+        with contextlib.suppress(OSError):
+            data = Path(cache).read_bytes()
+            if hashlib.sha256(data).hexdigest() == want:
+                return data
     data = subprocess.run(["git", "-C", str(repo), "show", f"{inst['sha']}:{POLICY_SRC}"], capture_output=True,
                           check=True, timeout=30).stdout
-    if hashlib.sha256(data).hexdigest() != inst["files"][POLICY_DEST]:
+    if hashlib.sha256(data).hexdigest() != want:
         raise Refused(f"{POLICY_SRC} at {inst['sha'][:12]} does not match installed.json's hash")
+    if cache is not None:
+        with contextlib.suppress(OSError):
+            tmp = Path(cache).with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.chmod(0o600)
+            os.replace(tmp, cache)
     return data
 
 
@@ -166,7 +181,7 @@ class Trial:
         self.clock, self.report, self.capacity, self.notify = clock, report, capacity, notify
         self.ready = ready or (lambda: sampler_ready(self.clock()))
         self.pm_active = Path(pm_active)
-        self.installed_bytes = installed_bytes or pm_installed_policy
+        self.installed_bytes = installed_bytes or (lambda: pm_installed_policy(cache=self.state / "pm-policy.bytes"))
         self.file = self.state / "trial.json"
         self.events = self.state / "events.jsonl"
 
@@ -713,6 +728,40 @@ def self_test() -> int:
         assert pm_installed_policy(inst, repo) == b'{"slots": {"build": 3}}\n'
         inst.write_text(json.dumps({"sha": sha, "files": {POLICY_DEST: "0" * 64}}))
         assert "does not match" in refused(lambda: pm_installed_policy(inst, repo))
+        # The cache serves the verified bytes without git; a changed hash goes back to git.
+        inst.write_text(json.dumps({"sha": sha, "files": {POLICY_DEST: good}}))
+        cache = d / "pm-policy.bytes"
+        assert pm_installed_policy(inst, repo, cache) == cache.read_bytes() == b'{"slots": {"build": 3}}\n'
+        assert oct(cache.stat().st_mode & 0o777) == "0o600"
+        assert pm_installed_policy(inst, d / "no-repo", cache) == b'{"slots": {"build": 3}}\n'
+        inst.write_text(json.dumps({"sha": sha, "files": {POLICY_DEST: "1" * 64}}))
+        try:
+            pm_installed_policy(inst, d / "no-repo", cache)
+            raise AssertionError("a changed hash was served from the cache")
+        except subprocess.CalledProcessError:
+            pass
+
+        # The common dir is found without the git binary, for a checkout and for a worktree's gitfile.
+        real_run, subprocess.run = subprocess.run, None
+        try:
+            main = d / "repo"
+            (main / ".git" / "worktrees" / "w").mkdir(parents=True)
+            (main / ".git" / "worktrees" / "w" / "commondir").write_text("../..\n")
+            (d / "w" / "scripts").mkdir(parents=True)
+            (d / "w" / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'w'}\n")
+            assert flag_path(d / "w" / "scripts") == (main / ".git").resolve() / "fn64-gate-runs" / FLAG_NAME
+            assert flag_path(main) == (main / ".git").resolve() / "fn64-gate-runs" / FLAG_NAME
+            import gate_measure
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert gate_measure.main(["report", "--hours", "1"]) == 0
+            assert out.getvalue(), "report printed nothing without git"
+        finally:
+            subprocess.run = real_run
+        here = Path(__file__).resolve().parent
+        git_common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=here, capture_output=True, text=True,
+                                    timeout=30).stdout.strip()
+        if git_common:  # in a checkout: agrees with git
+            assert git_common_dir(here) == (here / git_common).resolve(), (git_common_dir(here), git_common)
 
         events = [json.loads(x)["event"] for x in tr.events.read_text().splitlines()]
         assert events.count("started") == 19 and events.count("rolled_back") == 19 and events.count("rollback_failed") == 5, events

@@ -374,6 +374,24 @@ def head_sha():
         return None
 
 
+def git_common_dir(start) -> Path:
+    """The repository's common git dir, read from `.git` (a dir, or a worktree's gitfile and its
+    `commondir`) without the git binary: under launchd, git's open() of a gitfile that points into
+    /Volumes/External blocks (macOS removable-volume consent), while Python's own reads do not."""
+    for d in (Path(start).resolve(), *Path(start).resolve().parents):
+        dot = d / ".git"
+        if dot.is_dir():
+            return dot
+        if dot.is_file():
+            text = dot.read_text().strip()
+            if not text.startswith("gitdir:"):
+                raise ValueError(f"{dot} is not a gitfile")
+            gitdir = (d / text.split(":", 1)[1].strip()).resolve()
+            common = gitdir / "commondir"
+            return (gitdir / common.read_text().strip()).resolve() if common.exists() else gitdir
+    raise FileNotFoundError(f"no .git above {start}")
+
+
 def events_path():
     try:
         common = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True,
@@ -602,7 +620,12 @@ def main(argv) -> int:
         return self_test()
     if argv[:1] == ["report"]:
         hours = float(argv[2]) if argv[1:2] == ["--hours"] else 24.0
-        path = events_path()
+        try:  # no git: the trial's rollback asks for this report from the launchd sampler
+            events = git_common_dir(Path(__file__).resolve().parent) / "fn64-gate-runs" / EVENTS_NAME
+            path = str(events) if events.exists() else None
+        except (OSError, ValueError) as e:
+            path = None
+            warn(f"no gate records: {e}")
         now = time.time()
         print(report(path, now - hours * 3600) if path else "no records")
         if path:
