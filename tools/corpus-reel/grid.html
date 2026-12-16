@@ -343,8 +343,10 @@ function tileHtml(t, variantNote) {
 }
 
 function famRowHtml(t) {
-  const f = famOf(t), others = f.members.filter(m => m.key !== f.head.key);
-  return `<div class="famrow" data-fam="${esc(famKey(t))}"><div class="vhead">${others.length} other variant${others.length === 1 ? "" : "s"} of ${f.head.id}: each has its own frame, stages and pins</div>${others.map(m => tileHtml(m, true)).join("")}</div>`;
+  const f = famOf(t), others = f.members.filter(m => m.key !== t.key && S.passing.includes(m));
+  if (!others.length) return "";
+  const of = others.length === f.members.length - 1 ? "" : " matching the filters";
+  return `<div class="famrow" data-fam="${esc(famKey(t))}"><div class="vhead">${others.length} other variant${others.length === 1 ? "" : "s"}${of} of ${t.id}: each has its own frame, stages and pins</div>${others.map(m => tileHtml(m, true)).join("")}</div>`;
 }
 
 function buildFamilies() {
@@ -376,19 +378,13 @@ function counts() {
     + ` · ${S.tiles.filter(t => t.flag).length} flagged · ${S.tiles.filter(t => tileAppr(t) !== "none").length} approved`;
   $("approvesel").textContent = `Approve selected (${S.selected.size})`;
 }
-function refreshTile(t) {
-  for (const m of (famOf(t) || { members: [t] }).members) {
-    for (const old of document.querySelectorAll(`.tile[data-key="${m.key}"]`)) {
-      const n = document.createElement("div"); n.innerHTML = tileHtml(m, !!old.closest(".famrow")); old.replaceWith(n.firstElementChild);
-    }
-  }
-  counts();
-}
+// A change to a ROM (approval, pin, flag, title label) can move it in or out of the active filters, so the grid is
+// filtered again every time; patching only the changed tile left an approved ROM under "unapproved" until a reload.
+function refreshTile() { render(); }
 function toggleFamily(t) {
-  const k = famKey(t), tileEl = document.querySelector(`#grid > .tile[data-key="${t.key}"]`);
-  if (S.expanded.has(k)) { S.expanded.delete(k); document.querySelector(`.famrow[data-fam="${CSS.escape(k)}"]`)?.remove(); }
-  else if (tileEl) { S.expanded.add(k); tileEl.insertAdjacentHTML("afterend", famRowHtml(t)); }
-  refreshTile(t);
+  const k = famKey(t);
+  if (S.expanded.has(k)) S.expanded.delete(k); else S.expanded.add(k);
+  render();
 }
 
 // ---- network ---------------------------------------------------------------------------------
@@ -664,6 +660,7 @@ async function drawSimilar() {
   el.innerHTML = list.length ? `<h3>Looks like, in other games</h3><div class="famlist">${list.map(row).join("")}</div>` : "";
 }
 function openModal(t, frame) {
+  if (!S.navList) S.navList = S.passing.slice();
   S.open = t; S.draft = null; S.sel = null;
   const big = frame || mainFrame(t);
   S.pick = big;
@@ -692,7 +689,7 @@ function drawFamilyBox(t) {
     `<button data-var="${m.key}" class="${m.key === t.key ? "cur" : ""}"><span class="id">${m.id}</span>${m.variant_role === "primary" ? `<span class="pill">primary</span>` : rolePill(m)}${pills(m)}${idChips(m)}<span class="hint">${mb(m)}${pinsOf(m).length ? ` · 📍${pinsOf(m).length}` : ""}${tileAppr(m) === "approved" ? " · ✓" : ""}</span></button>`).join("")}</div>
     ${t.variant_note ? `<div class="vnote">${esc(t.variant_note)}</div>` : ""}`;
 }
-function closeModal() { $("modal").classList.remove("open"); S.open = null; S.queue = null; S.draft = null; }
+function closeModal() { $("modal").classList.remove("open"); S.open = null; S.navList = null; S.queue = null; S.draft = null; }
 function step(delta) {
   if (!S.open) return;
   if (S.queue) {
@@ -701,7 +698,7 @@ function step(delta) {
     S.queue.i = i; $("err").textContent = ""; openModal(S.tiles.find(t => t.key === S.queue.keys[i]));
     return;
   }
-  const n = S.passing[S.passing.indexOf(S.open) + delta];
+  const n = S.navList[S.navList.indexOf(S.open) + delta];
   if (n) openModal(n);
 }
 function queueClass(t) {

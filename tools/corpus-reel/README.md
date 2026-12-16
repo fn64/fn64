@@ -88,6 +88,10 @@ the other variants, each a full tile with its own frame, stages, pins, approvals
 variants" in the header lists every ROM as its own tile again. A search or filter that only a variant
 matches shows that variant in place of the family's head, the review queue still walks every ROM, and
 pins and approvals stay per ROM sha. The modal lists the family and jumps between variants.
+Every change to a ROM (approve, revoke, pin, flag, title label) filters the grid again, so an approved tile
+leaves "unapproved" at once; an expanded family row lists only the variants that pass the filters. The modal's
+next and previous walk the list it was opened from, not the shrinking filtered one. `test_grid_browser.py`
+drives this in headless Chrome through `browser_check.mjs` (skipped, loudly, when Chrome or node is missing).
 
 Each ROM gets one role, from the header plus a byte comparison of the normalized dumps:
 `primary` (the lowest revision of the USA release, one per family), `padded` (the same image as another
