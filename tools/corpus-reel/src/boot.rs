@@ -285,6 +285,9 @@ pub fn boot_with_program(
         }
     }
     let profile = fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty());
+    // An unrequested save chip is only the neutral profile's guess: the
+    // guest's first device-specific access commits the real one.
+    let provisional_save = save_type.is_none();
     let save_type = save_type.unwrap_or(profile.save_type());
 
     let running_thread_global = match discover_guest_thread_globals(&boot_words, boot_va_start) {
@@ -351,9 +354,12 @@ pub fn boot_with_program(
     if let Some(audio) = audio {
         fn64_abi::set_audio_backend(audio, fn64_cpu_runtime::RDRAM_LEN);
     }
-    fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
-        save_type,
-    )));
+    let save = Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type));
+    if provisional_save {
+        fn64_abi::set_provisional_save(save);
+    } else {
+        fn64_abi::set_save(save);
+    }
     if let Some(handle) = flash_handle_vram {
         fn64_abi::set_flash_handle_vram(handle);
     }

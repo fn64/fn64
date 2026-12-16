@@ -413,6 +413,7 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
         return true;
     }
     if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
+        crate::save::commit_provisional_flash_for_dom2_write(offset, "PI_DOM2_ADDR2 write");
         let device = with_host(classify_pi_dom2_addr2_device);
         match device {
             PiDom2Addr2Device::SramBanked => {
@@ -1724,6 +1725,7 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
             unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
         match target {
             fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
+                crate::save::commit_provisional_flash_for_dom2_write(offset, "osEPiWriteIo_recomp");
                 if with_host(classify_pi_dom2_addr2_device) == PiDom2Addr2Device::FlashRam {
                     crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);
                     ctx.r2 = 0;

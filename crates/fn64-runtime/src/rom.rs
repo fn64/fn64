@@ -333,6 +333,9 @@ pub struct PiDma<R: RomStorage> {
     /// registered is a loud trap (see `sram_read_into`/`sram_write_from`),
     /// not a silent ROM read past its end -- the old bug this fix removes.
     save: Option<Box<dyn SaveStorage>>,
+    /// The installed store stands in for an unknown chip until the guest's
+    /// first device-specific access (see `set_provisional_save`).
+    save_provisional: bool,
     pending_eeprom_write: Option<PendingEepromWrite>,
     /// Successful EEPROM storage actions and timed SRAM DMA commits observed
     /// at their authoritative boundaries. This history is release evidence,
@@ -361,6 +364,7 @@ impl<R: RomStorage> PiDma<R> {
         PiDma {
             rom,
             save: None,
+            save_provisional: false,
             pending_eeprom_write: None,
             save_operations: Vec::new(),
         }
@@ -376,6 +380,33 @@ impl<R: RomStorage> PiDma<R> {
             "PiDma::set_save cannot replace a save store while an EEPROM write is pending"
         );
         self.save = Some(save);
+        self.save_provisional = false;
+    }
+
+    /// Install a stand-in store for a cartridge whose save chip is unknown.
+    /// The guest's first device-specific access decides the chip, as a real
+    /// cartridge has exactly one: an EEPROM block command, a FlashRAM command,
+    /// or an SRAM transfer each commit the store to that device.
+    pub fn set_provisional_save(&mut self, save: Box<dyn SaveStorage>) {
+        self.set_save(save);
+        self.save_provisional = true;
+    }
+
+    pub fn is_save_provisional(&self) -> bool {
+        self.save_provisional
+    }
+
+    /// Commit a provisional store to `device`, replacing it with a blank
+    /// store of that device when its geometry differs. A fixed store is never
+    /// replaced. Returns whether the store is now `device`.
+    pub fn commit_provisional_save(&mut self, device: SaveType) -> bool {
+        if self.save_provisional {
+            self.save_provisional = false;
+            if self.save_len() != Some(device.byte_len()) {
+                self.save = Some(Box::new(crate::save::InMemorySaveStorage::for_device(device)));
+            }
+        }
+        self.save_len() == Some(device.byte_len())
     }
 
     pub fn has_save(&self) -> bool {
@@ -420,7 +451,7 @@ impl<R: RomStorage> PiDma<R> {
         let PiDeviceAddress::SramOffset(offset) = completion.device else {
             return;
         };
-        if self.save_len() != Some(SaveType::SramBanked.byte_len()) {
+        if !self.commit_provisional_save(SaveType::SramBanked) {
             return;
         }
         self.save_operations.push(SaveOperationEvent {
@@ -447,6 +478,14 @@ impl<R: RomStorage> PiDma<R> {
                 data: pending.data,
                 ready_at: pending.ready_at,
             })
+    }
+
+    /// Commit a provisional store to the EEPROM part its probe answered.
+    pub fn commit_provisional_eeprom(&mut self) {
+        if self.save_provisional && self.eeprom_kind().is_err() {
+            self.commit_provisional_save(SaveType::Eeprom4k);
+        }
+        self.save_provisional = false;
     }
 
     fn eeprom_kind(&self) -> Result<EepromKind, EepromError> {
@@ -480,8 +519,14 @@ impl<R: RomStorage> PiDma<R> {
         });
     }
 
+    /// A provisional store answers the probe as the 4-Kbit part, the common
+    /// EEPROM chip: games that require exactly that type reject a 16-Kbit
+    /// answer. A block command then commits the store to that part.
     pub fn eeprom_status(&mut self, now: Cycles) -> Option<EepromStatus> {
         self.advance_eeprom_to(now);
+        if self.save_provisional && self.eeprom_kind().is_err() {
+            return Some(EepromStatus { kind: EepromKind::Eeprom4k, busy: false });
+        }
         let kind = self.eeprom_kind().ok()?;
         Some(EepromStatus {
             kind,
@@ -503,6 +548,7 @@ impl<R: RomStorage> PiDma<R> {
         block: u8,
     ) -> Result<[u8; EEPROM_BLOCK_SIZE], EepromError> {
         self.advance_eeprom_to(now);
+        self.commit_provisional_eeprom();
         let kind = self.eeprom_kind()?;
         if let Some(pending) = self.pending_eeprom_write {
             return Err(EepromError::Busy {
@@ -533,6 +579,7 @@ impl<R: RomStorage> PiDma<R> {
         data: [u8; EEPROM_BLOCK_SIZE],
     ) -> Result<Cycles, EepromError> {
         self.advance_eeprom_to(now);
+        self.commit_provisional_eeprom();
         let kind = self.eeprom_kind()?;
         if let Some(pending) = self.pending_eeprom_write {
             return Err(EepromError::Busy {
@@ -585,6 +632,7 @@ impl<R: RomStorage> PiDma<R> {
     /// reads the destination back via `MEM_BU` (`^3` byte-lane XOR, recomp.h)
     /// -- a flat rdram write would read back byte-swapped within each word.
     pub fn sram_read_into(&mut self, sram_offset: u32, buf: &mut [u8]) {
+        self.commit_provisional_save(SaveType::SramBanked);
         let (start, device_len) = self.sram_decode("read", sram_offset, buf.len());
         let first = buf.len().min(device_len - start);
         let (head, tail) = buf.split_at_mut(first);
@@ -599,6 +647,7 @@ impl<R: RomStorage> PiDma<R> {
     /// native-word bytes back to flat save order first (see
     /// `osEPiStartDma_recomp`'s FromRdram arm).
     pub fn sram_write_from(&mut self, sram_offset: u32, data: &[u8]) {
+        self.commit_provisional_save(SaveType::SramBanked);
         let (start, device_len) = self.sram_decode("write", sram_offset, data.len());
         let first = data.len().min(device_len - start);
         self.save_write_from(start, &data[..first]);
@@ -1064,6 +1113,49 @@ mod tests {
     }
 
     use crate::save::{InMemorySaveStorage, SaveType};
+
+    fn provisional_sram() -> PiDma<InMemoryRom> {
+        let mut dma = PiDma::new(InMemoryRom::new(vec![]));
+        dma.set_provisional_save(Box::new(InMemorySaveStorage::for_device(
+            SaveType::SramBanked,
+        )));
+        dma
+    }
+
+    #[test]
+    fn a_provisional_store_answers_the_eeprom_probe_and_a_block_command_commits_it() {
+        let mut dma = provisional_sram();
+        let probe = Some(EepromStatus { kind: EepromKind::Eeprom4k, busy: false });
+        assert_eq!(dma.eeprom_status(Cycles::new(1)), probe);
+        assert!(dma.is_save_provisional(), "a probe alone decides nothing");
+        assert_eq!(dma.eeprom_read_block(Cycles::new(2), 63), Ok([0xFF; EEPROM_BLOCK_SIZE]));
+        assert!(!dma.is_save_provisional());
+        assert_eq!(dma.save_len(), Some(SaveType::Eeprom4k.byte_len()));
+        assert_eq!(dma.eeprom_status(Cycles::new(3)), probe);
+    }
+
+    #[test]
+    fn an_sram_transfer_commits_a_provisional_store_and_ends_the_eeprom_answer() {
+        let mut dma = provisional_sram();
+        dma.sram_write_from(0, &[0xAB]);
+        assert!(!dma.is_save_provisional());
+        assert_eq!(dma.save_len(), Some(SaveType::SramBanked.byte_len()));
+        assert_eq!(dma.eeprom_status(Cycles::new(1)), None);
+        assert_eq!(dma.eeprom_read_block(Cycles::new(2), 0), Err(EepromError::NoDevice));
+        assert!(!dma.commit_provisional_save(SaveType::FlashRam));
+    }
+
+    #[test]
+    fn commit_replaces_only_a_provisional_store() {
+        let mut dma = provisional_sram();
+        assert!(dma.commit_provisional_save(SaveType::FlashRam));
+        assert_eq!(dma.save_len(), Some(SaveType::FlashRam.byte_len()));
+        let mut fixed = PiDma::new(InMemoryRom::new(vec![]));
+        fixed.set_save(Box::new(InMemorySaveStorage::for_device(SaveType::SramBanked)));
+        assert!(!fixed.commit_provisional_save(SaveType::FlashRam));
+        assert_eq!(fixed.save_len(), Some(SaveType::SramBanked.byte_len()));
+        assert_eq!(fixed.eeprom_status(Cycles::new(1)), None);
+    }
 
     #[test]
     fn eeprom_write_commits_at_exact_typed_deadline_and_rejects_overlap() {

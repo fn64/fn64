@@ -588,6 +588,24 @@ pub fn set_save(save: Box<dyn fn64_runtime::SaveStorage>) {
     });
 }
 
+/// Install a stand-in save store for a cartridge whose save chip is unknown
+/// (a neutral boot profile). The guest's first EEPROM block command, FlashRAM
+/// command, or SRAM transfer commits the chip; until then an EEPROM probe
+/// answers as the 4-Kbit part. A store installed by [`set_save`] or
+/// [`set_cartridge_save`] is never replaced.
+pub fn set_provisional_save(save: Box<dyn fn64_runtime::SaveStorage>) {
+    with_host(|host| {
+        assert!(
+            host.rom_installed,
+            "set_provisional_save: no ROM installed -- call fn64_abi::load_rom(bytes) before installing save storage"
+        );
+        host.save_operations
+            .extend(host.device_fabric.pi_dma_mut().take_save_operations());
+        host.device_fabric.pi_dma_mut().set_provisional_save(save);
+        host.cartridge_save = CartridgeSaveEvidenceSnapshot::Unidentified;
+    });
+}
+
 /// Install cartridge save storage with an exact closed hardware identity.
 ///
 /// The type excludes Controller Pak by construction. Storage length is

@@ -750,6 +750,7 @@ pub unsafe extern "C" fn osEepromProbe_recomp(_rdram: *mut u8, ctx: *mut RecompC
 
 fn eeprom_device_len(shim: &str) -> Result<usize, i32> {
     with_pi_dma(shim, |dma| {
+        dma.commit_provisional_eeprom();
         dma.save_len()
             .filter(|len| fn64_runtime::EepromKind::from_byte_len(*len).is_some())
             .ok_or(CONT_NO_RESPONSE_ERROR)
@@ -967,7 +968,25 @@ pub fn set_flash_identity(identity: FlashIdentity) {
 
 const FLASH_LEN: usize = FLASH_PAGE_COUNT * FLASH_PAGE_SIZE;
 
+/// A FlashRAM command or shim commits a provisional store to FlashRAM.
+pub(crate) fn commit_provisional_flash(shim: &str) {
+    with_pi_dma(shim, |dma| {
+        if dma.is_save_provisional() {
+            dma.commit_provisional_save(fn64_runtime::SaveType::FlashRam);
+        }
+    });
+}
+
+/// A word written to the FlashRAM command register addresses no SRAM bank,
+/// so it names the chip of a provisional store.
+pub(crate) fn commit_provisional_flash_for_dom2_write(offset: u32, shim: &str) {
+    if offset == FLASH_COMMAND_REGISTER_OFFSET {
+        commit_provisional_flash(shim);
+    }
+}
+
 fn require_flash_backing(shim: &str) {
+    commit_provisional_flash(shim);
     with_pi_dma(shim, |dma| {
         assert_eq!(
             dma.save_len(),
@@ -1793,6 +1812,44 @@ mod tests {
             flash_evidence_snapshot().status,
             FLASH_STATUS_READY | FLASH_STATUS_PROGRAM_OK
         );
+    }
+
+    #[test]
+    fn flash_init_commits_a_provisional_store_to_flashram() {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        with_host(|host| *host = HostState::default());
+        load_rom(vec![0; 0x100]);
+        set_provisional_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::SramBanked,
+        )));
+        set_flash_handle_vram(0x8000_1200);
+        initialize_flash();
+        with_pi_dma("test", |dma| {
+            assert!(!dma.is_save_provisional());
+            assert_eq!(dma.save_len(), Some(FLASH_LEN));
+        });
+    }
+
+    #[test]
+    fn eeprom_shims_commit_a_provisional_store_and_never_replace_a_fixed_one() {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        with_host(|host| *host = HostState::default());
+        load_rom(vec![0; 0x100]);
+        set_provisional_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::SramBanked,
+        )));
+        let mut probe = ctx_zeroed();
+        unsafe { osEepromProbe_recomp(std::ptr::null_mut(), &mut probe) };
+        assert_eq!(probe.r2 as i32, EEPROM_TYPE_4K);
+        assert_eq!(eeprom_device_len("test"), Ok(fn64_runtime::SaveType::Eeprom4k.byte_len()));
+        set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::SramBanked,
+        )));
+        assert_eq!(eeprom_device_len("test"), Err(CONT_NO_RESPONSE_ERROR));
+        commit_provisional_flash("test");
+        with_pi_dma("test", |dma| {
+            assert_eq!(dma.save_len(), Some(fn64_runtime::SaveType::SramBanked.byte_len()))
+        });
     }
 
     #[test]
