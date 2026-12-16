@@ -62,6 +62,9 @@ pub struct BootPiDmaReport {
     pub candidate_loads: usize,
     pub overlapping_candidates_withheld: usize,
     pub admitted_banks: usize,
+    /// Verified wrappers that relied on the recognized-`osStartThread`
+    /// running-thread trust.
+    pub thread_global_trust_wrappers: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,6 +514,10 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         },
     );
     report.wrappers_verified = wrappers.len();
+    report.thread_global_trust_wrappers = wrappers
+        .iter()
+        .filter(|wrapper| wrapper.relies_on_thread_global_trust)
+        .count();
     for wrapper in wrappers {
         if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
             continue;

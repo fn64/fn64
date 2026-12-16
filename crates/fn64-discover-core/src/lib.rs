@@ -983,6 +983,15 @@ pub struct StrategyOutcome {
     /// that rejected nothing keeps its historical shape.
     #[serde(default, skip_serializing_if = "WrapperRejectionCounts::is_empty")]
     pub wrapper_shape_rejections: WrapperRejectionCounts,
+    /// Boot PI-DMA wrappers whose admission relied on the recognized
+    /// `osStartThread` running-thread trust. Omitted from serialized output
+    /// when zero, so outcomes that never used it keep their historical shape.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub thread_global_trust_wrappers: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 impl StrategyOutcome {
@@ -1219,6 +1228,7 @@ pub fn run_discovery_auto_with_limits(
         wrapper_semantic_proof_unavailable: 0,
         physical_wrapper_candidate_limit_hit: false,
         wrapper_shape_rejections: WrapperRejectionCounts::default(),
+        thread_global_trust_wrappers: 0,
     }];
     // (strategy, facts, proven mappings, admitted tables). Proven mappings
     // rank first; admitted tables break a tie. A strategy that admitted a
@@ -1267,6 +1277,7 @@ pub fn run_discovery_auto_with_limits(
         physical_wrapper_candidate_limit_hit: request_dma_report
             .physical_wrapper_candidate_limit_hit,
         wrapper_shape_rejections: request_dma_report.wrapper_shape_rejections.into(),
+        thread_global_trust_wrappers: 0,
     });
     let vrom_admitted = vrom_recovery
         .admissions
@@ -1312,6 +1323,7 @@ pub fn run_discovery_auto_with_limits(
         wrapper_semantic_proof_unavailable: 0,
         physical_wrapper_candidate_limit_hit: false,
         wrapper_shape_rejections: WrapperRejectionCounts::default(),
+        thread_global_trust_wrappers: 0,
     });
     let overlay_admitted = overlay_recovery
         .admissions
@@ -1358,6 +1370,7 @@ pub fn run_discovery_auto_with_limits(
             wrapper_semantic_proof_unavailable: 0,
             physical_wrapper_candidate_limit_hit: false,
             wrapper_shape_rejections: WrapperRejectionCounts::default(),
+            thread_global_trust_wrappers: boot_pi_dma_report.thread_global_trust_wrappers,
         });
         if boot_pi_dma_mappings > baseline_mappings {
             best = Some((
@@ -1564,6 +1577,7 @@ pub fn run_discovery_auto_with_limits(
             wrapper_semantic_proof_unavailable: 0,
             physical_wrapper_candidate_limit_hit: false,
             wrapper_shape_rejections: WrapperRejectionCounts::default(),
+            thread_global_trust_wrappers: 0,
         });
         let selected = if regions.is_empty() {
             baseline_strategy

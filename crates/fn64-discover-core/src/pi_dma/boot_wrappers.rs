@@ -93,6 +93,9 @@ pub struct PiStartDmaWrapper {
     pub chunked: bool,
     pub nested_dma_call_pc: u32,
     pub callers: Vec<u32>,
+    /// Admission relied on the recognized-`osStartThread` running-thread
+    /// trust for a global load after an unproven thread-queue write.
+    pub relies_on_thread_global_trust: bool,
 }
 
 /// Optional recognized libultra runtime symbols in `boot` that refine
@@ -681,6 +684,9 @@ struct WrapState {
     /// True once a `WrapVal::Stack(_)` is stored via an unknown base address
     /// that may alias either stack or global memory.
     stack_ptr_in_unknown_mem: bool,
+    /// Like `stack_ptr_in_unknown_mem`, excluding stores the trust-bearing
+    /// `osRecvMesg` call tree may perform (see `CalleeState::thread_global_trust`).
+    stack_ptr_in_untrusted_mem: bool,
     /// True once a `WrapVal::Stack(_)` may have been stored into unknown
     /// global/non-stack memory (e.g., `osPiStartDma` enqueueing `&ioMesg` into
     /// the global PI queue without writing unrelated wrapper stack locals).
@@ -711,6 +717,7 @@ impl WrapState {
             maybe_stack_slots: BTreeSet::new(),
             maybe_stack_globals: BTreeSet::new(),
             stack_ptr_in_unknown_mem: false,
+            stack_ptr_in_untrusted_mem: false,
             stack_ptr_in_unknown_global: false,
         }
     }
@@ -919,6 +926,8 @@ impl WrapState {
                 .collect(),
             stack_ptr_in_unknown_mem: self.stack_ptr_in_unknown_mem
                 || other.stack_ptr_in_unknown_mem,
+            stack_ptr_in_untrusted_mem: self.stack_ptr_in_untrusted_mem
+                || other.stack_ptr_in_untrusted_mem,
             stack_ptr_in_unknown_global: self.stack_ptr_in_unknown_global
                 || other.stack_ptr_in_unknown_global,
         }
@@ -999,6 +1008,8 @@ impl WrapState {
                 .collect(),
             stack_ptr_in_unknown_mem: self.stack_ptr_in_unknown_mem
                 || back.stack_ptr_in_unknown_mem,
+            stack_ptr_in_untrusted_mem: self.stack_ptr_in_untrusted_mem
+                || back.stack_ptr_in_untrusted_mem,
             stack_ptr_in_unknown_global: self.stack_ptr_in_unknown_global
                 || back.stack_ptr_in_unknown_global,
         }
@@ -1076,15 +1087,18 @@ impl WrapState {
                             self.maybe_stack_slots.insert(slot);
                         } else {
                             self.stack_ptr_in_unknown_mem = true;
+                            self.stack_ptr_in_untrusted_mem = true;
                             break;
                         }
                         off += 4;
                     }
                 } else {
                     self.stack_ptr_in_unknown_mem = true;
+                    self.stack_ptr_in_untrusted_mem = true;
                 }
             } else {
                 self.stack_ptr_in_unknown_mem = true;
+                self.stack_ptr_in_untrusted_mem = true;
             }
             if is_dma_call {
                 match dma_mb_reg {
@@ -1101,6 +1115,7 @@ impl WrapState {
                     }
                     _ => {
                         self.stack_ptr_in_unknown_mem = true;
+                        self.stack_ptr_in_untrusted_mem = true;
                     }
                 }
             } else if summary.is_none_or(|s| {
@@ -1110,6 +1125,9 @@ impl WrapState {
                     || s.may_store_nonconst_nonprivate
             }) {
                 self.stack_ptr_in_unknown_mem = true;
+                if summary.is_none_or(|s| s.trusted_global_words.is_none()) {
+                    self.stack_ptr_in_untrusted_mem = true;
+                }
             }
             self.clear_stack();
             return;
@@ -2197,6 +2215,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                         state.clear_stack();
                         if stores_stack_ptr {
                             state.stack_ptr_in_unknown_mem = true;
+                            state.stack_ptr_in_untrusted_mem = true;
                         }
                     }
                 }
@@ -2210,6 +2229,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                     state.clear_stack();
                     if stores_stack_ptr {
                         state.stack_ptr_in_unknown_mem = true;
+                        state.stack_ptr_in_untrusted_mem = true;
                     }
                 }
             }
@@ -2228,6 +2248,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                             state.maybe_stack_slots.insert(slot.saturating_add(7) & !3);
                         } else {
                             state.stack_ptr_in_unknown_mem = true;
+                            state.stack_ptr_in_untrusted_mem = true;
                         }
                     }
                     WrapVal::Const(c) => {
@@ -2237,6 +2258,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                     }
                     _ => {
                         state.stack_ptr_in_unknown_mem = true;
+                        state.stack_ptr_in_untrusted_mem = true;
                     }
                 }
             }
@@ -2256,6 +2278,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                             state.maybe_stack_slots.insert(aligned.saturating_add(4));
                         } else {
                             state.stack_ptr_in_unknown_mem = true;
+                            state.stack_ptr_in_untrusted_mem = true;
                         }
                     }
                     WrapVal::Const(c) => {
@@ -2265,6 +2288,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                     }
                     _ => {
                         state.stack_ptr_in_unknown_mem = true;
+                        state.stack_ptr_in_untrusted_mem = true;
                     }
                 }
             }
@@ -2729,7 +2753,23 @@ fn run_wrapper_pass(
                     state.clobber_call(0x1c, true, None);
                     state.reset_stepped_after_dma_call();
                 } else {
-                    state.clobber_call(0x10, false, callee_summaries.get(target_va));
+                    let summary = callee_summaries.get(target_va);
+                    if let Some(trusted) = summary.and_then(|s| s.trusted_global_words) {
+                        // The running-thread trust holds only if this wrapper
+                        // never published a stack address that could reach
+                        // the trusted words.
+                        if summary.is_some_and(|s| {
+                            s.thread_global_trust_violated || s.may_clobber_caller_frame
+                        }) || state.stack_ptr_in_untrusted_mem
+                            || state
+                                .maybe_stack_globals
+                                .iter()
+                                .any(|&g| trusted.overlaps(GlobalWordSpan::bytes(g, 4)))
+                        {
+                            return None;
+                        }
+                    }
+                    state.clobber_call(0x10, false, summary);
                 }
                 propagate_edge(
                     cfg,
@@ -3067,6 +3107,40 @@ impl UnprovenWrite {
     }
 }
 
+/// Constant-address global words, as a byte span `[lo, end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlobalWordSpan {
+    lo: u32,
+    end: u32,
+}
+
+impl GlobalWordSpan {
+    fn bytes(addr: u32, width: u32) -> Self {
+        Self {
+            lo: addr,
+            end: addr.saturating_add(width),
+        }
+    }
+
+    fn union(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(Self {
+                lo: x.lo.min(y.lo),
+                end: x.end.max(y.end),
+            }),
+            (x, None) | (None, x) => x,
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.lo < other.end && other.lo < self.end
+    }
+}
+
+/// KSEG0 view of RDRAM including the Expansion Pak window; a word read here
+/// through a constant address names a global, never a register-relative slot.
+const KSEG0_RDRAM_GLOBALS: std::ops::Range<u32> = 0x8000_0000..0x8080_0000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CalleeSummary {
     /// True if the callee (or any nested callee it invokes) may store outside
@@ -3122,6 +3196,15 @@ struct CalleeSummary {
     /// returning `*queue`), where `arg_mask` is the union of contributing
     /// incoming `$a0..$a3` bits (`0` if loaded purely from a `Const` global).
     returned_v0_ptr_arg_mask: Option<u8>,
+    /// Global words read as `GlobalPtr` only under the running-thread trust
+    /// (see [`CalleeState::thread_global_trust`]), transitively.
+    trusted_global_words: Option<GlobalWordSpan>,
+    /// Constant-address global bytes that may have received a non-`Const`
+    /// value (a possible published stack address), transitively.
+    nonconst_const_stores: Option<GlobalWordSpan>,
+    /// A trusted global word may have received a non-`Const` value inside
+    /// the verified callee tree.
+    thread_global_trust_violated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3189,6 +3272,19 @@ struct CalleeState {
     cop0_tainted: bool,
     /// True once a non-safe GPR is moved into COP1/2 or FP compute executes.
     cop_data_tainted: bool,
+    /// Set only while verifying the recognized `osStartThread` under the
+    /// recognized `osRecvMesg`. There, a word loaded from a constant KSEG0
+    /// RDRAM address stays `GlobalPtr` after an unproven thread-queue write
+    /// (`__osEnqueueThread`'s `pred->next = t`). This trusts the libultra
+    /// invariant that the running `OSThread` is never inside the DMA
+    /// wrapper's freshly pushed frame; the words read are recorded in
+    /// `trusted_global_words`, and the wrapper must prove it never stored a
+    /// stack address that could reach them.
+    thread_global_trust: bool,
+    trusted_global_words: Option<GlobalWordSpan>,
+    /// Constant-address global bytes that received a non-`Const` value.
+    nonconst_const_stores: Option<GlobalWordSpan>,
+    thread_global_trust_violated: bool,
 }
 
 impl CalleeState {
@@ -3241,6 +3337,10 @@ impl CalleeState {
             may_store_nonconst_nonprivate: false,
             cop0_tainted: false,
             cop_data_tainted: false,
+            thread_global_trust: false,
+            trusted_global_words: None,
+            nonconst_const_stores: None,
+            thread_global_trust_violated: false,
         }
     }
 
@@ -3442,6 +3542,42 @@ impl CalleeState {
                 || other.may_store_nonconst_nonprivate,
             cop0_tainted: self.cop0_tainted || other.cop0_tainted,
             cop_data_tainted: self.cop_data_tainted || other.cop_data_tainted,
+            thread_global_trust: self.thread_global_trust && other.thread_global_trust,
+            trusted_global_words: GlobalWordSpan::union(
+                self.trusted_global_words,
+                other.trusted_global_words,
+            ),
+            nonconst_const_stores: GlobalWordSpan::union(
+                self.nonconst_const_stores,
+                other.nonconst_const_stores,
+            ),
+            thread_global_trust_violated: self.thread_global_trust_violated
+                || other.thread_global_trust_violated,
+        }
+    }
+
+    /// Whether a `lw` from constant address `addr` may stay `GlobalPtr`
+    /// despite an unproven pointer write (see `thread_global_trust`).
+    fn admits_thread_global_load(&self, addr: u32) -> bool {
+        let word = GlobalWordSpan::bytes(addr, 4);
+        self.thread_global_trust
+            && !self.sp_escaped
+            && addr.is_multiple_of(4)
+            && KSEG0_RDRAM_GLOBALS.contains(&addr)
+            && !self.nonconst_const_stores.is_some_and(|s| s.overlaps(word))
+    }
+
+    /// Record a store of a possibly non-`Const` value (`value_is_gpr_const`
+    /// false; COP stores always count) to constant address `base + imm`.
+    fn note_const_address_store(&mut self, base: u32, imm: i32, width: u32, value_is_gpr_const: bool) {
+        if value_is_gpr_const {
+            return;
+        }
+        let addr = base.wrapping_add(imm as u32);
+        let span = GlobalWordSpan::bytes(addr & !3, (addr & 3) + width);
+        self.nonconst_const_stores = GlobalWordSpan::union(self.nonconst_const_stores, Some(span));
+        if self.trusted_global_words.is_some_and(|t| t.overlaps(span)) {
+            self.thread_global_trust_violated = true;
         }
     }
 
@@ -3487,7 +3623,10 @@ impl CalleeState {
                 self.note_mem_store_value(val_reg, is_cop_store, None, target);
                 true
             }
-            CalleeVal::Const(_) => {
+            CalleeVal::Const(c) => {
+                let value_is_gpr_const =
+                    !is_cop_store && matches!(self.regs[val_reg], CalleeVal::Const(_));
+                self.note_const_address_store(c, imm, width as u32, value_is_gpr_const);
                 self.note_mem_store_value(val_reg, is_cop_store, None, CalleeStoreTarget::Other);
                 true
             }
@@ -3643,6 +3782,14 @@ impl CalleeState {
                 }
             }
             self.written_caller_saved |= summary.must_written_caller_saved;
+            self.nonconst_const_stores =
+                GlobalWordSpan::union(self.nonconst_const_stores, summary.nonconst_const_stores);
+            self.trusted_global_words =
+                GlobalWordSpan::union(self.trusted_global_words, summary.trusted_global_words);
+            self.thread_global_trust_violated |= summary.thread_global_trust_violated
+                || self.trusted_global_words.is_some_and(|t| {
+                    self.nonconst_const_stores.is_some_and(|c| c.overlaps(t))
+                });
         }
         // Clobber every register not proven preserved across verified callees
         // (`$s0..$s7` = 16..=23, `$sp` = 29, `$fp` = 30), including `$k0`, `$k1`, `$gp`, `$ra`.
@@ -4002,6 +4149,13 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
             let disjoint_from_unproven = state
                 .unproven_ptr_write
                 .is_load_disjoint(state.regs[rs], imm);
+            let trusted_thread_global = match state.regs[rs] {
+                CalleeVal::Const(c) if !disjoint_from_unproven => {
+                    let addr = c.wrapping_add(imm as u32);
+                    state.admits_thread_global_load(addr).then_some(addr)
+                }
+                _ => None,
+            };
             let value = match state.regs[rs] {
                 CalleeVal::Sp(sp) => sp
                     .checked_add(imm)
@@ -4011,8 +4165,14 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                 CalleeVal::Const(_)
                     if state.allow_caller_ptr
                         && !state.caller_ptr_mutated
-                        && disjoint_from_unproven =>
+                        && (disjoint_from_unproven || trusted_thread_global.is_some()) =>
                 {
+                    if let Some(addr) = trusted_thread_global {
+                        state.trusted_global_words = GlobalWordSpan::union(
+                            state.trusted_global_words,
+                            Some(GlobalWordSpan::bytes(addr, 4)),
+                        );
+                    }
                     CalleeVal::GlobalPtr(0, 0)
                 }
                 CalleeVal::CallerPtr(arg_mask, _) | CalleeVal::GlobalPtr(arg_mask, _)
@@ -4083,7 +4243,9 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                     };
                     state.note_mem_store_value(rt, false, None, target);
                 }
-                CalleeVal::Const(_) => {
+                CalleeVal::Const(c) => {
+                    let value_is_gpr_const = matches!(state.regs[rt], CalleeVal::Const(_));
+                    state.note_const_address_store(c, imm, 4, value_is_gpr_const);
                     state.note_mem_store_value(rt, false, None, CalleeStoreTarget::Other);
                 }
                 CalleeVal::CallerPtr(arg_mask, off) | CalleeVal::GlobalPtr(arg_mask, off)
@@ -5993,6 +6155,9 @@ fn verify_returning_callee(
                         stored_arg_base_mask: [0u8; 4],
                         returns_clean_loaded_v0: false,
                         returned_v0_ptr_arg_mask: None,
+                        trusted_global_words: None,
+                        nonconst_const_stores: None,
+                        thread_global_trust_violated: false,
                     },
                 );
             } else {
@@ -6055,7 +6220,11 @@ fn verify_returning_callee(
 
         let &entry_block = by_start.get(&entry_idx)?;
         let mut incoming: Vec<Option<CalleeState>> = vec![None; blocks.len()];
-        incoming[entry_block] = Some(CalleeState::entry(eff_allow_caller_ptr));
+        let mut entry_state = CalleeState::entry(eff_allow_caller_ptr);
+        entry_state.thread_global_trust = depth == 1
+            && allow_scheduler_yield
+            && context.os_start_thread.map(|v| v.get()) == Some(callee_va);
+        incoming[entry_block] = Some(entry_state);
         let mut q = BTreeSet::from([entry_block]);
         let mut verified_returns = BTreeMap::<usize, CalleeState>::new();
         let mut abort_states = BTreeMap::<usize, CalleeState>::new();
@@ -6232,6 +6401,18 @@ fn verify_returning_callee(
         let mut stored_arg_base_mask = [0u8; 4];
         let mut returns_clean_loaded_v0 = true;
         let mut returned_v0_ptr_arg_mask: Option<u8> = Some(0);
+        let mut trusted_global_words = None;
+        let mut nonconst_const_stores = None;
+        let mut thread_global_trust_violated = false;
+        for st in verified_returns.values().chain(abort_states.values()) {
+            trusted_global_words =
+                GlobalWordSpan::union(trusted_global_words, st.trusted_global_words);
+            nonconst_const_stores =
+                GlobalWordSpan::union(nonconst_const_stores, st.nonconst_const_stores);
+            thread_global_trust_violated |= st.thread_global_trust_violated;
+        }
+        thread_global_trust_violated |= trusted_global_words
+            .is_some_and(|t| nonconst_const_stores.is_some_and(|c| c.overlaps(t)));
         for st in verified_returns.values() {
             may_clobber_caller_frame |= st.may_clobber_caller_frame;
             mutated_caller_arg_mask |= st.mutated_caller_arg_mask;
@@ -6296,6 +6477,9 @@ fn verify_returning_callee(
             stored_arg_base_mask,
             returns_clean_loaded_v0,
             returned_v0_ptr_arg_mask,
+            trusted_global_words,
+            nonconst_const_stores,
+            thread_global_trust_violated,
         })
     })();
 
@@ -6539,6 +6723,9 @@ fn verify_wrapper_candidate(
         chunked,
         nested_dma_call_pc: cfg.dma_call_pc,
         callers: Vec::new(),
+        relies_on_thread_global_trust: callee_summaries
+            .values()
+            .any(|s: &CalleeSummary| s.trusted_global_words.is_some()),
     })
 }
 
@@ -7512,6 +7699,243 @@ mod tests {
         assert_eq!(admitted[0].dram_register, 5);
         assert_eq!(admitted[0].size_register, 6);
         assert!(!admitted[0].chunked);
+    }
+
+    /// How the thread-global trust fixture deviates from the libultra shape.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum ThreadTrustVariant {
+        Libultra,
+        WrapperPublishesStackToRunningThread,
+        RecvPublishesStackToRunningThread,
+        RunningThreadFromComputedAddress,
+    }
+
+    /// Synthetic wrapper -> `osRecvMesg` -> `osStartThread` image in which
+    /// `osStartThread` inserts either its thread argument or the thread it
+    /// popped from `t->queue` into the priority-sorted run queue (the insert
+    /// stores that join of an argument and a loaded pointer through loaded
+    /// `next` pointers, which poisons unproven-write tracking), then marks
+    /// `__osRunningThread->state` RUNNABLE before dispatching.
+    /// Returns `(words, base, pi_va, context)`.
+    fn thread_trust_image(variant: ThreadTrustVariant) -> (Vec<u32>, u32, u32, DmaWrapperContext) {
+        const ERET: u32 = 0x4200_0018;
+        const MTC0_K1_EPC: u32 = (0x10 << 26) | (0x04 << 21) | (27 << 16) | (14 << 11);
+        const RUNNING_THREAD_HI: i16 = 0x800f_u16 as i16;
+        const RUNNING_THREAD_LO: i16 = 0x100;
+        const RUN_QUEUE_LO: i16 = 0x108;
+
+        let base = 0x8000_0400u32;
+        let wrapper_va = base + 0x20;
+        let pi_va = base + 0x100;
+        let recv_va = base + 0x120;
+        let yield_va = base + 0x200;
+        let enqueue_va = base + 0x280;
+        let start_thread_va = base + 0x2e0;
+        let dispatch_va = base + 0x360;
+        let pop_va = base + 0x380;
+        let mut words = vec![NOP; 0x100];
+        let place = |words: &mut Vec<u32>, va: u32, body: &[u32]| {
+            let at = ((va - base) / 4) as usize;
+            words[at..at + body.len()].copy_from_slice(body);
+        };
+
+        words[0] = jal(wrapper_va);
+        words[2] = JR_RA;
+
+        let mut wrapper = vec![
+            i_type(0x09, 29, 29, -0x30),
+            i_type(0x2b, 29, 31, 0x2c),
+            i_type(0x2b, 29, 5, 0x10), // dram
+            i_type(0x2b, 29, 6, 0x14), // len
+            r_type(4, 0, 7, 0x21),     // $a3 = dev
+            r_type(0, 0, 6, 0x21),     // $a2 = OS_READ
+            jal(pi_va),
+            NOP,
+        ];
+        if variant == ThreadTrustVariant::WrapperPublishesStackToRunningThread {
+            wrapper.extend([
+                i_type(0x09, 29, 10, 0x20), // $t2 = &local thread
+                i_type(0x0f, 0, 11, RUNNING_THREAD_HI),
+                i_type(0x2b, 11, 10, RUNNING_THREAD_LO), // __osRunningThread = $t2
+            ]);
+        }
+        wrapper.extend([
+            i_type(0x09, 29, 4, 0x18), // $a0 = &mq
+            i_type(0x09, 29, 5, 0x20), // $a1 = &msg
+            i_type(0x09, 0, 6, 1),     // OS_MESG_BLOCK
+            jal(recv_va),
+            NOP,
+            i_type(0x23, 29, 31, 0x2c),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x30),
+        ]);
+        place(&mut words, wrapper_va, &wrapper);
+
+        let mut recv = vec![
+            i_type(0x09, 29, 29, -0x28),
+            i_type(0x2b, 29, 31, 0x1c),
+            i_type(0x2b, 29, 16, 0x14),
+            i_type(0x2b, 29, 4, 0x28),
+            jal(yield_va),
+            NOP,
+            i_type(0x23, 29, 16, 0x28), // $s0 = mq (CallerPtr)
+            i_type(0x23, 16, 4, 0),     // $a0 = mq->mtqueue head
+        ];
+        if variant == ThreadTrustVariant::RecvPublishesStackToRunningThread {
+            recv.extend([
+                i_type(0x0f, 0, 10, RUNNING_THREAD_HI),
+                i_type(0x2b, 10, 16, RUNNING_THREAD_LO), // __osRunningThread = mq
+            ]);
+        }
+        recv.extend([
+            jal(start_thread_va),
+            NOP,
+            i_type(0x23, 29, 31, 0x1c),
+            i_type(0x23, 29, 16, 0x14),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x28),
+        ]);
+        place(&mut words, recv_va, &recv);
+
+        place(
+            &mut words,
+            yield_va,
+            &[i_type(0x23, 26, 27, 284), MTC0_K1_EPC, ERET],
+        );
+
+        // Priority-sorted insert of `t` ($a1) into `*queue` ($a0).
+        place(
+            &mut words,
+            enqueue_va,
+            &[
+                i_type(0x23, 4, 10, 0),  // $t2 = succ = *queue
+                i_type(0x23, 5, 11, 4),  // $t3 = t->priority
+                r_type(4, 0, 12, 0x25),  // $t4 = pred = queue
+                i_type(0x23, 10, 13, 4), // $t5 = succ->priority
+                r_type(13, 11, 1, 0x2a), // slt $at, $t5, $t3
+                i_type(0x05, 1, 0, 7),   // bne $at, $zero, insert
+                NOP,
+                r_type(10, 0, 12, 0x25), // pred = succ
+                i_type(0x23, 10, 10, 0), // succ = succ->next
+                i_type(0x23, 10, 13, 4),
+                r_type(13, 11, 1, 0x2a),
+                i_type(0x04, 1, 0, -5), // beq $at, $zero, walk
+                NOP,
+                i_type(0x23, 12, 10, 0), // insert: $t2 = pred->next
+                i_type(0x2b, 5, 10, 0),  // t->next = $t2
+                i_type(0x2b, 12, 5, 0),  // pred->next = t (unproven base)
+                JR_RA,
+                i_type(0x2b, 5, 4, 8), // t->queue = queue
+            ],
+        );
+
+        let running_thread_base = if variant == ThreadTrustVariant::RunningThreadFromComputedAddress {
+            // $t0 = 0x800f0000 + $s0: a computed, not constant, address.
+            vec![
+                i_type(0x0f, 0, 8, RUNNING_THREAD_HI),
+                r_type(8, 16, 8, 0x21),
+            ]
+        } else {
+            vec![i_type(0x0f, 0, 8, RUNNING_THREAD_HI)]
+        };
+        let mut start_thread = vec![
+            i_type(0x09, 29, 29, -0x20),
+            i_type(0x2b, 29, 31, 0x1c),
+            i_type(0x2b, 29, 16, 0x18),
+            r_type(4, 0, 16, 0x21),  // $s0 = t
+            i_type(0x23, 16, 8, 8),  // $t0 = t->queue
+            i_type(0x04, 8, 0, 4),   // beq $t0, $zero, enqueue
+            r_type(16, 0, 5, 0x21),  // $a1 = t
+            jal(pop_va),
+            r_type(8, 0, 4, 0x21),   // $a0 = t->queue
+            r_type(2, 0, 5, 0x21),   // $a1 = popped thread
+            i_type(0x0f, 0, 4, RUNNING_THREAD_HI),
+            jal(enqueue_va),
+            i_type(0x09, 4, 4, RUN_QUEUE_LO), // $a0 = &__osRunQueue
+        ];
+        start_thread.extend(running_thread_base);
+        start_thread.extend([
+            i_type(0x23, 8, 8, RUNNING_THREAD_LO), // $t0 = __osRunningThread
+            i_type(0x09, 0, 9, 2),
+            i_type(0x29, 8, 9, 0x10), // __osRunningThread->state = RUNNABLE
+            jal(dispatch_va),
+            NOP,
+            i_type(0x23, 29, 31, 0x1c),
+            i_type(0x23, 29, 16, 0x18),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x20),
+        ]);
+        place(&mut words, start_thread_va, &start_thread);
+
+        place(
+            &mut words,
+            dispatch_va,
+            &[i_type(0x23, 26, 27, 284), MTC0_K1_EPC, ERET],
+        );
+
+        // Pop the head of `*queue` ($a0).
+        place(
+            &mut words,
+            pop_va,
+            &[
+                i_type(0x23, 4, 2, 0),  // $v0 = *queue
+                i_type(0x23, 2, 25, 0), // $t9 = head->next
+                JR_RA,
+                i_type(0x2b, 4, 25, 0), // *queue = $t9
+            ],
+        );
+
+        let context = DmaWrapperContext {
+            os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+            os_start_thread: Some(VirtualAddress::new(start_thread_va)),
+        };
+        (words, base, pi_va, context)
+    }
+
+    #[test]
+    fn admits_recv_mesg_wrapper_whose_start_thread_reads_running_thread_after_queue_insert() {
+        let (words, base, pi_va, context) = thread_trust_image(ThreadTrustVariant::Libultra);
+        let admitted =
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), context);
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].device_register, 4);
+        assert_eq!(admitted[0].dram_register, 5);
+        assert_eq!(admitted[0].size_register, 6);
+        assert!(admitted[0].relies_on_thread_global_trust);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &words,
+                base,
+                VirtualAddress::new(pi_va),
+                DmaWrapperContext {
+                    os_start_thread: None,
+                    ..context
+                },
+            )
+            .is_empty(),
+            "the running-thread trust applies only inside the recognized osStartThread"
+        );
+    }
+
+    #[test]
+    fn running_thread_trust_refuses_a_stack_resident_or_computed_thread() {
+        for variant in [
+            ThreadTrustVariant::WrapperPublishesStackToRunningThread,
+            ThreadTrustVariant::RecvPublishesStackToRunningThread,
+            ThreadTrustVariant::RunningThreadFromComputedAddress,
+        ] {
+            let (words, base, pi_va, context) = thread_trust_image(variant);
+            assert!(
+                infer_pi_start_dma_wrappers_with_context(
+                    &words,
+                    base,
+                    VirtualAddress::new(pi_va),
+                    context
+                )
+                .is_empty(),
+                "{variant:?} must not be admitted"
+            );
+        }
     }
 
     #[test]

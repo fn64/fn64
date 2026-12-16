@@ -253,6 +253,12 @@ fn report_strategies(auto: &AutoDiscovery) {
             outcome.admitted_intervals,
             outcome.proven_mappings,
         );
+        if outcome.thread_global_trust_wrappers != 0 {
+            eprintln!(
+                "    thread_global_trust_wrappers={}",
+                outcome.thread_global_trust_wrappers
+            );
+        }
     }
     if auto
         .facts

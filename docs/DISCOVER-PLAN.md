@@ -1992,6 +1992,25 @@ The open integration steps are symbol/signature authority for the callees,
 interprocedural affine record-use recovery, handle-state recovery, and dynamic
 completion corroboration.
 
+**Running-thread trust in boot PI-DMA wrappers.** A synchronous boot wrapper
+waits on `osRecvMesg`, whose blocking path calls `osStartThread`. That routine
+inserts a thread into the run queue through loaded `next` pointers, so the
+callee verifier can no longer prove that a later constant-address load does
+not alias the store. It then lost `__osRunningThread`, treated the
+`->state` store as a write through an unknown base, cleared the frame and
+rejected every such wrapper. Inside the recognized `osStartThread` only (one
+nesting level below the recognized `osRecvMesg`), a word loaded from a
+4-aligned constant KSEG0 RDRAM address is now trusted as a global pointer
+(public libultra `osCreateThread`/`osStartThread` manual entries: a thread is
+an `OSThread` the caller allocates and keeps valid). The trust is checked, not
+assumed, and is withdrawn if:
+the base is computed or frame-derived; a store of a non-constant value to a
+trusted word occurs anywhere in the summarized callees; the wrapper published
+a stack address to unknown memory before the call, or to a constant global
+overlapping the trusted words; or the callee may clobber its caller's frame.
+Each admitted wrapper that relies on it is counted as
+`thread_global_trust_wrappers` in the `BootPiDma` strategy outcome.
+
 The first symbol-search prerequisite is now isolated in `host_bindings` as a
 candidate filter and remains unwired. Authoritative bank-qualified roots,
 `ProvenCode`, and executable ranges constrain where it may look, but they do
