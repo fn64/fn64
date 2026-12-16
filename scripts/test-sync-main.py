@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "sync-main.sh"
-FRESH = Path(__file__).resolve().parent / "check-base-fresh.sh"
+HERE = Path(__file__).resolve().parent
+FRESH = HERE / "check-base-fresh.sh"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 
 
@@ -153,6 +154,77 @@ class BaseFresh(Repos):
         self.assertEqual(self.fresh(FN64_LAND_MAX_BEHIND="2").returncode, 1)
         self.assertEqual(self.run_sync().returncode, 0)
         self.assertEqual(self.fresh(FN64_LAND_MAX_BEHIND="2").returncode, 0)
+
+    def test_the_default_limit_admits_ten_commits_behind_and_refuses_eleven(self):
+        self.commit(self.work, "lane.txt", "l\n", "lane")
+        for n in range(10):
+            self.land_on_main(f"m{n}.txt", "x\n")
+        self.assertEqual(self.fresh().returncode, 0)
+        self.land_on_main("m10.txt", "x\n")
+        r = self.fresh()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("11 commits", r.stderr)
+
+
+class GatePreflight(Repos):
+    """gate-fresh-preflight.sh and its two calls in local-gate.sh (before and after the slot wait)."""
+
+    def setUp(self):
+        super().setUp()
+        scripts = self.work / "scripts"
+        scripts.mkdir()
+        for name in ("local-gate.sh", "gate-fresh-preflight.sh", "check-base-fresh.sh"):
+            (scripts / name).write_text((HERE / name).read_text())
+            (scripts / name).chmod(0o755)
+        (self.work / ".git" / "info" / "exclude").write_text("scripts/\n")
+        self.commit(self.work, "lane.txt", "l\n", "lane")
+
+    def preflight(self):
+        return subprocess.run([str(self.work / "scripts" / "gate-fresh-preflight.sh"), "now"], cwd=self.work,
+                              env=ENV, capture_output=True, text=True)
+
+    def gate(self, *args, **env):
+        clean = {k: v for k, v in ENV.items() if not k.startswith("FN64_")}
+        return subprocess.run([str(self.work / "scripts" / "local-gate.sh"), *args], cwd=self.work,
+                              env={**clean, **env}, capture_output=True, text=True, timeout=60)
+
+    def stale(self):
+        for n in range(11):
+            self.land_on_main(f"m{n}.txt", "x\n")
+
+    def test_a_fresh_branch_passes(self):
+        self.assertEqual(self.preflight().returncode, 0)
+
+    def test_it_fetches_so_commits_landed_since_the_last_fetch_count(self):
+        self.assertEqual(self.preflight().returncode, 0)
+        self.stale()  # pushed from another clone; this clone has not fetched them
+        r = self.preflight()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("refused now", r.stderr)
+        self.assertIn("scripts/land.sh", r.stderr)
+
+    def test_a_head_already_on_main_is_never_refused(self):
+        sh(self.work, "git", "checkout", "-q", "--detach", "origin/main")
+        self.stale()
+        self.assertEqual(self.preflight().returncode, 0)
+
+    def test_local_gate_refuses_before_and_after_the_slot_wait(self):
+        self.stale()
+        before = self.gate()
+        self.assertEqual(before.returncode, 1, before.stderr)
+        self.assertIn("refused before the slot wait", before.stderr)
+        after = self.gate(FN64_GATE_RUN="1", FN64_BUILD_SLOT_HELD="1")
+        self.assertEqual(after.returncode, 1, after.stderr)
+        self.assertIn("refused after the slot wait", after.stderr)
+        self.assertNotIn("before the slot wait", after.stderr, "a nested gate (land.sh's) is checked only once")
+
+    def test_stale_ok_and_fast_gates_are_not_checked(self):
+        self.stale()
+        for args in (["--stale-ok"], ["--fast"]):
+            # Past the check, the gate goes on to its process-group wrapper, absent in this fixture.
+            r = self.gate(*args)
+            self.assertNotIn("refused", r.stderr, args)
+            self.assertIn("pipeline-gate-run.py", r.stderr, args)
 
 
 if __name__ == "__main__":

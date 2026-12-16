@@ -77,7 +77,10 @@ if [[ $skip_full -eq 1 ]] && ! have_receipt; then
   echo "land: --skip-full-gate but no full-gate receipt for tree $tree" >&2; exit 1
 fi
 if ! have_receipt; then
-  if [[ $whole -eq 1 ]]; then scripts/local-gate.sh --full; else scripts/local-gate.sh; fi
+  gate_args=()
+  [[ $whole -eq 1 ]] && gate_args+=(--full)
+  [[ $stale_ok -eq 1 ]] && gate_args+=(--stale-ok)
+  scripts/local-gate.sh ${gate_args[@]+"${gate_args[@]}"}
   have_receipt || { echo "land: the gate passed but not on tree $tree (did HEAD move?); land again" >&2; exit 1; }
 fi
 

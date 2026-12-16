@@ -7,7 +7,7 @@
 # check added to CI runs here without editing this file. Order: python lints
 # and cargo deny (cheap, fail fast), clippy, workspace nextest, desktop tests.
 #
-# Usage: scripts/local-gate.sh [--fast] [--full] [--base REF] [--holder NAME]
+# Usage: scripts/local-gate.sh [--fast] [--full] [--base REF] [--holder NAME] [--stale-ok]
 #   --holder  name for the gate's pidfile (default $FN64_LANE, else the branch); the gate
 #          runs in its own process group, see scripts/pipeline-gate-run.py
 #   --full  gate every crate. The default gates the crates this branch changed plus their reverse
@@ -16,11 +16,15 @@
 #   --base  compare against REF instead of the merge-base with origin/main
 #   --fast  skip the full workspace nextest and the Metal GPU suite (python lints + clippy +
 #          desktop tests + the fast feature lanes)
+#   --stale-ok  gate a branch land.sh would refuse as stale (a deliberate diagnostic run); without
+#          it a branch not on origin/main is refused before it queues for a slot and again once it
+#          holds one (scripts/gate-fresh-preflight.sh). --fast (the train's gate) skips the check
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 fast=0
 force_full=0
+stale_ok=0
 plan_base=""
 holder="${FN64_LANE:-$(git rev-parse --abbrev-ref HEAD)}"
 args=("$@")
@@ -30,9 +34,17 @@ while [[ $# -gt 0 ]]; do
     --full) force_full=1; shift ;;
     --base) plan_base="$2"; shift 2 ;;
     --holder) holder="$2"; shift 2 ;;
+    --stale-ok) stale_ok=1; shift ;;
     *) echo "local-gate: unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+check_fresh=0
+[[ $fast -eq 0 && $stale_ok -eq 0 ]] && check_fresh=1
+# A standalone gate (land.sh checked already when it runs one) is refused before its slot wait.
+if [[ $check_fresh -eq 1 && -z "${FN64_GATE_RUN:-}" ]]; then
+  scripts/gate-fresh-preflight.sh "before the slot wait"
+fi
 
 # Own process group + <git-common-dir>/fn64-gate-runs/<holder>.pid; stop only your own gate
 # with `kill -TERM -- -"$(head -1 <pidfile>)"`, never `pkill -f local-gate.sh`.
@@ -43,6 +55,10 @@ fi
 # One Studio build slot for the whole gate (see scripts/pipeline-slot.sh).
 if [[ -z "${FN64_BUILD_SLOT_HELD:-}" && "${FN64_BUILD_SLOT:-}" != "off" ]]; then
   exec "$PWD/scripts/pipeline-slot.sh" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
+fi
+# Main may have moved past the limit while this gate waited for its slot.
+if [[ $check_fresh -eq 1 ]]; then
+  scripts/gate-fresh-preflight.sh "after the slot wait"
 fi
 
 # A full pass on a clean tree records the same receipt land.sh checks, so gating a branch
