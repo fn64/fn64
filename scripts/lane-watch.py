@@ -13,7 +13,11 @@ past its cooldown, so a quiet loop prints nothing.
                   landed since (ejections older than refused_max_hours are history)
   (d) stuck-slot  a build/run slot held past slot_hold_min whose process tree used < slot_cpu_pct_max % CPU over
                   slot_window_min and whose target dir wrote nothing in that window
-  (e) idle-lane   a lane with an open assignment (lane-assignments.json) has no activity for lane_idle_min
+  (e) idle-lane   a lane with an open assignment (lane-assignments.json: lane, item, assigned_at, thread, not_before)
+                  whose owning thread is idle or completed (no background task, not awaiting input) for lane_idle_min.
+                  Thread status comes from lane-thread-status.json, which only the steward can fill (t3_thread_list ->
+                  status-update); when it is missing or older than status_fresh_min and the lane is quiet in git and
+                  processes, the finding is `status-check`, a request to refresh it. Git quiet alone never fires idle
   (f) lock-load   ship-lock held past ship_lock_min, or load1 above load_max for load_min minutes
   (g) launchd-tcc a launchd job log shows EINTR / "Interrupted system call" in the last lines of its log (a later clean run clears it)
 
@@ -21,10 +25,11 @@ Settings: .github/ci/lane-watch.json (lanes, skip_paths, parked, known_flaky, th
 ~/.local/state/pm/fn64-corpus-audit/lane-watch-local.json override them (extra_repos lives there: a path that names a
 retail title must not enter git). Optional
 ~/.local/state/pm/fn64-corpus-audit/lane-assignments.json: [{"lane", "item", "assigned_at" (epoch s)}]; without it
-(e) is reported as unconfigured, never guessed. Owner idleness is inferred from process cwds and worktree
-activity: a script cannot read thread status.
+(e) is skipped, never guessed. (a) trusts the owning thread's status when it is fresh and otherwise falls back to
+process cwds and worktree activity, because a script cannot read thread status itself.
 
   lane-watch.py scan [--repo DIR] [--no-write]      collect, evaluate, print new findings
+  lane-watch.py status-update < threads.json        store a thread status snapshot (see below)
   lane-watch.py --self-test
 """
 from __future__ import annotations
@@ -48,6 +53,8 @@ OUT_FILE = STATE_DIR / "lane-watch.json"
 COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
+STATUS_FILE = STATE_DIR / "lane-thread-status.json"
+DEFAULTS = {"status_fresh_min": 30}
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
@@ -90,6 +97,16 @@ class Assignment:
     lane: str
     item: str
     assigned_at: float
+    thread: str | None = None
+    not_before: float = 0.0
+
+
+@dataclass(frozen=True)
+class ThreadStatus:
+    status: str
+    updated_at: float
+    pending_tasks: int = 0
+    waiting_for_input: bool = False
 
 
 @dataclass
@@ -106,6 +123,8 @@ class Snapshot:
     launchd_tails: dict[str, tuple[float, list[str]]] = field(default_factory=dict)
     assignments: list[Assignment] | None = None
     remote_activity: dict[str, float] = field(default_factory=dict)
+    thread_status: dict[str, ThreadStatus] = field(default_factory=dict)
+    thread_status_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -138,14 +157,29 @@ def lane_name(path: str, config: dict) -> str:
     return Path(path).name
 
 
+def thread_verdict(snap: Snapshot, thread: str | None, config: dict) -> tuple[str, float]:
+    """('unknown'|'active'|'idle', minutes idle). Idle means the thread is idle or completed, runs no background task and
+    waits for no input; a status snapshot older than status_fresh_min is no evidence at all."""
+    ts = snap.thread_status.get(thread or "")
+    if ts is None or snap.thread_status_at is None or snap.now - snap.thread_status_at > config["status_fresh_min"] * 60:
+        return "unknown", 0.0
+    if ts.status not in ("idle", "completed") or ts.pending_tasks or ts.waiting_for_input:
+        return "active", 0.0
+    return "idle", max(0.0, (snap.now - ts.updated_at) / 60)
+
+
 def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
     found: list[Finding] = []
     now = snap.now
     flaky = config.get("known_flaky", {})
 
+    lane_thread = {a.lane: a.thread for a in (snap.assignments or []) if a.thread}
     for wt in snap.worktrees:
         idle_min = (now - wt.last_activity) / 60
-        if (wt.unlanded > 0 and not wt.busy and not wt.gating and idle_min >= config["idle_min"]
+        verdict, thread_idle = thread_verdict(snap, lane_thread.get(wt.lane), config)
+        owner_idle = (thread_idle >= config["idle_min"]) if verdict != "unknown" else (
+            not wt.busy and idle_min >= config["idle_min"])
+        if (wt.unlanded > 0 and not wt.gating and owner_idle and verdict != "active"
                 and not parked_now(config["parked"].get(wt.branch), config, now)):
             found.append(Finding("unlanded", wt.lane, f"{wt.branch or wt.path} has {wt.unlanded} commit(s) not on main, "
                                  f"idle {idle_min:.0f} min, nothing gating it",
@@ -191,12 +225,22 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
 
     if snap.assignments is not None:
         for a in snap.assignments:
+            if now < a.not_before:
+                continue
             lane_trees = [w for w in snap.worktrees if w.lane == a.lane]
             active = max([w.last_activity for w in lane_trees] + [snap.remote_activity.get(a.lane, 0.0)], default=a.assigned_at)
-            busy = any(w.busy or w.gating for w in lane_trees)
-            idle = (now - max(active, a.assigned_at)) / 60
-            if not busy and idle >= config["lane_idle_min"]:
-                found.append(Finding("idle-lane", a.lane, f"no activity for {idle:.0f} min with open item {a.item}",
+            git_idle = (now - max(active, a.assigned_at, a.not_before)) / 60
+            git_quiet = not any(w.busy or w.gating for w in lane_trees) and git_idle >= config["lane_idle_min"]
+            verdict, thread_idle = thread_verdict(snap, a.thread, config)
+            if verdict == "idle" and thread_idle >= config["lane_idle_min"]:
+                found.append(Finding("idle-lane", a.lane, f"owning thread idle/completed {thread_idle:.0f} min with open item {a.item}",
+                                     "ask the lane for status or reassign"))
+            elif verdict == "unknown" and a.thread and git_quiet:
+                found.append(Finding("status-check", a.lane, f"thread {a.thread} status unknown or stale; no git/process activity "
+                                     f"for {git_idle:.0f} min with open item {a.item}",
+                                     "refresh thread status (t3_thread_list -> lane-watch.py status-update), then rescan"))
+            elif verdict == "unknown" and not a.thread and git_quiet:
+                found.append(Finding("idle-lane", a.lane, f"no activity for {git_idle:.0f} min with open item {a.item} (no thread id)",
                                      "ask the lane for status or reassign"))
 
     for job, (mtime, tail) in snap.launchd_tails.items():
@@ -380,7 +424,13 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
         if p.exists():
             snap.launchd_tails[job] = (p.stat().st_mtime, p.read_text(errors="replace").splitlines()[-8:])
     if ASSIGNMENTS_FILE.exists():
-        snap.assignments = [Assignment(a["lane"], a["item"], float(a["assigned_at"])) for a in json.loads(ASSIGNMENTS_FILE.read_text())]
+        snap.assignments = [Assignment(a["lane"], a["item"], float(a["assigned_at"]), a.get("thread"), float(a.get("not_before", 0)))
+                            for a in json.loads(ASSIGNMENTS_FILE.read_text())]
+    if STATUS_FILE.exists():
+        raw = json.loads(STATUS_FILE.read_text())
+        snap.thread_status_at = float(raw["written_at"])
+        snap.thread_status = {t: ThreadStatus(v["status"], float(v["updated_at"]), int(v.get("pending_tasks", 0)),
+                                              bool(v.get("waiting_for_input", False))) for t, v in raw["threads"].items()}
     return snap, samples
 
 
@@ -393,9 +443,19 @@ def write_private(path: Path, payload: object) -> None:
     os.replace(tmp, path)
 
 
+def apply_status_update(rows: list[dict], now: float) -> dict:
+    """rows: the fields of a t3_thread_list entry (threadId, status, updatedAt ISO, pendingBackgroundTasks, waitingForInput)."""
+    return {"written_at": now, "threads": {r["threadId"]: {
+        "status": r["status"],
+        "updated_at": calendar.timegm(time.strptime(r["updatedAt"][:19], "%Y-%m-%dT%H:%M:%S")),
+        "pending_tasks": len(r.get("pendingBackgroundTasks") or []),
+        "waiting_for_input": bool(r.get("waitingForInput"))} for r in rows}}
+
+
 def scan(repo: Path, write: bool) -> list[Finding]:
     config = json.loads(run(["git", "-C", str(repo), "show", "origin/main:.github/ci/lane-watch.json"]) or
                         (Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
+    config = {**DEFAULTS, **config}
     if LOCAL_CONFIG.exists():
         config.update(json.loads(LOCAL_CONFIG.read_text()))
     snap, samples = collect(repo, config)
@@ -413,7 +473,7 @@ def scan(repo: Path, write: bool) -> list[Finding]:
 
 
 def self_test() -> None:
-    config = json.loads((Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
+    config = {**DEFAULTS, **json.loads((Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())}
     now = 1_000_000.0
     mins = lambda m: now - m * 60  # noqa: E731
 
@@ -485,6 +545,32 @@ def self_test() -> None:
 
     assert NOT_LANDABLE.search("1797393822 diag(local, never land): trace DP freeze sources")
     assert NOT_LANDABLE.search("1 wip(local): scratch") and not NOT_LANDABLE.search("1 cpu-runtime: charge stalls (#357)")
+    upd = apply_status_update([{"threadId": "t1", "status": "waiting", "updatedAt": "2026-12-16T04:51:59.954Z",
+                                "pendingBackgroundTasks": [{"taskId": "x"}], "waitingForInput": False}], now)
+    assert upd["threads"]["t1"] == {"status": "waiting", "updated_at": 1797396719, "pending_tasks": 1, "waiting_for_input": False}
+
+    def with_thread(status: ThreadStatus | None, age_min: float = 1, **kw) -> Snapshot:
+        asg = [Assignment("lane2", "#301", mins(300), "t-lane2", kw.pop("not_before", 0.0))]
+        return Snapshot(now, assignments=asg, worktrees=[wt(unlanded=0, last_activity=mins(120))], thread_status=(
+            {"t-lane2": status} if status else {}), thread_status_at=mins(age_min), **kw)
+
+    assert conds(with_thread(ThreadStatus("completed", mins(40)))) == {"idle-lane"}, "(e) completed 40 min, open item"
+    assert conds(with_thread(ThreadStatus("completed", mins(10)))) == set(), "(e) completed only 10 min ago"
+    assert conds(with_thread(ThreadStatus("running", mins(90)))) == set(), "(e) a running thread is not idle"
+    assert conds(with_thread(ThreadStatus("waiting", mins(90), pending_tasks=1))) == set(), "(e) waiting on a background task"
+    assert conds(with_thread(ThreadStatus("completed", mins(90), waiting_for_input=True))) == set(), "(e) waiting for input"
+    assert conds(with_thread(ThreadStatus("completed", mins(90)), age_min=45)) == {"status-check"}, "(e) stale status asks for a refresh"
+    assert conds(with_thread(None)) == {"status-check"}, "(e) unknown thread asks for a refresh"
+    assert conds(with_thread(ThreadStatus("completed", mins(90)), not_before=now + 600)) == set(), "(e) before not_before"
+    busy_lane = with_thread(None)
+    busy_lane.worktrees = [wt(unlanded=0, busy=True)]
+    assert conds(busy_lane) == set(), "(e) git/process activity keeps a stale-status lane quiet"
+    owned = with_thread(ThreadStatus("running", mins(1)))
+    owned.worktrees = [wt(unlanded=1, last_activity=mins(300))]
+    assert conds(owned) == set(), "(a) a running owner thread suppresses unlanded"
+    owned = with_thread(ThreadStatus("completed", mins(90)))
+    owned.worktrees = [wt(unlanded=1, last_activity=mins(5))]
+    assert conds(owned) == {"unlanded", "idle-lane"}, "(a) a completed owner thread flags unlanded despite recent git activity"
     assert cpu_seconds("1:02.50") == 62.5 and cpu_seconds("1-00:00:01") == 86401.0 and cpu_seconds("2:03:04.0") == 7384.0
     table = {1: (0, "a", 5.0), 2: (1, "b", 7.0), 3: (2, "c", 1.0), 4: (99, "d", 100.0)}
     assert tree_cpu(table, 1) == 13.0
@@ -500,12 +586,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("status-update", help="read a JSON list of t3_thread_list entries on stdin and store the snapshot")
     s = sub.add_parser("scan")
     s.add_argument("--repo", type=Path, default=REPO)
     s.add_argument("--no-write", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         self_test()
+        return 0
+    if args.cmd == "status-update":
+        write_private(STATUS_FILE, apply_status_update(json.load(sys.stdin), time.time()))
         return 0
     if args.cmd != "scan":
         ap.print_help()

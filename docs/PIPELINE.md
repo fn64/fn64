@@ -240,8 +240,12 @@ cooldown (one per lane and condition per hour) and writes everything it sees to
 nothing gating, idle past `idle_min`), **main-red** (the main-watch red marker, naming the failing step and whether
 `known_flaky` has an owner for it), **refused** (the train ejected a landing and the lane neither retried nor landed since),
 **stuck-slot** (slot held past `slot_hold_min` with the process tree under `slot_cpu_pct_max` % CPU and a quiet target dir
-over the window; a dead holder pid is reported at once), **idle-lane** (an open item in `lane-assignments.json` and no lane
-activity), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
+over the window; a dead holder pid is reported at once), **idle-lane** (an open item in `lane-assignments.json` whose owning
+thread is idle or completed, with no background task and no pending input, for `lane_idle_min`; git quiet alone never
+fires it: a long run and a stall look alike there. The steward fills `lane-thread-status.json` from `t3_thread_list`
+(`lane-watch.py status-update`), and when that snapshot is missing or older than `status_fresh_min` for a lane that is
+also quiet in git, the finding is `status-check`, a request to refresh it; an assignment's `not_before` holds it back until
+a scheduled start), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
 **launchd-tcc** (EINTR in the last lines of a launchd job's log). Settings, lane globs, `parked` branches (deliberately
 unlanded: a reason and a `parked_at` stamp; the entry stops hiding the branch `parked_hours` = 72 h later), and `known_flaky` live in
 `.github/ci/lane-watch.json`; `extra_repos` (a non-fn64 repo whose worktrees get the unlanded/idle checks, e.g. the FAKI
