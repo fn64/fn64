@@ -49,6 +49,7 @@ from xml.sax.saxutils import escape
 sys.modules.setdefault("nightly", sys.modules[__name__])
 
 PM_STATE = Path.home() / ".local/state/pm"
+DEFAULT_INDEX = PM_STATE / "fn64-corpus-audit/wave2/authorized-index-usa-full.json"
 HOME = Path(os.environ.get("FN64_NIGHTLY_HOME", PM_STATE / "fn64-corpus-audit/nightly"))
 COHORT_DIR = Path(os.environ.get("FN64_COHORT_DIR", PM_STATE / "fn64-corpus-audit/cohort"))
 QUEUE = HOME / "queue.json"
@@ -348,8 +349,17 @@ class Night:
         self.save()
         return path
 
+    @staticmethod
+    def index_path() -> Path:
+        return Path(os.environ.get("FN64_LEDGER_INDEX", DEFAULT_INDEX))
+
+    def subset_night(self) -> bool:
+        """An ad hoc night over a chosen ROM index: its scoreboard counts that subset, so unless the
+        night names a --summary it reads the board without writing latest-summary.json."""
+        return self.summary is None and self.index_path().resolve() != DEFAULT_INDEX.resolve()
+
     def index(self, limit: bool = True) -> list[dict]:
-        idx = Path(os.environ.get("FN64_LEDGER_INDEX", PM_STATE / "fn64-corpus-audit/wave2/authorized-index-usa-full.json"))
+        idx = self.index_path()
         entries = sorted(json.loads(idx.read_text())["entries"], key=lambda e: e["sha256"])
         return entries[: self.roms_limit] if self.roms_limit and limit else entries
 
@@ -644,7 +654,9 @@ class Night:
             if earlier and not any(self.job_state(j["id"])["status"] == "failed" for j in self.jobs()):
                 # The marker was for the failure this retry got past; the log keeps it.
                 (self.dir / "FAILED").unlink(missing_ok=True)
-        self.state["board_after"] = scoreboard_json(ledger, self.ledger_args(), self.repo)
+        if self.subset_night():
+            log(self.dir, f"scoreboard: read only, the night's index is a subset ({self.index_path().name})")
+        self.state["board_after"] = scoreboard_json(ledger, self.ledger_args(summary=not self.subset_night()), self.repo)
         self.save()
         write_report(self)
         if closed:

@@ -98,6 +98,14 @@ rom = os.path.basename(opt["--rom"]).split(".")[0]
 pads = json.load(open(opt["--field-replay"]))
 n = int(opt["--fields"])
 assert len(pads) == n and pads[180] == [4096, 3, -2] and pads[0] == [0, 0, 0], pads[:2]
+# FAKE_PANIC_<rom>: "all" panics on every path, "aot" only as the AOT build (a copy not named replay),
+# like a K10 replay that aborts before its first field: an empty record, then the panic.
+mode = os.environ.get("FAKE_PANIC_" + rom, "")
+if mode == "all" or (mode == "aot" and os.path.basename(sys.argv[0]) != "replay"):
+    open(opt["--record"], "w").close()
+    sys.stderr.write("thread 'main' (7) panicked at /w/crates/fn64-boot-harness/src/field_replay.rs:102:9:\n"
+                     "assertion `left == right` failed: field replay requires one VI per pump\n  left: 0\n right: 1\n")
+    sys.exit(101)
 json.dump({"path": "aot", "outcome": "completed", "vi_fields": n,
            "field_cpu_ns": [int(float(os.environ["FAKE_MS_" + rom]) * 1e6)] * n}, open(opt["--record"], "w"))
 """
@@ -677,6 +685,15 @@ class NightlyTests(unittest.TestCase):
         v64 = bytes(b for i in range(0, 64, 2) for b in (z64[i + 1], z64[i]))
         n64 = bytes(b for i in range(0, 64, 4) for b in z64[i:i + 4][::-1])
         self.assertEqual([C.region_hz(bytes(h)) for h in (z64, v64, n64)], [("E", 60)] * 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp) / "record.json"
+            self.assertEqual(C.read_record(rec), {})
+            rec.write_text("")
+            self.assertEqual(C.read_record(rec), {}, "a probe that aborted leaves an empty record")
+            rec.write_text('{"outcome": "compl')
+            self.assertEqual(C.read_record(rec), {"outcome": "an unreadable record"})
+            rec.write_text('{"outcome": "completed"}')
+            self.assertEqual(C.read_record(rec), {"outcome": "completed"})
         z64[0x3E] = ord("P")
         self.assertEqual(C.region_hz(bytes(z64)), ("P", 50))
         z64[0x3E] = ord("Q")
@@ -761,29 +778,44 @@ class NightlyTests(unittest.TestCase):
         self.queue([{"id": "cohort", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": str(root / "work"),
                      "parallel": 2}])
         env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(tools / "replay"), "FN64_STAGE_D_FFMPEG": "/usr/bin/true",
-               "FAKE_MS_rom1": "10", "FAKE_MS_rom3": "20"}
+               "FAKE_MS_rom1": "10", "FAKE_MS_rom3": "20", "FAKE_PANIC_rom2": "all"}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (tools / "discover", k10)), \
                 mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()), \
                 mock.patch.object(nightly_cohort.CohortJob, "dhash", lambda job, png: int(png.read_text().split(":")[1])):
             night = self.night("c1")
             night.state["binaries"]["stage-d"] = str(tools / "stage-d")
+            night.state["binaries"]["k10-probe"] = str(tools / "replay")
             night.save()
             self.assertTrue(night.run())
+            # An AOT replay that aborts while the dynamic K10 completes the same input is AOT's own failure.
+            job = nightly_cohort.CohortJob(night, night.q["jobs"][0])
+            job.menu_s = 3.0
+            entry = next(e for e in night.index() if e["sha256"] == ROMS[2])
+            play = json.loads((job.jdir / ROMS[2][:12] / "play" / "run.json").read_text())
+            with mock.patch.dict(os.environ, {"FAKE_PANIC_rom3": "aot"}):
+                aot_only = job.speed(entry, Path(entry["path"]), play, 60, lambda: (tools / "discover", k10), night.src())
         rows = {r["sha256"]: r for r in map(json.loads, (night.dir / "cohort" / "cohort.jsonl").read_text().splitlines())}
         self.assertEqual(sorted(rows), sorted(ROMS))
         checks = {sha[:1]: tuple(rows[sha]["checks"][k] for k in nightly_cohort.CHECKS) for sha in ROMS}
         self.assertEqual(checks, {"1": (True, True, True, True, None, None),
-                                  "2": (True, False, False, None, None, None),
+                                  "2": (True, False, False, False, None, None),
                                   "3": (True, False, False, False, False, None)})
         panic = "crates/fn64-abi/src/boom.rs:10 | boom at NxN"
-        self.assertEqual(rows[ROMS[1]]["check_signatures"], {"in_game": panic, "play_10min": panic})
+        replay_panic = "crates/fn64-boot-harness/src/field_replay.rs:102 | assertion `left == right` failed: " \
+                       "field replay requires one VI per pump"
+        self.assertEqual(rows[ROMS[1]]["check_signatures"],
+                         {"in_game": panic, "play_10min": panic, "full_speed": replay_panic})
+        self.assertIn("Stage A refused the ROM) replay ended without a record (exit 101) after 0 fields",
+                      rows[ROMS[1]]["evidence"]["full_speed"])
+        self.assertEqual(aot_only[:3], (False, None, None))
+        self.assertEqual(aot_only[4], "aot-replay:" + replay_panic)
+        self.assertIn("the release dynamic K10 replay of the same input completes (p95 20.00 ms/VI", aot_only[3])
         self.assertEqual(rows[ROMS[2]]["check_signatures"],
                          {"in_game": nightly_cohort.TITLE_ONLY, "play_10min": "stage-d:stalled",
                           "audio_correct": "stage-d:audio_silent", "full_speed": "perf:below-full-speed"})
         self.assertEqual((rows[ROMS[0]]["vi_rate_pct"], rows[ROMS[2]]["vi_rate_pct"]), (166.7, 83.3))
         self.assertEqual((rows[ROMS[0]]["ms_per_vi_p95"], rows[ROMS[2]]["ms_per_vi_p95"]), (10.0, 20.0))
-        self.assertIn("Stage A refused the ROM", rows[ROMS[1]]["evidence"]["full_speed"])
         self.assertEqual(rows[ROMS[0]]["check_basis"],
                          {"audio_correct": "proxy", "in_game": "heuristic", "saves_persist": "needs-manual"})
         self.assertTrue(rows[ROMS[0]]["evidence"]["saves_persist"].startswith("needs-manual"))
@@ -796,6 +828,12 @@ class NightlyTests(unittest.TestCase):
         impact = json.loads((night.dir / "impact-queue.json").read_text())
         queued = {e["signature"]: e for e in impact["queue"]}
         self.assertEqual(queued[panic]["sources"], ["cohort"])
+        self.assertEqual((queued[replay_panic]["owner"], queued[replay_panic]["rom_sha12"]),
+                         ("Ledger (cohort speed tooling)", [ROMS[1][:12]]))
+        import ledger
+        rules = ledger.owner_rules()
+        self.assertEqual(ledger.owner_for("aot-replay:" + replay_panic, rules), "Ledger (cohort speed tooling)")
+        self.assertEqual(ledger.owner_for("aot-replay:crates/fn64-abi/src/x.rs:1 | boom", rules), "Lane 9 (boot crashes)")
         self.assertEqual(queued["stage-d:stalled"]["rom_sha12"], [ROMS[2][:12]])
         report = (night.dir / "report.md").read_text()
         self.assertIn("## Playable cohort", report)
@@ -806,6 +844,22 @@ class NightlyTests(unittest.TestCase):
             self.queue([{"id": "c", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": "/w", **bad}])
             with self.assertRaisesRegex(nightly.NightlyError, "cohort job needs work_dir"):
                 nightly.load_queue()
+
+    def test_a_subset_night_reads_the_scoreboard_without_writing_the_summary(self):
+        self.queue([])
+        night = self.night("s1")
+        self.assertTrue(night.subset_night(), "the test index is not the corpus index")
+        with mock.patch.dict(os.environ, {"FN64_LEDGER_INDEX": str(nightly.DEFAULT_INDEX)}):
+            self.assertFalse(night.subset_night())
+        night.summary = str(Path(self.tmp.name) / "summary.json")
+        self.assertFalse(night.subset_night(), "an explicit --summary is the night's to write")
+        night.summary = None
+        calls = []
+        with mock.patch.object(nightly, "scoreboard_json", lambda ledger, args, repo: calls.append(args) or {}), \
+                mock.patch.object(nightly, "write_report", lambda n: None):
+            self.assertTrue(night.run())
+        self.assertEqual([a[-1] for a in calls], ["--no-summary", "--no-summary"])
+        self.assertIn("scoreboard: read only, the night's index is a subset", (night.dir / "nightly.log").read_text())
 
     def test_perf_job_records_ms_per_vi_flags_a_rise_and_reports_hotspots(self):
         root = Path(self.tmp.name)

@@ -630,7 +630,14 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
       field) after the menu phase is under one VI period: 1000/60 ms (NTSC)
       or 20 ms (PAL), from the ROM header's destination code. Any other code
       leaves the check unmeasured. `vi_rate_pct` is the VI rate that p95
-      sustains.
+      sustains. The play run's input is replayed on the night's AOT build,
+      or on the release dynamic K10 when Stage A refused the ROM. A replay
+      that ends early fails the check with its own signature: its panic,
+      else its signal, else its exit or outcome. When the AOT replay fails,
+      the same input is replayed on the dynamic K10. If that completes, the
+      signature is `aot-replay:<AOT's signature>`, which owners.json routes
+      to Lane 9 (boot crashes) unless an earlier rule claims it. If it fails
+      too, the signature is the dynamic replay's own.
     - `audio_correct` (proxy): fails on no nonzero PCM, a 5 s silence gap
       or 2 s without an AI buffer. It never passes, because nothing logs
       the guest's AI rate.
@@ -757,6 +764,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     is marked REGRESSION, followed by the main commits in the range. The
     section ends with the hotspots shared across ranks and each rank's top 10.
   `scoreboard` writes the summary's owned fields at the end of the night.
+  An ad hoc night over a chosen index (`FN64_LEDGER_INDEX` other than the
+  corpus index, with no `--summary`) reads its scoreboard without writing
+  them, since its counts cover only that subset.
 - **The reel is read only:** the nightly never writes `library.json`,
   `pins.jsonl` or `approvals.jsonl`. It reads them from the corpus reel's
   default root, or from `FN64_NIGHTLY_REEL_ROOT`, with the reel code of

@@ -25,6 +25,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -147,6 +148,30 @@ def audio_check(run: dict) -> tuple[bool | None, str | None, str]:
                         "AI rate unmeasured, so no pass; needs a listen")
 
 
+PANIC_RE = re.compile(r"panicked at (\S+):\n(.+)")
+
+
+def replay_signature(log: str, rc: int, outcome: str | None) -> str:
+    """Why a field replay ended early: its panic, else the signal that killed it, else its outcome or exit."""
+    if m := PANIC_RE.search(log):
+        return signature.panic_signature(m.group(1), m.group(2))
+    if m := N.BUILD_SLOT_SIGNAL_RE.search(log):
+        return signature.signal_signature(rc, m.group(1))
+    if rc != 0:
+        return f"exit:{rc}"
+    return f"perf:replay-{(outcome or 'no-record').replace(' ', '-')}"
+
+
+def read_record(path: Path) -> dict:
+    """A probe record, or {} when the probe died before writing one (it may leave the file empty)."""
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        return {} if not path.read_text().strip() else {"outcome": "an unreadable record"}
+
+
 def hamming(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
@@ -238,34 +263,62 @@ class CohortJob:
         N.write_json(record, run)
         return run
 
+    def replay(self, binary: Path, rom: Path, pads: Path, record: Path, label: str, src: Path
+               ) -> tuple[dict, str | None, str]:
+        """One field replay of the play run's input: its record, its failure signature (None when it
+        completed every field) and how it ended."""
+        record.unlink(missing_ok=True)
+        self.night.admit()
+        cmd = self.perf.slotted("run", label, [binary, "--rom", rom, "--fields", str(SPEED_FIELDS),
+                                               "--timeout-secs", str(SPEED_TIMEOUT_S), "--field-replay", pads,
+                                               "--record", record], src)
+        p = subprocess.run(cmd, env=nightly_perf.clean_env(**nightly_perf.RUN_ENV), capture_output=True, text=True,
+                           errors="replace", timeout=SPEED_TIMEOUT_S + 120 + nightly_perf.SLOT_WAIT_S)
+        log = (p.stdout + p.stderr).replace(str(rom), "<rom>")
+        record.with_suffix(".log").write_text(log)
+        r = read_record(record)
+        cpu = r.get("field_cpu_ns") or []
+        if p.returncode == 0 and r.get("outcome") == "completed" and len(cpu) == SPEED_FIELDS:
+            return r, None, "completed"
+        m = N.BUILD_SLOT_SIGNAL_RE.search(log)
+        how = f"{m.group(1)}, exit {p.returncode}" if m else f"exit {p.returncode}"
+        return r, replay_signature(log, p.returncode, r.get("outcome")), \
+            f"ended {r.get('outcome') or 'without a record'} ({how}) after {len(cpu)} fields"
+
     def speed(self, entry: dict, rom: Path, run: dict, hz: int, tools, src: Path
-              ) -> tuple[bool | None, float | None, float | None, str]:
-        d = N.private_dir(self.jdir / entry["sha256"][:12] / "speed")
+              ) -> tuple[bool | None, float | None, float | None, str, str | None]:
+        """full_speed on the AOT build, else (Stage A refused the ROM) the release dynamic K10. A failed AOT
+        replay is retried on the dynamic K10 with the same input: only AOT failing is `aot-replay:<sig>`,
+        both failing is the dynamic replay's own signature."""
+        sha12 = entry["sha256"][:12]
+        d = N.private_dir(self.jdir / sha12 / "speed")
         pads = d / "pads.json"
         pads.write_text(json.dumps(pads_from_holds(run["trace"].get("holds", []), SPEED_FIELDS)))
         discover, k10_msgs = tools()
-        case = {"rank": f"cohort-{entry['sha256'][:12]}"}
+        case = {"rank": f"cohort-{sha12}"}
         b = self.perf.build(case, rom, discover, k10_msgs, src)
-        if b["status"] == "built":
-            binary, path = self.perf.work / "bin" / self.night.sha[:12] / case["rank"], f"AOT {self.perf.preset}"
-        else:
-            binary, path = self.night.binary("k10-probe"), "release dynamic K10 (Stage A refused the ROM)"
-        record = d / "record.json"
-        record.unlink(missing_ok=True)
-        self.night.admit()
-        cmd = self.perf.slotted("run", f"cohort-speed-{entry['sha256'][:12]}",
-                                [binary, "--rom", rom, "--fields", str(SPEED_FIELDS), "--timeout-secs", str(SPEED_TIMEOUT_S),
-                                 "--field-replay", pads, "--record", record], src)
-        p = subprocess.run(cmd, env=nightly_perf.clean_env(**nightly_perf.RUN_ENV), capture_output=True, text=True,
-                           errors="replace", timeout=SPEED_TIMEOUT_S + 120 + nightly_perf.SLOT_WAIT_S)
-        (d / "run.log").write_text((p.stdout + p.stderr).replace(str(rom), "<rom>"))
-        r = json.loads(record.read_text()) if record.exists() else {}
-        cpu = r.get("field_cpu_ns") or []
-        if p.returncode != 0 or r.get("outcome") != "completed" or len(cpu) != SPEED_FIELDS:
-            return None, None, None, f"unmeasured: the {path} replay ended {r.get('outcome') or 'without a record'} " \
-                               f"(exit {p.returncode}) after {len(cpu)} fields"
-        ok, p95, pct, text = speed_check(cpu, int(self.menu_s * FPS), hz)
-        return ok, p95, pct, f"{text}, {path}, the play run's input replayed"
+        dynamic = self.night.binary("k10-probe")
+        menu = int(self.menu_s * FPS)
+
+        def measured(r: dict, path: str):
+            ok, p95, pct, text = speed_check(r["field_cpu_ns"], menu, hz)
+            return ok, p95, pct, f"{text}, {path}, the play run's input replayed", impact.SLOW if ok is False else None
+
+        if b["status"] != "built":
+            r, sig, how = self.replay(dynamic, rom, pads, d / "record.json", f"cohort-speed-{sha12}", src)
+            path = "release dynamic K10 (Stage A refused the ROM)"
+            return measured(r, path) if sig is None else (False, None, None, f"the {path} replay {how}: {sig}", sig)
+        aot = self.perf.work / "bin" / self.night.sha[:12] / case["rank"]
+        r, sig, how = self.replay(aot, rom, pads, d / "record.json", f"cohort-speed-{sha12}", src)
+        if sig is None:
+            return measured(r, f"AOT {self.perf.preset}")
+        dr, dsig, dhow = self.replay(dynamic, rom, pads, d / "dynamic-record.json", f"cohort-speed-dyn-{sha12}", src)
+        aot_text = f"the AOT {self.perf.preset} replay {how}: {sig}"
+        if dsig is None:
+            _, _, _, dtext, _ = measured(dr, "release dynamic K10")
+            return False, None, None, f"{aot_text}; the release dynamic K10 replay of the same input completes ({dtext})", \
+                f"aot-replay:{sig}"
+        return False, None, None, f"{aot_text}; the release dynamic K10 replay {dhow} too: {dsig}", dsig
 
     def measure(self, entry: dict, stage_d: Path, policy: Path, tools, src: Path) -> dict:
         rom = Path(entry["path"])
@@ -307,8 +360,8 @@ class CohortJob:
         elif not flags:
             put("full_speed", None, None, "unmeasured: the play run presented no field")
         else:
-            ok, speed_p95, speed_pct, text = self.speed(entry, rom, play, hz, tools, src)
-            put("full_speed", ok, impact.SLOW, text)
+            ok, speed_p95, speed_pct, text, speed_sig = self.speed(entry, rom, play, hz, tools, src)
+            put("full_speed", ok, speed_sig, text)
         put("saves_persist", None, None, SAVES_MANUAL)
         basis["saves_persist"] = "needs-manual"
         return {"sha256": entry["sha256"], "fn64_sha": self.night.sha, "night": self.night.dir.name,

@@ -2,6 +2,8 @@
   "schema": "fn64.corpus-ledger.owners.v1",
   "note": "First matching rule names the owner lane of a failure signature. CoS edits this; `ledger owner <signature> <lane>` overrides one signature.",
   "rules": [
+    {"match": "crates/fn64-boot-harness/src/field_replay\\.rs", "lane": "Ledger (cohort speed tooling)"},
+    {"match": "^aot-replay:", "lane": "Lane 9 (boot crashes)"},
     {"match": "^(refuse|boot-capture|discover):", "lane": "Lane 3 (#721/#765 Stage A)"},
     {"match": "dispatch_lle\\.rs.*instruction admission bound", "lane": "Lane 1 (RSP bound)"},
     {"match": "ZMODE_INTER coverage wrap", "lane": "MBP Lane 6 (#271)"},
