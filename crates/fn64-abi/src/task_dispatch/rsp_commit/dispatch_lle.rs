@@ -52,6 +52,18 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
     }
 }
 
+mod polling;
+use polling::PollingTask;
+pub(crate) use polling::{
+    abandon_lle_poll, advance_lle_poll, lle_poll_pending, take_poll_observation,
+};
+
+enum Segment {
+    Atomic,
+    Start,
+    Resume(Box<PollingTask>),
+}
+
 /// Run the persistent RSP state from its admitted PC through BREAK, resolving
 /// every IMEM overlay generation and forwarding DPC work to the renderer.
 /// This is the universal clean-room path for custom/unknown task types.
@@ -64,8 +76,57 @@ pub(crate) unsafe fn dispatch_lle_task(
     machine_state: Option<fn64_audio::rsp::runtime::RspMachineState>,
     microcode_data: Option<TaskMicrocodeDataIdentity>,
     authoritative_family: Option<fn64_render::UcodeId>,
-    mut guest_task_observation: Option<crate::render_observation::PendingGuestTaskObservation>,
+    guest_task_observation: Option<crate::render_observation::PendingGuestTaskObservation>,
 ) -> LleTaskResult {
+    unsafe {
+        run_segment(
+            rdram,
+            task_addr,
+            recognize_graphics_microcode,
+            machine_state,
+            microcode_data,
+            authoritative_family,
+            guest_task_observation,
+            Segment::Atomic,
+        )
+    }
+    .expect("atomic RSP dispatch cannot suspend")
+}
+
+pub(crate) unsafe fn start_pollable_lle(
+    rdram: *mut u8,
+    task_addr: Option<RdramAddr>,
+    machine_state: Option<fn64_audio::rsp::runtime::RspMachineState>,
+    microcode_data: Option<TaskMicrocodeDataIdentity>,
+    authoritative_family: Option<fn64_render::UcodeId>,
+    guest_task_observation: Option<crate::render_observation::PendingGuestTaskObservation>,
+) -> Option<LleTaskResult> {
+    unsafe {
+        run_segment(
+            rdram,
+            task_addr,
+            task_addr.is_some(),
+            machine_state,
+            microcode_data,
+            authoritative_family,
+            guest_task_observation,
+            Segment::Start,
+        )
+    }
+}
+
+unsafe fn run_segment(
+    rdram: *mut u8,
+    // `None` is a raw `SP_STATUS` clear-halt kick: the RSP was started directly
+    // through MMIO with no `OSTask` behind it.
+    task_addr: Option<RdramAddr>,
+    recognize_graphics_microcode: bool,
+    machine_state: Option<fn64_audio::rsp::runtime::RspMachineState>,
+    microcode_data: Option<TaskMicrocodeDataIdentity>,
+    authoritative_family: Option<fn64_render::UcodeId>,
+    mut guest_task_observation: Option<crate::render_observation::PendingGuestTaskObservation>,
+    segment: Segment,
+) -> Option<LleTaskResult> {
     const CHUNK_STEPS: u64 = 1 << 20;
     const MAX_TASK_STEPS: u64 = 1 << 26;
 
@@ -102,11 +163,19 @@ pub(crate) unsafe fn dispatch_lle_task(
         !rdram.is_null() && rdram_len != 0,
         "RSP LLE task has no registered process RDRAM allocation"
     );
-    let owner = match task_addr {
-        Some(task_addr) => task_interpreter_owner(task_addr),
-        None => acquire_raw_kick_interpreter_owner(),
+    let owner = match &segment {
+        Segment::Resume(pending) => pending.owner,
+        _ => match task_addr {
+            Some(task_addr) => task_interpreter_owner(task_addr),
+            None => acquire_raw_kick_interpreter_owner(),
+        },
     };
-    let initial_imem = imem;
+    let pollable = !matches!(segment, Segment::Atomic);
+    let first_slice = matches!(segment, Segment::Start);
+    let mut initial_imem = imem;
+    let mut initial_generation = imem_generation;
+    let mut prior_steps = 0;
+    let mut replacements = Vec::new();
     unsafe { trace_rsp_rdram_words(rdram, rdram_len) };
     let (dma_ranges, _) = rsp_dma_storage_layout(rdram_len, static_aliases);
     #[cfg(feature = "recomp-rs")]
@@ -124,15 +193,22 @@ pub(crate) unsafe fn dispatch_lle_task(
         machine.set_rdram_coherence_hook(Box::new(GpuResidentRspCoherenceHook));
     }
     machine.load_dmem_logical(&dmem);
-    if let Some(state) = machine_state {
+    if let Segment::Resume(pending) = segment {
+        initial_imem = pending.initial_imem;
+        initial_generation = pending.initial_generation;
+        prior_steps = pending.steps;
+        replacements = pending.replacements;
+        continue_rsp_interpreter_phase(owner, &mut machine, pending.state);
+        machine.ctx.steps = prior_steps;
+        machine.set_sp_status_raw(crate::pi::live_sp_status());
+    } else if let Some(state) = machine_state {
         continue_rsp_interpreter_phase(owner, &mut machine, state);
     } else {
         begin_rsp_interpreter_phase(owner, &mut machine);
     }
-    let mut total_steps = 0u64;
+    let mut total_steps = prior_steps;
     let mut total_rsp_cycles = 0u64;
     let mut overlays = 0u64;
-    let mut replacements = Vec::new();
     let debug_dir =
         crate::diag_env::diag_env("FN64_RSP_LLE_DEBUG_DIR").map(std::path::PathBuf::from);
     const DEBUG_TAIL_STEPS: u64 = 1 << 16;
@@ -141,6 +217,7 @@ pub(crate) unsafe fn dispatch_lle_task(
     let mut debug_pc_ring = std::collections::VecDeque::with_capacity(DEBUG_PC_RING);
     trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
     let (mut cached_program, mut pending_rebuilt_words) = cached_imem_program(&imem);
+    let mut wait = None;
     loop {
         let chunk = if debug_dir.is_some() {
             let tail_start = MAX_TASK_STEPS - DEBUG_TAIL_STEPS;
@@ -168,7 +245,14 @@ pub(crate) unsafe fn dispatch_lle_task(
         // unset run still takes no clock read.
         let rsp_started =
             (gfx_started.is_some() || non_gfx_started.is_some()).then(std::time::Instant::now);
-        let result = fn64_audio::rsp::run_cached_imem(&cached_program, pc, &mut machine, chunk);
+        let (result, poll) = if pollable {
+            cached_program.run_pollable_slice(pc, &mut machine, chunk.min(1 << 16))
+        } else {
+            (
+                fn64_audio::rsp::run_cached_imem(&cached_program, pc, &mut machine, chunk),
+                None,
+            )
+        };
         if let Some(started) = rsp_started {
             rsp_execution_ns = rsp_execution_ns.saturating_add(started.elapsed().as_nanos() as u64);
         }
@@ -236,7 +320,12 @@ pub(crate) unsafe fn dispatch_lle_task(
                 });
                 trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
             }
-            fn64_audio::rsp::RspExitReason::StepLimit => {}
+            fn64_audio::rsp::RspExitReason::StepLimit => {
+                if poll.is_some() {
+                    wait = poll;
+                    break;
+                }
+            }
             reason => panic!(
                 "RSP LLE task stopped at PC {:#06x} after {total_steps} instructions: {reason:?}",
                 result.pc
@@ -245,6 +334,7 @@ pub(crate) unsafe fn dispatch_lle_task(
     }
 
     dmem = machine.dmem_logical();
+    let saved = wait.map(|input| (input, machine.snapshot_state()));
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
     let dp_submissions = deferred_dpc_history.take_submissions();
@@ -265,6 +355,13 @@ pub(crate) unsafe fn dispatch_lle_task(
     );
     #[cfg(feature = "recomp-rs")]
     catalog_writer.commit(unsafe { std::slice::from_raw_parts(rdram, rdram_len) });
+    // A raw kick can turn out to be a graphics producer after the
+    // previous SP completion but before its DPC retirement. Join that
+    // transaction before replacing its registers. An audio kick with
+    // no DP work still runs independently of the renderer.
+    if task_addr.is_none() && raw_dp_submission_count != 0 && async_lle_render_pending() {
+        join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    }
     commit_rsp_memory_state(
         &dmem,
         &imem,
@@ -279,6 +376,27 @@ pub(crate) unsafe fn dispatch_lle_task(
             .expect("RSP IMEM generation evidence overflow"),
         "RSP transactional IMEM replacement count diverged from the committed fabric generation"
     );
+
+    if let Some((input, state)) = saved {
+        if first_slice {
+            crate::pi::begin_live_rcp_task().expect("polling RSP must own an idle SP token");
+        }
+        polling::suspend(Box::new(PollingTask {
+            owner,
+            input,
+            state,
+            data: microcode_data,
+            family: authoritative_family,
+            observation: guest_task_observation,
+            steps: total_steps,
+            initial_imem,
+            initial_generation,
+            replacements,
+            next_poll: crate::sim_time()
+                .saturating_add(fn64_audio::rsp::rsp_cycles_to_master(total_rsp_cycles)),
+        }));
+        return None;
+    }
 
     let mut observations = Vec::new();
     // Resolve backend-owned recognition before any raw-DPC task batch can
@@ -305,7 +423,7 @@ pub(crate) unsafe fn dispatch_lle_task(
         if let Some(data) = recognition_data {
             observations.push(RspRdpObservationKind::MicrocodeRecognition {
                 task_addr,
-                imem_generation,
+                imem_generation: initial_generation,
                 text_sha256: imem_sha256(&initial_imem),
                 data_addr: data.addr,
                 data_size: data.size,
@@ -350,19 +468,6 @@ pub(crate) unsafe fn dispatch_lle_task(
     let mut pending_raw_dpc_task_batch = None;
     let mut completed_guest_task_observation = None;
     let trace_limit = rsp_trace_dpc_words_limit();
-    // A raw SP_STATUS kick (`task_addr.is_none()`) does not know whether the
-    // microcode produces RDP commands until the RSP finishes. If it produced
-    // DP runs while an earlier threaded graphics batch is still in flight,
-    // join the earlier batch before borrowing the backend.
-    if task_addr.is_none()
-        && !coalesced_dp_runs.is_empty()
-        && crate::task_dispatch::async_lle_render_pending()
-    {
-        crate::task_dispatch::join_async_lle_render_task(
-            crate::RenderBatchJoinCause::LaterGraphics,
-        );
-    }
-
     // Route ANY non-empty coalesced DP run list (including single-run RDRAM
     // FIFO tasks such as F3DEX / Fast3D titles) through the transactional
     // task-batch path whenever the backend supports it. Previously `len() > 1`
@@ -614,12 +719,12 @@ pub(crate) unsafe fn dispatch_lle_task(
         AUDIO_LLE_RSP_NS.with(|total| total.set(total.get().saturating_add(rsp_execution_ns)));
     }
 
-    LleTaskResult {
+    Some(LleTaskResult {
         steps: total_steps.max(1),
         rsp_cycles: total_rsp_cycles.max(1),
         dp_full_sync,
         pending_raw_dpc_task_batch,
-    }
+    })
 }
 
 /// Execute the admitted rspboot until control first reaches bytes loaded by

@@ -3423,7 +3423,7 @@ scheduler's own contract.
   task with no completion scheduled yet is stepped by the poll itself, one
   chunk per iteration. The poll needs a running guest coroutine and traps
   when HALT is clear with no task in flight, or with a task in flight that
-  has neither a scheduled completion nor an HLE chunk left to step. It then
+  has neither a scheduled completion nor an HLE or polling LLE phase to advance. It then
   copies all 64 OSTask bytes
   to DMEM `0xfc0`, aligned rspboot bytes to IMEM zero, resets PC, and clears a
   preceding task's SIG0/SIG1 yield handshake. `osSpTaskYield` writes the public
@@ -3446,7 +3446,21 @@ scheduler's own contract.
   moves the sole token to `Suspended`, sets SIG1, and schedules SP completion;
   reload/start validates the same task address and public yield-buffer rewrite
   before consuming it exactly once. The ABI never serializes or reconstructs
-  backend-local stacks. Known graphics/audio admission is
+  backend-local stacks.
+
+  Graphics LLE and raw SP kicks can also give control back to the CPU.
+  A short loop must read SP status or issue a read DMA and return to the
+  same PC with identical registers, DMEM and queued DPC work. The ABI
+  commits memory effects, retains the interpreter owner and keeps SP busy.
+  At a later device or host boundary the same interpreter can see a CPU
+  signal or refetch a changed RDRAM buffer. Only microcode acknowledges
+  the signal and executes BREAK. The instruction bound spans all slices.
+  A raw producer joins an outstanding renderer batch before committing
+  new DPC registers. An audio task that submits no DP work can still run
+  independently. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling)
+  for the scheduling policy and public register sources.
+
+  Known graphics/audio admission is
   classified by image shape. An ordinary boot-overlay task runs admitted
   rspboot through its real scalar interpreter until control first reaches an
   IMEM range installed by read DMA. A direct task whose physical

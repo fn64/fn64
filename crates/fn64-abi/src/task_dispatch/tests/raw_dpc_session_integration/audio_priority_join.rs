@@ -1297,3 +1297,57 @@ pub(super) fn wait_for_batch_body(gate: &GateHandles) {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the released raw-DPC worker never finished its batch body");
 }
+
+#[test]
+fn lle_poll_raw_graphics_joins_the_prior_owner_before_committing_dpc_registers() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let first = start_gated_batch(&mut rdram, &gate, 1);
+    crate::advance_virtual_time(first.sp_done_at);
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    assert!(async_lle_render_pending());
+
+    // The first worker has returned but its register transaction is live.
+    // Kick an independent raw producer with a different DPC_END before the
+    // first retirement deadline. Reuse only the non-FullSync first member.
+    let bytes = words_to_be_bytes(&one_load_block_words());
+    let end = 0x300 + bytes.len() as u32;
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Dmem, 0x300),
+                &bytes,
+            )
+            .unwrap();
+        write_imem_program(
+            memory,
+            &[
+                addiu_zero(2, 0x300),
+                mtc0(2, 8),
+                addiu_zero(3, 0b10),
+                mtc0(3, 11),
+                addiu_zero(4, end),
+                mtc0(4, 9),
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    let deadline = async_retirement_deadline().unwrap().get();
+    crate::advance_virtual_time(deadline);
+    assert!(!async_lle_render_pending());
+    teardown_gated();
+}

@@ -7,6 +7,9 @@
 //! SGI *Nintendo 64 RSP Programmer's Guide* and MIT Rabbitizer tables; no GPL
 //! runtime implementation was consulted.
 
+mod poll;
+pub use poll::RspPoll;
+
 use super::context::RspExitReason;
 use super::decode::{
     decode, AluImmOp, AluRegOp, BranchOp, BranchZOp, Instr, LoadOp, ShiftOp, StoreOp,

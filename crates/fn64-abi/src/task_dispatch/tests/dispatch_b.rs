@@ -2144,3 +2144,108 @@ fn two_consecutive_normal_tasks_retire_running_lineage_without_yield_query() {
         crate::advance_virtual_time(deadline);
     }
 }
+
+fn kick_poll_program(rdram: &mut [u8], program: &[u32]) {
+    crate::load_rom(Vec::new());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        host.device_fabric
+            .rsp_memory_mut()
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
+                &program
+                    .iter()
+                    .copied()
+                    .flat_map(u32::to_be_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+    });
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
+}
+
+#[test]
+fn lle_poll_waits_for_cpu_signal_before_microcode_acknowledges() {
+    let mut rdram = vec![0u8; 0x1000];
+    // MFC0 SP_STATUS, mask SIG0, branch until set, then acknowledge with
+    // SIG1 and BREAK. A retained phase must not manufacture either signal.
+    kick_poll_program(
+        &mut rdram,
+        &[
+            0x4002_2000,
+            0x3042_0080,
+            0x1040_fffd,
+            0,
+            0x2403_1000,
+            0x4083_2000,
+            0x0000_000d,
+        ],
+    );
+    assert_eq!(
+        crate::pi::live_sp_halt_wait(),
+        fn64_runtime::SpHaltWait::RunningUnscheduled
+    );
+    crate::advance_virtual_time(crate::sim_time() + 1);
+    assert_eq!(
+        crate::pi::live_sp_status()
+            & (fn64_runtime::SP_STATUS_YIELD | fn64_runtime::SP_STATUS_YIELDED),
+        0
+    );
+    crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELD);
+    crate::advance_virtual_time(crate::sim_time() + 1_000_000);
+    assert_ne!(
+        crate::pi::live_sp_status() & fn64_runtime::SP_STATUS_YIELDED,
+        0
+    );
+    assert_eq!(
+        crate::pi::live_sp_halt_wait(),
+        fn64_runtime::SpHaltWait::Halted
+    );
+}
+
+#[test]
+fn lle_poll_refetches_dma_input_after_the_guest_updates_rdram() {
+    let mut rdram = vec![0u8; 0x1000];
+    // Each iteration programs an eight-byte DMA to DMEM zero, then
+    // reloads its first word. Only the CPU store can release the loop.
+    kick_poll_program(
+        &mut rdram,
+        &[
+            0x2403_0100,
+            0x4080_0000,
+            0x4083_0800,
+            0x4080_1000,
+            0x8c02_0000,
+            0x1040_fffb,
+            0,
+            0xac02_0080,
+            0x0000_000d,
+        ],
+    );
+    assert_eq!(
+        crate::pi::live_sp_halt_wait(),
+        fn64_runtime::SpHaltWait::RunningUnscheduled
+    );
+    rdram[0x100..0x104].copy_from_slice(&0x1234_abcdu32.to_ne_bytes());
+    for _ in 0..3 {
+        crate::advance_virtual_time(crate::sim_time() + 1_000_000);
+    }
+    assert_eq!(
+        crate::pi::live_sp_halt_wait(),
+        fn64_runtime::SpHaltWait::Halted
+    );
+    with_host(|host| {
+        assert_eq!(
+            host.device_fabric
+                .rsp_memory()
+                .read_word(fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    0x80
+                ))
+                .unwrap(),
+            0x1234_abcd
+        );
+    });
+}

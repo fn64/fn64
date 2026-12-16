@@ -22,6 +22,25 @@ next lane doesn't argue it again and a capture can settle it later.
   rules, RSP DMA bank select, libultra semantics). Cite the manual in the
   commit instead.
 
+## RSP polling
+
+- **Decision** — `run_pollable_slice` checks the last 64 steps of a
+  65,536-step slice for a repeating state. After a proven poll, the ABI
+  retries on a host or device boundary once the slice time has elapsed.
+  A changed SP status can wake a status poll sooner. This scheduling
+  interval is a host policy. Instruction accounting continues across
+  retries, including when no CPU write arrives.
+- **Evidence** — [N64brew RSP Interface](https://n64brew.dev/wiki/Reality_Signal_Processor/Interface)
+  defines software-controlled SP signals and the read DMA registers.
+  The public RSP Programmer's Guide, “Task Yielding”, describes the CPU
+  request and microcode acknowledgement. `d3b01e935aec` and `e8e3734c5d24`
+  poll SIG0. `1cc9cb70686b` repeatedly fetches a branch to itself while
+  the DMA busy and full flags are clear.
+- **Alternatives and capture** — running through BREAK without CPU progress
+  strands these producers. Cycle-interleaved DMA could observe the update
+  earlier. Vary a CPU store's delay on hardware and capture the first
+  changed word, signal acknowledgement and SP interrupt time.
+
 ## Active VI window with zero stride
 
 - **Decision** — `ViPresentation::source_blanked` treats zero effective

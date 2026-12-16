@@ -1073,6 +1073,7 @@ pub(crate) fn retain_running_hle_continuation(
 /// boundary. Returning to the host after each `Continue` is what gives guest
 /// code a real interval in which to issue SIG0.
 pub(crate) fn advance_hle_render_task() {
+    advance_lle_poll();
     // Exact interleaving: a raw-DPC worker may complete immediately before or
     // immediately after this generic host boundary. Neither case consumes its
     // result here; VI visibility or a later graphics/DMEM dependency joins it,
@@ -2144,6 +2145,7 @@ pub fn set_render_backend_with_policy(
     rdram_len: usize,
     policy: GraphicsTaskExecutionPolicy,
 ) {
+    assert!(!lle_poll_pending(), "cannot replace the renderer while RSP microcode is polling");
     HLE_RENDER_CONTINUATION.with(|cell| {
         assert!(
             cell.borrow().is_none(),
@@ -2167,6 +2169,7 @@ pub fn set_render_backend_with_policy(
 /// the dedicated renderer worker. Guest code, RDRAM publication, device
 /// completion, and presentation remain on the emulation thread.
 pub fn set_threaded_render_backend(backend: Box<dyn FullBackend + Send>, rdram_len: usize) {
+    assert!(!lle_poll_pending(), "cannot replace the renderer while RSP microcode is polling");
     HLE_RENDER_CONTINUATION.with(|cell| {
         assert!(
             cell.borrow().is_none(),
@@ -2304,6 +2307,17 @@ pub fn take_process_exit_render_batch_incomplete_observation(
 /// unavailable instead of being inferred from readiness or backend policy.
 pub fn take_process_exit_guest_task_observations() -> Vec<crate::GuestTaskObservation> {
     let mut observations = Vec::with_capacity(2);
+    if let Some(observation) = take_poll_observation() {
+        observations.push(observation.complete(
+            crate::GuestTaskOutcome::AbandonedAtProcessExit,
+            crate::emulated_now(),
+            crate::GuestRspDispatchLane::Interpreted,
+            crate::GuestTaskRdpExecution::Unavailable,
+            crate::GuestTaskQueueIdentity::NotApplicable,
+            crate::RenderBatchHostThread::Emulation,
+            None,
+        ));
+    }
     HLE_RENDER_CONTINUATION.with(|cell| {
         let mut pending = cell.borrow_mut();
         let Some(pending) = pending.as_mut() else {
@@ -2339,6 +2353,7 @@ pub fn take_process_exit_guest_task_observations() -> Vec<crate::GuestTaskObserv
 /// allocation is still live, joining and terminating any `fn64-rdp` worker
 /// thread. Shared by both process exit and in-process session teardown.
 pub(crate) fn drop_backends() {
+    abandon_lle_poll();
     HOST_EXECUTION_PHASE_EPOCH.with(|epoch| {
         let next = epoch
             .get()
@@ -2981,9 +2996,9 @@ fn wait_for_sp_halt() {
             fn64_runtime::SpHaltWait::CompletesAt(at) => at.get(),
             fn64_runtime::SpHaltWait::RunningUnscheduled => {
                 assert!(
-                    hle_render_needs_progress(),
+                    hle_render_needs_progress() || lle_poll_pending(),
                     "osSpTaskLoad_recomp: an RSP task is in flight with no completion \
-                     scheduled and no HLE chunk left to step; the load's HALT poll can \
+                     scheduled and no continuation left to step; the load's HALT poll can \
                      never finish"
                 );
                 crate::sim_time() + SP_HALT_POLL_CYCLES
@@ -3004,7 +3019,7 @@ fn wait_for_sp_halt() {
             "osSpTaskLoad_recomp: RSP busy ({wait:?}) with no guest coroutine running, \
              so no guest time can pass for the HALT poll"
         );
-        if wait == fn64_runtime::SpHaltWait::RunningUnscheduled && hle_render_needs_progress() {
+        if wait == fn64_runtime::SpHaltWait::RunningUnscheduled {
             advance_hle_render_task();
         }
     }
@@ -3309,17 +3324,16 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             let pre_ucode_rsp_cycles = entry.pre_ucode_rsp_cycles();
             let microcode_data = initial_microcode_data
                 .expect("gfx accuracy LLE requires admitted microcode-data identity");
-            let mut lle = unsafe {
-                dispatch_lle_task(
+            let Some(mut lle) = (unsafe {
+                start_pollable_lle(
                     rdram,
                     Some(task_addr),
-                    true,
                     entry.into_lle_machine_state(),
                     Some(microcode_data),
                     authoritative_microcode_family,
                     guest_task_observation.take(),
                 )
-            };
+            }) else { return };
             if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
                 let sp_rsp_cycles = pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles);
                 crate::pi::start_live_rcp_task_with_latency(
@@ -3470,17 +3484,16 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     let pre_ucode_rsp_cycles = entry.pre_ucode_rsp_cycles();
                     let microcode_data = initial_microcode_data
                         .expect("gfx LLE fallback requires admitted microcode-data identity");
-                    let mut lle = unsafe {
-                        dispatch_lle_task(
+                    let Some(mut lle) = (unsafe {
+                        start_pollable_lle(
                             rdram,
                             Some(task_addr),
-                            true,
                             entry.into_lle_machine_state(),
                             Some(microcode_data),
                             authoritative_microcode_family,
                             guest_task_observation.take(),
                         )
-                    };
+                    }) else { return };
                     if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
                         let sp_rsp_cycles = pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles);
                         crate::pi::start_live_rcp_task_with_latency(
@@ -4116,9 +4129,10 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
         };
         (header, admission)
     });
-    let mut lle = unsafe { dispatch_lle_task(rdram, None, false, None, None, None, None) };
+    let result = unsafe { start_pollable_lle(rdram, None, None, None, None, None) };
     // Counted only once the interpreter accepted and ran the kick.
     with_executor(|exec| exec.start_raw_kick(header, admission));
+    let Some(mut lle) = result else { return };
     if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
         crate::pi::start_live_rcp_task_with_latency(
             fn64_runtime::RcpTaskCompletionPlan::SpOnly,

@@ -1,0 +1,106 @@
+//! Detect a stable polling loop without a guest-PC or microcode table.
+//! N64brew RSP Interface, SP_STATUS and SP_RD_LEN: a CPU signal or a
+//! producer's RDRAM write can change the next iteration's input.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RspPoll {
+    Signal,
+    ReadDma,
+}
+
+impl CachedImemProgram {
+    /// The tail of an exhausted slice is single-stepped to prove that a
+    /// complete loop returns to the same PC, registers, DMEM and DPC queue.
+    /// A branch executes its delay slot in the same interpreter step.
+    pub fn run_pollable_slice(
+        &self,
+        pc: u32,
+        machine: &mut RspMachine<'_>,
+        budget: u64,
+    ) -> (InterpreterResult, Option<RspPoll>) {
+        const TAIL: u64 = 64;
+        if budget <= TAIL {
+            return (run_cached_imem(self, pc, machine, budget), None);
+        }
+        let mut result = run_cached_imem(self, pc, machine, budget - TAIL);
+        if result.reason != RspExitReason::StepLimit {
+            return (result, None);
+        }
+        let start = result.pc;
+        let registers = machine.snapshot_architectural_state();
+        let dmem = machine.dmem_logical();
+        let mut input = None;
+        for _ in 0..TAIL {
+            let index = (result.pc as usize & 0xfff) / 4;
+            let instruction = self.decoded[index];
+            let delay = matches!(
+                instruction,
+                Instr::Branch { .. }
+                    | Instr::BranchZ { .. }
+                    | Instr::Jump { .. }
+                    | Instr::Jal { .. }
+                    | Instr::Jr { .. }
+                    | Instr::Jalr { .. }
+            );
+            for op in self.decoded[index..].iter().take(1 + usize::from(delay)) {
+                match op {
+                    Instr::Mfc0 { cop0: 4, .. } if input.is_none() => input = Some(RspPoll::Signal),
+                    Instr::Mtc0 { cop0: 2, .. } => input = Some(RspPoll::ReadDma),
+                    // The other writable CP0 registers can have external effects
+                    // even when their final value is unchanged.
+                    Instr::Mtc0 { cop0: 3.., .. } | Instr::Mfc0 { cop0: 7, .. } => {
+                        let end = run_cached_imem(self, result.pc, machine, budget - result.steps);
+                        return (append(result, end), None);
+                    }
+                    _ => {}
+                }
+            }
+            result = append(result, run_cached_imem(self, result.pc, machine, 1));
+            if result.reason != RspExitReason::StepLimit {
+                break;
+            }
+            if result.pc == start
+                && input.is_some()
+                && machine.dmem_logical() == dmem
+                && machine.snapshot_architectural_state() == registers
+            {
+                return (result, input);
+            }
+        }
+        (result, None)
+    }
+}
+
+fn append(previous: InterpreterResult, mut next: InterpreterResult) -> InterpreterResult {
+    next.steps += previous.steps;
+    next.rsp_cycles += previous.rsp_cycles;
+    next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_without_external_input_or_with_changing_state_keeps_its_budget() {
+        // Branch to the first instruction with either a NOP or an increment
+        // in the delay slot. Reading SP_STATUS alone does not prove a wait.
+        for (first, delay) in [(0u32, 0u32), (0x4002_2000, 0x2463_0001)] {
+            let mut imem = [0; IMEM_BYTES];
+            for (slot, word) in imem.chunks_exact_mut(4).zip([first, 0x1000_fffe, delay]) {
+                slot.copy_from_slice(&word.to_be_bytes());
+            }
+            let program = CachedImemProgram::from_be_bytes(&imem);
+            let mut memory = [0; 16];
+            let mut machine = RspMachine::new(&mut memory);
+            let (result, poll) = program.run_pollable_slice(0, &mut machine, 512);
+            assert_eq!(poll, None);
+            let mut other_memory = [0; 16];
+            let mut atomic = RspMachine::new(&mut other_memory);
+            assert_eq!(result, run_cached_imem(&program, 0, &mut atomic, 512));
+            assert_eq!(machine.snapshot_state(), atomic.snapshot_state());
+        }
+    }
+}

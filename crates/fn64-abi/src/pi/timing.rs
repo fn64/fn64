@@ -739,6 +739,7 @@ pub(crate) fn advance_device_time_before_dpc_retire(now: u64) -> u32 {
 }
 
 fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u32 {
+    crate::task_dispatch::advance_lle_poll();
     if crate::boot_probe_enabled() {
         let next = with_host(|host| host.device_fabric.next_deadline().map(|d| d.get()));
         if next.is_some_and(|d| d <= now) {
