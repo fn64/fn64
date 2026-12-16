@@ -1013,3 +1013,35 @@ fn capacity_eviction_keeps_depth_source_and_hidden_coverage() {
     );
     assert_eq!(registry.project_coverage(a, &a_bytes), coverage_before);
 }
+
+#[test]
+fn linear_depth_clear_in_a_different_color_view_preserves_unwritten_cells() {
+    let narrow = key_at(FIXTURE_START, 2, 2, ColorTargetFormat::Rgba16);
+    let wide = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let mut buffers = RdramDepthBuffers::default();
+    let drawn = (123, 5);
+    buffers.surfaces.insert(
+        FIXTURE_START,
+        DepthSurface {
+            extent: narrow.extent(),
+            cells: Arc::new(vec![drawn; 4]),
+        },
+    );
+    let far = unpack_fill_depth_halfword(0xfffc);
+    let bytes = [0xff, 0xfc].repeat(8);
+    buffers.sync_on_color_write_rect(wide, &bytes, TargetRectangle::try_new(1, 0, 1, 2).unwrap());
+    let surface = &buffers.surfaces[&FIXTURE_START];
+    assert_eq!(surface.extent, wide.extent());
+    assert_eq!(
+        surface.cells.as_slice(),
+        &[drawn, far, drawn, drawn, far, far, far, far]
+    );
+    buffers.sync_on_color_write_rect(
+        narrow,
+        &[0; 8],
+        TargetRectangle::try_new(0, 0, 2, 2).unwrap(),
+    );
+    let surface = &buffers.surfaces[&FIXTURE_START];
+    assert_eq!(&surface.cells[..4], &[unpack_fill_depth_halfword(0); 4]);
+    assert_eq!(&surface.cells[4..], &[far; 4]);
+}

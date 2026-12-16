@@ -294,6 +294,12 @@ impl GpuRdpRasterSession {
         })
     }
 
+    pub(crate) fn has_other_z_extent(&self, key: ZBufferKey) -> bool {
+        self.z_buffers.keys().any(|resident| {
+            resident.address() == key.address() && resident.extent() != key.extent()
+        })
+    }
+
     /// Returns whether the cached GPU depth surface for `z_key` holds a
     /// committed depth generation with no uncommitted speculative writes.
     pub(crate) fn is_z_coherent_committed(&self, z_key: ZBufferKey) -> bool {

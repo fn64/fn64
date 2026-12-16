@@ -1416,10 +1416,19 @@ pub(crate) fn unpack_fill_depth_halfword(visible: u16) -> DepthCell {
 /// Unpacks an entire 16-bit target byte buffer as depth cells using
 /// [`unpack_fill_depth_halfword`].
 pub(crate) fn unpack_fill_depth_bytes(bytes: &[u8]) -> Vec<DepthCell> {
-    bytes
-        .chunks_exact(2)
-        .map(|chunk| unpack_fill_depth_halfword(u16::from_be_bytes([chunk[0], chunk[1]])))
-        .collect()
+    let mut cells = Vec::with_capacity(bytes.len() / 2);
+    extend_depth_from_color(&mut cells, bytes);
+    cells
+}
+
+/// Preserve previously drawn Z and delta-Z when an RGBA16 view exposes more cells.
+pub(crate) fn extend_depth_from_color(cells: &mut Vec<DepthCell>, bytes: &[u8]) {
+    cells.extend(
+        bytes
+            .chunks_exact(2)
+            .skip(cells.len())
+            .map(|chunk| unpack_fill_depth_halfword(u16::from_be_bytes([chunk[0], chunk[1]]))),
+    );
 }
 
 /// Overlays big-endian 16-bit halfwords at `byte_offset` into `cells` via
@@ -1442,6 +1451,17 @@ struct DepthSurface {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RdramDepthBuffers {
     surfaces: std::collections::BTreeMap<u32, DepthSurface>,
+}
+
+impl DepthSurface {
+    fn cells_for_write(&mut self, extent: ColorTargetExtent, bytes: &[u8]) -> &mut [DepthCell] {
+        let cells = Arc::make_mut(&mut self.cells);
+        if extent.pixels() > self.extent.pixels() {
+            extend_depth_from_color(cells, bytes);
+            self.extent = extent;
+        }
+        cells
+    }
 }
 
 impl RdramDepthBuffers {
@@ -1491,22 +1511,18 @@ impl RdramDepthBuffers {
             })
             .collect();
         for addr in overlapping {
-            if addr == key.address.get()
-                && key.format == ColorTargetFormat::Rgba16
-                && self
-                    .surfaces
-                    .get(&addr)
-                    .is_some_and(|surface| surface.extent == key.extent)
-            {
+            if addr == key.address.get() && key.format == ColorTargetFormat::Rgba16 {
                 if let Some(surface) = self.surfaces.get_mut(&addr) {
                     if rect.x() == 0
+                        && key.extent.pixels() >= surface.extent.pixels()
                         && rect.y() == 0
                         && rect.width() == key.extent.width()
                         && rect.height() == key.extent.height()
                     {
+                        surface.extent = key.extent;
                         surface.cells = Arc::new(unpack_fill_depth_bytes(bytes));
                     } else {
-                        let cells = Arc::make_mut(&mut surface.cells);
+                        let cells = surface.cells_for_write(key.extent, bytes);
                         let row_stride = key.extent.width() as usize * 2;
                         let col_start = rect.x() as usize * 2;
                         let col_len = rect.width() as usize * 2;
@@ -1525,6 +1541,7 @@ impl RdramDepthBuffers {
     fn sync_on_sparse_color_write(
         &mut self,
         key: ColorTargetKey,
+        bytes: &[u8],
         patches: &[SparseColorPatch],
     ) {
         let overlapping: Vec<u32> = self
@@ -1546,15 +1563,9 @@ impl RdramDepthBuffers {
             .collect();
         let base = key.address.get();
         for addr in overlapping {
-            if addr == base
-                && key.format == ColorTargetFormat::Rgba16
-                && self
-                    .surfaces
-                    .get(&addr)
-                    .is_some_and(|surface| surface.extent == key.extent)
-            {
+            if addr == base && key.format == ColorTargetFormat::Rgba16 {
                 if let Some(surface) = self.surfaces.get_mut(&addr) {
-                    let cells = Arc::make_mut(&mut surface.cells);
+                    let cells = surface.cells_for_write(key.extent, bytes);
                     for patch in patches {
                         let start = sparse_byte_offset(patch.write, base);
                         overlay_fill_depth_bytes(cells, start, &patch.bytes);
@@ -2262,16 +2273,19 @@ impl ColorTargetRegistry {
         self.residents.len() - 1
     }
 
+    pub(crate) fn depth_at(&self, address: u32) -> Option<(ColorTargetExtent, &[DepthCell])> {
+        self.depth_buffers
+            .surfaces
+            .get(&address)
+            .map(|surface| (surface.extent, surface.cells.as_slice()))
+    }
+
     pub(crate) fn depth_surface(
         &self,
         address: u32,
         extent: ColorTargetExtent,
     ) -> Option<&[DepthCell]> {
-        self.depth_buffers
-            .surfaces
-            .get(&address)
-            .filter(|surface| surface.extent == extent)
-            .map(|surface| surface.cells.as_slice())
+        self.depth_at(address)?.1.get(..extent.pixels() as usize)
     }
 
     pub(crate) fn publish_depth_surface(&mut self, staged: &StagedDepthSurface) {
@@ -2608,8 +2622,15 @@ impl ColorTargetRegistry {
         };
         let installed = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
-            Arc::make_mut(&mut self.depth_buffers)
-                .sync_on_sparse_color_write(key, &checkpoint.patches);
+            let bytes = self.residents[installed]
+                .try_device_bytes()
+                .expect("a sparse checkpoint installs host-materialized bytes")
+                .device_bytes();
+            Arc::make_mut(&mut self.depth_buffers).sync_on_sparse_color_write(
+                key,
+                bytes,
+                &checkpoint.patches,
+            );
         }
         Ok(&self.residents[installed])
     }

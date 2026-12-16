@@ -490,6 +490,7 @@ pub(super) fn stage_color_commands(
     for (run_image, run_schedule) in runs {
         let run_key = color_target_key_for_image(collector, packet, run_image)?;
         materialize_gpu_overlapping_into_registry(collector, run_key.range())?;
+        materialize_cpu_depth_sources(collector, run_key, &run_schedule)?;
         let batch = packet_prior_batch
             .as_mut()
             .expect("non-empty prior runs constructed packet_prior_batch");
@@ -1015,18 +1016,8 @@ pub(super) fn stage_color_commands(
         }
     }
 
-    // CPU fallback with depth testing: materialize any dirty GPU depth/color
-    // surface overlapping the active `SetZImage` range before CPU rasterization.
     if wants_depth {
-        if let Some(z_addr) = collector.plan.draw.z_image_address {
-            if let Ok(z_phys) = key.address().layout().address(z_addr) {
-                if let Ok(z_key) =
-                    crate::targets::rdp_raster::ZBufferKey::try_new(z_phys, key.extent())
-                {
-                    materialize_gpu_overlapping_into_registry(collector, z_key.range())?;
-                }
-            }
-        }
+        materialize_cpu_depth_sources(collector, key, &schedule)?;
     }
 
     // Accesses only, in schedule order. Digests are deliberately absent
@@ -1160,7 +1151,7 @@ pub(super) fn stage_color_commands(
                                 &prior_targets,
                                 &prior_target_write_counts,
                                 &prior_guest_writes,
-                            )?)
+                            ))
                         } else {
                             None
                         };
@@ -1890,6 +1881,8 @@ fn overlay_rdram_bytes(
 
 struct PacketDepthEntry {
     address: u32,
+    /// The extent covering the most cells any draw at `address` used, so
+    /// `cells` is its linear run.
     extent: crate::targets::ColorTargetExtent,
     cells: Vec<crate::targets::DepthCell>,
 }
@@ -1908,20 +1901,54 @@ impl PacketDepthWorkspace {
         prior_targets: &[InitializedCandidateColorTarget],
         prior_target_write_counts: &[usize],
         prior_guest_writes: &[CompletedWrite],
-    ) -> Result<&mut [crate::targets::DepthCell], WgpuRawDpcExecutionError> {
+    ) -> &mut [crate::targets::DepthCell] {
+        // SetZImage carries only an address. As in the reference renderer's
+        // load_rdp_depth_image, each draw indexes linear Z with its color width.
         if let Some(pos) = self.entries.iter().position(|entry| entry.address == z_addr) {
-            if self.entries[pos].extent != extent {
-                return Err(WgpuRawDpcExecutionError::DepthTargetExtentMismatch {
-                    address: z_addr,
-                    existing: self.entries[pos].extent,
-                    requested: extent,
-                });
+            let needed = extent.pixels() as usize;
+            let held = self.entries[pos].cells.len();
+            if held < needed {
+                let tail = seed_depth_cells(
+                    z_addr,
+                    extent,
+                    registry,
+                    prior_targets,
+                    prior_target_write_counts,
+                    prior_guest_writes,
+                );
+                let entry = &mut self.entries[pos];
+                entry.cells.extend_from_slice(&tail[held..]);
+                entry.extent = extent;
             }
-            return Ok(&mut self.entries[pos].cells);
+            return &mut self.entries[pos].cells[..needed];
         }
+        // Preserve cells beyond a narrower view when publishing this packet.
+        let needed = extent.pixels() as usize;
+        let backing = registry
+            .depth_at(z_addr)
+            .map(|(size, _)| size)
+            .into_iter()
+            .chain(
+                registry
+                    .residents()
+                    .iter()
+                    .map(|resident| resident.key())
+                    .chain(prior_targets.iter().map(|prior| prior.key()))
+                    .filter(|key| {
+                        key.address().get() == z_addr && key.format() == ColorTargetFormat::Rgba16
+                    })
+                    .map(|key| key.extent()),
+            )
+            .fold(extent, |largest, size| {
+                if size.pixels() > largest.pixels() {
+                    size
+                } else {
+                    largest
+                }
+            });
         let cells = seed_depth_cells(
             z_addr,
-            extent,
+            backing,
             registry,
             prior_targets,
             prior_target_write_counts,
@@ -1929,14 +1956,14 @@ impl PacketDepthWorkspace {
         );
         self.entries.push(PacketDepthEntry {
             address: z_addr,
-            extent,
+            extent: backing,
             cells,
         });
-        Ok(&mut self
+        &mut self
             .entries
             .last_mut()
             .expect("just pushed depth entry")
-            .cells)
+            .cells[..needed]
     }
 
     fn sync_color_write(
@@ -1971,11 +1998,14 @@ impl PacketDepthWorkspace {
                 idx += 1;
                 continue;
             }
-            if entry_addr == base
-                && key.format() == ColorTargetFormat::Rgba16
-                && self.entries[idx].extent == key.extent()
-            {
-                let cells = &mut self.entries[idx].cells;
+            // Each RGBA16 halfword at the same base maps to one linear Z cell.
+            if entry_addr == base && key.format() == ColorTargetFormat::Rgba16 {
+                let entry = &mut self.entries[idx];
+                if key.extent().pixels() > entry.extent.pixels() {
+                    crate::targets::extend_depth_from_color(&mut entry.cells, bytes);
+                    entry.extent = key.extent();
+                }
+                let cells = &mut entry.cells;
                 for &(start, len) in &write_ranges {
                     let offset = (start - base) as usize;
                     let len = len as usize;
@@ -1987,8 +2017,8 @@ impl PacketDepthWorkspace {
                 }
                 idx += 1;
             } else {
-                // Overlapping color write at a different base address, format,
-                // or extent invalidates the cached depth surface (matching
+                // Overlapping color write at a different base address or format
+                // invalidates the cached depth surface (matching
                 // `RdramDepthBuffers::sync_on_color_write_rect`).
                 self.entries.remove(idx);
             }
@@ -2022,26 +2052,27 @@ fn seed_depth_cells(
     prior_guest_writes: &[CompletedWrite],
 ) -> Vec<crate::targets::DepthCell> {
     let pixels = extent.pixels() as usize;
-    let mut cells = if let Some(durable) = registry.depth_surface(addr, extent) {
-        durable.to_vec()
-    } else if let Some(resident_bytes) = registry.residents().iter().find_map(|r| {
-        (r.key().address().get() == addr
-            && r.key().format() == ColorTargetFormat::Rgba16
-            && r.key().extent() == extent)
-            .then(|| r.try_device_bytes())
-            .flatten()
-    }) {
-        crate::targets::unpack_fill_depth_bytes(resident_bytes.device_bytes())
-    } else {
-        vec![(0u32, 0u8); pixels]
-    };
+    let mut cells = registry
+        .depth_at(addr)
+        .map(|(_, durable)| durable.to_vec())
+        .unwrap_or_default();
+    if cells.len() < pixels {
+        if let Some(bytes) = registry.residents().iter().find_map(|resident| {
+            let key = resident.key();
+            (key.address().get() == addr && key.format() == ColorTargetFormat::Rgba16)
+                .then(|| resident.try_device_bytes())
+                .flatten()
+        }) {
+            crate::targets::extend_depth_from_color(&mut cells, bytes.device_bytes());
+        }
+    }
+    cells.resize(pixels, (0, 0));
     let mut write_cursor = 0usize;
     for (prior, &write_count) in prior_targets.iter().zip(prior_target_write_counts.iter()) {
         let prior_writes = &prior_guest_writes[write_cursor..write_cursor + write_count];
         write_cursor += write_count;
         if prior.key().address().get() == addr
             && prior.key().format() == ColorTargetFormat::Rgba16
-            && prior.key().extent() == extent
         {
             let prior_bytes = prior.device_bytes().device_bytes();
             for write in prior_writes {
@@ -2074,6 +2105,47 @@ fn seed_depth_cells(
         }
     }
     cells
+}
+
+/// Each draw can bind its own Z address. Prior runs are always CPU draws,
+/// even when the last run is eligible for deferred GPU execution.
+fn materialize_cpu_depth_sources(
+    collector: &mut ExecutionCollector<'_>,
+    key: ColorTargetKey,
+    schedule: &[(u32, ColorCommandKind)],
+) -> Result<(), WgpuRawDpcExecutionError> {
+    if collector.rdp_raster_session.is_none() {
+        return Ok(());
+    }
+    let mut previous = None;
+    for &(_, kind) in schedule {
+        let ColorCommandKind::RawTriangle(index) = kind else {
+            continue;
+        };
+        let scheduled = &collector.plan.raw_triangle_commands[CommandIndex::new(index)];
+        let mode = collector.plan.triangles[scheduled.triangle_index]
+            .draw
+            .other_mode;
+        if !(mode.depth_compare_enabled() || mode.depth_update_enabled()) {
+            continue;
+        }
+        // Only representable attachments can be resident. The CPU draw
+        // itself still validates the binding in command order.
+        let Some(addr) = scheduled.z_image_address else {
+            continue;
+        };
+        if previous == Some(addr) {
+            continue;
+        }
+        let Ok(phys) = fn64_render_ir::PhysicalAddress::try_new(addr) else {
+            continue;
+        };
+        if let Ok(zk) = crate::targets::rdp_raster::ZBufferKey::try_new(phys, key.extent()) {
+            materialize_gpu_overlapping_into_registry(collector, zk.range())?;
+        }
+        previous = Some(addr);
+    }
+    Ok(())
 }
 
 /// Executes an earlier target run in a multi-`SetColorImage` packet (e.g. a
@@ -2226,7 +2298,7 @@ fn stage_prior_target_run(
                         prior_targets,
                         prior_target_write_counts,
                         prior_guest_writes,
-                    )?)
+                    ))
                 } else {
                     None
                 };
@@ -3095,6 +3167,48 @@ fn try_execute_schedule_on_gpu_rdp_raster(
     let updates_depth = lowered.batch.updates_depth();
     let z_key = lowered.z_key;
 
+    // A GPU attachment represents one extent. Switching views must merge
+    // updates into the linear host image, including its untouched tail.
+    if let Some(zk) = z_key {
+        let address = zk.address().get();
+        let other_extent = depth_workspace
+            .entries
+            .iter()
+            .any(|entry| entry.address == address && entry.extent != extent)
+            || collector.color_targets.as_ref().is_some_and(|registry| {
+                registry
+                    .depth_at(address)
+                    .is_some_and(|(size, _)| size != extent)
+                    || registry.residents().iter().any(|resident| {
+                        let key = resident.key();
+                        key.address().get() == address
+                            && key.format() == ColorTargetFormat::Rgba16
+                            && key.extent().pixels() > extent.pixels()
+                    })
+            })
+            || collector
+                .rdp_raster_session
+                .as_deref()
+                .is_some_and(|session| session.has_other_z_extent(zk))
+            || prior_targets.iter().any(|prior| {
+                prior.key().address().get() == address && prior.key().extent() != extent
+            });
+        // An earlier CPU run may already have updated the task's shadow
+        // registry while the old GPU generation still appears committed.
+        let staged_on_cpu = collector.earlier_task_writes.is_some_and(|pending| {
+            pending.iter().any(|member| {
+                matches!(member.execution_backend, ColorExecutionBackend::Cpu)
+                    && member
+                        .staged_depths
+                        .iter()
+                        .any(|depth| depth.address == address)
+            })
+        });
+        if other_extent || staged_on_cpu {
+            return Ok(None);
+        }
+    }
+
     let prior_touched_color = prior_targets.iter().any(|p| p.key() == key);
     let prior_touched_z = z_key.is_some_and(|zk| {
         prior_targets
@@ -3139,7 +3253,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
                 prior_targets,
                 prior_target_write_counts,
                 prior_guest_writes,
-            )?;
+            );
             Some(cells.to_vec())
         }
     } else {
@@ -3285,7 +3399,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
                 prior_targets,
                 prior_target_write_counts,
                 prior_guest_writes,
-            )?;
+            );
             dst.copy_from_slice(&z_rb.cells);
             Some((zk, fences.depth_fence().expect("bound z fence").generation()))
         } else {

@@ -4361,7 +4361,6 @@ impl RawDpcBackend for WgpuBackend {
                 for &prior_key in &prior_keys {
                     session.invalidate(prior_key);
                     session.invalidate_color_overlapping_except(prior_key);
-                    session.invalidate_z_overlapping_range_except(prior_key.range(), None);
                 }
                 // The registry just superseded every overlapping resident of
                 // another key; their GPU copies are equally stale.
@@ -4401,6 +4400,12 @@ impl RawDpcBackend for WgpuBackend {
                         None
                     }
                 };
+                // A prior clear was already folded into the final run's seed.
+                // Evicting that run's new depth attachment here loses its writes.
+                for prior_key in &prior_keys {
+                    session
+                        .invalidate_z_overlapping_range_except(prior_key.range(), committed_z_key);
+                }
                 // Color write to `target_key` invalidates any overlapping GPU Z-buffer
                 // (e.g. a FillRectangle Z-clear targeting `SetZImage` address).
                 session.invalidate_z_overlapping_range_except(target_key.range(), None);

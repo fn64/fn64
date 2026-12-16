@@ -2685,6 +2685,7 @@ fn texrect_clipping_without_loads_preserves_the_zero_height_refusal() {
 /// - per-pixel `dzdx` Z-plane gradient split against a straddling flat draw,
 /// - multi-packet durable `SetZImage` persistence across a 2-run frame and
 ///   next-frame Z-clear invalidation (both single-packet and `execute_raw_dpc_task_batch`),
+/// - linear Z addressing across color widths within a packet and across packets,
 /// - partial-rectangle `FillRectangle` Z-clear coherence (`sync_on_color_write_rect`), and
 /// - `ZMODE_OPA`, `ZMODE_INTER` (non-wrapping), `ZMODE_XLU`, and `ZMODE_DEC`.
 #[test]
@@ -3343,6 +3344,174 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         assert_eq!(px(2, 3), 0xf801, "in front and farther: written (red)");
         assert_eq!(px(3, 3), 0x07c1, "the tie is not in front: rejected (green)");
         assert_eq!(px(10, 3), 0x07c1, "behind: rejected (green)");
+    }
+
+    // Case: one packet reaches the same SetZImage address under two color
+    // image widths. Z memory is linear RDRAM and each draw indexes it with
+    // its own width, so an 8-wide near box over rows 0..4 sets the first 32
+    // cells: rows 0 and 1 of the 16-wide image, where the far box is hidden.
+    {
+        const NARROW_ADDR: u32 = 0x3000;
+        let z_mode = [0x2f00_0030, 0x0030 | (2 << 8)]; // GPU-supported Z_CMP | Z_UPD, full coverage
+        let mut p = Vec::new();
+        p.extend(set_scissor_words(W, H));
+        p.extend(set_z_image_words(ZBUF_ADDR));
+        p.extend(set_other_modes_fill());
+        p.extend(set_color_image_words(ZBUF_ADDR, W));
+        p.extend(set_fill_color_words(0xfffc_fffc));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_combine_primitive());
+        p.extend(z_mode);
+        let mut wide = p.clone();
+        wide.extend(set_prim_color_words(BLUE_RGBA8));
+        wide.extend(tri_z_box(0, W, 0, H, 0x6000 << 16, 0, 0, 0));
+        let narrow_start = p.len();
+        p.extend(set_color_image_words(NARROW_ADDR, W / 2));
+        p.extend(set_prim_color_words(GREEN_RGBA8));
+        p.extend(tri_z_box(0, W / 2, 0, 4, 0x2000 << 16, 0, 0, 0));
+        let wide_start = p.len();
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(0, W, 0, H, 0x5000 << 16, 0, 0, 0));
+        let mut narrow = set_scissor_words(W, H).to_vec();
+        narrow.extend(set_z_image_words(ZBUF_ADDR));
+        narrow.extend(set_combine_primitive());
+        narrow.extend(z_mode);
+        narrow.extend_from_slice(&p[narrow_start..wide_start]);
+        let mut back = set_scissor_words(W, H).to_vec();
+        back.extend(set_z_image_words(ZBUF_ADDR));
+        back.extend(set_combine_primitive());
+        back.extend(z_mode);
+        back.extend_from_slice(&p[wide_start..]);
+        let split = [wide, narrow, back];
+        let frames = run_sequence("z-image-at-two-widths", &[p]);
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[0][off], frames[0][off + 1]])
+        };
+        assert_eq!(
+            px(12, 1),
+            BG_RGBA16,
+            "row 1 holds the narrow box's Z: hidden"
+        );
+        assert_eq!(
+            px(3, 2),
+            0xf801,
+            "row 2 is beyond the narrow box's cells: drawn"
+        );
+        let frames = run_sequence("wide-narrow-wide-z", &split);
+        let pixel = |row: usize| {
+            let offset = row * W as usize * 2;
+            u16::from_be_bytes([frames[2][offset], frames[2][offset + 1]])
+        };
+        assert_eq!(pixel(1), 0x003f, "narrow depth hides the later red draw");
+        assert_eq!(
+            pixel(2),
+            0xf801,
+            "untouched narrow prefix retains far depth"
+        );
+        assert_eq!(pixel(7), 0xf801, "untouched wide tail retains far depth");
+
+        #[cfg(feature = "host-gpu-tests")]
+        {
+            use crate::targets::rdp_raster::{session::GpuZHostSyncState, ZBufferKey};
+
+            let deferred_backend = || {
+                let (mut backend, session) = WgpuBackend::try_new_with_knobs(&crate::WgpuKnobs {
+                    dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
+                    ..Default::default()
+                })
+                .unwrap();
+                configure_extent(&mut backend, W, H);
+                (backend, session)
+            };
+            let (mut backend, mut session) = deferred_backend();
+            publish_packet(&mut backend, &mut session, split[0].clone(), &[]).unwrap();
+            let zk = ZBufferKey::try_new(
+                fn64_render_ir::PhysicalAddress::try_new(ZBUF_ADDR).unwrap(),
+                crate::targets::ColorTargetExtent::try_new(W, H).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                backend.gpu_rdp_z_host_sync_state(zk),
+                Some(GpuZHostSyncState::DirtyOnGpu(_))
+            ));
+
+            // Both members execute before either publishes. The final wide
+            // draw must see the narrow update, not the committed GPU image.
+            let requests = split[1..]
+                .iter()
+                .map(|words| session.plan_request(capture(words.clone())))
+                .collect();
+            let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
+            let bounds = planned
+                .into_iter()
+                .map(|member| {
+                    let reads = member
+                        .guest_read_plan()
+                        .reads()
+                        .iter()
+                        .map(|read| {
+                            let bytes = vec![0; read.range().len() as usize];
+                            CapturedGuestRead::try_new(*read, bytes).unwrap()
+                        })
+                        .collect();
+                    session
+                        .finalize_and_submit(member, DeferredGuestReadCapture::new(reads))
+                        .unwrap()
+                })
+                .collect();
+            for member in backend.execute_raw_dpc_task_batch(bounds).unwrap() {
+                let writes = backend.staged_guest_render_target_writes(member.submission());
+                let committed = session
+                    .commit_guest_render_target_writes(member, writes)
+                    .unwrap();
+                let mut fabric = admitted_fabric();
+                let token = fabric.pending_dpc_submission().unwrap().token;
+                let ready = fabric.prepare_dpc_commit(token).unwrap();
+                backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+            }
+            let registry = backend.color_targets().unwrap();
+            let color = registry
+                .residents()
+                .iter()
+                .find(|r| r.key().address().get() == CBUF_ADDR)
+                .unwrap();
+            assert_eq!(color.device_bytes().device_bytes(), &frames[2]);
+            let cells = registry.depth_surface(ZBUF_ADDR, zk.extent()).unwrap();
+            assert!(cells[31].0 < cells[32].0);
+            assert_eq!(cells[32], cells[127]);
+            let mut rdram = vec![0; LAYOUT_BYTES as usize];
+            backend
+                .sync_gpu_resident_rdram_range(zk.range(), &mut rdram)
+                .unwrap();
+            let mut bytes = [0; TARGET_BYTES];
+            fn64_runtime::RdramView::from_storage(&rdram)
+                .copy_logical_bytes(fn64_runtime::RdramAddr::from_offset(ZBUF_ADDR), &mut bytes);
+            assert!(bytes[62..64] < bytes[64..66]);
+            assert_eq!(bytes[64..66], bytes[TARGET_BYTES - 2..]);
+
+            // Reverse the run order too. A narrow final draw must survive
+            // publication of the wider depth image staged by the first run.
+            let (mut backend, mut session) = deferred_backend();
+            let packet = split[..2].concat();
+            publish_packet(
+                &mut backend,
+                &mut session,
+                packet,
+                &[vec![0; TARGET_BYTES / 2]],
+            )
+            .unwrap();
+            let registry = backend.color_targets().unwrap();
+            let cells = registry.depth_surface(ZBUF_ADDR, zk.extent()).unwrap();
+            assert!(cells[31].0 < cells[32].0);
+            assert_eq!(cells[32], cells[127]);
+        }
     }
 }
 

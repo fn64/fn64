@@ -214,8 +214,16 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   temporary lane gap: the CPU lanes and `fn64-render-reference` read full
   memory coverage there, but the triangle shader has no `IM_RD` input.
 - `Z_CMP`/`Z_UPD` draws without a bound `SetZImage` (`0x3e`) fail loudly with
-  `DepthDrawWithoutZImage`, and conflicting framebuffer extents targeting the
-  same `SetZImage` address in one packet fail with `DepthTargetExtentMismatch`.
+  `DepthDrawWithoutZImage`. Draws in one packet that reach the same
+  `SetZImage` address under different color-image extents share its Z cells
+  linearly, as RDRAM does and as `fn64-render-reference` does: each indexes
+  them with its own width. The backing image keeps the widest linear range
+  across packet boundaries, including cells beyond a narrower draw. A
+  change of view materializes pending GPU depth writes before CPU raster
+  so that a cached GPU attachment at another width cannot supply stale Z.
+  See `fn64-render-reference/src/backend/framebuffer_io.rs` functions
+  `load_rdp_depth_image` and `commit_rdp_depth_image` and the Programming
+  Manual chapter 16, “Z Image Format”.
 
 ### Multi-tile `TextureRectangle` (`Texel1` / `Texel1Alpha`) and S10.5 modular texcoord wrap
 
