@@ -43,6 +43,7 @@ import audio  # noqa: E402
 import library  # noqa: E402
 import pins  # noqa: E402
 import screens  # noqa: E402
+import titletags  # noqa: E402
 from approvals import ApprovalError, ApprovalStore  # noqa: E402
 from library import FlagError, FlagStore, FrameRef, LibraryEntry  # noqa: E402
 from pins import PinError, PinStore  # noqa: E402
@@ -514,6 +515,10 @@ def cmd_build(args) -> int:
                         json.dumps({"schema": "fn64.corpus-reel.logo-clusters.v1", "clusters": clusters}, indent=1) + "\n")
     print(f"logo frames: {sum(len(e.logo_frames) for e in entries)} in {sum(1 for e in entries if e.logo_frames)} ROMs; "
           f"{len(clusters)} clusters ({', '.join(f'{len(c['frames'])} frames/{c['games']} games' for c in clusters)})")
+    tags = titletags.summarize(entries)
+    print(f"regions: {tags['regions']}; from the header {tags['region_source'].get('header', 0)}, from the name {tags['region_source'].get('name', 0)}, "
+          f"none {tags['region_source'].get('none', 0)}; header and name disagree on {len(tags['mismatched'])} ROMs {tags['mismatched']}")
+    print(f"dump status: {tags['dump_status']}; {tags['with_revision']} ROMs with a revision")
     heard = [e.audio_alive for e in entries if e.audio_alive is not None]
     if heard:
         print(f"audio: {heard.count(True)} audible, {heard.count(False)} silent, {sum(1 for e in entries if e.audio_alive is None)} with no capture or no track")

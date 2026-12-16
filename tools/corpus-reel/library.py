@@ -39,6 +39,7 @@ sys.path.insert(0, str(HERE.parent / "corpus-ledger"))
 import store  # noqa: E402
 import views  # noqa: E402
 import families  # noqa: E402
+import titletags  # noqa: E402
 
 PM_STATE = Path.home() / ".local/state/pm"
 AUDIT = PM_STATE / "fn64-corpus-audit"
@@ -62,8 +63,8 @@ LOAD_CEILING = 24.0
 PRESET_TAGS = ("wrong-colors", "garbage", "title-ok", "not-title", "frozen")
 NOTE_LIMIT = 2000
 FLAG_SCHEMA = "fn64.corpus-reel.flag.v1"
-LIBRARY_SCHEMA = "fn64.corpus-library.v8"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates; v6 near-duplicate frames; v7 audio and screen labels; v8 logo frames
-READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", "fn64.corpus-library.v5", "fn64.corpus-library.v6", "fn64.corpus-library.v7", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
+LIBRARY_SCHEMA = "fn64.corpus-library.v9"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates; v6 near-duplicate frames; v7 audio and screen labels; v8 logo frames; v9 clean title, region, revision and dump status
+READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", "fn64.corpus-library.v5", "fn64.corpus-library.v6", "fn64.corpus-library.v7", "fn64.corpus-library.v8", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
 
 ID_RE = re.compile(r"[0-9a-f]{%d}" % ID_LEN)
 SNAP_RE = re.compile(r"snap-(\d+)\.png")
@@ -318,7 +319,7 @@ class FrameRef:
 class LibraryEntry:
     key: str  # normalized sha256
     id: str  # its 12-hex prefix
-    title: str  # local display name, from the private ROM index
+    title: str  # local display name from the private ROM index, without region, revision and dump tags (titletags.parse)
     stages: dict[str, bool | None]  # A, B, C, NU: True passed, False failed, None not measured
     d_tier: str | None  # none, D0, D1, D2; None when Stage D never judged it
     blocker: str | None
@@ -354,6 +355,14 @@ class LibraryEntry:
     screen_confidence: int | None = None  # 0 to 100, the model's own
     screen_labels: dict[str, list] = field(default_factory=dict)  # frame name -> [label, confidence], every labelled frame
     logo_frames: list[dict] = field(default_factory=list)  # analysis.LogoFrame dicts: frame, games, why, cluster (an index shared by the matching frames); never title candidates
+    title_raw: str = ""  # the index name as written, tags and all; local
+    region: str = ""  # titletags region code (US, JP, EU, ...); the header country byte, else the name's tag; empty when neither says
+    region_source: str = ""  # header, name or empty
+    region_tag: str = ""  # the name's own region codes, "JP/US" for several; kept so a header that disagrees shows
+    revision_tag: str = ""  # the name's revision, "Rev A" or "v1.1"
+    revision_label: str = ""  # what the grid shows: the name's tag, else v1.N from the header version byte when it is above 0
+    dump_status: str = "unknown"  # titletags.DUMP_STATUSES, from the name's dump flags
+    dump_tags: list[str] = field(default_factory=list)  # those flags as written
 
     @property
     def family(self) -> str:
@@ -449,9 +458,11 @@ def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root
                 kept.append(FrameRef(shot.name, shot.label, str(dst.relative_to(root)), shot.source, round(shot.second * FPS), shot.fn64_sha))
         names = {f.name for f in kept}
         blank = row.id in reel and reel[row.id].first_field is None
-        out.append(LibraryEntry(row.key, row.id, row.title, row.stages, row.d_tier, row.blocker, frame_state(kept, blank),
+        header = (family or {}).get(row.key, {})
+        typed = titletags.typed_fields(row.title, header.get("country", ""), header.get("revision", 0))
+        out.append(LibraryEntry(row.key, row.id, typed.pop("title"), row.stages, row.d_tier, row.blocker, frame_state(kept, blank),
                                 first if first in names else None, steady if steady in names else None, kept,
-                                row.d_tier_prev, row.tier_changed, row.newly_nu, **(family or {}).get(row.key, {})))
+                                row.d_tier_prev, row.tier_changed, row.newly_nu, **header, **typed))
     return out
 
 

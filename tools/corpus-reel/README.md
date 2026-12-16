@@ -104,6 +104,29 @@ per role, every family with more than one ROM, the ROMs the ledger already folde
 entries (a byte-order twin or a copy), and with `--hash` the normalized-hash collisions between ledger keys.
 It never writes to the ledger; deduplicating the corpus counts is the ledger lane's.
 
+### Clean titles, region, revision and dump status
+
+Index names carry dump-naming tags. `titletags.py` (tables in `title_tags.json`) splits each name into a clean
+`title` and typed fields; `title_raw` keeps the name as written. All of it stays in the private library.
+
+- Stripped from the title: regions `(U)` `(USA)` `(Japan)` `(Europe)` `(World)` `(Japan, USA)`, revisions
+  `(Rev A)` `(Rev 1)` `(V1.1)`, language lists `(En,Fr,De)`, `(M3)`, a bare `(1)`, dump flags `[!]` `(!)` `[b1]`
+  `[o1]` `[h1C]` `[a1]` `[f1]` `[p1]` `[t1]` `[x]` `[T+...]` `[Trad-...]`, and a ROM file extension. A group it does
+  not recognise (`(Proto)`, `(Unlocked)`) stays in the title.
+- `region` (US, JP, EU, AU, DE, FR, IT, ES, BR, CA, CN, KR, NL, SE, AS, WORLD, MULTI) comes from the header
+  country byte, the authority; `region_source` says `header`. Only a byte that is not a country (Gateway 64,
+  beta, unreadable) falls back to the name's tag (`name`). The two tables differ on purpose: header `U` is
+  Australia, a name's `(U)` is the USA. `region_tag` keeps the name's own regions so a header that disagrees
+  shows (the tile chip turns dashed amber; `build` prints how many and which ids).
+- `revision` stays the header version byte. `revision_tag` is the name's (`Rev A`, `v1.1`) and `revision_label`
+  is what the chip shows: the tag, else `v1.N` when the header version is above 0.
+- `dump_status` is `good` (`[!]`), `bad` (`[b]`, `[x]`), `overdump` (`[o]`), `hack` (`[h]`, `[p]`, `[t]`,
+  translations) or `unknown` (no flag, or only `[a]` and `[f]`). With several flags the worst wins:
+  bad, overdump, hack, good. `dump_tags` holds the flags as written.
+- Grid: tiles show the clean title (the raw name is its tooltip), a flag and code chip, a revision chip and
+  a dump chip. Variants in a family row and the modal's family list carry their own chips. Country and Dump
+  filters count each option; search also matches the raw name, so `[!]` finds the verified dumps.
+
 ### Pins, approvals, review queue
 
 Click a tile for its frame at native size (640 by 480) with the capture it came from and the frame
@@ -137,7 +160,7 @@ and none of it is for git (a pin can hold on-screen text and titles).
 ### Frame analysis
 
 `grid.py build` also reads every frame once, locally, and writes the result into `library.json`
-(`fn64.corpus-library.v8`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
+(`fn64.corpus-library.v9`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
 thumbnails and recognised text are cached under `<root>/analysis/` (private, never for git: the text is
 what is on the games' screens); a frame is read again only if its file changed. `build --no-ocr` skips
 the text pass and leaves `title_detected` unset (null), never false.

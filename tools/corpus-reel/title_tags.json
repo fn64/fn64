@@ -1,0 +1,34 @@
+{
+  "schema": "fn64.corpus-reel.title-tags.v1",
+  "regions": {
+    "US": "USA", "JP": "Japan", "EU": "Europe", "AU": "Australia", "DE": "Germany", "FR": "France", "IT": "Italy",
+    "ES": "Spain", "BR": "Brazil", "CA": "Canada", "CN": "China", "KR": "Korea", "NL": "Netherlands", "SE": "Sweden",
+    "AS": "Asia", "WORLD": "World", "MULTI": "Several regions"
+  },
+  "header_country": {
+    "E": "US", "J": "JP", "P": "EU", "X": "EU", "Y": "EU", "U": "AU", "D": "DE", "F": "FR", "I": "IT", "S": "ES",
+    "B": "BR", "N": "CA", "C": "CN", "K": "KR", "H": "NL", "W": "SE", "A": "AS"
+  },
+  "name_region": {
+    "U": "US", "USA": "US", "J": "JP", "JAPAN": "JP", "E": "EU", "EUROPE": "EU", "W": "WORLD", "WORLD": "WORLD",
+    "A": "AU", "AUSTRALIA": "AU", "G": "DE", "GERMANY": "DE", "F": "FR", "FRANCE": "FR", "I": "IT", "ITALY": "IT",
+    "S": "ES", "SPAIN": "ES", "B": "BR", "BRAZIL": "BR", "C": "CN", "CHINA": "CN", "K": "KR", "KOREA": "KR",
+    "CANADA": "CA", "NETHERLANDS": "NL", "SWEDEN": "SE", "ASIA": "AS", "UK": "EU"
+  },
+  "languages": ["EN", "FR", "DE", "ES", "IT", "JA", "NL", "PT", "SV", "DA", "NO", "FI", "ZH", "KO", "RU", "PL", "CS", "HU", "CA", "EL", "TR", "SK", "UK"],
+  "dump_flags": {
+    "!": "good",
+    "b": "bad",
+    "x": "bad",
+    "o": "overdump",
+    "h": "hack",
+    "p": "hack",
+    "t": "hack",
+    "T": "hack",
+    "Trad": "hack",
+    "a": null,
+    "f": null
+  },
+  "dump_precedence": ["bad", "overdump", "hack", "good"],
+  "extensions": ["z64", "n64", "v64", "rom", "bin", "zip", "7z", "ndd"]
+}

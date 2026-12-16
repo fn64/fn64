@@ -56,6 +56,9 @@
   .autolist { display:flex; flex-direction:column; gap:3px; margin-top:6px; } .autolist div { font-size:12px; color:var(--dim); } .autolist .pill { margin-right:4px; }
   .pill.title.high { color:var(--ok); border-color:var(--ok); background:#3fb27f22; } .pill.title.weak { color:var(--dim); border-style:dashed; background:none; }
   .pill.scr { color:var(--blue); border-color:var(--blue); background:none; } .pill.snd { color:var(--ok); border-color:var(--ok); background:none; }
+  .pill.reg { color:var(--text); } .pill.rev { color:var(--violet); border-color:var(--violet); } .pill.dump-good { color:var(--ok); border-color:var(--ok); }
+  .pill.dump-bad, .pill.dump-overdump { color:var(--bad); border-color:var(--bad); } .pill.dump-hack { color:var(--warn); border-color:var(--warn); }
+  .ttl { font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .pill.mism { border-style:dashed; color:var(--warn); border-color:var(--warn); }
   .pill.logo { color:var(--violet); border-color:var(--violet); background:none; }
   .pill.scr.weak, .pill.snd.weak { color:var(--dim); border-style:dashed; }
   .pill.title.confirmed { color:#fff; background:#2e7dd1; border-color:#2e7dd1; }
@@ -141,6 +144,8 @@
   <label title="Any frame of the strip got this label">Any frame <select id="screenany"></select></label>
   <label title="From the captured audio track, classified on this Mac">Audio <select id="audio"><option value="">any</option><option value="alive">has sound</option><option value="silent">silent</option><option value="music">music</option><option value="sfx">sound effects</option><option value="speech">speech</option><option value="none">no audio capture</option></select></label>
   <label title="Boot, publisher and legal screens, found by what recurs across games plus text and layout; never title candidates">Logo <select id="logo"><option value="">any</option><option value="has">has a logo frame</option><option value="tile">the tile shows a logo</option><option value="only">only logo frames (no other picture)</option><option value="none">no logo frame</option></select></label>
+  <label title="From the ROM header's country byte; the file name's tag only when the header has none">Country <select id="country"></select></label>
+  <label title="From the file name's dump flags: [!] good, [b] bad, [o] overdump, [h] hack">Dump <select id="dump"></select></label>
   <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="flag:lopsided">content on one side</option><option value="none">none</option></select></label>
   <label>Sort <select id="sort">
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
@@ -240,6 +245,8 @@ function passes(t) {
   const sc = $("screen").value; if (sc && screenOf(t) !== sc) return false;
   const sa = $("screenany").value;
   if (sa && !Object.values(t.screen_labels || {}).some(l => l[1] >= SCREEN_MIN ? l[0] === sa : sa === "unknown")) return false;
+  const co = $("country").value; if (co && (t.region || "__none__") !== co) return false;
+  const du = $("dump").value; if (du && (t.dump_status || "unknown") !== du) return false;
   const au = $("audio").value;
   if (au === "alive" && t.audio_alive !== true) return false;
   if (au === "silent" && t.audio_alive !== false) return false;
@@ -250,7 +257,7 @@ function passes(t) {
   if (af === "none" && autoOf(t).length) return false;
   if (af.startsWith("flag:") && !autoOf(t).some(x => x.flag === af.slice(5))) return false;
   const q = $("q").value.trim().toLowerCase();
-  return !q || t.id.startsWith(q) || t.key.startsWith(q) || t.game_code.toLowerCase() === q || t.title.toLowerCase().includes(q);
+  return !q || t.id.startsWith(q) || t.key.startsWith(q) || t.game_code.toLowerCase() === q || t.title.toLowerCase().includes(q) || (t.title_raw || "").toLowerCase().includes(q);
 }
 
 const SORTS = {
@@ -286,6 +293,24 @@ function badges(t) {
   return title + logo + screen + audioPill + auto + (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
     + (fam ? `<span class="pill pin" title="${fam === own ? "pins on this ROM" : `${fam} pins across the family's variants, ${own} on this ROM`}">📍${fam}</span>` : "");
 }
+const REGIONS = { US: ["🇺🇸", "USA"], JP: ["🇯🇵", "Japan"], EU: ["🇪🇺", "Europe"], AU: ["🇦🇺", "Australia"], DE: ["🇩🇪", "Germany"], FR: ["🇫🇷", "France"],
+  IT: ["🇮🇹", "Italy"], ES: ["🇪🇸", "Spain"], BR: ["🇧🇷", "Brazil"], CA: ["🇨🇦", "Canada"], CN: ["🇨🇳", "China"], KR: ["🇰🇷", "Korea"], NL: ["🇳🇱", "Netherlands"],
+  SE: ["🇸🇪", "Sweden"], AS: ["🌏", "Asia"], WORLD: ["🌐", "World"], MULTI: ["🌐", "Several regions"] };
+const DUMPS = [["good", "good dump [!]"], ["bad", "bad dump"], ["overdump", "overdump"], ["hack", "hack or patch"], ["unknown", "no dump flag"]];
+const regionMismatch = t => t.region_source === "header" && t.region_tag && !t.region_tag.split("/").includes(t.region);
+function regionChip(t) {
+  const r = REGIONS[t.region]; if (!r) return "";
+  const why = t.region_source === "header" ? "from the ROM header's country byte" : "from the file name (the header gave none)";
+  const mism = regionMismatch(t) ? `; the file name says ${t.region_tag.split("/").map(c => (REGIONS[c] || [, c])[1]).join(" and ")}` : "";
+  return `<span class="pill reg${mism ? " mism" : ""}" title="${esc(r[1])}, ${why}${esc(mism)}">${r[0]} ${t.region === "MULTI" ? esc(t.region_tag) : t.region}</span>`;
+}
+function revisionChip(t) {
+  if (!t.revision_label) return "";
+  const tip = [t.revision_tag ? `the file name says ${t.revision_tag}` : "", t.game_code ? `header version byte ${t.revision}` : ""].filter(Boolean).join("; ");
+  return `<span class="pill rev" title="${esc(tip)}">${esc(t.revision_label)}</span>`;
+}
+const dumpChip = t => !t.dump_status || t.dump_status === "unknown" ? "" : `<span class="pill dump-${t.dump_status}" title="dump flags in the file name: ${esc((t.dump_tags || []).map(f => `[${f}]`).join(" "))}">${t.dump_status === "good" ? "[!]" : esc(t.dump_status)}</span>`;
+const idChips = t => regionChip(t) + revisionChip(t) + dumpChip(t);
 const rolePill = t => t.variant_role === "primary" ? "" : `<span class="pill role-${t.variant_role}" title="${esc(t.variant_note)}">${t.variant_role}</span>`;
 const mb = t => t.rom_size ? `${(t.rom_size / 1048576).toFixed(t.rom_size % 1048576 ? 1 : 0)} MB` : "";
 
@@ -311,8 +336,10 @@ function tileHtml(t, variantNote) {
     <button class="flagbtn" data-act="flag" title="flag (f)">⚑</button>
     <input type="checkbox" class="selbox" data-act="sel" ${S.selected.has(t.key) ? "checked" : ""} title="select for bulk approve">${shotHtml(t)}
     <div class="meta"><div class="row"><span class="id">${t.id}</span>${pills(t)}</div>
+    ${variantNote ? "" : `<div class="ttl" title="${esc(t.title_raw || t.title)}">${esc(t.title)}</div>`}
+    <div class="row">${idChips(t)}</div>
     ${extra || (!variantNote && famBadge(t)) ? `<div class="row">${variantNote ? "" : famBadge(t)}${extra}</div>` : ""}
-    ${variantNote ? `<div class="row">${rolePill(t)}<span class="hint">${esc(t.country)}${t.revision} · ${mb(t)}</span></div><div class="vnote">${esc(t.variant_note)}</div>` : ""}</div></div>`;
+    ${variantNote ? `<div class="row">${rolePill(t)}<span class="hint">${mb(t)}</span></div><div class="vnote">${esc(t.variant_note)}</div>` : ""}</div></div>`;
 }
 
 function famRowHtml(t) {
@@ -643,7 +670,7 @@ function openModal(t, frame) {
   const q = S.queue ? `<div class="qhead" id="qhead"></div>` : "";
   const queueBar = S.queue ? `<div class="bar"><button id="qprev">◀ prev (k)</button><button id="qskip">Skip (s)</button><button id="qnext">next ▶ (j)</button><span class="sp"></span><button id="qquit">Leave queue</button></div>` : "";
   $("card").innerHTML = `
-    <h2><span class="id">${t.id}</span>${pills(t)}${badges(t)}<span class="title">${esc(t.title)}</span><button id="close">Close</button></h2>${q}${queueBar}
+    <h2><span class="id">${t.id}</span>${pills(t)}${badges(t)}<span class="title" title="${esc(t.title_raw || t.title)}">${esc(t.title)}</span>${idChips(t)}<button id="close">Close</button></h2>${q}${queueBar}
     ${big ? `<div class="box" id="titlebox"></div>` : ""}
     ${big ? `<div class="work"><div class="left">
         <div class="stage" id="stage"><img id="bigimg" alt="" draggable="false"><div id="overlay"></div><div class="rg draft" id="band" style="display:none"></div></div>
@@ -652,7 +679,7 @@ function openModal(t, frame) {
         <div class="box" id="flagpanel"></div>
         <div class="box" id="simbox"></div>
         ${famSize(t) > 1 ? `<div class="box" id="fambox"></div>` : ""}
-        <div class="info">${esc(t.key)}${t.game_code ? `<br>${esc(t.game_code)} · country ${esc(t.country)} · revision ${t.revision} · ${mb(t)}` : ""}<br>blocker: ${esc(t.blocker || "none recorded")}${t.tier_changed ? `<br>tier changed: ${esc(t.d_tier_prev || "?")} → ${esc(t.d_tier || "?")}` : ""}${t.newly_nu ? "<br>newly non-uniform" : ""}</div></div></div>`
+        <div class="info">${esc(t.key)}${t.game_code ? `<br>${esc(t.game_code)} · header country ${esc(t.country)} · header version ${t.revision} · ${mb(t)}` : ""}<br>blocker: ${esc(t.blocker || "none recorded")}${t.tier_changed ? `<br>tier changed: ${esc(t.d_tier_prev || "?")} → ${esc(t.d_tier || "?")}` : ""}${t.newly_nu ? "<br>newly non-uniform" : ""}</div></div></div>`
       : `<div class="info">${t.frame_state === "blank" ? "The capture was black throughout." : "No capture has a frame for this ROM yet."}</div><div class="box" id="flagpanel"></div>`}`;
   drawFlagPanel(t); drawFamilyBox(t); drawTitleBox(t);
   if (big) { bindStage(); drawStage(); drawStrip(); drawApproval(); drawPinPanel(); drawSimilar(); }
@@ -662,7 +689,7 @@ function openModal(t, frame) {
 function drawFamilyBox(t) {
   const el = $("fambox"); if (!el) return;
   el.innerHTML = `<h3>Family · ${famSize(t)} ROMs with game code ${esc(t.game_code)}</h3><div class="famlist">${famOf(t).members.map(m =>
-    `<button data-var="${m.key}" class="${m.key === t.key ? "cur" : ""}"><span class="id">${m.id}</span>${m.variant_role === "primary" ? `<span class="pill">primary</span>` : rolePill(m)}${pills(m)}<span class="hint">${esc(m.country)}${m.revision} · ${mb(m)}${pinsOf(m).length ? ` · 📍${pinsOf(m).length}` : ""}${tileAppr(m) === "approved" ? " · ✓" : ""}</span></button>`).join("")}</div>
+    `<button data-var="${m.key}" class="${m.key === t.key ? "cur" : ""}"><span class="id">${m.id}</span>${m.variant_role === "primary" ? `<span class="pill">primary</span>` : rolePill(m)}${pills(m)}${idChips(m)}<span class="hint">${mb(m)}${pinsOf(m).length ? ` · 📍${pinsOf(m).length}` : ""}${tileAppr(m) === "approved" ? " · ✓" : ""}</span></button>`).join("")}</div>
     ${t.variant_note ? `<div class="vnote">${esc(t.variant_note)}</div>` : ""}`;
 }
 function closeModal() { $("modal").classList.remove("open"); S.open = null; S.queue = null; S.draft = null; }
@@ -763,7 +790,7 @@ document.addEventListener("keydown", e => {
   else if (KEYS[k] === "approve") approveCurrent();
   else if (KEYS[k] && S.pick) { e.preventDefault(); setKind(KEYS[k]); }
 });
-for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "screen", "screenany", "audio", "logo", "sort"]) $(id).addEventListener("change", render);
+for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "screen", "screenany", "audio", "logo", "country", "dump", "sort"]) $(id).addEventListener("change", render);
 $("q").addEventListener("input", render);
 $("review").addEventListener("click", startQueue);
 $("allv").checked = S.allv;
@@ -796,6 +823,12 @@ function buildControls() {
   const tileCount = l => S.tiles.filter(t => screenOf(t) === l).length;
   const anyCount = l => S.tiles.filter(t => Object.values(t.screen_labels || {}).some(x => x[1] >= SCREEN_MIN ? x[0] === l : l === "unknown")).length;
   $("screen").innerHTML = `<option value="">any</option>` + SCREEN_LABELS.map(l => `<option value="${l}">${screenName(l)} (${tileCount(l)})</option>`).join("");
+  const regionCount = new Map(), dumpCount = new Map();
+  for (const t of S.tiles) { regionCount.set(t.region || "", (regionCount.get(t.region || "") || 0) + 1); dumpCount.set(t.dump_status || "unknown", (dumpCount.get(t.dump_status || "unknown") || 0) + 1); }
+  $("country").innerHTML = `<option value="">any</option>` + Object.keys(REGIONS).filter(r => regionCount.has(r)).sort((a, b) => regionCount.get(b) - regionCount.get(a))
+    .map(r => `<option value="${r}">${REGIONS[r][0]} ${REGIONS[r][1]} (${regionCount.get(r)})</option>`).join("")
+    + (regionCount.has("") ? `<option value="__none__">unknown (${regionCount.get("")})</option>` : "");
+  $("dump").innerHTML = `<option value="">any</option>` + DUMPS.map(([k, label]) => `<option value="${k}">${label} (${dumpCount.get(k) || 0})</option>`).join("");
   $("screenany").innerHTML = `<option value="">any</option>` + SCREEN_LABELS.map(l => `<option value="${l}">${screenName(l)} (${anyCount(l)})</option>`).join("");
 }
 
