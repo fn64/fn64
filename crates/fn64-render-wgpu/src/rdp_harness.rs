@@ -494,20 +494,8 @@ impl Rdp {
         self
     }
 
-    /// Stages one RGBA16 texture into `tile`, emitted at the CURRENT builder
-    /// position -- i.e. after every triangle added so far and before every
-    /// triangle added next.
-    ///
-    /// So `.texture(..).triangle(a)` loads before `a`, while
-    /// `.triangle(a).texture(..).triangle(b)` puts the load BETWEEN them and
-    /// `prefix_before` gives `a` and `b` different TMEM. That interleaving is
-    /// the only shape that distinguishes a correct per-draw prefix selection
-    /// from a per-packet one.
-    ///
-    /// Each load carries its own `LoadSync`, so the epoch strictly advances
-    /// and a later load is genuinely a successor rather than a re-stage.
-    /// Emits raw command words at the CURRENT builder position, the way
-    /// [`Rdp::texture`] places its load.
+    /// Emits raw command words at the CURRENT builder position. At one
+    /// position, raw words come before any staged texture load.
     pub(crate) fn state(mut self, words: impl IntoIterator<Item = u32>) -> Self {
         self.states
             .push((self.triangles.len(), words.into_iter().collect()));
@@ -526,6 +514,18 @@ impl Rdp {
         ])
     }
 
+    /// Stages one RGBA16 texture into `tile`, emitted at the CURRENT builder
+    /// position -- i.e. after every triangle added so far and before every
+    /// triangle added next.
+    ///
+    /// So `.texture(..).triangle(a)` loads before `a`, while
+    /// `.triangle(a).texture(..).triangle(b)` puts the load BETWEEN them and
+    /// `prefix_before` gives `a` and `b` different TMEM. That interleaving is
+    /// the only shape that distinguishes a correct per-draw prefix selection
+    /// from a per-packet one.
+    ///
+    /// Each load carries its own `LoadSync`, so the epoch strictly advances
+    /// and a later load is genuinely a successor rather than a re-stage.
     pub(crate) fn texture(self, tile: u32, width: u32, height: u32, texels: Vec<u16>) -> Self {
         assert_eq!(
             texels.len() as u32,

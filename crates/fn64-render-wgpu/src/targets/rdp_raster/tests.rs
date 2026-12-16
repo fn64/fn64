@@ -2378,3 +2378,34 @@ fn rdp_raw_triangle_op_refuses_cycle1_swapped_texel0_loudly() {
         "expected UnsupportedTriangleTexel1, got: {err:?}"
     );
 }
+
+/// The GPU tile raster declines a program that reads `K4`/`K5`/`KEY_CENTER`/
+/// `KEY_SCALE` (its shader uploads none of those registers), judged on the
+/// slices the cycle type evaluates: a `K5` in the first-cycle slice counts
+/// in two-cycle mode and not in one-cycle mode, which reads only the second.
+#[test]
+fn gpu_decline_follows_the_constant_registers_the_evaluated_slices_read() {
+    use crate::combiner::{ColorInput, ColorInputSlot, CombineParams};
+    use crate::state::{Color4, PrimColor};
+    use crate::targets::fragment::TexrectShading;
+    // First slice: (PRIMITIVE - ZERO) * K5 + ZERO, alpha all ZERO. Second
+    // slice: (COMBINED - COMBINED) * ZERO + COMBINED, alpha (COMBINED -
+    // COMBINED) * ZERO + COMBINED.
+    let low = (3 << 20) | (15 << 15) | (7 << 12) | (7 << 9) | 16;
+    let high = (8 << 28) | (7 << 18) | (7 << 15) | (7 << 12) | (7 << 9);
+    let params = CombineParams::from_wire(low, high);
+    assert_eq!(params.decode_color(ColorInputSlot::C, false), ColorInput::K5);
+    assert_eq!(params.decode_color(ColorInputSlot::C, true), ColorInput::Zero);
+    let program = |cycle_bits: u32| {
+        let shading = TexrectShading::new(
+            params,
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0x8080_80ff),
+        )
+        .with_constants(crate::CombinerConstantRegisters::default());
+        super::CombinerProgram::try_new(OtherMode::from_wire(cycle_bits << 20, 0), shading)
+            .unwrap()
+    };
+    assert!(program(1).reads_constant_registers(), "two-cycle reads slice 0");
+    assert!(!program(0).reads_constant_registers(), "one-cycle reads slice 1 only");
+}
