@@ -137,7 +137,8 @@ pub fn load_rom_with_fixed_pi_latency(bytes: Vec<u8>, latency_cycles: u64) {
 fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
     with_executor(|executor| executor.preflight_process_reset());
     let initial_domain1 = initial_pi_domain1_timing(&bytes);
-    let rsp = super::ipl3_rsp::handoff(&bytes, initial_domain1);
+    let ipl3 = fn64_runtime::Ipl3Build::identify(&bytes);
+    let rsp = super::ipl3_rsp::handoff(ipl3, &bytes, initial_domain1);
     let installed_rom = InstalledRomEvidenceSnapshot {
         byte_len: u64::try_from(bytes.len()).expect("installed ROM length exceeds evidence wire"),
         sha256: Sha256::digest(&bytes).into(),
@@ -161,9 +162,7 @@ fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
                 .configure_tv_type(tv_type)
                 .unwrap_or_else(|error| panic!("restoring television standard failed: {error}"));
         }
-        if rsp.is_some() {
-            super::ipl3_rsp::finish(device_fabric.rsp_memory_mut());
-        }
+        super::ipl3_rsp::finish(ipl3, device_fabric.rsp_memory_mut());
         host.device_fabric = device_fabric;
         host.rom_installed = true;
         host.installed_rom = Some(installed_rom);

@@ -932,7 +932,12 @@ The same 6105/7105 digest selects the RSP side of the skipped cold boot.
 The ABI runs the cartridge's own IPL3 RSP program with the relocated boot
 image and the portion of the PI transfer it samples. The scalar and vector
 registers survive BREAK. The CPU exit loop fills DMEM and IMEM with its end
-pointer before the first task. Other IPL3 builds keep the reset policy.
+pointer before the first task. The 6103/7103 CPU exit loop instead fills
+both banks with ones and then writes `0x000017d7` to the first IMEM word.
+These writes are measured observations of that IPL3 build (offsets
+`0x70c..0x74c`, see [clean-room observations](CLEAN-ROOM.md)). Guest
+initialization reads both banks before loading rspboot. Other builds
+keep the reset policy.
 See the [boot handoff assumptions](HARDWARE-AMBIGUITY.md#10-61057105-rsp-handoff).
 
 New process allocations explicitly select the public cold-reset value;

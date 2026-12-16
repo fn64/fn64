@@ -12,8 +12,12 @@ use fn64_runtime::{
 use fn64_runtime::RSP_MEMORY_BANK_SIZE as BANK_SIZE;
 const BOOT_DMA_LEN: u32 = 1 << 20;
 
-pub(super) fn handoff(rom: &[u8], timing: Option<PiDomainTiming>) -> Option<RspArchitecturalState> {
-    if Ipl3Build::identify(rom) != Ipl3Build::Cic6105Or7105 {
+pub(super) fn handoff(
+    ipl3: Ipl3Build,
+    rom: &[u8],
+    timing: Option<PiDomainTiming>,
+) -> Option<RspArchitecturalState> {
+    if ipl3 != Ipl3Build::Cic6105Or7105 {
         return None;
     }
     let timing = timing.expect("6105 IPL3 requires a normalized cartridge header");
@@ -78,17 +82,27 @@ fn release_after_dma(machine: &mut RspMachine<'_>, words: &[u32], pc: u32, cycle
     assert_eq!(machine.write_cp0(7, 0), None);
 }
 
-pub(super) fn finish(memory: &mut RspMemory) {
-    // The IPL3 CPU exit loop fills both banks with its end pointer.
+pub(super) fn finish(ipl3: Ipl3Build, memory: &mut RspMemory) {
+    // Measured IPL3 exit loops. The 6105 stores its end pointer, while
+    // the 6103 fills with ones before replacing the first IMEM word.
+    let fill = match ipl3 {
+        Ipl3Build::Cic6103Or7103 => u32::MAX,
+        Ipl3Build::Cic6105Or7105 => 0xa400_2000,
+        _ => return,
+    };
     let mut bank = [0; BANK_SIZE];
     for word in bank.chunks_exact_mut(4) {
-        word.copy_from_slice(&0xa400_2000u32.to_be_bytes());
+        word.copy_from_slice(&fill.to_be_bytes());
     }
-    for base in [0, 0x1000] {
-        memory
-            .write_bytes(RspMemAddr::from_register(base), &bank)
-            .unwrap();
+    memory
+        .write_bytes(RspMemAddr::from_register(0), &bank)
+        .unwrap();
+    if ipl3 == Ipl3Build::Cic6103Or7103 {
+        bank[..4].copy_from_slice(&0x17d7u32.to_be_bytes());
     }
+    memory
+        .write_bytes(RspMemAddr::from_register(0x1000), &bank)
+        .unwrap();
 }
 
 #[cfg(test)]
@@ -120,13 +134,36 @@ mod tests {
     #[test]
     fn ipl3_rsp_exit_overwrites_both_banks_without_changing_other_builds() {
         let mut memory = RspMemory::new();
-        assert!(handoff(&[0; BANK_SIZE], None).is_none());
-        finish(&mut memory);
+        assert!(handoff(Ipl3Build::Unrecognized, &[0; BANK_SIZE], None).is_none());
+        finish(Ipl3Build::Cic6105Or7105, &mut memory);
         for bank in [RspMemoryBank::Dmem, RspMemoryBank::Imem] {
             assert!(memory
                 .bank(bank)
                 .chunks_exact(4)
                 .all(|bytes| bytes == 0xa400_2000u32.to_be_bytes()));
+        }
+    }
+
+    #[test]
+    fn ipl3_rsp_6103_clears_both_banks_to_ones_then_writes_the_first_imem_word() {
+        let mut memory = RspMemory::new();
+        finish(Ipl3Build::Cic6103Or7103, &mut memory);
+        assert!(memory
+            .bank(RspMemoryBank::Dmem)
+            .iter()
+            .all(|&byte| byte == 0xff));
+        let imem = memory.bank(RspMemoryBank::Imem);
+        assert_eq!(&imem[..4], &0x17d7u32.to_be_bytes());
+        assert!(imem[4..].iter().all(|&byte| byte == 0xff));
+    }
+
+    #[test]
+    fn ipl3_rsp_other_builds_leave_cold_memory_alone() {
+        for ipl3 in [Ipl3Build::Cic6102Or7101, Ipl3Build::Unrecognized] {
+            let mut memory = RspMemory::new();
+            let before = memory.snapshot();
+            finish(ipl3, &mut memory);
+            assert_eq!(memory.snapshot(), before);
         }
     }
 }
