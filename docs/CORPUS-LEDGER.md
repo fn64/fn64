@@ -608,6 +608,41 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     ROM header name stays out of the rows. Lane 7's own resumable sweep
     (`stage-a-sweep`, a `command` job) built its probe at a fixed old
     commit; its rows from 2026-12-16 (#770-779) were rescoped to candidate.
+  - `cohort` (priority 36, `tools/corpus-ledger/nightly_cohort.py`): the
+    automated checks of every approved cohort file, at the night's sha.
+    Each ROM gets:
+    - a driven fn64-stage-d run of 600 emulated seconds (36,000 fields) on
+      the Stage D policy, with a snapshot every 10 s;
+    - a no-input control run of 300 s;
+    - that run's input replayed for 9,000 fields on the AOT K10 build in
+      the job's `work_dir`, or on the release dynamic K10 when Stage A
+      refuses the ROM.
+
+    The checks:
+    - `boots`: a lit frame.
+    - `play_10min`: no crash, no cap, every field, and no 30 s window without
+      a frame change anywhere in the run.
+    - `in_game` (heuristic): two lit snapshots after the policy's menu phase
+      whose dHash sits more than 12 bits from every lit snapshot of the
+      control run and of the menu phase.
+    - `full_speed`: the p5, after the menu phase, of one VI period over the
+      emulation thread's CPU time per field. The VI rate is 60 Hz or 50 Hz
+      from the ROM header's destination code; any other code leaves the
+      check unmeasured.
+    - `audio_correct` (proxy): fails on no nonzero PCM, a 5 s silence gap
+      or 2 s without an AI buffer. It never passes, because nothing logs
+      the guest's AI rate.
+    - `saves_persist`: needs-manual, because fn64-stage-d and K10 keep saves
+      in memory only.
+
+    Rows go to `<night>/cohort/cohort.jsonl`, and the measured fields go
+    into the cohort file: `checks`, `evidence`, `check_signatures`,
+    `check_basis`, `vi_rate_pct` and `measured`. Curated fields stay as they
+    are. A failed check carries a signature (a crash signature,
+    `stage-d:stalled`, `stage-d:audio_silent`, `perf:below-full-speed`,
+    `cohort:in_game:title-menu-only`, `cohort:audio:silence-gap` or
+    `cohort:audio:ai-starved`), which the impact queue ranks by corpus
+    reach.
   - `perf` (job 6, priority 35, before the Stage A sweep): AOT ms/VI for the perf ranks listed
     in the job's private `cases` file. Each rank names a ROM sha256 and a
     field-replay pads file with its sha256. The job does three things per
@@ -675,6 +710,7 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     (see Approved drift below);
   - the impact queue's top 15 (see Impact queue below); the full queue goes
     to `nightly/<date>/impact-queue.json` and `nightly/impact-queue.json`;
+  - the approved cohorts' checks as last measured, one row per ROM;
   - the watch list, when the queue has one;
   - each A/B arm's stage moves;
   - the top 5 failure signatures in the default census, with example ROM
@@ -768,7 +804,11 @@ Cohorts (`~/.local/state/pm/fn64-corpus-audit/cohort/cohort-*.json`,
 `fn64.corpus-cohort.v1`, private) are a discovery source, not a work unit:
 
 - The queue's `cohort` list records each cohort ROM's blocking signatures
-  and its unmeasured checks.
+  and its unmeasured checks. The report step writes those signatures into
+  the cohort files' `signatures`.
+- Each failed check adds its `check_signatures` entry as a late block for
+  that ROM, on top of the corpus ROMs that already carry the signature. A
+  failed check with no signature stops `ledger impact`.
 - A failed `full_speed` check becomes `perf:below-full-speed`. Its reach
   is every ROM whose latest main perf-aot run measured more than 1000/60
   ms/VI. The census pace is no speed measurement, since many probes share

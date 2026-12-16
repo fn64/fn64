@@ -1,0 +1,388 @@
+"""The nightly `cohort` job: the playable cohorts' automated checks at the night's main sha.
+
+Each ROM of an approved cohort (fn64.corpus-cohort.v1 files in the cohort dir) gets:
+
+- a driven fn64-stage-d run of PLAY_S emulated seconds on the Stage D policy, a snapshot every
+  SNAP_S seconds: boots, play_10min (no crash, no cap, every field, no STALL_S window without a
+  frame change anywhere in the run) and the audio proxy (audio_correct can fail, never pass: no
+  tool logs the guest's AI rate yet);
+- a no-input control run of CONTROL_S seconds, snapshots alike: in_game passes when at least
+  IN_GAME_SNAPS lit snapshots after the policy's menu phase sit more than DHASH_FAR bits (of 64)
+  from every lit snapshot of the control run and of the driven run's menu phase. A heuristic:
+  the control holds the title and attract loop, the menu phase the menus;
+- the driven run's input replayed for SPEED_FIELDS fields on the night's AOT K10 build (the
+  release dynamic K10 when Stage A refuses the ROM): full_speed is the p5, over the fields after
+  the menu phase, of one VI period over the emulation thread's CPU time per field, against the
+  ROM header's region (60 Hz NTSC, 50 Hz PAL; another country code leaves it unmeasured);
+- saves_persist stays unmeasured, needs-manual: fn64-stage-d and K10 keep saves in memory only.
+
+A failed check carries a signature (check_signatures); ledger impact ranks it by corpus reach.
+Rows go to <night>/<job>/cohort.jsonl and the measured fields into the cohort files, not the ledger.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import threading
+import time
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+
+import impact
+import nightly as N
+import nightly_perf
+import signature
+
+FPS = 60
+PLAY_S = 600
+CONTROL_S = 300
+SNAP_S = 10
+STALL_S = 30
+CAP_SECS = 3600
+SPEED_FIELDS = 9000
+IN_GAME_SNAPS = 2
+DHASH_FAR = 12
+SILENCE_GAP_S = 5
+AI_STARVED_S = 2
+SPEED_TIMEOUT_S = 1800
+CHECKS = ("boots", "in_game", "play_10min", "full_speed", "audio_correct", "saves_persist")
+TITLE_ONLY = "cohort:in_game:title-menu-only"
+SILENCE_GAP = "cohort:audio:silence-gap"
+AI_STARVED = "cohort:audio:ai-starved"
+# ROM header byte 0x3E, the destination code (n64brew wiki, "ROM Header"): PAL countries run 50 Hz.
+PAL_CODES = frozenset("DFHIPSUWXY")
+NTSC_CODES = frozenset("7ABCEGJKN")
+SAVES_MANUAL = "needs-manual: fn64-stage-d and K10 keep saves in memory only, so no run can restart against a save"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+# -- pure checks (tested on synthetic runs) --
+
+def region_hz(header: bytes) -> tuple[str | None, int | None]:
+    """The destination code and VI rate from a ROM's first 64 bytes, in any of the three byte orders."""
+    magic = header[:4]
+    if magic == b"\x80\x37\x12\x40":
+        z64 = header
+    elif magic == b"\x37\x80\x40\x12":
+        z64 = bytes(b for i in range(0, 64, 2) for b in (header[i + 1], header[i]))
+    elif magic == b"\x40\x12\x37\x80":
+        z64 = bytes(b for i in range(0, 64, 4) for b in header[i:i + 4][::-1])
+    else:
+        return None, None
+    code = chr(z64[0x3E])
+    return code, 50 if code in PAL_CODES else 60 if code in NTSC_CODES else None
+
+
+def pads_from_holds(holds: list[dict], fields: int) -> list[list[int]]:
+    """A K10 field replay ([buttons, stick x, stick y] per field) of the driver's holds."""
+    pads = [[0, 0, 0] for _ in range(fields)]
+    for h in holds:
+        for f in range(max(0, h["from"]), min(fields, h["to"])):
+            pads[f] = [h["buttons"], h["stick"][0], h["stick"][1]]
+    return pads
+
+
+def play_check(run: dict, target_fields: int) -> tuple[bool, str | None, str]:
+    if crash := run.get("crash"):
+        loc = crash.get("location") or ""
+        if loc.startswith("exit:"):
+            named = N.BUILD_SLOT_SIGNAL_RE.search(crash.get("message") or "")
+            rc = loc.split(":", 1)[1]
+            sig = signature.signal_signature(int(rc), named and named.group(1)) if rc.lstrip("-").isdigit() \
+                else f"exit:{rc}"
+            return False, sig, f"the run ended {loc} with no panic record"
+        texts = [json.dumps(crash)]
+        sig = signature.selector_signature(signature.command_signature(signature.panic_signature(
+            crash.get("location") or "", crash.get("message") or "", crate_relative=True), texts), texts)
+        return False, sig, f"crashed at field {crash.get('field')}"
+    if run.get("timed_out"):
+        return False, f"timeout:{run.get('cap_kind') or 'wall'}", f"cap reached at field {run.get('vi_fields')}"
+    flags = run["trace"]["flags"]
+    if len(flags) < target_fields:
+        return False, "stage-d:short_run", f"{len(flags)} of {target_fields} fields"
+    window, last_change = STALL_S * FPS, -1
+    for f, bits in enumerate(flags):
+        if bits & 1:
+            last_change = f
+        elif f - last_change >= window:
+            black = not bits & 2
+            return False, "stage-d:stalled_black" if black else "stage-d:stalled", \
+                f"no frame change for {STALL_S} s from second {(last_change + 1) // FPS}{' (black)' if black else ''}"
+    return True, None, f"{len(flags)} fields, no crash, no {STALL_S} s stall"
+
+
+def longest_flat(cumulative: list[int], start: int) -> tuple[int, int]:
+    """Longest run of seconds from `start` whose counter did not grow, and the second it began."""
+    best, at, run = 0, start, 0
+    for s in range(max(start, 1), len(cumulative)):
+        run = run + 1 if cumulative[s] <= cumulative[s - 1] else 0
+        if run > best:
+            best, at = run, s - run + 1
+    return best, at
+
+
+def audio_check(run: dict) -> tuple[bool | None, str | None, str]:
+    t = run["trace"]
+    nonzero, ai = t["audio_nonzero"], t["ai_buffers"]
+    if not nonzero or nonzero[-1] == 0:
+        return False, "stage-d:audio_silent", "proxy: no nonzero PCM in the whole run"
+    first = next(s for s, n in enumerate(nonzero) if n > 0)
+    gap, gap_at = longest_flat(nonzero, first + 1)
+    first_ai = next((s for s, n in enumerate(ai) if n > 0), len(ai))
+    starved, starved_at = longest_flat(ai, first_ai + 1)
+    if starved >= AI_STARVED_S:
+        return False, AI_STARVED, f"proxy: no AI buffer for {starved} s from second {starved_at}"
+    if gap >= SILENCE_GAP_S:
+        return False, SILENCE_GAP, f"proxy: no nonzero PCM for {gap} s from second {gap_at}"
+    return None, None, (f"proxy: audible from second {first}, longest silence {gap} s, AI fed every second; "
+                        "AI rate unmeasured, so no pass; needs a listen")
+
+
+def hamming(a: int, b: int) -> int:
+    return bin(a ^ b).count("1")
+
+
+def in_game_check(driven: list[tuple[int, int]], cluster: list[int], menu_fields: int
+                  ) -> tuple[bool | None, str | None, str]:
+    """`driven`: (field, dHash) of the driven run's lit snapshots; `cluster`: dHashes of the control
+    run's lit snapshots and of the driven run's menu phase."""
+    late = [(f, h) for f, h in driven if f >= menu_fields]
+    if not cluster:
+        return None, None, "no lit snapshot in the control run or the menu phase: no title cluster"
+    if not late:
+        return None, None, "no lit snapshot after the menu phase"
+    far = [f for f, h in late if min(hamming(h, c) for c in cluster) > DHASH_FAR]
+    if len(far) >= IN_GAME_SNAPS:
+        return True, None, f"heuristic: {len(far)} of {len(late)} snapshots after second {menu_fields // FPS} left " \
+                           f"the title/menu cluster ({len(cluster)} snapshots), first at second {far[0] // FPS}"
+    return False, TITLE_ONLY, f"heuristic: {len(far)} of {len(late)} snapshots after second {menu_fields // FPS} " \
+                              f"left the title/menu cluster"
+
+
+def speed_check(cpu_ns: list[int], from_field: int, hz: int) -> tuple[bool, float, str]:
+    period_ns = 1e9 / hz
+    rates = sorted(100 * period_ns / ns for ns in cpu_ns[from_field:] if ns > 0)
+    if not rates:
+        raise ValueError("no timed field after the menu phase")
+    p5 = rates[max(0, round(0.05 * (len(rates) - 1)))]
+    return p5 >= 100, round(p5, 1), f"p5 {p5:.1f}%, p50 {statistics.median(rates):.1f}% of {hz} Hz over " \
+                                    f"{len(rates)} fields (emulation-thread CPU per field)"
+
+
+# -- the job --
+
+class CohortJob:
+    def __init__(self, night: "N.Night", job: dict):
+        self.night, self.job = night, job
+        self.perf = nightly_perf.PerfJob(night, job)
+        self.jdir = N.private_dir(night.dir / job["id"])
+        self.rows = self.jdir / "cohort.jsonl"
+        self.parallel = int(job.get("parallel", 2))
+        self.cohort_dir = N.COHORT_DIR
+        self.ffmpeg = os.environ.get("FN64_STAGE_D_FFMPEG") or shutil.which("ffmpeg")
+        if not self.ffmpeg:
+            raise N.NightlyError(f"{job['id']}: snapshots need ffmpeg (set FN64_STAGE_D_FFMPEG)")
+
+    def dhash(self, png: Path) -> int:
+        p = subprocess.run([self.ffmpeg, "-v", "error", "-i", str(png), "-vf", "scale=9:8:flags=area,format=gray",
+                            "-f", "rawvideo", "-"], capture_output=True, timeout=60)
+        if p.returncode or len(p.stdout) != 72:
+            raise N.NightlyError(f"{self.job['id']}: ffmpeg could not read {png}: {p.stderr.decode(errors='replace')[-200:]}")
+        px = p.stdout
+        return sum(1 << (r * 8 + c) for r in range(8) for c in range(8) if px[r * 9 + c] > px[r * 9 + c + 1])
+
+    def lit_snaps(self, out: Path, run: dict) -> list[tuple[int, int]]:
+        flags = run.get("trace", {}).get("flags", [])
+        snaps = []
+        for png in sorted(out.glob("snap-*.png")):
+            field = int(png.stem.split("-")[1])
+            if field < len(flags) and flags[field] & 2:
+                snaps.append((field, self.dhash(png)))
+        return snaps
+
+    def capture(self, stage_d: Path, policy: Path, rom: Path, out: Path, seconds: int, muted: bool, src: Path) -> dict:
+        record = out / "run.json"
+        if record.exists():
+            return json.loads(record.read_text())
+        N.private_dir(out)
+        cmd = [stage_d, "--rom", rom, "--out-dir", out, "--policy", policy, "--seconds", str(seconds),
+               "--timeout-secs", str(CAP_SECS), "--snap-every-s", str(SNAP_S), "--ffmpeg", self.ffmpeg]
+        if muted:
+            cmd += ["--mute-from-s", "0"]
+        self.night.admit()
+        slotted = self.perf.slotted("run", f"cohort-{out.parent.name}-{out.name}", cmd, src)
+        with (out / "stderr.log").open("wb") as err:
+            try:
+                rc = subprocess.run(slotted, stdout=subprocess.DEVNULL, stderr=err,
+                                    timeout=CAP_SECS * 4 + nightly_perf.SLOT_WAIT_S).returncode
+            except subprocess.TimeoutExpired:
+                rc = "wall_timeout"
+        if record.exists():
+            return json.loads(record.read_text())
+        if rc == "wall_timeout":
+            run = {"timed_out": True, "cap_kind": "wall", "crash": None, "trace": {"flags": []}}
+        else:
+            tail = (out / "stderr.log").read_text(errors="replace").replace(str(rom), "<rom>").strip().splitlines()[-3:]
+            run = {"crash": {"location": f"exit:{rc}", "message": " | ".join(tail), "field": None}, "trace": {"flags": []}}
+        N.write_json(record, run)
+        return run
+
+    def speed(self, entry: dict, rom: Path, run: dict, hz: int, tools, src: Path) -> tuple[bool | None, float | None, str]:
+        d = N.private_dir(self.jdir / entry["sha256"][:12] / "speed")
+        pads = d / "pads.json"
+        pads.write_text(json.dumps(pads_from_holds(run["trace"].get("holds", []), SPEED_FIELDS)))
+        discover, k10_msgs = tools()
+        case = {"rank": f"cohort-{entry['sha256'][:12]}"}
+        b = self.perf.build(case, rom, discover, k10_msgs, src)
+        if b["status"] == "built":
+            binary, path = self.perf.work / "bin" / self.night.sha[:12] / case["rank"], f"AOT {self.perf.preset}"
+        else:
+            binary, path = self.night.binary("k10-probe"), "release dynamic K10 (Stage A refused the ROM)"
+        record = d / "record.json"
+        record.unlink(missing_ok=True)
+        self.night.admit()
+        cmd = self.perf.slotted("run", f"cohort-speed-{entry['sha256'][:12]}",
+                                [binary, "--rom", rom, "--fields", str(SPEED_FIELDS), "--timeout-secs", str(SPEED_TIMEOUT_S),
+                                 "--field-replay", pads, "--record", record], src)
+        p = subprocess.run(cmd, env=nightly_perf.clean_env(**nightly_perf.RUN_ENV), capture_output=True, text=True,
+                           errors="replace", timeout=SPEED_TIMEOUT_S + 120 + nightly_perf.SLOT_WAIT_S)
+        (d / "run.log").write_text((p.stdout + p.stderr).replace(str(rom), "<rom>"))
+        r = json.loads(record.read_text()) if record.exists() else {}
+        cpu = r.get("field_cpu_ns") or []
+        if p.returncode != 0 or r.get("outcome") != "completed" or len(cpu) != SPEED_FIELDS:
+            return None, None, f"unmeasured: the {path} replay ended {r.get('outcome') or 'without a record'} " \
+                               f"(exit {p.returncode}) after {len(cpu)} fields"
+        ok, pct, text = speed_check(cpu, int(self.menu_s * FPS), hz)
+        return ok, pct, f"{text}, {path}, the play run's input replayed"
+
+    def measure(self, entry: dict, stage_d: Path, policy: Path, tools, src: Path) -> dict:
+        rom = Path(entry["path"])
+        rdir = N.private_dir(self.jdir / entry["sha256"][:12])
+        checks, evidence, sigs, basis = {}, {}, {}, {}
+
+        def put(check: str, ok, sig, text: str) -> None:
+            checks[check], evidence[check] = ok, text
+            if ok is False and sig:
+                sigs[check] = sig
+
+        play = self.capture(stage_d, policy, rom, rdir / "play", PLAY_S, False, src)
+        flags = play.get("trace", {}).get("flags", [])
+        ok, sig, text = play_check(play, PLAY_S * FPS)
+        lit = any(f & 2 for f in flags)
+        put("boots", True if lit else False, None if lit else sig or "stage-d:stalled_black",
+            "a lit frame in the play run" if lit else f"no lit frame ({text})")
+        put("play_10min", ok, sig, text)
+        if len(play.get("trace", {}).get("audio_nonzero", [])) >= 60:
+            put("audio_correct", *audio_check(play))
+        else:
+            put("audio_correct", None, None, f"unmeasured: the play run ended before 60 s ({text})")
+        basis["audio_correct"] = "proxy"
+        control = self.capture(stage_d, policy, rom, rdir / "control", CONTROL_S, True, src)
+        menu = int(self.menu_s * FPS)
+        driven = self.lit_snaps(rdir / "play", play)
+        cluster = [h for _, h in self.lit_snaps(rdir / "control", control)] + [h for f, h in driven if f < menu]
+        late = sum(1 for f, _ in driven if f >= menu)
+        if ok is False and late < IN_GAME_SNAPS:
+            put("in_game", False, sig, f"the play run failed with {late} lit snapshot(s) after the menu phase ({text})")
+        else:
+            put("in_game", *in_game_check(driven, cluster, menu))
+        basis["in_game"] = "heuristic"
+        with rom.open("rb") as f:
+            code, hz = region_hz(f.read(64))
+        speed_pct = None
+        if hz is None:
+            put("full_speed", None, None, f"unmeasured: ROM destination code {code!r} names no VI rate")
+        elif not flags:
+            put("full_speed", None, None, "unmeasured: the play run presented no field")
+        else:
+            ok, speed_pct, text = self.speed(entry, rom, play, hz, tools, src)
+            put("full_speed", ok, impact.SLOW, text)
+        put("saves_persist", None, None, SAVES_MANUAL)
+        basis["saves_persist"] = "needs-manual"
+        return {"sha256": entry["sha256"], "fn64_sha": self.night.sha, "night": self.night.dir.name,
+                "measured_at": utc_now(), "region": code, "checks": checks, "evidence": evidence,
+                "check_signatures": sigs, "check_basis": basis, "vi_rate_pct": speed_pct,
+                "policy_sha256": play.get("policy_sha256")}
+
+    def roms(self) -> list[dict]:
+        keys = {e["sha256"][:12]: e for e in self.night.index(limit=False)}
+        out, seen = [], set()
+        for doc in impact.read_cohorts(self.cohort_dir):
+            if doc.get("status") != "approved":
+                continue
+            for c in doc["roms"]:
+                e = keys.get(c["rom"][:12])
+                if e is None:
+                    raise N.NightlyError(f"{self.job['id']}: cohort {doc['name']} ROM {c['rom'][:12]} is not in the ROM index")
+                if e["sha256"] not in seen:
+                    seen.add(e["sha256"])
+                    out.append(e)
+        return out
+
+    def write_back(self, rows: dict[str, dict]) -> int:
+        """The measured fields into each cohort file, in place; curated fields are kept."""
+        n = 0
+        for path in sorted(self.cohort_dir.glob("cohort-*.json")):
+            doc = json.loads(path.read_text())
+            if doc.get("status") != "approved":
+                continue
+            for c in doc["roms"]:
+                row = next((r for k, r in rows.items() if k.startswith(c["rom"])), None)
+                if row is None:
+                    continue
+                c.update({k: row[k] for k in ("checks", "evidence", "check_signatures", "check_basis", "vi_rate_pct")})
+                c["measured"] = {k: row[k] for k in ("fn64_sha", "night", "measured_at")}
+                n += 1
+            doc["generated_at"], doc["fn64_sha"] = utc_now(), self.night.sha
+            N.write_json(path, doc)
+        return n
+
+    def run(self) -> list[Path]:
+        src = self.perf.src()
+        policy = src / "tools/stage-d/policy/explore.toml"
+        self.menu_s = float(tomllib.loads(policy.read_text())["menu_until_s"])
+        done = {json.loads(x)["sha256"]: json.loads(x) for x in self.rows.read_text().splitlines() if x.strip()} \
+            if self.rows.exists() else {}
+        todo = [e for e in self.roms() if e["sha256"] not in done]
+        if self.night.roms_limit:
+            todo = todo[:self.night.roms_limit]
+        N.log(self.night.dir, f"{self.job['id']}: {len(todo)} cohort ROMs to measure, {len(done)} already done")
+        stage_d = self.night.binary("stage-d") if todo else None
+        built, build_lock = [], threading.Lock()
+
+        def tools():
+            with build_lock:
+                if not built:
+                    built.append(self.perf.tools(src))
+                return built[0]
+
+        stop = threading.Event()
+
+        def one(entry: dict) -> None:
+            if stop.is_set():
+                return
+            row = self.measure(entry, stage_d, policy, tools, src)
+            with self.night.lock:
+                N.append_jsonl(self.rows, row)
+                done[entry["sha256"]] = row
+
+        with cf.ThreadPoolExecutor(self.parallel) as ex:
+            futures = [ex.submit(one, e) for e in todo]
+            try:
+                for f in cf.as_completed(futures):
+                    f.result()
+            except BaseException:
+                stop.set()
+                ex.shutdown(wait=False, cancel_futures=True)
+                raise
+        n = self.write_back(done)
+        N.log(self.night.dir, f"{self.job['id']}: {n} cohort ROM entries updated in {self.cohort_dir}")
+        return [self.rows]

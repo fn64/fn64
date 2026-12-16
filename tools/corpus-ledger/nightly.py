@@ -61,7 +61,7 @@ RUN_SLOT_WAIT_S = 7200
 PROBE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1", "FN64_NO_AUDIO": "1"}
 CENSUS_FIELDS, CENSUS_TIMEOUT_S = 600, 120
 CENSUS_FLAGS = ["--fields", str(CENSUS_FIELDS), "--timeout-secs", str(CENSUS_TIMEOUT_S), "--pace-60hz", "--press-a-at", "60"]
-JOB_KINDS = ("census", "stage-d", "command", "perf", "stage-a")
+JOB_KINDS = ("census", "stage-d", "command", "perf", "stage-a", "cohort")
 POLL_S = 15
 PAUSE_GRACE_S = 900
 # A `fn64-discover build-aot-probe --profile` value (build_profile.rs).
@@ -82,6 +82,10 @@ DEFAULT_QUEUE = {
          "work_dir": None, "parallel": 3, "record": {"kind": "aot-gate", "scope": "main", "mode": "aot"},
          "note": "Stage A, cold, at the night's sha on every index ROM; fill work_dir (an absolute build "
                  "directory, the perf job's to share its build), then enable"},
+        {"id": "cohort", "kind": "cohort", "priority": 36, "enabled": False, "owner": "ledger",
+         "work_dir": None, "parallel": 2,
+         "note": "the approved cohorts' automated checks (nightly_cohort.py); fill work_dir (the perf job's, to "
+                 "share its build), then enable"},
         {"id": "stage-a-sweep", "kind": "command", "priority": 45, "enabled": False, "owner": "lane7",
          "argv": None, "note": "Lane 7: the Stage A sweep resumed from its checkpoint; fill argv, cwd, env, "
                                "pause_file, done_file and budget_min, then enable"},
@@ -215,10 +219,10 @@ def load_queue(path: Path | None = None) -> dict:
         if job.get("enabled") and job.get("pause_file") and budget is None:
             raise NightlyError(f"{path}: job {jid}: an enabled job with a pause_file needs budget_min, so it "
                                "cannot hold the window from the jobs after it")
-        if job.get("enabled") and job["kind"] == "stage-a" and not (
+        if job.get("enabled") and job["kind"] in ("stage-a", "cohort") and not (
                 isinstance(job.get("work_dir"), str) and os.path.isabs(job["work_dir"])
                 and isinstance(job.get("parallel", 3), int) and job.get("parallel", 3) >= 1):
-            raise NightlyError(f"{path}: job {jid}: an enabled stage-a job needs work_dir (an absolute path) and "
+            raise NightlyError(f"{path}: job {jid}: an enabled {job['kind']} job needs work_dir (an absolute path) and "
                                "parallel (a positive integer) if given")
         if job.get("enabled") and job["kind"] == "perf":
             for key in ("cases", "work_dir"):
@@ -480,6 +484,9 @@ class Night:
     def run_stage_a(self, job: dict) -> list[Path]:
         return self.night_module("nightly_stage_a").StageAJob(self, job).run()
 
+    def run_cohort(self, job: dict) -> list[Path]:
+        return self.night_module("nightly_cohort").CohortJob(self, job).run()
+
     def night_module(self, name: str):
         """A job module from the night's own export, like its ledger code."""
         tools = str(self.src() / "tools/corpus-ledger")
@@ -600,7 +607,7 @@ class Night:
             self.state["board_before"] = scoreboard_json(ledger, self.ledger_args(summary=False), self.repo)
             self.save()
         runners = {"census": self.run_census, "stage-d": self.run_stage_d, "command": self.run_generic,
-                   "perf": self.run_perf, "stage-a": self.run_stage_a}
+                   "perf": self.run_perf, "stage-a": self.run_stage_a, "cohort": self.run_cohort}
         closed = False
         for job in self.jobs():
             js = self.job_state(job["id"])
@@ -838,6 +845,7 @@ def write_report(night: Night, dest: Path | None = None) -> None:
         out += ["", f"Evidence only, not in these counts: {len(ev)} main run(s)."]
         out += [f"- {why}: {', '.join(ids)}" for why, ids in reasons.items()]
     out += ["", "## Impact queue (top 15)", ""] + impact_section(night, L, conn)
+    out += ["", "## Playable cohort", ""] + cohort_section()
     # An A/B arm's drops against its own base are the A/B section, not regressions.
     run_ids = {night.job_state(j["id"]).get("run_id") for j in night.jobs() if not j.get("diff_against")} - {None}
     regs = [r for k, r in L.logged_regressions(ldir / "regressions.jsonl").items() if k[0] in run_ids]
@@ -891,8 +899,48 @@ def impact_section(night: Night, L, conn) -> list[str]:
     doc.update(night=night.dir.name, fn64_sha=night.sha)
     for path in (night.dir / "impact-queue.json", HOME / "impact-queue.json"):
         write_json(path, doc)
+    if hasattr(impact, "cohort_signatures"):
+        write_cohort_signatures(impact.cohort_signatures(doc))
     return impact.top_lines(doc) + ["", f"Full queue: {night.dir / 'impact-queue.json'}; each cohort ROM's blocking "
-                                         "signatures are in its `cohort` list."]
+                                         "signatures are in its `cohort` list and its cohort file."]
+
+
+COHORT_MARK = {True: "pass", False: "FAIL", None: "?"}
+COHORT_CHECKS = ("boots", "in_game", "play_10min", "full_speed", "audio_correct", "saves_persist")
+
+
+def write_cohort_signatures(by_rom: dict[tuple[str, str], list[str]]) -> None:
+    """Each cohort ROM's blocking signatures (corpus and its own failed checks) into its cohort file."""
+    for path in sorted(COHORT_DIR.glob("cohort-*.json")) if COHORT_DIR.is_dir() else []:
+        doc = json.loads(path.read_text())
+        changed = False
+        for c in doc.get("roms", []):
+            sigs = by_rom.get((doc.get("name"), c["rom"][:12]))
+            if sigs is not None and c.get("signatures") != sigs:
+                c["signatures"], changed = sigs, True
+        if changed:
+            write_json(path, doc)
+
+
+def cohort_section() -> list[str]:
+    """The approved cohorts' checks, as the cohort job last measured them."""
+    out = []
+    for path in sorted(COHORT_DIR.glob("cohort-*.json")) if COHORT_DIR.is_dir() else []:
+        doc = json.loads(path.read_text())
+        if doc.get("status") != "approved":
+            continue
+        out += [f"{doc['name']}: ? is unmeasured; audio_correct is a proxy that can only fail; saves_persist "
+                "needs a manual check.", "",
+                "| ROM | measured at | " + " | ".join(COHORT_CHECKS) + " | VI p5 | blocking |",
+                "|---|---|" + "---|" * len(COHORT_CHECKS) + "---|---|"]
+        for c in doc["roms"]:
+            checks = c.get("checks") or {}
+            at = (c.get("measured") or {}).get("fn64_sha", "")[:10] or "never"
+            rate = f"{c['vi_rate_pct']}%" if c.get("vi_rate_pct") is not None else "?"
+            out.append(f"| {c['rom'][:12]} | {at} | " + " | ".join(COHORT_MARK[checks.get(k)] for k in COHORT_CHECKS)
+                       + f" | {rate} | {len(c.get('signatures') or [])} |")
+        out.append("")
+    return out or ["No approved cohort."]
 
 
 STAGE_ORDER = ("none", "B", "C", "NU")

@@ -24,6 +24,7 @@ sys.path.insert(0, str(TOOL))
 import nightly  # noqa: E402
 import nightly_perf  # noqa: E402
 import nightly_stage_a  # noqa: E402
+import nightly_cohort  # noqa: E402
 
 REPO = TOOL.parent.parent
 ROMS = [f"{c}" * 64 for c in "123"]
@@ -64,6 +65,42 @@ if refused:
     print(f"gate for {rom}\nFAILED: 3 unsupported destinations", file=sys.stderr)
 sys.exit(1 if refused else 0)
 '''
+
+# fn64-stage-d: rom1 plays and leaves the title; rom2 panics at field 5000; rom3 freezes at field 6000, silent,
+# and never leaves the title. Snapshots hold their dHash as text (the test reads it back).
+FAKE_STAGE_D = r"""#!/usr/bin/env python3
+import json, os, sys
+opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+rom = os.path.basename(opt["--rom"]).split(".")[0]
+out, fields, snap = opt["--out-dir"], int(float(opt["--seconds"]) * 60), int(float(opt["--snap-every-s"]) * 60)
+muted = opt.get("--mute-from-s") == "0"
+end = 5000 if rom == "rom2" and not muted else fields
+flags = [2 if rom == "rom3" and f >= 6000 else 3 for f in range(end)]
+secs = end // 60
+loud = rom != "rom3"
+trace = {"frame": ["%016x" % f for f in range(end)], "flags": flags, "polls": [1] * end,
+         "holds": [] if muted else [{"from": 180, "to": end, "buttons": 4096, "stick": [3, -2], "reason": "wander", "reads": 9}],
+         "ai_buffers": list(range(1, secs + 1)), "audio_nonzero": [s * 100 if loud else 0 for s in range(1, secs + 1)],
+         "si_dma": [0] * secs, "gfx_tasks": 5, "snaps": []}
+for f in range(snap, end, snap):
+    far = not muted and rom != "rom3" and f >= 4500
+    open(os.path.join(out, "snap-%05d.png" % f), "w").write("hash:%d" % ((1 << 64) - 1 if far else f // snap % 2))
+crash = {"location": "/x/crates/fn64-abi/src/boom.rs:10:5", "message": "boom at 0x1234", "field": end} if end < fields else None
+json.dump({"schema": "fn64.stage-d.run.v1", "policy_sha256": "p" * 64, "target_fields": fields, "vi_fields": end,
+           "timed_out": False, "cap_kind": "thread_cpu", "crash": crash, "trace": trace}, open(os.path.join(out, "run.json"), "w"))
+sys.exit(3 if crash else 0)
+"""
+# K10 replaying a field script: --fields fields at FAKE_MS_<romN> ms each.
+FAKE_REPLAY = r"""#!/usr/bin/env python3
+import json, os, sys
+opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+rom = os.path.basename(opt["--rom"]).split(".")[0]
+pads = json.load(open(opt["--field-replay"]))
+n = int(opt["--fields"])
+assert len(pads) == n and pads[180] == [4096, 3, -2] and pads[0] == [0, 0, 0], pads[:2]
+json.dump({"path": "aot", "outcome": "completed", "vi_fields": n,
+           "field_cpu_ns": [int(float(os.environ["FAKE_MS_" + rom]) * 1e6)] * n}, open(opt["--record"], "w"))
+"""
 
 FAKE_DISCOVER = r"""#!/usr/bin/env python3
 import json, os, shutil, sys
@@ -631,6 +668,142 @@ class NightlyTests(unittest.TestCase):
         for bad in ({"work_dir": "rel"}, {"parallel": 0}):
             self.queue([{"id": "a", "kind": "stage-a", "priority": 1, "enabled": True, "work_dir": "/w", **bad}])
             with self.assertRaisesRegex(nightly.NightlyError, "stage-a job needs work_dir"):
+                nightly.load_queue()
+
+    def test_cohort_checks_from_synthetic_runs(self):
+        C = nightly_cohort
+        z64 = bytearray(64)
+        z64[:4], z64[0x3E] = b"\x80\x37\x12\x40", ord("E")
+        v64 = bytes(b for i in range(0, 64, 2) for b in (z64[i + 1], z64[i]))
+        n64 = bytes(b for i in range(0, 64, 4) for b in z64[i:i + 4][::-1])
+        self.assertEqual([C.region_hz(bytes(h)) for h in (z64, v64, n64)], [("E", 60)] * 3)
+        z64[0x3E] = ord("P")
+        self.assertEqual(C.region_hz(bytes(z64)), ("P", 50))
+        z64[0x3E] = ord("Q")
+        self.assertEqual(C.region_hz(bytes(z64)), ("Q", None))
+        self.assertEqual(C.region_hz(b"x" * 64), (None, None))
+        self.assertEqual(C.pads_from_holds([{"from": 1, "to": 3, "buttons": 16, "stick": [1, 2]}], 4),
+                         [[0, 0, 0], [16, 1, 2], [16, 1, 2], [0, 0, 0]])
+
+        def run(flags, **extra):
+            return {"crash": None, "timed_out": False, "trace": {"flags": flags}, **extra}
+        n = 600 * 60
+        self.assertEqual(C.play_check(run([1] * n), n)[:2], (True, None))
+        self.assertEqual(C.play_check(run([1] * 100), n)[:2], (False, "stage-d:short_run"))
+        self.assertEqual(C.play_check(run([1] * 100, timed_out=True, cap_kind="thread_cpu"), n)[:2],
+                         (False, "timeout:thread_cpu"))
+        mid = [1] * 1000 + [2] * 1800 + [3] * (n - 2800)
+        self.assertEqual(C.play_check(run(mid), n), (False, "stage-d:stalled", "no frame change for 30 s from second 16"))
+        self.assertEqual(C.play_check(run([1] * 1000 + [0] * 1800 + [1] * (n - 2800)), n)[1], "stage-d:stalled_black")
+        self.assertEqual(C.play_check(run([1] * (n - 1799) + [3] * 1799), n)[0], True)
+        killed = {"crash": {"location": "exit:139", "message": "x | build-slot: child killed by signal:SIGSEGV (exit 139)"}}
+        self.assertEqual(C.play_check(killed, n)[1], "signal:SIGSEGV")
+        self.assertEqual(C.play_check({"crash": {"location": "exit:128", "message": ""}}, n)[1], "signal:unknown")
+        panic = {"crash": {"location": "/h/crates/fn64-abi/src/x.rs:7:9", "message": "bad 0xdeadbeef\nmore", "field": 4}}
+        self.assertEqual(C.play_check(panic, n)[1], "crates/fn64-abi/src/x.rs:7 | bad NxN")
+
+        def audio(nonzero, ai):
+            return {"trace": {"audio_nonzero": nonzero, "ai_buffers": ai}}
+        secs = list(range(1, 101))
+        self.assertEqual(C.audio_check(audio([0] * 100, secs))[:2], (False, "stage-d:audio_silent"))
+        self.assertEqual(C.audio_check(audio([0, 0] + secs[:50] + [50] * 6 + secs[56:], secs))[:2],
+                         (False, C.SILENCE_GAP))
+        self.assertEqual(C.audio_check(audio(secs, secs[:40] + [40] * 3 + secs[43:]))[:2], (False, C.AI_STARVED))
+        ok, sig, text = C.audio_check(audio([0, 0] + secs, secs))
+        self.assertEqual((ok, sig), (None, None))
+        self.assertIn("proxy", text)
+        self.assertIn("AI rate unmeasured", text)
+
+        cluster = [0, 1]
+        far = (1 << 64) - 1
+        self.assertEqual(C.in_game_check([(600, 0), (6000, far), (6600, far)], cluster, 4500)[:2], (True, None))
+        self.assertEqual(C.in_game_check([(6000, far), (6600, 3)], cluster, 4500)[:2], (False, C.TITLE_ONLY))
+        self.assertEqual(C.in_game_check([(6000, far)], [], 4500)[0], None)
+        ok, pct, text = C.speed_check([10_000_000] * 100 + [20_000_000] * 3, 10, 60)
+        self.assertEqual((ok, pct), (True, 166.7))
+        self.assertEqual(C.speed_check([10_000_000] * 80 + [20_000_000] * 20, 0, 60)[:2], (False, 83.3))
+        self.assertEqual(C.speed_check([20_000_000] * 10, 0, 50)[:2], (True, 100.0))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_cohort_dhash_reads_a_png_with_ffmpeg(self):
+        root = Path(self.tmp.name)
+        pngs = []
+        for name, source in (("black", "color=c=black:s=64x48"), ("bars", "testsrc=s=64x48")):
+            png = root / f"{name}.png"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-frames:v", "1", str(png)], check=True)
+            pngs.append(png)
+        with mock.patch.dict(os.environ, {"FN64_STAGE_D_FFMPEG": shutil.which("ffmpeg")}):
+            job = nightly_cohort.CohortJob(types.SimpleNamespace(dir=root, sha=self.sha), {"id": "cohort", "work_dir": str(root / "w")})
+        black, bars = map(job.dhash, pngs)
+        self.assertEqual(black, 0)
+        self.assertGreater(nightly_cohort.hamming(black, bars), nightly_cohort.DHASH_FAR)
+
+    def test_cohort_job_measures_approved_cohorts_and_feeds_the_impact_queue(self):
+        root = Path(self.tmp.name)
+        tools = root / "cohort-tools"
+        tools.mkdir()
+        for name, text in (("stage-d", FAKE_STAGE_D), ("discover", FAKE_DISCOVER), ("replay", FAKE_REPLAY)):
+            (tools / name).write_text(text)
+            (tools / name).chmod(0o755)
+        k10 = tools / "k10.jsonl"
+        k10.write_text("{}\n")
+        header = bytearray(64)
+        header[:4], header[0x3E] = b"\x80\x37\x12\x40", ord("E")
+        for i in (1, 2, 3):
+            (root / "roms" / f"rom{i}.z64").write_bytes(bytes(header))
+        cohorts = root / "cohort"
+        cohorts.mkdir()
+        nightly.write_json(cohorts / "cohort-1.json", {
+            "schema": "fn64.corpus-cohort.v1", "name": "cohort-1", "status": "approved", "rule": "kept",
+            "roms": [{"rom": sha[:12], "checks": {}, "stage": "D2"} for sha in ROMS]})
+        nightly.write_json(cohorts / "cohort-2.json", {"schema": "fn64.corpus-cohort.v1", "name": "cohort-2",
+                                                       "status": "proposed", "roms": [{"rom": ROMS[0][:12]}]})
+        self.queue([{"id": "cohort", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": str(root / "work"),
+                     "parallel": 2}])
+        env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(tools / "replay"), "FN64_STAGE_D_FFMPEG": "/usr/bin/true",
+               "FAKE_MS_rom1": "10", "FAKE_MS_rom3": "20"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (tools / "discover", k10)), \
+                mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()), \
+                mock.patch.object(nightly_cohort.CohortJob, "dhash", lambda job, png: int(png.read_text().split(":")[1])):
+            night = self.night("c1")
+            night.state["binaries"]["stage-d"] = str(tools / "stage-d")
+            night.save()
+            self.assertTrue(night.run())
+        rows = {r["sha256"]: r for r in map(json.loads, (night.dir / "cohort" / "cohort.jsonl").read_text().splitlines())}
+        self.assertEqual(sorted(rows), sorted(ROMS))
+        checks = {sha[:1]: tuple(rows[sha]["checks"][k] for k in nightly_cohort.CHECKS) for sha in ROMS}
+        self.assertEqual(checks, {"1": (True, True, True, True, None, None),
+                                  "2": (True, False, False, None, None, None),
+                                  "3": (True, False, False, False, False, None)})
+        panic = "crates/fn64-abi/src/boom.rs:10 | boom at NxN"
+        self.assertEqual(rows[ROMS[1]]["check_signatures"], {"in_game": panic, "play_10min": panic})
+        self.assertEqual(rows[ROMS[2]]["check_signatures"],
+                         {"in_game": nightly_cohort.TITLE_ONLY, "play_10min": "stage-d:stalled",
+                          "audio_correct": "stage-d:audio_silent", "full_speed": "perf:below-full-speed"})
+        self.assertEqual((rows[ROMS[0]]["vi_rate_pct"], rows[ROMS[2]]["vi_rate_pct"]), (166.7, 83.3))
+        self.assertIn("Stage A refused the ROM", rows[ROMS[1]]["evidence"]["full_speed"])
+        self.assertEqual(rows[ROMS[0]]["check_basis"],
+                         {"audio_correct": "proxy", "in_game": "heuristic", "saves_persist": "needs-manual"})
+        self.assertTrue(rows[ROMS[0]]["evidence"]["saves_persist"].startswith("needs-manual"))
+        doc = json.loads((cohorts / "cohort-1.json").read_text())
+        self.assertEqual((doc["rule"], doc["fn64_sha"], doc["roms"][0]["stage"]), ("kept", self.sha, "D2"))
+        self.assertEqual(doc["roms"][2]["checks"]["play_10min"], False)
+        self.assertEqual(doc["roms"][2]["signatures"], sorted(doc["roms"][2]["signatures"], key=doc["roms"][2]["signatures"].index))
+        self.assertIn("stage-d:stalled", doc["roms"][2]["signatures"])
+        self.assertNotIn("checks", json.loads((cohorts / "cohort-2.json").read_text())["roms"][0])
+        impact = json.loads((night.dir / "impact-queue.json").read_text())
+        queued = {e["signature"]: e for e in impact["queue"]}
+        self.assertEqual(queued[panic]["sources"], ["cohort"])
+        self.assertEqual(queued["stage-d:stalled"]["rom_sha12"], [ROMS[2][:12]])
+        report = (night.dir / "report.md").read_text()
+        self.assertIn("## Playable cohort", report)
+        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | ? | 166.7% |", report)
+        self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | FAIL | FAIL | ? | 83.3% |", report)
+        self.assertNotIn(str(root / "roms"), (night.dir / "cohort" / "cohort.jsonl").read_text())
+        for bad in ({"work_dir": "rel"}, {"parallel": 0}):
+            self.queue([{"id": "c", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": "/w", **bad}])
+            with self.assertRaisesRegex(nightly.NightlyError, "cohort job needs work_dir"):
                 nightly.load_queue()
 
     def test_perf_job_records_ms_per_vi_flags_a_rise_and_reports_hotspots(self):

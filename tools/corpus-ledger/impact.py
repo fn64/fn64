@@ -13,8 +13,8 @@ ordered by it, then by ROM count. Owners come from the ledger's owner rules
 and per-signature overrides, so each signature has exactly one.
 
 Cohorts (`fn64.corpus-cohort.v1` files) are a discovery source, not a work unit: a
-cohort ROM's failed check becomes a signature measured across the corpus like
-any other. A cohort-only signature with reach 1 sinks to the bottom unless it is
+cohort ROM's failed check becomes a signature (its check_signatures entry) measured
+across the corpus like any other. A cohort-only signature with reach 1 sinks to the bottom unless it is
 the last thing blocking that ROM.
 """
 from __future__ import annotations
@@ -113,6 +113,21 @@ def full_speed(c: dict) -> bool | None:
     return None if c.get("vi_rate_pct") is None else c["vi_rate_pct"] >= 100
 
 
+def failed_checks(c: dict) -> dict[str, str | None]:
+    """A cohort ROM's failed checks and the signature each carries (check_signatures, written by the
+    nightly cohort job). A failed full_speed with none is perf:below-full-speed."""
+    named = c.get("check_signatures") or {}
+    out = {k: named.get(k) for k, v in (c.get("checks") or {}).items() if v is False}
+    if full_speed(c) is False:
+        out["full_speed"] = named.get("full_speed") or SLOW
+    return out
+
+
+def cohort_signatures(doc: dict) -> dict[tuple[str, str], list[str]]:
+    """(cohort name, ROM sha12) -> its blocking signatures, from a built queue."""
+    return {(c["cohort"], c["rom_sha12"]): c["blocking_signatures"] for c in doc["cohort"]}
+
+
 def slow_roms(state: views.State, roms: list[str]) -> set[str]:
     """ROMs whose latest main perf-aot run measured more than one NTSC field's time per VI. The census
     pace is no speed measurement: it runs many probes at once under a shared load."""
@@ -144,11 +159,17 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
             if rom is None:
                 continue
             sigs = [sig for _, sig in by_rom.get(rom, [])]
-            if full_speed(c) is False:
-                slow = slow_roms(state, roms) if slow is None else slow
-                for other in slow | {rom}:
-                    add(SLOW, "late", other, "cohort")
-                sigs.append(SLOW)
+            for check, sig in failed_checks(c).items():
+                if sig is None:
+                    raise ValueError(f"cohort {doc['name']} ROM {c['rom'][:12]}: {check} failed with no check_signatures entry")
+                if sig == SLOW:
+                    slow = slow_roms(state, roms) if slow is None else slow
+                    for other in slow | {rom}:
+                        add(SLOW, "late", other, "cohort")
+                else:
+                    add(sig, "late", rom, "cohort")
+                if sig not in sigs:
+                    sigs.append(sig)
             cohort_out.append({"cohort": doc["name"], "rom_sha12": rom[:12], "blocking_signatures": sigs,
                                "unmeasured_checks": sorted(k for k, v in c.get("checks", {}).items()
                                                            if v is None and not (k == "full_speed" and full_speed(c) is not None))})
