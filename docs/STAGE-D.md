@@ -39,12 +39,12 @@ for every emulated 60 Hz VI field:
 
 By default the cartridge save lives in memory and is gone when the probe
 exits. `--save-dir DIR` uses the shell's save files through the same code,
-`fn64_boot_harness::save_file`. The cartridge save (EEPROM, SRAM or FlashRAM,
-whichever the boot chose) is `DIR/<normalized ROM sha256>.sav`. The boot
-chooses from its neutral device profile, not from the cartridge: SRAM, or
-FlashRAM when the boot binds the guest's flash routines. The shell also
-defaults to SRAM for a title without a manifest. A cart whose real chip is
-EEPROM keeps nothing unless `--save-type eeprom4k|eeprom16k` names it. The
+`fn64_boot_harness::save_file`. The cartridge save (EEPROM, SRAM or FlashRAM)
+is `DIR/<normalized ROM sha256>.sav`. Without `--save-type` the chip is
+provisional: an EEPROM probe answers as the 4-Kbit part, and the guest's
+first EEPROM block command, FlashRAM command or SRAM transfer commits the
+chip and only then opens the file for it. The shell still defaults to SRAM
+for a title without a manifest. The
 file is a `fn64_runtime::FileSaveStorage` that writes through: each device commit
 reaches the file at once. With `--controller-pak` (needs `--save-dir`),
 port 1 also carries a Controller Pak. Its image is `DIR/<sha256>.p1.mpk`,
@@ -60,7 +60,10 @@ nothing is written after a panic either. Writes committed before a crash
 stay, as on hardware.
 
 `run.json` then carries `save`:
-- `save_type`;
+- `save_type`: the chip the file was opened for, or null when the chip was
+  provisional and the guest never touched a save;
+- `provisional`: no `--save-type`, so the guest's first save access chose
+  the chip;
 - `written_at_start` / `written_at_end`: whether the cartridge file holds
   anything other than the erased `0xFF` fill;
 - `reads` / `writes`: device accesses that reached the file;

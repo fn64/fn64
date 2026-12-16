@@ -228,6 +228,9 @@ impl SaveType {
 /// all-zero) rather than being a thin `write(range, zeros)` -- a caller
 /// that reads back immediately after erase must see the real hardware
 /// value, not an invented one.
+/// Supplies the real store for the chip a provisional save commits to.
+pub type ProvisionalSaveOpener = Box<dyn FnOnce(SaveType) -> Box<dyn SaveStorage>>;
+
 pub trait SaveStorage {
     fn len(&self) -> usize;
 

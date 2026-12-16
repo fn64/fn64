@@ -31,6 +31,11 @@ pub struct BootInfo {
     pub cart_id: String,
     pub rom_sha256_hex: String,
     pub save_type: String,
+    /// No save chip was requested: `save_type` is only a placeholder until
+    /// the guest's first save access commits the real chip.
+    /// Read by `tools/stage-d --save-dir`; the other capture tools ignore it.
+    #[allow(dead_code)]
+    pub provisional_save: bool,
     /// The boot kept host shims for the libultra thread/message calls
     /// (`BootOptions::host_kernel` and a whole discovered core).
     /// Read by `tools/k10-probe --only-guest-kernel`; the capture tools ignore it.
@@ -295,6 +300,9 @@ pub fn boot_with_program(
         }
     }
     let profile = fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty());
+    // An unrequested save chip is only the neutral profile's guess: the
+    // guest's first device-specific access commits the real one.
+    let provisional_save = save_type.is_none();
     let save_type = save_type.unwrap_or(profile.save_type());
 
     let running_thread_global = match discover_guest_thread_globals(&boot_words, boot_va_start) {
@@ -362,10 +370,20 @@ pub fn boot_with_program(
         fn64_abi::set_audio_backend(audio, fn64_cpu_runtime::RDRAM_LEN);
     }
     let rom_sha256_hex: String = normalized_digest.iter().map(|b| format!("{b:02x}")).collect();
-    fn64_abi::set_save(match save_storage {
-        Some(open) => open(save_type, &rom_sha256_hex),
-        None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type)),
-    });
+    let save_key = rom_sha256_hex.clone();
+    let open_save = move |device: fn64_runtime::SaveType| -> Box<dyn fn64_runtime::SaveStorage> {
+        match save_storage {
+            Some(open) => open(device, &save_key),
+            None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(device)),
+        }
+    };
+    if provisional_save {
+        // The backing store (a save file under --save-dir) opens only once
+        // the guest's first save access names the chip.
+        fn64_abi::set_provisional_save(save_type, Box::new(open_save));
+    } else {
+        fn64_abi::set_save(open_save(save_type));
+    }
     if let Some(handle) = flash_handle_vram {
         fn64_abi::set_flash_handle_vram(handle);
     }
@@ -475,6 +493,7 @@ pub fn boot_with_program(
         cart_id,
         rom_sha256_hex,
         save_type: format!("{save_type:?}"),
+        provisional_save,
         host_kernel: has_host_kernel,
     }
 }

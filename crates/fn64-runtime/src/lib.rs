@@ -147,8 +147,8 @@ pub use rsp::{
 };
 pub use save::{
     load_mbc3_battery_sidecar, store_mbc3_battery_sidecar, EepromError, EepromKind, EepromStatus,
-    FileSaveStorage, InMemorySaveStorage, Mbc3BatteryFileError, SaveOperationEvent,
-    SaveOperationKind, SaveStorage, SaveType, EEPROM_WRITE_CYCLES,
+    FileSaveStorage, InMemorySaveStorage, Mbc3BatteryFileError, ProvisionalSaveOpener,
+    SaveOperationEvent, SaveOperationKind, SaveStorage, SaveType, EEPROM_WRITE_CYCLES,
 };
 pub use si::{
     ContInput, PifEvidenceSnapshot, PifModel, PortState, RumbleError, CONT_ABSENT, CONT_CARD_ON,

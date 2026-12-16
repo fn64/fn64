@@ -224,7 +224,7 @@ struct Trace {
 
 /// `--save-dir` evidence. Everything here is readable from the panic hook (atomics and plain files).
 struct SaveState {
-    save_type: String,
+    provisional: bool,
     cart: PathBuf,
     cart_written_at_start: bool,
     counts: Arc<saves::SaveCounts>,
@@ -241,7 +241,10 @@ struct PakState {
 
 #[derive(Serialize)]
 struct SaveRecord {
-    save_type: String,
+    /// The chip the cartridge file was opened for; null when the boot left it to the guest's first
+    /// save access (`provisional`) and the guest never made one.
+    save_type: Option<String>,
+    provisional: bool,
     /// The cartridge file held more than the erased fill (`0xFF`) before boot / when run.json was written.
     written_at_start: bool,
     written_at_end: Option<bool>,
@@ -268,7 +271,8 @@ struct PakRecord {
 impl SaveState {
     fn record(&self, crashed: bool) -> SaveRecord {
         SaveRecord {
-            save_type: self.save_type.clone(),
+            save_type: self.counts.opened().map(|ty| format!("{ty:?}")),
+            provisional: self.provisional,
             written_at_start: self.cart_written_at_start,
             written_at_end: saves::cart_written(&self.cart).ok(),
             reads: self.counts.reads.load(Ordering::Relaxed),
@@ -564,15 +568,12 @@ fn main() {
 
     let audio = capture::AudioCapture::default();
     let counts = Arc::new(saves::SaveCounts::default());
-    let cart_at_start = Rc::new(Cell::new(None));
     let save_storage = args.save_dir.clone().map(|dir| {
-        let (counts, cart_at_start) = (counts.clone(), cart_at_start.clone());
+        let counts = counts.clone();
         Box::new(move |ty: fn64_runtime::SaveType, sha: &str| {
             let path = save_file::save_path_for_sha(&dir, sha);
-            let written = saves::cart_written(&path).unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
             let cart = saves::open_cart(&path, ty, counts)
                 .unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
-            cart_at_start.set(Some((path, written)));
             Box::new(cart) as Box<dyn fn64_runtime::SaveStorage>
         }) as boot::SaveOpener
     });
@@ -599,10 +600,13 @@ fn main() {
     with_run(|run| {
         run.cart_id = Some(info.cart_id.clone());
         run.rom_sha256 = Some(info.rom_sha256_hex.clone());
-        if args.save_dir.is_some() {
-            let (cart, cart_written_at_start) = cart_at_start.take().expect("boot opened the cartridge save");
+        if let Some(dir) = &args.save_dir {
+            // The guest has not run yet, so the file still holds what earlier runs saved.
+            let cart = save_file::save_path_for_sha(dir, &info.rom_sha256_hex);
+            let cart_written_at_start =
+                saves::cart_written(&cart).unwrap_or_else(|e| panic!("--save-dir: {}: {e}", cart.display()));
             run.save = Some(SaveState {
-                save_type: info.save_type.clone(),
+                provisional: info.provisional_save,
                 cart,
                 cart_written_at_start,
                 counts: counts.clone(),

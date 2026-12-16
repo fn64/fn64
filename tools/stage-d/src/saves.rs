@@ -4,14 +4,36 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
-/// Device reads and writes that reached the backing file during this run.
+/// Device reads and writes that reached the backing file during this run, and the chip it was
+/// opened for (at boot, or at the guest's first save access when the boot left it provisional).
 #[derive(Default)]
 pub struct SaveCounts {
     pub reads: AtomicU64,
     pub writes: AtomicU64,
+    opened: AtomicU8,
+}
+
+const CHIPS: [fn64_runtime::SaveType; 5] = [
+    fn64_runtime::SaveType::Eeprom4k,
+    fn64_runtime::SaveType::Eeprom16k,
+    fn64_runtime::SaveType::SramBanked,
+    fn64_runtime::SaveType::FlashRam,
+    fn64_runtime::SaveType::ControllerPak,
+];
+
+impl SaveCounts {
+    fn note_opened(&self, ty: fn64_runtime::SaveType) {
+        let code = CHIPS.iter().position(|&c| c == ty).expect("every save type is listed") + 1;
+        self.opened.store(code as u8, Ordering::Relaxed);
+    }
+
+    pub fn opened(&self) -> Option<fn64_runtime::SaveType> {
+        let code = self.opened.load(Ordering::Relaxed) as usize;
+        code.checked_sub(1).map(|i| CHIPS[i])
+    }
 }
 
 /// The shell's write-through cartridge store (`fn64_runtime::FileSaveStorage`), counted.
@@ -45,6 +67,7 @@ pub fn open_cart(path: &Path, ty: fn64_runtime::SaveType, counts: Arc<SaveCounts
         fs::create_dir_all(dir)?;
     }
     let inner = fn64_runtime::FileSaveStorage::open_for_device(path, ty)?;
+    counts.note_opened(ty);
     Ok(CountedFile { inner, counts })
 }
 
@@ -87,8 +110,10 @@ mod tests {
         let path = save_path_for_sha(&dir, SHA);
         assert!(!cart_written(&path).unwrap(), "no file yet");
         let counts = Arc::new(SaveCounts::default());
+        assert_eq!(counts.opened(), None);
         let mut first = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, counts.clone()).unwrap();
         assert_eq!(first.len(), 512);
+        assert_eq!(counts.opened(), Some(fn64_runtime::SaveType::Eeprom4k));
         assert!(!cart_written(&path).unwrap(), "a fresh store is the erased fill");
         first.write_from(8, &[1, 2, 3]);
         drop(first);
