@@ -355,8 +355,6 @@ pub enum WgpuRawDpcExecutionError {
     MissingCapturedSourceAccess {
         access_index: u32,
     },
-    /// A plan that carried no command at all.
-    NoCommands,
     Physical(PhysicalTmemError),
     Effect(ValidationError),
     Coordinator(ValidationError),
@@ -696,7 +694,6 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 formatter,
                 "submitted packet TMEM-source access index {access_index} has no captured binding"
             ),
-            Self::NoCommands => formatter.write_str("raw-DPC plan reached execution with no command"),
             Self::Physical(error) => write!(formatter, "physical TMEM staging failed: {error}"),
             Self::Effect(error) => write!(formatter, "backend effect report failed: {error}"),
             Self::Coordinator(error) => write!(formatter, "coordinator execution failed: {error}"),
@@ -2475,12 +2472,10 @@ pub(super) fn stage_and_report(
     let packet_transaction = match packet_transaction {
         Some(packet_transaction) => packet_transaction,
         None => {
-            // No TMEM load completed a transaction -- mechanically
-            // distinguish "this plan still carries a completable command"
-            // (§1c: route to the coordinator's preserving-physical
-            // completion, never to `complete_execution`, which has no
-            // successor to offer for an empty transaction) from "this plan
-            // carries no command at all" (`NoCommands`).
+            // No TMEM load completed a transaction, so the packet routes to
+            // the coordinator's preserving-physical completion (§1c), never
+            // to `complete_execution`, which has no successor to offer for
+            // an empty transaction.
             //
             // **A `SYNC_FULL` site is such a command, and refusing it was
             // this guard's defect.** Measured on the real ROM through the
@@ -2524,12 +2519,16 @@ pub(super) fn stage_and_report(
             // 33-command packets with no load, draw or sync aborted here
             // within 50-76 fields of boot.
             //
-            // Only a plan that carried no command at all is incoherent.
-            return if collector.plan.next_command_index == 0 {
-                Err(WgpuRawDpcExecutionError::NoCommands)
-            } else {
-                Ok(StagedOutcome::NoPhysicalSuccessor)
-            };
+            //
+            // **So does a packet of discarded commands alone.** `SyncPipe`,
+            // `SyncTile`, the `0x00`-`0x07` ids, the stream terminator and
+            // zero-extent loads decode as `NoOp`/`TmemLoadNoOp` and reach
+            // no plan list, so such a plan holds no semantic command. The
+            // packet still carried one: `EmptyCommandStream` and
+            // `EmptyOrReversedRange` forbid an empty stream. Measured on two
+            // corpus ROMs: a packet of one `SyncPipe` aborted here at fields
+            // 5102 and 6178 of a Stage D run.
+            return Ok(StagedOutcome::NoPhysicalSuccessor);
         }
     };
     let pending = packet_transaction

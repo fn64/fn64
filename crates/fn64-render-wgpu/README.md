@@ -106,8 +106,9 @@ vertically with `[0, image.width())` and the configured positive target height,
 matching the framebuffer bounds in `fn64-render-reference/src/raster/draw.rs`
 for integer-aligned non-field scissor edges (keeping post-clip `covers_target`
 for full-target `320x240` `CycleType::Fill` clears, retiring 0-pixel
-clipped-fill-only packets via `has_empty_fill` while keeping state-only packets
-refused, and making no silicon scanline stride-wrap, fractional-scissor
+clipped-fill-only packets via `has_empty_fill`, as packets of state or
+discarded commands alone, such as one `SyncPipe`, also retire with zero writes,
+and making no silicon scanline stride-wrap, fractional-scissor
 rounding, or `SetScissor` field-mode filtering parity claim). Brand-new
 `ColorTargetKey`s without a resident predecessor emit at most one
 `RdramResource::ColorFramebuffer` guest-RDRAM seed read across partial

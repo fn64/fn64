@@ -2653,7 +2653,7 @@ fn a_triangle_only_packet_reaches_the_draw_rather_than_a_stage_and_report_refusa
 ///
 /// Measured on the real ROM through the all-Rust lane
 /// (`FN64_RECOMP=rs`, `FN64_RENDER=wgpu`), the packet that reached
-/// the zero-loads refusal (now `NoCommands`) is exactly one wire command --
+/// the zero-loads refusal is exactly one wire command --
 /// `wire_opcode = 0xE9` (`G_RDPFULLSYNC`), raw words
 /// `[0xE9000000, 0x07000000]` -- with **zero** loads, triangles,
 /// texrects and fills, and a single `ResourceAccess`:
@@ -2832,6 +2832,64 @@ fn the_state_only_fixture_really_carries_no_load_draw_or_sync() {
         plan.draw.other_mode == crate::state::OtherMode::from_wire(1 << 20, 0)
             && plan.draw.combine != crate::CombineParams::POWER_ON,
         "both register writes must have been folded into durable state, or the fixture is              not the shape this test claims"
+    );
+}
+
+/// **A packet of discarded commands alone retires with zero writes.**
+///
+/// `SyncPipe`, `SyncTile`, the `0x00`-`0x07` ids, the stream terminator and
+/// zero-extent loads decode as `NoOp`/`TmemLoadNoOp` and enter no plan list,
+/// so a packet of only those plans no semantic command. The RDP still
+/// consumes it, writing no pixel (SGI *RDP Command Summary*), and the packet
+/// types forbid an empty stream (`EmptyCommandStream`,
+/// `EmptyOrReversedRange`). Two corpus ROMs aborted late on a packet of one
+/// `SyncPipe`.
+#[test]
+fn a_sync_pipe_only_plan_retires_with_zero_writes() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+
+    let planned = plan_with_no_reads(&mut backend, &session, sync_pipe_only_words());
+    let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+    let submission = bound.submission();
+    let initial_identity = backend.physical_tmem().identity();
+
+    let prepared = backend
+        .execute_raw_dpc(bound)
+        .expect("a packet of one SyncPipe must execute");
+    assert!(!backend.has_pending_fill_publication());
+    assert!(
+        backend
+            .staged_guest_render_target_writes(submission)
+            .is_empty()
+    );
+    let committed = session.commit_zero_guest_writes(prepared).unwrap();
+
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    let capsule = session.seal_publication(committed, ready).unwrap();
+
+    let outcome = backend.publish_raw_dpc(capsule);
+    assert_eq!(outcome.submission(), submission);
+    assert_eq!(backend.physical_tmem().identity(), initial_identity);
+}
+
+/// **Positive control for the fixture above:** the packet plans no
+/// semantic command, yet declares its own command-decode read, so it is a
+/// real one-command stream and not an empty one.
+#[test]
+fn the_sync_pipe_only_fixture_plans_no_semantic_command() {
+    let plan = plan_of_no_reads(sync_pipe_only_words());
+
+    assert_eq!(plan.next_command_index, 0, "SyncPipe enters no plan list");
+    assert!(plan.full_sync_sites.is_empty());
+    assert!(
+        !plan.accesses.is_empty()
+            && plan
+                .accesses
+                .iter()
+                .all(|access| access.mode() == fn64_render_ir::AccessMode::Read),
+        "the packet declares only its own command-decode read"
     );
 }
 

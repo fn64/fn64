@@ -2560,6 +2560,13 @@ fn state_only_words() -> Vec<u32> {
     words
 }
 
+/// One `SyncPipe` (`0xE7`) and nothing else: a command the decoder admits
+/// and discards as `NoOp`, so the plan holds no semantic command at all.
+/// Two corpus ROMs aborted on exactly this one-command packet.
+fn sync_pipe_only_words() -> Vec<u32> {
+    vec![0xe700_0000, 0]
+}
+
 /// [`plan_of`] for a fixture that declares no `TmemLoadSource` reads
 /// and carries its own `FullSyncBoundary` records -- the sync-only
 /// shape, which `plan_with_deterministic_reads` cannot plan (it fills
