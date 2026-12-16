@@ -1160,7 +1160,7 @@ pub(super) fn stage_color_commands(
                                 &prior_targets,
                                 &prior_target_write_counts,
                                 &prior_guest_writes,
-                            )?)
+                            ))
                         } else {
                             None
                         };
@@ -1890,6 +1890,8 @@ fn overlay_rdram_bytes(
 
 struct PacketDepthEntry {
     address: u32,
+    /// The extent covering the most cells any draw at `address` used, so
+    /// `cells` is its linear run.
     extent: crate::targets::ColorTargetExtent,
     cells: Vec<crate::targets::DepthCell>,
 }
@@ -1908,16 +1910,29 @@ impl PacketDepthWorkspace {
         prior_targets: &[InitializedCandidateColorTarget],
         prior_target_write_counts: &[usize],
         prior_guest_writes: &[CompletedWrite],
-    ) -> Result<&mut [crate::targets::DepthCell], WgpuRawDpcExecutionError> {
+    ) -> &mut [crate::targets::DepthCell] {
+        // Hardware Z memory is linear RDRAM: `SetZImage` carries only an
+        // address, and each draw indexes it with the color image width current
+        // at that draw. A later draw at another extent reads the same cells:
+        // a prefix when it covers fewer pixels, the cells plus a seeded tail
+        // when it covers more.
         if let Some(pos) = self.entries.iter().position(|entry| entry.address == z_addr) {
-            if self.entries[pos].extent != extent {
-                return Err(WgpuRawDpcExecutionError::DepthTargetExtentMismatch {
-                    address: z_addr,
-                    existing: self.entries[pos].extent,
-                    requested: extent,
-                });
+            let needed = extent.pixels() as usize;
+            let held = self.entries[pos].cells.len();
+            if held < needed {
+                let tail = seed_depth_cells(
+                    z_addr,
+                    extent,
+                    registry,
+                    prior_targets,
+                    prior_target_write_counts,
+                    prior_guest_writes,
+                );
+                let entry = &mut self.entries[pos];
+                entry.cells.extend_from_slice(&tail[held..]);
+                entry.extent = extent;
             }
-            return Ok(&mut self.entries[pos].cells);
+            return &mut self.entries[pos].cells[..needed];
         }
         let cells = seed_depth_cells(
             z_addr,
@@ -1932,11 +1947,11 @@ impl PacketDepthWorkspace {
             extent,
             cells,
         });
-        Ok(&mut self
+        &mut self
             .entries
             .last_mut()
             .expect("just pushed depth entry")
-            .cells)
+            .cells
     }
 
     fn sync_color_write(
@@ -1971,10 +1986,10 @@ impl PacketDepthWorkspace {
                 idx += 1;
                 continue;
             }
-            if entry_addr == base
-                && key.format() == ColorTargetFormat::Rgba16
-                && self.entries[idx].extent == key.extent()
-            {
+            // Z cells are linear from the entry's address, so an RGBA16 write
+            // there overlays them at any extent; the overlay clips to the cells
+            // the entry holds.
+            if entry_addr == base && key.format() == ColorTargetFormat::Rgba16 {
                 let cells = &mut self.entries[idx].cells;
                 for &(start, len) in &write_ranges {
                     let offset = (start - base) as usize;
@@ -1987,8 +2002,8 @@ impl PacketDepthWorkspace {
                 }
                 idx += 1;
             } else {
-                // Overlapping color write at a different base address, format,
-                // or extent invalidates the cached depth surface (matching
+                // Overlapping color write at a different base address or format
+                // invalidates the cached depth surface (matching
                 // `RdramDepthBuffers::sync_on_color_write_rect`).
                 self.entries.remove(idx);
             }
@@ -2226,7 +2241,7 @@ fn stage_prior_target_run(
                         prior_targets,
                         prior_target_write_counts,
                         prior_guest_writes,
-                    )?)
+                    ))
                 } else {
                     None
                 };
@@ -3139,7 +3154,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
                 prior_targets,
                 prior_target_write_counts,
                 prior_guest_writes,
-            )?;
+            );
             Some(cells.to_vec())
         }
     } else {
@@ -3284,7 +3299,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
                 prior_targets,
                 prior_target_write_counts,
                 prior_guest_writes,
-            )?;
+            );
             dst.copy_from_slice(&z_rb.cells);
             Some((zk, fences.depth_fence().expect("bound z fence").generation()))
         } else {

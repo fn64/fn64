@@ -3008,6 +3008,41 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         assert_eq!(px(3, 3), 0x07c1, "the tie is not in front: rejected (green)");
         assert_eq!(px(10, 3), 0x07c1, "behind: rejected (green)");
     }
+
+    // Case: one packet reaches the same SetZImage address under two color
+    // image widths. Z memory is linear RDRAM and each draw indexes it with
+    // its own width, so an 8-wide near box over rows 0..4 sets the first 32
+    // cells: rows 0 and 1 of the 16-wide image, where the far box is hidden.
+    {
+        const NARROW_ADDR: u32 = 0x3000;
+        let mut p = Vec::new();
+        p.extend(set_scissor_words(W, H));
+        p.extend(set_z_image_words(ZBUF_ADDR));
+        p.extend(set_other_modes_fill());
+        p.extend(set_color_image_words(ZBUF_ADDR, W));
+        p.extend(set_fill_color_words(0xfffc_fffc));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_combine_primitive());
+        p.extend(set_other_modes_1cycle_z(true, true, 0, false));
+        p.extend(set_color_image_words(NARROW_ADDR, W / 2));
+        p.extend(set_prim_color_words(GREEN_RGBA8));
+        p.extend(tri_z_box(0, W / 2, 0, 4, 0x2000 << 16, 0, 0, 0));
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(0, W, 0, H, 0x5000 << 16, 0, 0, 0));
+        let frames = run_sequence("z-image-at-two-widths", &[p]);
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[0][off], frames[0][off + 1]])
+        };
+        assert_eq!(px(12, 1), BG_RGBA16, "row 1 holds the narrow box's Z: hidden");
+        assert_eq!(px(3, 2), 0xf801, "row 2 is beyond the narrow box's cells: drawn");
+    }
 }
 
 /// Cross-backend differential parity for `TextureRectangle` / `TextureRectangleFlip`

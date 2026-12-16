@@ -505,13 +505,6 @@ pub enum WgpuRawDpcExecutionError {
     DepthDrawWithoutZImage {
         triangle_index: usize,
     },
-    /// Two depth draws in the same packet targeted the same `SetZImage`
-    /// physical address under different framebuffer extents.
-    DepthTargetExtentMismatch {
-        address: u32,
-        existing: crate::targets::ColorTargetExtent,
-        requested: crate::targets::ColorTargetExtent,
-    },
     /// An admitted `FillRectangle` reached execution with no prior
     /// `RenderBackend::create` call, so this backend has no color-image
     /// height at all. The RDP's `SetColorImage` carries no height field, and
@@ -838,19 +831,6 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
             Self::DepthDrawWithoutZImage { triangle_index } => write!(
                 formatter,
                 "raw triangle #{triangle_index} enables Z compare/update without a bound SetZImage target"
-            ),
-            Self::DepthTargetExtentMismatch {
-                address,
-                existing,
-                requested,
-            } => write!(
-                formatter,
-                "SetZImage address 0x{address:08x} targeted with conflicting extents in one packet: \
-                 existing {}x{}, requested {}x{}",
-                existing.width(),
-                existing.height(),
-                requested.width(),
-                requested.height(),
             ),
             Self::NoColorTargetHeight => formatter.write_str(
                 "an admitted FillRectangle reached execution before any RenderBackend::create \
