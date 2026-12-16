@@ -17,7 +17,9 @@ past its cooldown, so a quiet loop prints nothing.
   (f) lock-load   ship-lock held past ship_lock_min, or load1 above load_max for load_min minutes
   (g) launchd-tcc a launchd job log shows EINTR / "Interrupted system call" in the last lines of its log (a later clean run clears it)
 
-Settings: .github/ci/lane-watch.json (lanes, skip_paths, parked, known_flaky, thresholds). Optional
+Settings: .github/ci/lane-watch.json (lanes, skip_paths, parked, known_flaky, thresholds); keys in the untracked
+~/.local/state/pm/fn64-corpus-audit/lane-watch-local.json override them (extra_repos lives there: a path that names a
+retail title must not enter git). Optional
 ~/.local/state/pm/fn64-corpus-audit/lane-assignments.json: [{"lane", "item", "assigned_at" (epoch s)}]; without it
 (e) is reported as unconfigured, never guessed. Owner idleness is inferred from process cwds and worktree
 activity: a script cannot read thread status.
@@ -28,6 +30,7 @@ activity: a script cannot read thread status.
 from __future__ import annotations
 
 import argparse
+import calendar
 import fnmatch
 import json
 import os
@@ -44,6 +47,7 @@ STATE_DIR = Path.home() / ".local/state/pm/fn64-corpus-audit"
 OUT_FILE = STATE_DIR / "lane-watch.json"
 COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
+LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
@@ -101,6 +105,7 @@ class Snapshot:
     load_series: list[tuple[float, float]] = field(default_factory=list)
     launchd_tails: dict[str, tuple[float, list[str]]] = field(default_factory=dict)
     assignments: list[Assignment] | None = None
+    remote_activity: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,14 @@ class Finding:
         return f"[{self.condition}] {self.lane}: {self.detail} -> {self.action}"
 
 
+def parked_now(entry: object, config: dict, now: float) -> bool:
+    """A parked branch stays quiet for parked_hours after its parked_at stamp, then fires again."""
+    if not isinstance(entry, dict):
+        return False
+    stamp = calendar.timegm(time.strptime(entry["parked_at"], "%Y-%m-%dT%H:%M:%SZ"))
+    return now < stamp + config["parked_hours"] * 3600
+
+
 def lane_name(path: str, config: dict) -> str:
     for lane in config["lanes"]:
         if any(fnmatch.fnmatch(path, g) for g in lane["path_globs"]):
@@ -133,7 +146,7 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
     for wt in snap.worktrees:
         idle_min = (now - wt.last_activity) / 60
         if (wt.unlanded > 0 and not wt.busy and not wt.gating and idle_min >= config["idle_min"]
-                and wt.branch not in config["parked"]):
+                and not parked_now(config["parked"].get(wt.branch), config, now)):
             found.append(Finding("unlanded", wt.lane, f"{wt.branch or wt.path} has {wt.unlanded} commit(s) not on main, "
                                  f"idle {idle_min:.0f} min, nothing gating it",
                                  "nudge the lane to run land.sh" + (" (main is red: wait for green)" if snap.red else "")))
@@ -179,7 +192,7 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
     if snap.assignments is not None:
         for a in snap.assignments:
             lane_trees = [w for w in snap.worktrees if w.lane == a.lane]
-            active = max((w.last_activity for w in lane_trees), default=a.assigned_at)
+            active = max([w.last_activity for w in lane_trees] + [snap.remote_activity.get(a.lane, 0.0)], default=a.assigned_at)
             busy = any(w.busy or w.gating for w in lane_trees)
             idle = (now - max(active, a.assigned_at)) / 60
             if not busy and idle >= config["lane_idle_min"]:
@@ -248,7 +261,8 @@ def tree_cpu(table: dict[int, tuple[int, str, float]], root: int) -> float:
     return total
 
 
-def collect_worktrees(repo: Path, config: dict, now: float, cwds: dict[int, str], table: dict) -> list[WorktreeState]:
+def collect_worktrees(repo: Path, config: dict, now: float, cwds: dict[int, str], table: dict,
+                      lane_override: str | None = None) -> list[WorktreeState]:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import importlib.util
     spec = importlib.util.spec_from_file_location("mbp_poll", Path(__file__).with_name("mbp-poll.py"))
@@ -283,7 +297,7 @@ def collect_worktrees(repo: Path, config: dict, now: float, cwds: dict[int, str]
                     marks.append(os.path.getmtime(f))
             inside = [pid for pid, c in cwds.items() if c == path or c.startswith(path + "/")]
             gating = any(any(g in table.get(pid, (0, "", 0))[1] for g in GATING_COMMANDS) for pid in inside)
-            trees.append(WorktreeState(path, branch, lane_name(path, config), unlanded, max(marks, default=0.0), bool(inside), gating))
+            trees.append(WorktreeState(path, branch, lane_override or lane_name(path, config), unlanded, max(marks, default=0.0), bool(inside), gating))
     return trees
 
 
@@ -329,6 +343,13 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
     samples = json.loads(SAMPLES_FILE.read_text()) if SAMPLES_FILE.exists() else {}
     snap = Snapshot(now=now)
     snap.worktrees = collect_worktrees(repo, config, now, cwds, table)
+    for extra in config.get("extra_repos", []):
+        if os.path.isdir(extra["path"]):
+            snap.worktrees += collect_worktrees(Path(extra["path"]), config, now, cwds, table, extra["name"])
+    for line in run(["git", "-C", str(repo), "for-each-ref", "--format=%(committerdate:unix) %(refname)", "refs/remotes/origin/mbp/"]).splitlines():
+        stamp, _, ref = line.partition(" ")
+        lane = ref.split("/")[4] if ref.count("/") >= 4 else ""
+        snap.remote_activity[lane] = max(snap.remote_activity.get(lane, 0.0), float(stamp))
     snap.slots = collect_slots(now, cwds, table, samples)
     common = Path(run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"]))
     red = common / "fn64-main-red.json"
@@ -375,6 +396,8 @@ def write_private(path: Path, payload: object) -> None:
 def scan(repo: Path, write: bool) -> list[Finding]:
     config = json.loads(run(["git", "-C", str(repo), "show", "origin/main:.github/ci/lane-watch.json"]) or
                         (Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
+    if LOCAL_CONFIG.exists():
+        config.update(json.loads(LOCAL_CONFIG.read_text()))
     snap, samples = collect(repo, config)
     findings = evaluate(snap, config)
     cooldown = json.loads(COOLDOWN_FILE.read_text()) if COOLDOWN_FILE.exists() else {}
@@ -405,8 +428,12 @@ def self_test() -> None:
     assert conds(Snapshot(now, worktrees=[wt()])) == {"unlanded"}, "(a) idle unlanded lane"
     for quiet in (wt(unlanded=0), wt(busy=True), wt(gating=True), wt(last_activity=mins(5))):
         assert conds(Snapshot(now, worktrees=[quiet])) == set(), f"(a) must stay quiet for {quiet}"
-    parked = {**config, "parked": {"fix/x": "deliberate"}}
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3600))
+    parked = {**config, "parked": {"fix/x": {"why": "deliberate", "parked_at": stamp}}}
     assert evaluate(Snapshot(now, worktrees=[wt()]), parked) == [], "(a) a parked branch is quiet"
+    assert conds(Snapshot(now + 73 * 3600, worktrees=[wt(last_activity=mins(60))])) == {"unlanded"}
+    assert evaluate(Snapshot(now + 73 * 3600, worktrees=[wt(last_activity=mins(60))]), parked) != [], "(a) a parked branch fires after 72 h"
+    assert evaluate(Snapshot(now + 70 * 3600, worktrees=[wt(last_activity=mins(60))]), parked) == [], "(a) still parked at 70 h"
 
     red = {"head": "abcdef0123456789", "failed": ["nextest: transport::tests::offers"]}
     flaky = {**config, "known_flaky": {"transport::tests": "Lane 4"}}
@@ -442,6 +469,8 @@ def self_test() -> None:
     asg = [Assignment("lane2", "#301", mins(120))]
     assert conds(Snapshot(now, assignments=asg, worktrees=[wt(unlanded=0, last_activity=mins(50))])) == {"idle-lane"}, "(e)"
     assert conds(Snapshot(now, assignments=asg, worktrees=[wt(unlanded=0, last_activity=mins(50), busy=True)])) == set()
+    assert conds(Snapshot(now, assignments=[Assignment("lane5", "A/B", mins(120))], remote_activity={"lane5": mins(10)})) == set(), "(e) a recent push is activity"
+    assert conds(Snapshot(now, assignments=[Assignment("lane5", "A/B", mins(120))], remote_activity={"lane5": mins(90)})) == {"idle-lane"}
     assert conds(Snapshot(now, assignments=None, worktrees=[wt(unlanded=0, last_activity=mins(50))])) == set(), "(e) unconfigured"
 
     tcc = {"main-watch": (mins(2), ["x", "fatal: Unable to read current working directory: Interrupted system call"])}

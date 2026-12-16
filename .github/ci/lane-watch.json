@@ -2,6 +2,12 @@
   "_doc": "scripts/lane-watch.py settings. lanes: path/branch globs -> lane name (first match; else the worktree folder name). skip_paths: standing worktrees never reported. parked: branch -> why its unlanded commits are known and deliberate. known_flaky: substring of a failing step/test -> owner. Thresholds are minutes unless noted.",
   "lanes": [
     {
+      "name": "corpus-reel",
+      "path_globs": [
+        "*/t3-fn64-corpus-reel-*"
+      ]
+    },
+    {
       "name": "lane7",
       "path_globs": [
         "*/feat-stage-a-coverage-*"
@@ -68,7 +74,24 @@
     "*/main-watch-*",
     "/Volumes/External/Code/fn64"
   ],
-  "parked": {},
+  "parked": {
+    "feat/lane7-gate-input": {
+      "why": "Lane 7 paused; review when it resumes",
+      "parked_at": "2026-12-16T04:30:42Z"
+    },
+    "perf/validated-aot-successors": {
+      "why": "Lane 10 paused; review when it resumes",
+      "parked_at": "2026-12-16T04:30:42Z"
+    },
+    "t3/raw-dpc-access-budget": {
+      "why": "Lane 2 active item 3 (:636); un-park once it lands",
+      "parked_at": "2026-12-16T04:30:42Z"
+    },
+    "proto/312-trim": {
+      "why": "prototype; Lane 3 paused",
+      "parked_at": "2026-12-16T04:30:42Z"
+    }
+  },
   "known_flaky": {},
   "idle_min": 20,
   "lane_idle_min": 30,
@@ -84,5 +107,6 @@
     "main-watch": "/Users/jer/.local/state/pm/fn64-corpus-audit/gate-speed/main-watch-loop.log",
     "corpus-nightly": "/Users/jer/.local/state/pm/fn64-corpus-audit/nightly/launchd.log"
   },
-  "refused_max_hours": 8
+  "refused_max_hours": 8,
+  "parked_hours": 72
 }

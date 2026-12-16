@@ -243,7 +243,10 @@ nothing gating, idle past `idle_min`), **main-red** (the main-watch red marker, 
 over the window; a dead holder pid is reported at once), **idle-lane** (an open item in `lane-assignments.json` and no lane
 activity), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
 **launchd-tcc** (EINTR in the last lines of a launchd job's log). Settings, lane globs, `parked` branches (deliberately
-unlanded, with a reason) and `known_flaky` live in `.github/ci/lane-watch.json`. Owner idleness is inferred from process
+unlanded: a reason and a `parked_at` stamp; the entry stops hiding the branch `parked_hours` = 72 h later), and `known_flaky` live in
+`.github/ci/lane-watch.json`; `extra_repos` (a non-fn64 repo whose worktrees get the unlanded/idle checks, e.g. the FAKI
+repo) lives only in the untracked `lane-watch-local.json` beside the output file, whose keys override the tracked ones. MacBook lanes have no Studio worktree; their activity is the newest commit on
+`origin/mbp/<lane>/*`. Owner idleness is inferred from process
 cwds and worktree activity, because a script cannot read thread status; without `lane-assignments.json` the idle-lane
 check does not run. A finding is a prompt to look, not a verdict: the only mechanical fixes are a nudge to retry
 `land.sh`, naming a known flake, and releasing a slot whose holder pid is dead; a live process is never killed.
