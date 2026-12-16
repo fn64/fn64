@@ -337,6 +337,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut only_guest_kernel = false;
     let mut host_kernel = false;
     let mut diag_entry_count: Option<u32> = None;
+    let mut diag_ipl3_stage2 = false;
     let mut device_trace = false;
     let mut field_trace_path: Option<PathBuf> = None;
     let mut field_replay_path = None;
@@ -353,6 +354,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             "--sample-wait-pc" => sample_wait_pc = true,
             "--only-guest-kernel" => only_guest_kernel = true,
             "--host-kernel" => host_kernel = true,
+            "--diag-ipl3-stage2" => diag_ipl3_stage2 = true,
             "--diag-entry-count" => {
                 diag_entry_count = Some(args.next().expect("--diag-entry-count").parse().unwrap())
             }
@@ -387,7 +389,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             other => panic!("unknown arg {other}"),
         }
     }
-    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--field-replay PATH] [--record PATH]");
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--field-replay PATH] [--record PATH]");
 
     // Claim the output paths before booting: a skipped, panicked or killed run
     // must never leave an earlier run's record or trace for a sweep to read,
@@ -462,6 +464,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             host_kernel,
             save_storage: None,
             diag_entry_count,
+            diag_ipl3_stage2,
         },
         generated.map(|probe| probe.program),
     );
@@ -488,6 +491,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         "save_type": save_type,
         "host_kernel": host_kernel,
         "diag_entry_count": diag_entry_count,
+        "diag_ipl3_stage2": diag_ipl3_stage2,
     });
     println!(
         "[fn64-k10-probe] fn64_sha={FN64_SHA} dirty={FN64_DIRTY} cart={cart_id} fields={target_fields} pace_60hz={pace_60hz} save={save_type}"

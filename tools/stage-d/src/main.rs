@@ -586,6 +586,7 @@ fn main() {
             host_kernel: false,
             save_storage,
             diag_entry_count: None,
+            diag_ipl3_stage2: false,
         },
     );
     let pak_file = args.controller_pak.then(|| {

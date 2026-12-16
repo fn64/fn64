@@ -516,3 +516,42 @@ next lane doesn't argue it again and a capture can settle it later.
 - **Settle:** a capture of a one-cycle rectangle drawing `NOISE` as color
   with constant alpha 0x80 under `G_AC_DITHER`; every written pixel's noise
   value at or below the cutoff confirms the shared sample.
+
+## 14. Low RDRAM left by IPL3
+
+- **Decision:** by default fn64 writes only the IPL globals at `0x300`
+  (`IplBootGlobals`, `crates/fn64-runtime/src/boot_globals.rs`), and leaves
+  `osCicId` unwritten for the 6106/7106 build; `198edbda5` already retains
+  the 6103/7103 SP exit banks by default (`crates/fn64-abi/src/pi/ipl3_rsp.rs`).
+  `k10-probe --diag-ipl3-stage2` also writes each build's IPL3 stage 2 where
+  its copy loop puts it, `osCicId` 6104 for the 6106/7106 build, and SP DMEM
+  and IMEM as stage 2 leaves them (`Ipl3Build::stage2`, `Ipl3Build::sp_exit`,
+  `diag_install_ipl3_stage2`, `diag_install_ipl3_sp_exit`).
+- **Sources:** local observations of each build's IPL3 bytes in the corpus
+  (docs/CLEAN-ROOM.md, measured ROM observations). Each build copies ROM
+  `[start, end)` from SP DMEM to KSEG1 RDRAM and jumps there: 6101
+  `0x4b4..0x778`, 6102/7101 `0x4c0..0x774`, 6103/7103 `0x4c0..0x768`, all to
+  `0x0`; 6105/7105 `0x554..0x888` to `0x4`. The 6106/7106 build XORs each
+  word with a key stream: `k0 = s6 * 0x0260bcd5 + 1`, then `k * 0x0260bcd5`
+  per word, with `s6` the CIC seed 0x85 that
+  `derive_cic_boot_context` already passes. Decrypted that way, its stage 2
+  stores 6104 at `0xa000_0310`. Each stage 2 ends by filling both SP banks:
+  6101 and 6102/7101 with zeros; 6103/7103 and 6106/7106 with `0xffffffff`,
+  then IMEM word 0 with 6103 or 6104. The 6105/7105 exit is the RSP handoff
+  (#10). 7102 is not in the corpus.
+- **Why it matters:** two 6106 ROMs check this memory before they start.
+  5320594232f0 compares `osCicId` with 6104 and words at `0x164`, `0x1bc`,
+  `0x234`, `0x28c` and `0x2b8` with constants, and hangs if any differ.
+  e8a63388c38f reads `0x164` and `0x2b8`. 7b4970b3e948 (6103/7103) sums
+  three checks (ROM word `0x574`, IMEM word 0 is 6103, DMEM word 0 is
+  `0xffffffff`) and runs its game loop only when all three pass (its SP bank
+  exit is now also retained by default in `198edbda5`). With seed 0x85 the decrypted
+  stage 2 matches all five constants; no other 8-bit seed matches any of
+  the four tried (`0x164`, `0x1bc`, `0x234`, `0x2b8`). The words appear nowhere in either ROM, so they
+  come from this decryption, not from a copy.
+- **Not modeled:** anything else IPL3 leaves outside low RDRAM and SP
+  memory. Stage 2's other stores to the `0x300` globals stay with
+  `IplBootGlobals`.
+- **Settle:** an A/B of the diagnostic arm on the corpus. If nothing
+  regresses, install stage 2 and the SP exit state by default and record
+  6104 as the 6106/7106 build's `osCicId`.

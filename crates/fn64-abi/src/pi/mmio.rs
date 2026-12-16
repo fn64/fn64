@@ -111,6 +111,25 @@ fn publish_normalized_rom_image_for_shards(bytes: &[u8]) {
     let _ = bytes;
 }
 
+/// Diagnostic: leave SP DMEM and IMEM as the ROM's IPL3 build leaves them
+/// ([`fn64_runtime::Ipl3Build::sp_exit`]). Call after [`load_rom`]. Returns
+/// whether the build's SP exit state is measured.
+pub fn diag_install_ipl3_sp_exit(rom: &[u8]) -> bool {
+    let Some(exit) = fn64_runtime::Ipl3Build::identify(rom).sp_exit() else {
+        return false;
+    };
+    let banks = exit.banks();
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        for (base, bank) in [(0, &banks[0]), (0x1000, &banks[1])] {
+            memory
+                .write_bytes(fn64_runtime::RspMemAddr::from_register(base), bank)
+                .expect("SP bank write");
+        }
+    });
+    true
+}
+
 /// Install the real ROM bytes the PI/EPI DMA shims read from. Must be
 /// called once before any `osEPiStartDma_recomp`/`osCartRomInit_recomp`
 /// call, per `README.md`'s "no game content ships in this repo" rule --

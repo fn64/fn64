@@ -154,6 +154,10 @@ pub struct BootOptions {
     /// Diagnostic: CP0 Count at game entry, in Count ticks (46.875 MHz).
     /// `None` keeps 0 (docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry).
     pub diag_entry_count: Option<u32>,
+    /// Diagnostic: also leave the IPL3 build's stage 2 in low RDRAM, the
+    /// `osCicId` it stores and its SP DMEM/IMEM exit state
+    /// (docs/HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3).
+    pub diag_ipl3_stage2: bool,
 }
 
 pub fn boot(
@@ -171,6 +175,7 @@ pub fn boot(
             host_kernel: false,
             save_storage: None,
             diag_entry_count: None,
+            diag_ipl3_stage2: false,
         },
     )
 }
@@ -200,6 +205,7 @@ pub fn boot_with_program(
         host_kernel,
         save_storage,
         diag_entry_count,
+        diag_ipl3_stage2,
     } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
@@ -355,6 +361,10 @@ pub fn boot_with_program(
     }
     fn64_abi::configure_tv_type(fn64_runtime::TvType::Ntsc);
     fn64_abi::load_rom(rom.bytes.clone());
+    if diag_ipl3_stage2 {
+        let sp = fn64_abi::diag_install_ipl3_sp_exit(&rom.bytes);
+        eprintln!("[{log_tag}] diag_ipl3_stage2 sp_exit={sp}");
+    }
     if let Some(vram) = running_thread_global {
         fn64_abi::set_guest_running_thread_global(vram);
     }
@@ -432,6 +442,14 @@ pub fn boot_with_program(
     let mut bootstrap = install
         .begin_bootstrap_import_v1(&rom.bytes, fn64_cpu_runtime::RDRAM_LEN, fn64_runtime::TvType::Ntsc)
         .expect("begin bootstrap");
+    if diag_ipl3_stage2 {
+        match bootstrap.diag_install_ipl3_stage2() {
+            Some(written) => eprintln!(
+                "[{log_tag}] diag_ipl3_stage2 bytes={written} (re-applied boot globals; 6106 osCicId=6104 if applicable)"
+            ),
+            None => eprintln!("[{log_tag}] diag_ipl3_stage2 bytes=None (unmeasured IPL3 build)"),
+        }
+    }
     if boot_va_start == 0x8000_0400
         && boot_rom_start == 0x1000
         && boot_rom_end - boot_rom_start == 0x10_0000
