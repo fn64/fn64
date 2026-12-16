@@ -699,26 +699,10 @@ impl Framebuffer {
                 memory_z,
                 memory_encoded_delta_z,
             );
-            match depth_coverage_decision(
-                depth.mode,
-                relations,
-                coverage.wraps,
-                other_mode.image_read(),
-            ) {
-                DepthCoverageDecision::Pass => true,
+            match depth_coverage_decision(depth.mode, relations, coverage.wraps) {
+                DepthCoverageDecision::Pass
+                | DepthCoverageDecision::PassWithoutInterpenetrationAdjustment => true,
                 DepthCoverageDecision::Reject => false,
-                DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment => {
-                    crate::render_unsupported_panic(
-                        "render.reference.raster.interpenetration-coverage-adjustment",
-                        format!(
-                            "ZMODE_INTER coverage wrap requires unsupported interpenetration \
-                             coverage adjustment: pixel_coverage={} memory_coverage={} \
-                             depth_relations={relations:?}",
-                            coverage.pixel.count(),
-                            coverage.memory.count(),
-                        ),
-                    )
-                }
             }
         };
         if passes_depth {

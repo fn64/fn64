@@ -341,20 +341,6 @@ pub enum TexrectExecutionError {
         opcode_textured: bool,
         binding_present: bool,
     },
-    /// `ZMODE_INTER` (`DepthMode::Interpenetrating`) met a coverage-wrapping
-    /// fragment, which requires the unpublished hardware interpenetration
-    /// coverage adjustment (`docs/RDP-SILICON-VECTORS.md`). With `IM_RD`
-    /// clear only an `in_front && farther` fragment is refused, and other
-    /// wrapping fragments pass only strictly `in_front`; with `IM_RD` set
-    /// every wrapping fragment is refused. Refused loudly by name, matching
-    /// `fn64-render-reference`'s `render.reference.raster.interpenetration-coverage-adjustment`
-    /// refusal.
-    UnsupportedInterpenetratingCoverageAdjustment {
-        column: u32,
-        row: u32,
-        pixel_coverage: u8,
-        memory_coverage: Option<u8>,
-    },
     Target(TargetError),
 }
 
@@ -532,19 +518,6 @@ impl core::fmt::Display for TexrectExecutionError {
                 "temporary lane gap (fn64/fn64#354): a two-cycle blender with IM_RD clear \
                  {state}; the cycle-0 to cycle-1 handoff is not yet modeled the same way in \
                  every lane; fn64-render-reference refuses it too",
-            ),
-            Self::UnsupportedInterpenetratingCoverageAdjustment {
-                column,
-                row,
-                pixel_coverage,
-                memory_coverage,
-            } => write!(
-                formatter,
-                "ZMODE_INTER coverage wrap at pixel ({column}, {row}) requires unsupported \
-                 interpenetration coverage adjustment (pixel_coverage={pixel_coverage}, \
-                 memory_coverage={memory_coverage:?}); matches \
-                 render.reference.raster.interpenetration-coverage-adjustment pending hardware \
-                 silicon capture (docs/RDP-SILICON-VECTORS.md)"
             ),
             Self::Target(error) => write!(formatter, "{error}"),
         }

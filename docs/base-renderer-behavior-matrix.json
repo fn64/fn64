@@ -271,18 +271,19 @@
       "category": "depth",
       "title": "Depth source, compare/update, and Z modes",
       "exactness": "bounded_reference",
-      "behavior": "Pixel/primitive depth, fill-register DeltaZ expansion, independent compare/update bits, opaque/interpenetrating/translucent/decal relations, texture rectangles, triangles, and read-only lines share typed depth control. Depth-compared coverage wrap routes through one typed Z-mode decision: opaque selects strict in-front comparison, while interpenetrating wrap traps by name instead of silently aliasing the unsupported adjustment to opaque correlation.",
+      "behavior": "Pixel/primitive depth, fill-register DeltaZ expansion, independent compare/update bits, opaque/interpenetrating/translucent/decal relations, texture rectangles, triangles, and read-only lines share typed depth control. Depth-compared coverage wrap routes through one typed Z-mode decision: opaque selects strict in-front comparison; an interpenetrating wrap that is in front and farther takes the same strict in-front write with its coverage unadjusted and counts the named Unmodeled diag `rdp.zmode_inter_cvg_unadjusted` (HARDWARE-AMBIGUITY entry 9).",
       "evidence": [
         { "kind": "test", "path": "crates/fn64-render-reference/src/raster/tests/group2.rs", "needle": "fn programmed_z_modes_distinguish_front_correlated_and_behind_fragments" },
         { "kind": "test", "path": "crates/fn64-render-reference/src/raster/tests/group2.rs", "needle": "fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations" },
-        { "kind": "test", "path": "crates/fn64-render-reference/src/raster/tests/group2.rs", "needle": "fn interpenetrating_coverage_wrap_traps_before_silently_using_opaque_routing" },
+        { "kind": "test", "path": "crates/fn64-render-reference/src/raster/tests/group2.rs", "needle": "fn interpenetrating_coverage_wrap_writes_the_fragment_unadjusted" },
+        { "kind": "test", "path": "crates/fn64-render-reference/src/raster/tests/group2.rs", "needle": "fn unadjusted_interpenetration_writes_what_opaque_writes" },
         { "kind": "test", "path": "crates/fn64-render-reference/src/raster/tests/group1.rs", "needle": "fn primitive_depth_drives_texture_rectangle_compare_and_update" },
         { "kind": "test", "path": "crates/fn64-render-reference/src/backend/tests/group1.rs", "needle": "fn raw_depth_fill_halfwords_replicate_lsbs_into_hidden_delta_bits" }
       ],
       "blockers": [
         { "kind": "hardware_trace", "detail": "Exact interpolated Z/DeltaZ quantization, decal/interpenetration boundaries, and the numeric ZMODE_INTER coverage adjustment remain open. The strict 384-point raw-DPC intent/analyzer fixes the admission and stored-coverage denominator, but no reviewed repeated hardware bundle exists; public sources establish when the adjustment is selected but not its arithmetic." }
       ],
-      "next_action": "Run the reviewed synthetic producer from reset for the complete ZMODE_INTER matrix on hardware, retain any cycle divergence, pass repeated-capture consensus, and analyze the result before replacing the named trap; separately capture primitive/interpolated Z ties."
+      "next_action": "Run the reviewed synthetic producer from reset for the complete ZMODE_INTER matrix on hardware, retain any cycle divergence, pass repeated-capture consensus, and analyze the result before replacing the counted unadjusted write; separately capture primitive/interpolated Z ties."
     },
     {
       "id": "coverage-sample-mask",

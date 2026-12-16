@@ -11,15 +11,17 @@
 //! §4 "Depth compare/update" and its "Typed Rust/WGSL seam" guidance: reuse
 //! `depth.rs`'s `DepthRelations` idiom, port `mode_passes`/
 //! `depth_coverage_decision` as literal arithmetic, and surface the
-//! `Interpenetrating`-mode coverage-wrap gap as a loud, typed rejection
-//! rather than a silent default -- the Programming Manual's "Blender Modes
-//! and Assumptions" section requires a coverage-adjustment path for wrapping
-//! interpenetrating fragments (paraLLEl-RDP `depth_test.h`: wrapping, in
-//! front, and `farther`) but does not publish its arithmetic, so
-//! `fn64-render-reference` itself leaves it as an explicit unimplemented
-//! panic (`coverage.rs:36,46-48`) and this port preserves that as a typed
-//! `DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment`
-//! variant, not a decode-time normalization and not a silent pass/reject.
+//! `Interpenetrating`-mode coverage-wrap gap as its own typed decision --
+//! the Programming Manual's "Blender Modes and Assumptions" section requires
+//! a coverage-adjustment path for wrapping interpenetrating fragments
+//! (paraLLEl-RDP `depth_test.h`: wrapping, in front, and `farther`) but does
+//! not publish its arithmetic. fn64 passes such a fragment with its coverage
+//! unadjusted, the opaque-wrap behaviour that same section describes ("the
+//! lines of intersection will alias"), as
+//! `DepthModeDecision::PassWithoutInterpenetrationAdjustment`; callers count
+//! a diag for it (`docs/HARDWARE-AMBIGUITY.md` entry 9).
+//! `fn64-render-reference` still leaves the case an explicit unimplemented
+//! panic (`coverage.rs:36,46-48`).
 //!
 //! This module ports `crate::state::DepthMode` behavior; it does not
 //! redefine or re-export that type (see `crate::state`, owned by another
@@ -167,42 +169,40 @@ pub fn mode_passes(mode: DepthMode, relations: DepthRelations) -> bool {
 /// port of `crate::raster::coverage::DepthCoverageDecision`
 /// (`coverage.rs:32-36`), promoted to a public type here since this module
 /// is the depth-mode port's own seam rather than an internal helper of a
-/// combiner-owned draw path. `UnsupportedInterpenetratingCoverageAdjustment`
-/// is a first-class variant, not an error swallowed into `Reject` --
-/// callers must handle it explicitly (AGENTS.md "loud traps, no silent
-/// shrugs").
+/// combiner-owned draw path. `PassWithoutInterpenetrationAdjustment` is a
+/// first-class variant, not folded into `Pass`, so every caller handles the
+/// unmodelled adjustment explicitly and counts it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DepthModeDecision {
     Pass,
     Reject,
-    UnsupportedInterpenetratingCoverageAdjustment,
+    /// A wrapping `ZMODE_INTER` fragment that is in front and `farther`:
+    /// written, with the hardware's interpenetration coverage adjustment
+    /// (unpublished) not applied.
+    PassWithoutInterpenetrationAdjustment,
 }
 
 /// Full coverage-wrap-aware depth decision. Literal port of
 /// `depth_coverage_decision` in `fn64-render-reference`. With
 /// `coverage_wraps` (paraLLEl-RDP's `overflow`, `depth_test.h`), `Opaque`
 /// and `Interpenetrating` pass only strictly `in_front`
-/// (`overflow ? front : nearer`). `Interpenetrating` additionally needs
+/// (`overflow ? front : nearer`). `Interpenetrating` additionally applies
 /// paraLLEl's interpenetration coverage adjustment when the wrapping
 /// fragment is both in front and `farther`; the Programming Manual does
-/// not publish that arithmetic, so that case is the named
-/// [`DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment`].
-/// With `IM_RD` set every wrapping interpenetrating fragment keeps that
-/// refusal, as before the `IM_RD`-clear admission; only `IM_RD` clear
-/// narrows it to `in_front && farther`. `Translucent` and `Decal` ignore
-/// the wrap.
+/// not publish that arithmetic, so that case is
+/// [`DepthModeDecision::PassWithoutInterpenetrationAdjustment`].
+/// `Translucent` and `Decal` ignore the wrap.
 pub fn depth_mode_decision(
     mode: DepthMode,
     relations: DepthRelations,
     coverage_wraps: bool,
-    image_read: crate::state::ImageRead,
 ) -> DepthModeDecision {
     if matches!(mode, DepthMode::Interpenetrating)
         && coverage_wraps
-        && (matches!(image_read, crate::state::ImageRead::Enabled)
-            || (relations.in_front && relations.farther))
+        && relations.in_front
+        && relations.farther
     {
-        return DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment;
+        return DepthModeDecision::PassWithoutInterpenetrationAdjustment;
     }
     let passes =
         if matches!(mode, DepthMode::Opaque | DepthMode::Interpenetrating) && coverage_wraps {
@@ -225,7 +225,6 @@ pub const DEPTH_MODE_ENTRY_POINT: &str = "depth_mode_decision_batch";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::ImageRead;
 
     fn rel(
         pixel_z: u32,
@@ -413,7 +412,7 @@ mod tests {
     fn opaque_without_wrap_uses_plain_nearer_test() {
         let correlated = rel(108, 4, 100, 3);
         assert_eq!(
-            depth_mode_decision(DepthMode::Opaque, correlated, false, ImageRead::Disabled),
+            depth_mode_decision(DepthMode::Opaque, correlated, false),
             DepthModeDecision::Pass
         );
     }
@@ -426,7 +425,7 @@ mod tests {
         assert!(mode_passes(DepthMode::Opaque, correlated));
         assert!(!correlated.in_front);
         assert_eq!(
-            depth_mode_decision(DepthMode::Opaque, correlated, true, ImageRead::Disabled),
+            depth_mode_decision(DepthMode::Opaque, correlated, true),
             DepthModeDecision::Reject
         );
     }
@@ -435,7 +434,7 @@ mod tests {
     fn opaque_with_wrap_still_passes_a_strictly_nearer_fragment() {
         let clearly_front = rel(91, 4, 100, 3);
         assert_eq!(
-            depth_mode_decision(DepthMode::Opaque, clearly_front, true, ImageRead::Disabled),
+            depth_mode_decision(DepthMode::Opaque, clearly_front, true),
             DepthModeDecision::Pass
         );
     }
@@ -445,7 +444,7 @@ mod tests {
         let equal = rel(100, 4, 100, 3);
         assert!(!equal.in_front);
         assert_eq!(
-            depth_mode_decision(DepthMode::Opaque, equal, true, ImageRead::Disabled),
+            depth_mode_decision(DepthMode::Opaque, equal, true),
             DepthModeDecision::Reject
         );
     }
@@ -457,9 +456,7 @@ mod tests {
             depth_mode_decision(
                 DepthMode::Interpenetrating,
                 correlated,
-                false,
-                ImageRead::Disabled
-            ),
+                false),
             DepthModeDecision::Pass
         );
         let behind = rel(109, 4, 100, 3);
@@ -467,37 +464,31 @@ mod tests {
             depth_mode_decision(
                 DepthMode::Interpenetrating,
                 behind,
-                false,
-                ImageRead::Disabled
-            ),
+                false),
             DepthModeDecision::Reject
         );
     }
 
     #[test]
-    fn interpenetrating_with_wrap_refuses_only_front_and_farther() {
+    fn interpenetrating_with_wrap_leaves_only_front_and_farther_unadjusted() {
         // paraLLEl-RDP `depth_test.h` reaches its interpenetration coverage
         // adjustment only on `overflow && front && farther`; this crate
-        // names that case and gives every other wrapping relation the
-        // opaque `front` rule.
+        // passes that case unadjusted, by name, and gives every other
+        // wrapping relation the opaque `front` rule.
         let front_and_farther = rel(95, 4, 100, 3);
         assert!(front_and_farther.in_front && front_and_farther.farther);
         assert_eq!(
             depth_mode_decision(
                 DepthMode::Interpenetrating,
                 front_and_farther,
-                true,
-                ImageRead::Disabled
-            ),
-            DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment
+                true),
+            DepthModeDecision::PassWithoutInterpenetrationAdjustment
         );
         assert_eq!(
             depth_mode_decision(
                 DepthMode::Interpenetrating,
                 front_and_farther,
-                false,
-                ImageRead::Disabled
-            ),
+                false),
             DepthModeDecision::Pass
         );
         for (r, expected) in [
@@ -509,44 +500,31 @@ mod tests {
         ] {
             assert!(!(r.in_front && r.farther));
             assert_eq!(
-                depth_mode_decision(DepthMode::Interpenetrating, r, true, ImageRead::Disabled),
+                depth_mode_decision(DepthMode::Interpenetrating, r, true),
                 expected,
                 "{r:?}"
             );
             assert_eq!(
-                depth_mode_decision(DepthMode::Interpenetrating, r, true, ImageRead::Disabled),
-                depth_mode_decision(DepthMode::Opaque, r, true, ImageRead::Disabled)
+                depth_mode_decision(DepthMode::Interpenetrating, r, true),
+                depth_mode_decision(DepthMode::Opaque, r, true)
             );
         }
     }
 
-    /// With `IM_RD` set, a wrapping interpenetrating fragment is refused
-    /// whatever its depth relation, as it was before the `IM_RD`-clear
-    /// admission narrowed the refusal to `in_front && farther`.
+    /// The decision no longer depends on `IM_RD`: with it set, a wrapping
+    /// interpenetrating fragment that is in front but not `farther` takes the
+    /// opaque `front` rule like any other relation (it was refused before).
     #[test]
-    fn interpenetrating_with_wrap_and_image_read_refuses_every_relation() {
+    fn interpenetrating_with_wrap_passes_front_not_farther_unadjusted_only_when_farther() {
         let front_not_farther = rel(91, 4, 100, 3);
         assert!(front_not_farther.in_front && !front_not_farther.farther);
-        for r in [
-            front_not_farther,
-            rel(95, 4, 100, 3),
-            rel(108, 4, 100, 3),
-            rel(0x3ffff, 0, 0, 0),
-        ] {
-            assert_eq!(
-                depth_mode_decision(DepthMode::Interpenetrating, r, true, ImageRead::Enabled),
-                DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment,
-                "{r:?}"
-            );
-        }
         assert_eq!(
-            depth_mode_decision(
-                DepthMode::Interpenetrating,
-                front_not_farther,
-                true,
-                ImageRead::Disabled
-            ),
+            depth_mode_decision(DepthMode::Interpenetrating, front_not_farther, true),
             DepthModeDecision::Pass
+        );
+        assert_eq!(
+            depth_mode_decision(DepthMode::Interpenetrating, rel(108, 4, 100, 3), true),
+            DepthModeDecision::Reject
         );
     }
 
@@ -563,8 +541,8 @@ mod tests {
         ];
         for r in corners {
             for mode in [DepthMode::Translucent, DepthMode::Decal] {
-                let with_wrap = depth_mode_decision(mode, r, true, ImageRead::Disabled);
-                let without_wrap = depth_mode_decision(mode, r, false, ImageRead::Disabled);
+                let with_wrap = depth_mode_decision(mode, r, true);
+                let without_wrap = depth_mode_decision(mode, r, false);
                 assert_eq!(with_wrap, without_wrap);
                 let expected = if mode_passes(mode, r) {
                     DepthModeDecision::Pass
@@ -596,12 +574,12 @@ mod tests {
                     DepthMode::Translucent,
                     DepthMode::Decal,
                 ] {
-                    let decision = depth_mode_decision(mode, r, wraps, ImageRead::Disabled);
+                    let decision = depth_mode_decision(mode, r, wraps);
                     match (mode, wraps) {
                         (DepthMode::Interpenetrating, true) if r.in_front && r.farther => {
                             assert_eq!(
                                 decision,
-                                DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment
+                                DepthModeDecision::PassWithoutInterpenetrationAdjustment
                             )
                         }
                         (DepthMode::Opaque | DepthMode::Interpenetrating, true) => {
@@ -672,7 +650,7 @@ mod tests {
             "MODE_INTERPENETRATING",
             "MODE_TRANSLUCENT",
             "MODE_DECAL",
-            "DECISION_UNSUPPORTED_INTERPENETRATING",
+            "DECISION_PASS_WITHOUT_INTERPENETRATION_ADJUSTMENT",
         ] {
             assert!(
                 DEPTH_MODE_WGSL.contains(needle),

@@ -1566,10 +1566,10 @@ same stated reason. Listed so a later lane does not re-audit them.
   black silhouette masked by the texture's own alpha, which is a meaningful
   image rather than a degenerate one. **The refusal was a wiring gap.** An
   UNSHADED raw *triangle* now reads the same zero (RT64-GUARD-AUDIT C1).
-- **`DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment`**
-  (`depth_mode.rs:126`). The reference leaves the same case an explicit
-  `unimplemented!` panic (`raster/coverage.rs:36,46-48`), and wgpu's module
-  header says so. Both lanes refuse; wgpu's is the better-typed refusal.
+- **`DepthModeDecision::PassWithoutInterpenetrationAdjustment`**
+  (`depth_mode.rs`). Both lanes once refused a wrapping, in-front, `farther`
+  `ZMODE_INTER` fragment; both now write it with its coverage unadjusted
+  (`docs/HARDWARE-AMBIGUITY.md` entry 9). Converged.
 - **`DitherRestorationNonRgba16`** (`vi_scanout.rs:80`). wgpu cites the
   reference's own matching refusal text and the reference does refuse it
   (`crates/fn64-render-reference/src/vi.rs:92`). Converged.

@@ -1147,184 +1147,172 @@ fn z_compare_against_a_zeroed_z_image_rejects_every_fragment() {
     );
 }
 
-#[test]
-fn zmode_inter_wrap_refuses_only_front_and_farther_with_named_error() {
-    // Both fn64-render-wgpu and fn64-render-reference refuse a wrapping
-    // `ZMODE_INTER` fragment that is in front and `farther` (paraLLEl-RDP
-    // `depth_test.h`'s interpenetration coverage adjustment) loudly pending
-    // physical hardware silicon capture (`docs/RDP-SILICON-VECTORS.md`), and
-    // with `IM_RD` set any wrapping one. With `IM_RD` clear memory coverage
-    // reads as 8, so every covered pixel wraps; with it set, the box
-    // interior's full coverage wraps too.
+/// One prim-depth box draw against memory Z 0x10000 under `z_mode` (bits
+/// 11:10) plus `extra` other-mode-low bits, with `G_ZS_PRIM`, `Z_CMP` and
+/// `Z_UPD` set. Returns the colour bytes.
+fn zmode_box_draw(
+    z_mode: u32,
+    extra: u32,
+    prim_alpha: u32,
+    blend: TexrectBlendRegisters,
+    prim_depth: u32,
+) -> Vec<u8> {
     let key = key_at(8, 4);
     let triangle = box_triangle();
     let declared = declared_accesses(key, &triangle, Some(3));
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
-    let draw = |image_read: u32, prim_depth: u32| {
-        let mut cells = vec![(0x10000u32, 0u8); key.extent().pixels() as usize];
-        let resident = sentinel_resident(key);
-        // ZMODE_INTER (1 << 10) + G_ZS_PRIM (1 << 2) + Z_CMP (1 << 4) + Z_UPD (1 << 5)
-        let mode = OtherMode::from_wire(0, (1 << 10) | (1 << 2) | (1 << 4) | (1 << 5) | image_read);
-        execute_raw_triangle(
-            &candidate,
-            mode,
-            &triangle,
-            flat_shading(),
-            TexrectBlendRegisters::default(),
-            &resident,
-            &declared,
-            NO_TEXTURE,
-            Some(RawTriangleDepth {
-                cells: &mut cells,
-                compare: true,
-                update: true,
-                mode: mode.depth_mode(),
-                source_is_primitive: true,
-                prim_depth: Some(crate::state::PrimDepth::from_wire(prim_depth)),
-            }),
-        )
-        .map(|_| ())
-    };
-    // Working Z 0xfff8 with DeltaZ 16 against memory 0x10000: in front and
-    // within DeltaZ, so `farther` holds.
-    let front_and_farther = (0x1fff << 16) | 0x10;
-    // Working Z 0x8000: in front, not `farther`; the opaque front rule passes.
-    let clearly_front = 0x1000 << 16;
-    for image_read in [0, 1 << 6] {
-        let err = draw(image_read, front_and_farther)
-            .expect_err("a wrapping ZMODE_INTER front-and-farther fragment must refuse by name");
-        assert!(
-            matches!(
-                err,
-                TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment { .. }
-            ),
-            "expected UnsupportedInterpenetratingCoverageAdjustment, got: {err:?}"
-        );
-    }
-    // Only IM_RD clear narrows the refusal; with IM_RD set every wrapping
-    // fragment refuses, as before that admission.
-    draw(0, clearly_front).expect("a clearly-front ZMODE_INTER fragment passes with IM_RD clear");
-    let err = draw(1 << 6, clearly_front)
-        .expect_err("a wrapping ZMODE_INTER fragment refuses with IM_RD set");
-    assert!(
-        matches!(
-            err,
-            TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment { .. }
+    let mut cells = vec![(0x10000u32, 0u8); key.extent().pixels() as usize];
+    let resident = sentinel_resident(key);
+    let mode = OtherMode::from_wire(0, (z_mode << 10) | (1 << 2) | (1 << 4) | (1 << 5) | extra);
+    execute_raw_triangle(
+        &candidate,
+        mode,
+        &triangle,
+        TexrectShading::new(
+            flat_primitive_program(),
+            Color4::from_wire(ENV_WIRE),
+            PrimColor::from_wire(PRIM_LOD_W0, (PRIM_WIRE & !0xff) | prim_alpha),
         ),
-        "expected UnsupportedInterpenetratingCoverageAdjustment, got: {err:?}"
-    );
+        blend,
+        &resident,
+        &declared,
+        NO_TEXTURE,
+        Some(RawTriangleDepth {
+            cells: &mut cells,
+            compare: true,
+            update: true,
+            mode: mode.depth_mode(),
+            source_is_primitive: true,
+            prim_depth: Some(crate::state::PrimDepth::from_wire(prim_depth)),
+        }),
+    )
+    .expect("a ZMODE_INTER draw completes")
+    .device_bytes()
+    .device_bytes()
+    .to_vec()
+}
+
+/// Working Z 0xfff8 with DeltaZ 16 against memory 0x10000: in front and
+/// within DeltaZ, so `farther` holds.
+const FRONT_AND_FARTHER: u32 = (0x1fff << 16) | 0x10;
+/// Working Z 0x8000: in front, not `farther`.
+const CLEARLY_FRONT: u32 = 0x1000 << 16;
+/// Working Z 0x18000: behind memory.
+const BEHIND: u32 = 0x3000 << 16;
+const ZMODE_OPA: u32 = 0;
+const ZMODE_INTER: u32 = 1;
+const IM_RD: u32 = 1 << 6;
+
+#[test]
+fn zmode_inter_wrap_writes_front_and_farther_without_the_coverage_adjustment() {
+    // paraLLEl-RDP `depth_test.h` reaches its interpenetration coverage
+    // adjustment on a wrapping, in-front, `farther` fragment; no public
+    // source gives its arithmetic, so fn64 writes the fragment as the opaque
+    // wrap rule does (strict in front, coverage unadjusted) and counts it
+    // (docs/HARDWARE-AMBIGUITY.md entry 9). With `IM_RD` clear memory
+    // coverage reads as 8, so every covered pixel wraps; with it set, the
+    // box interior's full coverage wraps too.
+    let blend = TexrectBlendRegisters::default;
+    for image_read in [0, IM_RD] {
+        for depth in [FRONT_AND_FARTHER, CLEARLY_FRONT, BEHIND] {
+            let inter = zmode_box_draw(ZMODE_INTER, image_read, 0xff, blend(), depth);
+            let opaque = zmode_box_draw(ZMODE_OPA, image_read, 0xff, blend(), depth);
+            assert_eq!(inter, opaque, "image_read {image_read:#x}, depth {depth:#x}");
+            let written = pixel_at(&inter, 3, 1) != [0x5A, 0x5A];
+            assert_eq!(written, depth != BEHIND, "image_read {image_read:#x}, depth {depth:#x}");
+        }
+    }
 }
 
 #[test]
-fn zmode_inter_front_and_farther_fragment_discarded_by_coverage_alpha_does_not_refuse() {
+fn zmode_inter_front_and_farther_fragment_discarded_by_coverage_alpha_stays_discarded() {
     // `CVG_X_ALPHA` with combined alpha 0 leaves no coverage, and hardware
     // discards that fragment before the depth test (paraLLEl-RDP
-    // `shading.h:338-350`), so the interpenetration refusal never sees it.
-    // Alpha 0x80 keeps coverage 4, which still wraps memory coverage 8.
-    let key = key_at(8, 4);
-    let triangle = box_triangle();
-    let declared = declared_accesses(key, &triangle, Some(3));
-    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
-    let candidate = registry.begin_candidate(key).unwrap();
-    let draw = |prim_alpha: u32| {
-        let mut cells = vec![(0x10000u32, 0u8); key.extent().pixels() as usize];
-        let resident = sentinel_resident(key);
-        // ZMODE_INTER + G_ZS_PRIM + Z_CMP + Z_UPD + AA_EN (1 << 3) +
-        // CVG_X_ALPHA (1 << 12), IM_RD and FORCE_BL clear.
-        let mode = OtherMode::from_wire(
-            0,
-            (1 << 10) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 3) | (1 << 12),
-        );
-        execute_raw_triangle(
-            &candidate,
-            mode,
-            &triangle,
-            TexrectShading::new(
-                flat_primitive_program(),
-                Color4::from_wire(ENV_WIRE),
-                PrimColor::from_wire(PRIM_LOD_W0, (PRIM_WIRE & !0xff) | prim_alpha),
-            ),
-            TexrectBlendRegisters::default(),
-            &resident,
-            &declared,
-            NO_TEXTURE,
-            Some(RawTriangleDepth {
-                cells: &mut cells,
-                compare: true,
-                update: true,
-                mode: mode.depth_mode(),
-                source_is_primitive: true,
-                prim_depth: Some(crate::state::PrimDepth::from_wire((0x1fff << 16) | 0x10)),
-            }),
-        )
-        .map(|output| output.device_bytes().device_bytes().to_vec())
-    };
-    let discarded = draw(0).expect("a fragment with no coverage is discarded, not refused");
+    // `shading.h:338-350`). Alpha 0x80 keeps coverage 4, which still wraps
+    // memory coverage 8 and is written.
+    // AA_EN (1 << 3) + CVG_X_ALPHA (1 << 12), IM_RD and FORCE_BL clear.
+    let aa = (1 << 3) | (1 << 12);
+    let blend = TexrectBlendRegisters::default;
+    let discarded = zmode_box_draw(ZMODE_INTER, aa, 0, blend(), FRONT_AND_FARTHER);
     assert_eq!(pixel_at(&discarded, 3, 1), [0x5A, 0x5A]);
-    let err = draw(0x80).expect_err("a surviving wrapping fragment still refuses");
-    assert!(
-        matches!(
-            err,
-            TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment { .. }
-        ),
-        "expected UnsupportedInterpenetratingCoverageAdjustment, got: {err:?}"
-    );
+    let written = zmode_box_draw(ZMODE_INTER, aa, 0x80, blend(), FRONT_AND_FARTHER);
+    assert_ne!(pixel_at(&written, 3, 1), [0x5A, 0x5A]);
 }
 
 #[test]
-fn zmode_inter_wrap_with_image_read_refuses_before_a_failing_alpha_compare() {
-    // With `IM_RD` set the interpenetration refusal precedes the discard
-    // checks, as before the `IM_RD`-clear admission: an in-front, `farther`
-    // fragment whose alpha fails `G_AC_THRESHOLD` still refuses by name.
-    // With `IM_RD` clear the same fragment is discarded first.
-    let key = key_at(8, 4);
-    let triangle = box_triangle();
-    let declared = declared_accesses(key, &triangle, Some(3));
-    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
-    let candidate = registry.begin_candidate(key).unwrap();
-    let draw = |image_read: u32| {
-        let mut cells = vec![(0x10000u32, 0u8); key.extent().pixels() as usize];
-        let resident = sentinel_resident(key);
-        // ZMODE_INTER + G_ZS_PRIM + Z_CMP + Z_UPD + G_AC_THRESHOLD (1).
-        let mode = OtherMode::from_wire(
-            0,
-            (1 << 10) | (1 << 2) | (1 << 4) | (1 << 5) | 1 | image_read,
-        );
-        execute_raw_triangle(
-            &candidate,
-            mode,
-            &triangle,
-            TexrectShading::new(
-                flat_primitive_program(),
-                Color4::from_wire(ENV_WIRE),
-                PrimColor::from_wire(PRIM_LOD_W0, (PRIM_WIRE & !0xff) | 0x80),
-            ),
-            // Blend color alpha 0xff: primitive alpha 0x80 fails the compare.
-            TexrectBlendRegisters::new(Color4::from_wire(0xff), Color4::from_wire(0)),
-            &resident,
-            &declared,
-            NO_TEXTURE,
-            Some(RawTriangleDepth {
-                cells: &mut cells,
-                compare: true,
-                update: true,
-                mode: mode.depth_mode(),
-                source_is_primitive: true,
-                prim_depth: Some(crate::state::PrimDepth::from_wire((0x1fff << 16) | 0x10)),
-            }),
-        )
-        .map(|output| output.device_bytes().device_bytes().to_vec())
-    };
-    let discarded = draw(0).expect("with IM_RD clear the failing compare discards first");
-    assert_eq!(pixel_at(&discarded, 3, 1), [0x5A, 0x5A]);
-    let err = draw(1 << 6).expect_err("with IM_RD set the wrap refuses before the compare");
+fn zmode_inter_wrap_fragment_failing_the_alpha_compare_is_discarded() {
+    // An in-front, `farther` fragment whose alpha fails `G_AC_THRESHOLD`
+    // (1) is discarded whatever `IM_RD` is.
+    // Blend color alpha 0xff: primitive alpha 0x80 fails the compare.
+    let blend = || TexrectBlendRegisters::new(Color4::from_wire(0xff), Color4::from_wire(0));
+    for image_read in [0, IM_RD] {
+        let out = zmode_box_draw(ZMODE_INTER, 1 | image_read, 0x80, blend(), FRONT_AND_FARTHER);
+        assert_eq!(pixel_at(&out, 3, 1), [0x5A, 0x5A], "image_read {image_read:#x}");
+    }
+}
+
+const INTER_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
+
+/// Child half of `an_unadjusted_interpenetration_counts_one_diag_per_fragment`
+/// (the census is process-global, so it runs alone in its own process).
+#[test]
+fn unadjusted_interpenetration_census_child() {
+    if !crate::diag_env::diag_env_present(INTER_CENSUS_CHILD) {
+        return;
+    }
+    fn64_diag::arm();
+    let blend = TexrectBlendRegisters::default;
+    let out = zmode_box_draw(ZMODE_INTER, 0, 0xff, blend(), FRONT_AND_FARTHER);
+    let written = (0..4u32)
+        .flat_map(|y| (0..8u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel_at(&out, x, y) != [0x5A, 0x5A])
+        .count();
+    zmode_box_draw(ZMODE_INTER, 0, 0xff, blend(), CLEARLY_FRONT);
+    zmode_box_draw(ZMODE_OPA, 0, 0xff, blend(), FRONT_AND_FARTHER);
+    println!("\nWRITTEN {written}");
+    for entry in fn64_diag::snapshot() {
+        if entry.kind == fn64_diag::Kind::Unmodeled {
+            println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
+        }
+    }
+}
+
+/// Each written front-and-`farther` `ZMODE_INTER` fragment counts one
+/// `Unmodeled` diag; a clearly-front one, or the same draw in `ZMODE_OPA`,
+/// counts nothing.
+#[test]
+fn an_unadjusted_interpenetration_counts_one_diag_per_fragment() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "targets::raw_triangle::tests::unadjusted_interpenetration_census_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(INTER_CENSUS_CHILD, "1")
+        .output()
+        .unwrap();
     assert!(
-        matches!(
-            err,
-            TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment { .. }
-        ),
-        "expected UnsupportedInterpenetratingCoverageAdjustment, got: {err:?}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let written: usize = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("WRITTEN "))
+        .expect("child reports written pixels")
+        .parse()
+        .unwrap();
+    assert!(written > 0, "{stdout}");
+    let rows: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("CENSUS ").map(|(_, row)| row))
+        .collect();
+    assert_eq!(
+        rows,
+        [format!("Unmodeled rdp.zmode_inter_cvg_unadjusted {written}")]
     );
 }
 
