@@ -657,16 +657,27 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     - `audio_correct` (proxy): fails on no nonzero PCM, a 5 s silence gap
       or 2 s without an AI buffer. It never passes, because nothing logs
       the guest's AI rate.
-    - `saves_persist`: needs-manual, because fn64-stage-d and K10 keep saves
-      in memory only.
+    - `saves_persist` (save-reload): the play run keeps its saves in files
+      (fn64-stage-d `--save-dir`). It fails as
+      `harness:save-device-undetected` when the private save-chip table
+      (`fn64-corpus-audit/save-chips/save-chips.json`, sha-keyed, read
+      from what each guest was seen to access, never from a title list)
+      names a cartridge device other than the one the boot's neutral
+      profile chose, since nothing saved there persists. Otherwise, when
+      the play run wrote save data, a 60 s reload run against the same
+      files passes the check if it boots with that data and reads it back,
+      and fails as `cohort:saves:not-read-back` if not. A run that wrote
+      nothing leaves the check unmeasured. A Controller Pak is attached
+      only when the table says the cart saves to one.
 
     Rows go to `<night>/cohort/cohort.jsonl`, and the measured fields go
     into the cohort file: `checks`, `evidence`, `check_signatures`,
     `watch_signatures`, `check_basis`, `vi_rate_pct`, `ms_per_vi_p95` and `measured`. Curated fields stay as they
     are. A failed check carries a signature (a crash signature,
     `stage-d:stalled`, `stage-d:audio_silent`, `perf:aot-p95`,
-    `cohort:in_game:title-menu-only`, `cohort:audio:silence-gap` or
-    `cohort:audio:ai-starved`), which the impact queue ranks by corpus
+    `cohort:in_game:title-menu-only`, `cohort:audio:silence-gap`,
+    `cohort:audio:ai-starved`, `harness:save-device-undetected` or
+    `cohort:saves:not-read-back`), which the impact queue ranks by corpus
     reach.
   - `perf` (job 6, priority 35, before the Stage A sweep): AOT ms/VI for the perf ranks listed
     in the job's private `cases` file. Each rank names a ROM sha256 and a

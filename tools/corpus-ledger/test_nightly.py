@@ -70,7 +70,8 @@ sys.exit(1 if refused else 0)
 # and never leaves the title. Snapshots hold their dHash as text (the test reads it back).
 FAKE_STAGE_D = r"""#!/usr/bin/env python3
 import json, os, sys
-opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+args = [a for a in sys.argv[1:] if a != "--controller-pak"]
+opt = dict(zip(args[0::2], args[1::2]))
 rom = os.path.basename(opt["--rom"]).split(".")[0]
 out, fields, snap = opt["--out-dir"], int(float(opt["--seconds"]) * 60), int(float(opt["--snap-every-s"]) * 60)
 muted = opt.get("--mute-from-s") == "0"
@@ -86,8 +87,18 @@ for f in range(snap, end, snap):
     far = not muted and rom != "rom3" and f >= 4500
     open(os.path.join(out, "snap-%05d.png" % f), "w").write("hash:%d" % ((1 << 64) - 1 if far else f // snap % 2))
 crash = {"location": "/x/crates/fn64-abi/src/boom.rs:10:5", "message": "boom at 0x1234", "field": end} if end < fields else None
+save = None
+if "--save-dir" in opt:
+    # rom1 writes its SRAM file and reads it back on the next boot; rom2 and rom3 never touch it.
+    cart = os.path.join(opt["--save-dir"], rom + ".sav")
+    had = os.path.exists(cart)
+    if rom == "rom1" and not muted:
+        open(cart, "w").write("saved")
+    save = {"save_type": "SramBanked", "written_at_start": had, "written_at_end": os.path.exists(cart),
+            "reads": 4 if had else 0, "writes": 0 if had or rom != "rom1" else 2, "exit_flush": "ok", "pak": None}
 json.dump({"schema": "fn64.stage-d.run.v1", "policy_sha256": "p" * 64, "target_fields": fields, "vi_fields": end,
-           "timed_out": False, "cap_kind": "thread_cpu", "crash": crash, "trace": trace}, open(os.path.join(out, "run.json"), "w"))
+           "timed_out": False, "cap_kind": "thread_cpu", "crash": crash, "save": save, "trace": trace},
+          open(os.path.join(out, "run.json"), "w"))
 sys.exit(3 if crash else 0)
 """
 # K10 replaying a field script: --fields fields at FAKE_MS_<romN> ms each.
@@ -753,6 +764,26 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(C.speed_check([16_700_000] * 10, 0, 60)[0], False)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_cohort_saves_check_from_save_records(self):
+        check = nightly_cohort.saves_check
+        sram = lambda **kw: {"save_type": "SramBanked", "written_at_start": False, "written_at_end": False,
+                             "reads": 0, "writes": 0, "pak": None, **kw}
+        eeprom = {"save_type": "eeprom4k", "reason": "EEPROM reads"}
+        self.assertEqual(check({}, None, None)[:2], (None, None))
+        self.assertEqual(check({"save": sram(written_at_end=True)}, eeprom, None)[:2],
+                         (False, nightly_cohort.SAVE_UNDETECTED))
+        self.assertFalse(nightly_cohort.needs_reload({"save": sram(written_at_end=True)}, eeprom))
+        self.assertEqual(check({"save": sram()}, None, None)[:2], (None, None))
+        wrote = {"save": sram(written_at_end=True, writes=3)}
+        self.assertTrue(nightly_cohort.needs_reload(wrote, {"save_type": "sram", "reason": "r"}))
+        self.assertEqual(check(wrote, None, {"save": sram(written_at_start=True, written_at_end=True, reads=2)})[:2],
+                         (True, None))
+        self.assertEqual(check(wrote, None, {"save": sram(written_at_start=True, written_at_end=True)})[:2],
+                         (False, nightly_cohort.SAVE_NOT_READ))
+        pak = lambda **kw: {"existed_at_start": True, "written_at_start": False, "written_at_end": False, **kw}
+        self.assertEqual(check({"save": sram(pak=pak(written_at_end=True))}, {"save_type": "none", "controller_pak": True},
+                               {"save": sram(pak=pak(written_at_start=True))})[:2], (True, None))
+
     def test_cohort_dhash_reads_a_png_with_ffmpeg(self):
         root = Path(self.tmp.name)
         pngs = []
@@ -788,11 +819,15 @@ class NightlyTests(unittest.TestCase):
                                                        "status": "proposed", "roms": [{"rom": ROMS[0][:12]}]})
         self.queue([{"id": "cohort", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": str(root / "work"),
                      "parallel": 2}])
+        chips = root / "save-chips.json"
+        chips.write_text(json.dumps({"carts": {ROMS[1]: {"save_type": "eeprom4k", "controller_pak": None,
+                                                         "reason": "EEPROM reads under a 4 Kbit session"}}}))
         env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(tools / "replay"), "FN64_STAGE_D_FFMPEG": "/usr/bin/true",
                "FAKE_MS_rom1": "16", "FAKE_MS_rom2": "12", "FAKE_MS_rom3": "20", "FAKE_PANIC_rom2": "all"}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (tools / "discover", k10)), \
                 mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()), \
+                mock.patch.object(nightly_cohort, "SAVE_CHIPS", chips), \
                 mock.patch.object(nightly_cohort.CohortJob, "dhash", lambda job, png: int(png.read_text().split(":")[1])):
             night = self.night("c1")
             night.state["binaries"]["stage-d"] = str(tools / "stage-d")
@@ -809,14 +844,19 @@ class NightlyTests(unittest.TestCase):
         rows = {r["sha256"]: r for r in map(json.loads, (night.dir / "cohort" / "cohort.jsonl").read_text().splitlines())}
         self.assertEqual(sorted(rows), sorted(ROMS))
         checks = {sha[:1]: tuple(rows[sha]["checks"][k] for k in nightly_cohort.CHECKS) for sha in ROMS}
-        self.assertEqual(checks, {"1": (True, True, True, True, None, None),
-                                  "2": (True, False, False, False, None, None),
+        self.assertEqual(checks, {"1": (True, True, True, True, None, True),
+                                  "2": (True, False, False, False, None, False),
                                   "3": (True, False, False, False, False, None)})
         panic = "crates/fn64-abi/src/boom.rs:10 | boom at NxN"
         replay_panic = "crates/fn64-boot-harness/src/field_replay.rs:102 | assertion `left == right` failed: " \
                        "field replay requires one VI per pump"
         self.assertEqual(rows[ROMS[1]]["check_signatures"],
-                         {"in_game": panic, "play_10min": panic, "full_speed": replay_panic})
+                         {"in_game": panic, "play_10min": panic, "full_speed": replay_panic,
+                          "saves_persist": nightly_cohort.SAVE_UNDETECTED})
+        # Only rom1 wrote a save, so only it gets a reload run.
+        self.assertEqual(sorted(p.parent.parent.name for p in (night.dir / "cohort").glob("*/reload/run.json")), [ROMS[0][:12]])
+        self.assertIn("read it 4 time(s)", rows[ROMS[0]]["evidence"]["saves_persist"])
+        self.assertTrue(rows[ROMS[2]]["evidence"]["saves_persist"].startswith("unmeasured: the play run wrote no save"))
         self.assertIn("dynamic K10 replay (Stage A refused the ROM) ended without a record (exit 101) after 0 fields",
                       rows[ROMS[1]]["evidence"]["full_speed"])
         self.assertEqual(aot_only[:3], (False, None, None))
@@ -837,8 +877,7 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual((rows[ROMS[0]]["vi_rate_pct"], rows[ROMS[2]]["vi_rate_pct"]), (104.2, 83.3))
         self.assertEqual((rows[ROMS[0]]["ms_per_vi_p95"], rows[ROMS[2]]["ms_per_vi_p95"]), (16.0, 20.0))
         self.assertEqual(rows[ROMS[0]]["check_basis"],
-                         {"audio_correct": "proxy", "in_game": "heuristic", "saves_persist": "needs-manual"})
-        self.assertTrue(rows[ROMS[0]]["evidence"]["saves_persist"].startswith("needs-manual"))
+                         {"audio_correct": "proxy", "in_game": "heuristic", "saves_persist": "save-reload"})
         doc = json.loads((cohorts / "cohort-1.json").read_text())
         self.assertEqual((doc["rule"], doc["fn64_sha"], doc["roms"][0]["stage"]), ("kept", self.sha, "D2"))
         self.assertEqual(doc["roms"][2]["checks"]["play_10min"], False)
@@ -855,6 +894,8 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(ledger.owner_for("aot-replay:" + replay_panic, rules), "Ledger (cohort speed tooling)")
         self.assertEqual(ledger.owner_for("aot-replay:crates/fn64-abi/src/x.rs:1 | boom", rules), "Lane 9 (boot crashes)")
         self.assertEqual(queued["stage-d:stalled"]["rom_sha12"], [ROMS[2][:12]])
+        undetected = queued[nightly_cohort.SAVE_UNDETECTED]
+        self.assertEqual((undetected["owner"], undetected["rom_sha12"]), ("Ledger (save-device measurement)", [ROMS[1][:12]]))
         slow = queued["perf:aot-p95"]
         self.assertEqual((slow["owner"], slow["rom_sha12"], slow["by_block"]["late"], slow["by_block"]["watch"]),
                          ("Lane 11 (mechanical perf)", sorted([ROMS[0][:12], ROMS[2][:12]]), 1, 1))
@@ -863,7 +904,7 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(watched["cohort-1", ROMS[0][:12]], (["perf:aot-p95"], []))
         report = (night.dir / "report.md").read_text()
         self.assertIn("## Playable cohort", report)
-        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | ? | 16.00 | clear |", report)
+        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | pass | 16.00 | clear |", report)
         self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | FAIL | FAIL | ? | 20.00 | BLOCKED `", report)
         self.assertEqual(nightly.cohort_status(["a|b", {"signature": "c"}]), "BLOCKED `a\\|b` +1")
         self.assertNotIn(str(root / "roms"), (night.dir / "cohort" / "cohort.jsonl").read_text())

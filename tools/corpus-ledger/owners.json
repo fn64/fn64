@@ -2,6 +2,7 @@
   "schema": "fn64.corpus-ledger.owners.v1",
   "note": "First matching rule names the owner lane of a failure signature. CoS edits this; `ledger owner <signature> <lane>` overrides one signature.",
   "rules": [
+    {"match": "^harness:save-device-undetected$", "lane": "Ledger (save-device measurement)"},
     {"match": "crates/fn64-boot-harness/src/field_replay\\.rs", "lane": "Ledger (cohort speed tooling)"},
     {"match": "^aot-replay:", "lane": "Lane 9 (boot crashes)"},
     {"match": "^cpu:unsupported-instruction ", "lane": "Lane 9 (boot crashes)"},

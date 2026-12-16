@@ -15,7 +15,12 @@ Each ROM of an approved cohort (fn64.corpus-cohort.v1 files in the cohort dir) g
   the ROM): full_speed passes when the p95 of ms/VI (emulation-thread CPU per field) over the fields
   after the menu phase is under one VI period of the ROM header's region (1000/60 ms NTSC,
   20 ms PAL; another country code leaves it unmeasured);
-- saves_persist stays unmeasured, needs-manual: fn64-stage-d and K10 keep saves in memory only.
+- saves_persist from the play run's save files (`--save-dir`): when the private save-chip table
+  (SAVE_CHIPS, sha-keyed, from what each guest was seen to access) names a cartridge device other
+  than the one the boot's neutral profile chose, it fails as SAVE_UNDETECTED, since nothing saved
+  there persists. Otherwise, when the play run wrote save data, a RELOAD_S run against the same
+  files passes the check if it boots with that data and reads it back. A Controller Pak is attached
+  only when the table says the cart saves to one.
 
 A failed check carries a signature (check_signatures); ledger impact ranks it by corpus reach.
 Rows go to <night>/<job>/cohort.jsonl and the measured fields into the cohort files, not the ledger.
@@ -60,7 +65,12 @@ AI_STARVED = "cohort:audio:ai-starved"
 # ROM header byte 0x3E, the destination code (n64brew wiki, "ROM Header"): PAL countries run 50 Hz.
 PAL_CODES = frozenset("DFHIPSUWXY")
 NTSC_CODES = frozenset("7ABCEGJKN")
-SAVES_MANUAL = "needs-manual: fn64-stage-d and K10 keep saves in memory only, so no run can restart against a save"
+RELOAD_S = 60
+SAVE_UNDETECTED = "harness:save-device-undetected"
+SAVE_NOT_READ = "cohort:saves:not-read-back"
+SAVE_CHIPS = Path(os.environ.get("FN64_SAVE_CHIPS", N.PM_STATE / "fn64-corpus-audit/save-chips/save-chips.json"))
+# save-chips.json save_type -> fn64_runtime::SaveType's Debug name, as fn64-stage-d's run.json save.save_type prints it.
+CHIP_DEVICES = {"sram": "SramBanked", "eeprom4k": "Eeprom4k", "eeprom16k": "Eeprom16k", "flash": "FlashRam"}
 
 
 def utc_now() -> str:
@@ -68,6 +78,50 @@ def utc_now() -> str:
 
 
 # -- pure checks (tested on synthetic runs) --
+
+def save_chips() -> dict[str, dict]:
+    """sha256 -> entry of the private save-chip table; {} when there is none."""
+    return json.loads(SAVE_CHIPS.read_text())["carts"] if SAVE_CHIPS.exists() else {}
+
+
+def wrote_save(save: dict) -> bool:
+    return bool(save.get("written_at_end") or (save.get("pak") or {}).get("written_at_end"))
+
+
+def wrong_device(save: dict, chip: dict | None) -> str | None:
+    """The table's device for this cart when the boot chose another one."""
+    want = CHIP_DEVICES.get((chip or {}).get("save_type"))
+    return want if want and want != save["save_type"] else None
+
+
+def needs_reload(play: dict, chip: dict | None) -> bool:
+    save = play.get("save")
+    return bool(save) and wrote_save(save) and wrong_device(save, chip) is None
+
+
+def saves_check(play: dict, chip: dict | None, reload: dict | None) -> tuple[bool | None, str | None, str]:
+    """saves_persist from the play run's `save` record, the cart's save-chip entry and the reload run
+    (None when the play run wrote nothing, so none was taken)."""
+    save = play.get("save")
+    if not save:
+        return None, None, "unmeasured: the play run kept no save files (no save record)"
+    device = save["save_type"]
+    if want := wrong_device(save, chip):
+        return False, SAVE_UNDETECTED, (f"the cart saves to {want} ({chip['reason']}); the boot's neutral profile "
+                                        f"chose {device}, so nothing it saves persists")
+    if not wrote_save(save):
+        return None, None, f"unmeasured: the play run wrote no save data to its {device} file or a Controller Pak"
+    if reload is None or not reload.get("save"):
+        return None, None, "unmeasured: the reload run kept no save record"
+    back = reload["save"]
+    pak = back.get("pak") or {}
+    if back.get("written_at_start") and back.get("reads", 0) > 0:
+        return True, None, f"the reload run booted with the play run's {device} data and read it {back['reads']} time(s)"
+    if pak.get("written_at_start") and (save.get("pak") or {}).get("written_at_end"):
+        return True, None, "the reload run booted with the play run's Controller Pak image"
+    return False, SAVE_NOT_READ, (f"the play run wrote save data, but the reload run read none of it "
+                                  f"({device}: written at start {back.get('written_at_start')}, reads {back.get('reads', 0)})")
+
 
 def region_hz(header: bytes) -> tuple[str | None, int | None]:
     """The destination code and VI rate from a ROM's first 64 bytes, in any of the three byte orders."""
@@ -254,7 +308,8 @@ class CohortJob:
                 snaps.append((field, self.dhash(png)))
         return snaps
 
-    def capture(self, stage_d: Path, policy: Path, rom: Path, out: Path, seconds: int, muted: bool, src: Path) -> dict:
+    def capture(self, stage_d: Path, policy: Path, rom: Path, out: Path, seconds: int, muted: bool, src: Path,
+                extra: list = ()) -> dict:
         record = out / "run.json"
         if record.exists():
             return json.loads(record.read_text())
@@ -263,6 +318,7 @@ class CohortJob:
                "--timeout-secs", str(CAP_SECS), "--snap-every-s", str(SNAP_S), "--ffmpeg", self.ffmpeg]
         if muted:
             cmd += ["--mute-from-s", "0"]
+        cmd += list(extra)
         self.night.admit()
         slotted = self.perf.slotted("run", f"cohort-{out.parent.name}-{out.name}", cmd, src)
         with (out / "stderr.log").open("wb") as err:
@@ -354,7 +410,9 @@ class CohortJob:
             if ok is False and sig:
                 sigs[check] = sig
 
-        play = self.capture(stage_d, policy, rom, rdir / "play", PLAY_S, False, src)
+        chip = save_chips().get(entry["sha256"])
+        saves = ["--save-dir", N.private_dir(rdir / "saves")] + (["--controller-pak"] if (chip or {}).get("controller_pak") else [])
+        play = self.capture(stage_d, policy, rom, rdir / "play", PLAY_S, False, src, saves)
         flags = play.get("trace", {}).get("flags", [])
         ok, sig, text = play_check(play, PLAY_S * FPS)
         lit = any(f & 2 for f in flags)
@@ -389,8 +447,10 @@ class CohortJob:
             put("full_speed", ok, speed_sig, text)
             if near_miss(ok, speed_p95, hz):
                 watch["full_speed"] = impact.SLOW
-        put("saves_persist", None, None, SAVES_MANUAL)
-        basis["saves_persist"] = "needs-manual"
+        reload = self.capture(stage_d, policy, rom, rdir / "reload", RELOAD_S, False, src, saves) \
+            if needs_reload(play, chip) else None
+        put("saves_persist", *saves_check(play, chip, reload))
+        basis["saves_persist"] = "save-reload"
         return {"sha256": entry["sha256"], "fn64_sha": self.night.sha, "night": self.night.dir.name,
                 "measured_at": utc_now(), "region": code, "checks": checks, "evidence": evidence,
                 "check_signatures": sigs, "watch_signatures": watch, "check_basis": basis, "vi_rate_pct": speed_pct, "ms_per_vi_p95": speed_p95,
