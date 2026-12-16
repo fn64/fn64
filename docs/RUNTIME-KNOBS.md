@@ -30,7 +30,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 
 ## Environment variables
 
-296 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+297 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -272,6 +272,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-render-wgpu | `FN64_OWN_COLOR_COMMAND_INPUT` | `crates/fn64-render-wgpu/src/production/color.rs` | 2 | runtime | diagnostic | A/B control for the own-color command-input path. |
 | fn64-render-wgpu | `FN64_PARALLEL_RASTER` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 5 | runtime | diagnostic | A/B control for the raw-triangle band lane, on when absent: =0 keeps every draw inline (the same-binary control); =1 or unset splits depth-free triangles of at least 16 contiguous rows and 8,192 pixels into eight-row bands that the calling thread drains with help from a dedicated four-worker USER_INITIATED pool. Any other value traps. |
 | fn64-render-wgpu | `FN64_PARALLEL_VI_DITHER` | `crates/fn64-render-wgpu/src/vi_scanout.rs` | 4 | runtime | diagnostic | A/B control for parallel VI-dither. |
+| fn64-render-wgpu | `FN64_POWER_ON_CENSUS_CHILD` | `crates/fn64-render-wgpu/src/tmem/read.rs` | 1 | unknown | test-only | Child-process marker used only by tmem/read.rs's power-on census unit test: the diag census is process-global, so the test relaunches itself with this name set and never reads it outside that test. |
 | fn64-render-wgpu | `FN64_PREPARED_TRIANGLE_COMBINER` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 2 | runtime | diagnostic | A/B control for the prepared-triangle combiner path. |
 | fn64-render-wgpu | `FN64_RAW_DPC_EXEC_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 2 | runtime | diagnostic | Census of raw-DPC execution events. |
 | fn64-render-wgpu | `FN64_RAW_DPC_PLAN_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 2 | runtime | diagnostic | Census of raw-DPC planning events. |

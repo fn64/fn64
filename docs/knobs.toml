@@ -213,6 +213,10 @@ note = "Census of mprotect-barrier snapshot activity."
 class = "diagnostic"
 note = "Top-level phase-timing instrumentation gate."
 
+[FN64_POWER_ON_CENSUS_CHILD]
+class = "test-only"
+note = "Child-process marker used only by tmem/read.rs's power-on census unit test: the diag census is process-global, so the test relaunches itself with this name set and never reads it outside that test."
+
 [FN64_PROFILE]
 class = "diagnostic"
 note = "Top-level profiling report gate; documented at length in frame_census.rs."
