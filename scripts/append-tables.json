@@ -1,0 +1,6 @@
+{
+  "comment": "Append-only markdown tables the merge train resolves instead of ejecting (scripts/land-train.py): when the only conflicts are rows both sides added at the table's end, it keeps main's rows and appends the lane's after them. heading is a whole line; the table is the first one under it.",
+  "tables": [
+    {"path": "docs/CORPUS-LEDGER.md", "heading": "## Behavior changes"}
+  ]
+}

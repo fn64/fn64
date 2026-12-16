@@ -858,6 +858,11 @@ spans one, attribute the shift to it unless a run measures otherwise. Run
 shas are compared by ancestry (`git merge-base --is-ancestor <change> <run
 sha>`), not by date.
 
+Add rows at the end of the table and never edit one in the same commit. When
+two lanes append here at once, the merge train puts the later lane's rows
+after main's instead of ejecting it (`scripts/append-tables.json`, see
+[the landing pipeline](PIPELINE.md)).
+
 | from | what changed | rows it moves |
 |---|---|---|
 | 8537284e7 | `gfx_tasks` counts raw-kick RSP tasks (#363) | Stage C; see [What the columns mean](#what-the-columns-mean) |

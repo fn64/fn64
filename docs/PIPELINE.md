@@ -40,6 +40,17 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
      fails, moves HEAD or the index, writes another file, or changes a byte outside its
      region. List a new generated doc there; the train's self-test checks that each
      listed doc and marker exists.
+   - Append-only tables listed in `scripts/append-tables.json` (a doc and the heading
+     whose first table it is, such as the Behavior changes table in
+     `docs/CORPUS-LEDGER.md`) do not eject a commit whose only conflicts are rows both
+     sides added at the table's end. The train keeps main's rows, appends the commit's new
+     rows after them (a row main already holds is not added twice), merges the text
+     around the table as usual, and logs how many rows it appended. The train's `--fast`
+     gate then runs the docs lint on the result. Still ejected: a side that edits,
+     removes or reorders an existing row, a conflict in the text around the table or in
+     another file, and a table not found once under its heading. As with generated docs,
+     a table counts only when listed identically at the tip, the commit's parent and the
+     commit.
    - An ejected lane's `land.sh` prints the reason and exits 1. While it waits for the
      lock (`land-train.py lock-run`), `land.sh` leaves the lock queue as soon as another
      holder's train resolves its commit, and reports that result. It has no fixed wait:

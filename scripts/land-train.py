@@ -100,6 +100,7 @@ MAX_TRAIN = 8
 PUSH_RETRIES = 2
 RESULT_TTL_S = 7 * 24 * 3600
 GENERATED_DOCS = "scripts/generated-docs.json"
+APPEND_TABLES = "scripts/append-tables.json"
 RUNNER_PATH = "scripts/land-train.py"
 WATCH_PATH = "scripts/main-watch.py"
 LOCK_POLL_S = 5
@@ -990,14 +991,19 @@ class Train:
         """Cherry-pick commit onto the train worktree's HEAD: the new HEAD, or None on a
         conflict. A pick that turns out empty (its change is already there) is dropped.
         Generated docs (GENERATED_DOCS) it touches are regenerated, conflicted or not: two
-        clean edits to generated text can still merge into text no generator would write."""
+        clean edits to generated text can still merge into text no generator would write.
+        A conflict in an append-only table (APPEND_TABLES) where both sides only added rows
+        at its end keeps the tip's rows and appends the commit's after them."""
         hooks = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "core.editor=true")
         before = git("rev-parse", "HEAD", cwd=self.wt)
         docs = self.generated_docs(before, f"{commit}^", commit)
+        tables = {p: h for p, h in self.append_tables(before, f"{commit}^", commit).items() if p not in docs}
         r = git(*hooks, "cherry-pick", "--allow-empty-message", commit, cwd=self.wt, check=False)
         if r.returncode != 0:
             unmerged = git("diff", "--name-only", "--diff-filter=U", cwd=self.wt).splitlines()
-            if unmerged and not self.merge_generated(unmerged, docs):
+            gen, tab = [p for p in unmerged if p in docs], [p for p in unmerged if p in tables]
+            if len(gen) + len(tab) != len(unmerged) or (gen and not self.merge_generated(gen, docs)) \
+                    or (tab and not self.merge_append_tables(commit, tab, tables)):
                 return None
             nothing = git("diff", "--cached", "--quiet", cwd=self.wt, check=False).returncode == 0
             if not unmerged and not nothing:
@@ -1096,6 +1102,85 @@ class Train:
                 if merged.returncode != 0:
                     return False
                 (self.wt / p).write_bytes(merged.stdout)
+        git("add", "--", *unmerged, cwd=self.wt)
+        return True
+
+    def append_tables(self, *revs):
+        """path -> heading for tables APPEND_TABLES lists identically at every rev, as
+        generated_docs does for its map."""
+        maps = []
+        for rev in revs:
+            r = git("show", f"{rev}:{APPEND_TABLES}", cwd=self.wt, check=False)
+            if r.returncode != 0:
+                return {}
+            try:
+                tables = {t["path"]: t["heading"] for t in json.loads(r.stdout)["tables"]}
+                if not all(isinstance(h, str) and h.startswith("#") and h.strip() == h for h in tables.values()):
+                    raise ValueError("a heading is not a markdown heading line")
+            except (ValueError, KeyError, TypeError) as err:
+                raise RuntimeError(f"land-train: {APPEND_TABLES} at {rev} is malformed ({err}); fix it on main") from err
+            maps.append(tables)
+        return {p: h for p, h in maps[0].items() if all(m.get(p) == h for m in maps[1:])}
+
+    @staticmethod
+    def split_table(text, heading):
+        """(before, rows, after): the first markdown table under heading, which must be a whole
+        line exactly once, with no other heading between it and the table. rows keep their
+        line endings and include the header and separator. None when not found."""
+        lines = text.splitlines(keepends=True)
+        at = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == heading]
+        if len(at) != 1:
+            return None
+        s = at[0] + 1
+        while s < len(lines) and not lines[s].startswith("|"):
+            if lines[s].startswith("#"):
+                return None
+            s += 1
+        e = s
+        while e < len(lines) and lines[e].startswith("|"):
+            e += 1
+        if e - s < 2 or not lines[e - 1].endswith("\n"):
+            return None
+        return "".join(lines[:s]), lines[s:e], "".join(lines[e:])
+
+    def merge_append_tables(self, commit, unmerged, tables):
+        """Resolve conflicted append-only tables: when the tip's and the commit's tables both
+        start with the merge base's rows unchanged, the result is the tip's rows, then the
+        commit's added rows that the tip does not already hold, in the commit's order. Text
+        outside the table merges as usual. False (the caller ejects) when a side edited,
+        removed or reordered an existing row, a side added or deleted the file, the table is
+        not found once, or the text outside it conflicts. No row of either side is dropped."""
+        if not all(self.regular(p) for p in unmerged):
+            return False
+        hole = f"fn64-land-train append table {secrets.token_hex(8)}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for p in unmerged:
+                parts = []
+                for n in (1, 2, 3):
+                    r = subprocess.run(["git", "show", f":{n}:{p}"], cwd=self.wt, capture_output=True, pass_fds=_INHERIT)
+                    if r.returncode < 0:
+                        raise Stopped(-r.returncode)
+                    split = self.split_table(r.stdout.decode("utf-8", "surrogateescape"), tables[p]) if r.returncode == 0 else None
+                    if split is None:
+                        return False
+                    parts.append(split)
+                (_, base, _), (_, ours, _), (_, theirs, _) = parts
+                if ours[:len(base)] != base or theirs[:len(base)] != base:
+                    return False
+                added = [row for row in theirs[len(base):] if row not in ours]
+                files = []
+                for n, (before, _, after) in enumerate(parts):
+                    files.append(Path(tmp, str(n)))
+                    files[-1].write_bytes((before + hole + after).encode("utf-8", "surrogateescape"))
+                merged = subprocess.run(["git", "merge-file", "-p", str(files[1]), str(files[0]), str(files[2])],
+                                        cwd=self.wt, capture_output=True, pass_fds=_INHERIT)
+                if merged.returncode < 0:
+                    raise Stopped(-merged.returncode)
+                text = merged.stdout.decode("utf-8", "surrogateescape")
+                if merged.returncode != 0 or text.count(hole) != 1:
+                    return False
+                (self.wt / p).write_bytes(text.replace(hole, "".join(ours + added)).encode("utf-8", "surrogateescape"))
+                log(f"{commit[:12]}: {p}: appended {len(added)} row(s) under {tables[p]!r} after the train's {len(ours) - len(base)}")
         git("add", "--", *unmerged, cwd=self.wt)
         return True
 
@@ -1700,15 +1785,19 @@ def evict_guard_test():
 
 
 def check_map():
-    """GENERATED_DOCS matches the tree: each listed doc, marker and generator exists. Cheap,
-    and two lanes can break it together, so --fast runs it on the train's tip."""
+    """GENERATED_DOCS and APPEND_TABLES match the tree: each listed doc, marker, generator and
+    table exists. Cheap, and two lanes can break it together, so --fast runs it on the train's tip."""
     repo = Path(__file__).resolve().parent.parent
+    for t in json.loads((repo / APPEND_TABLES).read_text())["tables"]:
+        doc = repo / t["path"]
+        assert doc.is_file(), f"{APPEND_TABLES}: {t['path']} does not exist"
+        assert Train.split_table(doc.read_text(), t["heading"]) is not None, f"{APPEND_TABLES}: no table under {t['heading']!r} in {t['path']}"
     for d in json.loads((repo / GENERATED_DOCS).read_text())["docs"]:
         doc = repo / d["path"]
         assert doc.is_file(), f"{GENERATED_DOCS}: {d['path']} does not exist"
         assert Train.blank_region(doc.read_text(), d["region"]) is not None, f"{GENERATED_DOCS}: markers of {d['path']} not found once each"
         assert (repo / d["command"][1]).is_file(), f"{GENERATED_DOCS}: generator {d['command'][1]} does not exist"
-    print(f"land-train: {GENERATED_DOCS} matches the tree")
+    print(f"land-train: {GENERATED_DOCS} and {APPEND_TABLES} match the tree")
     return 0
 
 
@@ -2874,6 +2963,35 @@ def self_test():
         assert gland(gh2, "gh2") == "landed"
         pull()
         assert (main / "gen.md").read_bytes().startswith(b"top A\r\n<!-- B -->\na.txt\nb.txt\nh.txt\nz.txt\n"), (main / "gen.md").read_bytes()
+
+        # Append-only tables (APPEND_TABLES): two lanes that each append a row land in train
+        # order, main's rows first, and a hand edit around the table still merges; a lane that
+        # edits an existing row, or also conflicts in another file, is still ejected.
+        led = "intro\n## Changes\n\n| from | what |\n|---|---|\n| a1 | first |\n\nafter\n## Next\n\n| x |\n|---|\n"
+        ts = glane("tsetup", {APPEND_TABLES: json.dumps({"tables": [{"path": "led.md", "heading": "## Changes"}]}),
+                              "led.md": led}, regen=False)
+        land(ts, enqueue(ts, "tsetup"), 0)
+        row = lambda r: led.replace("| a1 | first |\n", f"| a1 | first |\n{r}")
+        ta = glane("ta", {"led.md": row("| b2 | second |\n").replace("intro\n", "intro A\n"), "plain.txt": "pta\n"}, start="tsetup", regen=False)
+        tb = glane("tb", {"led.md": row("| c3 | third |\n| d4 | fourth |\n").replace("after\n", "after B\n")}, start="tsetup", regen=False)
+        tc = glane("tc", {"led.md": led.replace("| a1 | first |", "| a1 | edited |") .replace("|---|\n\n", "|---|\n| e5 | x |\n\n", 1)},
+                   start="tsetup", regen=False)
+        td = glane("td", {"led.md": row("| f6 | sixth |\n"), "plain.txt": "ptd\n"}, start="tsetup", regen=False)
+        tkeys = {n: enqueue(w, n) for n, w in (("ta", ta), ("tb", tb), ("tc", tc), ("td", td))}
+        with quiet():
+            assert Train(ta, gate[0]).run(tkeys["ta"]) == 0
+        got = {n: t.result(k)["status"] for n, k in tkeys.items()}
+        assert got == {"ta": "landed", "tb": "landed", "tc": "ejected", "td": "ejected"}, got
+        pull()
+        want = row("| b2 | second |\n| c3 | third |\n| d4 | fourth |\n").replace("intro\n", "intro A\n").replace("after\n", "after B\n")
+        assert (main / "led.md").read_text() == want, (main / "led.md").read_text()
+        # A replay of a row main already holds adds nothing; the second table is never touched.
+        te = glane("te", {"led.md": row("| b2 | second |\n| g7 | seventh |\n")}, start="tsetup", regen=False)
+        assert gland(te, "te") == "landed"
+        pull()
+        assert (main / "led.md").read_text() == want.replace("| d4 | fourth |\n", "| d4 | fourth |\n| g7 | seventh |\n"), (main / "led.md").read_text()
+        assert Train.split_table("## Changes\n## Other\n| a |\n|---|\n", "## Changes") is None  # never a later section's table
+        assert git("status", "--porcelain", cwd=t.wt) == "", "the train worktree was left dirty"
 
         # run-main runs origin/main's land-train.py, never the holder's checkout copy: here
         # the holder's copy refuses every train, and the landing still goes through.
