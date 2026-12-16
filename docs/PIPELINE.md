@@ -270,6 +270,11 @@ capacity 3, shared by every project; policy in `pm/src/lib/capacity-policy.json`
   `FN64_BUILD_SLOT=off` opts out on hosts without the Studio pm tooling.
 - Lock order: `ship-lock` before a slot, never wait for `ship-lock` while holding
   a slot. `land.sh` takes its `--fast` slot inside `ship-lock`, which follows that order.
+- Waiting class (`--class`, or `PM_SLOT_CLASS` in the environment; served by class, then arrival):
+  `land` when you hold the ship-lock or gate a branch you are about to land (the default inside
+  `ship-lock exec`), `candidate` for the build of an A/B on a branch about to land, and `diag`
+  (the default) for stamped probes and exploration. A `diag` waiting 45 minutes is served as
+  `candidate`. The pm repo's slot-lock library and capacity doc own the rules.
 - Inspect: `node ~/.config/pm/bin/build-slot.mjs status --pool build`.
 
 The self-hosted macOS runner (`studio-fn64`) is covered by a `cargo` shim ahead
@@ -278,7 +283,7 @@ cargo call without editing `ci.yml`. Install or repair it with
 `scripts/pipeline-install-runner-slot.sh --restart` (restart only when idle).
 The shim queues as `--class ci`: in the shared build pool a CI waiter is served after every
 lane gate that is waiting (and only takes capacity they cannot use), and after 30 minutes of
-waiting it is served like any other waiter. Post-push CI is a signal, not the landing critical
+waiting it is served as `diag`. Post-push CI is a signal, not the landing critical
 path. The shim is replaced by rename, so re-installing it never rewrites a shim a running job is
 reading, and no runner restart is needed for it to take effect.
 
