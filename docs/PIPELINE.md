@@ -369,7 +369,13 @@ The pm repo installs a per-user LaunchAgent (`dev.fn64.pipeline-util-log`, via i
 `scripts/pipeline-util-log.py` from the main-watch checkout once a minute and appends one record to
 `~/.local/state/pm/fn64-util.jsonl` (0600): 1/5/15-minute load, build and run pool
 `{active, capacity, waiting}`, the ship-lock holder, its age and waiters, running gates, the
-merge-train queue, cores used by rustc, and free GiB on the Data and External volumes. A sample
+merge-train queue, cores used by rustc, and free GiB on the Data and External volumes.
+Use `sccache.cores` for compile load, not `rustc.cores`. sccache is the global rustc-wrapper,
+so rustc runs as a child of the sccache server, and most rustc processes start and end between
+two samples. `rustc.cores` counts only the rustc processes a sample sees (it reported 0 in 148
+of 170 samples on 15 Dec). `sccache.cores` is the CPU of every compile the server reaped since
+the previous sample (`proc_pid_rusage`, macOS). Per-gate lifecycle and CPU records are described
+in docs/CI.md (`gate-events.jsonl`, `scripts/gate_measure.py report`). A sample
 below 50 GiB free on Data also prints a warning line to the agent's stderr file. The aim,
 "only more hardware would help", is CPU near capacity with queue wait near zero:
 `python3 scripts/pipeline-util-log.py summary --hours 1` prints load, the share of samples
@@ -405,7 +411,10 @@ the order it lands, each landing separately with its measured saving:
    feature-build failure that a lane gate would have caught first. Any shadow failure stops the pilot for review.
 5. Measurement records: queued, admitted, started and ended times, class, scope, and CPU per
    child including sccache and compiler workers. The rustc sampler reports 0 cores in 148 of 170
-   samples because it only counts PIDs alive at two samples.
+   samples because it only counts PIDs alive at two samples. Done: per-gate records in
+   `gate-events.jsonl` (docs/CI.md, `scripts/gate_measure.py report`) and the sampler's
+   `sccache.cores`. Per-gate compile CPU is a polled lower bound; enqueue-to-push for item 6
+   still comes from the merge train's results.
 6. Concurrency trial: when congested, 2 ordinary builds plus the priority slot, with nextest
    threads matched to the active builds. It is judged by landed fixes per hour and p50/p90
    enqueue-to-push time, and reverted if worse.

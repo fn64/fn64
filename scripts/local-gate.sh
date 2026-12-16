@@ -55,10 +55,20 @@ if [[ -z "${FN64_GATE_RUN:-}" ]]; then
   exec python3 "$PWD/scripts/pipeline-gate-run.py" --holder "$holder" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
 fi
 
+# Lifecycle and CPU records, once per gate (scripts/gate_measure.py), inside the supervisor so a
+# standalone gate's pid is still the supervisor's. The wrapper only measures: it stays in the
+# gate's process group, leaves stops to that group and exits as the gate did.
+if [[ -z "${FN64_GATE_KEY:-}" && -f "$PWD/scripts/gate_measure.py" ]]; then
+  exec python3 "$PWD/scripts/gate_measure.py" wrap --holder "$holder" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
+fi
+
 # One Studio build slot for the whole gate (see scripts/pipeline-slot.sh).
 if [[ -z "${FN64_BUILD_SLOT_HELD:-}" && "${FN64_BUILD_SLOT:-}" != "off" ]]; then
   exec "$PWD/scripts/pipeline-slot.sh" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
 fi
+# Lifecycle record (scripts/gate_measure.py): the slot is held from here on.
+python3 scripts/gate-timings.py event admitted target_dir="${CARGO_TARGET_DIR:-}" jobs="${CARGO_BUILD_JOBS:-6}" ||
+  echo "local-gate: the admitted record was not written" >&2
 # Main may have moved past the limit while this gate waited for its slot.
 if [[ "${FN64_GATE_FRESH:-0}" == 1 ]]; then
   export FN64_GATE_FRESH=0
@@ -149,11 +159,14 @@ fi
 gate_scope="$(python3 scripts/pipeline-affected.py describe --plan "$affected_plan")"
 gate_crates="$(python3 scripts/pipeline-affected.py describe --plan "$affected_plan" --crates)"
 printf '== gate scope: %s\n' "$gate_scope"
+python3 scripts/gate-timings.py event started mode="$mode" scope="$gate_scope" run_id="$FN64_GATE_RUN_ID" ||
+  echo "local-gate: the started record was not written" >&2
 scope_cmd() { python3 scripts/pipeline-affected.py rewrite --plan "$affected_plan" --family "$1" -- "${@:2}"; }
 
 python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
 python3 scripts/pipeline-gate-run.py --self-test >/dev/null
 python3 scripts/gate-timings.py --self-test >/dev/null
+python3 scripts/gate_measure.py --self-test >/dev/null
 python3 scripts/gate-light.py --self-test >/dev/null
 # Light steps (`# local-gate: light` in ci.yml) are Python checks that start no cargo. They run
 # one after another in a background stream while the cargo steps hold the build slot, so their

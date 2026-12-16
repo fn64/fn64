@@ -93,7 +93,7 @@ if ! have_receipt; then
   gate_args=()
   [[ $whole -eq 1 ]] && gate_args+=(--full)
   [[ $stale_ok -eq 1 ]] && gate_args+=(--stale-ok)
-  scripts/local-gate.sh ${gate_args[@]+"${gate_args[@]}"}
+  FN64_GATE_CLASS=land scripts/local-gate.sh ${gate_args[@]+"${gate_args[@]}"}
   have_receipt || { echo "land: the gate passed but not on tree $tree (did HEAD move?); land again" >&2; exit 1; }
 fi
 

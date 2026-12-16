@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Every `--self-test` the gate runs, and every `scripts/test-gate-*.py` (which starts fixture
-gate streams), leaves the gate's timings file untouched.
+gate streams), leaves the gate's timings file and its lifecycle records untouched.
 
 The gate exports FN64_GATE_TIMINGS to its steps. A self-test that runs fixture steps through
 gate-timings.py with that variable still set appends them to the gate's own records, and a
 fixture that fails on purpose then reads as a failed gate step (main-watch counted one as red).
+FN64_GATE_EVENTS / FN64_GATE_KEY (scripts/gate_measure.py) are held to the same rule: a fixture
+event would read as a real gate's lifecycle.
 """
 import os
 import re
@@ -34,11 +36,14 @@ def gate_self_tests():
 def run_with_live_timings(check, tmp):
     script, arg = check
     timings = tmp / (Path(script).stem + ".timings.jsonl")
+    events = tmp / (Path(script).stem + ".events.jsonl")
     timings.write_text("")
-    env = dict(os.environ, FN64_GATE_TIMINGS=str(timings), FN64_GATE_RUN_ID="live", FN64_GATE_MODE="full")
+    events.write_text("")
+    env = dict(os.environ, FN64_GATE_TIMINGS=str(timings), FN64_GATE_RUN_ID="live", FN64_GATE_MODE="full",
+               FN64_GATE_EVENTS=str(events), FN64_GATE_KEY="live")
     run = subprocess.run([sys.executable, script, *([arg] if arg else [])], cwd=ROOT, env=env,
                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
-    return check, run, timings.read_text()
+    return check, run, timings.read_text() + events.read_text()
 
 
 class SelfTestTimings(unittest.TestCase):
@@ -46,6 +51,7 @@ class SelfTestTimings(unittest.TestCase):
         found = gate_self_tests()
         self.assertIn(("scripts/gate-light.py", "--self-test"), found)
         self.assertIn(("scripts/gate-timings.py", "--self-test"), found)
+        self.assertIn(("scripts/gate_measure.py", "--self-test"), found)
         self.assertIn(("scripts/test-gate-light-stop.py", None), found)
         self.assertNotIn((THIS, None), found)
 
@@ -56,7 +62,7 @@ class SelfTestTimings(unittest.TestCase):
         for (script, arg), run, written in results:
             with self.subTest(script=script):
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertEqual(written, "", f"{script} {arg or ''} wrote the gate's timings")
+                self.assertEqual(written, "", f"{script} {arg or ''} wrote the gate's timings or lifecycle records")
 
 if __name__ == "__main__":
     unittest.main()

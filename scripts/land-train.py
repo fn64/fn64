@@ -486,7 +486,8 @@ class Train:
             raise Stopped(self.stop[0])
 
     def run_gate(self):
-        child = subprocess.Popen(["bash", "-c", self.gate], cwd=self.wt, start_new_session=True, pass_fds=_INHERIT)
+        child = subprocess.Popen(["bash", "-c", self.gate], cwd=self.wt, start_new_session=True, pass_fds=_INHERIT,
+                                 env=dict(os.environ, FN64_GATE_CLASS="train"))
         # The gate's process group, for the next train to sweep if this runner is killed
         # before its final killpg; removed once that killpg has run.
         self.write_json(self.gate_record, {"pgid": child.pid, "started": proc_start(child.pid)})

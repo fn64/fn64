@@ -180,8 +180,9 @@ worktree match once SIGKILLed every process of the user on Studio.
   fails the gate (`gate-light.py verdict`). A step that starts its own session or process group is outside
   the sweep.
 * Per-step wall time goes to `<holder>.timings.jsonl` beside the pidfile, one
-  `{"run", "mode", "step", "wall_s", "exit"}` line per step (feature-lane commands count as
-  their own steps), written by `scripts/gate-timings.py`. The file is emptied when a run
+  `{"run", "mode", "step", "wall_s", "cpu_s", "exit"}` line per step (feature-lane commands count as
+  their own steps), written by `scripts/gate-timings.py`. `cpu_s` is the step's reaped process
+  tree; compiles the sccache server runs for it are not in it (next bullet). The file is emptied when a run
   starts and kept after it ends; `local-gate.sh` prints the ten slowest steps on exit. Timing
   is best effort: a record that cannot be written prints a warning and never changes a gate result.
   A holder with characters the file name replaces gets a hash suffix, so `feat/a` and `feat_a`
@@ -190,6 +191,29 @@ worktree match once SIGKILLed every process of the user on Studio.
   the gate's file; `scripts/test-gate-self-test-timings.py` runs every one with a live file and
   checks it stays empty. It reruns every fixture, so it is a full-gate step (light and
   full-only); the watcher's full gate catches a leak.
+
+Each `local-gate.sh` run, standalone or started by land.sh, the merge train or main-watch, is
+also recorded on its own (`scripts/gate_measure.py`). local-gate.sh re-execs once under
+`gate_measure.py wrap`, after the supervisor and before the slot, so a standalone gate's pid is
+still the supervisor's. The wrapper only measures: the gate is its child in the same process group
+(for a standalone gate the wrapper leads it, as the pidfile's pgid; under land.sh, land.sh's
+group). It passes on a stop that arrives before the gate exists and otherwise ignores stops
+itself, since the group gets them. It exits with the gate's status (or dies of the same signal).
+`ended.rc` is the gate's status, not the supervisor's: a gate that passes while its supervisor
+is being stopped still records 0. Stop a gate through its group as above.
+Records go to `<git-common-dir>/fn64-gate-runs/gate-events.jsonl`, kept across runs, one line
+per event, a gate's events sharing a `key`: `queued` (holder, class, argv, head), `admitted`
+(the build slot is held: target dir, jobs), `started` (mode and scope) and `ended` (exit status,
+negative for a signal death, and CPU). The class is `land`, `train` or `watch` when land.sh, the
+train or main-watch started the gate, else `standalone`. `ended.cpu` has `tree_s` (the gate's
+reaped process tree), `compile_s` and `compile_procs` (compiles the sccache server ran for this
+gate, matched every second by the `--out-dir`/`-o` path its own sccache client passed: a lower
+bound, since a compile shorter than a poll is missed), and `server_all_s` (everything the
+sccache server compiled over the same interval, for every gate and caller; macOS only).
+`python3 scripts/gate_measure.py report [--hours N]` prints wait (queued to admitted), run
+(admitted to ended) and CPU p50/p90 per class, mode and scope. A record that cannot be written
+prints a warning and never changes a gate result. Self-tests clear these variables like the
+timings ones, and `scripts/test-gate-self-test-timings.py` checks both files.
 
 Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with one pidfile.
 

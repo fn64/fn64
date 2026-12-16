@@ -8,7 +8,11 @@
 Default output: ~/.local/state/pm/fn64-util.jsonl (0600). One record per sample:
   t (epoch s), load1/5/15, build and run slot pools {active, capacity, waiting}, ship_lock
   {holder, age_s, waiters}, gates_running (live fn64-gate-runs pidfiles), rustc {procs, cores}
-  (sum of the cores the rustc processes used since the previous sample), landing_queue (entries
+  (cores the rustc processes visible now used since the previous sample, all of it for one born
+  since then; a rustc that starts and ends between samples is missed, and most do), sccache
+  {cores} (compile CPU the sccache server reaped since the previous sample, every compile it ran:
+  the measure to use, since sccache is the global rustc-wrapper; null off macOS or across a
+  server restart), landing_queue (entries
   waiting in the merge train), disk {data_free_gib, external_free_gib, warn}: warn is true below
   DISK_WARN_GIB (50) free on the Data volume, and a sample with warn also prints one line to stderr.
 "waiting" is the number of `build-slot.mjs exec --pool X` processes beyond the pool's live
@@ -27,6 +31,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gate_measure  # noqa: E402
 
 STATE = Path.home() / ".local" / "state" / "pm"
 DEFAULT_OUT = STATE / "fn64-util.jsonl"
@@ -106,8 +113,16 @@ def rustc_cores(rows, prev: dict[int, float], dt: float) -> tuple[dict, dict[int
     # `ps -o comm=` next to `args=` is cut to 16 characters on macOS, so the executable is the
     # first word of args.
     now = {pid: cpu for pid, _, cpu, _, args in rows if args.split(None, 1)[0].endswith("/rustc")}
-    used = sum(max(0.0, cpu - prev[pid]) for pid, cpu in now.items() if pid in prev)
+    used = sum(max(0.0, cpu - prev.get(pid, 0.0)) for pid, cpu in now.items())
     return {"procs": len(now), "cores": round(used / dt, 1) if dt > 0 else None}, now
+
+
+def sccache_cores(rows, prev: dict[int, float], dt: float, reaped=gate_measure.reaped_children_s) -> tuple[dict, dict[int, float]]:
+    table = {pid: gate_measure.Proc(ppid, cpu, os.path.basename(args.split(None, 1)[0]))
+             for pid, ppid, cpu, _, args in rows}
+    now = gate_measure.servers_reaped(table, reaped)
+    used = gate_measure.reaped_delta(prev, now)
+    return {"cores": round(used / dt, 1) if used is not None and dt > 0 else None}, now
 
 
 def free_gib(path: str) -> float | None:
@@ -129,12 +144,15 @@ def sample(repo: str, prev_state: Path) -> dict:
     try:
         prev = json.loads(prev_state.read_text())
         prev_t, prev_cpu = prev["t"], {int(k): v for k, v in prev["cpu"].items()}
-    except (OSError, ValueError, KeyError):
-        prev_t, prev_cpu = None, {}
+        prev_srv = {int(k): v for k, v in prev.get("sccache", {}).items()}
+    except (OSError, ValueError, KeyError, AttributeError):
+        prev_t, prev_cpu, prev_srv = None, {}, {}
     now_t = time.time()
-    rustc, cpu_now = rustc_cores(rows, prev_cpu, (now_t - prev_t) if prev_t else 0)
+    dt = (now_t - prev_t) if prev_t else 0
+    rustc, cpu_now = rustc_cores(rows, prev_cpu, dt)
+    sccache, srv_now = sccache_cores(rows, prev_srv, dt)
     try:
-        prev_state.write_text(json.dumps({"t": now_t, "cpu": cpu_now}))
+        prev_state.write_text(json.dumps({"t": now_t, "cpu": cpu_now, "sccache": srv_now}))
     except OSError:
         pass
     load = os.getloadavg()
@@ -145,7 +163,7 @@ def sample(repo: str, prev_state: Path) -> dict:
         pools[pool] = s
     return {"t": int(now_t), "load1": round(load[0], 2), "load5": round(load[1], 2), "load15": round(load[2], 2),
             "build": pools["build"], "run": pools["run"], "ship_lock": ship_lock(repo),
-            "gates_running": gates_running(repo), "rustc": rustc, "landing_queue": landing_queue(repo),
+            "gates_running": gates_running(repo), "rustc": rustc, "sccache": sccache, "landing_queue": landing_queue(repo),
             "disk": disk()}
 
 
@@ -183,7 +201,7 @@ def summary(out: Path, hours: float) -> str:
         f"run slots waiting: mean {mean([r['run']['waiting'] for r in recs])}, nonzero {frac(lambda r: r['run']['waiting'] > 0)}% of samples",
         f"ship-lock held {frac(lambda r: r['ship_lock']['holder'])}% of samples, mean age when held {mean([r['ship_lock']['age_s'] for r in recs if r['ship_lock']['holder']])} s, waiters mean {mean([r['ship_lock']['waiters'] for r in recs])}",
         f"gates running: mean {mean([r['gates_running'] for r in recs])}; landing queue mean {mean([r['landing_queue'] for r in recs])}",
-        f"rustc cores: mean {mean([r['rustc']['cores'] for r in recs])}",
+        f"rustc cores: mean {mean([r['rustc']['cores'] for r in recs])}; sccache compile cores: mean {mean([(r.get('sccache') or {}).get('cores') for r in recs])}",
         f"Data volume free: min {min((r['disk']['data_free_gib'] for r in recs if r.get('disk', {}).get('data_free_gib') is not None), default=None)} GiB; below {DISK_WARN_GIB} GiB in {frac(lambda r: r.get('disk', {}).get('warn'))}% of samples",
     ]
     return "\n".join(lines)
@@ -195,10 +213,18 @@ def self_test() -> int:
             (2, 0, 0.0, "/usr/bin/node", "node /x/build-slot.mjs exec --pool build --holder b -- cargo"),
             (3, 0, 0.0, "/usr/bin/node", "node /x/build-slot.mjs exec --pool run --holder c -- x"),
             (4, 1, 5.0, "/x/rustc", "/x/rustc a"), (5, 1, 9.0, "/x/rustc", "/x/rustc b"),
-            (7, 1, 4.0, "/opt/homebrew/bi", "/opt/homebrew/bin/sccache rustc c")]
+            (7, 1, 4.0, "/opt/homebrew/bi", "/opt/homebrew/bin/sccache rustc c"),
+            (8, 9, 2.0, "/x/rustc", "/x/rustc born")]
     assert count_waiters(rows, "build") == 2 and count_waiters(rows, "run") == 1
     cores, cpu = rustc_cores(rows, {4: 3.0, 5: 9.0, 6: 1.0}, 2.0)
-    assert cores == {"procs": 2, "cores": 1.0} and cpu == {4: 5.0, 5: 9.0}, (cores, cpu)
+    assert cores == {"procs": 3, "cores": 2.0} and cpu == {4: 5.0, 5: 9.0, 8: 2.0}, (cores, cpu)
+    srv = rows + [(20, 1, 0.0, "/opt/homebrew/bi", "/opt/homebrew/bin/sccache")]
+    counter = {20: 130.0}
+    assert sccache_cores(srv, {20: 100.0}, 10.0, counter.get) == ({"cores": 3.0}, {20: 130.0})
+    assert sccache_cores(srv, {}, 10.0, counter.get)[0] == {"cores": None}  # first sample
+    assert sccache_cores(srv, {19: 50.0}, 10.0, counter.get)[0] == {"cores": None}  # server restarted
+    assert sccache_cores(srv, {20: 100.0}, 10.0, lambda pid: None) == ({"cores": None}, {})  # counter unreadable
+    assert sccache_cores(rows, {20: 100.0}, 10.0, counter.get)[0] == {"cores": None}  # no server
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "sub" / "u.jsonl"
         for load in (10.0, 30.0):
@@ -212,7 +238,8 @@ def self_test() -> int:
         assert "min 10.0 GiB" in text and "below 50 GiB in 50%" in text, text
         assert free_gib("/") > 0 and free_gib("/nonexistent-xyz") is None
         rec = sample(DEFAULT_REPO if Path(DEFAULT_REPO).is_dir() else tmp, Path(tmp) / "prev.json")
-        assert {"t", "load1", "build", "run", "ship_lock", "gates_running", "rustc", "disk"} <= set(rec), rec
+        assert {"t", "load1", "build", "run", "ship_lock", "gates_running", "rustc", "sccache", "disk"} <= set(rec), rec
+        assert rec["sccache"]["cores"] is None, rec  # no previous sample
     print("pipeline-util-log self-test ok")
     return 0
 

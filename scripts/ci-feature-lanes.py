@@ -39,6 +39,7 @@ import argparse
 import importlib.util
 import json
 import re
+import resource
 import subprocess
 import sys
 import time
@@ -198,12 +199,17 @@ def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool
     return 1 if any(code != 0 for _, code, _, _ in results) else 0
 
 
-def record_timing(step: str, wall_s: float, code: int, argv: list[str]) -> None:
+def children_cpu_s() -> float:
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
+
+
+def record_timing(step: str, wall_s: float, code: int, argv: list[str], cpu_s: float | None = None) -> None:
     """One scripts/gate-timings.py record (a no-op unless local-gate.sh set FN64_GATE_TIMINGS)."""
     spec = importlib.util.spec_from_file_location("gate_timings", ROOT / "scripts" / "gate-timings.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mod.append(step, wall_s, code, argv=argv)
+    mod.append(step, wall_s, code, argv=argv, cpu_s=cpu_s)
 
 
 def affected_policy(lane: dict, plan: dict | None, env=os.environ) -> str:
@@ -302,10 +308,10 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out:
                         continue
                     cmd = scoped
                 print(f"\n== {' '.join(cmd)}", flush=True)
-                start = time.monotonic()
+                start, cpu0 = time.monotonic(), children_cpu_s()
                 code = subprocess.run(cmd, cwd=ROOT).returncode
                 wall = time.monotonic() - start
-                record_timing(" ".join(cmd), wall, code, cmd)
+                record_timing(" ".join(cmd), wall, code, cmd, children_cpu_s() - cpu0)
                 if shadow:
                     record_shadow(ledger, {
                         "run": os.environ.get("FN64_GATE_RUN_ID", ""), "head": head, "lane": lane["name"],

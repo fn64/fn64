@@ -3,10 +3,13 @@
 
     gate-timings.py run --step NAME -- COMMAND...   run COMMAND, append one record, exit with its status
     gate-timings.py top [-n N]                      print this run's N slowest steps and the total
+    gate-timings.py event NAME [KEY=VALUE...]       append one gate lifecycle record (gate_measure.py)
     gate-timings.py --self-test
 
 Records go to $FN64_GATE_TIMINGS as JSON lines, one per step:
-    {"run": ..., "mode": "full"|"fast", "step": "...", "wall_s": 12.3, "exit": 0, "argv": [...]}
+    {"run": ..., "mode": "full"|"fast", "step": "...", "wall_s": 12.3, "cpu_s": 40.1, "exit": 0, "argv": [...]}
+`cpu_s` is the step's whole process tree as reaped (resource RUSAGE_CHILDREN); compiles the
+sccache server runs for it are not in it (see gate_measure.py).
 `argv` is the exact command (run from the repository root), so main-watch.py can re-run a
 failed step; a step's name is only a label.
 `run` is $FN64_GATE_RUN_ID, so a landing that runs the full gate and then --fast keeps
@@ -20,11 +23,15 @@ import contextlib
 import io
 import json
 import os
+import resource
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gate_measure  # noqa: E402
 
 FILE_ENV = "FN64_GATE_TIMINGS"
 RUN_ENV = "FN64_GATE_RUN_ID"
@@ -35,7 +42,7 @@ def warn(msg):
     print(f"gate-timings: {msg}", file=sys.stderr, flush=True)
 
 
-def append(step, wall_s, code, env=os.environ, argv=None):
+def append(step, wall_s, code, env=os.environ, argv=None, cpu_s=None):
     """Best effort: a timing record that cannot be written never changes a gate result."""
     path = env.get(FILE_ENV)
     if not path:
@@ -47,6 +54,8 @@ def append(step, wall_s, code, env=os.environ, argv=None):
         "wall_s": round(wall_s, 1),
         "exit": code,
     }
+    if cpu_s is not None:
+        rec["cpu_s"] = round(cpu_s, 1)
     if argv is not None:
         rec["argv"] = list(argv)
     try:
@@ -88,13 +97,18 @@ def top(records, n):
     return "\n".join(lines)
 
 
+def children_cpu_s():
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
+
+
 def run_step(step, command):
-    start = time.monotonic()
+    start, cpu0 = time.monotonic(), children_cpu_s()
     code = subprocess.run(command).returncode
     # A signal death is -N here; report it as the shell would (128+N), not as N mod 256.
     if code < 0:
         code = 128 - code
-    append(step, time.monotonic() - start, code, argv=command)
+    append(step, time.monotonic() - start, code, argv=command, cpu_s=children_cpu_s() - cpu0)
     return code
 
 
@@ -122,6 +136,14 @@ def self_test():
         assert r.returncode == 3
         assert read(f, "r1")[-1]["step"] == "x y" and read(f, "r1")[-1]["exit"] == 3
         assert json.loads(f.read_text().splitlines()[-1])["argv"] == ["sh", "-c", "exit 3"]
+        r = subprocess.run(me + ["run", "--step", "busy", "--", sys.executable, "-c", "sum(range(10**7))"], env=dict(os.environ, **env))
+        assert r.returncode == 0 and json.loads(f.read_text().splitlines()[-1])["cpu_s"] > 0
+        ev = Path(tmp) / "events.jsonl"
+        r = subprocess.run(me + ["event", "admitted", "target_dir=/t", "jobs=6", "bad"],
+                           env=dict(os.environ, **{gate_measure.EVENTS_ENV: str(ev), gate_measure.KEY_ENV: "g"}), stderr=subprocess.PIPE, text=True)
+        assert r.returncode == 0 and "not KEY=VALUE" in r.stderr, r
+        rec = gate_measure.read_events(ev)["g"]["admitted"]
+        assert rec["target_dir"] == "/t" and rec["jobs"] == 6, rec
         r = subprocess.run(me + ["run", "--step", "k", "--", "sh", "-c", "kill -TERM $$"], env=dict(os.environ, **env))
         assert r.returncode == 143 and read(f, "r1")[-1]["exit"] == 143, r.returncode
         missing = {**os.environ, **env, FILE_ENV: str(Path(tmp) / "absent" / "t.jsonl")}
@@ -138,6 +160,16 @@ def main(argv):
         return self_test()
     if argv[:1] == ["run"] and len(argv) >= 5 and argv[1] == "--step" and argv[3] == "--":
         return run_step(argv[2], argv[4:])
+    if argv[:1] == ["event"] and len(argv) >= 2:
+        fields = {}
+        for kv in argv[2:]:
+            k, sep, v = kv.partition("=")
+            if not sep or not k:
+                warn(f"event {argv[1]}: {kv!r} is not KEY=VALUE; dropped")
+                continue
+            fields[k] = int(v) if v.isdigit() else v
+        gate_measure.append_event(argv[1], fields)
+        return 0
     if argv[:1] == ["top"]:
         n = int(argv[2]) if argv[1:2] == ["-n"] else 10
         path = os.environ.get(FILE_ENV)
@@ -145,7 +177,7 @@ def main(argv):
             print(top(read(path, os.environ.get(RUN_ENV, "")), n))
             print(f"== step timings: {path}")
         return 0
-    sys.exit("usage: gate-timings.py run --step NAME -- COMMAND... | top [-n N] | --self-test")
+    sys.exit("usage: gate-timings.py run --step NAME -- COMMAND... | top [-n N] | event NAME [KEY=VALUE...] | --self-test")
 
 
 if __name__ == "__main__":

@@ -303,7 +303,7 @@ class Watch:
         self.timings.parent.mkdir(parents=True, exist_ok=True)
         self.timings.write_text("")
         out = self.root / f"gate-{head[:12]}.log"
-        env = dict(os.environ, FN64_GATE_TIMINGS=str(self.timings))
+        env = dict(os.environ, FN64_GATE_TIMINGS=str(self.timings), FN64_GATE_CLASS="watch")
         env.pop("FN64_GATE_RUN", None)  # its own gate run (process group, pidfile, timings)
         log(f"full gate on {head[:12]}, log {out}")
         with open(out, "w") as fh:
