@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import socket
 import stat
@@ -261,6 +263,61 @@ class PinAndApprovalTests(ServerCase):
         self.assertEqual(self.call("POST", "/api/nope", "{}", headers=JSON)[0].status, 404)
 
 
+class AutoFlagTests(ServerCase):
+    post, pin, pins = PinAndApprovalTests.post, PinAndApprovalTests.pin, PinAndApprovalTests.pins
+
+    def with_flags(self):
+        doc = json.loads((self.app.root / "library.json").read_text())
+        doc["roms"][0]["auto_flags"] = [{"flag": "bottom_half_blank", "frame": "d-0030", "score": 0.5, "note": "2 of 4 frames end near the middle"}]
+        doc["roms"][0].update(rep_frame="d-0030", rep_reason="most detail", title_detected=True, title_frame="d-0030", title_score=0.9, title_why="press start")
+        (self.app.root / "library.json").write_text(json.dumps(doc))
+
+    def test_tiles_carry_the_analysis_and_a_pin_free_rom_has_an_auto_pin_in_the_pin_feed(self):
+        self.with_flags()
+        tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
+        self.assertEqual((tile["rep_frame"], tile["rep_reason"], tile["title_detected"], tile["title_why"]), ("d-0030", "most detail", True, "press start"))
+        (auto,) = self.pins()["pins"]
+        self.assertEqual((auto["source"], auto["kind"], auto["frame"], auto["payload"]["flag"], auto["rom_sha12"]), ("auto", "auto", "d-0030", "bottom_half_blank", A[:12]))
+        self.assertFalse((self.app.root / "pins.jsonl").exists() and (self.app.root / "pins.jsonl").read_text())
+
+    def test_a_person_s_pins_stay_human_and_sit_beside_the_auto_one(self):
+        self.with_flags()
+        self.pin()
+        sources = sorted(p["source"] for p in self.pins()["pins"])
+        self.assertEqual(sources, ["auto", "human"])
+
+    def test_an_auto_pin_cannot_be_changed_or_deleted_and_the_refusal_touches_nothing(self):
+        self.with_flags()
+        auto_id = self.pins()["pins"][0]["id"]
+        self.pin()
+        before = (self.app.root / "pins.jsonl").read_text()
+        for op in ({"op": "update", "id": auto_id, "changes": {"status": "resolved"}}, {"op": "delete", "id": auto_id}):
+            status, out = self.post("/api/pin", **op)
+            self.assertEqual(status, 400)
+            self.assertIn("read-only", out["error"])
+        self.assertEqual((self.app.root / "pins.jsonl").read_text(), before)
+
+    def test_a_rebuild_that_clears_the_flag_removes_the_auto_pin_and_leaves_the_human_pin(self):
+        self.with_flags()
+        self.pin()
+        doc = json.loads((self.app.root / "library.json").read_text())
+        doc["roms"][0]["auto_flags"] = []
+        (self.app.root / "library.json").write_text(json.dumps(doc))
+        self.assertEqual([p["source"] for p in self.pins()["pins"]], ["human"])
+
+    def test_a_v3_index_without_the_analysis_serves_unset_fields(self):
+        path = self.app.root / "library.json"
+        doc = json.loads(path.read_text())
+        doc["schema"] = "fn64.corpus-library.v3"
+        for r in doc["roms"]:
+            for k in ("rep_frame", "rep_reason", "title_detected", "title_frame", "title_score", "title_why", "auto_flags", "header_name"):
+                r.pop(k, None)
+        path.write_text(json.dumps(doc))
+        tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
+        self.assertEqual((tile["rep_frame"], tile["title_detected"], tile["auto_flags"]), (None, None, []))
+        self.assertEqual(self.pins()["pins"], [])
+
+
 class ServerFailureTests(ServerCase):
     def serve_log(self):
         return (self.app.root / "serve.log").read_text()
@@ -296,6 +353,15 @@ class ServerFailureTests(ServerCase):
         self.assertNotIn(self.app.token, log)
         self.assertNotIn("d-0030", log)
         self.assertEqual(stat_mode(self.app.root / "serve.log"), 0o600)
+
+    def test_a_request_line_the_parser_rejects_is_logged_not_raised(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), socket.create_connection(("127.0.0.1", self.server.server_port)) as s:
+            s.sendall(b"one two three four\r\n\r\n")
+            self.assertIn(b"400", s.recv(4096))
+            self.assertEqual(self.call("GET", "/api/tiles")[0].status, 200)
+        self.assertNotIn("AttributeError", err.getvalue())
+        self.assertRegex(self.serve_log(), r"None  400")
 
     def test_the_token_never_reaches_the_log_even_from_a_malformed_request(self):
         with socket.create_connection(("127.0.0.1", self.server.server_port)) as s:

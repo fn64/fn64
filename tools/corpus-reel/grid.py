@@ -27,6 +27,7 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import traceback
 import threading
@@ -36,6 +37,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import analysis  # noqa: E402
 import approvals  # noqa: E402
 import library  # noqa: E402
 import pins  # noqa: E402
@@ -61,6 +63,23 @@ def load_token(root: Path) -> str:
     token = secrets.token_urlsafe(18)
     store.write_private(path, token + "\n")
     return token
+
+
+AUTO_POSITION = {"bottom_half_blank": (0.5, 0.75)}
+
+
+def auto_pins(entries: list[LibraryEntry]) -> list[dict]:
+    """The analysis flags as pin-shaped records (`source: "auto"`, kind `auto`). They live in the library index,
+    are recomputed by `build`, and are never written to the pin log, so a person's pins are never touched."""
+    out = []
+    for e in entries:
+        for f in e.auto_flags:
+            ref = e.frame(f["frame"])
+            x, y = AUTO_POSITION.get(f["flag"], (0.5, 0.5))
+            out.append({"id": f"auto-{f['flag']}-{e.id}", "source": "auto", "rom_sha12": e.id, "capture": ref.source if ref else "",
+                        "frame": f["frame"], "field": ref.field if ref else -1, "x": x, "y": y, "kind": "auto",
+                        "payload": {"flag": f["flag"], "score": f["score"], "note": f["note"]}, "created_at": None, "status": "open"})
+    return out
 
 
 class App:
@@ -123,7 +142,8 @@ class App:
     # pins
 
     def pins_payload(self) -> dict:
-        return {"pins": [p.to_dict() for p in self.pins.current().values()], "kinds": list(pins.KINDS),
+        human = [{**p.to_dict(), "source": "human"} for p in self.pins.current().values()]
+        return {"pins": human + auto_pins(self.entries()), "kinds": list(pins.KINDS),
                 "buttons": list(pins.BUTTONS), "categories": list(pins.CATEGORIES), "severities": list(pins.SEVERITIES),
                 "statuses": list(pins.STATUSES)}
 
@@ -150,7 +170,9 @@ class App:
             payload = self.with_crop(body.get("payload"), body.get("kind"), entry.id, ref.name, pin_id)
             pin = self.pins.create(pin_id, {"rom_sha12": entry.id, "capture": ref.source, "frame": ref.name, "field": ref.field,
                                             "x": body.get("x"), "y": body.get("y"), "kind": body.get("kind"), "payload": payload})
-            return {"pin": pin.to_dict()}
+            return {"pin": {**pin.to_dict(), "source": "human"}}
+        if str(body.get("id")).startswith("auto-"):
+            raise PinError("automatic flags are read-only; add a pin of your own")
         pin = self.pins.current().get(str(body.get("id")))
         if pin is None:
             raise PinError("no such pin")
@@ -158,7 +180,7 @@ class App:
             changes = body.get("changes")
             if isinstance(changes, dict) and "payload" in changes:
                 changes = {**changes, "payload": self.with_crop(changes["payload"], pin.kind, pin.rom_sha12, pin.frame, pin.id)}
-            return {"pin": self.pins.update(pin.id, changes).to_dict()}
+            return {"pin": {**self.pins.update(pin.id, changes).to_dict(), "source": "human"}}
         if op == "delete":
             self.pins.delete(pin.id)
             return {"deleted": pin.id}
@@ -239,9 +261,10 @@ def make_handler(app: App):
             app.log(TOKEN_IN_TEXT.sub("k=<token>", f"{self.address_string()} {fmt % args}"))
 
         def log_request(self, code="-", size="-"):
-            if str(code) == "200" and urllib.parse.urlparse(self.path).path.startswith("/img/"):
+            path = urllib.parse.urlparse(getattr(self, "path", "")).path  # a malformed request line has no path yet
+            if str(code) == "200" and path.startswith("/img/"):
                 return
-            app.log(f"{self.address_string()} {self.command} {urllib.parse.urlparse(self.path).path} {code}")
+            app.log(f"{self.address_string()} {getattr(self, 'command', None)} {path} {code}")
 
         def guarded(self, handle) -> None:
             """A handler that raises still answers: 500 with the error's name, the traceback in serve.log."""
@@ -364,6 +387,14 @@ def cmd_build(args) -> int:
     reel = library.scan_reel(Path(args.reel_root), table.ids, [root / "captures"])
     stage_d = library.scan_stage_d([Path(p) for p in args.stage_d_root or library.STAGE_D_ROOTS], table.ids)
     entries = library.build_entries(table, reel, stage_d, root, ffmpeg, args.limit, family=library.family_fields(table))
+    ocr_binary = None
+    if not args.no_ocr:
+        try:
+            ocr_binary = analysis.compile_ocr(root)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+            print(f"title-screen detection skipped: {err}", file=sys.stderr)
+    results = analysis.analyze_library(entries, root, ffmpeg, {e.key: e.header_name for e in entries}, ocr_binary=ocr_binary)
+    entries = analysis.apply_analysis(entries, results)
     library.write_library(root, entries)
     print(summary_line(entries))
     return 0
@@ -379,6 +410,14 @@ def cmd_families(args) -> int:
     print(f"{report['roms']} ROMs in {report['families']} families; roles {report['roles']}; "
           f"{report['index_entries']} index entries folded into {report['roms']} ROMs by the ledger ({len(report['same_rom_in_several_index_entries'])} ROMs had several)"
           + (f"; {len(report['normalized_hash_collisions'])} normalized-hash collisions" if args.hash else "") + f" -> {out}")
+    return 0
+
+
+def cmd_calibrate(args) -> int:
+    root = Path(args.root)
+    approved = {a.rom_sha12 for a in ApprovalStore(root / "approvals.jsonl").current() if a.status == "approved"}
+    report = analysis.calibrate(library.read_library(root), list(PinStore(root / "pins.jsonl").current().values()), approved)
+    print(json.dumps(report, indent=1, sort_keys=True))
     return 0
 
 
@@ -452,11 +491,13 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--reel-root", default=str(library.REEL_ROOT))
     b.add_argument("--stage-d-root", action="append", help="Stage D run directory, newest first (repeatable)")
     b.add_argument("--limit", type=int, help="extract at most this many new frames")
+    b.add_argument("--no-ocr", action="store_true", help="skip title-screen detection (title_detected stays unset)")
     b.set_defaults(fn=cmd_build)
     f = sub.add_parser("families", help="write a private report of game families, variant roles and byte-order twins")
     f.add_argument("--hash", action="store_true", help="also hash every ROM normalized to big-endian and list collisions (reads every ROM)")
     f.add_argument("--out", help="default: <root>/triage/families.json")
     f.set_defaults(fn=cmd_families)
+    sub.add_parser("calibrate", help="precision and recall of the automatic flags and title detection against the human pins and approvals").set_defaults(fn=cmd_calibrate)
     sub.add_parser("status", help="tile and frame counts").set_defaults(fn=cmd_status)
     c = sub.add_parser("capture-missing", help="capture live-VI ROMs that have no frame, with a cached corpus-reel binary")
     c.add_argument("--bin", required=True, help="a cached fn64-corpus-reel binary (scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA)")

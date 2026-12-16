@@ -49,6 +49,11 @@
   .pill.d2 { color:var(--ok); border-color:var(--ok); background:#3fb27f22; }
   .pill.appr { color:var(--ok); border-color:var(--ok); } .pill.chg { color:var(--warn); border-color:var(--warn); background:#d9a44122; }
   .pill.pin { color:var(--violet); border-color:var(--violet); }
+  .pill.auto { color:var(--warn); border:1px dashed var(--warn); font-style:italic; background:none; }
+  .pill.title { color:var(--blue); border-color:var(--blue); background:#4a90e222; }
+  .repchip { position:absolute; left:4px; bottom:4px; max-width:60%; background:#000b; color:#ddd; font-size:10px; padding:0 5px; border-radius:3px; pointer-events:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .mk.k-auto { background:#d9a441; border:2px dashed #fff; border-radius:3px; cursor:help; color:#000; }
+  .autolist { display:flex; flex-direction:column; gap:3px; margin-top:6px; } .autolist div { font-size:12px; color:var(--dim); } .autolist .pill { margin-right:4px; }
   .tag { font-size:11px; padding:0 5px; border-radius:3px; background:#f0b42922; color:var(--flag); }
   .flagbtn { position:absolute; top:4px; left:4px; background:#000a; border-color:#fff3; padding:0 6px; font-size:15px; line-height:20px; z-index:1; }
   .flagged .flagbtn { color:var(--flag); border-color:var(--flag); }
@@ -102,6 +107,7 @@
     .famrow .tile { flex:1 1 150px; }
     #modal { padding:0; } .card { border-radius:0; border:0; padding:8px; }
     button, select, input[type=text], input[type=number] { min-height:38px; font-size:14px; }
+    select { max-width:100%; }
     .bar button { flex:1 1 auto; } header { padding:6px 8px; } #grid { grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:6px; padding:6px; }
   }
 </style>
@@ -116,6 +122,8 @@
   <label>Approval <select id="appr"><option value="">any</option><option value="approved">approved</option><option value="none">unapproved</option><option value="changed">changed since approved</option></select></label>
   <label>Pins <select id="pins"><option value="">any</option><option value="has">has pins</option><option value="none">no pins</option></select></label>
   <label>Pin kind <select id="pinkind"></select></label>
+  <label>Title screen <select id="title"><option value="">any</option><option value="yes">detected ✓</option><option value="no">not detected</option><option value="unknown">not analysed</option></select></label>
+  <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="none">none</option></select></label>
   <label>Sort <select id="sort">
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
     <option value="blocker">blocker</option><option value="title">title</option><option value="flagged">flagged first</option><option value="noframe">frameless first</option>
@@ -140,12 +148,15 @@ const $ = id => document.getElementById(id);
 const esc = t => String(t ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const img = (t, n) => `/img/${t.id}/${n}.jpg`;
 const rank = t => t.d_tier == null ? -1 : D_RANK[t.d_tier];
-const mainFrame = t => t.steady || t.first || (t.frames.length ? t.frames[t.frames.length - 1].name : null);
+const mainFrame = t => t.rep_frame || t.steady || t.first || (t.frames.length ? t.frames[t.frames.length - 1].name : null);
+const REP_LABEL = { "title screen": "title screen", "most detail": "most detail", "only content frame": "only content frame" };
+const FLAG_LABEL = { bottom_half_blank: "bottom half blank", static: "static" };
 const frameOf = (t, n) => t.frames.find(f => f.name === n);
 const famKey = t => t.game_code || t.id;
 const famOf = t => S.fam.get(famKey(t));
 const famSize = t => (famOf(t) || { members: [t] }).members.length;
-const pinsOf = t => S.pins.filter(p => p.rom_sha12 === t.id);
+const pinsOf = t => S.pins.filter(p => p.rom_sha12 === t.id && p.source !== "auto");
+const autoOf = t => t.auto_flags || [];
 const activeAppr = t => S.appr.filter(a => a.rom_sha12 === t.id && a.status === "approved");
 const apprFor = (t, n) => activeAppr(t).find(a => a.frame === n);
 function tileAppr(t) {
@@ -180,6 +191,14 @@ function passes(t) {
   if (pf === "has" && !ps.length) return false;
   if (pf === "none" && ps.length) return false;
   const pk = $("pinkind").value; if (pk && !ps.some(p => p.kind === pk)) return false;
+  const ti = $("title").value;
+  if (ti === "yes" && t.title_detected !== true) return false;
+  if (ti === "no" && t.title_detected !== false) return false;
+  if (ti === "unknown" && t.title_detected != null) return false;
+  const af = $("auto").value;
+  if (af === "any" && !autoOf(t).length) return false;
+  if (af === "none" && autoOf(t).length) return false;
+  if (af.startsWith("flag:") && !autoOf(t).some(x => x.flag === af.slice(5))) return false;
   const q = $("q").value.trim().toLowerCase();
   return !q || t.id.startsWith(q) || t.key.startsWith(q) || t.game_code.toLowerCase() === q || t.title.toLowerCase().includes(q);
 }
@@ -203,7 +222,9 @@ const tagChips = t => t.flag ? t.flag.tags.map(g => `<span class="tag">${esc(g)}
 function badges(t) {
   const ap = tileAppr(t);
   const own = pinsOf(t).length, fam = !S.allv && famOf(t) ? famOf(t).members.reduce((n, m) => n + pinsOf(m).length, 0) : own;
-  return (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
+  const auto = autoOf(t).map(a => `<span class="pill auto" title="automatic, not a person's pin: ${esc(a.note)} (frame ${esc(a.frame)})">⚠ ${FLAG_LABEL[a.flag] || esc(a.flag)} · auto</span>`).join("");
+  const title = t.title_detected ? `<span class="pill title" title="${esc(t.title_why)} (frame ${esc(t.title_frame)}, score ${t.title_score})">title screen ✓</span>` : "";
+  return title + auto + (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
     + (fam ? `<span class="pill pin" title="${fam === own ? "pins on this ROM" : `${fam} pins across the family's variants, ${own} on this ROM`}">📍${fam}</span>` : "");
 }
 const rolePill = t => t.variant_role === "primary" ? "" : `<span class="pill role-${t.variant_role}" title="${esc(t.variant_note)}">${t.variant_role}</span>`;
@@ -213,7 +234,8 @@ function shotHtml(t) {
   const m = mainFrame(t);
   if (!m) return `<div class="shot">${t.frame_state === "blank" ? "blank capture" : "no frame yet"}</div>`;
   const inset = t.first && t.first !== m ? `<img class="inset" loading="lazy" src="${img(t, t.first)}" alt="">` : "";
-  return `<div class="shot"><img loading="lazy" src="${img(t, m)}" alt="">${inset}</div>`;
+  const why = t.rep_frame === m && REP_LABEL[t.rep_reason] ? `<span class="repchip" title="the tile shows ${esc(m)}: ${esc(REP_LABEL[t.rep_reason])}">${esc(m)} · ${esc(REP_LABEL[t.rep_reason])}</span>` : "";
+  return `<div class="shot"><img loading="lazy" src="${img(t, m)}" alt="">${inset}${why}</div>`;
 }
 
 function famBadge(t) {
@@ -359,8 +381,12 @@ const pinNo = (t, p) => pinsOf(t).findIndex(x => x.id === p.id) + 1;
 function drawStage() {
   const t = S.open, f = frameOf(t, S.pick), ov = $("overlay");
   $("bigimg").src = f ? img(t, f.name) : "";
-  $("cap").textContent = f ? `${f.label} · capture ${f.source} · field ${f.field} · fn64 ${f.fn64_sha || "?"} · sha ${t.id}` : "";
+  $("cap").textContent = f ? `${f.name === t.rep_frame && REP_LABEL[t.rep_reason] ? `★ tile frame (${REP_LABEL[t.rep_reason]}) · ` : ""}${f.label} · capture ${f.source} · field ${f.field} · fn64 ${f.fn64_sha || "?"} · sha ${t.id}` : "";
   let h = "";
+  for (const a of autoOf(t).filter(a => a.frame === S.pick)) {
+    const pos = { bottom_half_blank: [0.5, 0.75] }[a.flag] || [0.5, 0.5];
+    h += `<div class="mk k-auto" data-auto="${esc(a.flag)}" style="left:${pos[0] * 100}%;top:${pos[1] * 100}%" title="automatic: ${esc(FLAG_LABEL[a.flag] || a.flag)}: ${esc(a.note)}">A</div>`;
+  }
   for (const p of pinsOf(t).filter(p => p.frame === S.pick)) {
     const r = p.payload.region;
     if (r && S.sel === p.id) h += `<div class="rg" style="left:${r.x0 * 100}%;top:${r.y0 * 100}%;width:${(r.x1 - r.x0) * 100}%;height:${(r.y1 - r.y0) * 100}%"></div>`;
@@ -378,7 +404,7 @@ function drawStrip() {
   $("strip").innerHTML = t.frames.map(f => {
     const n = pinsOf(t).filter(p => p.frame === f.name).length, a = apprFor(t, f.name);
     return `<figure data-n="${f.name}" class="${f.name === S.pick ? "on" : ""}"><img loading="lazy" src="${img(t, f.name)}" alt="">
-      ${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}<figcaption>${esc(f.label)}</figcaption></figure>`;
+      ${f.name === t.title_frame && t.title_detected ? `<span class="b">title</span>` : ""}${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}<figcaption>${esc(f.label)}</figcaption></figure>`;
   }).join("");
 }
 function fieldsHtml(kind, v) {
@@ -416,6 +442,7 @@ function drawPinPanel() {
   }
   const list = pinsOf(t);
   if (list.length) h += `<div class="pinlist">${list.map(x => `<button data-pinrow="${x.id}"><span class="pill pin">#${pinNo(t, x)}</span>${x.kind} · ${esc(x.frame)} · ${esc((x.payload.text || x.payload.button || x.payload.category || x.payload.note || "").slice(0, 28))} · ${x.status}</button>`).join("")}</div>`;
+  if (autoOf(t).length) h += `<div class="autolist"><h3>Automatic flags (read-only)</h3>${autoOf(t).map(a => `<div><span class="pill auto">${FLAG_LABEL[a.flag] || esc(a.flag)}</span>${esc(a.note)} · frame ${esc(a.frame)}</div>`).join("")}</div>`;
   $("pinpanel").innerHTML = h;
 }
 function startDraft(x, y, region, kind, values) {
@@ -612,7 +639,7 @@ document.addEventListener("keydown", e => {
   else if (KEYS[k] === "approve") approveCurrent();
   else if (KEYS[k] && S.pick) { e.preventDefault(); setKind(KEYS[k]); }
 });
-for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "sort"]) $(id).addEventListener("change", render);
+for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "auto", "sort"]) $(id).addEventListener("change", render);
 $("q").addEventListener("input", render);
 $("review").addEventListener("click", startQueue);
 $("allv").checked = S.allv;

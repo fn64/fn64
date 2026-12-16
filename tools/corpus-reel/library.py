@@ -62,8 +62,8 @@ LOAD_CEILING = 24.0
 PRESET_TAGS = ("wrong-colors", "garbage", "title-ok", "not-title", "frozen")
 NOTE_LIMIT = 2000
 FLAG_SCHEMA = "fn64.corpus-reel.flag.v1"
-LIBRARY_SCHEMA = "fn64.corpus-library.v3"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields
-READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
+LIBRARY_SCHEMA = "fn64.corpus-library.v4"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis
+READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
 
 ID_RE = re.compile(r"[0-9a-f]{%d}" % ID_LEN)
 SNAP_RE = re.compile(r"snap-(\d+)\.png")
@@ -336,6 +336,14 @@ class LibraryEntry:
     variant_role: str = "primary"  # see families.ROLES
     variant_of: str | None = None  # key of the ROM this one is a variant of
     variant_note: str = ""  # why, in bytes and header fields; other ROMs by 12-hex id
+    header_name: str = ""  # the ROM header's internal name; local
+    rep_frame: str | None = None  # the frame the tile shows: never uniform when any frame is not
+    rep_reason: str = ""  # title screen, most detail, only content frame or uniform
+    title_detected: bool | None = None  # a frame reads as a title screen; None: not analysed
+    title_frame: str | None = None
+    title_score: float = 0.0
+    title_why: str = ""  # the header-name share and the generic phrases that matched
+    auto_flags: list[dict] = field(default_factory=list)  # analysis.AutoFlag as dicts: flag, frame, score, note
 
     @property
     def family(self) -> str:
@@ -366,7 +374,7 @@ def family_fields(table: RomTable, log=print) -> dict[str, dict]:
             log(f"no header for {row.id}: {err}")
     roles = families.classify(members, lambda p: Path(p).read_bytes())
     return {m.key: {"game_code": m.header.game_code if families.GAME_CODE_RE.fullmatch(m.header.game_code) else "",
-                    "country": m.header.country, "revision": m.header.revision, "rom_size": m.header.size,
+                    "country": m.header.country, "revision": m.header.revision, "rom_size": m.header.size, "header_name": m.header.name,
                     "variant_role": roles[m.key].role, "variant_of": roles[m.key].of, "variant_note": roles[m.key].note}
             for m in members}
 

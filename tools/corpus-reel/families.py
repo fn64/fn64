@@ -61,6 +61,7 @@ class Header:
     country: str
     revision: int
     size: int
+    name: str = ""  # the 20-byte internal name at 0x20, trimmed
 
 
 def parse_header(head: bytes, size: int) -> Header:
@@ -68,7 +69,7 @@ def parse_header(head: bytes, size: int) -> Header:
     if len(head) < HEADER_LEN:
         raise FamilyError("file is shorter than the 64-byte header")
     big = normalize(head[:HEADER_LEN])
-    return Header(big[0x3B:0x3E].decode("ascii", "replace"), chr(big[0x3E]), big[0x3F], size)
+    return Header(big[0x3B:0x3E].decode("ascii", "replace"), chr(big[0x3E]), big[0x3F], size, big[0x20:0x34].decode("ascii", "replace").replace("\x00", " ").strip())
 
 
 def read_header(path: Path) -> Header:

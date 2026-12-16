@@ -52,7 +52,7 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
     python3 tools/corpus-reel/grid.py status
 
 - `library.py` is the data layer and `grid.py` is the web UI over it. The index,
-  `<root>/library.json` (`fn64.corpus-library.v1`), holds per ROM: the key, a local display name,
+  `<root>/library.json` (`fn64.corpus-library.v4`; older indexes still read), holds per ROM: the key, a local display name,
   stage badges, the Stage D tier, the blocker, and frame paths relative to the root. A launcher
   reads that file and `flags.jsonl`; it needs nothing from the grid.
 - Stage badges and the blocker come from the corpus ledger, opened read-only (`mode=ro`); the grid
@@ -133,6 +133,43 @@ and none of it is for git (a pin can hold on-screen text and titles).
   non-uniform, unapproved D1 and D2, the rest. Keys: A approve, B visual_bug pin, P press pin, E
   expect box, N note, J or right arrow next, K or left arrow previous, S skip. Progress is kept in the
   browser. The layout works from a phone on the LAN.
+
+### Frame analysis
+
+`grid.py build` also reads every frame once, locally, and writes the result into `library.json`
+(`fn64.corpus-library.v4`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
+thumbnails and recognised text are cached under `<root>/analysis/` (private, never for git: the text is
+what is on the games' screens); a frame is read again only if its file changed. `build --no-ocr` skips
+the text pass and leaves `title_detected` unset (null), never false.
+
+- Tile frame: `rep_frame` and `rep_reason`. Never a uniform (black, white or flat) frame while any frame
+  is not uniform. A detected title screen wins; otherwise the frame with the most to look at (histogram
+  entropy plus edge strength), with a small lean toward later frames over boot logos. The tile shows the
+  chosen frame's name and why; the frame view marks it with a star. ROMs with no frame, or only uniform
+  frames, keep the old fallback.
+- Auto flags, in `auto_flags` and in the pin feed as `source: "auto"`, kind `auto`. They are not in
+  `pins.jsonl`, `build` recomputes them, the server refuses to update or delete them, and the grid draws
+  them dashed with an A and "auto" on the pill, so they are never mistaken for a person's pin.
+  - `bottom_half_blank`: the picture ends at 40 to 62% of the frame height, everything below is one level,
+    and the part above has real contrast, on at least two frames and a third of the strip.
+  - `static`: the last half of the strip (at least three frames) differs between neighbours by at most 1.0
+    of 255. Nobody labelled this one; the cut was picked from the spread of the corpus.
+- Title screens: `title_detected`, `title_frame`, `title_score`, `title_why` (null when not analysed).
+  The text comes from macOS Vision through `ocr.swift`, compiled by the system `swiftc` into
+  `<root>/bin/` on first use (no installs; if it cannot compile, `build` says so and goes on without
+  titles). A frame scores from `title_phrases.json` (generic phrases only, weighted, grouped strong, menu,
+  legal and negative) and from the ROM header's internal name, which counts only in big lettering.
+  Menu phrases must stand on their own line, legal lines only lift a score that is already there, a
+  screen full of text never scores, and "controller pak" style dialogs cap a frame below the line
+  (0.6). The ROM is detected when its best frame reaches it. The grid has a "title screen ✓" pill and filter.
+- `python3 tools/corpus-reel/grid.py calibrate` compares the auto results with the person's pins (a pin
+  saying "bottom half" or "title") and approvals (an approved ROM counts as a negative for the cut) and
+  prints recall, precision on the labelled ROMs, the missed ROMs and the unlabelled hits.
+
+Measured on the 198 ROMs with frames (15 Dec 2026 corpus): `bottom_half_blank` flagged 22 ROMs, 6 of
+the 7 labelled, 0 of the 20 approved ROMs (the miss has detail in its lower half). `title_detected` held
+64 ROMs and caught 4 of the 8 labelled; by eye 54 of 64 were real title or start screens and the rest were
+legal, logo or dialog screens. Title text that is a stylised logo is not read.
 
 Not there yet: a Play button. `fn64-shell` (the `fn64` binary) is the windowed runner, but it
 plays a game only when one is linked at build time (`build.rs` reads `ROM` plus `RECOMPILED_DIR`,

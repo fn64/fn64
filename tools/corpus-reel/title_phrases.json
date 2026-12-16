@@ -1,0 +1,116 @@
+{
+  "schema": "fn64.corpus-reel.title-phrases.v1",
+  "note": "Generic words that title and start screens show, matched fuzzily against what Vision reads off a frame. strong: enough alone. menu: adds up to 0.8. legal: only supports a score already at 0.4. negative: screens that say these are dialogs, not titles. Phrases must stand nearly alone on their line.",
+  "phrases": [
+    {
+      "text": "press start",
+      "weight": 1.0,
+      "group": "strong"
+    },
+    {
+      "text": "push start",
+      "weight": 1.0,
+      "group": "strong"
+    },
+    {
+      "text": "press start button",
+      "weight": 1.0,
+      "group": "strong"
+    },
+    {
+      "text": "press any button",
+      "weight": 1.0,
+      "group": "strong"
+    },
+    {
+      "text": "press enter",
+      "weight": 1.0,
+      "group": "strong"
+    },
+    {
+      "text": "start game",
+      "weight": 0.6,
+      "group": "menu"
+    },
+    {
+      "text": "new game",
+      "weight": 0.6,
+      "group": "menu"
+    },
+    {
+      "text": "continue",
+      "weight": 0.5,
+      "group": "menu"
+    },
+    {
+      "text": "load game",
+      "weight": 0.5,
+      "group": "menu"
+    },
+    {
+      "text": "options",
+      "weight": 0.4,
+      "group": "menu"
+    },
+    {
+      "text": "1 player",
+      "weight": 0.4,
+      "group": "menu"
+    },
+    {
+      "text": "2 players",
+      "weight": 0.4,
+      "group": "menu"
+    },
+    {
+      "text": "password",
+      "weight": 0.3,
+      "group": "menu"
+    },
+    {
+      "text": "licensed by nintendo",
+      "weight": 0.5,
+      "group": "legal"
+    },
+    {
+      "text": "all rights reserved",
+      "weight": 0.4,
+      "group": "legal"
+    },
+    {
+      "text": "©",
+      "weight": 0.3,
+      "group": "legal"
+    },
+    {
+      "text": "controller pak",
+      "weight": 1.0,
+      "group": "negative"
+    },
+    {
+      "text": "rumble pak",
+      "weight": 1.0,
+      "group": "negative"
+    },
+    {
+      "text": "cannot be saved",
+      "weight": 1.0,
+      "group": "negative"
+    },
+    {
+      "text": "not inserted",
+      "weight": 1.0,
+      "group": "negative"
+    },
+    {
+      "text": "corrupted",
+      "weight": 1.0,
+      "group": "negative"
+    },
+    {
+      "text": "data has been lost",
+      "weight": 1.0,
+      "group": "negative"
+    }
+  ]
+}
