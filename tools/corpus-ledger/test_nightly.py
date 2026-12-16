@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -165,6 +166,7 @@ class NightlyTests(unittest.TestCase):
         plist = plistlib.loads(nightly.plist_text(repo).encode())
         self.assertEqual(plist["ProgramArguments"], [nightly.PYTHON, str(nightly.BOOT), str(repo)])
         self.assertEqual(plist["WorkingDirectory"], str(nightly.HOME))
+        self.assertIsNotNone(shutil.which("cargo", path=plist["EnvironmentVariables"]["PATH"]))
         boot = root / "home" / "nightly-boot.py"
         boot.parent.mkdir()
         boot.write_text(nightly.BOOT_TEXT)

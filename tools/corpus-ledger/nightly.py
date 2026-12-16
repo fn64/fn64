@@ -1164,6 +1164,8 @@ def cmd_run(ns) -> int:
         return 0
     night = None
     try:
+        if shutil.which("cargo") is None:
+            raise NightlyError(f"cargo is not on PATH ({os.environ.get('PATH')}); the probes cannot be built")
         night = Night(ns, q, date)
         if night.state.get("finished_at"):
             print(f"nightly: {date} finished at {night.state['finished_at']}")
@@ -1227,6 +1229,9 @@ os.replace(script + ".tmp", script)
 os.execv(sys.executable, [sys.executable, script, "tick", "--repo", repo])
 """
 PYTHON = "/opt/homebrew/bin/python3"
+# The probes are built with cargo, which rustup installs outside launchd's default PATH.
+TICK_PATH = ":".join(["/opt/homebrew/opt/rustup/bin", str(Path.home() / ".cargo/bin"), "/opt/homebrew/bin",
+                      "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
 
 
 def plist_text(repo: Path) -> str:
@@ -1241,7 +1246,7 @@ def plist_text(repo: Path) -> str:
   <key>WorkingDirectory</key><string>{escape(str(HOME))}</string>
   <key>StartCalendarInterval</key><dict><key>Minute</key><integer>5</integer></dict>
   <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <dict><key>PATH</key><string>{escape(TICK_PATH)}</string></dict>
   <key>StandardOutPath</key><string>{escape(str(HOME / 'launchd.log'))}</string>
   <key>StandardErrorPath</key><string>{escape(str(HOME / 'launchd.log'))}</string>
 </dict>

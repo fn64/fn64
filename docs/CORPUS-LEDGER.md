@@ -541,7 +541,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   nightly directory, the shape of `dev.fn64.main-watch`. macOS privacy (TCC)
   checks a launchd job's access to `/Volumes/External`. A job without the
   grant blocks or fails with `Interrupted system call` at its first access
-  there. It starts or resumes
+  there. Its PATH adds rustup's and `~/.cargo/bin`, because the probes are
+  built with cargo; a tick that cannot find cargo alerts before it starts
+  the night. It starts or resumes
   tonight's run only inside the queue's window, 06:00-14:00Z by default.
 - **What:** `nightly/queue.json` lists the jobs. Lanes edit it to add, remove,
   enable or reorder them. Enabled jobs run one at a time, lowest `priority`
