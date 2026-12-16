@@ -515,7 +515,12 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
 
 - **When:** a launchd agent (`nightly.py install`, label
   `dev.fn64.corpus-nightly`) ticks hourly at :05. Each tick runs origin/main's
-  `nightly.py`, so a landed fix applies within the hour. It starts or resumes
+  `nightly.py`, so a landed fix applies within the hour. The agent runs
+  `/opt/homebrew/bin/python3 nightly/nightly-boot.py` directly from the
+  nightly directory, the shape of `dev.fn64.main-watch`. macOS privacy (TCC)
+  checks a launchd job's access to `/Volumes/External`. A job without the
+  grant blocks or fails with `Interrupted system call` at its first access
+  there. It starts or resumes
   tonight's run only inside the queue's window, 06:00-14:00Z by default.
 - **What:** `nightly/queue.json` lists the jobs. Lanes edit it to add, remove,
   enable or reorder them. Enabled jobs run one at a time, lowest `priority`

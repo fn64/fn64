@@ -36,6 +36,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 # Job modules load from the night's export and `import nightly`; run as a
 # script (or as launchd's nightly-main.py copy), that must be this module.
@@ -1002,25 +1003,40 @@ def cmd_status(ns) -> int:
     return 0
 
 
+# launchd's entry. It runs python3 directly, with no shell wrapper, from HOME rather
+# than the external volume, the same shape as dev.fn64.main-watch: macOS (TCC)
+# attributes volume access to the job's own program. Each tick runs origin/main's
+# nightly.py, so a landed fix applies the next hour.
+BOOT = HOME / "nightly-boot.py"
+BOOT_TEXT = """\
+import os, subprocess, sys
+repo, script = sys.argv[1], os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly-main.py")
+subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", "main"], check=True, timeout=600)
+src = subprocess.run(["git", "-C", repo, "show", "origin/main:tools/corpus-ledger/nightly.py"],
+                     check=True, capture_output=True, timeout=120).stdout
+with open(script + ".tmp", "wb") as fh:
+    fh.write(src)
+os.replace(script + ".tmp", script)
+os.execv(sys.executable, [sys.executable, script, "tick", "--repo", repo])
+"""
+PYTHON = "/opt/homebrew/bin/python3"
+
+
 def plist_text(repo: Path) -> str:
-    script = HOME / "nightly-main.py"
-    # Each tick runs origin/main's nightly.py, so a landed fix applies the next hour.
-    shell = (f"git -C '{repo}' fetch -q origin main && "
-             f"git -C '{repo}' show origin/main:tools/corpus-ledger/nightly.py > '{script}.tmp' && "
-             f"mv '{script}.tmp' '{script}' && exec /opt/homebrew/bin/python3 '{script}' tick --repo '{repo}'")
+    args = "".join(f"<string>{escape(a)}</string>" for a in (PYTHON, str(BOOT), str(repo)))
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>/bin/zsh</string><string>-c</string><string>{shell}</string></array>
+  <array>{args}</array>
+  <key>WorkingDirectory</key><string>{escape(str(HOME))}</string>
   <key>StartCalendarInterval</key><dict><key>Minute</key><integer>5</integer></dict>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
-  <key>StandardOutPath</key><string>{HOME / 'launchd.log'}</string>
-  <key>StandardErrorPath</key><string>{HOME / 'launchd.log'}</string>
-  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>{escape(str(HOME / 'launchd.log'))}</string>
+  <key>StandardErrorPath</key><string>{escape(str(HOME / 'launchd.log'))}</string>
 </dict>
 </plist>
 """
@@ -1029,6 +1045,8 @@ def plist_text(repo: Path) -> str:
 def cmd_install(ns) -> int:
     private_dir(HOME)
     load_queue()
+    BOOT.write_text(BOOT_TEXT)
+    os.chmod(BOOT, 0o600)
     PLIST.write_text(plist_text(Path(ns.repo)))
     uid = os.getuid()
     subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)

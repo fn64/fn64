@@ -144,6 +144,26 @@ class NightlyTests(unittest.TestCase):
         self.assertIn(nightly.PERF_PRESET, names)
         self.assertEqual([j["preset"] for j in nightly.DEFAULT_QUEUE["jobs"] if j["kind"] == "perf"], [nightly.PERF_PRESET])
 
+    def test_launchd_runs_python_directly_and_the_boot_script_runs_origin_mains_tick(self):
+        import plistlib
+        root = Path(self.tmp.name)
+        origin, repo = root / "origin", root / "clone"
+        git = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+        git("init", "-q", "-b", "main", str(origin))
+        (origin / "tools/corpus-ledger").mkdir(parents=True)
+        (origin / "tools/corpus-ledger/nightly.py").write_text("import sys; print('main tick', sys.argv[1:])\n")
+        git("add", "-A", cwd=origin)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", cwd=origin)
+        git("clone", "-q", str(origin), str(repo))
+        plist = plistlib.loads(nightly.plist_text(repo).encode())
+        self.assertEqual(plist["ProgramArguments"], [nightly.PYTHON, str(nightly.BOOT), str(repo)])
+        self.assertEqual(plist["WorkingDirectory"], str(nightly.HOME))
+        boot = root / "home" / "nightly-boot.py"
+        boot.parent.mkdir()
+        boot.write_text(nightly.BOOT_TEXT)
+        out = subprocess.run([sys.executable, str(boot), str(repo)], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.strip(), f"main tick ['tick', '--repo', '{repo}']")
+
     def test_queue_entries_are_checked_loudly(self):
         bad = [
             ([{"id": "x", "kind": "census", "priority": 1, "enabled": True}, {"id": "x", "kind": "census", "priority": 2}], "repeated"),
@@ -228,17 +248,17 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(nightly.cmd_run(ns), 1)
         self.assertIn("cmd: false exited 1", (self.home / "t2" / "FAILED").read_text())
         self.assertIn("cmd: false exited 1", nightly.ALERTS.read_text())
-        # Outside the window with tonight unfinished and not yet alerted: alert.
-        today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
+        # Outside the window with tonight unfinished and not yet alerted: alert. The clock is
+        # pinned so the window closed earlier the same day, whatever the hour the test runs.
+        now = datetime.now(timezone.utc).replace(hour=12, minute=30)
+        today = f"{now:%Y-%m-%d}"
         nightly.private_dir(self.home / today)
         nightly.write_json(self.home / today / "state.json", {"sha": self.sha, "jobs": {}})
-        now = datetime.now(timezone.utc)
-        h = (now.hour - 2) % 24
-        self.queue([], window={"start_utc": f"{(h - 1) % 24:02d}:00", "end_utc": f"{h:02d}:00"})
+        self.queue([], window={"start_utc": "09:00", "end_utc": "10:00"})
         ns.date, ns.ignore_window = None, False
-        if now.hour >= 2:
+        with mock.patch.object(nightly, "utc_now", return_value=now):
             self.assertEqual(nightly.cmd_run(ns), 1)
-            self.assertIn("never finished", (self.home / today / "FAILED").read_text())
+        self.assertIn("never finished", (self.home / today / "FAILED").read_text())
 
 
     def test_a_pausable_sweep_is_unpaused_for_the_window_and_paused_after(self):
