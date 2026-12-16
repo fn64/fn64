@@ -1061,6 +1061,7 @@ fn fixture_raw_triangle_collector() -> PlanCollector {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     })
 }
 
@@ -1719,6 +1720,7 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let mut color_targets = None;
     let configured_target_extent = backend.configured_target_extent;
@@ -1738,6 +1740,7 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
+            target_rows: Default::default(),
         }),
         reads: CapturedGuestReadAuthority::default(),
         task_guest_read_pool: None,
@@ -2309,6 +2312,7 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let mut color_targets = None;
     let configured_target_extent = backend.configured_target_extent;
@@ -2332,6 +2336,7 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
+            target_rows: Default::default(),
         }),
         reads: CapturedGuestReadAuthority::default(),
         task_guest_read_pool: None,
@@ -2576,6 +2581,7 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let mut color_targets = None;
     let configured_target_extent = backend.configured_target_extent;
@@ -2595,6 +2601,7 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
+            target_rows: Default::default(),
         }),
         reads: CapturedGuestReadAuthority::default(),
         task_guest_read_pool: None,
@@ -2647,6 +2654,7 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let mut color_targets = None;
     let configured_target_extent = backend.configured_target_extent;
@@ -2666,6 +2674,7 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
+            target_rows: Default::default(),
         }),
         reads: CapturedGuestReadAuthority::default(),
         task_guest_read_pool: None,

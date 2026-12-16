@@ -5060,6 +5060,41 @@ fn inherited_color_image_is_keyed_against_the_drawing_packets_rdram() {
     assert_eq!(writes, vec![fb..fb + 8 * ROW_BYTES], "one full-width span over all eight rows");
 }
 
+/// A draw raises its image's rows to the rows it writes: its own lower edge,
+/// clipped by the scissor and by the image's last row in installed RDRAM. An
+/// 8-pixel RGBA16 image 0x40 bytes below the end holds four rows, so a fill
+/// to row 999 under a 1024-row ("unbounded") scissor keys four rows; with
+/// room, a fill to row 11 keys 12; and a tall scissor over a short fill keys
+/// nothing past the configured height.
+#[test]
+fn a_draw_raises_its_image_only_to_the_rows_it_writes() {
+    let mut state = RdpState::default();
+    state.set_color_target_height(2);
+    let rows_after = |fb: u32, lower_right_y: u32, last_row: u32| {
+        let words = vec![
+            word(0, SET_OTHER_MODE, 3 << 20),
+            0,
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
+            fb,
+            word(0, SET_SCISSOR, 0),
+            (8 << 2 << 12) | lower_right_y,
+            word(0, SET_FILL_COLOR, 0),
+            0,
+            word(0, FILL_RECTANGLE, ((3 << 2) << 12) | (last_row << 2)),
+            0,
+        ];
+        let decoded = decode_raw_dpc_for_planning(submit(packet(1, words, &[])), &state)
+            .unwrap_or_else(|error| panic!("the fill plans: {error}"));
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        let image = ColorImage::from_wire(ImageFormat::Rgba, PixelSize::Bits16, 8, layout.address(fb).unwrap());
+        decoded.color_target_rows(image)
+    };
+    assert_eq!(rows_after(LAYOUT_BYTES - 0x40, 4092, 999), Some(4));
+    assert_eq!(rows_after(0x1000, 12 << 2, 11), Some(12));
+    assert_eq!(rows_after(0x1000, 4092, 1), Some(2));
+    assert_eq!(rows_after(0x1000, 2 << 2, 11), Some(2));
+}
+
 /// #374: an 8-pixel RGBA16 image 0x40 bytes below the end of RDRAM has four
 /// resident rows against a configured height of eight. The key stops at the
 /// last resident row, so a draw inside those rows writes exactly its own rows

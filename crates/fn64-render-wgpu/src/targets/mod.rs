@@ -230,6 +230,71 @@ impl<'a> ExactColorRowBandMut<'a> {
     }
 }
 
+/// The rows each colour image keys past the host's configured height.
+///
+/// A colour image has no height on hardware: the RDP writes whatever rows
+/// the scissor admits, and the VI reads as many rows as its Y scale and
+/// window ask for. A hi-res game binds a 640x480 image under a 480-row
+/// scissor while the host configures 240-row targets, so a key cut at the
+/// configured height drops every row the VI reads below row 240.
+///
+/// An image keys the tallest row any draw into it has been scissored to,
+/// never fewer than the configured height. The decoder records the rows here
+/// as it plans each packet, and the executor reads them back from the
+/// packet's carry-in, so both bind the same key. The rows stick to the image
+/// across packets: a later packet that draws into it under a shorter scissor
+/// (a HUD, one split-screen viewport) keys the same target and the same depth
+/// extent instead of a shorter one that supersedes it. An image only ever
+/// drawn within the configured height has no entry and keys exactly as
+/// before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColorImageRows {
+    /// `(address, width, rows)`, least recently raised first; the first
+    /// `len` are live.
+    entries: [(u32, u32, u32); Self::CAPACITY],
+    len: usize,
+}
+
+impl ColorImageRows {
+    /// Distinct tall images remembered; the least recently raised drops
+    /// first. Retail games bind a handful of framebuffers.
+    const CAPACITY: usize = 8;
+
+    fn live(&self) -> &[(u32, u32, u32)] {
+        &self.entries[..self.len]
+    }
+
+    /// The rows `image` keys when the host configures `configured_height`.
+    /// A configured height of zero stays zero.
+    pub(crate) fn rows(&self, image: ColorImage, configured_height: u32) -> u32 {
+        if configured_height == 0 {
+            return 0;
+        }
+        let remembered = self
+            .live()
+            .iter()
+            .find(|(address, width, _)| *address == image.address().get() && *width == image.width())
+            .map_or(0, |(_, _, rows)| *rows);
+        remembered.max(configured_height)
+    }
+
+    /// Records that a draw into the image at `address`, `width` pixels wide,
+    /// was scissored to `rows`.
+    pub(crate) fn raise(&mut self, address: u32, width: u32, rows: u32) {
+        let mut live: Vec<(u32, u32, u32)> = self.live().to_vec();
+        let rows = match live.iter().position(|(a, w, _)| *a == address && *w == width) {
+            Some(index) => live.remove(index).2.max(rows),
+            None => rows,
+        };
+        live.push((address, width, rows));
+        if live.len() > Self::CAPACITY {
+            live.remove(0);
+        }
+        self.len = live.len();
+        self.entries[..self.len].copy_from_slice(&live);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ColorTargetKey {
     address: PhysicalAddress,
@@ -2931,6 +2996,29 @@ mod tests;
 mod sparse_checkpoint_tests {
     use super::*;
     use fn64_render_ir::{AccessMode, AccessPurpose, OperationId, RdramResource, ResourceAccess};
+
+    /// An image keys the configured height until a draw into it is
+    /// scissored taller; the rows then stick, and a zero configured height
+    /// stays zero.
+    #[test]
+    fn colour_image_rows_stick_to_the_image_above_the_configured_height() {
+        let layout = PhysicalMemoryLayout::try_new(0x80_0000).unwrap();
+        let image = |address: u32, width| {
+            ColorImage::from_wire(ImageFormat::Rgba, PixelSize::Bits16, width, layout.address(address).unwrap())
+        };
+        let mut rows = ColorImageRows::default();
+        assert_eq!(rows.rows(image(0x10_0000, 640), 240), 240);
+        rows.raise(0x10_0000, 640, 480);
+        rows.raise(0x10_0000, 640, 120);
+        assert_eq!(rows.rows(image(0x10_0000, 640), 240), 480);
+        assert_eq!(rows.rows(image(0x10_0000, 320), 240), 240);
+        assert_eq!(rows.rows(image(0x20_0000, 640), 240), 240);
+        assert_eq!(rows.rows(image(0x10_0000, 640), 0), 0);
+        for index in 0..8 {
+            rows.raise(0x30_0000 + index * 0x1000, 64, 300);
+        }
+        assert_eq!(rows.rows(image(0x10_0000, 640), 240), 240);
+    }
 
     fn row_bin_patch(
         access: ResourceAccess,

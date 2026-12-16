@@ -97,6 +97,9 @@ pub(super) struct PlanCollector {
     /// that command's own stream position -- never a single
     /// whole-plan-final value.
     pub(super) draw: RdpDrawState,
+    /// The rows each colour image keys in this submission, as the decoder
+    /// planned them ([`RawDpcCarryIn::target_rows`]).
+    pub(super) target_rows: crate::targets::ColorImageRows,
     /// One entry per admitted `Triangle` command, in plan order. `draw`'s
     /// `Err` names exactly which state (`OtherMode` or `CombineParams`) was
     /// still unset at that triangle's own stream position.
@@ -237,6 +240,7 @@ impl PlanCollector {
             loads: Vec::new(),
             accesses: Vec::new(),
             next_command_index: 0,
+            target_rows: carry_in.target_rows,
             draw: carry_in.draw,
             triangles: Vec::new(),
             fills: Vec::new(),
@@ -620,7 +624,7 @@ pub(super) fn plan_raw_dpc_inner(
             &decoded,
             durable_state,
             stamp,
-            height,
+            |image| decoded.color_target_rows(image).unwrap_or(height),
         )
     });
     let accesses = decoded.resource_plan().accesses().to_vec();

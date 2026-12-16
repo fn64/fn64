@@ -2407,6 +2407,7 @@ fn plan_collector_snapshots_distinct_fog_colors_through_a_and_b_triangles() {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
 
     let fog_a = fixture_set_fog_color(0x7777_7777);
@@ -2505,6 +2506,7 @@ fn plan_collector_snapshots_scissor_per_triangle() {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
 
     let scissor_a = fixture_set_scissor(0, 4, 8, 12, 16);
@@ -2577,6 +2579,7 @@ fn plan_collector_carries_a_seeded_scissor_into_a_packet_that_sets_none() {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let triangle = fixture_triangle(0.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
@@ -2721,6 +2724,7 @@ fn plan_collector_binds_the_tile_a_raw_triangle_s_own_wire_word_names() {
             tiles: tiles,
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
 
     let triangle = fixture_raw_triangle_naming_tile(5);
@@ -2777,6 +2781,7 @@ fn plan_collector_binds_tile_zero_when_a_raw_triangle_s_wire_word_names_it() {
             tiles: tiles,
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
 
     // `0x0808_0000`: opcode 0x08 in bits 29:24, LEVEL's low bit set at
@@ -2946,6 +2951,7 @@ fn plan_collector_snapshots_distinct_env_and_prim_colors_through_a_and_b_triangl
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
 
     let env_a = fixture_set_env_color(0x1111_1111);
@@ -3012,6 +3018,7 @@ fn plan_collector_seeded_env_and_prim_color_resolve_a_triangle_with_no_in_plan_s
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let triangle = fixture_triangle(1.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
@@ -3040,6 +3047,7 @@ fn plan_collector_snapshots_power_on_registers_for_a_triangle_with_no_state_comm
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let triangle = fixture_triangle(0.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
@@ -3078,6 +3086,7 @@ fn plan_collector_seeded_resolves_a_triangle_with_no_in_plan_state_of_its_own() 
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let triangle = fixture_triangle(1.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
@@ -3110,6 +3119,7 @@ fn plan_collector_snapshots_each_triangle_at_its_own_stream_position_not_the_fin
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
 
     let first_triangle = fixture_triangle(0.0);
@@ -3156,6 +3166,7 @@ fn plan_collector_lets_an_in_plan_set_other_mode_override_the_seed() {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
 
     let changed_other_mode = fixture_set_other_mode(1 << 19, 0);
@@ -3192,6 +3203,7 @@ fn plan_collector_walks_a_triangle_only_plan_without_panicking() {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let triangle = fixture_triangle(0.0);
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
