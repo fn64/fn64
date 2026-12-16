@@ -49,17 +49,12 @@
 //    them. Until then the two lanes at least fail the same way instead of
 //    one aborting while the other paints palette bytes as a picture.
 //
-//    Two known differences from the CPU reader remain on this arm, both
-//    pinned by tests in `targets/triangle_pipeline/tests.rs` rather than
-//    resolved here:
+//    One known difference from the CPU reader remains on this arm, pinned
+//    by a test in `targets/triangle_pipeline/tests.rs` rather than resolved
+//    here (a 16-bit texel's unwritten low byte no longer splits the lanes:
+//    both read power-on zero, see
+//    `a_sixteen_bit_tlut_texel_with_an_unwritten_low_byte_reads_like_the_shader`):
 //
-//      * At 16 bits the CPU reads BOTH bytes of the big-endian texel and
-//        then discards the low one, so it refuses when the low byte is
-//        invalid; this shader reads only the high byte. Public documentation
-//        does not say whether a partially-loaded 16-bit texel's palette index
-//        is well-defined, so neither behaviour is corrected on the other's
-//        authority. See
-//        `a_sixteen_bit_tlut_texel_with_an_invalid_low_byte_splits_the_two_lanes`.
 //      * The CPU refuses a palette selector wider than four bits
 //        (`Ci4Palette::try_new`); this shader masks with `& 0x0f`. Latent --
 //        the reference `SetTile` decode narrows the field -- but
@@ -263,8 +258,11 @@ fn tmem_byte_valid(address: u32) -> bool {
 }
 
 fn tmem_read_byte(address: u32, out_ok: ptr<function, bool>) -> u32 {
+    // Power-on TMEM (docs/HARDWARE-AMBIGUITY.md): a byte no load wrote reads
+    // as zero, as on the CPU reader. The host counts these reads per draw
+    // (`TmemGpuProjection::tile_footprint_has_unwritten`).
+    *out_ok = true;
     if !tmem_byte_valid(address) {
-        *out_ok = false;
         return 0u;
     }
     // Four bytes packed per `u32` word, byte 0 in the low 8 bits (matches

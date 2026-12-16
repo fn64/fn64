@@ -2802,28 +2802,15 @@ fn a_texrect_before_its_load_observably_differs_from_one_after_it() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
     let (_, backward) = plan_and_execute_composed(&mut backend, &mut session, reversed.clone());
-    let error = backward
-        .expect_err(
-            "the reversed texrect samples TMEM at its own position, where this packet's load \
-             has not run and nothing was ever published -- it must not produce texels",
-        )
-        .to_string();
-    assert!(
-        error.contains("physical TMEM texel byte") && error.contains("is invalid"),
-        "the reversed order must be refused by the TEXEL READER finding nothing valid at \
-         this stream position -- not by a shape gate, and never by inventing a zero texel. \
-         Got: {error}"
-    );
-    assert!(
-        !backend.has_pending_fill_publication(),
-        "a refused reversed packet must leave no redeemable fill token"
+    backward.expect(
+        "the reversed texrect samples TMEM at its own position, where this packet's load has \
+         not run and nothing was ever published: power-on zero, not a refusal",
     );
 
     // **The observable difference, and the mutation this test kills.**
     //
-    // The refusal above alone would still pass under a once-per-packet
-    // post-image if that image happened to be invalid too, so the
-    // strip below carries the discriminating half: seven loads writing
+    // The reversed run executing proves nothing about WHICH image it read,
+    // so the strip below carries the discriminating half: seven loads writing
     // the same TMEM range, seven texrects, and the requirement that
     // consecutive sprites DIFFER. Measured: with `prefix_before`
     // mutated to `prefixes.last()` -- which is exactly re-sealing once
@@ -2878,9 +2865,9 @@ fn a_texrect_before_its_load_observably_differs_from_one_after_it() {
 /// substitute for a proposal but the published result of every earlier
 /// packet's loads -- the only thing hardware TMEM could hold at this
 /// stream position. What kept the old refusal honest is kept by other
-/// means, and they are asserted here too: the read goes through the
-/// same `sample_point` path a pending read uses, so an invalid TMEM
-/// byte is still a named refusal rather than a fabricated texel.
+/// means: the read goes through the same `sample_point` path a pending
+/// read uses, and a never-loaded byte reads as power-on zero counted as a
+/// `NeverWritten` diag, so a title leaning on it still ranks.
 ///
 /// The fill+**raw triangle** refusal is unchanged and still named
 /// `MixedFillAndTrianglePacket`; it is asserted separately below.
@@ -2889,11 +2876,8 @@ fn a_fill_composed_with_a_texture_rectangle_and_no_tmem_load_samples_committed_t
     let mut fill_and_texrect = whole_target_fill_words();
     fill_and_texrect.extend(set_other_mode(2, 0));
     fill_and_texrect.extend(set_combine(0, 0));
-    // A bound tile, so the texrect reaches the SAMPLER rather than
-    // stopping at `TexrectUnboundTile` one step earlier. Without this
-    // the test would pass on a refusal that says nothing about what a
-    // load-free texrect reads, and the invalid-byte assertion below
-    // would be vacuous.
+    // A bound tile, so the texrect reaches the SAMPLER through its own
+    // descriptor rather than the power-on one.
     fill_and_texrect.extend(set_tile(7, 1, 0));
     fill_and_texrect.extend(set_tile_size_words(7, 7 << 2, 2 << 2));
     fill_and_texrect.extend(texrect_words_in_target(7));
@@ -2910,7 +2894,7 @@ fn a_fill_composed_with_a_texture_rectangle_and_no_tmem_load_samples_committed_t
     assert_eq!(
         ranges.len(),
         1 + TEXRECT_HEIGHT as usize,
-        "the fixture must declare the fill's range plus the texrect's {TEXRECT_HEIGHT}              rows, or the refusal below is vacuous -- got {ranges:?}"
+        "the fixture must declare the fill's range plus the texrect's {TEXRECT_HEIGHT}              rows, or the execution below proves nothing -- got {ranges:?}"
     );
 
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
@@ -2924,29 +2908,10 @@ fn a_fill_composed_with_a_texture_rectangle_and_no_tmem_load_samples_committed_t
     //
     // The packet's TMEM is entirely unwritten here -- this fixture
     // stages no load in this packet and publishes none before it -- so
-    // every texel the texrect asks for is an INVALID byte. That is the
-    // load-bearing half of the assertion: admitting the shape must not
-    // mean fabricating texels for it. The reader refuses by name, from
-    // the same `sample_point` path a pending read uses, and this test
-    // pins that the refusal is about the *bytes*, not about the packet
-    // shape.
-    let error = result.expect_err(
-        "an unwritten TMEM must still refuse the texel fetch by name, or this admission \
-         would be producing plausible pixels from nothing",
-    );
-    let message = error.to_string();
-    assert!(
-        !message.contains("completed no TMEM load"),
-        "the packet SHAPE must no longer be the refusal -- got: {message}"
-    );
-    assert!(
-        message.contains("invalid") || message.contains("Invalid"),
-        "the refusal must name the invalid TMEM byte the sampler actually hit, got: {message}"
-    );
-    assert!(
-        !backend.has_pending_fill_publication(),
-        "a refused composition must leave no redeemable fill token behind"
-    );
+    // every texel the texrect asks for reads as power-on zero (counted as
+    // a `NeverWritten` diag), through the same `sample_point` path a
+    // pending read uses.
+    result.expect("a load-free texrect over never-loaded TMEM reads power-on zero");
 }
 
 /// **Durable cross-packet carry-in for `SetColorImage`, measured as the

@@ -31,7 +31,6 @@ fn spanning_triangle(x: f64, y: i16) -> RawTriangle {
 #[derive(Clone, Copy)]
 struct FixtureTmem<'a> {
     source: &'a BenchTmem,
-    deny_all: bool,
 }
 
 impl crate::TmemByteSource for FixtureTmem<'_> {
@@ -40,9 +39,7 @@ impl crate::TmemByteSource for FixtureTmem<'_> {
     }
 
     fn valid_byte(&self, address: u16) -> Option<u8> {
-        (!self.deny_all)
-            .then(|| self.source.valid_byte(address))
-            .flatten()
+        self.source.valid_byte(address)
     }
 }
 
@@ -50,6 +47,26 @@ struct FixtureDraw<'a> {
     triangle: RawTriangle,
     declared: Vec<fn64_render_ir::ResourceAccess>,
     source: FixtureTmem<'a>,
+    /// Binds a tile whose clamped S extent is reversed, so every textured
+    /// pixel of this draw refuses at raster time.
+    refuses: bool,
+}
+
+fn reversed_extent_tile() -> TexrectTileBinding {
+    let mut descriptor = crate::targets::POWER_ON_NEUTRAL_TILE.0;
+    descriptor.format = fn64_render::NeutralImageFormat::ColorIndex;
+    descriptor.line_words = 8;
+    descriptor.s_mode.clamp = true;
+    TexrectTileBinding::try_from_neutral(
+        descriptor,
+        fn64_render::NeutralTileSize {
+            low_s: 8,
+            low_t: 0,
+            high_s: 4,
+            high_t: 124,
+        },
+    )
+    .unwrap()
 }
 
 fn draws(sources: &'static [&'static BenchTmem]) -> Vec<FixtureDraw<'static>> {
@@ -64,8 +81,8 @@ fn draws(sources: &'static [&'static BenchTmem]) -> Vec<FixtureDraw<'static>> {
                 triangle,
                 source: FixtureTmem {
                     source: sources[index * sources.len() / DRAWS],
-                    deny_all: false,
                 },
+                refuses: false,
             }
         })
         .collect()
@@ -91,7 +108,11 @@ fn prepare<'a>(
                 TexrectBlendRegisters::default(),
                 &draw.declared,
                 Some(RawTriangleTexture {
-                    tile: coverage_fog_tile_binding(),
+                    tile: if draw.refuses {
+                        reversed_extent_tile()
+                    } else {
+                        coverage_fog_tile_binding()
+                    },
                     tmem: &draw.source,
                     lut_mode: crate::TextureLutMode::Rgba16,
                 }),
@@ -308,8 +329,8 @@ fn prepared_row_command_bins_match_all_checkpoints_and_final_state_for_2_4_6_8_w
 #[test]
 fn prepared_row_command_bins_reduce_errors_lexicographically_and_publish_nothing_on_failure() {
     let (key, bytes, coverage, mut draws) = fixture();
-    draws[15].source.deny_all = true;
-    draws[27].source.deny_all = true;
+    draws[15].refuses = true;
+    draws[27].refuses = true;
     let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
     let prepared = prepare(&candidate, &draws, bytes.len());
@@ -346,7 +367,7 @@ fn prepared_row_command_bins_reduce_errors_lexicographically_and_publish_nothing
 fn prepared_row_command_bin_prefix_retains_only_checkpoints_before_later_raster_error() {
     let (key, bytes, coverage, mut draws) = fixture();
     let failing_draw = 27;
-    draws[failing_draw].source.deny_all = true;
+    draws[failing_draw].refuses = true;
     let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
     let prepared = prepare(&candidate, &draws, bytes.len());

@@ -84,8 +84,8 @@
 //!   is an admitted selector, matching the reference lane's rule that
 //!   `COMBINED` before a first-cycle result exists is a refusal. `Texel1`
 //!   and `Texel1Alpha` sample `tile1 = (tile_index + 1) & 7` when referenced
-//!   (failing loudly with `UnboundTile` / `TexrectUnboundTile` if `tile1` is
-//!   unbound, matching `backend/validate.rs:479-483,509-513`). Fill cycle
+//!   (binding the power-on all-zero tile, with a `NeverWritten` diag, if
+//!   `tile1` is undefined). Fill cycle
 //!   remains refused
 //!   by name ([`TexrectExecutionError::UnsupportedCycleType`]). n64brew
 //!   documents what it should do ("In FILL mode this behaves identically to
@@ -222,8 +222,7 @@ use crate::targets::{
     TargetRectangle,
 };
 use crate::tmem::{
-    PhysicalTexelReadError, PointSampleCoordinates, PointSampleError, PointSampleRequest,
-    PreparedTextureSampler, TextureCoordinateS10_5, TileAddressMode, TmemFirstRowParity,
+    PointSampleCoordinates, PointSampleRequest, PreparedTextureSampler, TextureCoordinateS10_5, TileAddressMode, TmemFirstRowParity,
 };
 use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 

@@ -118,7 +118,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         None => (None, CombinerTileUsage::Tile0Only),
     };
     let active_tile0 = if tile_usage.needs_tile0() {
-        Some(tiles.tile0.ok_or(TexrectExecutionError::UnboundTile)?)
+        Some(TexrectTileBinding::or_power_on(tiles.tile0, "rdp.tile_unset"))
     } else {
         None
     };
@@ -126,7 +126,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         if other_mode.texture_lod() {
             return Err(TexrectExecutionError::UnsupportedLodTexel1);
         }
-        Some(tiles.tile1.ok_or(TexrectExecutionError::UnboundTile)?)
+        Some(TexrectTileBinding::or_power_on(tiles.tile1, "rdp.tile_unset"))
     } else {
         None
     };
@@ -476,14 +476,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
                     TextureCoordinateS10_5::from_raw(t),
                 );
                 let sampled_rgba = match (rank_one, bound_sampler.as_mut()) {
-                    (Some(specialized), _) => specialized
-                        .sample(tmem, s, t)
-                        .map_err(Into::into)
-                        .map_err(|source| TexrectExecutionError::Sample {
-                            column,
-                            row,
-                            source,
-                        })?,
+                    (Some(specialized), _) => specialized.sample(tmem, s, t),
                     (None, Some((sampler, parity))) => sampler
                         .sample(PointSampleRequest::new(coordinates, *parity))
                         .map_err(|source| TexrectExecutionError::Sample {

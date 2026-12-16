@@ -141,9 +141,6 @@ fn map_physical_read_error(
     err: PhysicalTexelReadError,
 ) -> TexturePackError {
     match err {
-        PhysicalTexelReadError::InvalidTexelByte { address } => {
-            TexturePackError::InvalidTmemByte { address }
-        }
         PhysicalTexelReadError::Rgba32BaseOutsideLowHalf { byte_address } => {
             TexturePackError::Rgba32BaseOutsideLowHalf { byte_address }
         }
@@ -159,10 +156,9 @@ fn map_physical_read_error(
 /// into a canonical RGBA8888 [`DecodedTexture`] via the renderer's canonical
 /// [`PreparedTexelReader`].
 ///
-/// Never invents unwritten TMEM bytes: any invalid byte in the tile footprint
-/// returns [`TexturePackError::InvalidTmemByte`], and an RGBA32 tile whose
-/// base address lies outside low-half TMEM returns
-/// [`TexturePackError::Rgba32BaseOutsideLowHalf`].
+/// A TMEM byte no load wrote decodes as power-on zero, as it does for the
+/// renderer's own reads. An RGBA32 tile whose base address lies outside
+/// low-half TMEM returns [`TexturePackError::Rgba32BaseOutsideLowHalf`].
 pub fn decode_tmem_tile(
     tmem: &TmemGpuProjection,
     tile: TileBindingParams,

@@ -46,6 +46,7 @@ pub use shading::{
     CombinerPrimitive, CombinerProgramCycles, CombinerTileUsage, LodFractionSource,
     TexrectShading, TexrectTileBinding, TexrectTileBindings,
 };
+pub(crate) use shading::POWER_ON_NEUTRAL_TILE;
 #[cfg(test)]
 pub(in crate::targets) use shading::{ADMITTED_ALPHA_INPUTS, ADMITTED_COLOR_INPUTS};
 

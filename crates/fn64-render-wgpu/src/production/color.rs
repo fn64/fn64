@@ -2557,24 +2557,16 @@ fn lower_schedule_for_gpu_rdp_raster(
                         GpuScheduleIneligibleReason::UnsupportedTexrectMode,
                     );
                 }
-                let tile0 = match collector.plan.triangles[triangle_index].neutral_tiles
-                    [usize::from(tile_index)]
-                {
-                    (Some(descriptor), Some(size)) => {
-                        crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size).ok()
-                    }
-                    _ => None,
+                let slot = |index: u8| {
+                    crate::targets::TexrectTileBinding::try_from_neutral_slot(
+                        collector.plan.triangles[triangle_index].neutral_tiles
+                            [usize::from(index)],
+                    )
+                    .ok()
+                    .flatten()
                 };
-                let tile1_index = (tile_index + 1) & 7;
-                let tile1 = match collector.plan.triangles[triangle_index].neutral_tiles
-                    [usize::from(tile1_index)]
-                {
-                    (Some(descriptor1), Some(size1)) => {
-                        crate::targets::TexrectTileBinding::try_from_neutral(descriptor1, size1)
-                            .ok()
-                    }
-                    _ => None,
-                };
+                let tile0 = slot(tile_index);
+                let tile1 = slot((tile_index + 1) & 7);
                 let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
                 let upper_left = draw_state.vertices[0].texcoord;
                 let second = &collector.plan.triangles[triangle_index + 1].draw;

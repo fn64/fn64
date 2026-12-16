@@ -349,9 +349,9 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     // The tile TABLE is `triangle_neutral_tiles`, the snapshot taken at this
     // triangle's own stream position -- so a packet that re-tiles between
     // draws gives each draw its own binding. Absent means no `SetTile`/
-    // `SetTileSize` was staged for that index at this position: refused by
-    // name, never defaulted to a zeroed tile that would silently sample TMEM
-    // word zero.
+    // `SetTileSize` defined that index yet: the executor binds the power-on
+    // all-zero tile and counts a `NeverWritten` diag
+    // (`TexrectTileBinding::or_power_on`).
     let shading = crate::targets::TexrectShading::new(
         draw_state.combine_params,
         draw_state.env_color,
@@ -368,25 +368,18 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     let runs_lod_stage =
         crate::targets::triangle_runs_lod_stage(draw_state.other_mode, &triangle, shading);
     let texels = if triangle.flags().textured() && (tile_usage.needs_any() || runs_lod_stage) {
-        // A non-LOD draw samples its base tile at every pixel, so an unbound
-        // or unconvertible one is refused here. Under the LOD stage the base
-        // tile is one chain entry like the rest: refused only if a pixel
-        // selects it (`TexrectExecutionError::UnboundLodTile`).
+        // A non-LOD draw samples its base tile at every pixel, so an
+        // unconvertible one is refused here; an undefined one binds the
+        // power-on tile in the executor. Under the LOD stage the base tile is
+        // one chain entry like the rest, resolved per selecting pixel.
         if !runs_lod_stage {
             let tile_index = usize::from(triangle.tile().get());
-            match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {
-                (Some(descriptor), Some(size)) => {
-                    crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
-                        .map_err(|_| WgpuRawDpcExecutionError::TexrectUnboundTile {
-                            triangle_index: triangle_index.get(),
-                        })?;
-                }
-                _ => {
-                    return Err(WgpuRawDpcExecutionError::TexrectUnboundTile {
-                        triangle_index: triangle_index.get(),
-                    });
-                }
-            }
+            crate::targets::TexrectTileBinding::try_from_neutral_slot(
+                collector.plan.triangles[triangle_index].neutral_tiles[tile_index],
+            )
+            .map_err(|_| WgpuRawDpcExecutionError::TexrectInvalidTile {
+                triangle_index: triangle_index.get(),
+            })?;
         }
         verify_tmem_identity(tmem, expect_proposed, triangle_index.get())?;
         Some(crate::targets::RawTriangleTexels {
@@ -409,21 +402,15 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
             .enumerate()
             .fold(
                 crate::targets::TriangleTileTable::default(),
-                |table, (index, slot)| match slot {
-                    (Some(descriptor), Some(size)) => {
-                        match crate::targets::TexrectTileBinding::try_from_neutral(
-                            *descriptor,
-                            *size,
-                        ) {
-                            Ok(binding) => table.with(
-                                crate::TileIndex::try_new(index as u8)
-                                    .expect("neutral_tiles has eight slots"),
-                                binding,
-                            ),
-                            Err(_) => table,
-                        }
+                |table, (index, slot)| {
+                    match crate::targets::TexrectTileBinding::try_from_neutral_slot(*slot) {
+                        Ok(Some(binding)) => table.with(
+                            crate::TileIndex::try_new(index as u8)
+                                .expect("neutral_tiles has eight slots"),
+                            binding,
+                        ),
+                        _ => table,
                     }
-                    _ => table,
                 },
             )
     } else {
@@ -546,25 +533,19 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
 
     // Snapshot candidate tile bindings for `tile0` and `tile1 = (tile + 1) & 7`.
     // The executor gates binding requirements and TMEM fetches strictly on
-    // `CombinerTileUsage` (Copy always requires `tile0`; 1/2-cycle only requires
-    // slots actually referenced by the active combiner), so untextured
-    // combiners (e.g. `G_CC_PRIMITIVE`) succeed without `SetTile`/`SetTileSize`
-    // or valid TMEM while texture-reading combiners still refuse unbound tiles.
-    let tile0 = match collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile_index)]
-    {
-        (Some(descriptor), Some(size)) => {
-            crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size).ok()
-        }
-        _ => None,
+    // `CombinerTileUsage` (Copy always reads `tile0`; 1/2-cycle reads only
+    // slots the active combiner references), so untextured combiners (e.g.
+    // `G_CC_PRIMITIVE`) never touch tile state, and a texture-reading
+    // combiner over an undefined tile reads the power-on tile.
+    let slot = |index: u8| {
+        crate::targets::TexrectTileBinding::try_from_neutral_slot(
+            collector.plan.triangles[triangle_index].neutral_tiles[usize::from(index)],
+        )
+        .ok()
+        .flatten()
     };
-    let tile1_index = (tile_index + 1) & 7;
-    let tile1 = match collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile1_index)]
-    {
-        (Some(descriptor1), Some(size1)) => {
-            crate::targets::TexrectTileBinding::try_from_neutral(descriptor1, size1).ok()
-        }
-        _ => None,
-    };
+    let tile0 = slot(tile_index);
+    let tile1 = slot((tile_index + 1) & 7);
     let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
 
     // The two opposite texcoord corners `texture_rectangle_vertices`
@@ -679,12 +660,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         coverage,
         already_initialized,
     )
-    .map_err(|error| match error {
-        crate::targets::TexrectExecutionError::UnboundTile => {
-            WgpuRawDpcExecutionError::TexrectUnboundTile { triangle_index }
-        }
-        other => WgpuRawDpcExecutionError::from(other),
-    })?;
+    .map_err(WgpuRawDpcExecutionError::from)?;
     let crate::PrimitiveClip::Visible(completed) = outcome else {
         return Ok(crate::PrimitiveClip::Empty);
     };

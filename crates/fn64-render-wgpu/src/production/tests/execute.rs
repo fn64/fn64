@@ -2064,7 +2064,7 @@ fn execute_standalone_reversed_and_equal_bounds_texrect_retires_cleanly() {
 }
 
 #[test]
-fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_unbound() {
+fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_tile1() {
     use crate::rdp_harness::Tri;
     use fn64_render::RenderConfig;
     use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
@@ -2312,7 +2312,8 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_unbound()
     RdramViewMut::from_storage(&mut ref_storage)
         .write_logical_bytes(RdramAddr::from_offset(TEX1_ADDR), &tex1_logical);
 
-    // 2. Loud trap when tile1 has no staged SetTileSize.
+    // 2. tile1 without its sampling SetTile/SetTileSize still executes: the
+    // undefined state reads as power-on zero (counted as a diag, not refused).
     let (mut unbound_backend, mut unbound_session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut unbound_backend);
     let unbound_planned = unbound_backend
@@ -2336,14 +2337,9 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_unbound()
     let unbound_bound = unbound_session
         .finalize_and_submit(unbound_planned, unbound_reads)
         .unwrap();
-    let unbound_err = unbound_backend
+    unbound_backend
         .execute_raw_dpc(unbound_bound)
-        .expect_err("TEXEL1 with unbound tile1 must fail loudly")
-        .to_string();
-    assert!(
-        unbound_err.contains(&crate::targets::TexrectExecutionError::UnboundTile.to_string()),
-        "expected UnboundTile, got: {unbound_err}"
-    );
+        .expect("TEXEL1 over an undefined tile1 reads power-on state");
 
     // 3. Loud trap when texture_convert != G_TC_FILT (6) on a dual-tile draw.
     for conv_mode in [0u32, 5u32, 7u32] {

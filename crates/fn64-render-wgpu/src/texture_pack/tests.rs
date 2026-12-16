@@ -340,14 +340,15 @@ fn tmem_and_rdram_decoders_produce_identical_hashes_across_direct_and_tlut_forma
     .expect("RGBA32 RDRAM");
     assert_eq!(r32_tmem, r32_rdram);
 
-    // 5. Invalid/unwritten TMEM byte must fail loudly (never invent zero bytes).
-    let mut bad_tmem = tmem;
-    bad_tmem.validity_words[0] &= !(1u32 << 2);
-    let err = decode_tmem_tile(&bad_tmem, tile_at_0).expect_err("unwritten byte must fail");
-    assert!(matches!(
-        err,
-        TexturePackError::InvalidTmemByte { address: 2 }
-    ));
+    // 5. An unwritten TMEM byte decodes as power-on zero.
+    assert_ne!(tmem.bytes[2], 0, "the fixture must hold a nonzero byte to clear");
+    let mut unwritten = tmem;
+    unwritten.validity_words[0] &= !(1u32 << 2);
+    let mut zeroed = tmem;
+    write_tmem_byte(&mut zeroed, 2, 0);
+    let (from_unwritten, _) = decode_tmem_tile(&unwritten, tile_at_0).expect("power-on zero");
+    let (from_zero, _) = decode_tmem_tile(&zeroed, tile_at_0).expect("written zero");
+    assert_eq!(from_unwritten, from_zero);
 
     // 6. RGBA32 base address outside low-half TMEM (>= 0x0800) must fail
     // loudly with `Rgba32BaseOutsideLowHalf`, matching `tmem::PreparedTexelReader`.
@@ -569,17 +570,18 @@ fn override_index_prefers_ktx2_over_png_and_async_dumper_round_trips_with_dedup(
             DumpEnqueueStatus::AlreadySeen
         );
     }
-    // Enqueue an invalid raw tile (unwritten TMEM) and verify decode_error_count increments.
-    let bad_tmem = empty_tmem();
+    // Unwritten TMEM decodes as power-on zero: a third, distinct texture,
+    // not a decode error.
+    let unwritten_tmem = empty_tmem();
     assert_eq!(
-        control.enqueue_raw_tile_for_dump(&bad_tmem, tile_b),
+        control.enqueue_raw_tile_for_dump(&unwritten_tmem, tile_b),
         DumpEnqueueStatus::Queued
     );
     assert!(control.flush_dumps(Duration::from_secs(5)));
 
     let stats = control.stats();
-    assert_eq!(stats.dumped_count, 2);
-    assert_eq!(stats.decode_error_count, 1);
+    assert_eq!(stats.dumped_count, 3);
+    assert_eq!(stats.decode_error_count, 0);
     assert_eq!(stats.error_count, 0);
 
     // Verify dumped PNG files exist, decode cleanly, and re-hash identically.

@@ -90,44 +90,28 @@ impl RankOneCi4Rgba16 {
         tmem: &S,
         s: i16,
         t: i16,
-    ) -> Result<[u8; 4], PointSampleError> {
+    ) -> [u8; 4] {
         let column = (i64::from(s).div_euclid(32) & 15) as u16;
         let row = (i64::from(t).div_euclid(32) & 15) as u16;
         let linear = row * 8 + column / 2;
         let source_address = if row & 1 == 0 { linear } else { linear ^ 4 };
-        let packed = tmem.valid_byte(source_address).ok_or_else(|| {
-            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.rank_one_texel");
-            PointSampleError::from(PhysicalTexelReadError::InvalidTexelByte {
-                address: source_address,
-            })
-        })?;
+        let packed = crate::tmem::power_on_byte(tmem, source_address, "tmem.rank_one_texel");
         let index = if column & 1 == 0 {
             packed >> 4
         } else {
             packed & 0x0f
         };
         let palette_address = 0x0800 + u16::from(index) * 8;
-        let high = tmem.valid_byte(palette_address).ok_or_else(|| {
-            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.rank_one_palette");
-            PointSampleError::from(PhysicalTexelReadError::InvalidTexelByte {
-                address: palette_address,
-            })
-        })?;
-        let low_address = palette_address + 1;
-        let low = tmem.valid_byte(low_address).ok_or_else(|| {
-            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.rank_one_palette");
-            PointSampleError::from(PhysicalTexelReadError::InvalidTexelByte {
-                address: low_address,
-            })
-        })?;
+        let high = crate::tmem::power_on_byte(tmem, palette_address, "tmem.rank_one_palette");
+        let low = crate::tmem::power_on_byte(tmem, palette_address + 1, "tmem.rank_one_palette");
         let packed = u16::from_be_bytes([high, low]);
         let expand = |five: u16| ((five << 3) | (five >> 2)) as u8;
-        Ok([
+        [
             expand((packed >> 11) & 0x1f),
             expand((packed >> 6) & 0x1f),
             expand((packed >> 1) & 0x1f),
             if packed & 1 == 0 { 0 } else { 0xff },
-        ])
+        ]
     }
 }
 

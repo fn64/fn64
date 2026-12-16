@@ -83,8 +83,6 @@ pub enum TexturePackError {
     UnboundTile,
     #[error("reversed tile extent low={low_raw:#x} high={high_raw:#x}")]
     ReversedTileExtent { low_raw: u32, high_raw: u32 },
-    #[error("unwritten/invalid TMEM byte at address {address:#06x}")]
-    InvalidTmemByte { address: u16 },
     #[error("RGBA32 tile base byte address {byte_address:#06x} lies outside low-half TMEM")]
     Rgba32BaseOutsideLowHalf { byte_address: u16 },
     #[error("unsupported tile format={format} pixel_size={pixel_size} lut_mode={lut_mode}")]
