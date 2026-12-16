@@ -156,17 +156,13 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   readback of Z-buffer RDRAM bytes after `Z_UPD` — and seeding non-zero Z
   buffers initialized solely by guest CPU/DMA rather than an RDP fill — are
   not wired.
-- `DepthMode::Interpenetrating` (`ZMODE_INTER`) with a coverage wrap fails
-  loudly. With `IM_RD` set any wrapping fragment refuses, before the discard
-  checks. With `IM_RD` clear (every covered pixel wraps) only a fragment that
-  is in front and depth-correlated (`farther`), and that survives
-  coverage-alpha and the alpha compare (hardware discards before the depth
-  test, paraLLEl-RDP `shading.h:338-350`), refuses, with
-  `TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment`
-  rather than substituting an unverified formula, matching
-  `fn64-render-reference`'s `render.reference.raster.interpenetration-coverage-adjustment`
-  refusal pending physical hardware silicon capture
-  (`docs/RDP-SILICON-VECTORS.md`).
+- `DepthMode::Interpenetrating` (`ZMODE_INTER`) with a coverage wrap takes the
+  opaque wrap rule (strict in front). A wrapping fragment that is in front and
+  depth-correlated (`farther`) needs the hardware's interpenetration coverage
+  adjustment, which no public source specifies; it is written with its
+  coverage unadjusted and counts an `Unmodeled`
+  `rdp.zmode_inter_cvg_unadjusted` diag (`docs/HARDWARE-AMBIGUITY.md` entry 9).
+  `fn64-render-reference` does the same.
 - A two-cycle program with `IM_RD` clear whose cycle 0 names memory color
   (`P`/`M`) or memory alpha (`B`) fails loudly with
   `TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff` (the GPU
@@ -1122,15 +1118,13 @@ compile rather than silently reusing an existing arm.
 Opaque and Interpenetrating combined with `coverage_wraps=true` tighten the
 delta-tolerant `nearer` test to the strict `in_front` test
 (paraLLEl-RDP `depth_test.h`, `overflow ? front : nearer`); Interpenetrating
-combined with `coverage_wraps=true` on an `in_front && farther` fragment, or
-on any fragment with `IM_RD` set, is
-the reference's own known, unresolved gap — the
-Programming Manual's "Blender Modes and Assumptions" section requires a
-coverage-adjustment path here but does not publish its arithmetic, so this
-port preserves it as a first-class typed
-`DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment` variant a
-caller must handle explicitly, never a silent pass, reject, or decode-time
-normalization (AGENTS.md "loud traps, no silent shrugs"). Translucent and
+combined with `coverage_wraps=true` on an `in_front && farther` fragment is
+the unpublished coverage-adjustment case -- the Programming Manual's "Blender
+Modes and Assumptions" section requires the adjustment but does not publish
+its arithmetic, so it is the first-class
+`DepthModeDecision::PassWithoutInterpenetrationAdjustment` variant: written
+unadjusted, and counted by every caller (`docs/HARDWARE-AMBIGUITY.md`
+entry 9). Translucent and
 Decal receive no wrap-specific override in the reference, so this port
 invents none for them either.
 

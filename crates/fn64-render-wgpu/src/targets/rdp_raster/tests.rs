@@ -465,10 +465,9 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
 }
 
 #[test]
-fn cpu_raw_triangle_inter_wrap_with_image_read_refuses_before_a_failing_alpha_compare() {
-    // With `IM_RD` set the interpenetration refusal precedes the discard
-    // checks; with `IM_RD` clear a fragment whose alpha fails
-    // `G_AC_THRESHOLD` is discarded first.
+fn cpu_raw_triangle_inter_wrap_fragment_failing_the_alpha_compare_is_discarded() {
+    // An in-front, `farther` ZMODE_INTER fragment whose alpha fails
+    // `G_AC_THRESHOLD` is discarded whatever `IM_RD` is.
     let key = test_key(16, 16, ColorTargetFormat::Rgba16);
     let tri_words: [u32; 8] = [
         (1u32 << 23) | (10 * 4),
@@ -522,19 +521,11 @@ fn cpu_raw_triangle_inter_wrap_with_image_read_refuses_before_a_failing_alpha_co
         cpu.submit_batch(&mut surf, RdpBatchDepthAttachment::Bound(&mut z), &batch)
             .map(|fences| cpu.readback_surface(&surf, fences.color_fence()).unwrap())
     };
-    let discarded = run(0).expect("with IM_RD clear the failing compare discards first");
-    assert!(discarded.coverage.cells().iter().all(|&cell| cell == 8));
-    assert!(discarded.bytes.chunks(2).all(|px| px == [0x00, 0x01]));
-    let err = run(1 << 6).expect_err("with IM_RD set the wrap refuses before the compare");
-    assert!(
-        matches!(
-            err,
-            RdpRasterError::TexrectValidation(
-                crate::targets::fragment::TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment { .. }
-            )
-        ),
-        "expected UnsupportedInterpenetratingCoverageAdjustment, got: {err:?}"
-    );
+    for image_read in [0, 1 << 6] {
+        let discarded = run(image_read).expect("the failing compare discards the fragment");
+        assert!(discarded.coverage.cells().iter().all(|&cell| cell == 8));
+        assert!(discarded.bytes.chunks(2).all(|px| px == [0x00, 0x01]));
+    }
 }
 
 #[test]
