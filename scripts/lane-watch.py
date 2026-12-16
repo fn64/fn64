@@ -55,7 +55,7 @@ COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 STATUS_FILE = STATE_DIR / "lane-thread-status.json"
-DEFAULTS = {"status_fresh_min": 30, "known_breakage": []}
+DEFAULTS = {"status_fresh_min": 30, "known_breakage": [], "ignore_holders": []}
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
@@ -208,6 +208,8 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
     for e in snap.ejections:
         latest[e.holder] = max(latest.get(e.holder, 0.0), e.at)
     for holder, at in latest.items():
+        if any(fnmatch.fnmatch(holder, g) for g in config["ignore_holders"]):
+            continue
         age = (now - at) / 60
         if config["refused_retry_min"] <= age < config["refused_max_hours"] * 60 and snap.landed_at.get(holder, 0.0) < at:
             reason = next(e.reason for e in snap.ejections if e.holder == holder and e.at == at)
@@ -277,6 +279,20 @@ def due(findings: list[Finding], cooldown: dict[str, float], now: float, cooldow
 def run(cmd: list[str], cwd: Path | None = None) -> str:
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def pid_alive(pid: int, table: dict) -> bool:
+    """The ps table is taken before the slot status, so a holder that started in between is missing from it: ask the
+    kernel too (EPERM still means the process exists)."""
+    if pid in table:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def cwd_map() -> dict[int, str]:
@@ -372,7 +388,7 @@ def collect_slots(now: float, cwds: dict[int, str], table: dict, samples: dict[s
         for h in holders:
             pid = int(h["pid"])
             acquired = time.mktime(time.strptime(h["acquired_at"][:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
-            alive = pid in table
+            alive = pid_alive(pid, table)
             cpu = None
             if alive:
                 series = samples.setdefault(f"{pool}:{pid}", [])
@@ -599,6 +615,8 @@ def self_test() -> None:
     owned = with_thread(ThreadStatus("completed", mins(90)))
     owned.worktrees = [wt(unlanded=1, last_activity=mins(5))]
     assert conds(owned) == {"unlanded", "idle-lane"}, "(a) a completed owner thread flags unlanded despite recent git activity"
+    assert pid_alive(os.getpid(), {}) and pid_alive(5, {5: (0, "x", 0.0)}) and not pid_alive(2**22 + 12345, {}), "pid_alive asks the kernel"
+    assert evaluate(Snapshot(now, ejections=[eject]), {**config, "ignore_holders": ["lane*"]}) == [], "(c) ignore_holders"
     assert cpu_seconds("1:02.50") == 62.5 and cpu_seconds("1-00:00:01") == 86401.0 and cpu_seconds("2:03:04.0") == 7384.0
     table = {1: (0, "a", 5.0), 2: (1, "b", 7.0), 3: (2, "c", 1.0), 4: (99, "d", 100.0)}
     assert tree_cpu(table, 1) == 13.0

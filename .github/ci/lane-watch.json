@@ -108,5 +108,8 @@
     "corpus-nightly": "/Users/jer/.local/state/pm/fn64-corpus-audit/nightly/launchd.log"
   },
   "refused_max_hours": 8,
-  "parked_hours": 72
+  "parked_hours": 72,
+  "ignore_holders": [
+    "steward-*"
+  ]
 }
