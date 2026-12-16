@@ -146,6 +146,139 @@ impl Ipl3Build {
     pub const fn stores_mem_size_at_0x3f0(self) -> bool {
         matches!(self, Self::Cic6105Or7105)
     }
+
+    /// The second stage this build's IPL3 copies from SP DMEM to low RDRAM
+    /// and jumps to, read from each build's own copy loop
+    /// (`docs/HARDWARE-AMBIGUITY.md#11-low-rdram-left-by-ipl3`).
+    pub const fn stage2(self) -> Option<Ipl3Stage2> {
+        let (rom_start, rom_end, ram_offset, key) = match self {
+            Self::Cic6101 => (0x4b4, 0x778, 0, None),
+            Self::Cic6102Or7101 => (0x4c0, 0x774, 0, None),
+            Self::Cic6103Or7103 => (0x4c0, 0x768, 0, None),
+            Self::Cic6105Or7105 => (0x554, 0x888, 4, None),
+            Self::Cic6106Or7106 => (0x4f0, 0x7ac, 0, Some(CIC_6106_SEED)),
+            Self::Cic7102 | Self::Unrecognized => return None,
+        };
+        Some(Ipl3Stage2 {
+            rom_start,
+            rom_end,
+            ram_offset,
+            key,
+        })
+    }
+}
+
+impl Ipl3Build {
+    /// What this build's stage 2 leaves in SP DMEM and IMEM before it jumps
+    /// to the game, read from its own fill loops. `None` for 6105/7105, whose
+    /// exit loop `fn64-abi` models with its RSP handoff, and for unmeasured
+    /// builds.
+    pub const fn sp_exit(self) -> Option<Ipl3SpExit> {
+        match self {
+            Self::Cic6101 | Self::Cic6102Or7101 => Some(Ipl3SpExit {
+                fill: 0,
+                imem_word0: None,
+            }),
+            Self::Cic6103Or7103 => Some(Ipl3SpExit {
+                fill: u32::MAX,
+                imem_word0: Some(6103),
+            }),
+            Self::Cic6106Or7106 => Some(Ipl3SpExit {
+                fill: u32::MAX,
+                imem_word0: Some(CIC_6106_STAGE2_OS_CIC_ID),
+            }),
+            Self::Cic6105Or7105 | Self::Cic7102 | Self::Unrecognized => None,
+        }
+    }
+}
+
+/// SP DMEM and IMEM as a build's stage 2 leaves them: every word `fill`, then
+/// IMEM word 0 `imem_word0` when the build stores one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipl3SpExit {
+    pub fill: u32,
+    pub imem_word0: Option<u32>,
+}
+
+impl Ipl3SpExit {
+    /// The two 4 KiB banks, DMEM then IMEM, big-endian.
+    pub fn banks(self) -> [[u8; 0x1000]; 2] {
+        let mut banks = [[0u8; 0x1000]; 2];
+        for bank in &mut banks {
+            for word in bank.chunks_exact_mut(4) {
+                word.copy_from_slice(&self.fill.to_be_bytes());
+            }
+        }
+        if let Some(word0) = self.imem_word0 {
+            banks[1][..4].copy_from_slice(&word0.to_be_bytes());
+        }
+        banks
+    }
+}
+
+/// The CIC-6106 seed IPL3 receives in `s6`; the same value
+/// `derive_cic_boot_context` (tools/corpus-reel) puts there.
+const CIC_6106_SEED: u32 = 0x85;
+
+/// Multiplier of the key stream the CIC-6106 IPL3 XORs its stage 2 with.
+const IPL3_STAGE2_KEY_MULTIPLIER: u32 = 0x0260_bcd5;
+
+/// `osCicId` the decrypted CIC-6106 stage 2 stores (an `addiu` of 6104 and a
+/// `sw` to `0xa000_0310`). [`Ipl3Build::os_cic_id`] still reports the build
+/// unmeasured until the diagnostic arm's A/B decides the default.
+pub const CIC_6106_STAGE2_OS_CIC_ID: u32 = 6104;
+
+/// Diagnostic: what IPL3 leaves in low RDRAM beyond [`IplBootGlobals`]: its
+/// stage 2 and, for the CIC-6106 build, the `osCicId` that stage 2 stores.
+/// Returns the bytes of stage 2 written, or `None` when the build's stage 2
+/// is unmeasured.
+pub fn diag_install_ipl3_stage2(rom: &[u8], storage: &mut [u8]) -> Option<usize> {
+    let build = Ipl3Build::identify(rom);
+    let stage2 = build.stage2()?;
+    let image = stage2.image(rom)?;
+    let mut view = RdramViewMut::from_storage(storage);
+    for (index, word) in image.chunks_exact(4).enumerate() {
+        let value = u32::from_be_bytes(word.try_into().expect("4-byte chunk"));
+        let offset = stage2.ram_offset + 4 * u32::try_from(index).expect("stage 2 word index");
+        view.write_u32(RdramAddr::from_offset(offset), value);
+    }
+    if build == Ipl3Build::Cic6106Or7106 {
+        view.write_u32(OS_CIC_ID_ADDR, CIC_6106_STAGE2_OS_CIC_ID);
+    }
+    Some(image.len())
+}
+
+/// One build's IPL3 second stage: ROM `[rom_start, rom_end)`, copied word by
+/// word to RDRAM `ram_offset`, XORed with a key stream when `key` names its
+/// seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipl3Stage2 {
+    pub rom_start: usize,
+    pub rom_end: usize,
+    pub ram_offset: u32,
+    pub key: Option<u32>,
+}
+
+impl Ipl3Stage2 {
+    /// The bytes the copy leaves at RDRAM `ram_offset`, big-endian. The key stream
+    /// starts at `seed * M + 1` and each word's key is the previous one
+    /// times `M` (mod 2^32), as the copy loop computes it with MULTU/MFLO.
+    pub fn image(self, rom: &[u8]) -> Option<Vec<u8>> {
+        let source = rom.get(self.rom_start..self.rom_end)?;
+        let mut key = self
+            .key
+            .map(|seed| seed.wrapping_mul(IPL3_STAGE2_KEY_MULTIPLIER).wrapping_add(1));
+        let mut out = Vec::with_capacity(source.len());
+        for word in source.chunks_exact(4) {
+            let mut value = u32::from_be_bytes(word.try_into().expect("4-byte chunk"));
+            if let Some(k) = key.as_mut() {
+                value ^= *k;
+                *k = k.wrapping_mul(IPL3_STAGE2_KEY_MULTIPLIER);
+            }
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        Some(out)
+    }
 }
 
 /// What an IPL3 build stores at [`OS_CIC_ID_ADDR`].
@@ -238,6 +371,44 @@ mod tests {
         Ipl3Build::Cic6101,
         Ipl3Build::Unrecognized,
     ];
+
+    #[test]
+    fn stage2_key_stream_matches_the_copy_loop() {
+        let mut rom = vec![0u8; 0x1000];
+        let stage2 = Ipl3Build::Cic6106Or7106.stage2().unwrap();
+        // Zero source words expose the key stream itself.
+        let image = stage2.image(&rom).unwrap();
+        let first = 0x85u32.wrapping_mul(0x0260_bcd5).wrapping_add(1);
+        assert_eq!(image.len(), 0x7ac - 0x4f0);
+        assert_eq!(u32::from_be_bytes(image[0..4].try_into().unwrap()), first);
+        assert_eq!(
+            u32::from_be_bytes(image[4..8].try_into().unwrap()),
+            first.wrapping_mul(0x0260_bcd5)
+        );
+        // Encrypting a word with its key and decoding it gives it back.
+        rom[0x4f0..0x4f4].copy_from_slice(&(0x1234_5678 ^ first).to_be_bytes());
+        let image = stage2.image(&rom).unwrap();
+        assert_eq!(&image[0..4], &0x1234_5678u32.to_be_bytes());
+        // An unencrypted build copies its bytes unchanged; a short ROM has none.
+        let plain = Ipl3Build::Cic6102Or7101.stage2().unwrap();
+        rom[0x4c0..0x4c4].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(&plain.image(&rom).unwrap()[0..4], &[1, 2, 3, 4]);
+        assert_eq!(plain.image(&rom[..0x500]), None);
+        assert_eq!(Ipl3Build::Unrecognized.stage2(), None);
+        assert_eq!(Ipl3Build::Cic7102.stage2(), None);
+        assert_eq!(Ipl3Build::Cic6105Or7105.stage2().unwrap().ram_offset, 4);
+    }
+
+    #[test]
+    fn sp_exit_banks_fill_then_store_imem_word0() {
+        let [dmem, imem] = Ipl3Build::Cic6103Or7103.sp_exit().unwrap().banks();
+        assert!(dmem.iter().all(|&b| b == 0xff));
+        assert_eq!(&imem[..4], &6103u32.to_be_bytes());
+        assert!(imem[4..].iter().all(|&b| b == 0xff));
+        let [dmem, imem] = Ipl3Build::Cic6102Or7101.sp_exit().unwrap().banks();
+        assert!(dmem.iter().chain(imem.iter()).all(|&b| b == 0));
+        assert_eq!(Ipl3Build::Cic6105Or7105.sp_exit(), None);
+    }
 
     #[test]
     fn installs_exact_public_ipl_global_values() {

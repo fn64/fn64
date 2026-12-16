@@ -841,6 +841,13 @@ impl<'a> BootstrapImportTransactionV1<'a> {
         })
     }
 
+    /// Diagnostic: also leave IPL3's stage 2 and its stores in low RDRAM
+    /// ([`fn64_runtime::diag_install_ipl3_stage2`]). Returns the stage 2 bytes
+    /// written, or `None` for an IPL3 build whose stage 2 is unmeasured.
+    pub fn diag_install_ipl3_stage2(&mut self) -> Option<usize> {
+        fn64_runtime::diag_install_ipl3_stage2(self.rom, &mut self.storage)
+    }
+
     pub fn publish_ipl3_cartridge_dma(&mut self) -> Result<(), BootstrapImportErrorV1> {
         self.publish_rom_slice(
             BootstrapPublicationKindV1::Ipl3CartridgeDma,
