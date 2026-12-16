@@ -200,6 +200,11 @@ def load_queue(path: Path | None = None) -> dict:
                 raise NightlyError(f"{path}: job {jid}: trials must be a positive integer")
         if job["kind"] == "census" and not all(isinstance(a, str) for a in job.get("args", [])):
             raise NightlyError(f"{path}: job {jid}: args must be strings")
+    for w in q.get("watch", []):
+        if not (isinstance(w, dict) and isinstance(w.get("rom"), str) and re.fullmatch(r"[0-9a-f]{12,64}", w["rom"])
+                and isinstance(w.get("good_run"), int) and w["good_run"] > 0 and isinstance(w.get("note", ""), str)):
+            raise NightlyError(f"{path}: watch entry {w!r}: needs rom (a 12-64 hex sha256 prefix), good_run "
+                               "(the ledger run where it was last good) and an optional note")
     by_id = {job["id"]: job for job in q["jobs"]}
     for job in q["jobs"]:
         for ref in ("diff_against", "select_from"):
@@ -742,13 +747,16 @@ def write_report(night: Night) -> None:
         out.append(f"Against main {prev_sha[:12] if prev_sha else '?'}: {len(group)}. {attribution(night, prev_sha)}")
         out += [f"- {r['rom'][:12]} {r['regression']} (run #{r['prev_run_id']} -> #{r['run_id']}); now: {r.get('signature') or 'no signature'}"
                 for r in group]
+    base_job = next((j for j in night.jobs() if j["kind"] == "census" and not j.get("diff_against")), None)
+    if night.q.get("watch"):
+        tonight = night.job_state(base_job["id"]).get("run_id") if base_job else None
+        out += ["", "## Watch list", ""] + watch_section(night, V, state, tonight)
     for job in night.jobs():
         other = job.get("diff_against")
         a_id, b_id = night.job_state(other or "").get("run_id"), night.job_state(job["id"]).get("run_id")
         if other and a_id and b_id:
             rows = [census_rows(night.dir / j / "census-600f.jsonl") for j in (other, job["id"])]
             out += ["", f"## A/B: {job['id']} vs {other} (runs #{a_id} -> #{b_id})", ""] + ab_diff(*rows)
-    base_job = next((j for j in night.jobs() if j["kind"] == "census" and not j.get("diff_against")), None)
     run_id = night.job_state(base_job["id"]).get("run_id") if base_job else None
     out += ["", "## Top blocker clusters", ""]
     out += clusters(state, run_id) if run_id else ["No default census run tonight."]
@@ -894,6 +902,44 @@ def _by_prev(regs: list[dict]) -> dict:
     out: dict = {}
     for r in sorted(regs, key=lambda r: (r.get("prev_fn64_sha") or "", r["rom"])):
         out.setdefault(r.get("prev_fn64_sha"), []).append(r)
+    return out
+
+
+def watch_section(night: Night, V, state, tonight: int | None) -> list[str]:
+    """Each watched ROM (queue `watch`) against the run where it was last good:
+    whether tonight's default census reproduces the drop, and if so the
+    bisect range, from that run to the first headline census-600f run that
+    shows it (a regression from the good row, or the same crash signature)."""
+    out = []
+    for w in night.q["watch"]:
+        rom, note = w["rom"], f" ({w['note']})" if w.get("note") else ""
+        good_run = next((r for r in state.runs if r["run_id"] == w["good_run"]), None)
+        good = next((v for k, v in state.results.get(w["good_run"], {}).items() if k.startswith(rom)), None)
+        if good_run is None or good is None:
+            out.append(f"- {rom[:12]}{note}: run #{w['good_run']} has no row for it; fix the watch entry.")
+            continue
+        row = next((v for k, v in state.results.get(tonight, {}).items() if k.startswith(rom)), None) if tonight else None
+        if row is None:
+            out.append(f"- {rom[:12]}{note}: not measured tonight (no default census row).")
+            continue
+        found = V.regression(good, row, "census-600f")
+        if not found:
+            out.append(f"- {rom[:12]}{note}: does not reproduce tonight (rc {row['rc']}, {row['vi_fields']} fields); "
+                       f"now: {row['signature'] or 'no signature'}.")
+            continue
+        later = [r for r in state.headline_runs() if r["kind"] == "census-600f"
+                 and state.order[r["run_id"]] > state.order[good_run["run_id"]]]
+        first_bad = next(r for r in later + [state.run(tonight)] if (b := next(
+            (v for k, v in state.results[r["run_id"]].items() if k.startswith(rom)), None)) is not None
+            and (V.regression(good, b, "census-600f") or (V.crashed(b) and b["signature"] == row["signature"])))
+        try:
+            n = len(night.git("rev-list", "--first-parent", f"{good_run['fn64_sha']}..{first_bad['fn64_sha']}").split())
+            span = f"{n} main commit(s)"
+        except NightlyError:
+            span = "not on main's first-parent chain"
+        out.append(f"- {rom[:12]}{note}: REPRODUCES, {found} (run #{good_run['run_id']} -> #{tonight}); now: "
+                   f"{row['signature'] or 'no signature'}. Bisect target: {good_run['fn64_sha'][:12]}.."
+                   f"{first_bad['fn64_sha'][:12]} ({span}; first bad in run #{first_bad['run_id']}).")
     return out
 
 

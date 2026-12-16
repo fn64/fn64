@@ -605,6 +605,16 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   A job with `diff_against` is an A/B arm of that job: it is recorded as a
   candidate at the night's sha with `record --ab-arm`, which logs no
   regressions, and the report shows its stage moves against that job.
+- **Watch list:** `queue.json`'s optional `watch` names ROMs to follow
+  until their drop is explained: `{"rom": <sha256 prefix, 12+ hex>,
+  "good_run": <ledger run where it was last good>, "note": <why>}`. A
+  watched drop can be invisible to the regression rule, because the latest
+  main row may already show it, or may lack `vi_fields`. Each night the report
+  compares tonight's default census row with the good run's row by the same
+  rule. When the drop reproduces, it prints a bisect target: from the good
+  run's sha to the first later headline census-600f run that shows it (the
+  drop itself, or the same crash signature), with its main commit count.
+  Entries live in the private queue, so their ROM prefixes stay out of git.
 - **How hard:** each probe or capture holds one `run` pool slot. At most
   `max_slots` (6 at most) run together, and a new one starts only while the
   1-minute load is under `load_ceiling` (24 at most).
@@ -620,6 +630,7 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   - A, B, C, NU, D1 and D2 before and after, with deltas;
   - regressions logged for the night's main runs, with the main commits
     since each baseline and any Behavior changes row among them;
+  - the watch list, when the queue has one;
   - each A/B arm's stage moves;
   - the top 5 failure signatures in the default census, with example ROM
     prefixes;

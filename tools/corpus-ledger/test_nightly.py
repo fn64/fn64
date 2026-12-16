@@ -277,6 +277,31 @@ class NightlyTests(unittest.TestCase):
         self.assertIn("Evidence only, not in these counts: 1 main run(s).\n- recorded on elsewhere, not the census host: #1", report)
         self.assertIn("None logged for tonight's runs.", report)
 
+    def test_a_watched_rom_that_reproduces_names_its_bisect_range(self):
+        import ledger
+
+        good = self.ldir.parent / "good.jsonl"
+        good.write_text(json.dumps({"sha256": ROMS[2], "rc": 0, "vi_irqs": 600, "vi_fields": 600, "gfx_tasks": 2,
+                                    "blank": True, "first_nonuniform_field": -1}) + "\n")
+        prev = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD~1"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        self.assertEqual(ledger.main(["--dir", str(self.ldir), "--no-summary", "record", "--kind", "census-600f", "--sha",
+                                      prev, "--no-html", str(good)]), 0)
+        self.queue([{"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+                     "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}}],
+                   watch=[{"rom": ROMS[2][:16], "good_run": 1, "note": "HostKernel only"},
+                          {"rom": ROMS[0][:12], "good_run": 1}])
+        night = self.night()
+        self.assertTrue(night.run())
+        report = (night.dir / "report.md").read_text()
+        self.assertIn(f"- {ROMS[2][:12]} (HostKernel only): REPRODUCES, fields 600 -> 40 at stage C (run #1 -> #2); now: ",
+                      report)
+        self.assertIn(f"Bisect target: {prev[:12]}..{self.sha[:12]} (1 main commit(s); first bad in run #2).", report)
+        self.assertIn(f"- {ROMS[0][:12]}: run #1 has no row for it; fix the watch entry.", report)
+        self.queue([], watch=[{"rom": "XYZ", "good_run": 1}])
+        with self.assertRaisesRegex(nightly.NightlyError, "watch entry"):
+            nightly.load_queue()
+
     def test_a_failure_and_an_unfinished_window_alert(self):
         self.queue([{"id": "cmd", "kind": "command", "priority": 1, "enabled": True, "argv": ["false"]}])
         ns = argparse.Namespace(repo=str(REPO), ledger_dir=str(self.ldir), summary=None, roms=None, jobs=None,
