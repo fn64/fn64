@@ -337,6 +337,9 @@ the order it lands, each landing separately with its measured saving:
    timing files on Studio before it, the cargo-hack steps took a median of 202 s per gate (5-314 s)
    and failed in none; those files do not record scope. Already in place: the full-gate fallback
    when main-watch is not alive, and affected-scope receipts, which never count as full.
+   Step 2 is a data change, `affected_gate: skip`; the receipt then records `skipped_lanes`
+   (docs/CI.md). It flips once at least 15 affected-scope shadow gates have run with no
+   feature-build failure that a lane gate would have caught first. Any shadow failure stops the pilot for review.
 5. Measurement records: queued, admitted, started and ended times, class, scope, and CPU per
    child including sccache and compiler workers. The rustc sampler reports 0 cores in 148 of 170
    samples because it only counts PIDs alive at two samples.

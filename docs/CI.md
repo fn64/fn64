@@ -103,14 +103,20 @@ bisects and reverts. A feature configuration broken only by two lanes together r
 `main` and stays there until that pass, as a workspace test failure already does.
 
 A lane's `affected_gate` field says what an affected-scope gate (one that gates only the changed
-crates and their reverse dependencies) does with it: `run`, the default, or `shadow`. A shadow lane
+crates and their reverse dependencies) does with it: `run`, the default, `shadow` or `skip`. A shadow lane
 still runs and can still fail the gate. Each of its commands also adds a line (run id, HEAD,
 command, seconds, exit status) to `affected-shadow.jsonl` in `<git-common-dir>/fn64-gate-runs/`.
 `python3 scripts/ci-feature-lanes.py shadow-report` prints, over those gates, the seconds the
 lane took (total, p50, p90) and each gate where it failed: what skipping the lane would save, and
 what main-watch would then have caught only after landing. `feature-build` is the one shadow lane.
-A full-scope gate runs every lane as an ordinary step and records nothing in the ledger. The
-lint accepts only `run` and `shadow`. A lane that skips needs a receipt that records the skip first.
+A full-scope gate runs every lane as an ordinary step and records nothing in the ledger. A
+`skip` lane does not run in an affected-scope gate. Its receipt lists it under `skipped_lanes`
+with `watcher_owed: true`: main-watch's `--full` gate owes that lane on the landed `main`. Only an
+affected-scope receipt may carry `skipped_lanes`. Such a receipt counts only while main-watch is
+alive, never for `has-receipt --full`. `land-train.py` refuses to write or accept a full-scope
+receipt that lists skipped lanes. A replay of a saved plan (`FN64_GATE_PLAN`) runs a `skip`
+lane, and the lint refuses `skip` on a `fast` lane (the train's gate would land without it) and
+lane names other than lower-case letters, digits and dashes.
 
 Lanes: `render-wgpu` (4 shards, `host-gpu-tests` under Lavapipe on Linux and WARP on Windows),
 `render-rest`, `rt64-characterization`, `cpu-runtime` (every feature configuration), `abi`,

@@ -6,7 +6,7 @@ only fans it out over runners.
 
     ci-feature-lanes.py matrix [--kind required|tracked]   JSON for a workflow matrix
     ci-feature-lanes.py run LANE --os OS [--shard I/N] [--tracked]
-    ci-feature-lanes.py local [--fast] [--plan FILE]        run the lanes on this host (scripts/local-gate.sh)
+    ci-feature-lanes.py local [--fast] [--plan FILE] [--skipped-out FILE]   run the lanes on this host (scripts/local-gate.sh)
     ci-feature-lanes.py lint                               coverage check
     ci-feature-lanes.py shadow-report [--ledger FILE]      what an affected gate would have skipped
     ci-feature-lanes.py --self-test
@@ -26,9 +26,11 @@ block every landing -- the known-failing job is where it stays red.
 Lane `local` is "fast" (feature-configuration lanes, cheap), "full", or "never".
 
 Lane `affected_gate` says what an affected-scope gate (scripts/pipeline-affected.py plan mode
-"affected") does with the lane: "run" (the default) or "shadow". A shadow lane still runs, and
-each of its commands also appends one line to the shadow ledger, affected-shadow.jsonl beside
+"affected") does with the lane: "run" (the default), "shadow" or "skip". A shadow lane still runs,
+and each of its commands also appends one line to the shadow ledger, affected-shadow.jsonl beside
 $FN64_GATE_TIMINGS, so `shadow-report` can show what skipping it would save and what it caught.
+A skipped lane does not run; its name goes to --skipped-out, and local-gate.sh records it in the
+receipt (land-train.py `skipped_lanes`), which main-watch's full gate then owes.
 A full-scope gate (--full, a full trigger, or a dead main-watch) runs every lane as before.
 """
 from __future__ import annotations
@@ -51,8 +53,9 @@ TEST_VERB = ("nextest", "run")
 # A hung test must fail loudly with its log intact, not be cancelled by the job timeout.
 COMMAND_TIMEOUT_S = 25 * 60
 SUMMARY_RE = re.compile(r"^\s*Summary \[.*\]\s+(.*)$")
-AFFECTED_GATE = ("run", "shadow")
+AFFECTED_GATE = ("run", "shadow", "skip")
 SHADOW_LEDGER = "affected-shadow.jsonl"
+LANE_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 
 def load(path: Path = DATA) -> dict:
@@ -203,9 +206,19 @@ def record_timing(step: str, wall_s: float, code: int, argv: list[str]) -> None:
     mod.append(step, wall_s, code, argv=argv)
 
 
+def affected_policy(lane: dict, plan: dict | None, env=os.environ) -> str:
+    """What this gate does with LANE: "run", or the lane's shadow/skip in an affected-scope gate.
+    A replay of a saved plan (FN64_GATE_PLAN) times a past scope and records no receipt, so it
+    runs every lane rather than skip one nothing would owe."""
+    if plan is None or plan.get("mode") != "affected":
+        return "run"
+    policy = lane.get("affected_gate", "run")
+    return "run" if policy == "skip" and env.get("FN64_GATE_PLAN") else policy
+
+
 def shadowed(lane: dict, plan: dict | None) -> bool:
     """True when an affected-scope gate runs LANE only to measure skipping it."""
-    return plan is not None and plan.get("mode") == "affected" and lane.get("affected_gate", "run") == "shadow"
+    return affected_policy(lane, plan) == "shadow"
 
 
 def shadow_ledger(env=os.environ) -> Path | None:
@@ -258,12 +271,13 @@ def load_affected():
     return mod
 
 
-def run_local(data: dict, fast: bool, plan_path: str | None = None) -> int:
+def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out: str | None = None) -> int:
     """Run the lanes on this host. With a scripts/pipeline-affected.py plan, only the commands
     whose crates the plan covers run; the others are listed as skipped."""
     pa = load_affected() if plan_path else None
     plan = json.loads(Path(plan_path).read_text()) if plan_path else None
     failed: list[str] = []
+    skipped: list[str] = []
     ledger = shadow_ledger()
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     for lane in data["lanes"]:
@@ -271,6 +285,10 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None) -> int:
         if scope == "never" or (fast and scope != "fast"):
             continue
         shadow = shadowed(lane, plan)
+        if affected_policy(lane, plan) == "skip":
+            print(f"\n== skipped (affected_gate skip; main-watch's full gate owes it): lane {lane['name']}", flush=True)
+            skipped.append(lane["name"])
+            continue
         for command in lane["commands"]:
             if command["args"][0] == "hack" and shutil.which("cargo-hack") is None:
                 failed.append(f"{lane['name']}: cargo-hack is not installed (cargo install cargo-hack --locked): cargo {' '.join(command['args'])}")
@@ -297,6 +315,10 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None) -> int:
                     failed.append(f"{lane['name']}: {' '.join(cmd)}")
     for f in failed:
         print(f"ci-feature-lanes: FAILED {f}", file=sys.stderr)
+    if skipped_out:
+        Path(skipped_out).write_text(",".join(skipped))
+    elif skipped:
+        raise SystemExit(f"ci-feature-lanes: skipped lanes {skipped} with no --skipped-out to record them in the receipt")
     return 1 if failed else 0
 
 
@@ -357,6 +379,14 @@ def lint(data: dict, metadata: dict) -> list[str]:
     for lane in data["lanes"]:
         if lane.get("affected_gate", "run") not in AFFECTED_GATE:
             problems.append(f"{lane['name']}: affected_gate {lane['affected_gate']!r} is not one of {', '.join(AFFECTED_GATE)}")
+        if lane.get("affected_gate") == "skip" and lane.get("local", "full") == "fast":
+            problems.append(f"{lane['name']}: a fast lane cannot skip: the train's --fast gate would land without it")
+        if not LANE_NAME.fullmatch(str(lane.get("name", ""))):
+            problems.append(f"lane name {lane.get('name')!r} is not lower-case letters, digits and dashes (receipts list it)")
+    names = [lane.get("name") for lane in data["lanes"]]
+    for dup in sorted({n for n in names if names.count(n) > 1}):
+        problems.append(f"lane name {dup!r} is used twice")
+    for lane in data["lanes"]:
         for command in lane["commands"]:
             args = command["args"]
             for t in command.get("tracked", []):
@@ -501,7 +531,19 @@ def self_test() -> int:
     assert any("p/g" in p for p in lint(data2, meta)), lint(data2, meta)
     data2["excluded"] = [{"package": "p", "features": ["g"], "reason": "x"}]
     data2["lanes"][0]["affected_gate"] = "skip"
-    assert any("affected_gate 'skip'" in p for p in lint(data2, meta)), "a lane may not skip before receipts record it"
+    assert lint(data2, meta) == [], lint(data2, meta)
+    data2["lanes"][0]["local"] = "fast"
+    assert any("fast lane cannot skip" in p for p in lint(data2, meta)), "a fast lane may skip"
+    del data2["lanes"][0]["local"]
+    for bad in ("a,b", "", "--x", "Up"):
+        assert any("lane name" in p for p in lint(dict(data2, lanes=[dict(data2["lanes"][0], name=bad)]), meta)), bad
+    assert any("used twice" in p for p in lint(dict(data2, lanes=data2["lanes"] * 2), meta))
+    plan_a = {"mode": "affected", "crates": ["a"]}
+    assert affected_policy({"name": "s", "affected_gate": "skip"}, plan_a, {}) == "skip"
+    assert affected_policy({"name": "s", "affected_gate": "skip"}, plan_a, {"FN64_GATE_PLAN": "/p"}) == "run", "a replay skipped a lane"
+    assert affected_policy({"name": "s", "affected_gate": "shadow"}, plan_a, {"FN64_GATE_PLAN": "/p"}) == "shadow"
+    data2["lanes"][0]["affected_gate"] = "sometimes"
+    assert any("affected_gate 'sometimes'" in p for p in lint(data2, meta)), "an unknown affected_gate passed the lint"
     lane = {"name": "h", "affected_gate": "shadow"}
     assert shadowed(lane, {"mode": "affected", "crates": ["a"]})
     assert shadowed(lane, {"mode": "affected", "crates": []})
@@ -530,7 +572,7 @@ def self_test() -> int:
         fake = Path(td) / "bin"
         fake.mkdir()
         for name in ("cargo", "cargo-hack"):
-            (fake / name).write_text('#!/bin/sh\ncase "$*" in *broken*) exit 3;; esac\n')
+            (fake / name).write_text(f'#!/bin/sh\necho "$*" >> {td}/calls\ncase "$*" in *broken*) exit 3;; esac\n')
             (fake / name).chmod(0o755)
         lanes = {"lanes": [
             {"name": "matrix", "affected_gate": "shadow", "commands": [
@@ -543,6 +585,7 @@ def self_test() -> int:
         ledger = Path(td) / SHADOW_LEDGER
         env = {"PATH": f"{fake}:{os.environ['PATH']}", "FN64_GATE_TIMINGS": f"{td}/g.timings.jsonl", "FN64_GATE_RUN_ID": "run1"}
         from unittest import mock
+        replay = os.environ.pop("FN64_GATE_PLAN", None)
         for mode, crates in (("affected", ["fn64-abi"]), ("full", [])):
             plan = Path(td) / f"{mode}.json"
             plan.write_text(json.dumps({"mode": mode, "crates": crates}))
@@ -552,6 +595,28 @@ def self_test() -> int:
         assert [(r["lane"], r["argv"][-1], r["exit"], r["run"]) for r in recs] == [
             ("matrix", "fn64-abi", 0, "run1"), ("matrix", "broken", 3, "run1"),
         ], ("only the affected gate's shadow-lane commands that ran are recorded", recs)
+        lanes["lanes"][0]["affected_gate"] = "skip"
+        out = Path(td) / "skipped"
+        calls = Path(td) / "calls"
+        for mode, crates, want in (("affected", ["fn64-abi"], "matrix"), ("full", [], "")):
+            plan = Path(td) / f"{mode}.json"
+            plan.write_text(json.dumps({"mode": mode, "crates": crates}))
+            calls.write_text("")
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = run_local(lanes, False, str(plan), str(out))
+            ran_matrix = any(line.startswith("hack") for line in calls.read_text().splitlines())
+            assert ran_matrix == (mode == "full"), (mode, calls.read_text())
+            assert out.read_text() == want, (mode, out.read_text())
+            assert code == (0 if mode == "affected" else 1), f"{mode}: a skipped lane ran, or a full gate skipped it"
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                run_local(lanes, False, str(Path(td) / "affected.json"))
+                raise AssertionError("a lane was skipped with nowhere to record it")
+            except SystemExit as e:
+                assert "no --skipped-out" in str(e)
+        assert len(ledger.read_text().splitlines()) == 2, "a skipped lane wrote shadow records"
+        if replay is not None:
+            os.environ["FN64_GATE_PLAN"] = replay
     print("self-test ok")
     return 0
 
@@ -570,6 +635,7 @@ def main() -> int:
     loc = sub.add_parser("local")
     loc.add_argument("--fast", action="store_true")
     loc.add_argument("--plan", help="scripts/pipeline-affected.py plan file: run only the commands it covers")
+    loc.add_argument("--skipped-out", help="write the comma-separated lanes this run skipped here")
     sub.add_parser("lint")
     sr = sub.add_parser("shadow-report")
     sr.add_argument("--ledger", help=f"default: {SHADOW_LEDGER} in <git-common-dir>/fn64-gate-runs")
@@ -583,7 +649,7 @@ def main() -> int:
     if ns.cmd == "run":
         return run_lane(data, ns.lane, ns.os, ns.shard, ns.tracked)
     if ns.cmd == "local":
-        return run_local(data, ns.fast, ns.plan)
+        return run_local(data, ns.fast, ns.plan, ns.skipped_out)
     if ns.cmd == "shadow-report":
         ledger = Path(ns.ledger) if ns.ledger else Path(subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, check=True,

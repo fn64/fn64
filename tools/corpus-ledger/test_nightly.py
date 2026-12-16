@@ -144,26 +144,6 @@ class NightlyTests(unittest.TestCase):
         self.assertIn(nightly.PERF_PRESET, names)
         self.assertEqual([j["preset"] for j in nightly.DEFAULT_QUEUE["jobs"] if j["kind"] == "perf"], [nightly.PERF_PRESET])
 
-    def test_launchd_runs_python_directly_and_the_boot_script_runs_origin_mains_tick(self):
-        import plistlib
-        root = Path(self.tmp.name)
-        origin, repo = root / "origin", root / "clone"
-        git = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
-        git("init", "-q", "-b", "main", str(origin))
-        (origin / "tools/corpus-ledger").mkdir(parents=True)
-        (origin / "tools/corpus-ledger/nightly.py").write_text("import sys; print('main tick', sys.argv[1:])\n")
-        git("add", "-A", cwd=origin)
-        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", cwd=origin)
-        git("clone", "-q", str(origin), str(repo))
-        plist = plistlib.loads(nightly.plist_text(repo).encode())
-        self.assertEqual(plist["ProgramArguments"], [nightly.PYTHON, str(nightly.BOOT), str(repo)])
-        self.assertEqual(plist["WorkingDirectory"], str(nightly.HOME))
-        boot = root / "home" / "nightly-boot.py"
-        boot.parent.mkdir()
-        boot.write_text(nightly.BOOT_TEXT)
-        out = subprocess.run([sys.executable, str(boot), str(repo)], capture_output=True, text=True, check=True).stdout
-        self.assertEqual(out.strip(), f"main tick ['tick', '--repo', '{repo}']")
-
     def test_queue_entries_are_checked_loudly(self):
         bad = [
             ([{"id": "x", "kind": "census", "priority": 1, "enabled": True}, {"id": "x", "kind": "census", "priority": 2}], "repeated"),

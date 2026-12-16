@@ -404,7 +404,9 @@ class Train:
         files older scripts wrote (some from --fast passes) are not trusted. `scope` is "full" or
         "affected" (scripts/pipeline-affected.py); a receipt without one is full. A caller that
         wants the whole workspace gated passes require_full_scope. An affected-scope receipt
-        also needs a live main-watch (watcher_alive) and the toolchain it was gated with."""
+        also needs a live main-watch (watcher_alive) and the toolchain it was gated with.
+        `skipped_lanes` names feature lanes the gate skipped (`affected_gate: skip`); main-watch's
+        full gate owes them, so only an affected-scope receipt may carry them."""
         path = self.receipts / tree
         try:
             text = path.read_text()
@@ -413,6 +415,8 @@ class Train:
             doc = json.loads(text)
             key = (self.receipts / ".key").read_bytes()
             scope = doc.get("scope", "full")
+            if doc.get("skipped_lanes") and scope == "full":
+                return False
             if scope != "full" and not (doc.get("rustc") == rustc_version() and self.watcher_alive()):
                 return False
             return (
@@ -440,6 +444,11 @@ class Train:
             doc["rustc"] = rustc_version()
             if not doc["rustc"]:
                 raise SystemExit("land-train: cannot read `rustc -V`, so an affected-scope receipt cannot name its toolchain")
+        if meta.get("skipped_lanes"):
+            if meta.get("scope", "full") == "full":
+                raise SystemExit(f"land-train: a full-scope gate skipped lanes {meta['skipped_lanes']}; it is not full")
+            doc["skipped_lanes"] = sorted(meta["skipped_lanes"])
+            doc["watcher_owed"] = True
         doc["mac"] = self.receipt_mac(self.receipt_key(), doc)
         tmp = self.receipts / f".{tree}.{tag}.tmp"
         tmp.write_text(json.dumps(doc, indent=1) + "\n")
@@ -1795,6 +1804,25 @@ def self_test():
         (t.receipts / tree).write_text((t.receipts / tree).read_text().replace('"affected"', '"full"'))
         assert not t.full_receipt(tree), "a receipt edited from affected to full was accepted"
         (t.receipts / tree).write_text(good)
+        skipping = me + ["record-receipt", "--tree", tree, "--head", tree, "--steps", "20", "--holder", "selftest",
+                         "--run-id", "r", "--log", str(gate_log), "--skipped-lanes", "feature-build"]
+        refused = subprocess.run(skipping, cwd=main, capture_output=True, text=True)
+        assert refused.returncode != 0 and "is not full" in refused.stderr, ("a full-scope receipt recorded skipped lanes", refused)
+        assert (t.receipts / tree).read_text() == good, "a refused skipping receipt replaced the full one"
+        skipped = subprocess.run(skipping + ["--scope", "affected", "--crates", "a"], cwd=main, capture_output=True)
+        assert skipped.returncode == 0, skipped.stderr
+        skipped_doc = json.loads((t.receipts / tree).read_text())
+        assert (skipped_doc["skipped_lanes"], skipped_doc["watcher_owed"]) == (["feature-build"], True), skipped_doc
+        assert t.full_receipt(tree) and not t.full_receipt(tree, True), "a receipt that skipped lanes counted as full"
+        t.watcher_alive = lambda: False
+        assert not t.full_receipt(tree), "a receipt that skipped lanes counted with no live main-watch"
+        t.watcher_alive = lambda: True
+        forged = dict(skipped_doc, scope="full")
+        del forged["mac"]
+        forged["mac"] = t.receipt_mac(t.receipt_key(), forged)
+        (t.receipts / tree).write_text(json.dumps(forged))
+        assert not t.full_receipt(tree), "a full-scope receipt listing skipped lanes was accepted"
+        (t.receipts / tree).write_text(good)
 
         def move_main(name):
             m = lane(name, "1")
@@ -2694,6 +2722,7 @@ def main(argv):
     rr.add_argument("--log", required=True)
     rr.add_argument("--scope", choices=["full", "affected"], default="full")
     rr.add_argument("--crates", default="")
+    rr.add_argument("--skipped-lanes", default="", help="comma-separated lanes the gate skipped (affected scope only)")
     for name in ("run", "run-main", "withdraw", "status"):
         sub.add_parser(name).add_argument("--key", required=True)
     lr = sub.add_parser("lock-run")
@@ -2715,7 +2744,7 @@ def main(argv):
         if not Path(ns.log).is_file():
             raise SystemExit(f"land-train: gate log not found: {ns.log}")
         meta = dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve()),
-                    scope=ns.scope, crates=ns.crates)
+                    scope=ns.scope, crates=ns.crates, skipped_lanes=[x for x in ns.skipped_lanes.split(",") if x])
         t.record_receipt(ns.tree, meta)
         if ns.scope == "full":
             t.record_patch_receipt(ns.tree, ns.head, meta)

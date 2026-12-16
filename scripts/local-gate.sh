@@ -95,10 +95,12 @@ fi
 gate_started=$(date +%s)
 gate_passed=0
 light_pid="" light_log="" light_rc="" light_steps=0
+affected_plan="" skipped_lanes_file=""
 gate_report() {
   local rc=$? verdict=pass
   set +e
-  rm -f "${affected_plan:-}"
+  [[ -n "$affected_plan" ]] && rm -f "$affected_plan"
+  [[ -n "$skipped_lanes_file" ]] && rm -f "$skipped_lanes_file"
   trap '' PIPE
   # The light stream ends its own process group, what its steps started included; the gate
   # only asks, by file, and never signals it by pid (kill -0 is a probe). The stream exits
@@ -212,7 +214,9 @@ fi
 # Portable feature-configuration lanes (portable-tests.yml), on this host:
 # scripts/ci-feature-lanes.py reads .github/ci/feature-lanes.json, the same data
 # CI fans out, so a lane added there runs here. --fast is the cheap subset.
-lane_args=(local --plan "$affected_plan")
+# A lane with `affected_gate: skip` does not run in an affected-scope gate; the receipt names it.
+skipped_lanes_file="$(mktemp "${TMPDIR:-/tmp}/fn64-gate-skipped.XXXXXX")"
+lane_args=(local --plan "$affected_plan" --skipped-out "$skipped_lanes_file")
 [[ $fast -eq 1 ]] && lane_args+=(--fast)
 refresh_jobs
 printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"
@@ -248,9 +252,11 @@ printf '\n== local gate steps passed at %s (%d steps)\n' "$(git rev-parse --shor
 if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
       && -z "$(git status --porcelain --untracked-files=no)" ]]; then
   [[ -n "$gate_log" ]] || { echo "local-gate: no gate log, so no receipt can be recorded" >&2; exit 1; }
+  skipped_lanes="$(cat "$skipped_lanes_file")" \
+    || { echo "local-gate: cannot read the skipped lanes, so no receipt can be recorded" >&2; exit 1; }
   python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)" \
     --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log" \
-    --scope "${gate_scope%%:*}" --crates "$gate_crates" \
+    --scope "${gate_scope%%:*}" --crates "$gate_crates" --skipped-lanes="$skipped_lanes" \
     || { echo "local-gate: could not record the receipt" >&2; exit 1; }
   printf '== receipt recorded for tree %s\n' "$gate_tree"
 fi
