@@ -131,8 +131,8 @@ def sampler_ready(now: float, samples=SAMPLES, loaded=sampler_loaded) -> str | N
         return f"the sampler's last record is not from the last {SAMPLER_MAX_AGE_S} s (age {age:.0f} s)"
     if any(not isinstance(r, dict) or "trial" not in r for r in tail):
         return "the sampler does not run the trial check yet (its checkout predates it)"
-    if any(r.get("external_ok") is not True for r in tail):
-        return "the sampler cannot read /Volumes/External, where the trial flag lives (external_ok)"
+    if any(r.get("external_readable") is not True for r in tail):
+        return "the sampler cannot read /Volumes/External, where the trial flag lives (external_readable)"
     if any(r["trial"] != "idle" for r in tail):
         return f"the sampler's last trial checks did not all report idle: {[r['trial'] for r in tail]!r}"
     if len(tail) < SAMPLER_RUNS or any(not 30 <= b - a <= 90 for a, b in zip(ts, ts[1:])):
@@ -790,21 +790,21 @@ def self_test() -> int:
         samples = d / "u.jsonl"
         def recs(*rows):
             samples.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        idle = [{"t": t, "trial": "idle", "external_ok": True} for t in (-20, 40, 100)]
+        idle = [{"t": t, "trial": "idle", "external_readable": True} for t in (-20, 40, 100)]
         recs(*idle[:2], {"t": 100})
         assert "does not run the trial check" in sampler_ready(150, samples, ok)
         assert "age 300 s" in sampler_ready(400, samples, ok) and "age -50 s" in sampler_ready(50, samples, ok)
-        recs(*idle[:2], {"t": 100, "trial": "error: ImportError()", "external_ok": True})
+        recs(*idle[:2], {"t": 100, "trial": "error: ImportError()", "external_readable": True})
         assert "did not all report idle" in sampler_ready(150, samples, ok)
-        recs(*idle[:2], {"t": "x", "trial": "idle", "external_ok": True})
+        recs(*idle[:2], {"t": "x", "trial": "idle", "external_readable": True})
         assert "age inf" in sampler_ready(150, samples, ok)
         recs(idle[2])  # one hand-run sample
         assert "not a minute apart" in sampler_ready(150, samples, ok)
-        recs(*idle[:2], {"t": 50, "trial": "idle", "external_ok": True})
+        recs(*idle[:2], {"t": 50, "trial": "idle", "external_readable": True})
         assert "not a minute apart" in sampler_ready(150, samples, ok)
-        recs({"t": -86400, "trial": "idle", "external_ok": True}, {"t": -86340, "trial": "idle", "external_ok": True}, idle[2])  # day-old, then a hand run
+        recs({"t": -86400, "trial": "idle", "external_readable": True}, {"t": -86340, "trial": "idle", "external_readable": True}, idle[2])  # day-old, then a hand run
         assert "not a minute apart" in sampler_ready(150, samples, ok)
-        recs(*idle[:2], dict(idle[2], external_ok=False))
+        recs(*idle[:2], dict(idle[2], external_readable=False))
         assert "cannot read /Volumes/External" in sampler_ready(150, samples, ok)
         recs({"t": 0}, *idle)  # an older record before the last three does not count
         assert sampler_ready(150, samples, ok) is None

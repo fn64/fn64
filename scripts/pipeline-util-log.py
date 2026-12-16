@@ -149,7 +149,7 @@ def deadline(seconds: int, what: str):
         signal.signal(signal.SIGALRM, old)
 
 
-def external_ok(repo: str) -> bool:
+def external_readable(repo: str) -> bool:
     """Whether this process can read the repo's git dir on /Volumes/External (launchd agents can
     lose that consent; gates_running then reads 0 without complaint)."""
     try:
@@ -208,10 +208,11 @@ def sample(repo: str, prev_state: Path, load=None) -> dict:
         s = pool_status(pool)
         s["waiting"] = max(0, count_waiters(rows, pool) - (s["active"] or 0))
         pools[pool] = s
+    readable = external_readable(repo)  # unreadable counts are unknown (null), not 0
     return {"t": int(now_t), "load1": round(load[0], 2), "load5": round(load[1], 2), "load15": round(load[2], 2),
             "build": pools["build"], "run": pools["run"], "ship_lock": ship_lock(repo),
-            "gates_running": gates_running(repo), "rustc": rustc, "sccache": sccache, "landing_queue": landing_queue(repo),
-            "disk": disk(), "external_ok": external_ok(repo)}
+            "gates_running": gates_running(repo) if readable else None, "rustc": rustc, "sccache": sccache,
+            "landing_queue": landing_queue(repo) if readable else None, "disk": disk(), "external_readable": readable}
 
 
 def tick(repo: str, prev_state: Path, load, trial=None, sampler=None) -> dict:
@@ -303,6 +304,8 @@ def self_test() -> int:
         assert free_gib("/") > 0 and free_gib("/nonexistent-xyz") is None
         rec = sample(DEFAULT_REPO if Path(DEFAULT_REPO).is_dir() else tmp, Path(tmp) / "prev.json")
         assert {"t", "load1", "build", "run", "ship_lock", "gates_running", "rustc", "sccache", "disk"} <= set(rec), rec
+        blind = sample(tmp, Path(tmp) / "prev2.json")  # no .git here: unreadable, so unknown counts
+        assert blind["external_readable"] is False and blind["gates_running"] is None and blind["landing_queue"] is None, blind
         assert rec["sccache"]["cores"] is None, rec  # no previous sample
 
     class FakeTrial:
@@ -344,9 +347,9 @@ def self_test() -> int:
         os.close(r_fd)
         os.close(w_fd)
     with tempfile.TemporaryDirectory() as tmp:
-        assert external_ok(tmp) is False
+        assert external_readable(tmp) is False
         Path(tmp, ".git").mkdir()
-        assert external_ok(tmp) is True
+        assert external_readable(tmp) is True
     print("pipeline-util-log self-test ok")
     return 0
 
