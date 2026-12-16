@@ -533,7 +533,7 @@ h1{{font-size:1.2rem}} .grid{{display:grid;grid-template-columns:repeat(auto-fil
 code{{font-size:.8rem}}
 </style></head><body>
 <h1>fn64 corpus reel: private proof of concept</h1>
-<p class="dim">Local viewing only. Emulated time: 60 fields per second, 640x480, H.264 + AAC. Not for upload.</p>
+<p class="dim">Local viewing only. PAL runs at 50 fields per second and NTSC and M-PAL at 60. 640x480, H.264 + AAC. Not for upload.</p>
 {summary_html}
 <div class="grid">{''.join(cards)}</div>
 </body></html>"""

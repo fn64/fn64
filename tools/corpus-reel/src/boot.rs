@@ -24,10 +24,14 @@ use fn64_discover_core::host_bindings::{
     HostBindingProbeOutcome, HostBindingSymbol, KernelAuthorityChoice, StopTimerBesideHostSetTimer,
 };
 use fn64_render::RenderBackend as _;
+use fn64_runtime::TvType;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub struct BootInfo {
+    /// Nominal field rate for the reel. Stage D uses fixed 60-field buckets.
+    #[allow(dead_code)]
+    pub tv_type: TvType,
     pub cart_id: String,
     pub rom_sha256_hex: String,
     pub save_type: String,
@@ -90,7 +94,11 @@ fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
     })
 }
 
-fn derive_cic_boot_context(rom: &[u8], entry_pc: u32, entry_count: Option<u32>) -> BootContext {
+fn derive_cic_boot_context(
+    rom: &[u8],
+    entry_pc: u32,
+    entry_count: Option<u32>,
+) -> (BootContext, TvType) {
     let rom_sha256: [u8; 32] = Sha256::digest(rom).into();
     let ipl3_sha256: [u8; 32] = Sha256::digest(&rom[fn64_runtime::IPL3_ROM_START..fn64_runtime::IPL3_ROM_END]).into();
     let cic_seed: u64 = match fn64_runtime::Ipl3Build::identify(rom) {
@@ -103,8 +111,16 @@ fn derive_cic_boot_context(rom: &[u8], entry_pc: u32, entry_count: Option<u32>) 
         | fn64_runtime::Ipl3Build::Unrecognized => 0x3f,
     };
     let destination_code = rom[0x3e];
+    let tv_type = match TvType::from_destination_code(destination_code) {
+        Ok(Some(tv_type)) => tv_type,
+        Ok(None) => TvType::Ntsc,
+        Err(error) => {
+            eprintln!("warning: {error}. Using the corpus NTSC console");
+            TvType::Ntsc
+        }
+    };
     let mut gprs = [0u64; 32];
-    gprs[20] = 1;
+    gprs[20] = tv_type as u64;
     gprs[22] = cic_seed;
     gprs[29] = 0xffff_ffff_a400_1ff0;
     let mut cp0 = [0u64; 32];
@@ -113,7 +129,7 @@ fn derive_cic_boot_context(rom: &[u8], entry_pc: u32, entry_count: Option<u32>) 
     cp0[15] = 0x0000_0b10;
     cp0[16] = 0x7006_e463;
     cp0[9] = entry_count.map_or(0, u64::from);
-    BootContext {
+    let context = BootContext {
         schema: BOOT_CONTEXT_SCHEMA_V1.to_string(),
         producer: "cic-architectural-derived (non-black-box)".to_string(),
         normalized_rom_sha256: Sha256Digest::from_bytes(rom_sha256),
@@ -122,14 +138,19 @@ fn derive_cic_boot_context(rom: &[u8], entry_pc: u32, entry_count: Option<u32>) 
         },
         region: BootRegion {
             destination_code,
-            tv_standard: BootTvStandard::Ntsc,
+            tv_standard: match tv_type {
+                TvType::Pal => BootTvStandard::Pal,
+                TvType::Ntsc => BootTvStandard::Ntsc,
+                TvType::Mpal => BootTvStandard::Mpal,
+            },
         },
         entry_pc,
         gprs,
         hi: 0,
         lo: 0,
         cp0: BootCop0Context { registers: cp0 },
-    }
+    };
+    (context, tv_type)
 }
 
 /// Opens the cartridge save store for the boot's device type and normalized ROM SHA-256 (hex).
@@ -359,7 +380,9 @@ pub fn boot_with_program(
     } else {
         eprintln!("[{log_tag}] kernel_authority=HostKernel ({} host bindings)", bindings.len());
     }
-    fn64_abi::configure_tv_type(fn64_runtime::TvType::Ntsc);
+    let (boot_context, tv_type) = derive_cic_boot_context(&rom.bytes, entry_pc, diag_entry_count);
+    eprintln!("[{log_tag}] tv_type={tv_type:?}");
+    fn64_abi::configure_tv_type(tv_type);
     fn64_abi::load_rom(rom.bytes.clone());
     if diag_ipl3_stage2 {
         let sp = fn64_abi::diag_install_ipl3_sp_exit(&rom.bytes);
@@ -393,7 +416,7 @@ pub fn boot_with_program(
         .enable_presented_post_vi_field_delivery()
         .expect("enable post-VI delivery");
     backend
-        .create(&fn64_render::RenderConfig::ntsc(320, 240))
+        .create(&fn64_render::RenderConfig::for_tv(320, 240, tv_type))
         .expect("WgpuBackend::create");
     fn64_abi::set_threaded_render_backend(Box::new(backend), fn64_cpu_runtime::RDRAM_LEN);
     fn64_abi::set_raw_dpc_session(session);
@@ -440,7 +463,7 @@ pub fn boot_with_program(
     let install = CatalogGenerationInstallV1::new(resolver, generations).expect("catalog install");
 
     let mut bootstrap = install
-        .begin_bootstrap_import_v1(&rom.bytes, fn64_cpu_runtime::RDRAM_LEN, fn64_runtime::TvType::Ntsc)
+        .begin_bootstrap_import_v1(&rom.bytes, fn64_cpu_runtime::RDRAM_LEN, tv_type)
         .expect("begin bootstrap");
     if diag_ipl3_stage2 {
         match bootstrap.diag_install_ipl3_stage2() {
@@ -467,7 +490,6 @@ pub fn boot_with_program(
             .expect("publish relocated boot-bank DMA");
     }
     let validated = bootstrap.commit().expect("commit bootstrap");
-    let boot_context = derive_cic_boot_context(&rom.bytes, entry_pc, diag_entry_count);
     if let Some(count) = diag_entry_count {
         eprintln!("[{log_tag}] diag_entry_count={count}");
     }
@@ -499,6 +521,7 @@ pub fn boot_with_program(
     fn64_abi::recompiled::set_spin_telemetry_enabled(wait_pc_telemetry);
 
     BootInfo {
+        tv_type,
         cart_id,
         rom_sha256_hex,
         save_type: format!("{save_type:?}"),
@@ -546,4 +569,41 @@ fn reel_boot_entry_revisit_reports_missing_aot_without_retiring_instructions() {
             kind: CpuFaultKind::MissingAotEntry,
         })
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cartridge_tv_selection_sets_entry_region_and_s4() {
+        let mut rom = [0; fn64_runtime::IPL3_ROM_END];
+        for (code, standard, s4) in [
+            (b'P', BootTvStandard::Pal, 0),
+            (b'B', BootTvStandard::Mpal, 2),
+            (b'E', BootTvStandard::Ntsc, 1),
+            (b'A', BootTvStandard::Ntsc, 1),
+            (0, BootTvStandard::Ntsc, 1),
+        ] {
+            rom[0x3e] = code;
+            let (context, tv_type) = derive_cic_boot_context(&rom, 0x8000_0400, None);
+            assert_eq!(tv_type as u64, s4);
+            assert_eq!(context.region.destination_code, code);
+            assert_eq!(context.region.tv_standard, standard);
+            assert_eq!(context.gprs[20], s4);
+        }
+    }
+
+    #[test]
+    fn cartridge_tv_selection_preserves_ntsc_for_unclassified_headers() {
+        for code in [b'7', 0xff] {
+            let mut rom = [0; fn64_runtime::IPL3_ROM_END];
+            rom[0x3e] = code;
+            let (context, tv_type) = derive_cic_boot_context(&rom, 0x8000_0400, None);
+            assert_eq!(tv_type, TvType::Ntsc);
+            assert_eq!(context.region.destination_code, code);
+            assert_eq!(context.region.tv_standard, BootTvStandard::Ntsc);
+            assert_eq!(context.gprs[20], 1);
+        }
+    }
 }

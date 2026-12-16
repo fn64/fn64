@@ -1,7 +1,7 @@
 # corpus-reel
 
 Private proof of concept: boot each ROM headlessly in emulated time and keep
-the evidence: a poster, an MP4 (H.264 + AAC) of the first 30 s, and a JSON
+the evidence: a poster, an MP4 (H.264 + AAC) of the first 1800 fields by default, and a JSON
 record, then gather them into one static gallery.
 
 Nothing here names a title or holds a ROM, frame, or video. Outputs go outside
@@ -14,8 +14,17 @@ and are for local viewing only.
   through the dynamic-mapped runtime (same wiring as the corpus K10 probe),
   steps it unpaced in virtual time, and records one frame per VI field. Host
   audio is replaced by a capturing backend, so no audio device is used.
+  The boot destination selects nominal 50 Hz for PAL or 60 Hz for NTSC and
+  M-PAL. The video rate, PCM length, mux duration, poster cutoff and record
+  `fps` use that same rate. Thus 1800 fields cover 36 s or 30 s respectively.
+  A failure before boot has no video rate and reports `fps` zero.
+  Library shots retain their original field number and seek by the recorded
+  video rate. Legacy videos missing a positive rate use 60 Hz. Stage D
+  snapshots retain their 60-field units.
 - `input/*.toml` are declarative controller scripts clocked in emulated VI
-  fields (`fn64.corpus-reel.input.v1`). `standard.toml` is title-agnostic:
+  fields (`fn64.corpus-reel.input.v1`). One script second remains 60 fields
+  for reproducible field indices, or 1.2 nominal PAL seconds.
+  `standard.toml` is title-agnostic:
   idle 8 s, then START, A, START, A, then A and stick holds in four
   directions. `attract.toml` is an empty script. Input goes through
   `fn64_abi::set_controller_state`, the same seam the probe uses.

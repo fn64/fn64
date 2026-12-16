@@ -11,8 +11,13 @@ The probe is `tools/stage-d/` (README there). Thresholds live in
 
 ## Observables
 
-Everything below is built from four per-field signals that the probe records
-for every emulated 60 Hz VI field:
+The probe records each emulated VI field. Stage D keeps its original unit
+of 60 fields for every second in the policy, scoring thresholds, run budgets,
+audio and SI buckets, and periodic save flushes. A bucket therefore covers
+1.2 nominal guest seconds on PAL and one on NTSC or M-PAL. This convention
+keeps field indices comparable across runs.
+
+The probe records the following signals.
 
 - **Frame:** a 64-bit hash of the latest presented post-VI field (RGBA and
   dimensions), carried forward until a new field is presented.
@@ -25,15 +30,16 @@ for every emulated 60 Hz VI field:
   read the pad while it was held. A press the game never read cannot explain
   anything.
 - **Audio:** cumulative AI buffers and nonzero PCM samples, sampled once per
-  emulated second.
+  60-field bucket.
 - **AI rate (diagnostic):** the AI DAC rate the guest programmed,
   `VI_CLOCK / (AI_DACRATE + 1)` from the device's `AI_DACRATE`, whether
   `osAiSetFrequency` or a raw register write set it. The probe reads it at the
   end of every field. `trace.ai_rate_changes` lists `[field, hz]` each time it
   changes, with 0 Hz meaning no rate is programmed. `ai_rate_hz` is the rate
-  at the end of the run, or null if none is programmed. The probe boots every
-  ROM as NTSC, so a PAL game's rate reads against the NTSC video clock. No
-  verdict reads it yet.
+  at the end of the run, or null if none is programmed. The shared corpus
+  boot selects the clock from the normalized destination using the release
+  gate table. Region-free and unclassified headers retain NTSC, with a
+  warning for unclassified codes. No verdict reads the AI rate yet.
 
 ## Saves (`--save-dir`)
 
@@ -49,7 +55,7 @@ file is a `fn64_runtime::FileSaveStorage` that writes through: each device commi
 reaches the file at once. With `--controller-pak` (needs `--save-dir`),
 port 1 also carries a Controller Pak. Its image is `DIR/<sha256>.p1.mpk`,
 held under the shell's `.mpk.lock` writer lock. The probe writes the dirty
-image atomically once per emulated second and again at exit.
+image atomically once per 60-field bucket and again at exit.
 
 A later run against the same directory boots with what an earlier run saved:
 save, restart, reload. At a normal end the probe runs the shell's exit path.
@@ -103,7 +109,7 @@ the game reacts to it.
 
 | Tier | Name | Passes when |
 |---|---|---|
-| D0 | survives | The driven run reaches `driven_s` emulated seconds with no panic and within its CPU cap. |
+| D0 | survives | The driven run reaches `driven_s` buckets of 60 fields with no panic and within its CPU cap. |
 | D1 | input-responsive | The guest read a delivered press, the no-input control (`--mute-from-s 0`) matches the driven run up to that read, and frames first diverge no later than `response_window_s` after a delivered press and before `d1_horizon_s`. |
 | D2 | sustained play | D0 and D1, plus all four late checks below. |
 

@@ -55,7 +55,8 @@ STAGE_D_ROOTS = (
     AUDIT / "wave2/stageD-301-5086774e",
 )
 
-FPS = 60
+LEGACY_FPS = 60
+STAGE_D_FIELDS_PER_SECOND = 60
 REEL_SECONDS = (5, 10, 15, 20, 25)
 STEADY_SECOND = 25
 STAGE_D_STEADY_FIELD = 1800
@@ -174,12 +175,18 @@ class Shot:
     """One image that can be made from an existing capture."""
     name: str  # r-first, r-0005, r-last (reel video); d-0030 (Stage D snapshot)
     label: str
-    second: float
+    field: int
     source: str  # the run directory it came from
     path: Path
     video: bool
     from_end: bool = False  # seek back from the end of the video: its last frame is not at a frame count
     fn64_sha: str | None = None  # the fn64 commit the capture ran at, when its run says
+
+    fps: int = LEGACY_FPS
+
+    @property
+    def second(self) -> float:
+        return self.field / self.fps
 
 
 @dataclass
@@ -190,6 +197,7 @@ class ReelRun:
     frames: int
     mtime: float
     fn64_sha: str | None = None
+    fps: int = LEGACY_FPS
 
 
 @dataclass(frozen=True)
@@ -200,6 +208,12 @@ class HuntRun:
     fields: tuple[int, ...]
     fn64_sha: str | None
     summary: dict
+    fps: int = LEGACY_FPS
+
+
+def capture_fps(cap: dict) -> int:
+    rate = cap.get("fps")
+    return rate if type(rate) is int and rate > 0 else LEGACY_FPS
 
 
 HUNT_DIR = ("roms", "{id}", "hunt")
@@ -218,8 +232,10 @@ def scan_hunts(captures: Path, ids: dict[str, str]) -> dict[str, HuntRun]:
         if doc.get("schema") != titletrace.TRACE_SCHEMA:
             raise SystemExit(f"{path} has schema {doc.get('schema')!r}, not {titletrace.TRACE_SCHEMA}")
         trace = doc["trace"]
+        capture = read_capture(hunt)
         out[rom_id] = HuntRun(f"hunt-{(doc.get('fn64_commit') or 'unknown')[:12]}", hunt / "video.mp4", tuple(trace["candidate_fields"]), doc.get("fn64_commit"),
-                              {**{k: v for k, v in trace.items() if k not in ("answers", "candidate_fields")}, "fn64_commit": doc.get("fn64_commit"), "script_sha256": doc.get("script_sha256")})
+                              {**{k: v for k, v in trace.items() if k not in ("answers", "candidate_fields")}, "fn64_commit": doc.get("fn64_commit"), "script_sha256": doc.get("script_sha256")},
+                              capture_fps(capture[0]) if capture else LEGACY_FPS)
     return out
 
 
@@ -254,7 +270,7 @@ def scan_reel(reel_root: Path, ids: dict[str, str], extra: tuple[Path, ...] | li
             cap, mtime, commit = found
             first = cap.get("first_non_black_field")
             cand = ReelRun(run.name, play / "video.mp4", first if isinstance(first, int) else None,
-                           int(cap.get("frames_captured") or 0), mtime, commit)
+                           int(cap.get("frames_captured") or 0), mtime, commit, capture_fps(cap))
             old = best.get(ids[rom.name])
             if old is None or (cand.first_field is not None, cand.mtime) > (old.first_field is not None, old.mtime):
                 best[ids[rom.name]] = cand
@@ -332,27 +348,29 @@ def shots_for(reel: ReelRun | None, stage_d: tuple[str, list[tuple[int, Path]]] 
     hunt adds one `h-` shot per stable picture its 120 s run showed."""
     shots: list[Shot] = []
     for field_no in (hunt.fields if hunt else ()):
-        shots.append(Shot(f"h-{round(field_no / FPS):04d}", f"title hunt {field_no / FPS:.0f} s", field_no / FPS, hunt.source, hunt.video, True, False, hunt.fn64_sha))
+        sec = field_no / hunt.fps
+        shots.append(Shot(f"h-{round(sec):04d}", f"title hunt {sec:.0f} s", field_no,
+                          hunt.source, hunt.video, True, False, hunt.fn64_sha, hunt.fps))
     first = steady = None
     if reel and reel.first_field is not None:
         def reel_shot(name: str, label: str, field_no: int, from_end: bool = False) -> Shot:
-            return Shot(name, label, field_no / FPS, reel.source, reel.video, True, from_end, reel.fn64_sha)
+            return Shot(name, label, field_no, reel.source, reel.video, True, from_end, reel.fn64_sha, reel.fps)
 
         shots.append(reel_shot("r-first", f"first non-uniform (field {reel.first_field})", reel.first_field))
         first = "r-first"
         for sec in REEL_SECONDS:
-            if sec * FPS > reel.first_field and sec * FPS < reel.frames:
-                shots.append(reel_shot(f"r-{sec:04d}", f"reel {sec} s", sec * FPS))
-        if reel.frames < STEADY_SECOND * FPS and reel.frames - 1 > reel.first_field:
+            if sec * reel.fps > reel.first_field and sec * reel.fps < reel.frames:
+                shots.append(reel_shot(f"r-{sec:04d}", f"reel {sec} s", sec * reel.fps))
+        if reel.frames < STEADY_SECOND * reel.fps and reel.frames - 1 > reel.first_field:
             shots.append(reel_shot("r-last", f"reel last (field {reel.frames - 1})", reel.frames - 1, from_end=True))
         steady = next((s.name for s in shots[::-1] if s.name in (f"r-{STEADY_SECOND:04d}", "r-last")), None)
     if stage_d:
         root_name, snaps = stage_d
         for field_no, path in snaps:
-            sec = field_no / FPS
-            shots.append(Shot(f"d-{round(sec):04d}", f"stage D {sec:g} s", sec, root_name, path, False, False, stage_d_sha(root_name)))
+            sec = field_no / STAGE_D_FIELDS_PER_SECOND
+            shots.append(Shot(f"d-{round(sec):04d}", f"stage D {sec:g} s", field_no, root_name, path, False, False, stage_d_sha(root_name), STAGE_D_FIELDS_PER_SECOND))
         if any(f == STAGE_D_STEADY_FIELD for f, _ in snaps):
-            steady = f"d-{round(STAGE_D_STEADY_FIELD / FPS):04d}"
+            steady = f"d-{round(STAGE_D_STEADY_FIELD / STAGE_D_FIELDS_PER_SECOND):04d}"
     shots.sort(key=lambda s: (s.second, s.name))
     return shots, first, steady
 
@@ -390,6 +408,7 @@ class FrameRef:
     source: str  # the run directory it was taken from: the capture key
     field: int = -1  # VI field the frame is from
     fn64_sha: str | None = None  # fn64 commit of that capture, when its run names one
+    fps: int = LEGACY_FPS
 
 
 @dataclass(frozen=True)
@@ -530,14 +549,16 @@ def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root
             retire_stale_hunt_frames(rom_dir, hunt)
         kept: list[FrameRef] = []
         for shot in shots:
-            dst = rom_dir / f"{shot.name}.jpg"
+            # A legacy thumbnail with this name may have been sought at 60 Hz.
+            suffix = f"-{shot.fps}hz" if shot.video and shot.fps != LEGACY_FPS else ""
+            dst = rom_dir / f"{shot.name}{suffix}.jpg"
             if not dst.is_file() and not (limit is not None and extracted >= limit):
                 if not extract(ffmpeg, shot, dst):
                     log(f"frame failed: {row.id} {shot.name}")
                     continue
                 extracted += 1
             if dst.is_file():
-                kept.append(FrameRef(shot.name, shot.label, str(dst.relative_to(root)), shot.source, round(shot.second * FPS), shot.fn64_sha))
+                kept.append(FrameRef(shot.name, shot.label, str(dst.relative_to(root)), shot.source, shot.field, shot.fn64_sha, shot.fps))
         names = {f.name for f in kept}
         blank = row.id in reel and reel[row.id].first_field is None
         header = (family or {}).get(row.key, {})

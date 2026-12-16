@@ -24,7 +24,29 @@ pub enum TvType {
     Mpal = 2,
 }
 
+/// A destination outside the cartridge codes admitted by the release gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown ROM destination code {0:#04x}")]
+pub struct UnknownRomDestinationCode(pub u8);
+
 impl TvType {
+    /// Public N64brew "ROM Header" destination table, as used by the release
+    /// gate and mupen-trace. Region-free cartridges (all destinations or the
+    /// homebrew zero code) leave the console standard to the caller.
+    pub const fn from_destination_code(
+        code: u8,
+    ) -> Result<Option<Self>, UnknownRomDestinationCode> {
+        match code {
+            0 | b'A' => Ok(None),
+            b'B' => Ok(Some(Self::Mpal)),
+            b'C' | b'E' | b'G' | b'J' | b'K' | b'N' => Ok(Some(Self::Ntsc)),
+            b'D' | b'F' | b'H' | b'I' | b'L' | b'P' | b'S' | b'U' | b'W' | b'X' | b'Y' | b'Z' => {
+                Ok(Some(Self::Pal))
+            }
+            _ => Err(UnknownRomDestinationCode(code)),
+        }
+    }
+
     pub const fn vi_clock_hz(self) -> u32 {
         match self {
             Self::Pal => 49_656_530,
@@ -67,6 +89,24 @@ impl TvType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cartridge_tv_selection_covers_every_destination_byte() {
+        for code in 0..=u8::MAX {
+            let expected = if b"DFHILPSUWXYZ".contains(&code) {
+                Ok(Some(TvType::Pal))
+            } else if b"CEGJKN".contains(&code) {
+                Ok(Some(TvType::Ntsc))
+            } else if code == b'B' {
+                Ok(Some(TvType::Mpal))
+            } else if code == 0 || code == b'A' {
+                Ok(None)
+            } else {
+                Err(UnknownRomDestinationCode(code))
+            };
+            assert_eq!(TvType::from_destination_code(code), expected, "{code:#04x}");
+        }
+    }
 
     #[test]
     fn public_video_clocks_and_nominal_rates_are_region_specific() {

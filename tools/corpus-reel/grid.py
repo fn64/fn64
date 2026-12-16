@@ -453,8 +453,13 @@ def make_handler(app: App):
                 else:
                     self.send(404, b"no such image\n", "text/plain")
             elif m := IMG_ROUTE.fullmatch(url.path):
-                path = app.root / "thumbs" / m.group(1) / f"{m.group(2)}.jpg"
-                if path.is_file():
+                try:
+                    _, ref = app.frame_of(m.group(1), m.group(2))
+                except ValueError:
+                    self.send(404, b"no such frame\n", "text/plain")
+                    return
+                path = (app.root / ref.path).resolve()
+                if path.parent == app.root.resolve() / "thumbs" / m.group(1) and path.suffix == ".jpg":
                     self.send(200, path.read_bytes(), "image/jpeg")
                 else:
                     self.send(404, b"no such frame\n", "text/plain")
@@ -665,7 +670,7 @@ def cmd_capture_missing(args) -> int:
     return 0
 
 
-HUNT_FIELDS = titletrace.HUNT_SECONDS * library.FPS
+HUNT_FIELDS = titletrace.HUNT_SECONDS * titletrace.FPS
 HUNT_CAP_SECS = 600  # CPU seconds for a 7200-field run; CAPTURE_CAP_SECS is for 1800
 
 

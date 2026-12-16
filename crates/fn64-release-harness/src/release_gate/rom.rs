@@ -320,16 +320,13 @@ pub(super) fn validate_installed_rom_identity(
 }
 
 pub(super) fn decode_rom_tv_region(destination_code: u8) -> Result<ReleaseTvRegion, GateError> {
-    // Public N64brew "ROM Header" destination table. Zero is the common
-    // homebrew region-free value; `A` means all destinations.
-    match destination_code {
-        0 | b'A' => Ok(ReleaseTvRegion::RegionFree),
-        b'B' => Ok(ReleaseTvRegion::Mpal),
-        b'C' | b'E' | b'G' | b'J' | b'K' | b'N' => Ok(ReleaseTvRegion::Ntsc),
-        b'D' | b'F' | b'H' | b'I' | b'L' | b'P' | b'S' | b'U' | b'W' | b'X' | b'Y' | b'Z' => {
-            Ok(ReleaseTvRegion::Pal)
-        }
-        _ => Err(GateError::UnknownRomDestinationCode(destination_code)),
+    use fn64_runtime::TvType;
+    match TvType::from_destination_code(destination_code) {
+        Ok(None) => Ok(ReleaseTvRegion::RegionFree),
+        Ok(Some(TvType::Mpal)) => Ok(ReleaseTvRegion::Mpal),
+        Ok(Some(TvType::Ntsc)) => Ok(ReleaseTvRegion::Ntsc),
+        Ok(Some(TvType::Pal)) => Ok(ReleaseTvRegion::Pal),
+        Err(_) => Err(GateError::UnknownRomDestinationCode(destination_code)),
     }
 }
 

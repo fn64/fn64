@@ -3,6 +3,7 @@
 use fn64_audio::{
     AudioBackend, AudioConfig, AudioError, GuestPcm16, GuestSampleRateHz, HostFrameCount,
 };
+use fn64_runtime::TvType;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -10,7 +11,6 @@ use std::sync::{Arc, Mutex};
 
 pub const OUT_WIDTH: usize = 640;
 pub const OUT_HEIGHT: usize = 480;
-pub const OUT_FPS: u64 = 60;
 pub const AUDIO_OUT_RATE_HZ: u32 = 32_000;
 const DEFAULT_GUEST_RATE_HZ: u32 = 32_000;
 
@@ -47,8 +47,9 @@ impl AudioCapture {
 
     /// Interleaved stereo at `AUDIO_OUT_RATE_HZ`, buffers placed back to back in
     /// delivery order, zero padded or truncated to exactly `video_fields`.
-    pub fn render(&self, video_fields: u64) -> Vec<i16> {
-        let want_frames = (video_fields * u64::from(AUDIO_OUT_RATE_HZ) / OUT_FPS) as usize;
+    pub fn render(&self, video_fields: u64, tv_type: TvType) -> Vec<i16> {
+        let fps = u64::from(tv_type.nominal_field_hz());
+        let want_frames = (video_fields * u64::from(AUDIO_OUT_RATE_HZ) / fps) as usize;
         let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<i16> = Vec::with_capacity(want_frames * 2);
         for seg in &inner.segments {
@@ -160,12 +161,12 @@ pub struct VideoSink {
 }
 
 impl VideoSink {
-    pub fn spawn(ffmpeg: &Path, silent_out: &Path) -> std::io::Result<Self> {
+    pub fn spawn(ffmpeg: &Path, silent_out: &Path, tv_type: TvType) -> std::io::Result<Self> {
         let mut child = Command::new(ffmpeg)
             .args(["-y", "-hide_banner", "-loglevel", "error"])
             .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s:v", &format!("{OUT_WIDTH}x{OUT_HEIGHT}")])
-            .args(["-framerate", &OUT_FPS.to_string(), "-i", "pipe:0", "-an"])
+            .args(["-framerate", &tv_type.nominal_field_hz().to_string(), "-i", "pipe:0", "-an"])
             .args(["-fflags", "+bitexact", "-flags:v", "+bitexact", "-map_metadata", "-1"])
             .args(["-c:v", "libx264", "-preset", "fast", "-crf", "22"])
             .args(["-pix_fmt", "yuv420p", "-threads", "1"])
@@ -318,13 +319,19 @@ mod tests {
     }
 
     #[test]
+    fn pal_capture_keeps_one_second_of_stereo_for_fifty_fields() {
+        let cap = AudioCapture::default();
+        assert_eq!(cap.render(50, TvType::Pal).len(), AUDIO_OUT_RATE_HZ as usize * 2);
+    }
+
+    #[test]
     fn mono_pcm_is_duplicated_to_stereo_and_rate_change_applies() {
         let cap = AudioCapture::default();
         let mut b = cap.backend();
         b.create(&AudioConfig::new(32_000, 2)).unwrap();
         b.set_frequency(GuestSampleRateHz::new(32_000));
         b.queue_samples(GuestPcm16::new(&[7, 9], fn64_audio::ChannelCount::MONO)).unwrap();
-        let out = cap.render(1);
+        let out = cap.render(1, TvType::Ntsc);
         assert_eq!(&out[..4], &[7, 7, 9, 9]);
     }
 
@@ -366,7 +373,7 @@ mod tests {
         let pcm = vec![1000i16; 16_000 * 2];
         b.queue_samples(GuestPcm16::new(&pcm, fn64_audio::ChannelCount::STEREO))
             .unwrap();
-        let out = cap.render(120);
+        let out = cap.render(120, TvType::Ntsc);
         assert_eq!(out.len(), 64_000 * 2);
         assert!(out[..60_000].iter().all(|&s| s == 1000));
         assert!(out[out.len() - 100..].iter().all(|&s| s == 0));

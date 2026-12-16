@@ -8,6 +8,17 @@ The generated resident driver uses `fn64_k10_probe::run_generated` with the
 same pump and a ROM-bound bank. See [FAST-LOOP](../../docs/FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields)
 for the build and comparison commands.
 
+The shared boot code selects the console TV standard from the normalized
+cartridge destination at `0x3e` using the release gate's N64brew ROM Header
+table. The entry context, `$s4`, `osTvType` and device clocks use that
+standard. Boot also passes it to `RenderConfig::for_tv` with the existing
+320×240 dimensions. Region-free destinations (zero and `A`) retain NTSC.
+Unclassified headers, including beta code `7`, keep NTSC with a warning.
+Release evidence still rejects unknown codes. Both kernel modes and both
+execution paths log the selected standard. The optional `--pace-60hz` and
+the 16.7 ms performance warning remain fixed host benchmarks. Stage A
+discovery capture retains its separate NTSC initial-state contract.
+
 Records identify `path` and `profile`. A completed AOT run must charge
 generated instructions. Dynamic execution can still cover other destinations.
 `fields_per_second` uses observed VI interrupts during the pump loop.

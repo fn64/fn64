@@ -139,7 +139,7 @@ def label_library(entries: list[library.LibraryEntry], root: Path, binary: Path,
             if ref.path not in ocr.data:
                 continue
             look = analysis.Look.from_record(vision.data[ref.path]) if ref.path in vision.data else None
-            wanted[(entry.key, ref.name)] = (ref, describe(entry.header_name, i, len(order), ref.field / library.FPS, ocr.data[ref.path]["lines"], look, held_count(entry, ref.name)))
+            wanted[(entry.key, ref.name)] = (ref, describe(entry.header_name, i, len(order), ref.field / ref.fps, ocr.data[ref.path]["lines"], look, held_count(entry, ref.name)))
     todo = {}
     for (key, name), (ref, prompt) in wanted.items():
         item = cache.get(ref.path, analysis.signature(root / ref.path))

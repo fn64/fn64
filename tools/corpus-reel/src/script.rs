@@ -1,7 +1,7 @@
 //! Declarative scripted controller input, clocked in emulated VI fields.
 //!
 //! The script is data (`input/*.toml`); nothing here knows a title. Time is
-//! the emulated 60 Hz VI field count, so a replay is independent of host speed.
+//! measured in 60-field script seconds, independent of the console TV standard.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};

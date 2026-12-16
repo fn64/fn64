@@ -82,6 +82,18 @@ class ServerTests(ServerCase):
         self.assertIn("HttpOnly", resp.getheader("Set-Cookie"))
         self.assertIn("SameSite=Strict", resp.getheader("Set-Cookie"))
 
+    def test_pal_route_uses_recorded_frame_instead_of_legacy_thumbnail(self):
+        entries = self.app.entries()
+        folder = self.app.root / "thumbs" / A[:12]
+        (folder / "r-first.jpg").write_bytes(b"legacy")
+        (folder / "r-first-50hz.jpg").write_bytes(b"pal")
+        entry = next(e for e in entries if e.id == A[:12])
+        entry.frames.append(library.FrameRef("r-first", "first", f"thumbs/{A[:12]}/r-first-50hz.jpg",
+                                             "full", 92, fps=50))
+        library.write_library(self.app.root, entries)
+        response, data = self.call("GET", f"/img/{A[:12]}/r-first.jpg")
+        self.assertEqual((response.status, data), (200, b"pal"))
+
     def test_tiles_page_and_image(self):
         self.assertEqual(self.call("GET", "/")[0].status, 200)
         resp, data = self.call("GET", "/api/tiles")

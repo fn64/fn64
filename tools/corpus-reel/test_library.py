@@ -24,6 +24,36 @@ def snaps(*fields):
 
 
 class ShotPlanTests(unittest.TestCase):
+    def test_legacy_video_rate_without_positive_metadata(self):
+        for cap in [{}, {"fps": 0}, {"fps": -1}]:
+            self.assertEqual(library.capture_fps(cap), 60)
+
+    def test_pal_shots_use_the_recorded_video_rate_and_keep_source_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ids = {A: A[:12]}
+            play = root / "full-run" / "roms" / A / "play"
+            hunt = root / "roms" / A[:12] / "hunt"
+            for folder in (play, hunt):
+                folder.mkdir(parents=True)
+                (folder / "video.mp4").touch()
+            cap = {"fps": 50, "first_non_black_field": 92, "frames_captured": 1400}
+            (play / "record.json").write_text(json.dumps({"capture": cap}))
+            (hunt / "capture.json").write_text(json.dumps(cap))
+            (hunt / "trace.json").write_text(json.dumps({
+                "schema": library.titletrace.TRACE_SCHEMA, "trace": {"candidate_fields": [3000]},
+            }))
+            reel = library.scan_reel(root, ids)[A[:12]]
+            title = library.scan_hunts(root, ids)[A[:12]]
+            shots, _, steady = library.shots_for(reel, snaps(1800), title)
+            by_name = {s.name: s for s in shots}
+            self.assertEqual(by_name["r-first"].second, 1.84)
+            self.assertEqual(by_name["r-0025"].field, 1250)
+            self.assertEqual(by_name["h-0060"].field, 3000)
+            self.assertEqual(by_name[steady].second, 30)
+            self.assertIn("1.840", library.ffmpeg_cmd("ff", by_name["r-first"], Path("o.jpg")))
+
+
     def test_reel_and_stage_d_give_first_and_a_stage_d_steady_frame(self):
         shots, first, steady = library.shots_for(reel_run(), snaps(1800, 3600))
         self.assertEqual(first, "r-first")
@@ -320,6 +350,23 @@ class BuildTests(unittest.TestCase):
     def table(self):
         return library.RomTable([library.RomRow(A, "T", {"A": True, "B": True, "C": None, "NU": None}, "D1", "why")], {}, {})
 
+    def test_pal_frame_ref_keeps_field_and_does_not_reuse_a_legacy_thumbnail(self):
+        def extract(_ffmpeg, _shot, dst):
+            dst.write_bytes(b"new")
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(library, "extract", side_effect=extract):
+            root = Path(tmp)
+            old = root / "thumbs" / A[:12] / "r-first.jpg"
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"old")
+            reel = library.ReelRun("full-x", Path("v.mp4"), 92, 1400, 1.0, fps=50)
+            got, = library.build_entries(self.table(), {A[:12]: reel}, {}, root, "ffmpeg")
+            first = got.frames[0]
+            self.assertEqual((first.field, first.fps), (92, 50))
+            self.assertEqual((root / first.path).read_bytes(), b"new")
+            self.assertEqual(old.read_bytes(), b"old")
+
     def test_extraction_failures_leave_no_frame_and_no_partial_file(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(library, "extract", return_value=False):
             got, = library.build_entries(self.table(), {}, {A[:12]: snaps(1800)}, Path(tmp), "ffmpeg", log=lambda *_: None)
@@ -348,11 +395,11 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(got.frames, [])
 
     def test_ffmpeg_seeks_videos_and_converts_snapshots(self):
-        video = library.Shot("r-0005", "l", 5.0, "s", Path("v.mp4"), True)
-        snap = library.Shot("d-0030", "l", 30.0, "s", Path("s.png"), False)
+        video = library.Shot("r-0005", "l", 300, "s", Path("v.mp4"), True)
+        snap = library.Shot("d-0030", "l", 1800, "s", Path("s.png"), False)
         self.assertEqual(library.ffmpeg_cmd("ff", video, Path("o.jpg"))[4:8], ["-ss", "5.000", "-i", "v.mp4"])
         self.assertNotIn("-ss", library.ffmpeg_cmd("ff", snap, Path("o.jpg")))
-        last = library.Shot("r-last", "l", 9.0, "s", Path("v.mp4"), True, from_end=True)
+        last = library.Shot("r-last", "l", 540, "s", Path("v.mp4"), True, from_end=True)
         self.assertEqual(library.ffmpeg_cmd("ff", last, Path("o.jpg"))[4:8], ["-sseof", "-0.1", "-i", "v.mp4"])
 
 

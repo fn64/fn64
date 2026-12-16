@@ -7,7 +7,7 @@ mod script;
 
 use capture::{
     is_non_black, is_uniform_rgba, scale_to_output, AudioCapture, PosterTracker, VideoSink,
-    AUDIO_OUT_RATE_HZ, OUT_FPS, OUT_HEIGHT, OUT_WIDTH,
+    AUDIO_OUT_RATE_HZ, OUT_HEIGHT, OUT_WIDTH,
 };
 use script::{InputScript, PadState};
 use serde::Serialize;
@@ -232,7 +232,7 @@ impl Run {
             field,
             &self.frame,
             self.frame_non_black,
-            POSTER_CUTOFF_SECS * OUT_FPS,
+            POSTER_CUTOFF_SECS * u64::from(self.boot.as_ref().expect("video boot").tv_type.nominal_field_hz()),
         );
         self.sink
             .as_mut()
@@ -302,16 +302,18 @@ fn write_outputs(run: &mut Run, args: &Args, crash: Option<CrashInfo>) -> std::i
         sink.finish()?;
         let silent = args.out_dir.join("video.silent.mp4");
         if run.frames > 0 {
+            let tv_type = run.boot.as_ref().expect("video boot").tv_type;
             let pcm_path = args.out_dir.join("audio.s16le");
             let pcm: Vec<u8> = run
                 .audio
-                .render(run.frames)
+                .render(run.frames, tv_type)
                 .iter()
                 .flat_map(|s| s.to_le_bytes())
                 .collect();
             std::fs::write(&pcm_path, pcm)?;
             let out = args.out_dir.join("video.mp4");
-            capture::mux_audio(&args.ffmpeg, &silent, &pcm_path, run.frames as f64 / OUT_FPS as f64, &out)?;
+            let seconds = run.frames as f64 / f64::from(tv_type.nominal_field_hz());
+            capture::mux_audio(&args.ffmpeg, &silent, &pcm_path, seconds, &out)?;
             let _ = std::fs::remove_file(&pcm_path);
             video_sha256 = sha256_file(&out);
         }
@@ -357,7 +359,7 @@ fn write_outputs(run: &mut Run, args: &Args, crash: Option<CrashInfo>) -> std::i
         guest_audio_seconds: run.audio.guest_seconds(),
         out_width: OUT_WIDTH,
         out_height: OUT_HEIGHT,
-        fps: OUT_FPS,
+        fps: run.boot.as_ref().map_or(0, |info| u64::from(info.tv_type.nominal_field_hz())),
         audio_rate_hz: AUDIO_OUT_RATE_HZ,
         video_sha256,
         poster_sha256,
@@ -500,8 +502,9 @@ fn main() {
     let info = boot::boot(&args.rom, args.save_type, audio.backend());
     let silent = args.out_dir.join("video.silent.mp4");
     with_run(|run| {
+        let tv_type = info.tv_type;
         run.boot = Some(info);
-        run.sink = Some(VideoSink::spawn(&args.ffmpeg, &silent).expect("spawn ffmpeg"));
+        run.sink = Some(VideoSink::spawn(&args.ffmpeg, &silent, tv_type).expect("spawn ffmpeg"));
     });
 
     let budget = Budget::new();

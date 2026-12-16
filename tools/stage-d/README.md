@@ -50,7 +50,7 @@ Three more flags on the bin:
   frame differs from that earlier run. `run` uses it for the no-input
   control, which only needs the first divergence.
 - `--device-trace` keeps the full device trace and writes
-  `device-cadence.json`: per emulated second, SI DMA starts by direction, SI
+  `device-cadence.json`: per 60-field bucket, SI DMA starts by direction, SI
   completions, MI SI/VI interrupts and OS notifications. With
   `FN64_EXECUTOR_YIELD_CENSUS=1` it also records per-thread resume and yield
   counts. It is for short diagnostic runs only, because the trace grows
