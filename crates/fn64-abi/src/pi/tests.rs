@@ -3252,3 +3252,70 @@ fn guest_kernel_raw_pi_completion_raises_mi_without_host_event_delivery() {
     assert!(cpu_interrupt_pending());
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
 }
+
+const COUNTER_CHILD: &str = "FN64_COUNTER_READ_CENSUS_CHILD";
+
+/// Child half of `counter_read_census_sees_dpc_clock_advance_and_unconfigured_vi_current_hold`
+/// (the census is process-global).
+#[test]
+fn counter_read_census_child() {
+    if !crate::diag_env::diag_env_present(COUNTER_CHILD) {
+        return;
+    }
+    load_rom_with_fixed_pi_latency(vec![0; 0x100], 1);
+    fn64_diag::arm();
+    let read_both = || {
+        read_raw_mmio_word(0xFFFF_FFFF_A410_0010).unwrap();
+        read_raw_mmio_word(0xFFFF_FFFF_A440_0010).unwrap();
+    };
+    read_both();
+    read_both();
+    let later = with_host(|host| host.device_fabric.now().get()) + 300;
+    assert!(with_host(|host| host.device_fabric.advance_clock_if_idle(
+        fn64_runtime::EmulatedInstant::new(later)
+    )));
+    read_both();
+    // DPC_STATUS is not a counter: not counted.
+    read_raw_mmio_word(0xFFFF_FFFF_A410_000C).unwrap();
+    for entry in fn64_diag::snapshot() {
+        println!(
+            "\nCENSUS {} {} {}",
+            entry.id,
+            entry.tag.as_str(),
+            entry.count
+        );
+    }
+}
+
+#[test]
+fn counter_read_census_sees_dpc_clock_advance_and_unconfigured_vi_current_hold() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pi::tests::counter_read_census_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(COUNTER_CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let mut census: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once("CENSUS ").map(|(_, row)| row.to_owned()))
+        .collect();
+    census.sort();
+    // DPC_CLOCK moves with device time (#415); VI_CURRENT holds 0 until the
+    // VI is configured, so a read after time moved is stale.
+    assert_eq!(
+        census,
+        [
+            "counter.read:04100010 advanced 1",
+            "counter.read:04100010 hit 2",
+            "counter.read:04400010 hit 2",
+            "counter.read:04400010 stale 1",
+        ]
+    );
+}

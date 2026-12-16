@@ -630,6 +630,10 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     hits, the furthest stage any of its ROMs reached, and example ROM
     prefixes. The top 25 are in the report; all of them, labelled `path:
     dynamic`, are in `nightly/<date>/unmodeled-rank.json`;
+  - frozen registers from the same diag census: each free-running counter
+    (`counter_read`, docs/UNMODELED-CENSUS.md) some ROM re-read after device
+    time moved without ever seeing it change, ranked by ROM count, with its
+    stale and total reads in those ROMs and example ROM prefixes;
   - perf: each rank's ms/VI against the previous perf run, with its trials,
     whether their frames matched and its top self-time frame. A rise over 5%
     is marked REGRESSION, followed by the main commits in the range. The

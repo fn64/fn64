@@ -31,9 +31,11 @@ rom=""; gk=0; diag=""
 while [ $# -gt 0 ]; do case "$1" in --rom) rom="$2"; shift;; --diag-census) diag="$2"; shift;; --force-guest-kernel) gk=1;; esac; shift; done
 open='{"kind":"unmodeled","id":"read.pi_open_bus.dom2","tag":"hit","count":3}'
 osc='{"kind":"os_call","id":"osRecvMesg_recomp","tag":"hit","count":100}'
+vi='{"kind":"counter_read","id":"counter.read:04400010","tag":"hit","count":1},{"kind":"counter_read","id":"counter.read:04400010","tag":"stale","count":'
+dpc='{"kind":"counter_read","id":"counter.read:04100010","tag":"stale","count":2},{"kind":"counter_read","id":"counter.read:04100010","tag":"advanced","count":4}'
 if [ -n "$diag" ]; then case "$rom" in
-  *rom1*) echo "{\"schema\":\"fn64.diag-census.v1\",\"armed\":true,\"entries\":[$open,$osc,{\"kind\":\"refusal\",\"id\":\"read.mmio_unknown_register:0x04600014\",\"tag\":\"hit\",\"count\":1}],\"timing\":null}" > "$diag";;
-  *rom2*) echo "{\"schema\":\"fn64.diag-census.v1\",\"armed\":true,\"entries\":[$open,{\"kind\":\"render_mode\",\"id\":\"rdp.draw:a|b\",\"tag\":\"refused\",\"count\":2},{\"kind\":\"render_mode\",\"id\":\"rdp.draw:c\",\"tag\":\"admitted\",\"count\":9}],\"timing\":null}" > "$diag";;
+  *rom1*) echo "{\"schema\":\"fn64.diag-census.v1\",\"armed\":true,\"entries\":[$open,$osc,${vi}3},$dpc,{\"kind\":\"refusal\",\"id\":\"read.mmio_unknown_register:0x04600014\",\"tag\":\"hit\",\"count\":1}],\"timing\":null}" > "$diag";;
+  *rom2*) echo "{\"schema\":\"fn64.diag-census.v1\",\"armed\":true,\"entries\":[$open,${vi}1},{\"kind\":\"render_mode\",\"id\":\"rdp.draw:a|b\",\"tag\":\"refused\",\"count\":2},{\"kind\":\"render_mode\",\"id\":\"rdp.draw:c\",\"tag\":\"admitted\",\"count\":9}],\"timing\":null}" > "$diag";;
   *) echo "{" > "$diag";;
 esac; fi
 case "$rom" in
@@ -241,6 +243,9 @@ class NightlyTests(unittest.TestCase):
         self.assertIn(f"| 3 | render_mode | `rdp.draw:a\\|b` | 1 | NU | 2 | {ROMS[1][:12]} |", report)
         self.assertNotIn("osRecvMesg", report)
         self.assertNotIn("rdp.draw:c", report)
+        # Frozen registers: VI_CURRENT never advanced in two ROMs; DPC_CLOCK advanced, so it is not listed.
+        self.assertIn(f"| VI_CURRENT | `counter.read:04400010` | 2 | 4 | 6 | {ROMS[0][:12]}, {ROMS[1][:12]} |", report)
+        self.assertNotIn("| DPC_CLOCK |", report)
         ranked = json.loads((night.dir / "unmodeled-rank.json").read_text())
         self.assertEqual((ranked["path"], len(ranked["ids"])), ("dynamic", 3))
         self.assertIn("--diag-census", (self.probe.parent / "calls").read_text())

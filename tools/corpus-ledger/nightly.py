@@ -98,6 +98,8 @@ CENSUS_ROW_SCHEMA = "fn64.nightly-census-row.v1"
 # docs/UNMODELED-CENSUS.md#ranking: these kinds (render modes only when refused)
 # are the work queue; render features, OS calls, messages and exceptions are context.
 DIAG_WORK_KINDS = ("refusal", "unmodeled", "never_written")
+# fn64-abi's FREE_RUNNING_COUNTERS (pi/timing.rs), by `counter.read:<physical>` id.
+COUNTER_NAMES = {"counter.read:04100010": "DPC_CLOCK", "counter.read:04400010": "VI_CURRENT"}
 COUNTERS = ("vi_fields", "vi_irqs", "blank", "unique_presents", "gfx_tasks", "audio_tasks", "first_gfx_field",
             "first_nonuniform_field")
 
@@ -752,6 +754,7 @@ def write_report(night: Night) -> None:
     out += clusters(state, run_id) if run_id else ["No default census run tonight."]
     if base_job and base_job.get("diag_census"):
         out += ["", "## Unmodeled paths (default census, ranked by ROM count)", ""] + unmodeled_section(night, base_job)
+        out += ["", "## Frozen registers (default census, ranked by ROM count)", ""] + frozen_section(night, base_job)
     perf_run = next((night.job_state(j["id"]).get("run_id") for j in night.jobs() if j["kind"] == "perf"), None)
     if perf_run:
         out += ["", "## Perf (AOT ms/VI)", ""] + perf_section(night, V, state, perf_run, regs)
@@ -806,6 +809,41 @@ def unmodeled_section(night: Night, job: dict, top: int = 25) -> list[str]:
                    f"{', '.join(r[:12] for r in d['roms'][:3])} |")
     if not ranked:
         out.append("| - | - | none | 0 | - | - | - |")
+    return out
+
+
+def rank_frozen(census_dir: Path, rows: dict[str, dict]) -> list[dict]:
+    """Each free-running counter some ROM re-read after device time moved without
+    ever seeing it change (`stale` reads, no `advanced` read), with those ROMs."""
+    regs: dict[str, dict] = {}
+    for path in sorted(census_dir.glob("*.json")):
+        rom = path.stem
+        if rom not in rows or diag_census_status(path) != "collected":
+            continue
+        tags: dict[str, dict[str, int]] = {}
+        for e in json.loads(path.read_text())["entries"]:
+            if e["kind"] == "counter_read":
+                tags.setdefault(e["id"], {})[e["tag"]] = int(e["count"])
+        for ident, t in tags.items():
+            if t.get("stale", 0) and not t.get("advanced", 0):
+                d = regs.setdefault(ident, {"id": ident, "name": COUNTER_NAMES.get(ident, "?"), "roms": [], "stale": 0, "reads": 0})
+                d["roms"].append(rom)
+                d["stale"] += t["stale"]
+                d["reads"] += sum(t.values())
+    return sorted(regs.values(), key=lambda d: (-len(d["roms"]), d["id"]))
+
+
+def frozen_section(night: Night, job: dict) -> list[str]:
+    jdir = night.dir / job["id"]
+    ranked = rank_frozen(jdir / "diag-census", census_rows(jdir / "census-600f.jsonl"))
+    out = ["Registers hardware advances on its own that a ROM read again after device time moved and never saw "
+           "change (`counter_read`, docs/UNMODELED-CENSUS.md). `stale` counts those reads; `reads` counts every "
+           "read of the register in those ROMs.", "",
+           "| register | id | ROMs | stale | reads | example ROMs |", "|---|---|---|---|---|---|"]
+    out += [f"| {d['name']} | `{d['id']}` | {len(d['roms'])} | {d['stale']} | {d['reads']} | "
+            f"{', '.join(r[:12] for r in d['roms'][:3])} |" for d in ranked]
+    if not ranked:
+        out.append("| none | - | 0 | 0 | 0 | - |")
     return out
 
 

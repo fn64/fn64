@@ -33,6 +33,7 @@ counter only notes that it happened.
 | `os_call` | `fn64-abi` `call_c`, the one host-shim adapter | the C shim name, e.g. `osRecvMesg_recomp` |
 | `guest_exception` | `fn64-abi` `recompiled::enter_guest_exception`, the one wrapper around every recompiled-path `CpuFault::enter_exception` | `exc:<ExcCode>`, `exc.epc:<ExcCode>:<EPC>` for the first 8 distinct EPCs of a code, then `exc.epc_other:<ExcCode>`; one `exc.first:<ExcCode>:<EPC>:<thread>[:<BadVAddr>]` sample when each EPC is first counted (`exc.first.host` without the thread word when no guest thread is active) |
 | `message` | `fn64_runtime::Executor` delivery seam and registrations | `deliver.<os_event\|direct\|vi_manager\|timer>.<woke\|enqueued\|full>:<queue>[:<event>]`, `register.os_event:<event>:<queue>`, `register.vi_manager:<queue>:<retrace count>` |
+| `counter_read` | `fn64-abi` `pi::read_raw_mmio_word`, the guest raw MMIO read seam, for the registers in `FREE_RUNNING_COUNTERS` (`pi/timing.rs`): DPC_CLOCK and VI_CURRENT | `counter.read:<phys>`, tagged `advanced`, `stale` or `hit` |
 
 Memory and MMIO addresses are physical, so cached and uncached aliases
 share an id. `guest_exception` EPCs and BadVAddrs are virtual.
@@ -92,6 +93,20 @@ count on a blank run as the signal, not the thread state. BadVAddr is the
 64-bit value the CPU latched, so a sign-extended KSEG address prints all 16
 digits.
 
+`counter_read` counts guest reads of registers hardware advances on its own,
+listed in `FREE_RUNNING_COUNTERS` with their sources: DPC_CLOCK (SGI RSP
+Programmer's Guide `$c12`; whether it runs while the RDP idles is
+[HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md#4-dpc-counter-rates-clock-bufbusy-pipebusy-tmem)) and VI_CURRENT (the public
+VI manual's V_CURRENT). Each read is tagged against the previous read of the
+same register: `advanced` when the value differs, `stale` when it is the same
+although device time moved, and `hit` for a first read or one at the same
+device time. A register a ROM reads only `stale` after its first read is
+frozen where hardware would have moved it. VI_CURRENT reads 0 until the VI
+is configured, by design, so its stale reads before then are expected. The
+previous reads are kept in `fn64-diag`, so the device model's state and its
+digests do not change. The nightly report ranks these as "Frozen
+registers" (`docs/CORPUS-LEDGER.md#nightly`).
+
 Each render mode is tagged by its own draw's plan: `admitted` when the raw-DPC
 planner accepted it, `refused` when that draw's plan returned the error that
 stopped the decode. Admission is a planning verdict, not a fidelity claim.
@@ -148,6 +163,10 @@ adds it to every output it writes.
 - Uninitialized RDRAM reads are not counted: that needs a shadow bitmap on
   every guest load.
 - TMEM reads made by GPU shaders are not counted; only CPU-side reads are.
+- `counter_read` sees reads through `pi::read_raw_mmio_word`, including host
+  shims that read a counter for the guest. Code that reads the legacy sparse
+  MMIO mirror in RDRAM (`sync_live_ai_dpc_mmio_into_rdram`) is not seen, and a
+  register advancing at the wrong rate reads `advanced`.
 - `os_call` sees only libultra entry points bound to host shims. Library code
   that runs as recompiled guest code has no identity to count.
 - A stream decoded once for planning and once exactly counts its draws twice.

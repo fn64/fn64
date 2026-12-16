@@ -274,3 +274,35 @@ fn normalize_hides_titles_in_quoted_and_redacted_paths() {
         "expected \"foo \\\"bar\\\"\" got \"a\\nb\""
     );
 }
+
+#[test]
+fn counter_reads_tag_each_read_against_the_previous_one() {
+    let _guard = serial();
+    reset();
+    counter_read(0x0410_0010, 7, 100);
+    assert!(snapshot().is_empty(), "disarmed reads record nothing");
+    arm();
+    counter_read(0x0410_0010, 7, 100); // first read
+    counter_read(0x0410_0010, 7, 100); // same device time
+    counter_read(0x0410_0010, 9, 160); // moved
+    counter_read(0x0440_0010, 0, 160); // first read of another register
+    counter_read(0x0440_0010, 0, 220); // time moved, value did not
+    counter_read(0x0440_0010, 0, 300);
+    let rows = snapshot();
+    reset();
+    let got: Vec<(String, Tag, u64)> = rows.into_iter().map(|e| (e.id, e.tag, e.count)).collect();
+    assert_eq!(
+        got,
+        [
+            ("counter.read:04100010".to_owned(), Tag::Hit, 2),
+            ("counter.read:04100010".to_owned(), Tag::Advanced, 1),
+            ("counter.read:04400010".to_owned(), Tag::Hit, 1),
+            ("counter.read:04400010".to_owned(), Tag::Stale, 2),
+        ]
+    );
+    arm();
+    counter_read(0x0440_0010, 0, 400);
+    let rows = snapshot();
+    reset();
+    assert_eq!(rows[0].tag, Tag::Hit, "reset forgets the previous reads");
+}

@@ -244,7 +244,30 @@ pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
     let value = read_raw_mmio_word_inner(vaddr);
     #[cfg(feature = "recomp-rs")]
     crate::recompiled::spin_telemetry::record_mmio_read(vaddr as u32, value);
+    if let Some(value) = value {
+        census_counter_read(vaddr, value);
+    }
     value
+}
+
+/// Physical addresses of registers hardware advances on its own: DPC_CLOCK
+/// counts RDP clocks (SGI RSP Programmer's Guide, `$c12`; whether it runs while
+/// the RDP idles is docs/HARDWARE-AMBIGUITY.md, "DPC counter rates") and VI_CURRENT is the
+/// half-line being scanned out (public VI manual, V_CURRENT). The census tags
+/// each guest read of one against its previous read, so a register fn64
+/// leaves frozen shows up as reads that never advance.
+const FREE_RUNNING_COUNTERS: [u32; 2] = [0x0410_0010, 0x0440_0010];
+
+fn census_counter_read(vaddr: u64, value: u32) {
+    if !fn64_diag::armed() {
+        return;
+    }
+    let low = vaddr as u32;
+    let physical = low & 0x1FFF_FFFF;
+    if low & 0xE000_0000 == 0xA000_0000 && FREE_RUNNING_COUNTERS.contains(&physical) {
+        let now = with_host(|host| host.device_fabric.now().get());
+        fn64_diag::counter_read(physical, value, now);
+    }
 }
 
 fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {

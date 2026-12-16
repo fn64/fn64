@@ -29,6 +29,8 @@ pub const SCHEMA: &str = "fn64.diag-census.v1";
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static TABLE: Mutex<BTreeMap<Key, u64>> = Mutex::new(BTreeMap::new());
+// Per counter address: the value and device time of its previous read.
+static COUNTER_LAST: Mutex<BTreeMap<u32, (u32, u64)>> = Mutex::new(BTreeMap::new());
 
 /// What a counter measures. The census ranks ids within a kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -52,10 +54,13 @@ pub enum Kind {
     /// A synchronous CPU exception entered into guest state (Cause.ExcCode
     /// and EPC). A guest that handles its own fault leaves no other trace.
     GuestException,
+    /// A guest read of a register hardware advances on its own, tagged by
+    /// whether it moved since the previous read ([`counter_read`]).
+    CounterRead,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Refusal,
         Kind::Unmodeled,
         Kind::NeverWritten,
@@ -63,6 +68,7 @@ impl Kind {
         Kind::OsCall,
         Kind::Message,
         Kind::GuestException,
+        Kind::CounterRead,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -74,11 +80,13 @@ impl Kind {
             Kind::OsCall => "os_call",
             Kind::Message => "message",
             Kind::GuestException => "guest_exception",
+            Kind::CounterRead => "counter_read",
         }
     }
 }
 
-/// Planner verdict on a counted configuration. Only render modes carry
+/// Planner verdict on a counted configuration, or how a counter read
+/// compares with the previous one. Only render modes and counter reads carry
 /// anything other than [`Tag::Hit`]. Admission is a planning verdict, not a
 /// fidelity claim: an admitted draw can still fail later in execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -89,6 +97,11 @@ pub enum Tag {
     Admitted,
     /// The draw's plan was refused; this draw's error stopped the decode.
     Refused,
+    /// The counter read a different value than its previous read.
+    Advanced,
+    /// The counter read the same value as its previous read, though device
+    /// time moved in between.
+    Stale,
 }
 
 impl Tag {
@@ -97,6 +110,8 @@ impl Tag {
             Tag::Hit => "hit",
             Tag::Admitted => "admitted",
             Tag::Refused => "refused",
+            Tag::Advanced => "advanced",
+            Tag::Stale => "stale",
         }
     }
 }
@@ -152,6 +167,10 @@ pub fn disarm() {
 pub fn reset() {
     disarm();
     table().clear();
+    COUNTER_LAST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     REDACTIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -211,6 +230,35 @@ pub fn refusal(id: &'static str, message: &str) {
             Tag::Hit,
         );
     }
+}
+
+/// Count one guest read of the register at physical address `physical`,
+/// which hardware advances on its own, as `counter.read:<physical>`. The tag
+/// compares it with the previous read of that register: [`Tag::Advanced`]
+/// when the value differs, [`Tag::Stale`] when it is the same although
+/// device time (`now`, master cycles) moved, and [`Tag::Hit`] for a first
+/// read or one at the same device time. A register that only ever reads
+/// stale is frozen where hardware would have moved it. The previous reads
+/// live here, so the device model's own state never changes.
+pub fn counter_read(physical: u32, value: u32, now: u64) {
+    if !armed() {
+        return;
+    }
+    let previous = COUNTER_LAST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(physical, (value, now));
+    let tag = match previous {
+        Some((last, _)) if last != value => Tag::Advanced,
+        Some((_, at)) if at != now => Tag::Stale,
+        _ => Tag::Hit,
+    };
+    record(
+        Kind::CounterRead,
+        "counter.read",
+        Detail::Words(pack(&[u64::from(physical)])),
+        tag,
+    );
 }
 
 /// Distinct EPCs kept per exception code; later EPCs count under
