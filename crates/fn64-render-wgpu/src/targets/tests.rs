@@ -296,14 +296,10 @@ fn supersession_counts_toward_capacity_only_once() {
     assert_eq!(registry.residents().len(), 1);
     let disjoint = key_at(0x8000, 4, 2, ColorTargetFormat::Rgba16);
     registry.pin_transaction_targets(&[overlapping, disjoint]);
-    assert_eq!(
-        registry.begin_candidate(disjoint),
-        Err(TargetError::RegistryFull {
-            capacity: 1,
-            candidate: disjoint,
-            cause: RegistryFullCause::TransactionHoldsEveryResident,
-        })
-    );
+    registry
+        .commit_initialized(initialized(&registry, disjoint))
+        .expect("a transaction holding every resident installs past capacity");
+    assert_eq!(resident_keys(&registry), [overlapping, disjoint]);
 }
 
 #[test]
@@ -950,21 +946,30 @@ fn capacity_eviction_never_picks_a_target_the_transaction_holds() {
     }
     assert_eq!(resident_keys(&registry), [c, a], "B was the victim");
 
-    // A transaction that alone needs more targets than the registry holds
-    // is refused by name, even with nothing pinned.
+    // A transaction that alone needs more targets than the registry retains
+    // installs past capacity: B evicts C, and D finds A and B held by the
+    // transaction, so it grows the registry and A keeps its resident.
     let d = key_at(FIXTURE_START + 0x300, 4, 2, ColorTargetFormat::Rgba16);
-    registry.pin_transaction_targets(&[]);
+    registry.pin_transaction_targets(&[b, d, a]);
+    let a_resident = registry.residents()[1].generation();
     let mut batch = ColorTargetExecutionBatch::new();
-    batch.begin_candidate(&registry, b).unwrap();
-    batch.begin_candidate(&registry, d).unwrap();
-    assert_eq!(
-        batch.begin_candidate(&registry, a).map(|_| ()),
-        Err(TargetError::RegistryFull {
-            capacity: 2,
-            candidate: a,
-            cause: RegistryFullCause::TransactionHoldsEveryResident,
-        })
-    );
+    let planned = [b, d, a].map(|key| batch.begin_candidate(&registry, key).unwrap());
+    let predecessors = planned.each_ref().map(|(candidate, _)| candidate.predecessor());
+    assert_eq!(predecessors, [None, None, Some(a_resident)]);
+    for (candidate, _) in planned {
+        let plan = candidate.plan_rows(full_rectangle(candidate.key())).unwrap();
+        let pixels = vec![red; candidate.key().extent().pixels() as usize];
+        let completion = completed(&candidate, plan, &pixels);
+        let initialized = candidate.admit_completed_initialization(completion).unwrap();
+        registry.commit_initialized(initialized).unwrap();
+    }
+    assert_eq!(resident_keys(&registry), [b, d, a]);
+
+    // The next transaction's new key evicts one unpinned resident again.
+    let e = key_at(FIXTURE_START + 0x400, 4, 2, ColorTargetFormat::Rgba16);
+    registry.pin_transaction_targets(&[e]);
+    install_filled(&mut registry, e, red);
+    assert_eq!(resident_keys(&registry), [d, a, e], "B was the victim");
 }
 
 #[test]

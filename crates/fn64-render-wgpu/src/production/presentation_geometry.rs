@@ -813,13 +813,19 @@ impl CommittedGeometry {
         self.control.vi_deblur()
     }
 
-    /// Mirror the registry's residents after a publication.
+    /// Mirror the registry's residents after a publication, and drop every
+    /// bank whose key the registry no longer holds: `prepare_field` needs its
+    /// exact `(key, generation)` resident, and a returning key resumes above
+    /// the retired watermark, so such a bank is never presented again.
     pub(super) fn set_residents(
         &mut self,
         residents: impl IntoIterator<Item = (ColorTargetKey, u64)>,
     ) {
         self.residents.clear();
         self.residents.extend(residents);
+        let residents = &self.residents;
+        self.banks
+            .retain(|bank| residents.iter().any(|(key, _)| *key == bank.key));
     }
 
     /// Move `submission`'s prepared member out of `preparation` and fold it
@@ -870,12 +876,6 @@ impl CommittedGeometry {
         };
         if let Some((seed, resident)) = seed {
             self.banks.retain(|bank| bank.key != key);
-            // A bank whose resident the registry evicted is never presented:
-            // `prepare_field` needs its exact `(key, generation)` resident,
-            // and a returning key resumes above the retired watermark.
-            if self.banks.len() == super::state::COLOR_TARGET_REGISTRY_CAPACITY {
-                self.banks.remove(0);
-            }
             let (has_world, draws, count) = match seed_draw {
                 Some((world, inputs)) => {
                     let count = inputs.triangles.len();

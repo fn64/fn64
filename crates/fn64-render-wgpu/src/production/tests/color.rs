@@ -5689,16 +5689,18 @@ fn deferred_gpu_resident_recreate_device_resets_committed_vi_scanout_pass() {
     }
 }
 
-/// **Six color images in one transaction retire (#301).** Two corpus
-/// ROMs refused a fill as `RegistryFull`/`TransactionHoldsEveryResident`
-/// with four residents; measured on a capacity-16 experiment build, their
-/// transactions hold at most five and six targets.
+/// **A transaction installs every color image it references (#301).** The
+/// registry retains `COLOR_TARGET_REGISTRY_CAPACITY` residents between
+/// transactions, but one transaction's distinct, non-overlapping targets are
+/// bounded only by RDRAM. Corpus ROMs refused a fill as `RegistryFull` at a
+/// fixed bound: one held six targets, another at least seven.
 #[test]
-fn a_transaction_holding_six_color_targets_publishes_every_fill() {
+fn a_transaction_holding_more_color_targets_than_the_registry_retains_publishes_every_fill() {
+    const TARGETS: u32 = 2 * COLOR_TARGET_REGISTRY_CAPACITY as u32 + 1;
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
 
-    let staged = publish_one_fill(&mut backend, &mut session, distinct_target_fill_words(6));
+    let staged = publish_one_fill(&mut backend, &mut session, distinct_target_fill_words(TARGETS));
 
     let mut targets: Vec<u32> = staged
         .iter()
@@ -5708,31 +5710,10 @@ fn a_transaction_holding_six_color_targets_publishes_every_fill() {
         })
         .collect();
     targets.dedup();
-    assert_eq!(targets.len(), 6, "every target's fill is staged");
-}
-
-/// **The bound is still a named refusal past capacity.** A seventh
-/// distinct target in the same transaction is refused as
-/// `TransactionHoldsEveryResident`, never silently dropped.
-#[test]
-fn a_transaction_holding_seven_color_targets_is_refused_by_name() {
-    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
-    configure_fill_target_height(&mut backend);
-
-    let request = session.plan_request(capture(distinct_target_fill_words(7)));
-    let error = match backend.plan_raw_dpc(request) {
-        Err(error) => error.to_string(),
-        Ok(planned) => {
-            let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
-            backend
-                .execute_raw_dpc(bound)
-                .expect_err("a seventh target must be refused")
-                .to_string()
-        }
-    };
-    assert!(
-        error.contains("registry is full at 6 residents")
-            && error.contains("the current transaction holds every resident"),
-        "{error}"
+    assert_eq!(targets, (0..TARGETS).collect::<Vec<_>>(), "every target's fill is staged");
+    assert_eq!(
+        backend.color_targets().unwrap().residents().len(),
+        TARGETS as usize,
+        "the transaction's targets all stay resident"
     );
 }
