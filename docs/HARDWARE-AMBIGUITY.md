@@ -15,24 +15,31 @@ next lane doesn't argue it again and a capture can settle it later.
   its build and its mode. A single-stepped core's clock is that core's model.
 - When a capture settles an entry, change the code to match. Then mark the
   entry settled with the capture's provenance. Keep the entry.
+- Angrylion is excluded (docs/CLEAN-ROOM.md). Don't read, cite or quote its
+  source, here or anywhere. An earlier argument that rested on it counts as no
+  source at all: restate it from an allowed source, or log the choice here.
 - Not entries: behavior a public manual settles (VR4300 CPI and interrupt
   rules, RSP DMA bank select, libultra semantics). Cite the manual in the
   commit instead.
 
-## 1. Shade on an unshaded raw triangle
+## 1. Shade on a texture rectangle or an unshaded raw triangle
 
-- **Decision:** zero. A raw-DPC triangle without shade coefficients admits
-  `SHADE`/`SHADE_ALPHA` and reads 0, the same rule as a texture rectangle.
-  Landed in c06ce1845, in the combiner admission of
+- **Decision:** zero. Neither command carries shade coefficients. Texture
+  rectangles read 0 first (docs/rt64/RT64-GUARD-AUDIT.md A1). A raw-DPC
+  triangle without shade coefficients has admitted `SHADE`/`SHADE_ALPHA` and
+  read 0 since c06ce1845, in the combiner admission of
   `crates/fn64-render-wgpu/src/targets/fragment/shading.rs`.
 - **Alternatives:** the last shade the previous primitive left in the
   pipeline; or a refusal, which was the old behavior and aborted the whole
   render task.
 - **Sources:** n64brew (Reality Display Processor/Commands, texture
   rectangle hazards) lists "always 0" and "the last value from previous
-  primitives" and marks both unverified. An earlier audit argued for the
-  refusal from Angrylion code. Angrylion is excluded, so that argument carries
-  no weight (docs/rt64/RT64-GUARD-AUDIT.md C1).
+  primitives" and marks both unverified. RT64 (MIT) feeds zero vertex colour
+  to every rectangle (`hle/rt64_rdp.cpp`, cited in RT64-GUARD-AUDIT A1), which
+  shows what an implementation does, not what the RDP does. An earlier audit
+  argued from Angrylion code, both for the rectangle zero and for refusing
+  the triangle case. That argument was removed (2026-12-15) and counts for
+  nothing.
 - **Renderer parity:** `fn64-render-reference` has no raw-DPC triangle path.
   Its rectangle validation still rejects `SHADE`
   (`crates/fn64-render-reference/src/backend/validate.rs`), where wgpu reads 0.
@@ -134,3 +141,22 @@ next lane doesn't argue it again and a capture can settle it later.
   fill rectangle of known size, then around one textured rectangle. ares'
   source can be read for its model first, as a second opinion before a
   hardware request.
+
+## 5. Texture-LUT field encoding 1 (`SetOtherModes` high bits 15:14 = 01)
+
+- **Decision:** TLUT disabled. `OtherMode::texture_lut_mode`
+  (`crates/fn64-render-wgpu/src/state.rs`) reads bit 15 as enable and bit 14
+  as the IA16 type, so with bit 15 clear the type bit is ignored.
+- **Alternatives:** refuse encoding 1 as reserved (fn64's earlier
+  `ReservedEncoding` error), or treat it as one of the named modes.
+- **Sources:** public `gbi.h` names `G_TT_NONE` (0), `G_TT_RGBA16` (2 << 14)
+  and `G_TT_IA16` (3 << 14) and leaves 1 << 14 unnamed. The two-bit reading
+  came from Angrylion code (docs/rt64/RT64-GUARD-AUDIT.md A2), which is
+  excluded. That support was removed on 2026-12-15, so the decision has no
+  allowed source.
+- **ROMs:** none measured. none of the named `G_TT_` values is encoding 1,
+  so only a hand-built or corrupt other-modes word reaches it.
+- **Settle:** check paraLLEl-RDP (MIT) for its decode first. Then a raw-DPC
+  silicon vector: a CI4 texrect with a known palette in TMEM, drawn once with
+  encoding 0 and once with encoding 1. Matching output means TLUT is
+  disabled.

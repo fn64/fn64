@@ -46,19 +46,21 @@ Ordered by how much open work each unblocks.
 
 ## Priority 2: the oracles we own but do not execute
 
-We have three and use them unevenly:
+We have two we may use, and they are used unevenly:
 
 | oracle | status | authority |
 |---|---|---|
 | **RT64** | wired as a conformance runner, builds and renders live | command semantics, geometry, combiner, texture. **NOT** downstream of coverage -- no hidden-bits sidecar, memory-alpha hardcoded to 1.0f |
-| **angrylion** | **read by humans as C source; never executed** | cycle-accurate silicon behaviour, including coverage/AA/dither where RT64 is silent |
+| **angrylion** | **excluded** (`docs/CLEAN-ROOM.md`): never read, cite or quote its source | none for fn64 |
 | **fn64-render-reference** | in-tree, used ad hoc | repeatedly MORE correct than the port -- it already implemented fill-cycle rects, scissor clamping, and the shade semantics wgpu refused |
 
-**angrylion is the largest unexploited asset in the project.** Every hardware
-citation this week came from a human reading its C. Wiring it as a fourth
-conformance runner would make coverage/AA/dither adjudicable instead of
-permanently "UNKNOWN" in the guard audit, and would give a silicon-accurate
-third opinion wherever RT64 and the reference disagree.
+**Angrylion is excluded, not unexploited.** This section once called it the
+largest unexploited asset, and earlier hardware citations came from people
+reading its C. `docs/CLEAN-ROOM.md` excludes that lineage, so those citations
+were removed (2026-12-15). Coverage, AA and dither questions where RT64 is
+silent go to paraLLEl-RDP (MIT), to measurement, or to a hardware capture
+(`docs/RDP-SILICON-VECTORS.md`); choices made without one are logged in
+`docs/HARDWARE-AMBIGUITY.md`.
 
 ## Priority 3: gates, so regressions cannot ship silently
 

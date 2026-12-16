@@ -1478,25 +1478,20 @@ same stated reason. Listed so a later lane does not re-audit them.
   into `PreparedFragmentTerminal` and matching `fn64-render-reference`
   byte-for-byte.
 
-- **`UnsupportedColorInput{Shade}` on a texrect — OVERTURNED (measured).**
-  Both lanes did refuse, and both were wrong about *why*. A rectangle's shade
-  is not "absent"; it is **architecturally zero**. `rdp_tex_rect` synthesizes
-  a full edge-walker primitive and clears the entire 16-word shade block with
-  `memset(&ewdata[8], 0, 16 * sizeof(uint32_t))` (angrylion-rdp-plus
-  `src/core/n64video/rdp/rasterizer.c:2665`; flip variant `:2721`). Words
-  8..=23 are exactly the shade bases and their `DrDx`/`DrDe`/`DrDy`
-  derivatives (`rasterizer.c:2088-2105`), so the per-pixel reconstruction at
-  `:130-154` yields zero for every pixel, and that is what the combiner's
-  `SHADE`/`SHADE_ALPHA` selectors read (`combiner.c:14,33,52,59,80,95,110`).
-  RT64 agrees independently and unconditionally: `RDP::drawRect` inserts an
-  all-zero six-vertex `rectColorFloats` as the rectangle's vertex color
-  (`rt64/src/hle/rt64_rdp.cpp:1255-1265`, pinned `5473732a`).
+- **`UnsupportedColorInput{Shade}` on a texrect — OVERTURNED.**
+  Both lanes did refuse. A rectangle command carries no shade coefficients,
+  and fn64 now reads its shade as zero. RT64 does the same unconditionally:
+  `RDP::drawRect` inserts an all-zero six-vertex `rectColorFloats` as the
+  rectangle's vertex color (`rt64/src/hle/rt64_rdp.cpp:1255-1265`, pinned
+  `5473732a`). That the RDP itself reads zero is unverified. The original
+  argument here quoted an excluded source and was removed (2026-12-15); see
+  `docs/HARDWARE-AMBIGUITY.md` entry 1.
 
-  So admitting the selector is not a substitution — the executor already held
-  the hardware's own number and declined to let the combiner read it. The
-  reference lane's `draw.rs:510-513` comment ("an inert and unreachable
-  placeholder") describes a value that is in fact correct and reachable, and
-  its `validate.rs:485-487` refusal should follow this lane.
+  So admitting the selector matches RT64, and the zero is logged as a
+  decision rather than a hardware fact. The reference lane's
+  `draw.rs:510-513` comment ("an inert and unreachable placeholder")
+  describes a value RT64 treats as real and reachable, and its
+  `validate.rs:485-487` refusal should follow this lane.
 
   **Measured, WM2000 swap 2555** (the real ROM, two controllers, in-ring
   camera): `SetCombine low=0xfc15fe2b high=0xfffff3f9`, one-cycle, decoding
