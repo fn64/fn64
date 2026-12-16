@@ -46,6 +46,7 @@ REPO = Path(os.environ.get("FN64_LEDGER_REPO") or TOOL_DIR.parent.parent)
 PM_STATE = Path.home() / ".local/state/pm"
 DEFAULT_INDEX = PM_STATE / "fn64-corpus-audit/wave2/authorized-index-usa-full.json"
 DEFAULT_SUMMARY = PM_STATE / "fn64-corpus-audit/wave2/latest-summary.json"
+DEFAULT_COHORT_DIR = PM_STATE / "fn64-corpus-audit/cohort"
 OWNERS = TOOL_DIR / "owners.json"
 LEGACY = TOOL_DIR / "legacy-sources.json"
 
@@ -724,6 +725,26 @@ def cmd_rom(args) -> None:
         print(f"  #{run['run_id']:<3d} @{(run['fn64_sha'] or '?')[:8]} {run['kind']:12s} {marks}{d}  {row['signature'] or ''}  ({run['label']}{cand})")
 
 
+def impact_queue(conn, index: list[dict], cohort_dir: Path | None) -> dict:
+    import impact
+
+    state = state_with_owners(conn, index)
+    rules = owner_rules()
+    cohorts = impact.read_cohorts(cohort_dir) if cohort_dir else []
+    return impact.build(state, views.index_keys(state, index), lambda sig: owner_for(sig, rules), cohorts)
+
+
+def cmd_impact(args) -> None:
+    """One ranked list of failure signatures for every lane: weighted reach, owner, status."""
+    conn = store.connect(ledger_dir(args))
+    doc = impact_queue(conn, load_index(Path(args.index)), Path(args.cohort_dir) if args.cohort_dir else None)
+    if args.out:
+        store.write_private(Path(args.out), json.dumps(doc, indent=1, sort_keys=True))
+    print("\n".join(__import__("impact").top_lines(doc, args.top)))
+    if args.out:
+        print(f"impact queue: {args.out}")
+
+
 def cmd_funnel(args) -> None:
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
@@ -1200,6 +1221,11 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_rom)
 
     sub.add_parser("funnel", help="350 -> A -> B -> C -> D per main sha").set_defaults(func=cmd_funnel)
+    p = sub.add_parser("impact", help="the impact queue: failure signatures ranked by weighted reach, one owner each")
+    p.add_argument("--out", help="write the full queue as JSON (private)")
+    p.add_argument("--top", type=int, default=15)
+    p.add_argument("--cohort-dir", default=str(DEFAULT_COHORT_DIR), help="fn64.cohort.v1 files (cohort-*.json) to read")
+    p.set_defaults(func=cmd_impact)
 
     p = sub.add_parser("resign", help="re-sign stored results from their stored text, or one run from a lane's reasons file")
     p.add_argument("--run", type=int, help="the run a --reasons file describes")

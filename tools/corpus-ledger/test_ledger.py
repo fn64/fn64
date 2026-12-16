@@ -1921,6 +1921,57 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             conn.execute("DELETE FROM rescope")
 
+    def test_impact_queue_ranks_signatures_by_weighted_reach_with_one_owner_each(self):
+        # ROM 0, 1: no VI (boot); ROM 2: VI but a uniform picture (draw); ROM 3: a picture, Stage D
+        # stops at D1 (late); ROM 4: D2 and clean, but Stage A refuses it.
+        census = [{"sha256": ROMS[i], "rc": 0, "vi_irqs": 0, "gfx_tasks": 0, "blank": True} for i in (0, 1)]
+        census += [{"sha256": ROMS[2], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": True}]
+        census += [{"sha256": ROMS[i], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False} for i in (3, 4)]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b,
+                                  str(self.sweep("c.jsonl", census)))[0], 0)
+        d = self.root / "sd"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({
+            ROMS[3]: {"d0": True, "d1": True, "d2": False, "blocker": "late_input_ignored"},
+            ROMS[4]: {"d0": True, "d1": True, "d2": True}}))
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "stage-d", "--sha", self.sha_b, str(d))[0], 0)
+        gate = [{"sha256": ROMS[4], "rc": 1, "unsupported_destinations": 2, "err_class": "OutsideAllMappings"}]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "aot-gate", "--sha", self.sha_b,
+                                  str(self.sweep("g.jsonl", gate)))[0], 0)
+        cohorts = self.root / "cohort"
+        cohorts.mkdir()
+        (cohorts / "cohort-1.json").write_text(json.dumps({"schema": "fn64.cohort.v1", "id": "cohort-1", "roms": [
+            {"rom_sha12": ROMS[3][:12], "checks": {"boots": True, "full_speed": False, "saves_persist": None}},
+            {"rom_sha12": ROMS[4][:12], "checks": {"boots": True, "full_speed": None}}]}))
+        out = self.root / "impact.json"
+        rc, text = self.cli("--no-summary", "impact", "--out", str(out), "--cohort-dir", str(cohorts))
+        self.assertEqual(rc, 0, text)
+        doc = json.loads(out.read_text())
+        q = [(e["signature"].split(" ")[0], e["weighted_reach"], e["roms_unblocked"], e["sinks"]) for e in doc["queue"]]
+        # perf is cohort-only, reach 1, and ROM 3 has another blocker: it sinks.
+        self.assertEqual(q, [("stall:no-vi", 6, 2, False), ("stall:gfx-uniform", 2, 1, False),
+                             ("refuse:OutsideAllMappings", 1, 1, False), ("stage-d:late_input_ignored", 1, 1, False),
+                             ("perf:below-full-speed", 1, 1, True)])
+        owners = {e["signature"].split(" ")[0]: e["owner"] for e in doc["queue"]}
+        self.assertEqual(owners["stall:no-vi"], "Lane 4 (early boot)")
+        self.assertEqual(owners["perf:below-full-speed"], "Lane 8 (AOT perf)")
+        self.assertTrue(all(isinstance(e["owner"], str) for e in doc["queue"]))
+        self.assertEqual(doc["queue"][0]["last_moved_sha"], self.sha_b)
+        self.assertEqual(doc["queue"][0]["by_block"], {"boot": 2, "draw": 0, "late": 0, "aot": 0})
+        self.assertEqual({c["rom_sha12"]: c["blocking_signatures"] for c in doc["cohort"]},
+                         {ROMS[3][:12]: ["stage-d:late_input_ignored", "perf:below-full-speed"],
+                          ROMS[4][:12]: ["refuse:OutsideAllMappings"]})
+        self.assertIn("| 1 | 6 | 2 | 2/0/0/0 | Lane 4 (early boot) | unfiled |", text)
+        # Once the refusal is gone, the slow run is ROM 4's last blocker and ranks by reach again.
+        (cohorts / "cohort-1.json").write_text(json.dumps({"schema": "fn64.cohort.v1", "id": "cohort-1", "roms": [
+            {"rom_sha12": ROMS[4][:12], "checks": {"full_speed": False}}]}))
+        self.assertEqual(self.cli("--no-summary", "rescope", "--run", "3", "--scope", "candidate", "--reason", "test")[0], 0)
+        self.cli("--no-summary", "impact", "--out", str(out), "--cohort-dir", str(cohorts))
+        doc = json.loads(out.read_text())
+        self.assertEqual([(e["signature"].split(" ")[0], e["sinks"]) for e in doc["queue"]],
+                         [("stall:no-vi", False), ("stall:gfx-uniform", False), ("perf:below-full-speed", False),
+                          ("stage-d:late_input_ignored", False)])
+
     def test_only_scoreboard_writes_the_owned_fields(self):
         summary = self.root / "latest-summary.json"
         hand = {"stage_a_passed": 0, "stage_b_live_vi": 0, "ledger": {"other": "keep"}}

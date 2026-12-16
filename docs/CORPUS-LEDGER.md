@@ -350,6 +350,7 @@ directory 0700, files 0600:
     ledger.py resign [--run N --reasons FILE]
     ledger.py rekind --run N --kind K --reason '<why>'
     ledger.py rescope --run N --scope candidate --reason '<why>'
+    ledger.py impact [--out F] [--top N] [--cohort-dir D]   # the impact queue
     ledger.py gate-input <file>             # attribute cold/capture to stored aot-gate results
     ledger.py recheck --reason '<why>' [--run N ...] [--base <sha>]
     ledger.py retract --run N --rom <prefix> --reason '<why>' [--regression '<text>']
@@ -672,6 +673,8 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     since each baseline and any Behavior changes row among them, and the
     approved reel frames whose ROM's Stage D tier dropped since approval
     (see Approved drift below);
+  - the impact queue's top 15 (see Impact queue below); the full queue goes
+    to `nightly/<date>/impact-queue.json` and `nightly/impact-queue.json`;
   - the watch list, when the queue has one;
   - each A/B arm's stage moves;
   - the top 5 failure signatures in the default census, with example ROM
@@ -739,6 +742,39 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     python3 tools/corpus-ledger/nightly.py run --date selftest --roms 3 --ignore-window \
         --ledger-dir <copy> --summary <copy>   # dry run on 3 ROMs
     python3 tools/corpus-ledger/test_nightly.py
+
+## Impact queue
+
+One ranked list of failure signatures that every lane takes its next item
+from, instead of per-ROM lists (`impact.py`, `ledger impact`, and a section
+of each night's report). Each ROM's furthest stage on latest main counts
+against at most one signature:
+
+- **boot** (weight 3): no live VI in the latest census, gated by its
+  census signature;
+- **draw** (weight 2): live VI but no non-uniform picture, gated by its
+  census signature;
+- **late** (weight 1): a picture, but Stage D short of D2 (its Stage D
+  signature) or a crash after the picture (its census signature).
+
+A Stage A refusal gates the AOT path rather than this ladder, so it counts
+separately, also at weight 1. Entries run by weighted reach, then by ROM
+count. Each has exactly one owner (`owners.json`, or a per-signature
+override), its issue number, `filed` or `unfiled`, and the last main sha
+where the set of ROMs with that signature changed between two runs of one
+kind.
+
+Cohorts (`~/.local/state/pm/fn64-corpus-audit/cohort/cohort-*.json`,
+`fn64.cohort.v1`, private) are a discovery source, not a work unit:
+
+- The queue's `cohort` list records each cohort ROM's blocking signatures
+  and its unmeasured checks.
+- A failed `full_speed` check becomes `perf:below-full-speed`. Its reach
+  is every ROM whose latest main perf-aot run measured more than 1000/60
+  ms/VI. The census pace is no speed measurement, since many probes share
+  the host.
+- A signature only a cohort found, with reach 1, sinks to the bottom unless
+  it is the last thing blocking that ROM.
 
 ## Behavior changes
 

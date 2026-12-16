@@ -116,8 +116,9 @@ class NightlyTests(unittest.TestCase):
         root = Path(self.tmp.name)
         self.home = root / "nightly"
         self.ldir = root / "ledger"
-        for name in ("HOME", "QUEUE", "ALERTS"):
-            path = {"HOME": self.home, "QUEUE": self.home / "queue.json", "ALERTS": self.home / "alerts.jsonl"}[name]
+        for name in ("HOME", "QUEUE", "ALERTS", "COHORT_DIR"):
+            path = {"HOME": self.home, "QUEUE": self.home / "queue.json", "ALERTS": self.home / "alerts.jsonl",
+                    "COHORT_DIR": root / "cohort"}[name]
             patcher = mock.patch.object(nightly, name, path)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -258,6 +259,14 @@ class NightlyTests(unittest.TestCase):
         self.assertIn("| NU | 0 | 1 | 2 |", report)
         self.assertIn("| B | 0 | 0 | 3 |", report)
         self.assertIn("median 1.250 over 2 ROMs measured in both", report)
+        self.assertIn("## Impact queue (top 15)", report)
+        impact = json.loads((night.dir / "impact-queue.json").read_text())
+        self.assertEqual((impact["schema"], impact["fn64_sha"]), ("fn64.impact-queue.v1", self.sha))
+        self.assertEqual(json.loads((self.home / "impact-queue.json").read_text()), impact)
+        top = impact["queue"][0]
+        self.assertEqual((top["rom_sha12"], top["by_block"]["boot"] + top["by_block"]["draw"] + top["by_block"]["late"]),
+                         ([ROMS[2][:12]], 1))
+        self.assertIn(f"| 1 | {top['weighted_reach']} | 1 |", report)
         self.assertIn("already GuestKernel (expected ties): 1, of which moved: 0", report)
         self.assertIn(f"- {ROMS[0][:12]} C lost, NU lost", report)
         self.assertEqual((rows[ROMS[0]]["kernel_authority"], rows[ROMS[0]]["pump_thread_cpu_ms_per_field"]), ("host", 2.0))

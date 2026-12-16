@@ -50,6 +50,7 @@ sys.modules.setdefault("nightly", sys.modules[__name__])
 
 PM_STATE = Path.home() / ".local/state/pm"
 HOME = Path(os.environ.get("FN64_NIGHTLY_HOME", PM_STATE / "fn64-corpus-audit/nightly"))
+COHORT_DIR = Path(os.environ.get("FN64_COHORT_DIR", PM_STATE / "fn64-corpus-audit/cohort"))
 QUEUE = HOME / "queue.json"
 ALERTS = HOME / "alerts.jsonl"
 LABEL = "dev.fn64.corpus-nightly"
@@ -788,8 +789,15 @@ REPORT_COUNTS = (("A", "stage_a_passed"), ("B", "stage_b_live_vi"), ("C", "stage
 
 def write_report(night: Night, dest: Path | None = None) -> None:
     os.environ["FN64_LEDGER_REPO"] = str(night.repo)
-    sys.path.insert(0, str(night.src() / "tools/corpus-ledger"))
-    import ledger as L  # noqa: E402  (the night's own ledger code)
+    tools = night.src() / "tools/corpus-ledger"
+    sys.path.insert(0, str(tools))
+    # The night's own ledger code: a module cached from another export (an earlier night in this
+    # process) would read that night's files, or files since deleted.
+    for name in ("ledger", "store", "views", "impact", "normalize", "signature", "reconcile", "romkey"):
+        mod = sys.modules.get(name)
+        if mod is not None and Path(getattr(mod, "__file__", "") or "").parent != tools:
+            del sys.modules[name]
+    import ledger as L  # noqa: E402
     import store as S  # noqa: E402
     import views as V  # noqa: E402
     ldir = Path(night.ledger_dir) if night.ledger_dir else S.DEFAULT_DIR
@@ -822,6 +830,7 @@ def write_report(night: Night, dest: Path | None = None) -> None:
             reasons.setdefault(e["reason"], []).append(f"#{e['run_id']}")
         out += ["", f"Evidence only, not in these counts: {len(ev)} main run(s)."]
         out += [f"- {why}: {', '.join(ids)}" for why, ids in reasons.items()]
+    out += ["", "## Impact queue (top 15)", ""] + impact_section(night, L, conn)
     # An A/B arm's drops against its own base are the A/B section, not regressions.
     run_ids = {night.job_state(j["id"]).get("run_id") for j in night.jobs() if not j.get("diff_against")} - {None}
     regs = [r for k, r in L.logged_regressions(ldir / "regressions.jsonl").items() if k[0] in run_ids]
@@ -862,6 +871,21 @@ def write_report(night: Night, dest: Path | None = None) -> None:
     report = dest or night.dir / "report.md"
     report.write_text("\n".join(out) + "\n")
     os.chmod(report, 0o600)
+
+
+def impact_section(night: Night, L, conn) -> list[str]:
+    """The ranked signature queue every lane takes its next item from; the full queue goes to
+    <night>/impact-queue.json and nightly/impact-queue.json (the latest)."""
+    if not hasattr(L, "impact_queue"):
+        return [f"The night's code ({night.sha[:12]}) has no impact queue; `ledger.py impact` on main has it."]
+    import impact  # the night's own, next to its ledger.py
+
+    doc = L.impact_queue(conn, night.index(limit=False), COHORT_DIR)
+    doc.update(night=night.dir.name, fn64_sha=night.sha)
+    for path in (night.dir / "impact-queue.json", HOME / "impact-queue.json"):
+        write_json(path, doc)
+    return impact.top_lines(doc) + ["", f"Full queue: {night.dir / 'impact-queue.json'}; each cohort ROM's blocking "
+                                         "signatures are in its `cohort` list."]
 
 
 STAGE_ORDER = ("none", "B", "C", "NU")
