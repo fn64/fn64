@@ -342,6 +342,10 @@ def alert(conn, ldir: Path, run_id: int, index: list[dict], write: bool, base: s
     crossed: list[dict] = []
     regs = views.regressions_vs_previous(state, run_id, base, contains=contains, held=crossed)
     for r in crossed:
+        if "gate_input" in r:
+            print(f"gate input changed, not compared: {r['rom'][:12]} {r['regression']} (run #{r['prev_run_id']} "
+                  f"{r['gate_input'][0]} -> #{r['run_id']} {r['gate_input'][1]})")
+            continue
         b = r["boundary"]
         print(f"input boundary, not compared: {r['rom'][:12]} {r['regression']} (run #{r['prev_run_id']} -> "
               f"#{r['run_id']} straddle {b['change'][:9]} (#{b['issue']}): {b['why']})")

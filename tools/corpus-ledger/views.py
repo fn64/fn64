@@ -490,6 +490,14 @@ def input_dependent(what: str, kind: str) -> bool:
     return words[0] == "stage" and (kind == "stage-d" or (words[1] in ("C", "NU") and words[3] != "none"))
 
 
+def gate_inputs_differ(prev, row) -> bool:
+    """Both rows record a gate input and they differ: a cold gate recompiles only
+    what it finds unaided, a capture gate also what a boot capture reached, so
+    the two do not measure the same thing."""
+    a, b = prev["gate_input"], row["gate_input"]
+    return a is not None and b is not None and a != b
+
+
 def regressions_vs_previous(state: State, run_id: int, base: str | None = None, contains=None,
                             held: list | None = None) -> list[dict]:
     """ROMs in `run_id` that regressed (see `regression`) against a main-scope
@@ -500,7 +508,10 @@ def regressions_vs_previous(state: State, run_id: int, base: str | None = None, 
     candidate's own change. No base, or no main run at it: nothing to compare.
     Candidate runs never become the baseline. With `contains` (see
     `input_boundary`), a drop `input_dependent` on across an input boundary is
-    not a regression; it goes to `held` with the boundary instead."""
+    not a regression; it goes to `held` with the boundary instead. A row is
+    compared with the latest earlier row at the same gate input
+    (`gate_inputs_differ`); a drop from a later row at the other input goes to
+    `held` with both inputs."""
     run = state.run(run_id)
     kind = run["kind"]
     if run["scope"] == "main":
@@ -514,7 +525,13 @@ def regressions_vs_previous(state: State, run_id: int, base: str | None = None, 
                          key=lambda r: state.order[r["run_id"]])
     out = []
     for rom, row in sorted(state.results[run_id].items()):
-        prev_run = next((p for p in reversed(earlier) if rom in state.results[p["run_id"]]), None)
+        holding = [p for p in reversed(earlier) if rom in state.results[p["run_id"]]]
+        prev_run = next((p for p in holding if not gate_inputs_differ(state.results[p["run_id"]][rom], row)), None)
+        if held is not None and holding and holding[0] is not prev_run:
+            other = state.results[holding[0]["run_id"]][rom]
+            if what := regression(other, row, kind):
+                held.append({"rom": rom, "regression": what, "run_id": run_id, "prev_run_id": holding[0]["run_id"],
+                             "gate_input": [other["gate_input"], row["gate_input"]]})
         if prev_run is None:
             continue
         prev = state.results[prev_run["run_id"]][rom]

@@ -112,6 +112,13 @@ into a panic:
   crash-field drop still compare, and so does a pair whose later run did not
   press: neither side measured input. A run whose sha git cannot place
   compares as before.
+- An aot-gate row is compared with the latest earlier row at the same
+  `gate_input`. A cold gate compiles only what it finds unaided. A capture
+  gate also compiles what a boot capture reached, so a ROM can pass with
+  capture and refuse cold at the same sha. When the latest earlier row was
+  gated the other way and the ROM drops against it, `record` and `recheck`
+  print `gate input changed, not compared` and log nothing for that pair.
+  A row with no recorded `gate_input` compares with any row.
 - Each entry also carries `first_gfx_field` before and after, where the probe
   printed it, and `"rule": "stage-reached"`. Lines written before this rule
   carry a `dropped` list instead.

@@ -356,6 +356,27 @@ class RecordTests(unittest.TestCase):
                                str(self.sweep("q2.jsonl", later[:1])))
             self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
 
+    def test_a_stage_a_row_compares_only_with_an_earlier_row_at_its_gate_input(self):
+        cold_pass = [{"sha256": ROMS[1], "rc": 0, "gate_input": "cold"}]
+        capture_pass = [{"sha256": ROMS[0], "rc": 0, "gate_input": "capture"},
+                        {"sha256": ROMS[1], "rc": 0, "gate_input": "capture"},
+                        {"sha256": ROMS[2], "rc": 0}]
+        cold_refuse = [{"sha256": r, "rc": 1, "gate_input": "cold"} for r in ROMS[:3]]
+        for name, rows, sha in (("c0.jsonl", cold_pass, self.sha_a), ("c1.jsonl", capture_pass, self.sha_a)):
+            self.assertEqual(self.cli("--no-summary", "record", "--kind", "aot-gate", "--sha", sha, str(self.sweep(name, rows)))[0], 0)
+        rc, out = self.cli("--no-summary", "record", "--kind", "aot-gate", "--sha", self.sha_b, str(self.sweep("c2.jsonl", cold_refuse)))
+        self.assertEqual(rc, 0, out)
+        # Only a capture pass before: not compared.
+        self.assertIn(f"gate input changed, not compared: {ROMS[0][:12]} stage A -> none (run #2 capture -> #3 cold)", out)
+        self.assertNotIn(f"REGRESSION {ROMS[0][:12]}", out)
+        # A cold pass before the capture one: compared with it.
+        self.assertIn(f"gate input changed, not compared: {ROMS[1][:12]} stage A -> none (run #2 capture -> #3 cold)", out)
+        self.assertIn(f"REGRESSION {ROMS[1][:12]}", out)
+        self.assertIn("(run #1 @", out)
+        # A row recorded before gate rows carried gate_input still compares.
+        self.assertIn(f"REGRESSION {ROMS[2][:12]}", out)
+        self.assertNotIn(f"not compared: {ROMS[2][:12]}", out)
+
     def test_nu_is_ever_reached_where_the_row_carries_first_nonuniform_field(self):
         hook = "panic_counters: vi_irqs=40 gfx_tasks=9 blank=true first_nonuniform_field=12"
         self.assertIs(normalize._non_uniform({"blank": True, "first_nonuniform_field": 39}), True)
