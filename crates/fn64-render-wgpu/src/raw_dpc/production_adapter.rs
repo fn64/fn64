@@ -16,8 +16,9 @@
 //! whose span moves no texels) are admitted and discarded: they carry no
 //! resource identity or state delta, so they are pushed nowhere and simply
 //! skipped.
-//! `SetConvert`, `SetKeyR`, and `SetKeyGB` are carried in the decoder's
-//! durable state delta. They have no resource accesses or raster consumer.
+//! `SetConvert`, `SetKeyR`, and `SetKeyGB` are pushed as state commands too:
+//! the combiner's `K4`/`K5` and `KEY_CENTER`/`KEY_SCALE` inputs read them at
+//! each draw's own stream position. They have no resource accesses.
 //!
 //! `FillRectangle` is admitted too, as the one command here that declares
 //! guest-visible `RenderTarget` write accesses -- N of them, one per row for
@@ -576,6 +577,9 @@ struct StateIdentityTracker {
     fog_color: Option<RdpStateIdentity>,
     prim_depth: Option<RdpStateIdentity>,
     combine: Option<RdpStateIdentity>,
+    convert: Option<RdpStateIdentity>,
+    key_r: Option<RdpStateIdentity>,
+    key_gb: Option<RdpStateIdentity>,
     /// Tracked-only, exactly like the applied slots above -- `SetScissor`
     /// still owns one global slot whose `before`/`after` chain threads
     /// through this plan, even though no consumer reads the value.
@@ -891,11 +895,57 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     after,
                 });
             }
-            RawDpcCommandKind::SetConvert(_)
-            | RawDpcCommandKind::SetKeyR(_)
-            | RawDpcCommandKind::SetKeyGb(_) => {
-                // The returned state delta carries these writes to the
-                // backend. No neutral execution command reads them.
+            RawDpcCommandKind::SetConvert(value) => {
+                let neutral = fn64_render::NeutralConvert {
+                    coefficients: [value.k0, value.k1, value.k2, value.k3, value.k4, value.k5],
+                };
+                let after = RdpStateIdentity::of_convert(neutral);
+                let before = tracker.convert;
+                tracker.convert = Some(after);
+                writer.push_state(RdpStateCommand::SetConvert {
+                    location,
+                    raw_words: raw_words.into_boxed_slice(),
+                    convert: neutral,
+                    before,
+                    after,
+                });
+            }
+            RawDpcCommandKind::SetKeyR(value) => {
+                let neutral = fn64_render::NeutralKeyR {
+                    width: value.width_r,
+                    center: value.center_r,
+                    scale: value.scale_r,
+                };
+                let after = RdpStateIdentity::of_key_r(neutral);
+                let before = tracker.key_r;
+                tracker.key_r = Some(after);
+                writer.push_state(RdpStateCommand::SetKeyR {
+                    location,
+                    raw_words: raw_words.into_boxed_slice(),
+                    key: neutral,
+                    before,
+                    after,
+                });
+            }
+            RawDpcCommandKind::SetKeyGb(value) => {
+                let neutral = fn64_render::NeutralKeyGb {
+                    width_g: value.width_g,
+                    width_b: value.width_b,
+                    center_g: value.center_g,
+                    scale_g: value.scale_g,
+                    center_b: value.center_b,
+                    scale_b: value.scale_b,
+                };
+                let after = RdpStateIdentity::of_key_gb(neutral);
+                let before = tracker.key_gb;
+                tracker.key_gb = Some(after);
+                writer.push_state(RdpStateCommand::SetKeyGb {
+                    location,
+                    raw_words: raw_words.into_boxed_slice(),
+                    key: neutral,
+                    before,
+                    after,
+                });
             }
             RawDpcCommandKind::SetScissor(value) => {
                 let neutral = neutral_scissor(value);
@@ -2991,6 +3041,9 @@ mod tests {
             | RdpStateCommand::SetFogColor { before, after, .. }
             | RdpStateCommand::SetPrimDepth { before, after, .. }
             | RdpStateCommand::SetCombine { before, after, .. }
+            | RdpStateCommand::SetConvert { before, after, .. }
+            | RdpStateCommand::SetKeyR { before, after, .. }
+            | RdpStateCommand::SetKeyGb { before, after, .. }
             | RdpStateCommand::SetScissor { before, after, .. }
             | RdpStateCommand::SetZImage { before, after, .. }
             | RdpStateCommand::SetTile { before, after, .. }
@@ -3018,6 +3071,9 @@ mod tests {
             RdpStateCommand::SetFogColor { color, .. } => format!("{color:?}"),
             RdpStateCommand::SetPrimDepth { depth, .. } => format!("{depth:?}"),
             RdpStateCommand::SetCombine { combine, .. } => format!("{combine:?}"),
+            RdpStateCommand::SetConvert { convert, .. } => format!("{convert:?}"),
+            RdpStateCommand::SetKeyR { key, .. } => format!("{key:?}"),
+            RdpStateCommand::SetKeyGb { key, .. } => format!("{key:?}"),
             RdpStateCommand::SetScissor { scissor, .. } => format!("{scissor:?}"),
             RdpStateCommand::SetZImage { address, .. } => format!("{address:?}"),
             RdpStateCommand::SetTile {

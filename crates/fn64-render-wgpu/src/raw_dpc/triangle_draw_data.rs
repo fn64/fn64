@@ -87,6 +87,9 @@ pub struct RetrievedTriangleDraw {
     /// z-compared draw has no primitive depth to compare and the consumer
     /// falls back to painter's order (documented at the depth-test site).
     pub prim_depth: Option<PrimDepth>,
+    /// `SetConvert`/`SetKeyR`/`SetKeyGB` current at this triangle's own
+    /// stream position, the same command-time-snapshot pattern again.
+    pub combiner_constants: crate::CombinerConstantRegisters,
 }
 
 /// The tile index a draw names in its OWN wire word.

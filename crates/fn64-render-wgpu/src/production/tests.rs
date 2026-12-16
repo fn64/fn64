@@ -816,6 +816,7 @@ fn assert_close_rgba8_channels(observed: [u8; 4], expected: [u8; 4], tolerance: 
 /// coverage, not a real command-stream decode.
 fn half_covering_triangle(left: f32, right: f32, shade: f32) -> RetrievedTriangleDraw {
     RetrievedTriangleDraw {
+        combiner_constants: Default::default(),
         vertices: [
             fn64_render::NeutralTriangleVertex {
                 x: left,
@@ -1049,6 +1050,7 @@ fn fixture_raw_triangle_naming_tile(tile: u32) -> RdpTriangleCommand {
 fn fixture_raw_triangle_collector() -> PlanCollector {
     PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: OtherMode::from_wire(0, 0),
             combine: CombineParams::from_wire(0, 0),
             blend_color: Color4::from_wire(0),
@@ -1708,6 +1710,7 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
@@ -1728,6 +1731,7 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
+                combiner_constants: Default::default(),
                 other_mode: crate::state::OtherMode::POWER_ON,
                 combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
@@ -2300,6 +2304,7 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
     let bound = session.finalize_and_submit(planned, capture).unwrap();
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
@@ -2324,6 +2329,7 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
         submission: bound.submission(),
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
+                combiner_constants: Default::default(),
                 other_mode: crate::state::OtherMode::POWER_ON,
                 combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
@@ -2568,6 +2574,7 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
@@ -2588,6 +2595,7 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
+                combiner_constants: Default::default(),
                 other_mode: crate::state::OtherMode::POWER_ON,
                 combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
@@ -2641,6 +2649,7 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
@@ -2661,6 +2670,7 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
+                combiner_constants: Default::default(),
                 other_mode: crate::state::OtherMode::POWER_ON,
                 combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),

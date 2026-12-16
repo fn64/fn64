@@ -305,10 +305,9 @@ fn neutral_pixel_size(size: fn64_render::NeutralPixelSize) -> PixelSize {
 ///
 /// This is a different question from the selector refusals above, which
 /// stay: a register's power-on zero is its **real content**, whereas
-/// `Shade`/`Noise` have no register behind them and `K4`/`K5`/`KeyCenter`/
-/// `KeyScale` are latched in `RdpState` but not yet wired into this fragment
-/// executor, so admitting them would combine against a value this executor
-/// made up.
+/// `Noise` has no register behind it. `K4`/`K5`/`KeyCenter`/`KeyScale` read
+/// the `SetConvert`/`SetKey*` registers, which only a caller that snapshots
+/// them per draw can supply ([`TexrectShading::with_constants`]).
 ///
 /// Not a `CombinerInputs` itself: that struct is per-pixel (its `tex_val0`
 /// changes on every texel), whereas this is the per-rectangle half. The
@@ -319,6 +318,30 @@ pub struct TexrectShading {
     combine: CombineParams,
     env_color: Color4,
     prim_color: PrimColor,
+    /// The `SetConvert`/`SetKey*` registers at the draw's stream position,
+    /// or `None` for a caller that does not track them: `K4`/`K5`/
+    /// `KEY_CENTER`/`KEY_SCALE` are then refused by name.
+    constants: Option<crate::state::CombinerConstantRegisters>,
+    /// Which of those registers the validated program's evaluated slices
+    /// read, recorded by [`Self::validate_combiner_program_for_tiles`].
+    constant_reads: ConstantRegisterReads,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ConstantRegisterReads {
+    convert: bool,
+    key: bool,
+}
+
+impl ConstantRegisterReads {
+    fn note(&mut self, input: ColorInput) {
+        self.convert |= matches!(input, ColorInput::K4 | ColorInput::K5);
+        self.key |= matches!(input, ColorInput::KeyCenter | ColorInput::KeyScale);
+    }
+
+    const fn any(self) -> bool {
+        self.convert || self.key
+    }
 }
 
 /// Every color selector this executor evaluates.
@@ -357,11 +380,11 @@ pub struct TexrectShading {
 /// diag, if `tile1` has no `SetTile`/`SetTileSize`). Single-tile
 /// and untextured primitives (combined `FillRectangle`, untextured `RawTriangle`)
 /// pass `texel1_available = false` and continue to refuse `Texel1`/`Texel1Alpha`.
-/// `Noise`, `K4`, `K5`, `KeyCenter` and `KeyScale` still read fields
-/// [`TexrectShading::base_inputs`] leaves at zero (the conversion and keying
-/// registers are latched in durable RDP state without fragment wiring, and
-/// there is no noise authority), so admitting them would combine against an
-/// invented zero. `LodFraction` is admitted only where the caller passes
+/// `Noise` still reads a field [`TexrectShading::base_inputs`] leaves at zero
+/// (there is no noise authority), so admitting it would combine against an
+/// invented zero. `K4`, `K5`, `KeyCenter` and `KeyScale` are admitted, outside
+/// this list, only when the caller supplied the draw's `SetConvert`/`SetKey*`
+/// snapshot. `LodFraction` is admitted only where the caller passes
 /// [`LodFractionSource::PerPixelLodStage`]: a textured raw triangle the
 /// per-pixel LOD stage runs for (`targets::raw_triangle::lod`). Texture
 /// rectangles, fills, and one-cycle triangles without `G_TL_LOD` pass
@@ -512,7 +535,14 @@ impl CombinerProgramSlice {
         texel0_available: bool,
         texel1_available: bool,
         lod_fraction: LodFractionSource,
+        constants_tracked: bool,
     ) -> bool {
+        if matches!(
+            input,
+            ColorInput::K4 | ColorInput::K5 | ColorInput::KeyCenter | ColorInput::KeyScale
+        ) {
+            return constants_tracked;
+        }
         if matches!(input, ColorInput::LodFraction) {
             return lod_fraction == LodFractionSource::PerPixelLodStage;
         }
@@ -585,7 +615,37 @@ impl TexrectShading {
             combine,
             env_color,
             prim_color,
+            constants: None,
+            constant_reads: ConstantRegisterReads::default(),
         }
+    }
+
+    /// Supplies the `SetConvert`/`SetKey*` registers current at the draw's
+    /// stream position, admitting the `K4`/`K5`/`KEY_CENTER`/`KEY_SCALE`
+    /// selectors that read them.
+    pub fn with_constants(self, constants: crate::state::CombinerConstantRegisters) -> Self {
+        Self {
+            constants: Some(constants),
+            ..self
+        }
+    }
+
+    /// Whether `cycles` reads `K4`, `K5`, `KEY_CENTER` or `KEY_SCALE`. A
+    /// GPU lane that does not upload those registers declines such a draw.
+    pub(crate) fn reads_constant_registers(self, cycles: CombinerProgramCycles) -> bool {
+        let mut reads = ConstantRegisterReads::default();
+        for slice in cycles.evaluated_slices() {
+            let second_cycle = slice.reads_second_bitfield_slice();
+            for slot in [
+                ColorInputSlot::A,
+                ColorInputSlot::B,
+                ColorInputSlot::C,
+                ColorInputSlot::D,
+            ] {
+                reads.note(self.combine.decode_color(slot, second_cycle));
+            }
+        }
+        reads.any()
     }
 
     /// Validates that `combine`'s one-cycle program reads only selectors
@@ -677,9 +737,12 @@ impl TexrectShading {
             combine,
             env_color,
             prim_color,
+            constants,
+            ..
         } = self;
         let mut reads_env = false;
         let mut reads_prim = false;
+        let mut constant_reads = ConstantRegisterReads::default();
         for slice in cycles.evaluated_slices() {
             let second_cycle = slice.reads_second_bitfield_slice();
             for slot in [
@@ -694,6 +757,7 @@ impl TexrectShading {
                     texel0_available,
                     texel1_available,
                     lod_fraction,
+                    constants.is_some(),
                 ) {
                     return Err(TexrectExecutionError::UnsupportedColorInput {
                         primitive,
@@ -711,6 +775,7 @@ impl TexrectShading {
                 // `unwrap_or(Color4::from_wire(0))` and silently combine
                 // against a black default, which is the exact substitution
                 // `UnsetConstantRegister` exists to prevent.
+                constant_reads.note(input);
                 reads_env |= matches!(input, ColorInput::Environment | ColorInput::EnvAlpha);
                 reads_prim |= matches!(
                     input,
@@ -791,6 +856,8 @@ impl TexrectShading {
             combine,
             env_color,
             prim_color,
+            constants,
+            constant_reads,
         })
     }
 
@@ -951,7 +1018,19 @@ impl TexrectShading {
     /// last value from previous primitives" as the two candidates and marks
     /// the question unverified (Reality Display Processor/Commands, Texture
     /// Rectangle hazards).
+    ///
+    /// `K4`/`K5`/`KEY_CENTER`/`KEY_SCALE` read the snapshotted
+    /// `SetConvert`/`SetKey*` registers. A validated program that reads one
+    /// the guest never wrote gets its power-on zero and counts one
+    /// `NeverWritten` diag per draw (`rdp.convert_unset`, `rdp.key_unset`).
     pub(in crate::targets) fn base_inputs(self) -> CombinerInputs {
+        let constants = self.constants.unwrap_or_default();
+        if self.constant_reads.convert && !constants.convert_written() {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.convert_unset");
+        }
+        if self.constant_reads.key && !constants.key_written() {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.key_unset");
+        }
         combiner_inputs_from_fragment_registers(
             CombinerInputs {
                 tex_val0: [0.0; 4],
@@ -959,13 +1038,13 @@ impl TexrectShading {
                 prim_color: [0.0; 4],
                 shade_color: [0.0; 4],
                 env_color: [0.0; 4],
-                key_center: [0.0; 3],
-                key_scale: [0.0; 3],
+                key_center: constants.key_center(),
+                key_scale: constants.key_scale(),
                 lod_fraction: 0.0,
                 prim_lod_frac: 0.0,
                 noise: 0.0,
-                k4: 0.0,
-                k5: 0.0,
+                k4: constants.k4(),
+                k5: constants.k5(),
             },
             self.env_color,
             self.prim_color,

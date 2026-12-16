@@ -495,6 +495,20 @@ impl GpuRdpRasterBackend {
         Ok(())
     }
 
+    /// The tile raster shader uploads no `SetConvert`/`SetKey*` registers,
+    /// so a program reading `K4`/`K5`/`KEY_CENTER`/`KEY_SCALE` draws on the
+    /// CPU lane.
+    fn validate_combiner_constants(
+        combiner: super::CombinerProgram,
+    ) -> Result<(), RdpRasterError> {
+        if combiner.reads_constant_registers() {
+            return Err(RdpRasterError::GpuUnsupported(
+                "combiner K4/K5/KEY_CENTER/KEY_SCALE inputs are not admitted on GPU compute".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_passthrough_blender_and_dither(
         other_mode: crate::state::OtherMode,
         blend_registers: crate::targets::fragment::TexrectBlendRegisters,
@@ -566,6 +580,7 @@ impl GpuRdpRasterBackend {
             ));
         };
         Self::validate_tile_for_gpu(tile0.descriptor(), op.lut_mode(), op.filter())?;
+        Self::validate_combiner_constants(op.combiner())?;
         Self::validate_passthrough_blender_and_dither(
             op.other_mode(),
             op.blend_registers(),
@@ -599,6 +614,7 @@ impl GpuRdpRasterBackend {
         if let Some(tex) = op.texture() {
             Self::validate_tile_for_gpu(tex.tile().descriptor(), tex.lut_mode(), tex.filter())?;
         }
+        Self::validate_combiner_constants(op.combiner())?;
         Self::validate_passthrough_blender_and_dither(
             op.other_mode(),
             op.blend_registers(),

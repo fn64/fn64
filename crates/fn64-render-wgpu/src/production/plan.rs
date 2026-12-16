@@ -361,6 +361,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                         fog_color: self.draw.fog_color,
                         scissor: self.draw.scissor,
                         prim_depth: self.draw.prim_depth,
+                        combiner_constants: self.draw.combiner_constants,
                     }
                 };
                 // The whole tile table as of this command's own stream

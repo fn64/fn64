@@ -486,6 +486,27 @@ impl RdpStateIdentity {
         ))
     }
 
+    pub fn of_convert(value: NeutralConvert) -> Self {
+        Self(fn64_render_ir::ContentDigest::hash(
+            b"fn64.render.rdp-state-convert.v1\0",
+            &[&convert_bytes(value)],
+        ))
+    }
+
+    pub fn of_key_r(value: NeutralKeyR) -> Self {
+        Self(fn64_render_ir::ContentDigest::hash(
+            b"fn64.render.rdp-state-key-r.v1\0",
+            &[&key_r_bytes(value)],
+        ))
+    }
+
+    pub fn of_key_gb(value: NeutralKeyGb) -> Self {
+        Self(fn64_render_ir::ContentDigest::hash(
+            b"fn64.render.rdp-state-key-gb.v1\0",
+            &[&key_gb_bytes(value)],
+        ))
+    }
+
     pub fn of_z_image(address: u32) -> Self {
         Self(fn64_render_ir::ContentDigest::hash(
             b"fn64.render.rdp-state-z-image.v1\0",
@@ -617,6 +638,51 @@ fn prim_depth_bytes(value: NeutralPrimDepth) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(4);
     bytes.extend_from_slice(&value.z.to_be_bytes());
     bytes.extend_from_slice(&value.dz.to_be_bytes());
+    bytes
+}
+
+/// Neutral mirror of `SetConvert`'s six nine-bit coefficients K0..K5, as
+/// raw two's-complement bit patterns (SGI's *RDP Command Summary*, "Set
+/// Convert").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NeutralConvert {
+    pub coefficients: [u16; 6],
+}
+
+fn convert_bytes(value: NeutralConvert) -> Vec<u8> {
+    value.coefficients.iter().flat_map(|k| k.to_be_bytes()).collect()
+}
+
+/// Neutral mirror of `SetKeyR`'s red width, center and scale fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NeutralKeyR {
+    pub width: u16,
+    pub center: u8,
+    pub scale: u8,
+}
+
+fn key_r_bytes(value: NeutralKeyR) -> Vec<u8> {
+    let mut bytes = value.width.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&[value.center, value.scale]);
+    bytes
+}
+
+/// Neutral mirror of `SetKeyGB`'s green and blue width, center and scale
+/// fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NeutralKeyGb {
+    pub width_g: u16,
+    pub width_b: u16,
+    pub center_g: u8,
+    pub scale_g: u8,
+    pub center_b: u8,
+    pub scale_b: u8,
+}
+
+fn key_gb_bytes(value: NeutralKeyGb) -> Vec<u8> {
+    let mut bytes = value.width_g.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&value.width_b.to_be_bytes());
+    bytes.extend_from_slice(&[value.center_g, value.scale_g, value.center_b, value.scale_b]);
     bytes
 }
 

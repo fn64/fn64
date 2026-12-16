@@ -191,6 +191,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
 
     let mut plan_visitor = PlanCollector::seeded(RawDpcCarryIn {
         draw: RdpDrawState {
+            combiner_constants: Default::default(),
             other_mode: crate::state::OtherMode::POWER_ON,
             combine: crate::CombineParams::POWER_ON,
             blend_color: Color4::from_wire(0),
@@ -211,6 +212,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
+                combiner_constants: Default::default(),
                 other_mode: crate::state::OtherMode::POWER_ON,
                 combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::from_wire(0),
@@ -3079,6 +3081,7 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
     let mut view = ExecutionCollector {
         plan: PlanCollector::seeded(RawDpcCarryIn {
             draw: RdpDrawState {
+                combiner_constants: Default::default(),
                 other_mode: crate::state::OtherMode::POWER_ON,
                 combine: crate::CombineParams::POWER_ON,
                 blend_color: Color4::default(),

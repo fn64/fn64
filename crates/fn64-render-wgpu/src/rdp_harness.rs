@@ -29,6 +29,7 @@
 use crate::production::{WgpuBackend, WgpuCreateError};
 use crate::wire_words::{
     line, set_combine, set_other_mode, set_other_mode_bits, set_prim_color, word, EdgeWords,
+    TEXTURE_RECTANGLE,
     D_SLOT_PRIMITIVE, D_SLOT_SHADE, D_SLOT_TEXEL0, OTHER_MODE_TEXTURE_PERSPECTIVE,
     RAW_TRIANGLE_BASE_EDGE,
 };
@@ -369,6 +370,8 @@ pub(crate) struct Rdp {
     prim_color: Option<u32>,
     triangles: Vec<Tri>,
     textures: Vec<StagedTexture>,
+    /// Raw commands, each emitted after the given number of triangles.
+    states: Vec<(usize, Vec<u32>)>,
     cpu_raster_only: bool,
 }
 
@@ -421,6 +424,7 @@ impl Rdp {
             prim_color: None,
             triangles: Vec::new(),
             textures: Vec::new(),
+            states: Vec::new(),
             cpu_raster_only: false,
         }
     }
@@ -502,6 +506,26 @@ impl Rdp {
     ///
     /// Each load carries its own `LoadSync`, so the epoch strictly advances
     /// and a later load is genuinely a successor rather than a re-stage.
+    /// Emits raw command words at the CURRENT builder position, the way
+    /// [`Rdp::texture`] places its load.
+    pub(crate) fn state(mut self, words: impl IntoIterator<Item = u32>) -> Self {
+        self.states
+            .push((self.triangles.len(), words.into_iter().collect()));
+        self
+    }
+
+    /// A one-cycle `TextureRectangle` on `tile` over whole pixels
+    /// `x0..x1` x `y0..y1`, at S = T = 0 with unit steps, emitted at the
+    /// current builder position.
+    pub(crate) fn texrect(self, tile: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
+        self.state([
+            word(TEXTURE_RECTANGLE, (x1 << 2) << 12 | (y1 << 2)),
+            tile << 24 | (x0 << 2) << 12 | (y0 << 2),
+            0,
+            1 << 26 | 1 << 10,
+        ])
+    }
+
     pub(crate) fn texture(self, tile: u32, width: u32, height: u32, texels: Vec<u16>) -> Self {
         assert_eq!(
             texels.len() as u32,
@@ -600,6 +624,9 @@ impl Rdp {
         // that distinction is live on the real ROM, not hypothetical.
         words.extend(self.set_color_image());
         for (index, triangle) in self.triangles.iter().enumerate() {
+            for (_, state) in self.states.iter().filter(|(after, _)| *after == index) {
+                words.extend(state);
+            }
             for texture in self
                 .textures
                 .iter()
@@ -609,8 +636,15 @@ impl Rdp {
             }
             words.extend(triangle.words());
         }
-        // Any texture staged after the last triangle still emits its load, so
-        // a fixture cannot silently lose one to an off-by-one.
+        // Any state or texture staged after the last triangle is still
+        // emitted, so a fixture cannot silently lose one to an off-by-one.
+        for (_, state) in self
+            .states
+            .iter()
+            .filter(|(after, _)| *after >= self.triangles.len())
+        {
+            words.extend(state);
+        }
         for texture in self
             .textures
             .iter()

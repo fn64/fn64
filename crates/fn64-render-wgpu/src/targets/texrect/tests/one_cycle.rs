@@ -1026,9 +1026,11 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
 
     // STILL REFUSED: each reads a `base_inputs` field this executor
     // leaves at zero *with no authority saying zero is what the
-    // hardware produces*. There is no `SetConvert`/`SetKey` plumbing,
-    // no LOD stage, and no noise seed -- so admitting one would combine
-    // against an invented value.
+    // hardware produces*. There is no LOD stage and no noise seed, and a
+    // caller that supplies no `SetConvert`/`SetKey*` snapshot
+    // (`TexrectShading::with_constants`) has no register for `K4`/`K5`/
+    // `KEY_CENTER`/`KEY_SCALE` -- so admitting one would combine against
+    // an invented value.
     //
     // `Shade`/`ShadeAlpha` is deliberately NOT in this list any more,
     // and the distinction is the whole point of the list. Its zero is
@@ -1060,6 +1062,28 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
             }),
             "{target:?} (via {slot:?}) reads a zeroed field and must \
              stay refused by name"
+        );
+    }
+
+    // With the draw's `SetConvert`/`SetKey*` snapshot, the four
+    // constant-register selectors read real registers and are admitted.
+    for target in [
+        ColorInput::K4,
+        ColorInput::K5,
+        ColorInput::KeyCenter,
+        ColorInput::KeyScale,
+    ] {
+        let (slot, params) = color_probe_for(target);
+        let tracked = TexrectShading::new(
+            params,
+            Color4::from_wire(ENV_WIRE),
+            PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
+        )
+        .with_constants(crate::CombinerConstantRegisters::default())
+        .validate_one_cycle();
+        assert!(
+            tracked.is_ok(),
+            "{target:?} (via {slot:?}) reads a snapshotted register and must be admitted"
         );
     }
 
@@ -1763,5 +1787,83 @@ fn combiner_tile_usage_classifies_none_tile0_tile1_and_both_across_cycles() {
     assert_eq!(
         shading(g_cc_decal).tile_usage_for_combined_cycle(CycleType::Fill),
         CombinerTileUsage::None
+    );
+}
+
+const CONSTANT_REGISTER_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
+
+/// Child half of `unset_constant_registers_count_never_written_diags` (the
+/// census is process-global, so it runs alone in its own process).
+#[test]
+fn constant_register_census_child() {
+    if !crate::diag_env::diag_env_present(CONSTANT_REGISTER_CENSUS_CHILD) {
+        return;
+    }
+    fn64_diag::arm();
+    let shading = |color: [u32; 4], constants| {
+        TexrectShading::new(
+            pack_second_cycle(color, [7, 7, 7, 7]),
+            Color4::from_wire(ENV_WIRE),
+            PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
+        )
+        .with_constants(constants)
+        .validate_one_cycle()
+        .unwrap()
+        .base_inputs()
+    };
+    let unset = crate::CombinerConstantRegisters::default();
+    let set = crate::CombinerConstantRegisters {
+        convert: Some(crate::state::SetConvertState::from_wire(0, 0x1ff)),
+        key_r: Some(crate::state::SetKeyRState::from_wire(0)),
+        key_gb: Some(crate::state::SetKeyGbState::from_wire(0, 0)),
+    };
+    // (PRIMITIVE - ZERO) * K5 + ZERO, then (PRIMITIVE - KEY_CENTER) * ZERO.
+    let reads_k5 = [3, 8, 15, 7];
+    let reads_key = [3, 6, 16, 7];
+    let k5 = shading(reads_k5, unset).k5;
+    shading(reads_key, unset);
+    let set_k5 = shading(reads_k5, set).k5;
+    shading(reads_key, set);
+    shading([3, 8, 16, 7], unset);
+    println!("\nK5 {k5} {set_k5}");
+    for entry in fn64_diag::snapshot() {
+        println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
+    }
+}
+
+/// A draw whose program reads `K4`/`K5` or `KEY_CENTER`/`KEY_SCALE` before
+/// the guest wrote that register reads power-on zero and counts one
+/// `NeverWritten` diag; a written register, or a program that reads none,
+/// counts nothing. A nine-bit `K5` of `0x1ff` is -1, read as -1/256.
+#[test]
+fn unset_constant_registers_count_never_written_diags() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "targets::texrect::one_cycle_tests::constant_register_census_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CONSTANT_REGISTER_CENSUS_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\nK5 0 -0.00390625\n"), "{stdout}");
+    let mut rows: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("CENSUS ").map(|(_, row)| row))
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            "NeverWritten rdp.convert_unset 1",
+            "NeverWritten rdp.key_unset 1"
+        ]
     );
 }
