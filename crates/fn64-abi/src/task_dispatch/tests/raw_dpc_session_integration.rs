@@ -2363,87 +2363,51 @@ fn a_one_cycle_texrect_reaches_guest_rdram_carrying_combiner_output() {
 }
 
 /// A fill composed with a `TextureRectangle` whose texels were never
-/// written changes **no guest byte**, at the real ABI seam.
+/// written publishes both halves, at the real ABI seam, and the texrect
+/// draws power-on zero texels (docs/HARDWARE-AMBIGUITY.md entry 6).
 ///
-/// **This test's premise was narrowed once and has now been narrowed
-/// again.** It first asserted `MixedFillAndTrianglePacket`, then
-/// `TexrectWithoutTmemLoad` -- the latter on a census reading "0 of WM2000's
-/// 219 decode entries carry a texrect without a load in the same entry".
-/// The count was right and the window was not: that census covered 219
-/// entries of boot/attract and its own doc supersedes it twice (to 5,792
-/// entries). Measured on the real ROM, WM2000's fourth packet is 46
-/// texrects with zero loads, so the shape is real and a load-free texrect
-/// legitimately samples durable committed TMEM.
-///
-/// **What must not change is the property, and this test now pins the
-/// property directly rather than the variant name that used to imply it:**
-/// a texrect publishing plausible pixels without a proven texel fetch is
-/// the one outcome this whole line of work must not produce. Here TMEM was
-/// never written, so every texel is an invalid byte, the reader refuses,
-/// and guest RDRAM keeps its poison byte for byte. Asserting the refusal's
-/// *name* would have made this test a restatement of the rule; asserting
-/// the guest bytes makes it a check on the outcome, which survives the
-/// rule changing under it.
+/// **This test's premise has been narrowed three times.** It first asserted
+/// `MixedFillAndTrianglePacket`, then `TexrectWithoutTmemLoad` (a load-free
+/// texrect is a real WM2000 packet), then that the texel reader refused the
+/// never-written bytes and no guest byte changed. Never-loaded TMEM now
+/// reads as zero and counts a `NeverWritten` diag instead of refusing, so
+/// what this pins is the outcome: every pixel is either the fill's or the
+/// zero texel, and the texrect really drew some.
 #[test]
-fn a_fill_composed_with_a_texrect_and_no_tmem_load_changes_no_guest_byte() {
+fn a_fill_composed_with_a_texrect_and_no_tmem_load_draws_power_on_texels() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     register_session_backend_for_fills(rdram.len());
 
     let poisoned = poison_fill_target(&mut rdram);
-
-    // Positive control, in this same test: the fill ALONE does change these
-    // bytes through this same seam. Without this, "the composed packet wrote
-    // nothing" could equally mean the harness never wrote anything.
-    dispatch_words(&mut rdram, &whole_target_fill_words());
-    assert_ne!(
-        read_fill_target_logical(&rdram),
-        poisoned,
-        "the fill alone must change guest bytes through this seam, or the composed case below \
-         proves nothing about refusal"
-    );
-
-    // Re-poison, then dispatch. The refusal reaches the guest as a PANIC at
-    // the ABI seam (`rsp_commit`'s `execute_raw_dpc` unwrap), not as a
-    // returned error.
-    let poisoned = poison_fill_target(&mut rdram);
-    let words = fill_and_copy_texrect_without_load_words();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_words(&mut rdram, &words);
-    }));
-    let payload = outcome.expect_err(
-        "a texrect whose texels were never written must be refused -- every texel it asks for \
-         is an invalid TMEM byte",
-    );
-    let message = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("");
-    // The refusal must come from the TEXEL FETCH, not from the packet's
-    // shape. The shape gate is gone -- a load-free texrect is a real WM2000
-    // packet -- so a "completed no TMEM load" message here would mean the
-    // deleted rule came back, and this test would be passing for a reason
-    // the measurement disproved.
+    dispatch_words(&mut rdram, &fill_and_copy_texrect_without_load_words());
     assert!(
-        !message.contains("completed no TMEM load"),
-        "the packet SHAPE must not be the refusal any more; a load-free texrect is a real \
-         WM2000 packet. Got: {message}"
+        with_host(|host| host.device_fabric.pending_dpc_submission()).is_none(),
+        "the composed packet must complete"
     );
-    assert!(
-        message.contains("invalid") || message.contains("Invalid"),
-        "the refusal must name the invalid TMEM byte the sampler actually hit, which is what \
-         makes 'no guest byte changed' a statement about a real fetch failing rather than \
-         about a packet never running: {message}"
-    );
+    let observed = read_fill_target_logical(&rdram);
+    assert_ne!(observed, poisoned, "the composed packet must change guest bytes");
 
-    assert_eq!(
-        read_fill_target_logical(&rdram),
-        poisoned,
-        "a refused fill+texrect packet must change no guest byte -- every one must still carry \
-         the poison. A partial write here would mean the fill half published while the texrect \
-         half silently vanished, which is exactly the 'plausible pixels without a proven texel \
-         fetch' outcome this must not produce"
+    let fill = expected_whole_target_image(0x0842_1085);
+    let mut texrect_pixels = 0;
+    for (index, (pixel, fill_pixel)) in observed
+        .chunks_exact(2)
+        .zip(fill.chunks_exact(2))
+        .enumerate()
+    {
+        if pixel != fill_pixel {
+            // Black from the zero texel; the low bit is full coverage.
+            assert_eq!(
+                pixel,
+                [0x00, 0x01],
+                "pixel {index} is neither the fill's nor the power-on zero texel"
+            );
+            texrect_pixels += 1;
+        }
+    }
+    assert!(
+        texrect_pixels > 0,
+        "the texrect must draw over the fill, or this proves nothing about what it read"
     );
     teardown();
 }
