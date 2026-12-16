@@ -930,6 +930,7 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 75d2c910f | Raw PI ROM reads into aligned RDRAM write the full final halfword at the buffer end or after the first block | 91b32c77c070 decodes intact refills and reaches visible output |
 | 5de6d37e6 | Preserve the 6105/7105 IPL3 RSP registers and CPU exit fill | 49acd3885f13 avoids the code overwrite at 0x800828e0 and 159dde164c47 keeps presenting through the driven replay |
 | d34b58773 | Boot PI-DMA wrapper verification trusts a constant `__osRunningThread` load inside the recognized `osStartThread` and counts affected wrappers in `thread_global_trust_wrappers`. Lane 3 measured trust in 41 of 350 ROMs. Only c6f504194f0f and 75532cf3a093 changed from `boot_bank_only` to `boot_pi_dma` (two banks). Both passed cold Stage A with zero unsupported destinations. Dynamic k10 results matched at 600 fields. | Cold Stage A rows for c6f504194f0f and 75532cf3a093 |
+| 054d7f326 | The color-target registry holds six residents instead of four (rank 39, Lane 2). The lane A/B at f1210e868 vs 4f7052410: 76a07ed2b847 Stage D crashed between fields 5400 and 7200, then ran to 10800 fields; 6341ec31c937 still traps at 6 residents; 20 controls at 300 k10 fields unchanged. | rows signed `registry is full at N residents and cannot evict`: 76a07ed2b847 in the 2026-12-16 nightly |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
