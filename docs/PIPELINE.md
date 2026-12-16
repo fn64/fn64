@@ -115,7 +115,9 @@ affected crate, a command that names crates runs only if one of them is affected
 The whole workspace is gated (`== gate scope: full: <reason>`) when a changed path matches `full` in
 `.github/ci/affected-rules.json` (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `.github/workflows/`,
 the gate and landing scripts, `docs/rt64/`, `docs/compat.toml`, `examples/`) or is unclassified, and on
-`local-gate.sh --full` / `land.sh --full`. A script, tool or data file that a crate's source names as a literal
+`local-gate.sh --full` / `land.sh --full`. Data under `.github/ci/` that no cargo step reads is listed under
+`inert_first` instead (the per-ROM allowlist, clean-room name lists, `tracked/`, and `mbp-poll.json`, which only
+the MBP poller reads, from main): a change to it alone gates no crate. A script, tool or data file that a crate's source names as a literal
 path (a test that runs `scripts/memory-guard.zsh`) makes that crate affected; markdown never does. GitHub CI,
 `portable-tests.yml` and the scheduled main run stay full: the scope narrows only the local gate, and
 the train's `--fast` gate inherits it.

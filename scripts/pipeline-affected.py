@@ -199,6 +199,14 @@ def self_test() -> int:
     assert plan_for("scripts/runs-b.md")["crates"] == [], "markdown is never a test input"
     inert = plan_for(".github/ci/tracked/1.txt", ".github/ci/per-rom-allowlist.json")
     assert (inert["mode"], inert["crates"]) == ("affected", []), "data no cargo step reads must stay inert"
+    poll = ".github/ci/mbp-poll.json"
+    only = plan_for(poll)
+    assert (only["mode"], only["crates"]) == ("affected", []), "only the MBP poller reads mbp-poll.json, from main"
+    assert plan_for(poll, "crates/a/src/lib.rs")["crates"] == ["a", "b", "c"], "a Rust change beside it still closes over dependents"
+    assert plan_for(poll, ".github/workflows/ci.yml")["mode"] == "full", "a full trigger beside it still runs everything"
+    assert plan_for(poll, ".github/ci/feature-lanes.json")["mode"] == "full"
+    named = make_plan([poll], rules, dirs, deps, lambda path, _dirs: {"b"} if path == poll else set())
+    assert named["crates"] == ["b", "c"], "a crate that names mbp-poll.json as a literal path is affected"
     assert plan_for(".github/ci/feature-lanes.json")["mode"] == "full", "feature-lanes.json decides which cargo commands run"
     assert plan_for(".github/ci/affected-rules.json")["mode"] == "full"
     assert plan_for(".github/ci/feature-lanes.json", ".github/workflows/ci.yml")["mode"] == "full"
