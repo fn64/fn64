@@ -472,6 +472,14 @@ class NightlyTests(unittest.TestCase):
         self.assertFalse((night / "FAILED").exists())
         self.assertIn("done on a retry (earlier: cmd: sh exited 1", (night / "nightly.log").read_text())
 
+    def test_census_rows_carry_the_signal_build_slot_names(self):
+        probe = Path(self.tmp.name) / "killed"
+        probe.write_text("#!/bin/sh\necho 'build-slot: child killed by signal:SIGSEGV (exit 139)' >&2\nexit 139\n")
+        probe.chmod(0o755)
+        row = nightly.census_row(probe, {"sha256": ROMS[0], "path": "/x/rom.z64"}, [], self.sha)
+        self.assertEqual((row["rc"], row["signal"]), (139, "SIGSEGV"))
+        self.assertNotIn("signal", nightly.census_row(self.probe, nightly.Night.index(self.night("sig"))[0], [], self.sha))
+
     def test_a_command_job_gets_its_tools_built_at_the_night_s_sha(self):
         job = {"id": "reel", "kind": "command", "priority": 1, "enabled": True, "tools": ["corpus-reel"],
                "argv": ["sh", "-c", 'printf %s "$FN64_NIGHTLY_BIN_CORPUS_REEL" > "$FN64_NIGHTLY_DIR/bin"']}

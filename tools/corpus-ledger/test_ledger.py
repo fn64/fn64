@@ -1776,6 +1776,32 @@ class RecordTests(unittest.TestCase):
         self.assertTrue(unknown.endswith(sig.REASON_UNKNOWN))
         self.assertIsNone(conn.execute("SELECT issue FROM signature_meta WHERE signature=?", (unknown,)).fetchone())
 
+    def test_a_signal_build_slot_names_signs_the_crash_and_stored_exit_128_becomes_unknown_signal(self):
+        rows = [{"sha256": ROMS[0], "rc": 139, "signal": "SIGSEGV"}, {"sha256": ROMS[1], "rc": 134, "signal": "SIGABRT"},
+                {"sha256": ROMS[2], "rc": 128}, {"sha256": ROMS[3], "rc": 1}]
+        self.assertEqual([normalize.runtime_result(r["sha256"], r, "census-600f").signature for r in rows],
+                         ["signal:SIGSEGV", "signal:SIGABRT", "signal:unknown", "exit:1"])
+        with self.assertRaisesRegex(normalize.SourceError, "not a signal name"):
+            normalize.runtime_result(ROMS[0], {"sha256": ROMS[0], "rc": 139, "signal": "segv"}, "census-600f")
+        # Rows recorded before: rc 128 was signed exit:128. resign re-reads them from the stored rc.
+        results = []
+        for row in rows[2:]:
+            res = normalize.runtime_result(row["sha256"], row, "census-600f")
+            res.signature, res.signature_class, res.raw = f"exit:{row['rc']}", "exit", normalize._raw(row)
+            results.append(res)
+        conn = store.connect(self.ldir)
+        with store.write_txn(conn):
+            run_id = store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="census-600f", scope="main",
+                                                      label="old", started_at="2026-12-01T00:00:00+00:00", recorded_at="t",
+                                                      source_file="f", source_digest="d"), results)
+        rc, out = self.cli("--no-summary", "resign")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 results re-signed", out)
+        state = views.load_state(conn, self.index_rows())
+        got = {rom: (row["signature"], row["signature_class"]) for rom, row in state.results[run_id].items()}
+        self.assertEqual(got, {ROMS[2]: ("signal:unknown", "signal"), ROMS[3]: ("exit:1", "exit")})
+        self.assertIn("0 results re-signed", self.cli("--no-summary", "resign")[1])
+
     def test_resign_reads_stored_text_and_a_lane_reasons_file_and_appends_only(self):
         site = "fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:505:45"
         full = self.raw_dpc_crash(ROMS[0], "TMEM load exceeds the bounded resource-plan access count")

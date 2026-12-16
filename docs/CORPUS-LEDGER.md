@@ -850,12 +850,20 @@ old text and later runs carry the new one.
 | form | meaning |
 |---|---|
 | `<crates/...:line> \| <message>` | panic; hex, hashes and digits collapsed, 160 chars |
-| `signal:<NAME>`, `exit:<n>` | killed or exited without a panic record |
+| `signal:<NAME>`, `signal:unknown`, `exit:<n>` | killed or exited without a panic record |
 | `refuse:<reason>` | Stage A refusal |
 | `boot-capture:<reason>`, `discover:<reason>` | earlier pipeline failure |
 | `stall:<class>[ waits:<events>]` | exited with `rc == 0` but stayed uniform (no exit code: no stall signature) |
 | `timeout:<cap>` | a wall or CPU cap ended the run (the reel names its `cap_kind`) |
 | `stage-d:<blocker>` | Stage D blocker with no crash record |
+
+A child that build-slot runs and a signal kills exits `128 + signo` (SIGSEGV
+139, SIGABRT 134) and prints `build-slot: child killed by signal:<NAME>
+(exit N)` on stderr (pm 9d3c654a). The nightly census reads that line into
+the row's `signal` field, and the ledger signs the row `signal:<NAME>`; a
+`signal` that is not a `SIG...` name refuses the row. Before pm 9d3c654a
+build-slot exited 128 for any signal and named none, so a row with `rc` 128
+and no `signal` signs `signal:unknown`, never `exit:128`.
 
 A raw-DPC command refusal (fn64-render-wgpu's `{location}: {detail}`, e.g.
 the `task_batch.rs:505` plan-decode panic) prints the command's stream
@@ -891,7 +899,9 @@ Results are append-only, so `ledger resign` re-signs stored rows into the
 every view reads it in place of the stored signature):
 
 - `ledger resign` reads each stored panic row's own stored text, and its
-  `combiner_selector` field.
+  `combiner_selector` field. It re-signs each stored `exit:<n>` row from its
+  stored `rc` and `signal` (source `stored-rc`), so `exit:128` rows become
+  `signal:unknown`.
 - `ledger resign --run N --reasons FILE` takes a lane's reasons for one run
   whose stored rows were cut: lines of `<ROM sha256 prefix, 12+ characters>
   <text>`, the text ending `wire opcode 0x..: <detail>` or holding the

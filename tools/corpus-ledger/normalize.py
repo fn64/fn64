@@ -325,6 +325,15 @@ def _selector_field(row: dict) -> str | None:
     return selector
 
 
+def _signal_name(row: dict) -> str | None:
+    """The signal build-slot named for a child it saw killed (`build-slot: child killed by
+    signal:<NAME> (exit N)`), which the nightly census carries as `signal`."""
+    name = row.get("signal")
+    if name is not None and not (isinstance(name, str) and sig.SIGNAL_NAME.fullmatch(name)):
+        raise SourceError(f"signal {name!r} is not a signal name (SIGSEGV, SIGABRT, ...)")
+    return name
+
+
 def runtime_result(rom: str, row: dict, kind: str) -> Result:
     d = diag_counters(row)
     counters_from = row.get("counters_from")
@@ -373,7 +382,7 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     elif res.timed_out:
         res.signature = sig.timeout_signature("wall")
     elif rc not in (0, None):
-        res.signature = sig.signal_signature(rc)
+        res.signature = sig.signal_signature(rc, _signal_name(row))
     elif kind == "diag" and _top_spin_pc(row) and not res.vi_irqs:
         res.signature = sig.spin_signature(_top_spin_pc(row))
     elif rc == 0 and res.non_uniform is False and res.vi_irqs is not None:

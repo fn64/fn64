@@ -195,8 +195,18 @@ def discover_signature(err: str) -> str:
     return f"discover:{_reason(err) or 'unknown'}"
 
 
-def signal_signature(rc: int) -> str:
-    """Process killed by a signal (negative rc) or exiting nonzero without a panic record."""
+# Until pm 9d3c654a, build-slot exited 128 for a child killed by any signal and named none.
+UNKNOWN_SIGNAL_RC = 128
+SIGNAL_NAME = re.compile(r"SIG[A-Z0-9]+")
+
+
+def signal_signature(rc: int, name: str | None = None) -> str:
+    """Process killed by a signal (negative rc, or the signal build-slot named) or exiting nonzero
+    without a panic record."""
+    if name is not None:
+        return f"signal:{name}"
+    if rc == UNKNOWN_SIGNAL_RC:
+        return "signal:unknown"
     if rc < 0:
         try:
             return f"signal:{_signal.Signals(-rc).name}"

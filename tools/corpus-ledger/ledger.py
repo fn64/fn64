@@ -830,6 +830,14 @@ def cmd_resign(args) -> None:
             unknown = new.endswith(signature.REASON_UNKNOWN) and (r["run_id"], r["rom_sha256"]) in current
             if new != r["signature"] and not unknown:
                 todo.append((r["run_id"], r["rom_sha256"], new, "stored-text"))
+        # Before pm 9d3c654a, build-slot's exit 128 meant a child killed by an unnamed signal.
+        for r in conn.execute("SELECT run_id, rom_sha256, signature, rc, raw FROM results WHERE signature_class IN ('exit', 'signal')"):
+            raw = json.loads(r["raw"]) if r["raw"] else {}
+            name = raw.get("signal") if isinstance(raw, dict) and isinstance(raw.get("signal"), str) else None
+            if r["rc"] is not None and r["signature"].startswith("exit:"):
+                new = signature.signal_signature(r["rc"], name)
+                if new != r["signature"]:
+                    todo.append((r["run_id"], r["rom_sha256"], new, "stored-rc"))
     stored = {(r["run_id"], r["rom_sha256"]): r["signature"] for r in conn.execute("SELECT run_id, rom_sha256, signature FROM results")}
     todo = [t for t in todo if current.get(t[:2], stored[t[:2]]) != t[2]]
     with store.write_txn(conn):
