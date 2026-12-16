@@ -346,7 +346,11 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
         let shading = validated;
         let blend_state = blend_registers.mode_state(other_mode);
         require_blendable_mode(blend_state)?;
-        let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color())?;
+        let stages = TexrectFragmentStages::try_new_with_dither(
+            other_mode,
+            blend_registers.blend_color(),
+            Some(DitherSample::new(shading.draw_noise(), 0, 0)),
+        )?;
 
         let key = candidate.key();
         let format = key.format();

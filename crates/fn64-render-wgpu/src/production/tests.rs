@@ -872,6 +872,30 @@ fn half_covering_triangle(left: f32, right: f32, shade: f32) -> RetrievedTriangl
     }
 }
 
+/// The diagnostic GPU triangle pipeline has no per-fragment noise feed, so
+/// geometry admission refuses a `G_AC_DITHER` draw by name and its index.
+/// Calls admission directly, so it needs no GPU adapter.
+#[test]
+fn geometry_admission_refuses_alpha_compare_dither_by_name_without_an_adapter() {
+    let extent = crate::targets::TriangleTargetExtent { width: 8, height: 8 };
+    let admitted = half_covering_triangle(0.0, 4.0, 1.0);
+    let mut dither = half_covering_triangle(4.0, 8.0, 1.0);
+    dither.other_mode = OtherMode::from_wire(0, 3);
+    assert_eq!(dither.other_mode.alpha_compare(), crate::state::AlphaCompare::Dither);
+    assert!(
+        WgpuBackend::collect_geometry_fixtures(vec![admitted], None, Some((extent, extent)))
+            .is_ok(),
+        "the control draw differs only in its alpha-compare bits and is admitted"
+    );
+    let refusal =
+        WgpuBackend::collect_geometry_fixtures(vec![admitted, dither], None, Some((extent, extent)))
+            .expect_err("the GPU triangle pipeline has no G_AC_DITHER feed");
+    assert!(
+        matches!(refusal, WgpuRawDpcExecutionError::AlphaCompareDither { triangle_index: 1 }),
+        "{refusal:?}"
+    );
+}
+
 fn fixture_location(command_index: u32) -> fn64_render::RawDpcCommandLocation {
     fn64_render::RawDpcCommandLocation {
         command_index,

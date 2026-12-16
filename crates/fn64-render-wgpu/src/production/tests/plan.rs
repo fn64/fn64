@@ -343,8 +343,9 @@ fn required_host_geometry_span_samples_rectangle_in_texels_and_at_point_filter()
         .contains("texture rectangle requires one-cycle point sampling"));
 }
 
-/// A geometry span's shader feeds NOISE, K4, K5 and KEY_* as literal zero, so a
-/// packet whose one-cycle program reads one is refused by name and the
+/// A geometry span's shader feeds NOISE, K4, K5 and KEY_* as literal zero and
+/// has no `G_AC_DITHER` noise, so a packet whose one-cycle program reads one,
+/// or that selects `G_AC_DITHER`, is refused by name and the
 /// guest-resolution CPU path draws it instead.
 #[cfg(feature = "host-gpu-tests")]
 #[test]
@@ -383,6 +384,14 @@ fn geometry_span_refuses_combiner_inputs_its_shader_does_not_supply() {
             "{label}: {error}"
         );
     }
+    let (lo, hi) = crate::wire_words::passthrough_combine(3);
+    let mut packet = [set_other_mode(0, 3), set_combine(lo, hi)].concat();
+    packet.extend(rectangle);
+    let error = backend
+        .plan_raw_dpc(session.plan_request(capture(packet)))
+        .err()
+        .expect("G_AC_DITHER: the geometry span admitted the packet");
+    assert!(error.to_string().contains("G_AC_DITHER alpha compare"), "{error}");
 }
 
 /// End-to-end: plan -> execute -> commit zero guest writes -> seal ->

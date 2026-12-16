@@ -499,6 +499,12 @@ pub enum WgpuRawDpcExecutionError {
         triangle_index: usize,
         handoff: crate::blend::TwoCycleMemoryHandoff,
     },
+    /// The triangle selects `G_AC_DITHER`. The GPU triangle pipeline has no
+    /// per-fragment noise feed; the CPU executors evaluate it with their
+    /// `DitherSample` policy, so only this diagnostic draw refuses.
+    AlphaCompareDither {
+        triangle_index: usize,
+    },
     /// A depth-compared or depth-updated raw triangle reached execution with no
     /// `SetZImage` (`0x3e`) bound in this packet or durable state, matching
     /// `fn64-render-reference`'s refusal on missing `G_SETZIMG`.
@@ -829,6 +835,11 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 "temporary lane gap (fn64/fn64#354): triangle #{triangle_index} (plan order) \
                  has a two-cycle blender with IM_RD clear that {handoff}; \
                  fn64-render-reference refuses it too"
+            ),
+            Self::AlphaCompareDither { triangle_index } => write!(
+                formatter,
+                "triangle #{triangle_index} (plan order) selects G_AC_DITHER, which the GPU \
+                 triangle pipeline has no per-fragment noise feed for"
             ),
             Self::NoStagedColorImage => formatter.write_str(
                 "a color-target command reached execution with no SetColorImage current at its \

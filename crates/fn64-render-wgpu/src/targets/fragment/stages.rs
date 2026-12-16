@@ -76,6 +76,8 @@ pub struct TexrectFragmentStages {
     coverage_times_alpha: bool,
     alpha_coverage_select: bool,
     coverage_mode: CoverageModeBits,
+    /// The `G_AC_DITHER` sample; `Some` only when that mode was admitted.
+    dither_sample: Option<DitherSample>,
 }
 
 impl TexrectFragmentStages {
@@ -94,30 +96,47 @@ impl TexrectFragmentStages {
     /// - Coverage uses `CVG_X_ALPHA`, `ALPHA_CVG_SEL`, and `cvg_dst`.
     ///   [`Self::coverage_for`] checks the coverage-less fallback per fragment.
     ///
-    /// **Refused, each for a missing authority rather than missing work:**
-    /// `G_AC_DITHER`, alpha dither `Noise`, RGB dither `Noise`
-    /// ([`TexrectExecutionError::NoiseThresholdUnavailable`]); the ordered
-    /// `Pattern`/`InversePattern`/`MagicSquare`/`Bayer` tiles
-    /// ([`TexrectExecutionError::OrderedDitherAuthorityUnsettled`]).
+    /// **Refused:** `G_AC_DITHER`
+    /// ([`TexrectExecutionError::NoiseThresholdUnavailable`]); a per-draw
+    /// executor admits it through [`Self::try_new_with_dither`].
     pub fn try_new(
         other_mode: OtherMode,
         blend_color: Color4,
     ) -> Result<Self, TexrectExecutionError> {
+        Self::try_new_with_dither(other_mode, blend_color, None)
+    }
+
+    /// [`Self::try_new`], admitting `G_AC_DITHER` when the caller supplies
+    /// the draw's per-fragment [`DitherSample`]: the fragment passes iff
+    /// `alpha * 256 > sample * 255` (Programming Manual §15.5.4, alpha
+    /// greater than a random value in [0, 1)). The sample is fn64 policy,
+    /// the same byte combiner `NOISE` reads at that fragment, and each draw
+    /// counts the Unmodeled diag `rdp.alpha_compare_dither_policy`
+    /// (`docs/HARDWARE-AMBIGUITY.md` entry 13).
+    pub(in crate::targets) fn try_new_with_dither(
+        other_mode: OtherMode,
+        blend_color: Color4,
+        dither_sample: Option<DitherSample>,
+    ) -> Result<Self, TexrectExecutionError> {
         let alpha_compare = other_mode.alpha_compare();
-        match alpha_compare {
+        let dither_sample = match alpha_compare {
             // Pinned RT64 implements alpha compare only for `G_AC_DITHER`
             // and `G_AC_THRESHOLD`; encoding 2 falls through without a
             // compare
             // (`rt64/src/shaders/RasterPS.hlsl:203-213`).
             // It therefore arrives here already decoded as `None`.
             // See `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.
-            AlphaCompare::None | AlphaCompare::Threshold => {}
+            AlphaCompare::None | AlphaCompare::Threshold => None,
             AlphaCompare::Dither => {
-                return Err(TexrectExecutionError::NoiseThresholdUnavailable {
-                    stage: TexrectNoiseStage::AlphaCompareDither,
-                })
+                let Some(sample) = dither_sample else {
+                    return Err(TexrectExecutionError::NoiseThresholdUnavailable {
+                        stage: TexrectNoiseStage::AlphaCompareDither,
+                    });
+                };
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "rdp.alpha_compare_dither_policy");
+                Some(sample)
             }
-        }
+        };
         // No refusal for a never-written `SetBlendColor` under
         // `Threshold`: the register holds its power-on zero, so the
         // comparand is 0 and every fragment passes. That is what the
@@ -183,6 +202,7 @@ impl TexrectFragmentStages {
             coverage_times_alpha: other_mode.coverage_times_alpha(),
             alpha_coverage_select: other_mode.alpha_coverage_select(),
             coverage_mode,
+            dither_sample,
         })
     }
 
@@ -518,6 +538,12 @@ pub(in crate::targets) fn blend_and_write_pixel(
     column: u32,
     row: u32,
 ) -> Result<(), TexrectExecutionError> {
+    if state.other_mode.cycle_type() == CycleType::Copy {
+        if alpha_compare_texrect_fragment(stages, combined[3], column, row)? {
+            write_pixel(format, dest, combined, Coverage::FULL);
+        }
+        return Ok(());
+    }
     // **Stage order is the RDP's, and it is observable.** Coverage-to-alpha
     // runs before alpha compare (so `ALPHA_CVG_SEL` can supply the value
     // the comparator tests), alpha compare gates before the alpha dither
@@ -561,7 +587,7 @@ pub(in crate::targets) fn blend_and_write_pixel(
         ColorTargetFormat::Rgba32 => Coverage::from_stored(dest[3] >> 5),
     };
     let coverage = stages.coverage_for(pixel_coverage, memory_coverage)?;
-    if !alpha_compare_texrect_fragment(stages, combined[3])? {
+    if !alpha_compare_texrect_fragment(stages, combined[3], column, row)? {
         return Ok(());
     }
     // `CLR_ON_CVG` keeps the memory color unless the coverage wraps
@@ -668,7 +694,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
     // it only gates on alpha compare and writes the texel with full coverage
     // (`fn64-render-reference/src/raster/draw.rs:402-427`).
     if state.other_mode.cycle_type() == CycleType::Copy {
-        if !alpha_compare_texrect_fragment(stages, combined[3])? {
+        if !alpha_compare_texrect_fragment(stages, combined[3], column, row)? {
             return Ok(FragmentWriteOutcome {
                 destination: memory_coverage,
                 wrote_color: false,
@@ -711,7 +737,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
     } else {
         stages.coverage_for(pixel_coverage, visible_memory_coverage)?
     };
-    if !alpha_compare_texrect_fragment(stages, combined[3])? {
+    if !alpha_compare_texrect_fragment(stages, combined[3], column, row)? {
         return Ok(FragmentWriteOutcome {
             destination: memory_coverage,
             wrote_color: false,
@@ -766,39 +792,17 @@ fn write_coverage_only(format: ColorTargetFormat, dest: &mut [u8], coverage: Cov
     }
 }
 
-/// The alpha-compare gate for one fragment: `true` writes, `false` is a
-/// silent-by-design non-write (the RDP's own behaviour, not a refusal).
-///
-/// Reached only for modes [`TexrectFragmentStages::try_new`] admitted, so
-/// the noise byte is never consulted.
-///
-/// # Errors
-/// [`TexrectExecutionError::NoiseThresholdUnavailable`] for `Dither`, which
-/// [`TexrectFragmentStages::try_new`] already refused; kept here so the invariant holds at the point it is relied on
-/// rather than only where it was checked. `Threshold` needs no error of its
-/// own -- `G_SETBLENDCOLOR.a` is always a real byte.
+/// The alpha-compare gate for one fragment at draw-relative (`column`,
+/// `row`): `true` writes, `false` is a silent-by-design non-write (the
+/// RDP's own behaviour, not a refusal).
 #[cfg(test)]
 pub(super) fn alpha_compare_texrect_fragment(
     stages: TexrectFragmentStages,
     alpha: u8,
+    column: u32,
+    row: u32,
 ) -> Result<bool, TexrectExecutionError> {
-    let threshold_alpha = match stages.alpha_compare {
-        AlphaCompare::None => 0,
-        AlphaCompare::Threshold => stages.threshold_alpha,
-        AlphaCompare::Dither => {
-            return Err(TexrectExecutionError::NoiseThresholdUnavailable {
-                stage: TexrectNoiseStage::AlphaCompareDither,
-            })
-        }
-    };
-    Ok(alpha_compare_value(
-        stages.alpha_compare,
-        alpha,
-        threshold_alpha,
-        // Unreachable: only `None`/`Threshold` reach here, neither of which
-        // reads the noise byte.
-        AlphaCompareNoise(0),
-    ))
+    PreparedAlphaCompare::new(stages).passes(alpha, column, row)
 }
 
 /// Packs one decoded RGBA8888 texel into the target's own pixel format.
@@ -887,7 +891,7 @@ impl PreparedAlphaDither {
 enum PreparedAlphaCompare {
     None,
     Threshold(u8),
-    Dither,
+    Dither(Option<DitherSample>),
 }
 
 impl PreparedAlphaCompare {
@@ -895,16 +899,22 @@ impl PreparedAlphaCompare {
         match stages.alpha_compare {
             AlphaCompare::None => Self::None,
             AlphaCompare::Threshold => Self::Threshold(stages.threshold_alpha),
-            AlphaCompare::Dither => Self::Dither,
+            AlphaCompare::Dither => Self::Dither(stages.dither_sample),
         }
     }
 
     #[inline(always)]
-    fn passes(self, alpha: u8) -> Result<bool, TexrectExecutionError> {
+    fn passes(self, alpha: u8, column: u32, row: u32) -> Result<bool, TexrectExecutionError> {
         match self {
             Self::None => Ok(true),
             Self::Threshold(threshold) => Ok(alpha >= threshold),
-            Self::Dither => Err(TexrectExecutionError::NoiseThresholdUnavailable {
+            Self::Dither(Some(sample)) => Ok(alpha_compare_value(
+                AlphaCompare::Dither,
+                alpha,
+                0,
+                AlphaCompareNoise(sample.byte(column, row)),
+            )),
+            Self::Dither(None) => Err(TexrectExecutionError::NoiseThresholdUnavailable {
                 stage: TexrectNoiseStage::AlphaCompareDither,
             }),
         }
@@ -919,7 +929,6 @@ enum FastRgba16ExactPath {
     OpaqueNoRead {
         force_blend: bool,
         coverage_dest: crate::state::CoverageDestination,
-        cvg_x_alpha: bool,
         alpha_cvg_sel: bool,
         threshold: Option<u8>,
     },
@@ -927,7 +936,6 @@ enum FastRgba16ExactPath {
         force_blend: bool,
         aa_en: bool,
         coverage_dest: crate::state::CoverageDestination,
-        cvg_x_alpha: bool,
         alpha_cvg_sel: bool,
         threshold: Option<u8>,
         clear_on_coverage: bool,
@@ -987,7 +995,7 @@ impl PreparedFragmentTerminal {
         let threshold = match alpha_compare {
             PreparedAlphaCompare::None => Some(None),
             PreparedAlphaCompare::Threshold(t) => Some(Some(t)),
-            PreparedAlphaCompare::Dither => None,
+            PreparedAlphaCompare::Dither(_) => None,
         };
         let fast_rgba16 = match (format, threshold) {
             (ColorTargetFormat::Rgba16, Some(threshold)) if is_copy => {
@@ -1003,7 +1011,6 @@ impl PreparedFragmentTerminal {
                 FastRgba16ExactPath::OpaqueNoRead {
                     force_blend: stages.coverage_mode.force_blend,
                     coverage_dest: stages.coverage_mode.coverage_destination,
-                    cvg_x_alpha: stages.coverage_times_alpha,
                     alpha_cvg_sel: stages.alpha_coverage_select,
                     threshold,
                 }
@@ -1029,7 +1036,6 @@ impl PreparedFragmentTerminal {
                     force_blend: stages.coverage_mode.force_blend,
                     aa_en: stages.coverage_mode.antialias_enabled,
                     coverage_dest: stages.coverage_mode.coverage_destination,
-                    cvg_x_alpha: stages.coverage_times_alpha,
                     alpha_cvg_sel: stages.alpha_coverage_select,
                     threshold,
                     clear_on_coverage,
@@ -1092,6 +1098,35 @@ impl PreparedFragmentTerminal {
         memory_coverage: Coverage,
         shade_alpha: u8,
     ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
+        self.execute_with_pixel_coverage(
+            dest, combined, column, row,
+            self.pixel_coverage(primitive_coverage, combined[3]),
+            memory_coverage, shade_alpha,
+        )
+    }
+
+    #[inline]
+    pub(in crate::targets) fn pixel_coverage(&self, primitive: Coverage, alpha: u8) -> Coverage {
+        if self.coverage_times_alpha && !self.is_copy {
+            primitive.times_alpha(alpha)
+        } else {
+            primitive
+        }
+    }
+
+    /// Accepts coverage after CVG_X_ALPHA, shared with the triangle depth test.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::targets) fn execute_with_pixel_coverage(
+        &self,
+        dest: &mut [u8],
+        combined: [u8; 4],
+        column: u32,
+        row: u32,
+        pixel_coverage: Coverage,
+        memory_coverage: Coverage,
+        shade_alpha: u8,
+    ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
         match self.fast_rgba16 {
             FastRgba16ExactPath::Copy { threshold } => {
                 if let Some(t) = threshold {
@@ -1111,15 +1146,9 @@ impl PreparedFragmentTerminal {
             FastRgba16ExactPath::OpaqueNoRead {
                 force_blend,
                 coverage_dest,
-                cvg_x_alpha,
                 alpha_cvg_sel,
                 threshold,
             } => {
-                let pixel_coverage = if cvg_x_alpha {
-                    primitive_coverage.times_alpha(combined[3])
-                } else {
-                    primitive_coverage
-                };
                 let p = pixel_coverage.count();
                 if p == 0 {
                     return Ok(FragmentWriteOutcome {
@@ -1174,17 +1203,11 @@ impl PreparedFragmentTerminal {
                 force_blend,
                 aa_en,
                 coverage_dest,
-                cvg_x_alpha,
                 alpha_cvg_sel,
                 threshold,
                 clear_on_coverage,
                 alpha_dither,
             } => {
-                let pixel_coverage = if cvg_x_alpha {
-                    primitive_coverage.times_alpha(combined[3])
-                } else {
-                    primitive_coverage
-                };
                 let p = pixel_coverage.count();
                 if p == 0 {
                     return Ok(FragmentWriteOutcome {
@@ -1279,7 +1302,7 @@ impl PreparedFragmentTerminal {
                 combined,
                 column,
                 row,
-                primitive_coverage,
+                pixel_coverage,
                 memory_coverage,
                 shade_alpha,
             ),
@@ -1295,12 +1318,12 @@ impl PreparedFragmentTerminal {
         mut combined: [u8; 4],
         column: u32,
         row: u32,
-        primitive_coverage: Coverage,
+        pixel_coverage: Coverage,
         memory_coverage: Coverage,
         shade_alpha: u8,
     ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
         if self.is_copy {
-            if !self.alpha_compare.passes(combined[3])? {
+            if !self.alpha_compare.passes(combined[3], column, row)? {
                 return Ok(FragmentWriteOutcome {
                     destination: memory_coverage,
                     wrote_color: false,
@@ -1313,11 +1336,6 @@ impl PreparedFragmentTerminal {
             });
         }
 
-        let pixel_coverage = if self.coverage_times_alpha {
-            primitive_coverage.times_alpha(combined[3])
-        } else {
-            primitive_coverage
-        };
         if pixel_coverage.count() == 0 {
             return Ok(FragmentWriteOutcome {
                 destination: memory_coverage,
@@ -1346,7 +1364,7 @@ impl PreparedFragmentTerminal {
             );
         }
 
-        if !self.alpha_compare.passes(combined[3])? {
+        if !self.alpha_compare.passes(combined[3], column, row)? {
             return Ok(FragmentWriteOutcome {
                 destination: memory_coverage,
                 wrote_color: false,
@@ -1398,10 +1416,11 @@ impl PreparedFragmentTerminal {
         row: u32,
     ) -> Result<(), TexrectExecutionError> {
         self.execute_without_coverage_with_shade_alpha(dest, combined, column, row, 0)
+            .map(|_| ())
     }
 
     /// Executes one full-coverage fragment without a destination coverage
-    /// sidecar, supplying `shade_alpha` for blender cycles selecting `A = Shade`.
+    /// sidecar. Returns whether color was committed, for Z_UPD.
     #[inline]
     pub(in crate::targets) fn execute_without_coverage_with_shade_alpha(
         &self,
@@ -1410,14 +1429,17 @@ impl PreparedFragmentTerminal {
         column: u32,
         row: u32,
         shade_alpha: u8,
-    ) -> Result<(), TexrectExecutionError> {
-        let pixel_coverage = if self.coverage_times_alpha {
-            Coverage::FULL.times_alpha(combined[3])
-        } else {
-            Coverage::FULL
-        };
+    ) -> Result<bool, TexrectExecutionError> {
+        if self.is_copy {
+            let passes = self.alpha_compare.passes(combined[3], column, row)?;
+            if passes {
+                write_pixel(self.format, dest, combined, Coverage::FULL);
+            }
+            return Ok(passes);
+        }
+        let pixel_coverage = self.pixel_coverage(Coverage::FULL, combined[3]);
         if pixel_coverage.count() == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if self.alpha_coverage_select {
             combined[3] = pixel_coverage.alpha();
@@ -1433,11 +1455,11 @@ impl PreparedFragmentTerminal {
             ColorTargetFormat::Rgba32 => Coverage::from_stored(dest[3] >> 5),
         };
         let coverage = self.stages.coverage_for(pixel_coverage, memory_coverage)?;
-        if !self.alpha_compare.passes(combined[3])? {
-            return Ok(());
+        if !self.alpha_compare.passes(combined[3], column, row)? {
+            return Ok(false);
         }
         if self.clear_on_coverage && !coverage.wraps {
-            return Ok(());
+            return Ok(false);
         }
         combined[3] = self.alpha_dither.apply(combined[3], column, row);
         let read_memory = || {
@@ -1453,7 +1475,7 @@ impl PreparedFragmentTerminal {
             .execute(combined, read_memory, shade_alpha)?
             .rgba;
         write_pixel(self.format, dest, blended, coverage.destination);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1467,6 +1489,38 @@ mod prepared_terminal_differential_tests {
 
     fn pack_cycle2(p: u32, a: u32, m: u32, b: u32) -> u32 {
         (p << 28) | (a << 24) | (m << 20) | (b << 16)
+    }
+
+    #[test]
+    fn copy_dither_compares_texel_alpha_before_coverage_selection() {
+        let regs = TexrectBlendRegisters::default();
+        let sample = DitherSample::new(FragmentNoise::seeded(7), 0, 0);
+        let passing = (0..16).filter(|&x| sample.byte(x, 0) <= 128).count();
+        assert!((1..16).contains(&passing));
+        for bits in [1 << 13, (1 << 12) | (1 << 13)] {
+            let mode = OtherMode::from_wire((2 << 20) | 0xf0, bits | 3);
+            let stages = TexrectFragmentStages::try_new_with_dither(
+                mode, regs.blend_color(), Some(sample),
+            ).unwrap();
+            let terminal = PreparedFragmentTerminal::new(
+                ColorTargetFormat::Rgba16, regs.mode_state(mode), stages,
+            );
+            for alpha in [0, 128, 255] {
+                for x in 0..16 {
+                    let texel = [255, 255, 255, alpha];
+                    let mut plain = [0x5a; 2];
+                    let mut exact = plain;
+                    terminal.execute_without_coverage(&mut plain, texel, x, 0).unwrap();
+                    let outcome = terminal.execute_exact_coverage_outcome(
+                        &mut exact, texel, x, 0, Coverage::FULL, Coverage::new(1),
+                    ).unwrap();
+                    let pass = u32::from(alpha) * 256 > u32::from(sample.byte(x, 0)) * 255;
+                    assert_eq!(outcome.wrote_color, pass);
+                    assert_eq!(exact, if pass { [0xff; 2] } else { [0x5a; 2] });
+                    assert_eq!(plain, exact, "alpha {alpha} at {x}");
+                }
+            }
+        }
     }
 
     #[test]

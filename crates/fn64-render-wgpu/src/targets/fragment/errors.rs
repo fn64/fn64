@@ -203,19 +203,12 @@ pub enum TexrectExecutionError {
         row: u32,
         source: TextureSampleError,
     },
-    /// The other-mode word selects a stage mode whose value depends on the
-    /// RDP's per-pixel random threshold. **This crate has no authority for
-    /// that sequence and refuses rather than inventing one.**
-    ///
-    /// Two generators exist in the workspace and they are different
-    /// sequences, neither claiming to be silicon: `fn64_rt64_characterization::random`'s
-    /// `initRand`/`nextRand` is RT64's shader PRNG seeded from
-    /// `frameCount` and pixel position, and
-    /// `fn64-render-reference`'s is a SplitMix64 policy its own source
-    /// calls "deliberately not described as the silicon sequence"
-    /// (`raster/mod.rs:85-119`). Picking either here would produce pixels
-    /// that agree with one implementation by construction and with the
-    /// hardware by accident.
+    /// The other-mode word selects `G_AC_DITHER`, and the caller supplied
+    /// no per-fragment dither sample. The fill, texrect, and raw-triangle
+    /// executors each supply fn64's noise policy
+    /// (`docs/HARDWARE-AMBIGUITY.md` entry 13), so only a stage set built
+    /// through [`super::TexrectFragmentStages::try_new`], which has no
+    /// per-draw noise feed, refuses here.
     NoiseThresholdUnavailable {
         stage: TexrectNoiseStage,
     },
@@ -451,9 +444,8 @@ impl core::fmt::Display for TexrectExecutionError {
             ),
             Self::NoiseThresholdUnavailable { stage } => write!(
                 formatter,
-                "{stage} selects a noise-thresholded mode, and execute_texture_rectangle has no \
-                 authority for the RDP's per-pixel random sequence; the two generators in this \
-                 workspace are different sequences and neither claims to be silicon"
+                "{stage} selects a noise-thresholded mode, and this fragment-stage set was \
+                 built with no per-fragment dither sample"
             ),
             Self::OrderedDitherAuthorityUnsettled { stage, pattern } => write!(
                 formatter,

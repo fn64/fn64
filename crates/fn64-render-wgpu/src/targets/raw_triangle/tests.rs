@@ -1205,6 +1205,99 @@ const ZMODE_INTER: u32 = 1;
 const IM_RD: u32 = 1 << 6;
 
 #[test]
+fn coverage_alpha_before_depth_changes_the_opaque_tie_and_survives_dither() {
+    let key = key_at(8, 4);
+    let triangle = box_triangle();
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    // Full mask + four memory samples wraps. Alpha 128 reduces eight samples
+    // to four, so a depth tie passes exactly at the non-wrapping boundary.
+    let draw = |extra| {
+        let mode = OtherMode::from_wire(0xf0, IM_RD | (1 << 2) | (1 << 4) | extra);
+        let mut coverage = ColorCoverageState::unknown(key.extent());
+        let mut cells = vec![(0x10000, 0); 32];
+        for i in 0..32 {
+            coverage.set_exact(i, crate::Coverage::new(4));
+        }
+        execute_raw_triangle_with_coverage(
+            &candidate,
+            mode,
+            &triangle,
+            flat_shading(),
+            TexrectBlendRegisters::default(),
+            sentinel_resident(key),
+            &declared_accesses(key, &triangle, Some(3)),
+            NO_TEXTURE,
+            Some(RawTriangleDepth {
+                cells: &mut cells,
+                compare: true,
+                update: false,
+                mode: mode.depth_mode(),
+                source_is_primitive: true,
+                prim_depth: Some(crate::state::PrimDepth::from_wire(0x2000 << 16)),
+            }),
+            coverage,
+        )
+        .unwrap()
+    };
+    let unscaled = draw(0);
+    let scaled = draw(1 << 12);
+    let dithered = draw((1 << 12) | (1 << 13) | 3);
+    let noise = crate::targets::FragmentNoise::seeded(0).salted(candidate.generation().get());
+    let mut passes = 0;
+    for y in 0..3 {
+        for x in 2..6 {
+            let pixel = |draw: &CompletedColorTargetWrite| pixel_at(draw.device_bytes().device_bytes(), x, y);
+            assert_eq!(pixel(&unscaled), [0x5a; 2]);
+            assert_eq!(pixel(&scaled), [0x87, 0xd0]);
+            assert_eq!(scaled.coverage().exact((8 * y + x) as usize), Some(crate::Coverage::new(4)));
+            let pass = noise.byte(x, y) <= 128;
+            passes += usize::from(pass);
+            assert_eq!(pixel(&dithered), if pass { pixel(&scaled) } else { [0x5a; 2] });
+        }
+    }
+    assert!((1..12).contains(&passes));
+}
+
+#[test]
+fn alpha_compare_dither_rejection_preserves_depth_without_a_sidecar() {
+    let key = key_at(8, 4);
+    let triangle = box_triangle();
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    let mode = OtherMode::from_wire(0xf0, (1 << 2) | (1 << 5) | 3);
+    let mut cells = vec![(0x10000, 0); 32];
+    let draw = execute_raw_triangle(
+        &candidate,
+        mode,
+        &triangle,
+        flat_shading(),
+        TexrectBlendRegisters::default(),
+        sentinel_resident(key),
+        &declared_accesses(key, &triangle, Some(3)),
+        NO_TEXTURE,
+        Some(RawTriangleDepth {
+            cells: &mut cells,
+            compare: false,
+            update: true,
+            mode: mode.depth_mode(),
+            source_is_primitive: true,
+            prim_depth: Some(crate::state::PrimDepth::from_wire(CLEARLY_FRONT)),
+        }),
+    )
+    .unwrap();
+    let mut writes = 0;
+    for y in 0..3 {
+        for x in 2..6 {
+            let written = pixel_at(draw.device_bytes().device_bytes(), x, y) != [0x5a; 2];
+            writes += usize::from(written);
+            assert_eq!(cells[(8 * y + x) as usize].0, if written { 0x8000 } else { 0x10000 });
+        }
+    }
+    assert!((1..12).contains(&writes));
+}
+
+#[test]
 fn zmode_inter_wrap_writes_front_and_farther_without_the_coverage_adjustment() {
     // paraLLEl-RDP `depth_test.h` reaches its interpenetration coverage
     // adjustment on a wrapping, in-front, `farther` fragment; no public

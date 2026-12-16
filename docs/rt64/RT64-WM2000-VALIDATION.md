@@ -612,8 +612,10 @@ than letting one number imply four validations.
   Refusing outright was measured and rejected — encoding 0 is `MagicSquare`,
   the power-on default this crate's own fixtures latch, so a refusal would
   decline packets that execute correctly today.
-- **`G_AC_DITHER` is refused by name.** A gate has no bounded-interval
-  argument, so no endpoint substitutes for the missing sequence.
+- **`G_AC_DITHER` was refused in this validation.** The CPU triangle,
+  texrect and combined-fill executors now compare against the per-pixel
+  noise byte ([hardware ambiguity 13](../HARDWARE-AMBIGUITY.md)).
+  This packet uses `G_AC_NONE` and cannot validate that policy.
 
 **The `Noise` dither modes run at a proven endpoint, not a guess.** Over all
 256 alpha values the mode's output set is exactly `{floor, floor + 1}` in

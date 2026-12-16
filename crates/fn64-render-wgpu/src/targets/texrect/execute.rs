@@ -3,7 +3,7 @@ use super::rank_one::RankOneCi4Rgba16;
 use super::*;
 use crate::combiner::PreparedCombiner;
 use crate::coverage::Coverage;
-use crate::targets::fragment::PreparedFragmentTerminal;
+use crate::targets::fragment::{DitherSample, PreparedFragmentTerminal};
 
 /// Executes one admitted `TextureRectangle` against `candidate`, sampling
 /// every texel from `tmem` -- any [`TmemByteSource`], which in practice is
@@ -110,6 +110,9 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // half-drawn one. Skipped in Copy cycle, where the RDP consults no
     // combiner program at all and gating on one would refuse a rectangle
     // the hardware draws.
+    let draw_noise = shading
+        .with_noise_target_generation(candidate.generation().get())
+        .draw_noise();
     let (base_inputs, tile_usage, noise) = match evaluation.validated_cycles() {
         Some(cycles) => {
             let validated = shading.validate_combiner_program(cycles)?;
@@ -150,7 +153,11 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // The other three post-combiner stages, admitted at the same point and
     // for the same reason: a mode this executor cannot evaluate exactly
     // refuses with an untouched target rather than a half-drawn one.
-    let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color)?;
+    let stages = TexrectFragmentStages::try_new_with_dither(
+        other_mode,
+        blend_registers.blend_color,
+        Some(DitherSample::new(draw_noise, draw.left(), draw.top())),
+    )?;
 
     let key = candidate.key();
     let format = key.format();

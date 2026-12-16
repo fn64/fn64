@@ -934,7 +934,7 @@ fn alpha_compare_wire_two_reaches_the_pipeline_as_no_compare() {
 }
 
 #[test]
-#[should_panic(expected = "must have been rejected at retrieval time")]
+#[should_panic(expected = "must have been refused before reaching the pipeline")]
 fn fragment_alpha_compare_params_bytes_rejects_dither_mode_defensively() {
     let _ = fragment_alpha_compare_params_bytes(
         crate::state::AlphaCompare::Dither,

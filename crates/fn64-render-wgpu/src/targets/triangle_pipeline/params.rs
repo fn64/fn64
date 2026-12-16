@@ -119,9 +119,9 @@ pub(super) fn fragment_combine_params_bytes(
 /// Serializes the fragment shader's `FragmentAlphaCompareParams` uniform
 /// (`shaders/triangle_pipeline_fragment.wgsl`, alpha-compare production card
 /// §3b): `mode` at bytes 0..4 (`OtherMode::alpha_compare()`'s wire encoding,
-/// guaranteed 0=`None` or 1=`Threshold` by the retrieval-time rejection of
-/// `Reserved`/`Dither` -- see `raw_dpc::triangle_draw_data`'s and this
-/// crate's `PlanCollector`'s own retrieval-time panics), `threshold_alpha`
+/// guaranteed 0=`None` or 1=`Threshold`: wire encoding 2 decodes as `None`,
+/// and production refuses `Dither` before building a fixture
+/// (`WgpuRawDpcExecutionError::AlphaCompareDither`)), `threshold_alpha`
 /// at bytes 4..8 (`blend_color.rgba8()[3]`, i.e. `G_SETBLENDCOLOR.a`,
 /// zero-extended to `u32`; `0` when `blend_color` is `None`, which only
 /// happens for `mode == 0` -- the WGSL callable's `None` branch never reads
@@ -137,7 +137,7 @@ pub(super) fn fragment_alpha_compare_params_bytes(
         AlphaCompare::Threshold => 1,
         AlphaCompare::Dither => unreachable!(
             "submit_admitted_triangle received an alpha-compare mode ({mode:?}) that must have \
-             been rejected at retrieval time before reaching the pipeline"
+             been refused before reaching the pipeline"
         ),
     };
     let threshold_alpha = u32::from(blend_color.rgba8()[3]);
@@ -172,11 +172,7 @@ pub(super) fn fragment_alpha_compare_params_bytes(
 /// through this function. `Save` with `image_read_enabled` clear would also
 /// store full; this slice still refuses it, a lane gap the CPU terminals
 /// and `fn64-render-reference` do not share.
-/// Loud panic, not a fallback: mirrors the `AlphaCompareMode::Reserved`/
-/// `Dither` precedent's "reject before rasterization" shape exactly, applied
-/// here at the pipeline's own submission boundary since no upstream
-/// retrieval-time collector exists for coverage yet (this card's scope is
-/// this crate's pipeline/shader files only, not `raw_dpc`/`production.rs`).
+/// The pipeline enforces this at submission, before rasterization.
 ///
 /// ## The `memory`-independent `Clamp`/`Wrap` admission
 ///
@@ -502,9 +498,9 @@ pub struct TriangleTargetExtent {
 /// this file's own tests still construct for the non-textured cases).
 /// `alpha_compare_mode`/`blend_color` (alpha-compare production card §3b)
 /// feed the real post-combiner `fs_main` discard gate -- `alpha_compare_mode`
-/// must already be `None` or `Threshold`; `Reserved`/`Dither` are rejected
-/// before a triangle ever reaches this struct (retrieval-time panic, see
-/// `raw_dpc::triangle_draw_data`/`production.rs`'s `PlanCollector`).
+/// must already be `None` or `Threshold`; `Dither` is refused by name
+/// (`WgpuRawDpcExecutionError::AlphaCompareDither`) in
+/// `collect_geometry_fixtures` before a triangle ever reaches this struct.
 /// `depth_compare_enabled`/`depth_update_enabled` (production depth-slice
 /// task card, `Z_CMP`/`Z_UPD` pipeline-variant depth gating) are
 /// `OtherMode::depth_compare_enabled()`/`depth_update_enabled()` verbatim --
@@ -586,7 +582,7 @@ pub(crate) fn admitted_triangle_fixture(
         mode @ (AlphaCompare::None | AlphaCompare::Threshold) => mode,
         unsupported @ AlphaCompare::Dither => unreachable!(
             "admitted_triangle_fixture received alpha-compare mode {unsupported:?}, which must \
-             have been rejected at retrieval time before reaching the pipeline"
+             have been refused before reaching the pipeline"
         ),
     };
     let samples_texels = other_mode.cycle_type() == crate::CycleType::Copy
