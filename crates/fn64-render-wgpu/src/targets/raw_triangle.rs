@@ -90,7 +90,7 @@ use super::fragment::{
     admitted_cycle_evaluation, blend_state_reads_shade_alpha, combine_one_texel,
     combine_one_texel_prepared_two_cycle, require_blendable_mode_for,
     require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
-    CombinerPrimitive, CombinerTileUsage, LodFractionSource, PreparedFragmentTerminal,
+    CombinerPrimitive, CombinerTileUsage, DitherSample, LodFractionSource, PreparedFragmentTerminal,
     TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
     TexrectShading, TexrectTileBinding,
 };
@@ -577,7 +577,11 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
         shade_alpha_source,
     )?;
-    let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color())?;
+    let stages = TexrectFragmentStages::try_new_with_dither(
+        other_mode,
+        blend_registers.blend_color(),
+        Some(DitherSample::new(validated.draw_noise(), 0, 0)),
+    )?;
 
     let key = candidate.key();
     let format = key.format();
@@ -1902,6 +1906,12 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     // but binding it here keeps even that out of the inner loop.
     let census_pixels = crate::combiner::census::enabled();
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
+    debug_assert!(
+        !blend_state.other_mode.coverage_times_alpha()
+            || !depth.as_ref().is_some_and(|d| d.compare)
+            || matches!(fragment_program, RawTriangleFragmentProgram::GenericTerminal(_)),
+        "alpha-scaled depth wrap requires the pre-depth combiner",
+    );
     // The prepared combiner folds LOD_FRACTION into a per-draw constant, so
     // a per-pixel LOD stage evaluates through the generic combiner.
     let prepared_combiner = (matches!(
@@ -2213,6 +2223,53 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                 }
                 None => None,
             };
+            let combine_generic = |combiner: TriangleCombiner| {
+                match prepared_combiner {
+                    Some(prepared) if prepared_sampler1.is_some() => {
+                        prepared.combine_rgba8_pair_with_noise(
+                            texel,
+                            texel1,
+                            inputs.shade_color,
+                            inputs.noise,
+                        )
+                    }
+                    Some(prepared) => prepared.combine_rgba8_pair_with_noise(
+                        texel,
+                        [0; 4],
+                        inputs.shade_color,
+                        inputs.noise,
+                    ),
+                    None => {
+                        let mut eval_inputs = inputs;
+                        if samples_texel1 {
+                            eval_inputs.tex_val1 = [
+                                f32::from(texel1[0]) / 255.0,
+                                f32::from(texel1[1]) / 255.0,
+                                f32::from(texel1[2]) / 255.0,
+                                f32::from(texel1[3]) / 255.0,
+                            ];
+                        }
+                        combiner.combine(shading.combine(), eval_inputs, texel, evaluation)
+                    }
+                }
+            };
+            // Only the generic program admits both Z_CMP and CVG_X_ALPHA.
+            // Keep early Z rejection for draws whose coverage is independent
+            // of the combiner. The reference raster tests the scaled count.
+            let before_depth = match (fragment_program, primitive_coverage) {
+                (RawTriangleFragmentProgram::GenericTerminal(combiner), Some(primitive))
+                    if blend_state.other_mode.coverage_times_alpha()
+                        && depth.as_ref().is_some_and(|d| d.compare) =>
+                {
+                    let combined = combine_generic(combiner);
+                    let effective = prepared_terminal.pixel_coverage(primitive, combined[3]);
+                    if effective.count() == 0 {
+                        continue;
+                    }
+                    Some((combined, effective))
+                }
+                _ => None,
+            };
             let passes_depth = match (depth.as_ref(), fragment_depth) {
                 (Some(d), Some((frag_z, frag_dz))) if d.compare => {
                     let (mem_z, mem_delta) = d.cells[pixel];
@@ -2224,7 +2281,8 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     );
                     let im_rd = blend_state.other_mode.image_read_enabled();
                     let im_rd_wraps = if im_rd {
-                        match (primitive_coverage, exact_coverage.as_deref()) {
+                        let effective = before_depth.map(|(_, cov)| cov).or(primitive_coverage);
+                        match (effective, exact_coverage.as_deref()) {
                             (Some(prim_cov), Some(cov_buf)) => {
                                 prim_cov.count() + crate::Coverage::new(cov_buf[pixel]).count()
                                     > crate::Coverage::FULL.count()
@@ -2383,45 +2441,20 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         )
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
-                        let combined = match prepared_combiner {
-                            Some(prepared) if prepared_sampler1.is_some() => {
-                                prepared.combine_rgba8_pair_with_noise(
-                                    texel,
-                                    texel1,
-                                    inputs.shade_color,
-                                    inputs.noise,
-                                )
-                            }
-                            Some(prepared) => prepared.combine_rgba8_pair_with_noise(
-                                texel,
-                                [0; 4],
-                                inputs.shade_color,
-                                inputs.noise,
-                            ),
-                            None => {
-                                let mut eval_inputs = inputs;
-                                if samples_texel1 {
-                                    eval_inputs.tex_val1 = [
-                                        f32::from(texel1[0]) / 255.0,
-                                        f32::from(texel1[1]) / 255.0,
-                                        f32::from(texel1[2]) / 255.0,
-                                        f32::from(texel1[3]) / 255.0,
-                                    ];
-                                }
-                                combiner.combine(shading.combine(), eval_inputs, texel, evaluation)
-                            }
-                        };
-                        let outcome = prepared_terminal
-                            .execute_exact_coverage_outcome_with_shade_alpha(
-                                &mut bytes[offset..offset + bytes_per_pixel],
-                                combined,
-                                x,
-                                row.y,
-                                primitive_coverage
-                                    .expect("exact coverage destination resolved a mask"),
-                                crate::Coverage::new(coverage[pixel]),
-                                shade_alpha_u8,
-                            )?;
+                        let (combined, effective) = before_depth.unwrap_or_else(|| {
+                            let combined = combine_generic(combiner);
+                            let primitive = primitive_coverage.expect("exact coverage resolved a mask");
+                            (combined, prepared_terminal.pixel_coverage(primitive, combined[3]))
+                        });
+                        let outcome = prepared_terminal.execute_with_pixel_coverage(
+                            &mut bytes[offset..offset + bytes_per_pixel],
+                            combined,
+                            x,
+                            row.y,
+                            effective,
+                            crate::Coverage::new(coverage[pixel]),
+                            shade_alpha_u8,
+                        )?;
                         (outcome.destination, outcome.wrote_color)
                     }
                 };
@@ -2435,9 +2468,11 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
                         );
+                        true
                     }
                     RawTriangleFragmentProgram::EnvTexelLerpSourceOverRgba16(program) => {
                         program.write_rgba16(&mut bytes[offset..offset + bytes_per_pixel], texel);
+                        true
                     }
                     RawTriangleFragmentProgram::CoverageFogRgba16(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
@@ -2445,11 +2480,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
                         );
+                        true
                     }
                     RawTriangleFragmentProgram::FogNoiseRgba16(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
                         FogNoiseRgba16Program
                             .write_rgba16(&mut bytes[offset..offset + bytes_per_pixel], combined);
+                        true
                     }
                     RawTriangleFragmentProgram::CoverageFogRgba16GenericTerminal(_)
                     | RawTriangleFragmentProgram::FogNoiseRgba16GenericTerminal(_) => {
@@ -2460,7 +2497,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             x,
                             row.y,
                             shade_alpha_u8,
-                        )?;
+                        )?
                     }
                     RawTriangleFragmentProgram::ShadeAlphaRgba16 => {
                         let combined = combine_texel_rgb_times_shade_alpha(inputs, texel);
@@ -2470,7 +2507,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             x,
                             row.y,
                             shade_alpha_u8,
-                        )?;
+                        )?
                     }
                     RawTriangleFragmentProgram::SourceOverRgba16(program) => {
                         let combined = program.combiner.combine(
@@ -2485,6 +2522,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             x,
                             row.y,
                         );
+                        true
                     }
                     RawTriangleFragmentProgram::ShadePassthroughRgba16(program) => {
                         let combined = ShadePassthroughProgram::COMBINER.combine(
@@ -2494,46 +2532,19 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             texel,
                         );
                         program.write(&mut bytes[offset..offset + bytes_per_pixel], combined);
+                        true
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
-                        let combined = match prepared_combiner {
-                            Some(prepared) if prepared_sampler1.is_some() => {
-                                prepared.combine_rgba8_pair_with_noise(
-                                    texel,
-                                    texel1,
-                                    inputs.shade_color,
-                                    inputs.noise,
-                                )
-                            }
-                            Some(prepared) => prepared.combine_rgba8_pair_with_noise(
-                                texel,
-                                [0; 4],
-                                inputs.shade_color,
-                                inputs.noise,
-                            ),
-                            None => {
-                                let mut eval_inputs = inputs;
-                                if samples_texel1 {
-                                    eval_inputs.tex_val1 = [
-                                        f32::from(texel1[0]) / 255.0,
-                                        f32::from(texel1[1]) / 255.0,
-                                        f32::from(texel1[2]) / 255.0,
-                                        f32::from(texel1[3]) / 255.0,
-                                    ];
-                                }
-                                combiner.combine(shading.combine(), eval_inputs, texel, evaluation)
-                            }
-                        };
+                        let combined = combine_generic(combiner);
                         prepared_terminal.execute_without_coverage_with_shade_alpha(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
                             x,
                             row.y,
                             shade_alpha_u8,
-                        )?;
+                        )?
                     }
                 }
-                true
             };
             // Commit depth AFTER the colour write, and only when `Z_UPD` is
             // set, color actually committed (not rejected by alpha compare,

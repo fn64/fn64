@@ -128,7 +128,7 @@ transaction that alone needs more than six distinct non-overlapping targets,
 or a full registry whose unpinned residents are ahead of RDRAM under
 `DpcReadbackMode::DeferredGpuResident`.
 
-### Combiner `NOISE` and combined-fill texels
+### Combiner `NOISE`, `G_AC_DITHER` and combined-fill texels
 
 The per-draw CPU executors (raw triangle, texture rectangle, combined
 `FillRectangle`) evaluate combiner `NOISE` per fragment from
@@ -144,6 +144,13 @@ declines a one-cycle program reading `NOISE`, `K4`, `K5` or `KEY_*`, which its
 shader feeds as zero. A combined `FillRectangle`
 reads the zero texel for `TEXEL0` and `TEXEL1` alike, counted as
 `rdp.fill_rect_texel_zero` (entry 12).
+
+`G_AC_DITHER` compares a fragment's alpha against the same per-fragment
+byte (`targets::fragment::DitherSample`, `alpha * 256 > byte * 255`) on
+those three executors, each draw counting `rdp.alpha_compare_dither_policy`
+(entry 13). The HD geometry span declines it, the diagnostic GPU triangle
+draw refuses it by name, and the batch raster lanes keep
+`NoiseThresholdUnavailable`.
 
 ### Depth-buffered raw triangles and durable `SetZImage`
 
@@ -2374,12 +2381,12 @@ triangle's stream position. It seeds that register from durable RDP state and
 applies any in-packet writes before taking the next snapshot. The register's
 power-on value is zero.
 
-**Alpha-compare admission.** The plan walk admits `None` and `Threshold`.
-Wire encoding 2 maps to `None`. `Dither` traps because no
-fragment-callable RT64 PRNG binding exists in this pipeline, and no
-frame-count concept exists anywhere in this crate to seed one honestly
-(`random.wgsl` stays an unwired `@compute`-only characterization shim,
-`random.rs`'s own module doc already says so). A `Threshold`-mode triangle
+**Alpha-compare admission.** The plan walk admits every mode. Wire
+encoding 2 maps to `None`. The triangle pipeline evaluates `None` and
+`Threshold` and refuses `Dither` by name: it has no fragment-callable noise
+feed (`random.wgsl` stays an unwired `@compute`-only characterization shim).
+The CPU executors evaluate `Dither` (see "Combiner `NOISE`, `G_AC_DITHER`
+and combined-fill texels"). A `Threshold`-mode triangle
 before any `SetBlendColor` compares against the blend register's power-on
 zero; the `NoBlendColor`, `NoOtherMode` and `NoCombine` refusals this
 section once described were all removed for modelling an "unset" register
@@ -2402,9 +2409,9 @@ copy-cycle triangle path yet).
 
 **`submit_admitted_triangle` stops discarding `other_mode`.** The method
 now derives `FragmentAlphaCompareParams::mode` from
-`other_mode.alpha_compare()` (guaranteed `None`/`Threshold` by the
-retrieval-time rejection upstream; this call site itself asserts-unreachable
-on `Reserved`/`Dither` for defense-in-depth) and takes a new `blend_color:
+`other_mode.alpha_compare()` (guaranteed `None`/`Threshold`: production
+refuses `Dither` by name upstream; this call site itself asserts-unreachable
+on `Dither` for defense-in-depth) and takes a new `blend_color:
 Option<Color4>` parameter, threaded through `TriangleFixture`'s two new
 fields (`alpha_compare_mode`, `blend_color`) into the per-draw uniform
 buffer.
@@ -2419,8 +2426,9 @@ mirroring the existing depth-differential precedent's "second triangle
 drawn... performing a real GPU discard" shape.
 
 **Nonclaims.** No blend equation, no coverage accumulation, no depth
-clip/test wiring — unchanged, still out of scope. No `Dither` support — a
-named, tested, loud trap. No copy-cycle (`CycleType::Copy`) alpha-compare
+clip/test wiring — unchanged, still out of scope. The diagnostic GPU draw
+refuses `Dither` before submission. The CPU raster now evaluates it under
+[hardware ambiguity 13](../../docs/HARDWARE-AMBIGUITY.md). No copy-cycle (`CycleType::Copy`) alpha-compare
 special case — this pipeline has no copy-cycle triangle path to hang it
 off of yet. No claim that discarded-fragment behavior matches real RDP
 silicon pixel-for-pixel — WGSL `discard` is the standard GPU mechanism for
@@ -2505,9 +2513,7 @@ always, and `Clamp`/`Wrap` whenever `image_read_enabled` is set, panic in
 submission — this pipeline has no framebuffer-read mechanism to supply the
 real `memory: Coverage` value those paths need, so a value can never be
 honestly synthesized. This is the pipeline's own submission-boundary
-enforcement point (mirroring the `AlphaCompareMode::Reserved`/`Dither`
-retrieval-time-panic precedent's shape), not a retrieval-time collector
-change — `raw_dpc`/`production.rs` are out of this node's scope and are
+enforcement point, independent of alpha-compare admission — `raw_dpc`/`production.rs` are out of this node's scope and are
 untouched. With `image_read_enabled` clear, `Clamp`/`Wrap` degenerate to
 `pixel` (== `Coverage::FULL`, this slice's only supplied `pixel` value) and
 pass through unrejected.

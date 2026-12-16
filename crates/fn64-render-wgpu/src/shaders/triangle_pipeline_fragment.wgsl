@@ -74,11 +74,10 @@ var<uniform> fragment_combine_params: FragmentCombineParams;
 
 // Alpha-compare production card §3b: the real post-combiner discard gate's
 // mode/threshold uniform. `mode` is `OtherMode::alpha_compare()`'s wire
-// encoding, guaranteed 0 (None) or 1 (Threshold) by CPU-side retrieval-time
-// rejection of Reserved/Dither (see `raw_dpc::triangle_draw_data`'s and
-// `production.rs`'s `PlanCollector`'s own retrieval-time panics) --
-// `alpha_compare_fragment_fn` is never called with `mode == 3u` (Dither) in
-// this slice. `threshold_alpha` is `G_SETBLENDCOLOR.a`, zero-extended.
+// encoding, guaranteed 0 (None) or 1 (Threshold): wire 2 decodes as None,
+// and `collect_geometry_fixtures` refuses Dither by name
+// (`WgpuRawDpcExecutionError::AlphaCompareDither`), so
+// `alpha_compare_fragment_fn` is never called with `mode == 3u`. `threshold_alpha` is `G_SETBLENDCOLOR.a`, zero-extended.
 struct FragmentAlphaCompareParams {
     mode: u32,
     threshold_alpha: u32,

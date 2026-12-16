@@ -45,15 +45,14 @@
 //! `submit_admitted_triangle`, `shaders/triangle_pipeline_fragment.wgsl`'s
 //! `fs_main`, reusing `alpha_compare_fragment_fn.wgsl`'s callable verbatim),
 //! with `BlendColor` snapshotted per triangle by production's `PlanCollector`.
-//! `Dither` remains a loud, named, unimplemented trap
-//! (no fragment-callable RT64 PRNG binding and no frame-count concept in
-//! this pipeline). There is no `Reserved` mode: wire encoding 2 clears
+//! The triangle pipeline declines `Dither` by name; the CPU per-draw
+//! executors evaluate it against `targets::fragment::DitherSample`
+//! (`docs/HARDWARE-AMBIGUITY.md` entry 13). There is no `Reserved` mode: wire encoding 2 clears
 //! `alpha_compare_en` and is decoded as `None` (pinned RT64
 //! `shaders/RasterPS.hlsl:203-213` compares only `G_AC_DITHER` and
 //! `G_AC_THRESHOLD`, so encoding 2 falls through to no compare;
 //! `docs/rt64/RT64-GUARD-AUDIT.md` A3).
 
-#[cfg(test)]
 use crate::state::AlphaCompare as AlphaCompareMode;
 use crate::state::{AlphaDither as AlphaDitherMode, RgbDither as RgbDitherMode};
 
@@ -66,7 +65,6 @@ use crate::state::{AlphaDither as AlphaDitherMode, RgbDither as RgbDitherMode};
 pub struct AlphaCompareNoise(pub u8);
 
 impl AlphaCompareNoise {
-    #[cfg(test)]
     pub const fn byte(self) -> u8 {
         self.0
     }
@@ -109,7 +107,6 @@ impl CopyCycleSourceFormat {
 /// hardware bits, and wire encoding 2 decodes to `None` (pinned RT64
 /// `shaders/RasterPS.hlsl:203-213` branches only on `G_AC_DITHER` and
 /// `G_AC_THRESHOLD`; see `docs/rt64/RT64-GUARD-AUDIT.md` finding A3).
-#[cfg(test)]
 pub const fn alpha_compare_value(
     mode: AlphaCompareMode,
     alpha: u8,

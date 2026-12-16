@@ -452,35 +452,30 @@ fn k4_and_k5_read_the_set_convert_current_at_each_draw() {
 /// primitive, each pixel is its fragment's noise byte.
 const NOISE_PROGRAM: ([u32; 4], [u32; 4]) = ([7, 8, D_SLOT_PRIMITIVE, 7], [7, 7, 7, 6]);
 
-/// Every pixel `frame` drew (those `covered` marks) is the gray RGBA16 of
-/// [`crate::targets::FragmentNoise`]'s byte at that position, for one draw
-/// seed: a command ordinal (kind 1 draw or 2 fill, index below 4) salted
-/// with a target generation below 64. The test does not pin which; the
-/// position hash is what it pins.
-fn assert_noise_frame(frame: &Frame, covered: &Frame, label: &str) {
-    let gray = |byte: u8| {
-        let five = u16::from(byte >> 3);
-        (five << 11) | (five << 6) | (five << 1) | 1
-    };
+// The clear publishes generation 1. The first draw in the next packet
+// has index zero and writes generation 2 (production/convert.rs).
+const FIRST_DRAW: crate::targets::FragmentNoise =
+    crate::targets::FragmentNoise::seeded(1 << 32).salted(2);
+const FIRST_FILL: crate::targets::FragmentNoise =
+    crate::targets::FragmentNoise::seeded(2 << 32).salted(2);
+
+fn noise_gray(byte: u8) -> u16 {
+    let five = u16::from(byte >> 3);
+    (five << 11) | (five << 6) | (five << 1) | 1
+}
+
+fn assert_noise_frame(frame: &Frame, covered: &Frame, noise: crate::targets::FragmentNoise) {
     let drawn: Vec<(u32, u32)> = (0..frame.height)
         .flat_map(|y| (0..frame.width).map(move |x| (x, y)))
         .filter(|&(x, y)| covered.pixel(x, y) == 0xffff)
         .collect();
-    assert!(drawn.len() >= 8, "{label}: the reference draw covered {drawn:?}");
+    assert!(drawn.len() >= 8, "the reference draw covered {drawn:?}");
     let distinct: std::collections::BTreeSet<u16> =
         drawn.iter().map(|&(x, y)| frame.pixel(x, y)).collect();
-    assert!(distinct.len() > 2, "{label}: noise must vary per pixel, got {distinct:?}");
-    let seeds = [1u64, 2]
-        .into_iter()
-        .flat_map(|kind| (0..4u64).map(move |index| (kind << 32) | index))
-        .flat_map(|ordinal| (0..64u64).map(move |generation| (ordinal, generation)));
-    let seed = seeds.clone().find(|&(ordinal, generation)| {
-        let noise = crate::targets::FragmentNoise::seeded(ordinal).salted(generation);
-        drawn
-            .iter()
-            .all(|&(x, y)| frame.pixel(x, y) == gray(noise.byte(x, y)))
-    });
-    assert!(seed.is_some(), "{label}: no draw seed reproduces the frame");
+    assert!(distinct.len() > 2, "noise must vary per pixel, got {distinct:?}");
+    for (x, y) in drawn {
+        assert_eq!(frame.pixel(x, y), noise_gray(noise.byte(x, y)), "at ({x}, {y})");
+    }
 }
 
 /// **A triangle reading `NOISE` draws the per-fragment noise policy.** It
@@ -498,7 +493,7 @@ fn a_triangle_reading_noise_draws_the_per_fragment_policy() {
     };
     let frame = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
     let covered = draw(crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE)).run();
-    assert_noise_frame(&frame, &covered, "triangle");
+    assert_noise_frame(&frame, &covered, FIRST_DRAW);
     let again = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
     assert_eq!(frame.bytes, again.bytes, "the policy is deterministic");
 }
@@ -516,7 +511,7 @@ fn a_texture_rectangle_reading_noise_draws_the_per_fragment_policy() {
     };
     let frame = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
     let covered = draw(crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE)).run();
-    assert_noise_frame(&frame, &covered, "texrect");
+    assert_noise_frame(&frame, &covered, FIRST_DRAW);
 }
 
 /// **Two `NOISE` draws in one packet get different patterns.** They share
@@ -555,7 +550,7 @@ fn a_combined_fill_reading_noise_draws_the_per_fragment_policy() {
     };
     let frame = draw(crate::wire_words::combine_wire(NOISE_PROGRAM.0, NOISE_PROGRAM.1)).run();
     let covered = draw(crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE)).run();
-    assert_noise_frame(&frame, &covered, "fill");
+    assert_noise_frame(&frame, &covered, FIRST_FILL);
 }
 
 /// **A combined `FillRectangle` reading `TEXEL1` reads the zero texel**, the
@@ -605,6 +600,101 @@ fn combined_fill_texel1_alpha_is_zero() {
     assert_ne!(fill(6).pixel(5, 3), CLEAR_COLOR_RGBA16);
 }
 
+/// [`NOISE_PROGRAM`]'s colour with `PRIMITIVE` alpha: under `G_AC_DITHER`
+/// a fragment writes its noise byte as gray iff the primitive alpha beats
+/// that same byte.
+const DITHER_PROGRAM: ([u32; 4], [u32; 4]) = (NOISE_PROGRAM.0, [7, 7, 7, D_SLOT_PRIMITIVE]);
+
+fn assert_alpha_compare_dither(
+    primitive: impl Fn(Rdp) -> Rdp,
+    noise: crate::targets::FragmentNoise,
+) {
+    let draw = |mode, combine, alpha: u8| {
+        primitive(
+            Rdp::new(16, 8)
+                .cycle(CycleType::One)
+                .dither_disabled()
+                .other_mode_low(mode)
+                .cpu_raster_only()
+                .combine(combine)
+                .prim_color(0xffff_ff00 | u32::from(alpha)),
+        )
+        .run()
+    };
+    let white = crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE);
+    let gray = crate::wire_words::combine_wire(DITHER_PROGRAM.0, DITHER_PROGRAM.1);
+    let control = draw(0, white, 128);
+    let plain = draw(3, white, 128);
+    let shared = draw(3, gray, 128);
+    let transparent = draw(3, white, 0);
+    let mut passes = 0;
+    let mut rejects = 0;
+    for y in 0..control.height {
+        for x in 0..control.width {
+            let covered = control.pixel(x, y) == 0xffff;
+            let byte = noise.byte(x, y);
+            let pass = covered && 128 * 256 > u32::from(byte) * 255;
+            passes += usize::from(pass);
+            rejects += usize::from(covered && !pass);
+            assert_eq!(transparent.pixel(x, y), CLEAR_COLOR_RGBA16);
+            assert_eq!(
+                plain.pixel(x, y),
+                if pass { 0xffff } else { CLEAR_COLOR_RGBA16 },
+                "PRIMITIVE at ({x}, {y}), byte {byte}",
+            );
+            assert_eq!(
+                shared.pixel(x, y),
+                if pass { noise_gray(byte) } else { CLEAR_COLOR_RGBA16 },
+                "NOISE at ({x}, {y}), byte {byte}",
+            );
+        }
+    }
+    assert!(passes > 2 && rejects > 2, "{passes} passes and {rejects} rejects");
+    assert_eq!(plain.bytes, draw(3, white, 128).bytes);
+}
+
+/// **A triangle under `G_AC_DITHER` compares alpha against the per-fragment
+/// noise byte.** The plan collector used to panic on it.
+#[test]
+fn a_triangle_under_alpha_compare_dither_passes_where_alpha_beats_the_noise_byte() {
+    assert_alpha_compare_dither(
+        |rdp| rdp.triangle(Tri::flat().left_major().edges(2.0, 12.0).rows(0..6)),
+        FIRST_DRAW,
+    );
+}
+
+/// **A texture rectangle samples the byte at its screen position**, not
+/// its draw-relative one: this rectangle does not start at the origin.
+#[test]
+fn a_texture_rectangle_under_alpha_compare_dither_samples_screen_positions() {
+    assert_alpha_compare_dither(|rdp| rdp.texrect(0, 2, 1, 12, 6), FIRST_DRAW);
+}
+
+/// **A combined `FillRectangle` under `G_AC_DITHER`** draws the same policy.
+#[test]
+fn a_combined_fill_under_alpha_compare_dither_passes_where_alpha_beats_the_noise_byte() {
+    assert_alpha_compare_dither(|rdp| rdp.fill_rect(2, 1, 12, 6), FIRST_FILL);
+}
+
+/// **The GPU triangle pipeline still refuses `G_AC_DITHER` by name**: it
+/// has no noise feed, and its draw is diagnostic only. With no adapter the
+/// harness disables that draw, so this end-to-end check needs a host GPU;
+/// `geometry_admission_refuses_alpha_compare_dither_by_name_without_an_adapter`
+/// covers the same refusal adapterless.
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn the_diagnostic_gpu_triangle_draw_refuses_alpha_compare_dither_by_name() {
+    let refusal = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .other_mode_low(3)
+        .combine_prim_passthrough()
+        .prim_color(0xFFFF_FF80)
+        .triangle(upper_triangle())
+        .try_run()
+        .expect_err("the diagnostic GPU draw has no G_AC_DITHER feed");
+    assert!(refusal.message().contains("selects G_AC_DITHER"), "{}", refusal.message());
+}
+
 const NOISE_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
 
 /// Child half of `noise_and_fill_texel_reads_count_unmodeled_diags` (the
@@ -643,14 +733,21 @@ fn noise_census_child() {
     };
     shade().fill_rect(2, 1, 12, 6).fill_rect(12, 1, 2, 6).run();
     shade().texrect(0, 2, 1, 12, 6).texrect(0, 12, 1, 2, 6).run();
+    Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .other_mode_low(3)
+        .cpu_raster_only()
+        .combine_prim_passthrough()
+        .prim_color(0xFFFF_FF80)
+        .triangle(upper_triangle())
+        .run();
     for entry in fn64_diag::snapshot() {
         println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
     }
 }
 
-/// A draw reading `NOISE` counts the Unmodeled `rdp.combiner_noise_policy`
-/// diag, and a combined fill reading a texel counts
-/// `rdp.fill_rect_texel_zero`; draws reading neither count nothing.
+/// Count noise, fill texel, rectangle shade alpha and dither policies
+/// independently. Empty rectangles contribute no texel or shade reads.
 #[test]
 fn noise_and_fill_texel_reads_count_unmodeled_diags() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -679,6 +776,10 @@ fn noise_and_fill_texel_reads_count_unmodeled_diags() {
     );
     assert!(
         stdout.contains("\nCENSUS Unmodeled rdp.rectangle_shade_alpha_zero 2\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\nCENSUS Unmodeled rdp.alpha_compare_dither_policy 1\n"),
         "{stdout}"
     );
 }
@@ -766,7 +867,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("MissingResidentBytes", "the harness always publishes a clear first, so the target is always resident"),
         ("MissingSeedBytes", "the harness always publishes a clear first, so the target is always resident and never brand-new"),
         ("Sample", "texture-only"),
-        ("NoiseThresholdUnavailable", "requires a noise-enabled other-mode this harness does not stage"),
+        ("NoiseThresholdUnavailable", "every executor the harness reaches supplies a G_AC_DITHER sample; only a stage set built with no noise feed refuses"),
         ("OrderedDitherAuthorityUnsettled", "requires an ordered-dither other-mode this harness does not stage"),
         ("DestinationCoverageUnavailable", "requires a coverage-reading blend mode"),
         ("UnsupportedBlendShadeAlpha", "requires a blend program reading shade alpha"),

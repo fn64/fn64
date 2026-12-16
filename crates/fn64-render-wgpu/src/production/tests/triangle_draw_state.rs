@@ -406,15 +406,12 @@ fn an_alpha_compare_wire_two_triangle_is_retrieved_as_no_compare() {
     let draws = triangle_draws(collector);
     let draw = draws.into_iter().next().expect("one triangle was staged");
     assert_eq!(draw.other_mode.alpha_compare(), AlphaCompare::None);
-    // Distinguishing check: wire 3 still panics, so the retrieval above
-    // cannot be produced by a collector that stopped gating entirely.
-    // (`a_dither_alpha_compare_triangle_panics_loudly_naming_the_frame_
-    // count_gap` below is that assertion.)
 }
 
+/// A `G_AC_DITHER` triangle is retrieved with its mode intact: the CPU
+/// executors evaluate it, and only the GPU lowerings decline it.
 #[test]
-#[should_panic(expected = "selected G_AC_DITHER alpha-compare")]
-fn a_dither_alpha_compare_triangle_panics_loudly_naming_the_frame_count_gap() {
+fn a_dither_alpha_compare_triangle_is_retrieved_as_dither() {
     let mut collector = PlanCollector::seeded(RawDpcCarryIn::default());
     let other_mode = other_mode_command(0, 0, 3); // Dither
     let combine = combine_command(1, 1, 2);
@@ -423,6 +420,10 @@ fn a_dither_alpha_compare_triangle_panics_loudly_naming_the_frame_count_gap() {
     collector.command(RawDpcSemanticCommandRef::State(&other_mode));
     collector.command(RawDpcSemanticCommandRef::State(&combine));
     collector.command(RawDpcSemanticCommandRef::Triangle(&triangle));
+
+    let draws = triangle_draws(collector);
+    let draw = draws.into_iter().next().expect("one triangle was staged");
+    assert_eq!(draw.other_mode.alpha_compare(), AlphaCompare::Dither);
 }
 
 fn env_color_command(index: u32, value: u32) -> RdpStateCommand {

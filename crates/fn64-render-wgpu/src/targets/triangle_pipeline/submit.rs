@@ -176,12 +176,10 @@ impl TrianglePipelineRenderer {
     /// shader would read it here) and now also the real fragment-stage
     /// alpha-compare gate: `other_mode.alpha_compare()` selects
     /// `FragmentAlphaCompareParams::mode`, guaranteed `None` or `Threshold`
-    /// by the retrieval-time rejection of `Reserved`/`Dither` upstream
-    /// (`raw_dpc::triangle_draw_data`/`production.rs`'s `PlanCollector`) --
-    /// this call site asserts-unreachable on the other two for
-    /// defense-in-depth, matching this crate's "loud trap even for
-    /// should-be-unreachable state" convention, rather than re-deriving its
-    /// own `Reserved`/`Dither` match arms. `blend_color` is the plan's own
+    /// because encoding 2 decodes as `None` and production refuses `Dither`
+    /// upstream (`WgpuRawDpcExecutionError::AlphaCompareDither`) --
+    /// the uniform encoder asserts that `Dither` cannot reach it.
+    /// `blend_color` is the plan's own
     /// real `G_SETBLENDCOLOR` snapshot (`Some` only for `Threshold`, `None`
     /// for `None` mode -- see `RetrievedTriangleDraw::blend_color`'s doc).
     /// `raster_params`/`extent` are caller-supplied because they describe

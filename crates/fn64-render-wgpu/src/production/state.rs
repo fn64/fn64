@@ -2566,6 +2566,9 @@ impl WgpuBackend {
                 1 => [Some(cycle0), None],
                 _ => [Some(cycle0), Some(cycle1)],
             };
+            if draw.other_mode.alpha_compare() == AlphaCompare::Dither {
+                return Err(WgpuRawDpcExecutionError::AlphaCompareDither { triangle_index });
+            }
             if let Some(handoff) = blend_mode.unresolved_two_cycle_memory_handoff() {
                 return Err(WgpuRawDpcExecutionError::TwoCycleMemoryBlendHandoff {
                     triangle_index,

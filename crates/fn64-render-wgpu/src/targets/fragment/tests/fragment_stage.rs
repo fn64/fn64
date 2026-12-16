@@ -305,7 +305,7 @@ fn the_alpha_compare_gate_is_hand_derived_at_its_boundary() {
             .unwrap();
     for alpha in [0u8, 1, 128, 255] {
         assert!(
-            alpha_compare_texrect_fragment(stages, alpha).unwrap(),
+            alpha_compare_texrect_fragment(stages, alpha, 0, 0).unwrap(),
             "G_AC_NONE must pass alpha {alpha}"
         );
     }
@@ -321,9 +321,9 @@ fn the_alpha_compare_gate_is_hand_derived_at_its_boundary() {
         "the wire's low byte is alpha"
     );
     let stages = TexrectFragmentStages::try_new(threshold_mode, blend_color).unwrap();
-    assert!(!alpha_compare_texrect_fragment(stages, THRESHOLD - 1).unwrap());
-    assert!(alpha_compare_texrect_fragment(stages, THRESHOLD).unwrap());
-    assert!(alpha_compare_texrect_fragment(stages, THRESHOLD + 1).unwrap());
+    assert!(!alpha_compare_texrect_fragment(stages, THRESHOLD - 1, 0, 0).unwrap());
+    assert!(alpha_compare_texrect_fragment(stages, THRESHOLD, 0, 0).unwrap());
+    assert!(alpha_compare_texrect_fragment(stages, THRESHOLD + 1, 0, 0).unwrap());
 
     // Threshold with no SetBlendColor staged compares against the
     // register's power-on zero. `alpha >= 0` holds for every alpha, so
@@ -334,14 +334,14 @@ fn the_alpha_compare_gate_is_hand_derived_at_its_boundary() {
     let unwritten = TexrectFragmentStages::try_new(threshold_mode, Color4::from_wire(0)).unwrap();
     for alpha in [0u8, 1, 0x7f, THRESHOLD - 1, THRESHOLD, 0xff] {
         assert!(
-            alpha_compare_texrect_fragment(unwritten, alpha).unwrap(),
+            alpha_compare_texrect_fragment(unwritten, alpha, 0, 0).unwrap(),
             "alpha {alpha:#04x} must pass a Threshold compare against the power-on zero"
         );
     }
     // ...and the written register must still reject below its own
     // threshold, or the sweep above could pass against a comparator
     // that ignores the register entirely.
-    assert!(!alpha_compare_texrect_fragment(stages, THRESHOLD - 1).unwrap());
+    assert!(!alpha_compare_texrect_fragment(stages, THRESHOLD - 1, 0, 0).unwrap());
 }
 
 /// A rejected fragment writes **nothing** -- the destination keeps its
