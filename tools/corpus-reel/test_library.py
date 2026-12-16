@@ -302,6 +302,19 @@ class MissingCaptureTests(unittest.TestCase):
         self.assertEqual(got, ["1", "2"])
         self.assertEqual([e.id[0] for e in library.refresh_captures(entries, records, "e" * 40)], ["1", "6", "2", "5"])
 
+    def test_refresh_also_retakes_a_framed_rom_whose_render_flag_came_from_an_older_binary(self):
+        flagged = entry("1" * 64, frames=("d-0030",))
+        flagged = library.LibraryEntry(**{**flagged.__dict__, "auto_flags": [{"flag": "bottom_half_blank", "frame": "d-0030", "score": 1.0, "note": "n"}]})
+        other = library.LibraryEntry(**{**entry("2" * 64, frames=("d-0030",)).__dict__, "auto_flags": [{"flag": "frozen_note", "frame": "d-0030", "score": 1.0, "note": "n"}]})
+        clean = entry("3" * 64, frames=("d-0030",))
+        records = {"1" * 12: ("c" * 40, 10.0)}
+        self.assertEqual([e.id[0] for e in library.refresh_captures([flagged, other, clean], records, "d" * 40)], ["1"])
+        self.assertEqual(library.refresh_captures([flagged, other, clean], records, "c" * 40), [], "already captured at this commit")
+        for flag in library.RENDER_FLAGS:
+            with self.subTest(flag):
+                e = library.LibraryEntry(**{**flagged.__dict__, "auto_flags": [{"flag": flag, "frame": "d-0030", "score": 1.0, "note": "n"}]})
+                self.assertEqual(len(library.refresh_captures([e], {}, "d" * 40)), 1)
+
 
 class BuildTests(unittest.TestCase):
     def table(self):

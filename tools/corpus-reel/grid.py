@@ -656,7 +656,8 @@ def cmd_capture_missing(args) -> int:
 
 def cmd_refresh(args) -> int:
     """The nightly reel job: a build that takes tonight's Stage D snapshots, captures of the live-VI ROMs
-    still without a usable frame by tonight's binary, then a build that takes their frames."""
+    still without a usable frame by tonight's binary, plus those whose frame carries a render-blaming auto flag
+    (bottom_half_blank, static, lopsided) that an older binary measured, then a build that takes their frames."""
     binary = capture_binary(args.bin)
     commit = binary.parent.name
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -668,7 +669,10 @@ def cmd_refresh(args) -> int:
     print(f"with tonight's Stage D: {summary_line(library.read_library(root))}", flush=True)
     table = library.rom_table(Path(args.ledger_dir), Path(args.index))
     out_root = store.private_dir(root / "captures")
-    todo = library.refresh_captures(library.read_library(root), library.capture_records(out_root), commit)
+    entries = library.read_library(root)
+    todo = library.refresh_captures(entries, library.capture_records(out_root), commit)
+    flagged = sum(1 for e in todo if e.frame_state == "frame")
+    print(f"{len(todo)} ROMs to capture at {commit[:12]}: {len(todo) - flagged} without a usable frame, {flagged} with a render flag from an older binary", flush=True)
     capture(todo, binary, table, out_root, max(1, args.jobs))
     if todo:
         cmd_build(build)

@@ -65,7 +65,9 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
   the directories it names, in either layout.
 - `refresh` is the nightly `reel-missing-tiles` job. It builds, so tonight's Stage D snapshots
   count first. Then it captures, with the night's binary (`FN64_NIGHTLY_BIN_CORPUS_REEL`), every
-  live-VI ROM that still has no usable frame (none, or only black ones) and no capture by that
+  live-VI ROM that still has no usable frame (none, or only black ones), or whose frame carries a
+  render-blaming auto flag (`bottom_half_blank`, `static`, `lopsided`) that an older binary measured
+  (a renderer fix makes such a flag stale; only a new capture can clear it), and no capture by that
   commit yet. The least recently captured go first, so a pass the window stops is picked up the
   next night. It runs `FN64_NIGHTLY_SLOTS` captures at once (the run pool's size), and builds again
   if it captured anything. Its job log has the tile counts before, after the Stage D build, and

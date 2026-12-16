@@ -522,11 +522,17 @@ def capture_records(captures: Path) -> dict[str, tuple[str | None, float]]:
     return out
 
 
+RENDER_FLAGS = ("bottom_half_blank", "static", "lopsided")  # auto flags that blame the renderer: a later binary can clear them
+
+
 def refresh_captures(entries: list[LibraryEntry], records: dict[str, tuple[str | None, float]], commit: str) -> list[LibraryEntry]:
-    """ROMs the ledger says reach live VI that have no usable frame (none, or only black ones) and no
-    capture at `commit` yet; the least recently captured first, so a pass the window cuts short starts
-    the next night where it stopped."""
-    todo = [e for e in entries if e.stages["B"] is True and e.frame_state != "frame" and records.get(e.id, (None, 0.0))[0] != commit]
+    """ROMs the ledger says reach live VI and have no capture at `commit` yet, that either have no usable frame
+    (none, or only black ones) or carry a render-blaming auto flag (RENDER_FLAGS): a flag measured on an older
+    binary is stale once a renderer fix lands, and only a new capture can say. The least recently captured first,
+    so a pass the window cuts short starts the next night where it stopped."""
+    def due(e: LibraryEntry) -> bool:
+        return e.frame_state != "frame" or any(f["flag"] in RENDER_FLAGS for f in e.auto_flags)
+    todo = [e for e in entries if e.stages["B"] is True and due(e) and records.get(e.id, (None, 0.0))[0] != commit]
     return sorted(todo, key=lambda e: (records.get(e.id, (None, 0.0))[1], e.id))
 
 
