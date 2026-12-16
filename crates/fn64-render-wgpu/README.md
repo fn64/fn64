@@ -128,7 +128,7 @@ transaction that alone needs more than six distinct non-overlapping targets,
 or a full registry whose unpinned residents are ahead of RDRAM under
 `DpcReadbackMode::DeferredGpuResident`.
 
-### Combiner `NOISE` and combined-fill texels
+### Combiner `NOISE`, `G_AC_DITHER` and combined-fill texels
 
 The per-draw CPU executors (raw triangle, texture rectangle, combined
 `FillRectangle`) evaluate combiner `NOISE` per fragment from
@@ -144,6 +144,13 @@ declines a one-cycle program reading `NOISE`, `K4`, `K5` or `KEY_*`, which its
 shader feeds as zero. A combined `FillRectangle`
 reads the zero texel for `TEXEL0` and `TEXEL1` alike, counted as
 `rdp.fill_rect_texel_zero` (entry 12).
+
+`G_AC_DITHER` compares a fragment's alpha against the same per-fragment
+byte (`targets::fragment::DitherSample`, `alpha * 256 > byte * 255`) on
+those three executors, each draw counting `rdp.alpha_compare_dither_policy`
+(entry 13). The HD geometry span declines it, the diagnostic GPU triangle
+draw refuses it by name, and the batch raster lanes keep
+`NoiseThresholdUnavailable`.
 
 ### Depth-buffered raw triangles and durable `SetZImage`
 
@@ -2374,12 +2381,12 @@ triangle's stream position. It seeds that register from durable RDP state and
 applies any in-packet writes before taking the next snapshot. The register's
 power-on value is zero.
 
-**Alpha-compare admission.** The plan walk admits `None` and `Threshold`.
-Wire encoding 2 maps to `None`. `Dither` traps because no
-fragment-callable RT64 PRNG binding exists in this pipeline, and no
-frame-count concept exists anywhere in this crate to seed one honestly
-(`random.wgsl` stays an unwired `@compute`-only characterization shim,
-`random.rs`'s own module doc already says so). A `Threshold`-mode triangle
+**Alpha-compare admission.** The plan walk admits every mode. Wire
+encoding 2 maps to `None`. The triangle pipeline evaluates `None` and
+`Threshold` and refuses `Dither` by name: it has no fragment-callable noise
+feed (`random.wgsl` stays an unwired `@compute`-only characterization shim).
+The CPU executors evaluate `Dither` (see "Combiner `NOISE`, `G_AC_DITHER`
+and combined-fill texels"). A `Threshold`-mode triangle
 before any `SetBlendColor` compares against the blend register's power-on
 zero; the `NoBlendColor`, `NoOtherMode` and `NoCombine` refusals this
 section once described were all removed for modelling an "unset" register
@@ -2402,8 +2409,8 @@ copy-cycle triangle path yet).
 
 **`submit_admitted_triangle` stops discarding `other_mode`.** The method
 now derives `FragmentAlphaCompareParams::mode` from
-`other_mode.alpha_compare()` (guaranteed `None`/`Threshold` by the
-retrieval-time rejection upstream; this call site itself asserts-unreachable
+`other_mode.alpha_compare()` (guaranteed `None`/`Threshold`: production
+refuses `Dither` by name upstream; this call site itself asserts-unreachable
 on `Reserved`/`Dither` for defense-in-depth) and takes a new `blend_color:
 Option<Color4>` parameter, threaded through `TriangleFixture`'s two new
 fields (`alpha_compare_mode`, `blend_color`) into the per-draw uniform

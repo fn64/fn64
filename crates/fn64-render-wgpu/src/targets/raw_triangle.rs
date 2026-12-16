@@ -90,7 +90,7 @@ use super::fragment::{
     admitted_cycle_evaluation, blend_state_reads_shade_alpha, combine_one_texel,
     combine_one_texel_prepared_two_cycle, require_blendable_mode_for,
     require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
-    CombinerPrimitive, CombinerTileUsage, LodFractionSource, PreparedFragmentTerminal,
+    CombinerPrimitive, CombinerTileUsage, DitherSample, LodFractionSource, PreparedFragmentTerminal,
     TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
     TexrectShading, TexrectTileBinding,
 };
@@ -577,7 +577,11 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
         shade_alpha_source,
     )?;
-    let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color())?;
+    let stages = TexrectFragmentStages::try_new_with_dither(
+        other_mode,
+        blend_registers.blend_color(),
+        Some(DitherSample::new(validated.draw_noise(), 0, 0)),
+    )?;
 
     let key = candidate.key();
     let format = key.format();

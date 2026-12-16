@@ -653,6 +653,12 @@ impl TexrectShading {
         }
     }
 
+    /// The draw's noise source, which `G_AC_DITHER` samples whatever the
+    /// program reads.
+    pub(in crate::targets) const fn draw_noise(self) -> FragmentNoise {
+        self.noise
+    }
+
     /// The draw's noise source when the validated program reads `NOISE`.
     pub(in crate::targets) const fn fragment_noise(self) -> Option<FragmentNoise> {
         if self.constant_reads.noise {

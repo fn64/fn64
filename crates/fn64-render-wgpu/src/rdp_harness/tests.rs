@@ -581,6 +581,117 @@ fn a_combined_fill_reading_texel1_reads_the_same_zero_texel_as_texel0() {
     assert_eq!(texel1.pixel(5, 3), 0x0001, "white PRIMITIVE * the zero texel");
 }
 
+/// [`NOISE_PROGRAM`]'s colour with `PRIMITIVE` alpha: under `G_AC_DITHER`
+/// a fragment writes its noise byte as gray iff the primitive alpha beats
+/// that same byte.
+const DITHER_PROGRAM: ([u32; 4], [u32; 4]) = (NOISE_PROGRAM.0, [7, 7, 7, D_SLOT_PRIMITIVE]);
+
+/// Every pixel `covered` marks is either the gray of its
+/// [`crate::targets::FragmentNoise`] byte, where `alpha * 256 > byte * 255`,
+/// or untouched `background`, for one draw seed (as [`assert_noise_frame`]).
+/// So the compare reads the byte combiner `NOISE` reads at that screen
+/// position.
+fn assert_dither_frame(frame: &Frame, covered: &Frame, background: &Frame, alpha: u8, label: &str) {
+    let gray = |byte: u8| {
+        let five = u16::from(byte >> 3);
+        (five << 11) | (five << 6) | (five << 1) | 1
+    };
+    let drawn: Vec<(u32, u32)> = (0..frame.height)
+        .flat_map(|y| (0..frame.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| covered.pixel(x, y) == 0xffff)
+        .collect();
+    assert!(drawn.len() >= 16, "{label}: the reference draw covered {drawn:?}");
+    let written = drawn
+        .iter()
+        .filter(|&&(x, y)| frame.pixel(x, y) != background.pixel(x, y))
+        .count();
+    assert!(
+        written > 2 && written + 2 < drawn.len(),
+        "{label}: the compare must pass some fragments and reject others ({written} of {})",
+        drawn.len()
+    );
+    let seeds = [1u64, 2]
+        .into_iter()
+        .flat_map(|kind| (0..4u64).map(move |index| (kind << 32) | index))
+        .flat_map(|ordinal| (0..64u64).map(move |generation| (ordinal, generation)));
+    let seed = seeds.clone().find(|&(ordinal, generation)| {
+        let noise = crate::targets::FragmentNoise::seeded(ordinal).salted(generation);
+        drawn.iter().all(|&(x, y)| {
+            let byte = noise.byte(x, y);
+            let expected = if u32::from(alpha) * 256 > u32::from(byte) * 255 {
+                gray(byte)
+            } else {
+                background.pixel(x, y)
+            };
+            frame.pixel(x, y) == expected
+        })
+    });
+    assert!(seed.is_some(), "{label}: no draw seed reproduces the frame");
+}
+
+/// Draws `primitive` under [`DITHER_PROGRAM`] and `G_AC_DITHER` with a
+/// primitive alpha of `alpha`; `G_AC_DITHER` is admitted only on the CPU
+/// executors, so the diagnostic GPU pipeline is skipped.
+fn dither_draw(alpha: u8, combine: (u32, u32), primitive: impl Fn(Rdp) -> Rdp) -> Frame {
+    primitive(
+        Rdp::new(16, 8)
+            .cycle(CycleType::One)
+            .dither_disabled()
+            .other_mode_low(3)
+            .cpu_raster_only()
+            .combine(combine)
+            .prim_color(0xFFFF_FF00 | u32::from(alpha)),
+    )
+    .run()
+}
+
+fn assert_alpha_compare_dither(primitive: impl Fn(Rdp) -> Rdp + Copy, label: &str) {
+    let dither = crate::wire_words::combine_wire(DITHER_PROGRAM.0, DITHER_PROGRAM.1);
+    let frame = dither_draw(0x80, dither, primitive);
+    let covered = dither_draw(0xFF, crate::wire_words::passthrough_combine(D_SLOT_PRIMITIVE), primitive);
+    let background = dither_draw(0, dither, primitive);
+    assert_dither_frame(&frame, &covered, &background, 0x80, label);
+    assert_eq!(frame.bytes, dither_draw(0x80, dither, primitive).bytes, "{label}: deterministic");
+}
+
+/// **A triangle under `G_AC_DITHER` compares alpha against the per-fragment
+/// noise byte.** The plan collector used to panic on it.
+#[test]
+fn a_triangle_under_alpha_compare_dither_passes_where_alpha_beats_the_noise_byte() {
+    assert_alpha_compare_dither(
+        |rdp| rdp.triangle(Tri::flat().left_major().edges(2.0, 12.0).rows(0..6)),
+        "triangle",
+    );
+}
+
+/// **A texture rectangle samples the byte at its screen position**, not
+/// its draw-relative one: this rectangle does not start at the origin.
+#[test]
+fn a_texture_rectangle_under_alpha_compare_dither_samples_screen_positions() {
+    assert_alpha_compare_dither(|rdp| rdp.texrect(0, 2, 1, 12, 6), "texrect");
+}
+
+/// **A combined `FillRectangle` under `G_AC_DITHER`** draws the same policy.
+#[test]
+fn a_combined_fill_under_alpha_compare_dither_passes_where_alpha_beats_the_noise_byte() {
+    assert_alpha_compare_dither(|rdp| rdp.fill_rect(2, 1, 12, 6), "fill");
+}
+
+/// **The GPU triangle pipeline still refuses `G_AC_DITHER` by name**: it
+/// has no noise feed, and its draw is diagnostic only.
+#[test]
+fn the_diagnostic_gpu_triangle_draw_refuses_alpha_compare_dither_by_name() {
+    let refusal = Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .other_mode_low(3)
+        .combine_prim_passthrough()
+        .prim_color(0xFFFF_FF80)
+        .triangle(upper_triangle())
+        .try_run()
+        .expect_err("the diagnostic GPU draw has no G_AC_DITHER feed");
+    assert!(refusal.message().contains("selects G_AC_DITHER"), "{}", refusal.message());
+}
+
 const NOISE_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
 
 /// Child half of `noise_and_fill_texel_reads_count_unmodeled_diags` (the
@@ -608,14 +719,23 @@ fn noise_census_child() {
         .combine_prim_passthrough()
         .fill_rect(2, 1, 12, 6)
         .run();
+    Rdp::new(16, 8)
+        .cycle(CycleType::One)
+        .other_mode_low(3)
+        .cpu_raster_only()
+        .combine_prim_passthrough()
+        .prim_color(0xFFFF_FF80)
+        .triangle(upper_triangle())
+        .run();
     for entry in fn64_diag::snapshot() {
         println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
     }
 }
 
 /// A draw reading `NOISE` counts the Unmodeled `rdp.combiner_noise_policy`
-/// diag, and a combined fill reading a texel counts
-/// `rdp.fill_rect_texel_zero`; draws reading neither count nothing.
+/// diag, a combined fill reading a texel counts `rdp.fill_rect_texel_zero`,
+/// and a `G_AC_DITHER` draw counts `rdp.alpha_compare_dither_policy`; draws
+/// doing none of these count nothing.
 #[test]
 fn noise_and_fill_texel_reads_count_unmodeled_diags() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -640,6 +760,10 @@ fn noise_and_fill_texel_reads_count_unmodeled_diags() {
     );
     assert!(
         stdout.contains("\nCENSUS Unmodeled rdp.fill_rect_texel_zero 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\nCENSUS Unmodeled rdp.alpha_compare_dither_policy 1\n"),
         "{stdout}"
     );
 }

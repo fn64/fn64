@@ -14,8 +14,8 @@
 
 use super::texrect::{RdpScissorRect, TexrectAxis};
 #[cfg(test)]
-use crate::alpha_compare::{alpha_compare_value, apply_alpha_dither};
-use crate::alpha_compare::AlphaCompareNoise;
+use crate::alpha_compare::apply_alpha_dither;
+use crate::alpha_compare::{alpha_compare_value, AlphaCompareNoise};
 #[cfg(test)]
 use crate::blend::{blend_fragment, BlendedFragment};
 use crate::blend::{BlendFramebufferSample, BlendModeState, PreparedBlender};
@@ -43,7 +43,7 @@ mod stages;
 
 pub use combine::TexrectBlendRegisters;
 pub use errors::TexrectExecutionError;
-pub use noise::FragmentNoise;
+pub use noise::{DitherSample, FragmentNoise};
 pub use shading::{
     CombinerPrimitive, CombinerProgramCycles, CombinerTileUsage, LodFractionSource,
     TexrectShading, TexrectTileBinding, TexrectTileBindings,

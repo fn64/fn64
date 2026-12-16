@@ -119,9 +119,9 @@ pub(super) fn fragment_combine_params_bytes(
 /// Serializes the fragment shader's `FragmentAlphaCompareParams` uniform
 /// (`shaders/triangle_pipeline_fragment.wgsl`, alpha-compare production card
 /// §3b): `mode` at bytes 0..4 (`OtherMode::alpha_compare()`'s wire encoding,
-/// guaranteed 0=`None` or 1=`Threshold` by the retrieval-time rejection of
-/// `Reserved`/`Dither` -- see `raw_dpc::triangle_draw_data`'s and this
-/// crate's `PlanCollector`'s own retrieval-time panics), `threshold_alpha`
+/// guaranteed 0=`None` or 1=`Threshold`: wire encoding 2 decodes as `None`,
+/// and production refuses `Dither` before building a fixture
+/// (`WgpuRawDpcExecutionError::AlphaCompareDither`)), `threshold_alpha`
 /// at bytes 4..8 (`blend_color.rgba8()[3]`, i.e. `G_SETBLENDCOLOR.a`,
 /// zero-extended to `u32`; `0` when `blend_color` is `None`, which only
 /// happens for `mode == 0` -- the WGSL callable's `None` branch never reads
@@ -137,7 +137,7 @@ pub(super) fn fragment_alpha_compare_params_bytes(
         AlphaCompare::Threshold => 1,
         AlphaCompare::Dither => unreachable!(
             "submit_admitted_triangle received an alpha-compare mode ({mode:?}) that must have \
-             been rejected at retrieval time before reaching the pipeline"
+             been refused before reaching the pipeline"
         ),
     };
     let threshold_alpha = u32::from(blend_color.rgba8()[3]);
@@ -586,7 +586,7 @@ pub(crate) fn admitted_triangle_fixture(
         mode @ (AlphaCompare::None | AlphaCompare::Threshold) => mode,
         unsupported @ AlphaCompare::Dither => unreachable!(
             "admitted_triangle_fixture received alpha-compare mode {unsupported:?}, which must \
-             have been rejected at retrieval time before reaching the pipeline"
+             have been refused before reaching the pipeline"
         ),
     };
     let samples_texels = other_mode.cycle_type() == crate::CycleType::Copy

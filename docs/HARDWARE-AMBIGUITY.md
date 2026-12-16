@@ -470,3 +470,34 @@ next lane doesn't argue it again and a capture can settle it later.
 - **Settle:** a one-cycle `FILL_RECTANGLE` with color `TEXEL0` (then
   `TEXEL1`) passed through, after loading a non-zero texture into TMEM and
   setting tile 0 (then tile 1) to cover it, read back from the color image.
+
+## 13. The `G_AC_DITHER` alpha-compare sample
+
+- **Decision:** a fragment under `G_AC_DITHER` writes iff `alpha * 256 >
+  byte * 255`, where `byte` is the draw's `FragmentNoise` byte at the
+  fragment's screen position (entry 11): the same byte combiner `NOISE`
+  reads there. `DitherSample` in
+  `crates/fn64-render-wgpu/src/targets/fragment/noise.rs` maps a texture
+  rectangle's draw-relative column and row to the screen. The per-draw CPU
+  executors (raw triangle, texture rectangle, combined fill) evaluate it,
+  and each such draw counts the `Unmodeled` diag
+  `rdp.alpha_compare_dither_policy`. The GPU tile raster and its CPU twin
+  still refuse the mode (`NoiseThresholdUnavailable`). The HD geometry span
+  declines it, and the diagnostic GPU triangle draw refuses it by name
+  (`WgpuRawDpcExecutionError::AlphaCompareDither`), since neither has a
+  noise feed. The plan collector used to panic on it for every draw.
+- **Alternatives:** an independent sample (the comparison and combiner
+  `NOISE` would then disagree where a program reads both); a threshold
+  endpoint like the `Noise` dither modes' (a gate has no bounded effect, so
+  either endpoint draws all or nothing where hardware draws a fraction).
+- **Sources:** the Programming Manual (§15.5.4) compares alpha against a
+  random value per pixel and routes one random value to combiner `NOISE`,
+  the dither noise modes and `G_AC_DITHER`; `fn64-render-reference`
+  (`raster/blend.rs` `alpha_compare_value`) and RT64's shader (one
+  `nextRandUint` sample, docs/DESIGN.md) both share it. The comparison is
+  the reference lane's eight-bit cross-multiply.
+- **ROMs:** on 88741da5 (main plus entry 11), the 180-second Stage D run
+  ROMS_PLACEHOLDER
+- **Settle:** a capture of a one-cycle rectangle drawing `NOISE` as color
+  with constant alpha 0x80 under `G_AC_DITHER`; every written pixel's noise
+  value at or below the cutoff confirms the shared sample.

@@ -102,7 +102,9 @@
 //! and on the `image_read_enabled` combinations where the unsupplied
 //! `memory` value could reach an output, and admits the rest only under
 //! the proven `!alpha_coverage_select && force_blend` predicate; and no
-//! `AlphaCompare::Dither` mode, likewise a named panic.
+//! `AlphaCompare::Dither` mode, which `collect_geometry_fixtures` refuses
+//! by name (`WgpuRawDpcExecutionError::AlphaCompareDither`) and the
+//! geometry span declines.
 //!
 //! Still absent and still nonclaimed: no decal, no backface culling
 //! (`cull_mode: None`), no MSAA

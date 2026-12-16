@@ -176,8 +176,8 @@ impl TrianglePipelineRenderer {
     /// shader would read it here) and now also the real fragment-stage
     /// alpha-compare gate: `other_mode.alpha_compare()` selects
     /// `FragmentAlphaCompareParams::mode`, guaranteed `None` or `Threshold`
-    /// by the retrieval-time rejection of `Reserved`/`Dither` upstream
-    /// (`raw_dpc::triangle_draw_data`/`production.rs`'s `PlanCollector`) --
+    /// because encoding 2 decodes as `None` and production refuses `Dither`
+    /// upstream (`WgpuRawDpcExecutionError::AlphaCompareDither`) --
     /// this call site asserts-unreachable on the other two for
     /// defense-in-depth, matching this crate's "loud trap even for
     /// should-be-unreachable state" convention, rather than re-deriving its

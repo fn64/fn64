@@ -200,10 +200,11 @@
 //! `(channel & 7)` straddles the threshold. Settling it needs hardware or
 //! an independent third source; until then this executor runs neither.
 //!
-//! **What is the RDP's noise sequence?** Both the `Noise` dither modes and
-//! `G_AC_DITHER` consume it. This module uses a proven endpoint for the
-//! former and refuses the latter, because a gate has no bounded-interval
-//! argument the way a `+/-1` perturbation does.
+//! **What is the RDP's noise sequence?** The `Noise` dither modes,
+//! combiner `NOISE` and `G_AC_DITHER` consume it. This module uses a proven
+//! endpoint for the first; the other two read the draw's `FragmentNoise`
+//! policy byte at the fragment's screen position
+//! (`docs/HARDWARE-AMBIGUITY.md` entries 11 and 13).
 //!
 //! `step_axis`'s truncating division is a preserved convention, not a
 //! verified silicon tie-break; public documentation does not establish the

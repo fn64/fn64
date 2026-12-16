@@ -70,8 +70,8 @@ use crate::state::{CycleType, FillColor, OtherMode};
 use super::fragment::{
     admitted_cycle_evaluation, combine_one_texel, require_blendable_mode_for,
     require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
-    CombinerPrimitive, LodFractionSource, PreparedFragmentTerminal, TexrectBlendRegisters,
-    TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    CombinerPrimitive, DitherSample, LodFractionSource, PreparedFragmentTerminal,
+    TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
 };
 use super::{
     CandidateColorTarget, ColorTargetFormat, ColorTargetKey, CompletedColorTargetWrite,
@@ -407,7 +407,11 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
         BlendShadeAlphaSource::Unavailable,
     )?;
-    let stages = TexrectFragmentStages::try_new(other_mode, blend_color)?;
+    let stages = TexrectFragmentStages::try_new_with_dither(
+        other_mode,
+        blend_color,
+        Some(DitherSample::new(shading.draw_noise(), 0, 0)),
+    )?;
 
     let super::PrimitiveClip::Visible(decoded) = resolve_fill_pixel_rectangle(
         rectangle.upper_left_x(),

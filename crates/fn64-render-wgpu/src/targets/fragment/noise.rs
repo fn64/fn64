@@ -51,6 +51,31 @@ impl FragmentNoise {
     }
 }
 
+/// The sample `G_AC_DITHER` compares a fragment's alpha against: the draw's
+/// [`FragmentNoise`] byte at the fragment's screen position, the same byte
+/// combiner `NOISE` reads there. `left`/`top` map an executor's
+/// draw-relative column and row to screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DitherSample {
+    noise: FragmentNoise,
+    left: u32,
+    top: u32,
+}
+
+impl DitherSample {
+    /// Samples `noise` at screen (`left + column`, `top + row`).
+    pub const fn new(noise: FragmentNoise, left: u32, top: u32) -> Self {
+        Self { noise, left, top }
+    }
+
+    /// The byte at draw-relative (`column`, `row`).
+    #[inline]
+    pub const fn byte(self, column: u32, row: u32) -> u8 {
+        self.noise
+            .byte(self.left.wrapping_add(column), self.top.wrapping_add(row))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::FragmentNoise;

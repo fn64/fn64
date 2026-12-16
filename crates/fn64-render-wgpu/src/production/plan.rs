@@ -323,31 +323,6 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                 let snapshot = {
                     let other_mode = self.draw.other_mode;
                     let combine_params = self.draw.combine;
-                    // Retrieval-time admission gate (card §4a): `Dither` never reaches
-                    // `submit_admitted_triangle` -- a loud, named panic here,
-                    // not a silent None/Threshold coercion. Wire encoding 2
-                    // is not reserved. Pinned RT64's shader branches only
-                    // for `G_AC_DITHER` and `G_AC_THRESHOLD`, so wire
-                    // encoding 2 falls through to no compare
-                    // (`src/shaders/RasterPS.hlsl:203-213`, commit
-                    // `f0728a2`).
-                    match other_mode.alpha_compare() {
-                        AlphaCompare::Dither => panic!(
-                            "triangle #{triangle_index} (plan order) selected G_AC_DITHER \
-                             alpha-compare, which has no fragment-callable RT64 PRNG binding in \
-                             this pipeline (no frame-count uniform exists to seed it honestly; \
-                             see fn64-alpha-compare-production-card.md \u{a7}2)"
-                        ),
-                        // `Threshold` compares the fragment alpha against
-                        // `G_SETBLENDCOLOR.a`. That register always holds a
-                        // value -- zero until the guest writes one -- so
-                        // there is nothing to refuse here: a plan with no
-                        // `SetBlendColor` compares against 0, and
-                        // `alpha >= 0` passes, which is what the reference
-                        // lane and RT64 both do. See `RdpState`'s
-                        // constant-color field doc for the citations.
-                        AlphaCompare::Threshold | AlphaCompare::None => {}
-                    };
                     RetrievedTriangleDraw {
                         vertices: *vertices,
                         source: *source,
@@ -744,6 +719,11 @@ pub(super) fn validate_geometry_after_clear(
                 if one_cycle_reads_unsupplied_combiner_input(combine) =>
             {
                 Some("combiner NOISE, K4, K5 or KEY input (the geometry shader supplies zero)")
+            }
+            Cmd::TextureRectangle(_) | Cmd::RawTriangle(_)
+                if mode.alpha_compare() == AlphaCompare::Dither =>
+            {
+                Some("G_AC_DITHER alpha compare (the geometry shader has no noise feed)")
             }
             Cmd::TextureRectangle(_) | Cmd::RawTriangle(_) if !unclipped => {
                 Some("partial, fractional, or field scissor")

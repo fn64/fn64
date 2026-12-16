@@ -76,6 +76,8 @@ pub struct TexrectFragmentStages {
     coverage_times_alpha: bool,
     alpha_coverage_select: bool,
     coverage_mode: CoverageModeBits,
+    /// The `G_AC_DITHER` sample; `Some` only when that mode was admitted.
+    dither_sample: Option<DitherSample>,
 }
 
 impl TexrectFragmentStages {
@@ -94,30 +96,47 @@ impl TexrectFragmentStages {
     /// - Coverage uses `CVG_X_ALPHA`, `ALPHA_CVG_SEL`, and `cvg_dst`.
     ///   [`Self::coverage_for`] checks the coverage-less fallback per fragment.
     ///
-    /// **Refused, each for a missing authority rather than missing work:**
-    /// `G_AC_DITHER`, alpha dither `Noise`, RGB dither `Noise`
-    /// ([`TexrectExecutionError::NoiseThresholdUnavailable`]); the ordered
-    /// `Pattern`/`InversePattern`/`MagicSquare`/`Bayer` tiles
-    /// ([`TexrectExecutionError::OrderedDitherAuthorityUnsettled`]).
+    /// **Refused:** `G_AC_DITHER`
+    /// ([`TexrectExecutionError::NoiseThresholdUnavailable`]); a per-draw
+    /// executor admits it through [`Self::try_new_with_dither`].
     pub fn try_new(
         other_mode: OtherMode,
         blend_color: Color4,
     ) -> Result<Self, TexrectExecutionError> {
+        Self::try_new_with_dither(other_mode, blend_color, None)
+    }
+
+    /// [`Self::try_new`], admitting `G_AC_DITHER` when the caller supplies
+    /// the draw's per-fragment [`DitherSample`]: the fragment passes iff
+    /// `alpha * 256 > sample * 255` (Programming Manual §15.5.4, alpha
+    /// greater than a random value in [0, 1)). The sample is fn64 policy,
+    /// the same byte combiner `NOISE` reads at that fragment, and each draw
+    /// counts the Unmodeled diag `rdp.alpha_compare_dither_policy`
+    /// (`docs/HARDWARE-AMBIGUITY.md` entry 13).
+    pub(in crate::targets) fn try_new_with_dither(
+        other_mode: OtherMode,
+        blend_color: Color4,
+        dither_sample: Option<DitherSample>,
+    ) -> Result<Self, TexrectExecutionError> {
         let alpha_compare = other_mode.alpha_compare();
-        match alpha_compare {
+        let dither_sample = match alpha_compare {
             // Pinned RT64 implements alpha compare only for `G_AC_DITHER`
             // and `G_AC_THRESHOLD`; encoding 2 falls through without a
             // compare
             // (`rt64/src/shaders/RasterPS.hlsl:203-213`).
             // It therefore arrives here already decoded as `None`.
             // See `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.
-            AlphaCompare::None | AlphaCompare::Threshold => {}
+            AlphaCompare::None | AlphaCompare::Threshold => None,
             AlphaCompare::Dither => {
-                return Err(TexrectExecutionError::NoiseThresholdUnavailable {
-                    stage: TexrectNoiseStage::AlphaCompareDither,
-                })
+                let Some(sample) = dither_sample else {
+                    return Err(TexrectExecutionError::NoiseThresholdUnavailable {
+                        stage: TexrectNoiseStage::AlphaCompareDither,
+                    });
+                };
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "rdp.alpha_compare_dither_policy");
+                Some(sample)
             }
-        }
+        };
         // No refusal for a never-written `SetBlendColor` under
         // `Threshold`: the register holds its power-on zero, so the
         // comparand is 0 and every fragment passes. That is what the
@@ -183,6 +202,7 @@ impl TexrectFragmentStages {
             coverage_times_alpha: other_mode.coverage_times_alpha(),
             alpha_coverage_select: other_mode.alpha_coverage_select(),
             coverage_mode,
+            dither_sample,
         })
     }
 
@@ -546,7 +566,7 @@ pub(in crate::targets) fn blend_and_write_pixel(
         ColorTargetFormat::Rgba32 => Coverage::from_stored(dest[3] >> 5),
     };
     let coverage = stages.coverage_for(pixel_coverage, memory_coverage)?;
-    if !alpha_compare_texrect_fragment(stages, combined[3])? {
+    if !alpha_compare_texrect_fragment(stages, combined[3], column, row)? {
         return Ok(());
     }
     // `CLR_ON_CVG` keeps the memory color unless the coverage wraps
@@ -653,7 +673,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
     // it only gates on alpha compare and writes the texel with full coverage
     // (`fn64-render-reference/src/raster/draw.rs:402-427`).
     if state.other_mode.cycle_type() == CycleType::Copy {
-        if !alpha_compare_texrect_fragment(stages, combined[3])? {
+        if !alpha_compare_texrect_fragment(stages, combined[3], column, row)? {
             return Ok(FragmentWriteOutcome {
                 destination: memory_coverage,
                 wrote_color: false,
@@ -696,7 +716,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
     } else {
         stages.coverage_for(pixel_coverage, visible_memory_coverage)?
     };
-    if !alpha_compare_texrect_fragment(stages, combined[3])? {
+    if !alpha_compare_texrect_fragment(stages, combined[3], column, row)? {
         return Ok(FragmentWriteOutcome {
             destination: memory_coverage,
             wrote_color: false,
@@ -751,39 +771,17 @@ fn write_coverage_only(format: ColorTargetFormat, dest: &mut [u8], coverage: Cov
     }
 }
 
-/// The alpha-compare gate for one fragment: `true` writes, `false` is a
-/// silent-by-design non-write (the RDP's own behaviour, not a refusal).
-///
-/// Reached only for modes [`TexrectFragmentStages::try_new`] admitted, so
-/// the noise byte is never consulted.
-///
-/// # Errors
-/// [`TexrectExecutionError::NoiseThresholdUnavailable`] for `Dither`, which
-/// [`TexrectFragmentStages::try_new`] already refused; kept here so the invariant holds at the point it is relied on
-/// rather than only where it was checked. `Threshold` needs no error of its
-/// own -- `G_SETBLENDCOLOR.a` is always a real byte.
+/// The alpha-compare gate for one fragment at draw-relative (`column`,
+/// `row`): `true` writes, `false` is a silent-by-design non-write (the
+/// RDP's own behaviour, not a refusal).
 #[cfg(test)]
 pub(super) fn alpha_compare_texrect_fragment(
     stages: TexrectFragmentStages,
     alpha: u8,
+    column: u32,
+    row: u32,
 ) -> Result<bool, TexrectExecutionError> {
-    let threshold_alpha = match stages.alpha_compare {
-        AlphaCompare::None => 0,
-        AlphaCompare::Threshold => stages.threshold_alpha,
-        AlphaCompare::Dither => {
-            return Err(TexrectExecutionError::NoiseThresholdUnavailable {
-                stage: TexrectNoiseStage::AlphaCompareDither,
-            })
-        }
-    };
-    Ok(alpha_compare_value(
-        stages.alpha_compare,
-        alpha,
-        threshold_alpha,
-        // Unreachable: only `None`/`Threshold` reach here, neither of which
-        // reads the noise byte.
-        AlphaCompareNoise(0),
-    ))
+    PreparedAlphaCompare::new(stages).passes(alpha, column, row)
 }
 
 /// Packs one decoded RGBA8888 texel into the target's own pixel format.
@@ -872,7 +870,7 @@ impl PreparedAlphaDither {
 enum PreparedAlphaCompare {
     None,
     Threshold(u8),
-    Dither,
+    Dither(Option<DitherSample>),
 }
 
 impl PreparedAlphaCompare {
@@ -880,16 +878,22 @@ impl PreparedAlphaCompare {
         match stages.alpha_compare {
             AlphaCompare::None => Self::None,
             AlphaCompare::Threshold => Self::Threshold(stages.threshold_alpha),
-            AlphaCompare::Dither => Self::Dither,
+            AlphaCompare::Dither => Self::Dither(stages.dither_sample),
         }
     }
 
     #[inline(always)]
-    fn passes(self, alpha: u8) -> Result<bool, TexrectExecutionError> {
+    fn passes(self, alpha: u8, column: u32, row: u32) -> Result<bool, TexrectExecutionError> {
         match self {
             Self::None => Ok(true),
             Self::Threshold(threshold) => Ok(alpha >= threshold),
-            Self::Dither => Err(TexrectExecutionError::NoiseThresholdUnavailable {
+            Self::Dither(Some(sample)) => Ok(alpha_compare_value(
+                AlphaCompare::Dither,
+                alpha,
+                0,
+                AlphaCompareNoise(sample.byte(column, row)),
+            )),
+            Self::Dither(None) => Err(TexrectExecutionError::NoiseThresholdUnavailable {
                 stage: TexrectNoiseStage::AlphaCompareDither,
             }),
         }
@@ -972,7 +976,7 @@ impl PreparedFragmentTerminal {
         let threshold = match alpha_compare {
             PreparedAlphaCompare::None => Some(None),
             PreparedAlphaCompare::Threshold(t) => Some(Some(t)),
-            PreparedAlphaCompare::Dither => None,
+            PreparedAlphaCompare::Dither(_) => None,
         };
         let fast_rgba16 = match (format, threshold) {
             (ColorTargetFormat::Rgba16, Some(threshold)) if is_copy => {
@@ -1285,7 +1289,7 @@ impl PreparedFragmentTerminal {
         shade_alpha: u8,
     ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
         if self.is_copy {
-            if !self.alpha_compare.passes(combined[3])? {
+            if !self.alpha_compare.passes(combined[3], column, row)? {
                 return Ok(FragmentWriteOutcome {
                     destination: memory_coverage,
                     wrote_color: false,
@@ -1331,7 +1335,7 @@ impl PreparedFragmentTerminal {
             );
         }
 
-        if !self.alpha_compare.passes(combined[3])? {
+        if !self.alpha_compare.passes(combined[3], column, row)? {
             return Ok(FragmentWriteOutcome {
                 destination: memory_coverage,
                 wrote_color: false,
@@ -1418,7 +1422,7 @@ impl PreparedFragmentTerminal {
             ColorTargetFormat::Rgba32 => Coverage::from_stored(dest[3] >> 5),
         };
         let coverage = self.stages.coverage_for(pixel_coverage, memory_coverage)?;
-        if !self.alpha_compare.passes(combined[3])? {
+        if !self.alpha_compare.passes(combined[3], column, row)? {
             return Ok(());
         }
         if self.clear_on_coverage && !coverage.wraps {

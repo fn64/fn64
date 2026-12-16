@@ -1189,6 +1189,10 @@ unreachable today or blocked behind another row.
   argument for `NOISE_DITHER_THRESHOLD` (`texrect.rs:1298`) and declines to
   accept it here, where the same bounding does not hold. That makes this the
   most defensible refusal in the table, and it is not scored as a wgpu defect.
+  **Later: admitted** on the per-draw CPU executors, against the same
+  per-fragment `FragmentNoise` byte combiner `NOISE` reads (D4), with the
+  reference's arithmetic (docs/HARDWARE-AMBIGUITY.md entry 13). The GPU
+  lowerings still decline it.
 - **WM2000 reach.** Same texrect path as D4.
 
 #### D11 — YUV: refused at four layers, fully implemented by the reference · **REACHES WM2000: unmeasured**
