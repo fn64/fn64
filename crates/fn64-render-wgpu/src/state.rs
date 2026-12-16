@@ -885,6 +885,30 @@ impl CombinerConstantRegisters {
         self.key_r.is_some() && self.key_gb.is_some()
     }
 
+    /// The texture filter's convert stage, K0-K3 as signed S1.7 multipliers:
+    /// `R = Y + K0*V`, `G = Y + K1*U + K2*V`, `B = Y + K3*U`, alpha unchanged
+    /// (n64brew *Reality Display Processor/Commands*, "Set Convert"; SGI
+    /// *RDP Command Summary* Table 28). U and V are biased by 128 and each
+    /// channel clamps to eight bits, as `fn64-render-reference`'s
+    /// `ConvertState::convert_texel` computes. An unwritten register
+    /// converts with power-on zero coefficients, leaving `R = G = B = Y`.
+    pub(crate) fn convert_texel(self, texel: [u8; 4]) -> [u8; 4] {
+        let [k0, k1, k2, k3] = self.convert.map_or([0; 4], |convert| {
+            [convert.k0, convert.k1, convert.k2, convert.k3].map(|k| i32::from(signed_9(k)))
+        });
+        let y = i32::from(texel[0]);
+        let u = i32::from(texel[1]) - 128;
+        let v = i32::from(texel[2]) - 128;
+        let multiply = |coefficient: i32, component: i32| (coefficient * component).div_euclid(128);
+        let clamp = |value: i32| value.clamp(0, 255) as u8;
+        [
+            clamp(y + multiply(k0, v)),
+            clamp(y + multiply(k1, u) + multiply(k2, v)),
+            clamp(y + multiply(k3, u)),
+            texel[3],
+        ]
+    }
+
     /// `K4` as a combiner input: the signed nine-bit field over 255, the
     /// scale of the 8-bit colour inputs it is subtracted from.
     pub(crate) fn k4(self) -> f32 {
@@ -1484,6 +1508,33 @@ impl StagedRdpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// libultra's `G_CV_K0..K3` (175, -43, -89, 222) through Set Convert's
+    /// matrix: neutral chroma keeps luma, saturated V clamps red high and
+    /// floors green's negative product, and an unwritten register reads
+    /// power-on zero, leaving gray.
+    #[test]
+    fn convert_texel_applies_the_set_convert_matrix_with_signed_floor_and_clamp() {
+        let nine_bit = |k: i16| (k as u16) & 0x1ff;
+        let registers = CombinerConstantRegisters {
+            convert: Some(SetConvertState {
+                k0: nine_bit(175),
+                k1: nine_bit(-43),
+                k2: nine_bit(-89),
+                k3: nine_bit(222),
+                k4: 0,
+                k5: 0,
+            }),
+            ..CombinerConstantRegisters::default()
+        };
+        assert_eq!(registers.convert_texel([0x80, 0x80, 0x80, 0x7f]), [0x80, 0x80, 0x80, 0x7f]);
+        assert_eq!(registers.convert_texel([0x80, 0x80, 0xff, 0xff]), [0xff, 39, 0x80, 0xff]);
+        assert_eq!(registers.convert_texel([0x10, 0x00, 0x80, 0xff]), [0x10, 59, 0x00, 0xff]);
+        assert_eq!(
+            CombinerConstantRegisters::default().convert_texel([0x42, 0x00, 0xff, 0x11]),
+            [0x42, 0x42, 0x42, 0x11]
+        );
+    }
 
     /// The HLE batch builder and the GPU rdp-raster schedule lowering both
     /// decline a triangle on this predicate. `Z_UPD` alone never runs the

@@ -281,7 +281,7 @@ pub(crate) fn cases() -> Vec<Case> {
         Case {
             name: "textured-rect-yuv16",
             intent: "four even-S YUV16 pairs exercise the only legal YUV \
-                     cell and its Y0,U,Y1,V wire layout. Neutral chroma \
+                     cell and its U,Y0,V,Y1 wire layout. Neutral chroma \
                      reduces the public first-stage equations to gray=Y, \
                      selected by the explicit Texel0-pass combiner without \
                      borrowing an answer from either renderer.",

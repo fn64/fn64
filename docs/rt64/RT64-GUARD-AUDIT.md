@@ -525,8 +525,8 @@ disagreement between two fn64 components. Representative:
   `CommittedTmemImageClaimedProposed`, `NoStagedColorImage`,
   `NoColorTargetHeight`, `FillColorImageDisagreesWithRegister`.
 - `raw_dpc/mod.rs`: all of `FillAccessSpanError`; all of
-  `TmemLoadSourcePlanError` except `YuvExecutionDeferred` (a declared
-  deferral, not a hypothesis); `RawDpcDecodeError`'s decode-integrity arms.
+  `TmemLoadSourcePlanError` (its `YuvExecutionDeferred` deferral was removed
+  when YUV16 loads gained a transfer plan); `RawDpcDecodeError`'s decode-integrity arms.
 - `targets/texrect.rs`: `NoDeclaredRows`, `MissingResidentBytes`,
   `TriangleAttributeSampleMissing`, `NonIntegralTexcoord`,
   `TexcoordOutOfRange`, `NegativeViewportOrigin`, `EmptyViewport`

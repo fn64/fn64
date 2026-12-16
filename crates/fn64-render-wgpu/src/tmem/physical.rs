@@ -1489,10 +1489,6 @@ pub enum PhysicalTmemError {
     TransactionIdentityExhausted,
     #[error("physical TMEM load identity authority exhausted")]
     LoadIdentityExhausted,
-    #[error(
-        "physical TMEM state accepts only an exact closed LoadBlock/LoadTile/LoadTLUT transfer plan, never a still-deferred contract"
-    )]
-    DeferredTransfer,
     #[error("TMEM transfer belongs to another submission at {field}")]
     SubmissionMismatch {
         field: &'static str,
@@ -1673,8 +1669,7 @@ fn packet_binding(
 ) -> Result<PhysicalTmemBinding, PhysicalTmemError> {
     let load = transfer.load();
     let plan = load
-        .transfer_plan()
-        .map_err(|_| PhysicalTmemError::DeferredTransfer)?;
+        .transfer_plan();
     let source = plan.source().identity();
     validate_source_binding(submitted, source)?;
     let WorkloadAdmission::RawDpc {
@@ -1710,8 +1705,7 @@ fn validate_transfer(
 ) -> Result<PhysicalTmemLoadBinding, PhysicalTmemError> {
     let load = transfer.load();
     let plan = load
-        .transfer_plan()
-        .map_err(|_| PhysicalTmemError::DeferredTransfer)?;
+        .transfer_plan();
     let source = plan.source().identity();
     validate_source_binding(submitted, source)?;
     if source != expected_source {

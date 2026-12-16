@@ -453,26 +453,20 @@ fn decode_load_block(
         high_s,
         dxt,
     };
-    // M4.1 retains the exact source plan, but M4.2.0 does not guess at YUV
-    // pairing or descriptor constraints without a frozen public contract.
-    let load = if image.format() == ImageFormat::Yuv {
-        TmemLoad::new_deferred_yuv(epoch, tile, image, descriptor, kind, source_plan)
-    } else {
-        let transfer_plan = transfer_plan(
-            source_plan,
-            TransferInputs {
-                epoch,
-                tile,
-                image,
-                descriptor,
-                kind,
-            },
-            first_access_index,
-            first_operation,
-            &mut accesses,
-        )?;
-        TmemLoad::new(epoch, tile, image, descriptor, kind, transfer_plan)
-    };
+    let transfer_plan = transfer_plan(
+        source_plan,
+        TransferInputs {
+            epoch,
+            tile,
+            image,
+            descriptor,
+            kind,
+        },
+        first_access_index,
+        first_operation,
+        &mut accesses,
+    )?;
+    let load = TmemLoad::new(epoch, tile, image, descriptor, kind, transfer_plan);
     state.commit_load(load, size);
     Ok((TmemCommand::LoadBlock(load), accesses))
 }
@@ -545,26 +539,20 @@ fn decode_load_tile(
     let (source_plan, mut accesses) =
         source_accesses(source_identity, first_access_index, first_operation, ranges)?;
     let kind = TmemLoadKind::Tile { bounds };
-    // M4.1 retains the exact source plan, but M4.2.0 does not guess at YUV
-    // pairing or descriptor constraints without a frozen public contract.
-    let load = if image.format() == ImageFormat::Yuv {
-        TmemLoad::new_deferred_yuv(epoch, tile, image, descriptor, kind, source_plan)
-    } else {
-        let transfer_plan = transfer_plan(
-            source_plan,
-            TransferInputs {
-                epoch,
-                tile,
-                image,
-                descriptor,
-                kind,
-            },
-            first_access_index,
-            first_operation,
-            &mut accesses,
-        )?;
-        TmemLoad::new(epoch, tile, image, descriptor, kind, transfer_plan)
-    };
+    let transfer_plan = transfer_plan(
+        source_plan,
+        TransferInputs {
+            epoch,
+            tile,
+            image,
+            descriptor,
+            kind,
+        },
+        first_access_index,
+        first_operation,
+        &mut accesses,
+    )?;
+    let load = TmemLoad::new(epoch, tile, image, descriptor, kind, transfer_plan);
     state.commit_load(load, bounds);
     Ok((TmemCommand::LoadTile(load), accesses))
 }
@@ -864,11 +852,6 @@ fn transfer_shape(
     descriptor: TileDescriptor,
     kind: TmemLoadKind,
 ) -> Result<TransferShape, TmemWireError> {
-    if image.format() == ImageFormat::Yuv {
-        return Err(TmemWireError::new(
-            "YUV destination execution is deferred pending a public pairing contract",
-        ));
-    }
     let layout = transfer_layout(image, descriptor, kind)?;
     let (
         logical_source_bytes,
@@ -1044,8 +1027,28 @@ fn transfer_layout(
     if matches!(kind, TmemLoadKind::Tlut { .. }) {
         return Ok(TmemTransferLayout::Linear64);
     }
-    // A YUV tile also runs `update_tmem_32`; from a non-YUV image its split
-    // is unmodeled here. Temporary lane gap.
+    // A YUV load splits each source word across the two 2 KiB halves the way
+    // RGBA32 does: *N64 Programming Manual* 13.8, Figure 13.8.6 ("YUV Texel
+    // Layout in Tmem") puts each texel pair's UV in low TMEM and its two Ys
+    // at the same offset in high TMEM, with the same odd-row exchange as
+    // Figure 13.8.7 (RGBA32). libdragon's `yuv_blitter` (`src/video/yuv.c`)
+    // addresses the same split: UV from TMEM 0, Y from 2048. The byte
+    // permutation lives in `map_physical_lanes`.
+    if descriptor.format() == ImageFormat::Yuv && image.format() == ImageFormat::Yuv {
+        if image.size() != PixelSize::Bits16 {
+            return Err(TmemWireError::new(
+                "YUV texture image wider or narrower than 16 bits is unsupported \
+                 (temporary lane gap)",
+            ));
+        }
+        if descriptor.tmem().get() >= 256 {
+            return Err(TmemWireError::new(
+                "split-bank TMEM load base is outside low TMEM",
+            ));
+        }
+        return Ok(TmemTransferLayout::SplitBanks64);
+    }
+    // From a non-YUV image the YUV split is unmodeled here. Temporary lane gap.
     if descriptor.format() == ImageFormat::Yuv {
         return Err(TmemWireError::new(
             "YUV load tile from a non-YUV texture image is unsupported: \
@@ -1469,8 +1472,7 @@ mod tlut_transfer_plan_tests {
     fn minimum_single_entry_produces_one_destination_word() {
         let load = decode_tlut(256, 1, (0x300, 0x302)).unwrap();
         let plan = load
-            .transfer_plan()
-            .expect("M4.3.1 closes LoadTLUT's transfer plan");
+            .transfer_plan();
         assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(1));
         assert_eq!(plan.logical_source_bytes(), 2);
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
@@ -1484,8 +1486,7 @@ mod tlut_transfer_plan_tests {
     fn maximum_256_entries_fills_the_high_bank_without_overflow() {
         let load = decode_tlut(256, 256, (0x300, 0x500)).unwrap();
         let plan = load
-            .transfer_plan()
-            .expect("256-entry TLUT closes a transfer plan");
+            .transfer_plan();
         assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(256));
         assert_eq!(plan.logical_source_bytes(), 512);
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
@@ -1498,7 +1499,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn destination_base_at_the_exact_256_boundary_is_accepted() {
         let load = decode_tlut(256, 4, (0x300, 0x308)).unwrap();
-        assert!(load.transfer_plan().is_ok());
+        let _ = load.transfer_plan().destination();
     }
 
     #[test]
@@ -1513,7 +1514,7 @@ mod tlut_transfer_plan_tests {
         // comment: this is RT64/reference parity policy, not a proven
         // silicon fact.
         let load = decode_tlut(511, 2, (0x300, 0x304)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 0);
     }
@@ -1521,7 +1522,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn destination_base_at_literal_256_stays_at_256() {
         let load = decode_tlut(256, 1, (0x300, 0x302)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
     }
 
@@ -1531,11 +1532,11 @@ mod tlut_transfer_plan_tests {
         // (full 512-word domain wrap), not word 256 (M4.3.1b's superseded
         // high-bank-only wrap). See `project_tlut_full_domain_word`.
         let load = decode_tlut(511, 1, (0x300, 0x302)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
 
         let load = decode_tlut(511, 2, (0x300, 0x304)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 0);
     }
@@ -1543,7 +1544,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn full_256_entry_high_bank_coverage_never_wraps_within_capacity() {
         let load = decode_tlut(256, 256, (0x300, 0x500)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         for word in 0..256u16 {
             let destination = plan.destination_word(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap();
             assert!(
@@ -1568,7 +1569,7 @@ mod tlut_transfer_plan_tests {
         // RT64/`write_tlut` full-4096-byte-domain wrap policy this task
         // adopts (see `project_tlut_full_domain_word`'s doc comment).
         let load = decode_tlut(511, 2, (0x300, 0x304)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 511);
         assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 0);
     }
@@ -1576,7 +1577,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn destination_ranges_are_disjoint_sorted_and_word_aligned() {
         let load = decode_tlut(256, 16, (0x300, 0x320)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         for word in 0..16u16 {
             match plan.physical_word(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap() {
                 TmemTransferPhysicalWord::Linear(range) => {
@@ -1594,7 +1595,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn destination_accesses_are_purpose_tagged_and_disjoint_from_source() {
         let load = decode_tlut(256, 4, (0x300, 0x308)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.destination().access_count(), 1);
         assert_eq!(plan.destination().total_bytes(), 32);
     }
@@ -1602,7 +1603,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn source_plan_and_transfer_plan_agree_on_total_bytes() {
         let load = decode_tlut(256, 16, (0x300, 0x320)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.source().total_bytes(), plan.logical_source_bytes());
         assert_eq!(plan.source().total_bytes(), 32);
     }
@@ -1620,7 +1621,7 @@ mod tlut_transfer_plan_tests {
         // regression to either the old wrong padding count or a wrongly
         // widened mask is caught here.
         let load = decode_tlut(256, 3, (0x300, 0x306)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(3));
         assert_eq!(plan.written_bytes(), 24);
         assert_eq!(plan.logical_source_bytes(), 6);
@@ -1639,7 +1640,7 @@ mod tlut_transfer_plan_tests {
         // defined quadricated content (0xff) -- not the 2-bit source prefix a
         // naive "destination follows source" assumption would report.
         let load = decode_tlut(256, 3, (0x300, 0x306)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         for word in 0..3u16 {
             assert_eq!(plan.defined_source_byte_mask(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap(), 0x03);
             assert_eq!(plan.defined_destination_byte_mask(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap(), 0xff);
@@ -1649,7 +1650,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn logical_source_offset_is_sequential_two_bytes_per_entry() {
         let load = decode_tlut(256, 4, (0x300, 0x308)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         assert_eq!(plan.logical_source_offset(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 0);
         assert_eq!(plan.logical_source_offset(crate::tmem::TmemTransferWordIndex::new(1)).unwrap(), 2);
         assert_eq!(plan.logical_source_offset(crate::tmem::TmemTransferWordIndex::new(2)).unwrap(), 4);
@@ -1659,7 +1660,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn no_odd_row_bank_exchange_for_tlut() {
         let load = decode_tlut(256, 4, (0x300, 0x308)).unwrap();
-        let plan = load.transfer_plan().unwrap();
+        let plan = load.transfer_plan();
         for word in 0..4u16 {
             assert!(!plan.word_uses_odd_row_exchange(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap());
             assert_eq!(plan.row_advance_for_word(crate::tmem::TmemTransferWordIndex::new(u32::from(word))).unwrap(), word);
@@ -1831,8 +1832,8 @@ mod tlut_transfer_plan_tests {
         let RawDpcCommandKind::LoadTlut(second) = decoded.commands()[5].kind() else {
             panic!("expected second LoadTLUT");
         };
-        let first_plan = first.transfer_plan().unwrap();
-        let second_plan = second.transfer_plan().unwrap();
+        let first_plan = first.transfer_plan();
+        let second_plan = second.transfer_plan();
         assert_eq!(first_plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(4));
         assert_eq!(second_plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(2));
         assert_eq!(first_plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);

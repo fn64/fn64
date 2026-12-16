@@ -1215,6 +1215,44 @@ unreachable today or blocked behind another row.
 - **WM2000 reach.** UNKNOWN. WM2000's known tiles are IA4 under `G_TT_RGBA16`
   and RGBA16; no YUV has been observed, in a window that has never reached
   gameplay.
+- **RESOLVED for YUV16 texture rectangles, with one finding against the
+  reference.** wgpu now loads, reads and converts YUV16, specified from
+  public documents and not from either renderer:
+  - *Load.* A 16-bit YUV image through a YUV tile builds a split-bank
+    transfer plan (`tmem/wire.rs` `transfer_layout`), and each source word's
+    chroma bytes land in low TMEM and its luma bytes at the same offset in
+    the high half (`production/execute.rs` `map_physical_lanes`), per
+    *N64 Programming Manual* 13.8 Figure 13.8.6. Odd rows exchange 32-bit
+    halves as RGBA32 does (Figure 13.8.7). The `DeferredYuv` contract,
+    `YuvExecutionDeferred` and the fallible `transfer_plan()` are gone.
+  - *Read.* `tmem/read.rs` `read_yuv_texel` pairs texel `x`'s chroma slot
+    `x/2` with luma byte `x & 1` of the high-half slot, returning raw
+    `(Y, U, V)`. A YUV tile based in high TMEM refuses
+    (`YuvBaseOutsideLowHalf`), as the reference asserts.
+  - *Convert.* The texrect executor applies n64brew's Set Convert matrix
+    (`R = Y + K0*V`, `G = Y + K1*U + K2*V`, `B = Y + K3*U`) under
+    `G_TC_CONV` (point sample) and `G_TC_FILTCONV`, using Lane 6's
+    `CombinerConstantRegisters` snapshot. `G_TC_FILT` passes raw YUV, and a
+    reserved mode on a YUV tile refuses, as `backend/validate.rs` does.
+  - **Byte order: UYVY, not the reference's `Y0,U,Y1,V`.** Manual 13.8 says
+    "an additional UYVY pair must be loaded per row". The reference's
+    `write_yuv_pair` and the parity fixture used `Y0,U,Y1,V` with no
+    citation. Rendering three corpus ROMs' YUV art both ways (600 fields
+    each, the lane-2 evidence directory, not in git) gives plausible colour
+    under UYVY: black fields, white text, orange and gold logo art. Under
+    YUYV every one shows full-screen green or magenta and striped luma.
+    The YUYV frames differ from UYVY in 427, 185 and 516 of 600 fields. The
+    parity fixture `YUV16_BYTES` is now laid out UYVY; the reference's
+    `write_yuv_pair` still reads `Y0,U,Y1,V` and is a reference-lane defect.
+  - **Open: `G_TC_CONV` on a non-YUV tile.** The reference converts every
+    texel under `G_TC_CONV`/`G_TC_FILTCONV`; RT64 ignores the field, and
+    every textured RT64 parity fixture leaves it at `G_TC_CONV`. wgpu
+    converts only YUV tiles and leaves other formats as before. Which lane
+    matches hardware is UNKNOWN until a differential settles it.
+  - *Not covered.* Raw triangles do not convert YUV; the HLE path still
+    refuses YUV loads; the GPU tile shader admits no YUV tile, so YUV
+    texrects draw on the CPU lane; YUV images other than 16-bit refuse as a
+    temporary lane gap.
 
 #### D12 — Direct four-bit TMEM loads · **REACHES WM2000: plausible — IA4 tiles are measured**
 

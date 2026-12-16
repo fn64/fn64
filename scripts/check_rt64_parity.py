@@ -43,11 +43,15 @@ EXPECTED_OUTCOMES = {
         differing_pixels=38_400,
     ),
     "textured-rect-yuv16": ExpectedOutcome(
-        Kind.FN64_CAPABILITY_GAP,
-        "one-refused",
-        "crates/fn64-render-wgpu/src/tmem/wire.rs:649-652",
-        "YUV must refuse loudly until implemented; completion requires byte identity",
-        wgpu_outcome="refused",
+        Kind.RT64_DEFECT,
+        "differs",
+        "RT64 src/shaders/TextureDecoder.hlsli sampleTMEM* (G_IM_FMT_YUV -> opaque black); "
+        "fn64-render-conformance-parity-runner tests.rs the_yuv16_case_draws_its_key_through_wgpu",
+        "RT64 has no YUV decode and draws the 8 keyed texels opaque black; wgpu draws the "
+        "Manual 13.8 UYVY gray key byte for byte (docs/rt64/RT64-LANE-DIVERGENCES.md D11)",
+        wgpu_matches_key=True,
+        rt64_matches_key=False,
+        differing_pixels=8,
     ),
     "perspective-textured-triangle-negative-w": ExpectedOutcome(
         Kind.BROKEN_FIXTURE,

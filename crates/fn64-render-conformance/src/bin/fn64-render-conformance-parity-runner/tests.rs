@@ -319,6 +319,22 @@ fn rgba32_case_uses_the_public_split_bank_tile_derivation() {
     }
 }
 
+/// The YUV16 case through the adapterless wgpu session: a UYVY LoadTile
+/// into split banks, the paired chroma/luma read, and `G_TC_CONV` with
+/// power-on coefficients leaving gray=Y, byte-identical to the hand key.
+#[test]
+fn the_yuv16_case_draws_its_key_through_wgpu() {
+    let case = Case {
+        name: "textured-rect-yuv16",
+        intent: "probe",
+        authority: Authority::Rt64Authoritative,
+        commands: one_yuv16_rect(),
+        expected: yuv16_expected,
+    };
+    let drawn = wgpu_bytes(&case.commands).expect("wgpu draws YUV16");
+    assert_eq!(pixels(&drawn), pixels(&key_bytes(&case)));
+}
+
 /// A key that equals the seeded target would "pass" against a backend
 /// that did nothing at all. Every case must expect at least one pixel to
 /// change.

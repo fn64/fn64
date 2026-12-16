@@ -1135,7 +1135,6 @@ impl TmemTransferPlan {
 #[allow(clippy::large_enum_variant)]
 pub enum TmemLoadContract {
     Transfer(TmemTransferPlan),
-    DeferredYuv { source: TmemLoadSourcePlan },
 }
 
 /// Ordinal of one 64-bit DMA word within one TMEM load's transfer.
@@ -1400,26 +1399,6 @@ impl TmemLoad {
         }
     }
 
-    pub(crate) const fn new_deferred_yuv(
-        epoch: TmemLoadEpoch,
-        tile: TileIndex,
-        source_image: TextureImage,
-        tile_descriptor: TileDescriptor,
-        kind: TmemLoadKind,
-        source_plan: TmemLoadSourcePlan,
-    ) -> Self {
-        Self {
-            epoch,
-            tile,
-            source_image,
-            tile_descriptor,
-            kind,
-            contract: TmemLoadContract::DeferredYuv {
-                source: source_plan,
-            },
-        }
-    }
-
     pub const fn epoch(self) -> TmemLoadEpoch {
         self.epoch
     }
@@ -1443,7 +1422,6 @@ impl TmemLoad {
     pub const fn source_plan(self) -> TmemLoadSourcePlan {
         match self.contract {
             TmemLoadContract::Transfer(plan) => plan.source(),
-            TmemLoadContract::DeferredYuv { source } => source,
         }
     }
 
@@ -1451,12 +1429,9 @@ impl TmemLoad {
         self.contract
     }
 
-    pub const fn transfer_plan(self) -> Result<TmemTransferPlan, &'static str> {
+    pub const fn transfer_plan(self) -> TmemTransferPlan {
         match self.contract {
-            TmemLoadContract::Transfer(plan) => Ok(plan),
-            TmemLoadContract::DeferredYuv { .. } => {
-                Err("YUV destination execution is deferred pending a public pairing contract")
-            }
+            TmemLoadContract::Transfer(plan) => plan,
         }
     }
 }

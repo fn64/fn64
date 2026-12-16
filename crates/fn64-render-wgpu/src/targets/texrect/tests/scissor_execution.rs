@@ -481,3 +481,113 @@ fn two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
     };
     assert_eq!(&completed.device_bytes.device_bytes()[..2], &[0x80, 0x61]);
 }
+
+/// One 16x16 YUV16 tile in Manual 13.8 Figure 13.8.6's layout: every pair
+/// holds `U=0x80, V=0xff` in low TMEM and `Y=0x80` at the same offset in the
+/// high half.
+struct YuvTmem;
+
+impl crate::TmemByteSource for YuvTmem {
+    fn snapshot(&self) -> crate::TmemSnapshotIdentity {
+        crate::TmemByteSource::snapshot(&crate::PhysicalTmemState::try_new().unwrap())
+    }
+
+    fn valid_byte(&self, address: u16) -> Option<u8> {
+        match address {
+            0x000..0x100 => Some(if address % 2 == 0 { 0x80 } else { 0xff }),
+            0x800..0x900 => Some(0x80),
+            _ => None,
+        }
+    }
+}
+
+fn yuv_tile() -> TexrectTileBinding {
+    TexrectTileBinding::try_from_neutral(
+        fn64_render::NeutralTileDescriptor {
+            format: NeutralImageFormat::Yuv,
+            size: NeutralPixelSize::Bits16,
+            // 16 texels are 8 chroma pairs: 16 low-TMEM bytes, 2 words a row.
+            line_words: 2,
+            tmem_word_address: 0,
+            palette: 0,
+            s_mode: NeutralTileAddressMode::default(),
+            mask_s: 0,
+            shift_s: 0,
+            t_mode: NeutralTileAddressMode::default(),
+            mask_t: 0,
+            shift_t: 0,
+        },
+        fn64_render::NeutralTileSize {
+            low_s: 0,
+            low_t: 0,
+            high_s: 60,
+            high_t: 60,
+        },
+    )
+    .unwrap()
+}
+
+/// The first stored RGBA16 halfword of a one-cycle `TEXEL0` texrect with
+/// both dithers off and the given `texture_convert` field.
+fn first_texel0_pixel(
+    texture_convert: u32,
+    tile: TexrectTileBinding,
+    tmem: &(impl crate::TmemByteSource + Sync),
+) -> Result<[u8; 2], TexrectExecutionError> {
+    let key = key();
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    let nine_bit = |k: i16| (k as u16) & 0x1ff;
+    let constants = crate::CombinerConstantRegisters {
+        convert: Some(crate::state::SetConvertState {
+            k0: nine_bit(175),
+            k1: nine_bit(-43),
+            k2: nine_bit(-89),
+            k3: nine_bit(222),
+            k4: 0,
+            k5: 0,
+        }),
+        ..crate::CombinerConstantRegisters::default()
+    };
+    let clip = execute_texture_rectangle(
+        &candidate,
+        OtherMode::from_wire((texture_convert << 9) | 0xf0, 0),
+        full_rect_draw(),
+        tile,
+        tmem,
+        TextureLutMode::Disabled,
+        TexrectShading::new(
+            CombineParams::from_wire(0x0088_7f10, 0x88fc_f279),
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0),
+        )
+        .with_constants(constants),
+        TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)),
+        RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 64, 64),
+        vec![0u8; key.extent().pixels() as usize * 2],
+        None,
+    )?;
+    let crate::targets::PrimitiveClip::Visible(completed) = clip else {
+        panic!("the rectangle covers the target");
+    };
+    let bytes = completed.device_bytes.device_bytes();
+    Ok([bytes[0], bytes[1]])
+}
+
+/// Set Convert's matrix (n64brew *Reality Display Processor/Commands*) with
+/// libultra's `G_CV_K0..K3` turns `Y=128, U=128, V=255` into
+/// `(255, 39, 128)`, stored as RGBA16 `0xf921`, under `G_TC_CONV` and
+/// `G_TC_FILTCONV`. `G_TC_FILT` keeps the raw `(Y, U, V)` = `0x843f`, a
+/// reserved mode refuses by name, and a non-YUV tile under `G_TC_CONV`
+/// keeps its texel (`RT64-LANE-DIVERGENCES.md` D11).
+#[test]
+fn a_yuv_texrect_converts_under_tc_conv_and_filtconv_only() {
+    assert_eq!(first_texel0_pixel(0, yuv_tile(), &YuvTmem).unwrap(), [0xf9, 0x21]);
+    assert_eq!(first_texel0_pixel(5, yuv_tile(), &YuvTmem).unwrap(), [0xf9, 0x21]);
+    assert_eq!(first_texel0_pixel(6, yuv_tile(), &YuvTmem).unwrap(), [0x84, 0x3f]);
+    assert_eq!(
+        first_texel0_pixel(1, yuv_tile(), &YuvTmem),
+        Err(TexrectExecutionError::ReservedTextureConvert { mode: 1 })
+    );
+    assert_eq!(first_texel0_pixel(0, tile(), &FlatTmem::new()).unwrap(), [0xf8, 0x01]);
+}

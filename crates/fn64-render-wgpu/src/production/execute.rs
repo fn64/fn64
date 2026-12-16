@@ -1054,6 +1054,7 @@ pub(super) fn word_source_bytes<'a>(
 /// big-endian 16-bit entry quadrication `[hi, lo] × 4` per 64-bit TMEM word).
 fn map_physical_lanes(
     shape: TmemLoadShape,
+    tile_format: fn64_render::NeutralImageFormat,
     word: TmemTransferWord,
     bytes: &[u8],
 ) -> Result<[Option<u8>; 8], PhysicalTmemError> {
@@ -1070,9 +1071,20 @@ fn map_physical_lanes(
                     }
                 }
                 TmemTransferPhysicalWord::SplitBanks { .. } => {
-                    const SOURCE_TO_PHYSICAL_LANE: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
+                    // Lanes 0-3 are the low-TMEM slot, 4-7 the high-TMEM slot.
+                    const RGBA32_SOURCE_TO_PHYSICAL_LANE: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
+                    // A YUV16 image is stored UYVY (*N64 Programming Manual*
+                    // 13.8: "an additional UYVY pair must be loaded per row").
+                    // Figure 13.8.6 puts each pair's `U V` in the low slot and
+                    // its `Y0 Y1` in the high slot.
+                    const YUV_SOURCE_TO_PHYSICAL_LANE: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
+                    let permutation = if tile_format == fn64_render::NeutralImageFormat::Yuv {
+                        YUV_SOURCE_TO_PHYSICAL_LANE
+                    } else {
+                        RGBA32_SOURCE_TO_PHYSICAL_LANE
+                    };
                     for (source_lane, byte) in bytes.iter().copied().enumerate() {
-                        lanes[SOURCE_TO_PHYSICAL_LANE[source_lane]] = Some(byte);
+                        lanes[permutation[source_lane]] = Some(byte);
                     }
                 }
             }
@@ -2420,7 +2432,7 @@ pub(super) fn stage_and_report(
                         word,
                     )
                     .ok_or(WgpuRawDpcExecutionError::MissingCapturedSource { command_index })?;
-                    let physical_lanes = map_physical_lanes(load.shape(), word, bytes)
+                    let physical_lanes = map_physical_lanes(load.shape(), load.tile_descriptor().format, word, bytes)
                         .map_err(WgpuRawDpcExecutionError::Physical)?;
                     staged
                         .stage_next_physical_lanes(physical_lanes)
@@ -2759,18 +2771,36 @@ mod lane_mapping_tests {
     fn linear_odd_row_full_word_exchanges_lane_halves() {
         let bytes = [0x10, 0x11, 0x12, 0x13, 0x24, 0x25, 0x26, 0x27];
         assert_eq!(
-            map_physical_lanes(TmemLoadShape::Block, linear_word(false, 0xff), &bytes).unwrap(),
+            map_physical_lanes(TmemLoadShape::Block, fn64_render::NeutralImageFormat::Rgba, linear_word(false, 0xff), &bytes).unwrap(),
             bytes.map(Some)
         );
         assert_eq!(
-            map_physical_lanes(TmemLoadShape::Block, linear_word(true, 0xff), &bytes).unwrap(),
+            map_physical_lanes(TmemLoadShape::Block, fn64_render::NeutralImageFormat::Rgba, linear_word(true, 0xff), &bytes).unwrap(),
             [0x24, 0x25, 0x26, 0x27, 0x10, 0x11, 0x12, 0x13].map(Some)
         );
         // Padded 2-byte tail on an odd row moves into lanes 4..6 via XOR 4.
         assert_eq!(
-            map_physical_lanes(TmemLoadShape::Tile, linear_word(true, 0x03), &[0xaa, 0xbb])
+            map_physical_lanes(TmemLoadShape::Tile, fn64_render::NeutralImageFormat::Rgba, linear_word(true, 0x03), &[0xaa, 0xbb])
                 .unwrap(),
             [None, None, None, None, Some(0xaa), Some(0xbb), None, None]
+        );
+    }
+
+    /// *N64 Programming Manual* 13.8: a YUV16 image is stored UYVY, and
+    /// Figure 13.8.6 holds each pair's `U V` in the low slot and its
+    /// `Y0 Y1` in the high slot at the same offset.
+    #[test]
+    fn a_yuv_split_bank_word_sends_chroma_low_and_luma_high() {
+        let [u0, y0, v0, y1, u2, y2, v2, y3] = [0xa0, 0x10, 0xb0, 0x11, 0xa2, 0x12, 0xb2, 0x13];
+        assert_eq!(
+            map_physical_lanes(
+                TmemLoadShape::Tile,
+                fn64_render::NeutralImageFormat::Yuv,
+                split_bank_word(),
+                &[u0, y0, v0, y1, u2, y2, v2, y3],
+            )
+            .unwrap(),
+            [u0, v0, u2, v2, y0, y1, y2, y3].map(Some)
         );
     }
 
@@ -2778,7 +2808,7 @@ mod lane_mapping_tests {
     fn split_bank_word_places_source_lanes_into_low_and_high_banks() {
         let bytes = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
         assert_eq!(
-            map_physical_lanes(TmemLoadShape::Block, split_bank_word(), &bytes).unwrap(),
+            map_physical_lanes(TmemLoadShape::Block, fn64_render::NeutralImageFormat::Rgba, split_bank_word(), &bytes).unwrap(),
             [
                 Some(0x00),
                 Some(0x01),
@@ -2807,7 +2837,7 @@ mod lane_mapping_tests {
             TmemTransferPhysicalWord::Linear(TmemRange::try_new(0x800, 0x808).unwrap()),
         );
         assert_eq!(
-            map_physical_lanes(TmemLoadShape::Tlut, word, &[0xbe, 0xef]).unwrap(),
+            map_physical_lanes(TmemLoadShape::Tlut, fn64_render::NeutralImageFormat::Rgba, word, &[0xbe, 0xef]).unwrap(),
             [
                 Some(0xbe),
                 Some(0xef),
@@ -2836,11 +2866,11 @@ mod lane_mapping_tests {
             TmemTransferPhysicalWord::Linear(TmemRange::try_new(0x800, 0x808).unwrap()),
         );
         assert_eq!(
-            map_physical_lanes(TmemLoadShape::Tlut, word, &[0xbe]),
+            map_physical_lanes(TmemLoadShape::Tlut, fn64_render::NeutralImageFormat::Rgba, word, &[0xbe]),
             Err(PhysicalTmemError::InvalidPhysicalFragment)
         );
         assert_eq!(
-            map_physical_lanes(TmemLoadShape::Tlut, word, &[0xbe, 0xef, 0x00]),
+            map_physical_lanes(TmemLoadShape::Tlut, fn64_render::NeutralImageFormat::Rgba, word, &[0xbe, 0xef, 0x00]),
             Err(PhysicalTmemError::InvalidPhysicalFragment)
         );
     }

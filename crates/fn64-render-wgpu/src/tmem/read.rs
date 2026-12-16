@@ -445,6 +445,7 @@ impl PreparedTexelReader {
                 let raw = read_raw_texel(state, self.tile, addressed, self.scope)?;
                 decode_direct_texel(self.tile.format(), raw)?
             }
+            PreparedReadKind::General(ReadKind::Yuv) => read_yuv_texel(state, self.tile, addressed),
             PreparedReadKind::General(ReadKind::Indexed { palette }) => {
                 let raw_index = read_raw_texel(state, self.tile, addressed, self.scope)?;
                 match resolve_indexed_texel(self.tile.format(), raw_index, palette, self.lut_mode)?
@@ -646,6 +647,8 @@ pub enum PhysicalTexelReadError {
     TlutEntry(#[source] TlutEntryDecodeError),
     #[error("RGBA32 tile base {byte_address:#05x} is outside low-half TMEM")]
     Rgba32BaseOutsideLowHalf { byte_address: u16 },
+    #[error("YUV tile base {byte_address:#05x} is outside low-half TMEM")]
+    YuvBaseOutsideLowHalf { byte_address: u16 },
 }
 
 impl From<RawTexelError> for PhysicalTexelReadError {
@@ -688,6 +691,7 @@ impl From<TlutEntryDecodeError> for PhysicalTexelReadError {
 enum ReadKind {
     Direct,
     Indexed { palette: Ci4Palette },
+    Yuv,
 }
 
 /// Reads and decodes one texel from durable, already-published physical TMEM.
@@ -735,6 +739,7 @@ pub fn read_texel<S: TmemByteSource + ?Sized>(
             let raw = read_raw_texel(&bytes, tile, addressed, scope)?;
             decode_direct_texel(tile.format(), raw)?
         }
+        ReadKind::Yuv => read_yuv_texel(&bytes, tile, addressed),
         ReadKind::Indexed { palette } => {
             let raw_index = read_raw_texel(&bytes, tile, addressed, scope)?;
             match resolve_indexed_texel(tile.format(), raw_index, palette, lut_mode)? {
@@ -753,6 +758,12 @@ fn preflight(
     tile: TileDescriptor,
     lut_mode: TextureLutMode,
 ) -> Result<ReadKind, PhysicalTexelReadError> {
+    if lut_mode == TextureLutMode::Disabled
+        && tile.format() == ImageFormat::Yuv
+        && tile.size() == PixelSize::Bits16
+    {
+        return Ok(ReadKind::Yuv);
+    }
     let zero = RawTexel::try_new(tile.size(), 0)?;
     if lut_mode == TextureLutMode::Disabled && tile.format() != ImageFormat::ColorIndex {
         decode_direct_texel(tile.format(), zero)?;
@@ -776,6 +787,9 @@ fn validate_address_scope(
     let base = tile.tmem().get() * 8;
     if matches!(kind, ReadKind::Direct) && tile.size() == PixelSize::Bits32 && base >= 0x0800 {
         return Err(PhysicalTexelReadError::Rgba32BaseOutsideLowHalf { byte_address: base });
+    }
+    if matches!(kind, ReadKind::Yuv) && base >= 0x0800 {
+        return Err(PhysicalTexelReadError::YuvBaseOutsideLowHalf { byte_address: base });
     }
     Ok(())
 }
@@ -990,6 +1004,33 @@ pub(crate) fn first_physical_byte(
     }
 }
 
+/// One YUV16 texel as `[Y, U, V, 0xff]`, unconverted.
+///
+/// *N64 Programming Manual* 13.8, Figure 13.8.6 ("YUV Texel Layout in
+/// Tmem"): low-half 16-bit slot `k` holds the `U V` pair shared by texels
+/// `2k` and `2k + 1`, and the high-half slot at the same offset holds their
+/// two `Y` bytes, so a pair sits where one RGBA32 texel's halves do,
+/// odd-row exchange included. `fn64-render-reference` samples the same
+/// layout (`gbi/state.rs` `TmemTexture::sample`).
+fn read_yuv_texel<B: RawTmemBytes + ?Sized>(
+    state: &B,
+    tile: TileDescriptor,
+    addressed: AddressedTmemTexel,
+) -> DecodedTexel {
+    let pair = AddressedTmemTexel::new(
+        addressed.column() / 2,
+        addressed.row(),
+        addressed.first_row_parity(),
+    );
+    let low = rgba32_low_address(tile, pair);
+    let luma = low + TMEM_HIGH_HALF_BASE + (addressed.column() & 1);
+    DecodedTexel::from_yuv(
+        read_tmem_byte(state, luma),
+        read_tmem_byte(state, low),
+        read_tmem_byte(state, low.wrapping_add(1)),
+    )
+}
+
 fn rgba32_low_address(tile: TileDescriptor, addressed: AddressedTmemTexel) -> u16 {
     let address = (linear_byte_address(tile, addressed) & TMEM_LOW_HALF_MASK) as u16;
     if odd_row_exchange(addressed) {
@@ -1185,6 +1226,55 @@ mod tests {
         );
     }
 
+    /// Manual 13.8 Figure 13.8.6: texel pair k keeps `U,V` in low-half slot
+    /// k and `Y(2k),Y(2k+1)` in the high-half slot at the same offset; odd
+    /// rows exchange 32-bit halves in both banks. The read returns the
+    /// unconverted `[Y, U, V, 0xff]`.
+    #[test]
+    fn a_yuv16_read_pairs_low_half_chroma_with_high_half_luma() {
+        let subject = tile(ImageFormat::Yuv, PixelSize::Bits16, 0, 0);
+        let mut source = SparseSource::new();
+        for (address, byte) in [
+            (0x000, 0x10),
+            (0x001, 0x20),
+            (0x800, 0x30),
+            (0x801, 0x40),
+            (0x00c, 0x50),
+            (0x00d, 0x60),
+            (0x80c, 0x70),
+            (0x80d, 0x71),
+        ] {
+            source.write(address, byte);
+        }
+        let read = |column, row| {
+            read_texel(
+                &source,
+                subject,
+                AddressedTmemTexel::new(column, row, TmemFirstRowParity::Even),
+                TextureLutMode::Disabled,
+            )
+            .expect("YUV16 reads through the paired read")
+            .texel()
+            .rgba8888()
+        };
+
+        assert_eq!(read(0, 0), [0x30, 0x10, 0x20, 0xff]);
+        assert_eq!(read(1, 0), [0x40, 0x10, 0x20, 0xff]);
+        assert_eq!(read(0, 1), [0x70, 0x50, 0x60, 0xff]);
+        assert_eq!(read(1, 1), [0x71, 0x50, 0x60, 0xff]);
+
+        let high = tile(ImageFormat::Yuv, PixelSize::Bits16, 0x100, 0);
+        assert!(matches!(
+            read_texel(
+                &source,
+                high,
+                AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even),
+                TextureLutMode::Disabled,
+            ),
+            Err(PhysicalTexelReadError::YuvBaseOutsideLowHalf { byte_address: 0x800 })
+        ));
+    }
+
     fn tile(format: ImageFormat, size: PixelSize, tmem: u16, palette: u8) -> TileDescriptor {
         TileDescriptor::from_wire(
             format,
@@ -1328,12 +1418,12 @@ mod tests {
         assert!(matches!(
             read_committed_texel(
                 &state,
-                tile(ImageFormat::Yuv, PixelSize::Bits16, 0, 0),
+                tile(ImageFormat::Yuv, PixelSize::Bits32, 0, 0),
                 addressed,
                 TextureLutMode::Disabled,
             ),
             Err(PhysicalTexelReadError::Direct(
-                DirectTexelDecodeError::YuvConversionDeferred { .. }
+                DirectTexelDecodeError::YuvIsSplitAcrossHalves { .. }
             ))
         ));
         assert!(matches!(

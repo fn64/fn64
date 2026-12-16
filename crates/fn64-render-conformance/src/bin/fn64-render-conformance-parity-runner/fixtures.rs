@@ -706,11 +706,14 @@ pub(crate) const I8_BYTES: [u8; 8] = [0x08, 0x1c, 0x28, 0x3c, 0x48, 0x5c, 0x68, 
 /// Two big-endian RGBA32 texels. Every channel is authored on an eight-count
 /// boundary so RGBA32 -> RGBA16 quantization is exact and hand-checkable.
 pub(crate) const RGBA32_BYTES: [u8; 8] = [0x10, 0x28, 0x40, 0xff, 0x50, 0x68, 0x80, 0xff];
-/// Four YUV16 pairs in the public `Y0,U,Y1,V` wire order. Neutral chroma makes
-/// the texture filter's R'/G'/B' channels equal the selected Y regardless of
-/// its conversion coefficients; every Y still differs from the seed.
+/// Four YUV16 pairs in the `U,Y0,V,Y1` wire order of *N64 Programming Manual*
+/// 13.8 ("an additional UYVY pair must be loaded per row"), confirmed by
+/// rendering corpus YUV art both ways (`RT64-LANE-DIVERGENCES.md` D11).
+/// Neutral chroma makes the texture filter's R'/G'/B' channels equal the
+/// selected Y regardless of its conversion coefficients; every Y still
+/// differs from the seed.
 pub(crate) const YUV16_BYTES: [u8; 16] = [
-    0x10, 0x80, 0x28, 0x80, 0x40, 0x80, 0x58, 0x80, 0x70, 0x80, 0x88, 0x80, 0xa0, 0x80, 0xb8, 0x80,
+    0x80, 0x10, 0x80, 0x28, 0x80, 0x40, 0x80, 0x58, 0x80, 0x70, 0x80, 0x88, 0x80, 0xa0, 0x80, 0xb8,
 ];
 
 /// Hand-derived RGBA16 target words for [`IA8_BYTES`].

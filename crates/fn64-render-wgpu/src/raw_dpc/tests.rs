@@ -2346,9 +2346,9 @@ fn transfer_words_preserve_wrap_order_and_padded_tail_separately_from_union() {
         panic!("expected LoadBlock");
     };
     let transfer = decoded.resource_plan().bind_tmem_transfer(load).unwrap();
-    assert_eq!(load.transfer_plan().unwrap().logical_source_bytes(), 10);
-    assert_eq!(load.transfer_plan().unwrap().written_bytes(), 16);
-    assert_eq!(load.transfer_plan().unwrap().undefined_padding_bytes(), 6);
+    assert_eq!(load.transfer_plan().logical_source_bytes(), 10);
+    assert_eq!(load.transfer_plan().written_bytes(), 16);
+    assert_eq!(load.transfer_plan().undefined_padding_bytes(), 6);
     assert_eq!(transfer.words().len(), 2);
     assert_eq!(transfer.words()[0].destination_word(), 511);
     assert_eq!(transfer.words()[1].destination_word(), 0);
@@ -2496,11 +2496,10 @@ fn canonical_union_cannot_alias_distinct_transfer_order_or_detached_decode() {
             .collect::<Vec<_>>(),
         vec![0, 0]
     );
-    assert_eq!(repeated_load.transfer_plan().unwrap().written_bytes(), 16);
+    assert_eq!(repeated_load.transfer_plan().written_bytes(), 16);
     assert_eq!(
         repeated_load
             .transfer_plan()
-            .unwrap()
             .destination()
             .total_bytes(),
         8
@@ -2579,7 +2578,7 @@ fn rgba32_split_banks_follow_the_load_tile_size() {
     assert_eq!(split_load.source_image().size(), PixelSize::Bits32);
     assert_eq!(split_load.tile_descriptor().size(), PixelSize::Bits32);
     assert_eq!(
-        split_load.transfer_plan().unwrap().layout(),
+        split_load.transfer_plan().layout(),
         crate::TmemTransferLayout::SplitBanks64
     );
     let split_transfer = decoded
@@ -2650,7 +2649,7 @@ fn rgba32_split_banks_follow_the_load_tile_size() {
     };
     assert_eq!(mirrored_load.tile_descriptor().size(), PixelSize::Bits16);
     assert_eq!(
-        mirrored_load.transfer_plan().unwrap().layout(),
+        mirrored_load.transfer_plan().layout(),
         crate::TmemTransferLayout::MirroredLinear64
     );
     let mirrored_transfer = decoded
@@ -2708,7 +2707,7 @@ fn rgba32_block_through_a_sixteen_bit_tile_refuses_once_dxt_advances_t() {
         panic!("expected LoadBlock");
     };
     assert_eq!(
-        load.transfer_plan().unwrap().layout(),
+        load.transfer_plan().layout(),
         crate::TmemTransferLayout::MirroredLinear64
     );
     assert!(
@@ -2887,18 +2886,17 @@ fn four_bit_yuv_and_tlut_destination_claims_stay_loudly_out_of_scope() {
     let RawDpcCommandKind::LoadBlock(yuv_load) = yuv.commands()[3].kind() else {
         panic!("expected YUV LoadBlock");
     };
-    assert!(yuv_load.transfer_plan().is_err());
     assert_eq!(
-        yuv.resource_plan()
-            .bind_tmem_transfer(yuv_load)
-            .unwrap_err(),
-        TmemLoadSourcePlanError::YuvExecutionDeferred
+        yuv_load.transfer_plan().layout(),
+        crate::TmemTransferLayout::Linear64,
+        "a YUV image through a 16-bit RGBA load tile is a plain byte transfer"
     );
+    yuv.resource_plan().bind_tmem_transfer(yuv_load).unwrap();
     assert!(yuv
         .resource_plan()
         .accesses()
         .iter()
-        .all(|access| access.purpose() != AccessPurpose::TmemLoadDestination));
+        .any(|access| access.purpose() == AccessPurpose::TmemLoadDestination));
 
     let mut yuv_tile = Vec::new();
     yuv_tile.extend(set_texture_image(0, 1, 2, 4, 0x200));
@@ -2945,19 +2943,20 @@ fn four_bit_yuv_and_tlut_destination_claims_stay_loudly_out_of_scope() {
             },
         ]
     );
-    assert!(yuv_tile_load.transfer_plan().is_err());
     assert_eq!(
-        yuv_tile
-            .resource_plan()
-            .bind_tmem_transfer(yuv_tile_load)
-            .unwrap_err(),
-        TmemLoadSourcePlanError::YuvExecutionDeferred
+        yuv_tile_load.transfer_plan().layout(),
+        crate::TmemTransferLayout::Linear64,
+        "a YUV image through a 16-bit RGBA load tile is a plain byte transfer"
     );
+    yuv_tile
+        .resource_plan()
+        .bind_tmem_transfer(yuv_tile_load)
+        .unwrap();
     assert!(yuv_tile
         .resource_plan()
         .accesses()
         .iter()
-        .all(|access| access.purpose() != AccessPurpose::TmemLoadDestination));
+        .any(|access| access.purpose() == AccessPurpose::TmemLoadDestination));
 
     let mut tlut = Vec::new();
     tlut.extend(set_texture_image(0, 0, 2, 1, 0x300));
@@ -2978,8 +2977,7 @@ fn four_bit_yuv_and_tlut_destination_claims_stay_loudly_out_of_scope() {
     // slices -- no physical TMEM byte is claimed as written here, only
     // the wire-layer transfer geometry (M4.3.2 executes it).
     let plan = load
-        .transfer_plan()
-        .expect("M4.3.1 closes LoadTLUT's transfer plan");
+        .transfer_plan();
     assert_eq!(plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(16));
     assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
     assert_eq!(plan.destination_word(crate::tmem::TmemTransferWordIndex::new(15)).unwrap(), 271);

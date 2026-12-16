@@ -463,8 +463,6 @@ pub enum TmemLoadSourcePlanError {
     DestinationAccessSliceOutOfBounds,
     #[error("TMEM destination plan differs from the canonical sorted destination union")]
     DestinationAccessDescriptorsDiffer,
-    #[error("YUV destination execution is deferred pending a public pairing contract")]
-    YuvExecutionDeferred,
 }
 
 impl RawDpcResourcePlan {
@@ -656,12 +654,7 @@ impl RawDpcResourcePlan {
         &self,
         load: TmemLoad,
     ) -> Result<BoundTmemTransfer<'_>, TmemLoadSourcePlanError> {
-        let plan = match load.contract() {
-            TmemLoadContract::Transfer(plan) => plan,
-            TmemLoadContract::DeferredYuv { .. } => {
-                return Err(TmemLoadSourcePlanError::YuvExecutionDeferred);
-            }
-        };
+        let TmemLoadContract::Transfer(plan) = load.contract();
         let record = self
             .tmem_transfers
             .iter()
@@ -1126,7 +1119,7 @@ fn decode_derivation(
         .filter_map(|command| match command.kind {
             RawDpcCommandKind::LoadBlock(load)
             | RawDpcCommandKind::LoadTile(load)
-            | RawDpcCommandKind::LoadTlut(load) => load.transfer_plan().ok(),
+            | RawDpcCommandKind::LoadTlut(load) => Some(load.transfer_plan()),
             _ => None,
         })
         .map(|plan| {

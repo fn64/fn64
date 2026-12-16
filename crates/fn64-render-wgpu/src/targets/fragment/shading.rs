@@ -620,6 +620,14 @@ impl TexrectShading {
         }
     }
 
+    /// The `SetConvert`/`SetKey*` registers this draw snapshotted; `None`
+    /// for a caller that supplied no snapshot.
+    pub(in crate::targets) const fn constants(
+        self,
+    ) -> Option<crate::state::CombinerConstantRegisters> {
+        self.constants
+    }
+
     /// Supplies the `SetConvert`/`SetKey*` registers current at the draw's
     /// stream position, admitting the `K4`/`K5`/`KEY_CENTER`/`KEY_SCALE`
     /// selectors that read them.

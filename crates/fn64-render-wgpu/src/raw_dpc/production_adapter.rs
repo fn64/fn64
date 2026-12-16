@@ -142,24 +142,9 @@ pub enum PushDecodedRawDpcError {
     /// An admitted TMEM load could not be bound to its transfer in the
     /// resource plan.
     ///
-    /// The mainstream member is `YuvExecutionDeferred`: a `DeferredYuv`
-    /// contract carries no transfer plan on purpose, because YUV destination
-    /// execution waits on a public pairing contract. That is an EXPECTED
-    /// refusal, and it must leave this function as a returned error rather
-    /// than a panic. Two reasons, both load-bearing:
-    ///
-    ///   1. It is not a bug. The renderer is declining a command it has
-    ///      deliberately not implemented, which is exactly what a refusal
-    ///      is for. `docs/rt64/RT64-PARITY.md` counts it as one, and
-    ///      `scripts/check_rt64_parity.py` pins `textured-rect-yuv16` to
-    ///      `wgpu_outcome="refused"` -- an outcome this path must be able to
-    ///      produce without unwinding.
-    ///   2. Unwinding out of here is not survivable everywhere. The
-    ///      `catch_unwind` in the parity runner turned this panic into a
-    ///      refusal on Metal, but on Lavapipe the unwind drops the in-flight
-    ///      wgpu device under llvmpipe's worker threads and the process takes
-    ///      SIGSEGV inside a JIT frame -- the second Lavapipe fault found in
-    ///      Task 1.4b, after the RT64 X11 one.
+    /// A returned error, never a panic: on Lavapipe an unwind out of here
+    /// drops the in-flight wgpu device under llvmpipe's worker threads and
+    /// the process takes SIGSEGV inside a JIT frame (Task 1.4b).
     TmemLoadBinding(crate::raw_dpc::TmemLoadSourcePlanError),
 }
 
@@ -1362,9 +1347,8 @@ pub(crate) fn push_planning_decoded_raw_dpc(
 /// Push one admitted TMEM load into the plan.
 ///
 /// Returns `Err(TmemLoadBinding(..))` rather than panicking when the load
-/// carries no transfer to bind -- see that variant's doc for why a
-/// `DeferredYuv` contract must refuse through the return type and not
-/// through an unwind.
+/// cannot be bound -- see that variant's doc for why it must refuse through
+/// the return type and not through an unwind.
 fn push_tmem_load(
     writer: &mut ExactRawDpcPlanWriter,
     resource_plan: &RawDpcResourcePlan,
@@ -1373,9 +1357,7 @@ fn push_tmem_load(
     load: TmemLoad,
 ) -> Result<(), PushDecodedRawDpcError> {
     let bound = resource_plan.bind_tmem_transfer(load)?;
-    let transfer_plan = load.transfer_plan().expect(
-        "LoadBlock/LoadTile/LoadTlut always carry a Transfer contract in this admitted subset",
-    );
+    let transfer_plan = load.transfer_plan();
 
     let source_accesses = bound.source_accesses();
     let destination_accesses = bound.destination_accesses();
@@ -1895,7 +1877,7 @@ mod tests {
             neutral_tile_descriptor(source_load.tile_descriptor()),
             load.tile_descriptor()
         );
-        let transfer_plan = source_load.transfer_plan().unwrap();
+        let transfer_plan = source_load.transfer_plan();
         assert_eq!(
             load.logical_source_bytes(),
             transfer_plan.logical_source_bytes()
@@ -1939,7 +1921,7 @@ mod tests {
             .bind_tmem_transfer(source_load)
             .unwrap();
         assert_eq!(
-            source_load.transfer_plan().unwrap().layout(),
+            source_load.transfer_plan().layout(),
             crate::TmemTransferLayout::SplitBanks64,
             "fixture must actually exercise the split-bank destination shape"
         );
@@ -1954,7 +1936,7 @@ mod tests {
         assert_eq!(plan.loads.len(), 1);
         let load = &plan.loads[0];
         assert_eq!(
-            neutral_transfer_layout(source_load.transfer_plan().unwrap().layout()),
+            neutral_transfer_layout(source_load.transfer_plan().layout()),
             NeutralTmemTransferLayout::OddRowBankSwap
         );
         // `destination`/`destination_access_index` name only the first
@@ -2045,7 +2027,7 @@ mod tests {
             "hand-derived row count: high_t - low_t + 1 = 48 - 0 + 1"
         );
         assert_eq!(
-            source_load.transfer_plan().unwrap().row_count() as usize,
+            source_load.transfer_plan().row_count() as usize,
             MULTI_ROW_EXPECTED_SOURCES,
             "the transfer plan's own row count must agree with the source access count"
         );

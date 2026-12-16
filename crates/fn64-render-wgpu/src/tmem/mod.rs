@@ -19,8 +19,8 @@
 //! later kept (`MirroredLinear64`, after paraLLEl `update_tmem_16`). Other
 //! unmodeled image/tile pairs refuse by name as temporary lane gaps;
 //! `fn64-render-reference` keys on the image size instead and accepts them.
-//! YUV retains a source-only deferred contract
-//! until its destination rules are frozen. TLUT's destination transfer-plan
+//! A 16-bit YUV image through a YUV tile splits like RGBA32, chroma low and
+//! luma high (Manual 13.8, Figure 13.8.6). TLUT's destination transfer-plan
 //! geometry (M4.3.1) and physical-lane mask (M4.3.1b) are frozen. Each
 //! transfer word's defined destination-byte mask is a distinct, checked fact
 //! from its defined source-byte mask -- equal by construction for Block/Tile,

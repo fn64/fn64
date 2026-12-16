@@ -123,7 +123,7 @@ fn load_tile_fraction_only_inversion_is_not_inverted() {
     let RawDpcCommandKind::LoadTile(load) = decoded.commands()[4].kind() else {
         panic!("expected a one-row LoadTile");
     };
-    assert_eq!(load.transfer_plan().unwrap().row_count(), 1);
+    assert_eq!(load.transfer_plan().row_count(), 1);
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn load_tile_with_inverted_s_wraps_to_a_real_wide_row() {
     let RawDpcCommandKind::LoadTile(load) = decoded.commands()[4].kind() else {
         panic!("expected the wrapped LoadTile to be a real load");
     };
-    let plan = load.transfer_plan().unwrap();
+    let plan = load.transfer_plan();
     assert_eq!(plan.words_per_row(), 769);
     assert_eq!(plan.row_count(), 1);
     assert_eq!(load.source_plan().total_bytes(), 6152);
@@ -216,7 +216,7 @@ fn load_block_with_large_inversion_wraps_to_a_real_count() {
         panic!("expected the wrapped LoadBlock to be a real load");
     };
     assert_eq!(load.source_plan().total_bytes(), 4000);
-    assert_eq!(load.transfer_plan().unwrap().transfer_words(), crate::tmem::TmemTransferWordCount::new(500));
+    assert_eq!(load.transfer_plan().transfer_words(), crate::tmem::TmemTransferWordCount::new(500));
 }
 
 #[test]
@@ -282,7 +282,7 @@ fn wrapped_load_tile_of_exactly_65536_words_plans_and_binds_every_word() {
     let RawDpcCommandKind::LoadTile(load) = decoded.commands()[4].kind() else {
         panic!("expected the wrapped LoadTile to be a real load");
     };
-    let plan = load.transfer_plan().unwrap();
+    let plan = load.transfer_plan();
     assert_eq!(plan.transfer_words().get(), 65_536);
     assert_eq!((plan.words_per_row(), plan.row_count()), (1024, 64));
     // The last word is row 63 (odd), column 1023, on a two-word line:

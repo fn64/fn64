@@ -176,6 +176,12 @@ impl DecodedTexel {
         }
     }
 
+    /// An unconverted YUV texel, carried as `[Y, U, V, 0xff]` until the
+    /// texture filter's convert stage turns it into RGB.
+    pub(crate) const fn from_yuv(y: u8, u: u8, v: u8) -> Self {
+        Self::new(y, u, v, 0xff)
+    }
+
     /// Returns the decoded color as `[r, g, b, a]`, each an 8-bit channel.
     pub const fn rgba8888(self) -> [u8; 4] {
         self.rgba8888
@@ -408,10 +414,12 @@ pub enum DirectTexelDecodeError {
         "color-index texel at {size:?} decodes through a separate TLUT-aware indexed path, not direct decode"
     )]
     IndexedDecodeIsSeparate { size: PixelSize },
-    /// `Yuv` pairs require chroma conversion, deferred per
-    /// `docs/RENDER-WGPU-PORT-PLAN.md` M4.3.
-    #[error("YUV texel at {size:?} requires chroma conversion, deferred per M4.3")]
-    YuvConversionDeferred { size: PixelSize },
+    /// A YUV texel is not one TMEM word: its chroma pair sits in the low
+    /// half and its luma in the high half (Manual 13.8, Figure 13.8.6), so
+    /// YUV16 decodes through the paired TMEM read, and other YUV sizes are
+    /// refused.
+    #[error("YUV texel at {size:?} decodes from a split chroma/luma pair, not direct decode")]
+    YuvIsSplitAcrossHalves { size: PixelSize },
     /// A `(format, size)` pair that is neither one of the direct pairs
     /// (the seven real ones plus RGBA at 4/8 bit, aliased to I4/I8),
     /// `ColorIndex`, nor `Yuv` -- for example 16-bit intensity.
@@ -449,7 +457,7 @@ pub fn decode_direct_texel(
         (ImageFormat::ColorIndex, size) => {
             Err(DirectTexelDecodeError::IndexedDecodeIsSeparate { size })
         }
-        (ImageFormat::Yuv, size) => Err(DirectTexelDecodeError::YuvConversionDeferred { size }),
+        (ImageFormat::Yuv, size) => Err(DirectTexelDecodeError::YuvIsSplitAcrossHalves { size }),
         (format, size) => Err(DirectTexelDecodeError::UnsupportedPair { format, size }),
     }
 }
@@ -793,7 +801,7 @@ mod tests {
                     (ImageFormat::Yuv, false) => {
                         assert_eq!(
                             result,
-                            Err(DirectTexelDecodeError::YuvConversionDeferred { size })
+                            Err(DirectTexelDecodeError::YuvIsSplitAcrossHalves { size })
                         );
                     }
                     (_, false) => {
@@ -813,7 +821,7 @@ mod tests {
             DirectTexelDecodeError::IndexedDecodeIsSeparate {
                 size: PixelSize::Bits8,
             },
-            DirectTexelDecodeError::YuvConversionDeferred {
+            DirectTexelDecodeError::YuvIsSplitAcrossHalves {
                 size: PixelSize::Bits16,
             },
             DirectTexelDecodeError::UnsupportedPair {

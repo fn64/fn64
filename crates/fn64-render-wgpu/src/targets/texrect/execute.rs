@@ -148,10 +148,41 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
 
     let key = candidate.key();
     let format = key.format();
-    let texture_filter = match evaluation {
-        TexrectCombinerEvaluation::BlitsTheTexel => TextureFilter::Point,
+    // The texture filter converts YUV to RGB under `G_TC_CONV` (point sample,
+    // then convert) and `G_TC_FILTCONV` (filter, then convert); `G_TC_FILT`
+    // only filters (n64brew *Reality Display Processor/Commands*, Set Other
+    // Modes `bi_lerp_0`/`bi_lerp_1`). Only a YUV tile converts here;
+    // `fn64-render-reference` also converts non-YUV texels and RT64 ignores
+    // the field, an open divergence (`docs/rt64/RT64-LANE-DIVERGENCES.md`
+    // D11). Copy cycle bypasses the filter.
+    let yuv_tile = |tile: Option<TexrectTileBinding>| {
+        tile.is_some_and(|tile| tile.descriptor().format() == ImageFormat::Yuv)
+    };
+    let converts = [yuv_tile(active_tile0), yuv_tile(active_tile1)];
+    let (texture_filter, texel_convert) = match evaluation {
+        TexrectCombinerEvaluation::BlitsTheTexel => (TextureFilter::Point, [None; 2]),
+        TexrectCombinerEvaluation::OneCycle | TexrectCombinerEvaluation::TwoCycle
+            if converts == [false; 2] =>
+        {
+            (other_mode.texture_filter(), [None; 2])
+        }
         TexrectCombinerEvaluation::OneCycle | TexrectCombinerEvaluation::TwoCycle => {
-            other_mode.texture_filter()
+            match other_mode.texture_convert() {
+                6 => (other_mode.texture_filter(), [None; 2]),
+                mode @ (0 | 5) => {
+                    let constants = shading.constants().unwrap_or_default();
+                    if !constants.convert_written() {
+                        fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.convert_unset");
+                    }
+                    let filter = if mode == 0 {
+                        TextureFilter::Point
+                    } else {
+                        other_mode.texture_filter()
+                    };
+                    (filter, converts.map(|yuv| yuv.then_some(constants)))
+                }
+                mode => return Err(TexrectExecutionError::ReservedTextureConvert { mode }),
+            }
         }
     };
     // Rank one specializes single-tile sampling. Both samplers use the same fragment terminal.
@@ -344,6 +375,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         tmem,
                         prepared_combiner,
                         prepared_terminal,
+                        texel_convert,
                     )
                 },
             )?;
@@ -377,6 +409,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         tmem,
                         prepared_combiner,
                         prepared_terminal,
+                        texel_convert,
                     )
                 },
             )?;
@@ -399,6 +432,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             tmem,
             prepared_combiner,
             prepared_terminal,
+            texel_convert,
         )?;
     }
 
@@ -456,6 +490,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     tmem: &S,
     prepared_combiner: Option<PreparedCombiner>,
     prepared_terminal: PreparedFragmentTerminal,
+    texel_convert: [Option<crate::state::CombinerConstantRegisters>; 2],
 ) -> Result<(), TexrectExecutionError> {
     let mut bound_sampler =
         prepared_sampler.map(|(sampler, parity)| (sampler.bind(tmem), parity));
@@ -496,7 +531,12 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
                         })?,
                     None => [0; 4],
                 };
-                (sampled_rgba, sampled_rgba1)
+                let [convert0, convert1] =
+                    texel_convert.map(|registers| move |texel| match registers {
+                        Some(registers) => registers.convert_texel(texel),
+                        None => texel,
+                    });
+                (convert0(sampled_rgba), convert1(sampled_rgba1))
             } else {
                 ([0; 4], [0; 4])
             };

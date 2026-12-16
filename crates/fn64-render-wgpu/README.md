@@ -297,9 +297,10 @@ keep each row's first lap; that divergence is known and unresolved. Texture Imag
 source format, size, width, and address even when Set Tile declares another
 size. Direct four-bit loads fail loudly because the public guidance requires a
 16-bit load form. RGBA32 plans use low/high 2 KiB bank fragments and reject a
-load base outside low TMEM. YUV retains its exact owned sources but has no
-physical destination contract in this slice: YUV pairing and descriptor
-constraints still require a public-authority contract. Load TLUT does have a
+load base outside low TMEM. A 16-bit YUV image through a YUV tile uses the same
+low/high bank split, but each source word's `U,Y0,V,Y1` bytes send the
+chroma pair to the low half and the luma pair to the high half (Manual 13.8
+and Figure 13.8.6); other YUV image sizes refuse as a temporary lane gap. Load TLUT does have a
 destination contract: its starting destination tile must be in high TMEM
 (`tmem >= 256`, admission-gated), and once admitted, M4.3.1c wraps the
 running destination word across the full 512-word TMEM domain (word 511's
@@ -431,7 +432,8 @@ already-width-valid `RawTexel` and maps it to one `DecodedTexel` RGBA8888
 color, or a typed `DirectTexelDecodeError` naming why the pair is not one of
 the seven direct pairs: `IndexedDecodeIsSeparate` for `ColorIndex` (decoded
 through M4.3.3b's separate, TLUT-aware `resolve_indexed_texel` path),
-`YuvConversionDeferred` for `Yuv` (per M4.3's scope), and `UnsupportedPair`
+`YuvIsSplitAcrossHalves` for `Yuv` (YUV16 reads through the paired TMEM
+read in `tmem/read.rs`), and `UnsupportedPair`
 for every other combination (for example 4-bit or 8-bit direct RGBA, which
 the console does not define as real formats). All three types and both
 functions use no `Option`, no `unsafe`, and no allocation. Nothing here reads
