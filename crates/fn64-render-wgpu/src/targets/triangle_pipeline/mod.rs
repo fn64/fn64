@@ -168,8 +168,6 @@ pub const TMEM_SAMPLE_STATUS_OK: u32 = 0;
 #[cfg(all(test, feature = "host-gpu-tests"))]
 pub const TMEM_SAMPLE_STATUS_NO_TILE_BINDING: u32 = 1;
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub const TMEM_SAMPLE_STATUS_INVALID_BYTE: u32 = 2;
-#[cfg(all(test, feature = "host-gpu-tests"))]
 pub const TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT: u32 = 4;
 
 /// Explicit outcome of the presentation TMEM-sample status check, so

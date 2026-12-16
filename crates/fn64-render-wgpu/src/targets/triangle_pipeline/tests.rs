@@ -2017,8 +2017,8 @@ mod host_gpu_tests {
     use super::super::readback::{map_and_read, strip_row_padding};
     use super::super::{
         ComputeRasterSample, TriangleDrawOutput, TrianglePipelineDeviceOutcome,
-        TrianglePipelineRenderer, UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_INVALID_BYTE,
-        TMEM_SAMPLE_STATUS_OK, TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
+        TrianglePipelineRenderer, UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_OK,
+        TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
     };
     use super::*;
     use crate::state::OtherMode;
@@ -2109,7 +2109,7 @@ mod host_gpu_tests {
     }
 
     #[test]
-    fn required_host_three_nearest_validates_only_its_selected_tmem_corners() {
+    fn required_host_three_nearest_reads_only_its_selected_tmem_corners() {
         use crate::TextureCellCorner::{LowerLeft, LowerRight, UpperLeft, UpperRight};
 
         let mut renderer = tlut_renderer();
@@ -2186,16 +2186,14 @@ mod host_gpu_tests {
                     );
                     assert_eq!(rgba8_at(&output, 1, 1), expected);
                 } else {
-                    assert!(matches!(
-                        cpu,
-                        Err(crate::TextureSampleError::Cell(crate::TextureCellSampleError::Read {
-                            corner, ..
-                        })) if corner == missing
-                    ));
+                    // A selected corner no load wrote reads as power-on zero
+                    // on both lanes.
+                    let expected = cpu.expect("CPU reads the unloaded corner as power-on zero");
                     assert_eq!(
-                        status, TMEM_SAMPLE_STATUS_INVALID_BYTE,
+                        status, TMEM_SAMPLE_STATUS_OK,
                         "s={s} t={t} missing={missing:?}"
                     );
+                    assert_eq!(rgba8_at(&output, 1, 1), expected, "s={s} t={t} missing={missing:?}");
                 }
             }
         }
@@ -3255,7 +3253,7 @@ mod host_gpu_tests {
     /// `TMEM_FIRST_ROW_PARITY_ODD = false`, so for tile row 1 it XOR4'd
     /// address `0x048` -- a byte the `cmd 39` `LoadTile` wrote -- to
     /// `0x04c`, which it did not, and every fragment reported
-    /// `TMEM_SAMPLE_STATUS_INVALID_BYTE` (2). That is the abort at
+    /// the then-fatal invalid-byte status (2). That is the abort at
     /// `crates/fn64-abi/src/task_dispatch/rsp_commit.rs:1202`.
     ///
     /// Differential, not a frozen expectation: the color is compared

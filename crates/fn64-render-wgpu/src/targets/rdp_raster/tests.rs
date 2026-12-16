@@ -1141,17 +1141,24 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
         Err(RdpRasterError::GpuUnsupported(_))
     ));
 
-    // 4. Sticky per-surface TMEM error status: an invalid TMEM read in batch 1 is NOT erased by
-    // a subsequent clean fill in batch 2, and does NOT taint a second independent surface!
-    let invalid_tmem = TmemSnapshot::new(TmemGpuProjection {
-        bytes: [0u8; fn64_render_ir::TMEM_BYTES as usize],
-        validity_words: [0u32; TMEM_VALIDITY_WORDS], // all bytes invalid!
-    });
+    // 4. Sticky per-surface sampler error status: a reversed clamp extent in batch 1 (a
+    // shader-side refusal; never-loaded TMEM reads power-on zero and no longer refuses) is
+    // NOT erased by a subsequent clean fill in batch 2, and does NOT taint a second
+    // independent surface!
+    let reversed_tile = TexrectTileBinding::new(
+        tile.descriptor(),
+        crate::TileSize::from_coordinates(
+            crate::TileCoordinate::try_new(8).unwrap(),
+            tile.size().low_t(),
+            crate::TileCoordinate::try_new(4).unwrap(),
+            tile.size().high_t(),
+        ),
+    );
     let bad_tmem_op = RdpTexRectOp::try_new(
         one_cycle_point_other_mode(),
         small_draw,
-        crate::targets::TexrectTileBindings::single(tile),
-        invalid_tmem,
+        crate::targets::TexrectTileBindings::single(reversed_tile),
+        tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
             combine_tex0_x_prim_one_cycle(),

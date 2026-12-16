@@ -79,9 +79,7 @@ pub use triangle_pipeline::{
     TMEM_SAMPLE_STATUS_OK,
 };
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub(crate) use triangle_pipeline::{
-    TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING,
-};
+pub(crate) use triangle_pipeline::TMEM_SAMPLE_STATUS_NO_TILE_BINDING;
 
 /// Result of resolving and clipping a hardware primitive against its scissor
 /// and target extent.

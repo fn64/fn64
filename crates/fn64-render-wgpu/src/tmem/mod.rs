@@ -98,7 +98,7 @@ pub use sample::{
 };
 pub(crate) use sample::BoundPreparedTextureSampler;
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub use sample::{TextureCellCorner, TextureCellSampleError};
+pub use sample::TextureCellCorner;
 pub use state::TmemState;
 pub use texel::{
     decode_direct_texel, decode_tlut_entry, resolve_indexed_texel, unpack_ci4_texel, Ci4Palette,
