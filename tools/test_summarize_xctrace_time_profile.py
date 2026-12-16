@@ -161,6 +161,15 @@ class TimeProfileSummaryTests(unittest.TestCase):
         )
         self.assertNotIn("/private/build", str(result))
 
+    def test_frames_directly_under_the_tagged_backtrace_count(self) -> None:
+        unwrapped = CPU_XML.replace("<backtrace>", "").replace("</backtrace>", "")
+        self.assertNotIn("<backtrace>", unwrapped)
+        self.assertEqual(
+            MODULE.summarize(unwrapped, process="fn64", limit=10),
+            MODULE.summarize(CPU_XML, process="fn64", limit=10),
+        )
+        self.assertEqual(MODULE.summarize(unwrapped, process="fn64", limit=10)["cycles"], 82.0)
+
     def test_mixed_weight_units_are_rejected(self) -> None:
         mixed = CPU_XML.replace(
             '<cycle-weight ref="c" />', '<weight>1000000</weight>'

@@ -71,10 +71,10 @@ def _frames(row: ET.Element, ids: dict[str, ET.Element]) -> list[ET.Element]:
     tagged = _child(row, "tagged-backtrace", ids)
     if tagged is None:
         return []
+    # Some xctrace releases wrap the frames in <backtrace>; the cpu-profile export of
+    # others (seen 2026-12, macOS 27) puts them directly under <tagged-backtrace>.
     backtrace = _child(tagged, "backtrace", ids)
-    if backtrace is None:
-        return []
-    return [_resolve(frame, ids) for frame in backtrace.findall("frame")]
+    return [_resolve(frame, ids) for frame in (tagged if backtrace is None else backtrace).findall("frame")]
 
 
 def _ranked(
