@@ -35,6 +35,47 @@ for every emulated 60 Hz VI field:
   ROM as NTSC, so a PAL game's rate reads against the NTSC video clock. No
   verdict reads it yet.
 
+## Saves (`--save-dir`)
+
+By default the cartridge save lives in memory and is gone when the probe
+exits. `--save-dir DIR` uses the shell's save files through the same code,
+`fn64_boot_harness::save_file`. The cartridge save (EEPROM, SRAM or FlashRAM,
+whichever the boot chose) is `DIR/<normalized ROM sha256>.sav`. The boot
+chooses from its neutral device profile, not from the cartridge: SRAM, or
+FlashRAM when the boot binds the guest's flash routines. The shell also
+defaults to SRAM for a title without a manifest. A cart whose real chip is
+EEPROM keeps nothing unless `--save-type eeprom4k|eeprom16k` names it. The
+file is a `fn64_runtime::FileSaveStorage` that writes through: each device commit
+reaches the file at once. With `--controller-pak` (needs `--save-dir`),
+port 1 also carries a Controller Pak. Its image is `DIR/<sha256>.p1.mpk`,
+held under the shell's `.mpk.lock` writer lock. The probe writes the dirty
+image atomically once per emulated second and again at exit.
+
+A later run against the same directory boots with what an earlier run saved:
+save, restart, reload. At a normal end the probe runs the shell's exit path.
+It settles a pending Flash operation, then flushes the cartridge file and the
+pak. It does neither when the guest crashed
+(`flush_save_storage_at_exit`). The panic hook exits before any flush, so
+nothing is written after a panic either. Writes committed before a crash
+stay, as on hardware.
+
+`run.json` then carries `save`:
+- `save_type`;
+- `written_at_start` / `written_at_end`: whether the cartridge file holds
+  anything other than the erased `0xFF` fill;
+- `reads` / `writes`: device accesses that reached the file;
+- `exit_flush`: one of
+  - `ok`;
+  - the shell's reason for not persisting
+    (`not written because the guest crashed: ..`, `cartridge: ..`,
+    `Controller Pak: ..`);
+  - `skipped: the run panicked`;
+- with a pak, `pak{existed_at_start, written_at_start, written_at_end,
+  flush_error}`, where "written" means the image differs from a freshly
+  formatted pak.
+
+A failed flush exits 5 after `run.json` is written.
+
 ## Attribution: why a divergence means "input did it"
 
 Emulation runs in virtual time and is deterministic, and the driver's

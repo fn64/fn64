@@ -16,7 +16,9 @@ mod boot;
 #[path = "../../corpus-reel/src/capture.rs"]
 mod capture;
 mod driver;
+mod saves;
 
+use fn64_boot_harness::save_file;
 use driver::{Driver, FieldObservation, PadState, Policy, Reason};
 use serde::Serialize;
 use std::cell::Cell;
@@ -24,7 +26,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
@@ -82,11 +84,15 @@ struct Args {
     stop_on_divergence_from: Option<Vec<String>>,
     device_trace: bool,
     diag_census: bool,
+    /// The shell's save directory layout; `None` keeps the cartridge save in memory.
+    save_dir: Option<PathBuf>,
+    controller_pak: bool,
 }
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash] \
-[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census]";
+[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census] \
+[--save-dir <dir> [--controller-pak]]";
 
 fn parse_args() -> Args {
     let mut rom = None;
@@ -101,6 +107,8 @@ fn parse_args() -> Args {
     let mut stop_on_divergence_from = None;
     let mut device_trace = false;
     let mut diag_census = false;
+    let mut save_dir = None;
+    let mut controller_pak = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
@@ -115,6 +123,8 @@ fn parse_args() -> Args {
             "--ffmpeg" => ffmpeg = Some(PathBuf::from(value("--ffmpeg"))),
             "--device-trace" => device_trace = true,
             "--diag-census" => diag_census = true,
+            "--save-dir" => save_dir = Some(PathBuf::from(value("--save-dir"))),
+            "--controller-pak" => controller_pak = true,
             "--stop-on-divergence-from" => {
                 let path = value("--stop-on-divergence-from");
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
@@ -148,6 +158,7 @@ fn parse_args() -> Args {
         snap_every_fields == 0 || ffmpeg.is_some(),
         "--snap-every-s needs --ffmpeg (snapshots are encoded as PNG)"
     );
+    assert!(!controller_pak || save_dir.is_some(), "--controller-pak needs --save-dir");
     Args {
         rom: rom.unwrap_or_else(|| panic!("{USAGE}")),
         out_dir: out_dir.unwrap_or_else(|| panic!("{USAGE}")),
@@ -161,6 +172,8 @@ fn parse_args() -> Args {
         stop_on_divergence_from,
         device_trace,
         diag_census,
+        save_dir,
+        controller_pak,
     }
 }
 
@@ -209,6 +222,68 @@ struct Trace {
     snaps: Vec<u64>,
 }
 
+/// `--save-dir` evidence. Everything here is readable from the panic hook (atomics and plain files).
+struct SaveState {
+    save_type: String,
+    cart: PathBuf,
+    cart_written_at_start: bool,
+    counts: Arc<saves::SaveCounts>,
+    pak: Option<PakState>,
+    exit_flush: Option<String>,
+}
+
+struct PakState {
+    path: PathBuf,
+    existed_at_start: bool,
+    written_at_start: bool,
+    flush_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SaveRecord {
+    save_type: String,
+    /// The cartridge file held more than the erased fill (`0xFF`) before boot / when run.json was written.
+    written_at_start: bool,
+    written_at_end: Option<bool>,
+    /// Device reads and writes that reached the file.
+    reads: u64,
+    writes: u64,
+    /// "ok"; the shell's reason it did not persist ("not written because the guest crashed: ..",
+    /// "cartridge: ..", "Controller Pak: .."); or "skipped: the run panicked" (the panic hook exits
+    /// before any flush). None while the run is in progress.
+    exit_flush: Option<String>,
+    pak: Option<PakRecord>,
+}
+
+#[derive(Serialize)]
+struct PakRecord {
+    existed_at_start: bool,
+    /// The image differs from a freshly formatted pak.
+    written_at_start: bool,
+    written_at_end: Option<bool>,
+    /// The first failed once-per-second flush.
+    flush_error: Option<String>,
+}
+
+impl SaveState {
+    fn record(&self, crashed: bool) -> SaveRecord {
+        SaveRecord {
+            save_type: self.save_type.clone(),
+            written_at_start: self.cart_written_at_start,
+            written_at_end: saves::cart_written(&self.cart).ok(),
+            reads: self.counts.reads.load(Ordering::Relaxed),
+            writes: self.counts.writes.load(Ordering::Relaxed),
+            exit_flush: if crashed { Some("skipped: the run panicked".to_string()) } else { self.exit_flush.clone() },
+            pak: self.pak.as_ref().map(|p| PakRecord {
+                existed_at_start: p.existed_at_start,
+                written_at_start: p.written_at_start,
+                written_at_end: saves::pak_written(&p.path).ok(),
+                flush_error: p.flush_error.clone(),
+            }),
+        }
+    }
+}
+
 struct Run {
     started: Instant,
     cart_id: Option<String>,
@@ -218,6 +293,7 @@ struct Run {
     stopped_at_divergence: Option<u64>,
     cap_kind: &'static str,
     emulation_secs: f64,
+    save: Option<SaveState>,
 }
 
 #[derive(Serialize)]
@@ -239,6 +315,8 @@ struct Record<'a> {
     crash: Option<CrashInfo>,
     /// The AI DAC rate programmed when the run ended, in Hz; None when none was.
     ai_rate_hz: Option<u32>,
+    /// Present with `--save-dir`.
+    save: Option<SaveRecord>,
     trace: &'a Trace,
 }
 
@@ -265,6 +343,7 @@ fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Re
         cap_secs: args.timeout_secs,
         emulation_secs: run.emulation_secs,
         wall_secs: run.started.elapsed().as_secs_f64(),
+        save: run.save.as_ref().map(|s| s.record(crash.is_some())),
         crash,
         ai_rate_hz: run.trace.ai_rate_changes.last().map(|&(_, hz)| hz).filter(|&hz| hz != 0),
         trace: &run.trace,
@@ -470,6 +549,7 @@ fn main() {
         stopped_at_divergence: None,
         cap_kind: "thread_cpu",
         emulation_secs: 0.0,
+        save: None,
     });
     ARGS.set(args.clone()).ok().expect("args set once");
     install_panic_hook();
@@ -483,11 +563,60 @@ fn main() {
     }
 
     let audio = capture::AudioCapture::default();
-    let info = boot::boot(&args.rom, args.save_type, audio.backend());
+    let counts = Arc::new(saves::SaveCounts::default());
+    let cart_at_start = Rc::new(Cell::new(None));
+    let save_storage = args.save_dir.clone().map(|dir| {
+        let (counts, cart_at_start) = (counts.clone(), cart_at_start.clone());
+        Box::new(move |ty: fn64_runtime::SaveType, sha: &str| {
+            let path = save_file::save_path_for_sha(&dir, sha);
+            let written = saves::cart_written(&path).unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
+            let cart = saves::open_cart(&path, ty, counts)
+                .unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
+            cart_at_start.set(Some((path, written)));
+            Box::new(cart) as Box<dyn fn64_runtime::SaveStorage>
+        }) as boot::SaveOpener
+    });
+    let info = boot::boot_with(
+        &args.rom,
+        boot::BootOptions {
+            save_type: args.save_type,
+            audio: Some(audio.backend()),
+            log_tag: "corpus-reel",
+            wait_pc_telemetry: false,
+            host_kernel: false,
+            save_storage,
+        },
+    );
+    let pak_file = args.controller_pak.then(|| {
+        let dir = args.save_dir.as_ref().expect("checked in parse_args");
+        let (file, pak) = save_file::ControllerPakFile::open(dir, &info.rom_sha256_hex)
+            .unwrap_or_else(|e| panic!("--controller-pak: {e}"));
+        let existed = file.path().exists();
+        let written = saves::pak_written(file.path()).expect("read the Controller Pak image");
+        fn64_abi::attach_controller_pak(0, pak);
+        (file, existed, written)
+    });
     with_run(|run| {
         run.cart_id = Some(info.cart_id.clone());
         run.rom_sha256 = Some(info.rom_sha256_hex.clone());
+        if args.save_dir.is_some() {
+            let (cart, cart_written_at_start) = cart_at_start.take().expect("boot opened the cartridge save");
+            run.save = Some(SaveState {
+                save_type: info.save_type.clone(),
+                cart,
+                cart_written_at_start,
+                counts: counts.clone(),
+                pak: pak_file.as_ref().map(|(file, existed, written)| PakState {
+                    path: file.path().to_path_buf(),
+                    existed_at_start: *existed,
+                    written_at_start: *written,
+                    flush_error: None,
+                }),
+                exit_flush: None,
+            });
+        }
     });
+    // Dirty pak bytes reach the file once per emulated second, never after a guest crash.
 
     // Single-threaded `Rc` cells: the override callback runs inside device
     // execution on this thread and must not call back into the ABI.
@@ -644,7 +773,16 @@ fn main() {
         if args.device_trace && (field / 60) != ((field + delta) / 60) {
             census.extend(census_sample());
         }
+        let second_ended = (field / driver::FIELDS_PER_SECOND) != ((field + delta) / driver::FIELDS_PER_SECOND);
         field += delta;
+        if let Some((file, ..)) = pak_file.as_ref().filter(|_| second_ended && fn64_abi::session_crash().is_none()) {
+            if let Err(e) = file.flush_port_one() {
+                with_run(|run| {
+                    run.save.as_mut().and_then(|s| s.pak.as_mut()).expect("pak state").flush_error = Some(e.to_string())
+                });
+                break;
+            }
+        }
         if let Some(f) = diverged {
             with_run(|run| run.stopped_at_divergence = Some(f));
             break;
@@ -662,6 +800,25 @@ fn main() {
         }
     }
 
+    // The shell's exit path (`fn64-shell` seal): settle Flash and persist only when the guest is intact.
+    let flush_failed = args.save_dir.is_some() && {
+        let crash = fn64_abi::session_crash();
+        let crashed = crash.is_some();
+        if !crashed {
+            fn64_abi::settle_flash_at_current_time();
+        }
+        let not_persisted = save_file::flush_save_storage_at_exit(crash, || {
+            let cartridge = fn64_abi::flush_save().map_err(|e| e.to_string());
+            let pak = pak_file.as_ref().map_or(Ok(()), |(file, ..)| file.flush_port_one().map_err(|e| e.to_string()));
+            (cartridge, pak)
+        });
+        let failed = !crashed && not_persisted.is_some();
+        with_run(|run| {
+            let save = run.save.as_mut().expect("save state");
+            save.exit_flush = Some(not_persisted.unwrap_or_else(|| "ok".to_string()));
+            failed || save.pak.as_ref().is_some_and(|p| p.flush_error.is_some())
+        })
+    };
     with_run(|run| write_record(run, &args, None)).expect("write run.json");
     if args.device_trace {
         let mut cadence = device_cadence(&fn64_abi::copy_device_trace());
@@ -678,6 +835,10 @@ fn main() {
     // The census is secondary evidence: a failed write never replaces run.json.
     if let Some(census) = CENSUS.get() {
         write_census(census);
+    }
+    if flush_failed {
+        eprintln!("[stage-d] a save flush failed; see run.json save");
+        std::process::exit(5);
     }
 }
 

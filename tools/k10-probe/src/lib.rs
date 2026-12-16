@@ -456,6 +456,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             log_tag: "fn64-k10-probe",
             wait_pc_telemetry: sample_wait_pc,
             host_kernel,
+            save_storage: None,
         },
         generated.map(|probe| probe.program),
     );

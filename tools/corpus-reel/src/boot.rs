@@ -131,6 +131,9 @@ fn derive_cic_boot_context(rom: &[u8], entry_pc: u32) -> BootContext {
     }
 }
 
+/// Opens the cartridge save store for the boot's device type and normalized ROM SHA-256 (hex).
+pub type SaveOpener = Box<dyn FnOnce(fn64_runtime::SaveType, &str) -> Box<dyn fn64_runtime::SaveStorage>>;
+
 pub struct BootOptions {
     /// `None` keeps the flash-binding inference (FlashRam when osFlash* is
     /// bound, else SramBanked).
@@ -145,6 +148,8 @@ pub struct BootOptions {
     /// every boot binding and the dynamic recognizer (#768 A/B against #767);
     /// this keeps the host shims when discovery binds a whole kernel core.
     pub host_kernel: bool,
+    /// `None` keeps the cartridge save in memory, gone when the process exits.
+    pub save_storage: Option<SaveOpener>,
 }
 
 pub fn boot(
@@ -160,6 +165,7 @@ pub fn boot(
             log_tag: "corpus-reel",
             wait_pc_telemetry: false,
             host_kernel: false,
+            save_storage: None,
         },
     )
 }
@@ -187,6 +193,7 @@ pub fn boot_with_program(
         log_tag,
         wait_pc_telemetry,
         host_kernel,
+        save_storage,
     } = options;
     let raw_bytes = std::fs::read(rom_path).expect("read rom");
     let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
@@ -354,9 +361,11 @@ pub fn boot_with_program(
     if let Some(audio) = audio {
         fn64_abi::set_audio_backend(audio, fn64_cpu_runtime::RDRAM_LEN);
     }
-    fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
-        save_type,
-    )));
+    let rom_sha256_hex: String = normalized_digest.iter().map(|b| format!("{b:02x}")).collect();
+    fn64_abi::set_save(match save_storage {
+        Some(open) => open(save_type, &rom_sha256_hex),
+        None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type)),
+    });
     if let Some(handle) = flash_handle_vram {
         fn64_abi::set_flash_handle_vram(handle);
     }
@@ -464,10 +473,7 @@ pub fn boot_with_program(
 
     BootInfo {
         cart_id,
-        rom_sha256_hex: normalized_digest
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+        rom_sha256_hex,
         save_type: format!("{save_type:?}"),
         host_kernel: has_host_kernel,
     }

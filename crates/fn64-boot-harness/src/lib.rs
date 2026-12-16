@@ -12,6 +12,7 @@ mod audio_output;
 mod boot_context;
 mod controller_ports;
 pub mod field_replay;
+pub mod save_file;
 
 pub use audio_output::{
     pace_live_audio_output, wire_live_audio_output, LiveAudioOutput, LiveAudioPaceError,
