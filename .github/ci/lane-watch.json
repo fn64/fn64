@@ -113,7 +113,7 @@
     "steward-*"
   ],
   "launchd_ok_markers": {
-    "corpus-nightly": "outside the window|bridge tick rc=",
+    "corpus-nightly": "^nightly: |bridge tick rc=",
     "main-watch": "green|inconclusive|checked"
   },
   "launchd_clear_markers": {
