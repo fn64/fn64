@@ -1723,6 +1723,15 @@ fn execute_boot_capture_run_isolated(
         mem.store_w(vaddr, word);
     }
 
+    if let Some(writeback) = fn64_abi::Ipl3RspWriteback::from_rom(&rom.bytes) {
+        if writeback.overlapping_row(boot_phys_start..boot_phys_end).is_some() {
+            return Err(BootCaptureError::InvalidBootGeometry {
+                reason: "boot bank overlaps IPL3 RSP writeback".into(),
+            });
+        }
+        writeback.install(&mut rdram_backing);
+    }
+    let mut mem = Rdram::new(&mut rdram_backing);
     let boot_va_span = VirtualSpan::try_new(boot_va_start, boot_va_end)
         .expect("validated boot VA span");
     let boot_phys_span = PhysicalSpan::try_new(boot_phys_start, boot_phys_end)

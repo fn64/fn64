@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn ipl3_rsp_writeback_respects_executable_and_publication_boundaries() {
+    let rom = [0x55; 0x1000];
+    let row = 0x802f_b1f0;
+    let gap = row + 8;
+    for (entry, publish) in [(row, None), (gap, Some(row + 4)), (gap, Some(gap))] {
+        let install = bootstrap_test_install_at(GuestPc::new(entry), 0x5555_5555);
+        let mut transaction = install
+            .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+            .unwrap();
+        assert!(transaction.rsp_writeback.is_none());
+        transaction.rsp_writeback = Some(crate::Ipl3RspWriteback::for_6105(&rom));
+        if let Some(address) = publish {
+            transaction.publish_resident_rom_image(0x20, address, 4).unwrap();
+        }
+        let result = transaction.commit();
+        if publish == Some(gap) {
+            let validated = result.unwrap();
+            let view = fn64_runtime::RdramView::from_storage(&validated.storage);
+            assert_eq!(view.read_u32(fn64_runtime::RdramAddr::from_offset(0x2fb1f0)), 0x5555_5555);
+        } else {
+            assert!(matches!(
+                result,
+                Err(BootstrapImportErrorV1::Ipl3RspWriteConflict {
+                    row_start: 0x2fb1f0,
+                    row_end: 0x2fb1f8,
+                })
+            ));
+        }
+    }
+}
+
+#[test]
 fn bootstrap_import_installs_complete_cold_ipl_globals() {
     let install = bootstrap_test_install(0x2402_0001);
     for (tv_type, expected_tv) in [

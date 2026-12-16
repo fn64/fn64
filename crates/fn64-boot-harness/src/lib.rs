@@ -209,6 +209,9 @@ pub fn seed_ipl3_image(rdram: &mut [u8], rom: &[u8]) {
         fn64_runtime::RdramAddr::from_offset(RDRAM_START),
         &rom[ROM_START..rom_end],
     );
+    if let Some(writeback) = fn64_abi::Ipl3RspWriteback::from_rom(rom) {
+        writeback.install(rdram);
+    }
 }
 
 /// Copy game-declared always-resident images from their ROM ranges into their
@@ -216,6 +219,7 @@ pub fn seed_ipl3_image(rdram: &mut [u8], rom: &[u8]) {
 /// resident; this function only enforces and performs that geometry.
 pub fn seed_resident_sections(rdram: &mut [u8], rom: &[u8], sections: &[(u32, u32, u32)]) {
     let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
+    let writeback = fn64_abi::Ipl3RspWriteback::from_rom(rom);
     for &(rom_addr, ram_addr, size) in sections {
         assert!(
             size != 0,
@@ -238,6 +242,12 @@ pub fn seed_resident_sections(rdram: &mut [u8], rom: &[u8], sections: &[(u32, u3
             rdram_addr.offset(),
             view.len()
         );
+        if let Some(writeback) = writeback {
+            assert!(
+                writeback.overlapping_row(rdram_addr.offset()..rdram_end as u32).is_none(),
+                "resident section at {ram_addr:#x} overlaps IPL3 RSP writeback"
+            );
+        }
         view.write_logical_bytes(rdram_addr, &rom[rom_start..rom_end]);
     }
 }

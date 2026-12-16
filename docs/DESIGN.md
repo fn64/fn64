@@ -931,7 +931,15 @@ one 6105 title starts its main thread only when `osCicId == 6105`.
 The same 6105/7105 digest selects the RSP side of the skipped cold boot.
 The ABI runs the cartridge's own IPL3 RSP program with the relocated boot
 image and the portion of the PI transfer it samples. The scalar and vector
-registers survive BREAK. The CPU exit loop fills DMEM and IMEM with its end
+registers survive BREAK. The generated-C harness, validated bootstrap import
+and boot capture install the final IMEM writeback after the boot copy.
+The RSP program at cartridge offsets `0x848..0x868` sets the transfer
+registers for 24 eight-byte rows. The ABI checks those registers against
+the modeled request. The source window is inferred from guest reads
+(see the handoff assumptions below). Bootstrap import rejects an overlap
+with any published or watched executable range, including an unloaded
+generation. Such a collision needs an explicit image admission rule.
+The CPU exit loop fills DMEM and IMEM with its end
 pointer before the first task. The 6103/7103 CPU exit loop instead fills
 both banks with ones and then writes `0x000017d7` to the first IMEM word.
 These writes are measured observations of that IPL3 build (offsets

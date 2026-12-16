@@ -445,7 +445,25 @@ that path.
   image at `0x7d4..0x874`, semaphore loop and two-bank exit fill are local
   observations of this IPL3 build under the clean-room protocol. The initial
   DMA address is inferred from two independent first-task consumers of r11.
-  The scratch image models inputs to the RSP, not all IPL3 RDRAM side effects.
+- **IMEM writeback:** The same IPL3 program sets up an IMEM write DMA at
+  cartridge offsets `0x848..0x868`. Its register writes select IMEM `0x120`,
+  physical RDRAM `0x2fb1f0`, and 24 eight-byte rows with stride `0xff0`.
+  The boot RDRAM owners install those rows because the register handoff
+  runs in scratch memory. Leaving the destination zero stalls b6347d9f1f75
+  before VI setup. A scan of 19 matching inputs (13 distinct after byte
+  order normalization) found references to the two row addresses in seven
+  distinct images. Comparisons in 159dde164c47 and 21c0c73d97d5 identify
+  the second word of row 0 and first word of row 3
+  with unique words at offsets `0x73c` and `0x750` in this stage 2 image.
+  b6347d9f1f75 checks the latter. Both positions give the
+  same cartridge offset minus IMEM offset, `0x618`. Model the contiguous
+  source `0x120..0x1e0` from `0x738..0x7f8` in the normalized cartridge.
+  This is an inference for the DMA window. Only two of its words have
+  independent comparisons. This includes an assumption that the last
+  36 bytes also cover the beginning of the RSP program at `0x7d4`. Its
+  interpreter PC is relative to the isolated program. The IPL3 prologue
+  at `0x40..0x78` updates SP memory using prior contents. The cartridge
+  alone does not establish the full pre-start IMEM image.
 - **Alternatives and evidence:** Resetting the RSP loses the register file.
   On 49acd3885f13 and 159dde164c47, the first task takes a different path.
   Subsequent SP DMAs replace CPU instructions at physical `0x828e0` and
@@ -453,7 +471,9 @@ that path.
   because the first task also reads DMEM. No guest code or DMA is suppressed.
 - **Settlement:** Capture SP DMA registers before the RSP start and use a
   first-task register dump on hardware to check r5, r11, vector state and
-  both banks. Recheck the two cases and the full digest cohort.
+  both banks. Capture IMEM before the write DMA or read all 24 destination
+  rows at cartridge entry to verify the contiguous mapping. Recheck the
+  full digest cohort.
 
 ## 11. The combiner's `NOISE` value
 

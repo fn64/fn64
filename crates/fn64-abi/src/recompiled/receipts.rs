@@ -565,6 +565,10 @@ pub enum BootstrapImportErrorV1 {
         start: u32,
         end: u32,
     },
+    Ipl3RspWriteConflict {
+        row_start: u32,
+        row_end: u32,
+    },
     ConflictingPublication {
         existing_start: u32,
         existing_end: u32,
@@ -805,6 +809,7 @@ pub struct BootstrapImportTransactionV1<'a> {
     /// would leave the published bytes momentarily in two places.
     pub(super) storage: crate::write_barrier::ProcessRdram,
     tv_type: fn64_runtime::TvType,
+    pub(super) rsp_writeback: Option<crate::Ipl3RspWriteback<'a>>,
     publications: Vec<BootstrapPublicationEvidenceV1>,
 }
 
@@ -839,6 +844,7 @@ impl<'a> BootstrapImportTransactionV1<'a> {
             rom_sha256: sha2::Sha256::digest(rom).into(),
             storage,
             tv_type,
+            rsp_writeback: crate::Ipl3RspWriteback::from_rom(rom),
             publications: Vec::new(),
         })
     }
@@ -969,6 +975,21 @@ impl<'a> BootstrapImportTransactionV1<'a> {
             )
         });
         let watched_ranges = executable_physical_ranges(self.install);
+        if let Some(writeback) = self.rsp_writeback {
+            // An IPL residue cannot stand in for an executable publication or
+            // silently replace bytes already bound to a ROM image digest.
+            let mut reserved = watched_ranges
+                .iter()
+                .map(|&(start, end)| start..end)
+                .chain(self.publications.iter().map(|p| p.physical_start..p.physical_end));
+            if let Some(row) = reserved.find_map(|span| writeback.overlapping_row(span)) {
+                return Err(BootstrapImportErrorV1::Ipl3RspWriteConflict {
+                    row_start: row.start,
+                    row_end: row.end,
+                });
+            }
+            writeback.install(&mut self.storage);
+        }
         validate_initial_entry_image(self.install, &self.storage)?;
         let view = fn64_runtime::RdramView::from_storage(&self.storage);
         let initial_generations = self

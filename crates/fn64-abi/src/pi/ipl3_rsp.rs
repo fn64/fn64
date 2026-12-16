@@ -56,12 +56,79 @@ pub(super) fn handoff(
     release_after_dma(&mut machine, &words, start.pc, cpu_cycles * 2 / 3);
     let write = run_imem(&words, start.pc, &mut machine, 2048);
     assert_eq!(write.reason, RspExitReason::ImemDmaWrite);
-    let mut imem = [0; BANK_SIZE];
-    imem[..code.len()].copy_from_slice(code);
-    machine.complete_imem_dma_write(&imem);
+    complete_ipl3_write(&mut machine, rom);
     let halt = run_imem(&words, machine.ctx.resume_address, &mut machine, 16);
     assert_eq!(halt.reason, RspExitReason::Broke);
     Some(machine.snapshot_architectural_state())
+}
+
+// Latched registers from the transfer at cartridge offsets 0x848..0x868.
+// The full handoff checks the interpreted request against this shape.
+const WRITEBACK: fn64_runtime::SpDmaRequest = fn64_runtime::SpDmaRequest {
+    direction: fn64_runtime::SpDmaDirection::RspToRdram,
+    mem_addr: RspMemAddr::from_register(0x1120),
+    dram_addr: RdramAddr::from_offset(0x2fb1f0),
+    encoded_len: 0xfe81_7000,
+};
+
+/// The IMEM bytes that IPL3 sends to RDRAM before the CPU clears both SP banks.
+#[derive(Clone, Copy)]
+pub struct Ipl3RspWriteback<'a>(&'a [u8]);
+
+impl<'a> Ipl3RspWriteback<'a> {
+    pub fn from_rom(rom: &'a [u8]) -> Option<Self> {
+        (Ipl3Build::identify(rom) == Ipl3Build::Cic6105Or7105).then(|| Self::for_6105(rom))
+    }
+
+    pub(crate) fn for_6105(rom: &'a [u8]) -> Self {
+        // Two consumer positions imply the same contiguous IMEM mapping
+        // for this window (HARDWARE-AMBIGUITY §10).
+        Self(&rom[0x738..0x738 + WRITEBACK.total_bytes()])
+    }
+
+    fn rows(self) -> impl Iterator<Item = std::ops::Range<u32>> {
+        let stride = WRITEBACK.line_len() + WRITEBACK.skip();
+        (0..WRITEBACK.line_count()).map(move |i| {
+            let start = WRITEBACK.dram_addr.offset() + (i * stride) as u32;
+            start..start + WRITEBACK.line_len() as u32
+        })
+    }
+
+    pub fn overlapping_row(self, span: std::ops::Range<u32>) -> Option<std::ops::Range<u32>> {
+        if span.is_empty() {
+            return None;
+        }
+        self.rows()
+            .find(|row| row.start < span.end && span.start < row.end)
+    }
+
+    pub fn install(self, storage: &mut [u8]) {
+        let end = self.rows().last().unwrap().end as usize;
+        assert!(
+            storage.len() >= end,
+            "6105 IPL3 writeback requires {end:#x} bytes"
+        );
+        let mut view = RdramViewMut::from_storage(storage);
+        for (row, bytes) in self.rows().zip(self.0.chunks_exact(WRITEBACK.line_len())) {
+            view.write_logical_bytes(RdramAddr::from_offset(row.start), bytes);
+        }
+    }
+}
+
+fn complete_ipl3_write(machine: &mut RspMachine<'_>, rom: &[u8]) {
+    let state = machine.snapshot_architectural_state();
+    let request = fn64_runtime::SpDmaRequest {
+        direction: fn64_runtime::SpDmaDirection::RspToRdram,
+        mem_addr: RspMemAddr::from_register(state.dma_mem_address()).dma_aligned(),
+        dram_addr: RdramAddr::from_offset(state.dma_dram_address() & 0x00ff_fff8),
+        encoded_len: state.dma_write_length(),
+    };
+    assert_eq!(request, WRITEBACK, "unexpected 6105 IPL3 IMEM DMA");
+    let mut imem = [0; BANK_SIZE];
+    let start = request.mem_addr.offset();
+    imem[start..start + request.total_bytes()].copy_from_slice(Ipl3RspWriteback::for_6105(rom).0);
+    machine.complete_imem_dma_write(&imem);
+    assert!(machine.take_unpopulated_dma().is_empty());
 }
 
 fn release_after_dma(machine: &mut RspMachine<'_>, words: &[u32], pc: u32, cycles: u64) {
@@ -109,6 +176,58 @@ pub(super) fn finish(ipl3: Ipl3Build, memory: &mut RspMemory) {
 mod tests {
     use super::*;
     use fn64_runtime::RspMemoryBank;
+
+    #[test]
+    fn ipl3_rsp_writeback_preserves_each_strided_imem_row() {
+        let rom: [u8; BANK_SIZE] = std::array::from_fn(|i| (i ^ (i >> 8)) as u8);
+        let mut storage = vec![0x5a; DEFAULT_RDRAM_SIZE];
+        let mut machine = RspMachine::new(&mut storage);
+        machine.set_dma_mem(0x1120);
+        machine.set_dma_dram(0x2fb1f0);
+        assert_eq!(
+            machine.dma_write(0xfe81_7000),
+            Some(RspExitReason::ImemDmaWrite)
+        );
+        complete_ipl3_write(&mut machine, &rom);
+        drop(machine);
+        let mut live = vec![0x5a; DEFAULT_RDRAM_SIZE];
+        let writeback = Ipl3RspWriteback::for_6105(&rom);
+        assert_eq!(writeback.overlapping_row(0x2fb1f4..0x2fb1f4), None);
+        writeback.install(&mut live);
+        assert!(live == storage, "boot writeback differs from SP DMA");
+        let view = fn64_runtime::RdramView::from_storage(&storage);
+        for row in 0..24 {
+            let destination = 0x2fb1f0 + row * 0xff0;
+            let source = 0x738 + row as usize * 8;
+            assert_eq!(
+                view.read_logical_bytes(RdramAddr::from_offset(destination), 8),
+                rom[source..source + 8],
+                "row {row}"
+            );
+            assert_eq!(view.read_u8(RdramAddr::from_offset(destination - 1)), 0x5a);
+            assert_eq!(view.read_u8(RdramAddr::from_offset(destination + 8)), 0x5a);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected 6105 IPL3 IMEM DMA")]
+    fn ipl3_rsp_writeback_rejects_a_different_imem_source() {
+        let mut storage = vec![0; DEFAULT_RDRAM_SIZE];
+        let mut machine = RspMachine::new(&mut storage);
+        machine.set_dma_mem(0x1100);
+        machine.set_dma_dram(0x2fb1f0);
+        assert_eq!(
+            machine.dma_write(0xfe81_7000),
+            Some(RspExitReason::ImemDmaWrite)
+        );
+        complete_ipl3_write(&mut machine, &[0; BANK_SIZE]);
+    }
+
+    #[test]
+    #[should_panic(expected = "6105 IPL3 writeback requires")]
+    fn ipl3_rsp_writeback_rejects_short_storage() {
+        Ipl3RspWriteback::for_6105(&[0; BANK_SIZE]).install(&mut [0; 64]);
+    }
 
     #[test]
     fn ipl3_rsp_fast_forward_agrees_with_repeated_polls() {

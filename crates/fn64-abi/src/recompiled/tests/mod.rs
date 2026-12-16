@@ -271,8 +271,11 @@ fn install_test_program(bank: BankId, artifact_byte: u8) -> CatalogBlockProgramV
 }
 
 fn bootstrap_test_install(expected_word: u32) -> CatalogGenerationInstallV1 {
+    bootstrap_test_install_at(INSTALL_PC, expected_word)
+}
+
+fn bootstrap_test_install_at(entry: GuestPc, expected_word: u32) -> CatalogGenerationInstallV1 {
     let bank = INSTALL_BANK;
-    let entry = GuestPc::new(0x8000_7000);
     let mut program = BlockProgram::new();
     program
         .register(
