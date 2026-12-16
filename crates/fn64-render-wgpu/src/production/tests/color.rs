@@ -5688,3 +5688,51 @@ fn deferred_gpu_resident_recreate_device_resets_committed_vi_scanout_pass() {
         assert_eq!(&post_vi.rgba8()[0..4], &expected_rgb);
     }
 }
+
+/// **Six color images in one transaction retire (#301).** Two corpus
+/// ROMs refused a fill as `RegistryFull`/`TransactionHoldsEveryResident`
+/// with four residents; measured on a capacity-16 experiment build, their
+/// transactions hold at most five and six targets.
+#[test]
+fn a_transaction_holding_six_color_targets_publishes_every_fill() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    let staged = publish_one_fill(&mut backend, &mut session, distinct_target_fill_words(6));
+
+    let mut targets: Vec<u32> = staged
+        .iter()
+        .map(|write| match write.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => (range.start().get() - FILL_TARGET_ADDRESS) / FILL_TARGET_STRIDE,
+            other => panic!("a render-target write must name an RDRAM range, got {other:?}"),
+        })
+        .collect();
+    targets.dedup();
+    assert_eq!(targets.len(), 6, "every target's fill is staged");
+}
+
+/// **The bound is still a named refusal past capacity.** A seventh
+/// distinct target in the same transaction is refused as
+/// `TransactionHoldsEveryResident`, never silently dropped.
+#[test]
+fn a_transaction_holding_seven_color_targets_is_refused_by_name() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    let request = session.plan_request(capture(distinct_target_fill_words(7)));
+    let error = match backend.plan_raw_dpc(request) {
+        Err(error) => error.to_string(),
+        Ok(planned) => {
+            let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+            backend
+                .execute_raw_dpc(bound)
+                .expect_err("a seventh target must be refused")
+                .to_string()
+        }
+    };
+    assert!(
+        error.contains("registry is full at 6 residents")
+            && error.contains("the current transaction holds every resident"),
+        "{error}"
+    );
+}

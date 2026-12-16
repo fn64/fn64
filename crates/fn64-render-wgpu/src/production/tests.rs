@@ -1211,6 +1211,30 @@ fn whole_target_fill_words() -> Vec<u32> {
     words
 }
 
+/// One whole-target fill into each of `targets` disjoint RGBA16 color
+/// images, all in one packet, so the transaction holds every target at
+/// once.
+const FILL_TARGET_STRIDE: u32 = FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT * 2;
+
+fn distinct_target_fill_words(targets: u32) -> Vec<u32> {
+    let mut words = Vec::new();
+    words.extend(fill_cycle_other_mode(0));
+    for index in 0..targets {
+        words.extend([
+            word(SET_COLOR_IMAGE, 2 << 19 | (FILL_TARGET_WIDTH - 1)),
+            FILL_TARGET_ADDRESS + index * FILL_TARGET_STRIDE,
+        ]);
+        words.extend(set_fill_color(0x0842_1085 + index));
+        words.extend(fill_rectangle(
+            0,
+            0,
+            FILL_TARGET_WIDTH - 1,
+            FILL_TARGET_HEIGHT - 1,
+        ));
+    }
+    words
+}
+
 /// Three fills of one target in one packet. The first establishes every
 /// byte; the next two patch disjoint rectangles, leaving observable
 /// pixels from all three commands in the final resident image.

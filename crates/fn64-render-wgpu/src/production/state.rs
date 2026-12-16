@@ -816,14 +816,17 @@ pub(super) fn validate_compute_probe_output(
 /// Memory bound on resident color targets, not a hardware limit: any RDRAM
 /// address can be a color image, and a full registry evicts its least
 /// recently installed resident that is committed to RDRAM and not pinned by
-/// the current transaction (`ColorTargetRegistry`). 4 covers one
-/// transaction's usual working set: a color image, a Z-adjacent second
-/// target, and headroom. Every task batch deep-clones the registry
-/// (`task_compute_census` `registry_clone_bytes`), so a larger bound costs a
-/// larger copy per batch; raise it only on measured in-transaction overflow,
-/// `RegistryFullCause::TransactionHoldsEveryResident`. Presentation geometry
+/// the current transaction (`ColorTargetRegistry`). Every task batch
+/// deep-clones the registry (`task_compute_census` `registry_clone_bytes`),
+/// so a larger bound costs a larger copy per batch; raise it only on
+/// measured in-transaction overflow,
+/// `RegistryFullCause::TransactionHoldsEveryResident`. 6 is the largest
+/// measured need that a raise clears: one corpus ROM's transactions hold six
+/// targets, and 20 control ROMs never held more than 4. Another ROM needs at
+/// least seven; under a bound of 16 it stops instead on the one-extent
+/// `SetZImage` check, so a raise would not clear it. Presentation geometry
 /// keeps at most this many banks, one per resident it mirrors.
-pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 4;
+pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 6;
 
 /// One admitted color-target write, staged and validated during
 /// `execute_raw_dpc` but deliberately **not yet published** into the

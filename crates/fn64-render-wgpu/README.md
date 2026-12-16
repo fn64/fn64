@@ -120,11 +120,11 @@ cleared by a full-extent `CycleType::Fill` fill.
 
 `ColorTargetRegistry` is a bounded cache over guest RDRAM, since any RDRAM
 address can be a color image. It holds at most `COLOR_TARGET_REGISTRY_CAPACITY`
-(4) residents. A new key evicts the least recently installed resident whose
+(6) residents. A new key evicts the least recently installed resident whose
 bytes RDRAM already holds and that the current transaction does not write,
 so the evicted key's next write seeds from RDRAM at a generation above the
 retired watermark. `TargetError::RegistryFull` remains only for a
-transaction that alone needs more than four distinct non-overlapping targets,
+transaction that alone needs more than six distinct non-overlapping targets,
 or a full registry whose unpinned residents are ahead of RDRAM under
 `DpcReadbackMode::DeferredGpuResident`.
 

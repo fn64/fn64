@@ -10,8 +10,8 @@ use super::*;
 const W: u32 = 16;
 const H: u32 = 8;
 const IMAGE_BYTES: usize = (W * H * 2) as usize;
-/// One more image than `COLOR_TARGET_REGISTRY_CAPACITY` (4) holds.
-const IMAGES: u32 = 5;
+/// One more image than `COLOR_TARGET_REGISTRY_CAPACITY` (6) holds.
+const IMAGES: u32 = 7;
 
 fn image_address(index: u32) -> u32 {
     TARGET_ADDRESS + index * 0x400
@@ -163,7 +163,7 @@ impl Lanes {
 #[test]
 fn more_color_images_than_registry_slots_evict_and_match_the_reference() {
     let mut lanes = Lanes::new();
-    let colours: [u16; IMAGES as usize] = [0xF801, 0x07C1, 0x003F, 0xFFC1, 0x8421];
+    let colours: [u16; IMAGES as usize] = [0xF801, 0x07C1, 0x003F, 0xFFC1, 0x8421, 0x4211, 0xC631];
     for (image, &colour) in (0..IMAGES).zip(&colours) {
         lanes
             .run(&full_fill(image, colour))
