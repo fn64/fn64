@@ -712,6 +712,10 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   A job with `diff_against` is an A/B arm of that job: it is recorded as a
   candidate at the night's sha with `record --ab-arm`, which logs no
   regressions, and the report shows its stage moves against that job.
+  A census job with `roms_file` (an absolute path to a private JSON
+  `{"roms": [sha256 prefix, 12+ hex]}`) runs only those ROMs, so an arm too
+  slow for the whole corpus fits the window. Its A/B compares the ROMs both
+  arms ran. A prefix that names no ROM, or more than one, stops the job.
 - **Watch list:** `queue.json`'s optional `watch` names ROMs to follow
   until their drop is explained: `{"rom": <sha256 prefix, 12+ hex>,
   "good_run": <ledger run where it was last good>, "note": <why>}`. A

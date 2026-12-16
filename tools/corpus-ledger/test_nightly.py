@@ -275,6 +275,8 @@ class NightlyTests(unittest.TestCase):
             ([{"id": "c", "kind": "command", "priority": 1, "enabled": True, "argv": None}], "needs argv"),
             ([{"id": "c", "kind": "reel", "priority": 1}], "kind must be"),
             ([{"id": "c", "kind": "census", "priority": 1, "diff_against": "nope"}], "unknown job"),
+            ([{"id": "c", "kind": "census", "priority": 1, "roms_file": "subset.json"}], "roms_file"),
+            ([{"id": "c", "kind": "stage-d", "priority": 1, "roms_file": "/x/subset.json"}], "roms_file"),
         ]
         for jobs, msg in bad:
             self.queue(jobs)
@@ -293,6 +295,27 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(cap.call_count, 1)
         nightly.QUEUE.unlink()
         self.assertEqual(nightly.load_queue()["jobs"], nightly.DEFAULT_QUEUE["jobs"])
+
+    def test_a_census_arm_with_roms_file_runs_only_the_roms_it_names(self):
+        subset = Path(self.tmp.name) / "subset.json"
+        subset.write_text(json.dumps({"roms": [ROMS[1][:12], ROMS[2]]}))
+        self.queue([
+            {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+             "record": {"kind": "census-600f", "scope": "main"}},
+            {"id": "census-sub", "kind": "census", "priority": 20, "enabled": True, "args": ["--x"],
+             "diff_against": "census-default", "roms_file": str(subset),
+             "record": {"kind": "census-600f", "scope": "candidate", "label": "sub"}},
+        ])
+        night = self.night()
+        self.assertEqual([e["sha256"] for e in night.census_entries(night.jobs()[1])], ROMS[1:])
+        self.assertEqual(night.census_entries(night.jobs()[0]), night.index())
+        self.assertTrue(night.run())
+        rows = (night.dir / "census-sub" / "census-600f.jsonl").read_text().splitlines()
+        self.assertEqual(sorted(json.loads(r)["sha256"] for r in rows), ROMS[1:])
+        self.assertIn("2 ROMs in both arms.", (night.dir / "report.md").read_text())
+        subset.write_text(json.dumps({"roms": ["f" * 12]}))
+        with self.assertRaisesRegex(nightly.NightlyError, "names 0 ROMs"):
+            night.census_entries(night.jobs()[1])
 
     def test_census_resumes_records_and_reports_with_the_ab_arm(self):
         self.queue([

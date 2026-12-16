@@ -241,6 +241,9 @@ def load_queue(path: Path | None = None) -> dict:
                 raise NightlyError(f"{path}: job {jid}: trials must be a positive integer")
         if job["kind"] == "census" and not all(isinstance(a, str) for a in job.get("args", [])):
             raise NightlyError(f"{path}: job {jid}: args must be strings")
+        if job.get("roms_file") is not None and not (job["kind"] == "census" and isinstance(job["roms_file"], str)
+                                                     and os.path.isabs(job["roms_file"])):
+            raise NightlyError(f"{path}: job {jid}: roms_file (an absolute path) is for census jobs")
     for w in q.get("watch", []):
         if not (isinstance(w, dict) and isinstance(w.get("rom"), str) and re.fullmatch(r"[0-9a-f]{12,64}", w["rom"])
                 and isinstance(w.get("good_run"), int) and w["good_run"] > 0 and isinstance(w.get("note", ""), str)
@@ -392,13 +395,29 @@ class Night:
 
     # -- jobs --
 
+    def census_entries(self, job: dict) -> list[dict]:
+        """The night's index, or only the ROMs a job's roms_file names: a JSON
+        {"roms": [sha256 prefix, 12+ hex]}. A prefix that names no ROM, or more
+        than one, stops the job."""
+        if not job.get("roms_file"):
+            return self.index()
+        everyone = self.index(limit=False)
+        chosen = set()
+        for prefix in json.loads(Path(job["roms_file"]).read_text())["roms"]:
+            hits = [e["sha256"] for e in everyone if re.fullmatch(r"[0-9a-f]{12,64}", prefix)
+                    and e["sha256"].startswith(prefix)]
+            if len(hits) != 1:
+                raise NightlyError(f"{job['id']}: roms_file {job['roms_file']}: {prefix!r} names {len(hits)} ROMs")
+            chosen |= set(hits)
+        return [e for e in self.index() if e["sha256"] in chosen]
+
     def run_census(self, job: dict) -> list[Path]:
         jdir = private_dir(self.dir / job["id"])
         rows_path = jdir / "census-600f.jsonl"
         done = set()
         if rows_path.exists():
             done = {json.loads(line)["sha256"] for line in rows_path.read_text().splitlines() if line.strip()}
-        todo = [e for e in self.index() if e["sha256"] not in done]
+        todo = [e for e in self.census_entries(job) if e["sha256"] not in done]
         k10 = self.binary("k10-probe")
         census_dir = private_dir(jdir / "diag-census") if job.get("diag_census") else None
         flags = " ".join(job.get("args", []))
