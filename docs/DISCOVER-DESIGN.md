@@ -142,7 +142,7 @@ Mechanically:
 3. Record SHA-256, SHA-1, and MD5 identities.
 4. Parse the ROM header, entrypoint, and boot region.
 5. Identify the complete IPL3 by exact digest where possible. The current
-   admitted public-standard clusters are CIC-6102/7101, 6103/7103, 6105/7105,
+   admitted public-standard clusters are CIC-6101, 6102/7101, 6103/7103, 6105/7105,
    6106/7106, and 7102. An unknown or truncated IPL3 remains an explicit
    frontier; it never inherits a zero relocation delta. The local-corpus
    SHA-256 clusters are cross-checked against the public IPL3 MD5 identities in
@@ -151,6 +151,13 @@ Mechanically:
    in one place, `fn64_runtime::Ipl3Build::sha256`; discovery, boot capture,
    the boot harness and corpus-reel all classify through `Ipl3Build::identify`.
 
+   - CIC-6101: SHA-256
+     `b99f06c4802c2377e31e388435955ef3e99c618a6d55d24699d828eb1075f1eb`
+     measured on `a8d31134f6d2`. Its IPL3 MD5
+     `900b4a5b68edb71f4c7ed52acd814fc5` and CRC32 `6170a4a1`
+     both match the public 6101 cluster above. [N64brew CIC-NUS](https://n64brew.dev/wiki/CIC-NUS)
+     specifies a load at the header entry, and [PIF-NUS](https://n64brew.dev/wiki/PIF-NUS)
+     lists the boot seed `0x3f`.
    - CIC-6102/7101: SHA-256
      `61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e`
    - CIC-6103/7103: SHA-256

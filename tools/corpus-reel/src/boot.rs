@@ -97,7 +97,8 @@ fn derive_cic_boot_context(rom: &[u8], entry_pc: u32) -> BootContext {
         fn64_runtime::Ipl3Build::Cic6103Or7103 => 0x78,
         fn64_runtime::Ipl3Build::Cic6105Or7105 => 0x91,
         fn64_runtime::Ipl3Build::Cic6106Or7106 => 0x85,
-        fn64_runtime::Ipl3Build::Cic6102Or7101
+        fn64_runtime::Ipl3Build::Cic6101
+        | fn64_runtime::Ipl3Build::Cic6102Or7101
         | fn64_runtime::Ipl3Build::Cic7102
         | fn64_runtime::Ipl3Build::Unrecognized => 0x3f,
     };

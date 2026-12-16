@@ -80,6 +80,10 @@ pub const BOOT_BANK: &str = "boot";
 /// whose zero delta is already proven above, returns 0 at 86.8%, so the
 /// method reproduces a known-good answer before being trusted on new data.
 ///
+/// The additional 6101 digest matches the public 6101 MD5 and CRC32 in
+/// the same CC0 table. N64brew CIC-NUS specifies the header entry as its
+/// load address. See docs/DISCOVER-DESIGN.md for the measurements.
+///
 /// Exact standard IPL3 identity whose boot-copy relocation is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecognizedIpl3 {
@@ -88,6 +92,7 @@ pub enum RecognizedIpl3 {
     Cic6105Or7105,
     Cic6106Or7106,
     Cic7102,
+    Cic6101,
 }
 
 impl RecognizedIpl3 {
@@ -97,6 +102,7 @@ impl RecognizedIpl3 {
             Ipl3Build::Cic6103Or7103 => Some(Self::Cic6103Or7103),
             Ipl3Build::Cic6105Or7105 => Some(Self::Cic6105Or7105),
             Ipl3Build::Cic6106Or7106 => Some(Self::Cic6106Or7106),
+            Ipl3Build::Cic6101 => Some(Self::Cic6101),
             Ipl3Build::Cic7102 => Some(Self::Cic7102),
             Ipl3Build::Unrecognized => None,
         }
@@ -104,7 +110,7 @@ impl RecognizedIpl3 {
 
     fn load_delta(self) -> u32 {
         match self {
-            Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Cic7102 => 0,
+            Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Cic7102 | Self::Cic6101 => 0,
             Self::Cic6103Or7103 => 0x10_0000,
             Self::Cic6106Or7106 => 0x20_0000,
         }
@@ -116,6 +122,7 @@ impl RecognizedIpl3 {
             Self::Cic6103Or7103 => "CIC-6103/7103 IPL3 (loads at entry - 0x100000)",
             Self::Cic6105Or7105 => "CIC-6105/7105 IPL3 (loads at header entry)",
             Self::Cic6106Or7106 => "CIC-6106/7106 IPL3 (loads at entry - 0x200000)",
+            Self::Cic6101 => "CIC-6101 IPL3 (loads at header entry)",
             Self::Cic7102 => "CIC-7102 IPL3 (loads at header entry)",
         }
     }

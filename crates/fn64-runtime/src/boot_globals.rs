@@ -13,7 +13,7 @@
 //!
 //! The words below that depend on the IPL3 build are measured observations of
 //! the cartridge IPL3 code (`docs/CLEAN-ROOM.md`, measured ROM observations),
-//! read from the unencrypted stage of every IPL3 build in the permitted local
+//! read from the unencrypted stage of measured IPL3 builds in the permitted local
 //! corpus and recorded in `docs/DESIGN.md` (boot harness allocation seam).
 
 use crate::rdram::DEFAULT_RDRAM_SIZE;
@@ -34,6 +34,8 @@ const IPL_BOOT_GLOBAL_STORAGE_END: usize = 0x3f4;
 pub const IPL3_ROM_START: usize = 0x40;
 pub const IPL3_ROM_END: usize = 0x1000;
 // Digests of ROM [0x40, 0x1000); provenance in fn64-discover-core `banks`.
+const IPL3_SHA256_CIC_6101: [u8; 32] =
+    hex32("b99f06c4802c2377e31e388435955ef3e99c618a6d55d24699d828eb1075f1eb");
 const IPL3_SHA256_CIC_6102_7101: [u8; 32] =
     hex32("61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e");
 const IPL3_SHA256_CIC_6103_7103: [u8; 32] =
@@ -83,18 +85,21 @@ pub enum Ipl3Build {
     Cic6106Or7106,
     /// Absent from the measured corpus.
     Cic7102,
+    /// Distinct NTSC IPL3. Its low-memory stores remain unmeasured.
+    Cic6101,
     /// Missing, truncated, or an IPL3 image with no measured digest.
     Unrecognized,
 }
 
 impl Ipl3Build {
     /// Every build with a measured digest.
-    pub const RECOGNIZED: [Self; 5] = [
+    pub const RECOGNIZED: [Self; 6] = [
         Self::Cic6102Or7101,
         Self::Cic6103Or7103,
         Self::Cic6105Or7105,
         Self::Cic6106Or7106,
         Self::Cic7102,
+        Self::Cic6101,
     ];
 
     pub fn identify(rom: &[u8]) -> Self {
@@ -117,6 +122,7 @@ impl Ipl3Build {
             Self::Cic6103Or7103 => Some(IPL3_SHA256_CIC_6103_7103),
             Self::Cic6105Or7105 => Some(IPL3_SHA256_CIC_6105_7105),
             Self::Cic6106Or7106 => Some(IPL3_SHA256_CIC_6106_7106),
+            Self::Cic6101 => Some(IPL3_SHA256_CIC_6101),
             Self::Cic7102 => Some(IPL3_SHA256_CIC_7102),
             Self::Unrecognized => None,
         }
@@ -129,7 +135,9 @@ impl Ipl3Build {
             Self::Cic6103Or7103 => CicIdStore::Writes(6103),
             Self::Cic6105Or7105 => CicIdStore::Writes(6105),
             Self::Cic6102Or7101 => CicIdStore::NotWritten,
-            Self::Cic6106Or7106 | Self::Cic7102 | Self::Unrecognized => CicIdStore::Unmeasured,
+            Self::Cic6106Or7106 | Self::Cic7102 | Self::Cic6101 | Self::Unrecognized => {
+                CicIdStore::Unmeasured
+            }
         }
     }
 
@@ -221,12 +229,13 @@ mod tests {
     use super::*;
     use crate::RdramView;
 
-    const ALL_BUILDS: [Ipl3Build; 6] = [
+    const ALL_BUILDS: [Ipl3Build; 7] = [
         Ipl3Build::Cic6102Or7101,
         Ipl3Build::Cic6103Or7103,
         Ipl3Build::Cic6105Or7105,
         Ipl3Build::Cic6106Or7106,
         Ipl3Build::Cic7102,
+        Ipl3Build::Cic6101,
         Ipl3Build::Unrecognized,
     ];
 
@@ -281,7 +290,12 @@ mod tests {
         assert_eq!(Ipl3Build::Cic6102Or7101.os_cic_id(), CicIdStore::NotWritten);
         assert_eq!(Ipl3Build::Cic6103Or7103.os_cic_id(), CicIdStore::Writes(6103));
         assert_eq!(Ipl3Build::Cic6105Or7105.os_cic_id(), CicIdStore::Writes(6105));
-        for unmeasured in [Ipl3Build::Cic6106Or7106, Ipl3Build::Cic7102, Ipl3Build::Unrecognized] {
+        for unmeasured in [
+            Ipl3Build::Cic6106Or7106,
+            Ipl3Build::Cic7102,
+            Ipl3Build::Cic6101,
+            Ipl3Build::Unrecognized,
+        ] {
             assert_eq!(unmeasured.os_cic_id(), CicIdStore::Unmeasured);
         }
         assert!(Ipl3Build::Cic6105Or7105.stores_mem_size_at_0x3f0());

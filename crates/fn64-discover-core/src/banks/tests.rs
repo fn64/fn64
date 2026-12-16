@@ -606,6 +606,19 @@
     }
 
     #[test]
+    fn cic6101_digest_selects_the_unrelocated_header_entry() {
+        let build = Ipl3Build::RECOGNIZED
+            .into_iter()
+            .find(|&build| {
+                ipl3_digest_hex(build) == "b99f06c4802c2377e31e388435955ef3e99c618a6d55d24699d828eb1075f1eb"
+            })
+            .expect("CIC-6101 IPL3 digest");
+        let cluster = RecognizedIpl3::from_build(build).unwrap();
+        assert_eq!(cluster.load_delta(), 0);
+        assert_eq!(cluster, RecognizedIpl3::Cic6101);
+    }
+
+    #[test]
     fn only_exact_standard_ipl3_builds_have_relocation_behavior() {
         let recognized: Vec<_> = Ipl3Build::RECOGNIZED
             .into_iter()
@@ -619,6 +632,7 @@
                 RecognizedIpl3::Cic6105Or7105,
                 RecognizedIpl3::Cic6106Or7106,
                 RecognizedIpl3::Cic7102,
+                RecognizedIpl3::Cic6101,
             ]
         );
         assert_eq!(RecognizedIpl3::from_build(Ipl3Build::Unrecognized), None);
