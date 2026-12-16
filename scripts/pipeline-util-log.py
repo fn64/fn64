@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -128,13 +129,44 @@ def sccache_cores(rows, prev: dict[int, float], dt: float, reaped=gate_measure.r
     return {"cores": round(used / dt, 1) if used is not None and dt > 0 else None}, now
 
 
+TRIAL_DEADLINE_S = 20
+SAMPLE_DEADLINE_S = 25
+
+
+@contextlib.contextmanager
+def deadline(seconds: int, what: str):
+    """Abort a blocked call: under launchd an open() on /Volumes/External can wait for removable-
+    volume consent indefinitely. A raising SIGALRM handler ends it (PEP 475 retries only when the
+    handler returns), as SIGTERM ended the git that hung there on 16 Dec."""
+    def fire(*_):
+        raise TimeoutError(f"{what} took over {seconds} s")
+    old = signal.signal(signal.SIGALRM, fire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def external_ok(repo: str) -> bool:
+    """Whether this process can read the repo's git dir on /Volumes/External (launchd agents can
+    lose that consent; gates_running then reads 0 without complaint)."""
+    try:
+        os.listdir(Path(repo, ".git"))
+        return True
+    except OSError:
+        return False
+
+
 def trial_tick(load1: float, trial=None) -> str:
     """The concurrency trial's minute check; a failure is reported, never raised."""
     try:
         if trial is None:
             import pipeline_trial
             trial = pipeline_trial.Trial()
-        return trial.check(load1)
+        with deadline(TRIAL_DEADLINE_S, "the trial check"):
+            return trial.check(load1)
     except Exception as e:  # noqa: BLE001 - the sample is still written
         print(f"pipeline-util-log: ALERT: the concurrency trial check failed: {e!r}", file=sys.stderr)
         return f"error: {e!r}"
@@ -179,14 +211,15 @@ def sample(repo: str, prev_state: Path, load=None) -> dict:
     return {"t": int(now_t), "load1": round(load[0], 2), "load5": round(load[1], 2), "load15": round(load[2], 2),
             "build": pools["build"], "run": pools["run"], "ship_lock": ship_lock(repo),
             "gates_running": gates_running(repo), "rustc": rustc, "sccache": sccache, "landing_queue": landing_queue(repo),
-            "disk": disk()}
+            "disk": disk(), "external_ok": external_ok(repo)}
 
 
 def tick(repo: str, prev_state: Path, load, trial=None, sampler=None) -> dict:
     """One minute: the trial check first, so no sampling failure can skip a rollback."""
     status = trial_tick(load[0], trial)
     try:
-        record = (sampler or sample)(repo, prev_state, load)
+        with deadline(SAMPLE_DEADLINE_S, "sampling"):
+            record = (sampler or sample)(repo, prev_state, load)
     except Exception as e:
         print(f"pipeline-util-log: ALERT sampling failed: {e!r}", file=sys.stderr)
         record = {"t": int(time.time()), "error": repr(e), "disk": {"warn": False}}
@@ -291,6 +324,29 @@ def self_test() -> int:
         prev = Path(tmp) / "u.prev"
         prev.write_text("null")
         assert "build" in sample("/x", prev, (1.0, 1.0, 1.0)) and json.loads(prev.read_text())["t"]
+    # A deadline ends a read that would block forever (a pipe nobody writes, as an External open
+    # waiting for consent), and the trial check reports it instead of hanging the sampler.
+    global TRIAL_DEADLINE_S
+    r_fd, w_fd = os.pipe()
+
+    class BlockedTrial:
+        def check(self, load1):
+            return os.read(r_fd, 1)
+    saved, TRIAL_DEADLINE_S = TRIAL_DEADLINE_S, 1
+    try:
+        t0 = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            got = trial_tick(1.0, BlockedTrial())
+        assert got.startswith("error: TimeoutError") and time.monotonic() - t0 < 5, got
+        assert signal.getsignal(signal.SIGALRM) in (signal.SIG_DFL, None) and signal.alarm(0) == 0
+    finally:
+        TRIAL_DEADLINE_S = saved
+        os.close(r_fd)
+        os.close(w_fd)
+    with tempfile.TemporaryDirectory() as tmp:
+        assert external_ok(tmp) is False
+        Path(tmp, ".git").mkdir()
+        assert external_ok(tmp) is True
     print("pipeline-util-log self-test ok")
     return 0
 

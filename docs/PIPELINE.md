@@ -380,6 +380,8 @@ The pm repo installs a per-user LaunchAgent (`dev.fn64.pipeline-util-log`, via i
 `~/.local/state/pm/fn64-util.jsonl` (0600): 1/5/15-minute load, build and run pool
 `{active, capacity, waiting}`, the ship-lock holder, its age and waiters, running gates, the
 merge-train queue, cores used by rustc, and free GiB on the Data and External volumes.
+`external_ok` says whether the agent could read the repo's git dir on /Volumes/External: when it
+is false, running gates and the queue read 0 because they cannot be seen, not because they are idle.
 Use `sccache.cores` for compile load, not `rustc.cores`. sccache is the global rustc-wrapper,
 so rustc runs as a child of the sccache server, and most rustc processes start and end between
 two samples. `rustc.cores` counts only the rustc processes a sample sees (it reported 0 in 148
@@ -440,7 +442,12 @@ the order it lands, each landing separately with its measured saving:
    apart, ran the trial's check. The sampler runs that check before it samples. The check and its reports run no git
    binary: under launchd, git's open() of the runner worktree's gitfile, which points into
    /Volumes/External, blocks (it stalled the sampler for two hours on 16 Dec), while the sampler's
-   own Python reads there work; `gate_measure.git_common_dir` reads the gitfile instead. That check rolls
+   own Python reads there worked until consent was lost; `gate_measure.git_common_dir` reads the
+   gitfile instead. Launchd agents can lose /Volumes/External access altogether (from about 05:26Z
+   on 16 Dec, every External read failed or blocked), so: the idle check touches only ~/.config
+   and ~/.local (the flag only when a rollback left it); each sampler run bounds the trial check
+   (20 s) and the sample (25 s) with a SIGALRM deadline; each record carries `external_ok`; and
+   `start` also requires `external_ok` in those three records. That check rolls
    back to 3 and removes the flag when load1 was above 28 at ten samples in a row, when the window
    ends, when the trial's state or the policy cannot be used, or when it finds the marker with no
    active trial; a pm sync that rewrites the policy ends the trial without a write.
