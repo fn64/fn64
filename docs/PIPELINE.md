@@ -425,7 +425,28 @@ the order it lands, each landing separately with its measured saving:
    threads matched to the active builds. It is judged by landed fixes per hour and p50/p90
    enqueue-to-push time, and reverted if worse. Both come from `scripts/gate_measure.py
    report`; train results carry `enqueued` from 16 Dec, so a baseline under the current pool
-   policy has to build up before the trial changes it.
+   policy has to build up before the trial changes it. `scripts/pipeline_trial.py start
+   [--hours N]` sets the shared `build` pool to 2 in pm's installed `capacity-policy.json` (the
+   ship-lock holder's reserved slot stays on top), marks the file with the trial's id, and
+   creates `<git-common-dir>/fn64-gate-runs/trial-nextest-match`, under which local-gate.sh sets
+   NEXTEST_TEST_THREADS to the CARGO_BUILD_JOBS it picks before each step. It refuses until the
+   corpus-ledger nightly for the day has finished (the trial measures landings, not the batch),
+   unless the policy is byte for byte what pm's last sync installed (pool 3, unmarked), and unless
+   the minute utilization sampler's launchd job is loaded and its last three records, a minute
+   apart, ran the trial's check. The sampler runs that check before it samples. That check rolls
+   back to 3 and removes the flag when load1 was above 28 at ten samples in a row, when the window
+   ends, when the trial's state or the policy cannot be used, or when it finds the marker with no
+   active trial; a pm sync that rewrites the policy ends the trial without a write.
+   A rollback that cannot write stays pending, retries every minute and alerts. `stop` rolls back
+   by hand. `status` shows the `gate_measure.py report` saved for the N hours before the start
+   and the one for the trial window, saved at its end. Nonclaim: pm has no policy lock, so a
+   writer that lands between the trial's last re-read and its atomic replace is not detected
+   (accepted; pm deploys are held during a trial). Two mitigations: while a trial runs,
+   `~/.config/pm/capacity-trial-active` names it, for pm's daemon sync to warn about; and after
+   each rollback the trial writes back the exact policy bytes pm's last sync installed (the
+   commit and hash in `~/.config/pm/installed.json`), so a racing sync's write is reapplied. It
+   does so only over the exact bytes the trial wrote; an edit made during the trial is kept, and
+   the trial alerts.
 
 Deferred by the review:
 - shared writable targets;

@@ -12,7 +12,8 @@ Default output: ~/.local/state/pm/fn64-util.jsonl (0600). One record per sample:
   since then; a rustc that starts and ends between samples is missed, and most do), sccache
   {cores} (compile CPU the sccache server reaped since the previous sample, every compile it ran:
   the measure to use, since sccache is the global rustc-wrapper; null off macOS or across a
-  server restart), landing_queue (entries
+  server restart), trial (what the build-pool concurrency trial's minute check did:
+  pipeline_trial.py, which relies on this sampler to roll it back), landing_queue (entries
   waiting in the merge train), disk {data_free_gib, external_free_gib, warn}: warn is true below
   DISK_WARN_GIB (50) free on the Data volume, and a sample with warn also prints one line to stderr.
 "waiting" is the number of `build-slot.mjs exec --pool X` processes beyond the pool's live
@@ -22,6 +23,8 @@ near capacity (load1 near the core count) with waiting, ship-lock waiters and lo
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -125,6 +128,18 @@ def sccache_cores(rows, prev: dict[int, float], dt: float, reaped=gate_measure.r
     return {"cores": round(used / dt, 1) if used is not None and dt > 0 else None}, now
 
 
+def trial_tick(load1: float, trial=None) -> str:
+    """The concurrency trial's minute check; a failure is reported, never raised."""
+    try:
+        if trial is None:
+            import pipeline_trial
+            trial = pipeline_trial.Trial()
+        return trial.check(load1)
+    except Exception as e:  # noqa: BLE001 - the sample is still written
+        print(f"pipeline-util-log: ALERT: the concurrency trial check failed: {e!r}", file=sys.stderr)
+        return f"error: {e!r}"
+
+
 def free_gib(path: str) -> float | None:
     try:
         st = os.statvfs(path)
@@ -139,13 +154,13 @@ def disk() -> dict:
             "warn": data is not None and data < DISK_WARN_GIB}
 
 
-def sample(repo: str, prev_state: Path) -> dict:
+def sample(repo: str, prev_state: Path, load=None) -> dict:
     rows = ps_rows()
     try:
         prev = json.loads(prev_state.read_text())
         prev_t, prev_cpu = prev["t"], {int(k): v for k, v in prev["cpu"].items()}
         prev_srv = {int(k): v for k, v in prev.get("sccache", {}).items()}
-    except (OSError, ValueError, KeyError, AttributeError):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
         prev_t, prev_cpu, prev_srv = None, {}, {}
     now_t = time.time()
     dt = (now_t - prev_t) if prev_t else 0
@@ -155,7 +170,7 @@ def sample(repo: str, prev_state: Path) -> dict:
         prev_state.write_text(json.dumps({"t": now_t, "cpu": cpu_now, "sccache": srv_now}))
     except OSError:
         pass
-    load = os.getloadavg()
+    load = load or os.getloadavg()
     pools = {}
     for pool in ("build", "run"):
         s = pool_status(pool)
@@ -165,6 +180,18 @@ def sample(repo: str, prev_state: Path) -> dict:
             "build": pools["build"], "run": pools["run"], "ship_lock": ship_lock(repo),
             "gates_running": gates_running(repo), "rustc": rustc, "sccache": sccache, "landing_queue": landing_queue(repo),
             "disk": disk()}
+
+
+def tick(repo: str, prev_state: Path, load, trial=None, sampler=None) -> dict:
+    """One minute: the trial check first, so no sampling failure can skip a rollback."""
+    status = trial_tick(load[0], trial)
+    try:
+        record = (sampler or sample)(repo, prev_state, load)
+    except Exception as e:
+        print(f"pipeline-util-log: ALERT sampling failed: {e!r}", file=sys.stderr)
+        record = {"t": int(time.time()), "error": repr(e), "disk": {"warn": False}}
+    record["trial"] = status
+    return record
 
 
 def append(out: Path, record: dict) -> None:
@@ -186,8 +213,10 @@ def summary(out: Path, hours: float) -> str:
             continue
         if r.get("t", 0) >= cutoff:
             recs.append(r)
+    failed = sum(1 for r in recs if "error" in r)
+    recs = [r for r in recs if "error" not in r]
     if not recs:
-        return "no samples in the window"
+        return f"no samples in the window ({failed} failed)"
     def mean(xs):
         xs = [x for x in xs if x is not None]
         return round(sum(xs) / len(xs), 1) if xs else None
@@ -195,7 +224,7 @@ def summary(out: Path, hours: float) -> str:
         return round(100 * sum(1 for r in recs if pred(r)) / len(recs))
     load1 = sorted(r["load1"] for r in recs)
     lines = [
-        f"{len(recs)} samples over {hours:g} h",
+        f"{len(recs)} samples over {hours:g} h" + (f" ({failed} failed, left out)" if failed else ""),
         f"load1 mean {mean(load1)}, p90 {load1[int(0.9 * (len(load1) - 1))]}, max {load1[-1]}; above 24 for {frac(lambda r: r['load1'] > 24)}% of samples",
         f"build slots waiting: mean {mean([r['build']['waiting'] for r in recs])}, nonzero {frac(lambda r: r['build']['waiting'] > 0)}% of samples",
         f"run slots waiting: mean {mean([r['run']['waiting'] for r in recs])}, nonzero {frac(lambda r: r['run']['waiting'] > 0)}% of samples",
@@ -236,10 +265,32 @@ def self_test() -> int:
         text = summary(out, 1)
         assert "2 samples" in text and "above 24 for 50%" in text and "mean age when held 60.0 s" in text, text
         assert "min 10.0 GiB" in text and "below 50 GiB in 50%" in text, text
+        append(out, {"t": int(time.time()), "error": "TypeError()", "disk": {"warn": False}, "trial": "idle"})
+        assert "2 samples over 1 h (1 failed, left out)" in summary(out, 1), summary(out, 1)
         assert free_gib("/") > 0 and free_gib("/nonexistent-xyz") is None
         rec = sample(DEFAULT_REPO if Path(DEFAULT_REPO).is_dir() else tmp, Path(tmp) / "prev.json")
         assert {"t", "load1", "build", "run", "ship_lock", "gates_running", "rustc", "sccache", "disk"} <= set(rec), rec
         assert rec["sccache"]["cores"] is None, rec  # no previous sample
+
+    class FakeTrial:
+        def check(self, load1):
+            if load1 > 100:
+                raise OSError("boom")
+            return f"running at {load1}"
+    assert trial_tick(5.0, FakeTrial()) == "running at 5.0"
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        assert trial_tick(500.0, FakeTrial()) == "error: OSError('boom')"
+    assert "trial check failed" in err.getvalue()
+
+    def broken(*_):
+        raise TypeError("prev is null")
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        rec = tick("/x", Path("/nonexistent/prev"), (5.0, 0, 0), FakeTrial(), broken)
+    assert rec["trial"] == "running at 5.0" and "prev is null" in rec["error"] and "ALERT" in err.getvalue(), rec
+    with tempfile.TemporaryDirectory() as tmp:
+        prev = Path(tmp) / "u.prev"
+        prev.write_text("null")
+        assert "build" in sample("/x", prev, (1.0, 1.0, 1.0)) and json.loads(prev.read_text())["t"]
     print("pipeline-util-log self-test ok")
     return 0
 
@@ -258,7 +309,8 @@ def main() -> int:
     if args.cmd == "summary":
         print(summary(out, args.hours))
         return 0
-    record = sample(args.repo, out.with_name(out.stem + ".prev"))
+    load = os.getloadavg()  # one reading: the record rounds it, the trial check gets it raw
+    record = tick(args.repo, out.with_name(out.stem + ".prev"), load)
     append(out, record)
     if record["disk"]["warn"]:
         print(f"pipeline-util-log: WARNING Data volume has {record['disk']['data_free_gib']} GiB free (< {DISK_WARN_GIB})", file=sys.stderr)

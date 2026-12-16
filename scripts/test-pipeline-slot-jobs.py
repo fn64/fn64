@@ -88,6 +88,32 @@ class SlotJobs(unittest.TestCase):
     def test_an_unreadable_status_falls_back_to_six(self):
         self.assertEqual(self.jobs(3, FAKE_STATUS_FAIL="1"), "6")
 
+    def refresh_shell(self, script):
+        """local-gate.sh's own refresh_jobs, cut from the script, then SCRIPT in one shell. The picker
+        is a fake printing $PICK (exit 1 when it is empty); the real one is tested above."""
+        gate = (SCRIPT.parent / "local-gate.sh").read_text()
+        start = gate.index("refresh_jobs() {")
+        func = gate[start:gate.index("\n}\n", start) + 3]
+        root = Path(self.tmp.name) / "root"
+        (root / "scripts").mkdir(parents=True, exist_ok=True)
+        picker = root / "scripts" / "pipeline-slot-jobs.sh"
+        picker.write_text('#!/bin/sh\n[ -n "$PICK" ] || exit 1\necho "$PICK"\n')
+        picker.chmod(0o755)
+        body = f'set -euo pipefail\nnextest_default=5\ntrial_flag="$FLAG"\nNEXTEST_TEST_THREADS=5\n{func}{script}'
+        e = dict(os.environ, FN64_BUILD_JOBS_AUTO="1", FN64_BUILD_JOBS_CLI="cli", FLAG=str(root / "trial flag"))
+        r = subprocess.run(["bash", "-c", body], cwd=root, env=e, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_nextest_threads_follow_the_jobs_only_during_the_trial(self):
+        show = 'printf "%s %s;" "$CARGO_BUILD_JOBS" "$NEXTEST_TEST_THREADS";'
+        steps = ["PICK=4", "PICK=4", ': > "$FLAG"; PICK=4', 'PICK=3', 'rm "$FLAG"; PICK=4',
+                 ': > "$FLAG"; PICK=3', 'rm "$FLAG"; PICK=', ': > "$FLAG"; PICK=x']
+        script = " ".join(f"{step}; refresh_jobs; {show}" for step in steps)
+        # nextest: the default 5 outside the trial, the picked jobs during it, back to 5 when it
+        # ends, even when the next pick fails (empty) or is not a number.
+        self.assertEqual(self.refresh_shell("export PICK; " + script),
+                         "4 5;4 5;4 4;3 3;4 5;3 3;3 5;3 5;")
 
 if __name__ == "__main__":
     unittest.main()

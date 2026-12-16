@@ -87,6 +87,10 @@ fi
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
+nextest_default="$NEXTEST_TEST_THREADS"
+# While the build-pool concurrency trial runs (scripts/pipeline_trial.py), refresh_jobs matches
+# nextest's threads to the jobs it picks; the trial removes this file when it rolls back.
+trial_flag="$(git rev-parse --git-common-dir)/fn64-gate-runs/trial-nextest-match"
 
 # Per-step wall time: one JSON line per step in $FN64_GATE_TIMINGS (set by
 # pipeline-gate-run.py, next to the pidfile), slowest steps printed on exit.
@@ -131,8 +135,11 @@ trap gate_report EXIT
 refresh_jobs() {
   [[ "${FN64_BUILD_JOBS_AUTO:-}" == 1 && -n "${FN64_BUILD_JOBS_CLI:-}" ]] || return 0
   local picked
+  export NEXTEST_TEST_THREADS="$nextest_default"
   picked="$(scripts/pipeline-slot-jobs.sh "$FN64_BUILD_JOBS_CLI" --pick 2>/dev/null)" || return 0
-  [[ "$picked" =~ ^[0-9]+$ ]] && export CARGO_BUILD_JOBS="$picked"
+  [[ "$picked" =~ ^[0-9]+$ ]] || return 0
+  export CARGO_BUILD_JOBS="$picked"
+  [[ -f "$trial_flag" ]] && export NEXTEST_TEST_THREADS="$picked"
   return 0
 }
 step() { refresh_jobs; python3 scripts/gate-timings.py run --step "$1" -- "${@:2}"; }
@@ -167,6 +174,7 @@ python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
 python3 scripts/pipeline-gate-run.py --self-test >/dev/null
 python3 scripts/gate-timings.py --self-test >/dev/null
 python3 scripts/gate_measure.py --self-test >/dev/null
+python3 scripts/pipeline_trial.py --self-test >/dev/null
 python3 scripts/gate-light.py --self-test >/dev/null
 # Light steps (`# local-gate: light` in ci.yml) are Python checks that start no cargo. They run
 # one after another in a background stream while the cargo steps hold the build slot, so their
