@@ -2649,6 +2649,14 @@ fn lower_schedule_for_gpu_rdp_raster(
                         GpuScheduleIneligibleReason::UnsupportedTexrectMode,
                     );
                 };
+                // The tile raster shader uploads no `SetConvert`/`SetKey*`
+                // registers; decline here, before any readback, rather than
+                // at batch submission.
+                if op.combiner().reads_constant_registers() {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTexrectMode,
+                    );
+                }
                 let Ok(rect) = claimed_rectangle_from_accesses(key, accesses, triangle_index)
                 else {
                     return GpuScheduleLowering::Ineligible(
@@ -2777,6 +2785,11 @@ fn lower_schedule_for_gpu_rdp_raster(
                 let Some(op) = maybe_op else {
                     continue;
                 };
+                if op.combiner().reads_constant_registers() {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTriangleMode,
+                    );
+                }
                 let Ok(rect) =
                     claimed_rectangle_from_accesses(key, &accesses, triangle_index.get())
                 else {

@@ -1474,6 +1474,7 @@ fn a_failed_triangle_draw_leaves_the_prior_successful_output_untouched() {
         .expect("create() must succeed on a real adapter");
 
     let good_triangle = RetrievedTriangleDraw {
+        combiner_constants: Default::default(),
         vertices: [
             fixture_vertex(0.0),
             fixture_vertex(1.0),
@@ -1601,6 +1602,7 @@ fn an_invalid_draw_after_two_valid_triangles_preserves_the_prior_output() {
         .expect("create() must succeed on a real adapter");
 
     let good_triangle = RetrievedTriangleDraw {
+        combiner_constants: Default::default(),
         vertices: [
             fixture_vertex(0.0),
             fixture_vertex(1.0),
@@ -2834,6 +2836,7 @@ fn draw_admitted_triangles_rejects_a_blend_cycle_that_reads_the_framebuffer() {
     // (FramebufferAlpha, `BlendBInput::from_wire`).
     let framebuffer_alpha_blend_other_mode = OtherMode::from_wire(0, 1 << 18);
     let triangle = RetrievedTriangleDraw {
+        combiner_constants: Default::default(),
         vertices: [
             fixture_vertex(0.0),
             fixture_vertex(1.0),
@@ -2911,6 +2914,7 @@ fn draw_admitted_triangles_admits_a_framebuffer_color_only_blend_cycle() {
     // destination-color-only subset this card admits.
     let framebuffer_color_only_other_mode = OtherMode::from_wire(0, 1 << 30);
     let triangle = RetrievedTriangleDraw {
+        combiner_constants: Default::default(),
         vertices: [
             fixture_vertex(0.0),
             fixture_vertex(1.0),
