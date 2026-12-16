@@ -307,13 +307,16 @@ pub(super) fn check_revision(
     Ok(())
 }
 
+pub(super) type ReusedDriver = (PathBuf, f64, serde_json::Value);
+
 pub(super) fn reuse(
     parent: &Path,
     checkout: &Path,
     temp: &Path,
+    cache_only: bool,
     inputs: impl Fn() -> io::Result<Inputs>,
     build: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<(PathBuf, f64, serde_json::Value), String> {
+) -> Result<Option<ReusedDriver>, String> {
     use std::time::Instant;
     let started = Instant::now();
     let context = |e| format!("field driver cache: {e}");
@@ -331,6 +334,9 @@ pub(super) fn reuse(
     let hit = entry.restore(&binary).map_err(context)?;
     let mut driver_secs = 0.0;
     if !hit {
+        if cache_only {
+            return Ok(None);
+        }
         let link_start = Instant::now();
         binary = build()?;
         driver_secs = link_start.elapsed().as_secs_f64();
@@ -341,13 +347,13 @@ pub(super) fn reuse(
     }
     let digest = file_digest(&binary).map_err(context)?;
     let secs = started.elapsed().as_secs_f64() - driver_secs;
-    Ok((
+    Ok(Some((
         binary,
         driver_secs,
         serde_json::json!({
             "key":key,"hit":hit,"executable_sha256":digest,"cache_secs":secs,
         }),
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -458,6 +464,41 @@ mod tests {
         r.inputs.rom = "other".into();
         fs::write(receipt_path, serde_json::to_vec(&r).unwrap()).unwrap();
         assert!(!acquire().restore(&path).unwrap());
+    }
+
+    #[test]
+    fn lookup_never_links_on_a_miss_or_corrupt_hit() {
+        let tmp = TempDirGuard::create(&std::env::temp_dir(), "field-lookup").unwrap();
+        let root = tmp.path();
+        let lookup = || {
+            reuse(
+                root,
+                &root.join("checkout"),
+                root,
+                true,
+                || Ok(fixture()),
+                || panic!("lookup invoked the linker"),
+            )
+            .unwrap()
+        };
+        assert!(lookup().is_none());
+        let binary = root.join("seed");
+        fs::write(&binary, b"driver").unwrap();
+        Entry::acquire(root, fixture())
+            .unwrap()
+            .publish(&binary)
+            .unwrap();
+        let (copy, seconds, report) = lookup().unwrap();
+        assert_eq!(seconds, 0.0);
+        assert_eq!(report["hit"], true);
+        fs::remove_file(copy).unwrap();
+        fs::write(
+            root.join(SCHEMA).join(fixture().key()).join("driver"),
+            b"bad",
+        )
+        .unwrap();
+        assert!(lookup().is_none());
+        assert!(!root.join("generated_runner").exists());
     }
 
     #[test]

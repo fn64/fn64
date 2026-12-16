@@ -5,6 +5,7 @@ given arguments, echoes them and exits with their count."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -76,7 +77,7 @@ class ProbeAtMain(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="probe-at-main-")).resolve()
         self.repo = self.tmp / "repo"
         (self.repo / "scripts").mkdir(parents=True)
-        for name in ("probe-at-main.sh", "pipeline-slot.sh", "pipeline-build-root.sh", "pipeline-slot-jobs.sh", "with-file-lock.py"):
+        for name in ("probe-at-main.sh", "probe-aot.py", "aot-env.sh", "pipeline-slot.sh", "pipeline-build-root.sh", "pipeline-slot-jobs.sh", "with-file-lock.py"):
             shutil.copy2(SCRIPTS / name, self.repo / "scripts" / name)
         git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
         git(self.repo, "config", "user.email", "test@example.invalid")
@@ -141,6 +142,130 @@ class ProbeAtMain(unittest.TestCase):
 
     def run_binary(self, path: str) -> str:
         return subprocess.run([path], check=True, capture_output=True, text=True).stdout.strip()
+
+    def aot_fixture(self) -> tuple[Path, Path]:
+        # The fixture speaks the builder's protocol. Rust unit tests cover the
+        # underlying key, receipt, lock, and independent-copy implementation.
+        self.env["FN64_AOT_ROOT"] = str(self.tmp / "private")
+        log = self.fake_slot_cli()
+        rom = self.tmp / "input file"
+        rom.write_bytes(b"fixture")
+        script = self.repo / "scripts/build-aot-gate.sh"
+        script.write_text("""#!/usr/bin/env bash
+set -eu
+test "$FN64_BUILD_DIRTY" = false
+test "$FN64_BUILD_SLOT_HELD" = 1
+if [[ ${1:-} == --k10 ]]; then
+  echo "$FN64_BUILD_SHA"
+else
+  sed "s/REVISION/$FN64_BUILD_SHA/g" scripts/fixture.py > discover
+  chmod 700 discover
+  echo '{"reason":"compiler-artifact","target":{"name":"fn64-discover"},"executable":"'"$PWD"'/discover"}'
+fi
+""")
+        script.chmod(0o700)
+        (self.repo / "scripts/fixture.py").write_text(r'''#!/usr/bin/env python3
+import hashlib, json, os, shutil, sys
+from pathlib import Path
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+assert "--driver-cache" in sys.argv
+assert Path(arg("--probe-artifacts")).read_text().strip() == "REVISION"
+data = Path(arg("--rom")).read_bytes()
+profile = arg("--profile")
+def report(status, **extra):
+    print(json.dumps(dict(status=status, fn64_sha="REVISION", profile=profile, dirty="false", **extra)))
+if data == b"refuse":
+    report("refused", refusal={"reason":"multiple_banks"})
+    sys.exit(1)
+key = hashlib.sha256(b"REVISION" + data + profile.encode()).hexdigest()
+directory = Path(os.environ["TMPDIR"]) / "fn64.aot-driver.v1" / key
+exe = directory / "driver"
+receipt = directory / "receipt.json"
+binary = b'#!/bin/sh\necho REVISION "$FN64_RUN_SLOT_HELD" "$@"\n'
+sha = hashlib.sha256(binary).hexdigest()
+hit = exe.exists() and exe.read_bytes() == binary and receipt.exists() and receipt.read_text() == sha
+if "--cache-only" in sys.argv:
+    if not hit:
+        report("cache_miss")
+        sys.exit(0)
+else:
+    assert os.environ["FN64_BUILD_SLOT_HELD"] == "1"
+    directory.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(binary)
+    exe.chmod(0o700)
+    receipt.write_text(sha)
+shutil.copy2(exe, arg("--out"))
+report("built", driver_cache=dict(hit=hit, key=key, executable_sha256=sha))
+''')
+        git(self.repo, "add", "scripts")
+        git(self.repo, "commit", "-qm", "AOT fixture")
+        return rom, log
+
+    def test_aot_shared_across_checkouts_builds_once_and_runs_in_run_pool(self) -> None:
+        rom, log = self.aot_fixture()
+        sha = git(self.repo, "rev-parse", "HEAD")
+        other = self.tmp / "other"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(other), sha)
+        args = ["--ref", sha, "--aot", str(rom), "--profile", "play-o3-thin"]
+        requests = [
+            subprocess.Popen(["bash", "scripts/probe-at-main.sh", *args], cwd=cwd, env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for cwd in (self.repo, other)
+        ]
+        outputs = [p.communicate(timeout=120) for p in requests]
+        for p, (_, err) in zip(requests, outputs):
+            self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(outputs[0][0], outputs[1][0])
+        self.assertEqual(log.read_text().splitlines(), ["build fn64-probe-at-main-aot"])
+        # An unrelated miss can hold the build reservation for a long slot wait.
+        import fcntl
+        root = Path(self.env["FN64_AOT_ROOT"]) / "probe-at-main-v1"
+        with (root / "tools.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            hit = subprocess.run(self.probe_cmd(*args), cwd=self.repo, env=self.env,
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(hit.returncode, 0, hit.stderr)
+            self.assertEqual(hit.stdout, outputs[0][0])
+        report = self.tmp / "build.json"
+        ran = self.probe(*args, "--receipt", str(report), "--holder", "lane-x", "--", "--fields", "60")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.strip(), f"{sha} 1 --rom {rom} --fields 60")
+        self.assertTrue(json.loads(report.read_bytes())["driver_cache"]["hit"])
+        self.assertEqual(log.read_text().splitlines(), ["build fn64-probe-at-main-aot", "run lane-x lock-free"])
+        self.assertEqual(self.probe(*args, "--", "--rom", "other").returncode, 1)
+
+    def test_aot_invalidation_corruption_and_typed_refusal(self) -> None:
+        rom, log = self.aot_fixture()
+        args = ("--ref", "HEAD", "--aot", str(rom))
+        first = self.probe(*args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        path = Path(first.stdout.strip())
+        for name in ("driver", "receipt.json"):
+            (path.parent / name).write_text("bad")
+            result = self.probe(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, first.stdout)
+            self.assertIn('"hit": false', result.stderr)
+        other = self.probe(*args, "--profile", "play-o2")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotEqual(other.stdout, first.stdout)
+        rom.write_bytes(b"changed")
+        changed = self.probe(*args)
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertNotEqual(changed.stdout, first.stdout)
+        rom.write_bytes(b"fixture")
+        self.commit_tool("second")
+        revised = self.probe(*args)
+        self.assertEqual(revised.returncode, 0, revised.stderr)
+        self.assertNotEqual(revised.stdout, first.stdout)
+        rom.write_bytes(b"refuse")
+        receipt = self.tmp / "refused.json"
+        result = self.probe(*args, "--receipt", str(receipt), "--", "--fields", "60")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(json.loads(receipt.read_bytes())["refusal"]["reason"], "multiple_banks")
+        self.assertEqual(log.read_text().splitlines(), ["build fn64-probe-at-main-aot"] * 6)
 
     def test_builds_once_per_commit_and_stamps_a_clean_sha(self) -> None:
         built = self.probe("--ref", "HEAD")

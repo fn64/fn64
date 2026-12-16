@@ -19,6 +19,9 @@ pub(super) struct Args {
     /// Reuse exact clean, non-PGO driver links in the private shard cache's parent.
     #[arg(long)]
     pub(super) driver_cache: bool,
+    /// Validate an exact hit without compiling. Report cache_miss if a build slot is needed.
+    #[arg(long, requires = "driver_cache")]
+    pub(super) cache_only: bool,
     /// A new private executable outside the checkout.
     #[arg(long)]
     pub(super) out: PathBuf,

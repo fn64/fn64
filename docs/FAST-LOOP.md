@@ -149,6 +149,11 @@ of each binary. Repeat and interleave timings before drawing conclusions.
 
 ### Reuse an exact field link
 
+For an inter-worktree baseline use [probe-at-main](PIPELINE.md#aot-field-baseline).
+It passes `--driver-cache --cache-only` for a lookup. An absent or invalid
+shard or driver yields `status=cache_miss` and no executable. Admission
+refusals stay distinct and never trigger a retry as a cache miss.
+
 Build discover and K10 once from the same clean revision as above. With
 `fn64_aot_env` active, add `--driver-cache` to `build-aot-probe` and use a
 new `--out` each time. Without the flag the driver always links. Use a

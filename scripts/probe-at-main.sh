@@ -4,10 +4,14 @@
 # every lane measures the same code and picks up each landing.
 #
 # Usage: scripts/probe-at-main.sh [--ref REF] [--tool k10-probe|corpus-reel|stage-d]
+#                                 [--aot ROM [--profile PRESET] [--receipt FILE]]
 #                                 [--no-fetch] [--holder NAME] [-- TOOL-ARGS...]
 #   --ref     commit-ish to build (default origin/main, fetched first). A local
 #             branch works: worktrees share one object store.
 #   --tool    tools/<tool> to build (default k10-probe).
+#   --aot     build a generated K10 field driver in the private AOT root.
+#             The profile defaults to gate. With --, supplies --rom itself.
+#   --receipt save the AOT build report, including typed refusals, locally.
 #   -- ARGS   run the binary with ARGS while holding one `run` slot
 #             (pipeline-slot.sh --pool run, holder NAME) instead of printing
 #             its path; the exit status is the tool's.
@@ -42,6 +46,9 @@ fetch=1
 holder=""
 run=0
 locked=0
+aot=""
+profile=""
+receipt=""
 value() {
   [[ $# -ge 2 && -n "$2" ]] || { echo "probe-at-main: $1 needs a value" >&2; exit 2; }
 }
@@ -49,6 +56,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --ref) value "$@"; ref="$2"; shift 2 ;;
     --tool) value "$@"; tool="$2"; shift 2 ;;
+    --aot) value "$@"; aot="$2"; shift 2 ;;
+    --profile) value "$@"; profile="$2"; shift 2 ;;
+    --receipt) value "$@"; receipt="$2"; shift 2 ;;
     --no-fetch) fetch=0; shift ;;
     --locked-build) locked=1; shift ;; # internal: re-entry under build.lock
     --holder) value "$@"; holder="$2"; shift 2 ;;
@@ -86,6 +96,19 @@ if [[ "$fetch" == 1 && "$ref" == origin/* ]]; then
 fi
 sha="$(git rev-parse --verify --quiet "${ref}^{commit}")" ||
   { echo "probe-at-main: '$ref' does not name a commit" >&2; exit 2; }
+
+if [[ -n "$aot" ]]; then
+  [[ "$tool" == k10-probe ]] || { echo 'probe-at-main: --aot requires k10-probe' >&2; exit 2; }
+  umask 077
+  # shellcheck source=aot-env.sh
+  source "$script_dir/aot-env.sh"
+  fn64_aot_env
+  exec python3 "$script_dir/probe-aot.py" "$top" "$sha" "$aot" "${profile:-gate}" \
+    "$receipt" "$run" "$holder" "$@"
+elif [[ -n "$profile" || -n "$receipt" ]]; then
+  echo 'probe-at-main: --profile and --receipt require --aot' >&2
+  exit 2
+fi
 
 bin="$cache/bin/$tool/$sha/$package$exe"
 build() {

@@ -401,3 +401,37 @@ candidate side; build its baseline with the same script and profile, and record 
 
 Record the baseline sha and the candidate's base in the run record. A diff whose two
 sides do not share a base is not evidence for or against the candidate.
+
+### AOT field baseline
+
+Use the same pinned base, preset, runtime flags and private replay for each side.
+Run once per admitted rank, with `ROM`, `PADS` and a fresh private `OUT` directory
+outside the checkout. Repeat with `ref=$candidate` and a separate output directory.
+Both revisions must support the [field cache](FAST-LOOP.md#reuse-an-exact-field-link).
+
+```sh
+umask 077
+candidate=$(git rev-parse HEAD)
+base=$(git merge-base "$candidate" origin/main)
+ref=$base
+export FN64_ABSENT_N64DD=1 FN64_MPROTECT_BARRIER=1 FN64_DISPATCH_CENSUS=1
+scripts/probe-at-main.sh --ref "$ref" --aot "$ROM" --profile play-o3-thin \
+  --receipt "$OUT/build.json" --holder field-baseline -- \
+  --fields 600 --timeout-secs 300 --field-replay "$PADS" --record "$OUT/record.json"
+```
+
+Without `--` and its arguments, stdout is the cached executable path. With
+`--`, the helper supplies `--rom` and runs a verified copy in the run pool.
+Keep the original K10 record. Check `path=aot`, the revision and profile,
+positive generated work and all 600 deliveries. For [ledger recording](CORPUS-LEDGER.md#build-identity)
+use `--kind aot-600f`, the receipt's `driver_cache.executable_sha256` as
+`--binary` and the exact runtime flags. Use `--scope candidate --base "$base"`
+for the candidate. A refusal returns nonzero with its typed reason in the
+receipt and prints no executable.
+
+On Unix both worktrees must share the same private `FN64_AOT_ROOT`. Under it,
+`probe-at-main-v1` retains three clean tool exports and their isolated targets.
+Each pairs discover and K10 from one archive. Lookup reruns admission, emits
+the live sources and checks shard and driver digests without compiling. Only
+misses take a build slot. A hit still runs the requested measurement. Omitting
+`--aot` keeps the existing dynamic tool workflow.

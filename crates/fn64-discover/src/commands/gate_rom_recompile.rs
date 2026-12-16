@@ -1831,6 +1831,11 @@ impl ShardCacheContext {
         format!("{:x}", hasher.finalize())
     }
 
+    fn cached_shard(&self, key: &str) -> Option<PathBuf> {
+        let path = self.cache_dir.join(format!("libfn64_shard_{key}.rlib"));
+        validate_cached_rlib(&path, &path.with_extension("rlib.sha256"), key).then_some(path)
+    }
+
     fn compile_or_get_shard(
         &self,
         unit_index: usize,
@@ -1839,14 +1844,14 @@ impl ShardCacheContext {
         runtime_link_args: &[std::ffi::OsString],
     ) -> Result<(PathBuf, CacheDisposition), String> {
         let key = self.cache_key(shard_flags, shard_source);
+        if let Some(path) = self.cached_shard(&key) {
+            return Ok((path, CacheDisposition::Hit));
+        }
         let crate_name = format!("fn64_shard_{}", &key[..16]);
         let rlib_filename = format!("libfn64_shard_{key}.rlib");
         let digest_filename = format!("{rlib_filename}.sha256");
         let cached_rlib_path = self.cache_dir.join(&rlib_filename);
         let cached_digest_path = self.cache_dir.join(&digest_filename);
-        if validate_cached_rlib(&cached_rlib_path, &cached_digest_path, &key) {
-            return Ok((cached_rlib_path, CacheDisposition::Hit));
-        }
 
         // Stage inside `cache_dir` (same filesystem for atomic `rename`) under
         // fixed `shard.rs` / `libfn64_shard_<key>.rlib` basenames so `.rmeta`

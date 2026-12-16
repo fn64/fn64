@@ -165,7 +165,29 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
     let compile_start = Instant::now();
-    let compiled = compile_shards(&units, &shards, &flags, &link.runtime)?;
+    let miss = || {
+        json!({
+            "schema": BUILD_SCHEMA, "status": "cache_miss", "refusal": null,
+            "fn64_sha": revision, "dirty": dirty, "profile": args.profile.name(),
+        })
+    };
+    let compiled = if args.cache_only {
+        let cache = super::ShardCacheContext::new(super::default_rlib_cache_dir(), &link.runtime)?;
+        let mut rlibs = Vec::with_capacity(units.len());
+        for unit in &units {
+            let key = cache.cache_key(&flags.shard, &super::render_shard_source(unit, &shards));
+            let Some(path) = cache.cached_shard(&key) else {
+                return Ok(miss());
+            };
+            rlibs.push(path);
+        }
+        super::CompiledShards {
+            hits: rlibs.len(),
+            rlibs,
+        }
+    } else {
+        compile_shards(&units, &shards, &flags, &link.runtime)?
+    };
     let shard_secs = compile_start.elapsed().as_secs_f64();
     let mut archive_bytes = 0;
     for path in compiled.rlibs.iter().collect::<BTreeSet<_>>() {
@@ -197,9 +219,18 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
                 &compiled.rlibs,
             )
         };
-        driver_cache::reuse(&std::env::temp_dir(), &root, temp.path(), inputs, || {
-            build(&source)
-        })?
+        let Some(driver) = driver_cache::reuse(
+            &std::env::temp_dir(),
+            &root,
+            temp.path(),
+            args.cache_only,
+            inputs,
+            || build(&source),
+        )?
+        else {
+            return Ok(miss());
+        };
+        driver
     } else {
         let link_start = Instant::now();
         let binary = build(&source)?;
