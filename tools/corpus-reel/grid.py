@@ -14,7 +14,8 @@ defaults to `~/.local/state/pm/fn64-corpus-audit/reel/`): the latest event per R
 withdraws it. Flags are human labels for the Stage D accuracy calibration.
 
 Everything stays private. Frames, the index and flags live under the root (dirs 0700, files 0600),
-the server binds 127.0.0.1 unless `--lan`, and every request needs the access token it prints.
+the server binds 127.0.0.1 unless `--lan`, and every request needs the access token in `<root>/token`
+(startup prints redacted URLs only).
 """
 from __future__ import annotations
 
@@ -58,7 +59,7 @@ FRAME_RE = re.compile(r"[a-z]-[a-z0-9]{1,8}")
 CROP_ROUTE = re.compile(r"/crop/(pin-[0-9a-f]{8})\.jpg")
 APPROVED_ROUTE = re.compile(r"/approved/(appr-[0-9a-f]{8})\.jpg")
 MAX_BATCH = 400
-TOKEN_IN_TEXT = re.compile(r"k=[^&\s\"']+")
+TOKEN_IN_TEXT = re.compile(r"(?<![A-Za-z0-9_])k=[^&\s\"']+")
 
 
 # --- server ---------------------------------------------------------------------------------------
@@ -111,12 +112,20 @@ class App:
         self._lock = threading.Lock()
         self._log_lock = threading.Lock()
 
+    def redact(self, text: str) -> str:
+        """Scrub `k=<...>` query params and the raw access token from log lines and error responses."""
+        cleaned = TOKEN_IN_TEXT.sub("k=<token>", text)
+        if self.token:
+            cleaned = cleaned.replace(self.token, "<token>")
+        return cleaned
+
     def log(self, text: str) -> None:
         """One line (or a traceback) appended to `<root>/serve.log`, a private file. Never put the token in `text`."""
+        cleaned = self.redact(text)
         with self._log_lock:
             fd = os.open(self.root / "serve.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(f"{library.now_iso()} {text.rstrip()}\n")
+                f.write(f"{library.now_iso()} {cleaned.rstrip()}\n")
 
     def entries(self) -> list[LibraryEntry]:
         """The library index, re-read whenever `build` replaces it."""
@@ -364,7 +373,7 @@ def make_handler(app: App):
         server_version = "corpus-reel-grid"
 
         def log_message(self, fmt, *args):
-            app.log(TOKEN_IN_TEXT.sub("k=<token>", f"{self.address_string()} {fmt % args}"))
+            app.log(f"{self.address_string()} {fmt % args}")
 
         def log_request(self, code="-", size="-"):
             path = urllib.parse.urlparse(getattr(self, "path", "")).path  # a malformed request line has no path yet
@@ -381,7 +390,7 @@ def make_handler(app: App):
             except Exception as err:
                 app.log(f"{self.command} {urllib.parse.urlparse(self.path).path}: unhandled\n{traceback.format_exc()}")
                 try:
-                    self.send_json(500, {"error": f"{type(err).__name__}: {err} (traceback in serve.log)"})
+                    self.send_json(500, {"error": app.redact(f"{type(err).__name__}: {err} (traceback in serve.log)")})
                 except OSError:
                     pass
 
@@ -409,7 +418,7 @@ def make_handler(app: App):
         def gate(self, query: dict) -> bool:
             ok, set_cookie = app.authorized(query, self.headers)
             if not ok:
-                self.send(403, b"forbidden: open the URL the server printed\n", "text/plain")
+                self.send(403, b"forbidden: open the URL with ?k=<token> from <root>/token\n", "text/plain")
                 return False
             if set_cookie:
                 self.send(302, b"", "text/plain", {"Location": urllib.parse.urlparse(self.path).path,
@@ -429,7 +438,7 @@ def make_handler(app: App):
                 try:
                     self.send_json(200, feed())
                 except (OSError, ValueError, SystemExit) as err:
-                    self.send_json(500, {"error": str(err)})
+                    self.send_json(500, {"error": app.redact(str(err))})
             elif url.path == "/api/similar":
                 query = urllib.parse.parse_qs(url.query)
                 rom, frame = (query.get("rom") or [""])[0], (query.get("frame") or [""])[0]
@@ -470,7 +479,7 @@ def make_handler(app: App):
                     return self.send(404, b"not found\n", "text/plain")
                 self.send_json(200, result)
             except ValueError as err:
-                self.send_json(400, {"error": str(err)})
+                self.send_json(400, {"error": app.redact(str(err))})
 
     return Handler
 
@@ -764,14 +773,16 @@ def cmd_serve(args) -> int:
     app.log(f"starting on port {args.port} ({'lan' if args.lan else 'loopback'}) from {HERE}")
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = http.server.ThreadingHTTPServer((host, args.port), make_handler(app))
-    urls = [f"http://127.0.0.1:{args.port}/?k={app.token}"]
+    urls = [f"http://127.0.0.1:{args.port}/?k=<token>"]
     if args.lan and (addr := lan_address()):
-        urls.append(f"http://{addr}:{args.port}/?k={app.token}")
-    print("corpus-reel grid: " + "  ".join(urls), flush=True)
+        urls.append(f"http://{addr}:{args.port}/?k=<token>")
+    print(f"corpus-reel grid: {'  '.join(urls)}  (token in {app.root / 'token'})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
     return 0
 
 

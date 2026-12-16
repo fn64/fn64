@@ -48,7 +48,7 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
 
     python3 tools/corpus-reel/grid.py build            # frames from earlier captures + library.json; reruns skip finished frames
     python3 tools/corpus-reel/grid.py capture-missing --bin CACHED-BIN   # live-VI ROMs no earlier run has a frame for
-    python3 tools/corpus-reel/grid.py serve --lan      # prints the URL, with its access token
+    python3 tools/corpus-reel/grid.py serve --lan      # prints redacted URLs; read the token from <root>/token
     python3 tools/corpus-reel/grid.py status
 
 - `library.py` is the data layer and `grid.py` is the web UI over it. The index,
@@ -80,12 +80,12 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
   optional note, and the stage context the labeller saw. The latest event per ROM wins. These are
   the human labels for the Stage D accuracy calibration.
 - Private. The root is `~/.local/state/pm/fn64-corpus-audit/reel/` (dirs 0700, files 0600). The
-  server binds 127.0.0.1 unless `--lan`, every request needs the token it prints (stored in
-  `<root>/token`, sent as a strict cookie), and frames, titles and ROM paths never enter git.
+  server binds 127.0.0.1 unless `--lan`, every request needs the token stored in `<root>/token`
+  (sent as a strict cookie; startup prints redacted URLs only), and frames, titles and ROM paths never enter git.
 
-The server logs to `<root>/serve.log` (0600): one line per request without its query, so no token,
-and a full traceback for any handler that raises, which also answers 500 with the error's name instead
-of dropping the connection. The code is read once at start, so restart it after each landing; run it
+The server logs to `<root>/serve.log` (0600): one line per request without its query, and a full traceback
+for any handler that raises, which also answers 500 with the error's name instead of dropping the connection;
+startup prints redacted URLs to stdout so redirecting stdout/stderr into `serve.log` never writes the raw token. The code is read once at start, so restart it after each landing; run it
 from a copy no checkout change can touch:
 `git archive <sha> tools/corpus-reel tools/corpus-ledger | tar -x -C DIR`, then
 `cd DIR/tools/corpus-reel && python3 grid.py serve --lan >> <root>/serve.log 2>&1`.

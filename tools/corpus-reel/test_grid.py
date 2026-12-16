@@ -582,6 +582,53 @@ class ServerFailureTests(ServerCase):
         self.assertIn("k=<token>", log)
         self.assertNotIn(self.app.token, log)
 
+    def test_cmd_serve_prints_redacted_urls_and_never_the_raw_token(self):
+        class FakeServer:
+            def __init__(self, addr, handler):
+                self.addr = addr
+            def serve_forever(self):
+                raise KeyboardInterrupt()
+            def server_close(self):
+                pass
+
+        out, err = io.StringIO(), io.StringIO()
+        args = grid.parser().parse_args(["--root", str(self.app.root), "serve", "--port", "8764", "--lan"])
+        with mock.patch.object(grid.http.server, "ThreadingHTTPServer", FakeServer), \
+                mock.patch.object(grid, "lan_address", return_value="10.0.0.5"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = grid.cmd_serve(args)
+        self.assertEqual(rc, 0)
+        stdout, stderr, log = out.getvalue(), err.getvalue(), self.serve_log()
+        self.assertIn("http://127.0.0.1:8764/?k=<token>", stdout)
+        self.assertIn("http://10.0.0.5:8764/?k=<token>", stdout)
+        self.assertNotIn(self.app.token, stdout)
+        self.assertNotIn(self.app.token, stderr)
+        self.assertNotIn(self.app.token, log)
+
+    def test_app_log_scrubs_raw_token_even_without_query_prefix(self):
+        self.app.log(f"oops raw token {self.app.token} leaked check=True")
+        log = self.serve_log()
+        self.assertNotIn(self.app.token, log)
+        self.assertIn("<token>", log)
+        self.assertIn("check=True", log)
+
+    def test_error_responses_redact_the_token(self):
+        def boom():
+            raise RuntimeError(f"bad token {self.app.token}")
+        self.app.payload = boom
+        resp, data = self.call("GET", "/api/tiles")
+        self.assertEqual(resp.status, 500)
+        self.assertNotIn(self.app.token, data.decode())
+        self.assertNotIn(self.app.token, self.serve_log())
+        self.app.payload = lambda: (_ for _ in ()).throw(ValueError(f"bad ?k={self.app.token}"))
+        resp, data = self.call("GET", "/api/tiles")
+        self.assertEqual(resp.status, 500)
+        self.assertNotIn(self.app.token, data.decode())
+        self.app.post = lambda path, body: (_ for _ in ()).throw(ValueError(f"bad {self.app.token}"))
+        resp, data = self.call("POST", "/api/flag", "{}", headers=JSON)
+        self.assertEqual(resp.status, 400)
+        self.assertNotIn(self.app.token, data.decode())
+
     def test_an_index_a_newer_build_wrote_is_a_500_that_says_to_restart_or_rebuild(self):
         path = self.app.root / "library.json"
         doc = json.loads(path.read_text())
