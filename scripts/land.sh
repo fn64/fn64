@@ -23,6 +23,7 @@
 #   After a successful landing it appends {sha, main, time, holder, subject} to
 #   ~/.local/state/pm/fn64-main-landings.jsonl and updates ~/.local/state/pm/fn64-main-head.
 set -euo pipefail
+export PM_SLOT_CLASS="${PM_SLOT_CLASS:-land}"
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 

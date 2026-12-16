@@ -367,11 +367,24 @@ capacity 3, shared by every project; policy in `pm/src/lib/capacity-policy.json`
   `FN64_BUILD_SLOT=off` opts out on hosts without the Studio pm tooling.
 - Lock order: `ship-lock` before a slot, never wait for `ship-lock` while holding
   a slot. `land.sh` takes its `--fast` slot inside `ship-lock`, which follows that order.
-- Waiting class (`--class`, or `PM_SLOT_CLASS` in the environment; served by class, then arrival):
-  `land` when you hold the ship-lock or gate a branch you are about to land (the default inside
-  `ship-lock exec`), `candidate` for the build of an A/B on a branch about to land, and `diag`
-  (the default) for stamped probes and exploration. A `diag` waiting 45 minutes is served as
-  `candidate`. The pm repo's slot-lock library and capacity doc own the rules.
+- Waiting class (`--class`, or `PM_SLOT_CLASS` in the environment; priority order
+  `land > candidate > diag > ci`, served by class, then arrival):
+  - `land`: holds `ship-lock` or gates a branch about to land (`scripts/land.sh` and
+    `scripts/local-gate.sh` default to `PM_SLOT_CLASS=land`, and `build-slot.mjs` /
+    `pipeline-slot.sh` default to `land` under `PM_SHIP_LOCK_HELD=1`).
+  - `candidate`: the build for an A/B or candidate probe on a branch about to land
+    (`scripts/probe-at-main.sh` defaults to `PM_SLOT_CLASS=candidate`, overrideable via
+    `PM_SLOT_CLASS`).
+  - `diag`: exploratory cargo runs and stamped diagnostics (`scripts/cargo-slot.sh` and
+    `scripts/pipeline-slot.sh` default to `PM_SLOT_CLASS=diag`, overrideable via
+    `PM_SLOT_CLASS`). A `diag` waiting 45 minutes is served as `candidate`.
+  - `ci`: post-land `main-watch` gates/bisects and post-push CI (`scripts/main-watch.py`
+    exports `PM_SLOT_CLASS=ci` and `FN64_MAIN_WATCH=1` for gates and bisects, while
+    reverts land with `PM_SLOT_CLASS=land`; `scripts/local-gate.sh` also defaults to
+    `PM_SLOT_CLASS=ci` when `--holder main-watch` or `FN64_MAIN_WATCH=1` so post-land
+    full gates never starve pre-land gates). A `ci` waiting 30 minutes is served as `diag`.
+  `scripts/pipeline-slot.sh` passes `--class` explicitly to `build-slot.mjs exec`. The pm
+  repo's slot-lock library and capacity doc own the promotion and admission rules.
 - Inspect: `node ~/.config/pm/bin/build-slot.mjs status --pool build`.
 
 The self-hosted macOS runner (`studio-fn64`) is covered by a `cargo` shim ahead

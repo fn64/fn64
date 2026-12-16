@@ -39,6 +39,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "${PM_SLOT_CLASS:-}" ]]; then
+  if [[ "$holder" == "main-watch" || "${FN64_MAIN_WATCH:-0}" == "1" ]]; then
+    export PM_SLOT_CLASS=ci
+  else
+    export PM_SLOT_CLASS=land
+  fi
+fi
+
 check_fresh=0
 [[ $fast -eq 0 && $stale_ok -eq 0 ]] && check_fresh=1
 # Only a standalone gate is checked: land.sh checks before it gates, and the train re-stacks what

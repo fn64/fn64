@@ -7,8 +7,11 @@
 # `--pool run` takes a `run` slot instead: heavy non-cargo work (probes, sweeps,
 # captures), one process per slot; the pool admits a holder only under a load cap.
 #
-# Usage: scripts/pipeline-slot.sh [--pool build|run] [--holder NAME] [--wait-sec N] -- <command...>
+# Usage: scripts/pipeline-slot.sh [--pool build|run] [--holder NAME] [--wait-sec N] [--class land|candidate|diag|ci] -- <command...>
 #        scripts/pipeline-slot.sh <command...>
+#
+# Waiting class: --class, else $PM_SLOT_CLASS, else `land` under PM_SHIP_LOCK_HELD=1,
+# else `diag` (priority order: land > candidate > diag > ci).
 #
 # Re-entrant per pool: FN64_BUILD_SLOT_HELD (FN64_RUN_SLOT_HELD) marks a process
 # tree that already owns a slot of that pool, so nested calls
@@ -22,6 +25,7 @@ set -euo pipefail
 holder="fn64-${FN64_LANE:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)}"
 wait_sec=3600
 pool=build
+slot_class=""
 value() {
   [[ $# -ge 2 && -n "$2" ]] || { echo "pipeline-slot: $1 needs a value" >&2; exit 2; }
 }
@@ -30,10 +34,20 @@ while [[ $# -gt 0 ]]; do
     --pool) value "$@"; pool="$2"; shift 2 ;;
     --holder) value "$@"; holder="$2"; shift 2 ;;
     --wait-sec) value "$@"; wait_sec="$2"; shift 2 ;;
+    --class) value "$@"; slot_class="$2"; shift 2 ;;
     --) shift; break ;;
     *) break ;;
   esac
 done
+if [[ -z "$slot_class" ]]; then
+  if [[ -n "${PM_SLOT_CLASS:-}" ]]; then
+    slot_class="$PM_SLOT_CLASS"
+  elif [[ "${PM_SHIP_LOCK_HELD:-}" == "1" ]]; then
+    slot_class="land"
+  else
+    slot_class="diag"
+  fi
+fi
 [[ $# -gt 0 ]] || { echo "pipeline-slot: no command given" >&2; exit 2; }
 case "$pool" in
   build)
@@ -57,8 +71,8 @@ for c in "${FN64_BUILD_SLOT_CLI:-}" "$HOME/.config/pm/bin/build-slot.mjs" /Volum
 done
 [[ -n "$slot_cli" ]] || { echo "pipeline-slot: build-slot.mjs not found; set FN64_BUILD_SLOT_CLI or FN64_BUILD_SLOT=off" >&2; exit 1; }
 
-echo "pipeline-slot: waiting for $pool slot (holder $holder)" >&2
+echo "pipeline-slot: waiting for $pool slot (holder $holder, class $slot_class)" >&2
 wrapped=("$@")
 [[ "$pool" == build ]] && wrapped=("$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pipeline-slot-jobs.sh" "$slot_cli" -- "$@")
-exec node "$slot_cli" exec --pool "$pool" --holder "$holder" --wait-sec "$wait_sec" -- \
+exec node "$slot_cli" exec --pool "$pool" --holder "$holder" --wait-sec "$wait_sec" --class "$slot_class" -- \
   env "$held_var=1" "${wrapped[@]}"

@@ -442,6 +442,26 @@ report("built", driver_cache=dict(hit=hit, key=key, executable_sha256=sha))
             )
         self.assertEqual(log.read_text().splitlines(), ["run h lock-free"])
 
+    def test_probe_at_main_defaults_to_candidate_class(self) -> None:
+        cls_log = self.tmp / "class.log"
+        cli = self.tmp / "class-slot.mjs"
+        cli.write_text(
+            f'import fs from "node:fs";\n'
+            f'const argv = process.argv.slice(2);\n'
+            f'const i = argv.indexOf("--class");\n'
+            f'fs.appendFileSync({str(cls_log)!r}, `${{i !== -1 ? argv[i + 1] : "MISSING"}}\\n`);\n'
+            f'process.exit(75);\n'
+        )
+        for var in ("FN64_BUILD_SLOT", "FN64_BUILD_SLOT_HELD", "FN64_RUN_SLOT_HELD", "PM_SLOT_CLASS"):
+            self.env.pop(var, None)
+        self.env["FN64_BUILD_SLOT_CLI"] = str(cli)
+        r1 = self.probe("--ref", self.first)
+        self.assertEqual(r1.returncode, 75, r1.stderr)
+        self.env["PM_SLOT_CLASS"] = "diag"
+        r2 = self.probe("--ref", self.first)
+        self.assertEqual(r2.returncode, 75, r2.stderr)
+        self.assertEqual(cls_log.read_text().splitlines(), ["candidate", "diag"])
+
     def test_with_file_lock_reports_a_signalled_command_like_a_shell(self) -> None:
         killed = subprocess.run(
             [sys.executable, str(self.repo / "scripts" / "with-file-lock.py"), str(self.tmp / "l"), "--",
@@ -469,7 +489,7 @@ report("built", driver_cache=dict(hit=hit, key=key, executable_sha256=sha))
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("unknown pool", result.stderr)
-        for flag in ("--pool", "--holder", "--wait-sec"):
+        for flag in ("--pool", "--holder", "--wait-sec", "--class"):
             with self.subTest(flag=flag):
                 missing = subprocess.run(
                     ["bash", str(self.repo / "scripts" / "pipeline-slot.sh"), flag],

@@ -115,5 +115,140 @@ class SlotJobs(unittest.TestCase):
         self.assertEqual(self.refresh_shell("export PICK; " + script),
                          "4 5;4 5;4 4;3 3;4 5;3 3;3 5;3 5;")
 
+
+FAKE_CLASS_CLI = """\
+const argv = process.argv.slice(2);
+const idx = argv.indexOf('--class');
+const cls = idx !== -1 ? argv[idx + 1] : 'MISSING';
+const pidx = argv.indexOf('--pool');
+const pool = pidx !== -1 ? argv[pidx + 1] : 'MISSING';
+console.log(JSON.stringify({pool, flag: cls, env: process.env.PM_SLOT_CLASS ?? null}));
+"""
+
+
+class SlotClass(unittest.TestCase):
+    """Priority class wiring (land > candidate > diag > ci) across pipeline scripts."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cli = Path(self.tmp.name) / "fake-slot-class.mjs"
+        self.cli.write_text(FAKE_CLASS_CLI)
+        self.scripts = SCRIPT.parent
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def base_env(self, **extra):
+        drop = (
+            "PM_SLOT_CLASS",
+            "PM_SHIP_LOCK_HELD",
+            "FN64_BUILD_SLOT",
+            "FN64_BUILD_SLOT_HELD",
+            "FN64_RUN_SLOT_HELD",
+            "FN64_MAIN_WATCH",
+            "FN64_GATE_RUN",
+            "FN64_GATE_KEY",
+            "FN64_LANE",
+        )
+        e = {k: v for k, v in os.environ.items() if k not in drop}
+        e["FN64_BUILD_SLOT_CLI"] = str(self.cli)
+        e["FN64_BUILD_ROOT"] = str(Path(self.tmp.name) / "build-root")
+        e.update(extra)
+        return e
+
+    def run_json(self, cmd, cwd=None, **env):
+        import json
+        r = subprocess.run(cmd, cwd=cwd, env=self.base_env(**env), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, f"cmd={cmd}\nstdout={r.stdout}\nstderr={r.stderr}")
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_pipeline_slot_forwards_class_flag(self):
+        slot = str(self.scripts / "pipeline-slot.sh")
+        self.assertEqual(self.run_json(["bash", slot, "--", "true"])["flag"], "diag")
+        for cls in ("land", "candidate", "diag", "ci"):
+            with self.subTest(PM_SLOT_CLASS=cls):
+                got = self.run_json(["bash", slot, "--", "true"], PM_SLOT_CLASS=cls)
+                self.assertEqual(got["pool"], "build")
+                self.assertEqual(got["flag"], cls)
+        # Ship-lock default is preserved when PM_SLOT_CLASS is unset.
+        got = self.run_json(["bash", slot, "--", "true"], PM_SHIP_LOCK_HELD="1")
+        self.assertEqual(got["flag"], "land")
+        # Explicit --class overrides PM_SLOT_CLASS.
+        got = self.run_json(["bash", slot, "--class", "candidate", "--", "true"], PM_SLOT_CLASS="ci")
+        self.assertEqual(got["flag"], "candidate")
+        # --pool run also forwards --class.
+        got_run = self.run_json(["bash", slot, "--pool", "run", "--", "true"], PM_SLOT_CLASS="candidate")
+        self.assertEqual(got_run["pool"], "run")
+        self.assertEqual(got_run["flag"], "candidate")
+
+    def test_cargo_slot_defaults_to_diag_and_allows_override(self):
+        cargo_slot = str(self.scripts / "cargo-slot.sh")
+        self.assertEqual(self.run_json(["bash", cargo_slot, "--version"])["flag"], "diag")
+        self.assertEqual(
+            self.run_json(["bash", cargo_slot, "--version"], PM_SLOT_CLASS="candidate")["flag"],
+            "candidate",
+        )
+        self.assertEqual(
+            self.run_json(["bash", cargo_slot, "--version"], PM_SHIP_LOCK_HELD="1")["flag"],
+            "land",
+        )
+
+    def test_local_gate_sets_land_except_main_watch_ci(self):
+        gate = str(self.scripts / "local-gate.sh")
+        common = dict(FN64_GATE_RUN="1", FN64_GATE_KEY="slot-class-test")
+        got_land = self.run_json(["bash", gate, "--fast", "--holder", "lane-1"], **common)
+        self.assertEqual(got_land["flag"], "land")
+        self.assertEqual(got_land["env"], "land")
+
+        got_watch_holder = self.run_json(["bash", gate, "--fast", "--holder", "main-watch"], **common)
+        self.assertEqual(got_watch_holder["flag"], "ci")
+        self.assertEqual(got_watch_holder["env"], "ci")
+
+        got_watch_env = self.run_json(
+            ["bash", gate, "--fast", "--holder", "custom-watch"], FN64_MAIN_WATCH="1", **common
+        )
+        self.assertEqual(got_watch_env["flag"], "ci")
+        self.assertEqual(got_watch_env["env"], "ci")
+
+        got_override = self.run_json(
+            ["bash", gate, "--fast", "--holder", "lane-1"], PM_SLOT_CLASS="candidate", **common
+        )
+        self.assertEqual(got_override["flag"], "candidate")
+
+    def test_land_sh_defaults_to_land(self):
+        repo = Path(self.tmp.name) / "land-repo"
+        (repo / "scripts").mkdir(parents=True)
+        for cmd in (
+            ["git", "init", "-q", "-b", "main", str(repo)],
+            ["git", "-C", str(repo), "config", "user.email", "t@example.invalid"],
+            ["git", "-C", str(repo), "config", "user.name", "t"],
+        ):
+            subprocess.run(cmd, check=True)
+        (repo / "scripts" / "land.sh").write_text((self.scripts / "land.sh").read_text())
+        (repo / "scripts" / "land.sh").chmod(0o755)
+        (repo / "scripts" / "main-watch.py").write_text("import sys; sys.exit(0)\n")
+        (repo / "scripts" / "check-base-fresh.sh").write_text("#!/bin/sh\nexit 0\n")
+        (repo / "scripts" / "check-base-fresh.sh").chmod(0o755)
+        (repo / "scripts" / "land-train.py").write_text(
+            "import sys\ncmd = sys.argv[1]\nsys.exit(1 if cmd == 'has-receipt' else 0)\n"
+        )
+        seen = repo / "seen-class"
+        (repo / "scripts" / "local-gate.sh").write_text(
+            f'#!/bin/sh\nprintf "%s" "${{PM_SLOT_CLASS-unset}}" > "{seen}"\nexit 42\n'
+        )
+        (repo / "scripts" / "local-gate.sh").chmod(0o755)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        r = subprocess.run(
+            ["bash", str(repo / "scripts" / "land.sh"), "--holder", "lane-x"],
+            cwd=repo,
+            env=self.base_env(FN64_GATE_RUN="1"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 42, r.stderr)
+        self.assertEqual(seen.read_text(), "land")
+
+
 if __name__ == "__main__":
     unittest.main()

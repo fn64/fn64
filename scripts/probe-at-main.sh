@@ -39,6 +39,7 @@
 # as rustflags are concatenated.
 # Without `--`, stdout is the binary path and nothing else; progress goes to stderr.
 set -euo pipefail
+export PM_SLOT_CLASS="${PM_SLOT_CLASS:-candidate}"
 
 ref="origin/main"
 tool="k10-probe"

@@ -303,7 +303,8 @@ class Watch:
         self.timings.parent.mkdir(parents=True, exist_ok=True)
         self.timings.write_text("")
         out = self.root / f"gate-{head[:12]}.log"
-        env = dict(os.environ, FN64_GATE_TIMINGS=str(self.timings), FN64_GATE_CLASS="watch")
+        env = dict(os.environ, FN64_GATE_TIMINGS=str(self.timings), FN64_GATE_CLASS="watch",
+                   FN64_MAIN_WATCH="1", PM_SLOT_CLASS="ci")
         env.pop("FN64_GATE_RUN", None)  # its own gate run (process group, pidfile, timings)
         log(f"full gate on {head[:12]}, log {out}")
         with open(out, "w") as fh:
@@ -323,7 +324,8 @@ class Watch:
         cmd = list(argv)
         if any("cargo" in a for a in cmd):
             cmd = ["scripts/pipeline-slot.sh", "--holder", "main-watch-bisect", "--", *cmd]
-        rc = self.run(cmd, STEP_TIMEOUT_S)
+        env = dict(os.environ, FN64_MAIN_WATCH="1", PM_SLOT_CLASS="ci")
+        rc = self.run(cmd, STEP_TIMEOUT_S, env=env)
         if rc == TIMED_OUT:
             raise Inconclusive(f"{' '.join(argv)[:120]} timed out (a build-slot wait counts)")
         return rc == 0
@@ -516,7 +518,9 @@ class Watch:
         st = self.state()
         st["pending"] = dict(culprit=culprit, lane=lane, step=name, log=out, who=who, local=rev, started=time.time())
         self.save(st)  # before land.sh: a watcher killed while landing settles it next start
-        rc = self.run(["bash", "-c", self.land], LAND_TIMEOUT_S)
+        env = dict(os.environ, PM_SLOT_CLASS="land")
+        env.pop("FN64_MAIN_WATCH", None)
+        rc = self.run(["bash", "-c", self.land], LAND_TIMEOUT_S, env=env)
         st = self.state()
         st["pending"]["land_rc"] = rc
         self.save(st)
@@ -650,7 +654,8 @@ def self_test():
         # Fake gate: the step is labelled, and its record carries the command to re-run.
         argv = ["test", "!", "-e", "bad"]
         once_flag = tmp / "signal-once"  # holds the signal exit to fake on the next gate only
-        gate = (f"if [ -e {once_flag} ]; then rc=$(cat {once_flag}); rm {once_flag}; "
+        gate = (f"test \"${{PM_SLOT_CLASS:-}}\" = ci && test \"${{FN64_MAIN_WATCH:-}}\" = 1 || exit 99; "
+                f"if [ -e {once_flag} ]; then rc=$(cat {once_flag}); rm {once_flag}; "
                 f"[ \"$rc\" = kill ] && kill -KILL $$; "
                 f"[ \"$rc\" = step137 ] && {{ echo '{{\"step\":\"s137\",\"exit\":137,\"argv\":[\"true\"]}}' "
                 f">> \"$FN64_GATE_TIMINGS\"; exit 137; }}; exit $rc; fi; "
@@ -1005,6 +1010,38 @@ def self_test():
                 assert Watch.receipt_for(probe, head), "a full-scope receipt did not count"
             finally:
                 os.environ["PATH"] = path
+
+            # Slot-class env isolation: run_gate and real run_step force ci even under parent
+            # PM_SLOT_CLASS=land, while revert forces land and clears FN64_MAIN_WATCH even under
+            # parent PM_SLOT_CLASS=ci / FN64_MAIN_WATCH=1.
+            saved_env = {k: os.environ.get(k) for k in ("PM_SLOT_CLASS", "FN64_MAIN_WATCH")}
+            try:
+                gate_seen = tmp / "gate-env"
+                land_seen = tmp / "revert-env"
+                w_cls = Watch(
+                    rq,
+                    gate=(f'printf "%s|%s" "${{PM_SLOT_CLASS-unset}}" "${{FN64_MAIN_WATCH-unset}}" > {gate_seen} && '
+                          f'echo \'{{"step":"ok","exit":0,"argv":["true"]}}\' >> "$FN64_GATE_TIMINGS"'),
+                    land=f'printf "%s|%s" "${{PM_SLOT_CLASS-unset}}" "${{FN64_MAIN_WATCH-unset}}" > {land_seen} && git push -q origin HEAD:main',
+                    has_receipt=lambda sha: False,
+                )
+                w_cls.timings = tmp / "cls-timings.jsonl"
+                os.environ["PM_SLOT_CLASS"] = "land"
+                os.environ.pop("FN64_MAIN_WATCH", None)
+                ok_g, _, _ = w_cls.run_gate(head)
+                assert ok_g and gate_seen.read_text() == "ci|1", gate_seen.read_text()
+                assert w_cls.run_step(["bash", "-c", 'test "${PM_SLOT_CLASS:-}" = ci && test "${FN64_MAIN_WATCH:-}" = 1'])
+
+                os.environ["PM_SLOT_CLASS"] = "ci"
+                os.environ["FN64_MAIN_WATCH"] = "1"
+                sh("echo bad > slot_revert_probe && git add slot_revert_probe && git commit -qm slot_revert_probe && git push -q origin HEAD:main", rq)
+                bad_rev = git("rev-parse", "HEAD", cwd=rq)
+                w_cls.fetch_main()
+                assert w_cls.revert(bad_rev, bad_rev, {}, "slot-step", "log", "lane t", {"head": bad_rev}) == "reverted"
+                assert land_seen.read_text() == "land|unset", land_seen.read_text()
+            finally:
+                for k, v in saved_env.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         finally:
             sys.stderr = stderr
     print("main-watch self-test ok")
