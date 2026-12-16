@@ -28,6 +28,7 @@ counter only notes that it happened.
 | `refusal` | probe panic hook (guest thread or render worker) | `panic:<crates/... file>: <normalized message>` |
 | `refusal` | `fn64_runtime::MmioSpace` unknown-register traps | `read.mmio_unknown_register:<phys>`, `write.mmio_unknown_register:<phys>` |
 | `unmodeled` | `fn64-abi` `pi/timing.rs` raw-access fallbacks, unpopulated VI origins, and SP DMA past installed RDRAM and XBUS DPC ranges longer than DMEM (`dispatch_lle.rs`) to a default, open bus, a discard or an empty fetch | `read.rdram_unpopulated_zero:<1 MiB region>`, `read.vi_unpopulated_zero:<1 MiB region>`, `write.rdram_unpopulated_drop:<1 MiB region>`, `read.rsp_dma_unpopulated_zero:<1 MiB region>`, `write.rsp_dma_unpopulated_drop:<1 MiB region>`, `write.xbus_dpc_end_past_dmem_fetches_nothing`, `read.pi_open_bus.*`, `write.pi_dom1_discard`, `write.pi_dom2_addr2_discard`, `*.absent_n64dd` |
+| `unmodeled` | `fn64-render-wgpu` draws that take a value no public source settles (docs/HARDWARE-AMBIGUITY.md entries 9 and 10) | `rdp.zmode_inter_cvg_unadjusted` per fragment, `rdp.combined_fill_texel_zero` per fill |
 | `never_written` | `fn64-render-wgpu` CPU-side TMEM byte reads that find no defined value | `tmem.texel_byte`, `tmem.rank_one_*` |
 | `render_mode` | `fn64-render-wgpu` raw-DPC plan of each fill, texrect and triangle | `rdp.draw:<op<<32 \| othermode_hi>:<othermode_lo>:<combine_lo>:<combine_hi>` |
 | `os_call` | `fn64-abi` `call_c`, the one host-shim adapter | the C shim name, e.g. `osRecvMesg_recomp` |

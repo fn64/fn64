@@ -969,3 +969,112 @@ fn two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
     let bytes = draw.device_bytes().device_bytes();
     assert_eq!(u16::from_be_bytes([bytes[0], bytes[1]]), 0x8061);
 }
+
+/// One-cycle combined fill of a 4x4 RGBA16 target seeded with `SEED`, under
+/// the one-cycle program named by its eight slot indices.
+fn one_cycle_combined_fill(
+    color: [u32; 4],
+    alpha: [u32; 4],
+    other_mode_low: u32,
+) -> Result<Vec<u8>, FillExecutionError> {
+    const SEED: [u8; 2] = [0x10, 0x85];
+    let (low, high) = crate::wire_words::combine_wire(color, alpha);
+    let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let key = key_at(FIXTURE_START, 4, 4, ColorTargetFormat::Rgba16);
+    let candidate = registry.begin_candidate(key).unwrap();
+    let mut resident = Some(SEED.repeat(16));
+    let draw = execute_combined_fill_rectangle_owned(
+        &candidate,
+        OtherMode::from_wire(0, other_mode_low),
+        crate::CombineParams::from_wire(low, high),
+        crate::Color4::from_wire(0x2040_6080),
+        crate::PrimColor::from_wire(0, 0xF808_F0FF),
+        crate::Color4::from_wire(0x0000_0080),
+        crate::Color4::from_wire(0),
+        rect(0, 0, 16, 16),
+        RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16),
+        &mut resident,
+        &mut None,
+    )?;
+    Ok(match draw {
+        crate::targets::PrimitiveClip::Visible(write) => {
+            write.device_bytes().device_bytes().to_vec()
+        }
+        crate::targets::PrimitiveClip::Empty => panic!("the fill covers the whole target"),
+    })
+}
+
+/// A combined fill has no texture coordinates or tile, so `TEXEL1` in the
+/// colour multiplier reads zero like `TEXEL0` (`docs/HARDWARE-AMBIGUITY.md`
+/// entry 10).
+#[test]
+fn a_combined_fill_reads_texel1_as_zero_in_the_color_multiplier() {
+    // (PRIMITIVE - ZERO) * C + ENVIRONMENT; alpha passes ENVIRONMENT through.
+    let fill = |c: u32| one_cycle_combined_fill([3, 8, c, 5], [7, 7, 7, 5], 0);
+    let texel1 = fill(2).expect("a combined fill admits TEXEL1");
+    assert_eq!(texel1, fill(16).unwrap(), "TEXEL1 reads as ZERO");
+    assert_ne!(texel1, fill(3).unwrap(), "the multiplier slot is observable");
+}
+
+/// [`a_combined_fill_reads_texel1_as_zero_in_the_color_multiplier`] for
+/// alpha slot A, observed through threshold alpha compare against a blend
+/// alpha of 0x80: `(A - ENVIRONMENT) * PRIMITIVE + ENVIRONMENT` with a
+/// primitive alpha of 0xFF is `A`.
+#[test]
+fn a_combined_fill_reads_texel1_as_zero_in_alpha_slot_a() {
+    const ALPHA_COMPARE_THRESHOLD: u32 = 1;
+    let fill = |a: u32| one_cycle_combined_fill([8, 8, 16, 3], [a, 5, 3, 5], ALPHA_COMPARE_THRESHOLD);
+    let seed = [0x10u8, 0x85].repeat(16);
+    let texel1 = fill(2).expect("a combined fill admits TEXEL1");
+    assert_eq!(texel1, fill(7).unwrap(), "TEXEL1 reads as ZERO");
+    assert_eq!(texel1, seed, "a zero alpha fails the threshold everywhere");
+    assert_ne!(fill(6).unwrap(), seed, "alpha slot A is observable");
+}
+
+const TEXEL_ZERO_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
+
+/// Child half of `each_combined_fill_reading_a_texel_counts_one_diag` (the
+/// census is process-global, so it runs alone in its own process).
+#[test]
+fn combined_fill_texel_zero_census_child() {
+    if !crate::diag_env::diag_env_present(TEXEL_ZERO_CENSUS_CHILD) {
+        return;
+    }
+    fn64_diag::arm();
+    // (PRIMITIVE - ZERO) * C + ENVIRONMENT with C = TEXEL1, TEXEL0, PRIMITIVE.
+    for c in [2, 1, 3] {
+        one_cycle_combined_fill([3, 8, c, 5], [7, 7, 7, 5], 0).unwrap();
+    }
+    for entry in fn64_diag::snapshot() {
+        if entry.kind == fn64_diag::Kind::Unmodeled {
+            println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
+        }
+    }
+}
+
+/// A combined fill that reads `TEXEL0` or `TEXEL1` counts one `Unmodeled`
+/// diag per draw; one that reads neither counts nothing.
+#[test]
+fn each_combined_fill_reading_a_texel_counts_one_diag() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "targets::fill::tests::combined_fill_texel_zero_census_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(TEXEL_ZERO_CENSUS_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("CENSUS ").map(|(_, row)| row))
+        .collect();
+    assert_eq!(rows, ["Unmodeled rdp.combined_fill_texel_zero 2"]);
+}

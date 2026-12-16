@@ -391,3 +391,39 @@ next lane doesn't argue it again and a capture can settle it later.
   `docs/RDP-SILICON-VECTORS.md` (384 points over cycle mode, relation,
   incoming coverage and stored coverage) gives the stored coverage and
   admission per point; fit nothing beyond what it shows.
+
+## 10. TEXEL0 and TEXEL1 on a one- or two-cycle fill rectangle
+
+- **Decision:** both read zero. A `FillRectangle` in one- or two-cycle mode
+  runs the combiner with no texture coordinates. `TEXEL0` has read zero
+  there since the combined fill landed, and `TEXEL1` has read zero since
+  this entry. Each visible fill whose program reads either one counts one
+  `Unmodeled` diag, `rdp.combined_fill_texel_zero`
+  (`execute_combined_fill_rectangle_owned` in
+  `crates/fn64-render-wgpu/src/targets/fill.rs`).
+- **Why not entry 2's rule:** entry 2 samples an untextured raw triangle's
+  tile at S = T = 0, because the triangle command names a tile. A fill
+  rectangle command has no tile field, so no tile can be sampled without
+  inventing one.
+- **Alternatives:**
+  - Refuse, loudly. This was fn64's behavior for `TEXEL1` before this
+    entry, and `fn64-render-reference` still refuses `TEXEL0`, `TEXEL1` and
+    `SHADE` on a combined fill (`validate_fill_rectangle` in
+    `crates/fn64-render-reference/src/backend/validate.rs`), so the two
+    renderers differ here.
+  - Sample tile 0 and tile 1 at S = T = 0.
+  - Use the texels the previous primitive left in the pipeline.
+- **Sources:** none found that states the value.
+- **ROMs:** two ROMs whose combined fills read `TEXEL1` now render. In both,
+  the texel barely reaches the framebuffer:
+  - af2ac2550273: one-cycle `(COMBINED - 0) * TEXEL1`, alpha `TEXEL1`. The
+    blender takes memory at fog alpha 0xFF, so the stored color is memory,
+    and only the threshold alpha compare against a blend alpha of 0 reads
+    the texel.
+  - cd5fb12c0295: two-cycle, cycle 0 alpha `TEXEL1 * ENV_ALPHA` with an
+    environment alpha of 2. Cycle 1 blends with that alpha.
+- **Settle:** a raw-DPC silicon vector. Load distinct texels into tiles 0
+  and 1, draw a textured rectangle with known S/T, then a one-cycle fill
+  rectangle whose combiner outputs `TEXEL0` and then `TEXEL1`. Read back
+  the framebuffer: zero, tile texel (0,0), or the previous rectangle's last
+  texel each identify one alternative.

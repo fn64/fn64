@@ -3,7 +3,9 @@
 //! A decoded RDP `FILL_RECTANGLE` (opcode `0x36`) targets an RGBA16 or RGBA32
 //! color image. Fill cycle bypasses the pixel pipeline; one- and two-cycle
 //! `G_FILLRECT` use the same combiner and blender stages as the
-//! texture-rectangle path, with zero shade and texel inputs. Copy-cycle
+//! texture-rectangle path, with zero shade, `TEXEL0` and `TEXEL1` inputs
+//! (`docs/HARDWARE-AMBIGUITY.md` entries 1 and 10; `fn64-render-reference`
+//! refuses all three on a fill). Copy-cycle
 //! `G_FILLRECT` is refused per
 //! `fn64-render-reference/src/raster/draw.rs:120-124` ("no guaranteed public
 //! result; use `G_TEXRECT`”).
@@ -357,6 +359,13 @@ impl From<TexrectExecutionError> for FillExecutionError {
     }
 }
 
+/// Counts one visible combined fill whose program reads `TEXEL0` or `TEXEL1`.
+/// A fill carries no texture coordinates or tile, so both read zero, which no
+/// public source settles (`docs/HARDWARE-AMBIGUITY.md` entry 10).
+fn count_combined_fill_texel_zero() {
+    fn64_diag::hit(fn64_diag::Kind::Unmodeled, "rdp.combined_fill_texel_zero");
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_combined_fill_rectangle_owned(
     candidate: &CandidateColorTarget,
@@ -385,7 +394,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
             CombinerPrimitive::FillRectangle,
             cycles,
             true,
-            false,
+            true,
             LodFractionSource::Unavailable,
         )?;
     let base_inputs = shading.base_inputs();
@@ -464,7 +473,11 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         cov.reconcile_unknown_visible(key, &bytes);
     }
 
-    // Combined fill registers and the zero texel are constant across the entire rectangle.
+    // Combined fill registers and the zero texels are constant across the entire rectangle;
+    // `base_inputs` supplies the zero `TEXEL1`.
+    if shading.tile_usage(cycles).needs_any() {
+        count_combined_fill_texel_zero();
+    }
     let rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
     for row in plan.rows() {
