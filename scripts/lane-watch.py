@@ -25,7 +25,7 @@ past its cooldown, so a quiet loop prints nothing.
                   launchd_fresh_min is history)
 
 Settings: .github/ci/lane-watch.json (lanes, skip_paths, parked, known_flaky, thresholds); keys in the untracked
-~/.local/state/pm/fn64-corpus-audit/lane-watch-local.json override them (extra_repos lives there: a path that names a
+~/.local/state/pm/fn64-corpus-audit/lane-watch-local.json override them (`parked` entries are added to the tracked ones) (extra_repos lives there: a path that names a
 retail title must not enter git). Optional
 ~/.local/state/pm/fn64-corpus-audit/lane-assignments.json: [{"lane", "item", "assigned_at" (epoch s)}]; without it
 (e) is skipped, never guessed. (a) trusts the owning thread's status when it is fresh and otherwise falls back to
@@ -546,7 +546,9 @@ def load_config(repo: Path) -> dict:
                         (Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
     config = {**DEFAULTS, **config}
     if LOCAL_CONFIG.exists():
-        config.update(json.loads(LOCAL_CONFIG.read_text()))
+        local = json.loads(LOCAL_CONFIG.read_text())
+        config["parked"] = {**config.get("parked", {}), **local.pop("parked", {})}
+        config.update(local)
     return config
 
 
@@ -718,6 +720,14 @@ def self_test() -> None:
         path = Path(td) / "out.json"
         write_private(path, {"ok": True})
         assert json.loads(path.read_text()) == {"ok": True} and oct(path.stat().st_mode & 0o777) == "0o600"
+    global LOCAL_CONFIG
+    saved = LOCAL_CONFIG
+    with tempfile.TemporaryDirectory() as d:
+        LOCAL_CONFIG = Path(d) / "local.json"
+        LOCAL_CONFIG.write_text(json.dumps({"parked": {"other/x": {"why": "w", "parked_at": "2026-12-16T00:00:00Z"}}, "extra_repos": []}))
+        merged = load_config(REPO)
+        LOCAL_CONFIG = saved
+    assert "other/x" in merged["parked"] and set(config["parked"]) <= set(merged["parked"]), "local parked entries add to the tracked ones"
     print("lane-watch self-test: ok")
 
 

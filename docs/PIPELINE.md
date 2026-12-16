@@ -254,7 +254,7 @@ a scheduled start; `"open": false` closes an item awaiting reassignment), **lock
 a `launchd_escalate` line appears after the ack or the night misses its start (`night_checks`: start, end, grace minutes). Settings, lane globs, `parked` branches (deliberately
 unlanded: a reason and a `parked_at` stamp; the entry stops hiding the branch `parked_hours` = 72 h later), and `known_flaky` live in
 `.github/ci/lane-watch.json`; `extra_repos` (a non-fn64 repo whose worktrees get the unlanded/idle checks, e.g. the FAKI
-repo) lives only in the untracked `lane-watch-local.json` beside the output file, whose keys override the tracked ones. MacBook lanes have no Studio worktree; their activity is the newest commit on
+repo) lives only in the untracked `lane-watch-local.json` beside the output file, whose keys override the tracked ones (its `parked` entries are added to the tracked ones, so a branch of another repo can be parked without naming it in git). MacBook lanes have no Studio worktree; their activity is the newest commit on
 `origin/mbp/<lane>/*`. Owner idleness comes from a fresh thread
 status and otherwise from process cwds and worktree activity; without `lane-assignments.json` the idle-lane
 check does not run. A finding is a prompt to look, not a verdict: the only mechanical fixes are a nudge to retry
