@@ -107,6 +107,7 @@ pub struct TextureImage {
     size: PixelSize,
     width: u16,
     address: PhysicalAddress,
+    packet_layout: PhysicalMemoryLayout,
 }
 
 impl TextureImage {
@@ -115,13 +116,19 @@ impl TextureImage {
         size: PixelSize,
         width: u16,
         address: PhysicalAddress,
+        packet_layout: PhysicalMemoryLayout,
     ) -> Self {
         Self {
             format,
             size,
             width,
             address,
+            packet_layout,
         }
+    }
+
+    pub(crate) const fn packet_layout(self) -> PhysicalMemoryLayout {
+        self.packet_layout
     }
 
     pub const fn format(self) -> ImageFormat {
@@ -136,6 +143,8 @@ impl TextureImage {
         self.width
     }
 
+    /// The 24-bit bus address. Only a load's checked source range proves
+    /// that the addressed bytes are backed by the packet's RDRAM.
     pub const fn address(self) -> PhysicalAddress {
         self.address
     }

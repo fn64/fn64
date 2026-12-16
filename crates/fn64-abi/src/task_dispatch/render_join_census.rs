@@ -60,13 +60,9 @@
 //! Guest pointers in an `OSTask` header are KSEG0/KSEG1 virtual addresses, so
 //! each is masked with `& 0x1fff_ffff` (the same mask
 //! `osSpTaskLoad_recomp` applies to `ucode_boot` in `lifecycle.rs`) and then
-//! bounded to installed RDRAM. RDP image addresses are already physical: this
-//! module reproduces the production decoder's own masks exactly rather than
-//! inventing one --
-//! `SetColorImage` uses `w1 & 0x00ff_ffff`
-//! (`fn64-render-wgpu/src/raw_dpc/mod.rs:1256`) and `SetTextureImage` uses
-//! `w1 & 0x03ff_ffff` (`fn64-render-wgpu/src/tmem/wire.rs:152`). Those two
-//! masks genuinely differ in hardware and are deliberately not unified.
+//! bounded to installed RDRAM. The renderer models the same 24-bit bus
+//! for color, depth and texture image addresses. See the Set Texture Image
+//! policy in `docs/HARDWARE-AMBIGUITY.md`.
 //!
 //! Because both sides land in the same 24-bit physical space after masking, a
 //! KSEG0 pointer and a KSEG1 pointer to the same RDRAM byte compare equal --
@@ -83,28 +79,12 @@ use std::sync::{
     OnceLock,
 };
 
+use fn64_render::ir::RDP_PHYSICAL_ADDRESS_BYTES;
+
 /// KSEG0/KSEG1 -> physical, as `osSpTaskLoad_recomp` masks `ucode_boot`.
 const GUEST_POINTER_MASK: u32 = 0x1fff_ffff;
 
-/// `SetColorImage`'s wire address mask, mirroring
-/// `fn64-render-wgpu/src/raw_dpc/mod.rs:1256`.
-const SET_COLOR_IMAGE_ADDRESS_MASK: u32 = 0x00ff_ffff;
-
-/// `SetTextureImage`'s wire address mask, mirroring
-/// `fn64-render-wgpu/src/tmem/wire.rs:152`. Wider than the color-image mask
-/// on real hardware; see the module docs.
-const SET_TEXTURE_IMAGE_ADDRESS_MASK: u32 = 0x03ff_ffff;
-
-/// The RDP's hard 24-bit physical address ceiling, mirroring
-/// `fn64_render_ir::RDP_PHYSICAL_ADDRESS_BYTES`
-/// (`crates/fn64-render-ir/src/address.rs:6`). The runtime's own allocation is
-/// much larger than RDRAM -- it backs more than the console's memory -- so the
-/// height-less color-image extent below must be bounded by the RDP's
-/// addressable space clamped to installed RDRAM, never by the raw allocation
-/// length. Measured on the WM2000 lane: `runtime_rdram_len` reads
-/// `0x2900_0000`, 82x the console's 8 MB, and using it directly inflated every
-/// render-target extent by the same factor.
-const RDP_PHYSICAL_ADDRESS_BYTES: u32 = 0x0100_0000;
+const RDP_IMAGE_ADDRESS_MASK: u32 = RDP_PHYSICAL_ADDRESS_BYTES - 1;
 
 const RDP_SET_COLOR_IMAGE: u8 = 0x3f;
 /// `SetMaskImage`/`SetZImage` -- the depth buffer. Decoded with the same
@@ -257,8 +237,7 @@ pub(crate) fn next_task_input_ranges(header: &fn64_runtime::OsTaskHeader) -> Vec
 ///
 /// - `SetColorImage` (`raw_dpc/mod.rs:1236-1273`): size `(w0 >> 19) & 3`,
 ///   width `(w0 & 0x0fff) + 1`, address `w1 & 0x00ff_ffff`.
-/// - `SetTextureImage` (`tmem/wire.rs:141-158`): same size/width fields,
-///   address `w1 & 0x03ff_ffff`.
+/// - `SetTextureImage` (`tmem/wire.rs`): same size, width and address mask.
 /// - `LoadBlock` (`tmem/wire.rs:176-265`): S/T taken **raw** (no `>> 2`),
 ///   `texels = high_s - source_s + 1`, byte count padded to whole 64-bit
 ///   words (`div_ceil(8) * 8`) because the RDP copies whole words.
@@ -309,7 +288,7 @@ fn batch_ranges_from_words(words: &[u32], rdram_bytes: u32) -> Vec<PhysRange> {
         }
         match opcode {
             RDP_SET_COLOR_IMAGE => {
-                let address = w1 & SET_COLOR_IMAGE_ADDRESS_MASK;
+                let address = w1 & RDP_IMAGE_ADDRESS_MASK;
                 // No declared height: take the rest of RDRAM (see above).
                 if let Some(len) = ceiling.checked_sub(address) {
                     if let Some(range) = PhysRange::from_start_len(address, len) {
@@ -323,7 +302,7 @@ fn batch_ranges_from_words(words: &[u32], rdram_bytes: u32) -> Vec<PhysRange> {
                 // unsafe direction: a missing batch range turns a true overlap
                 // into a reported disjoint. Same 24-bit mask as the color
                 // image, no alignment gate (raw_dpc/mod.rs:1291).
-                let address = w1 & SET_COLOR_IMAGE_ADDRESS_MASK;
+                let address = w1 & RDP_IMAGE_ADDRESS_MASK;
                 // Like the color image, the depth buffer declares no height.
                 if let Some(len) = ceiling.checked_sub(address) {
                     if let Some(range) = PhysRange::from_start_len(address, len) {
@@ -332,7 +311,7 @@ fn batch_ranges_from_words(words: &[u32], rdram_bytes: u32) -> Vec<PhysRange> {
                 }
             }
             RDP_SET_TEXTURE_IMAGE => {
-                let address = w1 & SET_TEXTURE_IMAGE_ADDRESS_MASK;
+                let address = w1 & RDP_IMAGE_ADDRESS_MASK;
                 let width = (w0 & 0x0fff) + 1;
                 let bytes_per_texel = match (w0 >> 19) & 3 {
                     0 => 0, // four-bit: sub-byte, and the production decoder
@@ -800,6 +779,23 @@ mod tests {
             ranges[0].end, 0x0010_0008,
             "4 RGBA16 texels pad to one word"
         );
+    }
+
+    #[test]
+    fn texture_image_upper_bits_cannot_hide_an_overlapping_read() {
+        let next = [PhysRange::from_guest_ptr_len(0x8010_0000, 1).unwrap()];
+        for upper in [0, 0x0100_0000, 0x8600_0000, 0xff00_0000] {
+            for opcode in [RDP_LOAD_BLOCK, RDP_LOAD_TILE, RDP_LOAD_TLUT] {
+                let words = [
+                    0xfd10_0007,
+                    upper | 0x0010_0000,
+                    u32::from(opcode) << 24,
+                    0,
+                ];
+                let batch = batch_ranges_from_words(&words, 0x0080_0000);
+                assert_eq!(classify(&next, &batch), JoinClass::Overlap, "{words:x?}");
+            }
+        }
     }
 
     /// `SetMaskImage` (the Z buffer) contributes a range.

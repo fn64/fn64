@@ -72,6 +72,25 @@ fetched word or exception and EPC, would establish actual fetch behavior.
 A cartridge trace showing execution from save media would require modeling
 that path.
 
+## Set Texture Image address width
+
+- **Decision** — preserve the 26-bit payload from SGI *RDP Command Summary*
+  Table 3 in the captured command. The raw and HLE wire decoders and the
+  render-join census use the low 24 bits for the texture base, matching
+  fn64's color and depth image addressing. The register write makes no
+  memory request. Loads still require backed ranges in the packet layout.
+- **Evidence** — MIT RT64 `d9817c68` with extended RDRAM off masks the
+  address to 24 bits (`src/hle/rt64_rdp.cpp` lines 241–247, 283–287 and
+  `src/hle/rt64_rdp.h` line 29). In Stage D, `89e15df6042d` issued
+  `0x861a0b20` before LoadBlock. The 26-bit check rejected it at field
+  1474. The 24-bit policy maps it to `0x001a0b20`. For `363c84be17c7` and
+  `9025db18dfa8`, the subsequent LoadTLUT still exceeds installed RDRAM.
+- **Alternatives and capture** — bits 25 and 24 could select unpopulated
+  memory, or the transfer could be ignored. On hardware, prime TMEM with
+  one pattern, place a different pattern at a low RDRAM address and load
+  it with each combination of those two bits. Compare the rendered texels
+  against the low pattern, the previous TMEM contents and zero.
+
 ## Active VI window with zero stride
 
 - **Decision** — `ViPresentation::source_blanked` treats zero effective
