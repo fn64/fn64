@@ -3870,3 +3870,26 @@ fn gpu_vi_scanout_from_rdp_color_cov_buffer_matches_cpu_golden_bit_exact_zero_wa
         );
     }
 }
+
+#[test]
+fn vi_filter_holds_last_complete_row_at_physical_edge() {
+    let mut rdram = fresh_rdram();
+    for (stride, height, tail) in [(320, 219, 0), (640, 1, 64)] {
+        let origin = rdram.len() as u32 - stride * height * 2 - tail;
+        let last = origin + stride * (height - 1) * 2;
+        write_rgba16(&mut rdram, last, pack_rgba5551(31, 0, 0, 1));
+        let registers = live_registers(
+            0x202, origin, stride, 0, 4, 0, 2 * height, 1024, (512 << 16) | 1024,
+        );
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        let field = scan_out_guest_rdram(presentation(registers), &memory).unwrap();
+        assert_eq!(field.pixel(0, height - 1), Some([255, 0, 0, 255]));
+        assert_agrees_with_reference(&rdram, registers);
+        let mut words = registers.words();
+        words[1] += tail + 8;
+        assert!(matches!(
+            scan_out_guest_rdram(presentation(ViScanoutRegisters::from_words(words)), &memory),
+            Err(RenderError::InvalidViSourceBounds { .. })
+        ));
+    }
+}

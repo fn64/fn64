@@ -392,27 +392,17 @@ impl SourceGeometry {
         )))
     }
 
-    /// Prove the whole rectangle is inside physical RDRAM before reading it.
-    fn validate(self, rdram_len: usize) -> Result<(), RenderError> {
-        let row_bytes = u64::from(self.stride_pixels)
-            .checked_mul(u64::from(self.bytes_per_pixel))
-            .expect("VI source row byte count overflow");
-        let byte_len = row_bytes
-            .checked_mul(self.rows)
-            .expect("VI source footprint overflow");
-        let end = u64::from(self.origin)
-            .checked_add(byte_len)
-            .expect("VI source end overflow");
-        if end > rdram_len as u64 || self.rows > u64::from(u32::MAX) {
-            return Err(RenderError::InvalidViSourceBounds {
-                origin: self.origin,
-                stride_pixels: self.stride_pixels,
-                rows: self.rows,
-                bytes_per_pixel: self.bytes_per_pixel,
-                rdram_len,
-            });
+    fn bounded(mut self, rdram_len: usize, filters: ViFilterControl) -> Result<Self, RenderError> {
+        let halo = u64::from(filters.antialias_mode.resampling_enabled() || filters.dither_filter);
+        self.rows = fn64_render::ViSourceFootprint {
+            origin: self.origin,
+            stride_pixels: self.stride_pixels,
+            rows: self.rows,
+            bytes_per_pixel: self.bytes_per_pixel,
         }
-        Ok(())
+        .fit_filter_rows(rdram_len, self.rows - halo)?
+        .rows;
+        Ok(self)
     }
 
     /// Coverage count in `1..=8` for one source pixel.
@@ -629,7 +619,7 @@ pub(crate) fn scan_out_rgba5551_source_field(
             backend: "render-wgpu-source-field",
             reason: "RGBA5551 source-field end overflow".to_string(),
         })?;
-    if end > memory.len() {
+    if !vi.blanked && end > memory.len() {
         return Err(RenderError::InvalidViSourceBounds {
             origin,
             stride_pixels: stride,
@@ -740,7 +730,7 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
             deblur,
         );
     };
-    geometry.validate(memory.len())?;
+    let geometry = geometry.bounded(memory.len(), filters)?;
     let (storage_start, storage_end) = geometry.storage_hull();
     let storage_len = storage_end - storage_start;
     if let Some(entry) = cache.entry.as_ref() {

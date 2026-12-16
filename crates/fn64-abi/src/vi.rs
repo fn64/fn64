@@ -1577,6 +1577,38 @@ mod tests {
     }
 
     #[test]
+    fn vi_unpopulated_origin_blanks_only_the_affected_retrace() {
+        let presentations = install_vi_capture_backend();
+        for (index, value) in [
+            (0, 0x302),
+            (2, 320),
+            (9, 640),
+            (10, 480),
+            (12, 512),
+            (13, 1024),
+        ] {
+            assert!(crate::pi::write_live_device_mmio(
+                0xffff_ffff_a440_0000 + 4 * index,
+                value
+            ));
+        }
+        let base = with_host(|host| host.device_fabric.now().get());
+        arm_vi_retrace(10);
+        for (tick, origin) in [(1, 0x0080_0000), (2, 0x0000_1000)] {
+            assert!(crate::pi::write_live_device_mmio(
+                0xffff_ffff_a440_0004,
+                origin
+            ));
+            crate::advance_virtual_time(base + 10 * tick);
+        }
+        let fields = presentations.lock().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].scanout.registers().unwrap().origin(), 0x0080_0000);
+        assert!(fields[0].blanked);
+        assert!(!fields[1].blanked);
+    }
+
+    #[test]
     fn raw_mmio_vi_image_and_seed_cross_each_progressive_retrace_without_an_os_vi_mode() {
         let presentations = install_vi_capture_backend();
         let expected = [

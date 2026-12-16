@@ -1157,9 +1157,26 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                         ) {
                             exec.deliver_vi_retrace();
                         }
+                        // VI_ORIGIN addresses 24 bits. An origin in an empty RDRAM
+                        // slot reads black for this field without aliasing installed RAM.
+                        let mut blanked = exec.vi().blanked;
+                        if let Some(regs) = scanout.registers() {
+                            if !blanked
+                                && regs.status() & 3 >= 2
+                                && regs.active_window().is_some()
+                                && regs.origin() as usize >= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE
+                            {
+                                fn64_diag::hit_words(
+                                    fn64_diag::Kind::Unmodeled,
+                                    "read.vi_unpopulated_zero",
+                                    &[census_rdram_region(u64::from(regs.origin()))],
+                                );
+                                blanked = true;
+                            }
+                        }
                         presentations.push((
                             fn64_render::ViPresentation {
-                                blanked: exec.vi().blanked,
+                                blanked,
                                 fade: exec.vi().fade,
                                 repeat_line: exec.vi().repeat_line,
                                 scanout,

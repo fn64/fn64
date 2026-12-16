@@ -420,8 +420,8 @@ impl<'a> CpuFramebufferSlice<'a> {
             bytes_per_pixel: format.bytes_per_pixel(),
             pixel_type: format.as_vi_pixel_type(),
         };
-        geometry.validate(memory.len())?;
-        let rows_u32 = u32::try_from(rows_u64).expect("validated VI source rows fit u32");
+        let bounded = geometry.bounded(memory.len(), filters)?;
+        let rows_u32 = u32::try_from(bounded.rows).expect("validated VI source rows fit u32");
         let source_dimensions = ViDimensions::new(stride.pixels(), rows_u32)
             .expect("validated VI source dimensions are nonzero");
         Ok(Some((

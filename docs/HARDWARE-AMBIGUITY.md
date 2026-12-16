@@ -22,6 +22,29 @@ next lane doesn't argue it again and a capture can settle it later.
   rules, RSP DMA bank select, libultra semantics). Cite the manual in the
   commit instead.
 
+## VI filter reads beyond installed RDRAM
+
+- **Decision** — the reference and wgpu scanouts use their existing held-edge
+  sampling rule when only the filter needs rows beyond installed memory.
+  `ViSourceFootprint::fit_filter_rows` keeps only whole rows. A missing
+  centre row in a partially backed image still fails validation.
+  When the origin itself selects an unpopulated slot, the ABI presents a
+  black field and counts `read.vi_unpopulated_zero`, following the CPU and
+  SP DMA policy for unpopulated RDRAM. The latched origin stays intact.
+- **Alternatives** — zero-fill or wrap the extra reads, or reject the field.
+  [N64brew VI_ORIGIN, VI_WIDTH and VI_V_SCALE](https://n64brew.dev/wiki/Video_Interface)
+  describe the address and vertical step but do not settle this bus edge.
+  See [VI filters](VI-FILTERS.md) for the bounded digital rule.
+- **Evidence** — `83c4964d5137` ends exactly at the limit. `8160abe7d4b9`
+  leaves 64 bytes past its last complete row in Stage D. For `c489d247f13d`,
+  the guest doubles `osMemSize` before subtracting a framebuffer and writes
+  the resulting 24-bit VI origin directly. The [memory map](https://n64brew.dev/wiki/Memory_map)
+  and VI register docs do not specify the returned colour from absent RAM.
+- **Settle** — capture fractional vertical scaling on hardware with a coloured
+  final row and a contrasting row at address zero. Compare the bottom line
+  against held, wrapped and black inputs. Then move the origin beyond
+  installed memory and check for black, wrap or stale bus data.
+
 ## 1. Shade on a texture rectangle or an unshaded raw triangle
 
 - **Decision:** zero. Neither command carries shade coefficients. Texture

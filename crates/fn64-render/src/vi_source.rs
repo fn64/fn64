@@ -16,6 +16,23 @@ pub struct ViSourceFootprint {
 }
 
 impl ViSourceFootprint {
+    /// Hold the last complete row for filter neighbours outside physical
+    /// memory. A missing centre sample is still an invalid source rectangle.
+    pub fn fit_filter_rows(
+        mut self,
+        rdram_len: usize,
+        required_rows: u64,
+    ) -> Result<Self, RenderError> {
+        assert!((1..=self.rows).contains(&required_rows));
+        let stride = u64::from(self.stride_pixels) * u64::from(self.bytes_per_pixel);
+        let available = (rdram_len as u64).saturating_sub(u64::from(self.origin)) / stride;
+        if available >= required_rows {
+            self.rows = self.rows.min(available);
+        }
+        self.validate_rdram_len(rdram_len)?;
+        Ok(self)
+    }
+
     /// Prove that every selected source byte lies inside physical RDRAM.
     pub fn validate_rdram_len(self, rdram_len: usize) -> Result<(), RenderError> {
         let row_bytes = u64::from(self.stride_pixels)
