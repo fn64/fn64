@@ -791,7 +791,7 @@ fn xbus_rejects_crossing_the_bank() {
 }
 
 #[test]
-#[should_panic(expected = "exceeds DMEM")]
+#[should_panic(expected = "lies above CURRENT")]
 fn xbus_rejects_an_oversized_range_before_reading() {
     let mut m = RspMachine::new(&mut []);
     m.write_cp0(11, 2);
@@ -809,17 +809,33 @@ fn xbus_does_not_alias_a_second_bank_to_the_first() {
 }
 
 /// A ucode that reads DPC_CLOCK and writes it to DPC_END with XBUS set
-/// (159dde164c47 at a task start whose CLOCK has its low 13 bits clear) is
-/// signed apart from an ordinary out-of-bank range.
+/// (159dde164c47 at a task start whose CLOCK has its low 13 bits clear)
+/// names a range longer than DMEM. It fetches nothing, END keeps its DMEM
+/// offset, and the next END inside DMEM resumes from CURRENT.
 #[test]
-#[should_panic(expected = "ucode wrote DPC_CLOCK into DPC_END under XBUS")]
-fn xbus_end_from_dpc_clock_is_signed_as_the_clock_write() {
+fn an_xbus_end_more_than_dmem_past_current_fetches_nothing() {
     let mut m = RspMachine::new(&mut []);
     m.dp_clock = 0x00d8_a000;
     m.write_cp0(11, 2);
     m.write_cp0(8, 0xac8);
     let clock = m.read_cp0(12);
     m.write_cp0(9, clock);
+    assert!(m.dp_submissions.is_empty());
+    assert_eq!((m.read_cp0(9), m.read_cp0(10)), (0, 0xac8));
+    assert_eq!(m.take_xbus_ranges_longer_than_dmem(), 1);
+    m.write_cp0(9, 0xad0);
+    assert_eq!(m.dp_submissions.len(), 1);
+    assert_eq!((m.dp_submissions[0].start, m.dp_submissions[0].end), (0xac8, 0xad0));
+    assert_eq!(m.take_xbus_ranges_longer_than_dmem(), 0);
+}
+
+#[test]
+#[should_panic(expected = "lies above CURRENT")]
+fn an_xbus_end_more_than_dmem_past_current_with_an_offset_above_it_traps() {
+    let mut m = RspMachine::new(&mut []);
+    m.write_cp0(11, 2);
+    m.write_cp0(8, 0x10);
+    m.write_cp0(9, 0x0001_0800);
 }
 
 #[test]

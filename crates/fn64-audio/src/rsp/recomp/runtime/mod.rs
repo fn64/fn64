@@ -847,6 +847,7 @@ pub struct RspMachine<'a> {
     rdram_writes: Vec<(usize, usize)>,
     dma_journal: Vec<RspDmaJournalEntry>,
     unpopulated_dma: Vec<RspUnpopulatedDma>,
+    xbus_ranges_longer_than_dmem: u32,
     rdram_coherence_hook: Option<Box<dyn RspRdramCoherenceHook + 'a>>,
 }
 
@@ -885,6 +886,7 @@ impl<'a> RspMachine<'a> {
             rdram_writes: Vec::new(),
             dma_journal: Vec::new(),
             unpopulated_dma: Vec::new(),
+            xbus_ranges_longer_than_dmem: 0,
             rdram_coherence_hook: None,
         }
     }
@@ -1264,6 +1266,25 @@ impl<'a> RspMachine<'a> {
             }
             9 => {
                 self.dp_end = value & 0x00FF_FFF8;
+                // An XBUS range longer than DMEM cannot be a DMEM command
+                // list. END keeps its DMEM offset, so an offset at or below
+                // CURRENT fetches nothing (docs/HARDWARE-AMBIGUITY.md
+                // section 8, an open differential).
+                if self.dp_status & 1 != 0
+                    && self.dp_current < self.dp_end
+                    && (self.dp_end - self.dp_current) as usize > DMEM_SIZE
+                {
+                    let (current, end) = (self.dp_current, self.dp_end);
+                    let offset = end & (DMEM_SIZE as u32 - 8);
+                    assert!(
+                        offset <= current,
+                        "RSP XBUS DPC_END {end:#x} runs more than DMEM past CURRENT {current:#x} \
+                         and its DMEM offset {offset:#x} lies above CURRENT (unmodeled, \
+                         docs/HARDWARE-AMBIGUITY.md section 8)"
+                    );
+                    self.dp_end = offset;
+                    self.xbus_ranges_longer_than_dmem = self.xbus_ranges_longer_than_dmem.saturating_add(1);
+                }
                 // The RDP fetches while CURRENT < END, so an END at or below
                 // CURRENT accepts the register write and runs no commands.
                 if self.dp_current < self.dp_end {
@@ -1280,13 +1301,6 @@ impl<'a> RspMachine<'a> {
                     // earlier framebuffer write aliases and overwrites this
                     // command range before deferred host rendering begins.
                     let submission = if xbus {
-                        if end as usize > DMEM_SIZE && end == self.dp_clock & 0x00FF_FFF8 {
-                            panic!(
-                                "RSP XBUS DPC_END {end:#x} equals DPC_CLOCK: ucode wrote \
-                                 DPC_CLOCK into DPC_END under XBUS (open differential, \
-                                 docs/HARDWARE-AMBIGUITY.md section 8)"
-                            );
-                        }
                         assert!(
                             end as usize <= DMEM_SIZE,
                             "RSP XBUS DPC range [{start:#05x}, {end:#05x}) exceeds DMEM"
@@ -1894,6 +1908,12 @@ impl<'a> RspMachine<'a> {
                 bytes: span.bytes as u32,
             });
         }
+    }
+
+    /// Drain the count of XBUS DPC_END writes that ran more than DMEM past
+    /// CURRENT and fetched nothing (docs/HARDWARE-AMBIGUITY.md section 8).
+    pub fn take_xbus_ranges_longer_than_dmem(&mut self) -> u32 {
+        std::mem::take(&mut self.xbus_ranges_longer_than_dmem)
     }
 
     /// Drain transfers that reached past installed RDRAM since the last drain.

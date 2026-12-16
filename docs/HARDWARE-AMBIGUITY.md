@@ -294,24 +294,37 @@ next lane doesn't argue it again and a capture can settle it later.
 
 ## 8. XBUS DPC_END past the end of DMEM
 
-- **Decision:** with DPC_STATUS XBUS set, a DPC_END write past DMEM's 4 KiB
-  traps (the `c9` arm of `RspMachine::write_cp0` in
-  `crates/fn64-audio/src/rsp/recomp/runtime/mod.rs`). When the value equals
-  the task's DPC_CLOCK snapshot the trap says "ucode wrote DPC_CLOCK into
-  DPC_END under XBUS", so it gets its own signature apart from an ordinary
-  out-of-bank range. This is an open differential: fn64 does not yet model
-  what the RDP fetches from such a range.
-- **Alternatives:** wrap the 24-bit `CURRENT` through DMEM modulo 4 KiB until
-  it reaches `END` (ares' behavior); mask `END` to 12 bits as a DMEM-local
-  address; drop the transfer.
+- **Decision:** with DPC_STATUS XBUS set, a DPC_END write more than 4 KiB
+  (all of DMEM) past CURRENT fetches nothing. END keeps only its DMEM offset
+  (bits 11:3) and CURRENT stays put, so the next END inside DMEM resumes from
+  CURRENT. Each such write counts as the unmodeled census id
+  `write.xbus_dpc_end_past_dmem_fetches_nothing`. The `c9` arm of
+  `RspMachine::write_cp0` in `crates/fn64-audio/src/rsp/recomp/runtime/mod.rs`
+  holds the rule. Two shapes still trap, because no ROM exercises them: an
+  offset above CURRENT on such a range, and any shorter range that crosses
+  0x1000. This is an open differential.
+- **Alternatives:** wrap the 24-bit CURRENT through DMEM modulo 4 KiB until
+  it reaches END (ares' behavior); drop the transfer and move CURRENT to END.
 - **Sources:** n64brew "Reality Display Processor/Interface" documents the
-  XBUS bit and the 24-bit START/END/CURRENT registers but not an XBUS range
-  past DMEM. ares (ISC) was observed as a behavioral reference only, no code
-  read into fn64: its command loop runs `CURRENT` to `END` over 24 bits and
-  its DMEM read masks the address, so it wraps.
-- **ROMs:** 159dde164c47. Its restart ucode reads DPC_CLOCK and writes the
-  value to DPC_END unless the clock's low 13 bits are nonzero; in a
-  1,835-task census, exactly one task hit the zero case, the crash.
+  XBUS bit and the 24-bit START/END/CURRENT registers, but not an XBUS range
+  past DMEM. ares (ISC) was observed as a behavioral reference only, and none
+  of its code is used in fn64. Its command loop runs CURRENT to END over 24
+  bits, and its DMEM read masks the address, so it wraps.
+- **ROMs:** 159dde164c47's restart ucode reads DPC_CLOCK and writes it to
+  DPC_END whenever the clock's low 13 bits are zero. In a 1,835-task census,
+  exactly one task hit that case, at field 3419 of a Stage D explore run. A
+  static scan finds the same routine in 9 of 358 corpus ROMs, 3 byte for byte
+  and 6 that differ only in one branch offset. That count is a lower bound,
+  because compressed ucode can't be scanned.
+- **Experiment** (an experiment-only Stage D build, never landed; evidence in
+  the lane's corpus-audit `xbus/arm-*` directories):
+  - The wrap arm replays non-command DMEM bytes and stops on an opcode with
+    no public command width.
+  - The offset arm (the decision above) and the drop arm both run 4800
+    fields. Their frame hashes are identical, and the picture moves smoothly
+    through the event (80 distinct frames in fields 3400-3480).
+  - For this ucode the two arms cannot differ: END's DMEM offset is 0.
 - **Settle:** a silicon vector that sets XBUS, writes START inside DMEM and
-  END above 0x1000 (one value with low bits matching a DMEM offset, one
-  without), then reads back DPC_CURRENT/STATUS and the framebuffer.
+  END more than 4 KiB past it, once with an END offset below START and once
+  above. It then reads back DPC_CURRENT, DPC_END and DPC_STATUS, and the
+  framebuffer.

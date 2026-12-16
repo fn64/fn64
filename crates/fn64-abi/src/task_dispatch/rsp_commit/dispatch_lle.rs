@@ -992,7 +992,8 @@ fn xbus_last_word_reaches_the_renderer_once_after_dmem_reuse() {
 /// Counts SP DMA that reached past installed RDRAM, which the runtime completes
 /// as hardware does (reads return zero, writes are discarded). Keyed by 1 MiB
 /// region like the CPU-side `*.rdram_unpopulated_*` ids, so a guest that sweeps
-/// the window adds a few keys.
+/// the window adds a few keys. Also counts XBUS DPC ranges longer than DMEM,
+/// which fetch nothing (docs/HARDWARE-AMBIGUITY.md section 8).
 fn census_unpopulated_sp_dma(machine: &mut fn64_audio::rsp::runtime::RspMachine<'_>) {
     use fn64_audio::rsp::runtime::RspDmaDirection;
     for dma in machine.take_unpopulated_dma() {
@@ -1005,5 +1006,8 @@ fn census_unpopulated_sp_dma(machine: &mut fn64_audio::rsp::runtime::RspMachine<
             id,
             &[u64::from(dma.first_dram_address) & !0xF_FFFF],
         );
+    }
+    for _ in 0..machine.take_xbus_ranges_longer_than_dmem() {
+        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.xbus_dpc_end_past_dmem_fetches_nothing");
     }
 }
