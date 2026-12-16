@@ -30,6 +30,7 @@ diff but never in the latest-main matrix or the funnel. Kinds:
 | `reel` | corpus reel pass (records its own fn64 commit; `--sha` optional) |
 | `stage-d` | Stage D verdicts (`docs/STAGE-D.md`) |
 | `diag` | anything else per ROM (spin telemetry, slow lists) |
+| `perf-aot` | the nightly perf job: an AOT binary's host CPU per VI field (`ms_per_vi`) on a fixed field replay, with self-time hotspots (exec mode `aot`) |
 
 The runtime kinds (sweeps, censuses, `aot-*`, `reel`, `diag`) read `rc` as
 the guest's exit. A row whose `mode` is set to anything but an exec mode
@@ -47,6 +48,9 @@ earlier runs of its new kind.
 `record` compares each ROM with a main-scope run of the same kind that
 included it, prints the regressions, appends them to `regressions.jsonl`, and
 regenerates `ledger.html`. Recording the same file again is refused.
+
+`record --ab-arm` (candidate only) records an A/B arm of a main run, the
+same sha with its own flags; it logs no regressions, and `diff` compares it.
 
 A `sweep-60f` run is short of the 600-field horizon, so it is never a
 regression basis on its own: its drops print as `EARLY WARNING` and go to
@@ -104,6 +108,12 @@ into a panic:
 - Each entry also carries `first_gfx_field` before and after, where the probe
   printed it, and `"rule": "stage-reached"`. Lines written before this rule
   carry a `dropped` list instead.
+- `perf-aot` runs have no stages. Each row is compared on `ms_per_vi` with the
+  previous main perf run. The row regresses when the value rises by more than
+  5% (`views.PERF_REGRESSION`), printed as `perf 10.50 -> 11.10 ms/VI (+5.7%)`,
+  or when a ROM that measured before now fails. These entries carry
+  `"rule": "perf-ms-per-vi"`. A row whose AOT build is refused has no
+  measurement, so it is not compared.
 
 `ledger diff` lists stage regressions the same way. Its per-metric up/down
 counts, and the dashboard's diff, are metric moves only. A ROM can lose one
@@ -174,6 +184,51 @@ The build key hashes commit, mode, binary and flags; the run key hashes the
 build key, run kind, policy and seed. A part left out is recorded as unknown,
 not guessed. `record` prints both keys or lists the parts it lacks. Segments of
 one resumable run share a run key.
+
+### Result identity and reuse
+
+A run key alone does not make two results comparable. A result also depends
+on the horizon, the timeout, every runner knob, the instrumentation and the
+environment. `--identity` (JSON, or a file holding it) names the rest:
+
+    {"base": "<40-hex main commit>", "horizon_fields": 600, "timeout_s": 120,
+     "knobs": ["--fields", "600", ...], "instrumentation": ["diag-census"],
+     "env": {"FN64_NO_AUDIO": "1"}, "schema": "<row schema id>"}
+
+- `base` is the exact main merge base. For a main run it must be the run's
+  own commit. For a candidate it must be the candidate's `--base`.
+- `knobs` is the runner's argv without ROM and output paths.
+- All seven fields are required, and `record` refuses an incomplete identity.
+
+With a complete run key and an identity, `record` gives each result a
+`result_key`: a hash of the run key, the identity and the ROM. It prints
+`results keyed`, or `results unkeyed` with the reason. Runs recorded before
+this (schema 9) have no result keys, and nothing is reused from them.
+
+    ledger.py reuse --kind K --sha <main commit> --mode M --binary B --flags F \
+        --policy P --seed S --identity <json> [--roms <file>] [--json]
+
+`reuse` lists the ROMs a run with exactly that description can take from
+main, and the ROMs it still has to run. With `--json` it prints the rows to
+reuse. Each row is copied as stored, with its timings removed (`elapsed`,
+CPU per field and the like) and a `reused_from` naming the source run.
+`reuse` only takes a result that meets all of these:
+
+- it is from a main run of the same kind. Candidate rows are never main
+  evidence, even under the same key;
+- its result key matches, so the commit, binary, flags, policy, seed,
+  horizon, timeout, knobs, instrumentation, environment and schema all match.
+  A different commit is a different key, so results from an older base are
+  never reused;
+- it measured something (it has a stage reached), with a known rc. Timeouts,
+  including harness timeouts, are not taken;
+- it is not a `perf-aot` row. Timings are measurements of the host on the
+  day.
+
+The nightly census jobs record complete identities and call `reuse` before
+they run. A lane's A/B can do the same for its main arm. A candidate arm
+never finds main rows under its own key unless main ran the exact same
+description.
 
 ## Recording from another host
 
@@ -252,8 +307,9 @@ directory 0700, files 0600:
   it. The triggers stop accidental rewrites, not `DROP TABLE` or deleting the
   file. The schema carries a version (`PRAGMA user_version`). Opening an older
   ledger replaces its guards and adds `results.index_row`, the
-  `results.raw_kick_*` counts, `results.counters_from`, `results.gate_input` and the build identity
-  columns of `runs`. If the old ledger
+  `results.raw_kick_*` counts, `results.counters_from`, `results.gate_input`, `results.ms_per_vi`
+  and `results.result_key` (schema 9), and the build identity
+  columns of `runs`, including `runs.identity` (schema 9). If the old ledger
   holds a rowid at or below zero, the tool refuses to open it until someone
   inspects that row. `signature_meta` holds
   issue numbers and owner overrides. `resign` holds later signatures for
@@ -262,7 +318,9 @@ directory 0700, files 0600:
   `gate_input_attr` holds lanes' later word on what stored aot-gate results
   compiled from (see [Scoreboard](#scoreboard)).
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
-  come from the private ROM index's file names.
+  come from the private ROM index's file names. Its Perf tab shows the last 8
+  main `perf-aot` runs' ms/VI per rank (▲ marks a rise over 5%), the
+  hotspots the ranks share at the latest one, and each rank's top 10.
 - `regressions.jsonl`: one line per regression (see the rule above), for CoS
   to route. A line carrying `retracted` withdraws the earlier line for the
   same run, ROM and regression, and says why; `"manual": true` marks one made
@@ -447,6 +505,120 @@ with whatever else that block holds.
   the measured sha's commit time, then by start time, so a late upload of an
   older measurement at the same sha does not supersede a newer one. Every
   other kind shows in history and diff.
+
+## Nightly
+
+`tools/corpus-ledger/nightly.py` runs the bulk corpus work on main every
+night, unattended. All of its output stays under
+`~/.local/state/pm/fn64-corpus-audit/nightly/`. CoS set its shape: 600-field
+census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
+
+- **When:** a launchd agent (`nightly.py install`, label
+  `dev.fn64.corpus-nightly`) ticks hourly at :05. Each tick runs origin/main's
+  `nightly.py`, so a landed fix applies within the hour. It starts or resumes
+  tonight's run only inside the queue's window, 06:00-14:00Z by default.
+- **What:** `nightly/queue.json` lists the jobs. Lanes edit it to add, remove,
+  enable or reorder them. Enabled jobs run one at a time, lowest `priority`
+  first:
+  - `census`: k10-probe at 600 fields (`--pace-60hz --press-a-at 60`, plus
+    the job's `args`) on every index ROM. Rows have the shape the ledger
+    already reads. With `diag_census`, each probe also writes its
+    unmodeled-path census (`--diag-census`, docs/UNMODELED-CENSUS.md) into
+    the night's directory. The row records `diag_census_status` (`collected`,
+    `missing` or `corrupt: ...`); the census itself stays out of the ledger.
+    Census runs record a complete identity (policy `k10-pace60-press-a-at-60`,
+    seed `none`, schema `fn64.nightly-census-row.v1`). Before probing, a
+    census job takes every ROM `ledger.py reuse` finds on main under the same
+    description, usually from an earlier night at the same sha. A reused row
+    keeps its source's diag census when that file still exists. The jobs
+    table in the report counts the reused ROMs. Rows reused from main have no
+    timings, so they drop out of the A/B CPU ratio.
+    Both census arms run with it, since an A/B arm may differ from its base
+    only by its `args`, and the queue check refuses a mismatch.
+  - `stage-d`: `stage_d.py run` on every ROM that rendered gfx in the census
+    named by `select_from`.
+  - `command`: a lane's own resumable `argv`. It gets
+    `FN64_NIGHTLY_SHA`, `FN64_NIGHTLY_SRC`, `FN64_NIGHTLY_DIR`,
+    `FN64_NIGHTLY_SLOTS` and `FN64_NIGHTLY_LOAD_CEILING`, plus its own
+    `env`, and runs in `cwd` (absolute) when one is given. A command that
+    spans nights names a `pause_file` it obeys. The night deletes the file
+    when the job starts. When the window closes, the night creates the file
+    and allows 15 minutes for work in flight before it stops the job's
+    process group. Whenever the job ends, the night creates the file again.
+    A job stopped this way is `paused`, not failed. The night still ends
+    with its report, and the next night resumes the job. If the night dies
+    mid-job, the first tick outside the window recreates the file. While
+    such a job is enabled, the nightly owns its pause file. When the job's
+    `done_file` exists, the job is not started again.
+  - `perf` (job 6, last in the queue): AOT ms/VI for the perf ranks listed
+    in the job's private `cases` file. Each rank names a ROM sha256 and a
+    field-replay pads file with its sha256. The job does three things per
+    rank:
+    - builds the AOT binary with `fn64-discover build-aot-probe --profile
+      <preset>` (`play-o3-thin` by default, the closest preset on main
+      to Lane 8's out-of-tree `play-o3-fat`);
+    - runs it `trials` times (2 by default) for 600 fields on the replay,
+      one at a time, each in a run slot. `ms_per_vi` is the mean of the
+      trials' `field_cpu_ns`;
+    - runs it once more under xctrace's CPU Profiler.
+      `tools/summarize_xctrace_time_profile.py` turns that profile into self
+      time, and the row keeps the top 10 frames as `hotspots`.
+      Unsymbolicated frames, mostly generated shard code, count together as
+      `<unnamed code>`. `sample` is not used: its counts are inclusive
+      (docs/plans/resolvable-self-time-profile.md).
+
+    Rows are recorded as `perf-aot` (mode `aot`), where the perf rule above
+    compares each night with the previous one. A refused build is a row with
+    its refusal signature. Until probe-at-main builds AOT drivers (#409), the
+    job builds `fn64-discover` and the K10 runtime itself with
+    `scripts/build-aot-gate.sh` (the runtime at O3, fat LTO, one codegen unit).
+    Those builds run in the job's `work_dir`, which holds a source copy
+    updated by content (so cargo rebuilds only what changed), a target dir
+    and the shard cache. Only tonight's binaries are kept.
+  A job with `record` is then recorded in the ledger (`--lane nightly`).
+  A job with `diff_against` is an A/B arm of that job: it is recorded as a
+  candidate at the night's sha with `record --ab-arm`, which logs no
+  regressions, and the report shows its stage moves against that job.
+- **How hard:** each probe or capture holds one `run` pool slot. At most
+  `max_slots` (6 at most) run together, and a new one starts only while the
+  1-minute load is under `load_ceiling` (24 at most).
+- **Pinned and resumable:** a night pins the origin/main sha it started
+  with. It runs everything from one `git archive` export of that sha
+  (`src/`), and its binaries come from `scripts/probe-at-main.sh`. The census
+  keeps one row per ROM and skips ROMs it has. Stage D keeps each capture's
+  `run.json`. `state.json` marks finished jobs and their ledger runs. A tick
+  after an outage resumes where the night stopped, and recording is never
+  repeated.
+- **Output:** `nightly/<date>/report.md` holds:
+  - job status;
+  - A, B, C, NU, D1 and D2 before and after, with deltas;
+  - regressions logged for the night's main runs, with the main commits
+    since each baseline and any Behavior changes row among them;
+  - each A/B arm's stage moves;
+  - the top 5 failure signatures in the default census, with example ROM
+    prefixes;
+  - the unmodeled paths and registers from the default census's diag
+    census, ranked by ROM count. The ranking covers the work-queue kinds of
+    docs/UNMODELED-CENSUS.md#ranking: refusals, unmodeled accesses,
+    never-written reads and refused render modes. Each id shows its total
+    hits, the furthest stage any of its ROMs reached, and example ROM
+    prefixes. The top 25 are in the report; all of them, labelled `path:
+    dynamic`, are in `nightly/<date>/unmodeled-rank.json`;
+  - perf: each rank's ms/VI against the previous perf run, with its trials,
+    whether their frames matched and its top self-time frame. A rise over 5%
+    is marked REGRESSION, followed by the main commits in the range. The
+    section ends with the hotspots shared across ranks and each rank's top 10.
+  `scoreboard` writes the summary's owned fields at the end of the night.
+- **Loud failure:** a failed job, a refused record or scoreboard, a window
+  that closes on an unfinished job without a `pause_file`, or a night that never finished each do four
+  things: write `nightly/<date>/FAILED`, append to `nightly/alerts.jsonl`,
+  raise a macOS notification and exit nonzero. The next tick inside the
+  window retries.
+
+    python3 tools/corpus-ledger/nightly.py status [--date D]
+    python3 tools/corpus-ledger/nightly.py run --date selftest --roms 3 --ignore-window \
+        --ledger-dir <copy> --summary <copy>   # dry run on 3 ROMs
+    python3 tools/corpus-ledger/test_nightly.py
 
 ## Behavior changes
 

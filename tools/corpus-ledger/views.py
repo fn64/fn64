@@ -348,6 +348,22 @@ def _first_gfx_field(row) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+# A perf row regresses when its ms/VI rises by more than this fraction over
+# the previous main run's, or when a ROM that measured now fails to.
+PERF_REGRESSION = 0.05
+
+
+def perf_regression(prev, row) -> str | None:
+    a, b = prev["ms_per_vi"], row["ms_per_vi"]
+    if a is None:
+        return None
+    if b is None:
+        return f"perf {a:.2f} ms/VI -> failed ({row['signature'] or 'no measurement'})"
+    if b > a * (1 + PERF_REGRESSION):
+        return f"perf {a:.2f} -> {b:.2f} ms/VI (+{(b / a - 1) * 100:.1f}%)"
+    return None
+
+
 def regression(prev, row, kind: str) -> str | None:
     """A regression is a drop in the highest stage reached, or, at the same
     stage, a crash at fewer VI fields than the earlier run reached. A drop
@@ -357,7 +373,10 @@ def regression(prev, row, kind: str) -> str | None:
     its own is not one: a ROM that now reaches gfx tasks and then panics has
     progressed from a clean run that never submitted one. Fields count only
     when the new run crashed: a run that exits cleanly or hits a wall or CPU
-    cap short of the horizon stopped because of host speed, not the ROM."""
+    cap short of the horizon stopped because of host speed, not the ROM.
+    Perf kinds compare ms/VI instead (`perf_regression`)."""
+    if kind in store.PERF_KINDS:
+        return perf_regression(prev, row)
     a, b = stage_reached(prev, kind), stage_reached(row, kind)
     if a is None or b is None:
         return None
@@ -448,7 +467,7 @@ def regressions_vs_previous(state: State, run_id: int, base: str | None = None, 
             out.append({
                 "rom": rom, "regression": what, "run_id": run_id, "kind": run["kind"], "fn64_sha": run["fn64_sha"],
                 "prev_run_id": prev_run["run_id"], "prev_fn64_sha": prev_run["fn64_sha"],
-                "rule": "stage-reached", "first_gfx_field": [_first_gfx_field(prev), _first_gfx_field(row)],
+                "rule": "perf-ms-per-vi" if kind in store.PERF_KINDS else "stage-reached", "first_gfx_field": [_first_gfx_field(prev), _first_gfx_field(row)],
                 "signature": row["signature"], "prev_signature": prev["signature"],
             })
     return out
@@ -459,6 +478,90 @@ def stage_regressions(state: State, run_a: int, run_b: int) -> list[dict]:
     kind = state.run(run_b)["kind"]
     a, b = state.results[run_a], state.results[run_b]
     return [{"rom": rom, "regression": what} for rom in sorted(set(a) & set(b)) if (what := regression(a[rom], b[rom], kind))]
+
+
+# --- reuse -----------------------------------------------------------------------
+
+# Timings measure the host on the day, not the ROM: a reused row never carries them.
+TIMING_FIELDS = ("elapsed", "elapsed_s", "elapsed_secs", "secs", "cpu", "fields_per_s", "fields_per_wall_s",
+                 "fields_per_second", "pump_thread_cpu_ms_per_field", "ms_per_vi", "trials_ms", "field_cpu_ns", "load1")
+
+
+def reusable(row, kind: str) -> bool:
+    """A complete correctness result: keyed, measured, and not cut short by a
+    timeout. Perf rows are timings and are never reused."""
+    if kind in store.PERF_KINDS or row["result_key"] is None or row["timed_out"] or row["rc"] in (None, -999):
+        return False
+    if sig.signature_class(row["signature"]) == "timeout":
+        return False
+    return kind not in RUNTIME_KINDS or stage_reached(row, kind) is not None
+
+
+def reuse_lookup(state: State, kind: str, keys: dict[str, str]) -> dict[str, tuple[dict, sqlite3.Row]]:
+    """For each ROM whose result key `keys` names, the latest main run (in main
+    history order) holding a reusable result under that key, and that result.
+    Only main runs count: a candidate's rows are never main evidence."""
+    raw = state.raw or state
+    wanted = {k: rom for rom, k in keys.items()}
+    found: dict[str, tuple[dict, sqlite3.Row]] = {}
+    for run in sorted(raw.runs, key=lambda r: raw.order[r["run_id"]]):
+        if run["scope"] != "main" or run["kind"] != kind:
+            continue
+        for row in raw.results[run["run_id"]].values():
+            rom = wanted.get(row["result_key"])
+            if rom is not None and reusable(row, kind):
+                found[rom] = (run, row)
+    return found
+
+
+def reused_row(run: dict, row) -> dict:
+    """The stored row as a runner would write it again, without timings, with
+    where it came from."""
+    out = {k: v for k, v in json.loads(row["raw"] or "{}").items() if k not in TIMING_FIELDS}
+    out["reused_from"] = {"run_id": run["run_id"], "fn64_sha": run["fn64_sha"], "label": run["label"],
+                          "result_key": row["result_key"]}
+    return out
+
+
+# --- perf ------------------------------------------------------------------------
+
+def perf_hotspots(row) -> list[dict]:
+    """A perf row's top self-time frames, [{"frame", "share"}], share of its profile."""
+    try:
+        return json.loads(row["raw"] or "{}").get("hotspots") or []
+    except ValueError:
+        return []
+
+
+def shared_hotspots(rows: Iterable, top: int = 10) -> list[dict]:
+    """Frames by mean self-time share across the rows (a frame absent from a
+    row counts 0 there), with how many rows have it in their top list."""
+    rows = list(rows)
+    total: dict[str, float] = {}
+    seen: dict[str, int] = {}
+    for row in rows:
+        for h in perf_hotspots(row):
+            total[h["frame"]] = total.get(h["frame"], 0.0) + h["share"]
+            seen[h["frame"]] = seen.get(h["frame"], 0) + 1
+    ranked = sorted(total, key=lambda f: (-total[f], f))[:top]
+    return [{"frame": f, "share": total[f] / len(rows), "ranks": seen[f]} for f in ranked]
+
+
+def perf_trend(state: State, last: int = 8) -> dict:
+    """The latest `last` main perf runs, oldest first, and each ROM's ms/VI
+    in them (None: no row, or the run did not measure)."""
+    runs = sorted((r for r in state.runs if r["kind"] in store.PERF_KINDS and r["scope"] == "main"),
+                  key=lambda r: state.order[r["run_id"]])[-last:]
+    roms = sorted({rom for r in runs for rom in state.results[r["run_id"]]})
+    series = {}
+    for rom in roms:
+        rows = [state.results[r["run_id"]].get(rom) for r in runs]
+        rank = next((json.loads(row["raw"] or "{}").get("rank") for row in reversed(rows) if row is not None), None)
+        series[rom] = {"rank": rank, "ms": [row["ms_per_vi"] if row is not None else None for row in rows],
+                       "signature": next((row["signature"] for row in reversed(rows) if row is not None), None),
+                       "hotspots": next((perf_hotspots(row) for row in reversed(rows) if row is not None), [])}
+    latest = state.results[runs[-1]["run_id"]].values() if runs else []
+    return {"runs": runs, "roms": series, "shared": shared_hotspots(r for r in latest if r["ms_per_vi"] is not None)}
 
 
 # --- funnel ----------------------------------------------------------------------
@@ -750,6 +853,7 @@ def render_html(state: State, index: list[dict], titles: dict[str, str], out_pat
         "sigs": sigs,
         "sig_table": [{**e, "signature": sig_ix[e["signature"]]} for e in sig_rows],
         "funnel": funnel_both(state, index),
+        "perf": _perf_js(state, rom_ix),
         "matrix": [
             {"rom": rom_ix[rom], "stages": {k: [v[0], v[1]] for k, v in cell["stages"].items()},
              "sig": s_ix(cell["signature"]), "sig_run": cell["sig_run"],
@@ -760,6 +864,14 @@ def render_html(state: State, index: list[dict], titles: dict[str, str], out_pat
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     page = HTML_TEMPLATE.replace("/*DATA*/null", payload)
     write_private(out_path, page)
+
+
+def _perf_js(state: State, rom_ix: dict[str, int]) -> dict:
+    trend = perf_trend(state)
+    return {"runs": [{"run_id": r["run_id"], "sha": r["fn64_sha"], "label": r["label"]} for r in trend["runs"]],
+            "roms": sorted(({"rom": rom_ix[rom], **v} for rom, v in trend["roms"].items()),
+                           key=lambda x: (x["rank"] is None, x["rank"] or 0)),
+            "shared": trend["shared"], "threshold": PERF_REGRESSION}
 
 
 HTML_TEMPLATE = (Path(__file__).resolve().parent / "dashboard.html").read_text(encoding="utf-8")

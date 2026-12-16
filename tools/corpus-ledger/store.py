@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 
 HEX64 = re.compile(r"[0-9a-f]{64}")
+HEX40 = re.compile(r"[0-9a-f]{40}")
 
 DEFAULT_DIR = Path.home() / ".local/state/pm/fn64-corpus-ledger"
 
@@ -29,22 +30,27 @@ KINDS = (
     "reel",
     "stage-d",
     "diag",
+    "perf-aot",
 )
 # Lane 8's AOT field harness: the same probe fields as sweep-60f/census-600f,
 # run by an AOT binary. Separate kinds, so AOT and dynamic results never form
 # one series (regressions, diff and the matrix compare a kind with itself).
 AOT_KINDS = ("aot-60f", "aot-600f")
+# The nightly perf job: an AOT binary's host CPU per VI field (ms/VI) on a
+# fixed field replay, one row per perf rank, with its self-time hotspots in raw.
+PERF_KINDS = ("perf-aot",)
 SCOPES = ("main", "candidate")
 # How a run executed guest code: the dynamic runtime, or an AOT-recompiled binary.
 EXEC_MODES = ("dynamic", "aot")
 # Build identity, added after the first ingest: NULL means not recorded (unknown).
 BUILD_COLUMNS = {"exec_mode": "TEXT", "binary_sha256": "TEXT", "flags": "TEXT", "policy": "TEXT", "seed": "TEXT",
-                 "build_key": "TEXT", "run_key": "TEXT"}
+                 "build_key": "TEXT", "run_key": "TEXT", "identity": "TEXT"}
 # RSP task starts from a raw SP_STATUS kick rather than osSpTaskLoad (#363);
 # NULL in a row whose source predates the count.
 RAW_KICK_COLUMNS = {"raw_kick_gfx": "INTEGER", "raw_kick_audio": "INTEGER", "raw_kick_other": "INTEGER"}
 # results columns added after databases existed, in the order they were added.
-RESULT_ADDED_COLUMNS = {"index_row": "TEXT", **RAW_KICK_COLUMNS, "counters_from": "TEXT", "gate_input": "TEXT"}
+RESULT_ADDED_COLUMNS = {"index_row": "TEXT", **RAW_KICK_COLUMNS, "counters_from": "TEXT", "gate_input": "TEXT",
+                        "ms_per_vi": "REAL", "result_key": "TEXT"}
 # What an aot-gate compiled from: the cold ROM, or a boot-capture receipt.
 GATE_INPUTS = ("cold", "capture")
 # counters_from of a row whose counters the sweep probe's panic hook printed
@@ -180,7 +186,7 @@ CREATE TRIGGER IF NOT EXISTS gate_input_attr_append_only_d BEFORE DELETE ON gate
   BEGIN SELECT RAISE(ABORT, 'gate input attributions are append-only'); END;
 """
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 APPEND_ONLY_TABLES = ("runs", "results", "rom_alias", "resign", "rekind", "gate_input_attr")
 # Guards whose definitions changed after databases existed: CREATE TRIGGER IF
 # NOT EXISTS keeps an old definition, so connect() replaces these by version.
@@ -249,6 +255,9 @@ class Result:
     raw_kick_other: int | None = None
     counters_from: str | None = None
     gate_input: str | None = None
+    ms_per_vi: float | None = None
+    # `result_key` of the run's identity and this ROM; set by insert_run.
+    result_key: str | None = None
 
 
 RESULT_COLUMNS = [f.name for f in fields(Result)]
@@ -277,9 +286,11 @@ class Run:
     seed: str | None = None
     build_key: str | None = None
     run_key: str | None = None
+    # What else a result depends on (see parse_identity), as canonical JSON.
+    identity: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind in AOT_KINDS:
+        if self.kind in AOT_KINDS or self.kind in PERF_KINDS:
             if self.exec_mode == "dynamic":
                 raise ValueError(f"{self.kind} is an AOT run; --mode dynamic contradicts it")
             self.exec_mode = "aot"
@@ -292,6 +303,12 @@ class Run:
                 raise ValueError(f"{name} is blank; omit it when unknown (seed: \"none\" when the run has none)")
         self.build_key = build_key(self.fn64_sha, self.exec_mode, self.binary_sha256, self.flags)
         self.run_key = run_key(self.build_key, self.kind, self.policy, self.seed)
+        if self.identity is not None:
+            ident = parse_identity(self.identity)
+            if self.scope == "main" and ident["base"] != self.fn64_sha:
+                raise ValueError(f"identity base {ident['base'][:10]} is not the main run's own commit "
+                                 f"{(self.fn64_sha or '?')[:10]}")
+            self.identity = canonical(ident)
         if self.kind not in KINDS:
             raise ValueError(f"unknown run kind {self.kind!r}; expected one of {', '.join(KINDS)}")
         if self.scope not in SCOPES:
@@ -320,6 +337,51 @@ def run_key(build: str | None, kind: str, policy: str | None, seed: str | None) 
     if None in (build, policy, seed):
         return None
     return _key("run", build, kind, policy, seed)
+
+
+# Everything besides the run key a correctness result depends on. A result is
+# comparable with another, and reusable for it, only when every field matches.
+IDENTITY_FIELDS = {"base": str, "horizon_fields": int, "timeout_s": (int, float), "knobs": list,
+                   "instrumentation": list, "env": dict, "schema": str}
+
+
+def canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def parse_identity(text: str) -> dict:
+    """A run identity: the exact main merge base (EXACT_SHA), the horizon in VI
+    fields, the per-ROM timeout, the runner's knobs (argv, ROM and output
+    paths left out), the instrumentation armed, the environment the runner
+    set, and the row schema. Refused unless complete."""
+    try:
+        ident = json.loads(text)
+    except ValueError as err:
+        raise ValueError(f"identity is not JSON: {err}") from None
+    if not isinstance(ident, dict) or set(ident) != set(IDENTITY_FIELDS):
+        got = sorted(ident) if isinstance(ident, dict) else type(ident).__name__
+        raise ValueError(f"identity needs exactly {', '.join(sorted(IDENTITY_FIELDS))}; got {got}")
+    for name, typ in IDENTITY_FIELDS.items():
+        v = ident[name]
+        if not isinstance(v, typ) or isinstance(v, bool):
+            raise ValueError(f"identity {name} must be {getattr(typ, '__name__', 'a number')}")
+    if not HEX40.fullmatch(ident["base"]):
+        raise ValueError("identity base must be a full 40-hex commit")
+    if ident["horizon_fields"] <= 0 or ident["timeout_s"] <= 0 or not ident["schema"].strip():
+        raise ValueError("identity horizon_fields and timeout_s must be positive and schema non-empty")
+    if not all(isinstance(x, str) for x in ident["knobs"] + ident["instrumentation"]) or \
+            not all(isinstance(k, str) and isinstance(v, str) for k, v in ident["env"].items()):
+        raise ValueError("identity knobs and instrumentation are strings, env maps strings to strings")
+    return {**ident, "instrumentation": sorted(set(ident["instrumentation"]))}
+
+
+def result_key(run_key_: str | None, identity: str | None, rom: str) -> str | None:
+    """One comparable result: a complete run key and identity, and the ROM.
+    None when either is unknown, so an incompletely described run is never
+    matched with anything."""
+    if run_key_ is None or identity is None:
+        return None
+    return _key("result", run_key_, identity, rom)
 
 
 class DuplicateRun(Exception):
@@ -388,6 +450,7 @@ def _upgrade(conn: sqlite3.Connection) -> None:
         for col, decl in BUILD_COLUMNS.items():
             if col not in have:
                 conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {decl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS results_key ON results(result_key)")
         for name, sql in GUARDS.items():
             conn.execute(f"DROP TRIGGER IF EXISTS {name}")
             conn.execute(sql)
@@ -424,6 +487,8 @@ def insert_run(conn: sqlite3.Connection, run: Run, results: list[Result]) -> int
     ).fetchone()
     if dup:
         raise DuplicateRun(dup["run_id"])
+    for r in results:
+        r.result_key = result_key(run.run_key, run.identity, r.rom_sha256)
     cols = [f.name for f in fields(Run)] + ["rom_count"]
     vals = [getattr(run, c) for c in cols[:-1]] + [len(results)]
     cur = conn.execute(f"INSERT INTO runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)

@@ -1,0 +1,401 @@
+"""nightly.py against a scratch home, a scratch ledger and a fake k10-probe.
+
+    python3 tools/corpus-ledger/test_nightly.py
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+TOOL = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOL))
+import nightly  # noqa: E402
+import nightly_perf  # noqa: E402
+
+REPO = TOOL.parent.parent
+ROMS = [f"{c}" * 64 for c in "123"]
+# Prints what k10-probe prints: a `done:` line, or a panic with its counters.
+# ROM 3 panics; with --force-guest-kernel ROM 1 renders nothing. Each call is logged.
+FAKE_PROBE = r"""#!/bin/sh
+echo "$@" >> "$(dirname "$0")/calls"
+rom=""; gk=0; diag=""
+while [ $# -gt 0 ]; do case "$1" in --rom) rom="$2"; shift;; --diag-census) diag="$2"; shift;; --force-guest-kernel) gk=1;; esac; shift; done
+open='{"kind":"unmodeled","id":"read.pi_open_bus.dom2","tag":"hit","count":3}'
+osc='{"kind":"os_call","id":"osRecvMesg_recomp","tag":"hit","count":100}'
+if [ -n "$diag" ]; then case "$rom" in
+  *rom1*) echo "{\"schema\":\"fn64.diag-census.v1\",\"armed\":true,\"entries\":[$open,$osc,{\"kind\":\"refusal\",\"id\":\"read.mmio_unknown_register:0x04600014\",\"tag\":\"hit\",\"count\":1}],\"timing\":null}" > "$diag";;
+  *rom2*) echo "{\"schema\":\"fn64.diag-census.v1\",\"armed\":true,\"entries\":[$open,{\"kind\":\"render_mode\",\"id\":\"rdp.draw:a|b\",\"tag\":\"refused\",\"count\":2},{\"kind\":\"render_mode\",\"id\":\"rdp.draw:c\",\"tag\":\"admitted\",\"count\":9}],\"timing\":null}" > "$diag";;
+  *) echo "{" > "$diag";;
+esac; fi
+case "$rom" in
+  *rom3*) echo "[fn64-k10-probe] panic_counters: vi_fields=40 vi_irqs=40 blank=true unique_presents=3 gfx_tasks=2 audio_tasks=1 first_gfx_field=30 first_nonuniform_field=-1" >&2
+          printf 'thread main panicked at /x/crates/fn64-abi/src/a.rs:1:2:\nboom\n' >&2; exit 101;;
+  *rom1*) if [ $gk = 1 ]; then g=0; n=-1; b=true; else g=9; n=5; b=false; fi
+          echo "[fn64-k10-probe] done: vi_fields=600 vi_irqs=600 blank=$b unique_presents=9 gfx_tasks=$g audio_tasks=1 x=1 first_gfx_field=3 first_nonuniform_field=$n elapsed=10.00s fn64_sha=x dirty=false unsupported_presents=0 outcome=completed kernel_authority=host pump_thread_cpu_ms_per_field=$((2 + gk)).000";;
+  *)      echo "[fn64-k10-probe] done: vi_fields=600 vi_irqs=600 blank=false unique_presents=9 gfx_tasks=4 audio_tasks=1 x=1 first_gfx_field=3 first_nonuniform_field=4 elapsed=10.00s fn64_sha=x dirty=false unsupported_presents=0 outcome=completed kernel_authority=guest pump_thread_cpu_ms_per_field=2.000";;
+esac
+"""
+
+# build-aot-probe: refuses rom2, else writes FAKE_AOT as the binary and a receipt.
+FAKE_DISCOVER = r"""#!/usr/bin/env python3
+import json, os, shutil, sys
+a = sys.argv[1:]
+assert a[0] == "build-aot-probe", a
+opt = dict(zip(a[1::2], a[2::2]))
+base = {"fn64_sha": os.environ["FAKE_SHA"], "profile": opt["--profile"]}
+if "rom2" in opt["--rom"]:
+    print(json.dumps({**base, "status": "refused", "reason": "2 unsupported destinations"})); sys.exit(1)
+shutil.copy(os.environ["FAKE_AOT"], opt["--out"]); os.chmod(opt["--out"], 0o700)
+print(json.dumps({**base, "status": "built", "units": 3, "build_secs": 1.5}))
+"""
+# The AOT binary: 600 fields at FAKE_MS_<romN> ms each, written to --record.
+FAKE_AOT = r"""#!/usr/bin/env python3
+import hashlib, json, os, sys
+opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+rom = os.path.basename(opt["--rom"]).split(".")[0]
+ms = float(os.environ["FAKE_MS_" + rom])
+pads = hashlib.sha256(open(opt["--field-replay"], "rb").read()).hexdigest()
+json.dump({"path": "aot", "fn64_sha": os.environ["FAKE_SHA"], "profile": os.environ["FAKE_PRESET"], "outcome": "completed",
+           "rom_sha256": os.environ["FAKE_ROMSHA_" + rom], "field_replay_sha256": pads, "vi_fields": 600, "vi_irqs": 600,
+           "gfx_tasks": 9, "audio_tasks": 3, "unique_presents": 40, "frame_hashes": ["f"] * 600,
+           "field_cpu_ns": [int(ms * 1e6)] * 600}, open(opt["--record"], "w"))
+"""
+# xctrace record runs the target; export writes a cpu-profile table whose leaves depend on the ROM.
+FAKE_XCRUN = r"""#!/usr/bin/env python3
+import os, subprocess, sys
+a = sys.argv[1:]
+assert a[0] == "xctrace", a
+if a[1] == "record":
+    out = a[a.index("--output") + 1]
+    cmd = a[a.index("--launch") + 2:]
+    os.makedirs(out)
+    open(os.path.join(out, "rom"), "w").write(os.path.basename(cmd[cmd.index("--rom") + 1]))
+    sys.exit(subprocess.run(cmd).returncode)
+src, dst = a[a.index("--input") + 1], a[a.index("--output") + 1]
+leaves = {"rom1": [("write_tracking", 60), ("0x1000", 30), ("0x2000", 10)],
+          "rom3": [("dispatch", 50), ("write_tracking", 50)]}[open(os.path.join(src, "rom")).read().split(".")[0]]
+rows = "".join(f'<row><process fmt="x (1)"/><cycle-weight>{w}</cycle-weight><tagged-backtrace><backtrace>'
+               f'<frame name="{n}"><binary name="x"/></frame></backtrace></tagged-backtrace></row>' for n, w in leaves)
+open(dst, "w").write(f"<trace-query-result>{rows}</trace-query-result>")
+"""
+
+
+class NightlyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.home = root / "nightly"
+        self.ldir = root / "ledger"
+        for name in ("HOME", "QUEUE", "ALERTS"):
+            path = {"HOME": self.home, "QUEUE": self.home / "queue.json", "ALERTS": self.home / "alerts.jsonl"}[name]
+            patcher = mock.patch.object(nightly, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.probe = root / "bin" / "fn64-k10-probe"
+        self.probe.parent.mkdir()
+        self.probe.write_text(FAKE_PROBE)
+        self.probe.chmod(0o755)
+        roms = root / "roms"
+        roms.mkdir()
+        entries = []
+        for i, sha in enumerate(ROMS, 1):
+            (roms / f"rom{i}.z64").write_bytes(b"x")
+            entries.append({"sha256": sha, "path": str(roms / f"rom{i}.z64")})
+        index = root / "index.json"
+        index.write_text(json.dumps({"entries": entries}))
+        env = {"FN64_LEDGER_INDEX": str(index), "FN64_RUN_SLOT": "off", "FN64_NIGHTLY_QUIET": "1"}
+        for patcher in (mock.patch.dict(os.environ, env), mock.patch.object(nightly.os, "getloadavg", lambda: (1.0, 1.0, 1.0))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def queue(self, jobs, **over):
+        q = {**nightly.DEFAULT_QUEUE, "max_slots": 2, "jobs": jobs, **over}
+        nightly.private_dir(nightly.HOME)
+        nightly.write_json(nightly.QUEUE, q)
+        return q
+
+    def night(self, date="t1", jobs=None):
+        ns = argparse.Namespace(repo=str(REPO), ledger_dir=str(self.ldir), summary=None, roms=None, jobs=jobs,
+                                deadline=None, sha=self.sha)
+        night = nightly.Night(ns, nightly.load_queue(), date)
+        night.state.setdefault("binaries", {})["k10-probe"] = str(self.probe)
+        night.save()
+        return night
+
+    def test_the_default_perf_preset_is_one_build_aot_probe_accepts(self):
+        src = (REPO / "crates/fn64-discover/src/commands/gate_rom_recompile/build_profile.rs").read_text()
+        body = re.search(r"enum BuildProfile \{(.*?)\}", src, re.S).group(1)
+        names = {"-".join(re.findall(r"[A-Z][a-z0-9]*", v)).lower() for v in re.findall(r"^\s*(\w+),", body, re.M)}
+        self.assertIn("play-o3-thin", names)
+        self.assertIn(nightly.PERF_PRESET, names)
+        self.assertEqual([j["preset"] for j in nightly.DEFAULT_QUEUE["jobs"] if j["kind"] == "perf"], [nightly.PERF_PRESET])
+
+    def test_queue_entries_are_checked_loudly(self):
+        bad = [
+            ([{"id": "x", "kind": "census", "priority": 1, "enabled": True}, {"id": "x", "kind": "census", "priority": 2}], "repeated"),
+            ([{"id": "c", "kind": "command", "priority": 1, "enabled": True, "argv": None}], "needs argv"),
+            ([{"id": "c", "kind": "reel", "priority": 1}], "kind must be"),
+            ([{"id": "c", "kind": "census", "priority": 1, "diff_against": "nope"}], "unknown job"),
+        ]
+        for jobs, msg in bad:
+            self.queue(jobs)
+            with self.assertRaisesRegex(nightly.NightlyError, msg):
+                nightly.load_queue()
+        self.queue([], max_slots=8)
+        with self.assertRaisesRegex(nightly.NightlyError, "max_slots"):
+            nightly.load_queue()
+        nightly.QUEUE.unlink()
+        self.assertEqual(nightly.load_queue()["jobs"], nightly.DEFAULT_QUEUE["jobs"])
+
+    def test_census_resumes_records_and_reports_with_the_ab_arm(self):
+        self.queue([
+            {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [], "diag_census": True,
+             "record": {"kind": "census-600f", "scope": "main"}},
+            {"id": "census-gk", "kind": "census", "priority": 20, "enabled": True, "args": ["--force-guest-kernel"], "diag_census": True,
+             "diff_against": "census-default", "record": {"kind": "census-600f", "scope": "candidate", "label": "forced-guest"}},
+        ])
+        night = self.night()
+        rows_path = night.dir / "census-default" / "census-600f.jsonl"
+        rows_path.parent.mkdir(mode=0o700)
+        # A night that died after one ROM: the resumed run does not repeat it.
+        diag = nightly.private_dir(rows_path.parent / "diag-census") / f"{ROMS[0]}.json"
+        first = nightly.census_row(self.probe, night.index()[0], [], self.sha, diag)
+        rows_path.write_text(json.dumps(first) + "\n")
+        self.assertTrue(night.run())
+        calls = (self.probe.parent / "calls").read_text().splitlines()
+        self.assertEqual(len(calls), 1 + 2 + 3, calls)
+        rows = {r["sha256"]: r for r in map(json.loads, rows_path.read_text().splitlines())}
+        self.assertEqual(sorted(rows), ROMS)
+        self.assertEqual((rows[ROMS[2]]["counters_from"], rows[ROMS[2]]["rc"], rows[ROMS[2]]["panic_loc"]),
+                         ("panic_hook", 101, "fn64-abi/src/a.rs:1:2"))
+        self.assertNotIn(str(night.index()[0]["path"]), rows_path.read_text())
+        st = json.loads((night.dir / "state.json").read_text())
+        self.assertEqual([st["jobs"][j]["status"] for j in ("census-default", "census-gk")], ["done", "done"])
+        report = (night.dir / "report.md").read_text()
+        self.assertIn("| C | 0 [0] | 3 [3] | +3 [+3] |", report)
+        self.assertIn("| NU | 0 [0] | 2 [2] | +2 [+2] |", report)
+        self.assertIn("## A/B: census-gk vs census-default (runs #1 -> #2)", report)
+        self.assertIn("| C | 0 | 1 | 2 |", report)
+        self.assertIn("| NU | 0 | 1 | 2 |", report)
+        self.assertIn("| B | 0 | 0 | 3 |", report)
+        self.assertIn("median 1.250 over 2 ROMs measured in both", report)
+        self.assertIn("already GuestKernel (expected ties): 1, of which moved: 0", report)
+        self.assertIn(f"- {ROMS[0][:12]} C lost, NU lost", report)
+        self.assertEqual((rows[ROMS[0]]["kernel_authority"], rows[ROMS[0]]["pump_thread_cpu_ms_per_field"]), ("host", 2.0))
+        import sqlite3
+        runs = sqlite3.connect(self.ldir / "ledger.sqlite").execute("SELECT label, flags FROM runs ORDER BY run_id").fetchall()
+        self.assertEqual(runs, [("nightly-t1-census-default", ""), ("nightly-t1-forced-guest", "--force-guest-kernel")])
+        self.assertIn("1 ROMs: `crates/fn64-abi/src/a.rs:1", report)
+        # The unmodeled census: the work-queue kinds ranked by ROM count, context kinds left out.
+        self.assertEqual([r["diag_census_status"][:8] for r in map(rows.get, ROMS)], ["collecte", "collecte", "corrupt:"])
+        self.assertIn("Censuses collected for 2 of 3 ROMs (1 missing or corrupt)", report)
+        self.assertIn(f"| 1 | unmodeled | `read.pi_open_bus.dom2` | 2 | NU | 6 | {ROMS[0][:12]}, {ROMS[1][:12]} |", report)
+        self.assertIn(f"| 2 | refusal | `read.mmio_unknown_register:0x04600014` | 1 | NU | 1 | {ROMS[0][:12]} |", report)
+        self.assertIn(f"| 3 | render_mode | `rdp.draw:a\\|b` | 1 | NU | 2 | {ROMS[1][:12]} |", report)
+        self.assertNotIn("osRecvMesg", report)
+        self.assertNotIn("rdp.draw:c", report)
+        ranked = json.loads((night.dir / "unmodeled-rank.json").read_text())
+        self.assertEqual((ranked["path"], len(ranked["ids"])), ("dynamic", 3))
+        self.assertIn("--diag-census", (self.probe.parent / "calls").read_text())
+        self.assertFalse((night.dir / "FAILED").exists())
+        # The arm's drop is in the A/B section, never in regressions.jsonl.
+        log = self.ldir / "regressions.jsonl"
+        self.assertFalse(log.exists() and log.read_text().strip())
+        # Recording is idempotent across a tick that died before saving the run id.
+        st["jobs"]["census-default"].pop("run_id")
+        night.state = st
+        night.record(night.q["jobs"][0], rows_path, flags="", binary=None, knobs="x")
+        self.assertEqual(night.job_state("census-default")["run_id"], st["jobs"]["census-gk"]["run_id"] - 1)
+
+    def test_a_failure_and_an_unfinished_window_alert(self):
+        self.queue([{"id": "cmd", "kind": "command", "priority": 1, "enabled": True, "argv": ["false"]}])
+        ns = argparse.Namespace(repo=str(REPO), ledger_dir=str(self.ldir), summary=None, roms=None, jobs=None,
+                                sha=self.sha, date="t2", ignore_window=True, detach=False)
+        self.assertEqual(nightly.cmd_run(ns), 1)
+        self.assertIn("cmd: false exited 1", (self.home / "t2" / "FAILED").read_text())
+        self.assertIn("cmd: false exited 1", nightly.ALERTS.read_text())
+        # Outside the window with tonight unfinished and not yet alerted: alert.
+        today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
+        nightly.private_dir(self.home / today)
+        nightly.write_json(self.home / today / "state.json", {"sha": self.sha, "jobs": {}})
+        now = datetime.now(timezone.utc)
+        h = (now.hour - 2) % 24
+        self.queue([], window={"start_utc": f"{(h - 1) % 24:02d}:00", "end_utc": f"{h:02d}:00"})
+        ns.date, ns.ignore_window = None, False
+        if now.hour >= 2:
+            self.assertEqual(nightly.cmd_run(ns), 1)
+            self.assertIn("never finished", (self.home / today / "FAILED").read_text())
+
+
+    def test_a_pausable_sweep_is_unpaused_for_the_window_and_paused_after(self):
+        root = Path(self.tmp.name)
+        pause, done = root / "PAUSE", root / "verified.json"
+        # Like a checkpointed sweep: refuses to start while paused, and stops
+        # (non-zero) once the pause file appears; `stubborn` ignores it.
+        sweep = root / "sweep.sh"
+        sweep.write_text('test ! -e "$P" || exit 76\necho started >> "$LOG"\n'
+                         'while :; do if [ -e "$P" ] && [ "$1" != stubborn ]; then echo paused >> "$LOG"; exit 1; fi\n'
+                         '  [ "$1" = self ] && touch "$P"; sleep 0.05; done\n')
+        log = root / "sweep.log"
+        env = {"P": str(pause), "LOG": str(log)}
+
+        def jobs(mode):
+            return [{"id": "sweep", "kind": "command", "priority": 1, "enabled": True, "argv": ["sh", str(sweep), mode],
+                     "cwd": str(root), "env": env, "pause_file": str(pause), "done_file": str(done)},
+                    {"id": "after", "kind": "command", "priority": 2, "enabled": True, "argv": ["true"]}]
+
+        for p in (mock.patch.object(nightly, "POLL_S", 0.05), mock.patch.object(nightly, "PAUSE_GRACE_S", 1)):
+            p.start()
+            self.addCleanup(p.stop)
+        # The window closes while the sweep runs: it is paused, not failed, and the night ends.
+        for mode, date in (("polite", "p1"), ("stubborn", "p2")):
+            pause.touch()
+            self.queue(jobs(mode))
+            night = self.night(date)
+            night.deadline = nightly.utc_now() + nightly.timedelta(hours=1)
+            starts = log.read_text().count("started") if log.exists() else 0
+
+            def close_once_started(night=night, starts=starts):
+                # The window closes only once this sweep is running.
+                while not (log.exists() and log.read_text().count("started") > starts):
+                    time.sleep(0.02)
+                night.deadline = nightly.utc_now()
+            threading.Thread(target=close_once_started, daemon=True).start()
+            self.assertTrue(night.run())
+            st = json.loads((night.dir / "state.json").read_text())
+            self.assertEqual((st["jobs"]["sweep"]["status"], st["jobs"]["after"]["status"]), ("paused", "pending"))
+            self.assertTrue(pause.exists() and st.get("finished_at"))
+            self.assertFalse((night.dir / "FAILED").exists())
+            self.assertIn("| after | command | not reached |", (night.dir / "report.md").read_text())
+        self.assertEqual(log.read_text().split(), ["started", "paused", "started"])
+        # Paused by its owner during the window: the night records it and moves on.
+        self.queue(jobs("self"))
+        night = self.night("p3")
+        self.assertTrue(night.run())
+        st = night.state["jobs"]
+        self.assertEqual((st["sweep"]["status"], st["after"]["status"]), ("paused", "done"))
+        # Once its done file exists the sweep is not started again.
+        done.write_text("{}")
+        log.unlink()
+        night = self.night("p4")
+        self.assertTrue(night.run())
+        self.assertEqual(night.state["jobs"]["sweep"]["status"], "done")
+        self.assertFalse(log.exists())
+        # A night that died mid-sweep: the first tick outside the window pauses it again.
+        pause.unlink()
+        state = root / "dead" / "state.json"
+        state.parent.mkdir()
+        state.write_text(json.dumps({"jobs": {"sweep": {"status": "running"}}}))
+        nightly.repause(nightly.load_queue(), state)
+        self.assertTrue(pause.exists())
+        for job, msg in (({"pause_file": "rel/PAUSE"}, "absolute"), ({"env": {"R": 1}}, "env")):
+            self.queue([{"id": "c", "kind": "command", "priority": 1, "argv": ["true"], **job}])
+            with self.assertRaisesRegex(nightly.NightlyError, msg):
+                nightly.load_queue()
+
+
+    def test_perf_job_records_ms_per_vi_flags_a_rise_and_reports_hotspots(self):
+        root = Path(self.tmp.name)
+        tools = root / "perf-tools"
+        tools.mkdir()
+        for name, text in (("discover", FAKE_DISCOVER), ("aot", FAKE_AOT), ("xcrun", FAKE_XCRUN)):
+            (tools / name).write_text(text)
+            (tools / name).chmod(0o755)
+        k10 = tools / "k10.jsonl"
+        k10.write_text("{}\n")
+        cases = {"ranks": {}}
+        for rank, i in ((2, 1), (3, 2), (4, 3)):
+            pads = root / f"pads{rank}.json"
+            pads.write_text(json.dumps([[0, 0, 0]] * 600))
+            cases["ranks"][str(rank)] = {"sha256": ROMS[i - 1], "pads": str(pads),
+                                         "pads_sha256": nightly_perf.sha256(pads)}
+        (root / "cases.json").write_text(json.dumps(cases))
+        self.queue([{"id": "perf-aot", "kind": "perf", "priority": 60, "enabled": True, "cases": str(root / "cases.json"),
+                     "work_dir": str(root / "work"), "trials": 2,
+                     "record": {"kind": "perf-aot", "scope": "main", "mode": "aot"}}])
+        env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(tools / "aot"), "FAKE_PRESET": nightly.PERF_PRESET, "PATH": f"{tools}:{os.environ['PATH']}",
+               **{f"FAKE_ROMSHA_rom{i}": sha for i, sha in enumerate(ROMS, 1)}}
+        for p in (mock.patch.dict(os.environ, env),
+                  mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src: (tools / "discover", k10)),
+                  mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src())):
+            p.start()
+            self.addCleanup(p.stop)
+        import sqlite3
+        for date, ms1 in (("q1", "10"), ("q2", "11")):
+            with mock.patch.dict(os.environ, {"FAKE_MS_rom1": ms1, "FAKE_MS_rom3": "20"}):
+                night = self.night(date)
+                self.assertTrue(night.run())
+        rows = [json.loads(line) for line in (night.dir / "perf-aot" / "perf-aot.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["rank"], r.get("ms_per_vi"), r.get("build")) for r in rows],
+                         [(2, 11.0, None), (3, None, "refused"), (4, 20.0, None)])
+        self.assertEqual((rows[0]["trials_ms"], rows[0]["trials_match"]), ([11.0, 11.0], True))
+        self.assertEqual(rows[0]["hotspots"], [{"frame": "write_tracking", "share": 0.6}, {"frame": "<unnamed code>", "share": 0.4}])
+        db = sqlite3.connect(self.ldir / "ledger.sqlite")
+        self.assertEqual(db.execute("SELECT r.kind, r.exec_mode, COUNT(x.ms_per_vi) FROM runs r JOIN results x USING (run_id) "
+                                    "GROUP BY r.run_id").fetchall(), [("perf-aot", "aot", 2)] * 2)
+        logged = [json.loads(line) for line in (self.ldir / "regressions.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["rom"], r["regression"], r["rule"]) for r in logged],
+                         [(ROMS[0], "perf 10.00 -> 11.00 ms/VI (+10.0%)", "perf-ms-per-vi")])
+        report = (night.dir / "report.md").read_text()
+        self.assertIn(f"| 2 | {ROMS[0][:12]} | 10.00 | 11.00 | +10.0% REGRESSION | 11.00 / 11.00 | yes | write_tracking 60.0% |", report)
+        self.assertIn(f"| 4 | {ROMS[2][:12]} | 20.00 | 20.00 | +0.0% |", report)
+        self.assertIn("1 perf regression(s). Same sha as its baseline", report)
+        self.assertIn("| 55.00% | `write_tracking` | 2 |", report)
+        self.assertIn(f"| 3 | {ROMS[1][:12]} | - | refuse:N unsupported destinations |", report)
+        # Built binaries and the receipt are reused by a resumed night; other nights' are pruned.
+        self.assertEqual([d.name for d in (root / "work" / "bin").iterdir()], [self.sha[:12]])
+        for bad, msg in (({"cases": "rel.json"}, "cases"), ({"trials": 0}, "trials")):
+            self.queue([{"id": "p", "kind": "perf", "priority": 1, "enabled": True, "cases": "/c.json", "work_dir": "/w", **bad}])
+            with self.assertRaisesRegex(nightly.NightlyError, msg):
+                nightly.load_queue()
+
+
+    def test_a_second_night_at_the_same_sha_reuses_main_rows_and_runs_only_the_rest(self):
+        jobs = [{"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [], "diag_census": True,
+                 "record": {"kind": "census-600f", "scope": "main"}},
+                {"id": "census-gk", "kind": "census", "priority": 20, "enabled": True, "args": ["--force-guest-kernel"],
+                 "diag_census": True, "diff_against": "census-default",
+                 "record": {"kind": "census-600f", "scope": "candidate", "label": "forced-guest"}}]
+        self.queue(jobs)
+        self.assertTrue(self.night("r1").run())
+        calls = self.probe.parent / "calls"
+        self.assertEqual(len(calls.read_text().splitlines()), 6)
+        calls.unlink()
+        night = self.night("r2")
+        self.assertTrue(night.run())
+        # The default arm takes all three ROMs from main run #1. The forced arm's
+        # earlier rows are a candidate's, never main evidence, so it runs again.
+        self.assertEqual(len(calls.read_text().splitlines()), 3)
+        self.assertTrue(all("--force-guest-kernel" in c for c in calls.read_text().splitlines()))
+        rows = nightly.census_rows(night.dir / "census-default" / "census-600f.jsonl")
+        self.assertEqual({r["reused_from"]["run_id"] for r in rows.values()}, {1})
+        self.assertFalse(any("elapsed" in r or "pump_thread_cpu_ms_per_field" in r for r in rows.values()))
+        self.assertEqual([rows[r]["diag_census_status"][:9] for r in ROMS], ["collected", "collected", "corrupt: "[:9]])
+        report = (night.dir / "report.md").read_text()
+        self.assertIn("| census-default | census | done | #3 | 3 |", report)
+        self.assertIn("| census-gk | census | done | #4 | 0 |", report)
+        self.assertIn("CPU per field: no ROM printed it in both arms.", report)
+        self.assertIn("Censuses collected for 2 of 3 ROMs", report)
+        import sqlite3
+        db = sqlite3.connect(self.ldir / "ledger.sqlite")
+        keys = db.execute("SELECT run_id, COUNT(result_key) FROM results GROUP BY run_id").fetchall()
+        self.assertEqual(keys, [(1, 3), (2, 3), (3, 3), (4, 3)])
+        self.assertEqual(db.execute("SELECT COUNT(DISTINCT result_key) FROM results WHERE run_id IN (1, 3)").fetchone()[0], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

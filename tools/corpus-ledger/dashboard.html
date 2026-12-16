@@ -28,7 +28,8 @@ tr.reg td{background:color-mix(in srgb,var(--critical) 12%,transparent)} tr.imp 
 <header><h1>fn64 corpus ledger</h1><p class="warn" id="warn"></p>
 <div class="dim">Private, local only. Generated <span id="gen"></span>. Stage A = AOT gate pass, B = vi_irqs&gt;0, C = gfx_tasks&gt;0,
 NU = a non-uniform image, D = Stage D tier (docs/STAGE-D.md). The matrix and funnel take A from the latest main aot-gate result,
-B/C/NU from the latest main 60-field sweep, and D from the latest Stage D run; hover a cell for its run. Other run kinds show in history and diff.</div></header>
+B from the latest main 60-field sweep, C/NU from the latest main 600-field census, and D from the latest Stage D run; hover a cell for its run.
+Perf is the nightly AOT ms/VI per perf rank. Other run kinds show in history and diff.</div></header>
 <nav id="tabs"></nav>
 <section id="matrix"><div class="filters"><input id="m-q" placeholder="filter title / sha / signature" size="40">
 <select id="m-stage"><option value="">all ROMs</option><option value="A0">Stage A refused</option><option value="B0">no live VI</option>
@@ -44,6 +45,10 @@ B/C/NU from the latest main 60-field sweep, and D from the latest Stage D run; h
 <section id="funnel"><p class="dim">Cumulative per main sha: each ROM counts with its latest result at or before that sha. Stage counts are measured
 independently (B does not require A), so they are not nested. Bars share one scale (the corpus size). Counts are distinct ROMs keyed by
 normalized-byte-order sha256; [bracketed] counts are index rows, which count a .z64/.n64/.v64 twin pair twice, as lanes reported before the index was deduplicated.</p><table id="f-t"></table></section>
+<section id="perf"><p class="dim">Nightly AOT host CPU per VI field (ms/VI, mean of the timed trials on a fixed field replay), latest main perf runs
+oldest first. ▲ marks a rise over the regression threshold against the previous run; the hotspots are self time from the night's xctrace CPU profile.</p>
+<table id="p-t"></table><h3>Shared hotspots, latest night</h3><p class="dim">Mean self-time share across the ranks that measured (0 where a frame is not in a rank's top 10).</p>
+<table id="p-s"></table><div id="p-r"></div></section>
 <section id="runs"><div class="filters"><input id="r-q" placeholder="filter kind / label / sha" size="40"></div><table id="r-t"></table></section>
 <script>
 const D=/*DATA*/null;
@@ -62,7 +67,7 @@ const issueOf=s=>{const t=sigEntry.get(s);return t?t.issue:null};
 $('gen').textContent=D.generated_at;
 $('warn').textContent=[D.unaliased?`⚠ ${D.unaliased} index ROMs have no normalized key, so byte-order twins count twice: run ledger.py alias --compute.`:'',
  D.twin_disagreements?`⚠ ${D.twin_disagreements} run×ROM results differ between byte-order twins (ledger.py reconcile lists the check).`:''].filter(Boolean).join(' ');
-const TABS=[['matrix','ROM matrix'],['diff','sha-to-sha diff'],['sigs','Signatures'],['history','ROM history'],['funnel','Funnel'],['runs','Runs']];
+const TABS=[['matrix','ROM matrix'],['diff','sha-to-sha diff'],['sigs','Signatures'],['history','ROM history'],['funnel','Funnel'],['perf','Perf'],['runs','Runs']];
 for(const[id,name]of TABS)$('tabs').append(el('button',{role:'tab','aria-selected':'false',text:name,onclick:()=>show(id)}));
 function show(id){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));
  [...$('tabs').children].forEach((b,i)=>b.setAttribute('aria-selected',TABS[i][0]===id));history.replaceState(null,'','#'+id)}
@@ -146,6 +151,22 @@ function drawFunnel(){const t=$('f-t');const head=el('tr',{},...['fn64 sha','las
  t.replaceChildren(el('thead',{},head),el('tbody',{},...D.funnel.map(f=>el('tr',{},el('td',{},el('code',{text:short(f.sha)})),el('td',{class:'dim',text:`#${f.run_id} ${f.kind} ${f.label}`}),
   el('td',{class:'num',text:`${f.total} [${f.rows.total}]`}),bar(f.A,f.total,f.measured.A,f.rows.A),bar(f.B,f.total,f.measured.B,f.rows.B),bar(f.C,f.total,f.measured.C,f.rows.C),
   bar(f.NU,f.total,f.measured.NU,f.rows.NU),bar(f.D1,f.total,f.measured.D,f.rows.D1),bar(f.D2,f.total,f.measured.D,f.rows.D2)))))}
+// perf
+function drawPerf(){const P=D.perf,t=$('p-t');if(!P.runs.length){t.replaceChildren(el('tr',{},el('td',{class:'dim',text:'No perf runs recorded yet.'})));return}
+ const pct=(a,b)=>(b/a-1)*100;
+ const head=el('tr',{},el('th',{text:'rank'}),el('th',{text:'ROM'}),...P.runs.map(r=>el('th',{title:`#${r.run_id} ${r.label}`},el('div',{text:r.label.replace(/^nightly-/,'').replace(/-perf-aot$/,'')}),el('code',{class:'dim',text:short(r.sha)}))),el('th',{text:'last change'}));
+ const rows=P.roms.map(x=>{const ms=x.ms;let prev=null,lastChange=null,reg=false;
+  const cells=ms.map(v=>{let txt=v==null?'–':v.toFixed(2);if(v!=null&&prev!=null){const d=pct(prev,v);lastChange=d;
+   if(d>P.threshold*100){txt+=` ▲`;}}if(v!=null)prev=v;return el('td',{class:'num',text:txt})});
+  const last=ms[ms.length-1],before=ms.slice(0,-1).filter(v=>v!=null).pop();reg=last!=null&&before!=null&&pct(before,last)>P.threshold*100||(last==null&&before!=null);
+  return el('tr',{class:reg?'reg':''},el('td',{class:'num',text:x.rank??'?'}),el('td',{text:romName(x.rom)}),...cells,
+   el('td',{class:'num',text:last==null?(x.signature||'not measured'):lastChange==null?'':`${lastChange>0?'+':''}${lastChange.toFixed(1)}%`}))});
+ t.replaceChildren(el('thead',{},head),el('tbody',{},...rows));
+ const share=v=>(v*100).toFixed(2)+'%';
+ $('p-s').replaceChildren(el('thead',{},el('tr',{},...['share','frame','ranks with it'].map(h=>el('th',{text:h})))),
+  el('tbody',{},...P.shared.map(h=>el('tr',{},el('td',{class:'num',text:share(h.share)}),el('td',{class:'mono',text:h.frame}),el('td',{class:'num',text:h.ranks})))));
+ $('p-r').replaceChildren(...P.roms.filter(x=>x.hotspots.length).map(x=>el('details',{},el('summary',{text:`rank ${x.rank??'?'}: ${romName(x.rom)}`}),
+  el('table',{},el('tbody',{},...x.hotspots.map(h=>el('tr',{},el('td',{class:'num',text:share(h.share)}),el('td',{class:'mono',text:h.frame}))))))))}
 // runs
 function drawRuns(){const q=$('r-q').value.toLowerCase();const rows=D.runs.filter(r=>!q||runLabel(r).toLowerCase().includes(q)||(r.knobs||'').toLowerCase().includes(q));
  sortable($('r-t'),[['run',r=>r.run_id,1],['fn64 sha',r=>r.fn64_sha||''],['confidence',r=>r.sha_confidence],['kind',r=>r.kind],['scope',r=>r.scope],['label',r=>r.label],
@@ -154,6 +175,6 @@ function drawRuns(){const q=$('r-q').value.toLowerCase();const rows=D.runs.filte
   el('td',{text:r.kind}),el('td',{text:r.scope}),el('td',{text:r.label}),el('td',{class:'num',text:r.rom_count}),el('td',{class:'dim',text:r.knobs||''}),
   el('td',{class:'mono dim',text:r.source_file})))}
 $('r-q').addEventListener('input',drawRuns);
-drawMatrix();drawDiff();drawSigs();drawHistory();drawFunnel();drawRuns();
+drawMatrix();drawDiff();drawSigs();drawHistory();drawFunnel();drawPerf();drawRuns();
 show((location.hash||'#matrix').slice(1)||'matrix');
 </script></body></html>

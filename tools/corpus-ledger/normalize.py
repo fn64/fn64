@@ -371,6 +371,22 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     return res
 
 
+def perf_result(rom: str, row: dict) -> Result:
+    """A nightly perf row: the AOT build's refusal, or a field-replay run whose
+    ms_per_vi is the mean host CPU per VI field over its timed trials."""
+    if row.get("build") == "refused":
+        return Result(rom_sha256=rom, signature=sig.refusal_signature(str(row.get("reason") or "AOT build refused")))
+    res = runtime_result(rom, row, "perf-aot")
+    ms = row.get("ms_per_vi")
+    if res.rc == 0 and row.get("outcome") == "completed":
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms <= 0:
+            raise SourceError(f"{rom[:12]}: a completed perf row needs ms_per_vi > 0; got {ms!r}")
+        res.ms_per_vi = float(ms)
+    elif ms is not None:
+        raise SourceError(f"{rom[:12]}: ms_per_vi on a perf run that did not complete")
+    return res
+
+
 def gate_result(rom: str, row: dict) -> Result:
     report = row.get("report") or row.get("gate_report") or {}
     # Lane 7's modeled gate stores `report` as a path to report.json; the row
@@ -435,6 +451,8 @@ def from_rows(rows: list[dict], kind: str, resolve: RomResolver) -> list[Result]
             res = boot_capture_result(rom, row)
         elif kind == "discover":
             res = discover_result(rom, row)
+        elif kind in store.PERF_KINDS:
+            res = perf_result(rom, row)
         elif kind in RUNTIME_KINDS:
             mode = row.get("mode")
             # A capture's rc is the capture tool's: read as a runtime row, a failed

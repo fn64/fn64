@@ -41,7 +41,8 @@ import signature  # noqa: E402
 import store  # noqa: E402
 import views  # noqa: E402
 
-REPO = TOOL_DIR.parent.parent
+# A copy of the tool outside git (the nightly runs one exported at its sha) names the clone.
+REPO = Path(os.environ.get("FN64_LEDGER_REPO") or TOOL_DIR.parent.parent)
 PM_STATE = Path.home() / ".local/state/pm"
 DEFAULT_INDEX = PM_STATE / "fn64-corpus-audit/wave2/authorized-index-usa-full.json"
 DEFAULT_SUMMARY = PM_STATE / "fn64-corpus-audit/wave2/latest-summary.json"
@@ -501,7 +502,11 @@ def build_args(args) -> dict:
             while chunk := f.read(1 << 20):
                 h.update(chunk)
         binary = h.hexdigest()
-    return {"exec_mode": args.mode, "binary_sha256": binary, "flags": args.flags, "policy": args.policy, "seed": args.seed}
+    identity = args.identity
+    if identity is not None and not identity.lstrip().startswith("{"):
+        identity = Path(identity).read_text()
+    return {"exec_mode": args.mode, "binary_sha256": binary, "flags": args.flags, "policy": args.policy, "seed": args.seed,
+            "identity": identity}
 
 
 def cmd_record(args) -> None:
@@ -513,16 +518,23 @@ def cmd_record(args) -> None:
         raise LedgerError("--sha is required (the fn64 commit the run measured)")
     if args.base and args.scope == "main":
         raise LedgerError("--base is for a candidate run; a main run is compared with the main run before it")
+    if args.ab_arm and args.scope != "candidate":
+        raise LedgerError("--ab-arm is for a candidate run: an arm never becomes the latest main result")
     if args.kind == "stage-d" and src.is_file():
         if src.name != "verdicts.json":
             raise LedgerError(f"a stage-d source is its output directory or that directory's verdicts.json, not {src.name}")
         src = src.parent
+    build = build_args(args)
+    if build["identity"] is not None and args.scope == "candidate":
+        base = resolve_sha(args.base)[0] if args.base else candidate_base(resolve_sha(args.sha)[0])
+        if store.parse_identity(build["identity"])["base"] != base:
+            raise LedgerError(f"--identity base is not the candidate's main base {(base or 'unknown')[:10]}")
     run_id = record_run(
         conn, source=src, kind=args.kind, sha=args.sha, confidence="recorded", scope=args.scope,
         label=args.label or src.name, knobs=args.knobs, owner_lane=args.lane, host=args.host or socket.gethostname(),
         started_at=args.started_at, sha_note=None, resolver=normalize.make_resolver(known_roms(conn, index)),
         display_source=str(src).replace(str(Path.home()), "~"), index_rows=frozenset(e["sha256"] for e in index),
-        build=build_args(args),
+        build=build,
     )
     state = state_of(conn, index)
     run = state.run(run_id)
@@ -530,12 +542,51 @@ def cmd_record(args) -> None:
           f"{len(state.results[run_id])} distinct ROMs ({run['label']})")
     unknown = [c for c in ("exec_mode", "binary_sha256", "flags", "policy", "seed") if run[c] is None]
     print(f"build {run['build_key'][:12] if run['build_key'] else 'unknown'}, run key {run['run_key'][:12] if run['run_key'] else 'unknown'}"
-          + (f" (not recorded: {', '.join(unknown)})" if unknown else ""))
-    regs = alert(conn, ldir, run_id, index, write=True, base=resolve_sha(args.base)[0] if args.base else None)
+          + (f" (not recorded: {', '.join(unknown)})" if unknown else "")
+          + ("; results keyed" if run["run_key"] and run["identity"] else
+             "; results unkeyed" + ("" if run["identity"] else " (no --identity)") + ", so never reused"))
+    if args.ab_arm:
+        # An A/B arm differs from main by its own flags: its drops are the A/B, not regressions.
+        regs = []
+        print(f"A/B arm: no regression check; `ledger.py diff` against the default run at {run['fn64_sha'][:10]} compares it")
+    else:
+        regs = alert(conn, ldir, run_id, index, write=True, base=resolve_sha(args.base)[0] if args.base else None)
     warn_unaliased(conn, index)
     print(f"{len(regs)} regression(s) vs the previous {args.kind} run" + (f"; logged to {ldir / 'regressions.jsonl'}" if regs else ""))
     if not args.no_html:
         print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
+
+
+def cmd_reuse(args) -> None:
+    """Which ROMs a run described by these options can take from main, and the
+    rows to take; the rest it must run."""
+    index = load_index(Path(args.index))
+    conn = store.connect(ledger_dir(args))
+    full = resolve_sha(args.sha)[0]
+    try:
+        probe = store.Run(fn64_sha=full, sha_confidence="recorded", kind=args.kind, scope="main", label="reuse",
+                          source_file="", source_digest="", recorded_at="", **build_args(args))
+    except ValueError as err:
+        raise LedgerError(str(err)) from None
+    if probe.run_key is None or probe.identity is None:
+        missing = [c for c in ("exec_mode", "binary_sha256", "flags", "policy", "seed", "identity") if getattr(probe, c) is None]
+        raise LedgerError(f"reuse needs a complete description; missing: {', '.join(missing)}")
+    roms = [line.strip() for line in Path(args.roms).read_text().splitlines() if line.strip()] if args.roms \
+        else sorted(e["sha256"] for e in index)
+    keys = {rom: store.result_key(probe.run_key, probe.identity, rom) for rom in roms}
+    try:
+        found = views.reuse_lookup(state_of(conn, index), args.kind, keys)
+    finally:
+        conn.close()
+    out = {"run_key": probe.run_key, "identity": json.loads(probe.identity),
+           "reused": [{"rom": rom, **{"row": views.reused_row(run, row)}} for rom, (run, row) in sorted(found.items())],
+           "missing": [rom for rom in roms if rom not in found]}
+    if args.json:
+        print(json.dumps(out, sort_keys=True))
+        return
+    print(f"run key {probe.run_key[:12]}: {len(found)} of {len(roms)} ROMs reusable from main"
+          + (f" (runs {', '.join(sorted({f'#{r['run_id']}' for r, _ in found.values()}))})" if found else "")
+          + f"; {len(out['missing'])} to run")
 
 
 def cmd_ingest_legacy(args) -> None:
@@ -1059,6 +1110,8 @@ def main(argv=None) -> int:
     p.add_argument("--scope", default="main", choices=store.SCOPES, help="main = a commit on main; candidate = a PR/branch tree")
     p.add_argument("--base", help="candidate only: the main commit its tree was built on, when git cannot find it "
                                   "(default: its merge-base with origin/main)")
+    p.add_argument("--ab-arm", action="store_true", help="candidate only: an A/B arm of a main run (its own flags at the "
+                                                         "same sha); logs no regressions")
     p.add_argument("--label", help="short name for this run (default: the file name)")
     p.add_argument("--knobs", help="fields, timeouts, env, parallelism")
     p.add_argument("--lane", help="lane that produced the run")
@@ -1070,7 +1123,22 @@ def main(argv=None) -> int:
     p.add_argument("--flags", help="its runtime flags, verbatim (\"\" = none); same string for the same flags")
     p.add_argument("--policy", help="input policy id (taken from the source when it records one)")
     p.add_argument("--seed", help="RNG seed, or \"none\" when the run has none")
+    p.add_argument("--identity", help="the run identity (JSON, or a file holding it): base, horizon_fields, timeout_s, "
+                                      "knobs, instrumentation, env, schema; with a complete run key it keys each result")
     p.set_defaults(func=cmd_record)
+
+    p = sub.add_parser("reuse", help="main results a run described this way can reuse, and the ROMs it must run")
+    p.add_argument("--kind", required=True, choices=store.KINDS)
+    p.add_argument("--sha", required=True, help="the main commit the run measures")
+    p.add_argument("--mode", choices=store.EXEC_MODES, required=True)
+    p.add_argument("--binary", required=True, help="the executable (path, hashed here, or its sha256)")
+    p.add_argument("--flags", required=True)
+    p.add_argument("--policy", required=True)
+    p.add_argument("--seed", required=True)
+    p.add_argument("--identity", required=True, help="as for record")
+    p.add_argument("--roms", help="file of ROM sha256s, one per line (default: every index ROM)")
+    p.add_argument("--json", action="store_true", help="print the rows to reuse and the ROMs to run as JSON")
+    p.set_defaults(func=cmd_reuse)
 
     p = sub.add_parser("ingest-legacy", help="ingest the outputs listed in legacy-sources.json")
     p.add_argument("--root", default=str(PM_STATE))

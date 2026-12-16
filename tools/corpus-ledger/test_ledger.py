@@ -409,6 +409,93 @@ class RecordTests(unittest.TestCase):
         board = views.scoreboard(ledger.state_of(store.connect(self.ldir), []), [{"sha256": ROMS[0]}])
         self.assertEqual((board["rows"]["stage_c_rendered_gfx"], board["rows"]["stage_c_nonuniform"]), (1, 1))
         self.assertEqual((board["rows"]["stage_c_rendered_gfx_60f"], board["rows"]["stage_c_nonuniform_60f"]), (0, 0))
+        # An A/B arm at the same sha logs no regressions; only a candidate can be one.
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, "--scope", "candidate",
+                           "--base", self.sha_b, "--ab-arm", str(self.sweep("e4.jsonl", lost)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("A/B arm: no regression check", out)
+        self.assertNotIn("REGRESSION", out)
+        self.assertIn("--ab-arm is for a candidate run", self.cli("--no-summary", "record", "--kind", "census-600f", "--sha",
+                                                                   self.sha_b, "--ab-arm", str(self.sweep("e5.jsonl", lost)))[1])
+
+    def test_perf_rows_compare_ms_per_vi_and_a_v8_ledger_takes_them(self):
+        old = self.old_store("56c73e965")
+        old.connect(self.ldir).close()
+
+        def perf(name, ms, **extra):
+            row = {"sha256": ROMS[0], "rank": 2, "rc": 0, "outcome": "completed", "vi_fields": 600, "ms_per_vi": ms,
+                   "hotspots": [{"frame": "f", "share": 0.5}], **extra}
+            return self.cli("--no-summary", "record", "--kind", "perf-aot", "--mode", "aot", "--sha", self.sha_b,
+                            str(self.sweep(name, [row])))
+
+        rc, out = perf("p1.jsonl", 10.0)
+        self.assertEqual(rc, 0, out)
+        conn = store.connect(self.ldir)
+        self.assertEqual([tuple(r) for r in conn.execute("SELECT ms_per_vi, exec_mode FROM results JOIN runs USING (run_id)")], [(10.0, "aot")])
+        rc, out = perf("p2.jsonl", 10.5)
+        self.assertNotIn("REGRESSION", out)
+        rc, out = perf("p3.jsonl", 11.1)
+        self.assertIn("perf 10.50 -> 11.10 ms/VI (+5.7%) (run #2", out)
+        rc, out = perf("p4.jsonl", None, rc=101, outcome="failed", panic_loc="fn64-abi/src/a.rs:1:2", panic_msg="boom")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("perf 11.10 ms/VI -> failed (", out, out)
+        self.assertIn("needs ms_per_vi > 0", perf("p5.jsonl", 0)[1])
+        self.assertIn("contradicts", self.cli("--no-summary", "record", "--kind", "perf-aot", "--mode", "dynamic", "--sha",
+                                              self.sha_b, str(self.sweep("p6.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[1])
+        trend = views.perf_trend(ledger.state_of(store.connect(self.ldir), []))
+        self.assertEqual(trend["roms"][ROMS[0]]["ms"], [10.0, 10.5, 11.1, None])
+        # A writer still on the v8 store inserts into the upgraded ledger.
+        conn = old.connect(self.ldir)
+        run = old.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main", label="v8",
+                      source_file="v8", source_digest="v8", recorded_at="t")
+        with old.write_txn(conn):
+            old.insert_run(conn, run, [old.Result(rom_sha256=ROMS[0], rc=0, vi_irqs=5)])
+        self.assertEqual(store.connect(self.ldir).execute("PRAGMA user_version").fetchone()[0], 9)
+
+    def test_complete_identity_keys_results_and_reuse_takes_only_comparable_main_rows(self):
+        ident = lambda base, **over: json.dumps({"base": base, "horizon_fields": 600, "timeout_s": 120, "knobs": ["--fields", "600"],
+                                                 "instrumentation": ["diag-census"], "env": {"FN64_NO_AUDIO": "1"},
+                                                 "schema": "t.v1", **over})
+        desc = lambda base, **over: ["--mode", "dynamic", "--binary", "b" * 64, "--flags=", "--policy", "press-a-60",
+                                     "--seed", "none", "--identity", ident(base, **over)]
+        rows = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 600, "gfx_tasks": 4, "elapsed": 9.5},
+                {"sha256": ROMS[1], "rc": 0, "vi_irqs": 30, "timeout": True},
+                {"sha256": ROMS[2], "rc": 101, "vi_irqs": 0, "panic_loc": "fn64-abi/src/a.rs:1:2", "panic_msg": "x"}]
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, *desc(self.sha_b),
+                           str(self.sweep("i1.jsonl", rows)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("results keyed", out)
+        # The same description recorded as a candidate is never main evidence.
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, "--scope", "candidate",
+                                  "--base", self.sha_b, *desc(self.sha_b), str(self.sweep("i2.jsonl", rows[1:2])))[0], 0)
+
+        def reuse(*argv):
+            rc, out = self.cli("reuse", "--kind", "census-600f", "--sha", self.sha_b, "--json", *argv)
+            self.assertEqual(rc, 0, out)
+            # stderr shares `out`: a GC'd connection's ResourceWarning can land there.
+            return json.loads(next(line for line in out.splitlines() if line.startswith("{")))
+
+        got = reuse(*desc(self.sha_b))
+        self.assertEqual([r["rom"] for r in got["reused"]], [ROMS[0], ROMS[2]])
+        self.assertEqual(sorted(got["missing"]), sorted(set(ROMS) - {ROMS[0], ROMS[2]}))
+        row = got["reused"][0]["row"]
+        self.assertNotIn("elapsed", row)
+        self.assertEqual((row["reused_from"]["run_id"], row["vi_irqs"]), (1, 600))
+        # Any other horizon, instrumentation or binary keys differently, and so does another commit.
+        for argv in (desc(self.sha_b, horizon_fields=1800), desc(self.sha_b, instrumentation=[]),
+                     [*desc(self.sha_b)[:2], "--binary", "c" * 64, *desc(self.sha_b)[4:]]):
+            self.assertEqual(reuse(*argv)["reused"], [])
+        rc, out = self.cli("reuse", "--kind", "census-600f", "--sha", self.sha_a, *desc(self.sha_a))
+        self.assertIn("0 of", out)
+        # Incomplete or inconsistent identities are refused.
+        self.assertIn("is not the main run's own commit", self.cli("--no-summary", "record", "--kind", "census-600f", "--sha",
+                                                                   self.sha_b, *desc(self.sha_a), str(self.sweep("i3.jsonl", rows[:1])))[1])
+        bad = json.loads(ident(self.sha_b))
+        del bad["env"]
+        self.assertIn("identity needs exactly", self.cli("reuse", "--kind", "census-600f", "--sha", self.sha_b,
+                                                         *desc(self.sha_b)[:-1], json.dumps(bad))[1])
+        rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, str(self.sweep("i4.jsonl", rows[:1])))
+        self.assertIn("results unkeyed (no --identity), so never reused", out)
 
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"

@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""Nightly corpus run on main: the queue of bulk corpus jobs, in priority order, off-hours.
+
+    nightly.py tick [--repo R]        launchd entry, hourly: start or resume tonight inside the window
+    nightly.py run [--date D] [--sha S] [--roms N] [--jobs ID,..] [--ignore-window]
+                   [--ledger-dir DIR] [--summary F] [--detach]
+    nightly.py status [--date D]
+    nightly.py install [--repo R] | uninstall
+
+The queue is `queue.json` beside the nights (docs/CORPUS-LEDGER.md#nightly):
+lanes add, remove, enable or reorder jobs there. Each night pins one main sha,
+exports it once (`src/`), builds its binaries with scripts/probe-at-main.sh,
+runs the enabled jobs one after another by priority, records what they
+measured in the ledger, runs the scoreboard and writes `report.md`.
+
+Every step checkpoints under nightly/<date>/: a census keeps one row per ROM
+and skips ROMs it already has, Stage D keeps each capture's run.json, a
+command job must resume itself, and `state.json` marks finished jobs. A tick
+that finds tonight unfinished picks it up where it stopped. A failure or a
+window that closes on unfinished jobs writes FAILED, appends to alerts.jsonl
+and raises a macOS notification.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# Job modules load from the night's export and `import nightly`; run as a
+# script (or as launchd's nightly-main.py copy), that must be this module.
+sys.modules.setdefault("nightly", sys.modules[__name__])
+
+PM_STATE = Path.home() / ".local/state/pm"
+HOME = Path(os.environ.get("FN64_NIGHTLY_HOME", PM_STATE / "fn64-corpus-audit/nightly"))
+QUEUE = HOME / "queue.json"
+ALERTS = HOME / "alerts.jsonl"
+LABEL = "dev.fn64.corpus-nightly"
+PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+DEFAULT_REPO = Path("/Volumes/External/Code/fn64")
+RUN_SLOT_CLI = Path.home() / ".config/pm/bin/build-slot.mjs"
+RUN_SLOT_WAIT_S = 7200
+PROBE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1", "FN64_NO_AUDIO": "1"}
+CENSUS_FIELDS, CENSUS_TIMEOUT_S = 600, 120
+CENSUS_FLAGS = ["--fields", str(CENSUS_FIELDS), "--timeout-secs", str(CENSUS_TIMEOUT_S), "--pace-60hz", "--press-a-at", "60"]
+JOB_KINDS = ("census", "stage-d", "command", "perf")
+POLL_S = 15
+PAUSE_GRACE_S = 900
+# A `fn64-discover build-aot-probe --profile` value (build_profile.rs).
+PERF_PRESET = "play-o3-thin"
+DEFAULT_QUEUE = {
+    "window": {"start_utc": "06:00", "end_utc": "14:00"},
+    "max_slots": 6,
+    "load_ceiling": 24,
+    "jobs": [
+        {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "owner": "ledger",
+         "args": [], "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}},
+        {"id": "census-guest-kernel", "kind": "census", "priority": 20, "enabled": True, "owner": "lane11",
+         "args": ["--force-guest-kernel"], "diag_census": True, "diff_against": "census-default",
+         "record": {"kind": "census-600f", "scope": "candidate", "label": "forced-guest"},
+         "note": "GuestKernel flip A/B arm (Lane 11): the default arm plus exactly --force-guest-kernel"},
+        {"id": "stage-d", "kind": "stage-d", "priority": 30, "enabled": True, "owner": "lead-2c",
+         "select_from": "census-default", "record": {"kind": "stage-d", "scope": "main"}},
+        {"id": "stage-a-sweep", "kind": "command", "priority": 40, "enabled": False, "owner": "lane7",
+         "argv": None, "note": "Lane 7: the Stage A sweep resumed from its checkpoint; fill argv, cwd, env, "
+                               "pause_file and done_file, then enable"},
+        {"id": "reel-missing-tiles", "kind": "command", "priority": 50, "enabled": False, "owner": "corpus-reel",
+         "argv": None, "note": "corpus-reel captures for tiles missing frames; fill argv and enable"},
+        {"id": "perf-aot", "kind": "perf", "priority": 60, "enabled": False, "owner": "lane8",
+         "cases": None, "work_dir": None, "preset": PERF_PRESET, "trials": 2,
+         "record": {"kind": "perf-aot", "scope": "main", "mode": "aot"},
+         "note": "AOT ms/VI and self-time hotspots for the perf ranks; fill cases (a private cases.json) and "
+                 "work_dir (an absolute build directory), then enable"},
+    ],
+}
+DONE_RE = re.compile(r"\[fn64-k10-probe\] done: .*vi_fields=(\d+) vi_irqs=(\d+) blank=(\w+) unique_presents=(\d+) "
+                     r"gfx_tasks=(\d+) audio_tasks=(\d+).*first_gfx_field=(-?\d+) first_nonuniform_field=(-?\d+) "
+                     r"elapsed=([\d.]+)")
+PANIC_RE = re.compile(r"\[fn64-k10-probe\] panic_counters: vi_fields=(\d+) vi_irqs=(\d+) blank=(\w+) "
+                      r"unique_presents=(\d+) gfx_tasks=(\d+) audio_tasks=(\d+) first_gfx_field=(-?\d+) "
+                      r"first_nonuniform_field=(-?\d+)")
+DIAG_SCHEMA = "fn64.diag-census.v1"
+# The census rows' input schedule and shape, part of each result's identity.
+CENSUS_POLICY = "k10-pace60-press-a-at-60"
+CENSUS_ROW_SCHEMA = "fn64.nightly-census-row.v1"
+# docs/UNMODELED-CENSUS.md#ranking: these kinds (render modes only when refused)
+# are the work queue; render features, OS calls, messages and exceptions are context.
+DIAG_WORK_KINDS = ("refusal", "unmodeled", "never_written")
+COUNTERS = ("vi_fields", "vi_irqs", "blank", "unique_presents", "gfx_tasks", "audio_tasks", "first_gfx_field",
+            "first_nonuniform_field")
+
+
+class NightlyError(Exception):
+    pass
+
+
+class JobPaused(Exception):
+    """A pausable command job stopped because its pause file appeared while the
+    window was still open: someone paused it on purpose, so the night moves on."""
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def write_json(path: Path, value) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def append_jsonl(path: Path, value) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(value, sort_keys=True) + "\n")
+
+
+def log(night: Path | None, msg: str) -> None:
+    line = f"{utc_now():%Y-%m-%dT%H:%M:%SZ} {msg}"
+    print(line, flush=True)
+    if night is not None:
+        with open(night / "nightly.log", "a") as f:
+            f.write(line + "\n")
+
+
+# --- queue ------------------------------------------------------------------------
+
+def _hhmm(text: str) -> tuple[int, int]:
+    m = re.fullmatch(r"(\d\d):(\d\d)", text or "")
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise NightlyError(f"queue window time {text!r} is not HH:MM (UTC)")
+    return int(m.group(1)), int(m.group(2))
+
+
+def load_queue(path: Path | None = None) -> dict:
+    """The queue file, validated: a bad entry stops the night loudly rather than
+    being skipped. A missing file is created from DEFAULT_QUEUE."""
+    path = path or QUEUE
+    if not path.exists():
+        private_dir(path.parent)
+        write_json(path, DEFAULT_QUEUE)
+    try:
+        q = json.loads(path.read_text())
+    except ValueError as err:
+        raise NightlyError(f"{path}: not JSON ({err})") from None
+    for key in ("window", "max_slots", "load_ceiling", "jobs"):
+        if key not in q:
+            raise NightlyError(f"{path}: missing {key!r}")
+    _hhmm(q["window"].get("start_utc")), _hhmm(q["window"].get("end_utc"))
+    if not (isinstance(q["max_slots"], int) and 1 <= q["max_slots"] <= 6):
+        raise NightlyError(f"{path}: max_slots must be 1..6 (the night's run-slot ceiling)")
+    if not (isinstance(q["load_ceiling"], (int, float)) and 0 < q["load_ceiling"] <= 24):
+        raise NightlyError(f"{path}: load_ceiling must be in (0, 24]")
+    ids = set()
+    for job in q["jobs"]:
+        jid = job.get("id")
+        if not isinstance(jid, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", jid) or jid in ids:
+            raise NightlyError(f"{path}: job id {jid!r} is missing, repeated or not [a-z0-9-]")
+        ids.add(jid)
+        if job.get("kind") not in JOB_KINDS:
+            raise NightlyError(f"{path}: job {jid}: kind must be one of {', '.join(JOB_KINDS)}")
+        if not isinstance(job.get("priority"), int):
+            raise NightlyError(f"{path}: job {jid}: priority must be an integer (lower runs first)")
+        if job.get("enabled") and job["kind"] == "command" and not (
+                isinstance(job.get("argv"), list) and job["argv"] and all(isinstance(a, str) for a in job["argv"])):
+            raise NightlyError(f"{path}: job {jid}: an enabled command job needs argv (a list of strings)")
+        for key in ("cwd", "pause_file", "done_file"):
+            if job.get(key) is not None and not (isinstance(job[key], str) and os.path.isabs(job[key])):
+                raise NightlyError(f"{path}: job {jid}: {key} must be an absolute path")
+        if not (isinstance(job.get("env", {}), dict) and all(isinstance(v, str) for v in job.get("env", {}).values())):
+            raise NightlyError(f"{path}: job {jid}: env must map names to strings")
+        if (job.get("pause_file") or job.get("done_file")) and job["kind"] != "command":
+            raise NightlyError(f"{path}: job {jid}: pause_file and done_file are for command jobs")
+        if job.get("enabled") and job["kind"] == "perf":
+            for key in ("cases", "work_dir"):
+                if not (isinstance(job.get(key), str) and os.path.isabs(job[key])):
+                    raise NightlyError(f"{path}: job {jid}: an enabled perf job needs {key} (an absolute path)")
+            if not (isinstance(job.get("trials", 2), int) and job.get("trials", 2) >= 1):
+                raise NightlyError(f"{path}: job {jid}: trials must be a positive integer")
+        if job["kind"] == "census" and not all(isinstance(a, str) for a in job.get("args", [])):
+            raise NightlyError(f"{path}: job {jid}: args must be strings")
+    by_id = {job["id"]: job for job in q["jobs"]}
+    for job in q["jobs"]:
+        for ref in ("diff_against", "select_from"):
+            if job.get(ref) and job[ref] not in ids:
+                raise NightlyError(f"{path}: job {job['id']}: {ref} names unknown job {job[ref]!r}")
+        # An A/B arm differs from its base by its args alone.
+        base = by_id.get(job.get("diff_against"))
+        if base and bool(base.get("diag_census")) != bool(job.get("diag_census")):
+            raise NightlyError(f"{path}: job {job['id']}: diag_census must match {base['id']}'s, so the arms "
+                               "differ only by their args")
+    return q
+
+
+def window(q: dict, day: datetime) -> tuple[datetime, datetime]:
+    sh, sm = _hhmm(q["window"]["start_utc"])
+    eh, em = _hhmm(q["window"]["end_utc"])
+    start = day.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end = day.replace(hour=eh, minute=em, second=0, microsecond=0)
+    return start, end if end > start else end + timedelta(days=1)
+
+
+# --- alerts -----------------------------------------------------------------------
+
+def raise_alert(night: Path | None, what: str) -> None:
+    """Loud: FAILED marker, alerts.jsonl line, macOS notification, stderr."""
+    rec = {"at": utc_now().isoformat(timespec="seconds"), "night": night.name if night else None, "alert": what}
+    private_dir(HOME)
+    append_jsonl(ALERTS, rec)
+    if night is not None:
+        (night / "FAILED").write_text(what + "\n")
+    print(f"NIGHTLY ALERT: {what}", file=sys.stderr, flush=True)
+    if shutil.which("osascript") and not os.environ.get("FN64_NIGHTLY_QUIET"):
+        text = what.replace("\\", "/").replace('"', "'")[:200]
+        subprocess.run(["osascript", "-e", f'display notification "{text}" with title "fn64 nightly FAILED" sound name "Basso"'],
+                       capture_output=True)
+
+
+# --- the night --------------------------------------------------------------------
+
+class Night:
+    def __init__(self, ns, q: dict, date: str):
+        self.q = q
+        self.dir = private_dir(HOME / date)
+        self.repo = Path(ns.repo)
+        self.ledger_dir = ns.ledger_dir
+        self.summary = ns.summary
+        self.roms_limit = ns.roms
+        self.only = set(ns.jobs.split(",")) if ns.jobs else None
+        self.deadline = ns.deadline
+        self.state_file = self.dir / "state.json"
+        self.state = json.loads(self.state_file.read_text()) if self.state_file.exists() else {"jobs": {}}
+        # A full sha that names a commit here, never an unchecked string.
+        wanted = self.git("rev-parse", "--verify", f"{ns.sha}^{{commit}}") if ns.sha else None
+        if wanted and self.state.get("sha") and wanted != self.state["sha"]:
+            raise NightlyError(f"{self.dir.name} is pinned to {self.state['sha'][:12]}, not {wanted[:12]}")
+        if not self.state.get("sha"):
+            self.state["sha"] = wanted or self.git("rev-parse", "--verify", "origin/main^{commit}")
+            self.state["started_at"] = utc_now().isoformat(timespec="seconds")
+            self.save()
+        self.sha = self.state["sha"]
+        self.lock = threading.Lock()
+
+    def save(self) -> None:
+        write_json(self.state_file, self.state)
+
+    def git(self, *argv) -> str:
+        p = subprocess.run(["git", "-C", str(self.repo), *argv], capture_output=True, text=True)
+        if p.returncode:
+            raise NightlyError(f"git {' '.join(argv)}: {p.stderr.strip()}")
+        return p.stdout.strip()
+
+    def jobs(self) -> list[dict]:
+        jobs = [j for j in self.q["jobs"] if j.get("enabled") and (self.only is None or j["id"] in self.only)]
+        if self.only and (missing := self.only - {j["id"] for j in jobs}):
+            raise NightlyError(f"--jobs names {', '.join(sorted(missing))}, not enabled in the queue")
+        return sorted(jobs, key=lambda j: (j["priority"], j["id"]))
+
+    def job_state(self, jid: str) -> dict:
+        return self.state["jobs"].setdefault(jid, {"status": "pending"})
+
+    # -- sources and binaries --
+
+    def src(self) -> Path:
+        """One `git archive` export of the night's sha: the ledger, Stage D
+        driver and scripts all run from it, so they match what is measured."""
+        src = self.dir / "src"
+        if not (src / ".complete").exists():
+            shutil.rmtree(src, ignore_errors=True)
+            src.mkdir(mode=0o700)
+            archive = subprocess.run(["git", "-C", str(self.repo), "archive", "--format=tar", self.sha],
+                                     capture_output=True, check=True)
+            subprocess.run(["tar", "-xf", "-", "-C", str(src)], input=archive.stdout, check=True)
+            (src / ".complete").write_text(self.sha + "\n")
+        return src
+
+    def binary(self, tool: str) -> Path:
+        cached = self.state.setdefault("binaries", {}).get(tool)
+        if cached and Path(cached).is_file():
+            return Path(cached)
+        log(self.dir, f"building {tool} at {self.sha[:12]} (probe-at-main.sh, one build slot)")
+        p = subprocess.run(["bash", str(self.src() / "scripts/probe-at-main.sh"), "--ref", self.sha, "--no-fetch",
+                            "--tool", tool, "--holder", "nightly"], cwd=self.repo, capture_output=True, text=True)
+        path = Path(p.stdout.strip()) if p.returncode == 0 else None
+        if path is None or not path.is_file():
+            raise NightlyError(f"probe-at-main.sh --tool {tool} failed ({p.returncode}): {p.stderr.strip()[-300:]}")
+        self.state["binaries"][tool] = str(path)
+        self.save()
+        return path
+
+    def index(self, limit: bool = True) -> list[dict]:
+        idx = Path(os.environ.get("FN64_LEDGER_INDEX", PM_STATE / "fn64-corpus-audit/wave2/authorized-index-usa-full.json"))
+        entries = sorted(json.loads(idx.read_text())["entries"], key=lambda e: e["sha256"])
+        return entries[: self.roms_limit] if self.roms_limit and limit else entries
+
+    # -- pacing --
+
+    def admit(self) -> None:
+        """Start nothing while the host is busy; the run pool adds its own FIFO."""
+        while os.getloadavg()[0] >= self.q["load_ceiling"]:
+            self.check_deadline()
+            time.sleep(30)
+
+    def check_deadline(self) -> None:
+        if self.deadline and utc_now() >= self.deadline:
+            raise WindowClosed()
+
+    # -- jobs --
+
+    def run_census(self, job: dict) -> list[Path]:
+        jdir = private_dir(self.dir / job["id"])
+        rows_path = jdir / "census-600f.jsonl"
+        done = set()
+        if rows_path.exists():
+            done = {json.loads(line)["sha256"] for line in rows_path.read_text().splitlines() if line.strip()}
+        todo = [e for e in self.index() if e["sha256"] not in done]
+        k10 = self.binary("k10-probe")
+        census_dir = private_dir(jdir / "diag-census") if job.get("diag_census") else None
+        flags = " ".join(job.get("args", []))
+        keyed = ["--policy", CENSUS_POLICY, "--seed", "none", f"--identity={json.dumps(census_identity(self.sha, job))}"]
+        described = ["--mode", "dynamic", "--binary", file_sha256(k10), f"--flags={flags}", *keyed]
+        if todo and job.get("reuse", True):
+            todo = self.reuse(job, described, todo, rows_path, census_dir)
+        log(self.dir, f"{job['id']}: {len(todo)} ROMs to run, {len(done)} already done")
+        stop = threading.Event()
+
+        def one(entry: dict) -> None:
+            if stop.is_set():
+                return
+            self.admit()
+            row = census_row(k10, entry, job.get("args", []), self.sha,
+                             census_dir / f"{entry['sha256']}.json" if census_dir else None)
+            with self.lock:
+                append_jsonl(rows_path, row)
+
+        with cf.ThreadPoolExecutor(self.q["max_slots"]) as ex:
+            futures = [ex.submit(one, e) for e in todo]
+            try:
+                for f in cf.as_completed(futures):
+                    f.result()
+            except BaseException:
+                # Probes already running finish and keep their rows; nothing new starts.
+                stop.set()
+                ex.shutdown(wait=False, cancel_futures=True)
+                raise
+        # flags: the arm's own runtime flags, verbatim ("" for the default arm), as #370/#371 recorded them.
+        command = " ".join([*(f"{k}={v}" for k, v in PROBE_ENV.items()), *CENSUS_FLAGS, *job.get("args", []),
+                            *(["--diag-census <file>"] if census_dir else [])])
+        self.record(job, rows_path, flags=flags, binary=k10,
+                    knobs=f"nightly {self.dir.name}: {command}; up to {self.q['max_slots']} run slots under load "
+                          f"{self.q['load_ceiling']}", described=keyed)
+        return [rows_path]
+
+    def reuse(self, job: dict, described: list[str], todo: list[dict], rows_path: Path,
+              census_dir: Path | None) -> list[dict]:
+        """Take from main every ROM whose result under this exact description
+        is already there (ledger.py reuse); return the ROMs left to run."""
+        roms = private_dir(self.dir / job["id"]) / "reuse-roms.txt"
+        roms.write_text("".join(e["sha256"] + "\n" for e in todo))
+        p = subprocess.run([sys.executable, str(self.src() / "tools/corpus-ledger/ledger.py"), *self.ledger_args(False),
+                            "reuse", "--kind", job["record"]["kind"], "--sha", self.sha, *described, "--roms", str(roms),
+                            "--json"], capture_output=True, text=True, env={**os.environ, "FN64_LEDGER_REPO": str(self.repo)})
+        line = next((x for x in p.stdout.splitlines() if x.startswith("{")), None)
+        if p.returncode != 0 or line is None:
+            raise NightlyError(f"{job['id']}: ledger reuse failed ({p.returncode}): {(p.stdout + p.stderr).strip()[-400:]}")
+        found = json.loads(line)["reused"]
+        for item in found:
+            row = item["row"]
+            if census_dir is not None:
+                src = Path(row.get("diag_census_file") or "/nonexistent")
+                dst = census_dir / f"{row['sha256']}.json"
+                status = diag_census_status(src) if src.is_file() else "missing: reused row, census not kept"
+                if status == "collected":
+                    shutil.copyfile(src, dst)
+                    os.chmod(dst, 0o600)
+                    row["diag_census_file"] = str(dst)
+                row["diag_census_status"] = status
+            append_jsonl(rows_path, row)
+        js = self.job_state(job["id"])
+        js["reused"] = js.get("reused", 0) + len(found)
+        self.save()
+        if found:
+            runs = sorted({f"#{item['row']['reused_from']['run_id']}" for item in found})
+            log(self.dir, f"{job['id']}: {len(found)} ROMs reused from main run(s) {', '.join(runs)}")
+        taken = {item["rom"] for item in found}
+        return [e for e in todo if e["sha256"] not in taken]
+
+    def run_stage_d(self, job: dict) -> list[Path]:
+        src = self.src()
+        sd = src / "tools/stage-d"
+        bin_dir = private_dir(sd / "target/release")
+        shutil.copy2(self.binary("stage-d"), bin_dir / "fn64-stage-d")
+        out = private_dir(self.dir / job["id"])
+        if not (out / "selection.json").exists():
+            write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": self.stage_c_roms(job)})
+        cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
+               "--max-parallel", str(self.q["max_slots"]), "--load-ceiling", str(self.q["load_ceiling"])]
+        self.run_command(job, cmd, cwd=src)
+        self.record(job, out, flags="", binary=bin_dir / "fn64-stage-d", knobs=f"nightly {self.dir.name}, stage_d.py run")
+        return [out]
+
+    def stage_c_roms(self, job: dict) -> list[dict]:
+        """Stage D runs every ROM that rendered gfx in tonight's census
+        (`select_from`), the census that just measured this sha."""
+        src_job = job.get("select_from")
+        if not src_job:
+            raise NightlyError(f"{job['id']}: a Stage D job needs select_from (a census job of this night)")
+        rows = [json.loads(line) for line in (self.dir / src_job / "census-600f.jsonl").read_text().splitlines() if line.strip()]
+        index = {e["sha256"]: e for e in self.index()}
+        return [{"sha256": r["sha256"], "path": index[r["sha256"]]["path"], "cart_id": index[r["sha256"]].get("cart_id")}
+                for r in sorted(rows, key=lambda r: r["sha256"]) if (r.get("gfx_tasks") or 0) > 0]
+
+    def run_perf(self, job: dict) -> list[Path]:
+        return self.night_module("nightly_perf").PerfJob(self, job).run()
+
+    def night_module(self, name: str):
+        """A job module from the night's own export, like its ledger code."""
+        tools = str(self.src() / "tools/corpus-ledger")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        return __import__(name)
+
+    def run_generic(self, job: dict) -> list[Path]:
+        jdir = private_dir(self.dir / job["id"])
+        env = {"FN64_NIGHTLY_SHA": self.sha, "FN64_NIGHTLY_SRC": str(self.src()), "FN64_NIGHTLY_DIR": str(jdir),
+               "FN64_NIGHTLY_SLOTS": str(self.q["max_slots"]), "FN64_NIGHTLY_LOAD_CEILING": str(self.q["load_ceiling"]),
+               **{k: str(v) for k, v in job.get("env", {}).items()}}
+        self.run_command(job, job["argv"], cwd=Path(job.get("cwd") or jdir), env=env)
+        if job.get("record"):
+            source = Path(job["record"]["source"].replace("{dir}", str(jdir)))
+            self.record(job, source, flags=job["record"].get("flags", ""), binary=None,
+                        knobs=f"nightly {self.dir.name}, job {job['id']}")
+        return [jdir]
+
+    def run_command(self, job: dict, cmd: list[str], cwd: Path, env: dict | None = None) -> None:
+        """A child in its own session, so the night can stop its whole group at
+        the window's end; its own checkpoints make the next tick resume it.
+
+        A job with a pause_file is a multi-night sweep that stops itself when
+        that file exists: the night removes it at start, creates it when the
+        window closes (then allows PAUSE_GRACE_S for in-flight work before
+        stopping the group), and creates it again whenever the job ends, so
+        the sweep never runs outside the window on its own."""
+        pause = Path(job["pause_file"]) if job.get("pause_file") else None
+        logf = open(private_dir(self.dir / job["id"]) / "job.log", "a")
+        if pause:
+            pause.unlink(missing_ok=True)
+        closed_at = None
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, env={**os.environ, **(env or {})}, stdout=logf,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            while proc.poll() is None:
+                now = utc_now()
+                if closed_at is None and self.deadline and now >= self.deadline:
+                    closed_at = now
+                    if not pause:
+                        os.killpg(proc.pid, 15)
+                        proc.wait(timeout=120)
+                        raise WindowClosed()
+                    pause.touch()
+                    log(self.dir, f"job {job['id']}: window closed, {pause} set; {PAUSE_GRACE_S}s to stop")
+                elif closed_at is not None and (now - closed_at).total_seconds() >= PAUSE_GRACE_S:
+                    log(self.dir, f"job {job['id']}: still running {PAUSE_GRACE_S}s after its pause; stopping its group")
+                    os.killpg(proc.pid, 15)
+                    proc.wait(timeout=120)
+                    break
+                time.sleep(POLL_S)
+            paused_outside = pause is not None and closed_at is None and pause.exists()
+        finally:
+            if pause:
+                pause.touch()
+            logf.close()
+        if closed_at is not None:
+            raise WindowClosed(paused=True)
+        if proc.returncode != 0:
+            if paused_outside:
+                raise JobPaused(f"{job['id']}: {pause} appeared during the window; exit {proc.returncode}")
+            raise NightlyError(f"{job['id']}: {cmd[0]} exited {proc.returncode} (see its job.log)")
+
+    def record(self, job: dict, source: Path, flags: str, binary: Path | None, knobs: str,
+               described: list[str] = ()) -> None:
+        spec = job.get("record")
+        js = self.job_state(job["id"])
+        if not spec or js.get("run_id"):
+            return
+        cmd = [sys.executable, str(self.src() / "tools/corpus-ledger/ledger.py"), *self.ledger_args(), "record",
+               "--kind", spec["kind"], "--sha", self.sha, "--scope", spec.get("scope", "main"), "--lane", "nightly",
+               "--label", f"nightly-{self.dir.name}-{spec.get('label', job['id'])}", f"--knobs={knobs}", "--no-html"]
+        if spec.get("scope") == "candidate":
+            cmd += ["--base", self.sha] + (["--ab-arm"] if job.get("diff_against") else [])
+        if spec["kind"] != "stage-d":
+            cmd += ["--mode", spec.get("mode", "dynamic"), f"--flags={flags}"]  # `=`: a value may itself start with "--"
+        if binary is not None:
+            cmd += ["--binary", str(binary)]
+        cmd += described
+        p = subprocess.run([*cmd, str(source)], capture_output=True, text=True,
+                           env={**os.environ, "FN64_LEDGER_REPO": str(self.repo)})
+        out = p.stdout + p.stderr
+        (self.dir / job["id"] / "record.out").write_text(out)
+        # A tick that died between record and save finds the run already there.
+        m = re.search(r"recorded run #(\d+)", out) or re.search(r"already recorded as run (\d+)", out)
+        if not m or (p.returncode != 0 and "already recorded" not in out):
+            raise NightlyError(f"{job['id']}: ledger record failed ({p.returncode}): {out.strip()[-400:]}")
+        js["run_id"] = int(m.group(1))
+        self.save()
+
+    def ledger_args(self, summary: bool = True) -> list[str]:
+        """Global ledger options. `summary=False` reads without writing the
+        summary (the night's before-counts)."""
+        args = ["--dir", str(self.ledger_dir)] if self.ledger_dir else []
+        if not summary:
+            return args + ["--no-summary"]
+        return args + (["--summary", str(self.summary)] if self.summary else [])
+
+    # -- the whole night --
+
+    def run(self) -> bool:
+        """True when every job finished and the report is written."""
+        ledger = self.src() / "tools/corpus-ledger/ledger.py"
+        if "board_before" not in self.state:
+            self.state["board_before"] = scoreboard_json(ledger, self.ledger_args(summary=False), self.repo)
+            self.save()
+        runners = {"census": self.run_census, "stage-d": self.run_stage_d, "command": self.run_generic,
+                   "perf": self.run_perf}
+        closed = False
+        for job in self.jobs():
+            js = self.job_state(job["id"])
+            if js["status"] in ("done", "paused"):
+                continue
+            if job.get("done_file") and Path(job["done_file"]).exists():
+                js.update(status="done", note=f"{job['done_file']} exists; not run")
+                self.save()
+                continue
+            js.update(status="running", started_at=js.get("started_at") or utc_now().isoformat(timespec="seconds"))
+            self.save()
+            log(self.dir, f"job {job['id']} ({job['kind']}) starts")
+            try:
+                runners[job["kind"]](job)
+            except WindowClosed as stop:
+                js["status"] = "paused" if stop.paused else "incomplete"
+                self.save()
+                closed = not stop.paused
+                log(self.dir, f"job {job['id']} {js['status']} at the window's end")
+                break
+            except JobPaused as err:
+                js.update(status="paused", note=str(err)[:500])
+                self.save()
+                log(self.dir, str(err))
+                continue
+            except Exception as err:  # every failure ends the night loudly; the next tick retries the job
+                js.update(status="failed", error=str(err)[:500])
+                self.save()
+                raise
+            js.update(status="done", finished_at=utc_now().isoformat(timespec="seconds"))
+            self.save()
+            log(self.dir, f"job {job['id']} done")
+        self.state["board_after"] = scoreboard_json(ledger, self.ledger_args(), self.repo)
+        self.save()
+        write_report(self)
+        if closed:
+            raise NightlyError("the window closed with jobs unfinished: "
+                               + ", ".join(j["id"] for j in self.jobs() if self.job_state(j["id"])["status"] != "done"))
+        self.state["finished_at"] = utc_now().isoformat(timespec="seconds")
+        self.save()
+        (self.dir / "FAILED").unlink(missing_ok=True)
+        return True
+
+
+class WindowClosed(Exception):
+    def __init__(self, paused: bool = False):
+        super().__init__("window closed")
+        self.paused = paused
+
+
+def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | None = None) -> dict:
+    """One k10-probe run, parsed the way the census rows in the ledger always
+    were. With `diag`, the probe writes its unmodeled-path census there
+    (docs/UNMODELED-CENSUS.md) and the row says whether it was collected."""
+    if diag is not None:
+        diag.unlink(missing_ok=True)
+        extra = [*extra, "--diag-census", str(diag)]
+    cmd = ["nice", "-n", "10", str(k10), "--rom", entry["path"], *CENSUS_FLAGS, *extra]
+    wait = 0
+    if os.environ.get("FN64_RUN_SLOT") != "off":
+        if not RUN_SLOT_CLI.is_file():
+            raise NightlyError(f"{RUN_SLOT_CLI} not found; set FN64_RUN_SLOT=off on a host without the run pool")
+        cmd = ["node", str(RUN_SLOT_CLI), "exec", "--pool", "run", "--holder", "nightly",
+               "--wait-sec", str(RUN_SLOT_WAIT_S), "--", *cmd]
+        wait = RUN_SLOT_WAIT_S
+    try:
+        p = subprocess.run(cmd, env={**os.environ, **PROBE_ENV}, capture_output=True, text=True,
+                           timeout=CENSUS_TIMEOUT_S + 60 + wait)
+        rc, txt = p.returncode, p.stdout + p.stderr
+    except subprocess.TimeoutExpired:
+        rc, txt = -999, ""
+    txt = txt.replace(entry["path"], "<rom>")
+    row = {"fn64_sha": sha, "sha256": entry["sha256"], "rc": rc}
+    if m := DONE_RE.search(txt):
+        row.update(_counters(m.groups()[:8]), elapsed=float(m.group(9)), counters_from="done")
+        end = txt.find("\n", m.start())
+        done_line = txt[m.start():end if end >= 0 else None]
+        if k := re.search(r"\bkernel_authority=(\w+)", done_line):
+            row["kernel_authority"] = k.group(1)
+        if c := re.search(r"\bpump_thread_cpu_ms_per_field=([\d.]+)", done_line):
+            row["pump_thread_cpu_ms_per_field"] = float(c.group(1))
+    elif m := PANIC_RE.search(txt):
+        row.update(_counters(m.groups()), counters_from="panic_hook")
+    row["diag"] = [line.split("] ", 1)[1] for line in txt.splitlines() if line.startswith("[fn64-k10-probe] diag:")]
+    row["census"] = [line.split("] ", 1)[1] for line in txt.splitlines() if line.startswith("[fn64-k10-probe] census.")]
+    if rc != 0 and (pm := re.search(r"panicked at ([^\n]*):\n([^\n]{0,300})", txt)):
+        row["panic_loc"], row["panic_msg"] = pm.group(1).split("/crates/")[-1], pm.group(2)
+    if diag is not None:
+        if diag.exists():
+            os.chmod(diag, 0o600)
+        row.update(diag_census_status=diag_census_status(diag), diag_census_file=str(diag))
+    return row
+
+
+def census_identity(sha: str, job: dict) -> dict:
+    """Everything besides the build a census result depends on (store.parse_identity)."""
+    return {"base": sha, "horizon_fields": CENSUS_FIELDS, "timeout_s": CENSUS_TIMEOUT_S,
+            "knobs": [*CENSUS_FLAGS, *job.get("args", [])],
+            "instrumentation": ["diag-census"] if job.get("diag_census") else [],
+            "env": dict(PROBE_ENV), "schema": CENSUS_ROW_SCHEMA}
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def diag_census_status(path: Path) -> str:
+    if not path.exists():
+        return "missing"
+    try:
+        doc = json.loads(path.read_text())
+    except ValueError as err:
+        return f"corrupt: {err}"[:120]
+    if doc.get("schema") != DIAG_SCHEMA or not isinstance(doc.get("entries"), list):
+        return f"corrupt: schema {doc.get('schema')!r}"
+    return "collected"
+
+
+def _counters(groups) -> dict:
+    out = {}
+    for key, value in zip(COUNTERS, groups):
+        out[key] = value == "true" if key == "blank" else int(value)
+    return out
+
+
+def scoreboard_json(ledger: Path, ledger_args: list[str], repo: Path) -> dict:
+    p = subprocess.run([sys.executable, str(ledger), *ledger_args, "scoreboard"], capture_output=True, text=True,
+                       env={**os.environ, "FN64_LEDGER_REPO": str(repo)})
+    if p.returncode != 0:
+        raise NightlyError(f"ledger scoreboard failed ({p.returncode}): {(p.stdout + p.stderr).strip()[-400:]}")
+    path = re.search(r"scoreboard: (\S+scoreboard\.json)", p.stdout)
+    if not path:
+        raise NightlyError("ledger scoreboard printed no scoreboard.json path")
+    return json.loads(Path(path.group(1).rstrip(";")).read_text())
+
+
+# --- report -----------------------------------------------------------------------
+
+REPORT_COUNTS = (("A", "stage_a_passed"), ("B", "stage_b_live_vi"), ("C", "stage_c_rendered_gfx"),
+                 ("NU", "stage_c_nonuniform"), ("D1", "stage_d1_input_responsive"), ("D2", "stage_d_playable"))
+
+
+def write_report(night: Night) -> None:
+    os.environ["FN64_LEDGER_REPO"] = str(night.repo)
+    sys.path.insert(0, str(night.src() / "tools/corpus-ledger"))
+    import ledger as L  # noqa: E402  (the night's own ledger code)
+    import store as S  # noqa: E402
+    import views as V  # noqa: E402
+    ldir = Path(night.ledger_dir) if night.ledger_dir else S.DEFAULT_DIR
+    conn = S.connect(ldir)
+    state = V.load_state(conn, [])
+    st = night.state
+    before, after = st.get("board_before", {}), st.get("board_after", {})
+    out = [f"# fn64 nightly {night.dir.name}", "",
+           f"main {night.sha[:12]}; started {st.get('started_at')}; report {utc_now().isoformat(timespec='seconds')}.", "",
+           "## Jobs", "", "| job | kind | status | ledger run | ROMs reused from main |", "|---|---|---|---|---|"]
+    for job in night.jobs():
+        js = night.job_state(job["id"])
+        status = "not reached" if js["status"] == "pending" else js["status"]
+        out.append(f"| {job['id']} | {job['kind']} | {status} | {('#' + str(js['run_id'])) if js.get('run_id') else '-'} | "
+                   f"{js.get('reused', '-')} |")
+    out += ["", "## Stage counts (latest main per ROM)", "",
+            "| stage | before (distinct [rows]) | after | delta |", "|---|---|---|---|"]
+    for name, key in REPORT_COUNTS:
+        b = (before.get("distinct", {}).get(key), before.get("rows", {}).get(key))
+        a = (after.get("distinct", {}).get(key), after.get("rows", {}).get(key))
+        delta = "" if None in (a[0], b[0]) else f"{a[0] - b[0]:+d} [{a[1] - b[1]:+d}]"
+        out.append(f"| {name} | {b[0]} [{b[1]}] | {a[0]} [{a[1]}] | {delta} |")
+    # An A/B arm's drops against its own base are the A/B section, not regressions.
+    run_ids = {night.job_state(j["id"]).get("run_id") for j in night.jobs() if not j.get("diff_against")} - {None}
+    regs = [r for k, r in L.logged_regressions(ldir / "regressions.jsonl").items() if k[0] in run_ids]
+    out += ["", "## Regressions", ""]
+    if not regs:
+        out.append("None logged for tonight's runs.")
+    for prev_sha, group in _by_prev(regs).items():
+        out.append(f"Against main {prev_sha[:12] if prev_sha else '?'}: {len(group)}. {attribution(night, prev_sha)}")
+        out += [f"- {r['rom'][:12]} {r['regression']} (run #{r['prev_run_id']} -> #{r['run_id']}); now: {r.get('signature') or 'no signature'}"
+                for r in group]
+    for job in night.jobs():
+        other = job.get("diff_against")
+        a_id, b_id = night.job_state(other or "").get("run_id"), night.job_state(job["id"]).get("run_id")
+        if other and a_id and b_id:
+            rows = [census_rows(night.dir / j / "census-600f.jsonl") for j in (other, job["id"])]
+            out += ["", f"## A/B: {job['id']} vs {other} (runs #{a_id} -> #{b_id})", ""] + ab_diff(*rows)
+    base_job = next((j for j in night.jobs() if j["kind"] == "census" and not j.get("diff_against")), None)
+    run_id = night.job_state(base_job["id"]).get("run_id") if base_job else None
+    out += ["", "## Top blocker clusters", ""]
+    out += clusters(state, run_id) if run_id else ["No default census run tonight."]
+    if base_job and base_job.get("diag_census"):
+        out += ["", "## Unmodeled paths (default census, ranked by ROM count)", ""] + unmodeled_section(night, base_job)
+    perf_run = next((night.job_state(j["id"]).get("run_id") for j in night.jobs() if j["kind"] == "perf"), None)
+    if perf_run:
+        out += ["", "## Perf (AOT ms/VI)", ""] + perf_section(night, V, state, perf_run, regs)
+    report = night.dir / "report.md"
+    report.write_text("\n".join(out) + "\n")
+    os.chmod(report, 0o600)
+
+
+STAGE_ORDER = ("none", "B", "C", "NU")
+
+
+def reached(row: dict) -> str:
+    """The furthest stage a census row shows: NU (a non-uniform image), C (gfx
+    tasks), B (live VI) or none."""
+    return next((s for s in ("NU", "C", "B") if AB_METRICS[s](row)), "none")
+
+
+def rank_unmodeled(census_dir: Path, rows: dict[str, dict]) -> list[dict]:
+    """Each work-queue id with the ROMs that reached it, its total hits and
+    the furthest stage those ROMs got to, most ROMs first."""
+    ids: dict[tuple[str, str], dict] = {}
+    for path in sorted(census_dir.glob("*.json")):
+        rom = path.stem
+        if rom not in rows or diag_census_status(path) != "collected":
+            continue
+        for e in json.loads(path.read_text())["entries"]:
+            if e["kind"] in DIAG_WORK_KINDS or (e["kind"] == "render_mode" and e["tag"] == "refused"):
+                d = ids.setdefault((e["kind"], e["id"]), {"kind": e["kind"], "id": e["id"], "roms": [], "hits": 0,
+                                                          "furthest": "none"})
+                d["roms"].append(rom)
+                d["hits"] += int(e["count"])
+                d["furthest"] = max(d["furthest"], reached(rows[rom]), key=STAGE_ORDER.index)
+    return sorted(ids.values(), key=lambda d: (-len(d["roms"]), d["kind"], d["id"]))
+
+
+def unmodeled_section(night: Night, job: dict, top: int = 25) -> list[str]:
+    jdir = night.dir / job["id"]
+    rows = census_rows(jdir / "census-600f.jsonl")
+    statuses = [r.get("diag_census_status") for r in rows.values()]
+    ranked = rank_unmodeled(jdir / "diag-census", rows)
+    write_json(night.dir / "unmodeled-rank.json", {"path": "dynamic", "fn64_sha": night.sha, "job": job["id"],
+                                                    "ids": [{**d, "roms": [r[:12] for r in d["roms"]]} for d in ranked]})
+    out = [f"Censuses collected for {statuses.count('collected')} of {len(rows)} ROMs"
+           + (f" ({len(rows) - statuses.count('collected')} missing or corrupt)" if statuses.count("collected") < len(rows) else "")
+           + ". Work-queue kinds only (refusal, unmodeled, never_written, refused render modes; "
+             "docs/UNMODELED-CENSUS.md#ranking); `furthest` is the furthest stage any of those ROMs reached. "
+           + f"All {len(ranked)} ids: `unmodeled-rank.json`.", "",
+           "| # | kind | id | ROMs | furthest | hits | example ROMs |", "|---|---|---|---|---|---|---|"]
+    for n, d in enumerate(ranked[:top], 1):
+        ident = d["id"] if len(d["id"]) <= 120 else d["id"][:117] + "..."
+        out.append(f"| {n} | {d['kind']} | `{ident.replace('|', chr(92) + '|')}` | {len(d['roms'])} | {d['furthest']} | {d['hits']} | "
+                   f"{', '.join(r[:12] for r in d['roms'][:3])} |")
+    if not ranked:
+        out.append("| - | - | none | 0 | - | - | - |")
+    return out
+
+
+def perf_section(night: Night, V, state, run_id: int, regs: list[dict]) -> list[str]:
+    """Tonight's ms/VI per rank against the previous main perf run, the
+    rises past the threshold with tonight's commit range, and the hotspots."""
+    trend = V.perf_trend(state)
+    runs = [r["run_id"] for r in trend["runs"]]
+    prev = state.run(runs[runs.index(run_id) - 1]) if run_id in runs and runs.index(run_id) > 0 else None
+    out = [f"Threshold: a rise over {V.PERF_REGRESSION * 100:.0f}% against the previous main perf run"
+           + (f" (#{prev['run_id']} at {prev['fn64_sha'][:12]})." if prev else "; this is the first one, so nothing compares."), "",
+           "| rank | ROM | previous | tonight | change | trials | frames match | top self time |", "|---|---|---|---|---|---|---|---|"]
+    tonight = state.results[run_id]
+    for rom, row in sorted(tonight.items(), key=lambda kv: json.loads(kv[1]["raw"] or "{}").get("rank", 0)):
+        raw = json.loads(row["raw"] or "{}")
+        before = state.results[prev["run_id"]].get(rom) if prev else None
+        a, b = (before["ms_per_vi"] if before else None), row["ms_per_vi"]
+        change = f"{(b / a - 1) * 100:+.1f}%" if a and b else ""
+        if a and b and b > a * (1 + V.PERF_REGRESSION):
+            change += " REGRESSION"
+        hot = (V.perf_hotspots(row) or [{}])[0]
+        out.append(f"| {raw.get('rank', '?')} | {rom[:12]} | {f'{a:.2f}' if a else '-'} | "
+                   f"{f'{b:.2f}' if b else (row['signature'] or 'not measured')} | {change} | "
+                   f"{' / '.join(f'{t:.2f}' for t in raw.get('trials_ms', []))} | "
+                   f"{'' if raw.get('trials_match') is None else ('yes' if raw['trials_match'] else 'NO')} | "
+                   f"{hot.get('frame', '')} {f'{hot['share'] * 100:.1f}%' if hot else ''} |")
+    perf_regs = [r for r in regs if r["run_id"] == run_id]
+    if perf_regs and prev:
+        out += ["", f"{len(perf_regs)} perf regression(s). {attribution(night, prev['fn64_sha'])}"]
+        try:
+            log_lines = night.git("log", "--oneline", "--first-parent", f"{prev['fn64_sha']}..{night.sha}").splitlines()
+        except NightlyError:
+            log_lines = []
+        if log_lines:
+            out += ["", *(f"    {line}" for line in log_lines[:30])] + ([f"    ... {len(log_lines) - 30} more"] if len(log_lines) > 30 else [])
+    out += ["", "Shared hotspots (mean self-time share across the ranks that measured):", "",
+            "| share | frame | ranks with it |", "|---|---|---|"]
+    out += [f"| {h['share'] * 100:.2f}% | `{h['frame']}` | {h['ranks']} |" for h in trend["shared"]] or ["| - | none | - |"]
+    for rom, row in sorted(tonight.items(), key=lambda kv: json.loads(kv[1]["raw"] or "{}").get("rank", 0)):
+        hs = V.perf_hotspots(row)
+        if hs:
+            out += ["", f"Rank {json.loads(row['raw'])['rank']} ({rom[:12]}) top {len(hs)} self time: "
+                    + "; ".join(f"`{h['frame']}` {h['share'] * 100:.1f}%" for h in hs)]
+    return out
+
+
+def _by_prev(regs: list[dict]) -> dict:
+    out: dict = {}
+    for r in sorted(regs, key=lambda r: (r.get("prev_fn64_sha") or "", r["rom"])):
+        out.setdefault(r.get("prev_fn64_sha"), []).append(r)
+    return out
+
+
+def attribution(night: Night, prev_sha: str | None) -> str:
+    """The main commits between the baseline run and tonight, naming any that
+    docs/CORPUS-LEDGER.md lists under Behavior changes."""
+    if not prev_sha or prev_sha == night.sha:
+        return "Same sha as its baseline: a measurement difference, not a code change."
+    try:
+        shas = night.git("rev-list", "--first-parent", f"{prev_sha}..{night.sha}").split()
+    except NightlyError:
+        return "The range to its baseline is not on main's first-parent chain."
+    doc = (night.src() / "docs/CORPUS-LEDGER.md").read_text()
+    rows = re.findall(r"^\| ([0-9a-f]{7,40}) \|", doc, re.M)
+    named = [r for r in rows if any(s.startswith(r) for s in shas)]
+    return (f"{len(shas)} main commit(s) in range" + (f"; Behavior changes rows in range: {', '.join(named)}" if named
+                                                      else "; no Behavior changes row in range") + ".")
+
+
+def census_rows(path: Path) -> dict[str, dict]:
+    rows: dict[str, dict] = {}
+    for line in path.read_text().splitlines() if path.exists() else []:
+        if line.strip():
+            r = json.loads(line)
+            rows.setdefault(r["sha256"], r)
+    return rows
+
+
+AB_METRICS = {
+    "B": lambda r: (r.get("vi_irqs") or 0) > 0,
+    "C": lambda r: (r.get("gfx_tasks") or 0) > 0,
+    "NU": lambda r: (r.get("first_nonuniform_field") if r.get("first_nonuniform_field") is not None else -1) >= 0,
+}
+
+
+def ab_diff(base: dict[str, dict], arm: dict[str, dict]) -> list[str]:
+    """Per metric, ROMs the arm wins, loses or ties against the base arm; a row
+    without counters (a crash that printed none) has shown nothing. ROMs whose
+    base already booted GuestKernel are the expected ties."""
+    roms = sorted(set(base) & set(arm))
+    lines = [f"{len(roms)} ROMs in both arms.", "", "| metric | wins | losses | ties |", "|---|---|---|---|"]
+    moved: dict[str, list[str]] = {}
+    for name, shown in AB_METRICS.items():
+        w = [r for r in roms if shown(arm[r]) and not shown(base[r])]
+        lo = [r for r in roms if shown(base[r]) and not shown(arm[r])]
+        lines.append(f"| {name} | {len(w)} | {len(lo)} | {len(roms) - len(w) - len(lo)} |")
+        for r in w:
+            moved.setdefault(r, []).append(f"{name} won")
+        for r in lo:
+            moved.setdefault(r, []).append(f"{name} lost")
+    gw = sum((arm[r].get("gfx_tasks") or 0) > (base[r].get("gfx_tasks") or 0) for r in roms)
+    gl = sum((arm[r].get("gfx_tasks") or 0) < (base[r].get("gfx_tasks") or 0) for r in roms)
+    lines.append(f"| gfx_tasks count | {gw} | {gl} | {len(roms) - gw - gl} |")
+    ratios = sorted(arm[r]["pump_thread_cpu_ms_per_field"] / base[r]["pump_thread_cpu_ms_per_field"] for r in roms
+                    if (arm[r].get("pump_thread_cpu_ms_per_field") or 0) > 0 and (base[r].get("pump_thread_cpu_ms_per_field") or 0) > 0)
+    median = (ratios[len(ratios) // 2] if len(ratios) % 2 else (ratios[len(ratios) // 2 - 1] + ratios[len(ratios) // 2]) / 2) if ratios else None
+    lines += ["", f"CPU per field (pump thread), arm / base: median {median:.3f} over {len(ratios)} ROMs measured in both "
+              "(rows reused from main carry no timing)."
+              if median is not None else "CPU per field: no ROM printed it in both arms."]
+    guest = [r for r in roms if base[r].get("kernel_authority") == "guest"]
+    lines.append(f"Base arm already GuestKernel (expected ties): {len(guest)}, of which moved: "
+                 f"{sum(r in moved for r in guest)}.")
+    if moved:
+        lines += ["", "Moved:"] + [f"- {r[:12]} {', '.join(v)}" for r, v in sorted(moved.items())[:60]]
+        if len(moved) > 60:
+            lines.append(f"- ... {len(moved) - 60} more")
+    return lines
+
+
+def clusters(state, run_id: int, top: int = 5) -> list[str]:
+    groups: dict[str, list[str]] = {}
+    for rom, row in state.results[run_id].items():
+        if row["signature"]:
+            groups.setdefault(row["signature"], []).append(rom)
+    ranked = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:top]
+    if not ranked:
+        return ["No failure signatures in tonight's default census."]
+    return [f"{i}. {len(roms)} ROMs: `{sig[:160]}` (e.g. {', '.join(r[:12] for r in sorted(roms)[:3])})"
+            for i, (sig, roms) in enumerate(ranked, 1)]
+
+
+# --- commands ---------------------------------------------------------------------
+
+def take_lock():
+    private_dir(HOME)
+    fh = open(HOME / "nightly.lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
+    return fh
+
+
+def cmd_run(ns) -> int:
+    if ns.detach:
+        log_path = private_dir(HOME) / "detached.log"
+        argv = [sys.executable, os.path.abspath(__file__), *[a for a in sys.argv[1:] if a != "--detach"]]
+        with open(log_path, "a") as f:
+            proc = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        print(f"nightly: detached pid {proc.pid}, log {log_path}")
+        return 0
+    lock = take_lock()
+    if lock is None:
+        print("nightly: another nightly run holds the lock; nothing to do")
+        return 0
+    q = load_queue()
+    now = utc_now()
+    date = ns.date or f"{now:%Y-%m-%d}"
+    start, end = window(q, now.replace(hour=0, minute=0, second=0, microsecond=0))
+    ns.deadline = None if ns.ignore_window else end
+    if not ns.ignore_window and not (start <= now < end):
+        left = HOME / date / "state.json"
+        repause(q, left)
+        if now >= end and left.exists() and not json.loads(left.read_text()).get("finished_at") \
+                and not (HOME / date / "FAILED").exists():
+            # The run died (outage, reboot) and no tick inside the window finished it.
+            raise_alert(HOME / date, f"{date}: the window closed and the night never finished")
+            return 1
+        print(f"nightly: outside the window {start:%H:%M}-{end:%H:%M}Z; nothing to do")
+        return 0
+    night = None
+    try:
+        night = Night(ns, q, date)
+        if night.state.get("finished_at"):
+            print(f"nightly: {date} finished at {night.state['finished_at']}")
+            return 0
+        log(night.dir, f"night {date} at {night.sha[:12]}")
+        night.run()
+        log(night.dir, f"night {date} done: {night.dir / 'report.md'}")
+        return 0
+    except Exception as err:
+        raise_alert(night.dir if night else None, f"{date}: {err}")
+        return 1
+
+
+def repause(q: dict, state_path: Path) -> None:
+    """A night that died while a pausable job ran left its sweep unpaused (the
+    child has its own session); outside the window the tick sets it again."""
+    if not state_path.exists():
+        return
+    jobs = json.loads(state_path.read_text()).get("jobs", {})
+    for job in q["jobs"]:
+        pause = job.get("pause_file")
+        if pause and jobs.get(job["id"], {}).get("status") == "running" and not Path(pause).exists():
+            Path(pause).touch()
+            log(state_path.parent, f"job {job['id']}: the night stopped while it ran; {pause} set again")
+
+
+def cmd_tick(ns) -> int:
+    ns.date, ns.sha, ns.roms, ns.jobs, ns.ignore_window, ns.detach = None, None, None, None, False, False
+    ns.ledger_dir = ns.summary = None
+    subprocess.run(["git", "-C", str(ns.repo), "fetch", "-q", "origin", "main"], capture_output=True)
+    return cmd_run(ns)
+
+
+def cmd_status(ns) -> int:
+    date = ns.date or f"{utc_now():%Y-%m-%d}"
+    path = HOME / date / "state.json"
+    if not path.exists():
+        print(f"nightly: no night {date}")
+        return 1
+    st = json.loads(path.read_text())
+    print(f"{date} main {st['sha'][:12]} started {st.get('started_at')} finished {st.get('finished_at')}")
+    for jid, js in st["jobs"].items():
+        print(f"  {jid:24s} {js['status']:10s} {('#' + str(js['run_id'])) if js.get('run_id') else ''} {js.get('error', '')}")
+    return 0
+
+
+def plist_text(repo: Path) -> str:
+    script = HOME / "nightly-main.py"
+    # Each tick runs origin/main's nightly.py, so a landed fix applies the next hour.
+    shell = (f"git -C '{repo}' fetch -q origin main && "
+             f"git -C '{repo}' show origin/main:tools/corpus-ledger/nightly.py > '{script}.tmp' && "
+             f"mv '{script}.tmp' '{script}' && exec /opt/homebrew/bin/python3 '{script}' tick --repo '{repo}'")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/zsh</string><string>-c</string><string>{shell}</string></array>
+  <key>StartCalendarInterval</key><dict><key>Minute</key><integer>5</integer></dict>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StandardOutPath</key><string>{HOME / 'launchd.log'}</string>
+  <key>StandardErrorPath</key><string>{HOME / 'launchd.log'}</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+"""
+
+
+def cmd_install(ns) -> int:
+    private_dir(HOME)
+    load_queue()
+    PLIST.write_text(plist_text(Path(ns.repo)))
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+    p = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(PLIST)], capture_output=True, text=True)
+    if p.returncode:
+        raise SystemExit(f"nightly: launchctl bootstrap failed: {p.stderr.strip()}")
+    print(f"nightly: {LABEL} installed; ticks hourly at :05, runs inside the queue window")
+    return 0
+
+
+def cmd_uninstall(_ns) -> int:
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    PLIST.unlink(missing_ok=True)
+    print(f"nightly: {LABEL} removed")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("tick")
+    t.add_argument("--repo", default=str(DEFAULT_REPO))
+    t.set_defaults(func=cmd_tick)
+    r = sub.add_parser("run")
+    r.add_argument("--repo", default=str(DEFAULT_REPO))
+    r.add_argument("--date", help="night name (default: today, UTC)")
+    r.add_argument("--sha", help="main commit to measure (default: origin/main when the night starts)")
+    r.add_argument("--roms", type=int, help="first N index ROMs only (self-test)")
+    r.add_argument("--jobs", help="comma-separated job ids (default: every enabled job)")
+    r.add_argument("--ignore-window", action="store_true", help="run now, with no window deadline")
+    r.add_argument("--ledger-dir", help="ledger directory (default: the live ledger)")
+    r.add_argument("--summary", help="latest-summary.json the scoreboard writes (default: the live one)")
+    r.add_argument("--detach", action="store_true", help="run in a new session and return at once")
+    r.set_defaults(func=cmd_run)
+    s = sub.add_parser("status")
+    s.add_argument("--date")
+    s.set_defaults(func=cmd_status)
+    i = sub.add_parser("install")
+    i.add_argument("--repo", default=str(DEFAULT_REPO))
+    i.set_defaults(func=cmd_install)
+    sub.add_parser("uninstall").set_defaults(func=cmd_uninstall)
+    ns = ap.parse_args(argv)
+    try:
+        return ns.func(ns)
+    except NightlyError as err:
+        print(f"nightly: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
