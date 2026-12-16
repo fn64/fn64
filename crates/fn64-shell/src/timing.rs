@@ -404,6 +404,13 @@ impl RetraceDrain {
         self.steps
     }
 
+    /// See `fn64_boot_harness::GuestDrain::grant_idle_turn_for_asserted_interrupt`.
+    pub fn grant_idle_turn_for_asserted_interrupt(&mut self) {
+        if fn64_abi::guest_interrupt_asserted() {
+            self.ran_idle_thread = false;
+        }
+    }
+
     pub fn finish(self, current_swaps: u64) -> RetraceOutcome {
         RetraceOutcome {
             swapped: current_swaps > self.start_swaps,

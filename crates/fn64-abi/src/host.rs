@@ -345,7 +345,29 @@ pub fn next_device_deadline() -> Option<u64> {
         exec.host_kernel_work_deadline()
             .map(fn64_runtime::EmulatedInstant::get)
     });
-    [device, host_kernel, timer].into_iter().flatten().min()
+    // Under GuestKernel the guest's own osSetTimer arms Compare and takes IP7
+    // itself; a quiescent drain that steps over the match leaves that timer
+    // waiting for the next unrelated device event.
+    let compare = with_executor(|exec| {
+        guest_owns_interrupts(exec).then(|| exec.cp0_compare_match_instant().get())
+    });
+    [device, host_kernel, timer, compare].into_iter().flatten().min()
+}
+
+fn guest_owns_interrupts(exec: &fn64_runtime::Executor) -> bool {
+    matches!(
+        exec.kernel_authority_evidence_snapshot(),
+        fn64_runtime::KernelAuthorityEvidenceSnapshot::GuestKernel
+    )
+}
+
+/// Whether a GuestKernel CPU has MI/IP2 or Compare/IP7 asserted. Only a
+/// resumed guest context can take either, so a drain that already spent its
+/// idle turn must grant another one rather than wait for the next VI field.
+pub fn guest_interrupt_asserted() -> bool {
+    let (guest_owned, timer) =
+        with_executor(|exec| (guest_owns_interrupts(exec), exec.cp0_timer_pending()));
+    guest_owned && (timer || crate::pi::cpu_interrupt_pending())
 }
 
 /// Register the one process-wide RDRAM allocation with every runtime owner.
@@ -1775,6 +1797,37 @@ mod tests {
                 fn64_runtime::RecvMesgOutcome::Delivered(0x32)
             );
         });
+    }
+
+    #[test]
+    fn a_guest_kernel_compare_match_is_a_drain_deadline_and_asserts_the_cpu_line() {
+        for guest_owned in [true, false] {
+            with_executor(|executor| {
+                *executor = if guest_owned {
+                    fn64_runtime::Executor::new_with_kernel_authority(
+                        fn64_runtime::KernelAuthority::guest_kernel(),
+                    )
+                } else {
+                    fn64_runtime::Executor::new()
+                };
+            });
+            crate::load_rom_with_fixed_pi_latency(vec![0; 0x100], 1);
+            let start = sim_time();
+            with_executor(|executor| {
+                executor.set_cp0_count(0);
+                executor.write_cp0_compare(100);
+            });
+            let match_at = start + 200;
+
+            assert_eq!(
+                next_device_deadline() == Some(match_at),
+                guest_owned,
+                "only a GuestKernel CPU takes IP7 from the guest's own Compare"
+            );
+            assert!(!guest_interrupt_asserted());
+            advance_virtual_time(match_at);
+            assert_eq!(guest_interrupt_asserted(), guest_owned);
+        }
     }
 
     #[test]

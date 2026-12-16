@@ -2100,6 +2100,7 @@ mod game {
                             self.in_flight_field = Some(field);
                             return Ok(None);
                         }
+                        field.drain.grant_idle_turn_for_asserted_interrupt();
                         continue;
                     }
                     // Exact closed loop: after retrace work blocks, OoT's

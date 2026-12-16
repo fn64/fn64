@@ -93,6 +93,16 @@ impl GuestDrain {
         self.ran_idle_thread = false;
     }
 
+    /// Exact interleaving closed: idle turn spent -> a device event or the
+    /// Compare match asserts a GuestKernel interrupt line mid-field -> no
+    /// guest context resumes until the next VI field's idle turn, so the
+    /// interrupt is taken up to a field late.
+    pub fn grant_idle_turn_for_asserted_interrupt(&mut self) {
+        if fn64_abi::guest_interrupt_asserted() {
+            self.ran_idle_thread = false;
+        }
+    }
+
     /// Advance a quiescent guest to its next exact device event.
     ///
     /// The device fabric owns the VI schedule. In particular, translated
@@ -139,6 +149,7 @@ impl GuestDrain {
                     Some(next_vi),
                     "GuestDrain::advance_to_next_device_event: non-VI event rescheduled the armed VI edge"
                 );
+                self.grant_idle_turn_for_asserted_interrupt();
                 DeviceAdvance::DeviceEvent { through_cycle }
             }
             ticks => {
