@@ -143,8 +143,20 @@ def superseded(text: str) -> bool:
 # a preceding path char -- an earlier version excluded backticks and so matched
 # 4 refs instead of 24, passing green while blind. Regression-tested below.
 REF = re.compile(r"(?:^|[^\w/.-])((?:docs|crates|scripts|examples)/[\w./-]+)")
+# A bare `=======` is a setext heading underline, so only the three
+# unambiguous diff3 markers count.
+CONFLICT_MARKER = re.compile(r"^(?:<{7}|\|{7}|>{7})(?: |$)")
 # Trailing punctuation bleeds into the match; strip it before testing.
 TRAIL = ".,;:)]}'\""
+
+
+def check_conflict_markers() -> None:
+    """A merge that kept a conflict marker lands as prose nobody wrote."""
+    for doc in docs():
+        rel = doc.relative_to(ROOT)
+        for lineno, line in enumerate(doc.read_text().splitlines(), 1):
+            if CONFLICT_MARKER.match(line):
+                fail(f"{rel}:{lineno}", f"merge conflict marker: {line[:40]}")
 
 
 def check_refs() -> None:
@@ -1436,6 +1448,11 @@ def selftest() -> int:
          lambda: REF.findall("run scripts/native-emit.sh now") == ["scripts/native-emit.sh"]),
         ("glob skipped", "illustrative wildcards aren't claims",
          lambda: all("*" in r for r in REF.findall("`crates/*/tests/`"))),
+        ("conflict marker", "diff3 markers match; a setext underline does not",
+         lambda: all(CONFLICT_MARKER.match(m) for m in
+                     ["<<<<<<< HEAD", "||||||| parent of abc", ">>>>>>> theirs", "|||||||"])
+         and not CONFLICT_MARKER.match("=======")
+         and not CONFLICT_MARKER.match("| a | b |")),
         ("env var regex", "catches a fake var",
          lambda: ENV.findall("set `FN64_TOTALLY_FAKE=1`") == ["FN64_TOTALLY_FAKE"]),
         ("nested port source path", "git pathspec depth must not hide crate modules",
@@ -1557,7 +1574,7 @@ def _run_agents_triggers() -> None:
 def main() -> int:
     if "--selftest" in sys.argv:
         return selftest()
-    for fn in (check_refs, check_readme_crates, check_env_vars,
+    for fn in (check_conflict_markers, check_refs, check_readme_crates, check_env_vars,
                check_closed_roadmap_items, check_doc_hashes_are_tested,
                check_completeness_recipe, check_rt64_feature_inventory,
                check_rt64_port_authority, check_rt64_render_measurement,
