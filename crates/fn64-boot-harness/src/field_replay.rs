@@ -115,10 +115,17 @@ pub struct PumpResult {
     pub vi_interrupts: u64,
 }
 
+/// Pumps without a VI edge that one replayed field absorbs before it fails:
+/// boot work before the guest starts VI (field 0 under HostKernel) belongs to
+/// the first field.
+const MAX_EMPTY_PUMPS_PER_FIELD: u32 = 256;
+
 /// Drain guest work up to the next VI edge. Both diagnostic runners stop
 /// *before* dispatching work awakened by that edge, so those reads see the
 /// next pad. The interactive shell instead drains work after its retrace.
-/// A stopped pump has no sample. A zero delta is allowed only outside replay.
+/// A stopped pump has no sample. Outside replay a pump may end without a VI
+/// edge; in replay it keeps pumping the same field, up to
+/// [`MAX_EMPTY_PUMPS_PER_FIELD`] pumps.
 pub fn pump_to_vi(
     drain: &mut crate::GuestDrain,
     replay: Option<&mut Replay>,
@@ -127,54 +134,66 @@ pub fn pump_to_vi(
     const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
     let start_vi_interrupts = fn64_abi::device_trace_summary().vi_interrupts;
     let sample = replay.map(Replay::begin);
-    let mut device_advances: u32 = 0;
     let mut inner_steps: u32 = 0;
-    loop {
-        inner_steps = inner_steps.wrapping_add(1);
-        if interrupt(inner_steps) {
-            return None;
-        }
-        let next_priority = fn64_abi::next_runnable_priority();
-        let guest_thread_started = fn64_abi::has_started_guest_thread();
-        match drain.before_step(next_priority, guest_thread_started) {
-            crate::DrainDecision::Step => {
-                assert!(fn64_abi::run_one_step());
-                drain.record_step(
-                    next_priority.expect("runnable priority"),
-                    guest_thread_started,
-                );
-                if fn64_abi::device_trace_summary().vi_interrupts > start_vi_interrupts {
-                    break;
+    let mut empty_pumps: u32 = 0;
+    let delta_vi = loop {
+        let mut device_advances: u32 = 0;
+        loop {
+            inner_steps = inner_steps.wrapping_add(1);
+            if interrupt(inner_steps) {
+                return None;
+            }
+            let next_priority = fn64_abi::next_runnable_priority();
+            let guest_thread_started = fn64_abi::has_started_guest_thread();
+            match drain.before_step(next_priority, guest_thread_started) {
+                crate::DrainDecision::Step => {
+                    assert!(fn64_abi::run_one_step());
+                    drain.record_step(
+                        next_priority.expect("runnable priority"),
+                        guest_thread_started,
+                    );
+                    if fn64_abi::device_trace_summary().vi_interrupts > start_vi_interrupts {
+                        break;
+                    }
+                }
+                crate::DrainDecision::AdvanceField => {
+                    if fn64_abi::next_vi_deadline().is_some() {
+                        let adv = drain.advance_to_next_device_event();
+                        device_advances += 1;
+                        if matches!(adv, crate::DeviceAdvance::ViFields { .. }) {
+                            break;
+                        }
+                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                            break;
+                        }
+                    } else if let Some(target) = fn64_abi::next_device_deadline() {
+                        let current = fn64_abi::sim_time();
+                        fn64_abi::advance_virtual_time(target.max(current));
+                        drain.begin_field();
+                        device_advances += 1;
+                        if device_advances >= DEVICE_ADVANCES_PER_PUMP {
+                            break;
+                        }
+                    } else {
+                        drain.begin_field();
+                        break;
+                    }
                 }
             }
-            crate::DrainDecision::AdvanceField => {
-                if fn64_abi::next_vi_deadline().is_some() {
-                    let adv = drain.advance_to_next_device_event();
-                    device_advances += 1;
-                    if matches!(adv, crate::DeviceAdvance::ViFields { .. }) {
-                        break;
-                    }
-                    if device_advances >= DEVICE_ADVANCES_PER_PUMP {
-                        break;
-                    }
-                } else if let Some(target) = fn64_abi::next_device_deadline() {
-                    let current = fn64_abi::sim_time();
-                    fn64_abi::advance_virtual_time(target.max(current));
-                    drain.begin_field();
-                    device_advances += 1;
-                    if device_advances >= DEVICE_ADVANCES_PER_PUMP {
-                        break;
-                    }
-                } else {
-                    drain.begin_field();
-                    break;
-                }
-            }
         }
-    }
-    let delta_vi = fn64_abi::device_trace_summary()
-        .vi_interrupts
-        .saturating_sub(start_vi_interrupts);
+        let delta_vi = fn64_abi::device_trace_summary()
+            .vi_interrupts
+            .saturating_sub(start_vi_interrupts);
+        if delta_vi > 0 || sample.is_none() {
+            break delta_vi;
+        }
+        empty_pumps += 1;
+        assert!(
+            empty_pumps < MAX_EMPTY_PUMPS_PER_FIELD,
+            "field replay: no VI edge after {empty_pumps} pumps of up to \
+         {DEVICE_ADVANCES_PER_PUMP} device advances (the guest never started VI)"
+        );
+    };
     if let Some(sample) = sample {
         sample.finish(delta_vi);
     }
@@ -329,6 +348,43 @@ mod tests {
             assert_eq!(delta.unwrap().delta_vi, 1);
         }
         assert_eq!(reads, [(0, 1), (1, 2)]);
+    }
+
+    /// A replay whose guest has not started VI by the first pump (field 0
+    /// under HostKernel) keeps pumping that field instead of asserting.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_vi_start_stays_in_the_first_field() {
+        fn64_abi::load_rom(Vec::new());
+        crate::tests::install_boundary_render_backend();
+        let mut replay = FieldScript::parse(b"[[1,0,0]]").unwrap().install();
+        let mut drain = crate::GuestDrain::default();
+        let mut vi_started_at_step = None;
+        let pump = pump_to_vi(&mut drain, Some(&mut replay), |step| {
+            if step > 1 && vi_started_at_step.is_none() {
+                crate::tests::configure_test_vi();
+                vi_started_at_step = Some(step);
+            }
+            false
+        });
+        assert_eq!(
+            vi_started_at_step,
+            Some(2),
+            "the first pump ended without a VI edge"
+        );
+        assert_eq!(pump.unwrap().delta_vi, 1);
+        assert_eq!(replay.cpu_ns().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "the guest never started VI")]
+    fn a_vi_that_never_starts_fails_the_replay_loudly() {
+        fn64_abi::load_rom(Vec::new());
+        crate::tests::install_boundary_render_backend();
+        let mut replay = FieldScript::parse(b"[[0,0,0]]").unwrap().install();
+        let mut drain = crate::GuestDrain::default();
+        let _ = pump_to_vi(&mut drain, Some(&mut replay), |_| false);
     }
 
     #[cfg(unix)]
