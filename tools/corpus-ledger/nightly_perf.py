@@ -133,12 +133,14 @@ class PerfJob:
         stamp.write_text(self.sha + "\n")
         return src
 
-    def tools(self, src: Path) -> tuple[Path, Path]:
-        """fn64-discover and the K10 runtime's cargo messages, at the night's sha."""
+    def tools(self, src: Path, k10: bool = True) -> tuple[Path, Path]:
+        """fn64-discover and the cargo messages of its build (the Stage A gate's artifacts) or, with
+        `k10`, of the K10 runtime's, at the night's sha."""
         out = N.private_dir(self.work / "tools" / self.sha[:12])
         env = clean_env(CARGO_TARGET_DIR=str(self.work / "target"), FN64_BUILD_SHA=self.sha,
                         FN64_BUILD_DIRTY="false", TMPDIR=str(self.tmp), FN64_LANE="nightly-perf")
-        for name, args, extra in (("discover", [], {}), ("k10", ["--k10"], K10_PROFILE_ENV)):
+        builds = (("discover", [], {}), ("k10", ["--k10"], K10_PROFILE_ENV))
+        for name, args, extra in builds if k10 else builds[:1]:
             msgs = out / f"{name}.jsonl"
             if msgs.exists() and self._last_ok(msgs):
                 continue
@@ -148,7 +150,7 @@ class PerfJob:
                                     stdout=stdout, stderr=stderr).returncode
             if rc != 0 or not self._last_ok(msgs):
                 raise N.NightlyError(f"perf: build-aot-gate.sh {' '.join(args)} failed ({rc}); see {out / (name + '.log')}")
-        return self._exe(out / "discover.jsonl", "fn64-discover"), out / "k10.jsonl"
+        return self._exe(out / "discover.jsonl", "fn64-discover"), out / ("k10.jsonl" if k10 else "discover.jsonl")
 
     @staticmethod
     def _last_ok(msgs: Path) -> bool:

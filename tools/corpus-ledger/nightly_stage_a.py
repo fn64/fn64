@@ -1,0 +1,99 @@
+"""The nightly `stage-a` job: Stage A at the night's main sha, from the cold ROM, on every index ROM.
+
+fn64-discover is built with scripts/build-aot-gate.sh in the job's work_dir, the way the perf job
+builds it (the same build when both jobs name one work_dir). Each ROM then runs `fn64-discover
+gate-rom-recompile` in a run slot with that build's cargo messages as its artifacts. No boot-capture
+receipt is used: receipts come from other commits, and a cold sweep measures the night's main alone.
+Rows go to the ledger as aot-gate under STAGE_A_POLICY, so they never read as the
+cold-or-verified sweeps lanes recorded before.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import json
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import nightly as N
+import nightly_perf
+
+STAGE_A_POLICY = "stage-a-cold-v1"
+RECOMPILE_JOBS = 2
+GATE_TIMEOUT_S = 3600
+# The report's ROM header name is a title: it stays out of the rows.
+REPORT_DROP = ("internal_name", "normalized_rom_sha256")
+
+
+def err_tail(out: str) -> str:
+    lines = out.strip().splitlines()
+    line = next((x for x in reversed(lines) if "FAILED:" in x or "panicked at" in x), None)
+    return (line or "\n".join(lines[-5:]) or "no output")[:2000]
+
+
+class StageAJob:
+    def __init__(self, night: "N.Night", job: dict):
+        self.night, self.job = night, job
+        self.build = nightly_perf.PerfJob(night, job)
+        self.jdir = N.private_dir(night.dir / job["id"])
+        self.reports = N.private_dir(self.jdir / "reports")
+        self.rows = self.jdir / "aot-gate.jsonl"
+        self.parallel = int(job.get("parallel", 3))
+
+    def gate(self, entry: dict, discover: Path, artifacts: Path, src: Path) -> dict:
+        report = self.reports / f"{entry['sha256']}.json"
+        report.unlink(missing_ok=True)
+        env = nightly_perf.clean_env(FN64_DISCOVER_ROM=entry["path"], FN64_CARGO_ARTIFACTS=str(artifacts),
+                                     FN64_RECOMPILE_JOBS=str(RECOMPILE_JOBS), FN64_RECOMPILE_REPORT=str(report),
+                                     TMPDIR=str(self.build.tmp))
+        cmd = self.build.slotted("run", f"stage-a-{entry['sha256'][:12]}", [discover, "gate-rom-recompile"], src)
+        start, timed_out = time.monotonic(), False
+        try:
+            p = subprocess.run(cmd, cwd=src, env=env, capture_output=True, text=True, errors="replace",
+                               timeout=GATE_TIMEOUT_S + nightly_perf.SLOT_WAIT_S)
+            rc, out = p.returncode, p.stdout + p.stderr
+        except subprocess.TimeoutExpired:
+            rc, out, timed_out = -15, "", True
+        row = {"sha256": entry["sha256"], "fn64_sha": self.night.sha, "gate_input": "cold", "rc": rc,
+               "passed": rc == 0, "secs": round(time.monotonic() - start, 2)}
+        if timed_out:
+            row["timeout"] = True
+        if report.is_file():
+            g = json.loads(report.read_text())
+            row.update({k: v for k, v in g.items() if k not in row and k not in REPORT_DROP})
+        if rc != 0:
+            row["err_tail"] = err_tail(out.replace(entry["path"], "<rom>"))
+        return row
+
+    def run(self) -> list[Path]:
+        done = {json.loads(x)["sha256"] for x in self.rows.read_text().splitlines() if x.strip()} \
+            if self.rows.exists() else set()
+        todo = [e for e in self.night.index() if e["sha256"] not in done]
+        N.log(self.night.dir, f"{self.job['id']}: {len(todo)} ROMs to gate, {len(done)} already done")
+        src = self.build.src()
+        discover, artifacts = self.build.tools(src, k10=False)
+        stop = threading.Event()
+
+        def one(entry: dict) -> None:
+            if stop.is_set():
+                return
+            self.night.admit()
+            row = self.gate(entry, discover, artifacts, src)
+            with self.night.lock:
+                N.append_jsonl(self.rows, row)
+
+        with cf.ThreadPoolExecutor(self.parallel) as ex:
+            futures = [ex.submit(one, e) for e in todo]
+            try:
+                for f in cf.as_completed(futures):
+                    f.result()
+            except BaseException:
+                stop.set()
+                ex.shutdown(wait=False, cancel_futures=True)
+                raise
+        self.night.record(self.job, self.rows, flags=f"FN64_RECOMPILE_JOBS={RECOMPILE_JOBS}", binary=discover,
+                          knobs=f"nightly {self.night.dir.name}: fn64-discover gate-rom-recompile, cold, "
+                                f"{self.parallel} at a time in run slots",
+                          described=["--policy", STAGE_A_POLICY, "--seed", "none"])
+        return [self.rows]

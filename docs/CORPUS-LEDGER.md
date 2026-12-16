@@ -45,6 +45,13 @@ reads the new kind. It appends a retraction line to `regressions.jsonl` for
 each regression logged for that run, then logs any the run shows against
 earlier runs of its new kind.
 
+A run recorded under the wrong scope works the same way: `ledger rescope
+--run N [--run M ...] --scope candidate --reason '<why>'` appends to the
+`rescope` table (`runs.scope` keeps what the lane recorded) and rechecks
+each run's logged regressions under its new scope. A candidate's base is
+the run's own commit. Use it for a lane's sweep at an old commit that was
+recorded as main: as main, its rows read as the latest main result per ROM.
+
 `record` compares each ROM with a main-scope run of the same kind that
 included it, prints the regressions, appends them to `regressions.jsonl`, and
 regenerates `ledger.html`. Recording the same file again is refused.
@@ -317,7 +324,8 @@ directory 0700, files 0600:
   inspects that row. `signature_meta` holds
   issue numbers and owner overrides. `resign` holds later signatures for
   stored results (see [Failure signatures](#failure-signatures)); `rekind`
-  holds later kinds for stored runs (see the kinds table above).
+  holds later kinds for stored runs (see the kinds table above), and
+  `rescope` later scopes (schema 10).
   `gate_input_attr` holds lanes' later word on what stored aot-gate results
   compiled from (see [Scoreboard](#scoreboard)).
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
@@ -341,6 +349,7 @@ directory 0700, files 0600:
     ledger.py issue '<signature>' <n>     # file an issue number against a signature
     ledger.py resign [--run N --reasons FILE]
     ledger.py rekind --run N --kind K --reason '<why>'
+    ledger.py rescope --run N --scope candidate --reason '<why>'
     ledger.py gate-input <file>             # attribute cold/capture to stored aot-gate results
     ledger.py recheck --reason '<why>' [--run N ...] [--base <sha>]
     ledger.py retract --run N --rom <prefix> --reason '<why>' [--regression '<text>']
@@ -587,6 +596,17 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     mid-job, the first tick outside the window recreates the file. While
     such a job is enabled, the nightly owns its pause file. When the job's
     `done_file` exists, the job is not started again.
+  - `stage-a` (priority 40): Stage A at the night's sha, from the cold ROM,
+    on every index ROM. It builds fn64-discover with
+    `scripts/build-aot-gate.sh` in the job's `work_dir` (the perf job's
+    build when both name one directory), then runs `fn64-discover
+    gate-rom-recompile` per ROM in a run slot, `parallel` (3) at a time,
+    with `FN64_RECOMPILE_JOBS=2`. Rows go to the ledger as `aot-gate`,
+    scope main, mode `aot`, policy `stage-a-cold-v1`. No boot-capture
+    receipt is used, since receipts come from other commits. The report's
+    ROM header name stays out of the rows. Lane 7's own resumable sweep
+    (`stage-a-sweep`, a `command` job) built its probe at a fixed old
+    commit; its rows from 2026-12-16 (#770-779) were rescoped to candidate.
   - `perf` (job 6, priority 35, before the Stage A sweep): AOT ms/VI for the perf ranks listed
     in the job's private `cases` file. Each rank names a ROM sha256 and a
     field-replay pads file with its sha256. The job does three things per
@@ -655,7 +675,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   - the watch list, when the queue has one;
   - each A/B arm's stage moves;
   - the top 5 failure signatures in the default census, with example ROM
-    prefixes;
+    prefixes. Counts are distinct ROMs; when byte-order twins make the
+    run's index files more, the count names those too ("5 ROMs (7 index
+    files)"), since the run's own rows count files;
   - every default-census ROM that exited nonzero, grouped by its
     first-failure signature, groups with the most ROMs first, each ROM with
     its exit code and fields;
@@ -707,7 +729,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   that closes on an unfinished job without a `pause_file`, or a night that never finished each do four
   things: write `nightly/<date>/FAILED`, append to `nightly/alerts.jsonl`,
   raise a macOS notification and exit nonzero. The next tick inside the
-  window retries.
+  window retries. When a retry finishes the failed job, the night drops
+  that job's `error` from `state.json`, logs it in `nightly.log`, and
+  removes `FAILED` once no job is still failed.
 
     python3 tools/corpus-ledger/nightly.py status [--date D]
     python3 tools/corpus-ledger/nightly.py report --date D   # rewrite D's report.md with this code

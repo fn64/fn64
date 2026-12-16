@@ -451,7 +451,7 @@ class RecordTests(unittest.TestCase):
                       source_file="v8", source_digest="v8", recorded_at="t")
         with old.write_txn(conn):
             old.insert_run(conn, run, [old.Result(rom_sha256=ROMS[0], rc=0, vi_irqs=5)])
-        self.assertEqual(store.connect(self.ldir).execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(store.connect(self.ldir).execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
 
     def test_complete_identity_keys_results_and_reuse_takes_only_comparable_main_rows(self):
         ident = lambda base, **over: json.dumps({"base": base, "horizon_fields": 600, "timeout_s": 120, "knobs": ["--fields", "600"],
@@ -1898,6 +1898,28 @@ class RecordTests(unittest.TestCase):
             conn.execute("UPDATE rekind SET kind='diag'")
         with self.assertRaises(sqlite3.DatabaseError):
             conn.execute("DELETE FROM rekind")
+
+    def test_rescope_takes_an_old_commit_sweep_out_of_main_and_rechecks_its_regressions(self):
+        good = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False}]
+        bad = [{"sha256": ROMS[0], "rc": 1, "vi_irqs": 0, "gfx_tasks": 0}]
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("a.jsonl", good)))[0], 0)
+        rc, out = self.cli("--no-summary", "record", "--kind", "diag", "--sha", self.sha_b, str(self.sweep("b.jsonl", bad)))
+        self.assertIn(f"REGRESSION {ROMS[0][:12]}", out)
+        rc, out = self.cli("--no-summary", "rescope", "--run", "2", "--scope", "candidate", "--reason", "old-commit lane sweep")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("run #2: main -> candidate; 1 logged regression(s) retracted", out)
+        conn = store.connect(self.ldir)
+        self.assertEqual(store.runs(conn)[1]["scope"], "main")
+        state = views.load_state(conn, self.index_rows())
+        self.assertEqual((state.run(2)["scope"], state.run(2)["recorded_scope"]), ("candidate", "main"))
+        self.assertEqual([r["run_id"] for r in state.main_runs()], [1])
+        self.assertIn("already candidate", self.cli("--no-summary", "rescope", "--run", "2", "--scope", "candidate", "--reason", "x")[1])
+        self.assertIn("no run #9", self.cli("--no-summary", "rescope", "--run", "9", "--scope", "main", "--reason", "x")[1])
+        self.assertEqual(self.cli("--no-summary", "rescope", "--run", "1", "--scope", "candidate", "--reason", " ")[0], 2)
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("UPDATE rescope SET scope='main'")
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("DELETE FROM rescope")
 
     def test_only_scoreboard_writes_the_owned_fields(self):
         summary = self.root / "latest-summary.json"

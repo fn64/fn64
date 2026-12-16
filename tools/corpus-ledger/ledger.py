@@ -841,6 +841,33 @@ def cmd_rekind(args) -> None:
     print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
 
 
+def cmd_rescope(args) -> None:
+    """Give stored runs the scope they should have been recorded under (a lane's
+    sweep at an old commit recorded as main). Appends to `rescope`; brings each
+    run's logged regressions in line with its new scope."""
+    ldir = ledger_dir(args)
+    conn = store.connect(ldir)
+    index = load_index(Path(args.index))
+    reason = args.reason.strip()
+    if not reason:
+        raise LedgerError("--reason must say why the recorded scope was wrong")
+    state = state_of(conn, index)
+    known = {r["run_id"]: r for r in state.runs}
+    if missing := [n for n in args.run if n not in known]:
+        raise LedgerError(f"no run #{missing[0]}")
+    if same := [n for n in args.run if known[n]["scope"] == args.scope]:
+        raise LedgerError(f"run #{same[0]} is already {args.scope}")
+    with store.write_txn(conn):
+        for n in args.run:
+            store.add_rescope(conn, n, args.scope, reason, now_iso())
+    for n in args.run:
+        # A candidate's base is the main commit it measured: the run's own sha was on main.
+        base = known[n]["fn64_sha"] if args.scope == "candidate" else None
+        retracted, regs = recheck_regressions(conn, ldir, n, index, f"run #{n} re-scoped {known[n]['scope']} -> {args.scope}: {reason}", base=base)
+        print(f"run #{n}: {known[n]['scope']} -> {args.scope}; {retracted} logged regression(s) retracted, {len(regs)} now")
+    print(f"dashboard: {render(conn, ldir, index, summary_target(args))}")
+
+
 def logged_regressions(log: Path, manual: set | None = None) -> dict[tuple[int, str, str], dict]:
     """Regressions logged and not retracted since, keyed (run_id, rom, regression).
     `manual`, if given, receives the keys whose latest line is a retraction made
@@ -1201,6 +1228,12 @@ def main(argv=None) -> int:
     p.add_argument("--kind", choices=store.KINDS, required=True)
     p.add_argument("--reason", required=True, help="why the recorded kind was wrong")
     p.set_defaults(func=cmd_rekind)
+
+    p = sub.add_parser("rescope", help="give stored runs the scope they should have been recorded under")
+    p.add_argument("--run", type=int, action="append", required=True, help="a run id (repeatable)")
+    p.add_argument("--scope", choices=store.SCOPES, required=True)
+    p.add_argument("--reason", required=True, help="why the recorded scope was wrong")
+    p.set_defaults(func=cmd_rescope)
 
     for name in ("issue", "owner"):
         p = sub.add_parser(name, help=f"set the {name} of a signature")

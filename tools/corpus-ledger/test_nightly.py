@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import threading
 import time
 import unittest
@@ -22,6 +23,7 @@ TOOL = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOL))
 import nightly  # noqa: E402
 import nightly_perf  # noqa: E402
+import nightly_stage_a  # noqa: E402
 
 REPO = TOOL.parent.parent
 ROMS = [f"{c}" * 64 for c in "123"]
@@ -50,6 +52,19 @@ esac
 """
 
 # build-aot-probe: refuses rom2, else writes FAKE_AOT as the binary and a receipt.
+FAKE_GATE = r'''#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ["gate-rom-recompile"], sys.argv
+assert os.environ["FN64_CARGO_ARTIFACTS"] == os.environ["FAKE_ARTIFACTS"] and os.environ["FN64_RECOMPILE_JOBS"] == "2"
+rom = os.environ["FN64_DISCOVER_ROM"]
+refused = rom.endswith(os.environ["FAKE_REFUSE"])
+report = {"unsupported_destinations": 3 if refused else 0, "internal_name": "A TITLE", "rustc_compiles": not refused}
+open(os.environ["FN64_RECOMPILE_REPORT"], "w").write(json.dumps(report))
+if refused:
+    print(f"gate for {rom}\nFAILED: 3 unsupported destinations", file=sys.stderr)
+sys.exit(1 if refused else 0)
+'''
+
 FAKE_DISCOVER = r"""#!/usr/bin/env python3
 import json, os, shutil, sys
 a = sys.argv[1:]
@@ -313,8 +328,8 @@ class NightlyTests(unittest.TestCase):
                       report)
         self.assertIn(f"Bisect target: {prev[:12]}..{self.sha[:12]} (1 main commit(s); first bad in run #2).", report)
         self.assertIn(f"- {ROMS[0][:12]}: run #1 has no row for it; fix the watch entry.", report)
-        self.assertIn("## Crashes (default census, rc not 0, by first-failure signature)\n\n1 ROM(s) in 1 signature(s).\n\n"
-                      f"1. 1 ROM(s): `crates/fn64-abi/src/a.rs:1 | boom`\n   - {ROMS[2][:12]}: rc 101, 40 fields\n", report)
+        self.assertIn("## Crashes (default census, rc not 0, by first-failure signature)\n\n1 ROMs in 1 signature(s).\n\n"
+                      f"1. 1 ROMs: `crates/fn64-abi/src/a.rs:1 | boom`\n   - {ROMS[2][:12]}: rc 101, 40 fields\n", report)
         # A resolved entry is still checked; `report` rewrites the night's report with the current queue and code.
         self.queue([{"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
                      "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}}],
@@ -423,6 +438,30 @@ class NightlyTests(unittest.TestCase):
         self.assertIn("ERROR: the corpus reel's library, pins or approvals", (night.dir / "report.md").read_text())
         self.assertIn("do not read", nightly.ALERTS.read_text())
         self.assertFalse((night.dir / "FAILED").exists())
+
+    def test_cluster_counts_name_the_index_files_behind_byte_order_twins(self):
+        twin = {"a1": "a", "a2": "a", "b1": "b"}
+        state = types.SimpleNamespace(raw=types.SimpleNamespace(results={7: dict.fromkeys(twin, {})}),
+                                      key_of=lambda r: twin.get(r, r))
+        self.assertEqual(nightly.rom_count(state, 7, ["a", "b"]), "2 ROMs (3 index files)")
+        self.assertEqual(nightly.rom_count(state, 7, ["b"]), "1 ROMs")
+
+    def test_a_job_that_succeeds_on_a_retry_clears_failed_and_its_error(self):
+        self.queue([{"id": "cmd", "kind": "command", "priority": 1, "enabled": True,
+                     "argv": ["sh", "-c", 'test -e "$FN64_NIGHTLY_DIR/ok"']}])
+        ns = argparse.Namespace(repo=str(REPO), ledger_dir=str(self.ldir), summary=None, roms=None, jobs=None,
+                                sha=self.sha, date="retry", ignore_window=True, detach=False)
+        self.assertEqual(nightly.cmd_run(ns), 1)
+        night = self.home / "retry"
+        self.assertTrue((night / "FAILED").exists())
+        self.assertIn("error", json.loads((night / "state.json").read_text())["jobs"]["cmd"])
+        (night / "cmd" / "ok").touch()
+        with mock.patch.object(nightly, "write_report"), mock.patch.object(nightly, "scoreboard_json", return_value={}):
+            self.assertEqual(nightly.cmd_run(ns), 0)
+        js = json.loads((night / "state.json").read_text())["jobs"]["cmd"]
+        self.assertEqual((js["status"], "error" in js), ("done", False))
+        self.assertFalse((night / "FAILED").exists())
+        self.assertIn("done on a retry (earlier: cmd: sh exited 1", (night / "nightly.log").read_text())
 
     def test_a_command_job_gets_its_tools_built_at_the_night_s_sha(self):
         job = {"id": "reel", "kind": "command", "priority": 1, "enabled": True, "tools": ["corpus-reel"],
@@ -543,6 +582,39 @@ class NightlyTests(unittest.TestCase):
             with self.assertRaisesRegex(nightly.NightlyError, msg):
                 nightly.load_queue()
 
+
+    def test_stage_a_gates_every_rom_cold_at_the_night_s_sha_and_records_main_aot_gate(self):
+        root = Path(self.tmp.name)
+        gate = root / "fake-discover"
+        gate.write_text(FAKE_GATE)
+        gate.chmod(0o755)
+        artifacts = root / "discover.jsonl"
+        artifacts.write_text("{}\n")
+        built = []
+        self.queue([{"id": "stage-a", "kind": "stage-a", "priority": 1, "enabled": True, "work_dir": str(root / "work"),
+                     "parallel": 2, "record": {"kind": "aot-gate", "scope": "main", "mode": "aot"}}])
+        with mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: built.append(k10) or (gate, artifacts)), \
+                mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()), \
+                mock.patch.dict(os.environ, {"FAKE_REFUSE": "rom2.z64", "FAKE_ARTIFACTS": str(artifacts)}):
+            night = self.night("a1")
+            self.assertTrue(night.run())
+        self.assertEqual(built, [False])
+        rows = {r["sha256"]: r for r in map(json.loads, (night.dir / "stage-a" / "aot-gate.jsonl").read_text().splitlines())}
+        self.assertEqual(sorted(rows), sorted(ROMS))
+        self.assertEqual({(r["gate_input"], r["fn64_sha"]) for r in rows.values()}, {("cold", self.sha)})
+        self.assertEqual((rows[ROMS[1]]["rc"], rows[ROMS[1]]["unsupported_destinations"]), (1, 3))
+        self.assertIn("FAILED: 3 unsupported destinations", rows[ROMS[1]]["err_tail"])
+        self.assertNotIn("internal_name", rows[ROMS[0]])
+        self.assertNotIn(str(root / "roms"), json.dumps(rows))
+        import sqlite3
+        db = sqlite3.connect(self.ldir / "ledger.sqlite")
+        self.assertEqual(db.execute("SELECT kind, scope, exec_mode, policy FROM runs").fetchall(),
+                         [("aot-gate", "main", "aot", nightly_stage_a.STAGE_A_POLICY)])
+        self.assertEqual(sorted(r[0] for r in db.execute("SELECT stage_a FROM results")), ["pass"] * (len(ROMS) - 1) + ["refuse"])
+        for bad in ({"work_dir": "rel"}, {"parallel": 0}):
+            self.queue([{"id": "a", "kind": "stage-a", "priority": 1, "enabled": True, "work_dir": "/w", **bad}])
+            with self.assertRaisesRegex(nightly.NightlyError, "stage-a job needs work_dir"):
+                nightly.load_queue()
 
     def test_perf_job_records_ms_per_vi_flags_a_rise_and_reports_hotspots(self):
         root = Path(self.tmp.name)

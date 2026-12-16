@@ -60,7 +60,7 @@ RUN_SLOT_WAIT_S = 7200
 PROBE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1", "FN64_NO_AUDIO": "1"}
 CENSUS_FIELDS, CENSUS_TIMEOUT_S = 600, 120
 CENSUS_FLAGS = ["--fields", str(CENSUS_FIELDS), "--timeout-secs", str(CENSUS_TIMEOUT_S), "--pace-60hz", "--press-a-at", "60"]
-JOB_KINDS = ("census", "stage-d", "command", "perf")
+JOB_KINDS = ("census", "stage-d", "command", "perf", "stage-a")
 POLL_S = 15
 PAUSE_GRACE_S = 900
 # A `fn64-discover build-aot-probe --profile` value (build_profile.rs).
@@ -77,7 +77,11 @@ DEFAULT_QUEUE = {
          "note": "GuestKernel flip A/B arm (Lane 11): the default arm plus exactly --force-guest-kernel"},
         {"id": "stage-d", "kind": "stage-d", "priority": 30, "enabled": True, "owner": "lead-2c",
          "select_from": "census-default", "record": {"kind": "stage-d", "scope": "main"}},
-        {"id": "stage-a-sweep", "kind": "command", "priority": 40, "enabled": False, "owner": "lane7",
+        {"id": "stage-a", "kind": "stage-a", "priority": 40, "enabled": False, "owner": "nightly",
+         "work_dir": None, "parallel": 3, "record": {"kind": "aot-gate", "scope": "main", "mode": "aot"},
+         "note": "Stage A, cold, at the night's sha on every index ROM; fill work_dir (an absolute build "
+                 "directory, the perf job's to share its build), then enable"},
+        {"id": "stage-a-sweep", "kind": "command", "priority": 45, "enabled": False, "owner": "lane7",
          "argv": None, "note": "Lane 7: the Stage A sweep resumed from its checkpoint; fill argv, cwd, env, "
                                "pause_file, done_file and budget_min, then enable"},
         {"id": "reel-missing-tiles", "kind": "command", "priority": 50, "enabled": True, "owner": "corpus-reel",
@@ -210,6 +214,11 @@ def load_queue(path: Path | None = None) -> dict:
         if job.get("enabled") and job.get("pause_file") and budget is None:
             raise NightlyError(f"{path}: job {jid}: an enabled job with a pause_file needs budget_min, so it "
                                "cannot hold the window from the jobs after it")
+        if job.get("enabled") and job["kind"] == "stage-a" and not (
+                isinstance(job.get("work_dir"), str) and os.path.isabs(job["work_dir"])
+                and isinstance(job.get("parallel", 3), int) and job.get("parallel", 3) >= 1):
+            raise NightlyError(f"{path}: job {jid}: an enabled stage-a job needs work_dir (an absolute path) and "
+                               "parallel (a positive integer) if given")
         if job.get("enabled") and job["kind"] == "perf":
             for key in ("cases", "work_dir"):
                 if not (isinstance(job.get(key), str) and os.path.isabs(job[key])):
@@ -467,6 +476,9 @@ class Night:
     def run_perf(self, job: dict) -> list[Path]:
         return self.night_module("nightly_perf").PerfJob(self, job).run()
 
+    def run_stage_a(self, job: dict) -> list[Path]:
+        return self.night_module("nightly_stage_a").StageAJob(self, job).run()
+
     def night_module(self, name: str):
         """A job module from the night's own export, like its ledger code."""
         tools = str(self.src() / "tools/corpus-ledger")
@@ -587,7 +599,7 @@ class Night:
             self.state["board_before"] = scoreboard_json(ledger, self.ledger_args(summary=False), self.repo)
             self.save()
         runners = {"census": self.run_census, "stage-d": self.run_stage_d, "command": self.run_generic,
-                   "perf": self.run_perf}
+                   "perf": self.run_perf, "stage-a": self.run_stage_a}
         closed = False
         for job in self.jobs():
             js = self.job_state(job["id"])
@@ -617,9 +629,13 @@ class Night:
                 js.update(status="failed", error=str(err)[:500])
                 self.save()
                 raise
+            earlier = js.pop("error", None)
             js.update(status="done", finished_at=utc_now().isoformat(timespec="seconds"))
             self.save()
-            log(self.dir, f"job {job['id']} done")
+            log(self.dir, f"job {job['id']} done" + (f" on a retry (earlier: {earlier[:200]})" if earlier else ""))
+            if earlier and not any(self.job_state(j["id"])["status"] == "failed" for j in self.jobs()):
+                # The marker was for the failure this retry got past; the log keeps it.
+                (self.dir / "FAILED").unlink(missing_ok=True)
         self.state["board_after"] = scoreboard_json(ledger, self.ledger_args(), self.repo)
         self.save()
         write_report(self)
@@ -1218,8 +1234,17 @@ def clusters(state, run_id: int, top: int = 5) -> list[str]:
     ranked = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:top]
     if not ranked:
         return ["No failure signatures in tonight's default census."]
-    return [f"{i}. {len(roms)} ROMs: `{sig}` (e.g. {', '.join(r[:12] for r in sorted(roms)[:3])})"
+    return [f"{i}. {rom_count(state, run_id, roms)}: `{sig}` (e.g. {', '.join(r[:12] for r in sorted(roms)[:3])})"
             for i, (sig, roms) in enumerate(ranked, 1)]
+
+
+def rom_count(state, run_id: int, roms: list[str]) -> str:
+    """Distinct ROMs, with the index files behind them when byte-order twins make those more:
+    the run's own rows count files, so a bare ROM count reads as a mismatch against it."""
+    keys = set(roms)
+    raw = state.raw.results.get(run_id, {}) if state.raw is not None else {}
+    files = sum(1 for r in raw if state.key_of(r) in keys) or len(keys)
+    return f"{len(keys)} ROMs" + (f" ({files} index files)" if files != len(keys) else "")
 
 
 def crash_list(state, run_id: int) -> list[str]:
@@ -1231,9 +1256,9 @@ def crash_list(state, run_id: int) -> list[str]:
             groups.setdefault(row["signature"] or "no signature", []).append((rom, row))
     if not groups:
         return ["No ROM exited nonzero in tonight's default census."]
-    out = [f"{sum(map(len, groups.values()))} ROM(s) in {len(groups)} signature(s)."]
+    out = [f"{rom_count(state, run_id, [r for g in groups.values() for r, _ in g])} in {len(groups)} signature(s)."]
     for i, (sig, roms) in enumerate(sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])), 1):
-        out += ["", f"{i}. {len(roms)} ROM(s): `{sig}`"]
+        out += ["", f"{i}. {rom_count(state, run_id, [r for r, _ in roms])}: `{sig}`"]
         out += [f"   - {rom[:12]}: rc {row['rc']}, {row['vi_fields'] if row['vi_fields'] is not None else '?'} fields"
                 for rom, row in sorted(roms)]
     return out

@@ -73,7 +73,8 @@ class State:
     run collapse to one row (the one written under the normalized key, else the
     lowest raw key). `raw` is the same snapshot uncollapsed, one row per index
     entry, the way lanes counted before the index was deduplicated."""
-    # Run rows with any rekind applied to `kind`; `recorded_kind` keeps the lane's.
+    # Run rows with any rekind applied to `kind` and rescope to `scope`; `recorded_kind` and
+    # `recorded_scope` keep the lane's.
     runs: list[dict]
     order: dict[int, tuple]
     results: dict[int, dict[str, sqlite3.Row]]
@@ -182,6 +183,7 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
                     for r in conn.execute("SELECT run_id, rom_sha256, signature FROM resign ORDER BY resign_id")}
         aliases = {r["raw_sha256"]: r["rom_key"] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
         rekinded = {r["run_id"]: r["kind"] for r in conn.execute("SELECT run_id, kind FROM rekind ORDER BY rekind_id")}
+        rescoped = {r["run_id"]: r["scope"] for r in conn.execute("SELECT run_id, scope FROM rescope ORDER BY rescope_id")}
         attributed = {(r["run_id"], r["rom_sha256"]): r["gate_input"]
                       for r in conn.execute("SELECT run_id, rom_sha256, gate_input FROM gate_input_attr ORDER BY attr_id")}
     finally:
@@ -192,7 +194,10 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
     known = {r["run_id"] for r in runs}
     if missing := sorted(set(rekinded) - known):
         raise ValueError(f"rekind names run #{missing[0]}, which the ledger never recorded")
-    runs = [{**dict(r), "kind": rekinded.get(r["run_id"], r["kind"]), "recorded_kind": r["kind"]} for r in runs]
+    if missing := sorted(set(rescoped) - known):
+        raise ValueError(f"rescope names run #{missing[0]}, which the ledger never recorded")
+    runs = [{**dict(r), "kind": rekinded.get(r["run_id"], r["kind"]), "recorded_kind": r["kind"],
+             "scope": rescoped.get(r["run_id"], r["scope"]), "recorded_scope": r["scope"]} for r in runs]
     for (run_id, rom), value in attributed.items():
         if run_id not in raw or (rom is not None and rom not in raw[run_id]):
             raise ValueError(f"gate_input_attr names run #{run_id}" + (f" ROM {rom[:12]}" if rom else "") + ", which the ledger never recorded")
