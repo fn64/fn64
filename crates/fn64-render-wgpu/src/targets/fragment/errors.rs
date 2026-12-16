@@ -268,10 +268,7 @@ pub enum TexrectExecutionError {
     DestinationCoverageUnavailable {
         consumer: &'static str,
     },
-    /// A blender cycle selects `A = Shade`, which this executor cannot
-    /// resolve: it has no vertex-interpolated color to supply, exactly as
-    /// its combiner refuses a `Shade`-reading program. Named rather than
-    /// combined against a zero this executor invented.
+    /// An unshaded raw triangle selects `A = Shade` in the blender.
     UnsupportedBlendShadeAlpha,
     /// A blender cycle selects `B = FramebufferAlpha` with `IM_RD` set and
     /// without an exact destination coverage sidecar.
@@ -503,7 +500,7 @@ impl core::fmt::Display for TexrectExecutionError {
                  and an untextured one has no S/T/W planes to sample with"
             ),
             Self::UnsupportedBlendShadeAlpha => formatter.write_str(
-                "the blender cycle selects A = Shade, and execute_texture_rectangle has no \
+                "the blender cycle selects A = Shade, and the raw triangle has no \
                  vertex-interpolated shade alpha to resolve it with",
             ),
             Self::UnsupportedBlendFramebufferAlpha => formatter.write_str(

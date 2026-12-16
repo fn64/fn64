@@ -171,7 +171,7 @@
 //! recover integer S10.5 endpoints; in one-cycle, a combiner program
 //! reading only `Texel0`/`Primitive`/`Environment`/`One`/`Zero` with every
 //! register it reads actually set; and a blender mode with `FORCE_BL` set
-//! whose cycles select neither `A = Shade` nor `B = FramebufferAlpha`,
+//! whose cycles may select `A = Shade` (zero, HARDWARE-AMBIGUITY entry 1),
 //! with every color register those cycles read actually set. Everything
 //! outside that is a named [`TexrectExecutionError`], never an
 //! approximation.
@@ -229,7 +229,7 @@ use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
 use super::fragment::{
     admitted_cycle_evaluation, require_blendable_mode_for,
-    require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
+    validate_visible_rectangle_blend, BlendCoverageAvailability, BlendShadeAlphaSource,
     CombinerTileUsage, TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError,
     TexrectFragmentStages, TexrectShading, TexrectTileBinding, TexrectTileBindings,
 };

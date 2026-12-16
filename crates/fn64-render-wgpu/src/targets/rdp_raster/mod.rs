@@ -802,7 +802,7 @@ impl RdpTexRectOp {
         require_blendable_mode_for(
             blend_state,
             BlendCoverageAvailability::ExactSidecar,
-            BlendShadeAlphaSource::Unavailable,
+            BlendShadeAlphaSource::RectangleZero,
         )
         .map_err(RdpRasterError::TexrectValidation)?;
         let _stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color)
@@ -1179,6 +1179,22 @@ impl RdpDrawBatch {
 
     pub(crate) fn commands(&self) -> &[RdpDrawCommand] {
         &self.commands
+    }
+
+    /// Production lowering removes empty rectangles. Count only after the
+    /// GPU path accepts the batch, since a readback trap retries it on CPU.
+    pub(crate) fn count_gpu_rectangle_shade_reads(&self) {
+        if !fn64_diag::armed() {
+            return;
+        }
+        for command in &self.commands {
+            if let RdpDrawCommand::TexRect(op) = command {
+                let state = op.blend_registers().mode_state(op.other_mode());
+                if super::fragment::blend_state_reads_shade_alpha(state) {
+                    super::fragment::count_rectangle_shade_alpha_zero();
+                }
+            }
+        }
     }
 
     pub(crate) fn requires_depth(&self) -> bool {

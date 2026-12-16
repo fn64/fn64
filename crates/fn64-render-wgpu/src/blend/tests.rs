@@ -1292,6 +1292,22 @@ fn frozen_blend_fragment_fn_fixtures() -> Vec<BlendFragmentFnCase> {
             true,
         ),
         case(
+            "zero_rectangle_shade_with_zero_b_selects_p",
+            one_cycle_mode_state(
+                selector_wire(BlendColorInput::Combined),
+                alpha_wire(BlendAlphaInput::Shade),
+                selector_wire(BlendColorInput::Fog),
+                b_wire(BlendBInput::Zero),
+                true,
+                false,
+                [11, 22, 33, 255],
+                [44, 55, 66, 255],
+            ),
+            [1, 2, 3, 4],
+            0,
+            true,
+        ),
+        case(
             "mid_range_general_divide",
             one_cycle_mode_state(
                 selector_wire(BlendColorInput::Combined),
@@ -1441,7 +1457,7 @@ fn frozen_blend_fragment_fn_fixtures() -> Vec<BlendFragmentFnCase> {
 #[test]
 fn frozen_blend_fragment_fn_fixtures_build_without_panicking() {
     let fixtures = frozen_blend_fragment_fn_fixtures();
-    assert_eq!(fixtures.len(), 11);
+    assert_eq!(fixtures.len(), 12);
     let mut saw_nonzero_shade_alpha = false;
     let mut saw_nonzero_blend_color = false;
     let mut saw_nonzero_fog_color = false;

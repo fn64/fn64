@@ -77,13 +77,18 @@ next lane doesn't argue it again and a capture can settle it later.
   against held, wrapped and black inputs. Then move the origin beyond
   installed memory and check for black, wrap or stale bus data.
 
-## 1. Shade on a texture rectangle or an unshaded raw triangle
+## 1. Shade on rectangles and unshaded raw triangles
 
-- **Decision:** zero. Neither command carries shade coefficients. Texture
+- **Decision:** zero in the combiner. These commands lack shade coefficients. Texture
   rectangles read 0 first (docs/rt64/RT64-GUARD-AUDIT.md A1). A raw-DPC
   triangle without shade coefficients has admitted `SHADE`/`SHADE_ALPHA` and
   read 0 since c06ce1845, in the combiner admission of
   `crates/fn64-render-wgpu/src/targets/fragment/shading.rs`.
+- **Rectangle blender:** texture rectangles and combined fills also supply
+  zero for `A = Shade`. Each visible rectangle selecting it in either cycle
+  counts once as `rdp.rectangle_shade_alpha_zero` (Unmodeled). See
+  `BlendShadeAlphaSource::RectangleZero` in `targets/fragment/stages.rs`.
+  Unshaded triangles still refuse this blender selector.
 - **Alternatives:** the last shade the previous primitive left in the
   pipeline; or a refusal, which was the old behavior and aborted the whole
   render task.
@@ -96,18 +101,21 @@ next lane doesn't argue it again and a capture can settle it later.
   the triangle case. That argument was removed (2026-12-15) and counts for
   nothing.
 - **Renderer parity:** `fn64-render-reference` has no raw-DPC triangle path.
-  Its rectangle validation still rejects `SHADE`
+  Its rectangle validation still rejects combiner and blender `SHADE`
   (`crates/fn64-render-reference/src/backend/validate.rs`), where wgpu reads 0.
 - **ROMs:** fad992120c1e (`G_CC_DECALRGB`, alpha `D = SHADE`; the task
   aborted at about field 370). It is filed under the #359 signature, which
   #358 shares in form. The ledger cuts both signatures at 160 characters,
   before the refused selector, so the other ROMs under them are not yet split
-  between shade and texel refusals.
+  between shade and texel refusals. A texture rectangle selects blender
+  shade alpha at field 540 on e6da7c261277 with the JR correction.
 - **Settle:** a raw-DPC silicon vector (docs/RDP-SILICON-VECTORS.md). Draw a
   shaded triangle with a known shade, then an unshaded triangle whose
   combiner outputs `SHADE`. Read back the framebuffer. Repeat with a different
   first shade: a result that tracks it means stale, and a constant black means
-  zero.
+  zero. Repeat with a texture rectangle and a combined fill blending two
+  distinct constant colors using shade alpha and its complement. Vary the
+  preceding triangle's alpha and compare against a zero-weight control.
 
 ## 2. TEXEL0 on an untextured raw triangle
 

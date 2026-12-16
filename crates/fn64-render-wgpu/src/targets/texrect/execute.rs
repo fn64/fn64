@@ -145,7 +145,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     require_blendable_mode_for(
         blend_state,
         BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
-        BlendShadeAlphaSource::Unavailable,
+        BlendShadeAlphaSource::RectangleZero,
     )?;
     // The other three post-combiner stages, admitted at the same point and
     // for the same reason: a mode this executor cannot evaluate exactly
@@ -257,7 +257,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         // untouched so the caller retains ownership without cloning.
         return Ok(crate::targets::PrimitiveClip::Empty);
     };
-    require_resolved_two_cycle_memory_handoff(blend_state)?;
+    validate_visible_rectangle_blend(blend_state)?;
     let mut bytes = resident_bytes.take().ok_or_else(|| {
         if candidate.predecessor().is_some() {
             TexrectExecutionError::MissingResidentBytes { key }

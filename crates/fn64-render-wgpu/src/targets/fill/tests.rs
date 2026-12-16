@@ -867,9 +867,8 @@ fn a_rectangle_entirely_outside_the_scissor_refuses_rather_than_drawing_nothing(
 
 /// fn64/fn64#354's refusal applies only to a fill that covers a pixel: two
 /// cycles, `IM_RD` clear, cycle 0 blending against memory. A scissored-away
-/// twin is a valid empty draw. With cycle 0 `A = Shade`, which a fill cannot
-/// supply, #354 still takes precedence over `UnsupportedBlendShadeAlpha`, as
-/// in every other lane.
+/// twin is a valid empty draw. This holds for both combined alpha and the
+/// rectangle's zero shade alpha.
 #[test]
 fn two_cycle_memory_handoff_refuses_only_a_visible_combined_fill() {
     // G_CC_PRIMITIVE in both cycles.

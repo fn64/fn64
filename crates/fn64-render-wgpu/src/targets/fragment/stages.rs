@@ -277,9 +277,10 @@ impl BlendCoverageAvailability {
 /// cycles selecting `A = Shade`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::targets) enum BlendShadeAlphaSource {
-    /// Primitive carries no vertex shade plane (`TextureRectangle`,
-    /// `FillRectangle`, unshaded `RawTriangle`); `A = Shade` is refused.
+    /// Unshaded raw triangles still refuse blender shade alpha.
     Unavailable,
+    /// The rectangle terminals supply zero (HARDWARE-AMBIGUITY entry 1).
+    RectangleZero,
     /// Shaded `RawTriangle` carrying per-fragment interpolated shade alpha
     /// (`shade[3]`, e.g. `G_RM_FOG_SHADE_A`, Programming Manual §15.5.2).
     InterpolatedVertexShade,
@@ -335,6 +336,21 @@ pub(in crate::targets) fn require_resolved_two_cycle_memory_handoff(
         return Err(TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff(handoff));
     }
     Ok(())
+}
+
+/// Count only after clipping and handoff validation, never during speculative lowering.
+pub(in crate::targets) fn validate_visible_rectangle_blend(
+    state: BlendModeState,
+) -> Result<(), TexrectExecutionError> {
+    require_resolved_two_cycle_memory_handoff(state)?;
+    if blend_state_reads_shade_alpha(state) {
+        count_rectangle_shade_alpha_zero();
+    }
+    Ok(())
+}
+
+pub(in crate::targets) fn count_rectangle_shade_alpha_zero() {
+    fn64_diag::hit(fn64_diag::Kind::Unmodeled, "rdp.rectangle_shade_alpha_zero");
 }
 
 /// Admits framebuffer alpha, coverage-dependent blending, and `A = Shade`
@@ -466,7 +482,6 @@ pub(super) fn blend_texrect_fragment(
     _column: u32,
     _row: u32,
 ) -> Result<[u8; 4], TexrectExecutionError> {
-    // The admission gate refuses A = Shade for both fragment terminals.
     let blend_enabled = state.other_mode.force_blend()
         || (state.other_mode.antialias_enabled() && state.other_mode.image_read_enabled());
     let read_memory = || {

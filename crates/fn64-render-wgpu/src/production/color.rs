@@ -3225,6 +3225,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
             color_surface_gen,
             z_commit,
         };
+        lowered.batch.count_gpu_rectangle_shade_reads();
         return Ok(Some(GpuScheduleOutcome::Deferred {
             claimed: lowered.claimed,
             declared: lowered.declared,
@@ -3324,6 +3325,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
         color_surface_gen: fences.color_fence().generation(),
         z_commit,
     };
+    lowered.batch.count_gpu_rectangle_shade_reads();
     Ok(Some(GpuScheduleOutcome::Materialized {
         completed,
         declared: lowered.declared,

@@ -69,7 +69,7 @@ use crate::state::{CycleType, FillColor, OtherMode};
 
 use super::fragment::{
     admitted_cycle_evaluation, combine_one_texel, require_blendable_mode_for,
-    require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
+    validate_visible_rectangle_blend, BlendCoverageAvailability, BlendShadeAlphaSource,
     CombinerPrimitive, LodFractionSource, PreparedFragmentTerminal, TexrectBlendRegisters,
     TexrectExecutionError, TexrectFragmentStages, TexrectShading,
 };
@@ -405,7 +405,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     require_blendable_mode_for(
         blend_state,
         BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
-        BlendShadeAlphaSource::Unavailable,
+        BlendShadeAlphaSource::RectangleZero,
     )?;
     let stages = TexrectFragmentStages::try_new(other_mode, blend_color)?;
 
@@ -430,7 +430,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     let super::PrimitiveClip::Visible(clipped) = clip_fill_rectangle(exclusive, scissor, key) else {
         return Ok(super::PrimitiveClip::Empty);
     };
-    require_resolved_two_cycle_memory_handoff(blend_state)?;
+    validate_visible_rectangle_blend(blend_state)?;
     let claimed = TargetRectangle::try_new(
         clipped.x0(),
         clipped.y0(),

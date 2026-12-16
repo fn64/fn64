@@ -63,7 +63,8 @@ pub(in crate::targets) use stages::{
     require_blendable_mode_with_coverage,
 };
 pub(in crate::targets) use stages::{
-    blend_state_reads_shade_alpha, require_blendable_mode_for,
+    blend_state_reads_shade_alpha, count_rectangle_shade_alpha_zero, require_blendable_mode_for,
+    validate_visible_rectangle_blend,
     require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
     PreparedFragmentTerminal, TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
 };

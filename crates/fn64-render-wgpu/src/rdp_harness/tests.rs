@@ -608,6 +608,15 @@ fn noise_census_child() {
         .combine_prim_passthrough()
         .fill_rect(2, 1, 12, 6)
         .run();
+    let shade = || {
+        Rdp::new(16, 8)
+            .cycle(CycleType::One)
+            .other_mode_low((2 << 26) | (3 << 18)) // A = Shade, B = Zero
+            .combine_prim_passthrough()
+            .prim_color(PRIM_WIRE)
+    };
+    shade().fill_rect(2, 1, 12, 6).fill_rect(12, 1, 2, 6).run();
+    shade().texrect(0, 2, 1, 12, 6).texrect(0, 12, 1, 2, 6).run();
     for entry in fn64_diag::snapshot() {
         println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);
     }
@@ -640,6 +649,10 @@ fn noise_and_fill_texel_reads_count_unmodeled_diags() {
     );
     assert!(
         stdout.contains("\nCENSUS Unmodeled rdp.fill_rect_texel_zero 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\nCENSUS Unmodeled rdp.rectangle_shade_alpha_zero 2\n"),
         "{stdout}"
     );
 }
@@ -4736,9 +4749,8 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_reads
 ///   both when the combiner reads `Shade` AND when the combiner ignores `Shade`
 ///   (`G_CC_PRIMITIVE`, verifying `reads_shade` still steps the shade plane for the
 ///   blender).
-/// - Negative controls: textured-opcode `RawTriangle` reading `TEXEL0` on invalid
-///   TMEM traps loudly; unshaded `RawTriangle` and `TextureRectangle` selecting
-///   blender `A = Shade` trap loudly with `UnsupportedBlendShadeAlpha`.
+/// - Wgpu-only controls cover power-on TMEM and rectangle blender shade
+///   alpha. Unshaded triangles still refuse blender `A = Shade`.
 #[test]
 fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() {
     use fn64_render::RenderConfig;
@@ -5132,11 +5144,7 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
         assert!(prev_blue > 10, "fog ramp must reach high blue near x=27");
     }
 
-    // Negative controls:
-    // 1) Textured-opcode triangle reading TEXEL0 with stale tile on invalid TMEM traps loudly.
-    // 2) Unshaded triangle (0x08) with blender A = Shade traps loudly.
-    // 3) TextureRectangle with blender A = Shade traps loudly.
-    let run_wgpu = |words: Vec<u32>| -> Result<(), String> {
+    let run_wgpu = |words: Vec<u32>| -> Result<Vec<u8>, String> {
         let wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
         let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
         wb.disable_gpu_triangle_draw_for_test();
@@ -5154,9 +5162,12 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
                 .collect(),
         );
         let bundle = sess.finalize_and_submit(plan, cap).unwrap();
-        wb.execute_raw_dpc(bundle)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let submission = bundle.submission();
+        let prepared = wb.execute_raw_dpc(bundle).map_err(|error| error.to_string())?;
+        let staged = wb.staged_guest_render_target_writes(submission);
+        sess.commit_guest_render_target_writes(prepared, staged).unwrap();
+        let bytes = wb.committed_guest_render_target_bytes(submission);
+        Ok(bytes.iter().flat_map(|write| write.iter().copied()).collect())
     };
     let run_wgpu_err =
         |words: Vec<u32>| run_wgpu(words).expect_err("negative control must trap loudly");
@@ -5194,48 +5205,37 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
         "expected UnsupportedBlendShadeAlpha on unshaded triangle, got: {err}"
     );
 
-    let mut texrect_fog = Vec::new();
-    texrect_fog.extend(set_scissor);
-    texrect_fog.extend([0x2f30_0000, 0]);
-    texrect_fog.extend(set_color_image);
-    texrect_fog.extend(set_fill_color);
-    texrect_fog.extend(fill_rect);
-    texrect_fog.extend(set_prim_color);
-    texrect_fog.extend(set_fog_color);
-    texrect_fog.extend(g_cc_primitive_2c);
-    texrect_fog.extend(fog_other_mode);
-    texrect_fog.extend([
+    // Keep the blender equation identical and select a known fog alpha
+    // as the weight control. A nonzero weight must change the framebuffer.
+    let check_rectangle = |command: &[u32]| {
+        let draw = |a: u32, fog_alpha: u32| {
+            let mut words = Vec::new();
+            words.extend(set_scissor);
+            words.extend([0x2f30_0000, 0]);
+            words.extend(set_color_image);
+            words.extend(set_fill_color);
+            words.extend(fill_rect);
+            words.extend(set_prim_color);
+            words.extend([set_fog_color[0], (set_fog_color[1] & !255) | fog_alpha]);
+            words.extend(g_cc_primitive_2c);
+            words.extend([fog_other_mode[0], (fog_other_mode[1] & !(3 << 26)) | (a << 26)]);
+            words.extend_from_slice(command);
+            run_wgpu(words).expect("rectangle blender weight")
+        };
+        let zero = draw(1, 0);
+        assert_ne!(zero, draw(1, 255), "fog weight must be observable");
+        assert_eq!(draw(2, 255), zero, "rectangle shade alpha reads zero");
+    };
+    check_rectangle(&[
         (0x24u32 << 24) | ((8 * 4) << 12) | (8 * 4),
         ((2 * 4) << 12) | (2 * 4),
         0,
         (1024u32 << 16) | 1024,
     ]);
-    let err = run_wgpu_err(texrect_fog);
-    assert!(
-        err.contains("A = Shade"),
-        "expected UnsupportedBlendShadeAlpha on TextureRectangle, got: {err}"
-    );
-
-    // 4) Combined FillRectangle with blender A = Shade traps loudly (covers targets/fill.rs).
-    let mut fill_fog = Vec::new();
-    fill_fog.extend(set_scissor);
-    fill_fog.extend([0x2f30_0000, 0]);
-    fill_fog.extend(set_color_image);
-    fill_fog.extend(set_fill_color);
-    fill_fog.extend(fill_rect);
-    fill_fog.extend(set_prim_color);
-    fill_fog.extend(set_fog_color);
-    fill_fog.extend(g_cc_primitive_2c);
-    fill_fog.extend(fog_other_mode);
-    fill_fog.extend([
+    check_rectangle(&[
         (0x36u32 << 24) | ((8 * 4) << 12) | (8 * 4),
         ((2 * 4) << 12) | (2 * 4),
     ]);
-    let err = run_wgpu_err(fill_fog);
-    assert!(
-        err.contains("A = Shade"),
-        "expected UnsupportedBlendShadeAlpha on combined FillRectangle, got: {err}"
-    );
 }
 
 /// `FORCE_BL`, `CVG_DST_WRAP`, `IM_RD` clear, 1-cycle `P*A + M*(1-A)` with

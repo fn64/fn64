@@ -1529,15 +1529,22 @@ gated behind an unresolved authority question or another row's refusal.
   and because a future convergence pass must decide it in one direction.
 - **WM2000 reach.** UNKNOWN.
 
+### Rectangle blender shade alpha
+
+Texture rectangles and combined fills supply zero for blender `A = Shade`
+in wgpu (`BlendShadeAlphaSource::RectangleZero`, HARDWARE-AMBIGUITY entry 1).
+The reference backend refuses both in `backend/validate.rs`. With `B = Zero`
+the blender passes P through even when the value of shade alpha is zero.
+The CPU and both fragment shader paths classify passthrough by selector.
+
 ## 3. Refusals checked and found to be genuine agreement
 
 These were audited and are **not** divergences — both lanes decline, for the
 same stated reason. Listed so a later lane does not re-audit them.
 
 - **`UnsupportedBlendShadeAlpha`** (`targets/fragment/stages.rs`) — still a
-  genuine refusal on primitives without a vertex shade plane
-  (`TextureRectangle`, combined `FillRectangle`, and unshaded `RawTriangle`,
-  enforced via `BlendShadeAlphaSource::Unavailable`). Shaded `RawTriangle`
+  refusal on unshaded `RawTriangle` via `BlendShadeAlphaSource::Unavailable`.
+  Shaded `RawTriangle`
   draws (`triangle.flags().shaded() == true`) carry an interpolated vertex
   shade-alpha plane (`shade[3]`, N64 Programming Manual §15.5.2, e.g.
   `G_RM_FOG_SHADE_A`) and are now admitted via

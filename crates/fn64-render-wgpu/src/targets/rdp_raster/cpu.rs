@@ -166,7 +166,7 @@ impl CpuRdpRasterBackend {
         ) else {
             return Ok(());
         };
-        require_resolved_two_cycle_memory_handoff(
+        crate::targets::fragment::validate_visible_rectangle_blend(
             op.blend_registers().mode_state(op.other_mode()),
         )?;
 

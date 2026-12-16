@@ -742,12 +742,8 @@ impl TexrectShading {
         self,
         cycles: CombinerProgramCycles,
     ) -> Result<Self, TexrectExecutionError> {
-        // A texture rectangle's shade is **architecturally zero**, not
-        // absent, so `Shade`/`ShadeAlpha` is admitted and evaluates against
-        // `base_inputs`' `shade_color: [0.0; 4]`. That is a hardware value
-        // with a citation, not a substituted placeholder -- see the
-        // `shade_color` field's own comment in [`Self::base_inputs`] for the
-        // derivation. Texrects bind `tile0 = tile_index` and, whenever the
+        // Rectangle shade reads zero from `base_inputs` (HARDWARE-AMBIGUITY
+        // entry 1). Texrects bind `tile0 = tile_index` and, whenever the
         // combiner references `Texel1` / `Texel1Alpha` (or cycle-1 swapped
         // `Texel0`), `tile1 = (tile_index + 1) & 7`, binding the power-on
         // tile if `tile1` is undefined.

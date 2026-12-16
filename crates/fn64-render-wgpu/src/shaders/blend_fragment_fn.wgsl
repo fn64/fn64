@@ -172,6 +172,12 @@ fn blend_one_cycle_fn(
     let m = blend_color_fragment_fn(
         m_selector, src_rgb, blend_color_rgb, fog_color_rgb, is_first_cycle, running_rgb
     );
+    // Match blend_fragment and the memory path before testing numeric
+    // weights. A zero shade value is distinct from the ZERO selector.
+    if (a_selector == BLEND_ALPHA_ZERO || b_selector == BLEND_B_ZERO
+        || (p_selector == m_selector && b_selector == BLEND_B_ONE_MINUS_A)) {
+        return select(p, m, a_selector == BLEND_ALPHA_ZERO);
+    }
     let b = blend_b_fragment_fn(b_selector, a);
 
     if (a == 0.0) {
