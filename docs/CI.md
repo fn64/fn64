@@ -211,7 +211,9 @@ gate, matched every second by the `--out-dir`/`-o` path its own sccache client p
 bound, since a compile shorter than a poll is missed), and `server_all_s` (everything the
 sccache server compiled over the same interval, for every gate and caller; macOS only).
 `python3 scripts/gate_measure.py report [--hours N]` prints wait (queued to admitted), run
-(admitted to ended) and CPU p50/p90 per class, mode and scope. A record that cannot be written
+(admitted to ended) and CPU p50/p90 per class, mode and scope, then the merge train's landings
+per hour and enqueue-to-push p50/p90 (each train result now records the entry's `enqueued` time
+beside `at`, when it was resolved). A record that cannot be written
 prints a warning and never changes a gate result. Self-tests clear these variables like the
 timings ones, and `scripts/test-gate-self-test-timings.py` checks both files.
 

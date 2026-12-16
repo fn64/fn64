@@ -2,7 +2,9 @@
 """Lifecycle and CPU records for each local gate.
 
     gate_measure.py wrap --holder NAME -- COMMAND...   run one gate and record it (local-gate.sh does this)
-    gate_measure.py report [--hours N]                 wait, run and CPU quantiles per class, mode and scope
+    gate_measure.py report [--hours N]                 wait, run and CPU quantiles per class, mode and scope,
+                                                       then the merge train's landings per hour and
+                                                       enqueue-to-push p50/p90
     gate_measure.py --self-test
 
 local-gate.sh re-execs itself under `wrap` once per gate (it skips the wrapper when
@@ -142,6 +144,30 @@ def report(path, since: float) -> str:
     for (cls, mode, scope), r in sorted(rows.items()):
         out.append(f"{cls} {mode} {scope}: {r['n']} ({r['pass']})  {pq(r['wait'])}  {pq(r['run'])}  {pq(r['tree'])}  {pq(r['compile'])}")
     return "\n".join(out)
+
+
+def train_report(results_dir, since: float, now: float) -> str:
+    """The merge train's results (<git-common-dir>/fn64-land-train/results/*.json): landings per
+    hour over the window and enqueue-to-push (enqueued to resolved) for landed entries. Results
+    written before the train recorded `enqueued` count as landings but have no latency."""
+    landed, other, waits = 0, 0, []
+    for f in Path(results_dir).glob("*.json"):
+        try:
+            r = json.loads(f.read_text())
+            at = float(r["at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if at < since:
+            continue
+        if r.get("status") != "landed":
+            other += 1
+            continue
+        landed += 1
+        if isinstance(r.get("enqueued"), (int, float)):
+            waits.append(at - r["enqueued"])
+    hours = max((now - since) / 3600, 1e-9)
+    lat = "-" if not waits else f"{quantile(waits, .5):.0f}/{quantile(waits, .9):.0f} s over {len(waits)}"
+    return f"train: {landed} landed ({landed / hours:.2f}/h), {other} not landed; enqueue-to-push p50/p90 {lat}"
 
 
 def cpu_seconds(field: str) -> float:
@@ -496,6 +522,14 @@ def self_test() -> int:
         assert text[1].startswith("land - -: 1 (0)  -  -  -  -"), text
         assert text[2].startswith("land full affected: 1 (1)") and text[2].endswith("100/100  40/40"), text
         assert report(path, time.time() + 60) == "no gates in the window"
+        res = Path(tmp) / "results"
+        res.mkdir()
+        for i, (status, at, enq) in enumerate([("landed", 7200, 7000), ("landed", 7100, 6500), ("landed", 6000, None),
+                                               ("ejected", 7000, 6900), ("landed", 100, 50)]):
+            (res / f"{i}.json").write_text(json.dumps({"status": status, "at": at, "enqueued": enq}))
+        (res / "bad.json").write_text("{")
+        assert train_report(res, 3600, 7200) == "train: 3 landed (3.00/h), 1 not landed; enqueue-to-push p50/p90 600/600 s over 2", \
+            train_report(res, 3600, 7200)
         fifo = Path(tmp) / "fifo"
         os.mkfifo(fifo)
         with contextlib.redirect_stderr(io.StringIO()) as err:
@@ -569,7 +603,10 @@ def main(argv) -> int:
     if argv[:1] == ["report"]:
         hours = float(argv[2]) if argv[1:2] == ["--hours"] else 24.0
         path = events_path()
-        print(report(path, time.time() - hours * 3600) if path else "no records")
+        now = time.time()
+        print(report(path, now - hours * 3600) if path else "no records")
+        if path:
+            print(train_report(Path(path).parent.parent / "fn64-land-train" / "results", now - hours * 3600, now))
         return 0
     if argv[:2] == ["wrap", "--holder"] and len(argv) >= 5 and argv[3] == "--":
         return wrap(argv[2], argv[4:])

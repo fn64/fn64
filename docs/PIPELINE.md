@@ -423,7 +423,9 @@ the order it lands, each landing separately with its measured saving:
    still comes from the merge train's results.
 6. Concurrency trial: when congested, 2 ordinary builds plus the priority slot, with nextest
    threads matched to the active builds. It is judged by landed fixes per hour and p50/p90
-   enqueue-to-push time, and reverted if worse.
+   enqueue-to-push time, and reverted if worse. Both come from `scripts/gate_measure.py
+   report`; train results carry `enqueued` from 16 Dec, so a baseline under the current pool
+   policy has to build up before the trial changes it.
 
 Deferred by the review:
 - shared writable targets;

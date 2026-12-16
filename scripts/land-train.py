@@ -773,7 +773,8 @@ class Train:
         return json.loads(p.read_text()) if p.is_file() else None
 
     def resolve(self, entry, status, **extra):
-        self.write_json(self.results / f"{entry['key']}.json", dict(extra, status=status, holder=entry["holder"], sha=entry["sha"], at=time.time()))
+        self.write_json(self.results / f"{entry['key']}.json", dict(extra, status=status, holder=entry["holder"], sha=entry["sha"], at=time.time(),
+                                                                          enqueued=entry.get("enqueued")))
         self.resolved.add(entry["key"])
         (self.claimed / f"{entry['key']}.json").unlink(missing_ok=True)
         if status == "landed":
@@ -2060,6 +2061,7 @@ def self_test():
         finally:
             globals()["revert_findings"] = real
         assert t.result(kok)["status"] == "landed", t.result(kok)
+        assert 0 < t.result(kok)["at"] - t.result(kok)["enqueued"] < 600, t.result(kok)  # gate_measure.py's enqueue-to-push
         assert t.result(kb)["status"] == "ejected" and "injected failure" in t.result(kb)["reason"], t.result(kb)
 
         # A commit stacked on an ejected one is ejected too, not landed through it.
