@@ -1919,6 +1919,38 @@ fn a_checkpoint_with_interrupts_masked_keeps_the_cpu_over_a_readied_higher_prior
 }
 
 #[test]
+fn a_switch_held_by_a_masked_checkpoint_is_visible_until_the_dispatch() {
+    let (mut exec, owner, waiter) = masked_then_unmasked_with_a_waiter_readied(10);
+    assert!(
+        !exec.running_thread_outranked(),
+        "nothing outranks the owner yet"
+    );
+
+    run_timed_checkpoint(&mut exec);
+    assert_eq!(exec.peek_next_thread(), Some(owner));
+    assert!(
+        exec.running_thread_outranked(),
+        "the readied waiter is held behind the masked owner"
+    );
+    run_checkpoint(&mut exec);
+    assert_eq!(exec.peek_next_thread(), Some(waiter));
+    assert!(exec.run_one_step(), "the waiter runs");
+    assert!(
+        !exec.running_thread_outranked(),
+        "the waiter stopped and nothing holds the CPU"
+    );
+}
+
+#[test]
+fn a_masked_bootstrap_checkpoint_holds_no_switch() {
+    let (mut exec, _, _) =
+        masked_then_unmasked_with_a_waiter_readied(crate::BOOTSTRAP_THREAD_PRIORITY);
+
+    run_timed_checkpoint(&mut exec);
+    assert!(!exec.running_thread_outranked());
+}
+
+#[test]
 fn a_masked_bootstrap_checkpoint_still_yields_to_the_threads_it_started() {
     let (mut exec, _, waiter) =
         masked_then_unmasked_with_a_waiter_readied(crate::BOOTSTRAP_THREAD_PRIORITY);

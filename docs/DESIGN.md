@@ -2343,7 +2343,19 @@ live line is a probe fn64-abi installs beside the MMIO hooks under
 mask. It matters because a context's Cause.IP2 is a copy refreshed only at a
 sample. Not covered: a host shim reached by a call runs before the sample (#414), the
 whole-function boot lane has no block boundaries, and an IP7 compare crossing
-inside a slice is still sampled at the next slice start. The two RCP routes cannot
+inside a slice is still sampled at the next slice start. Under `HostKernel`
+the same gate releases a held thread switch. A thread that checkpoints with RCP
+and timer interrupts both masked keeps the CPU over a higher priority readied
+meanwhile (#411). While such a switch is held, an ERET or MTC0 Status/Cause that
+leaves either interrupt admissible records the same interrupt-window request
+(`fn64_cpu_runtime::set_held_thread_switch`, probing
+`Executor::running_thread_outranked`). The checkpoint that serves it is
+interruptible only if Status still admits an interrupt there. Without it, a
+loop whose checkpoints all fall between `__osDisableInt` and `__osRestoreInt`
+never let the readied thread run. Not covered: the gaps above, Status written
+by the `osSetIntMask` and `__osSetSR` shims (they skip the gate), and a block
+that reopens and masks again before the dispatcher's boundary, where the
+checkpoint is still masked and the switch stays held. The two RCP routes cannot
 run together. Hosts may opt into
 `GuestKernel` before boot via `fn64_abi::configure_kernel_authority`
 (`Executor::set_kernel_authority_before_boot`), which preserves pre-boot

@@ -1963,3 +1963,70 @@ fn an_mmio_write_that_raises_the_rcp_line_opens_the_window() {
     super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
     super::set_rcp_interrupt_line(previous_line);
 }
+
+thread_local! {
+    static SWITCH_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn switch_held() -> bool {
+    SWITCH_HELD.with(std::cell::Cell::get)
+}
+
+/// MTC0 Status from `from` to `to` with nothing latched and the RCP line low,
+/// so only the held-switch probe can open the window.
+fn status_write_with_switch_held(from: u32, to: u32, held: bool) -> bool {
+    SWITCH_HELD.with(|cell| cell.set(held));
+    let previous = super::set_held_thread_switch(Some(switch_held));
+    let mut ctx = RecompContext::new();
+    ctx.write_cop0(12, from);
+    super::take_interrupt_window_boundary();
+    ctx.write_cop0(12, to);
+    let requested = super::take_interrupt_window_boundary();
+    super::set_held_thread_switch(previous);
+    requested
+}
+
+#[test]
+fn reopening_ie_with_a_thread_switch_held_opens_the_window() {
+    assert!(status_write_with_switch_held(
+        STATUS_IM2,
+        STATUS_IM2 | STATUS_IE,
+        true
+    ));
+    assert!(
+        status_write_with_switch_held(STATUS_IM7, STATUS_IM7 | STATUS_IE, true),
+        "timer gate"
+    );
+}
+
+#[test]
+fn a_held_thread_switch_opens_no_window_while_both_switching_lines_stay_masked() {
+    assert!(
+        !status_write_with_switch_held(STATUS_IM2, STATUS_IM2 | STATUS_IE, false),
+        "nothing held"
+    );
+    assert!(
+        !status_write_with_switch_held(0, STATUS_IE, true),
+        "IM2 and IM7 clear"
+    );
+    assert!(
+        !status_write_with_switch_held(STATUS_IM2, STATUS_IM2, true),
+        "IE still clear"
+    );
+    assert!(
+        !status_write_with_switch_held(STATUS_IM2, STATUS_IM2 | STATUS_IE | STATUS_EXL, true),
+        "EXL set"
+    );
+}
+
+#[test]
+fn eret_into_an_enabled_context_with_a_thread_switch_held_opens_the_window() {
+    SWITCH_HELD.with(|cell| cell.set(true));
+    let previous = super::set_held_thread_switch(Some(switch_held));
+    let mut ctx = RecompContext::new();
+    ctx.cop0_status = STATUS_IE | STATUS_IM2 | STATUS_EXL;
+    ctx.cop0_epc = 0x8000_0300;
+    assert_eq!(ctx.exception_return_pc(), 0x8000_0300);
+    assert!(super::take_interrupt_window_boundary());
+    super::set_held_thread_switch(previous);
+}

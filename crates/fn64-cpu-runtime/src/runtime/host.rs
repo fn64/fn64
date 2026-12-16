@@ -389,6 +389,9 @@ thread_local! {
     static RCP_INTERRUPT_LINE: std::cell::Cell<Option<RcpInterruptLine>> = const {
         std::cell::Cell::new(None)
     };
+    static HELD_THREAD_SWITCH: std::cell::Cell<Option<HeldThreadSwitch>> = const {
+        std::cell::Cell::new(None)
+    };
     static UNSUPPORTED_OBSERVER: std::cell::Cell<Option<UnsupportedObserver>> = const {
         std::cell::Cell::new(None)
     };
@@ -665,6 +668,24 @@ pub type RcpInterruptLine = fn() -> bool;
 pub fn set_rcp_interrupt_line(probe: Option<RcpInterruptLine>) -> Option<RcpInterruptLine> {
     clear_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);
     RCP_INTERRUPT_LINE.with(|slot| slot.replace(probe))
+}
+
+/// HostKernel only: whether a runnable thread outranks the running one. The
+/// executor switches to it at the running thread's first checkpoint where an
+/// RCP or timer interrupt is admissible; until then the guest has every
+/// interrupt that could switch threads masked.
+pub type HeldThreadSwitch = fn() -> bool;
+
+/// Install (or clear) the current thread's held-switch probe, returning the
+/// previous one and dropping any interrupt-window request made under it.
+pub fn set_held_thread_switch(probe: Option<HeldThreadSwitch>) -> Option<HeldThreadSwitch> {
+    clear_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);
+    HELD_THREAD_SWITCH.with(|slot| slot.replace(probe))
+}
+
+#[inline]
+pub(crate) fn thread_switch_held() -> bool {
+    HELD_THREAD_SWITCH.with(|slot| slot.get().is_some_and(|probe| probe()))
 }
 
 /// The live IP2 level. Cause.IP2 in a context is a copy refreshed only at the

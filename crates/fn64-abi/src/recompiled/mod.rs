@@ -133,6 +133,7 @@ pub(crate) fn reset_for_session() {
     fn64_cpu_runtime::set_host_section_resident(None);
     fn64_cpu_runtime::set_mmio_hooks(None, None);
     fn64_cpu_runtime::set_rcp_interrupt_line(None);
+    fn64_cpu_runtime::set_held_thread_switch(None);
     fn64_cpu_runtime::set_read_observer(None);
     fn64_cpu_runtime::set_write_observer(None);
     fn64_cpu_runtime::set_guest_write_boundary_observer(None);

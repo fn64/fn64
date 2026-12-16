@@ -1782,6 +1782,22 @@ impl Executor {
             && self.thread_pri(id) != crate::BOOTSTRAP_THREAD_PRIORITY;
     }
 
+    /// Whether a runnable thread outranks the `OSThread` holding the CPU (the
+    /// running thread, or between steps the one continuing). It is dispatched
+    /// at that thread's next checkpoint where an interrupt could switch
+    /// threads, so the CPU lane ends a slice early when the guest opens one.
+    /// The bootstrap context yields at every checkpoint and holds no switch.
+    pub fn running_thread_outranked(&self) -> bool {
+        let Some(holder) = self.running.or(self.continuing) else {
+            return false;
+        };
+        let Some(&next) = self.run_queue.first() else {
+            return false;
+        };
+        let priority = self.thread_pri(holder);
+        priority != crate::BOOTSTRAP_THREAD_PRIORITY && self.threads[&next].priority > priority
+    }
+
     fn continuing_masked(&self) -> bool {
         self.continuing.is_some() && self.continuing_interrupts_masked
     }

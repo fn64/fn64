@@ -1138,12 +1138,26 @@ impl RecompContext {
             && rcp_interrupt_line_level()
     }
 
+    /// Whether an RCP or timer interrupt could switch threads at this point:
+    /// IE set, EXL and ERL clear, and IM2 or IM7 set. libultra switches a
+    /// running thread only from one of those interrupts or an explicit OS call
+    /// (Programming Manual 6.2, 7.5).
+    #[inline]
+    pub fn thread_switch_admissible(&self) -> bool {
+        crate::execution::CpuInterruptLine::RCP.enabled_by_status(self)
+            || crate::execution::CpuInterruptLine::TIMER.enabled_by_status(self)
+    }
+
     /// A Status/Cause write or ERET that opens the gate on a latched interrupt,
-    /// or on the live RCP line, asks the running slice to return at the next
-    /// instruction boundary.
+    /// on the live RCP line, or on a HostKernel thread switch held while the
+    /// thread had both lines masked, asks the running slice to return at the
+    /// next instruction boundary.
     #[inline]
     fn note_interrupt_window(&self) {
-        if self.latched_interrupt_deliverable() || self.live_rcp_interrupt_deliverable() {
+        if self.latched_interrupt_deliverable()
+            || self.live_rcp_interrupt_deliverable()
+            || (self.thread_switch_admissible() && thread_switch_held())
+        {
             request_interrupt_window_boundary();
         }
     }

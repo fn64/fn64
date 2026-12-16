@@ -153,3 +153,17 @@ fn an_mi_mask_store_that_raises_ip2_under_an_enabled_status_is_taken_before_the_
         "the unmask raised IP2 with IE|IM2 already set; the slice must not run on"
     );
 }
+
+#[test]
+fn session_reset_clears_the_interrupt_window_probes() {
+    fn line_high() -> bool {
+        true
+    }
+    fn64_cpu_runtime::set_rcp_interrupt_line(Some(line_high));
+    fn64_cpu_runtime::set_held_thread_switch(Some(line_high));
+
+    crate::recompiled::reset_for_session();
+
+    assert!(fn64_cpu_runtime::set_rcp_interrupt_line(None).is_none());
+    assert!(fn64_cpu_runtime::set_held_thread_switch(None).is_none());
+}

@@ -427,8 +427,8 @@ pub use rom_image::{
 };
 pub use runtime::{
     call_host_or_recompiled, discard_executable_write_boundary,
-    discard_interrupt_window_boundary, guest_write_epoch, set_rcp_interrupt_line,
-    take_interrupt_window_boundary, RcpInterruptLine,
+    discard_interrupt_window_boundary, guest_write_epoch, set_held_thread_switch,
+    set_rcp_interrupt_line, take_interrupt_window_boundary, HeldThreadSwitch, RcpInterruptLine,
     take_post_instruction_boundaries, PostInstructionBoundaries,
     guest_write_token,
     host_section_resident, notify_bootstrap_or_import_write, notify_cpu_instruction_store,

@@ -86,6 +86,24 @@ pub(super) enum RunnersDispatchError {
     IndivisibleUnitExceedsBudget(String),
 }
 
+/// HostKernel's held-switch probe: under GuestKernel the guest's own
+/// exception handler switches threads, through the RCP line probe instead.
+/// Interleaving closed: a device deadline readies a higher priority while the
+/// running thread is between `__osDisableInt` and `__osRestoreInt`; every
+/// checkpoint of its loop lands masked, and the restore reopens IE and masks
+/// it again with no checkpoint between, so the readied thread never ran.
+pub(super) fn host_held_thread_switch() -> Option<fn64_cpu_runtime::HeldThreadSwitch> {
+    matches!(
+        with_executor(|executor| executor.kernel_authority_evidence_snapshot()),
+        fn64_runtime::KernelAuthorityEvidenceSnapshot::HostKernel
+    )
+    .then_some(running_thread_outranked)
+}
+
+fn running_thread_outranked() -> bool {
+    with_executor(|executor| executor.running_thread_outranked())
+}
+
 /// The IP2 probe a booting guest thread installs: the live MI level under
 /// GuestKernel, and none under HostKernel, which owns RCP delivery. Kernel
 /// authority is fixed before boot, so the choice holds for the session.
@@ -124,8 +142,7 @@ fn latch_authorized_interrupt_lines(ctx: &mut RsContext) -> bool {
 /// dispatch reaches a running `OSThread` only through an RCP or timer
 /// interrupt, so with both gated by Status the thread keeps the CPU.
 fn checkpoint_preemption(ctx: &RsContext) -> fn64_runtime::CheckpointPreemption {
-    if CpuInterruptLine::RCP.enabled_by_status(ctx) || CpuInterruptLine::TIMER.enabled_by_status(ctx)
-    {
+    if ctx.thread_switch_admissible() {
         fn64_runtime::CheckpointPreemption::Interruptible
     } else {
         fn64_runtime::CheckpointPreemption::Masked
