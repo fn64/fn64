@@ -102,9 +102,21 @@ class LightStop(unittest.TestCase):
         return f"sh -c \"{trap}echo \\$\\$ > {self.marker}; i=0; while [ \\$i -lt 600 ]; do sleep 0.1; i=\\$((i+1)); done\""
 
     def started_child(self):
-        self.assertTrue(wait_for(lambda: self.marker.exists() and self.marker.read_text().strip(), 20),
-                        f"the step never started its child; log: {self.log.read_text() if self.log.exists() else ''}")
+        # The failure message is built only on failure: some steps chmod the log once their child
+        # has started, so reading it after a successful wait raced that step.
+        if not wait_for(lambda: self.marker.exists() and self.marker.read_text().strip(), 20):
+            try:
+                log = self.log.read_text()
+            except OSError as err:
+                log = f"<unreadable: {err}>"
+            self.fail(f"the step never started its child; log: {log}")
         return int(self.marker.read_text())
+
+    def test_started_child_reads_no_log_once_the_child_has_started(self):
+        self.marker.write_text("4242\n")
+        self.log.write_text("")
+        self.log.chmod(0o000)
+        self.assertEqual(self.started_child(), 4242)
 
     def test_stop_file_ends_a_child_that_ignores_sigterm(self):
         later = self.tmp / "later-step-ran"
