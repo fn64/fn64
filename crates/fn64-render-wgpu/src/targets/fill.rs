@@ -3,7 +3,9 @@
 //! A decoded RDP `FILL_RECTANGLE` (opcode `0x36`) targets an RGBA16 or RGBA32
 //! color image. Fill cycle bypasses the pixel pipeline; one- and two-cycle
 //! `G_FILLRECT` use the same combiner and blender stages as the
-//! texture-rectangle path, with zero shade and texel inputs. Copy-cycle
+//! texture-rectangle path, with zero shade and texel inputs (counted as the
+//! Unmodeled diag `rdp.fill_rect_texel_zero` when the program reads a texel)
+//! and the per-pixel `NOISE` policy. Copy-cycle
 //! `G_FILLRECT` is refused per
 //! `fn64-render-reference/src/raster/draw.rs:120-124` ("no guaranteed public
 //! result; use `G_TEXRECT`”).
@@ -368,6 +370,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     fog_color: crate::Color4,
     rectangle: crate::FillRectangle,
     scissor: RdpScissorRect,
+    draw_ordinal: u64,
     resident_bytes: &mut Option<Vec<u8>>,
     coverage: &mut Option<super::ColorCoverageState>,
 ) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
@@ -380,15 +383,23 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     let cycles = evaluation
         .validated_cycles()
         .expect("one- and two-cycle modes always evaluate a combiner program");
+    // Both texel inputs read the zero texel: a FillRectangle carries no
+    // texture coordinates, so tile 0 and tile 1 contribute the same nothing.
     let shading = TexrectShading::new(combine, env_color, prim_color)
         .validate_combiner_program_for_tiles(
             CombinerPrimitive::FillRectangle,
             cycles,
             true,
-            false,
+            true,
             LodFractionSource::Unavailable,
-        )?;
+        )?
+        .with_noise_draw(draw_ordinal)
+        .with_noise_target_generation(candidate.generation().get());
+    if shading.tile_usage(cycles).needs_any() {
+        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "rdp.fill_rect_texel_zero");
+    }
     let base_inputs = shading.base_inputs();
+    let noise = shading.fragment_noise();
     let blend_registers = TexrectBlendRegisters::new(blend_color, fog_color);
     let blend_state = blend_registers.mode_state(other_mode);
     require_blendable_mode_for(
@@ -464,14 +475,27 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         cov.reconcile_unknown_visible(key, &bytes);
     }
 
-    // Combined fill registers and the zero texel are constant across the entire rectangle.
-    let rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
+    // Combined fill registers and the zero texel are constant across the
+    // entire rectangle; only `NOISE` varies per pixel.
+    let constant_rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
     for row in plan.rows() {
         let y = row.first_pixel() / extent.width();
         let x0 = row.first_pixel() % extent.width();
         for column in 0..row.pixel_count() {
             let x = x0 + column;
+            let rgba = match noise {
+                Some(noise) => combine_one_texel(
+                    shading.combine(),
+                    crate::CombinerInputs {
+                        noise: noise.unit(x, y),
+                        ..base_inputs
+                    },
+                    [0; 4],
+                    evaluation,
+                ),
+                None => constant_rgba,
+            };
             let pixel_index = row.first_pixel() as usize + column as usize;
             let offset = pixel_index * bytes_per_pixel;
             if let Some(cov) = coverage_state.as_mut() {

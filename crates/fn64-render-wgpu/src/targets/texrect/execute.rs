@@ -110,12 +110,18 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // half-drawn one. Skipped in Copy cycle, where the RDP consults no
     // combiner program at all and gating on one would refuse a rectangle
     // the hardware draws.
-    let (base_inputs, tile_usage) = match evaluation.validated_cycles() {
+    let (base_inputs, tile_usage, noise) = match evaluation.validated_cycles() {
         Some(cycles) => {
             let validated = shading.validate_combiner_program(cycles)?;
-            (Some(validated.base_inputs()), validated.tile_usage(cycles))
+            (
+                Some(validated.base_inputs()),
+                validated.tile_usage(cycles),
+                validated
+                    .with_noise_target_generation(candidate.generation().get())
+                    .fragment_noise(),
+            )
         }
-        None => (None, CombinerTileUsage::Tile0Only),
+        None => (None, CombinerTileUsage::Tile0Only, None),
     };
     let active_tile0 = if tile_usage.needs_tile0() {
         Some(TexrectTileBinding::or_power_on(tiles.tile0, "rdp.tile_unset"))
@@ -374,6 +380,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         prepared_sampler1,
                         tmem,
                         prepared_combiner,
+                        noise,
                         prepared_terminal,
                         texel_convert,
                     )
@@ -408,6 +415,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         prepared_sampler1,
                         tmem,
                         prepared_combiner,
+                        noise,
                         prepared_terminal,
                         texel_convert,
                     )
@@ -431,6 +439,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             prepared_sampler1,
             tmem,
             prepared_combiner,
+            noise,
             prepared_terminal,
             texel_convert,
         )?;
@@ -489,6 +498,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     tmem: &S,
     prepared_combiner: Option<PreparedCombiner>,
+    noise: Option<crate::targets::fragment::FragmentNoise>,
     prepared_terminal: PreparedFragmentTerminal,
     texel_convert: [Option<crate::state::CombinerConstantRegisters>; 2],
 ) -> Result<(), TexrectExecutionError> {
@@ -542,9 +552,14 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             };
             let rgba = match prepared_combiner {
                 None => sampled_rgba,
-                Some(combiner) => {
-                    combiner.combine_rgba8_pair(sampled_rgba, sampled_rgba1, [0.0; 4])
-                }
+                Some(combiner) => combiner.combine_rgba8_pair_with_noise(
+                    sampled_rgba,
+                    sampled_rgba1,
+                    [0.0; 4],
+                    noise.map_or(0.0, |noise| {
+                        noise.unit(draw.left() + column, draw.top() + row)
+                    }),
+                ),
             };
             let pixel_x = (draw.left() + column) as usize;
             let offset = pixel_x * bytes_per_pixel;

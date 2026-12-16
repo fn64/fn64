@@ -893,6 +893,7 @@ fn two_cycle_memory_handoff_refuses_only_a_visible_combined_fill() {
             crate::Color4::from_wire(0),
             rect(8, 0, 12, 12),
             scissor,
+            0,
             &mut resident,
             &mut None,
         )
@@ -961,6 +962,7 @@ fn two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
         crate::Color4::from_wire(0),
         rect(0, 0, 4, 4),
         RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16),
+        0,
         &mut resident,
         &mut None,
     )

@@ -304,10 +304,13 @@ fn neutral_pixel_size(size: fn64_render::NeutralPixelSize) -> PixelSize {
 /// "unset" state the hardware has no way to be in.
 ///
 /// This is a different question from the selector refusals above, which
-/// stay: a register's power-on zero is its **real content**, whereas
-/// `Noise` has no register behind it. `K4`/`K5`/`KeyCenter`/`KeyScale` read
-/// the `SetConvert`/`SetKey*` registers, which only a caller that snapshots
-/// them per draw can supply ([`TexrectShading::with_constants`]).
+/// stay: a register's power-on zero is its **real content**.
+/// `K4`/`K5`/`KeyCenter`/`KeyScale` read the `SetConvert`/`SetKey*`
+/// registers, which only a caller that snapshots them per draw can supply
+/// ([`TexrectShading::with_constants`]). `Noise` has no register behind it:
+/// it reads [`FragmentNoise`], seeded per draw by
+/// [`TexrectShading::with_noise_draw`] and
+/// [`TexrectShading::with_noise_target_generation`].
 ///
 /// Not a `CombinerInputs` itself: that struct is per-pixel (its `tex_val0`
 /// changes on every texel), whereas this is the per-rectangle half. The
@@ -322,21 +325,25 @@ pub struct TexrectShading {
     /// or `None` for a caller that does not track them: `K4`/`K5`/
     /// `KEY_CENTER`/`KEY_SCALE` are then refused by name.
     constants: Option<crate::state::CombinerConstantRegisters>,
-    /// Which of those registers the validated program's evaluated slices
-    /// read, recorded by [`Self::validate_combiner_program_for_tiles`].
+    /// Which of those registers (and whether `NOISE`) the validated
+    /// program's evaluated slices read, recorded by
+    /// [`Self::validate_combiner_program_for_tiles`].
     constant_reads: ConstantRegisterReads,
+    noise: FragmentNoise,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ConstantRegisterReads {
     convert: bool,
     key: bool,
+    noise: bool,
 }
 
 impl ConstantRegisterReads {
     fn note(&mut self, input: ColorInput) {
         self.convert |= matches!(input, ColorInput::K4 | ColorInput::K5);
         self.key |= matches!(input, ColorInput::KeyCenter | ColorInput::KeyScale);
+        self.noise |= matches!(input, ColorInput::Noise);
     }
 
     const fn any(self) -> bool {
@@ -377,12 +384,15 @@ impl ConstantRegisterReads {
 /// stage samples the pair that stage selects), where a non-LOD executor binds
 /// and samples `tile1 = (tile_index + 1) & 7` when
 /// referenced (binding the power-on all-zero tile, with a `NeverWritten`
-/// diag, if `tile1` has no `SetTile`/`SetTileSize`). Single-tile
-/// and untextured primitives (combined `FillRectangle`, untextured `RawTriangle`)
-/// pass `texel1_available = false` and continue to refuse `Texel1`/`Texel1Alpha`.
-/// `Noise` still reads a field [`TexrectShading::base_inputs`] leaves at zero
-/// (there is no noise authority), so admitting it would combine against an
-/// invented zero. `K4`, `K5`, `KeyCenter` and `KeyScale` are admitted, outside
+/// diag, if `tile1` has no `SetTile`/`SetTileSize`). An untextured
+/// `RawTriangle` passes `texel1_available = false` and refuses
+/// `Texel1`/`Texel1Alpha`; a combined `FillRectangle` passes `true` and reads
+/// the zero texel for both (`docs/HARDWARE-AMBIGUITY.md` entry 12).
+/// `Noise` is admitted for every primitive, outside this list: it reads the
+/// per-fragment [`FragmentNoise`] policy (the manual's per-pixel random value,
+/// whose generator is unpublished), never [`TexrectShading::base_inputs`]'
+/// zero, and every draw that reads it counts the Unmodeled diag
+/// `rdp.combiner_noise_policy`. `K4`, `K5`, `KeyCenter` and `KeyScale` are admitted, outside
 /// this list, only when the caller supplied the draw's `SetConvert`/`SetKey*`
 /// snapshot. `LodFraction` is admitted only where the caller passes
 /// [`LodFractionSource::PerPixelLodStage`]: a textured raw triangle the
@@ -549,7 +559,10 @@ impl CombinerProgramSlice {
         if matches!(input, ColorInput::Combined | ColorInput::CombinedAlpha) {
             return self.resolves_the_combined_selector();
         }
-        if matches!(input, ColorInput::Shade | ColorInput::ShadeAlpha) {
+        if matches!(
+            input,
+            ColorInput::Shade | ColorInput::ShadeAlpha | ColorInput::Noise
+        ) {
             return true;
         }
         // An UNTEXTURED raw triangle has no texel, so a program selecting
@@ -617,7 +630,46 @@ impl TexrectShading {
             prim_color,
             constants: None,
             constant_reads: ConstantRegisterReads::default(),
+            noise: FragmentNoise::seeded(0),
         }
+    }
+
+    /// Seeds the draw's [`FragmentNoise`] with its command ordinal in the
+    /// packet, so two draws of one packet (which share a target generation)
+    /// get different patterns.
+    pub fn with_noise_draw(self, ordinal: u64) -> Self {
+        Self {
+            noise: FragmentNoise::seeded(ordinal),
+            ..self
+        }
+    }
+
+    /// Salts the draw's [`FragmentNoise`] with the destination target's
+    /// generation; every executor does this.
+    pub fn with_noise_target_generation(self, generation: u64) -> Self {
+        Self {
+            noise: self.noise.salted(generation),
+            ..self
+        }
+    }
+
+    /// The draw's noise source when the validated program reads `NOISE`.
+    pub(in crate::targets) const fn fragment_noise(self) -> Option<FragmentNoise> {
+        if self.constant_reads.noise {
+            Some(self.noise)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `cycles` reads `NOISE`. The batch raster lanes have no
+    /// per-fragment noise feed and decline such a draw.
+    pub(crate) fn reads_noise(self, cycles: CombinerProgramCycles) -> bool {
+        cycles.evaluated_slices().iter().any(|slice| {
+            self.combine
+                .decode_color(ColorInputSlot::A, slice.reads_second_bitfield_slice())
+                == ColorInput::Noise
+        })
     }
 
     /// The `SetConvert`/`SetKey*` registers this draw snapshotted; `None`
@@ -746,6 +798,7 @@ impl TexrectShading {
             env_color,
             prim_color,
             constants,
+            noise,
             ..
         } = self;
         let mut reads_env = false;
@@ -866,6 +919,7 @@ impl TexrectShading {
             prim_color,
             constants,
             constant_reads,
+            noise,
         })
     }
 
@@ -1038,6 +1092,9 @@ impl TexrectShading {
         }
         if self.constant_reads.key && !constants.key_written() {
             fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.key_unset");
+        }
+        if self.constant_reads.noise {
+            fn64_diag::hit(fn64_diag::Kind::Unmodeled, "rdp.combiner_noise_policy");
         }
         combiner_inputs_from_fragment_registers(
             CombinerInputs {

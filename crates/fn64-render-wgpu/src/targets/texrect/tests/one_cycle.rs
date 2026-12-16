@@ -845,7 +845,9 @@ fn the_admitted_selector_tables_are_exactly_these() {
 /// zero (derived in [`TexrectShading::base_inputs`]), so this sweep
 /// expects it admitted. The same selector on an UNSHADED raw triangle
 /// is still refused -- see
-/// [`an_unshaded_raw_triangle_still_refuses_shade`].
+/// [`an_unshaded_raw_triangle_still_refuses_shade`]. `Noise` is admitted
+/// for every primitive too: it reads the per-fragment `FragmentNoise`
+/// policy, not a zeroed field.
 #[test]
 fn every_unmeasured_selector_is_refused() {
     for index in 0u32..16 {
@@ -854,7 +856,10 @@ fn every_unmeasured_selector_is_refused() {
         // All three admission rules, exactly as `admits_color`
         // composes them -- see this test's own doc.
         let admitted = matches!(input, ColorInput::Combined | ColorInput::CombinedAlpha)
-            || matches!(input, ColorInput::Shade | ColorInput::ShadeAlpha)
+            || matches!(
+                input,
+                ColorInput::Shade | ColorInput::ShadeAlpha | ColorInput::Noise
+            )
             || ADMITTED_COLOR_INPUTS
                 .iter()
                 .any(|a| core::mem::discriminant(a) == core::mem::discriminant(&input));
@@ -1026,7 +1031,7 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
 
     // STILL REFUSED: each reads a `base_inputs` field this executor
     // leaves at zero *with no authority saying zero is what the
-    // hardware produces*. There is no LOD stage and no noise seed, and a
+    // hardware produces*. There is no LOD stage, and a
     // caller that supplies no `SetConvert`/`SetKey*` snapshot
     // (`TexrectShading::with_constants`) has no register for `K4`/`K5`/
     // `KEY_CENTER`/`KEY_SCALE` -- so admitting one would combine against
@@ -1046,7 +1051,6 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
     // [`an_unshaded_raw_triangle_still_refuses_shade`].
     for target in [
         ColorInput::LodFraction,
-        ColorInput::Noise,
         ColorInput::K4,
         ColorInput::K5,
         ColorInput::KeyCenter,

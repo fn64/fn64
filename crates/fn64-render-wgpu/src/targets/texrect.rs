@@ -63,8 +63,9 @@
 //! `Primitive`, `Environment`, `Zero` and `One`
 //! (`docs/rt64/RT64-WM2000-CYCLE-MODES.md` §§1-2). `Texel1` and `Texel1Alpha`
 //! are also admitted on non-LOD (`G_TL_TILE`) texture rectangles by sampling
-//! `tile1 = (tile_index + 1) & 7`; every other unimplemented selector --
-//! `LodFraction`, `Noise`, chroma key -- and `G_TL_LOD` `Texel1` draws are
+//! `tile1 = (tile_index + 1) & 7`, and `Noise` reads the per-fragment
+//! `FragmentNoise` policy. Every other
+//! unimplemented selector -- `LodFraction`, chroma key -- and `G_TL_LOD` `Texel1` draws are
 //! refused **by name** at [`TexrectShading::validate_combiner_program`] or
 //! before rasterization, so a title that needs one gets a loud error rather
 //! than pixels combined against a zero or wrong tile. Raw triangles admit

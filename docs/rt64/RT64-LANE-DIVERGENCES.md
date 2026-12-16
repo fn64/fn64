@@ -543,8 +543,9 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   (`G_CC_PRIMITIVE`, `G_CC_SHADE`) skip unbound or stale tiles without reading
   unloaded TMEM while `Copy` and `TEXEL0`/`TEXEL1`-referencing combiners
   continue to trap loudly. Combined
-  `FillRectangle` remains single-tile and refuses `Texel1`/`Texel1Alpha` by name;
-  the diagnostic GPU `triangle_pipeline` fragment shader binds a single texture
+  `FillRectangle` carries no texture coordinates: `Texel0` and `Texel1` both
+  read the zero texel, counted as `rdp.fill_rect_texel_zero`
+  (docs/HARDWARE-AMBIGUITY.md entry 12); the diagnostic GPU `triangle_pipeline` fragment shader binds a single texture
   sample to both inputs.
 
 ### D31 — `TexrectDraw` rejected half-open `1024.0` and multi-wrap S10.5 endpoints with `TexcoordOutOfRange` · **MULTI-TITLE TEXRECT PARITY**
@@ -974,6 +975,12 @@ unreachable today or blocked behind another row.
   each draw snapshots them (`CombinerConstantRegisters`). A caller without
   that snapshot (HLE, the combined fill rectangle) still refuses them. Unset
   registers read zero and count a diag (docs/HARDWARE-AMBIGUITY.md entry 7).
+
+  **Later: `Noise` admitted** for every primitive. It reads a per-fragment
+  `FragmentNoise` byte (a position hash seeded per draw), not a zeroed
+  field; the reference's sequential `NoiseState` gives different bytes, and
+  both are policies (docs/HARDWARE-AMBIGUITY.md entry 11). Only
+  `LodFraction` outside a per-pixel LOD stage stays refused.
 
   Note for future rows: the pre-existing exhaustive sweep derived its
   expectation from `ADMITTED_COLOR_INPUTS` itself, so it could not fail

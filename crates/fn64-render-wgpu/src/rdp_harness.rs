@@ -456,6 +456,23 @@ impl Rdp {
         self
     }
 
+    /// Disables RGB and alpha dither (other-mode high bits 4..8 = 3, 3), so
+    /// a pixel is the combiner's output truncated with nothing added.
+    pub(crate) fn dither_disabled(mut self) -> Self {
+        self.other_mode_high |= (3 << 6) | (3 << 4);
+        self
+    }
+
+    /// A `FillRectangle` over whole pixels `x0..x1` x `y0..y1`, emitted at
+    /// the current builder position; in one- or two-cycle mode it runs the
+    /// combiner. A packet may not mix it with triangles.
+    pub(crate) fn fill_rect(self, x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
+        self.state([
+            word(FILL_RECTANGLE, ((x1 << 2) << 12) | (y1 << 2)),
+            ((x0 << 2) << 12) | (y0 << 2),
+        ])
+    }
+
     /// Stages a combiner program from its two packed wire slices.
     pub(crate) fn combine(mut self, wire: (u32, u32)) -> Self {
         self.combine = Some(wire);
