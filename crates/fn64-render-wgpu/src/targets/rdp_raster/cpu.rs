@@ -172,6 +172,7 @@ impl CpuRdpRasterBackend {
 
         let sampler0 = match op.tile() {
             Some(tile0) => {
+                tile0.count_power_on("rdp.tile_unset");
                 let s0 = PreparedTextureSampler::try_new(
                     tile0.descriptor(),
                     tile0.size(),
@@ -195,6 +196,7 @@ impl CpuRdpRasterBackend {
 
         let sampler1 = match op.tile1() {
             Some(tile1) => {
+                tile1.count_power_on("rdp.tile_unset");
                 let s1 = PreparedTextureSampler::try_new(
                     tile1.descriptor(),
                     tile1.size(),

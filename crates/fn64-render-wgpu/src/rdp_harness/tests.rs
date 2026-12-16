@@ -439,7 +439,6 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("NonIntegralTexcoord", "texture-only: an untextured triangle has no texcoords"),
         ("TexcoordOutOfRange", "texture-only"),
         ("OutsideTarget", "requires a triangle wider or taller than the extent; the decoder's own RDRAM bound refuses first"),
-        ("UnboundTile", "texture-only"),
         ("MissingResidentBytes", "the harness always publishes a clear first, so the target is always resident"),
         ("MissingSeedBytes", "the harness always publishes a clear first, so the target is always resident and never brand-new"),
         ("Sample", "texture-only"),
@@ -465,7 +464,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     // The enum's own variant count, written down from its declaration in
     // `targets/texrect.rs`. Adding a variant without classifying it above
     // fails here rather than silently going untested.
-    const DECLARED_VARIANTS: usize = 31;
+    const DECLARED_VARIANTS: usize = 30;
 
     assert_eq!(
         REACHED_BY_THIS_HARNESS.len() + UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM.len(),
@@ -4429,7 +4428,12 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_reads
     // The production CPU raster: the diagnostic GPU triangle pipeline binds no
     // tile for an undefined one (`NO_TILE_BINDING`) and decodes no I4 tile.
     let run_cpu = |words: &[u32]| run_on(words, false);
-    run_cpu(&decal_no_tile).expect("TEXEL0 texrect without SetTile reads power-on state");
+    let fb_decal_no_tile =
+        run_cpu(&decal_no_tile).expect("TEXEL0 texrect without SetTile reads power-on state");
+    assert_ne!(
+        fb_decal_no_tile, fb_no_tile,
+        "a decal over the power-on tile must draw its zero texel, not the primitive colour"
+    );
 
     // Control B: OneCycle G_CC_DECALRGBA with a stale tile over never-loaded
     // TMEM reads power-on zero instead of refusing.
@@ -4444,7 +4448,11 @@ fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_reads
     decal_invalid_tmem.extend(g_cc_decal);
     decal_invalid_tmem.extend(other_one_cycle);
     decal_invalid_tmem.extend(texrect);
-    run_cpu(&decal_invalid_tmem).expect("TEXEL0 texrect on never-loaded TMEM reads zero");
+    let fb_decal_stale =
+        run_cpu(&decal_invalid_tmem).expect("TEXEL0 texrect on never-loaded TMEM reads zero");
+    // Both read zero bytes, which decode to the same transparent black
+    // through the power-on tile and through the stale one.
+    assert_eq!(fb_decal_stale, fb_decal_no_tile);
 
     // Control C: Copy cycle without SetTile (Copy always samples tile0) reads
     // the power-on tile too.

@@ -1261,6 +1261,9 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             RawTriangle { word_offset: u32, wg_x: u32, wg_y: u32 },
         }
         let mut dispatches = Vec::with_capacity(batch.commands().len());
+        // Counted once the whole batch encodes, so a batch that falls back
+        // to the CPU raster is counted there instead.
+        let mut power_on = PowerOnCensus::default();
 
         for cmd in batch.commands() {
             match cmd {
@@ -1278,7 +1281,8 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     let tile0 = Self::validate_gpu_texrect(resident_key, op)?;
                     let tile = TileBindingParams::bound(tile0.descriptor(), tile0.size())
                         .with_lut_mode(op.lut_mode());
-                    count_power_on_footprint(op.tmem().projection(), tile);
+                    power_on.tiles += u32::from(tile0.reads_power_on());
+                    power_on.observe_footprint(op.tmem().projection(), tile);
                     let tile_bytes = tile.to_bytes();
                     let tmem_idx =
                         register_tmem(op.tmem().id(), op.tmem().projection(), tile_bytes);
@@ -1303,7 +1307,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                                 tex.tile().size(),
                             )
                             .with_lut_mode(tex.lut_mode());
-                            count_power_on_footprint(tex.tmem().projection(), tile);
+                            power_on.observe_footprint(tex.tmem().projection(), tile);
                             let tile_bytes = tile.to_bytes();
                             register_tmem(tex.tmem().id(), tex.tmem().projection(), tile_bytes)
                         }
@@ -1322,6 +1326,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             }
         }
 
+        power_on.count();
         self.ensure_batch_buffers(ops_bytes.len(), tmem_dedup.len(), dispatches.len());
         let bb_gen = self.batch_buffers_gen;
         let bb = self.batch_buffers.as_ref().expect("batch buffers ensured");
@@ -1771,10 +1776,33 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
     }
 }
 
-/// The GPU raster reads never-loaded TMEM as power-on zero without
-/// reporting it; count each draw whose tile footprint covers such a byte.
-fn count_power_on_footprint(projection: &crate::tmem::TmemGpuProjection, tile: TileBindingParams) {
-    if projection.tile_footprint_has_unwritten(tile) {
-        fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.gpu_tile_footprint");
+/// Power-on state the draws of one encoded batch sample. The GPU raster
+/// reads never-loaded TMEM as zero without reporting it, so each draw whose
+/// tile footprint covers such a word counts here, as does each draw bound
+/// to a power-on tile.
+#[derive(Default)]
+struct PowerOnCensus {
+    tiles: u32,
+    footprints: u32,
+}
+
+impl PowerOnCensus {
+    fn observe_footprint(
+        &mut self,
+        projection: &crate::tmem::TmemGpuProjection,
+        tile: TileBindingParams,
+    ) {
+        if fn64_diag::armed() && projection.tile_footprint_has_unwritten(tile) {
+            self.footprints += 1;
+        }
+    }
+
+    fn count(self) {
+        for _ in 0..self.tiles {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.tile_unset");
+        }
+        for _ in 0..self.footprints {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "tmem.gpu_tile_footprint");
+        }
     }
 }

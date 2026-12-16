@@ -332,6 +332,11 @@ enum PreparedReadKind {
 /// [`TmemByteSource`] images and already-projected [`super::TmemGpuProjection`]
 /// snapshots without manufacturing a fake [`TmemSnapshotIdentity`].
 trait RawTmemBytes {
+    /// Whether a power-on read counts a census diag. Off for projections,
+    /// which only presentation-side texture hashing reads
+    /// ([`BoundProjectedTexelReader`]).
+    const CENSUS: bool = true;
+
     fn valid_byte(&self, address: u16) -> Option<u8>;
 }
 
@@ -345,6 +350,8 @@ impl<S: TmemByteSource + ?Sized> RawTmemBytes for ByteSourceAdapter<'_, S> {
 }
 
 impl RawTmemBytes for super::TmemGpuProjection {
+    const CENSUS: bool = false;
+
     #[inline]
     fn valid_byte(&self, address: u16) -> Option<u8> {
         let addr = usize::from(address);
@@ -408,7 +415,10 @@ impl PreparedTexelReader {
     ) -> BoundProjectedTexelReader<'a> {
         BoundProjectedTexelReader {
             reader: self,
-            projection,
+            projection: HashingProjection {
+                projection,
+                first_unwritten: std::cell::Cell::new(None),
+            },
             cache: TlutDecodeCache::new(),
         }
     }
@@ -494,18 +504,45 @@ impl PreparedTexelReader {
 /// durable snapshot identity is minted or claimed).
 pub(crate) struct BoundProjectedTexelReader<'a> {
     reader: PreparedTexelReader,
-    projection: &'a super::TmemGpuProjection,
+    projection: HashingProjection<'a>,
     cache: TlutDecodeCache,
 }
 
 impl BoundProjectedTexelReader<'_> {
+    /// Reads one texel. A byte no load wrote reads as zero without a census
+    /// diag; [`Self::first_unwritten`] names the first such byte read.
     #[inline]
     pub(crate) fn read(
         &mut self,
         addressed: AddressedTmemTexel,
     ) -> Result<DecodedTexel, PhysicalTexelReadError> {
         self.reader
-            .read_cached_raw(self.projection, addressed, &mut self.cache)
+            .read_cached_raw(&self.projection, addressed, &mut self.cache)
+    }
+
+    /// The first TMEM byte address a read reached that no load wrote.
+    pub(crate) fn first_unwritten(&self) -> Option<u16> {
+        self.projection.first_unwritten.get()
+    }
+}
+
+/// A projection read by presentation-side texture hashing, which refuses a
+/// partly loaded tile rather than hashing its power-on bytes.
+struct HashingProjection<'a> {
+    projection: &'a super::TmemGpuProjection,
+    first_unwritten: std::cell::Cell<Option<u16>>,
+}
+
+impl RawTmemBytes for HashingProjection<'_> {
+    const CENSUS: bool = false;
+
+    #[inline]
+    fn valid_byte(&self, address: u16) -> Option<u8> {
+        let byte = RawTmemBytes::valid_byte(self.projection, address);
+        if byte.is_none() && self.first_unwritten.get().is_none() {
+            self.first_unwritten.set(Some(address));
+        }
+        byte
     }
 }
 
@@ -882,9 +919,13 @@ fn power_on_zero(site: &'static str) -> u8 {
 }
 
 fn read_tmem_byte<B: RawTmemBytes + ?Sized>(state: &B, address: u16) -> u8 {
-    state
-        .valid_byte(address)
-        .unwrap_or_else(|| power_on_zero("tmem.texel_byte"))
+    state.valid_byte(address).unwrap_or_else(|| {
+        if B::CENSUS {
+            power_on_zero("tmem.texel_byte")
+        } else {
+            0
+        }
+    })
 }
 
 /// Reads one TLUT entry: the FIRST quadricated lane, and only that lane.
@@ -1895,7 +1936,11 @@ mod tests {
         read_texel(&loaded, i8_tile, addressed, TextureLutMode::Disabled).unwrap();
         read_texel(&SparseSource::new(), i8_tile, addressed, TextureLutMode::Disabled).unwrap();
 
-        let defined = crate::targets::TexrectTileBinding::or_power_on(None, "rdp.tile_unset");
+        crate::targets::TexrectTileBinding::or_power_on(None, "rdp.tile_unset");
+        let (mut descriptor, size) = crate::targets::POWER_ON_NEUTRAL_TILE;
+        descriptor.size = fn64_render::NeutralPixelSize::Bits16;
+        let defined =
+            crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size).unwrap();
         crate::targets::TexrectTileBinding::or_power_on(Some(defined), "rdp.tile_unset");
         for entry in fn64_diag::snapshot() {
             println!("\nCENSUS {:?} {} {}", entry.kind, entry.id, entry.count);

@@ -392,9 +392,10 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
 
     // **Every tile descriptor at this triangle's stream position**, because
     // `TEXEL1` reads `(tile + 1) & 7` and the per-pixel LOD stage selects
-    // from `tile ..= tile + max_level` (`+ 1` under detail). A descriptor
-    // that does not convert is left absent: the executor refuses it by name
-    // only when its path reads it -- per selecting pixel under the LOD stage.
+    // from `tile ..= tile + max_level` (`+ 1` under detail). An undefined
+    // slot is left absent and reads as the power-on tile only where a path
+    // samples it -- per selecting pixel under the LOD stage. An out-of-range
+    // one is refused above for the base tile; decoded tiles never are.
     let tiles = if triangle.flags().textured() {
         collector.plan.triangles[triangle_index]
             .neutral_tiles
@@ -541,11 +542,10 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         crate::targets::TexrectTileBinding::try_from_neutral_slot(
             collector.plan.triangles[triangle_index].neutral_tiles[usize::from(index)],
         )
-        .ok()
-        .flatten()
+        .map_err(|_| WgpuRawDpcExecutionError::TexrectInvalidTile { triangle_index })
     };
-    let tile0 = slot(tile_index);
-    let tile1 = slot((tile_index + 1) & 7);
+    let tile0 = slot(tile_index)?;
+    let tile1 = slot((tile_index + 1) & 7)?;
     let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
 
     // The two opposite texcoord corners `texture_rectangle_vertices`

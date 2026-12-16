@@ -47,6 +47,7 @@ pub(crate) use fill::decode_fill_cycle_pixel;
 #[cfg(test)]
 pub(crate) use fill::execute_fill_rectangle;
 pub(crate) use fill::{execute_combined_fill_rectangle_owned, execute_fill_rectangle_owned};
+#[cfg(test)]
 pub(crate) use fragment::POWER_ON_NEUTRAL_TILE;
 pub use fragment::{
     CombinerProgramCycles, TexrectBlendRegisters, TexrectExecutionError, TexrectShading,
