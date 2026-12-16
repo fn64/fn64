@@ -87,11 +87,14 @@ line is `fn64_sha=<sha>`.
 
 `land.sh` refuses a branch whose merge-base is more than 10 commits (`FN64_LAND_MAX_BEHIND`) or 2 hours
 (`FN64_LAND_MAX_AGE_S`) behind `origin/main`, before it spends a gate: sync, then gate again. `--stale-ok` overrides.
-A standalone `local-gate.sh` applies the same check (`scripts/gate-fresh-preflight.sh`, which fetches first)
-before it queues for a slot and again once it holds one, since a slot wait can outlast the limit. That way a
-branch is not gated only to be refused at landing; one 1,301 s gate was refused 86 minutes stale. `--fast` (the
-train) and a HEAD already on `origin/main` (main-watch and its bisect) are not checked, and `local-gate.sh
---stale-ok` gates a stale base on purpose for a diagnostic run.
+A standalone `local-gate.sh` applies the same check (`scripts/gate-fresh-preflight.sh`, which fetches first
+without touching `FETCH_HEAD`) before it queues for a slot and again once it holds one, since a slot wait can
+outlast the limit. That way a branch is not gated only to be refused at landing; one 1,301 s gate was refused
+86 minutes stale. Some gates are not checked:
+- the gate `land.sh` runs (it checked already, and the train re-stacks; main-watch's reverts land this way);
+- `--fast` (the train);
+- a HEAD already on `origin/main` (main-watch and its bisect), which does not fetch either;
+- `local-gate.sh --stale-ok`, which gates a stale base on purpose for a diagnostic run.
 
 **The ship path is: `scripts/sync-main.sh`, then `scripts/land.sh`.** `land.sh` gates the branch itself
 when no receipt exists, so a separate `local-gate.sh` run before it buys nothing for a branch that is ready.

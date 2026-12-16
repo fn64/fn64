@@ -41,9 +41,12 @@ done
 
 check_fresh=0
 [[ $fast -eq 0 && $stale_ok -eq 0 ]] && check_fresh=1
-# A standalone gate (land.sh checked already when it runs one) is refused before its slot wait.
-if [[ $check_fresh -eq 1 && -z "${FN64_GATE_RUN:-}" ]]; then
-  scripts/gate-fresh-preflight.sh "before the slot wait"
+# Only a standalone gate is checked: land.sh checks before it gates, and the train re-stacks what
+# it lands (a main-watch revert lands through land.sh). FN64_GATE_FRESH carries the choice across
+# the two re-execs below.
+if [[ -z "${FN64_GATE_RUN:-}" ]]; then
+  export FN64_GATE_FRESH=$check_fresh
+  [[ $check_fresh -eq 1 ]] && scripts/gate-fresh-preflight.sh "before the slot wait"
 fi
 
 # Own process group + <git-common-dir>/fn64-gate-runs/<holder>.pid; stop only your own gate
@@ -57,7 +60,8 @@ if [[ -z "${FN64_BUILD_SLOT_HELD:-}" && "${FN64_BUILD_SLOT:-}" != "off" ]]; then
   exec "$PWD/scripts/pipeline-slot.sh" -- "$PWD/scripts/local-gate.sh" ${args[@]+"${args[@]}"}
 fi
 # Main may have moved past the limit while this gate waited for its slot.
-if [[ $check_fresh -eq 1 ]]; then
+if [[ "${FN64_GATE_FRESH:-0}" == 1 ]]; then
+  export FN64_GATE_FRESH=0
   scripts/gate-fresh-preflight.sh "after the slot wait"
 fi
 

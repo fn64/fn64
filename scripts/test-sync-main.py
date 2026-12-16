@@ -10,7 +10,9 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent / "sync-main.sh"
 HERE = Path(__file__).resolve().parent
 FRESH = HERE / "check-base-fresh.sh"
-ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+# The caller's freshness overrides and gate variables never reach a fixture: cases set their own.
+ENV = {**{k: v for k, v in os.environ.items() if not k.startswith(("FN64_LAND_", "FN64_GATE", "FN64_BUILD"))},
+       "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 
 
 def sh(cwd, *cmd, check=True):
@@ -167,7 +169,21 @@ class BaseFresh(Repos):
 
 
 class GatePreflight(Repos):
-    """gate-fresh-preflight.sh and its two calls in local-gate.sh (before and after the slot wait)."""
+    """gate-fresh-preflight.sh and its two calls in local-gate.sh, through stand-ins for the
+    process-group and slot wrappers that record what they were given and re-exec as the real ones do."""
+
+    GATE_RUN = """#!/usr/bin/env python3
+import os, sys
+open(os.environ["FIXTURE_LOG"], "a").write("gate-run " + " ".join(sys.argv[1:]) + "\\n")
+cmd = sys.argv[sys.argv.index("--") + 1:]
+os.execve(cmd[0], cmd, dict(os.environ, FN64_GATE_RUN="1"))
+"""
+    SLOT = """#!/usr/bin/env bash
+echo "slot $*" >> "$FIXTURE_LOG"
+[[ -n "${FIXTURE_DURING_WAIT:-}" ]] && "$FIXTURE_DURING_WAIT"
+shift
+FN64_BUILD_SLOT_HELD=1 exec "$@"
+"""
 
     def setUp(self):
         super().setUp()
@@ -175,18 +191,22 @@ class GatePreflight(Repos):
         scripts.mkdir()
         for name in ("local-gate.sh", "gate-fresh-preflight.sh", "check-base-fresh.sh"):
             (scripts / name).write_text((HERE / name).read_text())
-            (scripts / name).chmod(0o755)
+        (scripts / "pipeline-gate-run.py").write_text(self.GATE_RUN)
+        (scripts / "pipeline-slot.sh").write_text(self.SLOT)
+        for f in scripts.iterdir():
+            f.chmod(0o755)
         (self.work / ".git" / "info" / "exclude").write_text("scripts/\n")
+        self.wrapper_log = Path(self.tmp.name) / "wrappers.log"
         self.commit(self.work, "lane.txt", "l\n", "lane")
 
-    def preflight(self):
+    def preflight(self, **env):
         return subprocess.run([str(self.work / "scripts" / "gate-fresh-preflight.sh"), "now"], cwd=self.work,
-                              env=ENV, capture_output=True, text=True)
+                              env={**ENV, **env}, capture_output=True, text=True)
 
     def gate(self, *args, **env):
-        clean = {k: v for k, v in ENV.items() if not k.startswith("FN64_")}
         return subprocess.run([str(self.work / "scripts" / "local-gate.sh"), *args], cwd=self.work,
-                              env={**clean, **env}, capture_output=True, text=True, timeout=60)
+                              env={**ENV, "FIXTURE_LOG": str(self.wrapper_log), **env},
+                              capture_output=True, text=True, timeout=60)
 
     def stale(self):
         for n in range(11):
@@ -196,35 +216,59 @@ class GatePreflight(Repos):
         self.assertEqual(self.preflight().returncode, 0)
 
     def test_it_fetches_so_commits_landed_since_the_last_fetch_count(self):
+        sh(self.work, "git", "fetch", "-q", "origin", "main")
+        fetch_head = (self.work / ".git" / "FETCH_HEAD").read_text()
         self.assertEqual(self.preflight().returncode, 0)
         self.stale()  # pushed from another clone; this clone has not fetched them
         r = self.preflight()
         self.assertEqual(r.returncode, 1)
         self.assertIn("refused now", r.stderr)
         self.assertIn("scripts/land.sh", r.stderr)
+        self.assertEqual((self.work / ".git" / "FETCH_HEAD").read_text(), fetch_head, "FETCH_HEAD is the caller's")
 
-    def test_a_head_already_on_main_is_never_refused(self):
+    def test_a_head_already_on_main_is_never_refused_and_never_fetches(self):
         sh(self.work, "git", "checkout", "-q", "--detach", "origin/main")
         self.stale()
-        self.assertEqual(self.preflight().returncode, 0)
+        sh(self.work, "git", "remote", "set-url", "origin", str(Path(self.tmp.name) / "gone.git"))
+        r = self.preflight()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("could not fetch", r.stderr)
 
-    def test_local_gate_refuses_before_and_after_the_slot_wait(self):
+    def test_a_standalone_gate_is_refused_before_the_slot_wait(self):
         self.stale()
-        before = self.gate()
-        self.assertEqual(before.returncode, 1, before.stderr)
-        self.assertIn("refused before the slot wait", before.stderr)
-        after = self.gate(FN64_GATE_RUN="1", FN64_BUILD_SLOT_HELD="1")
-        self.assertEqual(after.returncode, 1, after.stderr)
-        self.assertIn("refused after the slot wait", after.stderr)
-        self.assertNotIn("before the slot wait", after.stderr, "a nested gate (land.sh's) is checked only once")
+        r = self.gate()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("refused before the slot wait", r.stderr)
+        self.assertFalse(self.wrapper_log.exists(), "a refused gate never queued")
 
-    def test_stale_ok_and_fast_gates_are_not_checked(self):
+    def test_main_moving_during_the_slot_wait_refuses_after_it(self):
+        hook = Path(self.tmp.name) / "advance.sh"
+        lines = [f"cd {self.other}"] + [f"echo {n} > w{n}.txt && git add w{n}.txt && git commit -qm w{n}" for n in range(11)]
+        hook.write_text("#!/bin/sh\nset -e\n" + "\n".join(lines) + "\ngit push -q origin HEAD:main\n")
+        hook.chmod(0o755)
+        r = self.gate(FIXTURE_DURING_WAIT=str(hook))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("refused before", r.stderr)
+        self.assertIn("refused after the slot wait", r.stderr)
+        self.assertIn("slot -- ", self.wrapper_log.read_text())
+
+    def test_a_gate_nested_in_land_sh_is_not_checked(self):
+        self.stale()
+        r = self.gate(FN64_GATE_RUN="1")  # land.sh's gate: land.sh already checked, the train re-stacks
+        self.assertNotIn("refused", r.stderr)
+        self.assertIn("slot -- ", self.wrapper_log.read_text(), "it went on through the slot wrapper")
+
+    def test_stale_ok_and_fast_pass_through_both_wrappers_unchecked(self):
         self.stale()
         for args in (["--stale-ok"], ["--fast"]):
-            # Past the check, the gate goes on to its process-group wrapper, absent in this fixture.
+            if self.wrapper_log.exists():
+                self.wrapper_log.unlink()
             r = self.gate(*args)
             self.assertNotIn("refused", r.stderr, args)
-            self.assertIn("pipeline-gate-run.py", r.stderr, args)
+            log = self.wrapper_log.read_text()
+            gate = f"{self.work.resolve()}/scripts/local-gate.sh {args[0]}"
+            self.assertIn(f"gate-run --holder lane -- {gate}", log)
+            self.assertIn(f"slot -- {gate}", log)
 
 
 if __name__ == "__main__":
