@@ -251,6 +251,192 @@ MAIN_REF = "refs/remotes/origin/main"
 RECEIPT_V2_ACCEPT_UNTIL = 1797505200
 
 
+# A lane commit that carries a stale copy of a file (a squash onto a moved ref, a file copied
+# from an older checkout) silently undoes what main landed after the copy was taken, and a
+# rebase applies that inverse cleanly. revert_findings judges each commit that actually lands
+# (the train: the commits it replays onto its tip; land.sh and the standalone gate: the lane's
+# commits since its merge-base) on its own change, parent -> commit. For each regular file that
+# commit changes, it takes up to REVERT_WINDOW of main's recent commits on the file that removed
+# a non-blank line, from HISTORY (main as the train or the lane sees it, never the lane's own
+# commits). The commit undoes such a C when its file becomes the file as it was before C, or
+# when C's patch applies in reverse to the parent (it has C) and forward to the commit but not
+# forward to the parent (so repeated context does not count). Dropping lines main only added
+# is ordinary work; a rewrite of C's lines breaks C's context. Not covered: merges, renames,
+# deletions, type changes, gitlinks. A commit that is `git revert X` and nothing else (its
+# message names X and its patch is X's inverted) is not judged; one that only names X exempts X.
+# An `Allow-Revert: C reason` trailer on a commit that lands exempts exactly C. This is a net for
+# accidents: crafted histories (an earlier lane edit breaking C's context, main passing through an
+# old state twice, repeated blocks) can slip past it; docs/PIPELINE.md lists them.
+REVERT_WINDOW = 8
+REVERT_SCAN = 40
+REVERT_DAYS = 14
+GIT_TIMEOUT_S = 120
+REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,64})")
+ALLOW_RE = re.compile(r"^Allow-Revert: ([0-9a-f]{40}) (\S.*)$", re.M)
+
+
+def git_bytes(*args, cwd):
+    """stdout of a git command that must succeed; RuntimeError (never None) on failure."""
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, pass_fds=_INHERIT, timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git {' '.join(args)} did not finish in {GIT_TIMEOUT_S} s") from None
+    if r.returncode < 0:
+        raise Stopped(-r.returncode)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({r.returncode}): {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+def regular_changes(cwd, old, new):
+    """Paths NEW modifies as a regular file on both sides (no renames, gitlinks, symlinks)."""
+    raw = git_bytes("diff", "--raw", "-z", "--no-renames", "--no-abbrev", old, new, cwd=cwd).split(b"\0")
+    out = []
+    for meta, path in zip(raw[0::2], raw[1::2]):
+        fields = meta.lstrip(b":").split()
+        if len(fields) == 5 and fields[4] == b"M" and {fields[0], fields[1]} <= {b"100644", b"100755"}:
+            out.append((os.fsdecode(path), fields[3].decode()))
+    return out
+
+
+def removed_lines(patch):
+    """Non-blank lines PATCH removes, read inside hunks only (a removed `-- x` is content)."""
+    out, in_hunk = [], False
+    for line in patch.splitlines():
+        if line.startswith(b"@@"):
+            in_hunk = True
+        elif line.startswith(b"diff --git"):
+            in_hunk = False
+        elif in_hunk and line.startswith(b"-") and line[1:].strip():
+            out.append(line[1:])
+    return out
+
+
+class RevertCheck:
+    def __init__(self, cwd, scratch):
+        self.cwd, self.root, self.patches = cwd, Path(scratch), {}
+
+    def patch(self, commit, path):
+        key = (commit, path)
+        if key not in self.patches:
+            self.patches[key] = git_bytes("diff-tree", "-p", "--root", "--no-color", "--no-ext-diff", "--no-commit-id",
+                                          commit, "--", f":(literal){path}", cwd=self.cwd)
+        return self.patches[key]
+
+    def applies(self, patch, path, blob, reverse):
+        target = (self.root / "f" / path).resolve()
+        if self.root.resolve() not in target.parents:
+            raise RuntimeError(f"path {path!r} leaves the scratch directory")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(git_bytes("cat-file", "blob", blob, cwd=self.cwd))
+        try:
+            r = subprocess.run(["git", "apply", "--check", *(["-R"] if reverse else []), "-"], cwd=self.root / "f",
+                               input=patch, capture_output=True, timeout=GIT_TIMEOUT_S,
+                               env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.root)))
+        finally:
+            target.unlink()
+        if r.returncode < 0:
+            raise Stopped(-r.returncode)
+        return r.returncode == 0
+
+    def blob(self, rev, path):
+        return git("rev-parse", "-q", "--verify", f"{rev}:{path}", cwd=self.cwd, check=False,
+                   timeout=GIT_TIMEOUT_S).stdout.strip()
+
+    def findings(self, old, new, history):
+        """[(main commit, path, how)] for HISTORY's recent commits that OLD -> NEW undoes."""
+        found = []
+        for path, post in regular_changes(self.cwd, old, new):
+            at_old = self.blob(old, path)
+            recent = git("log", "--no-merges", f"-n{REVERT_SCAN}", f"--since={REVERT_DAYS}.days", "--format=%H",
+                         history, "--", f":(literal){path}", cwd=self.cwd, timeout=GIT_TIMEOUT_S).split()
+            considered = 0
+            for c in recent:
+                if considered == REVERT_WINDOW:
+                    break
+                patch = self.patch(c, path)
+                if not removed_lines(patch):
+                    continue
+                considered += 1
+                before = self.blob(f"{c}^", path)
+                if before == post:
+                    # A state main itself went back to after C (C reverted, then re-landed) is main's.
+                    if before not in {self.blob(n, path) for n in recent[:recent.index(c)]}:
+                        found.append((c, path, "is the file as it was before"))
+                elif (self.applies(patch, path, at_old, True) and self.applies(patch, path, post, False)
+                      and not self.applies(patch, path, at_old, False)):
+                    found.append((c, path, "undoes"))
+        return found
+
+
+def lane_messages(cwd, base, head):
+    return git("log", "--format=%B", f"{base}..{head}", cwd=cwd, timeout=GIT_TIMEOUT_S) if base != head else ""
+
+
+def revert_findings(cwd, commits, history):
+    """[(commit, main commit, path, how)]: what each of COMMITS undoes of HISTORY's recent commits."""
+    messages = {c: git("log", "-1", "--format=%B", c, cwd=cwd, timeout=GIT_TIMEOUT_S) for c in commits}
+    allowed = {x for m in messages.values() for x, _ in ALLOW_RE.findall(m)}
+    found = []
+    with tempfile.TemporaryDirectory() as scratch:
+        check = RevertCheck(cwd, scratch)
+        for c in commits:
+            named = full_commits(REVERTS_RE.findall(messages[c]), cwd)
+            if len(named) == 1 and pure_revert(cwd, c, named[0]):
+                continue
+            exempt = allowed | set(named)
+            found += [(c, *f) for f in check.findings(f"{c}^", c, history) if f[0] not in exempt]
+    return found
+
+
+def full_commits(names, cwd):
+    out = [git("rev-parse", "-q", "--verify", f"{n}^{{commit}}", cwd=cwd, check=False,
+               timeout=GIT_TIMEOUT_S).stdout.strip() for n in names]
+    return [x for x in out if x]
+
+
+def pure_revert(cwd, c, x):
+    """C is `git revert X` and nothing else: its change is X's, inverted. A squash that kept the
+    "This reverts commit X." line alongside other work is not, and is judged with only X exempt."""
+    ids = [subprocess.run(["git", "patch-id", "--stable"], cwd=cwd, capture_output=True, timeout=GIT_TIMEOUT_S,
+                          input=git_bytes("diff", "--no-color", "--no-ext-diff", a, b, cwd=cwd)).stdout.split()[:1]
+           for a, b in ((f"{c}^", c), (x, f"{x}^"))]
+    return bool(ids[0]) and ids[0] == ids[1]
+
+
+def landing_commits(cwd, old, new):
+    return git("rev-list", "--reverse", "--no-merges", f"{old}..{new}", cwd=cwd, timeout=GIT_TIMEOUT_S).split()
+
+
+def lane_revert_findings(cwd, sha, main=MAIN_REF):
+    """The lane's own view (land.sh, the standalone gate): its commits since its merge-base with MAIN."""
+    base = git("merge-base", sha, main, cwd=cwd, check=False, timeout=GIT_TIMEOUT_S).stdout.strip()
+    if not base or base == sha:
+        return []
+    return revert_findings(cwd, landing_commits(cwd, base, sha), base)
+
+
+def allowed_reverts(cwd, sha, main=MAIN_REF):
+    """[{commit, reason}] from the lane's Allow-Revert trailers, for its receipt."""
+    base = git("merge-base", sha, main, cwd=cwd, check=False, timeout=GIT_TIMEOUT_S).stdout.strip()
+    if not base:
+        return []
+    return [{"commit": c, "reason": r.strip()} for c, r in ALLOW_RE.findall(lane_messages(cwd, base, sha))]
+
+
+def describe_reverts(cwd, sha, found):
+    lines = [f"{sha[:12]} undoes commits main landed before it, most likely through a stale copy of a file:"]
+    for lane_c, c, path, how in found:
+        subject = git("log", "-1", "--format=%s", c, cwd=cwd, timeout=GIT_TIMEOUT_S)
+        lines.append(f"  {lane_c[:12]}: {path} {how} {c[:12]} ({subject})")
+    undone = sorted({c for _, c, _, _ in found})
+    lines.append("Rebuild the commit on origin/main: squash onto `git merge-base HEAD origin/main`, never onto "
+                 "origin/main itself. If the revert is intended, land with: "
+                 'scripts/land.sh --allow-revert "<reason>" (it adds an Allow-Revert trailer to HEAD per commit above), '
+                 "or add them yourself: git commit --amend " +
+                 " ".join(f'--trailer "Allow-Revert: {c} <reason>"' for c in undone))
+    return "\n".join(lines)
+
 class Train:
     # Eviction's view of the host and its one way to act on it; the self-test swaps in fakes.
     process_table = staticmethod(process_table)
@@ -449,6 +635,8 @@ class Train:
                 raise SystemExit(f"land-train: a full-scope gate skipped lanes {meta['skipped_lanes']}; it is not full")
             doc["skipped_lanes"] = sorted(meta["skipped_lanes"])
             doc["watcher_owed"] = True
+        if meta.get("allow_revert"):
+            doc["allow_revert"] = meta["allow_revert"]
         doc["mac"] = self.receipt_mac(self.receipt_key(), doc)
         tmp = self.receipts / f".{tree}.{tag}.tmp"
         tmp.write_text(json.dumps(doc, indent=1) + "\n")
@@ -768,6 +956,15 @@ class Train:
                     self.resolve(e, "ejected", reason=f"commit {failed[:12]} does not apply onto the train at {tip[:12]}; rebase it on origin/main and land again")
                     ejected_shas.append(sha)
                     continue
+            # The exact step this train would push: a lane commit replayed onto main can undo what
+            # main landed after the lane's copy was taken even when the lane's own diff does not
+            # (a commit main already has is skipped, the next one restores the old text).
+            why = self.undoes_main(tip, new, sha) if new != tip else None
+            if why:
+                self.abort_rebase()
+                self.resolve(e, "ejected", reason=why)
+                ejected_shas.append(sha)
+                continue
             copies.update(pairs)
             self.pairs[e["key"]] = pairs
             # new == tip: nothing new (already on main or earlier in the train); it rides
@@ -775,6 +972,17 @@ class Train:
             tip = new
             tips.append((e, tip))
         return tips
+
+    def undoes_main(self, tip, new, sha):
+        """The ejection reason when TIP -> NEW undoes recent main commits, else None. A check that
+        cannot run ejects this entry alone and never stops the train."""
+        try:
+            found = revert_findings(self.wt, landing_commits(self.wt, tip, new), tip)
+            return describe_reverts(self.wt, sha, found) if found else None
+        except Stopped:
+            raise
+        except Exception as err:  # noqa: BLE001 -- one entry's odd history must not wedge every lane's landing
+            return f"the revert check could not run on {sha[:12]}: {err}"
 
     def pick(self, commit):
         """Cherry-pick commit onto the train worktree's HEAD: the new HEAD, or None on a
@@ -1502,6 +1710,179 @@ def check_map():
     return 0
 
 
+def revert_guard_self_test(tmp):
+    """revert_findings on a scratch repository. Found: a stale copy, a stale hunk, an exact
+    restore across two edits of one line, a restored `-- ` line, a non-ASCII path. Not found: a
+    rewrite, a deletion of added lines, a change main reverted itself, repeated context, an
+    announced or Allow-Revert revert (and older commits with the same patch), binaries, gitlinks."""
+    repo = Path(tmp) / "revert-guard"
+    repo.mkdir()
+    run = lambda *a: git(*a, cwd=repo)
+    commit = lambda msg: (run("add", "-A"), run("commit", "-qm", msg), run("rev-parse", "HEAD"))[2]
+    run("init", "-q", "-b", "main")
+    f = repo / "f.txt"
+    f.write_text("".join(f"line {i} of the shared file\n" for i in range(1, 21)))
+    (repo / "g.txt").write_text("g\n")
+    (repo / "blob.bin").write_bytes(bytes(range(256)))
+    commit("a")
+    old_f = f.read_text()
+    f.write_text(old_f.replace("line 5 of the shared file", "line 5 rewritten by c\nc added this line"))
+    c = commit("c")
+    added = f.read_text()
+    f.write_text(added + "d appended this\n")
+    d = commit("d")
+    at_d = f.read_text()
+    c_hunk = "line 5 rewritten by c\nc added this line"
+
+    def lane(name, content, msg=None, start=d, path=f):
+        run("checkout", "-q", "-B", name, start)
+        path.write_text(content)
+        (repo / "g.txt").write_text(f"{name}\n")
+        return commit(msg or name)
+
+    lane_of = lambda sha: lane_revert_findings(repo, sha, main="main")
+    stale = lane("stale", old_f)  # a squash that carried a pre-c copy of f.txt
+    assert [(x[1], x[2]) for x in lane_of(stale)] == [(c, "f.txt")], lane_of(stale)
+    hunk = lane("hunk", at_d.replace(c_hunk, "line 5 of the shared file").replace("line 15 of", "line fifteen of"))
+    assert [(x[1], x[3]) for x in lane_of(hunk)] == [(c, "undoes")], lane_of(hunk)
+    allowed = lane("allowed", at_d.replace(c_hunk, "line 5 of the shared file"),
+                   msg=f"drop c's rewrite\n\nAllow-Revert: {c} the rewrite broke the parser")
+    assert lane_of(allowed) == [], "an Allow-Revert trailer was ignored"
+    assert allowed_reverts(repo, allowed, main="main") == [{"commit": c, "reason": "the rewrite broke the parser"}]
+    announced = lane("announced", at_d.replace(c_hunk, "line 5 of the shared file"),
+                     msg=f"Revert c\n\nThis reverts commit {c[:10]}.")
+    assert lane_of(announced) == [], "a commit that says it reverts c was refused"
+    assert lane_of(lane("rewrite", at_d.replace(c_hunk, "line 5 written a third way"))) == [], "a rewrite counted"
+    assert lane_of(lane("trimmed", added)) == [], "deleting lines main added was taken for a revert"
+    assert lane_of(lane("elsewhere", at_d.replace("line 1 of", "line one of"))) == [], "an unrelated edit counted"
+    assert lane_of(d) == [], "a commit already on main has nothing to check"
+
+    run("checkout", "-q", "main")
+    f.write_text(at_d.replace("line 9 of", "line nine of"))
+    e = commit("e")
+    f.write_text(at_d)
+    commit(f"Revert e\n\nThis reverts commit {e}.")
+    on_main = lane("on-main", at_d.replace("line 1 of", "line one of"), start="main")
+    assert lane_of(on_main) == [], "a lane that lacks a change main itself reverted was flagged"
+
+    # Two edits of one line (A -> B -> D): neither patch alone matches a lane that restores A.
+    run("checkout", "-q", "main")
+    f.write_text(at_d.replace("line 12 of", "line twelve of"))
+    b = commit("b")
+    f.write_text(at_d.replace("line 12 of", "line XII of"))
+    commit("d2")
+    exact = lane("exact", at_d, start="main")
+    assert b in {x[1] for x in lane_of(exact)}, ("an exact restore across two edits was missed", lane_of(exact))
+
+    # Repeated context: main changes the first of two identical blocks; a lane edits the footer.
+    run("checkout", "-q", "main")
+    block = "".join(f"same {i}\n" for i in range(3))
+    twin = repo / "twin.txt"
+    twin.write_text("header\n" + block + "A\n" + block + "\n" + block + "A\n" + block + "footer\n")
+    commit("twins")
+    twin.write_text("header\n" + block + "B\n" + block + "\n" + block + "A\n" + block + "footer\n")
+    commit("first block")
+    footer = lane("footer", twin.read_text().replace("footer", "the footer"), start="main", path=twin)
+    assert lane_of(footer) == [], "repeated context made an unrelated edit look like a revert"
+
+    # A removed `-- ` line is content, not a diff header; a non-ASCII path is read, not quoted.
+    run("checkout", "-q", "main")
+    sql, odd = repo / "q.sql", repo / "é f.txt"
+    sql.write_text("select 1;\n-- keep the index hint\nselect 2;\n")
+    odd.write_text("one\ntwo\n")
+    commit("sql")
+    sql.write_text("select 1;\nselect 2;\n")
+    dash = commit("drop the hint")
+    odd.write_text("one\nTWO\n")
+    upper = commit("upper")
+    back = lane("back", "select 1;\n-- keep the index hint\nselect 2;\n", start="main", path=sql)
+    odd.write_text("one\ntwo\n")
+    back = commit("and the other file")
+    assert {(x[1], x[2]) for x in lane_of(back)} == {(dash, "q.sql"), (upper, "é f.txt")}, lane_of(back)
+
+    # main-watch reverting a re-landed change: the older commit with the same patch is that change.
+    run("checkout", "-q", "main")
+    f.write_text(f.read_text().replace("line 3 of", "line three of"))
+    first = commit("three")
+    run("revert", "--no-edit", first)
+    run("cherry-pick", first)
+    again = run("rev-parse", "HEAD")
+    run("checkout", "-q", "-B", "watch-revert", "main")
+    run("revert", "--no-edit", again)
+    assert lane_of(run("rev-parse", "HEAD")) == [], "main-watch's revert was refused over an older equal patch"
+
+    # A revert declared in one commit exempts that commit alone: a later commit of the same lane
+    # that restores the old text is judged on its own (a skipped or earlier revert is no cover).
+    run("checkout", "-q", "main")
+    f.write_text(f.read_text().replace("line 4 of", "line four of"))
+    x4 = commit("four")
+    run("checkout", "-q", "-B", "cover", "main")
+    run("revert", "--no-edit", x4)
+    run("cherry-pick", x4)
+    f.write_text(f.read_text().replace("line four of", "line 4 of"))
+    (repo / "g.txt").write_text("cover\n")
+    covered = commit("unrelated work")
+    assert x4 in {x[1] for x in lane_of(covered) if x[0] == covered}, ("an earlier revert covered a stale copy", lane_of(covered))
+
+    # Only main's history supplies candidates: a lane changing a line and changing it back is its own business.
+    run("checkout", "-q", "-B", "churn", "main")
+    f.write_text(f.read_text().replace("line 7 of", "line seven of"))
+    commit("try seven")
+    f.write_text(f.read_text().replace("line seven of", "line 7 of"))
+    churn = commit("undo my own try")
+    assert lane_of(churn) == [], ("a lane's own earlier commit was taken for main's", lane_of(churn))
+
+    # A trailer on any landing commit covers the lane, also when the stale copy comes after it.
+    run("checkout", "-q", "-B", "trailer-first", "main")
+    (repo / "g.txt").write_text("trailer first\n")
+    commit(f"declare\n\nAllow-Revert: {x4} line four reads better as a digit")
+    f.write_text(f.read_text().replace("line four of", "line 4 of"))
+    assert lane_of(commit("the revert itself")) == [], "an Allow-Revert trailer on an earlier lane commit was ignored"
+
+    # A squash of `git revert X` with other work keeps "This reverts commit X." but is no pure revert:
+    # only X is exempt, and a stale copy riding in it is found.
+    run("checkout", "-q", "main")
+    (repo / "g.txt").write_text("g changed on main\n")
+    gx = commit("g on main")
+    f.write_text(f.read_text().replace("line 8 of", "line eight of"))
+    y8 = commit("eight")
+    run("checkout", "-q", "-B", "squashed", "main")
+    run("revert", "--no-edit", "--no-commit", gx)
+    f.write_text(f.read_text().replace("line eight of", "line 8 of"))
+    run("add", "-A")
+    run("commit", "-qm", f"Revert g and more\n\nThis reverts commit {gx}.")
+    squashed = lane_of(run("rev-parse", "HEAD"))
+    assert {x[1] for x in squashed} == {y8}, ("a squashed revert carried a stale copy", squashed)
+
+    # main reverted X, then changed the line again (Y); main-watch reverting Y restores X's
+    # pre-image, and its "This reverts commit Y." covers the whole commit.
+    run("checkout", "-q", "main")
+    f.write_text(f.read_text().replace("line 6 of", "line six of"))
+    x6 = commit("six")
+    run("revert", "--no-edit", x6)
+    f.write_text(f.read_text().replace("line 6 of", "line VI of"))
+    y6 = commit("VI")
+    run("checkout", "-q", "-B", "watch-revert-2", "main")
+    run("revert", "--no-edit", y6)
+    assert lane_of(run("rev-parse", "HEAD")) == [], "main-watch's revert of Y was refused over an earlier X"
+
+    # Binaries never reach the text check; a gitlink is skipped, never read.
+    run("checkout", "-q", "main")
+    (repo / "blob.bin").write_bytes(bytes(range(255, -1, -1)))
+    flip = commit("flip")
+    run("checkout", "-q", "-B", "binary", flip)
+    (repo / "blob.bin").write_bytes(bytes(range(256)))
+    assert lane_of(commit("binary back")) == [], "a binary file reached the text check"
+    run("checkout", "-q", "main")
+    run("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub")
+    run("commit", "-qm", "gitlink")
+    run("update-index", "--cacheinfo", f"160000,{'3' * 40},sub")
+    run("commit", "-qm", "move the gitlink on main")
+    run("checkout", "-q", "-B", "gitlink", "main")
+    run("update-index", "--cacheinfo", f"160000,{'2' * 40},sub")
+    run("commit", "-qm", "move the gitlink")
+    assert lane_of(run("rev-parse", "HEAD")) == [], "a gitlink to a missing commit broke the check"
+
 def self_test():
     check_map()
     if not hasattr(os, "waitid"):
@@ -1530,6 +1911,7 @@ def self_test():
         sh(f"git clone -q {tmp/'origin.git'} main && cd main && echo 0 > base && git add . && git commit -qm base && git push -q origin main", tmp)
         main = tmp / "main"
         t = Train(main)
+        revert_guard_self_test(tmp)
 
         gate_log = tmp / "gate.log"
         gate_log.write_text("== local gate PASS\n")
@@ -1588,6 +1970,96 @@ def self_test():
         ke, kf = enqueue(e, "e"), enqueue(f, "f")
         land(f, kf, 1); land(e, ke, 0)
         assert git("show", "origin/main:base", cwd=main) == "x"
+
+        # A lane carrying a stale copy of a file main changed since is ejected before any gate;
+        # check-revert --reason adds an Allow-Revert trailer, and then it lands.
+        sh("git pull -q --ff-only origin main", main)
+        (main / "shared").write_text("one\ntwo\nthree\nfour\n")
+        sh("git add . && git commit -qm shared && git push -q origin main", main)
+        (main / "shared").write_text("one\nTWO\nthree\nfour\n")
+        sh("git commit -qam upper && git push -q origin main", main)
+        upper = git("rev-parse", "HEAD", cwd=main)
+        st = lane("stale", "one\ntwo\nthree\nfour\n", "shared")
+        with quiet():
+            k = enqueue(st, "stale")
+            assert Train(st, gate[0]).run(k) == 0
+        got = t.result(k)
+        assert got["status"] == "ejected" and upper[:12] in got["reason"] and '--allow-revert "<reason>"' in got["reason"], got
+        assert git("show", "origin/main:shared", cwd=main) == "one\nTWO\nthree\nfour", "a stale copy reached main"
+        check = lambda *a: subprocess.run([sys.executable, __file__, "check-revert", "--sha", "HEAD", *a], cwd=st,
+                                          capture_output=True, text=True)
+        refused = check()
+        assert refused.returncode == 1 and upper[:12] in refused.stderr, refused
+        head_before = git("rev-parse", "HEAD", cwd=st)
+        assert check("--reason", "  ").returncode != 0, "an empty reason was accepted"
+        assert git("rev-parse", "HEAD", cwd=st) == head_before, "an empty reason amended HEAD"
+        allowed = check("--reason", "upper case broke the parser")
+        assert allowed.returncode == 0, allowed
+        assert f"Allow-Revert: {upper} upper case broke the parser" in git("log", "-1", "--format=%B", cwd=st)
+        st_tree = git("rev-parse", "HEAD^{tree}", cwd=st)
+        recorded = subprocess.run([sys.executable, __file__, "record-receipt", "--tree", st_tree,
+                                   "--head", git("rev-parse", "HEAD", cwd=st), "--steps", "5", "--holder", "selftest",
+                                   "--run-id", "r", "--log", str(gate_log)], cwd=st, capture_output=True, text=True)
+        assert recorded.returncode == 0, recorded
+        assert json.loads((t.receipts / st_tree).read_text()).get("allow_revert") == [
+            {"commit": upper, "reason": "upper case broke the parser"}], "the receipt did not record the revert's reason"
+        land(st, enqueue(st, "stale"), 0)
+        assert git("show", "origin/main:shared", cwd=main) == "one\ntwo\nthree\nfour", "a declared revert did not land"
+
+        # A lane whose first commit main already has (the replay skips it) and whose second
+        # restores the old text: its net diff from the merge-base is clean, but each commit is
+        # judged on its own change, so land.sh refuses it and the train ejects it.
+        sh("git pull -q --ff-only origin main", main)
+        (main / "shared").write_text("one\nTWO\nthree\nfour\n")
+        sh("git commit -qam upper-again && git push -q origin main", main)
+        twin_change = git("rev-parse", "HEAD", cwd=main)
+        rp = tmp / "replay"
+        sh(f"git fetch -q origin && git worktree add -q -b replay {rp} {twin_change}^", main)
+        (rp / "shared").write_text("one\nTWO\nthree\nfour\n")
+        sh("git commit -qam same-as-main", rp)
+        (rp / "shared").write_text("one\ntwo\nthree\nfour\n")
+        (rp / "replay").write_text("1")
+        sh("git add . && git commit -qm restore-and-more", rp)
+        receipt(rp)
+        assert lane_revert_findings(rp, git("rev-parse", "HEAD", cwd=rp)), "each lane commit is judged, not the net diff"
+        with quiet():
+            k = enqueue(rp, "replay")
+            assert Train(rp, gate[0]).run(k) == 0
+        got = t.result(k)
+        assert got["status"] == "ejected" and twin_change[:12] in got["reason"], ("the replayed step undid main", got)
+
+        # Every replayed commit is judged, not only the entry's last one.
+        sh("git pull -q --ff-only origin main", main)
+        (main / "shared").write_text("one\nTHREE\nfour\n")
+        sh("git commit -qam three && git push -q origin main", main)
+        early = lane("early", "one\ntwo\nthree\nfour\n", "shared")
+        stale_first = git("rev-parse", "HEAD", cwd=early)
+        (early / "later").write_text("1")
+        sh("git add . && git commit -qm later", early)
+        receipt(early)
+        with quiet():
+            k = enqueue(early, "early")
+            assert Train(early, gate[0]).run(k) == 0
+        got = t.result(k)
+        assert got["status"] == "ejected" and f"{stale_first[:12]}: shared" in got["reason"], ("a stale first commit rode under a clean last one", got)
+
+        # A check that cannot run ejects its own entry and lets the rest of the train land.
+        ok_lane, boom_lane = lane("calm", "1"), lane("boom", "1")
+        real = globals()["revert_findings"]
+
+        def flaky(cwd, commits, history):
+            if any(git("ls-tree", "--name-only", c, "boom", cwd=cwd) for c in commits):
+                raise RuntimeError("injected failure")
+            return real(cwd, commits, history)
+        globals()["revert_findings"] = flaky
+        try:
+            kb, kok = enqueue(boom_lane, "boom"), enqueue(ok_lane, "calm")
+            with quiet():
+                assert Train(ok_lane, gate[0]).run(kok) == 0
+        finally:
+            globals()["revert_findings"] = real
+        assert t.result(kok)["status"] == "landed", t.result(kok)
+        assert t.result(kb)["status"] == "ejected" and "injected failure" in t.result(kb)["reason"], t.result(kb)
 
         # A commit stacked on an ejected one is ejected too, not landed through it.
         # (main moves first, so the stacked trees are new and must be gated)
@@ -2710,6 +3182,9 @@ def main(argv):
     en.add_argument("--holder", required=True)
     en.add_argument("--sha", required=True)
     en.add_argument("--pid", type=int, default=os.getppid())
+    cr = sub.add_parser("check-revert", help="refuse a commit that undoes recent main commits")
+    cr.add_argument("--sha", required=True)
+    cr.add_argument("--reason", help="the revert is intended: add an Allow-Revert trailer with this reason to HEAD")
     hr = sub.add_parser("has-receipt")
     hr.add_argument("--sha", required=True)
     hr.add_argument("--full", action="store_true", help="only a receipt whose gate covered the whole workspace")
@@ -2736,6 +3211,25 @@ def main(argv):
     if ns.cmd == "enqueue":
         print(t.enqueue(ns.holder, ns.sha, ns.pid))
         return 0
+    if ns.cmd == "check-revert":
+        sha = git("rev-parse", "--verify", f"{ns.sha}^{{commit}}", cwd=t.cwd)
+        found = lane_revert_findings(t.cwd, sha)
+        if found and ns.reason is not None:
+            reason = " ".join(ns.reason.split())
+            if not reason:
+                raise SystemExit("land-train: --reason needs words: why main should lose these commits")
+            if sha != git("rev-parse", "HEAD", cwd=t.cwd) or git("status", "--porcelain", "--untracked-files=no", cwd=t.cwd):
+                raise SystemExit("land-train: --reason amends HEAD, so --sha must be HEAD and the tracked tree clean")
+            trailers = [x for c in sorted({c for _, c, _, _ in found}) for x in ("--trailer", f"Allow-Revert: {c} {reason}")]
+            git("commit", "-q", "--amend", "--no-edit", *trailers, cwd=t.cwd)
+            sha = git("rev-parse", "HEAD", cwd=t.cwd)
+            print(f"land-train: HEAD is now {sha[:12]}, with an Allow-Revert trailer for "
+                  f"{', '.join(sorted({c[:12] for _, c, _, _ in found}))}", file=sys.stderr)
+            found = lane_revert_findings(t.cwd, sha)
+        if found:
+            print(describe_reverts(t.cwd, sha, found), file=sys.stderr)
+            return 1
+        return 0
     if ns.cmd == "has-receipt":
         return 0 if t.landable(ns.sha, ns.full) else 1
     if ns.cmd == "record-receipt":
@@ -2744,7 +3238,8 @@ def main(argv):
         if not Path(ns.log).is_file():
             raise SystemExit(f"land-train: gate log not found: {ns.log}")
         meta = dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve()),
-                    scope=ns.scope, crates=ns.crates, skipped_lanes=[x for x in ns.skipped_lanes.split(",") if x])
+                    scope=ns.scope, crates=ns.crates, skipped_lanes=[x for x in ns.skipped_lanes.split(",") if x],
+                    allow_revert=allowed_reverts(t.cwd, ns.head) if re.fullmatch(r"[0-9a-f]{40,64}", ns.head) else [])
         t.record_receipt(ns.tree, meta)
         if ns.scope == "full":
             t.record_patch_receipt(ns.tree, ns.head, meta)

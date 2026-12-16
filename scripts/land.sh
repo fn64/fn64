@@ -8,13 +8,18 @@
 #      on a failure bisect, eject the breaking commit and land the rest.
 # GitHub CI still runs on the push as a Linux signal (Windows is paused, docs/CI.md); nothing waits on it.
 #
-# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full]
+# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full] [--allow-revert "REASON"]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
 #   --full  gate every crate, not just the changed ones and their reverse dependencies
 #   --skip-full-gate  the full gate already passed on this exact tree (a receipt exists)
 #   --stale-ok  land a branch whose merge-base is more than FN64_LAND_MAX_BEHIND (10) commits or
 #          FN64_LAND_MAX_AGE_S (7200 s) behind origin/main. Without it land.sh refuses: run
 #          scripts/sync-main.sh and gate again (the rebase changes the tree, so sync before the gate).
+#   --allow-revert "REASON"  this branch undoes recent main commits on purpose. Without it a branch
+#          that brings back what a recent main commit removed is refused, here before the gate and again
+#          by the train (land-train.py check-revert). With it, HEAD gets an `Allow-Revert: <commit> REASON`
+#          trailer per commit undone (the tree, and so the gate receipt, is unchanged), and the receipt
+#          records the reasons. A commit saying "This reverts commit X." needs no flag for X.
 #   After a successful landing it appends {sha, main, time, holder, subject} to
 #   ~/.local/state/pm/fn64-main-landings.jsonl and updates ~/.local/state/pm/fn64-main-head.
 set -euo pipefail
@@ -29,12 +34,15 @@ holder="${USER}-$branch"
 skip_full=0
 stale_ok=0
 whole=0
+revert_reason=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --holder) holder="$2"; shift 2 ;;
     --skip-full-gate) skip_full=1; shift ;;
     --stale-ok) stale_ok=1; shift ;;
     --full) whole=1; shift ;;
+    --allow-revert) [[ $# -ge 2 && -n "$2" ]] || { echo "land: --allow-revert needs a reason" >&2; exit 2; }
+      revert_reason=(--reason "$2"); shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -45,6 +53,7 @@ if [[ -z "${FN64_GATE_RUN:-}" ]]; then
   [[ $skip_full -eq 1 ]] && relaunch+=(--skip-full-gate)
   [[ $stale_ok -eq 1 ]] && relaunch+=(--stale-ok)
   [[ $whole -eq 1 ]] && relaunch+=(--full)
+  [[ ${#revert_reason[@]} -gt 0 ]] && relaunch+=(--allow-revert "${revert_reason[1]}")
   exec python3 "$root/scripts/pipeline-gate-run.py" --holder "$holder" -- "$root/scripts/land.sh" "${relaunch[@]}"
 fi
 
@@ -67,6 +76,10 @@ if [[ $stale_ok -eq 0 ]] && ! "$root/scripts/check-base-fresh.sh"; then
   exit 1
 fi
 
+# A stale copy of a file (a squash onto a moved origin/main, a file copied from an older checkout)
+# rebases cleanly and silently undoes what main landed since; refuse before spending a gate.
+# With --allow-revert the check amends HEAD's message, so HEAD is read after it.
+python3 "$root/scripts/land-train.py" check-revert --sha HEAD ${revert_reason[@]+"${revert_reason[@]}"} || exit 1
 head="$(git rev-parse HEAD)"
 tree="$(git rev-parse "$head^{tree}")"
 # local-gate.sh records the (versioned) receipt itself, only for the tree it actually gated.

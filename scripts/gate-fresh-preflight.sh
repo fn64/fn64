@@ -6,6 +6,8 @@
 # the freshness limit. A HEAD already on origin/main (main-watch's head, its bisect steps) is never
 # refused and never fetches: there is nothing to land. Otherwise it fetches origin/main first,
 # without touching FETCH_HEAD (a `local-gate.sh --base FETCH_HEAD` compares against it).
+# It also refuses a branch that undoes recent main commits (land-train.py check-revert), which
+# land.sh and the train would refuse.
 set -euo pipefail
 when="${1:?usage: gate-fresh-preflight.sh WHEN}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,5 +23,9 @@ fi
 on_main && exit 0
 if ! "$here/check-base-fresh.sh"; then
   echo "local-gate: refused $when: land.sh would refuse this base. Run scripts/sync-main.sh, then scripts/land.sh (it gates and lands); --stale-ok gates this base on purpose." >&2
+  exit 1
+fi
+if ! python3 "$here/land-train.py" check-revert --sha HEAD; then
+  echo "local-gate: refused $when: land.sh would refuse this branch (above); --stale-ok gates it anyway." >&2
   exit 1
 fi

@@ -96,6 +96,49 @@ outlast the limit. That way a branch is not gated only to be refused at landing;
 - a HEAD already on `origin/main` (main-watch and its bisect), which does not fetch either;
 - `local-gate.sh --stale-ok`, which gates a stale base on purpose for a diagnostic run.
 
+### Stale copies: land.sh and the train refuse a branch that undoes main
+
+A commit can carry a stale copy of a file: a squash onto a moved `origin/main` (`git reset --soft
+origin/main` keeps the index of the older base), or a file copied from an older checkout. That copy
+silently undoes what main landed since, and the rebase applies the inverse cleanly. On 15 Dec c211ca63e
+reverted f87344368 this way. `land-train.py` refuses such a change at three points, each before any slot
+or gate:
+- the standalone gate's preflight;
+- `land.sh`;
+- the train, on the commits it actually replays onto its tip, with origin/main's copy.
+
+It judges each landing commit on its own change (parent to commit), so a lane's earlier or skipped
+commits neither hide nor excuse a later commit's stale copy. For each regular file a commit changes,
+it looks at main's recent commits on that file (the first 8 of up to 40 in the last 14 days that
+removed a non-blank line, from main's history, never the lane's own). The commit undoes such a C if
+either of these holds:
+- the file becomes exactly what it was before C;
+- C's patch applies in reverse to the parent (it has C) and forward to the commit, but not forward to
+  the parent (so repeated context does not count).
+
+A rewrite of C's lines breaks C's context, so it does not count. Deleting lines that main only
+added, such as a fixed bug's tracked entry or dead code, never counts. Merges, renames, deletions,
+type changes and gitlinks are not checked. A check that cannot run ejects that entry alone. Over main's
+last 300 commits it flags c211ca63e, that commit's restore (6f44c91ae1), and two deliberate undos (a
+refactor that moved a check, and a conflict resolution).
+- Squash onto the merge-base, never onto `origin/main`:
+  `git reset --soft "$(git merge-base HEAD origin/main)"`.
+- An intended revert lands with `scripts/land.sh --allow-revert "<reason>"`. It adds an
+  `Allow-Revert: <commit> <reason>` trailer to HEAD for each commit undone. The tree, and so the gate
+  receipt, does not change, and a new receipt records the reasons (`allow_revert`).
+- A commit that is `git revert X` and nothing else (it names X, and its patch is X's inverted), as
+  main-watch's reverts are, is not judged. A commit that names X alongside other work (a squash) has
+  only X exempt. An `Allow-Revert: C <reason>` trailer on a landing commit exempts exactly C.
+
+It is a net for accidents, not a boundary. Three histories, found by adversarial review, slip past it:
+- an earlier lane commit that edits next to C's change, so C's context no longer matches the later
+  stale copy;
+- main returning to an old state through two edits before the stale copy;
+- identical repeated blocks in one file, where the finding names the first block's commit and an
+  override then also covers the second.
+
+A fast-forward merge commit that resolves to stale content is not checked either.
+
 **The ship path is: `scripts/sync-main.sh`, then `scripts/land.sh`.** `land.sh` gates the branch itself
 when no receipt exists, so a separate `local-gate.sh` run before it buys nothing for a branch that is ready.
 After each landing `land.sh` appends `{sha, main, time, holder, subject}` to

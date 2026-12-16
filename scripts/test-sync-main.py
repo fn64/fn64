@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for scripts/sync-main.sh: rebase onto origin/main, or leave the branch untouched."""
+"""Tests for scripts/sync-main.sh (rebase onto origin/main, or leave the branch untouched), the
+standalone gate's freshness preflight, and land.sh's stale-copy refusal."""
 import os
 import subprocess
 import sys
@@ -189,7 +190,7 @@ FN64_BUILD_SLOT_HELD=1 exec "$@"
         super().setUp()
         scripts = self.work / "scripts"
         scripts.mkdir()
-        for name in ("local-gate.sh", "gate-fresh-preflight.sh", "check-base-fresh.sh"):
+        for name in ("local-gate.sh", "gate-fresh-preflight.sh", "check-base-fresh.sh", "land-train.py"):
             (scripts / name).write_text((HERE / name).read_text())
         (scripts / "pipeline-gate-run.py").write_text(self.GATE_RUN)
         (scripts / "pipeline-slot.sh").write_text(self.SLOT)
@@ -252,6 +253,18 @@ FN64_BUILD_SLOT_HELD=1 exec "$@"
         self.assertIn("refused after the slot wait", r.stderr)
         self.assertIn("slot -- ", self.wrapper_log.read_text())
 
+    def test_a_stale_copy_is_refused_before_the_slot_wait(self):
+        self.land_on_main("shared.txt", "one\ntwo\n")
+        changed = self.land_on_main("shared.txt", "one\nTWO\n")
+        sh(self.work, "git", "pull", "-q", "--rebase", "origin", "main")
+        (self.work / "shared.txt").write_text("one\ntwo\n")
+        sh(self.work, "git", "commit", "-qam", "stale copy")
+        r = self.gate()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(changed[:12], r.stderr)
+        self.assertIn("refused before the slot wait", r.stderr)
+        self.assertFalse(self.wrapper_log.exists(), "a refused gate never queued")
+
     def test_a_gate_nested_in_land_sh_is_not_checked(self):
         self.stale()
         r = self.gate(FN64_GATE_RUN="1")  # land.sh's gate: land.sh already checked, the train re-stacks
@@ -269,6 +282,60 @@ FN64_BUILD_SLOT_HELD=1 exec "$@"
             gate = f"{self.work.resolve()}/scripts/local-gate.sh {args[0]}"
             self.assertIn(f"gate-run --holder lane -- {gate}", log)
             self.assertIn(f"slot -- {gate}", log)
+
+
+class LandRevertGuard(Repos):
+    """land.sh refuses, before any gate, a branch that brings back what a recent main commit
+    removed (a stale copy of a file); --allow-revert lets an intended revert through."""
+    GATE = """#!/usr/bin/env bash
+echo gate >> "$FIXTURE_LOG"
+exit 1
+"""
+
+    def setUp(self):
+        super().setUp()
+        scripts = self.work / "scripts"
+        scripts.mkdir()
+        for name in ("land.sh", "land-train.py", "check-base-fresh.sh"):
+            (scripts / name).write_text((HERE / name).read_text())
+        (scripts / "local-gate.sh").write_text(self.GATE)
+        for f in scripts.iterdir():
+            f.chmod(0o755)
+        (self.work / ".git" / "info" / "exclude").write_text("scripts/\n")
+        self.gate_log = Path(self.tmp.name) / "gate.log"
+        self.land_on_main("shared.txt", "one\ntwo\nthree\n")
+        self.changed = self.land_on_main("shared.txt", "one\nTWO\nthree\n")
+        sh(self.work, "git", "fetch", "-q", "origin")
+        sh(self.work, "git", "reset", "-q", "--hard", "origin/main")
+        (self.work / "shared.txt").write_text("one\ntwo\nthree\n")  # the stale copy
+        sh(self.work, "git", "add", "shared.txt")
+        self.commit(self.work, "lane.txt", "l\n", "lane")
+
+    def land(self, *args):
+        return subprocess.run([str(self.work / "scripts" / "land.sh"), *args], cwd=self.work,
+                              env={**ENV, "FN64_GATE_RUN": "1", "FIXTURE_LOG": str(self.gate_log)},
+                              capture_output=True, text=True, timeout=120)
+
+    def test_a_stale_copy_is_refused_before_the_gate(self):
+        r = self.land()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(self.changed[:12], r.stderr)
+        self.assertIn('scripts/land.sh --allow-revert "<reason>"', r.stderr)
+        self.assertFalse(self.gate_log.exists(), "a refused landing spent a gate")
+
+    def test_an_allowed_revert_goes_on_to_the_gate(self):
+        r = self.land("--allow-revert", "the upper case broke the parser")
+        self.assertNotIn("undoes commits main landed", r.stderr)
+        self.assertEqual(self.gate_log.read_text(), "gate\n", r.stderr)
+        msg = sh(self.work, "git", "log", "-1", "--format=%B").stdout
+        self.assertIn(f"Allow-Revert: {self.changed} the upper case broke the parser", msg)
+
+    def test_a_branch_without_the_stale_copy_goes_on_to_the_gate(self):
+        sh(self.work, "git", "checkout", "-q", "HEAD~1", "--", "shared.txt")
+        sh(self.work, "git", "commit", "-q", "--amend", "--no-edit")
+        r = self.land()
+        self.assertNotIn("undoes commits main landed", r.stderr)
+        self.assertEqual(self.gate_log.read_text(), "gate\n", r.stderr)
 
 
 if __name__ == "__main__":
