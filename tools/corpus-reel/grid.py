@@ -44,6 +44,7 @@ import pins  # noqa: E402
 from approvals import ApprovalError, ApprovalStore  # noqa: E402
 from library import FlagError, FlagStore, FrameRef, LibraryEntry  # noqa: E402
 from pins import PinError, PinStore  # noqa: E402
+from titles import TitleError, TitleStore  # noqa: E402
 
 store = library.store
 DEFAULT_PORT = 8764
@@ -90,6 +91,7 @@ class App:
         self.html = (HERE / "grid.html").read_bytes()
         self.pins = PinStore(self.root / "pins.jsonl")
         self.approvals = ApprovalStore(self.root / "approvals.jsonl")
+        self.titles = TitleStore(self.root / "titles.jsonl")
         self.ffmpeg = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
         self._phashes: dict[tuple[str, int, int], str] = {}
         self._entries: list[LibraryEntry] = []
@@ -234,13 +236,58 @@ class App:
                 "content_sha256": hashlib.sha256(data).hexdigest(), "phash": self.phash_of(path), "d_tier": entry.d_tier}).to_dict())
         return {"approvals": made}
 
+    def titles_payload(self) -> dict:
+        return {"titles": [t.to_dict() for t in self.titles.current().values()]}
+
+    def approve_once(self, entry: LibraryEntry, ref: FrameRef) -> str:
+        """The id of an unchanged approval of this frame, made now if there is none."""
+        sha = hashlib.sha256((self.root / ref.path).read_bytes()).hexdigest()
+        same = next((a for a in self.approvals.current() if a.status == "approved" and (a.rom_sha12, a.frame, a.content_sha256) == (entry.id, ref.name, sha)), None)
+        return same.id if same else self.approve({"items": [{"rom": entry.key, "frame": ref.name}]})["approvals"][0]["id"]
+
+    def title_op(self, body: dict) -> dict:
+        """T, 1/2/3, 0 in the review. The server decides the frame from its own candidate list and the client says which frame it
+        showed, so a rebuild between the page and the key press is a 400 and not a label on the wrong frame."""
+        entry = self.entry_of(body.get("rom"))
+        action = body.get("action")
+        if action == "clear":
+            self.titles.clear(entry.id)
+            return {"cleared": entry.id}
+        offered = [c["frame"] for c in entry.title_candidates]
+        if action == "none":
+            result, rank = "none", None
+        elif action == "confirm":
+            result, rank = "confirmed", 1
+        elif action == "pick":
+            result, rank = "picked", body.get("rank")
+        else:
+            raise TitleError("action must be confirm, pick, none or clear")
+        if result == "confirmed" and entry.title_confidence == "low":
+            raise TitleError("a low-confidence title is picked from the candidates, not confirmed")
+        frame = None
+        if rank is not None:
+            if not isinstance(rank, int) or isinstance(rank, bool) or not 1 <= rank <= len(offered):
+                raise TitleError("rank must name one of the offered candidates")
+            frame = offered[rank - 1]
+            if body.get("frame") != frame:
+                raise TitleError("the candidates changed since the page loaded; reload")
+        approval_id = None
+        if frame is not None:
+            _, ref = self.frame_of(entry.id, frame)
+            approval_id = self.approve_once(entry, ref)
+        top = entry.title_candidates[rank - 1] if rank else None
+        label = self.titles.label({"rom_sha12": entry.id, "result": result, "frame": frame, "rank": rank,
+                                   "confidence": entry.title_confidence, "score": top["score"] if top else None,
+                                   "candidates": offered, "approval_id": approval_id})
+        return {"label": label.to_dict()}
+
     def revoke(self, body: dict) -> dict:
         self.approvals.revoke(str(body.get("id")))
         return {"revoked": body.get("id")}
 
     def post(self, path: str, body: dict) -> dict | None:
         routes = {"/api/flag": lambda b: {"event": self.set_flag(b)}, "/api/pin": self.pin_op,
-                  "/api/approve": self.approve, "/api/revoke": self.revoke}
+                  "/api/approve": self.approve, "/api/revoke": self.revoke, "/api/title": self.title_op}
         return routes[path](body) if path in routes else None
 
     def authorized(self, query: dict, headers) -> tuple[bool, bool]:
@@ -317,8 +364,9 @@ def make_handler(app: App):
                 return
             if url.path == "/":
                 self.send(200, app.html, "text/html; charset=utf-8")
-            elif url.path in ("/api/tiles", "/api/pins", "/api/approvals"):
-                feed = {"/api/tiles": app.payload, "/api/pins": app.pins_payload, "/api/approvals": app.approvals_payload}[url.path]
+            elif url.path in ("/api/tiles", "/api/pins", "/api/approvals", "/api/titles"):
+                feed = {"/api/tiles": app.payload, "/api/pins": app.pins_payload, "/api/approvals": app.approvals_payload,
+                        "/api/titles": app.titles_payload}[url.path]
                 try:
                     self.send_json(200, feed())
                 except (OSError, ValueError, SystemExit) as err:
@@ -416,7 +464,8 @@ def cmd_families(args) -> int:
 def cmd_calibrate(args) -> int:
     root = Path(args.root)
     approved = {a.rom_sha12 for a in ApprovalStore(root / "approvals.jsonl").current() if a.status == "approved"}
-    report = analysis.calibrate(library.read_library(root), list(PinStore(root / "pins.jsonl").current().values()), approved)
+    report = analysis.calibrate(library.read_library(root), list(PinStore(root / "pins.jsonl").current().values()), approved,
+                                list(TitleStore(root / "titles.jsonl").current().values()))
     print(json.dumps(report, indent=1, sort_keys=True))
     return 0
 

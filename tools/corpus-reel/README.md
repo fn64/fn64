@@ -52,7 +52,7 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
     python3 tools/corpus-reel/grid.py status
 
 - `library.py` is the data layer and `grid.py` is the web UI over it. The index,
-  `<root>/library.json` (`fn64.corpus-library.v4`; older indexes still read), holds per ROM: the key, a local display name,
+  `<root>/library.json` (`fn64.corpus-library.v5`; older indexes still read), holds per ROM: the key, a local display name,
   stage badges, the Stage D tier, the blocker, and frame paths relative to the root. A launcher
   reads that file and `flags.jsonl`; it needs nothing from the grid.
 - Stage badges and the blocker come from the corpus ledger, opened read-only (`mode=ro`); the grid
@@ -137,16 +137,23 @@ and none of it is for git (a pin can hold on-screen text and titles).
 ### Frame analysis
 
 `grid.py build` also reads every frame once, locally, and writes the result into `library.json`
-(`fn64.corpus-library.v4`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
+(`fn64.corpus-library.v5`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
 thumbnails and recognised text are cached under `<root>/analysis/` (private, never for git: the text is
 what is on the games' screens); a frame is read again only if its file changed. `build --no-ocr` skips
 the text pass and leaves `title_detected` unset (null), never false.
 
-- Tile frame: `rep_frame` and `rep_reason`. Never a uniform (black, white or flat) frame while any frame
-  is not uniform. A detected title screen wins; otherwise the frame with the most to look at (histogram
-  entropy plus edge strength), with a small lean toward later frames over boot logos. The tile shows the
-  chosen frame's name and why; the frame view marks it with a star. ROMs with no frame, or only uniform
-  frames, keep the old fallback.
+- Tile frame: `rep_frame`, `rep_reason` and the ranked `title_candidates` (the top three, best first,
+  each with a `score`, the `text` score and the `stable` and `rich` look scores). Never a uniform (black,
+  white or flat) frame while any frame is not uniform. Each non-uniform frame is scored 70% from its
+  recognized text and 30% from how a title screen looks: it holds still (little change against its
+  neighbours in the strip), it is rich (histogram entropy and edge strength, so a small logo on black is
+  not) and it comes after the first frames. Frames that repeat one screen count once. The top candidate
+  is the tile's picture; a frame you confirmed replaces it. The tile chip names the frame and why; the
+  frame view stars it and numbers the candidates in the strip.
+- `title_confidence` is high, medium or low for the top candidate. High: the text reads as a title
+  (score 0.6 or more), the frame is not a bare logo, and the text is strong (0.9 or more) or the frame
+  holds still. Medium: the text reads as a title but not that firmly, or weaker text with a title-like
+  look. Low: a guess from the look alone. Null: no content frame.
 - Auto flags, in `auto_flags` and in the pin feed as `source: "auto"`, kind `auto`. They are not in
   `pins.jsonl`, `build` recomputes them, the server refuses to update or delete them, and the grid draws
   them dashed with an A and "auto" on the pill, so they are never mistaken for a person's pin.
@@ -161,7 +168,18 @@ the text pass and leaves `title_detected` unset (null), never false.
   legal and negative) and from the ROM header's internal name, which counts only in big lettering.
   Menu phrases must stand on their own line, legal lines only lift a score that is already there, a
   screen full of text never scores, and "controller pak" style dialogs cap a frame below the line
-  (0.6). The ROM is detected when its best frame reaches it. The grid has a "title screen ✓" pill and filter.
+  (0.6). The ROM is detected when its best frame reaches it. The grid has a "title screen ✓" pill with
+  the confidence, and a "Title frame" filter.
+- Title review (`<root>/titles.jsonl`, `fn64.corpus-reel.title-label.v1`, append-only, private). In the
+  review queue a high-confidence ROM shows its top frame with the one-key action **T**, confirm title,
+  which labels the frame and also approves it (an unchanged earlier approval is reused). A medium ROM
+  offers T and the top three side by side; a low one offers only the three, picked with **1**, **2** or
+  **3**; **0** says none of them is the title screen. A label moves the queue on and makes that frame the
+  tile's picture; "Clear title label" withdraws it (the approval stays, revoke it separately). Within a
+  queue class the ROMs come high confidence first. Each label records the confidence, score and
+  candidate list the person saw, and `grid.py calibrate` turns them into top-1 and top-3 hit counts per
+  confidence level (`title_frames`), together with the "title" pin notes. A ledger lane can read
+  `titles.jsonl` for "reached a title screen, confirmed".
 - `python3 tools/corpus-reel/grid.py calibrate` compares the auto results with the person's pins (a pin
   saying "bottom half" or "title") and approvals (an approved ROM counts as a negative for the cut) and
   prints recall, precision on the labelled ROMs, the missed ROMs and the unlabelled hits.
@@ -169,7 +187,12 @@ the text pass and leaves `title_detected` unset (null), never false.
 Measured on the 198 ROMs with frames (15 Dec 2026 corpus): `bottom_half_blank` flagged 22 ROMs, 6 of
 the 7 labelled, 0 of the 20 approved ROMs (the miss has detail in its lower half). `title_detected` held
 64 ROMs and caught 4 of the 8 labelled; by eye 54 of 64 were real title or start screens and the rest were
-legal, logo or dialog screens. Title text that is a stylised logo is not read.
+legal, logo or dialog screens. Title text that is a stylised logo is not read. Title confidence over all
+341 ROMs: 33 high, 36 medium, 121 low, 151 with no content frame (143 never captured a frame, 8 only
+uniform ones). Against the 8 labelled title frames the top candidate is the person's frame for 4 and
+one of the top three for 7; high-confidence ROMs hit 2 of 3 at the top and 3 of 3 in the top three. By
+eye 30 of the first 32 high-confidence frames were title or start screens. The review labels will
+replace these small numbers.
 
 Not there yet: a Play button. `fn64-shell` (the `fn64` binary) is the windowed runner, but it
 plays a game only when one is linked at build time (`build.rs` reads `ROM` plus `RECOMPILED_DIR`,

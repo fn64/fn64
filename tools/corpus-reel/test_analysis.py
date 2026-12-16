@@ -44,25 +44,63 @@ class FrameStatTests(unittest.TestCase):
             logo[y * W + 20:y * W + 44] = bytes([255]) * 24
         self.assertFalse(analysis.is_uniform(bytes(logo)))
 
-    def test_the_representative_is_never_uniform_while_any_frame_is_not(self):
-        frames = ["r-first", "r-0005", "r-last"]
-        grays = {"r-first": BLACK, "r-0005": noise(2), "r-last": WHITE}
-        self.assertEqual(analysis.pick_representative(frames, grays, {}, False), ("r-0005", "only content frame"))
+    def test_no_candidate_is_a_uniform_frame_while_any_frame_is_not(self):
+        names = ["r-first", "r-0005", "r-last"]
+        ranked = analysis.rank_candidates(names, {"r-first": BLACK, "r-0005": noise(2), "r-last": WHITE}, {})
+        self.assertEqual([c.frame for c in ranked], ["r-0005"])
 
-    def test_the_most_detailed_frame_wins_and_a_later_one_breaks_a_near_tie(self):
-        frames = ["a", "b", "c"]
-        flat = bytes(100 if x < 32 else 140 for _ in range(H) for x in range(W))
-        grays = {"a": flat, "b": noise(2), "c": noise(2)}
-        rep, why = analysis.pick_representative(frames, grays, {}, False)
-        self.assertEqual((rep, why), ("c", "most detail"))
+    def test_all_uniform_has_no_candidate(self):
+        self.assertEqual(analysis.rank_candidates(["a", "b"], {"a": BLACK, "b": WHITE}, {}), [])
 
-    def test_a_detected_title_beats_a_more_detailed_frame(self):
-        frames = ["a", "b"]
+    def test_recognized_text_outranks_a_busier_frame(self):
+        names = ["a", "b"]
         grays = {"a": flat_logo(), "b": noise(2)}
-        self.assertEqual(analysis.pick_representative(frames, grays, {"a": 0.9, "b": 0.0}, True), ("a", "title screen"))
+        self.assertEqual(analysis.rank_candidates(names, grays, {"a": 0.9})[0].frame, "a")
+        self.assertEqual(analysis.rank_candidates(names, grays, {})[0].frame, "b")
 
-    def test_all_uniform_has_no_representative(self):
-        self.assertEqual(analysis.pick_representative(["a", "b"], {"a": BLACK, "b": WHITE}, {}, False), (None, "uniform"))
+    def test_without_text_a_rich_later_frame_beats_a_bare_logo(self):
+        names = ["logo", "mid", "late"]
+        grays = {"logo": flat_logo(), "mid": noise(1), "late": noise(5)}
+        self.assertNotEqual(analysis.rank_candidates(names, grays, {})[0].frame, "logo")
+
+    def test_a_screen_that_repeats_is_one_candidate_and_its_later_copy_stands_for_it(self):
+        names = ["a", "b", "c"]
+        ranked = analysis.rank_candidates(names, {"a": noise(2), "b": noise(2), "c": noise(7)}, {"a": 0.9, "b": 0.9})
+        self.assertEqual([c.frame for c in ranked], ["b", "c"])
+
+    def test_a_frame_that_holds_still_scores_stable_and_one_that_changes_does_not(self):
+        names = ["a", "b", "c"]
+        ranked = {c.frame: c for c in analysis.rank_candidates(names, {"a": noise(1), "b": noise(1), "c": noise(9)}, {})}
+        self.assertEqual(ranked["b"].stable, 1.0)
+        self.assertLess(ranked["c"].stable, 0.5)
+
+    def test_a_bare_logo_is_less_rich_than_a_busy_frame(self):
+        names = ["a", "b"]
+        ranked = {c.frame: c for c in analysis.rank_candidates(names, {"a": flat_logo(), "b": noise(2)}, {})}
+        self.assertLess(ranked["a"].rich, ranked["b"].rich)
+
+
+class ConfidenceTests(unittest.TestCase):
+    def cand(self, text, stable=0.0, rich=1.0):
+        return analysis.Candidate("f", 0.5, text, stable, rich)
+
+    def test_no_candidate_has_no_confidence(self):
+        self.assertIsNone(analysis.confidence(None, analysis.TITLE_THRESHOLD))
+
+    def test_strong_text_on_a_rich_frame_is_high_even_if_the_picture_moves(self):
+        self.assertEqual(analysis.confidence(self.cand(1.0), analysis.TITLE_THRESHOLD), "high")
+
+    def test_a_title_read_on_a_bare_frame_is_only_medium(self):
+        self.assertEqual(analysis.confidence(self.cand(1.0, rich=0.1), analysis.TITLE_THRESHOLD), "medium")
+
+    def test_text_just_over_the_line_needs_a_frame_that_holds_still_to_be_high(self):
+        self.assertEqual(analysis.confidence(self.cand(0.7), analysis.TITLE_THRESHOLD), "medium")
+        self.assertEqual(analysis.confidence(self.cand(0.7, stable=0.9), analysis.TITLE_THRESHOLD), "high")
+
+    def test_weak_text_with_a_title_like_look_is_medium_and_no_text_is_low(self):
+        self.assertEqual(analysis.confidence(self.cand(0.4, stable=1.0), analysis.TITLE_THRESHOLD), "medium")
+        self.assertEqual(analysis.confidence(self.cand(0.0, stable=1.0), analysis.TITLE_THRESHOLD), "low")
+        self.assertEqual(analysis.confidence(self.cand(0.4, stable=0.0, rich=0.2), analysis.TITLE_THRESHOLD), "low")
 
 
 def flat_logo() -> bytes:
@@ -183,6 +221,13 @@ class AnalyzeRomTests(unittest.TestCase):
         r = analysis.analyze_rom(frames, "", ocr, self.phrases)
         self.assertEqual((r.title_detected, r.title_frame, r.rep_frame, r.rep_reason), (True, "r-0005", "r-0005", "title screen"))
         self.assertIn("press start", r.title_why)
+        self.assertEqual(r.title_candidates[0]["frame"], "r-0005")
+        self.assertLessEqual(len(r.title_candidates), analysis.CANDIDATES)
+        self.assertIn(r.title_confidence, ("high", "medium"))
+
+    def test_no_text_means_a_low_confidence_guess_that_is_still_not_uniform(self):
+        r = analysis.analyze_rom([("a", BLACK), ("b", noise(2))], "", {"b": []}, self.phrases)
+        self.assertEqual((r.rep_frame, r.rep_reason, r.title_confidence, r.title_detected), ("b", "best guess", "low", False))
 
     def test_without_ocr_the_title_is_unknown_not_false(self):
         r = analysis.analyze_rom([("a", noise(1))], "", None, self.phrases)
@@ -194,7 +239,7 @@ class AnalyzeRomTests(unittest.TestCase):
 
     def test_no_frames_has_nothing_to_say(self):
         r = analysis.analyze_rom([], "X", {}, self.phrases)
-        self.assertEqual((r.rep_frame, r.rep_reason, r.title_detected, r.auto_flags), (None, "no frame", None, []))
+        self.assertEqual((r.rep_frame, r.rep_reason, r.title_detected, r.auto_flags, r.title_confidence, r.title_candidates), (None, "no frame", None, [], None, []))
 
     def test_flags_come_with_a_frame_and_a_note(self):
         frames = [("a", checker(24)), ("b", checker(25)), ("c", checker(24))]

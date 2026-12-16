@@ -318,6 +318,94 @@ class AutoFlagTests(ServerCase):
         self.assertEqual(self.pins()["pins"], [])
 
 
+class TitleLabelTests(ServerCase):
+    post, approvals = PinAndApprovalTests.post, PinAndApprovalTests.approvals
+
+    def setUp(self):
+        super().setUp()
+        (self.app.root / "thumbs" / A[:12] / "r-0010.jpg").write_bytes(b"\xff\xd8second")
+        doc = json.loads((self.app.root / "library.json").read_text())
+        rom = doc["roms"][0]
+        rom["frames"].append({**rom["frames"][0], "name": "r-0010", "label": "reel 10 s", "path": f"thumbs/{A[:12]}/r-0010.jpg"})
+        rom["title_candidates"] = [{"frame": "d-0030", "score": 0.9, "text": 1.0, "stable": 0, "rich": 1},
+                                   {"frame": "r-0010", "score": 0.4, "text": 0, "stable": 0, "rich": 1}]
+        rom["title_confidence"] = "high"
+        (self.app.root / "library.json").write_text(json.dumps(doc))
+
+    def set_confidence(self, level):
+        doc = json.loads((self.app.root / "library.json").read_text())
+        doc["roms"][0]["title_confidence"] = level
+        (self.app.root / "library.json").write_text(json.dumps(doc))
+
+    def titles(self):
+        return json.loads(self.call("GET", "/api/titles")[1])["titles"]
+
+    def title(self, **body):
+        return self.post("/api/title", rom=A, **body)
+
+    def test_the_title_routes_need_the_token(self):
+        self.assertEqual(self.call("GET", "/api/titles", cookie=False)[0].status, 403)
+        self.assertEqual(self.call("POST", "/api/title", "{}", cookie=False, headers=JSON)[0].status, 403)
+
+    def test_confirming_the_top_candidate_labels_it_and_approves_the_frame(self):
+        status, out = self.title(action="confirm", rank=1, frame="d-0030")
+        self.assertEqual(status, 200)
+        label = out["label"]
+        self.assertEqual((label["result"], label["frame"], label["rank"], label["confidence"], label["score"], label["candidates"]),
+                         ("confirmed", "d-0030", 1, "high", 0.9, ["d-0030", "r-0010"]))
+        self.assertEqual(self.titles(), [label])
+        approvals = self.approvals()
+        self.assertEqual([(a["frame"], a["status"]) for a in approvals.values()], [("d-0030", "approved")])
+        self.assertEqual(label["approval_id"], next(iter(approvals)))
+        self.assertEqual(stat_mode(self.app.root / "titles.jsonl"), 0o600)
+
+    def test_picking_another_candidate_labels_that_frame(self):
+        status, out = self.title(action="pick", rank=2, frame="r-0010")
+        self.assertEqual((status, out["label"]["result"], out["label"]["frame"], out["label"]["rank"]), (200, "picked", "r-0010", 2))
+        self.assertEqual([a["frame"] for a in self.approvals().values()], ["r-0010"])
+
+    def test_confirming_a_frame_that_is_already_approved_reuses_the_approval(self):
+        self.post("/api/approve", items=[{"rom": A, "frame": "d-0030"}])
+        _, out = self.title(action="confirm", rank=1, frame="d-0030")
+        self.assertEqual(len(self.approvals()), 1)
+        self.assertEqual(out["label"]["approval_id"], next(iter(self.approvals())))
+
+    def test_none_of_these_labels_without_a_frame_and_approves_nothing(self):
+        _, out = self.title(action="none")
+        self.assertEqual((out["label"]["result"], out["label"]["frame"], out["label"]["approval_id"]), ("none", None, None))
+        self.assertEqual(self.approvals(), {})
+
+    def test_a_low_confidence_title_cannot_be_confirmed_only_picked(self):
+        self.set_confidence("low")
+        status, out = self.title(action="confirm", rank=1, frame="d-0030")
+        self.assertEqual(status, 400)
+        self.assertIn("picked", out["error"])
+        self.assertEqual((self.titles(), self.approvals()), ([], {}))
+        self.assertEqual(self.title(action="pick", rank=1, frame="d-0030")[0], 200)
+        self.assertEqual(self.titles()[0]["confidence"], "low")
+
+    def test_a_label_on_a_frame_the_server_no_longer_offers_is_refused(self):
+        for body in ({"action": "confirm", "rank": 1, "frame": "r-0010"}, {"action": "pick", "rank": 3, "frame": "d-0030"},
+                     {"action": "pick", "rank": 0, "frame": "d-0030"}, {"action": "pick", "rank": True, "frame": "d-0030"},
+                     {"action": "dance"}):
+            self.assertEqual(self.title(**body)[0], 400, body)
+        self.assertEqual((self.titles(), self.approvals()), ([], {}))
+
+    def test_clear_withdraws_the_label_and_leaves_the_approval(self):
+        self.title(action="confirm", rank=1, frame="d-0030")
+        self.assertEqual(self.title(action="clear")[0], 200)
+        self.assertEqual(self.titles(), [])
+        self.assertEqual(len(self.approvals()), 1)
+        self.assertEqual(self.title(action="clear")[0], 400)
+
+    def test_an_unknown_rom_is_400(self):
+        self.assertEqual(self.post("/api/title", rom="z" * 64, action="none")[0], 400)
+
+    def test_the_tiles_carry_the_confidence_and_candidates(self):
+        tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
+        self.assertEqual((tile["title_confidence"], [c["frame"] for c in tile["title_candidates"]]), ("high", ["d-0030", "r-0010"]))
+
+
 class ServerFailureTests(ServerCase):
     def serve_log(self):
         return (self.app.root / "serve.log").read_text()

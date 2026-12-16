@@ -377,17 +377,19 @@ class FamilyFieldTests(unittest.TestCase):
             e = entry()
             flags = [{"flag": "static", "frame": "d-0030", "score": 0.2, "note": "n"}]
             library.write_library(root, [e.__class__(**{**e.__dict__, "rep_frame": "d-0030", "rep_reason": "title screen", "title_detected": True,
-                                                         "title_frame": "d-0030", "title_score": 0.9, "title_why": "press start", "auto_flags": flags, "header_name": "NAME"})])
+                                                         "title_frame": "d-0030", "title_score": 0.9, "title_why": "press start", "auto_flags": flags, "header_name": "NAME",
+                                                         "title_confidence": "high", "title_candidates": [{"frame": "d-0030", "score": 0.9}]})])
             back = library.read_library(root)[0]
             self.assertEqual((back.rep_frame, back.title_detected, back.title_frame, back.auto_flags, back.header_name), ("d-0030", True, "d-0030", flags, "NAME"))
+            self.assertEqual((back.title_confidence, back.title_candidates), ("high", [{"frame": "d-0030", "score": 0.9}]))
             doc = json.loads((root / "library.json").read_text())
             doc["schema"] = "fn64.corpus-library.v3"
             for r in doc["roms"]:
-                for k in ("rep_frame", "rep_reason", "title_detected", "title_frame", "title_score", "title_why", "auto_flags", "header_name"):
+                for k in ("rep_frame", "rep_reason", "title_detected", "title_frame", "title_score", "title_why", "auto_flags", "header_name", "title_confidence", "title_candidates"):
                     del r[k]
             (root / "library.json").write_text(json.dumps(doc))
             old = library.read_library(root)[0]
-            self.assertEqual((old.rep_frame, old.title_detected, old.auto_flags), (None, None, []))
+            self.assertEqual((old.rep_frame, old.title_detected, old.auto_flags, old.title_confidence, old.title_candidates), (None, None, [], None, []))
 
     def test_the_report_counts_roles_lists_multi_rom_families_and_the_index_entries_folded_together(self):
         with tempfile.TemporaryDirectory() as tmp:

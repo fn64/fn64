@@ -7,8 +7,12 @@ Recognized text can quote on-screen titles, so none of it is for git; the librar
 the generic phrases that matched and frame names.
 
 Representative frame. A frame is uniform when nearly every pixel sits within a few levels of the median;
-a frame with any non-uniform sibling is never the tile's picture. Among non-uniform frames the pick is the
-detected title screen, else the frame with the most detail, with a bonus for later frames over boot logos.
+a frame with any non-uniform sibling is never the tile's picture. The non-uniform frames are ranked as
+title candidates: 70% the text score (generic phrases and the header name) and 30% a look-only heuristic,
+a frame that holds still (little change against its neighbours in the strip), is rich (histogram
+entropy and edge strength, so a small logo on black is not) and comes after the first frames. The top
+candidate is the tile's picture; the top three, with a high, medium or low confidence, go to the grid's
+title review. Near-identical frames count once.
 
 Auto flags (shown as `auto` pins, never written to the pin log):
     bottom_half_blank  the picture stops at about the middle of the frame and everything below is one level
@@ -31,7 +35,7 @@ import shutil
 import statistics
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -48,8 +52,14 @@ BOTTOM_TOP_STD = 15.0  # the top 40% must have this much spread to count as pict
 BOTTOM_MIN_HITS, BOTTOM_MIN_SHARE = 2, 0.30  # frames of the filmstrip that must show the cut
 STATIC_MIN_FRAMES = 3
 STATIC_MAX_DIFF = 1.0  # mean absolute gray difference between neighbouring frames, of 255
-LATE_BONUS = 0.8  # rep-frame score for the last frame over the first
-TITLE_BONUS = 100.0
+STABLE_SCALE = 30.0  # a frame differing this much (of 255) from both neighbours does not hold still
+RICH_LOW, RICH_HIGH = 2.0, 6.0  # info() at or below the first is plain, at or above the second is full
+HEURISTIC_WEIGHTS = (0.3, 0.5, 0.2)  # stable, rich, late
+TEXT_WEIGHT = 0.7  # share of a candidate's score that comes from the recognized text
+DUPLICATE_DIFF = 6.0  # frames closer than this are one screen
+CANDIDATES = 3
+HIGH_RICH, HIGH_STABLE, STRONG_TEXT = 0.4, 0.5, 0.9  # high: not a bare logo, and either text this strong or a frame that holds still
+SOFT_TEXT, SOFT_LOOK = 0.3, 0.7  # weaker text with a title-like look is medium
 NAME_MIN_CHARS = 4
 NAME_MIN_HEIGHT = 0.04  # a line this tall (of the frame height) can carry the game's name; fine print cannot
 STAND_ALONE_SLACK = 6  # characters a line may have beyond the phrase it matches
@@ -146,17 +156,59 @@ def static_strip(grays: list[bytes]) -> float | None:
     return max(diff(a, b) for a, b in zip(tail, tail[1:]))
 
 
-def pick_representative(frames: list[str], grays: dict[str, bytes], title_scores: dict[str, float], title_detected: bool) -> tuple[str | None, str]:
-    """(frame name, why). Never a uniform frame while any frame is not uniform."""
-    content = [n for n in frames if n in grays and not is_uniform(grays[n])]
-    if not content:
-        return None, "uniform"
-    if title_detected and any(title_scores.get(n, 0) > 0 for n in content):
-        best = max(content, key=lambda n: (title_scores.get(n, 0), frames.index(n)))
-        return best, "title screen"
-    span = max(len(frames) - 1, 1)
-    best = max(content, key=lambda n: info(grays[n]) + LATE_BONUS * frames.index(n) / span)
-    return best, "most detail" if len(content) > 1 else "only content frame"
+@dataclass(frozen=True)
+class Candidate:
+    frame: str
+    score: float  # the combined text and look score, 0 to 1
+    text: float  # the recognized-text score alone
+    stable: float  # 1: the frame is the same as a neighbour in the strip
+    rich: float  # 1: full of detail, 0: plain or a small logo on black
+
+    def to_dict(self) -> dict:
+        return {"frame": self.frame, "score": self.score, "text": self.text, "stable": self.stable, "rich": self.rich}
+
+
+def clamp01(x: float) -> float:
+    return min(1.0, max(0.0, x))
+
+
+def look_scores(names: list[str], grays: dict[str, bytes], index: int) -> tuple[float, float, float]:
+    """(stable, rich, late) of the frame at `index` of the strip, each 0 to 1."""
+    gray = grays[names[index]]
+    neighbours = [grays[names[j]] for j in (index - 1, index + 1) if 0 <= j < len(names)]
+    stable = clamp01(1 - min(diff(gray, g) for g in neighbours) / STABLE_SCALE) if neighbours else 0.5
+    rich = clamp01((info(gray) - RICH_LOW) / (RICH_HIGH - RICH_LOW))
+    late = index / (len(names) - 1) if len(names) > 1 else 1.0
+    return stable, rich, late
+
+
+def rank_candidates(names: list[str], grays: dict[str, bytes], text_scores: dict[str, float]) -> list[Candidate]:
+    """The non-uniform frames best first, a screen that repeats counted once (its later copy)."""
+    ws, wr, wl = HEURISTIC_WEIGHTS
+    ranked = []
+    for i, name in enumerate(names):
+        if is_uniform(grays[name]):
+            continue
+        stable, rich, late = look_scores(names, grays, i)
+        text = text_scores.get(name, 0.0)
+        ranked.append((TEXT_WEIGHT * text + (1 - TEXT_WEIGHT) * (ws * stable + wr * rich + wl * late), i, Candidate(name, 0.0, text, stable, rich)))
+    ranked.sort(key=lambda r: (-r[0], -r[1]))
+    kept: list[tuple[float, int, Candidate]] = []
+    for item in ranked:
+        if all(diff(grays[item[2].frame], grays[k[2].frame]) >= DUPLICATE_DIFF for k in kept):
+            kept.append(item)
+    return [replace(c, score=round(score, 3), text=round(c.text, 3), stable=round(c.stable, 3), rich=round(c.rich, 3)) for score, _, c in kept]
+
+
+def confidence(top: Candidate | None, threshold: float) -> str | None:
+    """high: the text reads as a title, the frame has detail, and the text is strong or the frame holds
+    still. medium: the text reads as a title, or weaker text with a title-like look. low: a guess.
+    None: no frame to look at."""
+    if top is None:
+        return None
+    if top.text >= threshold:
+        return "high" if top.rich >= HIGH_RICH and (top.text >= STRONG_TEXT or top.stable >= HIGH_STABLE) else "medium"
+    return "medium" if top.text >= SOFT_TEXT and (top.stable + top.rich) / 2 >= SOFT_LOOK else "low"
 
 
 # --- title text --------------------------------------------------------------------------------
@@ -325,13 +377,15 @@ class RomAnalysis:
     title_score: float
     title_why: str
     auto_flags: list[AutoFlag]
+    title_confidence: str | None = None  # high, medium or low; None when there is no content frame
+    title_candidates: list[dict] = field(default_factory=list)  # the top Candidate dicts, best first
 
 
 def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str, list[dict]] | None, phrases: list[Phrase],
                 threshold: float = TITLE_THRESHOLD) -> RomAnalysis:
     """`frames` in time order as (name, gray); `ocr` maps frame name to its text lines, or None when OCR did not run."""
     if not frames:
-        return RomAnalysis(None, "no frame", None, None, 0.0, "", [])
+        return RomAnalysis(None, "no frame", None, None, 0.0, "", [], None, [])
     names = [n for n, _ in frames]
     grays = dict(frames)
     scores: dict[str, TitleScore] = {}
@@ -339,7 +393,11 @@ def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str
         scores = {n: title_score(ocr[n], header_name, phrases) for n in names if n in ocr and not is_uniform(grays[n])}
     best = max(scores, key=lambda n: (scores[n].score, names.index(n)), default=None)
     detected = None if ocr is None else bool(best and scores[best].score >= threshold)
-    rep, reason = pick_representative(names, grays, {n: s.score for n, s in scores.items()}, bool(detected))
+    ranked = rank_candidates(names, grays, {n: sc.score for n, sc in scores.items()})
+    top = ranked[0] if ranked else None
+    level = confidence(top, threshold)
+    rep = top.frame if top else None
+    reason = "no content frame" if top is None else "title screen" if level in ("high", "medium") else "best guess"
     flags: list[AutoFlag] = []
     strip = [g for _, g in frames]
     hits = bottom_half_blank(strip)
@@ -349,8 +407,9 @@ def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str
     largest = static_strip(strip)
     if largest is not None and largest <= STATIC_MAX_DIFF:
         flags.append(AutoFlag("static", names[-1], round(largest, 2), f"the last {max(STATIC_MIN_FRAMES, math.ceil(len(strip) / 2))} frames differ by at most {largest:.2f} of 255"))
-    return RomAnalysis(rep, reason, detected, best if detected else None, scores[best].score if best else 0.0,
-                       scores[best].why if detected and best else "", flags)
+    title = top.frame if detected and top else None
+    return RomAnalysis(rep, reason, detected, title, scores[title].score if title in scores else 0.0,
+                       scores[title].why if title in scores else "", flags, level, [c.to_dict() for c in ranked[:CANDIDATES]])
 
 
 def frame_order(entry: library.LibraryEntry) -> list[library.FrameRef]:
@@ -412,7 +471,27 @@ def pr(truth: set[str], predicted: set[str], universe: set[str]) -> dict:
             "missed": sorted(truth - predicted), "not_labelled_hits": sorted(predicted - truth - universe)}
 
 
-def calibrate(entries: list[library.LibraryEntry], pins: list, approved: set[str]) -> dict:
+def title_frame_report(entries: list[library.LibraryEntry], pins: list, labels: list) -> dict:
+    """How the ranked candidates and their confidence fare against the person's frames: a pin note saying "title"
+    and the review's labels (a label overrides a pin on the same ROM; `none` means no candidate was the title)."""
+    truth: dict[str, str | None] = {p.rom_sha12: p.frame for p in pins if p.kind == "note" and mentions(vars_of(p), "title")}
+    truth.update({label.rom_sha12: label.frame for label in labels})
+    buckets: dict[str, dict[str, int]] = {}
+    for e in entries:
+        if e.id not in truth or not e.title_candidates:
+            continue
+        frames = [c["frame"] for c in e.title_candidates]
+        b = buckets.setdefault(e.title_confidence or "none", {"labelled": 0, "top1": 0, "top3": 0, "no_title_among_candidates": 0})
+        b["labelled"] += 1
+        b["top1"] += bool(frames and frames[0] == truth[e.id])
+        b["top3"] += truth[e.id] in frames
+        b["no_title_among_candidates"] += truth[e.id] is None
+    total = {k: sum(b[k] for b in buckets.values()) for k in ("labelled", "top1", "top3", "no_title_among_candidates")}
+    return {"labelled": total, "by_confidence": buckets,
+            "labels": {r: sum(1 for label in labels if label.result == r) for r in ("confirmed", "picked", "none")}}
+
+
+def calibrate(entries: list[library.LibraryEntry], pins: list, approved: set[str], labels: list | None = None) -> dict:
     """Precision and recall of the automatic results against the human labels: pins saying "bottom half" for
     bottom_half_blank, pins saying "title" for title_detected; ROMs approved as shown count as negatives
     for bottom_half_blank (a person looked and signed off)."""
@@ -423,7 +502,9 @@ def calibrate(entries: list[library.LibraryEntry], pins: list, approved: set[str
     titled = {e.id for e in entries if e.title_detected}
     negatives = approved - positives_bh
     report = {"bottom_half_blank": pr(positives_bh, flagged, negatives), "title_detected": pr(positives_title, titled, set()),
-              "static": {"flagged": len(static)}, "approved_flagged_bottom_half": sorted(approved & flagged)}
+              "static": {"flagged": len(static)}, "approved_flagged_bottom_half": sorted(approved & flagged),
+              "title_frames": title_frame_report(entries, pins, labels or []),
+              "title_confidence": {c: sum(1 for e in entries if e.title_confidence == c) for c in ("high", "medium", "low")}}
     report["title_frame_matches_label"] = sorted(
         p.rom_sha12 for p in pins if p.kind == "note" and mentions(vars_of(p), "title")
         and any(e.id == p.rom_sha12 and e.title_frame == p.frame for e in entries))
@@ -441,5 +522,6 @@ def apply_analysis(entries: list[library.LibraryEntry], results: dict[str, RomAn
         r = results.get(e.key)
         out.append(e if r is None else replace(
             e, rep_frame=r.rep_frame, rep_reason=r.rep_reason, title_detected=r.title_detected, title_frame=r.title_frame,
-            title_score=r.title_score, title_why=r.title_why, auto_flags=[f.to_dict() for f in r.auto_flags]))
+            title_score=r.title_score, title_why=r.title_why, auto_flags=[f.to_dict() for f in r.auto_flags],
+            title_confidence=r.title_confidence, title_candidates=r.title_candidates))
     return out
