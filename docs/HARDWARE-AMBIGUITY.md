@@ -462,8 +462,8 @@ next lane doesn't argue it again and a capture can settle it later.
 
 - **Decision:** a combined `FillRectangle` reading `TEXEL0` or `TEXEL1`
   reads the all-zero texel for both. `TEXEL0` already did; `TEXEL1` is
-  admitted on the same ground. Each such fill counts the `Unmodeled` diag
-  `rdp.fill_rect_texel_zero` (`targets/fill.rs`).
+  admitted on the same ground. Each visible fill reading either texel
+  counts the `Unmodeled` diag `rdp.fill_rect_texel_zero` (`targets/fill.rs`).
 - **Alternatives:** refuse the draw (fn64-render-reference refuses any
   texel input on a combined `G_FILLRECT`, "carries no texture
   coordinates"); sample the tile at S = T = 0, as an untextured raw
@@ -473,7 +473,9 @@ next lane doesn't argue it again and a capture can settle it later.
   public says what the texture unit outputs while one runs in one- or
   two-cycle mode.
 - **ROMs:** on main 79e56cd7, a 180-second Stage D run aborts on the
-  slot-C `Texel1` refusal in af2ac2550273.
+  slot-C `Texel1` refusal in af2ac2550273. On d7f9fe6cf, the same refusal
+  occurs at field 4961. A second fill on cd5fb12c0295 reads `TEXEL1` in
+  alpha slot A at field 7611, multiplied by environment alpha in cycle 0.
 - **Settle:** a one-cycle `FILL_RECTANGLE` with color `TEXEL0` (then
   `TEXEL1`) passed through, after loading a non-zero texture into TMEM and
   setting tile 0 (then tile 1) to cover it, read back from the color image.

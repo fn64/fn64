@@ -581,6 +581,30 @@ fn a_combined_fill_reading_texel1_reads_the_same_zero_texel_as_texel0() {
     assert_eq!(texel1.pixel(5, 3), 0x0001, "white PRIMITIVE * the zero texel");
 }
 
+/// Alpha A is observable through the 0x80 threshold. A zero texel fails
+/// it, leaving the clear intact, while ONE passes and draws the primitive.
+#[test]
+fn combined_fill_texel1_alpha_is_zero() {
+    let fill = |alpha_a| {
+        Rdp::new(16, 8)
+            .cycle(CycleType::One)
+            .dither_disabled()
+            .other_mode_low(1)
+            .combine(crate::wire_words::combine_wire(
+                [8, 8, 16, D_SLOT_PRIMITIVE],
+                [alpha_a, 7, 3, 7],
+            ))
+            .prim_color(0xF808_F0FF)
+            .state([0x3900_0000, 0x80]) // SetBlendColor
+            .fill_rect(2, 1, 12, 6)
+            .run()
+    };
+    let texel1 = fill(2);
+    assert_eq!(texel1.bytes, fill(7).bytes);
+    assert_eq!(texel1.pixel(5, 3), CLEAR_COLOR_RGBA16);
+    assert_ne!(fill(6).pixel(5, 3), CLEAR_COLOR_RGBA16);
+}
+
 const NOISE_CENSUS_CHILD: &str = "FN64_POWER_ON_CENSUS_CHILD";
 
 /// Child half of `noise_and_fill_texel_reads_count_unmodeled_diags` (the
@@ -602,6 +626,8 @@ fn noise_census_child() {
         .cycle(CycleType::One)
         .combine(crate::wire_words::combine_wire([D_SLOT_PRIMITIVE, 8, 2, 6], [7, 7, 7, 6]))
         .fill_rect(2, 1, 12, 6)
+        // An empty second fill never reads the texel.
+        .fill_rect(12, 1, 2, 6)
         .run();
     Rdp::new(16, 8)
         .cycle(CycleType::One)
