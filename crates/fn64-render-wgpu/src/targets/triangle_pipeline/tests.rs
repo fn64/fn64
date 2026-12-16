@@ -1829,36 +1829,22 @@ fn the_two_lanes_column_narrowings_differ_but_cannot_reach_a_different_byte() {
 /// **D-DIRECT-FORMATS: which formats each lane admits with the TLUT
 /// off.**
 ///
-/// `decode_direct_texel` (`tmem/texel.rs:494-511`) admits SEVEN direct
-/// pairs -- RGBA16, RGBA32, IA4, IA8, IA16, I4, I8 -- plus the CI4/CI8
-/// TLUT-disabled alias to I8 and the CI16 alias to IAIA. `tmem_sample.wgsl`'s disabled arm
-/// (`sample_committed_rgba16_three_nearest`) admits exactly ONE:
-/// `format == RGBA && size == Bits16`.
-///
-/// This gap is deliberate and documented in the shader's header ("RGBA32,
-/// IA4/IA8/IA16, I4/I8, and YUV direct decodes are still not ported
-/// here"), so it is a port frontier, not a defect. It is pinned anyway
-/// because it is the largest single CPU/GPU disagreement in the texel
-/// path and it is silent: nothing else asserts its size, so a lane
-/// widening one side would not learn that the other is behind.
-///
-/// The pin is against `is_supported_direct_format`
-/// (`tmem/gpu_projection.rs:281-286`) -- the host-side mirror of the
-/// shader's own condition -- so it fails the moment the mirror and the
-/// CPU decoder's admitted set drift further apart or closer together
-/// without the other being updated.
+/// The CPU admits seven standard direct pairs and the RGBA4/8 and I16
+/// aliases. The diagnostic shader still accepts only direct RGBA16.
+/// Check its host-side mirror against the CPU decoder. CI aliases go
+/// through the separate indexed decoder and are outside this table.
 ///
 /// **Reaches WM2000**: WM2000's second measured tile is RGBA16 with the
 /// TLUT disabled, which is the one pair BOTH lanes admit. Every other
 /// direct pair in this table is refused by the shader and accepted by
 /// the CPU reader.
 #[test]
-fn the_disabled_tlut_arm_admits_seven_pairs_on_the_cpu_and_one_on_the_gpu() {
+fn the_disabled_tlut_arm_admits_ten_direct_pairs_on_the_cpu_and_one_on_the_gpu() {
     use crate::{ImageFormat, PixelSize};
 
-    // The CPU's seven direct pairs, hand-listed from
-    // `decode_direct_texel`'s own match arms.
     let direct_pairs = [
+        (ImageFormat::Rgba, PixelSize::Bits4),
+        (ImageFormat::Rgba, PixelSize::Bits8),
         (ImageFormat::Rgba, PixelSize::Bits16),
         (ImageFormat::Rgba, PixelSize::Bits32),
         (ImageFormat::IntensityAlpha, PixelSize::Bits4),
@@ -1866,6 +1852,7 @@ fn the_disabled_tlut_arm_admits_seven_pairs_on_the_cpu_and_one_on_the_gpu() {
         (ImageFormat::IntensityAlpha, PixelSize::Bits16),
         (ImageFormat::Intensity, PixelSize::Bits4),
         (ImageFormat::Intensity, PixelSize::Bits8),
+        (ImageFormat::Intensity, PixelSize::Bits16),
     ];
 
     let mut gpu_admitted = Vec::new();
@@ -1884,12 +1871,11 @@ fn the_disabled_tlut_arm_admits_seven_pairs_on_the_cpu_and_one_on_the_gpu() {
             0,
         );
 
-        // CPU: every one of the seven decodes, with no TLUT.
         let raw_value = 0u32;
         let raw = crate::RawTexel::try_new(size, raw_value).unwrap();
         assert!(
             crate::decode_direct_texel(format, raw).is_ok(),
-            "{format:?}/{size:?} must be one of the CPU's seven direct \
+            "{format:?}/{size:?} must be one of the CPU's ten direct \
              pairs, or this table is wrong"
         );
 
@@ -1910,7 +1896,7 @@ fn the_disabled_tlut_arm_admits_seven_pairs_on_the_cpu_and_one_on_the_gpu() {
         gpu_admitted,
         vec![(ImageFormat::Rgba, PixelSize::Bits16)],
         "the shader's disabled arm ports exactly the RGBA16 pair; the \
-         CPU reader admits seven. If either set changes, the other must \
+         CPU reader admits ten. If either set changes, the other must \
          be re-checked -- that is the whole point of this pin."
     );
 }
