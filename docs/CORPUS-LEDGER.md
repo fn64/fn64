@@ -867,6 +867,8 @@ sha>`), not by date.
 | 69b26fe26 | VI holds the last complete row for filter neighbours beyond RDRAM and counts a black field if the origin itself selects absent RAM (#367) | Stage C and D bounds aborts on 83c4964d5137, c489d247f13d and 8160abe7d4b9 |
 | 48e5251b7 | A zero effective VI_WIDTH now yields a black field with no source fetch (#419) | Active-window assertion at boot on e34165bdcfcf |
 | f2af361e2 | Discovery-driven boots (reel, k10-probe, Stage D) default to GuestKernel and drop every boot binding and the dynamic recognizer, as `--force-guest-kernel` did; `--host-kernel` is the diagnostic arm, and the nightly's Lane 11 arm is now `census-host-kernel`. The A/B is #767 (HostKernel) vs #768 (forced GuestKernel) at 46d2efad, 341 ROMs: rc==0 316 to 313, B 332 to 334, C 285 to 309, NU 260 to 302. 3190fbb3e565, 88268ce770ff and c5b7cf3523de lose B, C and NU (guest `osContInit` before timer init, #413; on the nightly watch list); e6da7c261277 loses B. | Every census, reel and Stage D row from f2af361e2 on |
+| 79e56cd79 | Exact CIC-6101 IPL3 digest selects the header entry | Boot-bank admission for a8d31134f6d2 |
+| 1a83048d3 | A stable RSP poll can resume after a CPU signal or RDRAM update. Raw graphics joins the previous DP owner before committing registers (#342) | Instruction-bound exits on 1cc9cb70686b, d3b01e935aec and e8e3734c5d24, and a DP-busy exit on c489d247f13d under GuestKernel |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
