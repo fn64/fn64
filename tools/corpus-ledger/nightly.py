@@ -740,14 +740,18 @@ def write_report(night: Night) -> None:
     # An A/B arm's drops against its own base are the A/B section, not regressions.
     run_ids = {night.job_state(j["id"]).get("run_id") for j in night.jobs() if not j.get("diff_against")} - {None}
     regs = [r for k, r in L.logged_regressions(ldir / "regressions.jsonl").items() if k[0] in run_ids]
+    base_job = next((j for j in night.jobs() if j["kind"] == "census" and not j.get("diff_against")), None)
+    reel = reel_review(night, V, state, base_job)
     out += ["", "## Regressions", ""]
-    if not regs:
+    if not regs and not reel["tier_drops"]:
         out.append("None logged for tonight's runs.")
     for prev_sha, group in _by_prev(regs).items():
         out.append(f"Against main {prev_sha[:12] if prev_sha else '?'}: {len(group)}. {attribution(night, prev_sha)}")
         out += [f"- {r['rom'][:12]} {r['regression']} (run #{r['prev_run_id']} -> #{r['run_id']}); now: {r.get('signature') or 'no signature'}"
                 for r in group]
-    base_job = next((j for j in night.jobs() if j["kind"] == "census" and not j.get("diff_against")), None)
+    if reel["tier_drops"]:
+        out += [f"Approved frames whose ROM's Stage D tier dropped since approval: {len(reel['tier_drops'])}."]
+        out += reel["tier_drops"]
     if night.q.get("watch"):
         tonight = night.job_state(base_job["id"]).get("run_id") if base_job else None
         out += ["", "## Watch list", ""] + watch_section(night, V, state, tonight)
@@ -763,6 +767,8 @@ def write_report(night: Night) -> None:
     if base_job and base_job.get("diag_census"):
         out += ["", "## Unmodeled paths (default census, ranked by ROM count)", ""] + unmodeled_section(night, base_job)
         out += ["", "## Frozen registers (default census, ranked by ROM count)", ""] + frozen_section(night, base_job)
+    out += ["", "## Pin clusters (corpus reel, open pins)", ""] + reel["pins"]
+    out += ["", "## Approved drift (corpus reel approvals)", ""] + reel["drift"]
     perf_run = next((night.job_state(j["id"]).get("run_id") for j in night.jobs() if j["kind"] == "perf"), None)
     if perf_run:
         out += ["", "## Perf (AOT ms/VI)", ""] + perf_section(night, V, state, perf_run, regs)
@@ -902,6 +908,102 @@ def _by_prev(regs: list[dict]) -> dict:
     out: dict = {}
     for r in sorted(regs, key=lambda r: (r.get("prev_fn64_sha") or "", r["rom"])):
         out.setdefault(r.get("prev_fn64_sha"), []).append(r)
+    return out
+
+
+def fn64_range(night: Night, since: str | None, until: str) -> str:
+    if not since:
+        return "range unknown (the approval names no fn64 commit)"
+    try:
+        n = len(night.git("rev-list", "--first-parent", f"{since}..{until}").split())
+    except NightlyError:
+        return f"{since[:12]}..{until[:12]} is not on main's first-parent chain"
+    return f"range {since[:12]}..{until[:12]}, {n} main commit(s)"
+
+
+def reel_review(night: Night, V, state, base_job: dict | None) -> dict:
+    """The corpus reel's open pins and approvals, read only: report lines for Pin clusters and
+    Approved drift, and the approved frames whose Stage D tier dropped (they count as regressions).
+    A log that does not parse is an alert, not a skipped section."""
+    RR = night.night_module("reel_review")
+    pins_m, appr_m, lib_m = RR.reel_modules()
+    root = RR.reel_root()
+    if not (root / "library.json").is_file():
+        line = f"No reel library at {root}; `grid.py build` makes one."
+        return {"pins": [line], "drift": [line], "tier_drops": []}
+    try:
+        entries = {e.id: e for e in lib_m.read_library(root)}
+        built = json.loads((root / "library.json").read_text()).get("built_at")
+        open_pins = [p for p in pins_m.PinStore(root / "pins.jsonl").current().values() if p.status == "open"]
+        approved = [a for a in appr_m.ApprovalStore(root / "approvals.jsonl").current() if a.status == "approved"]
+        ff = RR.ffmpeg()
+        drift = RR.approved_drift(approved, entries, root, (lambda p: appr_m.image_phash(ff, p)) if ff else None,
+                                  appr_m.hamming)
+    except (pins_m.PinError, appr_m.ApprovalError, SystemExit, ValueError, KeyError, TypeError) as err:
+        what = f"the corpus reel's library, pins or approvals under {root} do not read: {err}"
+        raise_alert(None, f"nightly {night.dir.name}: {what}")
+        line = f"ERROR: {what}. This section stays empty until they read."
+        return {"pins": [line], "drift": [line], "tier_drops": []}
+    return {"pins": pin_cluster_lines(night, RR, V, state, base_job, open_pins, entries),
+            "drift": drift_lines(night, drift, built, ff),
+            "tier_drops": [f"- {d['rom']} frame {d['frame']}: Stage D {d['tier'][0]} -> {d['tier'][1]} (approval "
+                           f"{d['approval']}); {fn64_range(night, d['approved_fn64'], night.sha)}."
+                           for d in drift if d["tier_drop"]]}
+
+
+def pin_cluster_lines(night: Night, RR, V, state, base_job: dict | None, open_pins: list, entries: dict) -> list[str]:
+    if not open_pins:
+        return ["No open pins."]
+    keys = {e.id: e.key for e in entries.values() if e.id in {p.rom_sha12 for p in open_pins}}
+    census = night.dir / base_job["id"] / "diag-census" if base_job else night.dir / "no-census"
+    diag = RR.diag_by_rom(census, state.key_of, DIAG_WORK_KINDS, COUNTER_NAMES)
+    clusters = RR.pin_clusters(open_pins, entries, RR.ledger_rows(V, state, keys), diag)
+    out = [f"{len(open_pins)} open pins on {len({p.rom_sha12 for p in open_pins})} ROMs in {len(clusters)} clusters, "
+           f"most ROMs first. A group of {RR.FILE_MIN_ROMS}+ ROMs sharing a signature is ready to file: its draft "
+           "goes to `pin-tickets/`, and nothing is filed. Stages and signatures are the latest main; unmodeled "
+           "and frozen come from tonight's diag census.", "",
+           "| # | cluster | route | ROMs | pins | shared (ROMs) | ready |", "|---|---|---|---|---|---|---|"]
+    drafts = []
+    for n, c in enumerate(clusters, 1):
+        shared = "; ".join(f"`{RR._short(g['shared'] or 'no signature', 50)}` ({len(g['roms'])})" for g in c["groups"][:3])
+        ready = [g for g in c["groups"] if g["ready"]]
+        label = RR.cluster_label(c).replace("|", chr(92) + "|")
+        out.append(f"| {n} | {label} | {c['route']} | {len(c['roms'])} | {len(c['pins'])} | {shared} | {len(ready) or ''} |")
+        for g in ready:
+            path = night.dir / "pin-tickets" / f"{n:02d}-{len(drafts) + 1:02d}.md"
+            private_dir(path.parent)
+            path.write_text(RR.draft_ticket(c, g, night.dir.name, night.sha))
+            os.chmod(path, 0o600)
+            drafts.append(f"- Ready to file: cluster {n}, `{RR._short(g['shared'], 80)}` on {len(g['roms'])} ROMs "
+                          f"({c['route']}); draft `pin-tickets/{path.name}`.")
+    out += [""] + (drafts or ["No group is ready to file yet."]) + ["", "ROMs per cluster:"]
+    for n, c in enumerate(clusters, 1):
+        for r in c["roms"]:
+            extra = "; ".join(x for x in (", ".join(r["unmodeled"]), "frozen " + ", ".join(r["frozen"]) if r["frozen"] else "") if x)
+            out.append(f"- {n}: {r['rom']} [{r['stages'] or '?'}; Stage D {r['d_tier'] or '-'}"
+                       f"{'; ' + r['blocker'] if r['blocker'] else ''}] {RR._short(r['signature'] or 'no signature', 90)}"
+                       f"{'; ' + extra if extra else ''}")
+    return out
+
+
+def drift_lines(night: Night, drift: list[dict], built: str | None, ff: str | None) -> list[str]:
+    if not drift:
+        return ["No approved frames."]
+    count = lambda state: sum(d["state"] == state for d in drift)
+    cands = [d for d in drift if d["candidate"]]
+    out = [f"{len(drift)} approved frames against the library built {built}: unchanged {count('unchanged')}; "
+           f"perceptual match, other bytes {count('perceptual_match')} (informational); missing {count('missing')}"
+           + (f"; changed, not compared {count('changed')} (no ffmpeg)" if not ff else "")
+           + f"; regression candidates {len(cands)} (perceptual mismatch {count('perceptual_mismatch')}, "
+           f"tier drop {sum(d['tier_drop'] for d in drift)})."]
+    for d in cands:
+        why = [f"{d['distance']} of 64 hash bits differ" if d["state"] == "perceptual_mismatch" else "",
+               f"Stage D {d['tier'][0]} -> {d['tier'][1]}" if d["tier_drop"] else ""]
+        out.append(f"- REGRESSION CANDIDATE {d['rom']} frame {d['frame']}: {'; '.join(w for w in why if w)}; "
+                   f"{fn64_range(night, d['approved_fn64'], d['current_fn64'] or night.sha)}.")
+    out += [f"- {d['rom']} frame {d['frame']}: {d['state'].replace('_', ' ')}"
+            + (f", {d['distance']} bits" if d["distance"] is not None else "") + "."
+            for d in drift if not d["candidate"] and d["state"] != "unchanged"]
     return out
 
 

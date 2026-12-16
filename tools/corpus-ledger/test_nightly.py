@@ -3,6 +3,7 @@
     python3 tools/corpus-ledger/test_nightly.py
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -114,7 +115,9 @@ class NightlyTests(unittest.TestCase):
             entries.append({"sha256": sha, "path": str(roms / f"rom{i}.z64")})
         index = root / "index.json"
         index.write_text(json.dumps({"entries": entries}))
-        env = {"FN64_LEDGER_INDEX": str(index), "FN64_RUN_SLOT": "off", "FN64_NIGHTLY_QUIET": "1"}
+        self.reel = root / "reel"
+        env = {"FN64_LEDGER_INDEX": str(index), "FN64_RUN_SLOT": "off", "FN64_NIGHTLY_QUIET": "1",
+               "FN64_NIGHTLY_REEL_ROOT": str(self.reel)}
         for patcher in (mock.patch.dict(os.environ, env), mock.patch.object(nightly.os, "getloadavg", lambda: (1.0, 1.0, 1.0))):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -301,6 +304,85 @@ class NightlyTests(unittest.TestCase):
         self.queue([], watch=[{"rom": "XYZ", "good_run": 1}])
         with self.assertRaisesRegex(nightly.NightlyError, "watch entry"):
             nightly.load_queue()
+
+    def test_pin_clusters_and_approved_drift_read_the_reel_and_never_write_it(self):
+        sys.path.insert(0, str(TOOL.parent / "corpus-reel"))
+        import approvals
+        import pins
+
+        prev = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD~1"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        frames = self.reel / "frames"
+        frames.mkdir(parents=True)
+        roms = []
+        for i, (sha, tier) in enumerate(zip(ROMS, ("D1", "D0", "none"))):
+            refs = []
+            for name in ("r-first", "r-last"):
+                (frames / f"{sha[:12]}-{name}.jpg").write_bytes(f"frame {i} {name}".encode())
+                refs.append({"name": name, "label": name, "path": f"frames/{sha[:12]}-{name}.jpg", "source": f"cap{i}",
+                             "field": 100, "fn64_sha": self.sha})
+            roms.append({"key": sha, "id": sha[:12], "title": f"Title {i}", "stages": {"A": True, "B": True, "C": True, "NU": True},
+                         "d_tier": tier, "blocker": "static_screen", "frame_state": "frame", "first": "r-first",
+                         "steady": "r-last", "frames": refs})
+        (self.reel / "library.json").write_text(json.dumps({"schema": "fn64.corpus-library.v2", "built_at": "T0", "roms": roms}))
+        store = pins.PinStore(self.reel / "pins.jsonl")
+        for n, sha in enumerate(ROMS):
+            store.create(f"pin-0000000{n}", {"rom_sha12": sha[:12], "capture": "cap", "frame": "r-first", "field": 100,
+                                             "x": 0.5, "y": 0.5, "kind": "press",
+                                             "payload": {"button": "A", "after_s": None, "when_screen_shows": True}})
+        for n, sha in enumerate(ROMS[:2], 3):
+            store.create(f"pin-0000000{n}", {"rom_sha12": sha[:12], "capture": "cap", "frame": "r-last", "field": 100,
+                                             "x": 0.5, "y": 0.5, "kind": "visual_bug",
+                                             "payload": {"category": "wrong-colour", "severity": "high", "note": "Title 0 sky"}})
+        store.update("pin-00000004", {"status": "resolved"})
+        appr = approvals.ApprovalStore(self.reel / "approvals.jsonl")
+        flat = "0000000000000000"
+        for n, (sha, frame, tier) in enumerate([(ROMS[0], "r-first", "D1"), (ROMS[1], "r-first", "D0"),
+                                                (ROMS[2], "r-first", "none"), (ROMS[0], "r-last", "D2")]):
+            data = (frames / f"{sha[:12]}-{frame}.jpg").read_bytes()
+            appr.approve(f"appr-0000000{n}", {"rom_sha12": sha[:12], "capture": "cap", "fn64_sha": prev, "frame": frame,
+                                              "field": 100, "content_sha256": hashlib.sha256(data).hexdigest(),
+                                              "phash": flat, "d_tier": tier})
+        (frames / f"{ROMS[1][:12]}-r-first.jpg").write_bytes(b"near")
+        (frames / f"{ROMS[2][:12]}-r-first.jpg").write_bytes(b"far")
+        fake = self.probe.parent / "ffmpeg"
+        fake.write_text("#!/usr/bin/env python3\nimport sys\ndata = open(sys.argv[sys.argv.index('-i') + 1], 'rb').read()\n"
+                        "g = list(range(72))\nif data == b'far': g.reverse()\nif data == b'near': g[0], g[1] = 1, 0\n"
+                        "sys.stdout.buffer.write(bytes(g))\n")
+        fake.chmod(0o755)
+        logs = {p: p.read_bytes() for p in (self.reel / "pins.jsonl", self.reel / "approvals.jsonl")}
+        self.queue([{"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+                     "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}}])
+        night = self.night()
+        with mock.patch.dict(os.environ, {"FN64_REEL_FFMPEG": str(fake)}):
+            self.assertTrue(night.run())
+        report = (night.dir / "report.md").read_text()
+        self.assertIn("4 open pins on 3 ROMs in 2 clusters", report)
+        self.assertIn("| 1 | press / A / screen: static_screen | Stage D explorer rule | 3 | 3 | `screen: static_screen` (3) | 1 |", report)
+        self.assertIn("| 2 | visual_bug / wrong-colour | render/runtime ticket | 1 | 1 | `no signature` (1) |  |", report)
+        self.assertIn("- Ready to file: cluster 1, `screen: static_screen` on 3 ROMs (Stage D explorer rule); "
+                      "draft `pin-tickets/01-01.md`.", report)
+        draft = night.dir / "pin-tickets" / "01-01.md"
+        self.assertEqual(draft.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("Title", draft.read_text())
+        self.assertIn(f"| {ROMS[2][:12]} | 1 | r-first (100 @ {self.sha[:12]}) |", draft.read_text())
+        self.assertIn(f"- 1: {ROMS[2][:12]} [C; Stage D none; static_screen] crates/fn64-abi/src/a.rs", report)
+        self.assertIn("4 approved frames against the library built T0: unchanged 2; perceptual match, other bytes 1 "
+                      "(informational); missing 0; regression candidates 2 (perceptual mismatch 1, tier drop 1).", report)
+        self.assertIn(f"- REGRESSION CANDIDATE {ROMS[2][:12]} frame r-first: 64 of 64 hash bits differ; range "
+                      f"{prev[:12]}..{self.sha[:12]}, 1 main commit(s).", report)
+        self.assertIn(f"- REGRESSION CANDIDATE {ROMS[0][:12]} frame r-last: Stage D D2 -> D1;", report)
+        self.assertIn(f"- {ROMS[1][:12]} frame r-first: perceptual match, 1 bits.", report)
+        self.assertIn("Approved frames whose ROM's Stage D tier dropped since approval: 1.", report)
+        self.assertNotIn("None logged for tonight's runs.", report)
+        self.assertEqual({p: p.read_bytes() for p in logs}, logs)
+        # A log that does not parse is an alert and an ERROR line, not a quiet empty section.
+        with open(self.reel / "pins.jsonl", "a") as f:
+            f.write('{"schema": "nope"}\n')
+        nightly.write_report(night)
+        self.assertIn("ERROR: the corpus reel's library, pins or approvals", (night.dir / "report.md").read_text())
+        self.assertIn("do not read", nightly.ALERTS.read_text())
+        self.assertFalse((night.dir / "FAILED").exists())
 
     def test_a_failure_and_an_unfinished_window_alert(self):
         self.queue([{"id": "cmd", "kind": "command", "priority": 1, "enabled": True, "argv": ["false"]}])

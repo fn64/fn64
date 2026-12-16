@@ -629,7 +629,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   - job status;
   - A, B, C, NU, D1 and D2 before and after, with deltas;
   - regressions logged for the night's main runs, with the main commits
-    since each baseline and any Behavior changes row among them;
+    since each baseline and any Behavior changes row among them, and the
+    approved reel frames whose ROM's Stage D tier dropped since approval
+    (see Approved drift below);
   - the watch list, when the queue has one;
   - each A/B arm's stage moves;
   - the top 5 failure signatures in the default census, with example ROM
@@ -645,11 +647,36 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     (`counter_read`, docs/UNMODELED-CENSUS.md) some ROM re-read after device
     time moved without ever seeing it change, ranked by ROM count, with its
     stale and total reads in those ROMs and example ROM prefixes;
+  - pin clusters: the corpus reel's open pins (`reel/pins.jsonl`),
+    grouped by what was pinned. A visual bug groups by its category, a press
+    by its button and the screen Stage D stopped on (its blocker), an expect
+    by its folded text. Each pinned ROM is joined to its ledger stages, Stage
+    D tier and blocker, signature, top unmodeled ids and frozen registers.
+    Clusters rank by distinct ROMs, each with its automation route: visual
+    bug to a render/runtime ticket, press to a Stage D explorer rule, expect
+    to an oracle check. A cluster where at least 3 ROMs share a signature
+    (the press screen, for press pins) is ready to file: the night writes a
+    draft to `nightly/<date>/pin-tickets/` and files nothing. Drafts name
+    ROMs by 12-hex prefix and leave out pin text;
+  - approved drift: each approval in `reel/approvals.jsonl` against the
+    library's current frame. Identical bytes are fine. Other bytes within 10
+    of 64 difference-hash bits are a perceptual match, listed as
+    informational; 10 is a common dHash cut-off, and the hash is luminance
+    only, so a hue-only change reads as a match. A wider difference, or a
+    Stage D tier below the tier at approval, is a REGRESSION CANDIDATE with
+    the fn64 range from the approval's build to the frame's. Without ffmpeg,
+    changed frames are counted as not compared;
   - perf: each rank's ms/VI against the previous perf run, with its trials,
     whether their frames matched and its top self-time frame. A rise over 5%
     is marked REGRESSION, followed by the main commits in the range. The
     section ends with the hotspots shared across ranks and each rank's top 10.
   `scoreboard` writes the summary's owned fields at the end of the night.
+- **The reel is read only:** the nightly never writes `library.json`,
+  `pins.jsonl` or `approvals.jsonl`. It reads them from the corpus reel's
+  default root, or from `FN64_NIGHTLY_REEL_ROOT`. No library means the two
+  sections say so. A library or log that does not parse appends to
+  `nightly/alerts.jsonl`, raises a macOS notification and puts an ERROR
+  line in both sections. The rest of the night still runs.
 - **Loud failure:** a failed job, a refused record or scoreboard, a window
   that closes on an unfinished job without a `pause_file`, or a night that never finished each do four
   things: write `nightly/<date>/FAILED`, append to `nightly/alerts.jsonl`,
