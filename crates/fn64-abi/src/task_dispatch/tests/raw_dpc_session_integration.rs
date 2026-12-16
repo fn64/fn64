@@ -963,6 +963,92 @@ fn threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification() 
     teardown();
 }
 
+/// A graphics task that completes while the CPU holds DPC_STATUS.FREEZE
+/// renders nothing and leaves its range latched, as a frozen END write does;
+/// CLR_FREEZE then releases it through the raw MMIO path (#412, the
+/// task_batch.rs:636 trap).
+#[test]
+fn rsp_task_completing_under_dp_freeze_latches_its_range_until_clear_freeze() {
+    const DPC_START: u32 = 0x100;
+    let bytes = words_to_be_bytes(&one_load_block_then_full_sync_words());
+    let dpc_end = DPC_START + bytes.len() as u32;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let task_addr = RdramAddr::from_offset(0);
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    u16::try_from(DPC_START).unwrap(),
+                ),
+                &bytes,
+            )
+            .expect("DMEM command write must succeed");
+        let program = [
+            addiu_zero(2, DPC_START),
+            mtc0(2, 8),
+            addiu_zero(3, 0b10),
+            mtc0(3, 11),
+            addiu_zero(4, dpc_end),
+            mtc0(4, 9),
+            0x0000_000d,
+        ];
+        let program: Vec<u8> = program.into_iter().flat_map(u32::to_be_bytes).collect();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
+                &program,
+            )
+            .expect("IMEM program write must succeed");
+    });
+    install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
+    register_threaded_session_backend(rdram.len());
+    assert!(crate::pi::write_live_device_mmio(
+        0xffff_ffff_a410_000c,
+        0x08
+    ));
+
+    let result = unsafe {
+        dispatch_lle_task(
+            rdram.as_mut_ptr(),
+            Some(task_addr),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    assert!(result.pending_raw_dpc_task_batch.is_none(), "a frozen RDP runs no batch");
+    assert_eq!(result.dp_full_sync, fn64_render::DpFullSyncStatus::NotReached);
+    let frozen = with_host(|host| host.device_fabric.snapshot());
+    assert_eq!(frozen.pending_dpc, None);
+    assert_eq!((frozen.dpc_current, frozen.dpc_end), (DPC_START, dpc_end));
+    assert_ne!(frozen.dpc_status & fn64_runtime::DPC_STATUS_FREEZE, 0);
+
+    assert!(crate::pi::write_live_device_mmio(
+        0xffff_ffff_a410_000c,
+        0x04
+    ));
+    if crate::task_dispatch::async_lle_render_pending() {
+        crate::task_dispatch::join_async_lle_render_task(
+            crate::RenderBatchJoinCause::LaterGraphics,
+        );
+    }
+    assert_eq!(
+        crate::pi::read_live_device_mmio(0xffff_ffff_a410_0008),
+        Some(dpc_end),
+        "CLR_FREEZE releases the latched range"
+    );
+
+    teardown();
+}
+
 #[derive(Clone, Copy)]
 enum TextureSourceOverwrite {
     None,

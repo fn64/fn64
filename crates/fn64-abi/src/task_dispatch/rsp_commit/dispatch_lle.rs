@@ -369,7 +369,22 @@ pub(crate) unsafe fn dispatch_lle_task(
     // forced every 1-run FIFO graphics task onto synchronous `try_dispatch_raw_dpc_via_session`,
     // bypassing `ThreadedRenderBackend` and stalling the emulation thread for
     // the entire RDP rasterization duration.
+    // The RDP fetches nothing while DPC_STATUS.FREEZE is set. A task that
+    // completes under a CPU-held freeze leaves its range latched until the
+    // CLR_FREEZE write releases it (`DPC_STATUS_REG` in the device fabric).
+    // The per-stream path below latches it; the task batch would activate it
+    // at once (#412). A second run needs the RDP to drain the first, so on
+    // hardware the RSP stalls and never completes the task.
+    let dp_frozen = with_host(|host| {
+        host.device_fabric.snapshot().dpc_status & fn64_runtime::DPC_STATUS_FREEZE != 0
+    });
+    assert!(
+        !dp_frozen || coalesced_dp_runs.len() <= 1,
+        "RSP task completed with {} DP runs while DPC_STATUS.FREEZE is set; the RSP stall this implies on hardware is not modeled",
+        coalesced_dp_runs.len()
+    );
     let task_batch = !coalesced_dp_runs.is_empty()
+        && !dp_frozen
         && raw_dpc_task_batch_enabled()
         && RAW_DPC_SESSION.with(|cell| cell.borrow().is_some())
         && RENDER_BACKEND.with(|cell| {
