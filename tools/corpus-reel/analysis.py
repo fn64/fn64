@@ -15,8 +15,14 @@ candidate is the tile's picture; the top three, with a high, medium or low confi
 title review. Near-identical frames count once.
 
 Auto flags (shown as `auto` pins, never written to the pin log):
-    bottom_half_blank  the picture stops at about the middle of the frame and everything below is one level
-    static             the last frames of the filmstrip are the same picture
+    bottom_half_blank  the picture stops at about the middle of the frame over one level, or Vision's attention
+                       has almost nothing in the lower half
+    static             the last frames of the filmstrip are one picture (feature-print distance)
+    lopsided           Vision's attention sits in one half of most frames (text prompts that fill only the top)
+
+Vision (`vision.swift`, on-device, cached in `<root>/analysis/vision.json`) gives each frame a feature print,
+an attention-saliency grid and aesthetics and utility scores; they also drive near-duplicate frames, the
+tie-break between title candidates, the look-alike index and the changed-since-approved distance.
 
 Title screens. Each non-uniform frame is read with Apple's Vision framework (`ocr.swift`, compiled once
 with the system `swiftc`) and scored against the ROM header's internal name and a data file of common
@@ -25,6 +31,7 @@ title phrases (`title_phrases.json`). Both thresholds were set against the human
 """
 from __future__ import annotations
 
+import array
 import base64
 import difflib
 import hashlib
@@ -71,6 +78,16 @@ FUZZY_MIN = 0.8
 TITLE_THRESHOLD = 0.6
 PHRASES_PATH = HERE / "title_phrases.json"
 OCR_SOURCE = HERE / "ocr.swift"
+VISION_SOURCE = HERE / "vision.swift"
+EMPTY_SIDE = {"top": (0.5, 0.75), "bottom": (0.5, 0.25), "left": (0.75, 0.5), "right": (0.25, 0.5)}  # the marker sits opposite the content
+SAL = 16  # the attention saliency grid is SAL by SAL
+FP_SAME = 0.3  # feature-print distance at or under which two frames are one screen (neighbour pairs split at 0.3 to 0.6)
+FP_STATIC_MAX = 0.3  # the later strip's largest neighbour distance at or under which the picture is not moving
+SALIENT_BOTTOM_MAX = 0.05  # share of attention in the lower half at or under which a frame has nothing salient down there
+LOPSIDED_SHARE = 0.85  # share of attention in one half of the frame for a lopsided frame
+LOPSIDED_FRAMES = 0.7  # share of the non-uniform frames that must be lopsided to the same side
+TIE_EPS = 0.03  # candidate scores within this are tied; aesthetics break the tie
+SIMILAR_NEIGHBOURS, SIMILAR_MAX = 6, 0.9  # other ROMs frames kept per frame, and how far a feature print may be to count as alike
 
 
 # --- gray thumbnails and per-frame statistics ---------------------------------------------------
@@ -139,9 +156,15 @@ def bottom_half_blank_frame(gray: bytes) -> bool:
     return CUT_LOW <= ends <= CUT_HIGH and lower_flat >= UNIFORM_SHARE and statistics.pstdev(rows(gray, 0, 0.4)) >= BOTTOM_TOP_STD
 
 
-def bottom_half_blank(grays: list[bytes]) -> list[int]:
-    """Indexes of the filmstrip frames showing the cut when enough of the strip does, else none."""
-    hits = [i for i, g in enumerate(grays) if bottom_half_blank_frame(g)]
+def bottom_half_blank(grays: list[bytes], looks: list[Look | None] | None = None) -> list[int]:
+    """Indexes of the filmstrip frames showing the cut when enough of the strip does, else none. A frame shows
+    it when the picture stops near the middle over a flat bottom, or when Vision's attention has almost
+    nothing in the lower half of a frame that is not uniform."""
+    def cut(i: int, g: bytes) -> bool:
+        look = looks[i] if looks else None
+        return bottom_half_blank_frame(g) or (look is not None and not is_uniform(g) and look.bottom_share <= SALIENT_BOTTOM_MAX)
+
+    hits = [i for i, g in enumerate(grays) if cut(i, g)]
     if grays and len(hits) >= min(2, len(grays)) and len(hits) / len(grays) >= BOTTOM_MIN_SHARE:
         return hits
     return []
@@ -154,6 +177,36 @@ def static_strip(grays: list[bytes]) -> float | None:
         return None
     tail = grays[-max(STATIC_MIN_FRAMES, math.ceil(len(grays) / 2)):]
     return max(diff(a, b) for a, b in zip(tail, tail[1:]))
+
+
+@dataclass(frozen=True)
+class Look:
+    """What Vision says about one frame: its feature print, where attention falls, and how it rates."""
+    fp: array.array  # float32 feature print
+    attention: tuple[float, ...]  # SAL by SAL saliency, row-major from the top, summing to 1
+    aesthetics: float  # -1 to 1
+    utility: bool  # Vision thinks it is a utilitarian image (a document, a screenshot) and not a pleasing one
+
+    @classmethod
+    def from_record(cls, r: dict) -> Look:
+        fp = array.array("f")
+        fp.frombytes(base64.b64decode(r["fp"]))
+        return cls(fp, tuple(r["attention"]), float(r["aesthetics"]), bool(r["utility"]))
+
+    @property
+    def bottom_share(self) -> float:
+        return sum(self.attention[SAL * SAL // 2:])
+
+    def lopsided_side(self) -> str | None:
+        top = sum(self.attention[:SAL * SAL // 2])
+        left = sum(sum(self.attention[r * SAL:r * SAL + SAL // 2]) for r in range(SAL))
+        shares = {"top": top, "bottom": 1 - top, "left": left, "right": 1 - left}
+        side = max(shares, key=shares.get)
+        return side if shares[side] >= LOPSIDED_SHARE else None
+
+
+def fp_distance(a: Look, b: Look) -> float:
+    return math.dist(a.fp, b.fp)
 
 
 @dataclass(frozen=True)
@@ -182,8 +235,9 @@ def look_scores(names: list[str], grays: dict[str, bytes], index: int) -> tuple[
     return stable, rich, late
 
 
-def rank_candidates(names: list[str], grays: dict[str, bytes], text_scores: dict[str, float]) -> list[Candidate]:
-    """The non-uniform frames best first, a screen that repeats counted once (its later copy)."""
+def rank_candidates(names: list[str], grays: dict[str, bytes], text_scores: dict[str, float], looks: dict[str, Look] | None = None) -> list[Candidate]:
+    """The non-uniform frames best first, a screen that repeats counted once (its later copy). Scores within
+    TIE_EPS are tied and the better-rated frame (aesthetics, a utility image counting against) goes first."""
     ws, wr, wl = HEURISTIC_WEIGHTS
     ranked = []
     for i, name in enumerate(names):
@@ -191,13 +245,21 @@ def rank_candidates(names: list[str], grays: dict[str, bytes], text_scores: dict
             continue
         stable, rich, late = look_scores(names, grays, i)
         text = text_scores.get(name, 0.0)
-        ranked.append((TEXT_WEIGHT * text + (1 - TEXT_WEIGHT) * (ws * stable + wr * rich + wl * late), i, Candidate(name, 0.0, text, stable, rich)))
-    ranked.sort(key=lambda r: (-r[0], -r[1]))
-    kept: list[tuple[float, int, Candidate]] = []
-    for item in ranked:
-        if all(diff(grays[item[2].frame], grays[k[2].frame]) >= DUPLICATE_DIFF for k in kept):
-            kept.append(item)
-    return [replace(c, score=round(score, 3), text=round(c.text, 3), stable=round(c.stable, 3), rich=round(c.rich, 3)) for score, _, c in kept]
+        score = TEXT_WEIGHT * text + (1 - TEXT_WEIGHT) * (ws * stable + wr * rich + wl * late)
+        rated = looks[name].aesthetics - (1.0 if looks[name].utility else 0.0) if looks and name in looks else 0.0
+        ranked.append((round(score / TIE_EPS), rated, score, i, Candidate(name, 0.0, text, stable, rich)))
+    ranked.sort(key=lambda r: (-r[0], -r[1], -r[2], -r[3]))
+
+    def same(a: str, b: str) -> bool:
+        if looks and a in looks and b in looks:
+            return fp_distance(looks[a], looks[b]) <= FP_SAME
+        return diff(grays[a], grays[b]) < DUPLICATE_DIFF
+
+    kept: list[tuple[float, Candidate]] = []
+    for _, _, score, _, cand in ranked:
+        if not any(same(cand.frame, k.frame) for _, k in kept):
+            kept.append((score, cand))
+    return [replace(c, score=round(score, 3), text=round(c.text, 3), stable=round(c.stable, 3), rich=round(c.rich, 3)) for score, c in kept]
 
 
 def confidence(top: Candidate | None, threshold: float) -> str | None:
@@ -209,6 +271,28 @@ def confidence(top: Candidate | None, threshold: float) -> str | None:
     if top.text >= threshold:
         return "high" if top.rich >= HIGH_RICH and (top.text >= STRONG_TEXT or top.stable >= HIGH_STABLE) else "medium"
     return "medium" if top.text >= SOFT_TEXT and (top.stable + top.rich) / 2 >= SOFT_LOOK else "low"
+
+
+def static_prints(looks: list[Look]) -> float | None:
+    """The same as static_strip, in feature-print distance: the largest neighbour distance over the later half of the strip."""
+    if len(looks) < STATIC_MIN_FRAMES:
+        return None
+    tail = looks[-max(STATIC_MIN_FRAMES, math.ceil(len(looks) / 2)):]
+    return max(fp_distance(a, b) for a, b in zip(tail, tail[1:]))
+
+
+def lopsided(names: list[str], grays: dict[str, bytes], looks: dict[str, Look]) -> tuple[str, list[str]] | None:
+    """(side, frames) when most non-uniform frames keep their attention in one half of the picture."""
+    content = [n for n in names if n in looks and not is_uniform(grays[n])]
+    sides = {n: looks[n].lopsided_side() for n in content}
+    tally: dict[str, list[str]] = {}
+    for n, side in sides.items():
+        if side:
+            tally.setdefault(side, []).append(n)
+    if len(content) < 2 or not tally:
+        return None
+    side, hits = max(tally.items(), key=lambda kv: len(kv[1]))
+    return (side, hits) if len(hits) / len(content) >= LOPSIDED_FRAMES else None
 
 
 # --- title text --------------------------------------------------------------------------------
@@ -298,21 +382,29 @@ def title_score(lines: list[dict], header_name: str, phrases: list[Phrase]) -> T
 
 # --- the OCR runner ----------------------------------------------------------------------------
 
-def compile_ocr(root: Path, swiftc: str | None = None) -> Path:
-    """The Vision wrapper compiled with the system Swift toolchain, cached by source hash under `<root>/bin`."""
+def compile_tool(root: Path, source: Path, name: str, swiftc: str | None = None) -> Path:
+    """A Swift wrapper compiled with the system toolchain, cached by source hash under `<root>/bin`."""
     swiftc = swiftc or shutil.which("swiftc")
     if not swiftc:
-        raise RuntimeError("no swiftc on PATH: title-screen detection needs the macOS Swift toolchain")
-    digest = hashlib.sha256(OCR_SOURCE.read_bytes()).hexdigest()[:12]
-    out = library.store.private_dir(root / "bin") / f"ocr-{digest}"
+        raise RuntimeError(f"no swiftc on PATH: {name} needs the macOS Swift toolchain")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    out = library.store.private_dir(root / "bin") / f"{name}-{digest}"
     if not out.is_file():
         tmp = out.with_name(out.name + ".part")
-        run = subprocess.run(["nice", "-n", "10", swiftc, "-O", str(OCR_SOURCE), "-o", str(tmp)], capture_output=True, text=True, timeout=600)
+        run = subprocess.run(["nice", "-n", "10", swiftc, "-O", str(source), "-o", str(tmp)], capture_output=True, text=True, timeout=600)
         if run.returncode != 0:
             tmp.unlink(missing_ok=True)
             raise RuntimeError(f"swiftc failed: {run.stderr.strip()[-300:]}")
         tmp.replace(out)
     return out
+
+
+def compile_ocr(root: Path, swiftc: str | None = None) -> Path:
+    return compile_tool(root, OCR_SOURCE, "ocr", swiftc)
+
+
+def compile_vision(root: Path, swiftc: str | None = None) -> Path:
+    return compile_tool(root, VISION_SOURCE, "vision", swiftc)
 
 
 def run_ocr(binary: Path, paths: list[Path]) -> dict[str, list[dict]]:
@@ -327,6 +419,27 @@ def run_ocr(binary: Path, paths: list[Path]) -> dict[str, list[dict]]:
             raise RuntimeError(f"ocr could not read {Path(record['path']).name}: {record['error']}")
         out[record["path"]] = record["lines"]
     return out
+
+
+def run_vision(binary: Path, paths: list[Path]) -> dict[str, dict]:
+    """Feature print, attention grid, objectness boxes and aesthetics per image path, from one run of `vision features`."""
+    run = subprocess.run(["nice", "-n", "10", str(binary), "features"], input="\n".join(map(str, paths)) + "\n", capture_output=True, text=True, timeout=3600)
+    if run.returncode != 0:
+        raise RuntimeError(f"vision exited {run.returncode}: {run.stderr.strip()[-300:]}")
+    out = {}
+    for line in run.stdout.splitlines():
+        record = json.loads(line)
+        if "error" in record:
+            raise RuntimeError(f"vision could not read {Path(record['path']).name}: {record['error']}")
+        out[record["path"]] = record
+    return out
+
+
+def vision_distance(binary: Path, a: Path, b: Path) -> float:
+    run = subprocess.run(["nice", "-n", "10", str(binary), "distance", str(a), str(b)], capture_output=True, text=True, timeout=120)
+    if run.returncode != 0:
+        raise RuntimeError(f"vision distance failed: {run.stderr.strip()[-200:]}")
+    return float(run.stdout.strip())
 
 
 # --- the cache ---------------------------------------------------------------------------------
@@ -359,13 +472,14 @@ class Cache:
 
 @dataclass(frozen=True)
 class AutoFlag:
-    flag: str  # bottom_half_blank or static
+    flag: str  # bottom_half_blank, static or lopsided
     frame: str
     score: float
     note: str
+    at: tuple[float, float] = (0.5, 0.5)  # where the grid draws the marker: the empty part of the frame
 
     def to_dict(self) -> dict:
-        return {"flag": self.flag, "frame": self.frame, "score": self.score, "note": self.note}
+        return {"flag": self.flag, "frame": self.frame, "score": self.score, "note": self.note, "at": list(self.at)}
 
 
 @dataclass(frozen=True)
@@ -379,13 +493,15 @@ class RomAnalysis:
     auto_flags: list[AutoFlag]
     title_confidence: str | None = None  # high, medium or low; None when there is no content frame
     title_candidates: list[dict] = field(default_factory=list)  # the top Candidate dicts, best first
+    near_duplicates: list[list] = field(default_factory=list)  # [frame, later frame, feature-print distance] pairs that are one screen
 
 
 def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str, list[dict]] | None, phrases: list[Phrase],
-                threshold: float = TITLE_THRESHOLD) -> RomAnalysis:
-    """`frames` in time order as (name, gray); `ocr` maps frame name to its text lines, or None when OCR did not run."""
+                threshold: float = TITLE_THRESHOLD, looks: dict[str, Look] | None = None) -> RomAnalysis:
+    """`frames` in time order as (name, gray); `ocr` maps frame name to its text lines, or None when OCR did not run;
+    `looks` is what Vision said about each frame, or None when it did not run (the pixel rules stand in)."""
     if not frames:
-        return RomAnalysis(None, "no frame", None, None, 0.0, "", [], None, [])
+        return RomAnalysis(None, "no frame", None, None, 0.0, "", [], None, [], [])
     names = [n for n, _ in frames]
     grays = dict(frames)
     scores: dict[str, TitleScore] = {}
@@ -393,23 +509,38 @@ def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str
         scores = {n: title_score(ocr[n], header_name, phrases) for n in names if n in ocr and not is_uniform(grays[n])}
     best = max(scores, key=lambda n: (scores[n].score, names.index(n)), default=None)
     detected = None if ocr is None else bool(best and scores[best].score >= threshold)
-    ranked = rank_candidates(names, grays, {n: sc.score for n, sc in scores.items()})
+    ranked = rank_candidates(names, grays, {n: sc.score for n, sc in scores.items()}, looks)
     top = ranked[0] if ranked else None
     level = confidence(top, threshold)
     rep = top.frame if top else None
     reason = "no content frame" if top is None else "title screen" if level in ("high", "medium") else "best guess"
     flags: list[AutoFlag] = []
     strip = [g for _, g in frames]
-    hits = bottom_half_blank(strip)
+    seen = [looks.get(n) for n in names] if looks else None
+    hits = bottom_half_blank(strip, seen)
     if hits:
         flags.append(AutoFlag("bottom_half_blank", names[hits[-1]], round(len(hits) / len(strip), 2),
-                              f"{len(hits)} of {len(strip)} frames end near the middle with a flat bottom"))
-    largest = static_strip(strip)
-    if largest is not None and largest <= STATIC_MAX_DIFF:
-        flags.append(AutoFlag("static", names[-1], round(largest, 2), f"the last {max(STATIC_MIN_FRAMES, math.ceil(len(strip) / 2))} frames differ by at most {largest:.2f} of 255"))
+                              f"{len(hits)} of {len(strip)} frames show nothing in the lower half", (0.5, 0.75)))
+    tail = max(STATIC_MIN_FRAMES, math.ceil(len(strip) / 2))
+    if looks and all(n in looks for n in names):
+        moved = static_prints([looks[n] for n in names])
+        if moved is not None and moved <= FP_STATIC_MAX:
+            flags.append(AutoFlag("static", names[-1], round(moved, 2), f"the last {tail} frames are one picture (feature-print distance at most {moved:.2f})"))
+    else:
+        largest = static_strip(strip)
+        if largest is not None and largest <= STATIC_MAX_DIFF:
+            flags.append(AutoFlag("static", names[-1], round(largest, 2), f"the last {tail} frames differ by at most {largest:.2f} of 255"))
+    skew = lopsided(names, grays, looks) if looks and not hits else None
+    if skew:
+        side, frames_hit = skew
+        flags.append(AutoFlag("lopsided", frames_hit[-1], round(len(frames_hit) / sum(1 for n in names if not is_uniform(grays[n])), 2),
+                              f"the attention sits in the {side} of the frame on {len(frames_hit)} frames", EMPTY_SIDE[side]))
+    content = [n for n in names if not is_uniform(grays[n]) and looks and n in looks]
+    twins = [[a, b, round(fp_distance(looks[a], looks[b]), 3)] for i, a in enumerate(content) for b in content[i + 1:]
+             if fp_distance(looks[a], looks[b]) <= FP_SAME]
     title = top.frame if detected and top else None
     return RomAnalysis(rep, reason, detected, title, scores[title].score if title in scores else 0.0,
-                       scores[title].why if title in scores else "", flags, level, [c.to_dict() for c in ranked[:CANDIDATES]])
+                       scores[title].why if title in scores else "", flags, level, [c.to_dict() for c in ranked[:CANDIDATES]], twins)
 
 
 def frame_order(entry: library.LibraryEntry) -> list[library.FrameRef]:
@@ -418,11 +549,12 @@ def frame_order(entry: library.LibraryEntry) -> list[library.FrameRef]:
 
 
 def analyze_library(entries: list[library.LibraryEntry], root: Path, ffmpeg: str, header_names: dict[str, str], log: Callable[[str], None] = print,
-                    ocr_binary: Path | None = None) -> dict[str, RomAnalysis]:
-    """Analysis per ROM key. Gray thumbnails and OCR text are cached; only frames not seen before are read."""
+                    ocr_binary: Path | None = None, vision_binary: Path | None = None) -> dict[str, RomAnalysis]:
+    """Analysis per ROM key. Gray thumbnails, OCR text and Vision results are cached; only frames not seen before are read."""
     phrases = load_phrases()
     gray_cache = Cache(root / "analysis" / "frames.json")
     ocr_cache = Cache(root / "analysis" / "ocr.json")
+    vision_cache = Cache(root / "analysis" / "vision.json")
     grays: dict[tuple[str, str], bytes] = {}
     fresh = 0
     for entry in entries:
@@ -446,14 +578,79 @@ def analyze_library(entries: list[library.LibraryEntry], root: Path, ffmpeg: str
         for _, ref in todo:
             ocr_cache.put(ref.path, signature(root / ref.path), lines=[{"text": line["text"], "h": round(line["h"], 3)} for line in read[str(root / ref.path)]])
         ocr_cache.save()
+    if vision_binary is not None:
+        seen: set[str] = set()
+        pending = []
+        for entry in entries:
+            for ref in entry.frames:
+                if ref.path not in seen and vision_cache.get(ref.path, signature(root / ref.path)) is None:
+                    seen.add(ref.path)
+                    pending.append(ref)
+        if pending:
+            log(f"running Vision on {len(pending)} frames")
+            read = run_vision(vision_binary, [root / ref.path for ref in pending])
+            for ref in pending:
+                r = read[str(root / ref.path)]
+                vision_cache.put(ref.path, signature(root / ref.path), fp=r["fp"], attention=[round(x, 4) for x in r["attention"]],
+                                 aesthetics=round(r["aesthetics"], 3), utility=r["utility"])
+            vision_cache.save()
     out: dict[str, RomAnalysis] = {}
     for entry in entries:
         order = frame_order(entry)
         ocr = None
         if ocr_ready:
             ocr = {ref.name: ocr_cache.data[ref.path]["lines"] for ref in order if ref.path in ocr_cache.data}
-        out[entry.key] = analyze_rom([(ref.name, grays[(entry.key, ref.name)]) for ref in order], header_names.get(entry.key, ""), ocr, phrases)
+        looks = {ref.name: Look.from_record(vision_cache.data[ref.path]) for ref in order if ref.path in vision_cache.data} if vision_binary is not None else None
+        out[entry.key] = analyze_rom([(ref.name, grays[(entry.key, ref.name)]) for ref in order], header_names.get(entry.key, ""), ocr, phrases, looks=looks)
     return out
+
+
+def similar_frames(entries: list[library.LibraryEntry], root: Path, vision_binary: Path) -> dict[str, list[list]]:
+    """For each non-uniform frame "<id>/<frame>", the nearest frames of other game families by feature print:
+    [["<id>/<frame>", distance], ...] at most SIMILAR_NEIGHBOURS and within SIMILAR_MAX. Reads the caches
+    analyze_library filled."""
+    gray_cache, vision_cache = Cache(root / "analysis" / "frames.json"), Cache(root / "analysis" / "vision.json")
+    lines = []
+    for e in entries:
+        for ref in e.frames:
+            gray, look = gray_cache.data.get(ref.path), vision_cache.data.get(ref.path)
+            if gray and look and not is_uniform(base64.b64decode(gray["gray"])):
+                lines.append(json.dumps({"id": f"{e.id}/{ref.name}", "group": e.family, "fp": look["fp"]}))
+    run = subprocess.run(["nice", "-n", "10", str(vision_binary), "neighbours", str(SIMILAR_NEIGHBOURS), str(SIMILAR_MAX)],
+                         input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=3600)
+    if run.returncode != 0:
+        raise RuntimeError(f"vision neighbours exited {run.returncode}: {run.stderr.strip()[-300:]}")
+    return {r["id"]: r["near"] for r in map(json.loads, run.stdout.splitlines()) if r["near"]}
+
+
+BUG_GROUP_MAX = 0.9  # feature-print distance within which two bug frames of different games are the same kind of picture (unrelated frames are mostly past 1.0)
+
+
+def bug_groups(items: list[dict], vision_binary: Path, max_distance: float = BUG_GROUP_MAX) -> list[dict]:
+    """Groups of visually similar frames across game families. `items` are {"id": "<rom>/<frame>", "group": family,
+    "fp": base64 feature print, "source": why it is a bug frame}; a group is a connected set of two or more
+    frames, each within `max_distance` of another."""
+    lines = [json.dumps({"id": i["id"], "group": i["group"], "fp": i["fp"]}) for i in items]
+    run = subprocess.run(["nice", "-n", "10", str(vision_binary), "neighbours", str(max(len(items), 1)), str(max_distance)],
+                         input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=3600)
+    if run.returncode != 0:
+        raise RuntimeError(f"vision neighbours exited {run.returncode}: {run.stderr.strip()[-300:]}")
+    parent = {i["id"]: i["id"] for i in items}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for record in map(json.loads, run.stdout.splitlines()):
+        for other, _ in record["near"]:
+            parent[find(record["id"])] = find(other)
+    members: dict[str, list[dict]] = {}
+    for i in items:
+        members.setdefault(find(i["id"]), []).append(i)
+    return sorted(({"frames": [{"frame": m["id"], "source": m["source"]} for m in ms], "families": len({m["group"] for m in ms})}
+                   for ms in members.values() if len(ms) > 1), key=lambda g: -len(g["frames"]))
 
 
 # --- calibration against human labels ----------------------------------------------------------
@@ -523,5 +720,5 @@ def apply_analysis(entries: list[library.LibraryEntry], results: dict[str, RomAn
         out.append(e if r is None else replace(
             e, rep_frame=r.rep_frame, rep_reason=r.rep_reason, title_detected=r.title_detected, title_frame=r.title_frame,
             title_score=r.title_score, title_why=r.title_why, auto_flags=[f.to_dict() for f in r.auto_flags],
-            title_confidence=r.title_confidence, title_candidates=r.title_candidates))
+            title_confidence=r.title_confidence, title_candidates=r.title_candidates, near_duplicates=r.near_duplicates))
     return out

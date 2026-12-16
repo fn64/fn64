@@ -1,3 +1,4 @@
+import array
 import base64
 import json
 import stat
@@ -78,6 +79,87 @@ class FrameStatTests(unittest.TestCase):
         names = ["a", "b"]
         ranked = {c.frame: c for c in analysis.rank_candidates(names, {"a": flat_logo(), "b": noise(2)}, {})}
         self.assertLess(ranked["a"].rich, ranked["b"].rich)
+
+
+def attention(top: float = 0.5, left: float = 0.5) -> tuple[float, ...]:
+    """A SAL by SAL grid with `top` of the mass in the upper half and `left` of it in the left half."""
+    half = analysis.SAL // 2
+    cells = [0.0] * (analysis.SAL * analysis.SAL)
+    for row, col, share in ((0, 0, top * left), (0, half, top * (1 - left)), (half, 0, (1 - top) * left), (half, half, (1 - top) * (1 - left))):
+        cells[row * analysis.SAL + col] = share
+    return tuple(cells)
+
+
+def look(fp=(0.0, 0.0), top=0.5, left=0.5, aesthetics=0.0, utility=False) -> analysis.Look:
+    return analysis.Look(array.array("f", fp), attention(top, left), aesthetics, utility)
+
+
+class LookTests(unittest.TestCase):
+    def test_the_record_round_trips_and_the_distance_is_euclidean(self):
+        raw = array.array("f", [3.0, 0.0])
+        record = {"fp": base64.b64encode(raw.tobytes()).decode(), "attention": list(attention()), "aesthetics": 0.25, "utility": True}
+        got = analysis.Look.from_record(record)
+        self.assertEqual((list(got.fp), got.aesthetics, got.utility), ([3.0, 0.0], 0.25, True))
+        self.assertAlmostEqual(analysis.fp_distance(got, look(fp=(0.0, 4.0))), 5.0)
+
+    def test_the_bottom_share_and_the_lopsided_side_come_from_the_attention_grid(self):
+        self.assertAlmostEqual(look(top=0.9).bottom_share, 0.1)
+        self.assertEqual(look(top=0.9).lopsided_side(), "top")
+        self.assertEqual(look(top=0.5, left=0.95).lopsided_side(), "left")
+        self.assertEqual(look(top=0.1, left=0.5).lopsided_side(), "bottom")
+        self.assertIsNone(look(top=0.6, left=0.6).lopsided_side())
+
+
+class VisionRuleTests(unittest.TestCase):
+    def test_attention_with_nothing_below_flags_a_frame_the_pixel_rule_misses(self):
+        busy = noise(1)
+        self.assertEqual(analysis.bottom_half_blank([busy, busy]), [])
+        looks = [look(top=0.97), look(top=0.98)]
+        self.assertEqual(analysis.bottom_half_blank([busy, busy], looks), [0, 1])
+
+    def test_a_uniform_frame_is_never_a_hit_even_with_no_attention_below(self):
+        self.assertEqual(analysis.bottom_half_blank([BLACK, BLACK], [look(top=1.0), look(top=1.0)]), [])
+
+    def test_attention_spread_over_the_frame_is_no_hit(self):
+        self.assertEqual(analysis.bottom_half_blank([noise(1), noise(2)], [look(top=0.6), look(top=0.5)]), [])
+
+    def test_static_prints_use_the_later_half_and_need_three_frames(self):
+        still = [look(fp=(0.0, 0.0)), look(fp=(0.1, 0.0)), look(fp=(0.1, 0.1))]
+        self.assertLessEqual(analysis.static_prints(still), 0.11)
+        self.assertGreater(analysis.static_prints([look(), look(fp=(2.0, 0.0)), look(fp=(5.0, 0.0))]), analysis.FP_STATIC_MAX)
+        self.assertIsNone(analysis.static_prints(still[:2]))
+        self.assertLessEqual(analysis.static_prints([look(fp=(9.0, 0.0))] + [look()] * 4), 0.0)
+
+    def test_lopsided_needs_most_content_frames_on_one_side(self):
+        names, grays = ["a", "b", "c"], {"a": noise(1), "b": noise(2), "c": noise(3)}
+        top = {n: look(top=0.95) for n in names}
+        self.assertEqual(analysis.lopsided(names, grays, top), ("top", ["a", "b", "c"]))
+        mixed = {"a": look(top=0.95), "b": look(), "c": look()}
+        self.assertIsNone(analysis.lopsided(names, grays, mixed))
+        self.assertIsNone(analysis.lopsided(["a"], {"a": noise(1)}, {"a": look(top=0.95)}))
+
+    def test_a_flat_frame_does_not_count_toward_lopsided(self):
+        names, grays = ["a", "b", "c"], {"a": noise(1), "b": noise(2), "c": BLACK}
+        self.assertEqual(analysis.lopsided(names, grays, {n: look(top=0.95) for n in names}), ("top", ["a", "b"]))
+
+    def test_a_screen_that_repeats_is_found_by_its_feature_print(self):
+        names, grays = ["a", "b"], {"a": noise(1), "b": noise(9)}
+        looks = {"a": look(fp=(0.0, 0.0)), "b": look(fp=(0.1, 0.0))}
+        self.assertEqual([c.frame for c in analysis.rank_candidates(names, grays, {}, looks)], ["b"])
+        looks["b"] = look(fp=(2.0, 0.0))
+        self.assertEqual(len(analysis.rank_candidates(names, grays, {}, looks)), 2)
+
+    def test_aesthetics_break_a_tie_and_a_utility_frame_goes_last(self):
+        names, grays = ["a", "b", "c"], {"a": noise(1), "b": noise(1), "c": noise(1)}
+        looks = {n: look(fp=(i * 5.0, 0.0), aesthetics=a, utility=u) for i, (n, a, u) in enumerate((("a", 0.2, False), ("b", 0.9, True), ("c", 0.5, False)))}
+        with mock.patch.object(analysis, "TIE_EPS", 10.0):
+            self.assertEqual([c.frame for c in analysis.rank_candidates(names, grays, {}, looks)], ["c", "a", "b"])
+
+    def test_a_better_score_beats_a_better_rating_outside_the_tie_band(self):
+        names, grays = ["a", "b"], {"a": noise(1), "b": noise(1)}
+        looks = {"a": look(fp=(0.0, 0.0), aesthetics=-1.0), "b": look(fp=(5.0, 0.0), aesthetics=1.0)}
+        ranked = analysis.rank_candidates(names, grays, {"a": 0.9}, looks)
+        self.assertEqual(ranked[0].frame, "a")
 
 
 class ConfidenceTests(unittest.TestCase):
@@ -270,6 +352,74 @@ for p in paths:
 """
 
 
+FAKE_VISION = """#!/usr/bin/env python3
+import base64, json, math, pathlib, struct, sys
+mode = sys.argv[1]
+calls = pathlib.Path(sys.argv[0] + ".calls")
+
+
+def fp_of(data):
+    return struct.pack("4f", *[b / 255 for b in data[:4]])
+
+
+def dist(a, b):
+    return math.dist(struct.unpack("4f", a), struct.unpack("4f", b))
+
+
+if mode == "features":
+    paths = [l.strip() for l in sys.stdin if l.strip()]
+    with calls.open("a") as f:
+        f.write(str(len(paths)) + "\\n")
+    for p in paths:
+        data = pathlib.Path(p).read_bytes()
+        top_heavy = data[:1] == b"T"
+        att = [1 / 128] * 128 + [0.0] * 128 if top_heavy else [1 / 256] * 256
+        print(json.dumps({"path": p, "fp": base64.b64encode(fp_of(data)).decode(), "attention": att, "aesthetics": 0.5, "utility": False}))
+elif mode == "neighbours":
+    k, maxd = int(sys.argv[2]), float(sys.argv[3])
+    items = [json.loads(l) for l in sys.stdin if l.strip()]
+    for a in items:
+        near = sorted(((dist(base64.b64decode(a["fp"]), base64.b64decode(b["fp"])), b["id"]) for b in items if b["group"] != a["group"]))
+        print(json.dumps({"id": a["id"], "near": [[i, round(d, 4)] for d, i in near if d <= maxd][:k]}))
+elif mode == "distance":
+    print(dist(fp_of(pathlib.Path(sys.argv[2]).read_bytes()), fp_of(pathlib.Path(sys.argv[3]).read_bytes())))
+"""
+
+
+class AnalyzeRomLookTests(unittest.TestCase):
+    phrases = analysis.load_phrases()
+
+    def run_rom(self, grays, looks):
+        names = [f"f{i}" for i in range(len(grays))]
+        return analysis.analyze_rom(list(zip(names, grays)), "", {n: [] for n in names}, self.phrases, looks=dict(zip(names, looks)))
+
+    def flags(self, r):
+        return {f.flag: f for f in r.auto_flags}
+
+    def test_a_moving_picture_with_one_frame_repeated_is_not_static_but_a_held_picture_is(self):
+        grays = [noise(1), noise(2), noise(3), noise(4)]
+        held = self.run_rom(grays, [look(fp=(0.0, 0.0)), look(fp=(0.0, 0.0)), look(fp=(0.0, 0.1)), look(fp=(0.1, 0.1))])
+        self.assertIn("static", self.flags(held))
+        moving = self.run_rom(grays, [look(fp=(0.0, 0.0)), look(fp=(2.0, 0.0)), look(fp=(4.0, 0.0)), look(fp=(6.0, 0.0))])
+        self.assertNotIn("static", self.flags(moving))
+
+    def test_the_marker_for_a_bottom_blank_flag_sits_in_the_empty_half(self):
+        r = self.run_rom([noise(1), noise(2)], [look(top=0.97), look(top=0.98)])
+        flag = self.flags(r)["bottom_half_blank"]
+        self.assertEqual(flag.at, (0.5, 0.75))
+        self.assertNotIn("lopsided", self.flags(r))
+
+    def test_content_hugging_the_left_is_lopsided_with_its_marker_on_the_right(self):
+        r = self.run_rom([noise(1), noise(2), noise(3)], [look(left=0.95)] * 3)
+        flag = self.flags(r)["lopsided"]
+        self.assertEqual(flag.at, (0.75, 0.5))
+        self.assertEqual(flag.to_dict()["at"], [0.75, 0.5])
+
+    def test_near_duplicate_pairs_are_listed_with_their_distance(self):
+        r = self.run_rom([noise(1), noise(2), noise(3)], [look(fp=(0.0, 0.0)), look(fp=(0.1, 0.0)), look(fp=(3.0, 0.0))])
+        self.assertEqual(r.near_duplicates, [["f0", "f1", 0.1]])
+
+
 class AnalyzeLibraryTests(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.object(library, "wait_for_load")  # the real one sleeps while the machine is busy
@@ -281,6 +431,7 @@ class AnalyzeLibraryTests(unittest.TestCase):
         self.root = self.tmp / "reel"
         self.ffmpeg = self.make("ffmpeg", FAKE_FFMPEG)
         self.ocr = self.make("ocr", FAKE_OCR)
+        self.vision = self.make("vision", FAKE_VISION)
         key = "c" * 64
         refs = []
         for name, content in (("r-first", bytes(256)), ("r-0005", b"T" + bytes(range(1, 256))), ("r-last", b"\x80" + bytes(range(1, 256)))):
@@ -296,8 +447,12 @@ class AnalyzeLibraryTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def run_all(self, log=lambda _: None, ocr=True):
-        return analysis.analyze_library([self.entry], self.root, str(self.ffmpeg), {self.entry.key: "THE NAME"}, log, self.ocr if ocr else None)
+    def run_all(self, log=lambda _: None, ocr=True, vision=False):
+        return analysis.analyze_library([self.entry], self.root, str(self.ffmpeg), {self.entry.key: "THE NAME"}, log, self.ocr if ocr else None,
+                                        self.vision if vision else None)
+
+    def vision_calls(self):
+        return Path(str(self.vision) + ".calls").read_text().split()
 
     def test_a_pass_finds_the_title_and_a_second_pass_reads_nothing_again(self):
         first = self.run_all()[self.entry.key]
@@ -323,12 +478,62 @@ class AnalyzeLibraryTests(unittest.TestCase):
     def test_without_the_ocr_binary_the_title_stays_unknown(self):
         self.assertIsNone(self.run_all(ocr=False)[self.entry.key].title_detected)
 
+    def test_vision_results_feed_the_analysis_and_are_read_once(self):
+        first = self.run_all(vision=True)[self.entry.key]
+        self.assertEqual(self.vision_calls(), ["3"])
+        self.assertEqual([(a, b) for a, b, _ in first.near_duplicates], [("r-0005", "r-last")])
+        self.assertAlmostEqual(first.near_duplicates[0][2], 44 / 255, places=3)
+        lines = []
+        self.run_all(lines.append, vision=True)
+        self.assertEqual(self.vision_calls(), ["3"])
+        path = self.root / entry_path(self.entry, "r-last")
+        path.write_bytes(b"\x90" + bytes(range(1, 256)))
+        self.run_all(vision=True)
+        self.assertEqual(self.vision_calls(), ["3", "1"])
+        self.assertTrue((self.root / "analysis" / "vision.json").is_file())
+        self.assertEqual(stat.S_IMODE((self.root / "analysis" / "vision.json").stat().st_mode), 0o600)
+
+    def test_without_the_vision_binary_there_are_no_looks_and_the_pixel_rules_stand_in(self):
+        r = self.run_all()[self.entry.key]
+        self.assertEqual(r.near_duplicates, [])
+        self.assertFalse((self.root / "analysis" / "vision.json").exists())
+
+    def test_look_alikes_in_other_games_are_found_and_the_same_game_is_not(self):
+        self.run_all(vision=True)
+        twin = library.LibraryEntry("d" * 64, "d" * 12, "U", {}, None, None, "frame", None, None,
+                                    [library.FrameRef("r-0005", "r-0005", f"thumbs/{'d' * 12}/r-0005.jpg", "s")])
+        (self.root / "thumbs" / ("d" * 12)).mkdir(parents=True)
+        (self.root / "thumbs" / ("d" * 12) / "r-0005.jpg").write_bytes((self.root / entry_path(self.entry, "r-0005")).read_bytes())
+        analysis.analyze_library([self.entry, twin], self.root, str(self.ffmpeg), {}, lambda _: None, None, self.vision)
+        similar = analysis.similar_frames([self.entry, twin], self.root, self.vision)
+        key = f"{self.entry.id}/r-0005"
+        self.assertEqual(similar[key][0], [f"{'d' * 12}/r-0005", 0.0])
+        self.assertNotIn(f"{self.entry.id}/r-last", [o for o, _ in similar[key]])
+        self.assertNotIn(f"{self.entry.id}/r-first", similar)
+
     def test_apply_writes_the_fields_and_leaves_frameless_roms_alone(self):
         other = library.LibraryEntry("d" * 64, "d" * 12, "U", {}, None, None, "none", None, None, [])
         results = self.run_all()
         out = analysis.apply_analysis([self.entry, other], results)
         self.assertEqual((out[0].title_detected, out[0].rep_frame), (True, "r-0005"))
         self.assertEqual(out[1], other)
+
+
+class BugGroupTests(unittest.TestCase):
+    def test_frames_that_look_alike_across_games_form_a_group_and_a_lone_frame_does_not(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        binary = Path(tmp.name) / "vision"
+        binary.write_text(FAKE_VISION)
+        binary.chmod(0o755)
+
+        def item(i, group, first):
+            return {"id": i, "group": group, "fp": base64.b64encode(array.array("f", [first, 0, 0, 0]).tobytes()).decode(), "source": "pin visual_bug"}
+        items = [item("a/f", "ga", 0.0), item("b/f", "gb", 0.2), item("c/f", "gc", 0.4), item("d/f", "gd", 5.0), item("e/f", "ga", 0.1)]
+        groups = analysis.bug_groups(items, binary, 0.25)
+        self.assertEqual([sorted(f["frame"] for f in g["frames"]) for g in groups], [["a/f", "b/f", "c/f", "e/f"]])
+        self.assertEqual(groups[0]["families"], 3)
+        self.assertEqual(analysis.bug_groups(items, binary, 0.05), [])
 
 
 def entry_path(entry, name):

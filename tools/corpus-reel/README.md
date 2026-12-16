@@ -52,7 +52,7 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
     python3 tools/corpus-reel/grid.py status
 
 - `library.py` is the data layer and `grid.py` is the web UI over it. The index,
-  `<root>/library.json` (`fn64.corpus-library.v5`; older indexes still read), holds per ROM: the key, a local display name,
+  `<root>/library.json` (`fn64.corpus-library.v6`; older indexes still read), holds per ROM: the key, a local display name,
   stage badges, the Stage D tier, the blocker, and frame paths relative to the root. A launcher
   reads that file and `flags.jsonl`; it needs nothing from the grid.
 - Stage badges and the blocker come from the corpus ledger, opened read-only (`mode=ro`); the grid
@@ -137,7 +137,7 @@ and none of it is for git (a pin can hold on-screen text and titles).
 ### Frame analysis
 
 `grid.py build` also reads every frame once, locally, and writes the result into `library.json`
-(`fn64.corpus-library.v5`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
+(`fn64.corpus-library.v6`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
 thumbnails and recognised text are cached under `<root>/analysis/` (private, never for git: the text is
 what is on the games' screens); a frame is read again only if its file changed. `build --no-ocr` skips
 the text pass and leaves `title_detected` unset (null), never false.
@@ -156,11 +156,31 @@ the text pass and leaves `title_detected` unset (null), never false.
   look. Low: a guess from the look alone. Null: no content frame.
 - Auto flags, in `auto_flags` and in the pin feed as `source: "auto"`, kind `auto`. They are not in
   `pins.jsonl`, `build` recomputes them, the server refuses to update or delete them, and the grid draws
-  them dashed with an A and "auto" on the pill, so they are never mistaken for a person's pin.
-  - `bottom_half_blank`: the picture ends at 40 to 62% of the frame height, everything below is one level,
-    and the part above has real contrast, on at least two frames and a third of the strip.
-  - `static`: the last half of the strip (at least three frames) differs between neighbours by at most 1.0
-    of 255. Nobody labelled this one; the cut was picked from the spread of the corpus.
+  them dashed with an A (in the empty part of the frame) and "auto" on the pill, so they are never
+  mistaken for a person's pin.
+  - `bottom_half_blank`: on at least two frames and a third of the strip, either the picture stops at 40
+    to 62% of the frame height over one flat level with real contrast above, or Vision's attention
+    saliency puts at most 5% of its weight in the lower half of a frame that is not uniform.
+  - `static`: the last half of the strip (at least three frames) is one picture: the largest
+    feature-print distance between neighbours is at most 0.3. Neighbour pairs fall in two groups, under
+    0.3 (the same screen) and over 0.3, so the cut sits in the gap. Without Vision the pixel rule stands
+    in (mean absolute gray difference of at most 1.0 of 255).
+  - `lopsided`: Vision's attention sits in one half of the picture (85% or more) on at least 70% of the
+    non-uniform frames, for ROMs that are not `bottom_half_blank`. On the corpus it finds text prompts that
+    fill only the top of the screen (a missing controller-pak prompt).
+- Vision (`vision.swift`, compiled like `ocr.swift`; `build --no-vision` skips it): an image feature print,
+  a 16 by 16 attention-saliency grid and the aesthetics and utility scores per frame, cached in
+  `<root>/analysis/vision.json`. Uses beyond the flags: frames at feature-print distance 0.3 or less are one
+  screen (`near_duplicates` per ROM, shown as "≈ frame" badges in the strip, and counted once among title
+  candidates); aesthetics break ties between title candidates whose scores are within 0.03, a utility
+  image counting against; `analysis/similar.json` lists each frame's nearest frames in other games (within
+  0.9), shown in the frame view as "Looks like, in other games" with a marker where that frame has a pin
+  or an auto flag; a frame that changed since it was approved also gets its feature-print distance
+  (`look_distance`, and `look_same` at 0.3 or less, meaning a re-encoded copy of the same picture), which
+  does not change the "changed" status.
+- `python3 tools/corpus-reel/grid.py bug-groups` writes `<root>/triage/bug-groups.json`: the frames that
+  are visual_bug pins, "bottom half" notes or `bottom_half_blank` and `lopsided` flags, grouped by feature
+  print across games (distance 0.9 or less, linked). Frames and ROM ids only.
 - Title screens: `title_detected`, `title_frame`, `title_score`, `title_why` (null when not analysed).
   The text comes from macOS Vision through `ocr.swift`, compiled by the system `swiftc` into
   `<root>/bin/` on first use (no installs; if it cannot compile, `build` says so and goes on without
@@ -184,8 +204,12 @@ the text pass and leaves `title_detected` unset (null), never false.
   saying "bottom half" or "title") and approvals (an approved ROM counts as a negative for the cut) and
   prints recall, precision on the labelled ROMs, the missed ROMs and the unlabelled hits.
 
-Measured on the 198 ROMs with frames (15 Dec 2026 corpus): `bottom_half_blank` flagged 22 ROMs, 6 of
-the 7 labelled, 0 of the 20 approved ROMs (the miss has detail in its lower half). `title_detected` held
+Measured on the 198 ROMs with frames (15 Dec 2026 corpus): `bottom_half_blank` flagged 24 ROMs, all 7
+labelled, 0 of the 19 other approved ROMs (the attention rule's 5% was set against those 7 labels, which
+is what recovered the one the pixel rule missed, so the recall is a fit, not a held-out result);
+`static` 44 ROMs, 42 of them also static by the old pixel rule (2 new, 1 dropped), and the one ROM a
+person called static is static under both; `lopsided` 4 ROMs; near-duplicate frames in 118 ROMs;
+761 frames with a look-alike in another game; 4 groups among 32 bug frames. `title_detected` held
 64 ROMs and caught 4 of the 8 labelled; by eye 54 of 64 were real title or start screens and the rest were
 legal, logo or dialog screens. Title text that is a stylised logo is not read. Title confidence over all
 341 ROMs: 33 high, 36 medium, 121 low, 151 with no content frame (143 never captured a frame, 8 only

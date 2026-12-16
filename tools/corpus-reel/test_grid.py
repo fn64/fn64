@@ -280,6 +280,14 @@ class AutoFlagTests(ServerCase):
         self.assertEqual((auto["source"], auto["kind"], auto["frame"], auto["payload"]["flag"], auto["rom_sha12"]), ("auto", "auto", "d-0030", "bottom_half_blank", A[:12]))
         self.assertFalse((self.app.root / "pins.jsonl").exists() and (self.app.root / "pins.jsonl").read_text())
 
+    def test_the_auto_pin_sits_where_the_flag_says_and_an_older_flag_falls_back_to_the_lower_half(self):
+        self.with_flags()
+        self.assertEqual((self.pins()["pins"][0]["x"], self.pins()["pins"][0]["y"]), (0.5, 0.75))
+        doc = json.loads((self.app.root / "library.json").read_text())
+        doc["roms"][0]["auto_flags"] = [{"flag": "lopsided", "frame": "d-0030", "score": 1, "note": "n", "at": [0.75, 0.5]}]
+        (self.app.root / "library.json").write_text(json.dumps(doc))
+        self.assertEqual((self.pins()["pins"][0]["x"], self.pins()["pins"][0]["y"]), (0.75, 0.5))
+
     def test_a_person_s_pins_stay_human_and_sit_beside_the_auto_one(self):
         self.with_flags()
         self.pin()
@@ -404,6 +412,61 @@ class TitleLabelTests(ServerCase):
     def test_the_tiles_carry_the_confidence_and_candidates(self):
         tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
         self.assertEqual((tile["title_confidence"], [c["frame"] for c in tile["title_candidates"]]), ("high", ["d-0030", "r-0010"]))
+
+
+FAKE_VISION_DISTANCE = """#!/usr/bin/env python3
+import pathlib, sys
+a, b = (pathlib.Path(p).read_bytes() for p in sys.argv[2:4])
+print(0.1 if a[:3] == b[:3] else 1.2)
+"""
+
+
+class LookTests(ServerCase):
+    def test_the_similar_route_needs_the_token_and_checks_its_arguments(self):
+        self.assertEqual(self.call("GET", f"/api/similar?rom={A[:12]}&frame=d-0030", cookie=False)[0].status, 403)
+        for q in ("", f"?rom={A[:12]}", "?rom=zz&frame=d-0030", f"?rom={A[:12]}&frame=../x"):
+            self.assertEqual(self.call("GET", "/api/similar" + q)[0].status, 400, q)
+
+    def test_the_similar_route_lists_the_other_games_frames_nearest_first(self):
+        analysis_dir = self.app.root / "analysis"
+        analysis_dir.mkdir(mode=0o700)
+        (analysis_dir / "similar.json").write_text(json.dumps({f"{A[:12]}/d-0030": [[f"{B[:12]}/r-0005", 0.4], [f"{B[:12]}/r-0010", 0.8]]}))
+        out = json.loads(self.call("GET", f"/api/similar?rom={A[:12]}&frame=d-0030")[1])
+        self.assertEqual(out["similar"], [{"rom_sha12": B[:12], "frame": "r-0005", "distance": 0.4}, {"rom_sha12": B[:12], "frame": "r-0010", "distance": 0.8}])
+        self.assertEqual(json.loads(self.call("GET", f"/api/similar?rom={B[:12]}&frame=r-0005")[1])["similar"], [])
+
+    def test_no_similar_file_is_an_empty_answer(self):
+        self.assertEqual(json.loads(self.call("GET", f"/api/similar?rom={A[:12]}&frame=d-0030")[1]), {"similar": []})
+
+    def approve_then_change(self, new_bytes):
+        status, _ = PinAndApprovalTests.post(self, "/api/approve", items=[{"rom": A, "frame": "d-0030"}])
+        self.assertEqual(status, 200)
+        (self.app.root / "thumbs" / A[:12] / "d-0030.jpg").write_bytes(new_bytes)
+        fake = Path(self.tmp.name) / "vision"
+        fake.write_text(FAKE_VISION_DISTANCE)
+        fake.chmod(0o755)
+        self.app._vision, self.app._vision_tried = fake, True
+        return next(iter(json.loads(self.call("GET", "/api/approvals")[1])["approvals"]))
+
+    def test_a_changed_frame_reports_its_feature_print_distance_and_whether_it_still_looks_the_same(self):
+        same = self.approve_then_change(b"\xff\xd8jpeg2")
+        self.assertEqual((same["changed"], same["look_distance"], same["look_same"]), (True, 0.1, True))
+
+    def test_a_different_picture_is_not_the_same_look(self):
+        different = self.approve_then_change(b"other")
+        self.assertEqual((different["changed"], different["look_distance"], different["look_same"]), (True, 1.2, False))
+
+    def test_an_unchanged_frame_has_no_distance_to_report(self):
+        PinAndApprovalTests.post(self, "/api/approve", items=[{"rom": A, "frame": "d-0030"}])
+        approval = next(iter(json.loads(self.call("GET", "/api/approvals")[1])["approvals"]))
+        self.assertNotIn("look_distance", approval)
+
+    def test_without_a_vision_binary_the_distance_is_null_and_the_page_still_loads(self):
+        PinAndApprovalTests.post(self, "/api/approve", items=[{"rom": A, "frame": "d-0030"}])
+        (self.app.root / "thumbs" / A[:12] / "d-0030.jpg").write_bytes(b"changed")
+        self.app._vision, self.app._vision_tried = None, True
+        approval = next(iter(json.loads(self.call("GET", "/api/approvals")[1])["approvals"]))
+        self.assertEqual((approval["changed"], approval["look_distance"], approval["look_same"]), (True, None, False))
 
 
 class ServerFailureTests(ServerCase):

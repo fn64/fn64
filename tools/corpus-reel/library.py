@@ -62,8 +62,8 @@ LOAD_CEILING = 24.0
 PRESET_TAGS = ("wrong-colors", "garbage", "title-ok", "not-title", "frozen")
 NOTE_LIMIT = 2000
 FLAG_SCHEMA = "fn64.corpus-reel.flag.v1"
-LIBRARY_SCHEMA = "fn64.corpus-library.v5"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates
-READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
+LIBRARY_SCHEMA = "fn64.corpus-library.v6"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates; v6 near-duplicate frames
+READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", "fn64.corpus-library.v5", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
 
 ID_RE = re.compile(r"[0-9a-f]{%d}" % ID_LEN)
 SNAP_RE = re.compile(r"snap-(\d+)\.png")
@@ -346,6 +346,7 @@ class LibraryEntry:
     auto_flags: list[dict] = field(default_factory=list)  # analysis.AutoFlag as dicts: flag, frame, score, note
     title_confidence: str | None = None  # high, medium or low for the top title candidate; None: no content frame
     title_candidates: list[dict] = field(default_factory=list)  # analysis.Candidate dicts, best first, at most three
+    near_duplicates: list[list] = field(default_factory=list)  # [frame, later frame, feature-print distance]: pairs that are one screen
 
     @property
     def family(self) -> str:

@@ -49,6 +49,7 @@ from titles import TitleError, TitleStore  # noqa: E402
 store = library.store
 DEFAULT_PORT = 8764
 IMG_ROUTE = re.compile(r"/img/([0-9a-f]{%d})/([a-z]-[a-z0-9]{1,8})\.jpg" % library.ID_LEN)
+FRAME_RE = re.compile(r"[a-z]-[a-z0-9]{1,8}")
 CROP_ROUTE = re.compile(r"/crop/(pin-[0-9a-f]{8})\.jpg")
 APPROVED_ROUTE = re.compile(r"/approved/(appr-[0-9a-f]{8})\.jpg")
 MAX_BATCH = 400
@@ -76,7 +77,7 @@ def auto_pins(entries: list[LibraryEntry]) -> list[dict]:
     for e in entries:
         for f in e.auto_flags:
             ref = e.frame(f["frame"])
-            x, y = AUTO_POSITION.get(f["flag"], (0.5, 0.5))
+            x, y = f.get("at") or AUTO_POSITION.get(f["flag"], (0.5, 0.5))
             out.append({"id": f"auto-{f['flag']}-{e.id}", "source": "auto", "rom_sha12": e.id, "capture": ref.source if ref else "",
                         "frame": f["frame"], "field": ref.field if ref else -1, "x": x, "y": y, "kind": "auto",
                         "payload": {"flag": f["flag"], "score": f["score"], "note": f["note"]}, "created_at": None, "status": "open"})
@@ -94,6 +95,11 @@ class App:
         self.titles = TitleStore(self.root / "titles.jsonl")
         self.ffmpeg = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
         self._phashes: dict[tuple[str, int, int], str] = {}
+        self._looks: dict[tuple, float | None] = {}
+        self._similar: dict[str, list] = {}
+        self._similar_stamp: tuple[int, int] | None = None
+        self._vision: Path | None = None
+        self._vision_tried = False
         self._entries: list[LibraryEntry] = []
         self._stamp: tuple[int, int] | None = None
         self._lock = threading.Lock()
@@ -213,6 +219,8 @@ class App:
                     d.update(changed=sha != a.content_sha256, current={"capture": ref.source, "field": ref.field, "fn64_sha": ref.fn64_sha})
                     if d["changed"]:
                         d["phash_distance"] = approvals.hamming(self.phash_of(path), a.phash)
+                        d["look_distance"] = self.look_distance(self.root / "approvals" / f"{a.id}.jpg", path)
+                        d["look_same"] = d["look_distance"] is not None and d["look_distance"] <= analysis.FP_SAME
             out.append(d)
         return {"approvals": out}
 
@@ -235,6 +243,39 @@ class App:
                 "rom_sha12": entry.id, "capture": ref.source, "fn64_sha": ref.fn64_sha, "frame": ref.name, "field": ref.field,
                 "content_sha256": hashlib.sha256(data).hexdigest(), "phash": self.phash_of(path), "d_tier": entry.d_tier}).to_dict())
         return {"approvals": made}
+
+    def similar_payload(self, rom: str, frame: str) -> dict:
+        """The frames of other game families that look like this one (feature prints, `analysis/similar.json`)."""
+        path = self.root / "analysis" / "similar.json"
+        stamp = (path.stat().st_mtime_ns, path.stat().st_size) if path.is_file() else None
+        if stamp != self._similar_stamp:
+            self._similar = json.loads(path.read_text()) if stamp else {}
+            self._similar_stamp = stamp
+        return {"similar": [{"rom_sha12": other.split("/")[0], "frame": other.split("/")[1], "distance": d}
+                            for other, d in self._similar.get(f"{rom}/{frame}", [])]}
+
+    def vision(self) -> Path | None:
+        """The compiled Vision wrapper, or None where the Swift toolchain is missing; compiled once per process."""
+        if not self._vision_tried:
+            self._vision_tried = True
+            try:
+                self._vision = analysis.compile_vision(self.root)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+                self.log(f"feature-print distances unavailable: {err}")
+        return self._vision
+
+    def look_distance(self, approved: Path, current: Path) -> float | None:
+        binary = self.vision()
+        if binary is None:
+            return None
+        key = (str(approved), approved.stat().st_mtime_ns, str(current), current.stat().st_mtime_ns)
+        if key not in self._looks:
+            try:
+                self._looks[key] = round(analysis.vision_distance(binary, approved, current), 3)
+            except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
+                self.log(f"feature-print distance failed: {err}")
+                self._looks[key] = None
+        return self._looks[key]
 
     def titles_payload(self) -> dict:
         return {"titles": [t.to_dict() for t in self.titles.current().values()]}
@@ -371,6 +412,12 @@ def make_handler(app: App):
                     self.send_json(200, feed())
                 except (OSError, ValueError, SystemExit) as err:
                     self.send_json(500, {"error": str(err)})
+            elif url.path == "/api/similar":
+                query = urllib.parse.parse_qs(url.query)
+                rom, frame = (query.get("rom") or [""])[0], (query.get("frame") or [""])[0]
+                if not (library.ID_RE.fullmatch(rom) and FRAME_RE.fullmatch(frame)):
+                    return self.send_json(400, {"error": "rom must be 12 hex characters and frame a frame name"})
+                self.send_json(200, app.similar_payload(rom, frame))
             elif (m := CROP_ROUTE.fullmatch(url.path)) or (m := APPROVED_ROUTE.fullmatch(url.path)):
                 folder = Path("pins/crops") if m.re is CROP_ROUTE else Path("approvals")
                 path = app.root / folder / f"{m.group(1)}.jpg"
@@ -441,10 +488,47 @@ def cmd_build(args) -> int:
             ocr_binary = analysis.compile_ocr(root)
         except (RuntimeError, OSError, subprocess.SubprocessError) as err:
             print(f"title-screen detection skipped: {err}", file=sys.stderr)
-    results = analysis.analyze_library(entries, root, ffmpeg, {e.key: e.header_name for e in entries}, ocr_binary=ocr_binary)
+    vision_binary = None
+    if not args.no_vision:
+        try:
+            vision_binary = analysis.compile_vision(root)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+            print(f"Vision feature prints skipped (the pixel rules stand in): {err}", file=sys.stderr)
+    results = analysis.analyze_library(entries, root, ffmpeg, {e.key: e.header_name for e in entries}, ocr_binary=ocr_binary, vision_binary=vision_binary)
     entries = analysis.apply_analysis(entries, results)
     library.write_library(root, entries)
+    if vision_binary is not None:
+        similar = analysis.similar_frames(entries, root, vision_binary)
+        store.write_private(store.private_dir(root / "analysis") / "similar.json", json.dumps(similar, sort_keys=True))
+        print(f"{len(similar)} frames have a look-alike in another game")
     print(summary_line(entries))
+    return 0
+
+
+def cmd_bug_groups(args) -> int:
+    """Group the frames people and the auto flags call bugs by how they look, across games: a private triage file."""
+    root = Path(args.root)
+    entries = {e.id: e for e in library.read_library(root)}
+    vision_cache = analysis.Cache(root / "analysis" / "vision.json")
+    wanted: dict[str, str] = {}
+    for pin in PinStore(root / "pins.jsonl").current().values():
+        if pin.kind == "visual_bug" or (pin.kind == "note" and analysis.mentions(analysis.vars_of(pin), "bottom half")):
+            wanted.setdefault(f"{pin.rom_sha12}/{pin.frame}", f"pin {pin.kind}")
+    for e in entries.values():
+        for f in e.auto_flags:
+            if f["flag"] in ("bottom_half_blank", "lopsided"):
+                wanted.setdefault(f"{e.id}/{f['frame']}", f"auto {f['flag']}")
+    items = []
+    for key, source in sorted(wanted.items()):
+        rom, frame = key.split("/")
+        ref = entries[rom].frame(frame) if rom in entries else None
+        look = vision_cache.data.get(ref.path) if ref else None
+        if look:
+            items.append({"id": key, "group": entries[rom].family, "fp": look["fp"], "source": source})
+    groups = analysis.bug_groups(items, analysis.compile_vision(root))
+    out = store.private_dir(root / "triage") / "bug-groups.json"
+    store.write_private(out, json.dumps({"schema": "fn64.corpus-reel.bug-groups.v1", "frames": len(items), "groups": groups}, indent=1) + "\n")
+    print(f"{len(items)} bug frames, {len(groups)} groups of look-alikes across games -> {out}")
     return 0
 
 
@@ -541,12 +625,14 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--stage-d-root", action="append", help="Stage D run directory, newest first (repeatable)")
     b.add_argument("--limit", type=int, help="extract at most this many new frames")
     b.add_argument("--no-ocr", action="store_true", help="skip title-screen detection (title_detected stays unset)")
+    b.add_argument("--no-vision", action="store_true", help="skip Vision feature prints and saliency (the pixel rules stand in)")
     b.set_defaults(fn=cmd_build)
     f = sub.add_parser("families", help="write a private report of game families, variant roles and byte-order twins")
     f.add_argument("--hash", action="store_true", help="also hash every ROM normalized to big-endian and list collisions (reads every ROM)")
     f.add_argument("--out", help="default: <root>/triage/families.json")
     f.set_defaults(fn=cmd_families)
     sub.add_parser("calibrate", help="precision and recall of the automatic flags and title detection against the human pins and approvals").set_defaults(fn=cmd_calibrate)
+    sub.add_parser("bug-groups", help="group the bug-flagged frames by how they look, across games (needs a build with Vision)").set_defaults(fn=cmd_bug_groups)
     sub.add_parser("status", help="tile and frame counts").set_defaults(fn=cmd_status)
     c = sub.add_parser("capture-missing", help="capture live-VI ROMs that have no frame, with a cached corpus-reel binary")
     c.add_argument("--bin", required=True, help="a cached fn64-corpus-reel binary (scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA)")

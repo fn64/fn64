@@ -94,6 +94,7 @@
   .strip figure.on img { border-color:var(--blue); }
   .strip figcaption { font-size:11px; color:var(--dim); }
   .strip .b { position:absolute; top:2px; left:2px; font-size:10px; background:#000b; border-radius:8px; padding:0 4px; color:var(--violet); }
+  .strip .b.n { top:auto; bottom:20px; color:var(--dim); }
   .strip .b.a { color:var(--ok); left:auto; right:2px; } .strip .b.c { color:var(--warn); left:auto; right:2px; }
   .info { color:var(--dim); font-size:12px; word-break:break-word; }
   .box { border:1px solid var(--line); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:6px; }
@@ -131,7 +132,7 @@
   <label>Pin kind <select id="pinkind"></select></label>
   <label>Title screen <select id="title"><option value="">any</option><option value="yes">detected ✓</option><option value="no">not detected</option><option value="unknown">not analysed</option></select></label>
   <label>Title frame <select id="titleconf"><option value="">any</option><option value="high">high confidence</option><option value="medium">medium</option><option value="low">low</option><option value="unconfirmed">not yet reviewed</option><option value="confirmed">confirmed by you</option><option value="none">none of the candidates</option></select></label>
-  <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="none">none</option></select></label>
+  <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="flag:lopsided">content on one side</option><option value="none">none</option></select></label>
   <label>Sort <select id="sort">
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
     <option value="blocker">blocker</option><option value="title">title</option><option value="flagged">flagged first</option><option value="noframe">frameless first</option>
@@ -161,7 +162,7 @@ const confirmedFrame = t => { const l = titleOf(t); return l && l.frame && frame
 const mainFrame = t => confirmedFrame(t) || t.rep_frame || t.steady || t.first || (t.frames.length ? t.frames[t.frames.length - 1].name : null);
 const REP_LABEL = { "title screen": "title screen", "best guess": "best guess" };
 const CONF_RANK = { high: 0, medium: 1, low: 2 };
-const FLAG_LABEL = { bottom_half_blank: "bottom half blank", static: "static" };
+const FLAG_LABEL = { bottom_half_blank: "bottom half blank", static: "static", lopsided: "content on one side" };
 const frameOf = (t, n) => t.frames.find(f => f.name === n);
 const famKey = t => t.game_code || t.id;
 const famOf = t => S.fam.get(famKey(t));
@@ -429,7 +430,7 @@ function drawApproval() {
   html += `<span class="hint">${cur ? `approved ${esc(cur.approved_at)} · capture ${esc(cur.capture)} · fn64 ${esc(cur.fn64_sha || "?")} · tier ${esc(cur.d_tier || "?")}` : "not approved yet"}</span></div>`;
   for (const a of changed) {
     const now = frameOf(t, a.frame);
-    html += `<div class="box chg"><h3>Changed since approved · frame ${esc(a.frame)}${a.phash_distance != null ? ` · look distance ${a.phash_distance}/64` : ""}</h3>
+    html += `<div class="box chg"><h3>Changed since approved · frame ${esc(a.frame)}${a.phash_distance != null ? ` · look distance ${a.phash_distance}/64` : ""}${a.look_distance != null ? ` · feature print ${a.look_distance}${a.look_same ? " (looks the same: re-encoded)" : " (looks different)"}` : ""}</h3>
       <div class="sbs"><figure><img src="/approved/${a.id}.jpg" alt=""><figcaption>approved · ${esc(a.capture)} · field ${a.field} · fn64 ${esc(a.fn64_sha || "?")}</figcaption></figure>
       ${now ? `<figure><img src="${img(t, a.frame)}" alt=""><figcaption>now · ${esc(now.source)} · field ${now.field} · fn64 ${esc(now.fn64_sha || "?")}</figcaption></figure>` : `<figure><figcaption>the frame is gone from the library</figcaption></figure>`}</div>
       <div class="row"><button class="primary" data-reapprove="${a.frame}">Re-approve (supersede)</button><button class="danger" data-bugpin="${a.frame}">Pin visual_bug</button></div></div>`;
@@ -445,7 +446,7 @@ function drawStage() {
   $("cap").textContent = f ? `${f.name === mainFrame(t) ? `★ tile frame (${confirmedFrame(t) ? "title · confirmed" : REP_LABEL[t.rep_reason] || "first frame"}) · ` : ""}${f.label} · capture ${f.source} · field ${f.field} · fn64 ${f.fn64_sha || "?"} · sha ${t.id}` : "";
   let h = "";
   for (const a of autoOf(t).filter(a => a.frame === S.pick)) {
-    const pos = { bottom_half_blank: [0.5, 0.75] }[a.flag] || [0.5, 0.5];
+    const pos = a.at || { bottom_half_blank: [0.5, 0.75] }[a.flag] || [0.5, 0.5];
     h += `<div class="mk k-auto" data-auto="${esc(a.flag)}" style="left:${pos[0] * 100}%;top:${pos[1] * 100}%" title="automatic: ${esc(FLAG_LABEL[a.flag] || a.flag)}: ${esc(a.note)}">A</div>`;
   }
   for (const p of pinsOf(t).filter(p => p.frame === S.pick)) {
@@ -465,7 +466,7 @@ function drawStrip() {
   $("strip").innerHTML = t.frames.map(f => {
     const n = pinsOf(t).filter(p => p.frame === f.name).length, a = apprFor(t, f.name);
     return `<figure data-n="${f.name}" class="${f.name === S.pick ? "on" : ""}"><img loading="lazy" src="${img(t, f.name)}" alt="">
-      ${(() => { const r = (t.title_candidates || []).findIndex(c => c.frame === f.name); return r >= 0 ? `<span class="b">title #${r + 1}</span>` : ""; })()}${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}<figcaption>${esc(f.label)}</figcaption></figure>`;
+      ${(() => { const twin = (t.near_duplicates || []).filter(p => p[0] === f.name || p[1] === f.name).map(p => p[0] === f.name ? p[1] : p[0]); return twin.length ? `<span class="b n" title="the same screen as ${esc(twin.join(", "))}">≈ ${esc(twin[0])}${twin.length > 1 ? "+" : ""}</span>` : ""; })()}${(() => { const r = (t.title_candidates || []).findIndex(c => c.frame === f.name); return r >= 0 ? `<span class="b">title #${r + 1}</span>` : ""; })()}${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}<figcaption>${esc(f.label)}</figcaption></figure>`;
   }).join("");
 }
 function fieldsHtml(kind, v) {
@@ -581,7 +582,21 @@ function bindStage() {
 // ---- modal and queue -------------------------------------------------------------------------
 function pickFrame(name) {
   S.pick = name; S.draft = null; S.sel = null;
-  drawStage(); drawStrip(); drawApproval(); drawPinPanel();
+  drawStage(); drawStrip(); drawApproval(); drawPinPanel(); drawSimilar();
+}
+// Frames of other games that look like this one (Vision feature prints), nearest first; a bug marker on a neighbour is the point.
+async function drawSimilar() {
+  const el = $("simbox"), t = S.open, frame = S.pick; if (!el || !t || !frame) return;
+  let list;
+  try { list = (await api(`/api/similar?rom=${t.id}&frame=${frame}`)).similar; } catch { list = []; }
+  if (S.open !== t || S.pick !== frame) return;
+  const row = s => {
+    const o = S.tiles.find(x => x.id === s.rom_sha12); if (!o) return "";
+    const marks = [...(autoOf(o).some(a => a.frame === s.frame) ? [`<span class="pill auto">⚠ auto</span>`] : []),
+                   ...(S.pins.some(p => p.source !== "auto" && p.rom_sha12 === o.id && p.frame === s.frame) ? [`<span class="pill pin">📍 pin</span>`] : [])];
+    return `<button data-sim="${o.key}" data-frame="${s.frame}"><span class="id">${o.id}</span> ${esc(s.frame)} · ${s.distance.toFixed(2)} ${marks.join("")}</button>`;
+  };
+  el.innerHTML = list.length ? `<h3>Looks like, in other games</h3><div class="famlist">${list.map(row).join("")}</div>` : "";
 }
 function openModal(t, frame) {
   S.open = t; S.draft = null; S.sel = null;
@@ -597,11 +612,12 @@ function openModal(t, frame) {
         <div class="cap" id="cap"></div><div class="strip" id="strip"></div></div>
       <div class="right"><div class="box" id="apprbox"></div><div class="box" id="pinpanel"></div>
         <div class="box" id="flagpanel"></div>
+        <div class="box" id="simbox"></div>
         ${famSize(t) > 1 ? `<div class="box" id="fambox"></div>` : ""}
         <div class="info">${esc(t.key)}${t.game_code ? `<br>${esc(t.game_code)} · country ${esc(t.country)} · revision ${t.revision} · ${mb(t)}` : ""}<br>blocker: ${esc(t.blocker || "none recorded")}${t.tier_changed ? `<br>tier changed: ${esc(t.d_tier_prev || "?")} → ${esc(t.d_tier || "?")}` : ""}${t.newly_nu ? "<br>newly non-uniform" : ""}</div></div></div>`
       : `<div class="info">${t.frame_state === "blank" ? "The capture was black throughout." : "No capture has a frame for this ROM yet."}</div><div class="box" id="flagpanel"></div>`}`;
   drawFlagPanel(t); drawFamilyBox(t); drawTitleBox(t);
-  if (big) { bindStage(); drawStage(); drawStrip(); drawApproval(); drawPinPanel(); }
+  if (big) { bindStage(); drawStage(); drawStrip(); drawApproval(); drawPinPanel(); drawSimilar(); }
   if (S.queue) drawQueueHead();
   $("modal").classList.add("open");
 }
@@ -667,6 +683,7 @@ $("modal").addEventListener("click", e => {
   if (id === "qnext") return step(1);
   if (id === "qskip") return step(1);
   const fig = e.target.closest(".strip figure"); if (fig) return pickFrame(fig.dataset.n);
+  const sim = e.target.closest("[data-sim]"); if (sim) { const v = S.tiles.find(x => x.key === sim.dataset.sim); if (v) { S.queue = null; return openModal(v, sim.dataset.frame); } }
   const vb = e.target.closest("[data-var]"); if (vb) { const v = S.tiles.find(x => x.key === vb.dataset.var); if (v) { S.queue = null; return openModal(v); } }
   if (id === "tconfirm") return titleAct("confirm");
   if (id === "tnone") return titleAct("none");
