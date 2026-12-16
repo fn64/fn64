@@ -1,6 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod ipl3_rsp;
 mod mmio;
 mod rdram_regs;
 mod timing;

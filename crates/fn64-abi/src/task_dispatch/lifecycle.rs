@@ -2607,9 +2607,14 @@ thread_local! {
     static AUDIO_UCODE_FN: Cell<Option<AudioUcodeFn>> = const { Cell::new(None) };
 }
 
-pub(crate) fn reset_audio_task_execution_for_rom() {
+pub(crate) fn reset_audio_task_execution_for_rom(
+    boot: Option<fn64_audio::rsp::runtime::RspArchitecturalState>,
+) {
     with_host(|host| {
-        host.rsp_interpreter_state = RspInterpreterStateEvidenceSnapshot::Reset;
+        host.rsp_interpreter_state = boot.map_or(
+            RspInterpreterStateEvidenceSnapshot::Reset,
+            RspInterpreterStateEvidenceSnapshot::Exact,
+        );
         host.audio_task_execution = AudioTaskExecutionPolicy::Unconfigured;
         host.audio_task_execution_admitted = false;
         host.audio_task_execution_started = false;

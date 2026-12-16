@@ -392,3 +392,27 @@ next lane doesn't argue it again and a capture can settle it later.
   `docs/RDP-SILICON-VECTORS.md` (384 points over cycle mode, relation,
   incoming coverage and stored coverage) gives the stored coverage and
   admission per point; fit nothing beyond what it shows.
+
+## 10. 6105/7105 RSP handoff
+
+- **Decision:** For this IPL3 digest, start the RSP program with
+  `SP_DRAM_ADDR = 0x3d8` and release its semaphore after the modeled 1 MiB
+  PI transfer. Convert CPU cycles to RSP cycles at 2/3 and count complete
+  iterations of the measured two-branch poll. The CPU and RSP start offset,
+  sub-iteration phase and pre-program DMA address lack a hardware capture.
+- **Sources:** [n64brew Initial Program Load](https://n64brew.dev/wiki/Initial_Program_Load)
+  (IPL2, Nintendo proprietary IPL3), [RSP interface](https://n64brew.dev/wiki/Reality_Signal_Processor/Interface)
+  and [CPU pipeline](https://n64brew.dev/wiki/Reality_Signal_Processor/CPU_Pipeline).
+  The relocation from cartridge offsets `0x554..0x888` to physical 4, RSP
+  image at `0x7d4..0x874`, semaphore loop and two-bank exit fill are local
+  observations of this IPL3 build under the clean-room protocol. The initial
+  DMA address is inferred from two independent first-task consumers of r11.
+  The scratch image models inputs to the RSP, not all IPL3 RDRAM side effects.
+- **Alternatives and evidence:** Resetting the RSP loses the register file.
+  On 49acd3885f13 and 159dde164c47, the first task takes a different path.
+  Subsequent SP DMAs replace CPU instructions at physical `0x828e0` and
+  `0x96f60` respectively. Preserving registers alone misses the second case
+  because the first task also reads DMEM. No guest code or DMA is suppressed.
+- **Settlement:** Capture SP DMA registers before the RSP start and use a
+  first-task register dump on hardware to check r5, r11, vector state and
+  both banks. Recheck the two cases and the full digest cohort.

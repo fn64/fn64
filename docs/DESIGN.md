@@ -928,6 +928,13 @@ installation reports the unmeasured build on stderr (`CicIdStore::Unmeasured`). 
 PIF hand-off `s7` as `osVersion` at `0x8000_0314`; fn64 does not seed that word
 yet, so it stays zero until a public source fixes the retail `s7` value. Titles read `osCicId` directly:
 one 6105 title starts its main thread only when `osCicId == 6105`.
+The same 6105/7105 digest selects the RSP side of the skipped cold boot.
+The ABI runs the cartridge's own IPL3 RSP program with the relocated boot
+image and the portion of the PI transfer it samples. The scalar and vector
+registers survive BREAK. The CPU exit loop fills DMEM and IMEM with its end
+pointer before the first task. Other IPL3 builds keep the reset policy.
+See the [boot handoff assumptions](HARDWARE-AMBIGUITY.md#10-61057105-rsp-handoff).
+
 New process allocations explicitly select the public cold-reset value;
 `osRomBase` receives the cartridge's canonical KSEG1 base. A zero-filled buffer
 is not valid console boot state: generated initialization reads these globals
