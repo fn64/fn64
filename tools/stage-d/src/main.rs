@@ -765,6 +765,7 @@ fn main() {
             driver.observe(
                 field + k,
                 FieldObservation { polled: k == 0 && field_reads > 0, frame_changed: k == 0 && changed },
+                latest.hash,
             );
         }
         let diverged = args.stop_on_divergence_from.as_ref().and_then(|reference| {

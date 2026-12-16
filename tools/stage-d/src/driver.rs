@@ -1,7 +1,7 @@
 //! Adaptive, title-agnostic controller driver.
 //!
-//! The driver sees only emulator-level observations per VI field: whether the
-//! guest read the controller, and whether the presented frame changed. Every
+//! The driver sees only emulator-level observations per VI field: controller
+//! reads, changes to the presented frame, and its hash. Every
 //! threshold and button list comes from a policy file; nothing here knows a
 //! title. Decisions depend only on those observations, the field number, and a
 //! seeded PRNG, so a replay of the same ROM makes the same decisions.
@@ -252,6 +252,8 @@ pub struct Driver {
     next_free: u64,
     last_poll: Option<u64>,
     static_since: u64,
+    field_hashes: [Option<u64>; 2],
+    alternating_fields: u64,
     last_hold_start: Option<u64>,
     nudge_interval: u64,
     menu_cursor: usize,
@@ -275,6 +277,8 @@ impl Driver {
             next_free: 0,
             last_poll: None,
             static_since: 0,
+            field_hashes: [None; 2],
+            alternating_fields: 0,
             last_hold_start: None,
             menu_cursor: 0,
             waiting_cursor: 0,
@@ -287,13 +291,25 @@ impl Driver {
 
 
     /// Fold in what happened during `field`.
-    pub fn observe(&mut self, field: u64, obs: FieldObservation) {
+    pub fn observe(&mut self, field: u64, obs: FieldObservation, frame_hash: Option<u64>) {
         if obs.polled {
             self.last_poll = Some(field);
         }
         if obs.frame_changed {
             self.static_since = field + 1;
         }
+        // A still image can alternate between two field hashes. End only
+        // forced STARTs, leaving the ordinary nudge and waiting timers intact.
+        let parity = (field % 2) as usize;
+        if self.start_pressed && self.polling(field) && frame_hash.is_some()
+            && frame_hash == self.field_hashes[parity] && frame_hash != self.field_hashes[1 - parity]
+        {
+            self.alternating_fields += 1;
+            self.past_title |= self.alternating_fields >= self.policy.static_fields;
+        } else {
+            self.alternating_fields = 0;
+        }
+        self.field_hashes[parity] = frame_hash;
     }
 
     fn polling(&self, field: u64) -> bool {
@@ -415,7 +431,7 @@ mod tests {
         for f in 0..fields {
             let (_, started) = d.pad_for(f);
             holds.extend(started);
-            d.observe(f, obs(f));
+            d.observe(f, obs(f), None);
         }
         holds
     }
@@ -529,6 +545,30 @@ mod tests {
             holds.iter().filter(|h| h.reason == Reason::Nudge).map(|h| h.pad.buttons).collect();
         assert!(nudges.len() >= 4, "{holds:?}");
         assert!(nudges.iter().step_by(2).all(|&b| b == START), "{holds:?}");
+    }
+
+    #[test]
+    fn a_repeating_field_pair_after_start_ends_only_the_extra_taps() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        let fields = p.menu_until_field + 1200;
+        let animated = |_| FieldObservation { polled: true, frame_changed: true };
+        let alternating = |range: std::ops::Range<u64>| {
+            let mut driver = Driver::new(p.clone());
+            let mut holds = Vec::new();
+            for f in 0..fields {
+                holds.extend(driver.pad_for(f).1);
+                let hash = if range.contains(&f) { f % 2 } else { f + 2 };
+                driver.observe(f, animated(f), Some(hash));
+            }
+            holds
+        };
+        let plain = Policy::parse(&EXPLORE.replace("nudge_start_every = 2\n", "")).unwrap();
+        assert_eq!(alternating(300..400), run(&plain, fields, animated));
+        assert_eq!(alternating(0..p.first_input_field), run(&p, fields, animated));
+        assert_eq!(alternating(300..300 + p.static_fields - 1), run(&p, fields, animated));
+        let wander = alternating(p.menu_until_field..fields);
+        let starts = wander.iter().filter(|h| h.reason == Reason::Wander && h.pad.buttons == START);
+        assert_eq!(starts.count(), 1);
     }
 
     #[test]

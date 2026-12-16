@@ -158,7 +158,11 @@ parameters come from a policy file (`tools/stage-d/policy/explore.toml`):
   once-per-cycle START can keep landing in a demo. A still screen before any
   START is a logo or notice and does not end the cadence. After a still screen
   (a menu or prompt) the plain cycle resumes, since START on an animated menu
-  or in play can back out or pause.
+  or in play can back out or pause. A still image may alternate between two
+  field hashes. After START, if a polled screen matches the hash two fields
+  back and differs from the preceding field for `static_fields` consecutive
+  fields, the extra STARTs end in either phase. The alternating image keeps
+  the ordinary nudge or stick timing and does not trigger waiting taps.
 - **Wander phase:** seeded stick holds in `directions` directions with button
   combinations from `wander.buttons`. A static polled screen (dialog, pause,
   game over) gets `wander.waiting_taps` instead. A game still on its title or
