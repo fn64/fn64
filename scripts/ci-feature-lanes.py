@@ -8,6 +8,7 @@ only fans it out over runners.
     ci-feature-lanes.py run LANE --os OS [--shard I/N] [--tracked]
     ci-feature-lanes.py local [--fast] [--plan FILE]        run the lanes on this host (scripts/local-gate.sh)
     ci-feature-lanes.py lint                               coverage check
+    ci-feature-lanes.py shadow-report [--ledger FILE]      what an affected gate would have skipped
     ci-feature-lanes.py --self-test
 
 `oses` are the runners every push builds on. `paused_oses` run nowhere on GitHub
@@ -23,6 +24,12 @@ a tracked part is not run locally either, because it reproduces off-CI and would
 block every landing -- the known-failing job is where it stays red.
 
 Lane `local` is "fast" (feature-configuration lanes, cheap), "full", or "never".
+
+Lane `affected_gate` says what an affected-scope gate (scripts/pipeline-affected.py plan mode
+"affected") does with the lane: "run" (the default) or "shadow". A shadow lane still runs, and
+each of its commands also appends one line to the shadow ledger, affected-shadow.jsonl beside
+$FN64_GATE_TIMINGS, so `shadow-report` can show what skipping it would save and what it caught.
+A full-scope gate (--full, a full trigger, or a dead main-watch) runs every lane as before.
 """
 from __future__ import annotations
 
@@ -44,6 +51,8 @@ TEST_VERB = ("nextest", "run")
 # A hung test must fail loudly with its log intact, not be cancelled by the job timeout.
 COMMAND_TIMEOUT_S = 25 * 60
 SUMMARY_RE = re.compile(r"^\s*Summary \[.*\]\s+(.*)$")
+AFFECTED_GATE = ("run", "shadow")
+SHADOW_LEDGER = "affected-shadow.jsonl"
 
 
 def load(path: Path = DATA) -> dict:
@@ -194,6 +203,54 @@ def record_timing(step: str, wall_s: float, code: int, argv: list[str]) -> None:
     mod.append(step, wall_s, code, argv=argv)
 
 
+def shadowed(lane: dict, plan: dict | None) -> bool:
+    """True when an affected-scope gate runs LANE only to measure skipping it."""
+    return plan is not None and plan.get("mode") == "affected" and lane.get("affected_gate", "run") == "shadow"
+
+
+def shadow_ledger(env=os.environ) -> Path | None:
+    """None outside a gate, and in a replay of a saved plan (FN64_GATE_PLAN), which times a past
+    commit's scope on another tree and so says nothing about what skipping would have missed."""
+    timings = env.get("FN64_GATE_TIMINGS")
+    return Path(timings).parent / SHADOW_LEDGER if timings and not env.get("FN64_GATE_PLAN") else None
+
+
+def record_shadow(ledger: Path | None, rec: dict) -> None:
+    """Best effort, like a timing record: one O_APPEND write per line, so concurrent gates
+    sharing the ledger never interleave inside a line."""
+    if ledger is None:
+        return
+    line = (json.dumps(rec, sort_keys=True) + "\n").encode()
+    try:
+        fd = os.open(ledger, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print(f"ci-feature-lanes: shadow record not written to {ledger}: {e}", file=sys.stderr, flush=True)
+
+
+def shadow_summary(lines: list[str]) -> dict:
+    """Per gate run: the seconds the shadow lanes took and any command that failed."""
+    runs: dict[str, dict] = {}
+    for line in lines:
+        try:
+            rec = json.loads(line)
+            run = runs.setdefault(str(rec["run"]), {"wall_s": 0.0, "failed": [], "head": rec.get("head", "")})
+            run["wall_s"] += float(rec["wall_s"])
+            if int(rec["exit"]) != 0:
+                run["failed"].append(" ".join(rec["argv"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    walls = sorted(r["wall_s"] for r in runs.values())
+    pick = lambda q: walls[min(len(walls) - 1, int(q * len(walls)))] if walls else 0.0
+    return {
+        "gates": len(runs), "total_s": round(sum(walls), 1), "p50_s": round(pick(0.5), 1), "p90_s": round(pick(0.9), 1),
+        "caught": [{"run": k, "head": v["head"], "failed": v["failed"]} for k, v in runs.items() if v["failed"]],
+    }
+
+
 def load_affected():
     spec = importlib.util.spec_from_file_location("pipeline_affected", ROOT / "scripts" / "pipeline-affected.py")
     mod = importlib.util.module_from_spec(spec)
@@ -207,10 +264,13 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None) -> int:
     pa = load_affected() if plan_path else None
     plan = json.loads(Path(plan_path).read_text()) if plan_path else None
     failed: list[str] = []
+    ledger = shadow_ledger()
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     for lane in data["lanes"]:
         scope = lane.get("local", "full")
         if scope == "never" or (fast and scope != "fast"):
             continue
+        shadow = shadowed(lane, plan)
         for command in lane["commands"]:
             if command["args"][0] == "hack" and shutil.which("cargo-hack") is None:
                 failed.append(f"{lane['name']}: cargo-hack is not installed (cargo install cargo-hack --locked): cargo {' '.join(command['args'])}")
@@ -226,7 +286,13 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None) -> int:
                 print(f"\n== {' '.join(cmd)}", flush=True)
                 start = time.monotonic()
                 code = subprocess.run(cmd, cwd=ROOT).returncode
-                record_timing(" ".join(cmd), time.monotonic() - start, code, cmd)
+                wall = time.monotonic() - start
+                record_timing(" ".join(cmd), wall, code, cmd)
+                if shadow:
+                    record_shadow(ledger, {
+                        "run": os.environ.get("FN64_GATE_RUN_ID", ""), "head": head, "lane": lane["name"],
+                        "argv": cmd, "wall_s": round(wall, 1), "exit": code, "at": int(time.time()),
+                    })
                 if code != 0:
                     failed.append(f"{lane['name']}: {' '.join(cmd)}")
     for f in failed:
@@ -289,6 +355,8 @@ def lint(data: dict, metadata: dict) -> list[str]:
     hack_each_feature = False
 
     for lane in data["lanes"]:
+        if lane.get("affected_gate", "run") not in AFFECTED_GATE:
+            problems.append(f"{lane['name']}: affected_gate {lane['affected_gate']!r} is not one of {', '.join(AFFECTED_GATE)}")
         for command in lane["commands"]:
             args = command["args"]
             for t in command.get("tracked", []):
@@ -431,6 +499,59 @@ def self_test() -> int:
     assert lint(data2, meta) == [], lint(data2, meta)
     data2["excluded"] = []
     assert any("p/g" in p for p in lint(data2, meta)), lint(data2, meta)
+    data2["excluded"] = [{"package": "p", "features": ["g"], "reason": "x"}]
+    data2["lanes"][0]["affected_gate"] = "skip"
+    assert any("affected_gate 'skip'" in p for p in lint(data2, meta)), "a lane may not skip before receipts record it"
+    lane = {"name": "h", "affected_gate": "shadow"}
+    assert shadowed(lane, {"mode": "affected", "crates": ["a"]})
+    assert shadowed(lane, {"mode": "affected", "crates": []})
+    assert not shadowed(lane, {"mode": "full", "crates": []}), "a full-scope gate must run the lane as a normal step"
+    assert not shadowed(lane, None), "no plan (CI, a manual run) is never a shadow run"
+    assert not shadowed({"name": "h"}, {"mode": "affected", "crates": ["a"]}), "lanes default to run"
+    assert shadow_ledger({}) is None, "outside a gate nothing is recorded"
+    assert shadow_ledger({"FN64_GATE_TIMINGS": "/x/t.jsonl", "FN64_GATE_PLAN": "/x/p"}) is None, "a plan replay is not a shadow run"
+    import contextlib, io, tempfile
+    with tempfile.TemporaryDirectory() as td:
+        ledger = shadow_ledger({"FN64_GATE_TIMINGS": f"{td}/x.timings.jsonl"})
+        assert ledger == Path(td) / SHADOW_LEDGER
+        record_shadow(ledger, {"run": "r1", "head": "h1", "argv": ["cargo", "hack"], "wall_s": 100.0, "exit": 0})
+        record_shadow(ledger, {"run": "r1", "head": "h1", "argv": ["cargo", "hack", "b"], "wall_s": 50.0, "exit": 0})
+        record_shadow(ledger, {"run": "r2", "head": "h2", "argv": ["cargo", "hack", "c"], "wall_s": 20.0, "exit": 101})
+        assert ledger.stat().st_mode & 0o777 == 0o600
+        got = shadow_summary(ledger.read_text().splitlines() + ["not json", "{}"])
+        assert got == {"gates": 2, "total_s": 170.0, "p50_s": 150.0, "p90_s": 150.0,
+                       "caught": [{"run": "r2", "head": "h2", "failed": ["cargo hack c"]}]}, got
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            record_shadow(Path(td) / "missing" / SHADOW_LEDGER, {"run": "r"})
+        assert "shadow record not written" in err.getvalue(), "a lost shadow record must say so"
+    assert shadow_summary([]) == {"gates": 0, "total_s": 0.0, "p50_s": 0.0, "p90_s": 0.0, "caught": []}
+    with tempfile.TemporaryDirectory() as td:
+        fake = Path(td) / "bin"
+        fake.mkdir()
+        for name in ("cargo", "cargo-hack"):
+            (fake / name).write_text('#!/bin/sh\ncase "$*" in *broken*) exit 3;; esac\n')
+            (fake / name).chmod(0o755)
+        lanes = {"lanes": [
+            {"name": "matrix", "affected_gate": "shadow", "commands": [
+                {"args": ["hack", "check", "-p", "fn64-abi"]},
+                {"args": ["hack", "check", "-p", "fn64-abi", "--features", "broken"]},
+                {"args": ["hack", "check", "-p", "fn64-diag"]},
+            ]},
+            {"name": "tests", "commands": [{"args": ["nextest", "run", "-p", "fn64-abi"]}]},
+        ]}
+        ledger = Path(td) / SHADOW_LEDGER
+        env = {"PATH": f"{fake}:{os.environ['PATH']}", "FN64_GATE_TIMINGS": f"{td}/g.timings.jsonl", "FN64_GATE_RUN_ID": "run1"}
+        from unittest import mock
+        for mode, crates in (("affected", ["fn64-abi"]), ("full", [])):
+            plan = Path(td) / f"{mode}.json"
+            plan.write_text(json.dumps({"mode": mode, "crates": crates}))
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                assert run_local(lanes, False, str(plan)) == 1, f"a failing shadow command must still fail the {mode} gate"
+        recs = [json.loads(line) for line in ledger.read_text().splitlines()]
+        assert [(r["lane"], r["argv"][-1], r["exit"], r["run"]) for r in recs] == [
+            ("matrix", "fn64-abi", 0, "run1"), ("matrix", "broken", 3, "run1"),
+        ], ("only the affected gate's shadow-lane commands that ran are recorded", recs)
     print("self-test ok")
     return 0
 
@@ -450,6 +571,8 @@ def main() -> int:
     loc.add_argument("--fast", action="store_true")
     loc.add_argument("--plan", help="scripts/pipeline-affected.py plan file: run only the commands it covers")
     sub.add_parser("lint")
+    sr = sub.add_parser("shadow-report")
+    sr.add_argument("--ledger", help=f"default: {SHADOW_LEDGER} in <git-common-dir>/fn64-gate-runs")
     ns = parser.parse_args()
     if ns.self_test:
         return self_test()
@@ -461,6 +584,13 @@ def main() -> int:
         return run_lane(data, ns.lane, ns.os, ns.shard, ns.tracked)
     if ns.cmd == "local":
         return run_local(data, ns.fast, ns.plan)
+    if ns.cmd == "shadow-report":
+        ledger = Path(ns.ledger) if ns.ledger else Path(subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, check=True,
+            capture_output=True, text=True).stdout.strip()) / "fn64-gate-runs" / SHADOW_LEDGER
+        lines = ledger.read_text().splitlines() if ledger.is_file() else []
+        print(json.dumps(shadow_summary(lines), indent=1))
+        return 0
     if ns.cmd == "lint":
         problems = lint(data, cargo_metadata())
         for p in problems:

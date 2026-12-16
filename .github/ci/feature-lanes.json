@@ -1,5 +1,5 @@
 {
-  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses` on each push; `paused_oses` (Windows, paused 2026-12-14) run nowhere on GitHub. Each command is the argument vector after `cargo`. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
+  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses` on each push; `paused_oses` (Windows, paused 2026-12-14) run nowhere on GitHub. Each command is the argument vector after `cargo`. `affected_gate` (`run` or `shadow`) is what an affected-scope local gate does with a lane. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
   "oses": [
     "ubuntu-latest"
   ],
@@ -718,6 +718,7 @@
     },
     {
       "name": "feature-build",
+      "affected_gate": "shadow",
       "shards": 3,
       "local": "full",
       "commands": [

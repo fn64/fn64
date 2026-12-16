@@ -333,6 +333,10 @@ the order it lands, each landing separately with its measured saving:
    - the matrix stays on full and explicit triggers, the watcher and the nightly batch;
    - the weaker receipt is versioned so it never counts as full;
    - any gate falls back to full while the watcher is unhealthy.
+   Shadow mode is on: `feature-build` has `affected_gate: shadow` (docs/CI.md). Over the 64 gate
+   timing files on Studio before it, the cargo-hack steps took a median of 202 s per gate (5-314 s)
+   and failed in none; those files do not record scope. Already in place: the full-gate fallback
+   when main-watch is not alive, and affected-scope receipts, which never count as full.
 5. Measurement records: queued, admitted, started and ended times, class, scope, and CPU per
    child including sccache and compiler workers. The rustc sampler reports 0 cores in 148 of 170
    samples because it only counts PIDs alive at two samples.
