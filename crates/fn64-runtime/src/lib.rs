@@ -41,7 +41,8 @@ pub mod voice;
 pub use boot_globals::{
     diag_install_ipl3_stage2, CicIdStore, Ipl3Build, Ipl3SpExit, Ipl3Stage2, IplBootGlobals, IplResetType, CART_ROM_KSEG1_BASE, IPL3_ROM_END,
     IPL3_ROM_START,
-    CIC_6105_MEM_SIZE_ADDR, OS_CIC_ID_ADDR, OS_MEM_SIZE_ADDR, OS_RESET_TYPE_ADDR, OS_ROM_BASE_ADDR, OS_ROM_TYPE_ADDR,
+    CIC_6105_MEM_SIZE_ADDR, OS_CIC_ID_ADDR, OS_MEM_SIZE_ADDR, OS_RESET_TYPE_ADDR, OS_ROM_BASE_ADDR,
+    OS_ROM_TYPE_ADDR, OS_VERSION_ADDR,
     OS_TV_TYPE_ADDR,
 };
 pub use clock::{EmulatedInstant, OsTime};

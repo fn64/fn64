@@ -24,6 +24,9 @@ pub const OS_ROM_TYPE_ADDR: RdramAddr = RdramAddr::from_offset(0x304);
 pub const OS_ROM_BASE_ADDR: RdramAddr = RdramAddr::from_offset(0x308);
 pub const OS_RESET_TYPE_ADDR: RdramAddr = RdramAddr::from_offset(0x30c);
 pub const OS_CIC_ID_ADDR: RdramAddr = RdramAddr::from_offset(0x310);
+/// `osVersion` word where IPL3 stores PIF hand-off `s7` (left zero by fn64;
+/// `docs/DESIGN.md`, boot harness allocation seam).
+pub const OS_VERSION_ADDR: RdramAddr = RdramAddr::from_offset(0x314);
 pub const OS_MEM_SIZE_ADDR: RdramAddr = RdramAddr::from_offset(0x318);
 /// RDRAM size word the CIC-6105 IPL3 stores before copying it to `osMemSize`.
 pub const CIC_6105_MEM_SIZE_ADDR: RdramAddr = RdramAddr::from_offset(0x3f0);
@@ -266,6 +269,10 @@ fn install_stage2_for_build(
     for (address, value) in IplBootGlobals::cold(tv_type, build).words() {
         view.write_u32(address, value);
     }
+    // Every measured IPL3 stores PIF hand-off `s7` to `osVersion` (0x314),
+    // which fn64 leaves zero; clear it after stage 2 so CIC-6105/7105's
+    // 0x4..0x338 copy does not leave stage-2 code in `osVersion`.
+    view.write_u32(OS_VERSION_ADDR, 0);
     if build == Ipl3Build::Cic6106Or7106 {
         view.write_u32(OS_CIC_ID_ADDR, CIC_6106_STAGE2_OS_CIC_ID);
     }
@@ -437,7 +444,8 @@ mod tests {
         assert_eq!(written, Some(0x888 - 0x554));
         let view = RdramView::from_storage(&storage);
         assert_eq!(view.read_u32(RdramAddr::from_offset(0x4)), 0x5a5a_5a5a);
-        assert_eq!(view.read_u32(RdramAddr::from_offset(0x314)), 0x5a5a_5a5a);
+        assert_eq!(view.read_u32(OS_VERSION_ADDR), 0);
+        assert_eq!(view.read_u32(RdramAddr::from_offset(0x31c)), 0x5a5a_5a5a);
         assert_eq!(view.read_u32(RdramAddr::from_offset(0x334)), 0x5a5a_5a5a);
         assert_eq!(view.read_u32(OS_TV_TYPE_ADDR), TvType::Ntsc as u32);
         assert_eq!(view.read_u32(OS_ROM_TYPE_ADDR), 0);
