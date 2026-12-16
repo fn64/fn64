@@ -271,16 +271,72 @@ fn two_load_block_words() -> Vec<u32> {
 }
 
 fn capture(words: Vec<u32>) -> fn64_render::OwnedRawDpcCapture {
-    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+    capture_in_layout(words, LAYOUT_BYTES)
+}
+
+fn capture_in_layout(words: Vec<u32>, bytes: u32) -> fn64_render::OwnedRawDpcCapture {
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(bytes).unwrap();
     let end = COMMAND_START + u32::try_from(words.len() * 4).unwrap();
     let submission =
-        OwnedRawDpcSubmission::from_rdram_words(COMMAND_START, end, words.clone()).unwrap();
+        OwnedRawDpcSubmission::from_rdram_words(COMMAND_START, end, words).unwrap();
     fn64_render::OwnedRawDpcCapture::new(
         submission,
         layout,
         7,
         TemporalBoundary::new(1, DpInterruptState::Clear),
     )
+}
+
+#[test]
+fn unpopulated_tmem_reads_publish_zero_and_preserve_mixed_row_capture() {
+    const LOAD_TILE: u8 = 0x34;
+    const LOAD_TLUT: u8 = 0x30;
+    const LIMIT: u32 = 0x0080_0000;
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    let mut words = Vec::new();
+    for (opcode, address, tmem, bounds) in [
+        // Prime two words first, then overwrite them with an unpopulated read.
+        (LOAD_BLOCK, 0x300, 4, 7 << 12),
+        (LOAD_BLOCK, LIMIT, 4, 7 << 12),
+        // Two four-texel rows. Only the first comes from installed memory.
+        (LOAD_TILE, LIMIT - 8, 1, 12 << 12 | 4),
+        (LOAD_TLUT, LIMIT + 0x200, 256, 15 << 14),
+        (LOAD_BLOCK, 0x200, 3, 3 << 12),
+    ] {
+        words.extend(set_texture_image(0, 2, 4, address));
+        words.extend(set_tile(7, 1, tmem));
+        words.extend(load_sync());
+        words.extend([word(opcode, 0), 7 << 24 | bounds]);
+    }
+    let request = session.plan_request(capture_in_layout(words, LIMIT));
+    let planned = backend.plan_raw_dpc(request).unwrap();
+    let reads = planned.guest_read_plan().reads();
+    assert_eq!(reads.len(), 3);
+    for (read, (address, load)) in reads.iter().zip([(0x300, 1), (LIMIT - 8, 3), (0x200, 5)]) {
+        assert_eq!(read.range().start().get(), address);
+        assert_eq!(
+            read.moment(),
+            fn64_render_ir::GuestReadMoment::CommandCompletion(
+                fn64_render_ir::CommandCompletionMoment::new(0, 32 * load)
+            )
+        );
+    }
+    let capture = guest_read_capture_per_read(
+        &planned, &[vec![0xff; 16], vec![0x55; 8], vec![0xaa; 8]],
+    );
+    let bound = session.finalize_and_submit(planned, capture).unwrap();
+    let prepared = backend.execute_raw_dpc(bound).unwrap();
+    let committed = session.commit_zero_guest_writes(prepared).unwrap();
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+    let tmem = backend.physical_tmem();
+    for (base, length, byte) in [(8, 8, 0x55), (16, 8, 0), (24, 8, 0xaa), (32, 16, 0), (2048, 128, 0)] {
+        for offset in base..base + length {
+            assert_eq!(tmem.valid_byte(offset), Some(byte), "TMEM byte {offset}");
+        }
+    }
 }
 
 /// Same fixture shape as `capture`, but carrying one `FullSyncBoundary`

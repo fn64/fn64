@@ -632,14 +632,18 @@ impl RawDpcResourcePlan {
         let exact_descriptors = accesses.iter().enumerate().all(|(offset, access)| {
             access.operation().get() == plan.first_operation().get() + offset as u32
                 && access.mode() == AccessMode::Read
-                && access.purpose() == AccessPurpose::TmemLoadSource
-                && matches!(
-                    access.region(),
-                    ResourceRegion::Rdram {
+                && match (access.purpose(), access.region()) {
+                    (AccessPurpose::TmemLoadSource, ResourceRegion::Rdram {
                         resource: RdramResource::Buffer,
                         range,
-                    } if range.layout() == plan.identity().memory_layout()
-                )
+                    }) => range.layout() == plan.identity().memory_layout(),
+                    (AccessPurpose::TmemUnpopulatedSource, ResourceRegion::UnpopulatedRdram(range)) => {
+                        ResourceRegion::tmem_source(
+                            plan.identity().memory_layout(), range.start().get(), range.end(),
+                        ).ok() == Some(access.region())
+                    }
+                    _ => false,
+                }
         }) && accesses.iter().try_fold(0_u32, |total, access| {
             total.checked_add(access.region().declared_bytes())
         }) == Some(plan.total_bytes())

@@ -7,7 +7,7 @@
 //! and transactional staging; RT64 is not a hardware authority here.
 
 use fn64_render_ir::{
-    AccessMode, AccessPurpose, OperationId, PhysicalMemoryLayout, PhysicalRange, RdramResource,
+    AccessMode, AccessPurpose, OperationId, PhysicalMemoryLayout, PhysicalRange,
     ResourceAccess, ResourceJournal, ResourceJournalLimits, ResourceRegion, TmemRange,
     MAX_RESOURCE_ACCESSES,
 };
@@ -425,12 +425,12 @@ fn decode_load_block(
         ))?;
     // Padded to whole 64-bit words: hardware copies whole words, so the last
     // word of the block reads its remaining bytes from adjacent RDRAM. See
-    // `source_row_range`.
+    // `source_row_region`.
     let block_bytes = texel_bytes(image.size(), texels)?
         .div_ceil(8)
         .checked_mul(8)
         .ok_or(TmemWireError::new("LoadBlock padded byte count overflows"))?;
-    let range = source_row_range(
+    let range = source_row_region(
         layout,
         image,
         start_texel,
@@ -497,8 +497,8 @@ fn decode_load_tile(
     // SGI RDP Command Summary Table 7 treats `SetTextureImage.width` as the
     // source row stride, not a horizontal clip on `LoadTile`'s `lrs` (`high_s`).
     // Matching `fn64-render-reference::gbi::tmem::load_tile_into_tmem`, rows
-    // advance by `image.width()` texels and `source_row_range` below enforces
-    // the physical RDRAM bounds on every row's padded read span.
+    // advance by `image.width()` texels. Each padded row is independently
+    // classified as backed or wholly unpopulated by `source_row_region`.
     let width = u32::from(extent.width().get());
     // **One padded access PER ROW, including the full-width case.**
     //
@@ -528,7 +528,7 @@ fn decode_load_tile(
                     .checked_mul(u32::from(image.width()))
                     .and_then(|value| value.checked_add(low_s))
                     .ok_or(TmemWireError::new("LoadTile source texel offset overflows"))?;
-                source_row_range(
+                source_row_region(
                     layout,
                     image,
                     first,
@@ -636,8 +636,7 @@ fn decode_load_tlut(
     let end = start
         .checked_add(bytes)
         .ok_or(TmemWireError::new("LoadTLUT source range overflows"))?;
-    let range = layout
-        .range(start, end)
+    let range = ResourceRegion::tmem_source(layout, start, end)
         .map_err(|_| TmemWireError::new("LoadTLUT source range is outside installed RDRAM"))?;
     let (source_plan, mut accesses) = source_accesses(
         source_identity,
@@ -678,7 +677,7 @@ fn source_accesses(
     identity: TmemLoadSourceIdentity,
     first_access_index: u32,
     first_operation: OperationId,
-    ranges: Vec<PhysicalRange>,
+    ranges: Vec<ResourceRegion>,
 ) -> Result<(TmemLoadSourcePlan, Vec<ResourceAccess>), TmemWireError> {
     if ranges.is_empty() || ranges.len() > MAX_RESOURCE_ACCESSES {
         return Err(TmemWireError::new(
@@ -689,7 +688,7 @@ fn source_accesses(
         .map_err(|_| TmemWireError::new("TMEM load source access count exceeds u16"))?;
     let total_bytes = ranges.iter().try_fold(0_u32, |total, range| {
         total
-            .checked_add(range.len())
+            .checked_add(range.declared_bytes())
             .ok_or(TmemWireError::new("TMEM load source byte count overflows"))
     })?;
     let mut accesses = Vec::with_capacity(ranges.len());
@@ -705,11 +704,11 @@ fn source_accesses(
             ResourceAccess::try_new(
                 OperationId::new(operation),
                 AccessMode::Read,
-                AccessPurpose::TmemLoadSource,
-                ResourceRegion::Rdram {
-                    resource: RdramResource::Buffer,
-                    range,
+                match range {
+                    ResourceRegion::UnpopulatedRdram(_) => AccessPurpose::TmemUnpopulatedSource,
+                    _ => AccessPurpose::TmemLoadSource,
                 },
+                range,
             )
             .expect("TMEM source access uses the IR-admitted mode and resource"),
         );
@@ -1159,10 +1158,8 @@ fn texel_bytes(size: PixelSize, texels: u32) -> Result<u32, TmemWireError> {
 /// (`:459-468`). There is no partial-tail concept and no clamp.
 ///
 /// The byte count is therefore `words * 8`, never the logical texel span.
-/// A padded word that runs past installed RDRAM must FAIL rather than clamp:
-/// clamping would hand the executor fewer than eight bytes and recreate the
-/// partial-word ambiguity this exists to remove. `PhysicalMemoryLayout::range`
-/// supplies that rejection.
+/// HLE requires a fully backed range. The raw path also admits rows wholly
+/// in unpopulated memory. Neither accepts a partial word at the boundary.
 fn source_row_range(
     layout: PhysicalMemoryLayout,
     image: TextureImage,
@@ -1170,6 +1167,27 @@ fn source_row_range(
     byte_count: u32,
     context: &'static str,
 ) -> Result<PhysicalRange, TmemWireError> {
+    let (start, end) = source_row_bounds(image, first_texel, byte_count, context)?;
+    layout.range(start, end).map_err(|_| TmemWireError::new(context))
+}
+
+fn source_row_region(
+    layout: PhysicalMemoryLayout,
+    image: TextureImage,
+    first_texel: u32,
+    byte_count: u32,
+    context: &'static str,
+) -> Result<ResourceRegion, TmemWireError> {
+    let (start, end) = source_row_bounds(image, first_texel, byte_count, context)?;
+    ResourceRegion::tmem_source(layout, start, end).map_err(|_| TmemWireError::new(context))
+}
+
+fn source_row_bounds(
+    image: TextureImage,
+    first_texel: u32,
+    byte_count: u32,
+    context: &'static str,
+) -> Result<(u32, u32), TmemWireError> {
     let bytes_per_texel = match image.size() {
         PixelSize::Bits4 => {
             return Err(TmemWireError::new(
@@ -1196,9 +1214,7 @@ fn source_row_range(
         .get()
         .checked_add(end_byte)
         .ok_or(TmemWireError::new(context))?;
-    layout
-        .range(start, end)
-        .map_err(|_| TmemWireError::new(context))
+    Ok((start, end))
 }
 
 fn tile_size(w0: u32, w1: u32) -> Result<TileSize, TmemWireError> {
@@ -1252,7 +1268,7 @@ mod tlut_transfer_plan_tests {
     use fn64_render_ir::{
         AccessPurpose, CapturedGuestRead, DecodedTicket, DeferredGuestReadCapture,
         DpInterruptState, DramCommandChunk, DramCommandStream, PhysicalMemoryLayout,
-        RawCommandStream, ResourceAccess, ResourceJournal, ResourceJournalLimits, SubmittedTicket,
+        RawCommandStream, RdramResource, ResourceAccess, ResourceJournal, ResourceJournalLimits, SubmittedTicket,
         TemporalBoundary, TicketAuthoritySet, WorkloadAdmission, WorkloadPacket,
         WorkloadPacketPreflight, MAX_RESOURCE_ACCESSES,
     };
@@ -1472,12 +1488,18 @@ mod tlut_transfer_plan_tests {
 
     #[test]
     fn unbacked_texture_image_empty_loads_and_failed_reads_leave_hle_state_intact() {
-        let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        for bytes in [LAYOUT_BYTES, 0x0080_0000] {
+            assert_unbacked_hle_loads_decline(bytes);
+        }
+    }
+
+    fn assert_unbacked_hle_loads_decline(bytes: u32) {
+        let layout = PhysicalMemoryLayout::try_new(bytes).unwrap();
         let mut state = TmemState::default();
         let command = |state: &mut TmemState, [w0, w1]: [u32; 2]| {
             decode_tmem_command_for_hle((w0 >> 24) as u8, w0, w1, layout, state)
         };
-        command(&mut state, set_texture_image(8, LAYOUT_BYTES)).unwrap();
+        command(&mut state, set_texture_image(8, bytes)).unwrap();
         command(&mut state, set_tile(7, 256)).unwrap();
         command(&mut state, load_sync()).unwrap();
         let before = state.clone();
@@ -1489,7 +1511,7 @@ mod tlut_transfer_plan_tests {
             assert!(command(&mut state, [word(opcode, 0), 7 << 24]).is_err());
             assert_eq!(state, before);
         }
-        let larger = PhysicalMemoryLayout::try_new(LAYOUT_BYTES + 0x1000).unwrap();
+        let larger = PhysicalMemoryLayout::try_new(bytes + 0x1000).unwrap();
         assert!(state.load_inputs(TileIndex::try_new(7).unwrap(), larger)
             .unwrap_err().contains("layout differs"));
     }

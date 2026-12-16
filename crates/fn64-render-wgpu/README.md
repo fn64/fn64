@@ -306,6 +306,15 @@ Like the reference renderer's `G_SETTIMG`, the command only latches the
 register. A load checks the packet layout and the source range before
 requesting guest bytes. Block and tile reads include whole-word padding.
 Load TLUT reads exactly two bytes per entry.
+
+On an 8 MiB system the raw decoder journals a source wholly above installed
+memory and within the 24-bit bus as `TmemUnpopulatedSource`. It contributes
+its exact address, byte count and transfer order without a guest capture
+or command-completion read moment. Execution supplies zeroes under the
+[unpopulated TMEM source policy](../../docs/HARDWARE-AMBIGUITY.md#tmem-reads-from-unpopulated-rdram).
+A tile can mix backed and unpopulated rows. A single row, block or palette
+straddling the boundary still fails. HLE declines unbacked loads to LLE.
+
 M4.2.0 binds each admitted Load Block/Load Tile to two distinct views:
 an ordered immutable list of complete 64-bit transfer words, and a canonical
 sorted/disjoint union of physical TMEM bytes touched by those words. Each word
@@ -318,7 +327,7 @@ it deliberately deduplicates repeated destinations while the ordered list
 does not. Thus a wrapped, overwritten, or differently ordered transfer cannot
 borrow another transfer's checked plan merely because it touches the same bytes.
 
-The DMA moves whole 64-bit words, so a row's padded tail lands in TMEM as the
+For backed reads the DMA moves whole 64-bit words, so a row's padded tail lands in TMEM as the
 adjacent RDRAM bytes the source plan reads (paraLLEl-RDP `rdp_renderer.cpp`
 3417-3425, 3445-3448), never invented zeroes. The logical defined-content
 masks still cover only the texels the command names; the whole-word effect

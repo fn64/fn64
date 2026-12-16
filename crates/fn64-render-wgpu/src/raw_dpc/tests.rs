@@ -1986,6 +1986,34 @@ fn set_texture_image_latches_the_24_bit_rdp_address_without_reading_memory() {
 }
 
 #[test]
+fn unpopulated_palette_preserves_transfer_without_capturing_guest_bytes() {
+    for (start, entries) in [(0x0080_0000, 16), (0x00ff_fe00, 256)] {
+        let mut words = set_texture_image(0, 0, 2, 1, start).to_vec();
+        words.extend(set_tile(0, 7, 0, 256));
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_TLUT, 0), 7 << 24 | (entries - 1) << 14]);
+        let packet = packet_with_tmem_sources_in_layout(0x0080_0000, 7, words, &[]);
+        assert_eq!(packet.owned_guest_read_bytes(), 0);
+        let record = fn64_render_ir::WorkloadRecord::from_packet(&packet);
+        let replay = fn64_render_ir::WorkloadRecord::decode(&record.encode()).unwrap();
+        assert_eq!(replay.journal(), packet.journal());
+        let decoded = decode_raw_dpc(submit(packet), &RdpState::default()).unwrap();
+        let RawDpcCommandKind::LoadTlut(load) = decoded.commands()[3].kind() else {
+            panic!("expected LoadTLUT");
+        };
+        let bound = decoded.resource_plan().bind_tmem_transfer(load).unwrap();
+        assert_eq!(bound.words().len(), entries as usize);
+        assert_eq!(bound.source_accesses().len(), 1);
+        let source = bound.source_accesses()[0];
+        assert_eq!(source.purpose(), AccessPurpose::TmemUnpopulatedSource);
+        assert_eq!(source.region(), ResourceRegion::UnpopulatedRdram(
+            fn64_render_ir::PhysicalRange::try_new(start, start + entries * 2).unwrap()
+        ));
+        assert!(!bound.destination_accesses().is_empty());
+    }
+}
+
+#[test]
 fn unbacked_texture_image_is_checked_on_load_and_can_be_replaced() {
     let mut words = set_texture_image(0, 0, 2, 8, 0xff80_0200).to_vec();
     words.extend(set_tile(0, 7, 2, 0));

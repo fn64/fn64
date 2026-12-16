@@ -80,7 +80,7 @@ that path.
   Table 3 in the captured command. The raw and HLE wire decoders and the
   render-join census use the low 24 bits for the texture base, matching
   fn64's color and depth image addressing. The register write makes no
-  memory request. Loads still require backed ranges in the packet layout.
+  memory request. The load checks the range against the packet layout.
 - **Evidence** — MIT RT64 `d9817c68` with extended RDRAM off masks the
   address to 24 bits (`src/hle/rt64_rdp.cpp` lines 241–247, 283–287 and
   `src/hle/rt64_rdp.h` line 29). In Stage D, `89e15df6042d` issued
@@ -92,6 +92,27 @@ that path.
   one pattern, place a different pattern at a low RDRAM address and load
   it with each combination of those two bits. Compare the rendered texels
   against the low pattern, the previous TMEM contents and zero.
+
+## TMEM reads from unpopulated RDRAM
+
+- **Decision** — On an 8 MiB system, raw LoadBlock, LoadTile and LoadTLUT
+  take zeroes for a complete source range in `[0x00800000, 0x01000000)`.
+  `ResourceRegion::tmem_source` classifies each range. The production
+  executor in `crates/fn64-render-wgpu/src/production/execute.rs` supplies the bytes
+  and counts each such source in the unmodeled census. The transfer still
+  overwrites TMEM. A single range crossing either boundary remains a
+  temporary lane gap. Smaller captures retain their installed bounds.
+- **Evidence** — The SGI *RDP Command Summary* describes the load fields,
+  but does not establish the return value of an absent memory module.
+  This follows the CPU and SP DMA policy in fn64 (see the unpopulated
+  RDRAM discussion in [DESIGN](DESIGN.md)). In Stage D, `363c84be17c7`
+  loaded 16 palette entries at `0x009750a0` and `9025db18dfa8` loaded
+  256 at `0x00b75f08`. These commands establish the addresses only.
+- **Alternatives and capture** — On hardware with 8 MiB, prime TMEM and
+  low RDRAM with distinct patterns. Repeat each load above 8 MiB while
+  varying the preceding bus data. Render the texels and palette indices
+  to a backed target and compare against zero, retained TMEM, the low
+  address alias and the preceding bus pattern.
 
 ## Active VI window with zero stride
 
