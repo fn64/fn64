@@ -238,7 +238,9 @@ the launcher `~/.config/pm/bin/lane-watch.py` (which runs the copy on `origin/ma
 cooldown (one per lane and condition per hour) and writes everything it sees to
 `~/.local/state/pm/fn64-corpus-audit/lane-watch.json`. Conditions: **unlanded** (a lane worktree has commits main lacks,
 nothing gating, idle past `idle_min`), **main-red** (the main-watch red marker, naming the failing step and whether
-`known_flaky` has an owner for it), **refused** (the train ejected a landing and the lane neither retried nor landed since),
+`known_flaky` has an owner for it), **refused** (the train ejected a landing and the lane neither retried nor landed since; an ejection inside a
+`known_breakage` window, set in the untracked `lane-watch-local.json` with the reason text, start, optional end, what and
+owner, is reported as "known main breakage, not the lane's fault" with who fixes it),
 **stuck-slot** (slot held past `slot_hold_min` with the process tree under `slot_cpu_pct_max` % CPU and a quiet target dir
 over the window; a dead holder pid is reported at once), **idle-lane** (an open item in `lane-assignments.json` whose owning
 thread is idle or completed, with no background task and no pending input, for `lane_idle_min`; git quiet alone never
@@ -250,8 +252,8 @@ a scheduled start), **lock-load** (ship-lock held past `ship_lock_min`, or load1
 unlanded: a reason and a `parked_at` stamp; the entry stops hiding the branch `parked_hours` = 72 h later), and `known_flaky` live in
 `.github/ci/lane-watch.json`; `extra_repos` (a non-fn64 repo whose worktrees get the unlanded/idle checks, e.g. the FAKI
 repo) lives only in the untracked `lane-watch-local.json` beside the output file, whose keys override the tracked ones. MacBook lanes have no Studio worktree; their activity is the newest commit on
-`origin/mbp/<lane>/*`. Owner idleness is inferred from process
-cwds and worktree activity, because a script cannot read thread status; without `lane-assignments.json` the idle-lane
+`origin/mbp/<lane>/*`. Owner idleness comes from a fresh thread
+status and otherwise from process cwds and worktree activity; without `lane-assignments.json` the idle-lane
 check does not run. A finding is a prompt to look, not a verdict: the only mechanical fixes are a nudge to retry
 `land.sh`, naming a known flake, and releasing a slot whose holder pid is dead; a live process is never killed.
 

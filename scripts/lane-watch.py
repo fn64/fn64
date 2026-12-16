@@ -9,7 +9,8 @@ past its cooldown, so a quiet loop prints nothing.
   (a) unlanded    a lane worktree has commits main lacks, its owner is idle and nothing is gating it (commits
                   whose subject says "never land", "do not land", "do not merge" or "(local" never count)
   (b) main-red    main-watch holds a red marker (failing step, known-flaky or not)
-  (c) refused     the train ejected a landing, the lane has not retried within refused_retry_min and has not
+  (c) refused     (a known main breakage from `known_breakage`, matched by reason text and time window, is named as
+                  "not the lane's fault" with the owner of the fix) the train ejected a landing, the lane has not retried within refused_retry_min and has not
                   landed since (ejections older than refused_max_hours are history)
   (d) stuck-slot  a build/run slot held past slot_hold_min whose process tree used < slot_cpu_pct_max % CPU over
                   slot_window_min and whose target dir wrote nothing in that window
@@ -54,7 +55,7 @@ COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 STATUS_FILE = STATE_DIR / "lane-thread-status.json"
-DEFAULTS = {"status_fresh_min": 30}
+DEFAULTS = {"status_fresh_min": 30, "known_breakage": []}
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
@@ -150,6 +151,17 @@ def parked_now(entry: object, config: dict, now: float) -> bool:
     return now < stamp + config["parked_hours"] * 3600
 
 
+def breakage_for(config: dict, reason: str, at: float) -> dict | None:
+    """A known main breakage that explains an ejection: reason text plus the window main was broken in. The train's
+    reason names the failed gate, not the failing step, so the window is what ties an ejection to the breakage."""
+    for b in config["known_breakage"]:
+        start = calendar.timegm(time.strptime(b["from"], "%Y-%m-%dT%H:%M:%SZ"))
+        end = calendar.timegm(time.strptime(b["until"], "%Y-%m-%dT%H:%M:%SZ")) if b.get("until") else float("inf")
+        if b["reason_contains"] in reason and start <= at <= end:
+            return b
+    return None
+
+
 def lane_name(path: str, config: dict) -> str:
     for lane in config["lanes"]:
         if any(fnmatch.fnmatch(path, g) for g in lane["path_globs"]):
@@ -200,7 +212,11 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
         if config["refused_retry_min"] <= age < config["refused_max_hours"] * 60 and snap.landed_at.get(holder, 0.0) < at:
             reason = next(e.reason for e in snap.ejections if e.holder == holder and e.at == at)
             retried = any(w.gating or w.busy for w in snap.worktrees if holder in (w.lane, Path(w.path).name))
-            if not retried:
+            known = breakage_for(config, reason, at)
+            if known and not retried:
+                found.append(Finding("refused", holder, f"known main breakage, not the lane's fault ({known['what']}); ejected {age:.0f} min ago",
+                                     f"re-run land.sh on the same tree once the fix ({known['owner']}) is on main"))
+            elif not retried:
                 found.append(Finding("refused", holder, f"train ejected the landing {age:.0f} min ago, no retry: {reason[:140]}",
                                      "tell the lane to rebase on origin/main and run land.sh again"))
 
@@ -506,6 +522,18 @@ def self_test() -> None:
     assert conds(Snapshot(now, ejections=[eject])) == {"refused"}, "(c) ejected 30 min ago, no retry"
     assert conds(Snapshot(now, ejections=[Ejection("lane2", "x", mins(5))])) == set(), "(c) too recent to nag"
     assert conds(Snapshot(now, ejections=[eject], worktrees=[wt(unlanded=0, gating=True)])) == set(), "(c) the lane retried"
+    broke = {**config, "known_breakage": [{"reason_contains": "--fast` failed", "from": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mins(120))),
+                                           "until": None, "what": "gate-timings self-test", "owner": "gate-speed"}]}
+    fast = Ejection("lane2", "`scripts/local-gate.sh --fast` failed with this commit on main abc", mins(30))
+    hit = evaluate(Snapshot(now, ejections=[fast]), broke)
+    assert len(hit) == 1 and "known main breakage, not the lane's fault" in hit[0].detail and "re-run land.sh on the same tree" in hit[0].action
+    plain = evaluate(Snapshot(now, ejections=[fast]), config)
+    assert "known main breakage" not in plain[0].detail, "(c) no entry, no excuse"
+    old = Ejection("lane2", fast.reason, mins(300))
+    assert evaluate(Snapshot(now, ejections=[old]), {**broke, "refused_max_hours": 99}) != [] and "known main breakage" not in evaluate(
+        Snapshot(now, ejections=[old]), {**broke, "refused_max_hours": 99})[0].detail, "(c) an ejection before the window is the lane's"
+    closed = {**broke, "known_breakage": [{**broke["known_breakage"][0], "until": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mins(60)))}]}
+    assert "known main breakage" not in evaluate(Snapshot(now, ejections=[fast]), closed)[0].detail, "(c) after the fix landed it is real again"
     assert conds(Snapshot(now, ejections=[eject], landed_at={"lane2": mins(10)})) == set(), "(c) landed since the ejection"
     assert conds(Snapshot(now, ejections=[eject], landed_at={"lane2": mins(40)})) == {"refused"}, "(c) an older landing does not clear it"
     assert conds(Snapshot(now, ejections=[Ejection("lane2", "x", mins(60 * 20))])) == set(), "(c) abandoned long ago"
