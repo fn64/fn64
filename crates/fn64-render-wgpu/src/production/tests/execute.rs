@@ -238,22 +238,29 @@ fn coverage_backed_save_preserves_hidden_counts() {
     }
 }
 
+/// **A colour image has no height: the scissor, not the host's configured
+/// height, bounds the rows a fill writes.** The target is configured
+/// [`FILL_TARGET_HEIGHT`] rows tall and the scissor admits 12, so the fill of
+/// rows 0..=11 keys and writes all 12 rows. A fill below the scissor writes
+/// nothing.
+///
+/// FAILS BEFORE: the key was cut at the configured height, so the write held
+/// 8 rows and the 4 the scissor admits below them were never drawn (the
+/// hi-res "bottom half missing" pattern, at 640x480 under a 240-row host).
 #[test]
-fn fill_target_extent_bounds_the_production_journal() {
+fn the_scissor_not_the_configured_height_bounds_the_production_journal() {
+    const SCISSOR_ROWS: u32 = 12;
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     backend.resize(FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT);
     let mut words = whole_target_fill_words();
     words.truncate(words.len() - 2);
-    words.extend([word(0x2d, 0), (FILL_TARGET_WIDTH << 14) | (12 << 2)]); // SetScissor.
-    words.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, 11));
+    words.extend([word(0x2d, 0), (FILL_TARGET_WIDTH << 14) | (SCISSOR_ROWS << 2)]); // SetScissor.
+    words.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, SCISSOR_ROWS - 1));
     let (writes, _) = publish_one_fill_with_submission(&mut backend, &mut session, words);
     let [write] = writes.as_slice() else {
         panic!("expected one full-width write, got {writes:?}");
     };
-    assert_eq!(
-        write.byte_count(),
-        FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT * 2
-    );
+    assert_eq!(write.byte_count(), FILL_TARGET_WIDTH * SCISSOR_ROWS * 2);
 
     let before = backend.color_targets().unwrap().residents()[0]
         .device_bytes()
@@ -262,9 +269,9 @@ fn fill_target_extent_bounds_the_production_journal() {
     let mut below = set_fill_color(u32::MAX).to_vec();
     below.extend(fill_rectangle(
         0,
-        FILL_TARGET_HEIGHT,
+        SCISSOR_ROWS,
         FILL_TARGET_WIDTH - 1,
-        11,
+        SCISSOR_ROWS + 3,
     ));
     below.extend(sync_only_words());
     let plan = backend
@@ -284,6 +291,51 @@ fn fill_target_extent_bounds_the_production_journal() {
             .device_bytes(),
         before
     );
+}
+
+/// **A tall image keeps its rows in a later packet drawn under a shorter
+/// scissor** (a HUD, one split-screen viewport). Keying it shorter there
+/// would supersede the tall resident and miss its depth surface, whose
+/// lookup needs the exact extent.
+///
+/// FAILS BEFORE: the first packet's key is cut at the configured 8 rows.
+#[test]
+fn a_tall_image_keeps_its_rows_under_a_later_shorter_scissor() {
+    const TALL_ROWS: u32 = 12;
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.resize(FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT);
+    let mut words = whole_target_fill_words();
+    words.truncate(words.len() - 2);
+    words.extend([word(0x2d, 0), (FILL_TARGET_WIDTH << 14) | (TALL_ROWS << 2)]); // SetScissor.
+    words.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, TALL_ROWS - 1));
+    publish_one_fill_with_submission(&mut backend, &mut session, words);
+
+    let mut hud = vec![word(0x2d, 0), (FILL_TARGET_WIDTH << 14) | (4 << 2)]; // SetScissor.
+    hud.extend(set_fill_color(u32::MAX));
+    hud.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, 3));
+    let (writes, _) = publish_one_fill_with_submission(&mut backend, &mut session, hud);
+    assert!(!writes.is_empty());
+    let residents = backend.color_targets().unwrap().residents();
+    assert_eq!(residents.len(), 1, "the short packet must not key a second target");
+    assert_eq!(residents[0].key().extent().height(), TALL_ROWS);
+}
+
+/// A scissor no taller than the configured height keys the configured
+/// height: a 240-row game under a 240-row host binds the same keys as before.
+#[test]
+fn a_short_scissor_keeps_the_configured_height() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.resize(FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT);
+    let mut words = whole_target_fill_words();
+    words.truncate(words.len() - 2);
+    words.extend([word(0x2d, 0), (FILL_TARGET_WIDTH << 14) | (4 << 2)]); // SetScissor.
+    words.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+    let (writes, _) = publish_one_fill_with_submission(&mut backend, &mut session, words);
+    assert_eq!(
+        backend.color_targets().unwrap().residents()[0].key().extent().height(),
+        FILL_TARGET_HEIGHT
+    );
+    assert!(!writes.is_empty());
 }
 
 #[test]
@@ -3936,6 +3988,7 @@ fn a_plan_collector_starts_from_the_durable_tile_registers() {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     assert!(
         unseeded
@@ -4055,6 +4108,7 @@ fn a_plan_collector_starts_from_the_durable_tile_registers() {
             tiles: tiles,
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     assert_eq!(
         seeded.draw.tiles[5], tiles[5],

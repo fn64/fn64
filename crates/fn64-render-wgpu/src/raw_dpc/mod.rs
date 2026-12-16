@@ -825,6 +825,14 @@ pub(crate) struct PlanningDecodedRawDpc {
 }
 
 impl PlanningDecodedRawDpc {
+    /// The rows `image` keys in this packet
+    /// ([`crate::targets::ColorImageRows`]), or `None` when no host height is
+    /// configured.
+    pub(crate) fn color_target_rows(&self, image: ColorImage) -> Option<u32> {
+        let configured = self.base_state.configured_color_target_height()?;
+        Some(self.base_state.target_rows().rows(image, configured))
+    }
+
     pub(crate) fn commands(&self) -> &[DecodedRawDpcCommand] {
         &self.commands
     }
@@ -1030,12 +1038,24 @@ fn decode_derivation(
     submitted: SubmittedTicket,
     mut state: RdpState,
 ) -> Result<RawDpcDecodeDerivation, RawDpcDecodeError> {
+    let packet = submitted.packet();
+    let workload = packet.identity();
+    let flattened: Vec<FlattenedStream> = packet
+        .streams()
+        .iter()
+        .enumerate()
+        .map(|(stream_index, stream)| FlattenedStream::new(workload, stream_index, stream))
+        .collect();
+    // Raised before the fork: every key this packet binds reads its rows from
+    // here, and the executor reads the same rows from the carry-in.
+    let raised_rows = raised_target_rows(&state, &flattened, packet.memory_layout());
+    if let Some(rows) = raised_rows {
+        state.set_target_rows(rows);
+    }
     // The plan writer needs inherited draw state before this stream's
     // first SetOtherMode, SetColorImage, or SetFillColor.
     let base_state = state.fork_for_decode();
     let submission = submitted.identity();
-    let packet = submitted.packet();
-    let workload = packet.identity();
     let WorkloadAdmission::RawDpc {
         #[cfg(test)]
         transaction_sequence,
@@ -1078,14 +1098,16 @@ fn decode_derivation(
     }
 
     let mut delta = RdpStateDelta::default();
+    if let Some(rows) = raised_rows {
+        delta.set_target_rows(rows);
+    }
     let mut commands = Vec::new();
     let mut fill_spans: Vec<FillAccessSpan> = Vec::new();
     let mut fill_seeds: Vec<FillSeedRead> = Vec::new();
     let mut seeded_targets = PacketTargetLedger::default();
-    for (stream_index, stream) in packet.streams().iter().enumerate() {
-        let flattened = FlattenedStream::new(workload, stream_index, stream);
+    for flattened in &flattened {
         decode_stream(
-            &flattened,
+            flattened,
             packet.memory_layout(),
             &mut state,
             tmem_source_identity,
@@ -1155,7 +1177,134 @@ struct FlattenedStream {
     full_syncs: Vec<FullSyncOccurrence>,
 }
 
+/// One decoded `SetScissor` as the rect the decoder latches.
+fn scissor_rect(
+    decoded: crate::rt64_gbi_rdp_decode::SetScissorDecoded,
+) -> crate::targets::RdpScissorRect {
+    // `p0`/`p1` mask to twelve bits and never sign-extend, so every
+    // coordinate is in `0..=4095` and fits a `u16`. The `expect`s are loud
+    // traps on that invariant rather than silent `as` truncations, matching
+    // `neutral_scissor`'s own treatment of the identical decode.
+    let quarter = |value: i32, field: &str| {
+        u16::try_from(value)
+            .unwrap_or_else(|_| panic!("SetScissor {field} is a 12-bit field: {value}"))
+    };
+    crate::targets::RdpScissorRect::from_wire_quarter_pixels(
+        decoded.mode,
+        quarter(decoded.ulx, "ulx"),
+        quarter(decoded.uly, "uly"),
+        quarter(decoded.lrx, "lrx"),
+        quarter(decoded.lry, "lry"),
+    )
+}
+
+/// The colour-image rows after this packet: every draw that writes rows past
+/// the configured height raises its image's rows
+/// ([`crate::targets::ColorImageRows`]), or `None` when no draw does.
+///
+/// A pre-scan, because a key's rows must be known before the packet's first
+/// draw is planned, and the draw that raises them can come later in the same
+/// packet. A draw raises its image to the rows it can write: its own lower
+/// edge, clipped by the scissor in effect and by the image's last row in
+/// installed RDRAM. The scissor alone is not enough: games commonly set one
+/// far taller than their framebuffer and never draw below it.
+fn raised_target_rows(
+    state: &RdpState,
+    streams: &[FlattenedStream],
+    layout: fn64_render_ir::PhysicalMemoryLayout,
+) -> Option<crate::targets::ColorImageRows> {
+    let configured = state.configured_color_target_height()?;
+    if configured == 0 {
+        return None;
+    }
+    // `(address, width, rows that fit in installed RDRAM)`; `None` rows for
+    // an image no colour target can key (4- and 8-bit).
+    let bound = |address: u32, width: u32, size: PixelSize| {
+        let bytes_per_pixel = match size {
+            PixelSize::Bits16 => 2,
+            PixelSize::Bits32 => 4,
+            PixelSize::Bits4 | PixelSize::Bits8 => return (address, width, None),
+        };
+        let resident = layout
+            .bytes()
+            .checked_sub(address)
+            .map(|bytes| bytes / (width * bytes_per_pixel));
+        (address, width, resident)
+    };
+    let mut image = state
+        .color_image()
+        .map(|image| bound(image.address().get(), image.width(), image.size()));
+    let mut scissor = state.scissor();
+    let mut cycle_type = state.other_mode().cycle_type();
+    let mut rows = *state.target_rows();
+    let mut raised = false;
+    for (opcode, w0, w1) in streams.iter().flat_map(FlattenedStream::command_words) {
+        // The draw's lower edge as a row count, in quarter-pixel wire units.
+        // Copy and fill cycles write their lower-right row; one- and
+        // two-cycle rectangles and every triangle stop short of their edge.
+        let lower_edge = match opcode {
+            SET_COLOR_IMAGE => {
+                let size = match (w0 >> 19) & 0x3 {
+                    0 => PixelSize::Bits4,
+                    1 => PixelSize::Bits8,
+                    2 => PixelSize::Bits16,
+                    _ => PixelSize::Bits32,
+                };
+                image = Some(bound(w1 & 0x00ff_ffff, (w0 & 0x0fff) + 1, size));
+                continue;
+            }
+            SET_SCISSOR => {
+                scissor = Some(scissor_rect(
+                    crate::rt64_gbi_rdp_decode::decode_set_scissor(w0, w1),
+                ));
+                continue;
+            }
+            SET_OTHER_MODE => {
+                cycle_type = OtherMode::from_wire(w0 & 0x00ff_ffff, w1).cycle_type();
+                continue;
+            }
+            TEXRECT | TEXRECT_FLIP | FILL_RECTANGLE => {
+                let lower = w0 & 0x0fff;
+                match cycle_type {
+                    CycleType::Copy | CycleType::Fill => (lower >> 2) + 1,
+                    CycleType::OneCycle | CycleType::TwoCycle => lower.div_ceil(4),
+                }
+            }
+            // YL, a signed 11.2 field in the low 14 bits of word 0.
+            0x08..=0x0f => {
+                let yl = ((w0 & 0x3fff) << 18) as i32 >> 18;
+                u32::try_from(yl).map_or(0, |yl| yl.div_ceil(4))
+            }
+            _ => continue,
+        };
+        if let (Some((address, width, Some(resident))), Some(scissor)) = (image, scissor) {
+            let limit = lower_edge.min(scissor.row_limit()).min(resident);
+            if limit > configured {
+                rows.raise(address, width, limit);
+                raised = true;
+            }
+        }
+    }
+    raised.then_some(rows)
+}
+
 impl FlattenedStream {
+    /// Every command's opcode and first two words, in order. Stops at the
+    /// first command it cannot size or that runs past the stream's end; the
+    /// decoder refuses that command by name.
+    fn command_words(&self) -> impl Iterator<Item = (u8, u32, u32)> + '_ {
+        let mut offset = 0usize;
+        core::iter::from_fn(move || {
+            let wire_opcode = *self.bytes.get(offset)?;
+            let width = raw_rdp_command_width(wire_opcode)? as usize;
+            let command = self.bytes.get(offset..offset + width)?;
+            offset += width;
+            let w0 = u32::from_be_bytes(command[..4].try_into().expect("width is at least 8"));
+            let w1 = u32::from_be_bytes(command[4..8].try_into().expect("width is at least 8"));
+            Some((wire_opcode & 0x3f, w0, w1))
+        })
+    }
+
     fn new(workload: WorkloadIdentity, stream_index: usize, stream: &RawCommandStream) -> Self {
         let mut bytes = Vec::with_capacity(stream.byte_len() as usize);
         let mut chunks = Vec::with_capacity(stream.chunk_count());
@@ -1443,22 +1592,7 @@ fn decode_stream(
                 // the four coordinates as twelve-bit fields scaled by four,
                 // or accepts the fractional wire values directly.
                 let decoded = crate::rt64_gbi_rdp_decode::decode_set_scissor(w0, w1);
-                // `p0`/`p1` mask to twelve bits and never sign-extend, so
-                // every coordinate is in `0..=4095` and fits a `u16`. The
-                // `expect`s are loud traps on that invariant rather than
-                // silent `as` truncations, matching `neutral_scissor`'s own
-                // treatment of the identical decode.
-                let quarter = |value: i32, field: &str| {
-                    u16::try_from(value)
-                        .unwrap_or_else(|_| panic!("SetScissor {field} is a 12-bit field: {value}"))
-                };
-                delta.set_scissor(crate::targets::RdpScissorRect::from_wire_quarter_pixels(
-                    decoded.mode,
-                    quarter(decoded.ulx, "ulx"),
-                    quarter(decoded.uly, "uly"),
-                    quarter(decoded.lrx, "lrx"),
-                    quarter(decoded.lry, "lry"),
-                ));
+                delta.set_scissor(scissor_rect(decoded));
                 state.apply(delta);
                 RawDpcCommandKind::SetScissor(decoded)
             }

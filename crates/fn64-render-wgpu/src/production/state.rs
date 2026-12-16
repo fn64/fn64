@@ -204,12 +204,26 @@ impl Default for RdpDrawState {
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub(super) struct RawDpcCarryIn {
     pub(super) draw: RdpDrawState,
+    /// The rows each colour image keys in this submission: the decoder's
+    /// record after planning it ([`Self::with_planned_rows`]), so the
+    /// executor binds the keys the plan declared.
+    pub(super) target_rows: crate::targets::ColorImageRows,
 }
 
 impl RawDpcCarryIn {
     pub(super) fn capture(state: &RdpState) -> Self {
         Self {
             draw: RdpDrawState::capture(state),
+            target_rows: *state.target_rows(),
+        }
+    }
+
+    /// This carry-in with the rows `planned` holds after its submission was
+    /// planned.
+    pub(super) fn with_planned_rows(self, planned: &RdpState) -> Self {
+        Self {
+            target_rows: *planned.target_rows(),
+            ..self
         }
     }
 }
@@ -2946,8 +2960,9 @@ impl RawDpcBackend for WgpuBackend {
         if let Some(registry) = self.color_targets.as_mut() {
             registry.pin_transaction_targets(&written_targets);
         }
-        self.raw_dpc_carry_in_before_last_plan = Some(RawDpcCarryIn::capture(&self.rdp_state));
+        let carry_in = RawDpcCarryIn::capture(&self.rdp_state);
         self.rdp_state.apply(&delta);
+        self.raw_dpc_carry_in_before_last_plan = Some(carry_in.with_planned_rows(&self.rdp_state));
         Ok(planned)
     }
 
@@ -2998,6 +3013,7 @@ impl RawDpcBackend for WgpuBackend {
                 reason,
             })?;
             next_state.apply(&delta);
+            let carry_in = carry_in.with_planned_rows(&next_state);
             next_state.record_resident_targets(&written_targets);
             batch_written_targets.extend(written_targets);
             members.push_back(PlannedRawDpcTaskMember {

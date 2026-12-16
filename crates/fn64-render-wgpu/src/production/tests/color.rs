@@ -203,6 +203,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
             tiles: [(None, None); 8],
             prim_depth: None,
         },
+        target_rows: Default::default(),
     });
     let mut color_targets = None;
     let configured_target_extent = backend.configured_target_extent;
@@ -222,6 +223,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
+            target_rows: Default::default(),
         }),
         reads: CapturedGuestReadAuthority::default(),
         task_guest_read_pool: None,
@@ -3124,6 +3126,7 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
+            target_rows: Default::default(),
         }),
         reads: CapturedGuestReadAuthority::default(),
         task_guest_read_pool: None,

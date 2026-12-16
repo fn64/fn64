@@ -522,7 +522,7 @@ impl MemberPlan {
         decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
         state: &RdpState,
         stamp: u64,
-        height: u32,
+        rows: impl Fn(crate::ColorImage) -> u32,
     ) -> Self {
         let mut image = state.color_image();
         let mut target = None;
@@ -544,7 +544,7 @@ impl MemberPlan {
                 _ => continue,
             }
             let key =
-                image.and_then(|image| ColorTargetKey::bind_color_image(image, height).ok());
+                image.and_then(|image| ColorTargetKey::bind_color_image(image, rows(image)).ok());
             if key.is_none() || target.is_some() && target != key {
                 return Self {
                     stamp,

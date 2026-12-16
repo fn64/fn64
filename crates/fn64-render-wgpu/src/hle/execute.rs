@@ -144,13 +144,13 @@ fn ranges_overlap(a: PhysicalRange, b: PhysicalRange) -> bool {
 
 fn key_from_color_image(
     ci: ColorImage,
-    configured_extent: TriangleTargetExtent,
+    rows: u32,
     rdram_len: usize,
 ) -> Result<Option<ColorTargetKey>, HleFallbackReason> {
-    let Ok(key) = ColorTargetKey::bind_color_image(ci, configured_extent.height) else {
+    let Ok(key) = ColorTargetKey::bind_color_image(ci, rows) else {
         return Ok(None);
     };
-    if key.extent().height() != configured_extent.height {
+    if key.extent().height() != rows {
         return Err(HleFallbackReason::ColorTargetPastInstalledRdram {
             address: ci.address().get(),
         });
@@ -231,7 +231,11 @@ fn build_hle_rdp_batches(
     let mut cached_tmem_snapshot: Option<TmemSnapshot> = None;
 
     let mut current_key: Option<ColorTargetKey> = match working_state.color_image() {
-        Some(ci) => key_from_color_image(ci, configured_extent, rdram_len)?,
+        Some(ci) => key_from_color_image(
+            ci,
+            working_state.target_rows().rows(ci, configured_extent.height),
+            rdram_len,
+        )?,
         None => None,
     };
     let mut current_scissor: Option<RdpScissorRect> = working_state.scissor();
@@ -697,12 +701,12 @@ fn build_hle_rdp_batches(
                     return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                 };
                 let image = ColorImage::from_wire(fmt, size, width, addr);
-                let Ok(key) = ColorTargetKey::bind_color_image(image, configured_extent.height)
-                else {
+                let rows = working_state.target_rows().rows(image, configured_extent.height);
+                let Ok(key) = ColorTargetKey::bind_color_image(image, rows) else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
                 debug_assert_eq!(key.format(), target_fmt);
-                if key.extent().height() != configured_extent.height {
+                if key.extent().height() != rows {
                     return Err(HleFallbackReason::ColorTargetPastInstalledRdram {
                         address: raw_addr,
                     });

@@ -966,6 +966,11 @@ pub struct RdpState {
     /// defect predates the texture rung -- it was simply unreachable while
     /// the decoder refused every triangle the ROM emits.
     color_target_height: Option<u32>,
+    /// The rows each tall colour image keys
+    /// ([`crate::targets::ColorImageRows`]). Durable: the decoder raises an
+    /// image's rows when a draw into it is scissored past the configured
+    /// height, and later packets key the same image the same way.
+    target_rows: crate::targets::ColorImageRows,
     /// Host-side planning context: `ColorTargetKey`s already resident in the
     /// backend's `ColorTargetRegistry` (or written by an earlier member of the
     /// same `plan_raw_dpc_task_batch`), so brand-new target guest-RDRAM seed
@@ -996,6 +1001,7 @@ impl Default for RdpState {
             scissor: None,
             tmem: TmemState::default(),
             color_target_height: None,
+            target_rows: crate::targets::ColorImageRows::default(),
             known_resident_targets: Vec::new(),
         }
     }
@@ -1010,8 +1016,28 @@ impl RdpState {
         self.color_target_height = Some(height);
     }
 
-    pub(crate) const fn color_target_height(&self) -> Option<u32> {
+    /// The rows the current colour image keys: the host-configured height,
+    /// raised to the rows recorded for this image in
+    /// [`crate::targets::ColorImageRows`].
+    pub(crate) fn color_target_height(&self) -> Option<u32> {
+        let configured = self.color_target_height?;
+        Some(match self.color_image {
+            Some(image) => self.target_rows.rows(image, configured),
+            None => configured,
+        })
+    }
+
+    /// The host-configured colour-target height, before any image raises it.
+    pub(crate) const fn configured_color_target_height(&self) -> Option<u32> {
         self.color_target_height
+    }
+
+    pub(crate) const fn target_rows(&self) -> &crate::targets::ColorImageRows {
+        &self.target_rows
+    }
+
+    pub(crate) fn set_target_rows(&mut self, value: crate::targets::ColorImageRows) {
+        self.target_rows = value;
     }
 
     pub(crate) fn set_known_resident_targets(
@@ -1142,6 +1168,7 @@ impl RdpState {
             // `plan_raw_triangle`'s row walk, and a fork that dropped it
             // would declare rows past the target's end.
             color_target_height: self.color_target_height,
+            target_rows: self.target_rows,
             known_resident_targets: self.known_resident_targets.clone(),
         }
     }
@@ -1192,6 +1219,9 @@ impl RdpState {
         if let Some(value) = &delta.tmem {
             self.tmem = value.clone();
         }
+        if let Some(value) = delta.target_rows {
+            self.target_rows = value;
+        }
     }
 }
 
@@ -1215,6 +1245,8 @@ pub struct RdpStateDelta {
     /// issued") -- the same split every other field in this struct makes.
     scissor: Option<crate::targets::RdpScissorRect>,
     tmem: Option<TmemState>,
+    /// `None` when this packet raised no image's rows.
+    target_rows: Option<crate::targets::ColorImageRows>,
 }
 
 impl RdpStateDelta {
@@ -1250,6 +1282,10 @@ impl RdpStateDelta {
 
     pub(crate) fn set_scissor(&mut self, value: crate::targets::RdpScissorRect) {
         self.scissor = Some(value);
+    }
+
+    pub(crate) fn set_target_rows(&mut self, value: crate::targets::ColorImageRows) {
+        self.target_rows = Some(value);
     }
 
     pub(crate) fn set_other_mode(&mut self, value: OtherMode) {
