@@ -164,6 +164,34 @@ without a restart. A file that does not parse is named in a red line in the head
 - Blocking signatures: each one a cohort ROM lists (a string, or an object the ledger fills with its own rank) is shown with
   its impact-queue rank (`#3`): the live queue's, else the rank the cohort file carries as of its writing, else "unranked". Clicking one filters the grid to cohort ROMs with that signature; click again to clear.
 
+### Title hunt (L1) and trace clustering
+
+`grid.py title-hunt --bin <cached corpus-reel binary>` boots each live-VI ROM once per commit for 120 s of game time
+(7200 fields, four times a normal capture, so run it in the nightly window and not in daytime bulk) under one
+title-agnostic schedule from `titletrace.schedule_toml()`: idle 10 s, then every 3 s a START tap, an up tap and an A tap.
+The up tap is there because a yes/no prompt opens on its default answer: START and A alone answer it again and loop,
+while up then A answers the other one; on a title screen an up tap does nothing. The capture lands under
+`<root>/captures/roms/<id>/hunt/` (private) with a `trace.json` beside it, and nothing about a ROM is scripted by name.
+
+The trace is read from the bin's per-field frame hashes and the input script, not from pictures (`titletrace.py`):
+when the ROM first drew, which press first changed a screen that was holding still (still for the 20 fields before,
+changed within 60 after; a screen already moving gives "unknown", never a pass), how many presses that took, how the
+run ended, and the stable stretches (one non-black picture for at least a second). `build` adds one `h-` frame per
+stable picture, at most 12, to the tile, so the existing title scoring ranks them and keeps the top three candidates;
+a ROM's `hunt` field holds the trace summary. OCR only scores those frames; no signal gates on reading text.
+
+`grid.py trace-report` clusters the hunted ROMs (writes `<root>/triage/title-hunt.json`): how many reached a title with
+no input (shown before the first press), START taps only, or the full schedule, and how many did not; which input first
+changed the screen; and the stalls of those that did not: `crash`, `never_rendered`, `static_no_response` (three or
+more presses, none answered), `cycling` (presses answered but no picture in the last minute it had not shown before,
+joined to the tile's screen label, e.g. `cycling:pak_error`; or `settled` when the last 10 s is one still picture, a menu that
+ignores the remaining presses), `animating_no_response`, `no_title_found`. A stall shared
+by three or more ROMs is marked as a candidate for a generic policy step; the rest is listed for a person, never scripted.
+The layers line counts L1 (reached by the generic schedule), L2 (per-ROM recipes, none yet) and L3 (unresolved).
+
+Not built yet: recipes (L2), record mode, blink detection and the OCR and diff precision numbers. "Title reached" is the
+analysis finding a title on a hunt frame, so it is only as good as that detector.
+
 ### Pins, approvals, review queue
 
 Click a tile for its frame at native size (640 by 480) with the capture it came from and the frame
@@ -197,7 +225,7 @@ and none of it is for git (a pin can hold on-screen text and titles).
 ### Frame analysis
 
 `grid.py build` also reads every frame once, locally, and writes the result into `library.json`
-(`fn64.corpus-library.v9`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
+(`fn64.corpus-library.v10`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
 thumbnails and recognised text are cached under `<root>/analysis/` (private, never for git: the text is
 what is on the games' screens); a frame is read again only if its file changed. `build --no-ocr` skips
 the text pass and leaves `title_detected` unset (null), never false.

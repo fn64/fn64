@@ -39,6 +39,7 @@ FFMPEG = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FN64_REEL_FFPROBE", "ffprobe")
 INPUT_STANDARD = TOOL_DIR / "input/standard.toml"
 INPUT_ATTRACT = TOOL_DIR / "input/attract.toml"
+INPUT_HUNT: Path | None = None  # the title hunt's generated script (titletrace.schedule_toml), set by `grid.py title-hunt`
 DEFAULT_OUT = Path.home() / ".local/state/pm/fn64-corpus-reel/poc"
 STRIP_FIELDS = (60, 420, 600, 900, 1380, 1740)
 WALL_TIMEOUT_SECS = 600
@@ -318,7 +319,7 @@ def capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info: 
 
 def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info: dict, cap_secs: int | None) -> dict:
     out_dir = private_dir(out_root / "roms" / rom["rom_id"] / variant)
-    script = INPUT_STANDARD if variant == "play" else INPUT_ATTRACT
+    script = INPUT_STANDARD if variant == "play" else INPUT_HUNT if variant == "hunt" and INPUT_HUNT is not None else INPUT_ATTRACT
     base = [str(BIN), "--ffmpeg", FFMPEG, "--rom", rom["path"], "--out-dir", str(out_dir), "--fields", str(fields), "--input", str(script)]
     save_type = rom.get("save_retry")
     save_retry = save_type

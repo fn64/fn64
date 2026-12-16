@@ -39,6 +39,7 @@ sys.path.insert(0, str(HERE.parent / "corpus-ledger"))
 import store  # noqa: E402
 import views  # noqa: E402
 import families  # noqa: E402
+import titletrace  # noqa: E402
 import titletags  # noqa: E402
 
 PM_STATE = Path.home() / ".local/state/pm"
@@ -64,8 +65,8 @@ LOAD_CEILING = 24.0
 PRESET_TAGS = ("wrong-colors", "garbage", "title-ok", "not-title", "frozen")
 NOTE_LIMIT = 2000
 FLAG_SCHEMA = "fn64.corpus-reel.flag.v1"
-LIBRARY_SCHEMA = "fn64.corpus-library.v9"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates; v6 near-duplicate frames; v7 audio and screen labels; v8 logo frames; v9 clean title, region, revision and dump status
-READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", "fn64.corpus-library.v5", "fn64.corpus-library.v6", "fn64.corpus-library.v7", "fn64.corpus-library.v8", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
+LIBRARY_SCHEMA = "fn64.corpus-library.v10"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates; v6 near-duplicate frames; v7 audio and screen labels; v8 logo frames; v9 clean title, region, revision and dump status; v10 the title hunt
+READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", "fn64.corpus-library.v5", "fn64.corpus-library.v6", "fn64.corpus-library.v7", "fn64.corpus-library.v8", "fn64.corpus-library.v9", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
 
 ID_RE = re.compile(r"[0-9a-f]{%d}" % ID_LEN)
 SNAP_RE = re.compile(r"snap-(\d+)\.png")
@@ -191,6 +192,37 @@ class ReelRun:
     fn64_sha: str | None = None
 
 
+@dataclass(frozen=True)
+class HuntRun:
+    """A ROM's title-hunt capture: its video, the fields worth a tile frame (stable, never black) and the trace."""
+    source: str
+    video: Path
+    fields: tuple[int, ...]
+    fn64_sha: str | None
+    summary: dict
+
+
+HUNT_DIR = ("roms", "{id}", "hunt")
+TRACE_FILE = "trace.json"
+
+
+def scan_hunts(captures: Path, ids: dict[str, str]) -> dict[str, HuntRun]:
+    """Per ROM id, the title hunt `grid.py title-hunt` ran under `captures`. A trace that does not parse is loud."""
+    out: dict[str, HuntRun] = {}
+    for rom_id in sorted(set(ids.values())):
+        hunt = captures / "roms" / rom_id / "hunt"
+        path = hunt / TRACE_FILE
+        if not path.is_file() or not (hunt / "video.mp4").is_file():
+            continue
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if doc.get("schema") != titletrace.TRACE_SCHEMA:
+            raise SystemExit(f"{path} has schema {doc.get('schema')!r}, not {titletrace.TRACE_SCHEMA}")
+        trace = doc["trace"]
+        out[rom_id] = HuntRun(f"hunt-{(doc.get('fn64_commit') or 'unknown')[:12]}", hunt / "video.mp4", tuple(trace["candidate_fields"]), doc.get("fn64_commit"),
+                              {**{k: v for k, v in trace.items() if k not in ("answers", "candidate_fields")}, "fn64_commit": doc.get("fn64_commit"), "script_sha256": doc.get("script_sha256")})
+    return out
+
+
 def read_capture(play: Path) -> tuple[dict, float, str | None] | None:
     """A finished capture's record, mtime and fn64 commit: its `record.json`, else the bin's own
     `capture.json` (a capture whose driver died before writing the record still finished; it names no
@@ -294,9 +326,13 @@ def stage_d_sha(run_name: str) -> str | None:
     return tail if re.fullmatch(r"[0-9a-f]{7,40}", tail) else None
 
 
-def shots_for(reel: ReelRun | None, stage_d: tuple[str, list[tuple[int, Path]]] | None) -> tuple[list[Shot], str | None, str | None]:
-    """The shots a ROM's tile can show, in time order, with the names of its first-frame and steady-frame shots."""
+def shots_for(reel: ReelRun | None, stage_d: tuple[str, list[tuple[int, Path]]] | None,
+              hunt: HuntRun | None = None) -> tuple[list[Shot], str | None, str | None]:
+    """The shots a ROM's tile can show, in time order, with the names of its first-frame and steady-frame shots. A title
+    hunt adds one `h-` shot per stable picture its 120 s run showed."""
     shots: list[Shot] = []
+    for field_no in (hunt.fields if hunt else ()):
+        shots.append(Shot(f"h-{round(field_no / FPS):04d}", f"title hunt {field_no / FPS:.0f} s", field_no / FPS, hunt.source, hunt.video, True, False, hunt.fn64_sha))
     first = steady = None
     if reel and reel.first_field is not None:
         def reel_shot(name: str, label: str, field_no: int, from_end: bool = False) -> Shot:
@@ -389,6 +425,7 @@ class LibraryEntry:
     title_confidence: str | None = None  # high, medium or low for the top title candidate; None: no content frame
     title_candidates: list[dict] = field(default_factory=list)  # analysis.Candidate dicts, best first, at most three
     near_duplicates: list[list] = field(default_factory=list)  # [frame, later frame, feature-print distance]: pairs that are one screen
+    hunt: dict = field(default_factory=dict)  # the title hunt's trace summary (titletrace.Trace without its per-press answers) and fn64_commit; empty when none ran
     audio_alive: bool | None = None  # the capture's audio is audible for at least audio.ALIVE_SECONDS; None: no capture or no audio track
     audio_class: str | None = None  # silence, music, sfx or speech (the most common audible class); None as above
     audio_detail: dict = field(default_factory=dict)  # seconds, audible_seconds, mix per class
@@ -479,14 +516,18 @@ def family_report(table: RomTable, family: dict[str, dict], hashes: dict[str, st
 
 
 def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root: Path, ffmpeg: str,
-                  limit: int | None = None, log=print, family: dict[str, dict] | None = None) -> list[LibraryEntry]:
+                  limit: int | None = None, log=print, family: dict[str, dict] | None = None,
+                  hunts: dict[str, HuntRun] | None = None) -> list[LibraryEntry]:
     """Extract every missing frame image under `root` and return one entry per ROM."""
     thumbs = store.private_dir(root / "thumbs")
     out: list[LibraryEntry] = []
     extracted = 0
     for row in table.rows:
-        shots, first, steady = shots_for(reel.get(row.id), stage_d.get(row.id))
+        hunt = (hunts or {}).get(row.id)
+        shots, first, steady = shots_for(reel.get(row.id), stage_d.get(row.id), hunt)
         rom_dir = store.private_dir(thumbs / row.id) if shots else thumbs / row.id
+        if hunt:
+            retire_stale_hunt_frames(rom_dir, hunt)
         kept: list[FrameRef] = []
         for shot in shots:
             dst = rom_dir / f"{shot.name}.jpg"
@@ -503,8 +544,18 @@ def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root
         typed = titletags.typed_fields(row.title, header.get("country", ""), header.get("revision", 0))
         out.append(LibraryEntry(row.key, row.id, typed.pop("title"), row.stages, row.d_tier, row.blocker, frame_state(kept, blank),
                                 first if first in names else None, steady if steady in names else None, kept,
-                                row.d_tier_prev, row.tier_changed, row.newly_nu, **header, **typed))
+                                row.d_tier_prev, row.tier_changed, row.newly_nu, hunt=hunt.summary if hunt else {}, **header, **typed))
     return out
+
+
+def retire_stale_hunt_frames(rom_dir: Path, hunt: HuntRun) -> None:
+    """Hunt frames are named by second, so a later hunt (another commit) would otherwise keep the earlier one's pictures."""
+    marker = rom_dir / ".hunt-source"
+    if marker.is_file() and marker.read_text() == hunt.source:
+        return
+    for stale in rom_dir.glob("h-*.jpg"):
+        stale.unlink()
+    store.write_private(marker, hunt.source)
 
 
 def captured_ids(captures: Path) -> set[str]:

@@ -597,11 +597,11 @@ class ServerFailureTests(ServerCase):
         doc["schema"] = "fn64.corpus-library.v1"
         path.write_text(json.dumps(doc))
         self.assertEqual(self.call("GET", "/api/tiles")[0].status, 200)
-        doc["schema"] = "fn64.corpus-library.v10"
+        doc["schema"] = "fn64.corpus-library.v11"
         path.write_text(json.dumps(doc))
         resp, data = self.call("GET", "/api/tiles")
         self.assertEqual(resp.status, 500)
-        self.assertIn("v10", json.loads(data)["error"])
+        self.assertIn("v11", json.loads(data)["error"])
 
 
 class RefreshTests(unittest.TestCase):

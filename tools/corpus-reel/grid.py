@@ -42,6 +42,7 @@ import approvals  # noqa: E402
 import audio  # noqa: E402
 import cohort  # noqa: E402
 import library  # noqa: E402
+import titletrace  # noqa: E402
 import pins  # noqa: E402
 import screens  # noqa: E402
 import titletags  # noqa: E402
@@ -499,7 +500,8 @@ def cmd_build(args) -> int:
     reel = library.scan_reel(Path(args.reel_root), table.ids, [root / "captures"])
     roots = [library.stage_d_root(Path(p)) for p in args.stage_d_root] if args.stage_d_root else library.default_stage_d_roots()
     stage_d = library.scan_stage_d(roots, table.ids)
-    entries = library.build_entries(table, reel, stage_d, root, ffmpeg, args.limit, family=library.family_fields(table))
+    entries = library.build_entries(table, reel, stage_d, root, ffmpeg, args.limit, family=library.family_fields(table),
+                                    hunts=library.scan_hunts(root / "captures", table.ids))
     ocr_binary = None
     if not args.no_ocr:
         try:
@@ -654,6 +656,82 @@ def cmd_capture_missing(args) -> int:
     return 0
 
 
+HUNT_FIELDS = titletrace.HUNT_SECONDS * library.FPS
+HUNT_CAP_SECS = 600  # CPU seconds for a 7200-field run; CAPTURE_CAP_SECS is for 1800
+
+
+def cmd_title_hunt(args) -> int:
+    """Boot each live-VI ROM for 120 s of game time under the generic input schedule (titletrace.schedule_toml), once per
+    commit, and write its trace next to the capture. Run it in the nightly window: a hunt is four times a 30 s capture."""
+    import reel
+
+    binary = capture_binary(args.bin)
+    commit = binary.parent.name
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit(f"{binary}: not in a probe-at-main cache directory named for its commit")
+    root = Path(args.root)
+    table = library.rom_table(Path(args.ledger_dir), Path(args.index))
+    out_root = store.private_dir(root / "captures")
+    text = titletrace.schedule_toml()
+    script = out_root / "title-hunt.toml"
+    store.write_private(script, text)
+    presses = titletrace.read_script(text)
+    reel.BIN, reel.INPUT_HUNT = binary, script
+    todo = sorted((e for e in library.read_library(root) if e.stages["B"] is True and e.hunt.get("fn64_commit") != commit), key=lambda e: e.id)
+    todo = todo[:args.limit] if args.limit else todo
+    git_info = {"commit": commit, "dirty": False}
+
+    def one(entry: LibraryEntry) -> str:
+        library.wait_for_load()
+        rom = {"rom_id": entry.id, "sha256": entry.key, "path": table.paths[entry.key], "cart_id": None,
+               "selected_as": "title-hunt", "sweep_outcome": "none", "save_retry": None}
+        rec = reel.capture_one(rom, "hunt", out_root, HUNT_FIELDS, git_info, cap_secs=HUNT_CAP_SECS)
+        hunt = out_root / "roms" / entry.id / "hunt"
+        try:
+            hashes = titletrace.read_hashes(hunt / "frame-hashes.json")
+        except (OSError, ValueError) as err:
+            return f"{entry.id}: no trace ({err}); stage {rec['stage']}"
+        tr = titletrace.trace(hashes, presses, rec.get("crash_reason") or None)
+        tr.stall = titletrace.stall_of(tr)
+        store.write_private(hunt / library.TRACE_FILE, json.dumps({"schema": titletrace.TRACE_SCHEMA, "fn64_commit": commit,
+                            "script_sha256": hashlib.sha256(text.encode()).hexdigest(), "trace": tr.to_dict()}, sort_keys=True))
+        return f"{entry.id}: {len(hashes)} fields, first answer {tr.first_response and tr.first_response['kind']}, if no title: {tr.stall}"
+
+    print(f"{len(todo)} ROMs to hunt at {commit[:12]}, {args.jobs} at a time", flush=True)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for line in pool.map(one, todo):
+            print(line, flush=True)
+    return 0
+
+
+def title_hunt_report(entries: list[LibraryEntry]) -> dict:
+    """How far the generic schedule got each hunted ROM, and the stalls it left, from the library (run `build` after a hunt).
+    A ROM reached its title when the analysis found one on a hunt frame; the input it needed is the presses scripted up to that frame."""
+    presses = titletrace.read_script(titletrace.schedule_toml())
+    items = {}
+    for e in entries:
+        if not e.hunt:
+            continue
+        title = e.frame(e.title_frame) if e.title_detected and e.title_frame and e.title_frame.startswith("h-") else None
+        items[e.id] = {"trace": e.hunt, "stall": e.hunt.get("stall") or "no_title_found", "screen": e.screen_label,
+                       "reach": titletrace.reach_of(presses, title.field if title else None)}
+    out = titletrace.cluster(items)
+    reached = sum(n for k, n in out["reach"].items() if k != "not_reached")
+    out["layers"] = {"L1_generic_schedule": reached, "L2_recipes": 0, "L3_unresolved": out["roms"] - reached}
+    return out
+
+
+def cmd_trace_report(args) -> int:
+    root = Path(args.root)
+    report = title_hunt_report(library.read_library(root))
+    store.write_private(store.private_dir(root / "triage") / "title-hunt.json", json.dumps({"schema": "fn64.corpus-reel.title-hunt-report.v1", **report}, indent=1) + "\n")
+    print(json.dumps({k: v for k, v in report.items() if k != "stalls"}, indent=1))
+    for s in report["stalls"]:
+        print(f"{s['roms']:3d} ROMs  {s['stall']}{'  <- shared: a generic policy step' if s['policy_step_candidate'] else ''}")
+    return 0
+
+
 def cmd_refresh(args) -> int:
     """The nightly reel job: a build that takes tonight's Stage D snapshots, captures of the live-VI ROMs
     still without a usable frame by tonight's binary, plus those whose frame carries a render-blaming auto flag
@@ -727,6 +805,12 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--bin", default=os.environ.get("FN64_NIGHTLY_BIN_CORPUS_REEL"), help="a cached fn64-corpus-reel binary (default: the night's, $FN64_NIGHTLY_BIN_CORPUS_REEL)")
     r.add_argument("--jobs", type=int, default=int(os.environ.get("FN64_NIGHTLY_SLOTS") or MAX_CAPTURE_SLOTS), help="captures at once (default: the night's slots, $FN64_NIGHTLY_SLOTS)")
     r.set_defaults(fn=cmd_refresh)
+    h = sub.add_parser("title-hunt", help="boot live-VI ROMs for 120 s under the generic input schedule and trace how they answered (nightly window only)")
+    h.add_argument("--bin", default=os.environ.get("FN64_NIGHTLY_BIN_CORPUS_REEL"), help="a cached fn64-corpus-reel binary")
+    h.add_argument("--jobs", type=int, default=int(os.environ.get("FN64_NIGHTLY_SLOTS") or MAX_CAPTURE_SLOTS))
+    h.add_argument("--limit", type=int, help="hunt at most this many ROMs (smallest ids first)")
+    h.set_defaults(fn=cmd_title_hunt)
+    sub.add_parser("trace-report", help="reach and stall clusters of the title hunts in the library (run `build` after a hunt)").set_defaults(fn=cmd_trace_report)
     s = sub.add_parser("serve", help="serve the grid")
     s.add_argument("--port", type=int, default=DEFAULT_PORT)
     s.add_argument("--lan", action="store_true", help="listen on all interfaces, not just 127.0.0.1")
