@@ -2175,10 +2175,17 @@ mod host_gpu_tests {
             (LowerLeft, 12, 0x003f),
             (LowerRight, 14, 0xffff),
         ];
+        // A corner outside the selected triangle, or inside it with zero
+        // filter weight (`weighted_corner`), cannot change the sample, so a
+        // missing byte under it is not refused. (8, 24) sits on the diagonal,
+        // where the selected triangle's base weight is zero; (0, 0) and
+        // (0, 12) are whole-texel axes, where the far corner's weight is zero.
         for (s, t, unused) in [
-            (8, 12, LowerRight),
-            (24, 20, UpperLeft),
-            (8, 24, LowerRight),
+            (8, 12, &[LowerRight][..]),
+            (24, 20, &[UpperLeft][..]),
+            (8, 24, &[LowerRight, UpperLeft][..]),
+            (0, 0, &[LowerRight, UpperRight, LowerLeft][..]),
+            (0, 12, &[LowerRight, UpperRight][..]),
         ] {
             let request = crate::PointSampleRequest::new(
                 crate::PointSampleCoordinates::new(
@@ -2211,7 +2218,7 @@ mod host_gpu_tests {
                     .complete()
                     .unwrap();
                 let status = output.tmem_sample_status[pixel_index(1, 1)];
-                if missing == unused {
+                if unused.contains(&missing) {
                     let expected = cpu.expect("CPU must ignore the unused corner");
                     assert_eq!(
                         status, TMEM_SAMPLE_STATUS_OK,

@@ -730,15 +730,17 @@ fn sample_committed_rgba16_three_nearest(
     let base = tmem_sample_texel(tile, select(cell.s1, cell.s0, lower), select(cell.t1, cell.t0, lower), &ok_base);
     let upper_right = tmem_sample_texel(tile, cell.s1, cell.t0, &ok_ur);
     let lower_left = tmem_sample_texel(tile, cell.s0, cell.t1, &ok_ll);
-    if !ok_base || !ok_ur || !ok_ll {
-        result.status = TMEM_SAMPLE_STATUS_INVALID_BYTE;
-        return result;
-    }
-
     // Across the diagonal the base moves from (0,0) to (1,1): the
     // upper-right weight becomes 1-t and the lower-left weight becomes 1-s.
     let weight_ur = select(TEXEL_FRACTION_SCALE - tf, sf, lower);
     let weight_ll = select(TEXEL_FRACTION_SCALE - sf, tf, lower);
+    let weight_base = TEXEL_FRACTION_SCALE - weight_ur - weight_ll;
+    // `weighted_corner` (`tmem/sample.rs`): an unwritten byte under a
+    // zero-weight corner cannot change the sample, so it is not refused.
+    if (!ok_base && weight_base != 0) || (!ok_ur && weight_ur != 0) || (!ok_ll && weight_ll != 0) {
+        result.status = TMEM_SAMPLE_STATUS_INVALID_BYTE;
+        return result;
+    }
     result.status = TMEM_SAMPLE_STATUS_OK;
     result.color = filter_three_nearest_wgsl(base, upper_right, lower_left, weight_ur, weight_ll);
     return result;

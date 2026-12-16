@@ -476,27 +476,30 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
         TextureFilter::Bilinear => {
             let addressed = address_texture_cell(tile, size, request)
                 .map_err(TextureCellSampleError::Address)?;
-            let read = |corner| {
-                read_texel(state, tile, addressed.corner(corner), lut_mode)
-                    .map(|sample| sample.texel().rgba8888())
-                    .map_err(|source| TextureCellSampleError::Read { corner, source })
-            };
             let fractions = addressed.fractions();
             let sf = i64::from(fractions.s_five_bit());
             let tf = i64::from(fractions.t_five_bit());
+            let read = |corner, weight| {
+                let texel = read_texel(state, tile, addressed.corner(corner), lut_mode)
+                    .map(|sample| sample.texel().rgba8888());
+                weighted_corner(texel, corner, weight)
+            };
             if sf + tf <= TEXEL_FRACTION_SCALE {
                 Ok(filter_three_nearest_lower(
-                    read(TextureCellCorner::UpperLeft)?,
-                    read(TextureCellCorner::UpperRight)?,
-                    read(TextureCellCorner::LowerLeft)?,
+                    read(TextureCellCorner::UpperLeft, TEXEL_FRACTION_SCALE - sf - tf)?,
+                    read(TextureCellCorner::UpperRight, sf)?,
+                    read(TextureCellCorner::LowerLeft, tf)?,
                     sf,
                     tf,
                 ))
             } else {
                 Ok(filter_three_nearest_upper(
-                    read(TextureCellCorner::LowerRight)?,
-                    read(TextureCellCorner::LowerLeft)?,
-                    read(TextureCellCorner::UpperRight)?,
+                    read(
+                        TextureCellCorner::LowerRight,
+                        sf + tf - TEXEL_FRACTION_SCALE,
+                    )?,
+                    read(TextureCellCorner::LowerLeft, TEXEL_FRACTION_SCALE - sf)?,
+                    read(TextureCellCorner::UpperRight, TEXEL_FRACTION_SCALE - tf)?,
                     sf,
                     tf,
                 ))
@@ -754,45 +757,22 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
             let fractions = addressed.fractions();
             let sf = i64::from(fractions.s_five_bit());
             let tf = i64::from(fractions.t_five_bit());
+            let mut read_corner = |corner, weight| {
+                weighted_corner(self.read(addressed.corner(corner)), corner, weight)
+            };
             return if sf + tf <= TEXEL_FRACTION_SCALE {
-                let c00 = self
-                    .read(addressed.corner(TextureCellCorner::UpperLeft))
-                    .map_err(|source| TextureCellSampleError::Read {
-                        corner: TextureCellCorner::UpperLeft,
-                        source,
-                    })?;
-                let c10 = self
-                    .read(addressed.corner(TextureCellCorner::UpperRight))
-                    .map_err(|source| TextureCellSampleError::Read {
-                        corner: TextureCellCorner::UpperRight,
-                        source,
-                    })?;
-                let c01 = self
-                    .read(addressed.corner(TextureCellCorner::LowerLeft))
-                    .map_err(|source| TextureCellSampleError::Read {
-                        corner: TextureCellCorner::LowerLeft,
-                        source,
-                    })?;
+                let c00 =
+                    read_corner(TextureCellCorner::UpperLeft, TEXEL_FRACTION_SCALE - sf - tf)?;
+                let c10 = read_corner(TextureCellCorner::UpperRight, sf)?;
+                let c01 = read_corner(TextureCellCorner::LowerLeft, tf)?;
                 Ok(filter_three_nearest_lower(c00, c10, c01, sf, tf))
             } else {
-                let c11 = self
-                    .read(addressed.corner(TextureCellCorner::LowerRight))
-                    .map_err(|source| TextureCellSampleError::Read {
-                        corner: TextureCellCorner::LowerRight,
-                        source,
-                    })?;
-                let c01 = self
-                    .read(addressed.corner(TextureCellCorner::LowerLeft))
-                    .map_err(|source| TextureCellSampleError::Read {
-                        corner: TextureCellCorner::LowerLeft,
-                        source,
-                    })?;
-                let c10 = self
-                    .read(addressed.corner(TextureCellCorner::UpperRight))
-                    .map_err(|source| TextureCellSampleError::Read {
-                        corner: TextureCellCorner::UpperRight,
-                        source,
-                    })?;
+                let c11 = read_corner(
+                    TextureCellCorner::LowerRight,
+                    sf + tf - TEXEL_FRACTION_SCALE,
+                )?;
+                let c01 = read_corner(TextureCellCorner::LowerLeft, TEXEL_FRACTION_SCALE - sf)?;
+                let c10 = read_corner(TextureCellCorner::UpperRight, TEXEL_FRACTION_SCALE - tf)?;
                 Ok(filter_three_nearest_upper(c11, c01, c10, sf, tf))
             };
         }
@@ -950,6 +930,22 @@ fn filter_three_nearest(corners: [[u8; 4]; 4], sf: i64, tf: i64) -> [u8; 4] {
         filter_three_nearest_lower(c00, c10, c01, sf, tf)
     } else {
         filter_three_nearest_upper(c11, c01, c10, sf, tf)
+    }
+}
+
+/// The three-nearest filter multiplies each corner by `weight`, so a corner
+/// with zero weight cannot change the sample. An unwritten TMEM byte under
+/// such a corner is fetched by the RDP but contributes nothing, so it is not
+/// refused; any other read failure, or an unwritten byte under a nonzero
+/// weight, still is. The substituted value is never observable.
+fn weighted_corner(
+    read: Result<[u8; 4], PhysicalTexelReadError>,
+    corner: TextureCellCorner,
+    weight: i64,
+) -> Result<[u8; 4], TextureCellSampleError> {
+    match read {
+        Err(PhysicalTexelReadError::InvalidTexelByte { .. }) if weight == 0 => Ok([0; 4]),
+        read => read.map_err(|source| TextureCellSampleError::Read { corner, source }),
     }
 }
 
@@ -1261,6 +1257,79 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn three_nearest_does_not_refuse_an_unwritten_corner_it_weights_zero() {
+        // A 1:1 bilinear texrect over a tile loaded exactly to its last row
+        // or column fetches the next row/column at zero weight. Corner bytes
+        // (`FilterFixture`): upper-left 0, upper-right 1, lower-left 12.
+        let tile = tile(mode(false, false), 1, 0, mode(false, false), 1, 0);
+        let size = size(0, 0, 4, 4);
+        let read_error = |corner, address| {
+            Err(TextureSampleError::Cell(TextureCellSampleError::Read {
+                corner,
+                source: PhysicalTexelReadError::InvalidTexelByte { address },
+            }))
+        };
+        for (s, t, invalid_address, expected) in [
+            (0, 0, 1, Ok([0; 4])),
+            (0, 0, 12, Ok([0; 4])),
+            (0, 8, 1, Ok([32; 4])),
+            (8, 0, 12, Ok([16; 4])),
+            // On the diagonal the base corner's weight is zero:
+            // (16 * 64 + 16 * 128 + 16) >> 5 = 96.
+            (16, 16, 0, Ok([96; 4])),
+            (0, 0, 0, read_error(TextureCellCorner::UpperLeft, 0)),
+            (0, 8, 12, read_error(TextureCellCorner::LowerLeft, 12)),
+            (8, 0, 1, read_error(TextureCellCorner::UpperRight, 1)),
+        ] {
+            let source = InvalidCornerFixture {
+                source: FilterFixture(PhysicalTmemState::try_new().unwrap()),
+                invalid_address,
+            };
+            let request = request(s, t, TmemFirstRowParity::Even);
+            let generic = sample_texture(
+                &source,
+                tile,
+                size,
+                request,
+                TextureLutMode::Disabled,
+                TextureFilter::Bilinear,
+            );
+            let prepared = PreparedTextureSampler::try_new(
+                tile,
+                size,
+                TextureLutMode::Disabled,
+                TextureFilter::Bilinear,
+            )
+            .and_then(|sampler| sampler.bind(&source).sample(request));
+            assert_eq!(generic, expected, "s={s} t={t} invalid={invalid_address}");
+            assert_eq!(prepared, expected, "s={s} t={t} invalid={invalid_address}");
+        }
+
+        // The excused read must not be cached: the same unwritten texel under
+        // a nonzero weight, through the same bound sampler, still refuses.
+        let source = InvalidCornerFixture {
+            source: FilterFixture(PhysicalTmemState::try_new().unwrap()),
+            invalid_address: 12,
+        };
+        let sampler = PreparedTextureSampler::try_new(
+            tile,
+            size,
+            TextureLutMode::Disabled,
+            TextureFilter::Bilinear,
+        )
+        .unwrap();
+        let mut bound = sampler.bind(&source);
+        assert_eq!(
+            bound.sample(request(0, 0, TmemFirstRowParity::Even)),
+            Ok([0; 4])
+        );
+        assert_eq!(
+            bound.sample(request(0, 8, TmemFirstRowParity::Even)),
+            read_error(TextureCellCorner::LowerLeft, 12)
+        );
     }
 
     #[test]
