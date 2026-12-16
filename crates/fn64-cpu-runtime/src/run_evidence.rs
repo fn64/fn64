@@ -200,6 +200,7 @@ pub(crate) fn unsupported(ctx: &mut RecompContext, fault: CpuFault) {
             }
             CpuFaultKind::AmbiguousPc { .. }
             | CpuFaultKind::MissingAotEntry
+            | CpuFaultKind::UnbackedTransferTarget { .. }
             | CpuFaultKind::StaleInstructionIdentity { .. } => {}
             _ => return,
         }
@@ -316,6 +317,27 @@ mod tests {
         BankId, BlockProgram, CodeBank, GeneratedBankRunner, GuestPc, InstructionBudget,
         ProgramArtifactIdentity, Rdram,
     };
+
+    #[test]
+    fn unbacked_transfer_is_counted_and_cannot_be_reclaimed() {
+        use crate::UnbackedFetchRegion::{AbsentDevice, NoDevice};
+
+        let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        for (region, target) in [(NoDevice, 0x83F0_23F4), (AbsentDevice, 0x8600_1000)] {
+            let fault = CpuFault {
+                at: ExecutionKey::new(entry.bank, GuestPc::new(target)),
+                kind: CpuFaultKind::UnbackedTransferTarget { region },
+            };
+            for exit in [BlockExit::Fault(fault), BlockExit::ExecutableWriteFault(fault)] {
+                let mut ctx = RecompContext::new();
+                let (_, receipt) = measure_cpu_run(|| {
+                    generated(&mut ctx, entry, true, |_| BlockRun::new(exit, 2));
+                    generation_retry(&mut ctx, fault, Some(entry));
+                });
+                assert_eq!(receipt.counts().unsupported_destinations, 1);
+            }
+        }
+    }
 
     #[test]
     fn cpu_receipt_rejects_nesting_and_resets_on_unwind() {

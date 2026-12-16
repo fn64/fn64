@@ -2605,6 +2605,20 @@ mod fault_telemetry_tests {
     use super::*;
 
     #[test]
+    #[should_panic(expected = "stagea:impossible-target 0x83F023F4")]
+    fn unbacked_target_is_a_loud_gap_even_with_dynamic_execution() {
+        let fault = CpuFault {
+            at: ExecutionKey::new(BankId::new(7), GuestPc::new(0x83F0_23F4)),
+            kind: CpuFaultKind::UnbackedTransferTarget {
+                region: fn64_cpu_runtime::UnbackedFetchRegion::NoDevice,
+            },
+        };
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        assert!(!dynamic_fallback_eligible(fault));
+        super::super::enter_guest_exception(fault, &mut RsContext::new());
+    }
+
+    #[test]
     fn non_architectural_fault_telemetry_preserves_cop0_destinations_indirect_and_spin() {
         spin_telemetry::reset_for_session();
         let mut ctx = RsContext::default();

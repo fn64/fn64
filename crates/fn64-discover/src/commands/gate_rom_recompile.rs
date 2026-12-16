@@ -9,9 +9,9 @@
 //! The certification is: every proven physical bank with admitted blocks is
 //! packed with digest-bound block geometry, emitted as Rust through the dense
 //! shard emitter, compiled by a real `rustc`, and probed at arbitrary guest PCs
-//! — plus the execution-closure scoreboard, whose `unsupported` count is the
-//! release blocker `docs/DISCOVER-PLAN.md` names ("a full-game gate requires
-//! zero `unsupported` destinations"). Non-`boot` overlay banks with zero proven
+//! — plus the execution-closure scoreboard. Only static unbacked-target
+//! faults are deducted from its unsupported count (docs/DISCOVER-PLAN.md).
+//! Non-`boot` overlay banks with zero proven
 //! or installed blocks are explicitly recorded in `unreached_overlay_banks` and
 //! skipped (matching `gate_closure`), while `boot` returning `NoProvenBlocks`
 //! remains strictly fatal.
@@ -38,7 +38,7 @@ mod driver_cache;
 pub(super) mod field_probe;
 
 use build_profile::{BuildProfile, CompilerFlags};
-use fn64_cpu_runtime::execution::BankId;
+use fn64_cpu_runtime::execution::{BankId, UnbackedFetchRegion};
 use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
     LinkCallLowering,
@@ -56,7 +56,8 @@ use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1, CatalogTransferFixedPointLimitsV1,
 };
 use fn64_discover::closure::{
-    classified_destinations, scoreboard, ClosureScoreboard, DestinationClass,
+    classified_destinations, scoreboard, unbacked_target_stubs, unsupported_destination_audit_v1,
+    ClosureScoreboard, DestinationClass, UnbackedTargetStubs,
 };
 use fn64_discover::delta_vote::DeltaVoteConfig;
 use fn64_discover::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
@@ -166,6 +167,12 @@ struct RecompileReportV1 {
     block_aot_bytes: u64,
     dynamic_mips_destinations: u64,
     unsupported_destinations: u64,
+    /// `outside_all_mappings` targets compiled as `stagea:impossible-target`
+    /// and `stagea:absent-device-target` faults; not in `unsupported_destinations`.
+    #[serde(skip_serializing_if = "is_zero")]
+    impossible_target_stubs: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    absent_device_target_stubs: u64,
     total_destinations: u64,
     gate_input: GateInput,
     /// RSP tasks completed by boot capture's capture-only model (`#765e`);
@@ -215,6 +222,9 @@ fn run_impl() -> Result<(), String> {
         composed_bank_count,
         composed,
         board,
+        blocking_unsupported,
+        stubs,
+        stub_regions,
         whole_pack,
         pack_json,
         materialized,
@@ -267,7 +277,7 @@ fn run_impl() -> Result<(), String> {
     let block = board.tally(DestinationClass::BlockAot);
     println!(
         "HEADLINE unsupported={} total_recompiled_exact_plus_block_aot_bytes={}",
-        board.unsupported,
+        blocking_unsupported,
         exact.bytes + block.bytes
     );
     println!(
@@ -276,6 +286,10 @@ fn run_impl() -> Result<(), String> {
         total_words * 4,
         pack_json.len(),
     );
+    println!(
+        "unbacked_target_stubs impossible={} absent_device={} blocking_unsupported={blocking_unsupported}",
+        stubs.no_device, stubs.absent_device
+    );
     let unsupported: Vec<String> = classified_destinations(snapshots)
         .into_iter()
         .filter(|destination| destination.class() == DestinationClass::Unsupported)
@@ -283,6 +297,9 @@ fn run_impl() -> Result<(), String> {
             let mut item = format!("{:#010x}:{:?}", destination.va, destination.reason);
             if let Some(domain) = destination.reason.unmapped_hardware_domain(destination.va) {
                 item.push_str(&format!("({domain:?})"));
+            }
+            if let Some(region) = stub_regions.get(&destination.va) {
+                item.push_str(&format!("({})", region.signature()));
             }
             item
         })
@@ -298,7 +315,7 @@ fn run_impl() -> Result<(), String> {
     }
     let runner_sha256 = runner_digest(&bank_shards);
     let harness =
-        run_unless_capture_refused(boot_capture_receipt.is_some(), board.unsupported, || {
+        run_unless_capture_refused(boot_capture_receipt.is_some(), blocking_unsupported, || {
             compile_and_run_harness(&bank_shards, &materialized, &runtime_link_args)
         })?;
     let ran = harness.is_some();
@@ -339,7 +356,9 @@ fn run_impl() -> Result<(), String> {
             exact_aot_bytes: exact.bytes,
             block_aot_bytes: block.bytes,
             dynamic_mips_destinations: board.tally(DestinationClass::DynamicMips).destinations,
-            unsupported_destinations: board.unsupported,
+            unsupported_destinations: blocking_unsupported,
+            impossible_target_stubs: stubs.no_device,
+            absent_device_target_stubs: stubs.absent_device,
             total_destinations: board.total_destinations,
             gate_input,
             boot_capture_rsp_modeled_tasks,
@@ -355,10 +374,9 @@ fn run_impl() -> Result<(), String> {
         .map_err(|error| format!("writing recompile report to {path}: {error}"))?;
     }
 
-    if board.unsupported != 0 {
+    if blocking_unsupported != 0 {
         return Err(format!(
-            "{} unsupported destination(s) block a full-game gate",
-            board.unsupported
+            "{blocking_unsupported} unsupported destination(s) block a full-game gate"
         ));
     }
     Ok(())
@@ -374,6 +392,10 @@ fn runner_digest(banks: &[Vec<BankShard>]) -> String {
         digest.update(shard.source.as_bytes());
     }
     format!("{:x}", digest.finalize())
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 fn run_unless_capture_refused(
@@ -487,6 +509,9 @@ struct PreparedRomRecompile {
     composed_bank_count: usize,
     composed: ValidatedComposedSnapshotsV2,
     board: ClosureScoreboard,
+    blocking_unsupported: u64,
+    stubs: UnbackedTargetStubs,
+    stub_regions: BTreeMap<u32, UnbackedFetchRegion>,
     whole_pack: BlockPackV1,
     pack_json: Vec<u8>,
     materialized: Vec<MaterializedPackedBank>,
@@ -520,7 +545,7 @@ pub(super) fn capture_unsupported_count(
         discovery.selected,
         Some(receipt),
     )
-    .map(|prepared| prepared.board.unsupported)
+    .map(|prepared| prepared.blocking_unsupported)
 }
 
 fn prepare_rom_recompile(
@@ -634,6 +659,19 @@ fn prepare_rom_recompile(
         .map_err(|error| format!("composing snapshot banks: {error}"))?
     };
     let board = scoreboard(composed.snapshots());
+    let audit = unsupported_destination_audit_v1(composed.snapshots());
+    let stubs = unbacked_target_stubs(&audit);
+    let stub_regions: BTreeMap<u32, UnbackedFetchRegion> = audit
+        .iter()
+        .filter_map(|d| Some((d.destination_va, d.trap_stub_region()?)))
+        .collect();
+    let blocking_unsupported = board.unsupported.checked_sub(stubs.total()).ok_or_else(|| {
+        format!(
+            "{} unbacked-target stubs exceed {} unsupported destinations",
+            stubs.total(),
+            board.unsupported
+        )
+    })?;
 
     let CollectedWholeRomPack {
         whole_pack,
@@ -650,6 +688,9 @@ fn prepare_rom_recompile(
         composed_bank_count: inputs.len(),
         composed,
         board,
+        blocking_unsupported,
+        stubs,
+        stub_regions,
         whole_pack,
         pack_json,
         materialized,

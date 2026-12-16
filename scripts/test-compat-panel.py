@@ -189,6 +189,16 @@ class CompatPanelTests(unittest.TestCase):
         self.assertEqual(public["stages"]["generated_rust"]["untested"], 5)
         self.assertEqual(public["stages"]["probe"]["passed_through"], 1)
 
+    def test_static_trap_stubs_are_disjoint_from_blocking_destinations(self):
+        current = dict(emitted_banks=1, unreached_overlay_banks=[], boot_capture_rsp_modeled_tasks=0)
+        for invalid in ({"absent_device_target_stubs": True}, {"impossible_target_stubs": -1},
+                        {"impossible_target_stubs": 1, "unsupported_destinations": 1},
+                        {"absent_device_target_stubs": 1, "dynamic_mips_destinations": 1}):
+            self.report("--gate", self.gate("alpha", **current, **invalid), ok=False)
+        public = self.report("--gate", self.gate("alpha", **current, impossible_target_stubs=1,
+                                                 absent_device_target_stubs=1, total_destinations=2))
+        self.assertEqual(public["stages"]["probe"]["pass"], 1)
+
     def test_gate_exit_frontier_and_independent_compile_probe_evidence(self):
         public = self.report(
             "--gate", self.gate("alpha", unsupported_destinations=1),

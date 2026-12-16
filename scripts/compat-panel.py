@@ -198,6 +198,12 @@ class Results:
         has_bank_breakdown = "emitted_banks" in report or "unreached_overlay_banks" in report
         expected_keys = {*base_keys, "emitted_banks", "unreached_overlay_banks"} if has_bank_breakdown else base_keys
         current = "boot_capture_rsp_modeled_tasks" in report
+        stubs = 0
+        for field in ("impossible_target_stubs", "absent_device_target_stubs"):
+            if field in report:
+                check(current)
+                expected_keys.add(field)
+                stubs += cold.require_u64(report[field], field)
         if current:
             check(has_bank_breakdown)
             cold.require_u64(report["boot_capture_rsp_modeled_tasks"], "modeled tasks")
@@ -226,7 +232,7 @@ class Results:
             check(emitted_banks + len(unreached) == report["banks"])
             check(report["banks"] == 0 or emitted_banks >= 1)
         check(report["emitted_code_bytes"] == 4 * report["pack_words"])
-        check(report["dynamic_mips_destinations"] + report["unsupported_destinations"]
+        check(stubs + report["dynamic_mips_destinations"] + report["unsupported_destinations"]
               <= report["total_destinations"])
         # Skipped execution is valid only on a current preflight refusal.
         ran = report["rustc_compiles"] is True and report["harness_runs"] is True

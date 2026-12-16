@@ -17,6 +17,29 @@ fn encode_device_snapshot(
 }
 
 #[cfg(feature = "recomp-rs")]
+#[test]
+fn publication_distinguishes_unbacked_transfer_regions() {
+    use fn64_cpu_runtime::{
+        BankId, CpuFault, CpuFaultKind, ExecutionKey, GuestPc, UnbackedFetchRegion,
+    };
+
+    let encode = |region| {
+        let mut bytes = Vec::new();
+        let fault = CpuFault {
+            at: ExecutionKey::new(BankId::new(1), GuestPc::new(0x83F0_23F4)),
+            kind: CpuFaultKind::UnbackedTransferTarget { region },
+        };
+        publication::encode_cpu_fault_v1(&mut bytes, fault);
+        bytes
+    };
+    let impossible = encode(UnbackedFetchRegion::NoDevice);
+    let absent = encode(UnbackedFetchRegion::AbsentDevice);
+    assert!(impossible.ends_with(&[11, 0]));
+    assert!(absent.ends_with(&[11, 1]));
+    assert_ne!(Sha256::digest(impossible), Sha256::digest(absent));
+}
+
+#[cfg(feature = "recomp-rs")]
 fn publication_cpu_snapshot(seed: u64) -> fn64_cpu_runtime::RecompContextEvidenceSnapshotV1 {
     let mut gprs = [0_u64; 32];
     let mut physical_fgrs = [0_u64; 32];

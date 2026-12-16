@@ -2093,6 +2093,9 @@ pub(crate) fn enter_guest_exception(
     fault: fn64_cpu_runtime::CpuFault,
     ctx: &mut RsContext,
 ) -> Option<fn64_cpu_runtime::GuestPc> {
+    if matches!(fault.kind, fn64_cpu_runtime::CpuFaultKind::UnbackedTransferTarget { .. }) {
+        recompiled_gap_panic(fault.to_string());
+    }
     let vector = fault.enter_exception(ctx);
     if vector.is_some() {
         if let fn64_cpu_runtime::CpuFaultKind::Exception {

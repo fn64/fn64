@@ -42,7 +42,11 @@ FN64_RECOMPILE_REPORT="$run_dir/receipt.json" \
 nice -n 10 scripts/pipeline-slot.sh -- "$gate_bin" gate-rom-recompile
 ```
 
-For a validated boot capture with unsupported destinations, the gate emits
+The Stage A gate counts [static trap stubs](DISCOVER-PLAN.md#transfers-into-memory-that-holds-no-code)
+separately. Its headline and `unsupported_destinations` count blocking
+targets only. The closure scoreboard includes the stubs.
+
+For a validated boot capture with blocking unsupported destinations, the gate emits
 the same source digest, scoreboard and version 1 refusal report, then exits
 1 without compiling, linking or running probes. Both `rustc_compiles` and
 `harness_runs` are false. The compatibility panel counts the unsupported

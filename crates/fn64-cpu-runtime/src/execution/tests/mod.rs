@@ -1,6 +1,37 @@
     use super::*;
 
     #[test]
+    fn unbacked_fetch_regions_require_direct_mapping_and_exclude_sp_mirrors() {
+        use UnbackedFetchRegion::{AbsentDevice, NoDevice};
+
+        for segment in [0x8000_0000, 0xA000_0000] {
+            for (physical, expected) in [
+                (0, None),
+                (0x0040_0000, None),
+                (0x007F_FFFF, None),
+                (0x0080_0000, Some(NoDevice)),
+                (0x03FF_FFFF, Some(NoDevice)),
+                (0x0400_0000, None),
+                (0x0403_FFFF, None),
+                (0x0404_0000, Some(NoDevice)),
+                (0x04FF_FFFF, Some(NoDevice)),
+                (0x0500_0000, Some(AbsentDevice)),
+                (0x0800_0000, Some(AbsentDevice)),
+                (0x0FFF_FFFF, Some(AbsentDevice)),
+                (0x1000_0000, None),
+                (0x1FC0_0000, None),
+                (0x1FFF_FFFF, None),
+            ] {
+                let va = segment | physical;
+                assert_eq!(UnbackedFetchRegion::classify(va), expected, "{va:#010X}");
+            }
+        }
+        for va in [0x0080_0000, 0x6500_0000, 0xC080_0000, 0xE500_0000] {
+            assert_eq!(UnbackedFetchRegion::classify(va), None);
+        }
+    }
+
+    #[test]
     fn generated_lane_post_steps_return_at_an_opened_interrupt_window() {
         let bank = BankId::new(0x1234);
         let resume = GuestPc::new(0x8000_1004);

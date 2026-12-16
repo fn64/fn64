@@ -41,6 +41,37 @@ next lane doesn't argue it again and a capture can settle it later.
   earlier. Vary a CPU store's delay on hardware and capture the first
   changed word, signal acknowledgement and SP interrupt time.
 
+## Instruction fetch from unbacked physical ranges
+
+**Decision.** For static KSEG0/KSEG1 jumps, calls and taken branches,
+`UnbackedFetchRegion::classify` in `fn64-cpu-runtime` treats the unpopulated
+space above 8 MiB, RDRAM configuration and RCP registers as impossible
+code targets. SP memory repeats every 8 KiB up to physical `0x0404_0000`
+(exclusive), so the entire mirror range stays eligible for code. Treat
+64DD ASIC and IPL space and the PI save domain as absent execution devices.
+This policy leaves data accesses alone. Revisit the 64DD ranges before
+supporting a mounted drive.
+
+**Evidence and alternatives.** [DESIGN.md](DESIGN.md) records the SP
+mirrors, RDRAM, save and cartridge-only 64DD data-access rules.
+`fn64-runtime`'s `BUS_COST_TABLE` records the PI domain boundaries.
+Neither establishes what instruction a CPU would fetch there. Stage A
+previously refused the whole image for any such edge. The new gate admits
+only edges that compile to an explicit trap, without synthesizing an
+instruction from zero or open-bus data. See [the gate rules](DISCOVER-PLAN.md#transfers-into-memory-that-holds-no-code).
+
+**Affected ROMs.** Cold Stage A on be8b26b7c refused 2802bf413584,
+49acd3885f13, 52501f827a67, 68a16a82f7f4, 93c8a1be8939, a16a6d76f7ba,
+a59e65822d46, bd50055d2559 and c489d247f13d on these targets alone.
+3292d99dd93c, 83c4964d5137, 8ea70445136f, c86664acd35c and 467fcb503f38
+also have destinations that must still block.
+
+**Settlement.** A hardware trace of cached and uncached transfers with
+known cache contents, device population and save data, recording the
+fetched word or exception and EPC, would establish actual fetch behavior.
+A cartridge trace showing execution from save media would require modeling
+that path.
+
 ## Active VI window with zero stride
 
 - **Decision** — `ViPresentation::source_blanked` treats zero effective

@@ -199,6 +199,14 @@ pub(super) fn encode_cpu_fault_v1(out: &mut Vec<u8>, fault: fn64_cpu_runtime::Cp
                 None => out.push(0),
             }
         }
+        CpuFaultKind::UnbackedTransferTarget { region } => {
+            use fn64_cpu_runtime::UnbackedFetchRegion;
+            out.push(11);
+            out.push(match region {
+                UnbackedFetchRegion::NoDevice => 0,
+                UnbackedFetchRegion::AbsentDevice => 1,
+            });
+        }
     }
 }
 

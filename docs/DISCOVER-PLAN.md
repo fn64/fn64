@@ -2281,9 +2281,42 @@ their marginal impact remain open.
   framebuffer/audio captures.
 - Require deterministic output across ten clean runs; concurrency-sensitive
   stages require twenty.
-- Require zero `unsupported` execution destinations for a full-game build;
+- Require zero blocking `unsupported` execution destinations for Stage A and
   report dynamic fallback entries and runtime counts separately rather than
   hiding them in a percentage.
+
+#### Transfers into memory that holds no code
+
+The cold and boot-capture Stage A gates can compile a direct jump, call or
+taken branch to a loud fault. The destination must be outside all mappings
+and every incoming edge in the unsupported-destination audit must name it
+statically. A resolved indirect edge, continuation or fallthrough keeps the
+destination blocking, even when another incoming edge is direct.
+
+`UnbackedFetchRegion::classify` applies only to KSEG0 and KSEG1. Physical
+ranges follow [the device map](DESIGN.md) and the fetch policy in
+[the hardware ambiguity log](HARDWARE-AMBIGUITY.md).
+
+| Physical range (inclusive) | Gate report counter | Fault signature |
+|---|---|---|
+| `0x0080_0000–0x03FF_FFFF`, `0x0404_0000–0x04FF_FFFF` | `impossible_target_stubs` | `stagea:impossible-target <addr>` |
+| `0x0500_0000–0x0FFF_FFFF` | `absent_device_target_stubs` | `stagea:absent-device-target <addr>` |
+
+fn64 emulates no 64DD and never executes from save media; a branch there traps.
+Adding 64DD support requires treating its registers and IPL ROM as real paths.
+RDRAM including Expansion Pak space, SP memory and its mirrors, cartridge
+ROM, PIF and translated addresses retain the existing rules.
+
+The scoreboard and cold receipts retain `outside_all_mappings`. The gate
+subtracts each eligible destination once from its blocking count
+(`unsupported_destinations`) and omits zero stub counts. Taking the transfer
+after its delay slot reports an unmodeled `UnbackedTransferTarget` with the
+guest target VA. CPU run receipts count the unsupported destination even
+across a generation retry. The release harness encodes it as fault tag 11
+with region byte 0 (impossible) or 1 (absent device). Existing tags retain
+their encodings. It cannot trigger unmapped-PC recovery. Affected generated
+sources change the runner digest and AOT cache keys. The separate resident
+AOT field probe still requires a zero-unsupported scoreboard.
 
 ## Feedback loops
 

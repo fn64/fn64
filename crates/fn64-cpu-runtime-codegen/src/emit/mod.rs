@@ -34,7 +34,7 @@
 //! to guarantee.
 
 use fn64_cpu_runtime::decoder::{decode, Instruction, Reg};
-use fn64_cpu_runtime::execution::{BankId, BankWordKind};
+use fn64_cpu_runtime::execution::{BankId, BankWordKind, UnbackedFetchRegion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -90,7 +90,8 @@ pub struct DenseBankShardInput<'a> {
 /// in the field image, while the dynamic lane called the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkCallLowering<'a> {
-    /// Every link call exits [`crate::BlockExit::ResolveCall`], so the runtime
+    /// Except for unbacked fetch targets, link calls exit through
+    /// [`crate::BlockExit::ResolveCall`], so the runtime
     /// chooses host or guest from the bindings it holds at that moment. Any
     /// image that runs beside a runtime host catalog must use this: the
     /// runtime, not the emitter, owns those bindings.
@@ -1146,6 +1147,16 @@ impl ExecutionDomain<'_> {
     }
 }
 
+/// The fault exit for a static transfer into memory that holds no code; the
+/// gate counts these targets instead of refusing the ROM.
+fn unbacked_transfer_fault(bank: BankId, target: u32) -> Option<String> {
+    let region = UnbackedFetchRegion::classify(target)?;
+    Some(format!(
+        "BlockExit::Fault(CpuFault {{ at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X})), kind: CpuFaultKind::UnbackedTransferTarget {{ region: fn64_cpu_runtime::execution::UnbackedFetchRegion::{region:?} }} }})",
+        bank.get()
+    ))
+}
+
 fn emit_proven_or_resolved_transfer(
     out: &mut String,
     bank: BankId,
@@ -1173,7 +1184,10 @@ fn emit_call_transfer(
     domain: &ExecutionDomain<'_>,
     indent: usize,
 ) {
-    if domain.calls.pinned_host(target) {
+    if let Some(fault) = unbacked_transfer_fault(bank, target) {
+        let pad = " ".repeat(indent);
+        let _ = writeln!(out, "{pad}finish!({fault});");
+    } else if domain.calls.pinned_host(target) {
         let pad = " ".repeat(indent);
         let _ = writeln!(
             out,
@@ -1281,7 +1295,8 @@ fn emit_bank_control_transfer(
         }
         J { .. } => {
             emit_delay(out);
-            emit_proven_or_resolved_transfer(out, bank, target.expect("J has target"), domain, 12);
+            let exit = static_target_expression(bank, target.expect("J has target"), domain);
+            let _ = writeln!(out, "            finish!({exit});");
         }
         Jal { .. } => {
             let _ = writeln!(
@@ -1332,7 +1347,8 @@ fn emit_bank_control_transfer(
             let target = target.expect("likely branch has target");
             let _ = writeln!(out, "            if {condition} {{");
             emit_delay(out);
-            emit_proven_or_resolved_transfer(out, bank, target, domain, 16);
+            let exit = static_target_expression(bank, target, domain);
+            let _ = writeln!(out, "                finish!({exit});");
             let _ = writeln!(out, "            }}");
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
@@ -1402,12 +1418,17 @@ fn emit_conditional_transfer(
     fallthrough: u32,
     domain: &ExecutionDomain<'_>,
 ) {
-    let target_expr = transfer_expression(bank, target, domain);
+    let target_expr = static_target_expression(bank, target, domain);
     let fallthrough_expr = transfer_expression(bank, fallthrough, domain);
     let _ = writeln!(
         out,
         "            finish!(if take {{ {target_expr} }} else {{ {fallthrough_expr} }});"
     );
+}
+
+fn static_target_expression(bank: BankId, target: u32, domain: &ExecutionDomain<'_>) -> String {
+    unbacked_transfer_fault(bank, target)
+        .unwrap_or_else(|| transfer_expression(bank, target, domain))
 }
 
 fn transfer_expression(bank: BankId, target: u32, domain: &ExecutionDomain<'_>) -> String {
@@ -2169,6 +2190,54 @@ mod link_call_lowering_tests {
 
     fn resolved_transfer(target: u32) -> String {
         format!("target_pc: GuestPc::new({target:#010X}) }}")
+    }
+
+    #[test]
+    fn static_link_calls_fault_only_for_unbacked_targets() {
+        for (target, region) in [
+            (0x83F0_23F4u32, Some("NoDevice")),
+            (0xA600_1000, Some("AbsentDevice")),
+            (0x9000_0000, None),
+            (0x8403_FFFC, None),
+        ] {
+            // JAL takes its top four target bits from PC + 4.
+            let vram = (target & 0xF000_0000) | 0x1000;
+            let jal = 0x0C00_0000 | ((target >> 2) & 0x03FF_FFFF);
+            let src = emit_bank_runner(
+                &BankInput {
+                    name: "run_dense",
+                    bank: BankId::new(7),
+                    vram,
+                    words: &[jal, 0, 0x03E0_0008, 0],
+                },
+                LinkCallLowering::RuntimeResolved,
+            );
+            assert_eq!(src.contains(&call(target)), region.is_none(), "{src}");
+            assert_eq!(
+                src.contains("CpuFaultKind::UnbackedTransferTarget"),
+                region.is_some()
+            );
+            if let Some(region) = region {
+                assert!(src.contains(&format!("UnbackedFetchRegion::{region}")));
+                assert!(src.contains(&format!("GuestPc::new({target:#010X})")));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_taken_branch_gets_the_unbacked_fault() {
+        let src = emit_bank_runner(
+            &BankInput {
+                name: "run_dense",
+                bank: BankId::new(7),
+                vram: 0x807F_FFF0,
+                words: &[0x1060_0003, 0, 0x03E0_0008, 0],
+            },
+            LinkCallLowering::Pinned(&[]),
+        );
+        assert!(src.contains("if take { BlockExit::Fault(CpuFault"));
+        assert!(src.contains("GuestPc::new(0x80800000)"));
+        assert!(src.contains(&format!("else {{ {}", direct(0x807F_FFF8))));
     }
 
     #[test]
