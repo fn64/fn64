@@ -1,5 +1,6 @@
 import array
 import base64
+from dataclasses import replace
 import json
 import stat
 import sys
@@ -348,7 +349,8 @@ with log.open("a") as f:
 for p in paths:
     first = pathlib.Path(p).read_bytes()[:1]
     lines = [{"text": "PRESS START", "conf": 1, "x": 0, "y": 0, "w": 1, "h": 0.1}] if first == b"T" else \\
-        [{"text": "NINTENDO", "conf": 1, "x": 0, "y": 0, "w": 1, "h": 0.1}] if first == b"N" else []
+        [{"text": "NINTENDO", "conf": 1, "x": 0, "y": 0, "w": 1, "h": 0.1}] if first == b"N" else \\
+        [{"text": "THE NAME", "conf": 1, "x": 0, "y": 0, "w": 1, "h": 0.1}] if first == b"M" else []
     print(json.dumps({"path": p, "lines": lines}))
 """
 
@@ -375,7 +377,7 @@ if mode == "features":
         data = pathlib.Path(p).read_bytes()
         top_heavy = data[:1] == b"T"
         att = [1 / 128] * 128 + [0.0] * 128 if top_heavy else [1 / 256] * 256
-        if data[:1] in (b"C", b"N"):
+        if data[:1] in (b"C", b"N", b"M"):
             att = [(1 / 64 if 4 <= i // 16 < 12 and 4 <= i % 16 < 12 else 0.0) for i in range(256)]
         print(json.dumps({"path": p, "fp": base64.b64encode(fp_of(data)).decode(), "attention": att, "aesthetics": 0.5, "utility": False}))
 elif mode == "neighbours":
@@ -601,8 +603,8 @@ class LogoTextTests(unittest.TestCase):
     phrases = analysis.load_phrases()
     words = analysis.load_logo_phrases()
 
-    def text(self, *lines, name=""):
-        return analysis.logo_text([{"text": t, "h": h} for t, h in lines], name, self.words, self.phrases)
+    def text(self, *lines, name="", aliases=()):
+        return analysis.logo_text([{"text": t, "h": h} for t, h in lines], [name, *aliases], self.words, self.phrases)
 
     def test_logo_words_or_a_lone_short_name_support_a_logo(self):
         self.assertIn("nintendo", self.text(("NINTENDO", 0.1)))
@@ -616,6 +618,9 @@ class LogoTextTests(unittest.TestCase):
     def test_most_of_the_games_own_name_in_big_letters_is_not_a_logo_even_below_the_title_line(self):
         self.assertIsNone(self.text(("ABCDEFG", 0.2), name="ABCDEFGHIJ"))
         self.assertIsNotNone(self.text(("XYZ", 0.2), name="ABCDEFGHIJ"))
+
+    def test_an_alias_of_the_games_name_counts_like_the_name(self):
+        self.assertIsNone(self.text(("ABCDEFG", 0.2), name="HEADER NAME", aliases=["ABCDEFGHIJ"]))
 
     def test_a_pak_dialog_and_a_wall_of_text_do_not(self):
         self.assertIsNone(self.text(("No Controller Pak found", 0.05), ("presents", 0.03)))
@@ -682,10 +687,10 @@ class LogoFramesLibraryTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
             refs.append(library.FrameRef(name, name, f"thumbs/{key[:12]}/{name}.jpg", "s", field=60 * (len(refs) + 1)))
-        return library.LibraryEntry(key, key[:12], "T", {}, None, None, "frame", None, None, refs, game_code=code or f"G{n}", header_name="THE NAME")
+        return library.LibraryEntry(key, key[:12], "T", {}, None, None, "frame", None, None, refs, game_code=code or f"G{n}", header_name=f"GAME {n} NAME")
 
     def analyze(self, entries):
-        return analysis.analyze_library(entries, self.root, str(self.ffmpeg), {e.key: "THE NAME" for e in entries}, lambda _: None, self.ocr, self.vision)
+        return analysis.analyze_library(entries, self.root, str(self.ffmpeg), {e.key: e.header_name for e in entries}, lambda _: None, self.ocr, self.vision)
 
     LOGO = logo_picture(67, 200)
     SCENE = noise(7)
@@ -709,6 +714,43 @@ class LogoFramesLibraryTests(unittest.TestCase):
     def test_the_same_picture_in_two_games_is_not_enough(self):
         entries = [self.entry(n, {"r-0005": self.LOGO, "r-0010": noise(n)}) for n in (1, 2)]
         self.assertEqual([r.logo_frames for r in self.analyze(entries).values()], [[], []])
+
+    def test_variants_of_one_game_count_once_even_when_their_header_codes_differ_but_their_names_agree(self):
+        def variant(n, code, title):
+            e = self.entry(n, {"r-0005": self.LOGO, "r-0010": noise(n)}, code)
+            return replace(e, title=title)
+        entries = [variant(1, "AAA", "Some Game (USA)"), variant(2, "BBB", "Some Game (Europe) (En,Fr)"), variant(3, "CCC", "Other Thing")]
+        group, _ = analysis.game_names(entries)
+        self.assertEqual(group[entries[0].id], group[entries[1].id])
+        self.assertNotEqual(group[entries[0].id], group[entries[2].id])
+        self.assertEqual([r.logo_frames for r in self.analyze(entries).values()], [[], [], []], "two games show it, not three")
+
+    def test_a_picture_shared_only_by_the_variants_of_one_game_is_never_a_logo_even_with_logo_text_and_layout(self):
+        words = b"N" + self.LOGO[1:]
+        entries = [self.entry(n, {"r-0005": words, "r-0010": noise(n)}, "SAME") for n in (1, 2, 3)]
+        self.assertEqual([r.logo_frames for r in self.analyze(entries).values()], [[], [], []])
+        alone = self.entry(4, {"r-0005": words, "r-0010": noise(4)})
+        self.assertEqual([lf["frame"] for lf in self.analyze([alone])[alone.key].logo_frames], ["r-0005"], "the same frame in one ROM only is judged on its own")
+
+    def test_the_games_own_name_in_big_letters_makes_the_frame_a_title_candidate_whatever_it_looks_like(self):
+        named = b"M" + self.LOGO[1:]
+        entries = [self.entry(1, {"r-0005": named, "r-0010": noise(1)}), self.entry(2, {"r-0005": self.LOGO, "r-0010": noise(2)}),
+                   self.entry(3, {"r-0005": self.LOGO, "r-0010": noise(3)})]
+        entries[0] = replace(entries[0], header_name="THE NAME")
+        out = self.analyze(entries)
+        first, others = out[entries[0].key], [out[e.key] for e in entries[1:]]
+        self.assertEqual(first.logo_frames, [], "its own name in big letters")
+        self.assertEqual((first.title_detected, first.title_frame), (True, "r-0005"))
+        self.assertTrue(all(r.logo_frames for r in others), "to the other games the same picture is still a logo")
+
+    def test_an_alias_of_the_name_counts_too(self):
+        named = b"M" + self.LOGO[1:]
+        entries = [self.entry(n, {"r-0005": named if n == 1 else self.LOGO, "r-0010": noise(n)}) for n in (1, 2, 3)]
+        no_name = replace(entries[0], header_name="", title="Different Header (USA)")
+        self.assertFalse(self.analyze([no_name])[no_name.key].title_detected)
+        aliased = replace(entries[0], header_name="", title="The Name (USA)")
+        r = self.analyze([aliased])[aliased.key]
+        self.assertEqual((r.title_detected, r.title_frame, r.logo_frames), (True, "r-0005", []))
 
     def test_two_roms_of_one_family_count_once(self):
         entries = [self.entry(1, {"r-0005": self.LOGO, "r-0010": noise(1)}, "SAME"), self.entry(2, {"r-0005": self.LOGO, "r-0010": noise(2)}, "SAME"),

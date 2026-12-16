@@ -49,7 +49,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import library  # noqa: E402
@@ -375,8 +375,23 @@ class TitleScore:
         return ", ".join(parts)
 
 
-def title_score(lines: list[dict], header_name: str, phrases: list[Phrase]) -> TitleScore:
-    """Score one frame's recognized text lines (dicts with `text` and `h`, the line height as a share of the frame)."""
+def name_share(lines: list[dict], name: str) -> float:
+    """The share of `name` (letters and digits only) that the big lettering on the frame contains; 0 under NAME_MIN_SHARE."""
+    key = compact(name)
+    big = "".join(compact(line["text"]) for line in lines if line["h"] >= NAME_MIN_HEIGHT)
+    if len(key) < NAME_MIN_CHARS or not big:
+        return 0.0
+    found = difflib.SequenceMatcher(None, key, big, autojunk=False).find_longest_match(0, len(key), 0, len(big)).size
+    return found / len(key) if found / len(key) >= NAME_MIN_SHARE else 0.0
+
+
+def best_name_share(lines: list[dict], names: Iterable[str]) -> float:
+    return max((name_share(lines, n) for n in names), default=0.0)
+
+
+def title_score(lines: list[dict], header_name: str, phrases: list[Phrase], aliases: Iterable[str] = ()) -> TitleScore:
+    """Score one frame's recognized text lines (dicts with `text` and `h`, the line height as a share of the frame).
+    The game's own name is the header name or any alias of it (the other names its family goes by)."""
     keys = [compact(line["text"]) for line in lines]
     if len(lines) >= WALL_LINES or sum(map(len, keys)) >= WALL_CHARS:
         return TitleScore(0.0, (), 0.0)
@@ -387,12 +402,7 @@ def title_score(lines: list[dict], header_name: str, phrases: list[Phrase]) -> T
     matched = tuple(p.text for p in phrases if (standing_alone(p) if p.group in ("strong", "menu") else fuzzy_in(p.key, "".join(keys))))
     by_group = {g: min(GROUP_CAPS[g], sum(p.weight for p in phrases if p.group == g and p.text in matched)) for g in GROUP_CAPS}
     phrase_score = min(1.0, by_group["strong"] + by_group["menu"])
-    big = "".join(k for k, line in zip(keys, lines) if line["h"] >= NAME_MIN_HEIGHT)
-    name = compact(header_name)
-    share = 0.0
-    if len(name) >= NAME_MIN_CHARS and big:
-        found = difflib.SequenceMatcher(None, name, big, autojunk=False).find_longest_match(0, len(name), 0, len(big)).size
-        share = found / len(name) if found / len(name) >= NAME_MIN_SHARE else 0.0
+    share = best_name_share(lines, [header_name, *aliases])
     score = max(phrase_score, 0.7 * share) + 0.3 * min(phrase_score, share)
     if score >= LEGAL_SUPPORT_FROM and by_group["legal"]:
         score += LEGAL_SUPPORT
@@ -498,13 +508,14 @@ def load_logo_phrases(path: Path = LOGO_PHRASES_PATH) -> list[str]:
     return [compact(p) for p in data["phrases"]]
 
 
-def logo_text(lines: list[dict], header_name: str, logo_phrases: list[str], phrases: list[Phrase]) -> str | None:
+def logo_text(lines: list[dict], names: Iterable[str], logo_phrases: list[str], phrases: list[Phrase]) -> str | None:
     """Why the recognized text supports a logo, or None. A frame that reads as a title (a title phrase standing
-    alone, or the game's own name in big letters) never does. Logo words, or one or two short lines (a lone studio
-    name), support it."""
+    alone, or the game's own name or an alias of it in big letters) never does. Logo words, or one or two short
+    lines (a lone studio name), support it."""
     if not lines:
         return None
-    scored = title_score(lines, header_name, phrases)
+    names = list(names)
+    scored = title_score(lines, names[0] if names else "", phrases, names[1:])
     if scored.score >= TITLE_THRESHOLD or scored.name_share:
         return None
     if any(p.text in scored.phrases and p.group in ("strong", "menu", "negative") for p in phrases):
@@ -566,31 +577,74 @@ def logo_verdict(games: int, text: str | None, centred: bool) -> str | None:
     return None
 
 
-def recurrence(entries: list[library.LibraryEntry], root: Path, vision_binary: Path | None) -> tuple[dict[str, int], dict[str, list[str]]]:
-    """Per "<id>/<frame>" of a non-uniform frame: the number of distinct families showing nearly the same picture
-    (its own included), and the frames of other families it matches. Empty without Vision."""
+def clean_title(title: str) -> list[str]:
+    """The names a display title goes by: without its region and language tags, and without a subtitle."""
+    bare = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title).strip()
+    return [n for n in dict.fromkeys([bare, re.split(r"\s+-\s+|:", bare)[0].strip()]) if len(compact(n)) >= NAME_MIN_CHARS]
+
+
+def game_names(entries: list[library.LibraryEntry]) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """(game group per ROM id, names per ROM id). ROMs are one game when they share a family (the header game code, so
+    region and revision variants) or a name (header name or display title without its tags); every ROM of a game
+    answers to all of the game's names."""
+    parent = {e.id: e.id for e in entries}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    owner: dict[str, str] = {}
+    own_names = {e.id: [n for n in [e.header_name, *clean_title(e.title)] if len(compact(n)) >= NAME_MIN_CHARS] for e in entries}
+    for e in entries:
+        for tag in [f"family:{e.family}", *(f"name:{compact(n)}" for n in own_names[e.id])]:
+            if tag in owner:
+                parent[find(e.id)] = find(owner[tag])
+            else:
+                owner[tag] = e.id
+    group = {e.id: find(e.id) for e in entries}
+    pooled: dict[str, dict[str, str]] = {}
+    for e in entries:
+        for n in own_names[e.id]:
+            pooled.setdefault(group[e.id], {}).setdefault(compact(n), n)
+    return group, {e.id: list(pooled.get(group[e.id], {}).values()) for e in entries}
+
+
+@dataclass(frozen=True)
+class Recurrence:
+    games: dict[str, int]  # "<id>/<frame>" -> distinct games showing nearly this picture, its own included
+    near: dict[str, list[str]]  # the frames of other ROMs it matches
+    own_variants: frozenset[str]  # frames that match a frame of another ROM of the same game
+
+
+def recurrence(entries: list[library.LibraryEntry], root: Path, vision_binary: Path | None, group: dict[str, str]) -> Recurrence:
+    """How widely each non-uniform frame's picture recurs. Games are counted, never ROMs: the region and revision
+    variants of one game share their title logo and count once (`group` maps ROM id to game). Empty without Vision."""
     if vision_binary is None:
-        return {}, {}
+        return Recurrence({}, {}, frozenset())
     gray_cache, vision_cache = Cache(root / "analysis" / "frames.json"), Cache(root / "analysis" / "vision.json")
-    family: dict[str, str] = {}
+    game: dict[str, str] = {}
     lines = []
     for e in entries:
         for ref in e.frames:
             gray, look = gray_cache.data.get(ref.path), vision_cache.data.get(ref.path)
             if gray and look and not is_uniform(base64.b64decode(gray["gray"])):
-                family[f"{e.id}/{ref.name}"] = e.family
-                lines.append(json.dumps({"id": f"{e.id}/{ref.name}", "group": e.family, "fp": look["fp"]}))
+                game[f"{e.id}/{ref.name}"] = group[e.id]
+                lines.append(json.dumps({"id": f"{e.id}/{ref.name}", "group": e.id, "fp": look["fp"]}))
     if not lines:
-        return {}, {}
+        return Recurrence({}, {}, frozenset())
     run = subprocess.run(["nice", "-n", "10", str(vision_binary), "neighbours", str(LOGO_NEIGHBOURS), str(LOGO_FP_MAX)],
                          input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=3600)
     if run.returncode != 0:
         raise RuntimeError(f"vision neighbours exited {run.returncode}: {run.stderr.strip()[-300:]}")
-    games, near = {}, {}
+    games, near, variants = {}, {}, set()
     for r in map(json.loads, run.stdout.splitlines()):
         near[r["id"]] = [o for o, _ in r["near"]]
-        games[r["id"]] = 1 + len({family[o] for o in near[r["id"]]})
-    return games, near
+        games[r["id"]] = len({game[r["id"]], *(game[o] for o in near[r["id"]])})
+        if any(game[o] == game[r["id"]] for o in near[r["id"]]):
+            variants.add(r["id"])
+    return Recurrence(games, near, frozenset(variants))
 
 
 def logo_frames(entries: list[library.LibraryEntry], root: Path, vision_binary: Path | None) -> tuple[dict[str, dict[str, LogoFrame]], list[dict]]:
@@ -598,7 +652,9 @@ def logo_frames(entries: list[library.LibraryEntry], root: Path, vision_binary: 
     games, listed by size). Reads the caches analyze_library filled."""
     gray_cache, ocr_cache, vision_cache = (Cache(root / "analysis" / n) for n in ("frames.json", "ocr.json", "vision.json"))
     phrases, logo_phrases = load_phrases(), load_logo_phrases()
-    games, near = recurrence(entries, root, vision_binary)
+    group, names = game_names(entries)
+    seen = recurrence(entries, root, vision_binary, group)
+    games, near = seen.games, seen.near
     found: dict[str, tuple[LogoFrame, str]] = {}
     for e in entries:
         for ref in e.frames:
@@ -608,7 +664,11 @@ def logo_frames(entries: list[library.LibraryEntry], root: Path, vision_binary: 
                 continue
             ocr = ocr_cache.data.get(ref.path)
             look = Look.from_record(vision_cache.data[ref.path]) if ref.path in vision_cache.data else None
-            text = logo_text(ocr["lines"], e.header_name, logo_phrases, phrases) if ocr else None
+            if ocr and best_name_share(ocr["lines"], names[e.id]):
+                continue  # the game's own name in big letters: a title candidate, whatever else the frame looks like
+            if key in seen.own_variants and games.get(key, 1) < LOGO_MIN_FAMILIES:
+                continue  # shared only with its own game's other releases: the game's own picture, not a logo
+            text = logo_text(ocr["lines"], names[e.id], logo_phrases, phrases) if ocr else None
             why = logo_verdict(games.get(key, 1), text, centred_object(base64.b64decode(gray["gray"]), look))
             if why:
                 found[key] = (LogoFrame(ref.name, games.get(key, 1), why), e.key)
@@ -628,10 +688,9 @@ def logo_frames(entries: list[library.LibraryEntry], root: Path, vision_binary: 
     for key in found:
         members.setdefault(find(key), []).append(key)
     clusters = []
-    by_family = {e.id: e.family for e in entries}
-    for ms in sorted((m for m in members.values() if len(m) > 1 and len({by_family[k.split("/")[0]] for k in m}) >= LOGO_MIN_FAMILIES),
+    for ms in sorted((m for m in members.values() if len(m) > 1 and len({group[k.split("/")[0]] for k in m}) >= LOGO_MIN_FAMILIES),
                      key=lambda m: (-len(m), sorted(m)[0])):
-        clusters.append({"frames": sorted(ms), "roms": sorted({k.split("/")[0] for k in ms}), "games": len({by_family[k.split("/")[0]] for k in ms})})
+        clusters.append({"frames": sorted(ms), "roms": sorted({k.split("/")[0] for k in ms}), "games": len({group[k.split("/")[0]] for k in ms})})
     index = {k: i for i, c in enumerate(clusters) for k in c["frames"]}
     out: dict[str, dict[str, LogoFrame]] = {}
     for key, (lf, rom_key) in found.items():
@@ -681,10 +740,11 @@ class RomAnalysis:
 
 
 def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str, list[dict]] | None, phrases: list[Phrase],
-                threshold: float = TITLE_THRESHOLD, looks: dict[str, Look] | None = None, logos: dict[str, LogoFrame] | None = None) -> RomAnalysis:
+                threshold: float = TITLE_THRESHOLD, looks: dict[str, Look] | None = None, logos: dict[str, LogoFrame] | None = None,
+                aliases: Iterable[str] = ()) -> RomAnalysis:
     """`frames` in time order as (name, gray); `ocr` maps frame name to its text lines, or None when OCR did not run;
     `looks` is what Vision said about each frame, or None when it did not run (the pixel rules stand in);
-    `logos` are the frames found to be logos, which are never the tile's picture or a title candidate unless
+    `aliases` are the other names the game goes by, which count like the header name; `logos` are the frames found to be logos, which are never the tile's picture or a title candidate unless
     nothing else is left to show."""
     if not frames:
         return RomAnalysis(None, "no frame", None, None, 0.0, "", [], None, [], [])
@@ -693,7 +753,7 @@ def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str
     logos = logos or {}
     scores: dict[str, TitleScore] = {}
     if ocr is not None:
-        scores = {n: title_score(ocr[n], header_name, phrases) for n in names if n in ocr and not is_uniform(grays[n]) and n not in logos}
+        scores = {n: title_score(ocr[n], header_name, phrases, aliases) for n in names if n in ocr and not is_uniform(grays[n]) and n not in logos}
     best = max(scores, key=lambda n: (scores[n].score, names.index(n)), default=None)
     detected = None if ocr is None else bool(best and scores[best].score >= threshold)
     ranked = rank_candidates(names, grays, {n: sc.score for n, sc in scores.items()}, looks, frozenset(logos))
@@ -785,6 +845,7 @@ def analyze_library(entries: list[library.LibraryEntry], root: Path, ffmpeg: str
                                  aesthetics=round(r["aesthetics"], 3), utility=r["utility"])
             vision_cache.save()
     logos, _ = logo_frames(entries, root, vision_binary)
+    _, aliases = game_names(entries)
     out: dict[str, RomAnalysis] = {}
     for entry in entries:
         order = frame_order(entry)
@@ -793,7 +854,7 @@ def analyze_library(entries: list[library.LibraryEntry], root: Path, ffmpeg: str
             ocr = {ref.name: ocr_cache.data[ref.path]["lines"] for ref in order if ref.path in ocr_cache.data}
         looks = {ref.name: Look.from_record(vision_cache.data[ref.path]) for ref in order if ref.path in vision_cache.data} if vision_binary is not None else None
         out[entry.key] = analyze_rom([(ref.name, grays[(entry.key, ref.name)]) for ref in order], header_names.get(entry.key, ""), ocr, phrases, looks=looks,
-                                  logos=logos.get(entry.key))
+                                  logos=logos.get(entry.key), aliases=aliases[entry.id])
     return out
 
 

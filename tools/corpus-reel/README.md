@@ -185,9 +185,16 @@ the text pass and leaves `title_detected` unset (null), never false.
   legal screens. They are never the tile's picture or a title candidate (a ROM whose only content is a
   logo shows it, chip "logo only", with no candidates). Nothing is matched against stored logo images; the
   references are the corpus itself, computed on each `build`. A frame is a logo when
-  1. its feature print is within 0.6 of frames of at least two other game families (three families with its own;
-     ROMs of one family count once) and the text or the layout supports it, or
+  1. its feature print is within 0.6 of frames of at least two other games (three with its own) and the text or
+     the layout supports it, or
   2. logo-ish text and the layout agree with no recurrence.
+
+  Three precision rules sit on top. (a) Recurrence counts games, never ROMs: the region and revision variants of
+  one game share its title logo, so ROMs with the same header game code, or the same name (header name or display
+  title without its region and language tags), are one game. (b) A frame whose big lettering matches the ROM's own
+  name, or any alias of it (the other names its game goes by), is a title candidate and never a logo, whatever
+  else it looks like; the aliases also count toward the title score. (c) A picture shared only by the variants of
+  its own game, with fewer than three games in all, is never a logo, even with logo text and the right layout.
 
   Text supports a logo when it has logo words (`logo_phrases.json`: "nintendo", "licensed by", "presents",
   "all rights reserved", ...) on six lines or fewer, or is one or two short lines (a lone studio name); a
@@ -238,14 +245,18 @@ one of the top three for 7; high-confidence ROMs hit 2 of 3 at the top and 3 of 
 eye 30 of the first 32 high-confidence frames were title or start screens. The review labels will
 replace these small numbers.
 
-Logo frames, measured on the 341 ROMs (16 Dec 2026): 108 frames in 69 ROMs and 5 clusters (22 frames across
+Logo frames, measured on the 341 ROMs (16 Dec 2026): 102 frames in 67 ROMs and 5 clusters (22 frames across
 10 games, 17 across 11, 9 across 3, 7 across 6, 3 across 3): the Nintendo 64 logo and four publisher logos.
 Another 50 frames are logos without recurrence (logo words or a lone name over a centred object). By eye on 24
 random ones (18 of those 50 and 6 recurring) 22 were logos and legal or studio screens; the 2 wrong ones were
 level-intro cards, a small picture with a one-line caption. 13 ROMs had a logo as their tile picture: 5 now show
 another frame and 8 have nothing else, so they show the logo with the chip "logo only" and no title candidates
-(ROMs with no title candidate went from 151 to 159). Title detection is unchanged (64 ROMs; none of the 64 was
-on a logo frame) and none of the 8 frames a person called the title screen is flagged. No one has pinned a
+(ROMs with no title candidate went from 151 to 159). The three precision rules then dropped 6 frames in 4 ROMs
+(two games, each with two releases; both are real studio logos shared only by the variants, so under rule (c)
+their tiles show a logo again) and left 4 logo-only tiles. 341 ROMs are 297 games against 308 header families; the
+name aliases raised title detection from 64 to 66 ROMs (one real title screen, and one
+story-crawl frame that is a false hit) and moved one ROM's title frame to a better one. None of the 8 frames a
+person called the title screen is flagged and the top-1 and top-3 counts against them are unchanged (4 and 7). No one has pinned a
 logo, so there is no recall to report; the on-device screen model calls 142 frames a logo, of which the
 detector also has 55 (the model also calls legal notices and plain text screens a logo). Known gap: a logo
 whose picture differs per game (an animated logo mid-turn) can miss the 0.6 distance.
