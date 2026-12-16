@@ -64,34 +64,32 @@ pub(super) fn memory_coverage(image_read: ImageRead, stored: Coverage) -> Covera
 ///
 /// Programming Manual Chapter 15, "Blender Modes and Assumptions," requires
 /// wrapping interpenetrating fragments to take a coverage-adjustment path.
-/// The manual does not publish that adjustment's arithmetic, so keeping the
-/// unsupported outcome in this type prevents it from silently collapsing to
-/// the ordinary opaque correlation test.
+/// The manual does not publish that adjustment's arithmetic, so such a
+/// fragment is its own outcome: written with its coverage unadjusted, as the
+/// opaque wrap rule writes it (`docs/HARDWARE-AMBIGUITY.md` entry 8).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum DepthCoverageDecision {
     Pass,
     Reject,
-    UnsupportedInterpenetratingCoverageAdjustment,
+    PassWithoutInterpenetrationAdjustment,
 }
 
 pub(super) fn depth_coverage_decision(
     mode: crate::gbi::DepthMode,
     relations: crate::depth::DepthRelations,
     coverage_wraps: bool,
-    image_read: ImageRead,
 ) -> DepthCoverageDecision {
     use crate::gbi::DepthMode;
 
     // paraLLEl-RDP `shaders/depth_test.h`: interpenetrating takes the
     // coverage adjustment only when `front && farther && overflow`, and
-    // otherwise follows the opaque rule. That narrowing is admitted only
-    // with `IM_RD` clear; with it set every wrapping interpenetrating
-    // fragment keeps the refusal it always had.
+    // otherwise follows the opaque rule.
     if mode == DepthMode::Interpenetrating
         && coverage_wraps
-        && (image_read == ImageRead::Enabled || (relations.in_front && relations.farther))
+        && relations.in_front
+        && relations.farther
     {
-        return DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment;
+        return DepthCoverageDecision::PassWithoutInterpenetrationAdjustment;
     }
     let passes =
         if matches!(mode, DepthMode::Opaque | DepthMode::Interpenetrating) && coverage_wraps {

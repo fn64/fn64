@@ -1040,34 +1040,6 @@ impl PreparedFragmentTerminal {
         }
     }
 
-    /// The fragment's coverage after `CVG_X_ALPHA`, or `None` when that
-    /// coverage is zero or the alpha compare rejects the fragment. Hardware
-    /// discards both before the depth test (paraLLEl-RDP `shading.h:338-350`).
-    ///
-    /// # Errors
-    /// [`TexrectExecutionError::NoiseThresholdUnavailable`] for a dithered
-    /// alpha compare.
-    pub(in crate::targets) fn surviving_coverage(
-        &self,
-        combined: [u8; 4],
-        primitive_coverage: Coverage,
-    ) -> Result<Option<Coverage>, TexrectExecutionError> {
-        let pixel_coverage = if self.coverage_times_alpha {
-            primitive_coverage.times_alpha(combined[3])
-        } else {
-            primitive_coverage
-        };
-        if pixel_coverage.count() == 0 {
-            return Ok(None);
-        }
-        let alpha = if self.alpha_coverage_select {
-            pixel_coverage.alpha()
-        } else {
-            combined[3]
-        };
-        Ok(self.alpha_compare.passes(alpha)?.then_some(pixel_coverage))
-    }
-
     /// Executes one fragment with exact primitive and destination coverage.
     /// Bit-identical to `blend_and_write_pixel_with_coverage_outcome(..., true)`.
     #[inline(always)]

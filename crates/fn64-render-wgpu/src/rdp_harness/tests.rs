@@ -543,7 +543,6 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("UnsupportedLodTexel1", "texture-only: requires LOD with a second texel"),
         ("UnsupportedTextureConvertForTexel1", "texture-only: requires a second texel"),
         ("TriangleTextureBindingDisagreesWithOpcode", "no fixture here stages a texture without texture planes, or the reverse"),
-        ("UnsupportedInterpenetratingCoverageAdjustment", "depth-only: the harness stages no Z image"),
         ("TriangleRowCountDisagreesWithJournal", "a decoder/executor disagreement; unreachable while both call the SAME covered_rows with the same inputs"),
         ("TriangleRowRangeDisagreesWithJournal", "same: identical call, identical arguments"),
         ("TriangleAttributeSampleMissing", "requires a shaded triangle whose shade block is absent, which the wire opcode makes contradictory"),
@@ -553,7 +552,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     // The enum's own variant count, written down from its declaration in
     // `targets/texrect.rs`. Adding a variant without classifying it above
     // fails here rather than silently going untested.
-    const DECLARED_VARIANTS: usize = 30;
+    const DECLARED_VARIANTS: usize = 29;
 
     assert_eq!(
         REACHED_BY_THIS_HARNESS.len() + UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM.len(),
@@ -2972,8 +2971,10 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
     }
 
     // Case 9: a wrapping ZMODE_INTER fragment in front and depth-correlated
-    // (`farther`) must refuse loudly on BOTH lanes. With IM_RD clear memory
-    // coverage reads as 8, so every covered pixel wraps.
+    // (`farther`) is written without the unpublished interpenetration
+    // coverage adjustment, identically on BOTH lanes
+    // (docs/HARDWARE-AMBIGUITY.md entry 8). With IM_RD clear memory coverage
+    // reads as 8, so every covered pixel wraps.
     {
         let mut p = Vec::new();
         p.extend(set_scissor_words(W, H));
@@ -2998,46 +2999,14 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         p.extend(set_other_modes_1cycle_z(true, true, 1, false));
         p.extend(set_prim_color_words(RED_RGBA8));
         p.extend(tri_z_box(2, 14, 1, 7, 0x2c00 << 16, 0x0400 << 16, 0, 0));
-
-        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
-        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
-        ref_backend
-            .create(&RenderConfig {
-                width: W,
-                height: H,
-                tv_type: fn64_runtime::TvType::default(),
-            })
-            .unwrap();
-        let start = COMMAND_START;
-        let end = start + (p.len() * 4) as u32;
-        for (i, &w) in p.iter().enumerate() {
-            let off = start as usize + i * 4;
-            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
-        }
-        let ref_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = ref_backend.process_rdp_commands(&mut ref_rdram, start, end, CBUF_ADDR, true);
-        }));
-        assert!(
-            ref_panic.is_err(),
-            "ReferenceBackend must trap on a wrapping front-and-farther ZMODE_INTER fragment"
-        );
-
-        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
-        wgpu_backend.disable_gpu_triangle_draw_for_test();
-        configure_extent(&mut wgpu_backend, W, H);
-        let request = session.plan_request(capture(p));
-        let planned = wgpu_backend.plan_raw_dpc(request).unwrap();
-        let bound = session
-            .finalize_and_submit(planned, DeferredGuestReadCapture::new(Vec::new()))
-            .unwrap();
-        let err = wgpu_backend.execute_raw_dpc(bound).expect_err(
-            "WgpuBackend must refuse a wrapping front-and-farther ZMODE_INTER fragment",
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("interpenetration coverage adjustment"),
-            "expected named ZMODE_INTER refusal, got: {msg}"
-        );
+        let frames = run_sequence("zmode-inter-front-and-farther", &[p]);
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[0][off], frames[0][off + 1]])
+        };
+        assert_eq!(px(2, 3), 0xf801, "in front and farther: written (red)");
+        assert_eq!(px(3, 3), 0x07c1, "the tie is not in front: rejected (green)");
+        assert_eq!(px(10, 3), 0x07c1, "behind: rejected (green)");
     }
 }
 

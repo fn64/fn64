@@ -500,37 +500,15 @@ impl CpuRdpRasterBackend {
                         // Memory coverage reads as 8 (`crate::coverage::memory_coverage`).
                         true
                     };
-                    let decision = crate::depth_mode::depth_mode_decision(
+                    match crate::depth_mode::depth_mode_decision(
                         depth_mode.surface_mode(),
                         rel,
                         im_rd_wraps,
-                        op.other_mode().image_read(),
-                    );
-                    // With IM_RD clear the refusal stands only for a fragment
-                    // that survives coverage-alpha and the alpha compare
-                    // (paraLLEl-RDP `shading.h:338-350`); every such fragment
-                    // still wraps. With IM_RD set it refuses before both.
-                    if !im_rd
-                        && decision
-                            == crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment
-                    {
-                        let rgba = prepared_combiner.combine_rgba8_pair(texel, [0; 4], shade_rgba);
-                        if terminal.surviving_coverage(rgba, prim_cov)?.is_none() {
-                            continue;
-                        }
-                    }
-                    match decision {
+                    ) {
                         crate::depth_mode::DepthModeDecision::Pass => {}
                         crate::depth_mode::DepthModeDecision::Reject => continue,
-                        crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment => {
-                            return Err(RdpRasterError::TexrectValidation(
-                                TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment {
-                                    column: x,
-                                    row: y,
-                                    pixel_coverage: prim_cov.count(),
-                                    memory_coverage: Some(mem_cov.count()),
-                                },
-                            ));
+                        crate::depth_mode::DepthModeDecision::PassWithoutInterpenetrationAdjustment => {
+                            crate::targets::raw_triangle::count_unadjusted_interpenetration();
                         }
                     }
                 }

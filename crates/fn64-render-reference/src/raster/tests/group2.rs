@@ -257,10 +257,7 @@ fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations() {
         DepthMode::Translucent,
         DepthMode::Decal,
     ] {
-        for (coverage_wraps, image_read) in [false, true]
-            .into_iter()
-            .flat_map(|wraps| [(wraps, ImageRead::Enabled), (wraps, ImageRead::Disabled)])
-        {
+        for coverage_wraps in [false, true] {
             for relation_bits in 0u8..16 {
                 let relations = crate::depth::DepthRelations {
                     memory_is_max: relation_bits & 1 != 0,
@@ -268,15 +265,13 @@ fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations() {
                     nearer: relation_bits & 4 != 0,
                     in_front: relation_bits & 8 != 0,
                 };
-                let actual = depth_coverage_decision(mode, relations, coverage_wraps, image_read);
-                // With IM_RD set every wrapping interpenetrating fragment is
-                // refused; only IM_RD clear narrows it to front && farther.
+                let actual = depth_coverage_decision(mode, relations, coverage_wraps);
                 let expected = if mode == DepthMode::Interpenetrating
                     && coverage_wraps
-                    && (image_read == ImageRead::Enabled
-                        || (relations.in_front && relations.farther))
+                    && relations.in_front
+                    && relations.farther
                 {
-                    DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment
+                    DepthCoverageDecision::PassWithoutInterpenetrationAdjustment
                 } else {
                     let passes = if matches!(mode, DepthMode::Opaque | DepthMode::Interpenetrating)
                         && coverage_wraps
@@ -293,7 +288,7 @@ fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations() {
                 };
                 assert_eq!(
                     actual, expected,
-                    "depth routing differs for {mode:?}, wraps={coverage_wraps}, {image_read:?}, \
+                    "depth routing differs for {mode:?}, wraps={coverage_wraps}, \
                      relations={relations:?}"
                 );
             }
@@ -302,63 +297,39 @@ fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations() {
 }
 
 #[test]
-fn interpenetrating_coverage_wrap_traps_before_silently_using_opaque_routing() {
+fn interpenetrating_coverage_wrap_writes_the_fragment_unadjusted() {
+    // The unpublished interpenetration coverage adjustment is not applied:
+    // the wrapping, in-front, `farther` fragment is written as the opaque
+    // wrap rule writes it (docs/HARDWARE-AMBIGUITY.md entry 8).
     fn64_runtime::arm_unsupported_events(None).unwrap();
     let mut framebuffer = Framebuffer::new(1, 1);
     let memory = crate::depth::pack(128, 8);
     framebuffer.depth[0] = crate::depth::unpack(memory).0 as f32;
     framebuffer.encoded_depth[0] = Some(memory);
     framebuffer.coverage[0] = Coverage::FULL;
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        framebuffer.set_depth_controlled_blended(
-            0,
-            0,
-            DepthFragment {
-                z: 125.0,
-                delta_z: 4,
-                encoded_depth: Some(crate::depth::pack(125, 4)),
-                coverage: Coverage::new(1),
-                rgba: [255, 0, 0, 255],
-                shade_alpha: 255,
-                noise: NoiseSample::ZERO,
-            },
-            BlenderState::default(),
-            DepthControl {
-                compare: true,
-                update: false,
-                mode: crate::gbi::DepthMode::Interpenetrating,
-            },
-            OtherMode::from_raw(0, 0x0150, 0),
-        );
-    }))
-    .expect_err("wrapping ZMODE_INTER must trap before rendering");
-    let panic = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .expect("unsupported raster panic payload must be text");
-    assert!(panic.contains(
-        "ZMODE_INTER coverage wrap requires unsupported interpenetration coverage adjustment"
-    ));
-    assert!(panic.contains("pixel_coverage=1 memory_coverage=8"));
-
-    let events = fn64_runtime::copy_unsupported_events();
-    assert_eq!(events.len(), 1);
-    assert_eq!(
-        events[0].subsystem,
-        fn64_runtime::UnsupportedSubsystem::Render
+    let before = framebuffer.pixels.clone();
+    framebuffer.set_depth_controlled_blended(
+        0,
+        0,
+        DepthFragment {
+            z: 125.0,
+            delta_z: 4,
+            encoded_depth: Some(crate::depth::pack(125, 4)),
+            coverage: Coverage::new(1),
+            rgba: [255, 0, 0, 255],
+            shade_alpha: 255,
+            noise: NoiseSample::ZERO,
+        },
+        BlenderState::default(),
+        DepthControl {
+            compare: true,
+            update: false,
+            mode: crate::gbi::DepthMode::Interpenetrating,
+        },
+        OtherMode::from_raw(0, 0x0150, 0),
     );
-    assert_eq!(
-        events[0].operation,
-        "render.reference.raster.interpenetration-coverage-adjustment"
-    );
-    assert_eq!(
-        events[0].disposition,
-        fn64_runtime::UnsupportedDisposition::LoudTrap
-    );
-    assert!(events[0]
-        .context
-        .contains("pixel_coverage=1 memory_coverage=8"));
+    assert_ne!(framebuffer.pixels, before, "the fragment is written");
+    assert!(fn64_runtime::copy_unsupported_events().is_empty());
 }
 
 #[test]
@@ -1627,7 +1598,7 @@ fn image_read_disabled_depth_modes_follow_the_overflow_rule() {
             OtherMode::from_raw(0, 0, 0),
         )
         .wraps;
-        depth_coverage_decision(mode, relations, wraps, ImageRead::Disabled)
+        depth_coverage_decision(mode, relations, wraps)
     };
     let clearly_front = 119;
     let correlated_front = 125;
@@ -1657,7 +1628,7 @@ fn image_read_disabled_depth_modes_follow_the_overflow_rule() {
     );
     assert_eq!(
         decide(DepthMode::Interpenetrating, correlated_front),
-        DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment
+        DepthCoverageDecision::PassWithoutInterpenetrationAdjustment
     );
     assert_eq!(
         decide(DepthMode::Interpenetrating, correlated_far_side),
@@ -1679,18 +1650,18 @@ fn image_read_disabled_depth_modes_follow_the_overflow_rule() {
     }
 }
 
-/// The interpenetration refusal fires before any write, so a refused
-/// fragment leaves the pixel, its coverage, and its depth as they were.
+/// Without the unpublished adjustment, a wrapping in-front `farther`
+/// interpenetrating fragment leaves exactly what the opaque wrap rule leaves:
+/// the same pixel, coverage and depth.
 #[test]
-fn interpenetration_refusal_mutates_nothing() {
-    fn64_runtime::arm_unsupported_events(None).unwrap();
-    let mut framebuffer = Framebuffer::new(1, 1);
-    framebuffer.clear(16, 16, 16, 255);
-    framebuffer.coverage[0] = Coverage::new(3);
-    let memory = crate::depth::pack(128, 8);
-    framebuffer.depth[0] = crate::depth::unpack(memory).0 as f32;
-    framebuffer.encoded_depth[0] = Some(memory);
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+fn unadjusted_interpenetration_writes_what_opaque_writes() {
+    let draw = |mode: crate::gbi::DepthMode| {
+        let mut framebuffer = Framebuffer::new(1, 1);
+        framebuffer.clear(16, 16, 16, 255);
+        framebuffer.coverage[0] = Coverage::new(3);
+        let memory = crate::depth::pack(128, 8);
+        framebuffer.depth[0] = crate::depth::unpack(memory).0 as f32;
+        framebuffer.encoded_depth[0] = Some(memory);
         framebuffer.set_depth_controlled_blended(
             0,
             0,
@@ -1707,26 +1678,19 @@ fn interpenetration_refusal_mutates_nothing() {
             DepthControl {
                 compare: true,
                 update: true,
-                mode: crate::gbi::DepthMode::Interpenetrating,
+                mode,
             },
             OtherMode::from_raw(0xf0, (1 << 22) | 0x4000 | 0x0100, 0),
+        );
+        (
+            framebuffer.pixels[..4].to_vec(),
+            framebuffer.coverage[0],
+            framebuffer.encoded_depth[0],
         )
-    }));
-    assert!(
-        refused.is_err(),
-        "front && farther under overflow must trap"
-    );
-    assert_eq!(&framebuffer.pixels[..4], &[16, 16, 16, 255]);
-    assert_eq!(framebuffer.coverage[0], Coverage::new(3));
-    assert_eq!(framebuffer.encoded_depth[0], Some(memory));
-    let operations: Vec<_> = fn64_runtime::copy_unsupported_events()
-        .into_iter()
-        .map(|event| event.operation)
-        .collect();
-    assert_eq!(
-        operations,
-        ["render.reference.raster.interpenetration-coverage-adjustment"]
-    );
+    };
+    let inter = draw(crate::gbi::DepthMode::Interpenetrating);
+    assert_ne!(inter.0, [16, 16, 16, 255], "the fragment is written");
+    assert_eq!(inter, draw(crate::gbi::DepthMode::Opaque));
 }
 
 /// `CLR_ON_CVG` keeps the memory color only while paraLLEl-RDP's

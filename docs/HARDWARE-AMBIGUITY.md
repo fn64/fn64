@@ -252,3 +252,34 @@ next lane doesn't argue it again and a capture can settle it later.
   any `SetConvert`/`SetKey*`, then again after writing extreme fields (`K4`
   = -256 and 255, `K5` = -256 and 255, scale 255), reading back the colour
   image.
+
+## 8. `ZMODE_INTER` coverage adjustment on a wrapping fragment
+
+- **Decision:** a wrapping interpenetrating fragment that is in front and
+  within the DeltaZ range (`farther`) is written as the opaque wrap rule
+  writes it: strict in-front compare, its coverage unadjusted. Every other
+  wrapping relation already took that rule. Each such fragment counts an
+  `Unmodeled` diag `rdp.zmode_inter_cvg_unadjusted`
+  (`DepthModeDecision::PassWithoutInterpenetrationAdjustment` in
+  `crates/fn64-render-wgpu/src/depth_mode.rs`; both CPU raster paths count
+  it). fn64-render-reference does the same, so the lanes agree.
+- **Alternatives:** refuse the draw (fn64's behavior before this entry: it
+  aborted the render task); scale the fragment's coverage by some function
+  of the Z difference over DeltaZ (no allowed source gives one); reject the
+  fragment.
+- **Sources:** Programming Manual 15.7, "Blender Modes and Assumptions",
+  section "Interpenetration, OPA_INTER, XLU_INTER": the mode "requires using
+  the wrapping of coverage to select whether to do the coverage adjustment",
+  and in opaque mode "the lines of intersection will alias". Neither that
+  section nor 15.5 (whose compare equations are images) nor n64brew
+  (Reality Display Processor/Pipeline and /Commands, which only name the
+  mode) publishes the adjustment's arithmetic. paraLLEl-RDP `depth_test.h`
+  locates the case (`overflow && front && farther`), as
+  `docs/RDP-SILICON-VECTORS.md` already notes.
+- **ROMs:** on main eb0ac229, a 180-second Stage D run aborts on this
+  refusal in 15 corpus ROMs, including 19ab87158253, 357f26c6cd72,
+  42e4d8cde3c1 and 7de1a8fb2a95 (issue #271).
+- **Settle:** the `z_mode_inter_coverage_sweep` capture in
+  `docs/RDP-SILICON-VECTORS.md` (384 points over cycle mode, relation,
+  incoming coverage and stored coverage) gives the stored coverage and
+  admission per point; fit nothing beyond what it shows.

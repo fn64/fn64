@@ -449,11 +449,11 @@ destination color whatever `IM_RD` says and sets memory coverage to 7 (full)
 when it is clear, and RT64 (`shared/rt64_blender.h`, `runCycle`) composites
 against the render target with no `IM_RD` gate. The blender now reads the
 destination, and every coverage and depth decision uses that full memory
-coverage, so no `IM_RD`-specific refusal remains. Two related refusals do:
-`UnsupportedInterpenetratingCoverageAdjustment`, for any wrapping `ZMODE_INTER`
-fragment with `IM_RD` set and, with it clear, one that is in front and
-depth-correlated and survives coverage-alpha and the alpha compare, and the temporary `UnsupportedTwoCycleMemoryBlendHandoff`,
-for a two-cycle program with `IM_RD` clear that reads memory in cycle 0 (fn64/fn64#354). The counts above are the
+coverage, so no `IM_RD`-specific refusal remains. One related refusal does:
+the temporary `UnsupportedTwoCycleMemoryBlendHandoff`, for a two-cycle program
+with `IM_RD` clear that reads memory in cycle 0 (fn64/fn64#354). The former
+`UnsupportedInterpenetratingCoverageAdjustment` is now a counted, unadjusted
+write (`docs/HARDWARE-AMBIGUITY.md` entry 8). The counts above are the
 original audit's.
 
 ---

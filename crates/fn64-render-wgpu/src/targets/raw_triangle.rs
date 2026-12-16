@@ -146,6 +146,13 @@ pub(crate) use prepared::{
 /// no RDP target has written that address yet).
 pub type DepthCell = (u32, u8);
 
+/// Counts one wrapping `ZMODE_INTER` fragment written without the hardware's
+/// interpenetration coverage adjustment, which no public source specifies
+/// (`docs/HARDWARE-AMBIGUITY.md` entry 8).
+pub(crate) fn count_unadjusted_interpenetration() {
+    fn64_diag::hit(fn64_diag::Kind::Unmodeled, "rdp.zmode_inter_cvg_unadjusted");
+}
+
 /// The z-buffer wiring one raw-triangle draw carries into the raster loop.
 ///
 /// Overlapping triangles at different depths resolve per `SetOtherMode`'s
@@ -157,11 +164,11 @@ pub type DepthCell = (u32, u8);
 ///
 /// Comparison dispatches through [`crate::depth_mode::depth_mode_decision`]
 /// across all four `DepthMode` variants (`Opaque`, `Interpenetrating`,
-/// `Translucent`, `Decal`) with `IM_RD` coverage-wrap awareness. `ZMODE_INTER`
-/// with `IM_RD` coverage wrap returns
-/// [`TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment`]
-/// rather than substituting a formula, matching `fn64-render-reference`'s named
-/// refusal pending hardware silicon capture (`docs/RDP-SILICON-VECTORS.md`).
+/// `Translucent`, `Decal`) with `IM_RD` coverage-wrap awareness. A wrapping
+/// `ZMODE_INTER` fragment in front and `farther` is written without the
+/// unpublished interpenetration coverage adjustment and counted
+/// ([`count_unadjusted_interpenetration`]; `docs/HARDWARE-AMBIGUITY.md`
+/// entry 8).
 pub struct RawTriangleDepth<'a> {
     /// The per-pixel depth accumulator, `target.extent().pixels()` long and
     /// indexed by `row.y * width + x` -- the same index the colour write
@@ -2218,48 +2225,12 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         // Memory coverage reads as 8 (`crate::coverage::memory_coverage`).
                         true
                     };
-                    let decision = crate::depth_mode::depth_mode_decision(
-                        d.mode,
-                        relations,
-                        im_rd_wraps,
-                        blend_state.other_mode.image_read(),
-                    );
-                    // With IM_RD clear the refusal stands only for a fragment
-                    // that survives coverage-alpha and the alpha compare,
-                    // which hardware applies before the depth test
-                    // (paraLLEl-RDP `shading.h:338-350`); every such fragment
-                    // still wraps. With IM_RD set it refuses before both.
-                    if !im_rd
-                        && decision
-                            == crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment
-                    {
-                        let mut eval_inputs = inputs;
-                        if samples_texel1 {
-                            eval_inputs.tex_val1 = texel1.map(|channel| f32::from(channel) / 255.0);
-                        }
-                        let combined =
-                            combine_one_texel(shading.combine(), eval_inputs, texel, evaluation);
-                        if prepared_terminal
-                            .surviving_coverage(combined, coverage_mask.coverage())?
-                            .is_none()
-                        {
-                            continue;
-                        }
-                    }
-                    match decision {
+                    match crate::depth_mode::depth_mode_decision(d.mode, relations, im_rd_wraps) {
                         crate::depth_mode::DepthModeDecision::Pass => true,
                         crate::depth_mode::DepthModeDecision::Reject => false,
-                        crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment => {
-                            return Err(
-                                TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment {
-                                    column: x,
-                                    row: row.y,
-                                    pixel_coverage: coverage_mask.coverage().count(),
-                                    memory_coverage: exact_coverage
-                                        .as_deref()
-                                        .map(|cov_buf| crate::Coverage::new(cov_buf[pixel]).count()),
-                                },
-                            );
+                        crate::depth_mode::DepthModeDecision::PassWithoutInterpenetrationAdjustment => {
+                            count_unadjusted_interpenetration();
+                            true
                         }
                     }
                 }
