@@ -731,7 +731,8 @@ def impact_queue(conn, index: list[dict], cohort_dir: Path | None) -> dict:
     state = state_with_owners(conn, index)
     rules = owner_rules()
     cohorts = impact.read_cohorts(cohort_dir) if cohort_dir else []
-    return impact.build(state, views.index_keys(state, index), lambda sig: owner_for(sig, rules), cohorts)
+    doc = impact.build(state, views.index_keys(state, index), lambda sig: owner_for(sig, rules), cohorts)
+    return {"generated_at": now_iso(), **doc}
 
 
 def cmd_impact(args) -> None:
@@ -1232,7 +1233,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("impact", help="the impact queue: failure signatures ranked by weighted reach, one owner each")
     p.add_argument("--out", help="write the full queue as JSON (private)")
     p.add_argument("--top", type=int, default=15)
-    p.add_argument("--cohort-dir", default=str(DEFAULT_COHORT_DIR), help="fn64.cohort.v1 files (cohort-*.json) to read")
+    p.add_argument("--cohort-dir", default=str(DEFAULT_COHORT_DIR), help="fn64.corpus-cohort.v1 files (cohort-*.json) to read")
     p.set_defaults(func=cmd_impact)
 
     p = sub.add_parser("resign", help="re-sign stored results from their stored text, or one run from a lane's reasons file")

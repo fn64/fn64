@@ -765,7 +765,7 @@ where the set of ROMs with that signature changed between two runs of one
 kind.
 
 Cohorts (`~/.local/state/pm/fn64-corpus-audit/cohort/cohort-*.json`,
-`fn64.cohort.v1`, private) are a discovery source, not a work unit:
+`fn64.corpus-cohort.v1`, private) are a discovery source, not a work unit:
 
 - The queue's `cohort` list records each cohort ROM's blocking signatures
   and its unmeasured checks.

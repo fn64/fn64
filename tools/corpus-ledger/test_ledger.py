@@ -1966,14 +1966,14 @@ class RecordTests(unittest.TestCase):
                                   str(self.sweep("g.jsonl", gate)))[0], 0)
         cohorts = self.root / "cohort"
         cohorts.mkdir()
-        (cohorts / "cohort-1.json").write_text(json.dumps({"schema": "fn64.cohort.v1", "id": "cohort-1", "roms": [
-            {"rom_sha12": ROMS[3][:12], "checks": {"boots": True, "full_speed": False, "saves_persist": None}},
-            {"rom_sha12": ROMS[4][:12], "checks": {"boots": True, "full_speed": None}}]}))
+        (cohorts / "cohort-1.json").write_text(json.dumps({"schema": "fn64.corpus-cohort.v1", "name": "cohort-1", "roms": [
+            {"rom": ROMS[3][:12], "checks": {"boots": True, "full_speed": False, "saves_persist": None}},
+            {"rom": ROMS[4], "checks": {"boots": True, "full_speed": None}, "vi_rate_pct": 100.0}]}))
         out = self.root / "impact.json"
         rc, text = self.cli("--no-summary", "impact", "--out", str(out), "--cohort-dir", str(cohorts))
         self.assertEqual(rc, 0, text)
         doc = json.loads(out.read_text())
-        q = [(e["signature"].split(" ")[0], e["weighted_reach"], e["roms_unblocked"], e["sinks"]) for e in doc["queue"]]
+        q = [(e["signature"].split(" ")[0], e["weighted_reach"], e["roms"], e["sinks"]) for e in doc["queue"]]
         # perf is cohort-only, reach 1, and ROM 3 has another blocker: it sinks.
         self.assertEqual(q, [("stall:no-vi", 6, 2, False), ("stall:gfx-uniform", 2, 1, False),
                              ("refuse:OutsideAllMappings", 1, 1, False), ("stage-d:late_input_ignored", 1, 1, False),
@@ -1988,9 +1988,19 @@ class RecordTests(unittest.TestCase):
                          {ROMS[3][:12]: ["stage-d:late_input_ignored", "perf:below-full-speed"],
                           ROMS[4][:12]: ["refuse:OutsideAllMappings"]})
         self.assertIn("| 1 | 6 | 2 | 2/0/0/0 | Lane 4 (early boot) | unfiled |", text)
+        self.assertEqual({c["rom_sha12"]: c["unmeasured_checks"] for c in doc["cohort"]},
+                         {ROMS[3][:12]: ["saves_persist"], ROMS[4][:12]: []})
+        self.assertEqual((doc["schema"], doc["generated_at"][:2]), ("fn64.corpus-impact-queue.v1", "20"))
+        (cohorts / "cohort-2.json").write_text(json.dumps({"schema": "fn64.cohort.v1", "name": "old", "roms": []}))
+        rc, text = self.cli("--no-summary", "impact", "--cohort-dir", str(cohorts))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("is not fn64.corpus-cohort.v1", text)
+        (cohorts / "cohort-2.json").write_text(json.dumps({"schema": "fn64.corpus-cohort.v1", "name": "c2", "roms": [{"rom": "abc"}]}))
+        self.assertIn("neither a 12- nor a 64-hex", self.cli("--no-summary", "impact", "--cohort-dir", str(cohorts))[1])
+        (cohorts / "cohort-2.json").unlink()
         # Once the refusal is gone, the slow run is ROM 4's last blocker and ranks by reach again.
-        (cohorts / "cohort-1.json").write_text(json.dumps({"schema": "fn64.cohort.v1", "id": "cohort-1", "roms": [
-            {"rom_sha12": ROMS[4][:12], "checks": {"full_speed": False}}]}))
+        (cohorts / "cohort-1.json").write_text(json.dumps({"schema": "fn64.corpus-cohort.v1", "name": "cohort-1", "roms": [
+            {"rom": ROMS[4][:12], "checks": {"full_speed": None}, "vi_rate_pct": 87.5}]}))
         self.assertEqual(self.cli("--no-summary", "rescope", "--run", "3", "--scope", "candidate", "--reason", "test")[0], 0)
         self.cli("--no-summary", "impact", "--out", str(out), "--cohort-dir", str(cohorts))
         doc = json.loads(out.read_text())

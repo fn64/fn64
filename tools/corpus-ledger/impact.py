@@ -12,7 +12,7 @@ A signature's weighted reach is the sum of its ROMs' weights; the queue is
 ordered by it, then by ROM count. Owners come from the ledger's owner rules
 and per-signature overrides, so each signature has exactly one.
 
-Cohorts (`fn64.cohort.v1` files) are a discovery source, not a work unit: a
+Cohorts (`fn64.corpus-cohort.v1` files) are a discovery source, not a work unit: a
 cohort ROM's failed check becomes a signature measured across the corpus like
 any other. A cohort-only signature with reach 1 sinks to the bottom unless it is
 the last thing blocking that ROM.
@@ -20,11 +20,14 @@ the last thing blocking that ROM.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import views
 
-SCHEMA = "fn64.impact-queue.v1"
+SCHEMA = "fn64.corpus-impact-queue.v1"
+COHORT_SCHEMA = "fn64.corpus-cohort.v1"
+HEX = re.compile(r"[0-9a-f]{12}([0-9a-f]{52})?")
 WEIGHTS = {"boot": 3, "draw": 2, "late": 1, "aot": 1}
 CENSUS, STAGE_D, GATE = "census-600f", "stage-d", "aot-gate"
 PERF = "perf-aot"
@@ -94,9 +97,20 @@ def read_cohorts(directory: Path) -> list[dict]:
     out = []
     for path in sorted(directory.glob("cohort-*.json")) if directory.is_dir() else []:
         doc = json.loads(path.read_text(encoding="utf-8"))
-        if doc.get("schema") == "fn64.cohort.v1":
-            out.append(doc)
+        if doc.get("schema") != COHORT_SCHEMA:
+            raise ValueError(f"{path}: schema {doc.get('schema')!r} is not {COHORT_SCHEMA}")
+        for c in doc["roms"]:
+            if not (isinstance(c.get("rom"), str) and HEX.fullmatch(c["rom"])):
+                raise ValueError(f"{path}: rom {c.get('rom')!r} is neither a 12- nor a 64-hex ROM id")
+        out.append(doc)
     return out
+
+
+def full_speed(c: dict) -> bool | None:
+    """A cohort ROM's full-speed check; unset, it is measured VI rate >= 100% when one is recorded."""
+    if (ok := c.get("checks", {}).get("full_speed")) is not None:
+        return ok
+    return None if c.get("vi_rate_pct") is None else c["vi_rate_pct"] >= 100
 
 
 def slow_roms(state: views.State, roms: list[str]) -> set[str]:
@@ -126,17 +140,18 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
     slow = None
     for doc in cohorts:
         for c in doc.get("roms", []):
-            rom = keys.get(c["rom_sha12"])
+            rom = keys.get(c["rom"][:12])
             if rom is None:
                 continue
             sigs = [sig for _, sig in by_rom.get(rom, [])]
-            if c.get("checks", {}).get("full_speed") is False:
+            if full_speed(c) is False:
                 slow = slow_roms(state, roms) if slow is None else slow
                 for other in slow | {rom}:
                     add(SLOW, "late", other, "cohort")
                 sigs.append(SLOW)
-            cohort_out.append({"cohort": doc["id"], "rom_sha12": c["rom_sha12"], "blocking_signatures": sigs,
-                               "unmeasured_checks": sorted(k for k, v in c.get("checks", {}).items() if v is None)})
+            cohort_out.append({"cohort": doc["name"], "rom_sha12": rom[:12], "blocking_signatures": sigs,
+                               "unmeasured_checks": sorted(k for k, v in c.get("checks", {}).items()
+                                                           if v is None and not (k == "full_speed" and full_speed(c) is not None))})
     last_blockers = {s["blocking_signatures"][0] for s in cohort_out if len(s["blocking_signatures"]) == 1}
     out = []
     for sig, e in entries.items():
@@ -145,7 +160,7 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
         filed = meta.get("issue")
         reach = len(e["roms"])
         out.append({
-            "signature": sig, "roms_unblocked": reach, "weighted_reach": sum(WEIGHTS[b] for b in e["roms"].values()),
+            "signature": sig, "roms": reach, "weighted_reach": sum(WEIGHTS[b] for b in e["roms"].values()),
             "by_block": {b: sum(1 for x in e["roms"].values() if x == b) for b in WEIGHTS},
             "owner": meta.get("owner_lane") or owner_of(sig),
             "issue": filed, "status": "filed" if filed else "unfiled",
@@ -153,7 +168,7 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
             "sources": sorted(e["sources"]), "rom_sha12": sorted(r[:12] for r in e["roms"]),
             "sinks": reach == 1 and e["sources"] == {"cohort"} and sig not in last_blockers,
         })
-    out.sort(key=lambda e: (e["sinks"], -e["weighted_reach"], -e["roms_unblocked"], e["signature"]))
+    out.sort(key=lambda e: (e["sinks"], -e["weighted_reach"], -e["roms"], e["signature"]))
     for rank, e in enumerate(out, 1):
         e["rank"] = rank
     return {"schema": SCHEMA, "weights": WEIGHTS, "field_ms": round(FIELD_MS, 3), "queue": out, "cohort": cohort_out}
@@ -172,6 +187,6 @@ def top_lines(doc: dict, top: int = 15) -> list[str]:
         status = f"#{e['issue']}" if e["issue"] else "unfiled"
         moved = (e["last_moved_sha"] or "?")[:10]
         sig = e["signature"].replace("|", "\\|")[:120]
-        out.append(f"| {e['rank']} | {e['weighted_reach']} | {e['roms_unblocked']} | {b['boot']}/{b['draw']}/{b['late']}/{b['aot']} "
+        out.append(f"| {e['rank']} | {e['weighted_reach']} | {e['roms']} | {b['boot']}/{b['draw']}/{b['late']}/{b['aot']} "
                    f"| {e['owner'] or 'UNOWNED'} | {status} | {moved} | `{sig}` |")
     return out

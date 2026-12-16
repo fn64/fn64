@@ -261,7 +261,7 @@ class NightlyTests(unittest.TestCase):
         self.assertIn("median 1.250 over 2 ROMs measured in both", report)
         self.assertIn("## Impact queue (top 15)", report)
         impact = json.loads((night.dir / "impact-queue.json").read_text())
-        self.assertEqual((impact["schema"], impact["fn64_sha"]), ("fn64.impact-queue.v1", self.sha))
+        self.assertEqual((impact["schema"], impact["fn64_sha"]), ("fn64.corpus-impact-queue.v1", self.sha))
         self.assertEqual(json.loads((self.home / "impact-queue.json").read_text()), impact)
         top = impact["queue"][0]
         self.assertEqual((top["rom_sha12"], top["by_block"]["boot"] + top["by_block"]["draw"] + top["by_block"]["late"]),
