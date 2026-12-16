@@ -6,7 +6,8 @@ A lane once sat idle for two hours on a fixed, gated commit because land.sh refu
 ~/.local/state/pm/fn64-corpus-audit/lane-watch.json and prints one line per condition that fires and is
 past its cooldown, so a quiet loop prints nothing.
 
-  (a) unlanded    a lane worktree has commits main lacks, its owner is idle and nothing is gating it
+  (a) unlanded    a lane worktree has commits main lacks, its owner is idle and nothing is gating it (commits
+                  whose subject says "never land", "do not land", "do not merge" or "(local" never count)
   (b) main-red    main-watch holds a red marker (failing step, known-flaky or not)
   (c) refused     the train ejected a landing, the lane has not retried within refused_retry_min and has not
                   landed since (ejections older than refused_max_hours are history)
@@ -47,6 +48,7 @@ ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
 GATING_COMMANDS = ("land.sh", "local-gate.sh", "land-train", "cargo", "nextest", "rustc")
+NOT_LANDABLE = re.compile(r"never land|do not land|do not merge|\(local\b", re.IGNORECASE)
 TCC_PATTERN = re.compile(r"Interrupted system call|\bEINTR\b")
 
 
@@ -269,8 +271,10 @@ def collect_worktrees(repo: Path, config: dict, now: float, cwds: dict[int, str]
             if run(["git", "-C", path, "rev-parse", "--verify", "-q", "HEAD"]) and subprocess.run(
                     ["git", "-C", path, "merge-base", "--is-ancestor", "HEAD", "origin/main"], capture_output=True).returncode != 0:
                 for cl in run(["git", "-C", path, "cherry", "origin/main", "HEAD"]).splitlines():
-                    if cl.startswith("+") and run(["git", "-C", path, "log", "-1", "--format=%at %s", cl.split()[1]]) not in landed:
-                        unlanded += 1
+                    if not cl.startswith("+"):
+                        continue
+                    stamp = run(["git", "-C", path, "log", "-1", "--format=%at %s", cl.split()[1]])
+                    unlanded += stamp not in landed and not NOT_LANDABLE.search(stamp)
             gitdir = run(["git", "--no-optional-locks", "-C", path, "rev-parse", "--absolute-git-dir"])
             marks = [os.path.getmtime(p) for p in (f"{gitdir}/HEAD", f"{gitdir}/logs/HEAD") if os.path.exists(p)]
             for st in run(["git", "--no-optional-locks", "-C", path, "status", "--porcelain"]).splitlines()[:50]:
@@ -450,6 +454,8 @@ def self_test() -> None:
     assert due(findings, {findings[0].key: mins(30)}, now, 60) == [], "cooldown: once per lane and condition per hour"
     assert due(findings, {findings[0].key: mins(61)}, now, 60) == findings
 
+    assert NOT_LANDABLE.search("1797393822 diag(local, never land): trace DP freeze sources")
+    assert NOT_LANDABLE.search("1 wip(local): scratch") and not NOT_LANDABLE.search("1 cpu-runtime: charge stalls (#357)")
     assert cpu_seconds("1:02.50") == 62.5 and cpu_seconds("1-00:00:01") == 86401.0 and cpu_seconds("2:03:04.0") == 7384.0
     table = {1: (0, "a", 5.0), 2: (1, "b", 7.0), 3: (2, "c", 1.0), 4: (99, "d", 100.0)}
     assert tree_cpu(table, 1) == 13.0
