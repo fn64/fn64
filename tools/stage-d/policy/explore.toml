@@ -2,7 +2,7 @@
 # Clock: emulated 60 Hz VI fields. Stick range is the signed OSContPad axis.
 # The driver presses only while the guest is polling the controller.
 schema = "fn64.stage-d.policy.v1"
-name = "explore-v2"
+name = "explore-v3"
 seed = 1
 
 # One tap holds the buttons this many fields, then releases at least this long
@@ -25,6 +25,11 @@ menu_until_s = 75.0
 nudge_initial_s = 2.0
 nudge_backoff = 1.5
 nudge_max_s = 8.0
+# Animated titles and attract loops usually answer only START: every Nth
+# nudge (animated polled screen) presses START instead of the next menu tap,
+# until the first still polled screen (a menu or prompt). Still screens always
+# use the plain menu_taps cycle.
+nudge_start_every = 2
 # A D-pad move before a confirm leaves two-option prompts whose cursor starts
 # on an option that returns to the same prompt (a missing-accessory "retry").
 menu_taps = [["START"], ["A"], ["A"], ["DDOWN"], ["A"]]
