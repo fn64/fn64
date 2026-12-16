@@ -11,11 +11,11 @@
 //!
 //! M4.3.3a adds `RawTexel`, a format-neutral raw-value carrier reusable by
 //! later CI/TLUT and YUV layers, and `decode_direct_texel`, a pure,
-//! allocation-free RGBA8888 decoder for the seven direct texel pairs (RGBA16,
-//! RGBA32, IA4, IA8, IA16, I4, I8); it does not read TMEM, resolve a CI
-//! palette, convert YUV, or touch a GPU.
+//! allocation-free RGBA8888 decoder for the standard direct texel pairs
+//! (RGBA16, RGBA32, IA4, IA8, IA16, I4, I8) and the RGBA4/8 and I16 aliases.
 //! M4.3.3b adds pure CI4/CI8 index normalization and typed TLUT-mode
-//! resolution. Disabled CI aliases the normalized index to I8; enabled
+//! resolution. With the TLUT disabled, CI4/8 use the normalized index as
+//! I8 and CI16 repeats the byte pair as I16 does. Enabled
 //! RGBA16/IA16 modes return a lookup value consumed with one caller-supplied
 //! big-endian 16-bit entry. It performs no physical TMEM read, validity,
 //! generation, sampling, cache, shader, or production-dispatch work.

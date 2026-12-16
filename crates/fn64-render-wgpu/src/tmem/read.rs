@@ -1193,6 +1193,30 @@ mod tests {
         assert_eq!(decoded.texel().rgba8888(), [0x42, 0x37, 0x42, 0x37]);
     }
 
+    #[test]
+    fn i16_reads_both_bytes_directly_or_indexes_the_tlut_with_the_high_byte() {
+        let subject = tile(ImageFormat::Intensity, PixelSize::Bits16, 0x100, 0xf);
+        let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
+        let mut source = SparseSource::new();
+        source.write(0x800, 0xa5);
+        source.write(0x801, 0x5a);
+        source.write(0, 0x42);
+        source.write(1, 0x37);
+        source.write_quadricated_entry(0x42, 0xf801);
+
+        for (mode, expected) in [
+            (TextureLutMode::Disabled, [0xa5, 0x5a, 0xa5, 0x5a]),
+            (TextureLutMode::Rgba16, [255, 0, 0, 255]),
+            (TextureLutMode::Ia16, [0xf8, 0xf8, 0xf8, 1]),
+        ] {
+            let scalar = read_texel(&source, subject, addressed, mode).unwrap();
+            let prepared = PreparedTexelReader::try_new(subject, mode).unwrap();
+            let cached = prepared.bind(&source).read(addressed).unwrap();
+            assert_eq!(scalar.texel().rgba8888(), expected, "{mode:?}");
+            assert_eq!(cached.texel(), scalar.texel(), "{mode:?}");
+        }
+    }
+
     /// RT64 `or(isRgba32, usesTlut)`: a TLUT-disabled CI tile addresses the
     /// full 4 KiB, so a tile in the high half reads its own bytes rather
     /// than wrapping into the low half. The enabled-TLUT read of the same
@@ -1429,7 +1453,7 @@ mod tests {
         assert!(matches!(
             read_committed_texel(
                 &state,
-                tile(ImageFormat::Intensity, PixelSize::Bits16, 0, 0),
+                tile(ImageFormat::Intensity, PixelSize::Bits32, 0, 0),
                 addressed,
                 TextureLutMode::Disabled,
             ),

@@ -955,10 +955,9 @@ impl TmemTexture {
             // and a 4-bit index still has no palette to resolve through --
             // `read_tlut` keeps its loud mode trap for that case.
             (G_IM_FMT_CI, G_IM_SIZ_8B) => i8_to_rgba8888(raw as u8),
-            // TLUT-disabled CI16 stores its two bytes as IAIA: pinned RT64
-            // `TextureDecoder.hlsli` `sampleTMEMI16` and paraLLEl-RDP
-            // `shaders/texture.h` `sample_texel_ci32` (`.xyxy`) agree.
-            (G_IM_FMT_CI, G_IM_SIZ_16B) => {
+            // Pinned RT64 TextureDecoder.hlsli:92-108 routes both I16
+            // and CI16 to `sampleTMEMI16` with the TLUT disabled.
+            (G_IM_FMT_I | G_IM_FMT_CI, G_IM_SIZ_16B) => {
                 let [high, low] = (raw as u16).to_be_bytes();
                 [high, low, high, low]
             }

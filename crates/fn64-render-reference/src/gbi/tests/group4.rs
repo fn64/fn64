@@ -1171,6 +1171,26 @@ fn ci4_samples_quadricated_tlut_at_palette_bank_address() {
 
 
 #[test]
+fn i16_uses_both_bytes_without_a_tlut_and_the_high_index_with_one() {
+    let mut storage = Tmem::default();
+    let tile = Tile {
+        fmt: G_IM_FMT_I,
+        siz: G_IM_SIZ_16B,
+        palette: 0xf,
+        line: 1,
+        ..Default::default()
+    };
+    storage.write_texel(tile, 0, 0, false, G_IM_SIZ_16B, 0x12f0);
+    storage.write_tlut(256, 0x12, 0xf801);
+    let storage = std::rc::Rc::new(storage);
+    let indexed = TmemTexture::new(storage.clone(), tile, 2);
+    assert_eq!(indexed.sample(0, 0), [255, 0, 0, 255]);
+    let direct = TmemTexture::new(storage, tile, 0);
+    assert_eq!(direct.sample(0, 0), [0x12, 0xf0, 0x12, 0xf0]);
+}
+
+
+#[test]
 fn tlut_disabled_ci16_samples_its_two_bytes_as_iaia() {
     // Expected bytes are the texel's own two bytes in RT64 `sampleTMEMI16`
     // / paraLLEl-RDP `.xyxy` order, placed by hand.

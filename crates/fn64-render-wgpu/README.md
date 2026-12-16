@@ -439,11 +439,10 @@ and is published after guest commit. This supersedes the standalone M4 load
 executors and packet fixture.
 
 M4.3.3a adds `tmem::RawTexel`, a format-neutral raw-value carrier, and
-`tmem::decode_direct_texel`, a pure, allocation-free decoder for exactly the
-seven console "direct" `(format, size)` pairs that read one texel's color
-straight out of TMEM without a palette lookup: RGBA16, RGBA32, IA4, IA8,
-IA16, I4, and I8. `RawTexel::try_new(size, value)` is the sole constructor;
-its fields are private, so a caller cannot assemble an already-invalid
+`tmem::decode_direct_texel`, a pure, allocation-free decoder for the seven
+standard direct pairs (RGBA16, RGBA32, IA4, IA8, IA16, I4, I8) and the
+RGBA4/8 and I16 aliases. `RawTexel::try_new(size, value)` is the sole
+constructor. Private fields prevent callers from assembling an invalid
 instance. It loudly rejects (typed `RawTexelError`, never masked or
 truncated) a `value` that does not fit `size`'s defined bit width — 4, 8, 16,
 or 32 bits — and multi-byte values combine big-endian, matching the rest of
@@ -454,12 +453,11 @@ inventing format-specific raw wrappers.
 `decode_direct_texel(format, raw)` then classifies `format` against an
 already-width-valid `RawTexel` and maps it to one `DecodedTexel` RGBA8888
 color, or a typed `DirectTexelDecodeError` naming why the pair is not one of
-the seven direct pairs: `IndexedDecodeIsSeparate` for `ColorIndex` (decoded
+the admitted direct pairs: `IndexedDecodeIsSeparate` for `ColorIndex` (decoded
 through M4.3.3b's separate, TLUT-aware `resolve_indexed_texel` path),
 `YuvIsSplitAcrossHalves` for `Yuv` (YUV16 reads through the paired TMEM
 read in `tmem/read.rs`), and `UnsupportedPair`
-for every other combination (for example 4-bit or 8-bit direct RGBA, which
-the console does not define as real formats). All three types and both
+for every other combination (I32 and IA32). All three types and both
 functions use no `Option`, no `unsafe`, and no allocation. Nothing here reads
 TMEM, RDRAM, a CI palette, a TLUT, or a GPU; this is a pure function of an
 already-isolated raw texel value.
@@ -480,15 +478,12 @@ module: SetTextureImage (Table 3) and SetTile (Table 6) each define both the
 command word, and both are already transcribed in this crate at
 `ImageFormat`/`PixelSize` (`tmem/wire.rs`) — this module reuses that prior
 transcription rather than re-deriving selector values. Exact source line
-ranges are cited at each decode function in `tmem/texel.rs`. RT64's
-TMEM-address and four-bit RGBA/I aliasing ("not a real format, replicated by
-observing hardware behavior") are read for citation only and are out of this
-slice's scope. The pinned source's `sampleTMEM`
-(TextureDecoder.hlsli:149-208) supplies M4.3.3b's observed CI branch: a TLUT
-lookup occurs only while a table is active, while disabled CI aliases to
-intensity. M4.3.3b implements that branch only for CI4/CI8. Although RT64 also
-exhibits disabled CI16/CI32 intensity aliases, this slice deliberately rejects
-CI16/CI32 rather than silently widening the admitted pair set. No RT64 code is
+ranges are cited at each decode function in `tmem/texel.rs`. With
+the TLUT disabled, RGBA4/8 decode as I4/8. RT64's `sampleTMEMI16`
+(TextureDecoder.hlsli:92-108) maps both I16 and CI16 to
+`[high, low, high, low]`, while IA16 maps to `[high, high, high, low]`.
+Both CPU renderers use this mapping. The diagnostic WGSL direct sampler
+still admits RGBA16 only. CI32 remains unsupported. No RT64 code is
 copied; only the numeric behavior is transcribed, matching this crate's
 existing `raster.rs` and `state.rs` provenance convention.
 
@@ -497,10 +492,11 @@ M4.3.3b extends that pure-value layer without crossing into physical TMEM.
 `TextureLutMode::{Disabled,Rgba16,Ia16}` set and rejects reserved encoding 1.
 `unpack_ci4_texel` extracts the high nibble for even columns and low nibble
 for odd columns from an already-isolated eight-bit packed value.
-`resolve_indexed_texel` admits only CI4/CI8, combines CI4's typed four-bit
-palette selector with its nibble, and ignores the selector for CI8. Disabled
-TLUT mode aliases the normalized eight-bit index to I8, including CI4's
-composite palette/index value. Enabled modes return a `TlutLookup` containing
+`resolve_indexed_texel` combines CI4's typed four-bit palette selector with
+its nibble and ignores the selector for CI8 and CI16. With the TLUT off,
+CI4 and CI8 use the normalized eight-bit index as I8. With the TLUT on,
+the tile format is ignored and a 16-bit texel supplies its high byte as
+the index. Enabled modes return a `TlutLookup` containing
 the index, RGBA16/IA16 entry interpretation, and canonical quadricated entry
 address `0x800 + index * 8`; they never fall back to direct decode.
 `decode_tlut_entry` accepts that lookup plus exactly one caller-supplied
@@ -511,7 +507,7 @@ masquerading as a direct color.
 
 M4.3.3b makes no physical TMEM address/read, validity, epoch, generation,
 snapshot, first-row, odd-row, footprint, sampling, filtering, bilerp, LOD,
-cache, WGSL/GPU/upload, production-dispatch, YUV, non-CI TLUT-mode, parity, or
+cache, WGSL/GPU/upload, production-dispatch, YUV, 32-bit TLUT indexing, parity, or
 performance claim. On its own it leaves snapshot binding and the quadricated
 validity footprint to the physical reader below.
 
@@ -542,11 +538,11 @@ partial-CI8 example places indices 40..=69 at absolute TMEM words 296..=325
 unloaded lower index is not silently rebased. The all-eight-valid/equal rule is
 an admitted conservative canonical subset, not a hardware claim about partial
 or unequal words: both remain distinct typed errors here while their actual
-sample-lane behavior awaits hardware measurement. Disabled CI remains
-M4.3.3b's I8 alias and CI8 still ignores the tile palette.
+sample-lane behavior awaits hardware measurement. With the TLUT off,
+CI4/8 use the I8 alias and CI16 uses I16.
 
 This is a CPU-only read/decode mechanism over already-published durable state.
-It does not add YUV, CI16/CI32, cache identity/publication, WGSL, GPU upload,
+It does not add CI32, cache identity/publication, WGSL, GPU upload,
 sampling, production dispatch, visual parity, or performance evidence.
 
 M4.3.3d adds `address_point_texel` and `sample_committed_point` as a typed,

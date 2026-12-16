@@ -2,17 +2,15 @@
 //!
 //! [`RawTexel`] is a format-neutral raw-value carrier: it validates only that
 //! a numeric value fits its `size`'s bit width (4/8/16/32), independent of
-//! `format`. It is deliberately not scoped to the seven direct pairs below —
+//! `format`. It is deliberately not scoped to the direct pairs below —
 //! M4.3.3b's CI/TLUT functions below and a future YUV layer reuse the same
 //! carrier for their own raw values instead of inventing format-specific raw
 //! wrappers.
 //!
-//! [`decode_direct_texel`] is the layer that is scoped to exactly the seven
-//! console "direct" `(format, size)` pairs that read one texel's color
-//! straight out of TMEM without a palette lookup: RGBA16, RGBA32, IA4, IA8,
-//! IA16, I4, and I8. Which `(format, size)` pairs are legal at all is the
-//! public SGI *Nintendo 64 RDP Command Summary* Table 4 image-data-format
-//! legality matrix. The format and size selector *encodings* dispatched on
+//! [`decode_direct_texel`] covers the seven standard direct pairs
+//! (RGBA16, RGBA32, IA4, IA8, IA16, I4, I8) from the public SGI
+//! *Nintendo 64 RDP Command Summary* Table 4, plus RT64's RGBA4/8 and
+//! I16 aliases. The format and size selector *encodings* dispatched on
 //! here are not owned by this module: SetTextureImage (Table 3) and SetTile
 //! (Table 6) each define both the `G_IM_FMT_*` format field and the
 //! `G_IM_SIZ_*` size field on their own command word, and both are already
@@ -40,11 +38,10 @@
 //! `src/shaders/TextureDecoder.hlsli` (digest
 //! `63b2c1ce683e7e7880c9508d3232d90e90236157ac86ae91947c62ae1d359f07`),
 //! whose `sampleTMEM4b`/`sampleTMEM8b`/`sampleTMEM16b`/`sampleTMEM32b`
-//! (lines 45-58, 68-80, 99-113, 135-147) select `I*ToFloat4` for
-//! `G_IM_FMT_I` and reuse it for `G_IM_FMT_RGBA` at 4/8 bit, citing hardware
-//! observation rather than a distinct real format. This module follows that
-//! aliasing (`docs/rt64/RT64-LANE-DIVERGENCES.md` D6, where the reference
-//! lane already does): RGBA at 4/8 bit decodes as I4/I8. An all-zero tile
+//! (lines 45-58, 68-80, 99-113, 135-147) select the conversion. With
+//! the TLUT off, I16 and CI16 use `sampleTMEMI16` (lines 92-108), which
+//! repeats the byte pair. RGBA4/8 reuse the I4/8 conversions
+//! (`docs/rt64/RT64-LANE-DIVERGENCES.md` D6). An all-zero tile
 //! descriptor -- the power-on tile -- is RGBA/4-bit, so it reaches this arm.
 //! fn64's own prior transcription
 //! of the same RDP field widths lives in
@@ -343,10 +340,7 @@ pub fn resolve_indexed_texel(
         return Err(IndexedTexelResolveError::FormatMustBeColorIndex { format });
     }
     if lut_mode == TextureLutMode::Disabled && raw_index.size() == PixelSize::Bits16 {
-        let [high, low] = (raw_index.value() as u16).to_be_bytes();
-        return Ok(ResolvedIndexedTexel::Direct(DecodedTexel::new(
-            high, low, high, low,
-        )));
+        return Ok(ResolvedIndexedTexel::Direct(decode_i16(raw_index.value())));
     }
     let index = match raw_index.size() {
         PixelSize::Bits4 => (palette.value() << 4) | raw_index.value() as u8,
@@ -420,9 +414,7 @@ pub enum DirectTexelDecodeError {
     /// refused.
     #[error("YUV texel at {size:?} decodes from a split chroma/luma pair, not direct decode")]
     YuvIsSplitAcrossHalves { size: PixelSize },
-    /// A `(format, size)` pair that is neither one of the direct pairs
-    /// (the seven real ones plus RGBA at 4/8 bit, aliased to I4/I8),
-    /// `ColorIndex`, nor `Yuv` -- for example 16-bit intensity.
+    /// A pair outside the direct, indexed and YUV paths, such as I32.
     #[error("(format, size) pair {format:?}/{size:?} is not a direct texel pair")]
     UnsupportedPair {
         format: ImageFormat,
@@ -435,8 +427,8 @@ pub enum DirectTexelDecodeError {
 ///
 /// This is a pure function; it performs no TMEM, RDRAM, or GPU access and
 /// allocates nothing. `raw` is already width-valid for its size by
-/// construction ([`RawTexel::try_new`]); this function classifies exactly
-/// the seven direct `(format, size)` pairs and rejects every other pair with
+/// construction ([`RawTexel::try_new`]). This function accepts the direct
+/// pairs and their aliases and rejects every other pair with
 /// a typed [`DirectTexelDecodeError`].
 pub fn decode_direct_texel(
     format: ImageFormat,
@@ -444,6 +436,7 @@ pub fn decode_direct_texel(
 ) -> Result<DecodedTexel, DirectTexelDecodeError> {
     match (format, raw.size) {
         (ImageFormat::Rgba, PixelSize::Bits16) => Ok(decode_rgba16(raw.value)),
+        (ImageFormat::Intensity, PixelSize::Bits16) => Ok(decode_i16(raw.value)),
         (ImageFormat::Rgba, PixelSize::Bits32) => Ok(decode_rgba32(raw.value)),
         (ImageFormat::IntensityAlpha, PixelSize::Bits4) => Ok(decode_ia4(raw.value)),
         (ImageFormat::IntensityAlpha, PixelSize::Bits8) => Ok(decode_ia8(raw.value)),
@@ -524,6 +517,13 @@ fn decode_ia8(value: u32) -> DecodedTexel {
 fn decode_i8(value: u32) -> DecodedTexel {
     let i8 = (value & 0xff) as u8;
     DecodedTexel::new(i8, i8, i8, i8)
+}
+
+/// RT64 `sampleTMEMI16` (TextureDecoder.hlsli:92-108) repeats the
+/// big-endian byte pair for both I16 and CI16 when the TLUT is off.
+fn decode_i16(value: u32) -> DecodedTexel {
+    let [high, low] = (value as u16).to_be_bytes();
+    DecodedTexel::new(high, low, high, low)
 }
 
 /// `IA16ToFloat4`, Formats.hlsli:108-112. High byte is intensity, low byte
@@ -660,6 +660,17 @@ mod tests {
         assert_eq!(decoded.rgba8888(), [0x49, 0x49, 0x49, 0x00]);
     }
 
+    #[test]
+    fn i16_repeats_the_byte_pair_while_ia16_repeats_intensity() {
+        let raw = RawTexel::try_new(PixelSize::Bits16, 0x12f0).unwrap();
+        for (format, expected) in [
+            (ImageFormat::Intensity, [0x12, 0xf0, 0x12, 0xf0]),
+            (ImageFormat::IntensityAlpha, [0x12, 0x12, 0x12, 0xf0]),
+        ] {
+            assert_eq!(decode_direct_texel(format, raw).unwrap().rgba8888(), expected);
+        }
+    }
+
     // -- I8: 00,80,ff --
 
     #[test]
@@ -782,6 +793,7 @@ mod tests {
                         | (ImageFormat::IntensityAlpha, PixelSize::Bits16)
                         | (ImageFormat::Intensity, PixelSize::Bits4)
                         | (ImageFormat::Intensity, PixelSize::Bits8)
+                        | (ImageFormat::Intensity, PixelSize::Bits16)
                         | (ImageFormat::Rgba, PixelSize::Bits4)
                         | (ImageFormat::Rgba, PixelSize::Bits8)
                 );
@@ -826,7 +838,7 @@ mod tests {
             },
             DirectTexelDecodeError::UnsupportedPair {
                 format: ImageFormat::Intensity,
-                size: PixelSize::Bits16,
+                size: PixelSize::Bits32,
             },
         ];
         for error in direct_errors {
