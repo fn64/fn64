@@ -200,6 +200,12 @@ unsafe fn run_segment(
         replacements = pending.replacements;
         continue_rsp_interpreter_phase(owner, &mut machine, pending.state);
         machine.ctx.steps = prior_steps;
+        // CPU CLR_FREEZE may have drained the range after suspension.
+        // Restoring stale CURRENT here would reissue it or poll forever.
+        if pending.input == fn64_audio::rsp::interpreter::RspPoll::FrozenDpc {
+            let fabric = with_host(|host| host.device_fabric.rsp_execution_state());
+            machine.overlay_device_execution_state(fabric);
+        }
         machine.set_sp_status_raw(crate::pi::live_sp_status());
     } else if let Some(state) = machine_state {
         continue_rsp_interpreter_phase(owner, &mut machine, state);
@@ -474,12 +480,9 @@ unsafe fn run_segment(
     // forced every 1-run FIFO graphics task onto synchronous `try_dispatch_raw_dpc_via_session`,
     // bypassing `ThreadedRenderBackend` and stalling the emulation thread for
     // the entire RDP rasterization duration.
-    // The RDP fetches nothing while DPC_STATUS.FREEZE is set. A task that
-    // completes under a CPU-held freeze leaves its range latched until the
-    // CLR_FREEZE write releases it (`DPC_STATUS_REG` in the device fabric).
-    // The per-stream path below latches it; the task batch would activate it
-    // at once (#412). A second run needs the RDP to drain the first, so on
-    // hardware the RSP stalls and never completes the task.
+    // END under FREEZE leaves the range in the fabric. If earlier work
+    // was already captured before FREEZE, a batch would activate it at
+    // once (#412). Only one such run can use the per-stream latch.
     let dp_frozen = with_host(|host| {
         host.device_fabric.snapshot().dpc_status & fn64_runtime::DPC_STATUS_FREEZE != 0
     });

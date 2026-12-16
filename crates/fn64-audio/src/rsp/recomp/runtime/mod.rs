@@ -1285,62 +1285,73 @@ impl<'a> RspMachine<'a> {
                     self.dp_end = offset;
                     self.xbus_ranges_longer_than_dmem = self.xbus_ranges_longer_than_dmem.saturating_add(1);
                 }
-                // The RDP fetches while CURRENT < END, so an END at or below
-                // CURRENT accepts the register write and runs no commands.
-                if self.dp_current < self.dp_end {
-                    let start = self.dp_current;
-                    let end = self.dp_end;
-                    assert!(
-                        start < end && start.is_multiple_of(8) && end.is_multiple_of(8),
-                        "RSP DPC range [{start:#010x}, {end:#010x}) must be ordered and 8-byte aligned"
-                    );
-                    let xbus = self.dp_status & 1 != 0;
-                    // The renderer runs after the RSP reaches BREAK, while
-                    // hardware begins fetching at CMD_END. Capture here to
-                    // close the interleaving where a later SP DMA or an
-                    // earlier framebuffer write aliases and overwrites this
-                    // command range before deferred host rendering begins.
-                    let submission = if xbus {
-                        assert!(
-                            end as usize <= DMEM_SIZE,
-                            "RSP XBUS DPC range [{start:#05x}, {end:#05x}) exceeds DMEM"
-                        );
-                        let bytes = (start..end)
-                            .map(|address| self.dmem.read_bu(address))
-                            .collect();
-                        RspDpSubmission::from_xbus_bytes(start, end, bytes)
-                            .captured_at(self.rdram_read_epoch)
-                            .ended_at_step(step)
-                    } else {
-                        assert!(
-                            end as usize <= self.rdram.len(),
-                            "RSP DPC range end {end:#010x} exceeds RDRAM length {:#x}",
-                            self.rdram.len()
-                        );
-                        let words = (start..end)
-                            .step_by(4)
-                            .map(|address| {
-                                u32::from_ne_bytes(
-                                    self.rdram[address as usize..address as usize + 4]
-                                        .try_into()
-                                        .expect("four RDRAM command bytes"),
-                                )
-                            })
-                            .collect();
-                        RspDpSubmission::from_rdram_words(start, end, words)
-                            .captured_at(self.rdram_read_epoch)
-                            .ended_at_step(step)
-                    };
-                    self.dp_submissions.push(submission);
-                    // No RDP execution engine lives in fn64-audio. Model the
-                    // command DMA as instant so polling loops observe idle.
-                    self.dp_current = self.dp_end;
+                self.fetch_dpc_range(step);
+            }
+            11 => {
+                let was_frozen = self.dp_status & fn64_runtime::DPC_STATUS_FREEZE != 0;
+                self.write_dp_status(value);
+                if was_frozen {
+                    self.fetch_dpc_range(step);
                 }
             }
-            11 => self.write_dp_status(value),
             _ => panic!("invalid RSP MTC0 register c{reg}"),
         }
         None
+    }
+
+    fn fetch_dpc_range(&mut self, step: RspDpEndStep) {
+        // END latches under FREEZE. Fetch bytes and advance CURRENT only
+        // once the CPU or RSP clears FREEZE.
+        if self.dp_status & fn64_runtime::DPC_STATUS_FREEZE != 0 || self.dp_current >= self.dp_end {
+            return;
+        }
+        let start = self.dp_current;
+        let end = self.dp_end;
+        assert!(
+            start < end && start.is_multiple_of(8) && end.is_multiple_of(8),
+            "RSP DPC range [{start:#010x}, {end:#010x}) must be ordered and 8-byte aligned"
+        );
+        let xbus = self.dp_status & 1 != 0;
+        // The renderer runs after the RSP reaches BREAK, while
+        // hardware begins fetching at CMD_END or CLR_FREEZE. Capture here to
+        // close the interleaving where a later SP DMA or an
+        // earlier framebuffer write aliases and overwrites this
+        // command range before deferred host rendering begins.
+        let submission = if xbus {
+            assert!(
+                end as usize <= DMEM_SIZE,
+                "RSP XBUS DPC range [{start:#05x}, {end:#05x}) exceeds DMEM"
+            );
+            let bytes = (start..end)
+                .map(|address| self.dmem.read_bu(address))
+                .collect();
+            RspDpSubmission::from_xbus_bytes(start, end, bytes)
+                .captured_at(self.rdram_read_epoch)
+                .ended_at_step(step)
+        } else {
+            assert!(
+                end as usize <= self.rdram.len(),
+                "RSP DPC range end {end:#010x} exceeds RDRAM length {:#x}",
+                self.rdram.len()
+            );
+            let words = (start..end)
+                .step_by(4)
+                .map(|address| {
+                    u32::from_ne_bytes(
+                        self.rdram[address as usize..address as usize + 4]
+                            .try_into()
+                            .expect("four RDRAM command bytes"),
+                    )
+                })
+                .collect();
+            RspDpSubmission::from_rdram_words(start, end, words)
+                .captured_at(self.rdram_read_epoch)
+                .ended_at_step(step)
+        };
+        self.dp_submissions.push(submission);
+        // No RDP execution engine lives in fn64-audio. Model the
+        // command DMA as instant so polling loops observe idle.
+        self.dp_current = self.dp_end;
     }
 
     /// BREAK sets HALT and BROKE (Programmer's Guide, BREAK and Table 4-2).

@@ -685,6 +685,30 @@ fn cp0_status_break_semaphore_and_dp_registers_are_observable() {
 }
 
 #[test]
+fn frozen_dpc_fetches_the_latest_range_once_on_rsp_release() {
+    let mut rdram = [0; 32];
+    let mut m = RspMachine::new(&mut rdram);
+    m.write_cp0(11, 1 << 3);
+    m.write_cp0(8, 8);
+    m.write_cp0(9, 16);
+    m.write_cp0(9, 24);
+    assert_eq!(m.read_cp0(10), 8);
+    assert_eq!(m.read_cp0(9), 24);
+    assert!(m.take_dp_submissions().is_empty());
+
+    m.rdram[8..12].copy_from_slice(&42u32.to_ne_bytes());
+    m.write_cp0(11, 1 << 2);
+    m.write_cp0(11, 1 << 2);
+    assert_eq!(m.read_cp0(10), 24);
+    let runs = m.take_dp_submissions();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs.into_iter().next().unwrap().into_parts(),
+        RspDpSubmission::from_rdram_words(8, 24, vec![42, 0, 0, 0]).into_parts()
+    );
+}
+
+#[test]
 fn dpc_end_advances_submit_only_unconsumed_fifo_bytes() {
     let mut rdram = vec![0u8; 0x200];
     let mut m = RspMachine::new(&mut rdram);

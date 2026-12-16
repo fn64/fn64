@@ -968,6 +968,41 @@ fn threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification() 
 /// CLR_FREEZE then releases it through the raw MMIO path (#412, the
 /// task_batch.rs:636 trap).
 #[test]
+fn frozen_dpc_status_poll_resumes_after_cpu_release() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_threaded_session_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        // Read DPC_STATUS until FREEZE clears, then BREAK.
+        let program = [0x4002_5800u32, 0x3042_0002, 0x1440_fffd, 0, 0x0000_000d];
+        let bytes: Vec<_> = program.into_iter().flat_map(u32::to_be_bytes).collect();
+        host.device_fabric
+            .rsp_memory_mut()
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
+                &bytes,
+            )
+            .unwrap();
+    });
+    let status = 0xffff_ffff_a410_000c;
+    assert!(crate::pi::write_live_device_mmio(status, 0x08));
+    let result = unsafe { start_pollable_lle(rdram.as_mut_ptr(), None, None, None, None, None) };
+    assert!(result.is_none());
+    assert!(lle_poll_pending());
+    assert!(crate::pi::write_live_device_mmio(status, 0x04));
+    let _ = crate::advance_virtual_time(crate::sim_time() + 1_000_000);
+    advance_lle_poll();
+    assert!(!lle_poll_pending());
+    assert_eq!(
+        with_host(|host| host.device_fabric.snapshot().dpc_status) & fn64_runtime::DPC_STATUS_FREEZE,
+        0
+    );
+    teardown();
+}
+
+#[test]
 fn rsp_task_completing_under_dp_freeze_latches_its_range_until_clear_freeze() {
     const DPC_START: u32 = 0x100;
     let bytes = words_to_be_bytes(&one_load_block_then_full_sync_words());

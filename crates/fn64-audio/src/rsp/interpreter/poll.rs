@@ -8,6 +8,7 @@ use super::*;
 pub enum RspPoll {
     Signal,
     ReadDma,
+    FrozenDpc,
 }
 
 impl CachedImemProgram {
@@ -46,8 +47,16 @@ impl CachedImemProgram {
             );
             for op in self.decoded[index..].iter().take(1 + usize::from(delay)) {
                 match op {
+                    Instr::Mfc0 { cop0: 10 | 11, .. }
+                        if registers.dp_status() & fn64_runtime::DPC_STATUS_FREEZE != 0
+                            && registers.dp_submissions().is_empty() =>
+                    {
+                        input = Some(RspPoll::FrozenDpc);
+                    }
                     Instr::Mfc0 { cop0: 4, .. } if input.is_none() => input = Some(RspPoll::Signal),
-                    Instr::Mtc0 { cop0: 2, .. } => input = Some(RspPoll::ReadDma),
+                    Instr::Mtc0 { cop0: 2, .. } if input != Some(RspPoll::FrozenDpc) => {
+                        input = Some(RspPoll::ReadDma);
+                    }
                     // The other writable CP0 registers can have external effects
                     // even when their final value is unchanged.
                     Instr::Mtc0 { cop0: 3.., .. } | Instr::Mfc0 { cop0: 7, .. } => {
@@ -82,6 +91,26 @@ fn append(previous: InterpreterResult, mut next: InterpreterResult) -> Interpret
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_dpc_poll_yields_only_while_the_cpu_can_release_it() {
+        for cop0 in [10, 11] {
+            let mut imem = [0; IMEM_BYTES];
+            // mfc0 v0, DPC_CURRENT or DPC_STATUS, then loop with a nop delay.
+            let words = [0x4002_0000u32 | (cop0 << 11), 0x1000_fffe, 0];
+            for (slot, word) in imem.chunks_exact_mut(4).zip(words) {
+                slot.copy_from_slice(&word.to_be_bytes());
+            }
+            let program = CachedImemProgram::from_be_bytes(&imem);
+            let mut machine = RspMachine::new(&mut []);
+            machine.write_cp0(11, 1 << 3);
+            let (result, poll) = program.run_pollable_slice(0, &mut machine, 512);
+            assert_eq!(result.reason, RspExitReason::StepLimit);
+            assert!(poll.is_some());
+            machine.write_cp0(11, 1 << 2);
+            assert_eq!(program.run_pollable_slice(0, &mut machine, 512).1, None);
+        }
+    }
 
     #[test]
     fn a_loop_without_external_input_or_with_changing_state_keeps_its_budget() {

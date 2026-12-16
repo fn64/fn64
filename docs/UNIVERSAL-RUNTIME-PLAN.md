@@ -1027,13 +1027,14 @@ The hardware interrupt phase, other assertion causes, DAC clock-domain phase,
 and per-edge `AI_LEN` timing remain explicitly unclaimed. Exact silicon AI/DPC
 timing and counters, native-C mid-task visibility, and silicon behavior remain
 open. DPC FREEZE now retains START/END/CURRENT without exposing renderer work,
-and clearing FREEZE releases that exact range once. A range that an RSP task
-completes while FREEZE is set takes the per-stream path, not the raw-DPC task
-batch, and stays latched until CLR_FREEZE (#412). A task that completes with
-more than one DP run under FREEZE traps: on hardware the RSP would stall until
-the RDP drained the first run, and that stall is not modeled. FLUSH remains an
-independently commanded/readable mode latch across pending transaction commit
-or cancellation. This synchronous boundary has no partially executing renderer
+and clearing FREEZE releases that exact range once. RSP END writes also
+leave CURRENT stationary under FREEZE (#412). An RSP clear fetches the
+latched range once. A stable RSP loop reading frozen CURRENT or STATUS can
+yield to the CPU with no queued submissions. On resumption the fabric
+supplies CURRENT and STATUS, including any CPU release and drain. A task
+with multiple runs already captured before a freeze still traps.
+FLUSH remains an independently commanded/readable mode latch across pending
+transaction commit or cancellation. This synchronous boundary has no partially executing renderer
 pipeline to discard. Raw byte and halfword RCP/PIF reads select the addressed
 big-endian lane from one aligned 32-bit SysAD transaction, and writes place
 their value in that lane with zero on the other lanes; typed Rust and
