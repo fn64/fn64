@@ -69,6 +69,8 @@ pub struct NeutralTextureImage {
     pub format: NeutralImageFormat,
     pub size: NeutralPixelSize,
     pub width: u16,
+    /// The latched RDP bus address. Use the load's source ranges for
+    /// installed-memory bounds, including when this latch is replaced.
     pub address: fn64_render_ir::PhysicalAddress,
 }
 

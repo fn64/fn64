@@ -366,13 +366,15 @@ fn decode_texture_image(
     let size = pixel_size((w0 >> 19) & 3);
     let width = u16::try_from((w0 & 0x0fff) + 1)
         .map_err(|_| TmemWireError::new("SetTextureImage width overflows u16"))?;
-    // Table 3 assigns the low 26 bits to the public image-address payload.
-    // Bits 31..26 are outside that payload and remain only in the owned raw
-    // command bytes; semantic decode intentionally does not reinterpret them.
-    let address = layout
-        .address(w1 & 0x03ff_ffff)
-        .map_err(|_| TmemWireError::new("SetTextureImage address is outside installed RDRAM"))?;
-    Ok(TextureImage::from_wire(format, size, width, address))
+    // Keep SGI Table 3's 26-bit payload in the raw command. Model the
+    // low 24 bits as in stock RT64 (docs/HARDWARE-AMBIGUITY.md).
+    // This is a register write. LoadBlock, LoadTile and LoadTLUT validate
+    // the actual read ranges against the installed layout (Tables 7–10).
+    let address = fn64_render_ir::PhysicalAddress::try_new(
+        w1 & (fn64_render_ir::RDP_PHYSICAL_ADDRESS_BYTES - 1),
+    )
+    .expect("masked texture address fits the RDP bus");
+    Ok(TextureImage::from_wire(format, size, width, address, layout))
 }
 
 fn decode_tile_descriptor(w0: u32, w1: u32) -> Result<TileDescriptor, TmemWireError> {
@@ -1466,6 +1468,52 @@ mod tlut_transfer_plan_tests {
             panic!("expected LoadTLUT");
         };
         Ok(load)
+    }
+
+    #[test]
+    fn unbacked_texture_image_empty_loads_and_failed_reads_leave_hle_state_intact() {
+        let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        let mut state = TmemState::default();
+        let command = |state: &mut TmemState, [w0, w1]: [u32; 2]| {
+            decode_tmem_command_for_hle((w0 >> 24) as u8, w0, w1, layout, state)
+        };
+        command(&mut state, set_texture_image(8, LAYOUT_BYTES)).unwrap();
+        command(&mut state, set_tile(7, 256)).unwrap();
+        command(&mut state, load_sync()).unwrap();
+        let before = state.clone();
+        for (opcode, empty) in [(LOAD_BLOCK, 1 << 12), (LOAD_TILE, 4)] {
+            assert!(command(&mut state, [word(opcode, empty), 7 << 24]).unwrap().is_none());
+            assert_eq!(state, before);
+        }
+        for opcode in [LOAD_BLOCK, LOAD_TILE, LOAD_TLUT] {
+            assert!(command(&mut state, [word(opcode, 0), 7 << 24]).is_err());
+            assert_eq!(state, before);
+        }
+        let larger = PhysicalMemoryLayout::try_new(LAYOUT_BYTES + 0x1000).unwrap();
+        assert!(state.load_inputs(TileIndex::try_new(7).unwrap(), larger)
+            .unwrap_err().contains("layout differs"));
+    }
+
+    #[test]
+    fn hle_set_texture_image_masks_the_bus_but_checks_the_full_tlut_read() {
+        let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        let mut state = TmemState::default();
+        let mut command = |[w0, w1]: [u32; 2]| {
+            decode_tmem_command_for_hle((w0 >> 24) as u8, w0, w1, layout, &mut state)
+        };
+        command(set_tile(7, 256)).unwrap();
+        command(set_texture_image(1, 0x0380_0000)).unwrap();
+        assert_eq!(
+            command(load_tlut(7, 0)).unwrap_err().reason(),
+            "LoadTlut source exceeds RDRAM"
+        );
+        command(set_texture_image(1, 0xff00_3ffe)).unwrap();
+        let load = command(load_tlut(7, 0)).unwrap().unwrap();
+        assert_eq!(load.source_ranges, [layout.range(0x3ffe, 0x4000).unwrap()]);
+        assert_eq!(
+            command(load_tlut(7, 1)).unwrap_err().reason(),
+            "LoadTlut source exceeds RDRAM"
+        );
     }
 
     #[test]

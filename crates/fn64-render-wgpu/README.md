@@ -299,7 +299,14 @@ queue-bound, submission-ordinal-bound, and exact-successor-sequence-bound.
 
 M4.1 additionally stages the public Set Texture Image, Set Tile, Set Tile
 Size, Load Sync, Load Block, Load Tile, and strict public-macro Load TLUT
-forms. M4.2.0 binds each admitted Load Block/Load Tile to two distinct views:
+forms. Set Texture Image keeps the raw word intact. Both wire decoders use
+the low 24 bits as the physical address under the [Set Texture Image
+policy](../../docs/HARDWARE-AMBIGUITY.md#set-texture-image-address-width).
+Like the reference renderer's `G_SETTIMG`, the command only latches the
+register. A load checks the packet layout and the source range before
+requesting guest bytes. Block and tile reads include whole-word padding.
+Load TLUT reads exactly two bytes per entry.
+M4.2.0 binds each admitted Load Block/Load Tile to two distinct views:
 an ordered immutable list of complete 64-bit transfer words, and a canonical
 sorted/disjoint union of physical TMEM bytes touched by those words. Each word
 retains its exact source-access/offset, defined-source-byte mask, destination

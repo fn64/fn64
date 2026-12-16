@@ -99,7 +99,7 @@ impl TmemState {
         let image = self
             .texture_image
             .ok_or("TMEM load requires staged SetTextureImage state")?;
-        if image.address().layout() != memory_layout {
+        if image.packet_layout() != memory_layout {
             return Err("TMEM load texture-image layout differs from the current packet layout");
         }
         let descriptor = self.tiles[tile.array_index()]

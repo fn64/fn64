@@ -300,14 +300,12 @@ fn neutral_tile_size(size: TileSize) -> NeutralTileSize {
     }
 }
 
-fn neutral_texture_image(image: TextureImage, layout: PhysicalMemoryLayout) -> NeutralTextureImage {
+fn neutral_texture_image(image: TextureImage) -> NeutralTextureImage {
     NeutralTextureImage {
         format: neutral_image_format(image.format()),
         size: neutral_pixel_size(image.size()),
         width: image.width(),
-        address: layout
-            .address(image.address().get())
-            .expect("decoder-staged texture image address already fits the capture's own layout"),
+        address: image.address(),
     }
 }
 
@@ -724,7 +722,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
 
         match command.kind() {
             RawDpcCommandKind::SetTextureImage(image) => {
-                let neutral_image = neutral_texture_image(image, layout);
+                let neutral_image = neutral_texture_image(image);
                 let after = RdpStateIdentity::of_texture_image(neutral_image);
                 let before = tracker.texture_image;
                 tracker.texture_image = Some(after);
@@ -1415,7 +1413,7 @@ fn push_tmem_load(
         epoch,
         neutral_load_kind(load.kind()),
         load.tile().get(),
-        neutral_texture_image(load.source_image(), location.source_address.layout()),
+        neutral_texture_image(load.source_image()),
         neutral_tile_descriptor(load.tile_descriptor()),
         source_accesses.to_vec(),
         source_access_index,
@@ -1847,6 +1845,29 @@ mod tests {
         let mut view = NoopExecutionView;
         bound.execution_view(&authority, &mut plan_visitor, &mut view);
         plan_visitor
+    }
+
+    #[test]
+    fn production_plan_keeps_an_unbacked_texture_latch_until_replacement() {
+        let first = set_texture_image(0, 2, 8, 0x0380_0200);
+        let mut words = first.to_vec();
+        words.extend(set_tile(7, 2, 0));
+        words.extend(load_sync());
+        words.extend(set_texture_image(0, 2, 8, 0x8600_0200));
+        words.extend([word(LOAD_BLOCK, 2 << 12 | 1), 7 << 24 | 9 << 12 | 0x0800]);
+        let (decoded, capture, journal) = decode_admitted_capture(words, (0x214, 0x224));
+        let plan = push_and_visit(&decoded, capture, journal);
+        let RdpStateCommand::SetTextureImage { image, raw_words, .. } = &plan.states[0] else {
+            panic!("expected first texture image");
+        };
+        assert_eq!(image.address.get(), 0x0080_0200);
+        assert_eq!(raw_words.as_ref(), first);
+        let RdpStateCommand::SetTextureImage { image, .. } = &plan.states[3] else {
+            panic!("expected replacement texture image");
+        };
+        assert_eq!(image.address.get(), 0x200);
+        assert_eq!(plan.loads.len(), 1);
+        assert_eq!(*image, plan.loads[0].source_image());
     }
 
     #[test]

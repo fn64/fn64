@@ -1960,31 +1960,101 @@ fn tmem_state_commands_decode_every_public_field_width_for_all_prefixes() {
 }
 
 #[test]
-fn set_texture_image_decodes_all_26_public_address_bits() {
-    let legal = vec![word(0, SET_TEXTURE_IMAGE, 2 << 19), 0xfc00_0200];
-    let decoded = decode_raw_dpc(submit(packet(7, legal, &[])), &RdpState::default()).unwrap();
+fn set_texture_image_latches_the_24_bit_rdp_address_without_reading_memory() {
+    for upper in [0, 1 << 24, 1 << 25, 0xfc00_0000, 0xff00_0000] {
+        let words = set_texture_image(0, 0, 2, 8, upper | 0x200);
+        let decoded = decode_raw_dpc(submit(packet(7, words.to_vec(), &[])), &RdpState::default())
+            .unwrap();
+        let image = decoded.staged_state().tmem().texture_image().unwrap();
+        assert_eq!(image.address().get(), 0x200);
+        let captured = decoded.submitted().packet();
+        let stream = FlattenedStream::new(captured.identity(), 0, &captured.streams()[0]);
+        assert_eq!(stream.command_words().next().unwrap().2, words[1]);
+
+        for unbacked in [LAYOUT_BYTES, 1 << 23] {
+            let words = set_texture_image(0, 0, 2, 8, upper | unbacked);
+            let decoded = decode_raw_dpc(
+                submit(packet(7, words.to_vec(), &[])),
+                &RdpState::default(),
+            )
+            .unwrap();
+            let image = decoded.staged_state().tmem().texture_image().unwrap();
+            assert_eq!(image.address().get(), unbacked);
+            assert_eq!(decoded.submitted().packet().owned_guest_read_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+fn unbacked_texture_image_is_checked_on_load_and_can_be_replaced() {
+    let mut words = set_texture_image(0, 0, 2, 8, 0xff80_0200).to_vec();
+    words.extend(set_tile(0, 7, 2, 0));
+    words.extend(load_sync(0));
+    let load = [word(0, LOAD_BLOCK, 0), 7 << 24 | 3 << 12];
+    for (opcode, empty) in [(LOAD_BLOCK, 1 << 12), (LOAD_TILE, 4)] {
+        words.extend([word(0, opcode, empty), 7 << 24]);
+    }
+    let empty = decode_raw_dpc(submit(packet(7, words.clone(), &[])), &RdpState::default()).unwrap();
+    assert!(empty.staged_state().tmem().last_load().is_none());
+    assert_eq!(empty.submitted().packet().owned_guest_read_bytes(), 0);
+    for (opcode, reason) in [
+        (LOAD_BLOCK, "LoadBlock source range"),
+        (LOAD_TILE, "LoadTile source row"),
+        (LOAD_TLUT, "LoadTLUT source range"),
+    ] {
+        let mut invalid = words.clone();
+        invalid.extend(set_tile(0, 7, 2, 256));
+        invalid.extend([word(0, opcode, 0), 7 << 24]);
+        assert!(matches!(
+            decode_raw_dpc(submit(packet(7, invalid, &[])), &RdpState::default()),
+            Err(RawDpcDecodeError::InvalidCommand { reason: actual, .. })
+                if actual.contains(reason)
+        ), "{reason}");
+    }
+
+    words.extend(set_texture_image(0, 0, 2, 8, 0x200));
+    words.extend(load);
+    let decoded = decode_raw_dpc(
+        submit(packet_with_tmem_sources(7, words, &[(0x200, 0x208)])),
+        &RdpState::default(),
+    )
+    .unwrap();
+    assert_eq!(decoded.submitted().packet().owned_guest_read_bytes(), 8);
+}
+
+#[test]
+fn set_texture_image_upper_bits_do_not_change_the_load_block_journal() {
+    let decode = |address| {
+        let mut words = Vec::new();
+        words.extend(set_texture_image(0xc0, 0, 2, 8, address));
+        words.extend(set_tile(0, 7, 2, 0));
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_BLOCK, 2 << 12 | 1), 7 << 24 | 9 << 12 | 0x0800]);
+        decode_raw_dpc(
+            submit(packet_with_tmem_sources(7, words, &[(0x214, 0x224)])),
+            &RdpState::default(),
+        )
+        .unwrap()
+    };
+    let baseline = decode(0x200);
+    let decoded = decode(0x8600_0200);
+    assert_eq!(
+        decoded.resource_plan().accesses(),
+        baseline.resource_plan().accesses()
+    );
+    let load = decoded.staged_state().tmem().last_load().unwrap();
     assert_eq!(
         decoded
-            .staged_state()
-            .tmem()
-            .texture_image()
-            .unwrap()
-            .address()
-            .get(),
-        0x200
+            .resource_plan()
+            .tmem_load_source_accesses(load.source_plan())
+            .unwrap(),
+        [tmem_source_access(
+            PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap(),
+            1,
+            0x214,
+            0x224,
+        )]
     );
-
-    for public_address_bit in [1 << 24, 1 << 25] {
-        let words = vec![
-            word(0, SET_TEXTURE_IMAGE, 2 << 19),
-            public_address_bit | 0x200,
-        ];
-        assert!(matches!(
-            decode_raw_dpc(submit(packet(7, words, &[])), &RdpState::default()),
-            Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-                if reason.contains("outside installed RDRAM")
-        ));
-    }
 }
 
 #[test]
