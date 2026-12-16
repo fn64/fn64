@@ -53,6 +53,8 @@ pub use fragment::{
     CombinerProgramCycles, TexrectBlendRegisters, TexrectExecutionError, TexrectShading,
     TexrectTileBinding, TexrectTileBindings,
 };
+#[cfg(test)]
+pub(crate) use fragment::FragmentNoise;
 pub(crate) use hidden_coverage::{
     ColorCoverageState, HiddenCoveragePublication, RdramHiddenCoverage,
 };

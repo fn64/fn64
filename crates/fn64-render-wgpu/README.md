@@ -128,6 +128,23 @@ transaction that alone needs more than four distinct non-overlapping targets,
 or a full registry whose unpinned residents are ahead of RDRAM under
 `DpcReadbackMode::DeferredGpuResident`.
 
+### Combiner `NOISE` and combined-fill texels
+
+The per-draw CPU executors (raw triangle, texture rectangle, combined
+`FillRectangle`) evaluate combiner `NOISE` per fragment from
+`targets::fragment::FragmentNoise`, a stateless hash of the draw's seed (its
+command ordinal in the packet salted with the destination target's
+generation) and the pixel position; the prepared
+combiner carries a `Noise` operand and takes the value per pixel. It is fn64
+policy, not the silicon generator (`docs/HARDWARE-AMBIGUITY.md` entry 10),
+and each draw counts the `Unmodeled` diag `rdp.combiner_noise_policy`. The
+GPU tile raster, its CPU twin and HLE decline a `NOISE` program
+(`RdpRasterError::UnsupportedCombinerNoise`), and the HD geometry span
+declines a one-cycle program reading `NOISE`, `K4`, `K5` or `KEY_*`, which its
+shader feeds as zero. A combined `FillRectangle`
+reads the zero texel for `TEXEL0` and `TEXEL1` alike, counted as
+`rdp.fill_rect_texel_zero` (entry 11).
+
 ### Depth-buffered raw triangles and durable `SetZImage`
 
 The production CPU raw-triangle path admits all eight RDP triangle opcodes

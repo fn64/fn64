@@ -519,6 +519,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
             }
         })?;
     let base_inputs = validated.base_inputs();
+    let validated = validated.with_noise_target_generation(candidate.generation().get());
     let tile_usage = validated.tile_usage(cycles);
     if tile_usage.needs_tile1() && other_mode.texture_convert() != 6 {
         return Err(TexrectExecutionError::UnsupportedTextureConvertForTexel1 {
@@ -740,7 +741,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         extent.width(),
         triangle,
         &rows,
-        shading,
+        validated,
         base_inputs,
         shade,
         texture_planes,
@@ -1832,7 +1833,9 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     mut depth: Option<RawTriangleDepth<'_>>,
     base_y: u32,
 ) -> Result<(), TexrectExecutionError> {
+    let noise = shading.fragment_noise();
     if depth.is_none()
+        && noise.is_none()
         && prepared_sampler1.is_none()
         && lod.is_none()
         && format == ColorTargetFormat::Rgba16
@@ -2157,6 +2160,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                 },
                 None => inputs,
             };
+            let inputs = match noise {
+                Some(noise) => crate::CombinerInputs {
+                    noise: noise.unit(x, row.y),
+                    ..inputs
+                },
+                None => inputs,
+            };
             // **Diagnostic-only, and gated on the same flag as the program
             // census.** Records the two values the dominant measured program
             // multiplies together, so "the texel is wrong" and "the shade
@@ -2375,9 +2385,19 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
                         let combined = match prepared_combiner {
                             Some(prepared) if prepared_sampler1.is_some() => {
-                                prepared.combine_rgba8_pair(texel, texel1, inputs.shade_color)
+                                prepared.combine_rgba8_pair_with_noise(
+                                    texel,
+                                    texel1,
+                                    inputs.shade_color,
+                                    inputs.noise,
+                                )
                             }
-                            Some(prepared) => prepared.combine_rgba8(texel, inputs.shade_color),
+                            Some(prepared) => prepared.combine_rgba8_pair_with_noise(
+                                texel,
+                                [0; 4],
+                                inputs.shade_color,
+                                inputs.noise,
+                            ),
                             None => {
                                 let mut eval_inputs = inputs;
                                 if samples_texel1 {
@@ -2478,9 +2498,19 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
                         let combined = match prepared_combiner {
                             Some(prepared) if prepared_sampler1.is_some() => {
-                                prepared.combine_rgba8_pair(texel, texel1, inputs.shade_color)
+                                prepared.combine_rgba8_pair_with_noise(
+                                    texel,
+                                    texel1,
+                                    inputs.shade_color,
+                                    inputs.noise,
+                                )
                             }
-                            Some(prepared) => prepared.combine_rgba8(texel, inputs.shade_color),
+                            Some(prepared) => prepared.combine_rgba8_pair_with_noise(
+                                texel,
+                                [0; 4],
+                                inputs.shade_color,
+                                inputs.noise,
+                            ),
                             None => {
                                 let mut eval_inputs = inputs;
                                 if samples_texel1 {

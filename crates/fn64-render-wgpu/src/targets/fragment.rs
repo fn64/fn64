@@ -37,11 +37,13 @@ use fn64_render::RectViewportPixels;
 
 mod combine;
 mod errors;
+mod noise;
 mod shading;
 mod stages;
 
 pub use combine::TexrectBlendRegisters;
 pub use errors::TexrectExecutionError;
+pub use noise::FragmentNoise;
 pub use shading::{
     CombinerPrimitive, CombinerProgramCycles, CombinerTileUsage, LodFractionSource,
     TexrectShading, TexrectTileBinding, TexrectTileBindings,

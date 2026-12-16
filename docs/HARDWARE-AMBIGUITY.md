@@ -392,3 +392,57 @@ next lane doesn't argue it again and a capture can settle it later.
   `docs/RDP-SILICON-VECTORS.md` (384 points over cycle mode, relation,
   incoming coverage and stored coverage) gives the stored coverage and
   admission per point; fit nothing beyond what it shows.
+
+## 10. The combiner's `NOISE` value
+
+- **Decision:** `NOISE` (color slot A) reads one byte per fragment from
+  `FragmentNoise` in `crates/fn64-render-wgpu/src/targets/fragment/noise.rs`:
+  a SplitMix64 finalizer of the draw's seed and the pixel's screen position.
+  The seed is the draw's command ordinal in its packet, salted with the
+  destination target's generation, so the pattern changes from one draw to
+  the next. The per-draw CPU executors (raw triangle, texture rectangle,
+  combined fill) evaluate it; every draw that reads it counts the
+  `Unmodeled` diag `rdp.combiner_noise_policy`. The GPU tile raster, its CPU
+  twin and HLE decline such a draw (`RdpRasterError::UnsupportedCombinerNoise`),
+  and so does the HD geometry span (its shader feeds `NOISE`, `K4`, `K5` and
+  `KEY_*` as zero), so the guest-resolution image always comes from a CPU
+  executor.
+- **Alternatives:** refuse the draw (fn64's behavior before this entry: it
+  aborted the render task); a constant per draw (a flat color where hardware
+  shows grain); a sequential stream like fn64-render-reference's
+  `NoiseState`, which advances once per covered fragment. A sequential
+  stream makes the byte depend on raster order, which the banded parallel
+  rasters do not fix. The two lanes' bytes differ; both are policies.
+- **Sources:** the Programming Manual defines one random value per pixel and
+  routes it to combiner `NOISE`, RGB/alpha dither noise and `G_AC_DITHER`
+  (as `fn64-render-reference/src/raster/mod.rs` `NoiseSample` cites). It
+  publishes neither the generator nor its seed, and n64brew only names the
+  input.
+- **ROMs:** on main 79e56cd7, a 180-second Stage D run aborts on the
+  slot-A `Noise` refusal in 5476523049dd (a triangle) and 8160abe7d4b9 (a
+  texture rectangle).
+- **Settle:** a capture of a one-cycle rectangle drawing `NOISE` passed
+  through, over several frames and positions, read back from the color
+  image. It can show the value distribution and whether the pattern moves
+  per frame or per draw; the generator itself stays unrecoverable unless the
+  capture reveals its period.
+
+## 11. Texel inputs on a one- or two-cycle `FillRectangle`
+
+- **Decision:** a combined `FillRectangle` reading `TEXEL0` or `TEXEL1`
+  reads the all-zero texel for both. `TEXEL0` already did; `TEXEL1` is
+  admitted on the same ground. Each such fill counts the `Unmodeled` diag
+  `rdp.fill_rect_texel_zero` (`targets/fill.rs`).
+- **Alternatives:** refuse the draw (fn64-render-reference refuses any
+  texel input on a combined `G_FILLRECT`, "carries no texture
+  coordinates"); sample the tile at S = T = 0, as an untextured raw
+  triangle does (entry 2).
+- **Sources:** the `FILL_RECTANGLE` command carries no texture coordinates
+  and no tile index (n64brew Reality Display Processor/Commands). Nothing
+  public says what the texture unit outputs while one runs in one- or
+  two-cycle mode.
+- **ROMs:** on main 79e56cd7, a 180-second Stage D run aborts on the
+  slot-C `Texel1` refusal in af2ac2550273.
+- **Settle:** a one-cycle `FILL_RECTANGLE` with color `TEXEL0` (then
+  `TEXEL1`) passed through, after loading a non-zero texture into TMEM and
+  setting tile 0 (then tile 1) to cover it, read back from the color image.
