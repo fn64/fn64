@@ -71,7 +71,7 @@ ACKS_FILE = STATE_DIR / "lane-watch-acks.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
 GATING_COMMANDS = ("land.sh", "local-gate.sh", "land-train", "cargo", "nextest", "rustc")
-NOT_LANDABLE = re.compile(r"never land|do not land|do not merge|\(local\b", re.IGNORECASE)
+NOT_LANDABLE = re.compile(r"never land|do not land|do not merge|\(local\b|^\d+ wip\b", re.IGNORECASE)
 TCC_PATTERN = re.compile(r"Interrupted system call|\bEINTR\b|Unable to read current working directory")
 
 
@@ -707,6 +707,7 @@ def self_test() -> None:
     assert due(findings, {findings[0].key: mins(61)}, now, 60) == findings
 
     assert NOT_LANDABLE.search("1797393822 diag(local, never land): trace DP freeze sources")
+    assert NOT_LANDABLE.search("1797400000 WIP: HostKernel held thread switch opens an interrupt window") and not NOT_LANDABLE.search("1 render: wipe the TMEM tag")
     assert NOT_LANDABLE.search("1 wip(local): scratch") and not NOT_LANDABLE.search("1 cpu-runtime: charge stalls (#357)")
     upd = apply_status_update([{"threadId": "t1", "status": "waiting", "updatedAt": "2026-12-16T04:51:59.954Z",
                                 "pendingBackgroundTasks": [{"taskId": "x"}], "waitingForInput": False}], now)
