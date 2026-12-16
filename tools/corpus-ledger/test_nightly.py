@@ -106,7 +106,10 @@ if mode == "all" or (mode == "aot" and os.path.basename(sys.argv[0]) != "replay"
     sys.stderr.write("thread 'main' (7) panicked at /w/crates/fn64-boot-harness/src/field_replay.rs:102:9:\n"
                      "assertion `left == right` failed: field replay requires one VI per pump\n  left: 0\n right: 1\n")
     sys.exit(101)
+# FAKE_IDLE_<rom> set: one frame hash for every field, an idle screen.
+idle = os.environ.get("FAKE_IDLE_" + rom)
 json.dump({"path": "aot", "outcome": "completed", "vi_fields": n,
+           "frame_hashes": ["f" if idle else f"f{i}" for i in range(n)],
            "field_cpu_ns": [int(float(os.environ["FAKE_MS_" + rom]) * 1e6)] * n}, open(opt["--record"], "w"))
 """
 
@@ -153,6 +156,14 @@ rows = "".join(f'<row><process fmt="x (1)"/><cycle-weight>{w}</cycle-weight><tag
                f'<frame name="{n}"><binary name="x"/></frame></backtrace></tagged-backtrace></row>' for n, w in leaves)
 open(dst, "w").write(f"<trace-query-result>{rows}</trace-query-result>")
 """
+
+
+def _speed(job, night, sha: str, env: dict, tools):
+    """One cohort full_speed measurement of a ROM's recorded play run, under extra FAKE_* env."""
+    entry = next(e for e in night.index() if e["sha256"] == sha)
+    play = json.loads((job.jdir / sha[:12] / "play" / "run.json").read_text())
+    with mock.patch.dict(os.environ, env):
+        return job.speed(entry, Path(entry["path"]), play, 60, tools, night.src())
 
 
 class NightlyTests(unittest.TestCase):
@@ -778,7 +789,7 @@ class NightlyTests(unittest.TestCase):
         self.queue([{"id": "cohort", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": str(root / "work"),
                      "parallel": 2}])
         env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(tools / "replay"), "FN64_STAGE_D_FFMPEG": "/usr/bin/true",
-               "FAKE_MS_rom1": "10", "FAKE_MS_rom3": "20", "FAKE_PANIC_rom2": "all"}
+               "FAKE_MS_rom1": "16", "FAKE_MS_rom2": "12", "FAKE_MS_rom3": "20", "FAKE_PANIC_rom2": "all"}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (tools / "discover", k10)), \
                 mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()), \
@@ -791,10 +802,10 @@ class NightlyTests(unittest.TestCase):
             # An AOT replay that aborts while the dynamic K10 completes the same input is AOT's own failure.
             job = nightly_cohort.CohortJob(night, night.q["jobs"][0])
             job.menu_s = 3.0
-            entry = next(e for e in night.index() if e["sha256"] == ROMS[2])
-            play = json.loads((job.jdir / ROMS[2][:12] / "play" / "run.json").read_text())
-            with mock.patch.dict(os.environ, {"FAKE_PANIC_rom3": "aot"}):
-                aot_only = job.speed(entry, Path(entry["path"]), play, 60, lambda: (tools / "discover", k10), night.src())
+            speed = lambda sha, **env: _speed(job, night, sha, env, lambda: (tools / "discover", k10))
+            aot_only = speed(ROMS[2], FAKE_PANIC_rom3="aot")
+            idle = speed(ROMS[2], FAKE_IDLE_rom3="1")
+            refused = speed(ROMS[1], FAKE_PANIC_rom2="")
         rows = {r["sha256"]: r for r in map(json.loads, (night.dir / "cohort" / "cohort.jsonl").read_text().splitlines())}
         self.assertEqual(sorted(rows), sorted(ROMS))
         checks = {sha[:1]: tuple(rows[sha]["checks"][k] for k in nightly_cohort.CHECKS) for sha in ROMS}
@@ -806,16 +817,25 @@ class NightlyTests(unittest.TestCase):
                        "field replay requires one VI per pump"
         self.assertEqual(rows[ROMS[1]]["check_signatures"],
                          {"in_game": panic, "play_10min": panic, "full_speed": replay_panic})
-        self.assertIn("Stage A refused the ROM) replay ended without a record (exit 101) after 0 fields",
+        self.assertIn("dynamic K10 replay (Stage A refused the ROM) ended without a record (exit 101) after 0 fields",
                       rows[ROMS[1]]["evidence"]["full_speed"])
         self.assertEqual(aot_only[:3], (False, None, None))
         self.assertEqual(aot_only[4], "aot-replay:" + replay_panic)
         self.assertIn("the release dynamic K10 replay of the same input completes (p95 20.00 ms/VI", aot_only[3])
+        self.assertEqual(idle[:3] + idle[4:], (None, None, None, None))
+        self.assertIn("unmeasured: 1 distinct frame(s) over 8820 fields after the menu phase, an idle or frozen screen "
+                      "in the AOT", idle[3])
+        self.assertEqual(refused[:3] + refused[4:], (None, None, None, None))
+        self.assertIn("unmeasured: Stage A refuses the ROM, so its AOT speed is unknown (the refusal is its blocker); "
+                      "p95 12.00 ms/VI", refused[3])
         self.assertEqual(rows[ROMS[2]]["check_signatures"],
                          {"in_game": nightly_cohort.TITLE_ONLY, "play_10min": "stage-d:stalled",
-                          "audio_correct": "stage-d:audio_silent", "full_speed": "perf:below-full-speed"})
-        self.assertEqual((rows[ROMS[0]]["vi_rate_pct"], rows[ROMS[2]]["vi_rate_pct"]), (166.7, 83.3))
-        self.assertEqual((rows[ROMS[0]]["ms_per_vi_p95"], rows[ROMS[2]]["ms_per_vi_p95"]), (10.0, 20.0))
+                          "audio_correct": "stage-d:audio_silent", "full_speed": "perf:aot-p95"})
+        # ROM 1 passes at 16 ms, within 5% of 1000/60: watched, not failed.
+        self.assertEqual((rows[ROMS[0]]["watch_signatures"], rows[ROMS[2]]["watch_signatures"]),
+                         ({"full_speed": "perf:aot-p95"}, {}))
+        self.assertEqual((rows[ROMS[0]]["vi_rate_pct"], rows[ROMS[2]]["vi_rate_pct"]), (104.2, 83.3))
+        self.assertEqual((rows[ROMS[0]]["ms_per_vi_p95"], rows[ROMS[2]]["ms_per_vi_p95"]), (16.0, 20.0))
         self.assertEqual(rows[ROMS[0]]["check_basis"],
                          {"audio_correct": "proxy", "in_game": "heuristic", "saves_persist": "needs-manual"})
         self.assertTrue(rows[ROMS[0]]["evidence"]["saves_persist"].startswith("needs-manual"))
@@ -835,10 +855,17 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(ledger.owner_for("aot-replay:" + replay_panic, rules), "Ledger (cohort speed tooling)")
         self.assertEqual(ledger.owner_for("aot-replay:crates/fn64-abi/src/x.rs:1 | boom", rules), "Lane 9 (boot crashes)")
         self.assertEqual(queued["stage-d:stalled"]["rom_sha12"], [ROMS[2][:12]])
+        slow = queued["perf:aot-p95"]
+        self.assertEqual((slow["owner"], slow["rom_sha12"], slow["by_block"]["late"], slow["by_block"]["watch"]),
+                         ("Lane 11 (mechanical perf)", sorted([ROMS[0][:12], ROMS[2][:12]]), 1, 1))
+        self.assertEqual(slow["weighted_reach"], 1)
+        watched = {(c["cohort"], c["rom_sha12"]): (c["watch_signatures"], c["blocking_signatures"]) for c in impact["cohort"]}
+        self.assertEqual(watched["cohort-1", ROMS[0][:12]], (["perf:aot-p95"], []))
         report = (night.dir / "report.md").read_text()
         self.assertIn("## Playable cohort", report)
-        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | ? | 10.00 |", report)
-        self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | FAIL | FAIL | ? | 20.00 |", report)
+        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | ? | 16.00 | clear |", report)
+        self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | FAIL | FAIL | ? | 20.00 | BLOCKED `", report)
+        self.assertEqual(nightly.cohort_status(["a|b", {"signature": "c"}]), "BLOCKED `a\\|b` +1")
         self.assertNotIn(str(root / "roms"), (night.dir / "cohort" / "cohort.jsonl").read_text())
         for bad in ({"work_dir": "rel"}, {"parallel": 0}):
             self.queue([{"id": "c", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": "/w", **bad}])

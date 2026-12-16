@@ -14,6 +14,7 @@
     {"match": "^stall:(audio-no-gfx|gfx-uniform)", "lane": "Lane 2 (#722)"},
     {"match": "^stall:spin@", "lane": "Lane 4 (early boot)"},
     {"match": "^timeout:", "lane": "Lane 2 perf (#277)"},
+    {"match": "^perf:aot-p95$", "lane": "Lane 11 (mechanical perf)"},
     {"match": "^perf:", "lane": "Lane 8 (AOT perf)"},
     {"match": "^stage-d:", "lane": "Stage D"},
     {"match": "^(signal|exit):", "lane": "Lane 2 (#722)"},

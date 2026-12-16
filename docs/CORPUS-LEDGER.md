@@ -630,8 +630,17 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
       field) after the menu phase is under one VI period: 1000/60 ms (NTSC)
       or 20 ms (PAL), from the ROM header's destination code. Any other code
       leaves the check unmeasured. `vi_rate_pct` is the VI rate that p95
-      sustains. The play run's input is replayed on the night's AOT build,
-      or on the release dynamic K10 when Stage A refused the ROM. A replay
+      sustains. The play run's input is replayed on the night's AOT build.
+      A failure is `perf:aot-p95`, which owners.json routes to Lane 11
+      (mechanical perf). A pass whose p95 is at least 95% of the VI period
+      is a near miss: the row's `watch_signatures` names `perf:aot-p95`,
+      and the impact queue lists it as a weight-0 `watch` block, never a
+      blocker. A replay window after the menu phase with fewer distinct
+      delivered frames than one per emulated second is an idle or frozen
+      screen, so its timing says nothing and the check stays unmeasured.
+      When Stage A refused the ROM, the check stays unmeasured, with the
+      release dynamic K10 replay's p95 in the evidence: the refusal is
+      that ROM's blocker. A replay
       that ends early fails the check with its own signature: its panic,
       else its signal, else its exit or outcome. When the AOT replay fails,
       the same input is replayed on the dynamic K10. If that completes, the
@@ -646,9 +655,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
 
     Rows go to `<night>/cohort/cohort.jsonl`, and the measured fields go
     into the cohort file: `checks`, `evidence`, `check_signatures`,
-    `check_basis`, `vi_rate_pct`, `ms_per_vi_p95` and `measured`. Curated fields stay as they
+    `watch_signatures`, `check_basis`, `vi_rate_pct`, `ms_per_vi_p95` and `measured`. Curated fields stay as they
     are. A failed check carries a signature (a crash signature,
-    `stage-d:stalled`, `stage-d:audio_silent`, `perf:below-full-speed`,
+    `stage-d:stalled`, `stage-d:audio_silent`, `perf:aot-p95`,
     `cohort:in_game:title-menu-only`, `cohort:audio:silence-gap` or
     `cohort:audio:ai-starved`), which the impact queue ranks by corpus
     reach.
@@ -826,16 +835,21 @@ Cohorts (`~/.local/state/pm/fn64-corpus-audit/cohort/cohort-*.json`,
 
 - The queue's `cohort` list records each cohort ROM's blocking signatures
   and its unmeasured checks. The report step writes those signatures into
-  the cohort files' `signatures`.
+  the cohort files' `signatures`. The report's cohort table shows a ROM
+  with any blocking signature as BLOCKED by the first, whatever its checks
+  say; a ROM with none is `clear`.
 - Each failed check adds its `check_signatures` entry as a late block for
   that ROM, on top of the corpus ROMs that already carry the signature. A
   failed check with no signature stops `ledger impact`.
-- A failed `full_speed` check becomes `perf:below-full-speed`. Its reach
+- A failed `full_speed` check becomes `perf:aot-p95`. Its reach
   is every ROM whose latest main perf-aot run measured more than 1000/60
   ms/VI. The census pace is no speed measurement, since many probes share
   the host.
 - A signature only a cohort found, with reach 1, sinks to the bottom unless
   it is the last thing blocking that ROM.
+- A watched check (`watch_signatures`, a near miss) adds its signature
+  as a `watch` block of weight 0, so it is listed but never blocks; the
+  queue's `cohort` list carries it as the ROM's `watch_signatures`.
 
 ## Behavior changes
 

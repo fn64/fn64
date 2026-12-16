@@ -52,6 +52,7 @@ DHASH_FAR = 12
 SILENCE_GAP_S = 5
 AI_STARVED_S = 2
 SPEED_TIMEOUT_S = 1800
+NEAR_MISS = 0.95
 CHECKS = ("boots", "in_game", "play_10min", "full_speed", "audio_correct", "saves_persist")
 TITLE_ONLY = "cohort:in_game:title-menu-only"
 SILENCE_GAP = "cohort:audio:silence-gap"
@@ -170,6 +171,23 @@ def read_record(path: Path) -> dict:
         return {}
     except ValueError:
         return {} if not path.read_text().strip() else {"outcome": "an unreadable record"}
+
+
+def idle_window(frame_hashes: list | None, from_field: int) -> str | None:
+    """Why a replay's timing says nothing about the game: under one distinct delivered frame per emulated
+    second after the menu phase, the window is an idle or frozen screen. None when it moved."""
+    if frame_hashes is None:
+        return "the record carries no frame hashes"
+    window = frame_hashes[from_field:]
+    distinct = len(set(window))
+    if distinct < len(window) // FPS:
+        return f"{distinct} distinct frame(s) over {len(window)} fields after the menu phase, an idle or frozen screen"
+    return None
+
+
+def near_miss(ok: bool | None, p95: float | None, hz: int | None) -> bool:
+    """A passing full_speed whose p95 is within 5% of the VI period: watched, not blocking."""
+    return ok is True and p95 is not None and hz is not None and p95 >= NEAR_MISS * 1000 / hz
 
 
 def hamming(a: int, b: int) -> int:
@@ -301,13 +319,19 @@ class CohortJob:
         menu = int(self.menu_s * FPS)
 
         def measured(r: dict, path: str):
+            if (idle := idle_window(r.get("frame_hashes"), menu)) is not None:
+                return None, None, None, f"unmeasured: {idle} in the {path} replay", None
             ok, p95, pct, text = speed_check(r["field_cpu_ns"], menu, hz)
             return ok, p95, pct, f"{text}, {path}, the play run's input replayed", impact.SLOW if ok is False else None
 
         if b["status"] != "built":
             r, sig, how = self.replay(dynamic, rom, pads, d / "record.json", f"cohort-speed-{sha12}", src)
-            path = "release dynamic K10 (Stage A refused the ROM)"
-            return measured(r, path) if sig is None else (False, None, None, f"the {path} replay {how}: {sig}", sig)
+            path = "release dynamic K10"
+            if sig is not None:
+                return False, None, None, f"the {path} replay (Stage A refused the ROM) {how}: {sig}", sig
+            _, _, _, text, _ = measured(r, path)
+            return None, None, None, f"unmeasured: Stage A refuses the ROM, so its AOT speed is unknown " \
+                                     f"(the refusal is its blocker); {text}", None
         aot = self.perf.work / "bin" / self.night.sha[:12] / case["rank"]
         r, sig, how = self.replay(aot, rom, pads, d / "record.json", f"cohort-speed-{sha12}", src)
         if sig is None:
@@ -355,6 +379,7 @@ class CohortJob:
         with rom.open("rb") as f:
             code, hz = region_hz(f.read(64))
         speed_pct = speed_p95 = None
+        watch = {}
         if hz is None:
             put("full_speed", None, None, f"unmeasured: ROM destination code {code!r} names no VI rate")
         elif not flags:
@@ -362,11 +387,13 @@ class CohortJob:
         else:
             ok, speed_p95, speed_pct, text, speed_sig = self.speed(entry, rom, play, hz, tools, src)
             put("full_speed", ok, speed_sig, text)
+            if near_miss(ok, speed_p95, hz):
+                watch["full_speed"] = impact.SLOW
         put("saves_persist", None, None, SAVES_MANUAL)
         basis["saves_persist"] = "needs-manual"
         return {"sha256": entry["sha256"], "fn64_sha": self.night.sha, "night": self.night.dir.name,
                 "measured_at": utc_now(), "region": code, "checks": checks, "evidence": evidence,
-                "check_signatures": sigs, "check_basis": basis, "vi_rate_pct": speed_pct, "ms_per_vi_p95": speed_p95,
+                "check_signatures": sigs, "watch_signatures": watch, "check_basis": basis, "vi_rate_pct": speed_pct, "ms_per_vi_p95": speed_p95,
                 "policy_sha256": play.get("policy_sha256")}
 
     def roms(self) -> list[dict]:
@@ -395,7 +422,7 @@ class CohortJob:
                 row = next((r for k, r in rows.items() if k.startswith(c["rom"])), None)
                 if row is None:
                     continue
-                c.update({k: row[k] for k in ("checks", "evidence", "check_signatures", "check_basis", "vi_rate_pct",
+                c.update({k: row[k] for k in ("checks", "evidence", "check_signatures", "watch_signatures", "check_basis", "vi_rate_pct",
                                               "ms_per_vi_p95")})
                 c["measured"] = {k: row[k] for k in ("fn64_sha", "night", "measured_at")}
                 n += 1

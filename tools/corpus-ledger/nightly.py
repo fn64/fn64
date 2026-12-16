@@ -934,6 +934,15 @@ def write_cohort_signatures(by_rom: dict[tuple[str, str], list[str]]) -> None:
             write_json(path, doc)
 
 
+def cohort_status(signatures: list) -> str:
+    """BLOCKED by the first blocking signature (a string, or a {"signature": ...} item), else clear."""
+    if not signatures:
+        return "clear"
+    first = signatures[0]["signature"] if isinstance(signatures[0], dict) else signatures[0]
+    more = f" +{len(signatures) - 1}" if len(signatures) > 1 else ""
+    return f"BLOCKED `{first[:60].replace('|', chr(92) + '|')}`{more}"
+
+
 def cohort_section() -> list[str]:
     """The approved cohorts' checks, as the cohort job last measured them."""
     out = []
@@ -943,14 +952,14 @@ def cohort_section() -> list[str]:
             continue
         out += [f"{doc['name']}: ? is unmeasured; audio_correct is a proxy that can only fail; saves_persist "
                 "needs a manual check.", "",
-                "| ROM | measured at | " + " | ".join(COHORT_CHECKS) + " | p95 ms/VI | blocking |",
+                "| ROM | measured at | " + " | ".join(COHORT_CHECKS) + " | p95 ms/VI | status |",
                 "|---|---|" + "---|" * len(COHORT_CHECKS) + "---|---|"]
         for c in doc["roms"]:
             checks = c.get("checks") or {}
             at = (c.get("measured") or {}).get("fn64_sha", "")[:10] or "never"
             rate = f"{c['ms_per_vi_p95']:.2f}" if c.get("ms_per_vi_p95") is not None else "?"
             out.append(f"| {c['rom'][:12]} | {at} | " + " | ".join(COHORT_MARK[checks.get(k)] for k in COHORT_CHECKS)
-                       + f" | {rate} | {len(c.get('signatures') or [])} |")
+                       + f" | {rate} | {cohort_status(c.get('signatures') or [])} |")
         out.append("")
     return out or ["No approved cohort."]
 

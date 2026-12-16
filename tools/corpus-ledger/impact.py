@@ -4,7 +4,8 @@ Each ROM's furthest stage on latest main is gated by at most one signature:
   boot  no live VI in the latest census (weight 3);
   draw  live VI but no non-uniform picture in the latest census (weight 2);
   late  a picture, but Stage D short of D2, or a crash after the picture (weight 1).
-A ROM at D2 with a clean census is not blocked. A Stage A refusal gates the AOT
+A ROM at D2 with a clean census is not blocked. A cohort ROM's watched check
+(a near miss) adds its signature with weight 0 (`watch`): listed, never a block. A Stage A refusal gates the AOT
 path, not the dynamic ladder, so it is its own block class (`aot`, weight 1)
 and a ROM may count once there as well.
 
@@ -28,11 +29,11 @@ import views
 SCHEMA = "fn64.corpus-impact-queue.v1"
 COHORT_SCHEMA = "fn64.corpus-cohort.v1"
 HEX = re.compile(r"[0-9a-f]{12}([0-9a-f]{52})?")
-WEIGHTS = {"boot": 3, "draw": 2, "late": 1, "aot": 1}
+WEIGHTS = {"boot": 3, "draw": 2, "late": 1, "aot": 1, "watch": 0}
 CENSUS, STAGE_D, GATE = "census-600f", "stage-d", "aot-gate"
 PERF = "perf-aot"
 FIELD_MS = 1000 / 60
-SLOW = "perf:below-full-speed"
+SLOW = "perf:aot-p95"
 
 
 def latest_rows(state: views.State, kind: str) -> dict[str, tuple[dict, object]]:
@@ -115,7 +116,7 @@ def full_speed(c: dict) -> bool | None:
 
 def failed_checks(c: dict) -> dict[str, str | None]:
     """A cohort ROM's failed checks and the signature each carries (check_signatures, written by the
-    nightly cohort job). A failed full_speed with none is perf:below-full-speed."""
+    nightly cohort job). A failed full_speed with none is perf:aot-p95."""
     named = c.get("check_signatures") or {}
     out = {k: named.get(k) for k, v in (c.get("checks") or {}).items() if v is False}
     if full_speed(c) is False:
@@ -143,7 +144,7 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
 
     def add(sig: str, block: str, rom: str, source: str, run=None, sha: str | None = None) -> None:
         e = entries.setdefault(sig, {"signature": sig, "roms": {}, "sources": set(), "run": None, "shas": set()})
-        if WEIGHTS[block] > WEIGHTS.get(e["roms"].get(rom, ""), 0):
+        if rom not in e["roms"] or WEIGHTS[block] > WEIGHTS[e["roms"][rom]]:
             e["roms"][rom] = block
         e["sources"].add(source)
         if run is not None and (e["run"] is None or views.run_order(run) > views.run_order(e["run"])):
@@ -175,7 +176,11 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
                     add(sig, "late", rom, "cohort", sha=measured)
                 if sig not in sigs:
                     sigs.append(sig)
+            watched = c.get("watch_signatures") or {}
+            for sig in watched.values():
+                add(sig, "watch", rom, "cohort", sha=measured)
             cohort_out.append({"cohort": doc["name"], "rom_sha12": rom[:12], "blocking_signatures": sigs,
+                               "watch_signatures": sorted(set(watched.values())),
                                "unmeasured_checks": sorted(k for k, v in c.get("checks", {}).items()
                                                            if v is None and not (k == "full_speed" and full_speed(c) is not None))})
     last_blockers = {s["blocking_signatures"][0] for s in cohort_out if len(s["blocking_signatures"]) == 1}
@@ -218,10 +223,10 @@ def top_lines(doc: dict, top: int = 15) -> list[str]:
     if not q:
         return ["Nothing blocks a ROM on latest main."]
     out = [f"{len(q)} signature(s); weights boot {WEIGHTS['boot']}, draw {WEIGHTS['draw']}, late {WEIGHTS['late']}, "
-           f"Stage A refusal {WEIGHTS['aot']}. Lanes take their next item from the top.", "",
+           f"Stage A refusal {WEIGHTS['aot']}, watch {WEIGHTS['watch']}. Lanes take their next item from the top.", "",
            "STALE rows (in italics): a commit landed on the issue after the newest data was measured; re-measure "
            "before working from them.", "",
-           "| # | weighted | ROMs | boot/draw/late/A | owner | status | measured at | last moved | signature |",
+           "| # | weighted | ROMs | boot/draw/late/A/watch | owner | status | measured at | last moved | signature |",
            "|---|---|---|---|---|---|---|---|---|"]
     for e in q[:top]:
         b = e["by_block"]
@@ -230,7 +235,7 @@ def top_lines(doc: dict, top: int = 15) -> list[str]:
             status += f" STALE ({e['landed_sha'][:10]} landed)"
         moved = (e["last_moved_sha"] or "?")[:10]
         sig = e["signature"].replace("|", "\\|")[:120]
-        cells = [str(e["rank"]), str(e["weighted_reach"]), str(e["roms"]), f"{b['boot']}/{b['draw']}/{b['late']}/{b['aot']}",
+        cells = [str(e["rank"]), str(e["weighted_reach"]), str(e["roms"]), f"{b['boot']}/{b['draw']}/{b['late']}/{b['aot']}/{b['watch']}",
                  e["owner"] or "UNOWNED", status, (e.get("measured_sha") or "?")[:10], moved]
         if e.get("stale"):
             cells = [f"_{c}_" for c in cells]

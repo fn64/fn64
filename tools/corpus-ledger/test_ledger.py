@@ -1980,12 +1980,12 @@ class RecordTests(unittest.TestCase):
             ledger.contains.cache_clear()
         self.assertEqual([(e["landed_sha"], e["stale"]) for e in doc["queue"]],
                          [(fix, True), (fix, False), (measured, False), (None, None), (fix, None), (None, None)])
-        entry = {"rank": 1, "weighted_reach": 3, "roms": 1, "by_block": {"boot": 1, "draw": 0, "late": 0, "aot": 0},
+        entry = {"rank": 1, "weighted_reach": 3, "roms": 1, "by_block": {"boot": 1, "draw": 0, "late": 0, "aot": 0, "watch": 0},
                  "owner": "Lane 2", "issue": 7, "last_moved_sha": measured, "signature": "a | b"}
         lines = impact.top_lines({"queue": [{**entry, **doc["queue"][0]}, {**entry, **doc["queue"][1], "rank": 2}]})
-        self.assertIn(f"| _1_ | _3_ | _1_ | _1/0/0/0_ | _Lane 2_ | _#7 STALE ({fix[:10]} landed)_ | _{measured[:10]}_ "
+        self.assertIn(f"| _1_ | _3_ | _1_ | _1/0/0/0/0_ | _Lane 2_ | _#7 STALE ({fix[:10]} landed)_ | _{measured[:10]}_ "
                       f"| _{measured[:10]}_ | `a \\| b` |", lines)
-        self.assertIn(f"| 2 | 3 | 1 | 1/0/0/0 | Lane 2 | #7 | {later[:10]} | {measured[:10]} | `a \\| b` |", lines)
+        self.assertIn(f"| 2 | 3 | 1 | 1/0/0/0/0 | Lane 2 | #7 | {later[:10]} | {measured[:10]} | `a \\| b` |", lines)
 
     def test_impact_queue_ranks_signatures_by_weighted_reach_with_one_owner_each(self):
         # ROM 0, 1: no VI (boot); ROM 2: VI but a uniform picture (draw); ROM 3: a picture, Stage D
@@ -2017,20 +2017,20 @@ class RecordTests(unittest.TestCase):
         # perf is cohort-only, reach 1, and ROM 3 has another blocker: it sinks.
         self.assertEqual(q, [("stall:no-vi", 6, 2, False), ("stall:gfx-uniform", 2, 1, False),
                              ("refuse:OutsideAllMappings", 1, 1, False), ("stage-d:late_input_ignored", 1, 1, False),
-                             ("perf:below-full-speed", 1, 1, True)])
+                             ("perf:aot-p95", 1, 1, True)])
         owners = {e["signature"].split(" ")[0]: e["owner"] for e in doc["queue"]}
         self.assertEqual(owners["stall:no-vi"], "Lane 4 (early boot)")
-        self.assertEqual(owners["perf:below-full-speed"], "Lane 8 (AOT perf)")
+        self.assertEqual(owners["perf:aot-p95"], "Lane 11 (mechanical perf)")
         self.assertTrue(all(isinstance(e["owner"], str) for e in doc["queue"]))
         self.assertEqual(doc["queue"][0]["last_moved_sha"], self.sha_b)
         self.assertEqual((doc["queue"][0]["measured_sha"], doc["queue"][0]["stale"]), (self.sha_b, None))
-        perf = next(e for e in doc["queue"] if e["signature"] == "perf:below-full-speed")
+        perf = next(e for e in doc["queue"] if e["signature"] == "perf:aot-p95")
         self.assertEqual((perf["measured_sha"], perf["measured_run"]), (None, None))
-        self.assertEqual(doc["queue"][0]["by_block"], {"boot": 2, "draw": 0, "late": 0, "aot": 0})
+        self.assertEqual(doc["queue"][0]["by_block"], {"boot": 2, "draw": 0, "late": 0, "aot": 0, "watch": 0})
         self.assertEqual({c["rom_sha12"]: c["blocking_signatures"] for c in doc["cohort"]},
-                         {ROMS[3][:12]: ["stage-d:late_input_ignored", "perf:below-full-speed"],
+                         {ROMS[3][:12]: ["stage-d:late_input_ignored", "perf:aot-p95"],
                           ROMS[4][:12]: ["refuse:OutsideAllMappings"]})
-        self.assertIn("| 1 | 6 | 2 | 2/0/0/0 | Lane 4 (early boot) | unfiled |", text)
+        self.assertIn("| 1 | 6 | 2 | 2/0/0/0/0 | Lane 4 (early boot) | unfiled |", text)
         self.assertEqual({c["rom_sha12"]: c["unmeasured_checks"] for c in doc["cohort"]},
                          {ROMS[3][:12]: ["saves_persist"], ROMS[4][:12]: []})
         self.assertEqual((doc["schema"], doc["generated_at"][:2]), ("fn64.corpus-impact-queue.v1", "20"))
@@ -2048,7 +2048,7 @@ class RecordTests(unittest.TestCase):
         self.cli("--no-summary", "impact", "--out", str(out), "--cohort-dir", str(cohorts))
         doc = json.loads(out.read_text())
         self.assertEqual([(e["signature"].split(" ")[0], e["sinks"]) for e in doc["queue"]],
-                         [("stall:no-vi", False), ("stall:gfx-uniform", False), ("perf:below-full-speed", False),
+                         [("stall:no-vi", False), ("stall:gfx-uniform", False), ("perf:aot-p95", False),
                           ("stage-d:late_input_ignored", False)])
 
     def test_only_scoreboard_writes_the_owned_fields(self):
