@@ -115,5 +115,19 @@
   "launchd_ok_markers": {
     "corpus-nightly": "outside the window|bridge tick rc=",
     "main-watch": "green|inconclusive|checked"
+  },
+  "launchd_clear_markers": {
+    "corpus-nightly": "^nightly: "
+  },
+  "launchd_escalate": {
+    "corpus-nightly": "bridge tick rc=[1-9]|NIGHTLY ALERT"
+  },
+  "night_checks": {
+    "corpus-nightly": {
+      "start_utc": "06:00",
+      "end_utc": "14:00",
+      "grace_min": 15,
+      "line_regex": "night (\\d{4}-\\d{2}-\\d{2}) at"
+    }
   }
 }

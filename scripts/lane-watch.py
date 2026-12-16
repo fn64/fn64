@@ -33,6 +33,11 @@ process cwds and worktree activity, because a script cannot read thread status i
 
   lane-watch.py scan [--repo DIR] [--no-write]      collect, evaluate, print new findings
   lane-watch.py status-update < threads.json        store a thread status snapshot (see below)
+  lane-watch.py ack JOB REASON                      acknowledge a launchd-tcc failure: (g) stays quiet for JOB until a
+                                                    healthy launchd tick (launchd_clear_markers) appears after this point,
+                                                    and speaks again if the job's escalation lines appear (launchd_escalate)
+                                                    or its night misses its start (night_checks)
+  lane-watch.py unack JOB
   lane-watch.py --self-test
 """
 from __future__ import annotations
@@ -57,8 +62,10 @@ COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 STATUS_FILE = STATE_DIR / "lane-thread-status.json"
-DEFAULTS = {"status_fresh_min": 30, "known_breakage": [], "ignore_holders": [], "launchd_fresh_min": 30, "launchd_ok_markers": {}}
+DEFAULTS = {"status_fresh_min": 30, "known_breakage": [], "ignore_holders": [], "launchd_fresh_min": 30, "launchd_ok_markers": {},
+            "launchd_clear_markers": {}, "launchd_escalate": {}, "night_checks": {}}
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
+ACKS_FILE = STATE_DIR / "lane-watch-acks.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
 PM_BIN = Path.home() / ".config/pm/bin"
 GATING_COMMANDS = ("land.sh", "local-gate.sh", "land-train", "cargo", "nextest", "rustc")
@@ -113,6 +120,13 @@ class ThreadStatus:
     waiting_for_input: bool = False
 
 
+@dataclass(frozen=True)
+class Ack:
+    reason: str
+    lines_since: list[str]
+    night_dates: frozenset[str] = frozenset()
+
+
 @dataclass
 class Snapshot:
     now: float
@@ -129,6 +143,7 @@ class Snapshot:
     remote_activity: dict[str, float] = field(default_factory=dict)
     thread_status: dict[str, ThreadStatus] = field(default_factory=dict)
     thread_status_at: float | None = None
+    acks: dict[str, Ack] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -163,6 +178,25 @@ def breakage_for(config: dict, reason: str, at: float) -> dict | None:
         if b["reason_contains"] in reason and start <= at <= end:
             return b
     return None
+
+
+def ack_state(job: str, ack: Ack, now: float, config: dict) -> tuple[str, str]:
+    """('lapsed'|'quiet'|'escalated', why): a healthy launchd tick after the ack lapses it; bridge-ticker failure or a late night escalates."""
+    clear = config["launchd_clear_markers"].get(job)
+    if clear and any(re.search(clear, line) for line in ack.lines_since):
+        return "lapsed", "a healthy launchd tick followed"
+    esc = config["launchd_escalate"].get(job)
+    if esc and any(re.search(esc, line) for line in ack.lines_since):
+        return "escalated", "the bridge ticker also failed"
+    night = config["night_checks"].get(job)
+    if night:
+        utc = time.gmtime(now)
+        minute = utc.tm_hour * 60 + utc.tm_min
+        start = int(night["start_utc"][:2]) * 60 + int(night["start_utc"][3:])
+        end = int(night["end_utc"][:2]) * 60 + int(night["end_utc"][3:])
+        if start + night["grace_min"] < minute < end and time.strftime("%Y-%m-%d", utc) not in ack.night_dates:
+            return "escalated", f"tonight's run has not started {night['grace_min']}+ min after {night['start_utc']}Z"
+    return "quiet", ""
 
 
 def lane_name(path: str, config: dict) -> str:
@@ -265,6 +299,13 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
                                      "ask the lane for status or reassign"))
 
     for job, (mtime, tail) in snap.launchd_tails.items():
+        ack_note = ""
+        if job in snap.acks:
+            state, why = ack_state(job, snap.acks[job], now, config)
+            if state == "quiet":
+                continue
+            if state == "escalated":
+                ack_note = f" (acknowledged as \"{snap.acks[job].reason}\", but {why})"
         marker = config["launchd_ok_markers"].get(job)
         last_tick = tail
         if marker:
@@ -272,7 +313,7 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
             last_tick = tail[healthy[-1] + 1:] if healthy else tail
         if now - mtime <= config["launchd_fresh_min"] * 60 and any(TCC_PATTERN.search(line) for line in last_tick):
             found.append(Finding("launchd-tcc", job, "its last tick logged EINTR / Interrupted system call / Unable to read current "
-                                 "working directory on the External volume", "TCC stall: tell the job's lane, check the plist's working directory, retry the tick"))
+                                 "working directory on the External volume" + ack_note, "TCC stall: tell the job's lane, check the plist's working directory, retry the tick"))
     return found
 
 
@@ -463,6 +504,14 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
         p = Path(log)
         if p.exists():
             snap.launchd_tails[job] = (p.stat().st_mtime, p.read_text(errors="replace").splitlines()[-60:])
+    for job, ack in (json.loads(ACKS_FILE.read_text()) if ACKS_FILE.exists() else {}).items():
+        log = config["launchd_logs"].get(job)
+        if not log or not Path(log).exists():
+            continue
+        lines = Path(log).read_text(errors="replace").splitlines()
+        night = config["night_checks"].get(job)
+        dates = frozenset(m.group(1) for line in lines for m in [re.search(night["line_regex"], line)] if m) if night else frozenset()
+        snap.acks[job] = Ack(str(ack["reason"]), lines[int(ack["offset"]):], dates)
     if ASSIGNMENTS_FILE.exists():
         snap.assignments = [Assignment(a["lane"], a["item"], float(a["assigned_at"]), a.get("thread"), float(a.get("not_before", 0)), bool(a.get("open", True)))
                             for a in json.loads(ASSIGNMENTS_FILE.read_text())]
@@ -492,17 +541,26 @@ def apply_status_update(rows: list[dict], now: float) -> dict:
         "waiting_for_input": bool(r.get("waitingForInput"))} for r in rows}}
 
 
-def scan(repo: Path, write: bool) -> list[Finding]:
+def load_config(repo: Path) -> dict:
     config = json.loads(run(["git", "-C", str(repo), "show", "origin/main:.github/ci/lane-watch.json"]) or
                         (Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
     config = {**DEFAULTS, **config}
     if LOCAL_CONFIG.exists():
         config.update(json.loads(LOCAL_CONFIG.read_text()))
+    return config
+
+
+def scan(repo: Path, write: bool) -> list[Finding]:
+    config = load_config(repo)
     snap, samples = collect(repo, config)
     findings = evaluate(snap, config)
+    lapsed = [j for j, a in snap.acks.items() if ack_state(j, a, snap.now, config)[0] == "lapsed"]
     cooldown = json.loads(COOLDOWN_FILE.read_text()) if COOLDOWN_FILE.exists() else {}
     fire = due(findings, cooldown, snap.now, config["cooldown_min"])
     if write:
+        if lapsed:
+            acks = json.loads(ACKS_FILE.read_text())
+            write_private(ACKS_FILE, {j: a for j, a in acks.items() if j not in lapsed})
         for f in fire:
             cooldown[f.key] = snap.now
         write_private(COOLDOWN_FILE, cooldown)
@@ -595,6 +653,24 @@ def self_test() -> None:
     assert evaluate(Snapshot(now, launchd_tails={"nightly": (mins(45), bad)}), nightly) == [], "(g) a stale log is history"
     assert conds(Snapshot(now, launchd_tails={"nightly": (mins(2), ["fatal: Unable to read current working directory"])})) == {"launchd-tcc"}
     assert conds(Snapshot(now, launchd_tails={"nightly": (mins(2), ["gate green"])})) == set()
+    nc = {**nightly, "launchd_clear_markers": {"nightly": "^nightly: "}, "launchd_escalate": {"nightly": "bridge tick rc=[1-9]|NIGHTLY ALERT"},
+          "night_checks": {"nightly": {"start_utc": "06:00", "end_utc": "14:00", "grace_min": 15, "line_regex": r"night (\d{4}-\d\d-\d\d) at"}}}
+    at = lambda hh, mm: calendar.timegm((2026, 12, 16, hh, mm, 0))  # noqa: E731
+    today = frozenset({"2026-12-16"})
+
+    def acked(lines_since, when=at(7, 0), dates=today, tail=bad):
+        return evaluate(Snapshot(when, launchd_tails={"nightly": (when - 120, tail)}, acks={"nightly": Ack("awaiting FDA", lines_since, dates)}), nc)
+
+    assert acked([]) == [], "(g) acknowledged and nothing new: quiet"
+    assert acked(["2026-12-16T07:05:00Z bridge tick", "2026-12-16T07:05:01Z night 2026-12-16 at abc"]) == [], "(g) bridge ticker healthy: quiet"
+    assert "bridge ticker also failed" in acked(["bridge tick rc=1"])[0].detail, "(g) bridge ticker failure escalates"
+    assert acked(["NIGHTLY ALERT: probe failed"])[0].condition == "launchd-tcc"
+    assert "has not started" in acked([], when=at(6, 20), dates=frozenset())[0].detail, "(g) late night escalates"
+    assert acked([], when=at(6, 10), dates=frozenset()) == [], "(g) within the 15 min grace"
+    assert acked([], when=at(15, 0), dates=frozenset()) == [], "(g) after the window: no night expected"
+    assert acked(["nightly: outside the window"], tail=bad)[0].condition == "launchd-tcc", "(g) healthy launchd tick lapses the ack"
+    assert ack_state("nightly", Ack("r", ["nightly: ok"]), at(7, 0), nc)[0] == "lapsed"
+
     closed_item = Snapshot(now, assignments=[Assignment("lane2", "awaiting CoS assignment", mins(300), "t-lane2", 0.0, False)],
                            worktrees=[wt(unlanded=0, last_activity=mins(120))], thread_status={"t-lane2": ThreadStatus("completed", mins(90))}, thread_status_at=mins(1))
     assert conds(closed_item) == set(), "(e) an assignment marked not open never fires"
@@ -650,6 +726,12 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status-update", help="read a JSON list of t3_thread_list entries on stdin and store the snapshot")
+    a = sub.add_parser("ack")
+    a.add_argument("job")
+    a.add_argument("reason")
+    a.add_argument("--repo", type=Path, default=REPO)
+    u = sub.add_parser("unack")
+    u.add_argument("job")
     s = sub.add_parser("scan")
     s.add_argument("--repo", type=Path, default=REPO)
     s.add_argument("--no-write", action="store_true")
@@ -659,6 +741,15 @@ def main() -> int:
         return 0
     if args.cmd == "status-update":
         write_private(STATUS_FILE, apply_status_update(json.load(sys.stdin), time.time()))
+        return 0
+    if args.cmd in ("ack", "unack"):
+        acks = json.loads(ACKS_FILE.read_text()) if ACKS_FILE.exists() else {}
+        if args.cmd == "unack":
+            acks.pop(args.job, None)
+        else:
+            log = Path(load_config(args.repo)["launchd_logs"][args.job])
+            acks[args.job] = {"reason": args.reason, "offset": len(log.read_text(errors="replace").splitlines()), "since": time.time()}
+        write_private(ACKS_FILE, acks)
         return 0
     if args.cmd != "scan":
         ap.print_help()
