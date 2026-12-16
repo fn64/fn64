@@ -8,6 +8,11 @@
 //! deterministic, a muted run matches the driven run field for field until
 //! then, so any later divergence is caused by input. `--mute-from-s 0` is the
 //! no-input control.
+//!
+//! `--poke-at-s S` (with `--mute-from-s`) taps START once at that second of a
+//! muted run. Against the plain muted run it shows whether input still reaches
+//! the game when the policy's buttons change nothing (a busy or turn-based
+//! state, say): START pauses or opens a menu in nearly any state.
 
 #[allow(dead_code)]
 #[path = "../../corpus-reel/src/boot.rs"]
@@ -76,6 +81,7 @@ struct Args {
     fields: u64,
     policy: PathBuf,
     mute_from: Option<u64>,
+    poke_at: Option<u64>,
     save_type: Option<fn64_runtime::SaveType>,
     timeout_secs: u64,
     snap_every_fields: u64,
@@ -89,8 +95,12 @@ struct Args {
     controller_pak: bool,
 }
 
+/// The poke: one START tap as long as the policy's taps.
+const POKE_BUTTONS: u16 = 0x1000;
+const POKE_FIELDS: u64 = 6;
+
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
-[--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash] \
+[--seconds S] [--mute-from-s S [--poke-at-s S]] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census] \
 [--save-dir <dir> [--controller-pak]]";
 
@@ -100,6 +110,7 @@ fn parse_args() -> Args {
     let mut policy = None;
     let mut seconds = 180.0f64;
     let mut mute_from_s: Option<f64> = None;
+    let mut poke_at_s: Option<f64> = None;
     let mut save_type = None;
     let mut timeout_secs = 900u64;
     let mut snap_every_s = 0.0f64;
@@ -118,6 +129,7 @@ fn parse_args() -> Args {
             "--policy" => policy = Some(PathBuf::from(value("--policy"))),
             "--seconds" => seconds = value("--seconds").parse().expect("--seconds number"),
             "--mute-from-s" => mute_from_s = Some(value("--mute-from-s").parse().expect("--mute-from-s number")),
+            "--poke-at-s" => poke_at_s = Some(value("--poke-at-s").parse().expect("--poke-at-s number")),
             "--timeout-secs" => timeout_secs = value("--timeout-secs").parse().expect("--timeout-secs integer"),
             "--snap-every-s" => snap_every_s = value("--snap-every-s").parse().expect("--snap-every-s number"),
             "--ffmpeg" => ffmpeg = Some(PathBuf::from(value("--ffmpeg"))),
@@ -159,12 +171,17 @@ fn parse_args() -> Args {
         "--snap-every-s needs --ffmpeg (snapshots are encoded as PNG)"
     );
     assert!(!controller_pak || save_dir.is_some(), "--controller-pak needs --save-dir");
+    assert!(
+        poke_at_s.is_none_or(|p| mute_from_s.is_some_and(|m| p >= m)),
+        "--poke-at-s needs --mute-from-s at or before it"
+    );
     Args {
         rom: rom.unwrap_or_else(|| panic!("{USAGE}")),
         out_dir: out_dir.unwrap_or_else(|| panic!("{USAGE}")),
         policy: policy.unwrap_or_else(|| panic!("{USAGE}")),
         fields: to_fields(seconds),
         mute_from: mute_from_s.map(to_fields),
+        poke_at: poke_at_s.map(to_fields),
         save_type,
         timeout_secs,
         snap_every_fields,
@@ -306,6 +323,7 @@ struct Record<'a> {
     target_fields: u64,
     vi_fields: u64,
     mute_from: Option<u64>,
+    poke_at: Option<u64>,
     timed_out: bool,
     stopped_at_divergence: Option<u64>,
     cap_kind: &'static str,
@@ -337,6 +355,7 @@ fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Re
         target_fields: args.fields,
         vi_fields: run.trace.frame.len() as u64,
         mute_from: args.mute_from,
+        poke_at: args.poke_at,
         stopped_at_divergence: run.stopped_at_divergence,
         timed_out: run.timed_out,
         cap_kind: run.cap_kind,
@@ -655,7 +674,14 @@ fn main() {
         }
         let (decided, started) = driver.pad_for(field);
         let muted = args.mute_from.is_some_and(|m| field >= m);
-        let pad = if muted { PadState::NEUTRAL } else { decided };
+        let poking = args.poke_at.is_some_and(|p| (p..p + POKE_FIELDS).contains(&field));
+        let pad = if poking {
+            PadState { buttons: POKE_BUTTONS, ..PadState::NEUTRAL }
+        } else if muted {
+            PadState::NEUTRAL
+        } else {
+            decided
+        };
         pad_cell.set(pad);
         if let Some(h) = started {
             with_run(|run| {
