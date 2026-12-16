@@ -62,7 +62,7 @@ COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 STATUS_FILE = STATE_DIR / "lane-thread-status.json"
-DEFAULTS = {"status_fresh_min": 30, "known_breakage": [], "ignore_holders": [], "launchd_fresh_min": 30, "launchd_ok_markers": {},
+DEFAULTS = {"status_fresh_min": 10, "known_breakage": [], "ignore_holders": [], "launchd_fresh_min": 30, "launchd_ok_markers": {},
             "launchd_clear_markers": {}, "launchd_escalate": {}, "night_checks": {}}
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 ACKS_FILE = STATE_DIR / "lane-watch-acks.json"
@@ -118,6 +118,7 @@ class ThreadStatus:
     updated_at: float
     pending_tasks: int = 0
     waiting_for_input: bool = False
+    checked_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -210,7 +211,8 @@ def thread_verdict(snap: Snapshot, thread: str | None, config: dict) -> tuple[st
     """('unknown'|'active'|'idle', minutes idle). Idle means the thread is idle or completed, runs no background task and
     waits for no input; a status snapshot older than status_fresh_min is no evidence at all."""
     ts = snap.thread_status.get(thread or "")
-    if ts is None or snap.thread_status_at is None or snap.now - snap.thread_status_at > config["status_fresh_min"] * 60:
+    checked = ts.checked_at if ts is not None and ts.checked_at is not None else snap.thread_status_at
+    if ts is None or checked is None or snap.now - checked > config["status_fresh_min"] * 60:
         return "unknown", 0.0
     if ts.status not in ("idle", "completed") or ts.pending_tasks or ts.waiting_for_input:
         return "active", 0.0
@@ -519,7 +521,7 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
         raw = json.loads(STATUS_FILE.read_text())
         snap.thread_status_at = float(raw["written_at"])
         snap.thread_status = {t: ThreadStatus(v["status"], float(v["updated_at"]), int(v.get("pending_tasks", 0)),
-                                              bool(v.get("waiting_for_input", False))) for t, v in raw["threads"].items()}
+                                              bool(v.get("waiting_for_input", False)), v.get("checked_at")) for t, v in raw["threads"].items()}
     return snap, samples
 
 
@@ -532,13 +534,18 @@ def write_private(path: Path, payload: object) -> None:
     os.replace(tmp, path)
 
 
-def apply_status_update(rows: list[dict], now: float) -> dict:
-    """rows: the fields of a t3_thread_list entry (threadId, status, updatedAt ISO, pendingBackgroundTasks, waitingForInput)."""
-    return {"written_at": now, "threads": {r["threadId"]: {
+def apply_status_update(rows: list[dict], now: float, previous: dict | None = None) -> dict:
+    """rows: the fields of a t3_thread_list entry (threadId, status, updatedAt ISO, pendingBackgroundTasks, waitingForInput).
+    Each row is stamped when it was read and merged over the previous snapshot, so refreshing one environment's threads
+    never makes another environment's look fresh."""
+    threads = dict((previous or {}).get("threads", {}))
+    threads.update({r["threadId"]: {
         "status": r["status"],
         "updated_at": calendar.timegm(time.strptime(r["updatedAt"][:19], "%Y-%m-%dT%H:%M:%S")),
         "pending_tasks": len(r.get("pendingBackgroundTasks") or []),
-        "waiting_for_input": bool(r.get("waitingForInput"))} for r in rows}}
+        "waiting_for_input": bool(r.get("waitingForInput")),
+        "checked_at": now} for r in rows})
+    return {"written_at": now, "threads": threads}
 
 
 def load_config(repo: Path) -> dict:
@@ -686,7 +693,7 @@ def self_test() -> None:
     assert NOT_LANDABLE.search("1 wip(local): scratch") and not NOT_LANDABLE.search("1 cpu-runtime: charge stalls (#357)")
     upd = apply_status_update([{"threadId": "t1", "status": "waiting", "updatedAt": "2026-12-16T04:51:59.954Z",
                                 "pendingBackgroundTasks": [{"taskId": "x"}], "waitingForInput": False}], now)
-    assert upd["threads"]["t1"] == {"status": "waiting", "updated_at": 1797396719, "pending_tasks": 1, "waiting_for_input": False}
+    assert upd["threads"]["t1"] == {"status": "waiting", "updated_at": 1797396719, "pending_tasks": 1, "waiting_for_input": False, "checked_at": now}
 
     def with_thread(status: ThreadStatus | None, age_min: float = 1, **kw) -> Snapshot:
         asg = [Assignment("lane2", "#301", mins(300), "t-lane2", kw.pop("not_before", 0.0))]
@@ -720,6 +727,15 @@ def self_test() -> None:
         path = Path(td) / "out.json"
         write_private(path, {"ok": True})
         assert json.loads(path.read_text()) == {"ok": True} and oct(path.stat().st_mode & 0o777) == "0o600"
+    first = apply_status_update([{"threadId": "a", "status": "running", "updatedAt": "2026-12-16T00:00:00Z"}], now)
+    second = apply_status_update([{"threadId": "b", "status": "completed", "updatedAt": "2026-12-16T00:00:00Z"}], now + 900, first)
+    assert second["threads"]["a"]["checked_at"] == now and second["threads"]["b"]["checked_at"] == now + 900, "per-thread stamps survive a merge"
+    stale = Snapshot(now + 900, assignments=[Assignment("lane6", "x", mins(300), "a")], worktrees=[wt(unlanded=0, last_activity=mins(120))],
+                     thread_status={"a": ThreadStatus("completed", mins(90), checked_at=now)}, thread_status_at=now + 899)
+    assert conds(stale) == {"status-check"}, "(e) a thread read 15 min ago is not evidence, whatever the file's write time"
+    fresh = Snapshot(now + 300, assignments=stale.assignments, worktrees=stale.worktrees,
+                     thread_status={"a": ThreadStatus("completed", mins(90), checked_at=now)}, thread_status_at=now + 299)
+    assert conds(fresh) == {"idle-lane"}, "(e) read 5 min ago: fires"
     global LOCAL_CONFIG
     saved = LOCAL_CONFIG
     with tempfile.TemporaryDirectory() as d:
@@ -750,7 +766,8 @@ def main() -> int:
         self_test()
         return 0
     if args.cmd == "status-update":
-        write_private(STATUS_FILE, apply_status_update(json.load(sys.stdin), time.time()))
+        write_private(STATUS_FILE, apply_status_update(json.load(sys.stdin), time.time(),
+                                                       json.loads(STATUS_FILE.read_text()) if STATUS_FILE.exists() else None))
         return 0
     if args.cmd in ("ack", "unack"):
         acks = json.loads(ACKS_FILE.read_text()) if ACKS_FILE.exists() else {}

@@ -245,7 +245,7 @@ owner, is reported as "known main breakage, not the lane's fault" with who fixes
 over the window; a dead holder pid is reported at once), **idle-lane** (an open item in `lane-assignments.json` whose owning
 thread is idle or completed, with no background task and no pending input, for `lane_idle_min`; git quiet alone never
 fires it: a long run and a stall look alike there. The steward fills `lane-thread-status.json` from `t3_thread_list`
-(`lane-watch.py status-update`), and when that snapshot is missing or older than `status_fresh_min` for a lane that is
+(`lane-watch.py status-update`; each thread is stamped when read, from its own environment, and a refresh merges into the file), and when a lane's thread was read more than `status_fresh_min` (10) minutes ago, or never, and the lane is
 also quiet in git, the finding is `status-check`, a request to refresh it; an assignment's `not_before` holds it back until
 a scheduled start; `"open": false` closes an item awaiting reassignment), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
 **launchd-tcc** (EINTR, "Interrupted system call" or "Unable to read current working directory" in a launchd job's last tick: the
