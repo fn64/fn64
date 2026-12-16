@@ -305,6 +305,20 @@ class NightlyTests(unittest.TestCase):
                       report)
         self.assertIn(f"Bisect target: {prev[:12]}..{self.sha[:12]} (1 main commit(s); first bad in run #2).", report)
         self.assertIn(f"- {ROMS[0][:12]}: run #1 has no row for it; fix the watch entry.", report)
+        self.assertIn("## Crashes (default census, rc not 0, by first-failure signature)\n\n1 ROM(s) in 1 signature(s).\n\n"
+                      f"1. 1 ROM(s): `crates/fn64-abi/src/a.rs:1 | boom`\n   - {ROMS[2][:12]}: rc 101, 40 fields\n", report)
+        # A resolved entry is still checked; `report` rewrites the night's report with the current queue and code.
+        self.queue([{"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+                     "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}}],
+                   watch=[{"rom": ROMS[2][:16], "good_run": 1, "resolved": "cf5ad4988"}])
+        self.assertEqual(nightly.main(["report", "--date", night.dir.name, "--repo", str(REPO),
+                                       "--ledger-dir", str(self.ldir)]), 0)
+        report = (night.dir / "report.md").read_text()
+        self.assertIn(f"- {ROMS[2][:12]}: RECURS despite its fix cf5ad4988, fields 600 -> 40 at stage C", report)
+        self.assertNotIn(ROMS[0][:12] + ": run #1", report)
+        self.queue([], watch=[{"rom": ROMS[2][:12], "good_run": 1, "resolved": "not-a-sha"}])
+        with self.assertRaisesRegex(nightly.NightlyError, "watch entry"):
+            nightly.load_queue()
         self.queue([], watch=[{"rom": "XYZ", "good_run": 1}])
         with self.assertRaisesRegex(nightly.NightlyError, "watch entry"):
             nightly.load_queue()

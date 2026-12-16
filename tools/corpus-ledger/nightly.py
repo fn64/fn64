@@ -5,6 +5,7 @@
     nightly.py run [--date D] [--sha S] [--roms N] [--jobs ID,..] [--ignore-window]
                    [--ledger-dir DIR] [--summary F] [--detach]
     nightly.py status [--date D]
+    nightly.py report --date D [--ledger-dir DIR]   rewrite a night's report.md with this code
     nightly.py install [--repo R] | uninstall
 
 The queue is `queue.json` beside the nights (docs/CORPUS-LEDGER.md#nightly):
@@ -202,9 +203,11 @@ def load_queue(path: Path | None = None) -> dict:
             raise NightlyError(f"{path}: job {jid}: args must be strings")
     for w in q.get("watch", []):
         if not (isinstance(w, dict) and isinstance(w.get("rom"), str) and re.fullmatch(r"[0-9a-f]{12,64}", w["rom"])
-                and isinstance(w.get("good_run"), int) and w["good_run"] > 0 and isinstance(w.get("note", ""), str)):
+                and isinstance(w.get("good_run"), int) and w["good_run"] > 0 and isinstance(w.get("note", ""), str)
+                and re.fullmatch(r"[0-9a-f]{7,40}", str(w.get("resolved", "0" * 7)))):
             raise NightlyError(f"{path}: watch entry {w!r}: needs rom (a 12-64 hex sha256 prefix), good_run "
-                               "(the ledger run where it was last good) and an optional note")
+                               "(the ledger run where it was last good), an optional note and an optional "
+                               "resolved (the fixing commit, 7-40 hex)")
     by_id = {job["id"]: job for job in q["jobs"]}
     for job in q["jobs"]:
         for ref in ("diff_against", "select_from"):
@@ -764,6 +767,8 @@ def write_report(night: Night) -> None:
     run_id = night.job_state(base_job["id"]).get("run_id") if base_job else None
     out += ["", "## Top blocker clusters", ""]
     out += clusters(state, run_id) if run_id else ["No default census run tonight."]
+    out += ["", "## Crashes (default census, rc not 0, by first-failure signature)", ""]
+    out += crash_list(state, run_id) if run_id else ["No default census run tonight."]
     if base_job and base_job.get("diag_census"):
         out += ["", "## Unmodeled paths (default census, ranked by ROM count)", ""] + unmodeled_section(night, base_job)
         out += ["", "## Frozen registers (default census, ranked by ROM count)", ""] + frozen_section(night, base_job)
@@ -1011,10 +1016,12 @@ def watch_section(night: Night, V, state, tonight: int | None) -> list[str]:
     """Each watched ROM (queue `watch`) against the run where it was last good:
     whether tonight's default census reproduces the drop, and if so the
     bisect range, from that run to the first headline census-600f run that
-    shows it (a regression from the good row, or the same crash signature)."""
+    shows it (a regression from the good row, or the same crash signature).
+    A resolved entry is still checked, so a fix that stops holding is loud."""
     out = []
     for w in night.q["watch"]:
         rom, note = w["rom"], f" ({w['note']})" if w.get("note") else ""
+        fixed = w.get("resolved")
         good_run = next((r for r in state.runs if r["run_id"] == w["good_run"]), None)
         good = next((v for k, v in state.results.get(w["good_run"], {}).items() if k.startswith(rom)), None)
         if good_run is None or good is None:
@@ -1026,7 +1033,8 @@ def watch_section(night: Night, V, state, tonight: int | None) -> list[str]:
             continue
         found = V.regression(good, row, "census-600f")
         if not found:
-            out.append(f"- {rom[:12]}{note}: does not reproduce tonight (rc {row['rc']}, {row['vi_fields']} fields); "
+            verdict = f"resolved by {fixed[:12]}, holds tonight" if fixed else "does not reproduce tonight"
+            out.append(f"- {rom[:12]}{note}: {verdict} (rc {row['rc']}, {row['vi_fields']} fields); "
                        f"now: {row['signature'] or 'no signature'}.")
             continue
         later = [r for r in state.headline_runs() if r["kind"] == "census-600f"
@@ -1039,7 +1047,8 @@ def watch_section(night: Night, V, state, tonight: int | None) -> list[str]:
             span = f"{n} main commit(s)"
         except NightlyError:
             span = "not on main's first-parent chain"
-        out.append(f"- {rom[:12]}{note}: REPRODUCES, {found} (run #{good_run['run_id']} -> #{tonight}); now: "
+        again = f"RECURS despite its fix {fixed[:12]}" if fixed else "REPRODUCES"
+        out.append(f"- {rom[:12]}{note}: {again}, {found} (run #{good_run['run_id']} -> #{tonight}); now: "
                    f"{row['signature'] or 'no signature'}. Bisect target: {good_run['fn64_sha'][:12]}.."
                    f"{first_bad['fn64_sha'][:12]} ({span}; first bad in run #{first_bad['run_id']}).")
     return out
@@ -1123,6 +1132,23 @@ def clusters(state, run_id: int, top: int = 5) -> list[str]:
             for i, (sig, roms) in enumerate(ranked, 1)]
 
 
+def crash_list(state, run_id: int) -> list[str]:
+    """Every default-census ROM that exited nonzero, grouped by the ledger's
+    first-failure signature, groups with the most ROMs first."""
+    groups: dict[str, list[tuple[str, dict]]] = {}
+    for rom, row in state.results[run_id].items():
+        if row["rc"] not in (0, None):
+            groups.setdefault(row["signature"] or "no signature", []).append((rom, row))
+    if not groups:
+        return ["No ROM exited nonzero in tonight's default census."]
+    out = [f"{sum(map(len, groups.values()))} ROM(s) in {len(groups)} signature(s)."]
+    for i, (sig, roms) in enumerate(sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])), 1):
+        out += ["", f"{i}. {len(roms)} ROM(s): `{sig}`"]
+        out += [f"   - {rom[:12]}: rc {row['rc']}, {row['vi_fields'] if row['vi_fields'] is not None else '?'} fields"
+                for rom, row in sorted(roms)]
+    return out
+
+
 # --- commands ---------------------------------------------------------------------
 
 def take_lock():
@@ -1197,6 +1223,21 @@ def cmd_tick(ns) -> int:
     ns.ledger_dir = ns.summary = None
     subprocess.run(["git", "-C", str(ns.repo), "fetch", "-q", "origin", "main"], capture_output=True)
     return cmd_run(ns)
+
+
+def cmd_report(ns) -> int:
+    """Rewrite a night's report.md from its state and the ledger, with this code."""
+    if not (HOME / ns.date / "state.json").exists():
+        raise NightlyError(f"no night {ns.date}")
+    lock = take_lock()
+    if lock is None:
+        raise NightlyError("a nightly run holds the lock; report again once it ends")
+    with lock:
+        ns.sha, ns.roms, ns.jobs, ns.deadline, ns.summary = None, None, None, None, None
+        night = Night(ns, load_queue(), ns.date)
+        write_report(night)
+    print(f"nightly: rewrote {night.dir / 'report.md'}")
+    return 0
 
 
 def cmd_status(ns) -> int:
@@ -1293,6 +1334,11 @@ def main(argv=None) -> int:
     r.add_argument("--summary", help="latest-summary.json the scoreboard writes (default: the live one)")
     r.add_argument("--detach", action="store_true", help="run in a new session and return at once")
     r.set_defaults(func=cmd_run)
+    rp = sub.add_parser("report", help="rewrite a night's report.md with this code (no jobs run)")
+    rp.add_argument("--date", required=True)
+    rp.add_argument("--repo", default=str(DEFAULT_REPO))
+    rp.add_argument("--ledger-dir", help="ledger directory (default: the live ledger)")
+    rp.set_defaults(func=cmd_report)
     s = sub.add_parser("status")
     s.add_argument("--date")
     s.set_defaults(func=cmd_status)

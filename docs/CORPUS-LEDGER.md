@@ -620,6 +620,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   rule. When the drop reproduces, it prints a bisect target: from the good
   run's sha to the first later headline census-600f run that shows it (the
   drop itself, or the same crash signature), with its main commit count.
+  Once a fix lands, add `"resolved": <the fixing commit>`: the entry stays
+  checked and reads "resolved by <sha>, holds tonight" until the drop comes
+  back, when it reads RECURS with a new bisect range.
   Entries live in the private queue, so their ROM prefixes stay out of git.
 - **How hard:** each probe or capture holds one `run` pool slot. At most
   `max_slots` (6 at most) run together, and a new one starts only while the
@@ -642,6 +645,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   - each A/B arm's stage moves;
   - the top 5 failure signatures in the default census, with example ROM
     prefixes;
+  - every default-census ROM that exited nonzero, grouped by its
+    first-failure signature, groups with the most ROMs first, each ROM with
+    its exit code and fields;
   - the unmodeled paths and registers from the default census's diag
     census, ranked by ROM count. The ranking covers the work-queue kinds of
     docs/UNMODELED-CENSUS.md#ranking: refusals, unmodeled accesses,
@@ -690,6 +696,7 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   window retries.
 
     python3 tools/corpus-ledger/nightly.py status [--date D]
+    python3 tools/corpus-ledger/nightly.py report --date D   # rewrite D's report.md with this code
     python3 tools/corpus-ledger/nightly.py run --date selftest --roms 3 --ignore-window \
         --ledger-dir <copy> --summary <copy>   # dry run on 3 ROMs
     python3 tools/corpus-ledger/test_nightly.py
