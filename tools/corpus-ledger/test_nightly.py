@@ -719,10 +719,10 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(C.in_game_check([(600, 0), (6000, far), (6600, far)], cluster, 4500)[:2], (True, None))
         self.assertEqual(C.in_game_check([(6000, far), (6600, 3)], cluster, 4500)[:2], (False, C.TITLE_ONLY))
         self.assertEqual(C.in_game_check([(6000, far)], [], 4500)[0], None)
-        ok, pct, text = C.speed_check([10_000_000] * 100 + [20_000_000] * 3, 10, 60)
-        self.assertEqual((ok, pct), (True, 166.7))
-        self.assertEqual(C.speed_check([10_000_000] * 80 + [20_000_000] * 20, 0, 60)[:2], (False, 83.3))
-        self.assertEqual(C.speed_check([20_000_000] * 10, 0, 50)[:2], (True, 100.0))
+        self.assertEqual(C.speed_check([10_000_000] * 100 + [20_000_000] * 3, 10, 60)[:3], (True, 10.0, 166.7))
+        self.assertEqual(C.speed_check([10_000_000] * 80 + [20_000_000] * 20, 0, 60)[:3], (False, 20.0, 83.3))
+        self.assertEqual(C.speed_check([19_900_000] * 10, 0, 50)[:2], (True, 19.9))
+        self.assertEqual(C.speed_check([16_700_000] * 10, 0, 60)[0], False)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_cohort_dhash_reads_a_png_with_ffmpeg(self):
@@ -782,6 +782,7 @@ class NightlyTests(unittest.TestCase):
                          {"in_game": nightly_cohort.TITLE_ONLY, "play_10min": "stage-d:stalled",
                           "audio_correct": "stage-d:audio_silent", "full_speed": "perf:below-full-speed"})
         self.assertEqual((rows[ROMS[0]]["vi_rate_pct"], rows[ROMS[2]]["vi_rate_pct"]), (166.7, 83.3))
+        self.assertEqual((rows[ROMS[0]]["ms_per_vi_p95"], rows[ROMS[2]]["ms_per_vi_p95"]), (10.0, 20.0))
         self.assertIn("Stage A refused the ROM", rows[ROMS[1]]["evidence"]["full_speed"])
         self.assertEqual(rows[ROMS[0]]["check_basis"],
                          {"audio_correct": "proxy", "in_game": "heuristic", "saves_persist": "needs-manual"})
@@ -798,8 +799,8 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(queued["stage-d:stalled"]["rom_sha12"], [ROMS[2][:12]])
         report = (night.dir / "report.md").read_text()
         self.assertIn("## Playable cohort", report)
-        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | ? | 166.7% |", report)
-        self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | FAIL | FAIL | ? | 83.3% |", report)
+        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | ? | 10.00 |", report)
+        self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | FAIL | FAIL | ? | 20.00 |", report)
         self.assertNotIn(str(root / "roms"), (night.dir / "cohort" / "cohort.jsonl").read_text())
         for bad in ({"work_dir": "rel"}, {"parallel": 0}):
             self.queue([{"id": "c", "kind": "cohort", "priority": 1, "enabled": True, "work_dir": "/w", **bad}])

@@ -1778,9 +1778,11 @@ class RecordTests(unittest.TestCase):
 
     def test_a_signal_build_slot_names_signs_the_crash_and_stored_exit_128_becomes_unknown_signal(self):
         rows = [{"sha256": ROMS[0], "rc": 139, "signal": "SIGSEGV"}, {"sha256": ROMS[1], "rc": 134, "signal": "SIGABRT"},
-                {"sha256": ROMS[2], "rc": 128}, {"sha256": ROMS[3], "rc": 1}]
+                {"sha256": ROMS[2], "rc": 128}, {"sha256": ROMS[3], "rc": 1},
+                {"sha256": ROMS[4], "rc": 128, "panic_msg": "raw triangle exceeds a bound", "counters_from": "panic_hook"}]
+        # A panic hook that recorded no site exits 128 itself: no signal.
         self.assertEqual([normalize.runtime_result(r["sha256"], r, "census-600f").signature for r in rows],
-                         ["signal:SIGSEGV", "signal:SIGABRT", "signal:unknown", "exit:1"])
+                         ["signal:SIGSEGV", "signal:SIGABRT", "signal:unknown", "exit:1", "exit:128"])
         with self.assertRaisesRegex(normalize.SourceError, "not a signal name"):
             normalize.runtime_result(ROMS[0], {"sha256": ROMS[0], "rc": 139, "signal": "segv"}, "census-600f")
         # Rows recorded before: rc 128 was signed exit:128. resign re-reads them from the stored rc.
@@ -1794,12 +1796,16 @@ class RecordTests(unittest.TestCase):
             run_id = store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="census-600f", scope="main",
                                                       label="old", started_at="2026-12-01T00:00:00+00:00", recorded_at="t",
                                                       source_file="f", source_digest="d"), results)
+        # An earlier pass also re-signed the panic row; this one undoes that.
+        with store.write_txn(conn):
+            store.add_resigns(conn, [(run_id, ROMS[4], "signal:unknown", "stored-rc")], "t0")
         rc, out = self.cli("--no-summary", "resign")
         self.assertEqual(rc, 0, out)
-        self.assertIn("1 results re-signed", out)
+        self.assertIn("2 results re-signed", out)
         state = views.load_state(conn, self.index_rows())
         got = {rom: (row["signature"], row["signature_class"]) for rom, row in state.results[run_id].items()}
-        self.assertEqual(got, {ROMS[2]: ("signal:unknown", "signal"), ROMS[3]: ("exit:1", "exit")})
+        self.assertEqual(got, {ROMS[2]: ("signal:unknown", "signal"), ROMS[3]: ("exit:1", "exit"),
+                               ROMS[4]: ("exit:128", "exit")})
         self.assertIn("0 results re-signed", self.cli("--no-summary", "resign")[1])
 
     def test_resign_reads_stored_text_and_a_lane_reasons_file_and_appends_only(self):
@@ -1947,6 +1953,40 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             conn.execute("DELETE FROM rescope")
 
+    def test_impact_freshness_greys_entries_measured_before_a_landing_on_their_issue(self):
+        import impact
+        repo = self.root / "repo"
+        repo.mkdir()
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+
+        def commit(msg):
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", msg], check=True, env=env)
+            return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        measured = commit("render: a first try (#27)")
+        fix = commit("render: retire state-only packets (#7)\n\nEvidence cites #8 and #279.")
+        later = commit("docs: unrelated")
+        with mock.patch.object(ledger, "REPO", repo):
+            ledger.contains.cache_clear()
+            landed = ledger.issue_landings()
+            self.assertEqual(landed, {7: fix, 27: measured})
+            doc = {"queue": [
+                {"issue": 7, "measured_sha": measured}, {"issue": 7, "measured_sha": later},
+                {"issue": 27, "measured_sha": measured}, {"issue": None, "measured_sha": measured},
+                {"issue": 7, "measured_sha": None}, {"issue": 8, "measured_sha": measured}]}
+            impact.freshness(doc, landed.get, ledger.contains)
+            ledger.contains.cache_clear()
+        self.assertEqual([(e["landed_sha"], e["stale"]) for e in doc["queue"]],
+                         [(fix, True), (fix, False), (measured, False), (None, None), (fix, None), (None, None)])
+        entry = {"rank": 1, "weighted_reach": 3, "roms": 1, "by_block": {"boot": 1, "draw": 0, "late": 0, "aot": 0},
+                 "owner": "Lane 2", "issue": 7, "last_moved_sha": measured, "signature": "a | b"}
+        lines = impact.top_lines({"queue": [{**entry, **doc["queue"][0]}, {**entry, **doc["queue"][1], "rank": 2}]})
+        self.assertIn(f"| _1_ | _3_ | _1_ | _1/0/0/0_ | _Lane 2_ | _#7 STALE ({fix[:10]} landed)_ | _{measured[:10]}_ "
+                      f"| _{measured[:10]}_ | `a \\| b` |", lines)
+        self.assertIn(f"| 2 | 3 | 1 | 1/0/0/0 | Lane 2 | #7 | {later[:10]} | {measured[:10]} | `a \\| b` |", lines)
+
     def test_impact_queue_ranks_signatures_by_weighted_reach_with_one_owner_each(self):
         # ROM 0, 1: no VI (boot); ROM 2: VI but a uniform picture (draw); ROM 3: a picture, Stage D
         # stops at D1 (late); ROM 4: D2 and clean, but Stage A refuses it.
@@ -1983,6 +2023,9 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(owners["perf:below-full-speed"], "Lane 8 (AOT perf)")
         self.assertTrue(all(isinstance(e["owner"], str) for e in doc["queue"]))
         self.assertEqual(doc["queue"][0]["last_moved_sha"], self.sha_b)
+        self.assertEqual((doc["queue"][0]["measured_sha"], doc["queue"][0]["stale"]), (self.sha_b, None))
+        perf = next(e for e in doc["queue"] if e["signature"] == "perf:below-full-speed")
+        self.assertEqual((perf["measured_sha"], perf["measured_run"]), (None, None))
         self.assertEqual(doc["queue"][0]["by_block"], {"boot": 2, "draw": 0, "late": 0, "aot": 0})
         self.assertEqual({c["rom_sha12"]: c["blocking_signatures"] for c in doc["cohort"]},
                          {ROMS[3][:12]: ["stage-d:late_input_ignored", "perf:below-full-speed"],

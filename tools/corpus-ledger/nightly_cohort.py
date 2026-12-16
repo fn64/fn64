@@ -10,10 +10,11 @@ Each ROM of an approved cohort (fn64.corpus-cohort.v1 files in the cohort dir) g
   IN_GAME_SNAPS lit snapshots after the policy's menu phase sit more than DHASH_FAR bits (of 64)
   from every lit snapshot of the control run and of the driven run's menu phase. A heuristic:
   the control holds the title and attract loop, the menu phase the menus;
-- the driven run's input replayed for SPEED_FIELDS fields on the night's AOT K10 build (the
-  release dynamic K10 when Stage A refuses the ROM): full_speed is the p5, over the fields after
-  the menu phase, of one VI period over the emulation thread's CPU time per field, against the
-  ROM header's region (60 Hz NTSC, 50 Hz PAL; another country code leaves it unmeasured);
+- the driven run's input replayed for SPEED_FIELDS fields on the perf-aot build (the night's AOT
+  K10 at the perf job's preset and run environment; the release dynamic K10 when Stage A refuses
+  the ROM): full_speed passes when the p95 of ms/VI (emulation-thread CPU per field) over the fields
+  after the menu phase is under one VI period of the ROM header's region (1000/60 ms NTSC,
+  20 ms PAL; another country code leaves it unmeasured);
 - saves_persist stays unmeasured, needs-manual: fn64-stage-d and K10 keep saves in memory only.
 
 A failed check carries a signature (check_signatures); ledger impact ranks it by corpus reach.
@@ -167,14 +168,16 @@ def in_game_check(driven: list[tuple[int, int]], cluster: list[int], menu_fields
                               f"left the title/menu cluster"
 
 
-def speed_check(cpu_ns: list[int], from_field: int, hz: int) -> tuple[bool, float, str]:
-    period_ns = 1e9 / hz
-    rates = sorted(100 * period_ns / ns for ns in cpu_ns[from_field:] if ns > 0)
-    if not rates:
+def speed_check(cpu_ns: list[int], from_field: int, hz: int) -> tuple[bool, float, float, str]:
+    """Full speed: the p95 of AOT ms/VI (emulation-thread CPU per field) under one VI period, 1000/60 or
+    1000/50 ms. Also the VI rate that p95 sustains, as a percentage of `hz`."""
+    ms = sorted(ns / 1e6 for ns in cpu_ns[from_field:] if ns > 0)
+    if not ms:
         raise ValueError("no timed field after the menu phase")
-    p5 = rates[max(0, round(0.05 * (len(rates) - 1)))]
-    return p5 >= 100, round(p5, 1), f"p5 {p5:.1f}%, p50 {statistics.median(rates):.1f}% of {hz} Hz over " \
-                                    f"{len(rates)} fields (emulation-thread CPU per field)"
+    p95 = ms[min(len(ms) - 1, round(0.95 * (len(ms) - 1)))]
+    budget = 1000 / hz
+    return p95 < budget, round(p95, 3), round(100 * budget / p95, 1), \
+        f"p95 {p95:.2f} ms/VI (mean {statistics.mean(ms):.2f}) against {budget:.2f} ms at {hz} Hz over {len(ms)} fields"
 
 
 # -- the job --
@@ -235,7 +238,8 @@ class CohortJob:
         N.write_json(record, run)
         return run
 
-    def speed(self, entry: dict, rom: Path, run: dict, hz: int, tools, src: Path) -> tuple[bool | None, float | None, str]:
+    def speed(self, entry: dict, rom: Path, run: dict, hz: int, tools, src: Path
+              ) -> tuple[bool | None, float | None, float | None, str]:
         d = N.private_dir(self.jdir / entry["sha256"][:12] / "speed")
         pads = d / "pads.json"
         pads.write_text(json.dumps(pads_from_holds(run["trace"].get("holds", []), SPEED_FIELDS)))
@@ -258,10 +262,10 @@ class CohortJob:
         r = json.loads(record.read_text()) if record.exists() else {}
         cpu = r.get("field_cpu_ns") or []
         if p.returncode != 0 or r.get("outcome") != "completed" or len(cpu) != SPEED_FIELDS:
-            return None, None, f"unmeasured: the {path} replay ended {r.get('outcome') or 'without a record'} " \
+            return None, None, None, f"unmeasured: the {path} replay ended {r.get('outcome') or 'without a record'} " \
                                f"(exit {p.returncode}) after {len(cpu)} fields"
-        ok, pct, text = speed_check(cpu, int(self.menu_s * FPS), hz)
-        return ok, pct, f"{text}, {path}, the play run's input replayed"
+        ok, p95, pct, text = speed_check(cpu, int(self.menu_s * FPS), hz)
+        return ok, p95, pct, f"{text}, {path}, the play run's input replayed"
 
     def measure(self, entry: dict, stage_d: Path, policy: Path, tools, src: Path) -> dict:
         rom = Path(entry["path"])
@@ -297,19 +301,19 @@ class CohortJob:
         basis["in_game"] = "heuristic"
         with rom.open("rb") as f:
             code, hz = region_hz(f.read(64))
-        speed_pct = None
+        speed_pct = speed_p95 = None
         if hz is None:
             put("full_speed", None, None, f"unmeasured: ROM destination code {code!r} names no VI rate")
         elif not flags:
             put("full_speed", None, None, "unmeasured: the play run presented no field")
         else:
-            ok, speed_pct, text = self.speed(entry, rom, play, hz, tools, src)
+            ok, speed_p95, speed_pct, text = self.speed(entry, rom, play, hz, tools, src)
             put("full_speed", ok, impact.SLOW, text)
         put("saves_persist", None, None, SAVES_MANUAL)
         basis["saves_persist"] = "needs-manual"
         return {"sha256": entry["sha256"], "fn64_sha": self.night.sha, "night": self.night.dir.name,
                 "measured_at": utc_now(), "region": code, "checks": checks, "evidence": evidence,
-                "check_signatures": sigs, "check_basis": basis, "vi_rate_pct": speed_pct,
+                "check_signatures": sigs, "check_basis": basis, "vi_rate_pct": speed_pct, "ms_per_vi_p95": speed_p95,
                 "policy_sha256": play.get("policy_sha256")}
 
     def roms(self) -> list[dict]:
@@ -338,7 +342,8 @@ class CohortJob:
                 row = next((r for k, r in rows.items() if k.startswith(c["rom"])), None)
                 if row is None:
                     continue
-                c.update({k: row[k] for k in ("checks", "evidence", "check_signatures", "check_basis", "vi_rate_pct")})
+                c.update({k: row[k] for k in ("checks", "evidence", "check_signatures", "check_basis", "vi_rate_pct",
+                                              "ms_per_vi_p95")})
                 c["measured"] = {k: row[k] for k in ("fn64_sha", "night", "measured_at")}
                 n += 1
             doc["generated_at"], doc["fn64_sha"] = utc_now(), self.night.sha

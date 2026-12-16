@@ -325,6 +325,11 @@ def _selector_field(row: dict) -> str | None:
     return selector
 
 
+def panicked_without_site(row: dict) -> bool:
+    """A panic hook ran (its message or counters are in the row) but no site was recorded."""
+    return bool(row.get("panic_msg")) or row.get("counters_from") == "panic_hook"
+
+
 def _signal_name(row: dict) -> str | None:
     """The signal build-slot named for a child it saw killed (`build-slot: child killed by
     signal:<NAME> (exit N)`), which the nightly census carries as `signal`."""
@@ -382,7 +387,7 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     elif res.timed_out:
         res.signature = sig.timeout_signature("wall")
     elif rc not in (0, None):
-        res.signature = sig.signal_signature(rc, _signal_name(row))
+        res.signature = sig.signal_signature(rc, _signal_name(row), panicked=panicked_without_site(row))
     elif kind == "diag" and _top_spin_pc(row) and not res.vi_irqs:
         res.signature = sig.spin_signature(_top_spin_pc(row))
     elif rc == 0 and res.non_uniform is False and res.vi_irqs is not None:

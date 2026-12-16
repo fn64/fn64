@@ -614,9 +614,10 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     - a driven fn64-stage-d run of 600 emulated seconds (36,000 fields) on
       the Stage D policy, with a snapshot every 10 s;
     - a no-input control run of 300 s;
-    - that run's input replayed for 9,000 fields on the AOT K10 build in
-      the job's `work_dir`, or on the release dynamic K10 when Stage A
-      refuses the ROM.
+    - that run's input replayed for 9,000 fields on the perf-aot build
+      (AOT K10 at the perf job's preset and run environment, in the job's
+      `work_dir`), or on the release dynamic K10 when Stage A refuses the
+      ROM.
 
     The checks:
     - `boots`: a lit frame.
@@ -625,10 +626,11 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     - `in_game` (heuristic): two lit snapshots after the policy's menu phase
       whose dHash sits more than 12 bits from every lit snapshot of the
       control run and of the menu phase.
-    - `full_speed`: the p5, after the menu phase, of one VI period over the
-      emulation thread's CPU time per field. The VI rate is 60 Hz or 50 Hz
-      from the ROM header's destination code; any other code leaves the
-      check unmeasured.
+    - `full_speed`: passes when the p95 of ms/VI (emulation-thread CPU per
+      field) after the menu phase is under one VI period: 1000/60 ms (NTSC)
+      or 20 ms (PAL), from the ROM header's destination code. Any other code
+      leaves the check unmeasured. `vi_rate_pct` is the VI rate that p95
+      sustains.
     - `audio_correct` (proxy): fails on no nonzero PCM, a 5 s silence gap
       or 2 s without an AI buffer. It never passes, because nothing logs
       the guest's AI rate.
@@ -637,7 +639,7 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
 
     Rows go to `<night>/cohort/cohort.jsonl`, and the measured fields go
     into the cohort file: `checks`, `evidence`, `check_signatures`,
-    `check_basis`, `vi_rate_pct` and `measured`. Curated fields stay as they
+    `check_basis`, `vi_rate_pct`, `ms_per_vi_p95` and `measured`. Curated fields stay as they
     are. A failed check carries a signature (a crash signature,
     `stage-d:stalled`, `stage-d:audio_silent`, `perf:below-full-speed`,
     `cohort:in_game:title-menu-only`, `cohort:audio:silence-gap` or
@@ -800,6 +802,15 @@ override), its issue number, `filed` or `unfiled`, and the last main sha
 where the set of ROMs with that signature changed between two runs of one
 kind.
 
+Freshness: each entry names the sha its newest data measured
+(`measured_sha`; for a cohort-only entry, the cohort job's sha). It also
+names `landed_sha`, the newest main commit whose subject names the entry's
+issue (`(#279)`). Commit bodies are not read, since evidence text cites
+issues a commit does not change. `stale` is true when that landing is not
+in the measured sha's history, false when it is, and null with no issue or
+when git cannot tell. The report's top 15 shows "measured at" and prints a
+stale row in italics, marked STALE, so lanes re-measure before chasing it.
+
 Cohorts (`~/.local/state/pm/fn64-corpus-audit/cohort/cohort-*.json`,
 `fn64.corpus-cohort.v1`, private) are a discovery source, not a work unit:
 
@@ -904,7 +915,9 @@ A child that build-slot runs and a signal kills exits `128 + signo` (SIGSEGV
 the row's `signal` field, and the ledger signs the row `signal:<NAME>`; a
 `signal` that is not a `SIG...` name refuses the row. Before pm 9d3c654a
 build-slot exited 128 for any signal and named none, so a row with `rc` 128
-and no `signal` signs `signal:unknown`, never `exit:128`.
+and no `signal` signs `signal:unknown`. The exception is a row whose own panic
+hook ran without recording a site (`panic_msg`, or `panic_hook` counters):
+that row exited 128 itself and keeps `exit:128`.
 
 A raw-DPC command refusal (fn64-render-wgpu's `{location}: {detail}`, e.g.
 the `task_batch.rs:505` plan-decode panic) prints the command's stream
@@ -942,7 +955,9 @@ every view reads it in place of the stored signature):
 - `ledger resign` reads each stored panic row's own stored text, and its
   `combiner_selector` field. It re-signs each stored `exit:<n>` row from its
   stored `rc` and `signal` (source `stored-rc`), so `exit:128` rows become
-  `signal:unknown`.
+  `signal:unknown`. Rows whose panic hook ran keep `exit:128`; on 2026-12-16
+  a first pass missed that for diag runs #377 and #413, and the next pass
+  restored them.
 - `ledger resign --run N --reasons FILE` takes a lane's reasons for one run
   whose stored rows were cut: lines of `<ROM sha256 prefix, 12+ characters>
   <text>`, the text ending `wire opcode 0x..: <detail>` or holding the

@@ -931,12 +931,12 @@ def cohort_section() -> list[str]:
             continue
         out += [f"{doc['name']}: ? is unmeasured; audio_correct is a proxy that can only fail; saves_persist "
                 "needs a manual check.", "",
-                "| ROM | measured at | " + " | ".join(COHORT_CHECKS) + " | VI p5 | blocking |",
+                "| ROM | measured at | " + " | ".join(COHORT_CHECKS) + " | p95 ms/VI | blocking |",
                 "|---|---|" + "---|" * len(COHORT_CHECKS) + "---|---|"]
         for c in doc["roms"]:
             checks = c.get("checks") or {}
             at = (c.get("measured") or {}).get("fn64_sha", "")[:10] or "never"
-            rate = f"{c['vi_rate_pct']}%" if c.get("vi_rate_pct") is not None else "?"
+            rate = f"{c['ms_per_vi_p95']:.2f}" if c.get("ms_per_vi_p95") is not None else "?"
             out.append(f"| {c['rom'][:12]} | {at} | " + " | ".join(COHORT_MARK[checks.get(k)] for k in COHORT_CHECKS)
                        + f" | {rate} | {len(c.get('signatures') or [])} |")
         out.append("")

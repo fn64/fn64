@@ -200,12 +200,13 @@ UNKNOWN_SIGNAL_RC = 128
 SIGNAL_NAME = re.compile(r"SIG[A-Z0-9]+")
 
 
-def signal_signature(rc: int, name: str | None = None) -> str:
+def signal_signature(rc: int, name: str | None = None, panicked: bool = False) -> str:
     """Process killed by a signal (negative rc, or the signal build-slot named) or exiting nonzero
-    without a panic record."""
+    without a panic site. A row that recorded a panic without its site (`panicked`) exited 128 by its
+    own hook, not by a signal."""
     if name is not None:
         return f"signal:{name}"
-    if rc == UNKNOWN_SIGNAL_RC:
+    if rc == UNKNOWN_SIGNAL_RC and not panicked:
         return "signal:unknown"
     if rc < 0:
         try:

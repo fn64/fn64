@@ -47,29 +47,29 @@ def latest_rows(state: views.State, kind: str) -> dict[str, tuple[dict, object]]
     return out
 
 
-def blocks(state: views.State, roms: list[str]) -> dict[str, list[tuple[str, str]]]:
-    """Per ROM, the (block class, signature) pairs gating it: at most one on the dynamic ladder, plus
-    any Stage A refusal."""
+def blocks(state: views.State, roms: list[str]) -> dict[str, list[tuple[str, str, dict]]]:
+    """Per ROM, the (block class, signature, run) triples gating it: at most one on the dynamic ladder,
+    plus any Stage A refusal."""
     census, stage_d, gate = latest_rows(state, CENSUS), latest_rows(state, STAGE_D), latest_rows(state, GATE)
     out: dict[str, list[tuple[str, str]]] = {}
     for rom in roms:
-        got: list[tuple[str, str]] = []
-        c = census.get(rom, (None, None))[1]
-        d = stage_d.get(rom, (None, None))[1]
+        got: list[tuple[str, str, dict]] = []
+        crun, c = census.get(rom, (None, None))
+        drun, d = stage_d.get(rom, (None, None))
         if c is not None:
             if not views.metric(c, "B", CENSUS):
                 if c["signature"]:
-                    got.append(("boot", c["signature"]))
+                    got.append(("boot", c["signature"], crun))
             elif not views.metric(c, "NU", CENSUS):
                 if c["signature"]:
-                    got.append(("draw", c["signature"]))
+                    got.append(("draw", c["signature"], crun))
             elif d is not None and d["d_tier"] != "D2" and d["signature"]:
-                got.append(("late", d["signature"]))
+                got.append(("late", d["signature"], drun))
             elif views.crashed(c) and c["signature"]:
-                got.append(("late", c["signature"]))
-        g = gate.get(rom, (None, None))[1]
+                got.append(("late", c["signature"], crun))
+        grun, g = gate.get(rom, (None, None))
         if g is not None and g["stage_a"] == "refuse" and g["signature"]:
-            got.append(("aot", g["signature"]))
+            got.append(("aot", g["signature"], grun))
         if got:
             out[rom] = got
     return out
@@ -141,15 +141,19 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
     by_rom = blocks(state, roms)
     entries: dict[str, dict] = {}
 
-    def add(sig: str, block: str, rom: str, source: str) -> None:
-        e = entries.setdefault(sig, {"signature": sig, "roms": {}, "sources": set()})
+    def add(sig: str, block: str, rom: str, source: str, run=None, sha: str | None = None) -> None:
+        e = entries.setdefault(sig, {"signature": sig, "roms": {}, "sources": set(), "run": None, "shas": set()})
         if WEIGHTS[block] > WEIGHTS.get(e["roms"].get(rom, ""), 0):
             e["roms"][rom] = block
         e["sources"].add(source)
+        if run is not None and (e["run"] is None or views.run_order(run) > views.run_order(e["run"])):
+            e["run"] = run
+        if sha:
+            e["shas"].add(sha)
 
-    for rom, pairs in by_rom.items():
-        for block, sig in pairs:
-            add(sig, block, rom, "corpus")
+    for rom, triples in by_rom.items():
+        for block, sig, run in triples:
+            add(sig, block, rom, "corpus", run)
     cohort_out = []
     keys = {r[:12]: r for r in roms}
     slow = None
@@ -158,16 +162,17 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
             rom = keys.get(c["rom"][:12])
             if rom is None:
                 continue
-            sigs = [sig for _, sig in by_rom.get(rom, [])]
+            sigs = [sig for _, sig, _ in by_rom.get(rom, [])]
+            measured = (c.get("measured") or {}).get("fn64_sha")
             for check, sig in failed_checks(c).items():
                 if sig is None:
                     raise ValueError(f"cohort {doc['name']} ROM {c['rom'][:12]}: {check} failed with no check_signatures entry")
                 if sig == SLOW:
                     slow = slow_roms(state, roms) if slow is None else slow
                     for other in slow | {rom}:
-                        add(SLOW, "late", other, "cohort")
+                        add(SLOW, "late", other, "cohort", sha=measured)
                 else:
-                    add(sig, "late", rom, "cohort")
+                    add(sig, "late", rom, "cohort", sha=measured)
                 if sig not in sigs:
                     sigs.append(sig)
             cohort_out.append({"cohort": doc["name"], "rom_sha12": rom[:12], "blocking_signatures": sigs,
@@ -186,6 +191,8 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
             "owner": meta.get("owner_lane") or owner_of(sig),
             "issue": filed, "status": "filed" if filed else "unfiled",
             "last_moved_sha": sha, "last_moved_run": run_id,
+            "measured_sha": e["run"]["fn64_sha"] if e["run"] is not None else min(e["shas"]) if len(e["shas"]) == 1 else None,
+            "measured_run": e["run"]["run_id"] if e["run"] is not None else None,
             "sources": sorted(e["sources"]), "rom_sha12": sorted(r[:12] for r in e["roms"]),
             "sinks": reach == 1 and e["sources"] == {"cohort"} and sig not in last_blockers,
         })
@@ -195,19 +202,37 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
     return {"schema": SCHEMA, "weights": WEIGHTS, "field_ms": round(FIELD_MS, 3), "queue": out, "cohort": cohort_out}
 
 
+def freshness(doc: dict, landing_of, contains) -> dict:
+    """Mark each filed entry stale when the newest main commit landed on its issue (`landing_of(issue)`)
+    is not in the history of the sha its newest data measured: lanes re-measure before they chase it.
+    `contains(change, sha)` is True, False, or None when git cannot tell."""
+    for e in doc["queue"]:
+        landed = landing_of(e["issue"]) if e["issue"] else None
+        inside = contains(landed, e["measured_sha"]) if landed and e["measured_sha"] else None
+        e["landed_sha"], e["stale"] = landed, None if inside is None else not inside
+    return doc
+
+
 def top_lines(doc: dict, top: int = 15) -> list[str]:
     q = doc["queue"]
     if not q:
         return ["Nothing blocks a ROM on latest main."]
     out = [f"{len(q)} signature(s); weights boot {WEIGHTS['boot']}, draw {WEIGHTS['draw']}, late {WEIGHTS['late']}, "
            f"Stage A refusal {WEIGHTS['aot']}. Lanes take their next item from the top.", "",
-           "| # | weighted | ROMs | boot/draw/late/A | owner | status | last moved | signature |",
-           "|---|---|---|---|---|---|---|---|"]
+           "STALE rows (in italics): a commit landed on the issue after the newest data was measured; re-measure "
+           "before working from them.", "",
+           "| # | weighted | ROMs | boot/draw/late/A | owner | status | measured at | last moved | signature |",
+           "|---|---|---|---|---|---|---|---|---|"]
     for e in q[:top]:
         b = e["by_block"]
         status = f"#{e['issue']}" if e["issue"] else "unfiled"
+        if e.get("stale"):
+            status += f" STALE ({e['landed_sha'][:10]} landed)"
         moved = (e["last_moved_sha"] or "?")[:10]
         sig = e["signature"].replace("|", "\\|")[:120]
-        out.append(f"| {e['rank']} | {e['weighted_reach']} | {e['roms']} | {b['boot']}/{b['draw']}/{b['late']}/{b['aot']} "
-                   f"| {e['owner'] or 'UNOWNED'} | {status} | {moved} | `{sig}` |")
+        cells = [str(e["rank"]), str(e["weighted_reach"]), str(e["roms"]), f"{b['boot']}/{b['draw']}/{b['late']}/{b['aot']}",
+                 e["owner"] or "UNOWNED", status, (e.get("measured_sha") or "?")[:10], moved]
+        if e.get("stale"):
+            cells = [f"_{c}_" for c in cells]
+        out.append("| " + " | ".join(cells) + f" | `{sig}` |")
     return out

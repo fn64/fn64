@@ -4,6 +4,9 @@
   "rules": [
     {"match": "^(refuse|boot-capture|discover):", "lane": "Lane 3 (#721/#765 Stage A)"},
     {"match": "dispatch_lle\\.rs.*instruction admission bound", "lane": "Lane 1 (RSP bound)"},
+    {"match": "ZMODE_INTER coverage wrap", "lane": "MBP Lane 6 (#271)"},
+    {"match": "raw-DPC plan reached execution with zero TMEM loads", "lane": "Lane 2 (#279)"},
+    {"match": "^stage-d:late_input_ignored$", "lane": "MBP Lane 5 (explore START-first)"},
     {"match": "render-wgpu|crates/fn64-render/|crates/fn64-render-wgpu/", "lane": "Lane 2C (renderer)"},
     {"match": "^stall:(no-vi|no-pi|vi-no-rsp-task|pi-no-rsp-task)", "lane": "Lane 4 (early boot)"},
     {"match": "^stall:(audio-no-gfx|gfx-uniform)", "lane": "Lane 2 (#722)"},

@@ -85,8 +85,14 @@ def warn_unaliased(conn, index: list[dict]) -> None:
 
 # --- git -------------------------------------------------------------------
 
+GIT_TIMEOUT_S = 120
+
+
 def git(*argv: str) -> str | None:
-    proc = subprocess.run(["git", "-C", str(REPO), *argv], capture_output=True, text=True)
+    try:
+        proc = subprocess.run(["git", "-C", str(REPO), *argv], capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
@@ -107,9 +113,28 @@ def contains(change: str, sha: str | None) -> bool | None:
     this clone lacks)."""
     if not sha:
         return None
-    rc = subprocess.run(["git", "-C", str(REPO), "merge-base", "--is-ancestor", change, sha],
-                        capture_output=True).returncode
+    try:
+        rc = subprocess.run(["git", "-C", str(REPO), "merge-base", "--is-ancestor", change, sha],
+                            capture_output=True, timeout=GIT_TIMEOUT_S).returncode
+    except subprocess.TimeoutExpired:
+        return None
     return {0: True, 1: False}.get(rc)
+
+
+ISSUE_IN_SUBJECT = re.compile(r"#(\d+)(?!\d)")
+
+
+def issue_landings() -> dict[int, str]:
+    """Issue number -> the newest main commit whose subject names it (`(#279)`). Bodies are not read:
+    evidence text cites issues a commit does not change."""
+    ref = next((r for r in MAIN_REFS if git("rev-parse", "--verify", "--quiet", r)), None)
+    log = git("log", "--format=%H%x09%s", ref) if ref else None
+    out: dict[int, str] = {}
+    for line in (log or "").splitlines():
+        sha, _, subject = line.partition("\t")
+        for n in ISSUE_IN_SUBJECT.findall(subject):
+            out.setdefault(int(n), sha)
+    return out
 
 
 def candidate_base(sha: str | None) -> str | None:
@@ -732,7 +757,8 @@ def impact_queue(conn, index: list[dict], cohort_dir: Path | None) -> dict:
     rules = owner_rules()
     cohorts = impact.read_cohorts(cohort_dir) if cohort_dir else []
     doc = impact.build(state, views.index_keys(state, index), lambda sig: owner_for(sig, rules), cohorts)
-    return {"generated_at": now_iso(), **doc}
+    landed = issue_landings()
+    return {"generated_at": now_iso(), **impact.freshness(doc, landed.get, contains)}
 
 
 def cmd_impact(args) -> None:
@@ -831,14 +857,15 @@ def cmd_resign(args) -> None:
             unknown = new.endswith(signature.REASON_UNKNOWN) and (r["run_id"], r["rom_sha256"]) in current
             if new != r["signature"] and not unknown:
                 todo.append((r["run_id"], r["rom_sha256"], new, "stored-text"))
-        # Before pm 9d3c654a, build-slot's exit 128 meant a child killed by an unnamed signal.
+        # Before pm 9d3c654a, build-slot's exit 128 meant a child killed by an unnamed signal. A row
+        # whose own panic hook exited 128 keeps exit:128, and an earlier re-sign that missed it is undone.
         for r in conn.execute("SELECT run_id, rom_sha256, signature, rc, raw FROM results WHERE signature_class IN ('exit', 'signal')"):
             raw = json.loads(r["raw"]) if r["raw"] else {}
-            name = raw.get("signal") if isinstance(raw, dict) and isinstance(raw.get("signal"), str) else None
+            raw = raw if isinstance(raw, dict) else {}
+            name = raw.get("signal") if isinstance(raw.get("signal"), str) else None
             if r["rc"] is not None and r["signature"].startswith("exit:"):
-                new = signature.signal_signature(r["rc"], name)
-                if new != r["signature"]:
-                    todo.append((r["run_id"], r["rom_sha256"], new, "stored-rc"))
+                new = signature.signal_signature(r["rc"], name, panicked=normalize.panicked_without_site(raw))
+                todo.append((r["run_id"], r["rom_sha256"], new, "stored-rc"))
     stored = {(r["run_id"], r["rom_sha256"]): r["signature"] for r in conn.execute("SELECT run_id, rom_sha256, signature FROM results")}
     todo = [t for t in todo if current.get(t[:2], stored[t[:2]]) != t[2]]
     with store.write_txn(conn):
