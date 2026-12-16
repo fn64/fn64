@@ -165,7 +165,7 @@ impl CommittedViState {
         vi: fn64_render::ViPresentation,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
     ) -> Result<Option<(Vec<u8>, Option<Arc<RdramHiddenCoverage>>)>, RenderError> {
-        if self.deferred_targets.is_empty() || vi.blanked {
+        if self.deferred_targets.is_empty() || vi.source_blanked() {
             return Ok(None);
         }
         let footprint: Option<PhysicalRange> = vi

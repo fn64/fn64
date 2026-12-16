@@ -300,7 +300,7 @@ fn admitted_filters(vi: ViPresentation) -> Result<(), ViScanoutRefusal> {
     if filters.pixel_type == ViPixelType::Reserved {
         return Err(ViScanoutRefusal::ReservedPixelType);
     }
-    if vi.blanked || filters.pixel_type == ViPixelType::Blank {
+    if vi.source_blanked() || filters.pixel_type == ViPixelType::Blank {
         return Ok(());
     }
     if vi.fade.is_some() {
@@ -326,7 +326,7 @@ impl SourceGeometry {
         let Some(window) = registers.active_window() else {
             return Ok(None);
         };
-        if vi.blanked || filters.pixel_type == ViPixelType::Blank {
+        if vi.source_blanked() || filters.pixel_type == ViPixelType::Blank {
             return Ok(None);
         }
         let (bytes_per_pixel, pixel_type) = match filters.pixel_type {
@@ -359,13 +359,6 @@ impl SourceGeometry {
             });
         }
         let stride_pixels = registers.width();
-        if stride_pixels == 0 {
-            return Err(RenderError::Backend {
-                backend: "render-wgpu-vi-scanout",
-                reason: "VI WIDTH programs a zero source stride for an active scanout image"
-                    .to_string(),
-            });
-        }
         let origin = registers.origin();
         if bytes_per_pixel == 2 && !origin.is_multiple_of(2) {
             return Err(RenderError::InvalidViSourceAlignment {
@@ -588,7 +581,9 @@ pub(crate) fn scan_out_rgba5551_source_field(
     let Some(window) = registers.active_window() else {
         return Ok(None);
     };
-    if !vi.blanked && registers.filters().pixel_type != ViPixelType::Rgba16 {
+    if registers.width() == 0
+        || (!vi.blanked && registers.filters().pixel_type != ViPixelType::Rgba16)
+    {
         return Ok(None);
     }
     let origin = registers.origin();

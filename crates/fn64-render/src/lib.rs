@@ -500,14 +500,7 @@ impl ViScanoutRegisters {
     pub const WORD_COUNT: usize = 14;
 
     pub fn from_words(words: [u32; Self::WORD_COUNT]) -> Self {
-        let active_window = ViActiveWindow::try_from_registers(words[9], words[10]);
-        if active_window.is_some() {
-            assert_ne!(
-                words[2] & 0x0fff,
-                0,
-                "VI WIDTH has zero effective source stride for an active scanout image"
-            );
-        }
+        let _ = ViActiveWindow::try_from_registers(words[9], words[10]);
         let _ = ViResampleControl::from_registers(words[12], words[13], words[0], words[4] & 1);
         Self { words }
     }
@@ -628,6 +621,12 @@ pub struct ViPresentation {
 }
 
 impl ViPresentation {
+    /// A retrace can latch the output window before a usable VI_WIDTH.
+    /// Keep the raw register image and output extent even on black fields.
+    pub fn source_blanked(self) -> bool {
+        self.blanked || self.scanout.registers().is_some_and(|regs| regs.width() == 0)
+    }
+
     /// Guest-programmed active digital output lines for this exact field.
     ///
     /// This is deliberately distinct from the physical source-row footprint:
@@ -2579,22 +2578,23 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "VI WIDTH has zero effective source stride")]
-    fn vi_scanout_registers_reject_zero_source_stride() {
-        let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
-        words[9] = 0x006c_02ec;
-        words[10] = 0x0025_01ff;
-        let _ = ViScanoutRegisters::from_words(words);
-    }
-
-    #[test]
-    #[should_panic(expected = "VI WIDTH has zero effective source stride")]
-    fn vi_scanout_registers_reject_width_with_only_unused_bits() {
-        let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
-        words[2] = 0x1000;
-        words[9] = 0x006c_02ec;
-        words[10] = 0x0025_01ff;
-        let _ = ViScanoutRegisters::from_words(words);
+    fn vi_zero_stride_retains_live_registers_and_has_no_source() {
+        for width in [0, 0x1000] {
+            let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
+            words[0] = 2;
+            words[2] = width;
+            words[9] = 0x006c_02ec;
+            words[10] = 0x0025_01ff;
+            let regs = ViScanoutRegisters::from_words(words);
+            assert_eq!(regs.words(), words);
+            assert_eq!(regs.width(), 0);
+            assert!(regs.active_window().is_some());
+            let vi = ViPresentation {
+                scanout: ViScanoutState::Registers(regs),
+                ..ViPresentation::default()
+            };
+            assert_eq!(programmed_vi_source_footprint(vi).unwrap(), None);
+        }
     }
 
     #[test]

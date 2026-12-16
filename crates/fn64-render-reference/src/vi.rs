@@ -34,7 +34,7 @@ pub(crate) fn scanout(
         inactive.clear(0, 0, 0, 255);
         return Ok(inactive);
     }
-    if presentation.blanked || filters.pixel_type == ViPixelType::Blank {
+    if presentation.source_blanked() || filters.pixel_type == ViPixelType::Blank {
         if let Some(window) = active_window {
             output = output_with_geometry(source, window.output_width(), window.output_height());
         }

@@ -3893,3 +3893,25 @@ fn vi_filter_holds_last_complete_row_at_physical_edge() {
         ));
     }
 }
+
+#[test]
+fn vi_zero_stride_preserves_output_extent_without_a_source_read() {
+    let rdram = fresh_rdram();
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    for status in [0, 2, 3] {
+        let regs = live_registers(status, 0xffffff, 0, 0, 4, 0, 4, 1024, 1024);
+        for blanked in [false, true] {
+            let mut vi = presentation(regs);
+            vi.blanked = blanked;
+            let field = scan_out_guest_rdram(vi, &memory).unwrap();
+            assert_eq!((field.width, field.height), (4, 2));
+            assert!(field.rgba8.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+            assert!(scan_out_rgba5551_source_field(vi, &memory)
+                .unwrap()
+                .is_none());
+        }
+        assert_agrees_with_reference(&rdram, regs);
+    }
+    let reserved = live_registers(1, 0, 0, 0, 4, 0, 4, 1024, 1024);
+    assert!(scan_out_guest_rdram(presentation(reserved), &memory).is_err());
+}

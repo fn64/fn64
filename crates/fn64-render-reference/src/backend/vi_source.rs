@@ -75,7 +75,7 @@ pub(super) fn vi_source_geometry_with_bottom_halo(
     let Some(window) = registers.active_window() else {
         return Ok(None);
     };
-    if vi.blanked || filters.pixel_type == ViPixelType::Blank {
+    if vi.source_blanked() || filters.pixel_type == ViPixelType::Blank {
         return Ok(None);
     }
     let (bytes_per_pixel, layout) = match filters.pixel_type {

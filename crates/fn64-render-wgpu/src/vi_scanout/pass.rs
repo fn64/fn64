@@ -386,7 +386,7 @@ impl<'a> CpuFramebufferSlice<'a> {
         let Some(window) = registers.active_window() else {
             return Ok(None);
         };
-        if vi.blanked {
+        if vi.source_blanked() {
             return Ok(None);
         }
         let Some(format) = ViPixelFormat::from_vi_pixel_type(filters.pixel_type)? else {
@@ -404,13 +404,8 @@ impl<'a> CpuFramebufferSlice<'a> {
                 ),
             });
         };
-        let Some(stride) = ViSourceStride::new(registers.width()) else {
-            return Err(RenderError::Backend {
-                backend: "render-wgpu-vi-scanout",
-                reason: "VI WIDTH programs a zero source stride for an active scanout image"
-                    .to_string(),
-            });
-        };
+        let stride = ViSourceStride::new(registers.width())
+            .expect("an unblanked source has a nonzero VI_WIDTH");
         let origin = ViRdramOrigin::aligned(registers.origin(), format)?;
         let rows_u64 = source_rows(registers, output_dimensions.height(), filters);
         let geometry = SourceGeometry {

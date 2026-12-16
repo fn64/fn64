@@ -22,6 +22,19 @@ next lane doesn't argue it again and a capture can settle it later.
   rules, RSP DMA bank select, libultra semantics). Cite the manual in the
   commit instead.
 
+## Active VI window with zero stride
+
+- **Decision** — `ViPresentation::source_blanked` treats zero effective
+  `VI_WIDTH` as a black field. Preserve the live words and active extent,
+  continue retraces and resume reads once a stride is programmed. Reserved
+  pixel types still fail validation.
+- **Evidence** — `e34165bdcfcf` latches an active window with no stride.
+  [N64brew VI_WIDTH](https://n64brew.dev/wiki/Video_Interface) defines the
+  12-bit width but leaves this transient output unspecified.
+- **Alternatives and capture** — set the width to zero for one field between
+  two distinct test patterns on hardware. Compare black with a repeated
+  source row and the previous field.
+
 ## VI filter reads beyond installed RDRAM
 
 - **Decision** — the reference and wgpu scanouts use their existing held-edge
