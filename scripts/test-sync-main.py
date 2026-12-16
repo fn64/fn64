@@ -11,9 +11,17 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent / "sync-main.sh"
 HERE = Path(__file__).resolve().parent
 FRESH = HERE / "check-base-fresh.sh"
-# The caller's freshness overrides and gate variables never reach a fixture: cases set their own.
-ENV = {**{k: v for k, v in os.environ.items() if not k.startswith(("FN64_LAND_", "FN64_GATE", "FN64_BUILD"))},
-       "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+def fixture_env(environ):
+    """No FN64_* (FN64_LANE names the gate's holder, the FN64_LAND_/GATE/BUILD ones change what
+    it checks) and no GIT_* (a GIT_DIR from a hook would point git at the real repository) reach a
+    fixture: cases set their own."""
+    return {**{k: v for k, v in environ.items() if not k.startswith(("FN64_", "GIT_"))}, **IDENTITY}
+
+
+ENV = fixture_env(os.environ)
 
 
 def sh(cwd, *cmd, check=True):
@@ -21,6 +29,13 @@ def sh(cwd, *cmd, check=True):
     if check and r.returncode != 0:
         raise AssertionError(f"{cmd}: {r.stderr}")
     return r
+
+
+class FixtureEnv(unittest.TestCase):
+    def test_caller_lane_gate_and_git_variables_never_reach_a_fixture(self):
+        env = fixture_env({"FN64_LANE": "lane3", "FN64_LAND_BASE_LIMIT": "1", "FN64_GATE_RUN": "x",
+                           "FN64_BUILD_SLOT": "off", "GIT_DIR": "/real/.git", "PATH": "/bin", "HOME": "/h"})
+        self.assertEqual(env, {"PATH": "/bin", "HOME": "/h", **IDENTITY})
 
 
 class Repos(unittest.TestCase):
@@ -270,6 +285,12 @@ FN64_BUILD_SLOT_HELD=1 exec "$@"
         r = self.gate(FN64_GATE_RUN="1")  # land.sh's gate: land.sh already checked, the train re-stacks
         self.assertNotIn("refused", r.stderr)
         self.assertIn("slot -- ", self.wrapper_log.read_text(), "it went on through the slot wrapper")
+
+    def test_the_gate_holder_is_fn64_lane_when_set(self):
+        r = self.gate("--fast", FN64_LANE="lane-7")
+        self.assertNotIn("refused", r.stderr)
+        self.assertIn(f"gate-run --holder lane-7 -- {self.work.resolve()}/scripts/local-gate.sh --fast",
+                      self.wrapper_log.read_text())
 
     def test_stale_ok_and_fast_pass_through_both_wrappers_unchecked(self):
         self.stale()
