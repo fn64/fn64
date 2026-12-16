@@ -139,5 +139,37 @@
       "path": "{common}/fn64-main-watch/alive.json",
       "max_min": 10
     }
-  }
+  },
+  "queue_top_n": 5,
+  "queue_max_age_h": 48,
+  "owner_lanes": [
+    {
+      "match": "^Lane 2 \\(",
+      "lane": "lane2"
+    },
+    {
+      "match": "^Lane 3",
+      "lane": "lane3"
+    },
+    {
+      "match": "^MBP Lane 5",
+      "lane": "lane5"
+    },
+    {
+      "match": "^MBP Lane 6",
+      "lane": "lane6"
+    },
+    {
+      "match": "^Lane 9",
+      "lane": "lane9"
+    },
+    {
+      "match": "^Lane 11",
+      "lane": "lane11"
+    },
+    {
+      "match": "^(Stage D|Ledger)",
+      "lane": "ledger"
+    }
+  ]
 }

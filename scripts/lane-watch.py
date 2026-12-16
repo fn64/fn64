@@ -22,6 +22,11 @@ past its cooldown, so a quiet loop prints nothing.
   (f) lock-load   ship-lock held past ship_lock_min, or load1 above load_max for load_min minutes
   (g') launchd-stale a periodic writer (heartbeats in the settings: the util sampler's fn64-util.jsonl, main-watch's alive.json)
                   has not touched its file for max_min minutes: a stuck job, which writes nothing and so never trips (g)
+  (h) queue       the ledger's impact queue (nightly/impact-queue.json, read-only here) against lane-assignments.json,
+                  for the CoS only: a top-queue_top_n item whose owner has no open lane (owner label -> lane through
+                  owner_lanes; an issue number named in an open assignment also counts as owned), two open assignments
+                  naming the same issue, and a lane whose only issue sits in the bottom half of the queue while a
+                  top item is unowned. Owners are labels, not threads, so this names a route and never nudges a lane
   (g) launchd-tcc a launchd job's last tick logged EINTR, "Interrupted system call" or "Unable to read current working
                   directory" (the tick is what follows the last launchd_ok_markers line of its log; a log older than
                   launchd_fresh_min is history)
@@ -65,7 +70,9 @@ SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 STATUS_FILE = STATE_DIR / "lane-thread-status.json"
 DEFAULTS = {"status_fresh_min": 10, "known_breakage": [], "ignore_holders": [], "launchd_fresh_min": 30, "launchd_ok_markers": {},
-            "launchd_clear_markers": {}, "launchd_escalate": {}, "night_checks": {}, "heartbeats": {}}
+            "launchd_clear_markers": {}, "launchd_escalate": {}, "night_checks": {}, "heartbeats": {},
+            "queue_top_n": 5, "queue_max_age_h": 48, "owner_lanes": []}
+QUEUE_FILE = STATE_DIR / "nightly/impact-queue.json"
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 ACKS_FILE = STATE_DIR / "lane-watch-acks.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
@@ -148,6 +155,7 @@ class Snapshot:
     thread_status_at: float | None = None
     acks: dict[str, Ack] = field(default_factory=dict)
     heartbeat_at: dict[str, float | None] = field(default_factory=dict)
+    queue: list[dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -325,6 +333,46 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
             since = "never written" if at is None else f"silent {(now - at) / 60:.0f} min"
             found.append(Finding("launchd-stale", name, f"periodic writer {since} (limit {limit} min)",
                                  "a stuck launchd job: find its process (git under launchd?), tell the owning lane, restart the job"))
+    return found + queue_findings(snap, config)
+
+
+def queue_findings(snap: Snapshot, config: dict) -> list[Finding]:
+    """(h): the impact queue against the open assignments. Flags go to the CoS; nothing here nudges a lane."""
+    if snap.queue is None or snap.assignments is None:
+        return []
+    open_items = [a for a in snap.assignments if a.open]
+    issues_of = {a.lane: set(re.findall(r"#(\d+)", a.item)) for a in open_items}
+    open_lanes = {a.lane for a in open_items}
+    rules = [(re.compile(r["match"]), r["lane"]) for r in config["owner_lanes"]]
+
+    def owned(item: dict) -> bool:
+        lane = next((ln for rx, ln in rules if rx.search(str(item.get("owner") or ""))), None)
+        issue = str(item.get("issue") or "")
+        return lane in open_lanes or bool(issue and any(issue in nums for nums in issues_of.values()))
+
+    top = [i for i in snap.queue if i["rank"] <= config["queue_top_n"]]
+    unowned: dict[str, list[dict]] = {}
+    for item in top:
+        if not owned(item):
+            unowned.setdefault(str(item.get("owner") or "none"), []).append(item)
+    found = [Finding("queue", f"unowned:{owner}", "rank " + ", ".join(f"{i['rank']} ({i['signature'][:50]}, {i['roms']} ROMs)" for i in items)
+                     + f" in the top {config['queue_top_n']} with no open lane for \"{owner}\"", "tell the CoS only: assign or re-route the owner")
+             for owner, items in unowned.items()]
+    by_issue: dict[str, list[str]] = {}
+    for lane, nums in issues_of.items():
+        for n in nums:
+            by_issue.setdefault(n, []).append(lane)
+    for n, lanes in sorted(by_issue.items()):
+        if len(lanes) > 1:
+            found.append(Finding("queue", f"duplicate:#{n}", f"lanes {', '.join(sorted(lanes))} both have #{n} in their open item",
+                                 "tell the CoS only: two lanes on one failure"))
+    if unowned:
+        half = len(snap.queue) / 2
+        for lane, nums in sorted(issues_of.items()):
+            ranks = [i["rank"] for i in snap.queue if str(i.get("issue") or "") in nums]
+            if ranks and min(ranks) > half:
+                found.append(Finding("queue", f"bottom-half:{lane}", f"{lane}'s issue(s) rank {min(ranks)} of {len(snap.queue)} while a top item is unowned",
+                                     "tell the CoS only: consider re-pointing the lane"))
     return found
 
 
@@ -529,6 +577,8 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
     if ASSIGNMENTS_FILE.exists():
         snap.assignments = [Assignment(a["lane"], a["item"], float(a["assigned_at"]), a.get("thread"), float(a.get("not_before", 0)), bool(a.get("open", True)))
                             for a in json.loads(ASSIGNMENTS_FILE.read_text())]
+    if QUEUE_FILE.exists() and now - QUEUE_FILE.stat().st_mtime <= config["queue_max_age_h"] * 3600:
+        snap.queue = json.loads(QUEUE_FILE.read_text()).get("queue")
     if STATUS_FILE.exists():
         raw = json.loads(STATUS_FILE.read_text())
         snap.thread_status_at = float(raw["written_at"])
@@ -754,6 +804,24 @@ def self_test() -> None:
     fresh = Snapshot(now + 300, assignments=stale.assignments, worktrees=stale.worktrees,
                      thread_status={"a": ThreadStatus("completed", mins(90), checked_at=now)}, thread_status_at=now + 299)
     assert conds(fresh) == {"idle-lane"}, "(e) read 5 min ago: fires"
+    qcfg = {**config, "owner_lanes": [{"match": "^Lane 3", "lane": "lane3"}, {"match": "^MBP Lane 6", "lane": "lane6"}]}
+    q = [{"rank": 1, "owner": "Lane 3 (x)", "issue": None, "signature": "refuse:a", "roms": 9},
+         {"rank": 2, "owner": "Lane 2C (renderer)", "issue": 279, "signature": "task_batch.rs:9", "roms": 15},
+         {"rank": 3, "owner": "Lane 4 (early boot)", "issue": None, "signature": "stall:no-vi", "roms": 5},
+         {"rank": 4, "owner": "MBP Lane 6 (#271)", "issue": 271, "signature": "zmode", "roms": 4}]
+    asg = [Assignment("lane3", "regressions", mins(60), "t3"), Assignment("lane6", "#271 ZMODE_INTER", mins(60), "t6"),
+           Assignment("lane5", "#271 explore", mins(60), "t5")]
+    got = {f.lane: f for f in evaluate(Snapshot(now, queue=q, assignments=asg), qcfg) if f.condition == "queue"}
+    assert set(got) == {"unowned:Lane 4 (early boot)", "unowned:Lane 2C (renderer)", "duplicate:#271", "bottom-half:lane5", "bottom-half:lane6"}, f"(h) {sorted(got)}"
+    assert "rank 3" in got["unowned:Lane 4 (early boot)"].detail, "(h) names the rank"
+    asg2 = asg[:1] + [Assignment("lane5", "#279 raw dpc", mins(60), "t5")]
+    assert {f.lane for f in evaluate(Snapshot(now, queue=q, assignments=asg2), qcfg) if f.condition == "queue"} == {"unowned:Lane 4 (early boot)", "unowned:MBP Lane 6 (#271)"}, "(h) an issue named by a lane is owned"
+    asg3 = asg[:1] + [Assignment("lane5", "#271", mins(60), "t5", open=False)]
+    assert not [f for f in evaluate(Snapshot(now, queue=q[:2], assignments=asg3), qcfg) if f.condition == "queue" and f.lane.startswith("duplicate")], "(h) closed items do not count"
+    low = q + [{"rank": n, "owner": "x", "issue": 900 + n, "signature": "s", "roms": 1} for n in range(5, 12)]
+    asg4 = asg[:1] + [Assignment("lane5", "#909", mins(60), "t5")]
+    assert "bottom-half:lane5" in {f.lane for f in evaluate(Snapshot(now, queue=low, assignments=asg4), qcfg)}, "(h) bottom-half lane while a top item is unowned"
+    assert [f for f in evaluate(Snapshot(now, queue=None, assignments=asg), qcfg) if f.condition == "queue"] == [], "(h) no queue file, no opinion"
     global LOCAL_CONFIG
     saved = LOCAL_CONFIG
     with tempfile.TemporaryDirectory() as d:
