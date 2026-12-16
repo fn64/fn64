@@ -33,7 +33,7 @@ use crate::hardware_address::direct_mapped_physical_address;
 use crate::owner_proof::OwnerAssessment;
 use crate::resolve::{IndirectProofState, IndirectResolutionKind};
 use crate::snapshot::{BankSnapshotV1, OwnerBlockerKind, ProgramSnapshotV1};
-use fn64_cpu_runtime::{CpuRunCounts, CpuRunMode, CpuRunReceipt};
+use fn64_cpu_runtime::{CpuRunCounts, CpuRunMode, CpuRunReceipt, UnbackedFetchRegion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -225,6 +225,34 @@ impl ClassifiedDestination {
     }
 }
 
+/// Unsupported destinations that compile to an `UnbackedTransferTarget`
+/// fault. The scoreboard still counts them `outside_all_mappings`; the AOT
+/// gate subtracts them from its blocking count (DISCOVER-PLAN, "Transfers
+/// into memory that holds no code").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnbackedTargetStubs {
+    pub no_device: u64,
+    pub absent_device: u64,
+}
+
+impl UnbackedTargetStubs {
+    pub fn total(self) -> u64 {
+        self.no_device + self.absent_device
+    }
+}
+
+pub fn unbacked_target_stubs(audit: &[UnsupportedDestinationAuditV1]) -> UnbackedTargetStubs {
+    let mut stubs = UnbackedTargetStubs::default();
+    for destination in audit {
+        match destination.trap_stub_region() {
+            Some(UnbackedFetchRegion::NoDevice) => stubs.no_device += 1,
+            Some(UnbackedFetchRegion::AbsentDevice) => stubs.absent_device += 1,
+            None => {}
+        }
+    }
+    stubs
+}
+
 /// The concrete control-transfer shape that introduced an unsupported target.
 ///
 /// This is diagnostic provenance, not a new execution authority. In
@@ -247,6 +275,17 @@ pub enum ConcreteTransferKind {
     PlainFallthrough,
     DelayEntryContinuation,
     RanOffEndFallthrough,
+}
+
+impl ConcreteTransferKind {
+    /// A jump, call or taken branch whose target is an immediate, which
+    /// generated code transfers to (or faults at) without runtime resolution.
+    pub fn names_static_target(self) -> bool {
+        matches!(
+            self,
+            Self::Tail | Self::Call | Self::BranchTaken { .. } | Self::BranchLikelyTaken { .. }
+        )
+    }
 }
 
 /// One concrete successor emitted by a CFG terminator.
@@ -288,6 +327,23 @@ pub struct UnsupportedDestinationAuditV1 {
     pub destination_va: u32,
     pub reason: DestinationReason,
     pub incoming: Vec<IncomingTransferV1>,
+}
+
+impl UnsupportedDestinationAuditV1 {
+    /// The region of an `outside_all_mappings` target that holds no code,
+    /// when every incoming edge names it statically, so the generated
+    /// transfer faults there. A resolved indirect edge reaches the runtime
+    /// resolver instead, and keeps the target unsupported.
+    pub fn trap_stub_region(&self) -> Option<UnbackedFetchRegion> {
+        if self.reason != DestinationReason::OutsideAllMappings || self.incoming.is_empty() {
+            return None;
+        }
+        let region = UnbackedFetchRegion::classify(self.destination_va)?;
+        self.incoming
+            .iter()
+            .all(|edge| edge.kind.names_static_target())
+            .then_some(region)
+    }
 }
 
 /// Block-proof refusal relevant to one retained dynamic concrete destination.

@@ -34,7 +34,7 @@
 //! to guarantee.
 
 use fn64_cpu_runtime::decoder::{decode, Instruction, Reg};
-use fn64_cpu_runtime::execution::{BankId, BankWordKind};
+use fn64_cpu_runtime::execution::{BankId, BankWordKind, UnbackedFetchRegion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -1146,6 +1146,16 @@ impl ExecutionDomain<'_> {
     }
 }
 
+/// The fault exit for a static transfer into memory that holds no code; the
+/// gate counts these targets instead of refusing the ROM.
+fn unbacked_transfer_fault(bank: BankId, target: u32) -> Option<String> {
+    let region = UnbackedFetchRegion::classify(target)?;
+    Some(format!(
+        "BlockExit::Fault(CpuFault {{ at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X})), kind: CpuFaultKind::UnbackedTransferTarget {{ region: fn64_cpu_runtime::execution::UnbackedFetchRegion::{region:?} }} }})",
+        bank.get()
+    ))
+}
+
 fn emit_proven_or_resolved_transfer(
     out: &mut String,
     bank: BankId,
@@ -1154,7 +1164,9 @@ fn emit_proven_or_resolved_transfer(
     indent: usize,
 ) {
     let pad = " ".repeat(indent);
-    if domain.contains(target) {
+    if let Some(fault) = unbacked_transfer_fault(bank, target) {
+        let _ = writeln!(out, "{pad}finish!({fault});");
+    } else if domain.contains(target) {
         let _ = writeln!(
             out,
             "{pad}finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X}))));",
@@ -1173,7 +1185,10 @@ fn emit_call_transfer(
     domain: &ExecutionDomain<'_>,
     indent: usize,
 ) {
-    if domain.calls.pinned_host(target) {
+    if let Some(fault) = unbacked_transfer_fault(bank, target) {
+        let pad = " ".repeat(indent);
+        let _ = writeln!(out, "{pad}finish!({fault});");
+    } else if domain.calls.pinned_host(target) {
         let pad = " ".repeat(indent);
         let _ = writeln!(
             out,
@@ -1409,7 +1424,9 @@ fn emit_conditional_transfer(
 }
 
 fn transfer_expression(bank: BankId, target: u32, domain: &ExecutionDomain<'_>) -> String {
-    if domain.contains(target) {
+    if let Some(fault) = unbacked_transfer_fault(bank, target) {
+        fault
+    } else if domain.contains(target) {
         format!(
             "BlockExit::Transfer(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X})))",
             bank.get()

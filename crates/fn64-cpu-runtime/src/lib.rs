@@ -376,6 +376,7 @@ pub use execution::{
     GeneratedRunnerSourceAttestationV2, GenerationError, GuestPc, InstructionBudget,
     InstructionWordIdentity, ProgramArtifactIdentity, ProgramError,
     ProgramIdentityEvidenceSnapshot, ProgramIdentitySource, ResolvedInstruction, TransferResolver,
+    UnbackedFetchRegion,
     CATALOG_RESOLVER_EXCEPTION_VECTORS_V1, CATALOG_RESOLVER_POLICY_NAME_V1,
     GENERATED_RUNNER_RUNTIME_SOURCE_SCHEMA_V1, GENERATED_RUNNER_RUNTIME_SOURCE_SCHEMA_V2,
     GENERATED_RUNNER_SOURCE_ATTESTATION_SCHEMA_V2, GENERATED_RUNNER_SOURCE_BINDING_DOMAIN_V2,

@@ -355,6 +355,46 @@ impl fmt::Display for ExecutionKey {
     }
 }
 
+/// A direct-mapped (KSEG0/KSEG1) instruction address whose physical location
+/// holds nothing fn64 executes, so a static transfer there compiles to a
+/// loud fault instead of refusing the whole ROM.
+///
+/// Physical map: n64brew "Memory map" and libultra `rcp.h`. RDRAM, the
+/// Expansion Pak range, SP DMEM/IMEM and their mirrors (0x0400_0000 to
+/// 0x0403_FFFF), cartridge ROM, the PIF and KUSEG/KSEG2/KSEG3 targets are never
+/// classified: they may hold code, so such targets still refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnbackedFetchRegion {
+    /// No device decodes the address: the unused range above 8 MiB, the RDRAM
+    /// configuration registers, and the RCP register blocks from 0x0404_0000.
+    NoDevice,
+    /// A PI device fn64 never executes from: 64DD registers and IPL ROM
+    /// (fn64 emulates no 64DD), and the SRAM/FlashRAM save domain. Supporting
+    /// the 64DD makes 0x0500_0000..0x0800_0000 real code and retires that part.
+    AbsentDevice,
+}
+
+impl UnbackedFetchRegion {
+    pub const fn classify(va: u32) -> Option<Self> {
+        if va < 0x8000_0000 || va >= 0xC000_0000 {
+            return None;
+        }
+        match va & 0x1FFF_FFFF {
+            0x0080_0000..=0x03FF_FFFF | 0x0404_0000..=0x04FF_FFFF => Some(Self::NoDevice),
+            0x0500_0000..=0x0FFF_FFFF => Some(Self::AbsentDevice),
+            _ => None,
+        }
+    }
+
+    /// The trap signature a transfer into this region reports.
+    pub const fn signature(self) -> &'static str {
+        match self {
+            Self::NoDevice => "stagea:impossible-target",
+            Self::AbsentDevice => "stagea:absent-device-target",
+        }
+    }
+}
+
 /// Why CPU execution could not begin or continue at an [`ExecutionKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuFaultKind {
@@ -409,6 +449,11 @@ pub enum CpuFaultKind {
     /// and deterministic instead of silently treating it as a nop.
     UnsupportedInstruction {
         word: u32,
+    },
+    /// A static transfer whose target lies in an [`UnbackedFetchRegion`].
+    /// `at` names the transferring bank and the target address.
+    UnbackedTransferTarget {
+        region: UnbackedFetchRegion,
     },
     Exception {
         exception: CpuException,
@@ -595,6 +640,13 @@ impl fmt::Display for CpuFault {
                 f,
                 "unsupported instruction {word:#010X} at {}; encoding decodes but its architecture is not modeled by the executing lane",
                 self.at
+            ),
+            CpuFaultKind::UnbackedTransferTarget { region } => write!(
+                f,
+                "{} {:#010X}: static transfer from {} into a region that holds no executable code",
+                region.signature(),
+                self.at.pc.get(),
+                self.at.bank
             ),
             CpuFaultKind::Exception {
                 exception,
