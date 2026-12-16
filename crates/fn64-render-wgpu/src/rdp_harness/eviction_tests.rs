@@ -198,14 +198,14 @@ fn more_color_images_than_registry_slots_evict_and_match_the_reference() {
 }
 
 #[test]
-fn one_packet_needing_more_color_images_than_registry_slots_is_refused_by_name() {
+fn one_packet_needing_more_color_images_than_registry_slots_matches_the_reference() {
     let mut lanes = Lanes::new();
     let words: Vec<u32> = (0..IMAGES).flat_map(|image| full_fill(image, 0xF801)).collect();
-    let refusal = lanes
+    lanes
         .run(&words)
-        .expect_err("one transaction cannot hold more targets than the registry");
-    assert!(
-        refusal.contains("the current transaction holds every resident"),
-        "unexpected refusal: {refusal}"
-    );
+        .unwrap_or_else(|e| panic!("one packet filling {IMAGES} images: wgpu lane refused: {e}"));
+    lanes.assert_images_match("one packet past registry capacity");
+    for image in 0..IMAGES {
+        assert!(lanes.resident(image).is_some(), "image {image} is resident");
+    }
 }

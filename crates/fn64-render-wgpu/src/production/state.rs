@@ -813,19 +813,15 @@ pub(super) fn validate_compute_probe_output(
     })
 }
 
-/// Memory bound on resident color targets, not a hardware limit: any RDRAM
-/// address can be a color image, and a full registry evicts its least
-/// recently installed resident that is committed to RDRAM and not pinned by
-/// the current transaction (`ColorTargetRegistry`). Every task batch
-/// deep-clones the registry (`task_compute_census` `registry_clone_bytes`),
-/// so a larger bound costs a larger copy per batch; raise it only on
-/// measured in-transaction overflow,
-/// `RegistryFullCause::TransactionHoldsEveryResident`. 6 is the largest
-/// measured need that a raise clears: one corpus ROM's transactions hold six
-/// targets, and 20 control ROMs never held more than 4. Another ROM needs at
-/// least seven; under a bound of 16 it stops instead on the one-extent
-/// `SetZImage` check, so a raise would not clear it. Presentation geometry
-/// keeps at most this many banks, one per resident it mirrors.
+/// Threshold for evicting committed color targets. The registry can stay
+/// above it after a large transaction. A new disjoint key evicts
+/// the least recently installed resident that is committed to RDRAM and not
+/// pinned by the current transaction (`ColorTargetRegistry`). A transaction
+/// whose own targets hold every resident installs past this count instead:
+/// its targets never overlap, so installed RDRAM bounds them. Every task
+/// batch deep-clones the registry (`task_compute_census`
+/// `registry_clone_bytes`), so a larger count costs a larger copy per batch;
+/// 20 control ROMs never held more than 4 residents.
 pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 6;
 
 /// One admitted color-target write, staged and validated during
@@ -2656,6 +2652,28 @@ impl WgpuBackend {
         Ok(fixtures)
     }
 
+    /// Pins the planned transaction's written targets, creating the registry
+    /// for the first transaction that writes one. Execution installs past
+    /// capacity only for keys the transaction pins, as planning projected;
+    /// an unpinned first transaction would evict its own earlier targets.
+    fn pin_transaction_targets(&mut self, written: &[ColorTargetKey]) {
+        let Some(first) = written.first() else {
+            if let Some(registry) = self.color_targets.as_mut() {
+                registry.pin_transaction_targets(written);
+            }
+            return;
+        };
+        self.color_targets
+            .get_or_insert_with(|| {
+                ColorTargetRegistry::try_new(
+                    first.address().layout(),
+                    COLOR_TARGET_REGISTRY_CAPACITY,
+                )
+                .expect("COLOR_TARGET_REGISTRY_CAPACITY is nonzero")
+            })
+            .pin_transaction_targets(written);
+    }
+
     fn resident_color_target_keys(&self) -> Vec<ColorTargetKey> {
         self.color_targets
             .as_ref()
@@ -2999,9 +3017,7 @@ impl RawDpcBackend for WgpuBackend {
         // This single capture is intentionally adjacent to and before the
         // fold: splitting it by register recreates mixed-time carry-in.
         self.geometry.single = geometry;
-        if let Some(registry) = self.color_targets.as_mut() {
-            registry.pin_transaction_targets(&written_targets);
-        }
+        self.pin_transaction_targets(&written_targets);
         let carry_in = RawDpcCarryIn::capture(&self.rdp_state);
         self.rdp_state.apply(&delta);
         self.raw_dpc_carry_in_before_last_plan = Some(carry_in.with_planned_rows(&self.rdp_state));
@@ -3066,9 +3082,7 @@ impl RawDpcBackend for WgpuBackend {
             planned.push(member);
         }
         next_state.clear_known_resident_targets();
-        if let Some(registry) = self.color_targets.as_mut() {
-            registry.pin_transaction_targets(&batch_written_targets);
-        }
+        self.pin_transaction_targets(&batch_written_targets);
         self.rdp_state = next_state;
         self.pending_raw_dpc_task_batch = Some(PlannedRawDpcTaskBatch { members });
         Ok(planned)

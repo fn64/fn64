@@ -118,14 +118,17 @@ zero seed-read overhead for targets already resident in `ColorTargetRegistry`,
 written by an earlier member of the same `plan_raw_dpc_task_batch`, or first
 cleared by a full-extent `CycleType::Fill` fill.
 
-`ColorTargetRegistry` is a bounded cache over guest RDRAM, since any RDRAM
-address can be a color image. It holds at most `COLOR_TARGET_REGISTRY_CAPACITY`
-(6) residents. A new key evicts the least recently installed resident whose
-bytes RDRAM already holds and that the current transaction does not write,
-so the evicted key's next write seeds from RDRAM at a generation above the
-retired watermark. `TargetError::RegistryFull` remains only for a
-transaction that alone needs more than six distinct non-overlapping targets,
-or a full registry whose unpinned residents are ahead of RDRAM under
+`ColorTargetRegistry` is a cache over guest RDRAM, since any RDRAM address
+can be a color image. At or above `COLOR_TARGET_REGISTRY_CAPACITY` (6)
+residents a new disjoint key evicts the least recently installed
+resident whose bytes RDRAM already holds and that the current transaction does
+not write, so the evicted key's next write seeds from RDRAM at a generation
+above the retired watermark. A transaction whose own targets hold every
+resident installs past that count; its targets never overlap, so installed
+RDRAM bounds them. The larger set persists until overlapping installs or
+invalidation remove residents. Presentation geometry keeps a bank only for a key the
+registry holds. `TargetError::RegistryFull` remains only for a full registry
+whose unpinned residents are ahead of RDRAM under
 `DpcReadbackMode::DeferredGpuResident`.
 
 ### Combiner `NOISE`, `G_AC_DITHER` and combined-fill texels
