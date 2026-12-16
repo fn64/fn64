@@ -628,9 +628,11 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   checked and reads "resolved by <sha>, holds tonight" until the drop comes
   back, when it reads RECURS with a new bisect range.
   Entries live in the private queue, so their ROM prefixes stay out of git.
-- **How hard:** each probe or capture holds one `run` pool slot. At most
-  `max_slots` (6 at most) run together, and a new one starts only while the
-  1-minute load is under `load_ceiling` (24 at most).
+- **How hard:** each probe or capture holds one `run` pool slot. As many
+  run together as the Studio `run` pool has slots (its `capacity` from
+  `build-slot.mjs status --pool run`), unless the queue sets `max_slots` as a
+  cap. A new one starts only while the 1-minute load is under `load_ceiling`
+  (24 at most), and the pool's own queue does the rest.
 - **Pinned and resumable:** a night pins the origin/main sha it started
   with. It runs everything from one `git archive` export of that sha
   (`src/`), and its binaries come from `scripts/probe-at-main.sh`. The census
@@ -689,7 +691,10 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   `scoreboard` writes the summary's owned fields at the end of the night.
 - **The reel is read only:** the nightly never writes `library.json`,
   `pins.jsonl` or `approvals.jsonl`. It reads them from the corpus reel's
-  default root, or from `FN64_NIGHTLY_REEL_ROOT`. No library means the two
+  default root, or from `FN64_NIGHTLY_REEL_ROOT`, with the reel code of
+  origin/main (`FN64_NIGHTLY_REEL_REF`), exported to `nightly/<date>/reel-src`
+  when the report is written. Those files are live data, and their schema
+  can be newer than the night's pinned sha. No library means the two
   sections say so. A library or log that does not parse appends to
   `nightly/alerts.jsonl`, raises a macOS notification and puts an ERROR
   line in both sections. The rest of the night still runs.
@@ -701,6 +706,7 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
 
     python3 tools/corpus-ledger/nightly.py status [--date D]
     python3 tools/corpus-ledger/nightly.py report --date D   # rewrite D's report.md with this code
+    python3 tools/corpus-ledger/nightly.py report --date D --out F   # early report of a running night
     python3 tools/corpus-ledger/nightly.py run --date selftest --roms 3 --ignore-window \
         --ledger-dir <copy> --summary <copy>   # dry run on 3 ROMs
     python3 tools/corpus-ledger/test_nightly.py

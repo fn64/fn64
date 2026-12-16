@@ -120,7 +120,7 @@ class NightlyTests(unittest.TestCase):
         index.write_text(json.dumps({"entries": entries}))
         self.reel = root / "reel"
         env = {"FN64_LEDGER_INDEX": str(index), "FN64_RUN_SLOT": "off", "FN64_NIGHTLY_QUIET": "1",
-               "FN64_NIGHTLY_REEL_ROOT": str(self.reel)}
+               "FN64_NIGHTLY_REEL_ROOT": str(self.reel), "FN64_NIGHTLY_REEL_REF": "HEAD"}
         for patcher in (mock.patch.dict(os.environ, env), mock.patch.object(nightly.os, "getloadavg", lambda: (1.0, 1.0, 1.0))):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -197,9 +197,17 @@ class NightlyTests(unittest.TestCase):
             self.queue(jobs)
             with self.assertRaisesRegex(nightly.NightlyError, msg):
                 nightly.load_queue()
-        self.queue([], max_slots=8)
+        self.queue([], max_slots=0)
         with self.assertRaisesRegex(nightly.NightlyError, "max_slots"):
             nightly.load_queue()
+        # Without max_slots the night runs as many probes as the run pool has slots.
+        q = {k: v for k, v in self.queue([]).items() if k != "max_slots"}
+        nightly.write_json(nightly.QUEUE, q)
+        with mock.patch.object(nightly, "run_pool_capacity", return_value=12) as cap:
+            self.assertEqual(self.night("slots").slots, 12)
+            self.queue([])
+            self.assertEqual(self.night("slots2").slots, 2)
+        self.assertEqual(cap.call_count, 1)
         nightly.QUEUE.unlink()
         self.assertEqual(nightly.load_queue()["jobs"], nightly.DEFAULT_QUEUE["jobs"])
 
@@ -316,6 +324,20 @@ class NightlyTests(unittest.TestCase):
         report = (night.dir / "report.md").read_text()
         self.assertIn(f"- {ROMS[2][:12]}: RECURS despite its fix cf5ad4988, fields 600 -> 40 at stage C", report)
         self.assertNotIn(ROMS[0][:12] + ": run #1", report)
+        # An early report of a night still running: written elsewhere, without the lock, `after` so far.
+        state = night.dir / "state.json"
+        st = json.loads(state.read_text())
+        state.write_text(json.dumps({k: v for k, v in st.items() if k not in ("board_after", "finished_at")}))
+        early = night.dir.parent / "early.md"
+        lock = nightly.take_lock()
+        self.addCleanup(lock.close)
+        self.assertEqual(nightly.main(["report", "--date", night.dir.name, "--repo", str(REPO),
+                                       "--ledger-dir", str(self.ldir), "--out", str(early)]), 0)
+        self.assertIn("Early report: the night is still running", early.read_text())
+        self.assertIn("## Crashes", early.read_text())
+        self.assertEqual((night.dir / "report.md").read_text(), report)
+        self.assertEqual(nightly.main(["report", "--date", night.dir.name, "--repo", str(REPO),
+                                       "--ledger-dir", str(self.ldir)]), 2)
         self.queue([], watch=[{"rom": ROMS[2][:12], "good_run": 1, "resolved": "not-a-sha"}])
         with self.assertRaisesRegex(nightly.NightlyError, "watch entry"):
             nightly.load_queue()

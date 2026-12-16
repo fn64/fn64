@@ -5,7 +5,7 @@
     nightly.py run [--date D] [--sha S] [--roms N] [--jobs ID,..] [--ignore-window]
                    [--ledger-dir DIR] [--summary F] [--detach]
     nightly.py status [--date D]
-    nightly.py report --date D [--ledger-dir DIR]   rewrite a night's report.md with this code
+    nightly.py report --date D [--ledger-dir DIR] [--out F]   rewrite report.md, or write an early report to F
     nightly.py install [--repo R] | uninstall
 
 The queue is `queue.json` beside the nights (docs/CORPUS-LEDGER.md#nightly):
@@ -26,13 +26,17 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import fcntl
+import functools
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from collections.abc import Callable
@@ -63,7 +67,6 @@ PAUSE_GRACE_S = 900
 PERF_PRESET = "play-o3-thin"
 DEFAULT_QUEUE = {
     "window": {"start_utc": "06:00", "end_utc": "14:00"},
-    "max_slots": 6,
     "load_ceiling": 24,
     "jobs": [
         {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "owner": "ledger",
@@ -165,12 +168,13 @@ def load_queue(path: Path | None = None) -> dict:
         q = json.loads(path.read_text())
     except ValueError as err:
         raise NightlyError(f"{path}: not JSON ({err})") from None
-    for key in ("window", "max_slots", "load_ceiling", "jobs"):
+    for key in ("window", "load_ceiling", "jobs"):
         if key not in q:
             raise NightlyError(f"{path}: missing {key!r}")
     _hhmm(q["window"].get("start_utc")), _hhmm(q["window"].get("end_utc"))
-    if not (isinstance(q["max_slots"], int) and 1 <= q["max_slots"] <= 6):
-        raise NightlyError(f"{path}: max_slots must be 1..6 (the night's run-slot ceiling)")
+    if "max_slots" in q and not (isinstance(q["max_slots"], int) and not isinstance(q["max_slots"], bool)
+                                 and q["max_slots"] >= 1):
+        raise NightlyError(f"{path}: max_slots, when set, must be a positive integer (default: the run pool's capacity)")
     if not (isinstance(q["load_ceiling"], (int, float)) and 0 < q["load_ceiling"] <= 24):
         raise NightlyError(f"{path}: load_ceiling must be in (0, 24]")
     ids = set()
@@ -331,6 +335,13 @@ class Night:
 
     # -- pacing --
 
+    @functools.cached_property
+    def slots(self) -> int:
+        """How many probes the night runs at once: the queue's max_slots when a
+        lane caps it, else the Studio run pool's capacity. The pool's own FIFO
+        and admit()'s load gate do the throttling."""
+        return self.q.get("max_slots") or run_pool_capacity()
+
     def admit(self) -> None:
         """Start nothing while the host is busy; the run pool adds its own FIFO."""
         while os.getloadavg()[0] >= self.q["load_ceiling"]:
@@ -370,7 +381,7 @@ class Night:
             with self.lock:
                 append_jsonl(rows_path, row)
 
-        with cf.ThreadPoolExecutor(self.q["max_slots"]) as ex:
+        with cf.ThreadPoolExecutor(self.slots) as ex:
             futures = [ex.submit(one, e) for e in todo]
             try:
                 for f in cf.as_completed(futures):
@@ -384,7 +395,7 @@ class Night:
         command = " ".join([*(f"{k}={v}" for k, v in PROBE_ENV.items()), *CENSUS_FLAGS, *job.get("args", []),
                             *(["--diag-census <file>"] if census_dir else [])])
         self.record(job, rows_path, flags=flags, binary=k10,
-                    knobs=f"nightly {self.dir.name}: {command}; up to {self.q['max_slots']} run slots under load "
+                    knobs=f"nightly {self.dir.name}: {command}; up to {self.slots} run slots under load "
                           f"{self.q['load_ceiling']}", described=keyed)
         return [rows_path]
 
@@ -431,7 +442,7 @@ class Night:
         if not (out / "selection.json").exists():
             write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": self.stage_c_roms(job)})
         cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
-               "--max-parallel", str(self.q["max_slots"]), "--load-ceiling", str(self.q["load_ceiling"])]
+               "--max-parallel", str(self.slots), "--load-ceiling", str(self.q["load_ceiling"])]
         self.run_command(job, cmd, cwd=src)
         self.record(job, out, flags="", binary=bin_dir / "fn64-stage-d", knobs=f"nightly {self.dir.name}, stage_d.py run")
         return [out]
@@ -460,7 +471,7 @@ class Night:
     def run_generic(self, job: dict) -> list[Path]:
         jdir = private_dir(self.dir / job["id"])
         env = {"FN64_NIGHTLY_SHA": self.sha, "FN64_NIGHTLY_SRC": str(self.src()), "FN64_NIGHTLY_DIR": str(jdir),
-               "FN64_NIGHTLY_SLOTS": str(self.q["max_slots"]), "FN64_NIGHTLY_LOAD_CEILING": str(self.q["load_ceiling"]),
+               "FN64_NIGHTLY_SLOTS": str(self.slots), "FN64_NIGHTLY_LOAD_CEILING": str(self.q["load_ceiling"]),
                **{k: str(v) for k, v in job.get("env", {}).items()}}
         self.run_command(job, job["argv"], cwd=Path(job.get("cwd") or jdir), env=env)
         if job.get("record"):
@@ -614,6 +625,27 @@ class Night:
         return True
 
 
+SLOT_CLIS = ("$FN64_BUILD_SLOT_CLI", "~/.config/pm/bin/build-slot.mjs", "/Volumes/External/Code/pm/scripts/build-slot.mjs")
+
+
+def run_pool_capacity() -> int:
+    """The Studio `run` pool's capacity, from the same build-slot CLI that
+    scripts/pipeline-slot.sh uses."""
+    cli = next((p for p in (os.path.expanduser(os.path.expandvars(c)) for c in SLOT_CLIS)
+                if not p.startswith("$") and os.path.isfile(p)), None)
+    if cli is None:
+        raise NightlyError("no build-slot CLI found for the run pool's capacity; set max_slots in the queue "
+                           "or FN64_BUILD_SLOT_CLI")
+    p = subprocess.run(["node", cli, "status", "--pool", "run"], capture_output=True, text=True, timeout=60)
+    try:
+        cap = int(json.loads(p.stdout)["capacity"])
+    except (ValueError, KeyError, TypeError):
+        raise NightlyError(f"run pool status unreadable ({p.returncode}): {(p.stdout + p.stderr).strip()[-300:]}") from None
+    if cap < 1:
+        raise NightlyError(f"run pool capacity is {cap}")
+    return cap
+
+
 class WindowClosed(Exception):
     def __init__(self, paused: bool = False):
         super().__init__("window closed")
@@ -726,7 +758,7 @@ REPORT_COUNTS = (("A", "stage_a_passed"), ("B", "stage_b_live_vi"), ("C", "stage
                  ("NU", "stage_c_nonuniform"), ("D1", "stage_d1_input_responsive"), ("D2", "stage_d_playable"))
 
 
-def write_report(night: Night) -> None:
+def write_report(night: Night, dest: Path | None = None) -> None:
     os.environ["FN64_LEDGER_REPO"] = str(night.repo)
     sys.path.insert(0, str(night.src() / "tools/corpus-ledger"))
     import ledger as L  # noqa: E402  (the night's own ledger code)
@@ -736,9 +768,13 @@ def write_report(night: Night) -> None:
     conn = S.connect(ldir)
     state = V.load_state(conn, [])
     st = night.state
-    before, after = st.get("board_before", {}), st.get("board_after", {})
+    before, after = st.get("board_before", {}), st.get("board_after")
+    early = after is None and not st.get("finished_at")
+    if early:
+        after = scoreboard_json(night.src() / "tools/corpus-ledger/ledger.py", night.ledger_args(summary=False), night.repo)
     out = [f"# fn64 nightly {night.dir.name}", "",
-           f"main {night.sha[:12]}; started {st.get('started_at')}; report {utc_now().isoformat(timespec='seconds')}.", "",
+           f"main {night.sha[:12]}; started {st.get('started_at')}; report {utc_now().isoformat(timespec='seconds')}."
+           + (" Early report: the night is still running; `after` is the ledger so far." if early else ""), "",
            "## Jobs", "", "| job | kind | status | ledger run | ROMs reused from main |", "|---|---|---|---|---|"]
     for job in night.jobs():
         js = night.job_state(job["id"])
@@ -795,7 +831,7 @@ def write_report(night: Night) -> None:
     perf_run = next((night.job_state(j["id"]).get("run_id") for j in night.jobs() if j["kind"] == "perf"), None)
     if perf_run:
         out += ["", "## Perf (AOT ms/VI)", ""] + perf_section(night, V, state, perf_run, regs)
-    report = night.dir / "report.md"
+    report = dest or night.dir / "report.md"
     report.write_text("\n".join(out) + "\n")
     os.chmod(report, 0o600)
 
@@ -944,11 +980,35 @@ def fn64_range(night: Night, since: str | None, until: str) -> str:
     return f"range {since[:12]}..{until[:12]}, {n} main commit(s)"
 
 
+def reel_code(night: Night):
+    """reel_review and the reel's parsers from origin/main (FN64_NIGHTLY_REEL_REF), not the night's
+    pinned export: the reel's files are live data, written by the reel's current code, whose schema
+    can be newer than the night's sha."""
+    ref = os.environ.get("FN64_NIGHTLY_REEL_REF", "origin/main")
+    dest = night.dir / "reel-src"
+    shutil.rmtree(dest, ignore_errors=True)
+    private_dir(dest)
+    p = subprocess.run(["git", "-C", str(night.repo), "archive", ref, "tools/corpus-reel", "tools/corpus-ledger"],
+                       capture_output=True)
+    if p.returncode:
+        raise NightlyError(f"git archive {ref} for the reel review: {p.stderr.decode().strip()[-300:]}")
+    with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tar:
+        tar.extractall(dest, filter="data")
+    # The same module names may already be loaded from the night's export.
+    for name in ("reel_review", "library", "pins", "approvals"):
+        sys.modules.pop(name, None)
+    spec = importlib.util.spec_from_file_location("reel_review", dest / "tools/corpus-ledger/reel_review.py")
+    RR = importlib.util.module_from_spec(spec)
+    sys.modules["reel_review"] = RR
+    spec.loader.exec_module(RR)
+    return RR
+
+
 def reel_review(night: Night, V, state, base_job: dict | None) -> dict:
     """The corpus reel's open pins and approvals, read only: report lines for Pin clusters and
     Approved drift, and the approved frames whose Stage D tier dropped (they count as regressions).
     A log that does not parse is an alert, not a skipped section."""
-    RR = night.night_module("reel_review")
+    RR = reel_code(night)
     pins_m, appr_m, lib_m = RR.reel_modules()
     root = RR.reel_root()
     if not (root / "library.json").is_file():
@@ -1244,9 +1304,16 @@ def cmd_tick(ns) -> int:
 
 
 def cmd_report(ns) -> int:
-    """Rewrite a night's report.md from its state and the ledger, with this code."""
+    """Rewrite a night's report.md from its state and the ledger, with this code.
+    With --out, write an early report elsewhere instead, without the lock, so a
+    running night can be read before it ends."""
     if not (HOME / ns.date / "state.json").exists():
         raise NightlyError(f"no night {ns.date}")
+    if ns.out:
+        ns.sha, ns.roms, ns.jobs, ns.deadline, ns.summary = None, None, None, None, None
+        write_report(Night(ns, load_queue(), ns.date), Path(ns.out))
+        print(f"nightly: wrote {ns.out}")
+        return 0
     lock = take_lock()
     if lock is None:
         raise NightlyError("a nightly run holds the lock; report again once it ends")
@@ -1356,6 +1423,7 @@ def main(argv=None) -> int:
     rp.add_argument("--date", required=True)
     rp.add_argument("--repo", default=str(DEFAULT_REPO))
     rp.add_argument("--ledger-dir", help="ledger directory (default: the live ledger)")
+    rp.add_argument("--out", help="write the report here, without the lock, while the night still runs")
     rp.set_defaults(func=cmd_report)
     s = sub.add_parser("status")
     s.add_argument("--date")
