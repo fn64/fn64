@@ -137,7 +137,7 @@ and none of it is for git (a pin can hold on-screen text and titles).
 ### Frame analysis
 
 `grid.py build` also reads every frame once, locally, and writes the result into `library.json`
-(`fn64.corpus-library.v7`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
+(`fn64.corpus-library.v8`). Nothing leaves the machine and the grid starts no capture. Gray 64 by 48
 thumbnails and recognised text are cached under `<root>/analysis/` (private, never for git: the text is
 what is on the games' screens); a frame is read again only if its file changed. `build --no-ocr` skips
 the text pass and leaves `title_detected` unset (null), never false.
@@ -181,6 +181,26 @@ the text pass and leaves `title_detected` unset (null), never false.
 - `python3 tools/corpus-reel/grid.py bug-groups` writes `<root>/triage/bug-groups.json`: the frames that
   are visual_bug pins, "bottom half" notes or `bottom_half_blank` and `lopsided` flags, grouped by feature
   print across games (distance 0.9 or less, linked). Frames and ROM ids only.
+- Logo frames, in `logo_frames` (frame, number of games, why, cluster): boot, publisher and studio logos and
+  legal screens. They are never the tile's picture or a title candidate (a ROM whose only content is a
+  logo shows it, chip "logo only", with no candidates). Nothing is matched against stored logo images; the
+  references are the corpus itself, computed on each `build`. A frame is a logo when
+  1. its feature print is within 0.6 of frames of at least two other game families (three families with its own;
+     ROMs of one family count once) and the text or the layout supports it, or
+  2. logo-ish text and the layout agree with no recurrence.
+
+  Text supports a logo when it has logo words (`logo_phrases.json`: "nintendo", "licensed by", "presents",
+  "all rights reserved", ...) on six lines or fewer, or is one or two short lines (a lone studio name); a
+  title phrase, a dialog phrase (controller pak) or most of the game's own name in big letters rules it out.
+  Layout supports it when one compact object sits near the middle of a mostly plain frame (the background
+  fills 55% or more, the rest is 2 to 45% and spans at most 85% of each side) and Vision's attention is mostly
+  in the central half. Recurrence alone is not enough: shared blank, white and dark frames and a shared HUD
+  recur too. `grid.py build` writes the clusters (frames that match one another across games) to
+  `<root>/triage/logo-clusters.json` (ROM ids and frame names only); the grid has a `logo` pill, a `logo` badge on
+  strip frames and a Logo filter (has one, the tile shows one, only logos, none). `grid.py calibrate` adds
+  `logos`: how many, the clusters, any frame a person pinned as a logo (a note mentioning "logo") found or
+  missed, any frame a person called the title screen that was flagged (must be none) and the overlap with the
+  on-device model's `logo` label.
 - Title screens: `title_detected`, `title_frame`, `title_score`, `title_why` (null when not analysed).
   The text comes from macOS Vision through `ocr.swift`, compiled by the system `swiftc` into
   `<root>/bin/` on first use (no installs; if it cannot compile, `build` says so and goes on without
@@ -217,6 +237,18 @@ uniform ones). Against the 8 labelled title frames the top candidate is the pers
 one of the top three for 7; high-confidence ROMs hit 2 of 3 at the top and 3 of 3 in the top three. By
 eye 30 of the first 32 high-confidence frames were title or start screens. The review labels will
 replace these small numbers.
+
+Logo frames, measured on the 341 ROMs (16 Dec 2026): 108 frames in 69 ROMs and 5 clusters (22 frames across
+10 games, 17 across 11, 9 across 3, 7 across 6, 3 across 3): the Nintendo 64 logo and four publisher logos.
+Another 50 frames are logos without recurrence (logo words or a lone name over a centred object). By eye on 24
+random ones (18 of those 50 and 6 recurring) 22 were logos and legal or studio screens; the 2 wrong ones were
+level-intro cards, a small picture with a one-line caption. 13 ROMs had a logo as their tile picture: 5 now show
+another frame and 8 have nothing else, so they show the logo with the chip "logo only" and no title candidates
+(ROMs with no title candidate went from 151 to 159). Title detection is unchanged (64 ROMs; none of the 64 was
+on a logo frame) and none of the 8 frames a person called the title screen is flagged. No one has pinned a
+logo, so there is no recall to report; the on-device screen model calls 142 frames a logo, of which the
+detector also has 55 (the model also calls legal notices and plain text screens a logo). Known gap: a logo
+whose picture differs per game (an animated logo mid-turn) can miss the 0.6 distance.
 
 ### Audio and screen labels
 

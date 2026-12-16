@@ -509,6 +509,11 @@ def cmd_build(args) -> int:
         except (screens.ScreensUnavailable, OSError, subprocess.SubprocessError) as err:
             print(f"screen labelling skipped: {err}", file=sys.stderr)
     library.write_library(root, entries)
+    clusters = analysis.logo_clusters(entries)
+    store.write_private(store.private_dir(root / "triage") / "logo-clusters.json",
+                        json.dumps({"schema": "fn64.corpus-reel.logo-clusters.v1", "clusters": clusters}, indent=1) + "\n")
+    print(f"logo frames: {sum(len(e.logo_frames) for e in entries)} in {sum(1 for e in entries if e.logo_frames)} ROMs; "
+          f"{len(clusters)} clusters ({', '.join(f'{len(c['frames'])} frames/{c['games']} games' for c in clusters)})")
     heard = [e.audio_alive for e in entries if e.audio_alive is not None]
     if heard:
         print(f"audio: {heard.count(True)} audible, {heard.count(False)} silent, {sum(1 for e in entries if e.audio_alive is None)} with no capture or no track")
@@ -571,6 +576,7 @@ def cmd_calibrate(args) -> int:
     labels = list(TitleStore(root / "titles.jsonl").current().values())
     report = analysis.calibrate(entries, pin_list, approved, labels)
     report["screens"] = screens.report(entries, pin_list, labels)
+    report["logos"] = analysis.logo_report(entries, pin_list, labels, {(e.id, f) for e in entries for f, (lab, conf) in e.screen_labels.items() if screens.effective(lab, conf) == "logo"})
     report["audio"] = audio.report(entries)
     print(json.dumps(report, indent=1, sort_keys=True))
     return 0

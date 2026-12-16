@@ -56,6 +56,7 @@
   .autolist { display:flex; flex-direction:column; gap:3px; margin-top:6px; } .autolist div { font-size:12px; color:var(--dim); } .autolist .pill { margin-right:4px; }
   .pill.title.high { color:var(--ok); border-color:var(--ok); background:#3fb27f22; } .pill.title.weak { color:var(--dim); border-style:dashed; background:none; }
   .pill.scr { color:var(--blue); border-color:var(--blue); background:none; } .pill.snd { color:var(--ok); border-color:var(--ok); background:none; }
+  .pill.logo { color:var(--violet); border-color:var(--violet); background:none; }
   .pill.scr.weak, .pill.snd.weak { color:var(--dim); border-style:dashed; }
   .pill.title.confirmed { color:#fff; background:#2e7dd1; border-color:#2e7dd1; }
   #titlebox { margin:0 0 10px; } #titlebox .hint { color:var(--dim); font-size:12px; }
@@ -98,6 +99,7 @@
   .strip .b { position:absolute; top:2px; left:2px; font-size:10px; background:#000b; border-radius:8px; padding:0 4px; color:var(--violet); }
   .strip .b.n { top:auto; bottom:20px; color:var(--dim); }
   .strip .b.s { top:auto; bottom:20px; left:auto; right:2px; color:var(--blue); }
+  .strip .b.l { top:auto; bottom:36px; left:2px; color:var(--violet); }
   .strip .b.a { color:var(--ok); left:auto; right:2px; } .strip .b.c { color:var(--warn); left:auto; right:2px; }
   .info { color:var(--dim); font-size:12px; word-break:break-word; }
   .box { border:1px solid var(--line); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:6px; }
@@ -138,6 +140,7 @@
   <label title="What the on-device language model made of the tile frame's text and measurements">Screen <select id="screen"></select></label>
   <label title="Any frame of the strip got this label">Any frame <select id="screenany"></select></label>
   <label title="From the captured audio track, classified on this Mac">Audio <select id="audio"><option value="">any</option><option value="alive">has sound</option><option value="silent">silent</option><option value="music">music</option><option value="sfx">sound effects</option><option value="speech">speech</option><option value="none">no audio capture</option></select></label>
+  <label title="Boot, publisher and legal screens, found by what recurs across games plus text and layout; never title candidates">Logo <select id="logo"><option value="">any</option><option value="has">has a logo frame</option><option value="tile">the tile shows a logo</option><option value="only">only logo frames (no other picture)</option><option value="none">no logo frame</option></select></label>
   <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="flag:lopsided">content on one side</option><option value="none">none</option></select></label>
   <label>Sort <select id="sort">
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
@@ -166,7 +169,9 @@ const rank = t => t.d_tier == null ? -1 : D_RANK[t.d_tier];
 const titleOf = t => S.titles.find(l => l.rom_sha12 === t.id);
 const confirmedFrame = t => { const l = titleOf(t); return l && l.frame && frameOf(t, l.frame) ? l.frame : null; };
 const mainFrame = t => confirmedFrame(t) || t.rep_frame || t.steady || t.first || (t.frames.length ? t.frames[t.frames.length - 1].name : null);
-const REP_LABEL = { "title screen": "title screen", "best guess": "best guess" };
+const REP_LABEL = { "title screen": "title screen", "best guess": "best guess", "logo only": "logo only" };
+const logoOf = t => t.logo_frames || [];
+const logoFrame = (t, name) => logoOf(t).find(l => l.frame === name);
 const CONF_RANK = { high: 0, medium: 1, low: 2 };
 const SCREEN_LABELS = ["title", "menu", "pak_error", "game_pak_error", "attract_demo", "gameplay", "logo", "error_or_crash", "unknown"];
 const SCREEN_MIN = 50;  // a label under this confidence counts as unknown
@@ -227,6 +232,11 @@ function passes(t) {
   if (tc === "confirmed" && !(titleOf(t) && titleOf(t).frame)) return false;
   if (tc === "unconfirmed" && (titleOf(t) || !t.title_candidates.length)) return false;
   if (tc === "none" && !(titleOf(t) && titleOf(t).result === "none")) return false;
+  const lg = $("logo").value;
+  if (lg === "has" && !logoOf(t).length) return false;
+  if (lg === "none" && logoOf(t).length) return false;
+  if (lg === "tile" && !logoFrame(t, mainFrame(t))) return false;
+  if (lg === "only" && t.rep_reason !== "logo only") return false;
   const sc = $("screen").value; if (sc && screenOf(t) !== sc) return false;
   const sa = $("screenany").value;
   if (sa && !Object.values(t.screen_labels || {}).some(l => l[1] >= SCREEN_MIN ? l[0] === sa : sa === "unknown")) return false;
@@ -271,7 +281,9 @@ function badges(t) {
   const sl = screenOf(t), sound = audioWord(t);
   const screen = sl ? `<span class="pill scr ${sl === "unknown" ? "weak" : ""}" title="${esc(`the on-device model labelled ${t.rep_frame || "the tile frame"} ${t.screen_label} (${t.screen_confidence} of 100)`)}">${esc(screenName(sl))}</span>` : "";
   const audioPill = sound ? `<span class="pill snd ${sound === "silent" ? "weak" : ""}" title="${esc(audioTip(t))}">${sound === "silent" ? "🔇 silent" : "🔊 " + esc(sound)}</span>` : "";
-  return title + screen + audioPill + auto + (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
+  const lf = logoFrame(t, mainFrame(t));
+  const logo = lf ? `<span class="pill logo" title="${esc(`logo: ${lf.why}`)}">logo</span>` : "";
+  return title + logo + screen + audioPill + auto + (ap === "approved" ? `<span class="pill appr">✓ approved</span>` : ap === "changed" ? `<span class="pill chg">Δ changed since approved</span>` : "")
     + (fam ? `<span class="pill pin" title="${fam === own ? "pins on this ROM" : `${fam} pins across the family's variants, ${own} on this ROM`}">📍${fam}</span>` : "");
 }
 const rolePill = t => t.variant_role === "primary" ? "" : `<span class="pill role-${t.variant_role}" title="${esc(t.variant_note)}">${t.variant_role}</span>`;
@@ -492,7 +504,7 @@ function drawStrip() {
   $("strip").innerHTML = t.frames.map(f => {
     const n = pinsOf(t).filter(p => p.frame === f.name).length, a = apprFor(t, f.name);
     return `<figure data-n="${f.name}" class="${f.name === S.pick ? "on" : ""}"><img loading="lazy" src="${img(t, f.name)}" alt="">
-      ${(() => { const twin = (t.near_duplicates || []).filter(p => p[0] === f.name || p[1] === f.name).map(p => p[0] === f.name ? p[1] : p[0]); return twin.length ? `<span class="b n" title="the same screen as ${esc(twin.join(", "))}">≈ ${esc(twin[0])}${twin.length > 1 ? "+" : ""}</span>` : ""; })()}${(() => { const r = (t.title_candidates || []).findIndex(c => c.frame === f.name); return r >= 0 ? `<span class="b">title #${r + 1}</span>` : ""; })()}${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}${(() => { const l = (t.screen_labels || {})[f.name]; return l ? `<span class="b s" title="${esc(`${l[0]}, ${l[1]} of 100`)}">${esc(screenName(l[1] >= SCREEN_MIN ? l[0] : "unknown"))}</span>` : ""; })()}<figcaption>${esc(f.label)}</figcaption></figure>`;
+      ${(() => { const twin = (t.near_duplicates || []).filter(p => p[0] === f.name || p[1] === f.name).map(p => p[0] === f.name ? p[1] : p[0]); return twin.length ? `<span class="b n" title="the same screen as ${esc(twin.join(", "))}">≈ ${esc(twin[0])}${twin.length > 1 ? "+" : ""}</span>` : ""; })()}${(() => { const r = (t.title_candidates || []).findIndex(c => c.frame === f.name); return r >= 0 ? `<span class="b">title #${r + 1}</span>` : ""; })()}${n ? `<span class="b">📍${n}</span>` : ""}${a ? `<span class="b ${a.changed ? "c" : "a"}">${a.changed ? "Δ" : "✓"}</span>` : ""}${(() => { const l = (t.screen_labels || {})[f.name]; return l ? `<span class="b s" title="${esc(`${l[0]}, ${l[1]} of 100`)}">${esc(screenName(l[1] >= SCREEN_MIN ? l[0] : "unknown"))}</span>` : ""; })()}${(() => { const l = logoFrame(t, f.name); return l ? `<span class="b l" title="${esc(`logo: ${l.why}`)}">logo</span>` : ""; })()}<figcaption>${esc(f.label)}</figcaption></figure>`;
   }).join("");
 }
 function fieldsHtml(kind, v) {
@@ -751,7 +763,7 @@ document.addEventListener("keydown", e => {
   else if (KEYS[k] === "approve") approveCurrent();
   else if (KEYS[k] && S.pick) { e.preventDefault(); setKind(KEYS[k]); }
 });
-for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "screen", "screenany", "audio", "sort"]) $(id).addEventListener("change", render);
+for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "screen", "screenany", "audio", "logo", "sort"]) $(id).addEventListener("change", render);
 $("q").addEventListener("input", render);
 $("review").addEventListener("click", startQueue);
 $("allv").checked = S.allv;

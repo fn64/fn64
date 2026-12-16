@@ -62,8 +62,8 @@ LOAD_CEILING = 24.0
 PRESET_TAGS = ("wrong-colors", "garbage", "title-ok", "not-title", "frozen")
 NOTE_LIMIT = 2000
 FLAG_SCHEMA = "fn64.corpus-reel.flag.v1"
-LIBRARY_SCHEMA = "fn64.corpus-library.v7"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates; v6 near-duplicate frames; v7 audio and screen labels
-READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", "fn64.corpus-library.v5", "fn64.corpus-library.v6", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
+LIBRARY_SCHEMA = "fn64.corpus-library.v8"  # v2 added FrameRef.field/fn64_sha and the tier-change fields; v3 the family fields; v4 the frame analysis; v5 title confidence and candidates; v6 near-duplicate frames; v7 audio and screen labels; v8 logo frames
+READABLE_SCHEMAS = ("fn64.corpus-library.v1", "fn64.corpus-library.v2", "fn64.corpus-library.v3", "fn64.corpus-library.v4", "fn64.corpus-library.v5", "fn64.corpus-library.v6", "fn64.corpus-library.v7", LIBRARY_SCHEMA)  # older files parse: the added fields have defaults
 
 ID_RE = re.compile(r"[0-9a-f]{%d}" % ID_LEN)
 SNAP_RE = re.compile(r"snap-(\d+)\.png")
@@ -353,6 +353,7 @@ class LibraryEntry:
     screen_label: str | None = None  # screens.LABELS: what kind of screen the tile frame is; None: not labelled
     screen_confidence: int | None = None  # 0 to 100, the model's own
     screen_labels: dict[str, list] = field(default_factory=dict)  # frame name -> [label, confidence], every labelled frame
+    logo_frames: list[dict] = field(default_factory=list)  # analysis.LogoFrame dicts: frame, games, why, cluster (an index shared by the matching frames); never title candidates
 
     @property
     def family(self) -> str:

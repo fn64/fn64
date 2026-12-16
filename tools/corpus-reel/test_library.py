@@ -413,6 +413,20 @@ class FamilyFieldTests(unittest.TestCase):
             old = library.read_library(root)[0]
             self.assertEqual((old.audio_alive, old.audio_class, old.audio_detail, old.screen_label, old.screen_labels), (None, None, {}, None, {}))
 
+    def test_the_logo_frames_survive_the_round_trip_and_a_v7_index_reads_with_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            e = entry()
+            logos = [{"frame": "d-0030", "games": 4, "why": "in 4 games; a lone name", "cluster": 0}]
+            library.write_library(root, [e.__class__(**{**e.__dict__, "logo_frames": logos})])
+            self.assertEqual(library.read_library(root)[0].logo_frames, logos)
+            doc = json.loads((root / "library.json").read_text())
+            doc["schema"] = "fn64.corpus-library.v7"
+            for r in doc["roms"]:
+                del r["logo_frames"]
+            (root / "library.json").write_text(json.dumps(doc))
+            self.assertEqual(library.read_library(root)[0].logo_frames, [])
+
     def test_the_report_counts_roles_lists_multi_rom_families_and_the_index_entries_folded_together(self):
         with tempfile.TemporaryDirectory() as tmp:
             table = self.table(tmp, {A: ("a.z64", self.rom(body=b"x")), B: ("b.z64", self.rom(body=b"y")), TWIN: ("c.z64", self.rom(code="NZZ"))})

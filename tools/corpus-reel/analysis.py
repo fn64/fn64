@@ -20,6 +20,11 @@ Auto flags (shown as `auto` pins, never written to the pin log):
     static             the last frames of the filmstrip are one picture (feature-print distance)
     lopsided           Vision's attention sits in one half of most frames (text prompts that fill only the top)
 
+Logo frames (`logo_frames`): boot, publisher and studio logos and legal screens are never the tile's picture or
+a title candidate. A frame is a logo when its feature print nearly matches frames of at least two other game
+families (LOGO_MIN_FAMILIES counting its own) and the text or the look supports it, or when logo-ish text and a
+single centred object on a plain background agree without any recurrence.
+
 Vision (`vision.swift`, on-device, cached in `<root>/analysis/vision.json`) gives each frame a feature print,
 an attention-saliency grid and aesthetics and utility scores; they also drive near-duplicate frames, the
 tie-break between title candidates, the look-alike index and the changed-since-approved distance.
@@ -86,6 +91,20 @@ FP_STATIC_MAX = 0.3  # the later strip's largest neighbour distance at or under 
 SALIENT_BOTTOM_MAX = 0.05  # share of attention in the lower half at or under which a frame has nothing salient down there
 LOPSIDED_SHARE = 0.85  # share of attention in one half of the frame for a lopsided frame
 LOPSIDED_FRAMES = 0.7  # share of the non-uniform frames that must be lopsided to the same side
+LOGO_PHRASES_PATH = HERE / "logo_phrases.json"
+LOGO_FP_MAX = 0.6  # feature-print distance within which a frame of another game counts as the same logo (unrelated frames are mostly past 1.0)
+LOGO_NEIGHBOURS = 60  # other-family frames kept per frame when counting recurrence
+LOGO_MIN_FAMILIES = 3  # distinct game families a recurring picture must span, the frame's own included
+LOGO_LONE_LINES = 2  # a frame with this many text lines or fewer and little text reads as a lone studio name
+LOGO_LONE_CHARS = 30
+LOGO_WORDS_MAX_LINES = 6  # logo words only count on a frame with this many text lines or fewer (a legal notice, not a dialog)
+LOGO_WORDS_FUZZY = 0.88
+LOGO_BG_TOL = 12  # gray levels around the median that count as the plain background
+LOGO_BG_SHARE = 0.55  # the background must fill at least this much of the frame
+LOGO_CONTENT = (0.02, 0.45)  # the share of the frame that is not background: some object, not a blank and not a scene
+LOGO_BBOX_MAX = 0.85  # the object's box spans at most this much of the width and height (a border frame spans it all)
+LOGO_CENTRE = (0.2, 0.25)  # how far the object's centroid may sit from the middle, as shares of width and height
+LOGO_ATTENTION_MIN = 0.5  # share of Vision's attention inside the central half of the frame
 TIE_EPS = 0.03  # candidate scores within this are tied; aesthetics break the tie
 SIMILAR_NEIGHBOURS, SIMILAR_MAX = 6, 0.9  # other ROMs frames kept per frame, and how far a feature print may be to count as alike
 
@@ -235,13 +254,15 @@ def look_scores(names: list[str], grays: dict[str, bytes], index: int) -> tuple[
     return stable, rich, late
 
 
-def rank_candidates(names: list[str], grays: dict[str, bytes], text_scores: dict[str, float], looks: dict[str, Look] | None = None) -> list[Candidate]:
+def rank_candidates(names: list[str], grays: dict[str, bytes], text_scores: dict[str, float], looks: dict[str, Look] | None = None,
+                    exclude: frozenset[str] = frozenset()) -> list[Candidate]:
     """The non-uniform frames best first, a screen that repeats counted once (its later copy). Scores within
-    TIE_EPS are tied and the better-rated frame (aesthetics, a utility image counting against) goes first."""
+    TIE_EPS are tied and the better-rated frame (aesthetics, a utility image counting against) goes first.
+    `exclude` names frames that are never candidates (logos); they still count as neighbours for the look scores."""
     ws, wr, wl = HEURISTIC_WEIGHTS
     ranked = []
     for i, name in enumerate(names):
-        if is_uniform(grays[name]):
+        if is_uniform(grays[name]) or name in exclude:
             continue
         stable, rich, late = look_scores(names, grays, i)
         text = text_scores.get(name, 0.0)
@@ -468,6 +489,168 @@ class Cache:
         library.store.write_private(self.path, json.dumps(self.data, sort_keys=True))
 
 
+# --- logo frames -------------------------------------------------------------------------------
+
+def load_logo_phrases(path: Path = LOGO_PHRASES_PATH) -> list[str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("schema") != "fn64.corpus-reel.logo-phrases.v1":
+        raise ValueError(f"{path} has schema {data.get('schema')!r}")
+    return [compact(p) for p in data["phrases"]]
+
+
+def logo_text(lines: list[dict], header_name: str, logo_phrases: list[str], phrases: list[Phrase]) -> str | None:
+    """Why the recognized text supports a logo, or None. A frame that reads as a title (a title phrase standing
+    alone, or the game's own name in big letters) never does. Logo words, or one or two short lines (a lone studio
+    name), support it."""
+    if not lines:
+        return None
+    scored = title_score(lines, header_name, phrases)
+    if scored.score >= TITLE_THRESHOLD or scored.name_share:
+        return None
+    if any(p.text in scored.phrases and p.group in ("strong", "menu", "negative") for p in phrases):
+        return None
+    joined = "".join(compact(line["text"]) for line in lines)
+    if len(lines) <= LOGO_WORDS_MAX_LINES:
+        for phrase in logo_phrases:
+            if fuzzy_in(phrase, joined, LOGO_WORDS_FUZZY):
+                return f"logo words ({phrase})"
+    if len(lines) <= LOGO_LONE_LINES and len(joined) <= LOGO_LONE_CHARS:
+        return "a lone name"
+    return None
+
+
+def centred_object(gray: bytes, look: Look | None) -> bool:
+    """One compact object near the middle of a mostly plain frame: the logo layout."""
+    ordered = sorted(gray)
+    median = ordered[len(ordered) // 2]
+    xs, ys = [], []
+    for i, v in enumerate(gray):
+        if abs(v - median) > LOGO_BG_TOL:
+            xs.append(i % W)
+            ys.append(i // W)
+    share = len(xs) / len(gray)
+    if not LOGO_CONTENT[0] <= share <= LOGO_CONTENT[1] or 1 - share < LOGO_BG_SHARE:
+        return False
+    if (max(xs) - min(xs) + 1) / W > LOGO_BBOX_MAX or (max(ys) - min(ys) + 1) / H > LOGO_BBOX_MAX:
+        return False
+    cx, cy = (sum(xs) / len(xs) + 0.5) / W, (sum(ys) / len(ys) + 0.5) / H
+    if abs(cx - 0.5) > LOGO_CENTRE[0] or abs(cy - 0.5) > LOGO_CENTRE[1]:
+        return False
+    if look is not None:
+        grid = look.attention
+        inner = sum(grid[r * SAL + c] for r in range(SAL // 4, SAL - SAL // 4) for c in range(SAL // 4, SAL - SAL // 4))
+        if inner < LOGO_ATTENTION_MIN:
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class LogoFrame:
+    frame: str
+    games: int  # distinct game families that show nearly this picture, its own included
+    why: str
+    cluster: int | None = None  # an index into the cluster list the grid-wide pass returns; None for a frame no other game shows
+
+    def to_dict(self) -> dict:
+        return {"frame": self.frame, "games": self.games, "why": self.why, "cluster": self.cluster}
+
+
+def logo_verdict(games: int, text: str | None, centred: bool) -> str | None:
+    """The reason a frame is a logo, or None. Recurrence across games needs one supporting signal; without it the
+    text and the layout must agree."""
+    recurs = games >= LOGO_MIN_FAMILIES
+    if recurs and (text or centred):
+        return f"in {games} games" + (f"; {text}" if text else "") + ("; centred object on a plain background" if centred else "")
+    if text and centred:
+        return f"{text}; centred object on a plain background"
+    return None
+
+
+def recurrence(entries: list[library.LibraryEntry], root: Path, vision_binary: Path | None) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Per "<id>/<frame>" of a non-uniform frame: the number of distinct families showing nearly the same picture
+    (its own included), and the frames of other families it matches. Empty without Vision."""
+    if vision_binary is None:
+        return {}, {}
+    gray_cache, vision_cache = Cache(root / "analysis" / "frames.json"), Cache(root / "analysis" / "vision.json")
+    family: dict[str, str] = {}
+    lines = []
+    for e in entries:
+        for ref in e.frames:
+            gray, look = gray_cache.data.get(ref.path), vision_cache.data.get(ref.path)
+            if gray and look and not is_uniform(base64.b64decode(gray["gray"])):
+                family[f"{e.id}/{ref.name}"] = e.family
+                lines.append(json.dumps({"id": f"{e.id}/{ref.name}", "group": e.family, "fp": look["fp"]}))
+    if not lines:
+        return {}, {}
+    run = subprocess.run(["nice", "-n", "10", str(vision_binary), "neighbours", str(LOGO_NEIGHBOURS), str(LOGO_FP_MAX)],
+                         input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=3600)
+    if run.returncode != 0:
+        raise RuntimeError(f"vision neighbours exited {run.returncode}: {run.stderr.strip()[-300:]}")
+    games, near = {}, {}
+    for r in map(json.loads, run.stdout.splitlines()):
+        near[r["id"]] = [o for o, _ in r["near"]]
+        games[r["id"]] = 1 + len({family[o] for o in near[r["id"]]})
+    return games, near
+
+
+def logo_frames(entries: list[library.LibraryEntry], root: Path, vision_binary: Path | None) -> tuple[dict[str, dict[str, LogoFrame]], list[dict]]:
+    """Logo frames per ROM key and frame name, and the clusters they form (frames that nearly match one another across
+    games, listed by size). Reads the caches analyze_library filled."""
+    gray_cache, ocr_cache, vision_cache = (Cache(root / "analysis" / n) for n in ("frames.json", "ocr.json", "vision.json"))
+    phrases, logo_phrases = load_phrases(), load_logo_phrases()
+    games, near = recurrence(entries, root, vision_binary)
+    found: dict[str, tuple[LogoFrame, str]] = {}
+    for e in entries:
+        for ref in e.frames:
+            key = f"{e.id}/{ref.name}"
+            gray = gray_cache.data.get(ref.path)
+            if not gray or is_uniform(base64.b64decode(gray["gray"])):
+                continue
+            ocr = ocr_cache.data.get(ref.path)
+            look = Look.from_record(vision_cache.data[ref.path]) if ref.path in vision_cache.data else None
+            text = logo_text(ocr["lines"], e.header_name, logo_phrases, phrases) if ocr else None
+            why = logo_verdict(games.get(key, 1), text, centred_object(base64.b64decode(gray["gray"]), look))
+            if why:
+                found[key] = (LogoFrame(ref.name, games.get(key, 1), why), e.key)
+    parent = {k: k for k in found}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for key in found:
+        for other in near.get(key, []):
+            if other in found:
+                parent[find(key)] = find(other)
+    members: dict[str, list[str]] = {}
+    for key in found:
+        members.setdefault(find(key), []).append(key)
+    clusters = []
+    by_family = {e.id: e.family for e in entries}
+    for ms in sorted((m for m in members.values() if len(m) > 1 and len({by_family[k.split("/")[0]] for k in m}) >= LOGO_MIN_FAMILIES),
+                     key=lambda m: (-len(m), sorted(m)[0])):
+        clusters.append({"frames": sorted(ms), "roms": sorted({k.split("/")[0] for k in ms}), "games": len({by_family[k.split("/")[0]] for k in ms})})
+    index = {k: i for i, c in enumerate(clusters) for k in c["frames"]}
+    out: dict[str, dict[str, LogoFrame]] = {}
+    for key, (lf, rom_key) in found.items():
+        out.setdefault(rom_key, {})[lf.frame] = replace(lf, cluster=index.get(key))
+    return out, clusters
+
+
+def logo_clusters(entries: list[library.LibraryEntry]) -> list[dict]:
+    """The logo clusters in a built library, largest first: ROM ids, "<id>/<frame>" names and how many game families show them."""
+    members: dict[int, list[tuple[str, str]]] = {}
+    for e in entries:
+        for lf in e.logo_frames:
+            if lf["cluster"] is not None:
+                members.setdefault(lf["cluster"], []).append((e.id, lf["frame"]))
+    family = {e.id: e.family for e in entries}
+    return [{"cluster": i, "games": len({family[r] for r, _ in ms}), "roms": sorted({r for r, _ in ms}), "frames": sorted(f"{r}/{f}" for r, f in ms)}
+            for i, ms in sorted(members.items())]
+
+
 # --- the analysis pass -------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -494,26 +677,32 @@ class RomAnalysis:
     title_confidence: str | None = None  # high, medium or low; None when there is no content frame
     title_candidates: list[dict] = field(default_factory=list)  # the top Candidate dicts, best first
     near_duplicates: list[list] = field(default_factory=list)  # [frame, later frame, feature-print distance] pairs that are one screen
+    logo_frames: list[dict] = field(default_factory=list)  # LogoFrame dicts: boot, publisher and legal screens, never candidates
 
 
 def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str, list[dict]] | None, phrases: list[Phrase],
-                threshold: float = TITLE_THRESHOLD, looks: dict[str, Look] | None = None) -> RomAnalysis:
+                threshold: float = TITLE_THRESHOLD, looks: dict[str, Look] | None = None, logos: dict[str, LogoFrame] | None = None) -> RomAnalysis:
     """`frames` in time order as (name, gray); `ocr` maps frame name to its text lines, or None when OCR did not run;
-    `looks` is what Vision said about each frame, or None when it did not run (the pixel rules stand in)."""
+    `looks` is what Vision said about each frame, or None when it did not run (the pixel rules stand in);
+    `logos` are the frames found to be logos, which are never the tile's picture or a title candidate unless
+    nothing else is left to show."""
     if not frames:
         return RomAnalysis(None, "no frame", None, None, 0.0, "", [], None, [], [])
     names = [n for n, _ in frames]
     grays = dict(frames)
+    logos = logos or {}
     scores: dict[str, TitleScore] = {}
     if ocr is not None:
-        scores = {n: title_score(ocr[n], header_name, phrases) for n in names if n in ocr and not is_uniform(grays[n])}
+        scores = {n: title_score(ocr[n], header_name, phrases) for n in names if n in ocr and not is_uniform(grays[n]) and n not in logos}
     best = max(scores, key=lambda n: (scores[n].score, names.index(n)), default=None)
     detected = None if ocr is None else bool(best and scores[best].score >= threshold)
-    ranked = rank_candidates(names, grays, {n: sc.score for n, sc in scores.items()}, looks)
+    ranked = rank_candidates(names, grays, {n: sc.score for n, sc in scores.items()}, looks, frozenset(logos))
     top = ranked[0] if ranked else None
     level = confidence(top, threshold)
     rep = top.frame if top else None
     reason = "no content frame" if top is None else "title screen" if level in ("high", "medium") else "best guess"
+    if top is None and logos:
+        rep, reason = max(logos, key=names.index), "logo only"
     flags: list[AutoFlag] = []
     strip = [g for _, g in frames]
     seen = [looks.get(n) for n in names] if looks else None
@@ -540,7 +729,8 @@ def analyze_rom(frames: list[tuple[str, bytes]], header_name: str, ocr: dict[str
              if fp_distance(looks[a], looks[b]) <= FP_SAME]
     title = top.frame if detected and top else None
     return RomAnalysis(rep, reason, detected, title, scores[title].score if title in scores else 0.0,
-                       scores[title].why if title in scores else "", flags, level, [c.to_dict() for c in ranked[:CANDIDATES]], twins)
+                       scores[title].why if title in scores else "", flags, level, [c.to_dict() for c in ranked[:CANDIDATES]], twins,
+                       [logos[n].to_dict() for n in names if n in logos])
 
 
 def frame_order(entry: library.LibraryEntry) -> list[library.FrameRef]:
@@ -594,6 +784,7 @@ def analyze_library(entries: list[library.LibraryEntry], root: Path, ffmpeg: str
                 vision_cache.put(ref.path, signature(root / ref.path), fp=r["fp"], attention=[round(x, 4) for x in r["attention"]],
                                  aesthetics=round(r["aesthetics"], 3), utility=r["utility"])
             vision_cache.save()
+    logos, _ = logo_frames(entries, root, vision_binary)
     out: dict[str, RomAnalysis] = {}
     for entry in entries:
         order = frame_order(entry)
@@ -601,7 +792,8 @@ def analyze_library(entries: list[library.LibraryEntry], root: Path, ffmpeg: str
         if ocr_ready:
             ocr = {ref.name: ocr_cache.data[ref.path]["lines"] for ref in order if ref.path in ocr_cache.data}
         looks = {ref.name: Look.from_record(vision_cache.data[ref.path]) for ref in order if ref.path in vision_cache.data} if vision_binary is not None else None
-        out[entry.key] = analyze_rom([(ref.name, grays[(entry.key, ref.name)]) for ref in order], header_names.get(entry.key, ""), ocr, phrases, looks=looks)
+        out[entry.key] = analyze_rom([(ref.name, grays[(entry.key, ref.name)]) for ref in order], header_names.get(entry.key, ""), ocr, phrases, looks=looks,
+                                  logos=logos.get(entry.key))
     return out
 
 
@@ -688,6 +880,22 @@ def title_frame_report(entries: list[library.LibraryEntry], pins: list, labels: 
             "labels": {r: sum(1 for label in labels if label.result == r) for r in ("confirmed", "picked", "none")}}
 
 
+def logo_report(entries: list[library.LibraryEntry], pins: list, labels: list, model_logos: set[tuple[str, str]]) -> dict:
+    """The logo detector against what people said and against the on-device model. `model_logos` is every
+    (rom id, frame) the screen labeller called a logo with enough confidence. People have to say so: a pin note
+    mentioning "logo" is a positive, and a frame a person called the title screen must never be a logo."""
+    mine = {(e.id, lf["frame"]) for e in entries for lf in e.logo_frames}
+    positives = {(p.rom_sha12, p.frame) for p in pins if mentions(vars_of(p), "logo")}
+    titles = {(p.rom_sha12, p.frame) for p in pins if p.kind == "note" and mentions(vars_of(p), "title")} | {(lab.rom_sha12, lab.frame) for lab in labels if lab.frame}
+    both = mine & model_logos
+    clusters = logo_clusters(entries)
+    return {"logo_frames": len(mine), "roms": len({r for r, _ in mine}), "clusters": [{"frames": len(c["frames"]), "roms": len(c["roms"]), "games": c["games"]} for c in clusters],
+            "human_logo_frames": {"labelled": len(positives), "found": len(positives & mine), "missed": sorted(f"{r}/{f}" for r, f in positives - mine)},
+            "human_title_frames_flagged_as_logo": sorted(f"{r}/{f}" for r, f in titles & mine),
+            "model_logo_frames": len(model_logos), "both": len(both), "detector_only": len(mine - model_logos), "model_only": len(model_logos - mine),
+            "rep_logo_only": sum(1 for e in entries if e.rep_reason == "logo only")}
+
+
 def calibrate(entries: list[library.LibraryEntry], pins: list, approved: set[str], labels: list | None = None) -> dict:
     """Precision and recall of the automatic results against the human labels: pins saying "bottom half" for
     bottom_half_blank, pins saying "title" for title_detected; ROMs approved as shown count as negatives
@@ -720,5 +928,5 @@ def apply_analysis(entries: list[library.LibraryEntry], results: dict[str, RomAn
         out.append(e if r is None else replace(
             e, rep_frame=r.rep_frame, rep_reason=r.rep_reason, title_detected=r.title_detected, title_frame=r.title_frame,
             title_score=r.title_score, title_why=r.title_why, auto_flags=[f.to_dict() for f in r.auto_flags],
-            title_confidence=r.title_confidence, title_candidates=r.title_candidates, near_duplicates=r.near_duplicates))
+            title_confidence=r.title_confidence, title_candidates=r.title_candidates, near_duplicates=r.near_duplicates, logo_frames=r.logo_frames))
     return out

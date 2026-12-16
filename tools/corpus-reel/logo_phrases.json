@@ -1,0 +1,8 @@
+{
+  "schema": "fn64.corpus-reel.logo-phrases.v1",
+  "note": "Generic words that boot, publisher and legal screens show, matched fuzzily against what Vision reads off a frame. They support a logo verdict; they never make one alone.",
+  "phrases": [
+    "nintendo", "nintendo 64", "ultra 64", "licensed by", "presents", "all rights reserved", "trademark", "trademarks",
+    "registered trademark", "published by", "developed by", "a production", "copyright", "dolby", "in association with"
+  ]
+}

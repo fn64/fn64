@@ -347,7 +347,8 @@ with log.open("a") as f:
     f.write(str(len(paths)) + "\\n")
 for p in paths:
     first = pathlib.Path(p).read_bytes()[:1]
-    lines = [{"text": "PRESS START", "conf": 1, "x": 0, "y": 0, "w": 1, "h": 0.1}] if first == b"T" else []
+    lines = [{"text": "PRESS START", "conf": 1, "x": 0, "y": 0, "w": 1, "h": 0.1}] if first == b"T" else \\
+        [{"text": "NINTENDO", "conf": 1, "x": 0, "y": 0, "w": 1, "h": 0.1}] if first == b"N" else []
     print(json.dumps({"path": p, "lines": lines}))
 """
 
@@ -374,6 +375,8 @@ if mode == "features":
         data = pathlib.Path(p).read_bytes()
         top_heavy = data[:1] == b"T"
         att = [1 / 128] * 128 + [0.0] * 128 if top_heavy else [1 / 256] * 256
+        if data[:1] in (b"C", b"N"):
+            att = [(1 / 64 if 4 <= i // 16 < 12 and 4 <= i % 16 < 12 else 0.0) for i in range(256)]
         print(json.dumps({"path": p, "fp": base64.b64encode(fp_of(data)).decode(), "attention": att, "aesthetics": 0.5, "utility": False}))
 elif mode == "neighbours":
     k, maxd = int(sys.argv[2]), float(sys.argv[3])
@@ -568,3 +571,191 @@ class CalibrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def logo_picture(bg: int, block: int, x0=26, x1=38, y0=18, y1=30) -> bytes:
+    """A plain frame with one compact object in the middle: the logo layout."""
+    return bytes(block if x0 <= x < x1 and y0 <= y < y1 else bg for y in range(H) for x in range(W))
+
+
+class CentredObjectTests(unittest.TestCase):
+    def test_a_small_object_in_the_middle_of_a_plain_frame_is_the_logo_layout(self):
+        self.assertTrue(analysis.centred_object(logo_picture(67, 200), None))
+        self.assertTrue(analysis.centred_object(logo_picture(240, 20), None))
+
+    def test_a_blank_frame_a_scene_a_frame_and_an_off_centre_object_are_not(self):
+        self.assertFalse(analysis.centred_object(bytes([60]) * (W * H), None), "nothing in it")
+        self.assertFalse(analysis.centred_object(noise(2), None), "a scene fills the frame")
+        border = bytes(200 if x in (0, W - 1) or y in (0, H - 1) else 30 for y in range(H) for x in range(W))
+        self.assertFalse(analysis.centred_object(border, None), "a border spans the whole frame")
+        self.assertFalse(analysis.centred_object(logo_picture(67, 200, 0, 12, 0, 12), None), "in the corner")
+        self.assertFalse(analysis.centred_object(logo_picture(67, 200, 8, 60, 6, 42), None), "a big object")
+
+    def test_attention_outside_the_middle_rules_it_out(self):
+        self.assertFalse(analysis.centred_object(logo_picture(67, 200), look(top=0.97)))
+        centred = analysis.Look(array.array("f", [0.0]), tuple(1 / 64 if 4 <= i // 16 < 12 and 4 <= i % 16 < 12 else 0.0 for i in range(256)), 0.0, False)
+        self.assertTrue(analysis.centred_object(logo_picture(67, 200), centred))
+
+
+class LogoTextTests(unittest.TestCase):
+    phrases = analysis.load_phrases()
+    words = analysis.load_logo_phrases()
+
+    def text(self, *lines, name=""):
+        return analysis.logo_text([{"text": t, "h": h} for t, h in lines], name, self.words, self.phrases)
+
+    def test_logo_words_or_a_lone_short_name_support_a_logo(self):
+        self.assertIn("nintendo", self.text(("NINTENDO", 0.1)))
+        self.assertIn("licensedby", self.text(("Under License By", 0.05), ("Licensed by Someone", 0.05)))
+        self.assertEqual(self.text(("ACMESOFT", 0.1)), "a lone name")
+
+    def test_a_title_phrase_or_the_games_own_name_never_supports_a_logo(self):
+        self.assertIsNone(self.text(("PRESS START", 0.1), ("NINTENDO", 0.05)))
+        self.assertIsNone(self.text(("SUPER GAME", 0.2), name="SUPER GAME"))
+
+    def test_most_of_the_games_own_name_in_big_letters_is_not_a_logo_even_below_the_title_line(self):
+        self.assertIsNone(self.text(("ABCDEFG", 0.2), name="ABCDEFGHIJ"))
+        self.assertIsNotNone(self.text(("XYZ", 0.2), name="ABCDEFGHIJ"))
+
+    def test_a_pak_dialog_and_a_wall_of_text_do_not(self):
+        self.assertIsNone(self.text(("No Controller Pak found", 0.05), ("presents", 0.03)))
+        many = [(f"line number {i}", 0.03) for i in range(analysis.LOGO_WORDS_MAX_LINES + 1)] + [("all rights reserved", 0.03)]
+        self.assertIsNone(self.text(*many))
+        self.assertIsNone(self.text())
+
+    def test_three_lines_of_plain_text_are_not_a_lone_name(self):
+        self.assertIsNone(self.text(("one", 0.1), ("two", 0.1), ("three", 0.1)))
+
+
+class LogoExclusionTests(unittest.TestCase):
+    phrases = analysis.load_phrases()
+
+    def test_a_logo_frame_with_title_text_is_still_not_the_title(self):
+        names = ["f0", "f1"]
+        grays = {"f0": noise(1), "f1": noise(2)}
+        ocr = {"f0": [{"text": "PRESS START", "h": 0.1}], "f1": []}
+        logo = analysis.LogoFrame("f0", 3, "in 3 games")
+        plain = analysis.analyze_rom(list(zip(names, grays.values())), "", ocr, self.phrases)
+        self.assertEqual((plain.title_detected, plain.title_frame), (True, "f0"))
+        r = analysis.analyze_rom(list(zip(names, grays.values())), "", ocr, self.phrases, logos={"f0": logo})
+        self.assertEqual((r.title_detected, r.title_frame, r.rep_frame, [c["frame"] for c in r.title_candidates]), (False, None, "f1", ["f1"]))
+        self.assertEqual([lf["frame"] for lf in r.logo_frames], ["f0"])
+
+
+class LogoVerdictTests(unittest.TestCase):
+    def test_recurrence_needs_one_supporting_signal_and_the_text_and_layout_can_agree_without_it(self):
+        v = analysis.logo_verdict
+        self.assertIsNone(v(analysis.LOGO_MIN_FAMILIES, None, False), "a blank frame that recurs is not a logo")
+        self.assertIn("in 3 games", v(3, "a lone name", False))
+        self.assertIn("centred", v(3, None, True))
+        self.assertIsNone(v(2, None, True))
+        self.assertIsNone(v(1, "a lone name", False))
+        self.assertIn("centred", v(1, "a lone name", True))
+
+
+class LogoFramesLibraryTests(unittest.TestCase):
+    """Three games showing the same logo, through the fake ffmpeg, OCR and Vision."""
+
+    def setUp(self):
+        patch = mock.patch.object(library, "wait_for_load")
+        patch.start()
+        self.addCleanup(patch.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.root = self.tmp / "reel"
+        self.ffmpeg = self.make("ffmpeg", FAKE_FFMPEG)
+        self.ocr = self.make("ocr", FAKE_OCR)
+        self.vision = self.make("vision", FAKE_VISION)
+
+    def make(self, name, body):
+        path = self.tmp / name
+        path.write_text(body)
+        path.chmod(0o755)
+        return path
+
+    def entry(self, n: int, frames: dict[str, bytes], code: str | None = None) -> library.LibraryEntry:
+        key = f"{n:x}" * 64
+        refs = []
+        for name, content in frames.items():
+            path = self.root / "thumbs" / key[:12] / f"{name}.jpg"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            refs.append(library.FrameRef(name, name, f"thumbs/{key[:12]}/{name}.jpg", "s", field=60 * (len(refs) + 1)))
+        return library.LibraryEntry(key, key[:12], "T", {}, None, None, "frame", None, None, refs, game_code=code or f"G{n}", header_name="THE NAME")
+
+    def analyze(self, entries):
+        return analysis.analyze_library(entries, self.root, str(self.ffmpeg), {e.key: "THE NAME" for e in entries}, lambda _: None, self.ocr, self.vision)
+
+    LOGO = logo_picture(67, 200)
+    SCENE = noise(7)
+
+    def test_a_picture_three_games_share_is_a_logo_and_never_the_tile_or_a_title_candidate(self):
+        entries = [self.entry(n, {"r-0005": self.LOGO, "r-0010": noise(n)}) for n in (1, 2, 3)]
+        results = self.analyze(entries)
+        for e in entries:
+            r = results[e.key]
+            self.assertEqual([(lf["frame"], lf["games"]) for lf in r.logo_frames], [("r-0005", 3)])
+            self.assertIn("in 3 games", r.logo_frames[0]["why"])
+            self.assertEqual(r.rep_frame, "r-0010")
+            self.assertEqual([c["frame"] for c in r.title_candidates], ["r-0010"])
+        self.assertEqual({lf["cluster"] for r in results.values() for lf in r.logo_frames}, {0})
+
+    def test_a_rom_with_only_the_logo_shows_it_as_logo_only_with_no_candidates(self):
+        entries = [self.entry(n, {"r-0005": self.LOGO}) for n in (1, 2, 3)]
+        r = self.analyze(entries)[entries[0].key]
+        self.assertEqual((r.rep_frame, r.rep_reason, r.title_candidates, r.title_confidence, r.title_detected), ("r-0005", "logo only", [], None, False))
+
+    def test_the_same_picture_in_two_games_is_not_enough(self):
+        entries = [self.entry(n, {"r-0005": self.LOGO, "r-0010": noise(n)}) for n in (1, 2)]
+        self.assertEqual([r.logo_frames for r in self.analyze(entries).values()], [[], []])
+
+    def test_two_roms_of_one_family_count_once(self):
+        entries = [self.entry(1, {"r-0005": self.LOGO, "r-0010": noise(1)}, "SAME"), self.entry(2, {"r-0005": self.LOGO, "r-0010": noise(2)}, "SAME"),
+                   self.entry(3, {"r-0005": self.LOGO, "r-0010": noise(3)})]
+        self.assertEqual([r.logo_frames for r in self.analyze(entries).values()], [[], [], []])
+
+    def test_logo_words_and_the_layout_agree_without_any_recurrence(self):
+        words = b"N" + self.LOGO[1:]
+        e = self.entry(1, {"r-0005": words, "r-0010": noise(1)})
+        r = self.analyze([e])[e.key]
+        self.assertEqual([(lf["frame"], lf["cluster"]) for lf in r.logo_frames], [("r-0005", None)])
+        self.assertIn("logo words", r.logo_frames[0]["why"])
+
+    def test_a_lone_object_without_text_or_recurrence_is_not_a_logo(self):
+        e = self.entry(1, {"r-0005": self.LOGO, "r-0010": noise(1)})
+        self.assertEqual(self.analyze([e])[e.key].logo_frames, [])
+
+    def test_a_recurring_scene_with_no_support_is_not_a_logo(self):
+        entries = [self.entry(n, {"r-0005": self.SCENE, "r-0010": noise(n)}) for n in (1, 2, 3)]
+        self.assertEqual([r.logo_frames for r in self.analyze(entries).values()], [[], [], []])
+
+    def test_the_clusters_of_a_built_library_list_roms_and_games(self):
+        entries = [self.entry(n, {"r-0005": self.LOGO, "r-0010": noise(n)}) for n in (1, 2, 3)]
+        built = analysis.apply_analysis(entries, self.analyze(entries))
+        clusters = analysis.logo_clusters(built)
+        self.assertEqual([(c["games"], len(c["frames"]), c["roms"]) for c in clusters], [(3, 3, sorted(e.id for e in entries))])
+
+    def test_without_vision_only_the_text_and_layout_rule_can_fire(self):
+        entries = [self.entry(n, {"r-0005": self.LOGO, "r-0010": noise(n)}) for n in (1, 2, 3)]
+        out = analysis.analyze_library(entries, self.root, str(self.ffmpeg), {e.key: "X" for e in entries}, lambda _: None, self.ocr, None)
+        self.assertEqual([r.logo_frames for r in out.values()], [[], [], []])
+
+
+class LogoReportTests(unittest.TestCase):
+    def test_the_report_checks_human_logo_pins_title_labels_and_the_model(self):
+        from types import SimpleNamespace as NS
+        a = library.LibraryEntry("a" * 64, "a" * 12, "T", {}, None, None, "frame", None, None, [], game_code="A",
+                                 logo_frames=[{"frame": "r-1", "games": 3, "why": "w", "cluster": 0}, {"frame": "r-2", "games": 1, "why": "w", "cluster": None}])
+        b = library.LibraryEntry("b" * 64, "b" * 12, "U", {}, None, None, "frame", None, None, [], game_code="B",
+                                 logo_frames=[{"frame": "r-1", "games": 3, "why": "w", "cluster": 0}])
+        pins = [NS(kind="note", rom_sha12=a.id, frame="r-1", payload=NS(text="that is a studio logo")),
+                NS(kind="note", rom_sha12=b.id, frame="r-9", payload=NS(text="logo")),
+                NS(kind="note", rom_sha12=a.id, frame="r-2", payload=NS(text="this is the title screen"))]
+        with mock.patch.object(analysis, "vars_of", side_effect=lambda p: vars(p.payload)):
+            out = analysis.logo_report([a, b], pins, [], {(a.id, "r-1"), (a.id, "r-5")})
+        self.assertEqual(out["logo_frames"], 3)
+        self.assertEqual(out["clusters"], [{"frames": 2, "roms": 2, "games": 2}])
+        self.assertEqual(out["human_logo_frames"], {"labelled": 2, "found": 1, "missed": [f"{b.id}/r-9"]})
+        self.assertEqual(out["human_title_frames_flagged_as_logo"], [f"{a.id}/r-2"])
+        self.assertEqual((out["both"], out["detector_only"], out["model_only"]), (1, 2, 1))

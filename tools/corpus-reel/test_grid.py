@@ -422,6 +422,13 @@ class TitleLabelTests(ServerCase):
         tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
         self.assertEqual((tile["audio_alive"], tile["audio_class"], tile["screen_label"], tile["screen_labels"]), (True, "music", "title", {"d-0030": ["title", 90]}))
 
+    def test_the_tiles_carry_the_logo_frames(self):
+        doc = json.loads((self.app.root / "library.json").read_text())
+        doc["roms"][0].update({"logo_frames": [{"frame": "d-0030", "games": 3, "why": "in 3 games", "cluster": 0}], "rep_reason": "logo only"})
+        (self.app.root / "library.json").write_text(json.dumps(doc))
+        tile = json.loads(self.call("GET", "/api/tiles")[1])["tiles"][0]
+        self.assertEqual((tile["logo_frames"][0]["frame"], tile["rep_reason"]), ("d-0030", "logo only"))
+
 
 FAKE_VISION_DISTANCE = """#!/usr/bin/env python3
 import pathlib, sys
