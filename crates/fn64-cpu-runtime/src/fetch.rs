@@ -2305,6 +2305,51 @@ mod dynamic_mapped_tests {
     }
 
     #[test]
+    fn exact_dynamic_zero_register_jump_issues_a_fetch_even_with_a_zero_return_pc() {
+        let mut bytes = vec![0; 0x100];
+        put_word(&mut bytes, 0x40, 0x0000_0008); // jr $zero
+        put_word(&mut bytes, 0x44, 0x2402_0007); // addiu v0,zero,7
+        put_word(&mut bytes, 0x50, 0x03e0_0008); // jr $ra with the same zero target
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        ctx.set_thread_return_pc(Some(0));
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let run = catalog
+            .activate_and_run(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0040)),
+                InstructionBudget::new(2).unwrap(),
+                &mut ctx,
+                &mut mem,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(ctx.r_u32(2), 7);
+        assert!(matches!(
+            run.run.exit,
+            BlockExit::ResolveTransfer { target_pc, .. } if target_pc == GuestPc::new(0)
+        ));
+
+        let through_ra = catalog
+            .activate_and_run(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0050)),
+                InstructionBudget::new(2).unwrap(),
+                &mut ctx,
+                &mut mem,
+                |_| false,
+            )
+            .unwrap();
+        assert!(matches!(
+            through_ra.run.exit,
+            BlockExit::ResolveTransfer { target_pc, .. } if target_pc == GuestPc::new(0)
+        ));
+        let history = ctx.indirect_transfer_observations();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].source_register, 0);
+        assert_eq!(history[1].source_register, 31);
+        assert!(history.iter().all(|jump| jump.target_pc == 0));
+    }
+
+    #[test]
     fn exact_dynamic_jalr_retains_call_and_jr_retains_thread_return() {
         let mut bytes = vec![0; 0x100];
         put_word(&mut bytes, 0x40, 0x0100_f809); // jalr ra,t0

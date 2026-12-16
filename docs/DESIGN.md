@@ -1642,11 +1642,14 @@ site. Its per-ordinary-instruction host call is an explicit runtime tradeoff:
 source shrink alone is not a performance result, and retention requires both a
 worst-shard compile/RSS comparison and an unchanged execution oracle with an
 acceptable runtime measurement.
-generated `jr`/`jalr` recognizes only an explicit thread-return target. A
-spawned OSThread uses the synthetic sentinel installed with its entry context;
-thread 0 instead uses the exact `$ra` in the validated header-handoff
-`BootContext`, because a normal ROM-bootstrap return targets IPL3/SP memory
-outside the game AOT pack.
+
+Only `jr` to an explicit return target finishes a thread. A spawned
+OSThread uses the synthetic sentinel installed with its entry context.
+Thread 0 uses the nonzero `$ra` in the validated header-handoff
+`BootContext` for a return to IPL3/SP memory outside the game AOT pack.
+Zero installs no return target. A jump to virtual address zero through any
+register executes its delay slot and resolves a guest fetch. A `jalr`
+to a return target still resolves a call (VR4300 User’s Manual, JR and JALR).
 `BootContext v1` deliberately does not contain the 32-entry TLB, and restoring
 it does not invent that state. Boot-TLB analysis therefore retains
 `InitialTlbStateUnproven`: it correlates path-invariant indexed writes and

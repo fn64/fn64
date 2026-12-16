@@ -702,11 +702,9 @@ pub struct RecompContext {
     /// is retained so `osSetIntMask` returns this context's prior mask rather
     /// than another coroutine's last hardware setting.
     os_interrupt_mask: u32,
-    /// Explicit host-installed return sentinel for an OSThread entry. A
-    /// generated `jr`/`jalr` may finish the coroutine only when its captured
-    /// target equals this value; address zero or an unmapped PC remains a
-    /// loud guest fault.
-    thread_return_pc: Option<u32>,
+    /// Only JR can return to an installed link. A zero boot $ra leaves
+    /// virtual address zero available to the guest fetch resolver.
+    thread_return_pc: Option<core::num::NonZeroU32>,
     /// Bounded diagnostic history. It never participates in guest execution,
     /// pack identity, or generation selection.
     ///
@@ -775,7 +773,7 @@ impl RecompContext {
             cop0_config: self.cop0_config.raw(),
             cop0_tag_lo: self.cop0_tag_lo,
             os_interrupt_mask: self.os_interrupt_mask,
-            thread_return_pc: self.thread_return_pc,
+            thread_return_pc: self.thread_return_pc.map(core::num::NonZeroU32::get),
         }
     }
 
@@ -887,11 +885,11 @@ impl RecompContext {
     }
 
     pub fn set_thread_return_pc(&mut self, pc: Option<u32>) {
-        self.thread_return_pc = pc;
+        self.thread_return_pc = pc.and_then(core::num::NonZeroU32::new);
     }
 
     pub fn is_thread_return(&self, pc: u32) -> bool {
-        self.thread_return_pc == Some(pc)
+        self.thread_return_pc.is_some_and(|link| link.get() == pc)
     }
 
     pub fn os_interrupt_mask(&self) -> u32 {
@@ -984,11 +982,12 @@ impl RecompContext {
         target_pc: u32,
         link_pc: Option<u32>,
     ) {
-        self.provenance.indirect = if self.is_thread_return(target_pc) || target_pc & 3 != 0 {
-            None
-        } else {
-            crate::run_evidence::issued(target_pc)
-        };
+        self.provenance.indirect =
+            if (link_pc.is_none() && self.is_thread_return(target_pc)) || target_pc & 3 != 0 {
+                None
+            } else {
+                crate::run_evidence::issued(target_pc)
+            };
         if self.indirect_transfers.len() == Self::INDIRECT_TRANSFER_HISTORY_LIMIT {
             self.indirect_transfers.pop_front();
         }

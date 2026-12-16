@@ -57,6 +57,40 @@ const BASE: u32 = 0x8000_1000;
 /// deliberately tiny RDRAM forces the fault program.
 fn programs() -> Vec<Program> {
     vec![
+        // A zero boot link leaves virtual address zero in the guest domain.
+        Program {
+            name: "p_zero_target_jr",
+            bank: 0x48,
+            vram: BASE,
+            words: &[0x0000_0008, 0x2402_0007],
+            entry: BASE,
+            budget: 8,
+            init_regs: &[],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        Program {
+            name: "p_zero_target_jalr",
+            bank: 0x49,
+            vram: BASE,
+            words: &[0x0320_F809, 0x2402_0007], // jalr ra,t9
+            entry: BASE,
+            budget: 8,
+            init_regs: &[],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        Program {
+            name: "p_call_to_return_pc",
+            bank: 0x4A,
+            vram: BASE,
+            words: &[0x0320_F809, 0x2402_0007],
+            entry: BASE,
+            budget: 8,
+            init_regs: &[(25, 0x8000_9000)],
+            rdram_len: 0,
+            init_mem: &[],
+        },
         // Arithmetic / logical / immediate, then jr $ra (ResolveTransfer out).
         Program {
             name: "p_alu",
@@ -1525,6 +1559,11 @@ fn make_ctx(name: &str, init_regs: &[(u8, u64)]) -> RecompContext {{
     for &(i, v) in init_regs {{
         ctx.set_r(i, v);
     }}
+    if name.starts_with("p_zero_target_") {{
+        ctx.set_thread_return_pc(Some(0));
+    }} else if name == "p_call_to_return_pc" {{
+        ctx.set_thread_return_pc(Some(0x8000_9000));
+    }}
     if name.starts_with("p_cop0_user_") {{
         ctx.cop0_status = 2 << 3;
         ctx.set_r(2, 0x1122_3344_5566_7788);
@@ -1697,6 +1736,23 @@ fn check(
     assert_float_to_float_case(name, bank, vram, &aot_run, &aot_state);
     assert_cop0_authority_case(name, bank, vram, &interp_run, &interp_state);
     assert_cop0_authority_case(name, bank, vram, &aot_run, &aot_state);
+
+    if name.starts_with("p_zero_target_") || name == "p_call_to_return_pc" {{
+        assert_eq!(interp_run.instructions, 2);
+        assert_eq!(interp_ctx.r_u32(2), 7);
+        if name == "p_zero_target_jr" {{
+            assert_eq!(interp_ctx.r_u32(31), 0);
+            assert_eq!(interp_run.exit, BlockExit::ResolveTransfer {{
+                source_bank: bank, target_pc: GuestPc::new(0),
+            }});
+        }} else {{
+            assert_eq!(interp_ctx.r_u32(31), vram + 8);
+            assert_eq!(interp_run.exit, BlockExit::ResolveCall {{
+                source_bank: bank, target_pc: GuestPc::new(interp_ctx.r_u32(25)),
+                resume: ExecutionKey::new(bank, GuestPc::new(vram + 8)),
+            }});
+        }}
+    }}
 
     if name.starts_with("p_cop2_disabled_") {{
         let delay = name == "p_cop2_disabled_delay_load";

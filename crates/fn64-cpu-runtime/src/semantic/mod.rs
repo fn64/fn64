@@ -1268,12 +1268,6 @@ impl Interp<'_> {
                 ctx.set_r32(rd, fallthrough as i32);
                 run_delay(ctx, mem, port)?;
                 ctx.record_indirect_transfer(self.bank.get(), pc, rs, target, Some(fallthrough));
-                if ctx.is_thread_return(target) {
-                    return Ok(Step::Exit {
-                        exit: BlockExit::ThreadReturn,
-                        retired: 2,
-                    });
-                }
                 let (exit, target_fetch) =
                     self.runtime_transfer(target, attempt_runtime_fetch, Some(fallthrough));
                 return Ok(Step::Exit {

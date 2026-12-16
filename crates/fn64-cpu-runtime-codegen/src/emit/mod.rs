@@ -1363,9 +1363,11 @@ fn emit_runtime_transfer(
         "{pad}ctx.record_indirect_transfer({:#018X}, {source_pc:#010X}, {source_register}, target, {link_pc});",
         bank.get()
     );
-    let _ = writeln!(out, "{pad}if ctx.is_thread_return(target) {{");
-    let _ = writeln!(out, "{pad}    finish!(BlockExit::ThreadReturn);");
-    let _ = writeln!(out, "{pad}}}");
+    if resume.is_none() {
+        let _ = writeln!(out, "{pad}if ctx.is_thread_return(target) {{");
+        let _ = writeln!(out, "{pad}    finish!(BlockExit::ThreadReturn);");
+        let _ = writeln!(out, "{pad}}}");
+    }
     let _ = writeln!(out, "{pad}if target & 3 != 0 {{");
     let _ = writeln!(
         out,

@@ -121,7 +121,7 @@ fn context_from_evidence_for_test(
         cop0_config: super::Vr4300ConfigReg::from_raw(snapshot.cop0_config),
         cop0_tag_lo: snapshot.cop0_tag_lo,
         os_interrupt_mask: snapshot.os_interrupt_mask,
-        thread_return_pc: snapshot.thread_return_pc,
+        thread_return_pc: snapshot.thread_return_pc.and_then(core::num::NonZeroU32::new),
         indirect_transfers: std::collections::VecDeque::new(),
         provenance: Default::default(),
     }
@@ -169,7 +169,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.write_cop0(16, 0x0f00_8003);
     context.cop0_tag_lo = 0x55aa_1234;
     context.os_interrupt_mask = 0x1357_9bdf;
-    context.thread_return_pc = Some(0xffff_fffc);
+    context.set_thread_return_pc(Some(0xffff_fffc));
 
     let baseline = context.evidence_snapshot_v1();
     let restored = context_from_evidence_for_test(&baseline);
