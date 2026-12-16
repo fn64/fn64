@@ -1,6 +1,7 @@
 import hashlib
 import http.client
 import json
+import socket
 import stat
 import sys
 import tempfile
@@ -249,6 +250,72 @@ class PinAndApprovalTests(ServerCase):
 
     def test_a_missing_unknown_post_path_is_404(self):
         self.assertEqual(self.call("POST", "/api/nope", "{}", headers=JSON)[0].status, 404)
+
+
+class ServerFailureTests(ServerCase):
+    def serve_log(self):
+        return (self.app.root / "serve.log").read_text()
+
+    def test_a_crashing_handler_answers_500_and_logs_the_traceback_without_the_token(self):
+        def boom():
+            raise TypeError("unexpected keyword argument 'field'")
+        self.app.payload = boom
+        resp, data = self.call("GET", "/api/tiles")
+        self.assertEqual(resp.status, 500)
+        self.assertIn("TypeError", json.loads(data)["error"])
+        log = self.serve_log()
+        self.assertIn("Traceback", log)
+        self.assertIn("unexpected keyword argument", log)
+        self.assertNotIn(self.app.token, log)
+
+    def test_a_crashing_post_answers_500_too(self):
+        self.app.post = lambda path, body: 1 / 0
+        resp, data = self.call("POST", "/api/flag", "{}", headers=JSON)
+        self.assertEqual((resp.status, "ZeroDivisionError" in json.loads(data)["error"]), (500, True))
+        self.assertIn("ZeroDivisionError", self.serve_log())
+
+    def test_the_server_keeps_answering_after_a_crash(self):
+        self.app.payload = lambda: 1 / 0
+        self.assertEqual(self.call("GET", "/api/tiles")[0].status, 500)
+        self.assertEqual(self.call("GET", "/api/pins")[0].status, 200)
+
+    def test_requests_are_logged_without_their_query_and_the_log_is_private(self):
+        self.call("GET", f"/?k={self.app.token}", cookie=False)
+        self.call("GET", f"/img/{A[:12]}/d-0030.jpg")
+        log = self.serve_log()
+        self.assertIn("GET / 302", log)
+        self.assertNotIn(self.app.token, log)
+        self.assertNotIn("d-0030", log)
+        self.assertEqual(stat_mode(self.app.root / "serve.log"), 0o600)
+
+    def test_the_token_never_reaches_the_log_even_from_a_malformed_request(self):
+        with socket.create_connection(("127.0.0.1", self.server.server_port)) as s:
+            s.sendall(f"GET /?k={self.app.token} one two HTTP/1.1\r\n\r\n".encode())
+            s.recv(4096)
+        log = self.serve_log()
+        self.assertIn("k=<token>", log)
+        self.assertNotIn(self.app.token, log)
+
+    def test_an_index_a_newer_build_wrote_is_a_500_that_says_to_restart_or_rebuild(self):
+        path = self.app.root / "library.json"
+        doc = json.loads(path.read_text())
+        doc["roms"][0]["frames"][0]["from_a_newer_build"] = 1
+        path.write_text(json.dumps(doc))
+        resp, data = self.call("GET", "/api/tiles")
+        self.assertEqual(resp.status, 500)
+        self.assertRegex(json.loads(data)["error"], "from_a_newer_build.*(Restart|rerun)")
+
+    def test_a_v1_index_still_reads_and_an_unknown_schema_is_refused(self):
+        path = self.app.root / "library.json"
+        doc = json.loads(path.read_text())
+        doc["schema"] = "fn64.corpus-library.v1"
+        path.write_text(json.dumps(doc))
+        self.assertEqual(self.call("GET", "/api/tiles")[0].status, 200)
+        doc["schema"] = "fn64.corpus-library.v9"
+        path.write_text(json.dumps(doc))
+        resp, data = self.call("GET", "/api/tiles")
+        self.assertEqual(resp.status, 500)
+        self.assertIn("v9", json.loads(data)["error"])
 
 
 def stat_mode(path):

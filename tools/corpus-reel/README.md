@@ -70,6 +70,15 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
   server binds 127.0.0.1 unless `--lan`, every request needs the token it prints (stored in
   `<root>/token`, sent as a strict cookie), and frames, titles and ROM paths never enter git.
 
+The server logs to `<root>/serve.log` (0600): one line per request without its query, so no token,
+and a full traceback for any handler that raises, which also answers 500 with the error's name instead
+of dropping the connection. The code is read once at start, so restart it after each landing; run it
+from a copy no checkout change can touch:
+`git archive <sha> tools/corpus-reel tools/corpus-ledger | tar -x -C DIR`, then
+`cd DIR/tools/corpus-reel && python3 grid.py serve --lan >> <root>/serve.log 2>&1`.
+`library.json` carries a schema version (`v2` now; `v1` files still read), and an index the running code
+cannot parse is a 500 that says to restart the server or rerun `build`.
+
 ### Pins, approvals, review queue
 
 Click a tile for its frame at native size (640 by 480) with the capture it came from and the frame

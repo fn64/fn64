@@ -59,7 +59,8 @@ LOAD_CEILING = 24.0
 PRESET_TAGS = ("wrong-colors", "garbage", "title-ok", "not-title", "frozen")
 NOTE_LIMIT = 2000
 FLAG_SCHEMA = "fn64.corpus-reel.flag.v1"
-LIBRARY_SCHEMA = "fn64.corpus-library.v1"
+LIBRARY_SCHEMA = "fn64.corpus-library.v2"  # v2 added FrameRef.field/fn64_sha and the tier-change fields
+READABLE_SCHEMAS = ("fn64.corpus-library.v1", LIBRARY_SCHEMA)  # v1 files parse: the added fields have defaults
 
 ID_RE = re.compile(r"[0-9a-f]{%d}" % ID_LEN)
 SNAP_RE = re.compile(r"snap-(\d+)\.png")
@@ -383,9 +384,14 @@ def read_library(root: Path) -> list[LibraryEntry]:
     if not path.is_file():
         raise SystemExit(f"no {path}; run `grid.py build` first")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema") != LIBRARY_SCHEMA:
-        raise SystemExit(f"{path} has schema {data.get('schema')!r}, expected {LIBRARY_SCHEMA}")
-    return [LibraryEntry.from_json(e) for e in data["roms"]]
+    if data.get("schema") not in READABLE_SCHEMAS:
+        raise SystemExit(f"{path} has schema {data.get('schema')!r}; this code reads {', '.join(READABLE_SCHEMAS)}. "
+                         "Restart the server from current code, or rerun `grid.py build`")
+    try:
+        return [LibraryEntry.from_json(e) for e in data["roms"]]
+    except (TypeError, KeyError) as err:
+        raise SystemExit(f"{path} does not match this code ({type(err).__name__}: {err}). "
+                         "Restart the server from current code, or rerun `grid.py build`") from err
 
 
 # --- flags ----------------------------------------------------------------------------------------

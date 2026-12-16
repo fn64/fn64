@@ -28,6 +28,7 @@ import re
 import secrets
 import socket
 import sys
+import traceback
 import threading
 import urllib.parse
 from http.cookies import SimpleCookie
@@ -48,6 +49,7 @@ IMG_ROUTE = re.compile(r"/img/([0-9a-f]{%d})/([a-z]-[a-z0-9]{1,8})\.jpg" % libra
 CROP_ROUTE = re.compile(r"/crop/(pin-[0-9a-f]{8})\.jpg")
 APPROVED_ROUTE = re.compile(r"/approved/(appr-[0-9a-f]{8})\.jpg")
 MAX_BATCH = 400
+TOKEN_IN_TEXT = re.compile(r"k=[^&\s\"']+")
 
 
 # --- server ---------------------------------------------------------------------------------------
@@ -74,6 +76,14 @@ class App:
         self._entries: list[LibraryEntry] = []
         self._stamp: tuple[int, int] | None = None
         self._lock = threading.Lock()
+        self._log_lock = threading.Lock()
+
+    def log(self, text: str) -> None:
+        """One line (or a traceback) appended to `<root>/serve.log`, a private file. Never put the token in `text`."""
+        with self._log_lock:
+            fd = os.open(self.root / "serve.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(f"{library.now_iso()} {text.rstrip()}\n")
 
     def entries(self) -> list[LibraryEntry]:
         """The library index, re-read whenever `build` replaces it."""
@@ -226,7 +236,31 @@ def make_handler(app: App):
         server_version = "corpus-reel-grid"
 
         def log_message(self, fmt, *args):
-            pass
+            app.log(TOKEN_IN_TEXT.sub("k=<token>", f"{self.address_string()} {fmt % args}"))
+
+        def log_request(self, code="-", size="-"):
+            if str(code) == "200" and urllib.parse.urlparse(self.path).path.startswith("/img/"):
+                return
+            app.log(f"{self.address_string()} {self.command} {urllib.parse.urlparse(self.path).path} {code}")
+
+        def guarded(self, handle) -> None:
+            """A handler that raises still answers: 500 with the error's name, the traceback in serve.log."""
+            try:
+                handle()
+            except (BrokenPipeError, ConnectionResetError):
+                app.log(f"{self.command} {urllib.parse.urlparse(self.path).path}: the client went away")
+            except Exception as err:
+                app.log(f"{self.command} {urllib.parse.urlparse(self.path).path}: unhandled\n{traceback.format_exc()}")
+                try:
+                    self.send_json(500, {"error": f"{type(err).__name__}: {err} (traceback in serve.log)"})
+                except OSError:
+                    pass
+
+        def do_GET(self) -> None:
+            self.guarded(self.handle_get)
+
+        def do_POST(self) -> None:
+            self.guarded(self.handle_post)
 
         def send(self, code: int, body: bytes, ctype: str, extra: dict[str, str] | None = None) -> None:
             self.send_response(code)
@@ -254,7 +288,7 @@ def make_handler(app: App):
                 return False
             return True
 
-        def do_GET(self) -> None:
+        def handle_get(self) -> None:
             url = urllib.parse.urlparse(self.path)
             if not self.gate(urllib.parse.parse_qs(url.query)):
                 return
@@ -282,7 +316,7 @@ def make_handler(app: App):
             else:
                 self.send(404, b"not found\n", "text/plain")
 
-        def do_POST(self) -> None:
+        def handle_post(self) -> None:
             url = urllib.parse.urlparse(self.path)
             if not self.gate({}):
                 return
@@ -381,6 +415,7 @@ def cmd_capture_missing(args) -> int:
 def cmd_serve(args) -> int:
     app = App(Path(args.root))
     app.entries()
+    app.log(f"starting on port {args.port} ({'lan' if args.lan else 'loopback'}) from {HERE}")
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = http.server.ThreadingHTTPServer((host, args.port), make_handler(app))
     urls = [f"http://127.0.0.1:{args.port}/?k={app.token}"]
