@@ -57,8 +57,9 @@ struct RawPolicy {
     nudge_initial_s: f64,
     nudge_backoff: f64,
     nudge_max_s: f64,
-    /// Every Nth nudge on an animated polled screen presses START instead of
-    /// the next menu tap; 0 keeps the plain menu cycle.
+    /// Until the game leaves its title, every Nth nudge on an animated polled
+    /// screen, and every Nth wander hold, presses START; 0 keeps the plain
+    /// menu cycle and wander.
     #[serde(default)]
     nudge_start_every: u64,
     menu_taps: Vec<Vec<String>>,
@@ -100,12 +101,14 @@ pub struct Policy {
     waiting_taps: Vec<u16>,
 }
 
+const START: u16 = 0x1000;
+
 pub fn button_mask(name: &str) -> Result<u16, PolicyError> {
     Ok(match name {
         "A" => 0x8000,
         "B" => 0x4000,
         "Z" => 0x2000,
-        "START" => 0x1000,
+        "START" => START,
         "DUP" => 0x0800,
         "DDOWN" => 0x0400,
         "DLEFT" => 0x0200,
@@ -254,8 +257,11 @@ pub struct Driver {
     menu_cursor: usize,
     waiting_cursor: usize,
     nudges: u64,
-    /// Set at the first still polled screen: the game has left its title or
-    /// attract loop, so animated screens are menus or play, not a title.
+    wanders: u64,
+    start_pressed: bool,
+    /// Set at the first still polled screen after a START: the game has left
+    /// its title or attract loop, so animated screens are menus or play. A
+    /// still screen before any START is a logo or notice, not proof of that.
     past_title: bool,
 }
 
@@ -273,6 +279,8 @@ impl Driver {
             menu_cursor: 0,
             waiting_cursor: 0,
             nudges: 0,
+            wanders: 0,
+            start_pressed: false,
             past_title: false,
         }
     }
@@ -308,8 +316,14 @@ impl Driver {
     }
 
     fn tap(&mut self, field: u64, buttons: u16, reason: Reason) -> Hold {
+        self.start_pressed |= buttons & START != 0;
         let pad = PadState { buttons, ..PadState::NEUTRAL };
         self.start(field, self.policy.tap_fields, pad, reason)
+    }
+
+    fn start_cadence_due(&self, count: u64) -> bool {
+        let every = self.policy.nudge_start_every;
+        every != 0 && !self.past_title && count % every == 0
     }
 
     /// The pad for `field`, plus the hold it starts if a new one begins here.
@@ -330,23 +344,19 @@ impl Driver {
             if self.waiting(field) {
                 let b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
                 self.menu_cursor += 1;
-                self.past_title = true;
+                self.past_title |= self.start_pressed;
                 Some(self.tap(field, b, Reason::Waiting))
             } else if since_last >= self.nudge_interval {
                 // Animated titles and attract loops usually answer only START,
                 // so it recurs among the nudges instead of once per menu cycle.
-                let b = if p.nudge_start_every != 0
-                    && !self.past_title
-                    && self.nudges % p.nudge_start_every == 0
-                {
-                    let start = button_mask("START").expect("START is a known button");
+                let b = if self.start_cadence_due(self.nudges) {
                     // A START the cycle was about to press is spent here, so a
                     // later still prompt gets the same tap it would under the
                     // plain cycle.
-                    if p.menu_taps[self.menu_cursor % p.menu_taps.len()] == start {
+                    if p.menu_taps[self.menu_cursor % p.menu_taps.len()] == START {
                         self.menu_cursor += 1;
                     }
-                    start
+                    START
                 } else {
                     let b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
                     self.menu_cursor += 1;
@@ -365,8 +375,15 @@ impl Driver {
         } else if self.waiting(field) {
             let b = p.waiting_taps[self.waiting_cursor % p.waiting_taps.len()];
             self.waiting_cursor += 1;
+            self.past_title |= self.start_pressed;
             Some(self.tap(field, b, Reason::Waiting))
+        } else if self.start_cadence_due(self.wanders) {
+            // Still on a title or attract loop after the menu phase: wander
+            // buttons never include START, so the cadence carries on here.
+            self.wanders += 1;
+            Some(self.tap(field, START, Reason::Wander))
         } else {
+            self.wanders += 1;
             let (dirs, mag) = (p.directions, f64::from(p.stick_magnitude));
             let angle = self.rng.below(u64::from(dirs)) as f64 * std::f64::consts::TAU / f64::from(dirs);
             let buttons = p.wander_buttons[self.rng.below(p.wander_buttons.len() as u64) as usize];
@@ -483,11 +500,11 @@ mod tests {
         assert!(holds.iter().any(|h| h.pad.buttons != start), "the menu cycle still runs: {holds:?}");
     }
 
-    /// Once a still polled screen shows the game reached a menu or prompt,
-    /// animated screens (menus with moving backgrounds, play) get the plain
-    /// cycle: a forced START there can back out of a menu or pause play.
+    /// Once a still polled screen after a START shows the game reached a menu
+    /// or prompt, animated screens (menus with moving backgrounds, play) get
+    /// the plain cycle: a forced START there can back out of a menu or pause play.
     #[test]
-    fn the_start_cadence_ends_at_the_first_still_polled_screen() {
+    fn the_start_cadence_ends_at_the_first_still_polled_screen_after_a_start() {
         let p = Policy::parse(EXPLORE).unwrap();
         let plain = Policy::parse(&EXPLORE.replace("nudge_start_every = 2\n", "")).unwrap();
         let prompt_then_animated = |f: u64| FieldObservation { polled: true, frame_changed: !(200..260).contains(&f) };
@@ -500,6 +517,35 @@ mod tests {
         let holds = run(&p, p.menu_until_field, prompt_then_animated);
         assert!(holds.iter().any(|h| h.reason == Reason::Waiting), "{holds:?}");
         assert_eq!(taps(&p), taps(&plain));
+    }
+
+    #[test]
+    fn a_still_logo_before_the_title_keeps_the_start_cadence() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        let logo_then_title = |f: u64| FieldObservation { polled: true, frame_changed: f >= 200 };
+        let holds = run(&p, p.menu_until_field, logo_then_title);
+        assert_eq!(holds[0].reason, Reason::Waiting, "{holds:?}");
+        let nudges: Vec<u16> =
+            holds.iter().filter(|h| h.reason == Reason::Nudge).map(|h| h.pad.buttons).collect();
+        assert!(nudges.len() >= 4, "{holds:?}");
+        assert!(nudges.iter().step_by(2).all(|&b| b == START), "{holds:?}");
+    }
+
+    #[test]
+    fn wander_phase_presses_start_until_the_game_leaves_its_title() {
+        let p = Policy::parse(EXPLORE).unwrap();
+        let fields = p.menu_until_field + 3600;
+        let wander_starts = |holds: &[Hold]| {
+            holds.iter().filter(|h| h.reason == Reason::Wander && h.pad.buttons == START).count()
+        };
+        let attract = run(&p, fields, |_| FieldObservation { polled: true, frame_changed: true });
+        let wander = attract.iter().filter(|h| h.reason == Reason::Wander).count();
+        assert!(wander_starts(&attract) * 2 >= wander - 1, "{attract:?}");
+        let menu_then_play = |f: u64| FieldObservation { polled: true, frame_changed: !(400..500).contains(&f) };
+        let played = run(&p, fields, menu_then_play);
+        assert_eq!(wander_starts(&played), 0, "{played:?}");
+        let plain = Policy::parse(&EXPLORE.replace("nudge_start_every = 2\n", "")).unwrap();
+        assert_eq!(wander_starts(&run(&plain, fields, |_| FieldObservation { polled: true, frame_changed: true })), 0);
     }
 
     #[test]

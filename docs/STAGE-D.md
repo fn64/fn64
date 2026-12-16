@@ -153,14 +153,17 @@ parameters come from a policy file (`tools/stage-d/policy/explore.toml`):
   (attract loops, animated titles) gets one on a timer. The timer starts at
   `nudge_initial_s` and backs off by `nudge_backoff` up to `nudge_max_s`.
   Every `nudge_start_every`-th nudge, starting with the first, presses START
-  instead of the next menu tap, until the first still polled screen: animated
-  titles and attract loops usually answer only START, and a once-per-cycle
-  START can keep landing in a demo. After a still screen (a menu or prompt)
-  the plain cycle resumes, since START on an animated menu or in play can
-  back out or pause.
+  instead of the next menu tap, until the first still polled screen after a
+  START: animated titles and attract loops usually answer only START, and a
+  once-per-cycle START can keep landing in a demo. A still screen before any
+  START is a logo or notice and does not end the cadence. After a still screen
+  (a menu or prompt) the plain cycle resumes, since START on an animated menu
+  or in play can back out or pause.
 - **Wander phase:** seeded stick holds in `directions` directions with button
   combinations from `wander.buttons`. A static polled screen (dialog, pause,
-  game over) gets `wander.waiting_taps` instead.
+  game over) gets `wander.waiting_taps` instead. A game still on its title or
+  attract loop (the START cadence has not ended) gets START on every
+  `nudge_start_every`-th wander hold; the late input probe runs in this phase.
 - Both tap cycles include a D-pad move before a confirm. Without it a prompt
   whose cursor starts on an option that returns to the same prompt (a
   missing Controller Pak's "retry") holds the run for good.
