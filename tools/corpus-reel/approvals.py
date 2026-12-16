@@ -10,6 +10,9 @@ The status of each approval is derived from the log:
     superseded  a later approval of the same ROM and frame replaced it
     revoked     a `revoke` event withdrew it
 
+`verify` and `unverify` events are a different thing: a person's whole-ROM verdict for the cohort checklist ("Jer
+verified"), tied to the ROM id and not to a frame. They never change an approval's status; `verified()` reads them.
+
 The approved image is copied to `<root>/approvals/<id>.jpg`, so the grid can show it beside the
 current frame after the library's own image has changed. Private and local; none of it is for git.
 """
@@ -26,6 +29,7 @@ from library import EventLog, now_iso
 
 APPROVAL_SCHEMA = "fn64.corpus-reel.approval.v1"
 STATUSES = ("approved", "superseded", "revoked")
+VERIFY_OPS = ("verify", "unverify")
 APPROVAL_ID_RE = re.compile(r"appr-[0-9a-f]{8}")
 HASH_COLS, HASH_ROWS = 9, 8
 
@@ -100,9 +104,30 @@ class ApprovalStore:
                 if old is None or old.status != "approved":
                     raise ApprovalError("approval log revokes an approval that is not approved")
                 records[old.id] = Approval(**{**old.to_dict(), "status": "revoked"})
-            else:
+            elif op not in VERIFY_OPS:
                 raise ApprovalError(f"approval log has unknown op {op!r}")
         return list(records.values())
+
+    def verified(self) -> dict[str, str]:
+        """ROM id -> when a person marked it verified (the cohort checklist's "Jer verified"); the latest verify or unverify wins."""
+        out: dict[str, str] = {}
+        for event in self.log.read():
+            if event.get("schema") != APPROVAL_SCHEMA:
+                raise ApprovalError(f"approval log event has schema {event.get('schema')!r}")
+            if event.get("op") in VERIFY_OPS:
+                rom = event.get("rom_sha12")
+                if not (isinstance(rom, str) and library.ID_RE.fullmatch(rom)):
+                    raise ApprovalError("approval log has a verify event without a 12-hex rom_sha12")
+                if event["op"] == "verify":
+                    out[rom] = event["ts"]
+                else:
+                    out.pop(rom, None)
+        return out
+
+    def set_verified(self, rom: str, verified: bool) -> None:
+        if not library.ID_RE.fullmatch(rom):
+            raise ApprovalError("rom must be a 12-hex id")
+        self.log.append({"schema": APPROVAL_SCHEMA, "op": "verify" if verified else "unverify", "ts": now_iso(), "rom_sha12": rom})
 
     def approve(self, approval_id: str, fields: dict) -> Approval:
         approval = Approval.from_dict({**fields, "id": approval_id, "approved_at": now_iso(), "status": "approved"})

@@ -26,7 +26,7 @@ NODE = shutil.which("node")
 K = ["1" * 64, "2" * 64, "3" * 64]  # a family of two, then a ROM on its own
 
 
-class FilterInBrowserTests(unittest.TestCase):
+class BrowserCase(unittest.TestCase):
     def setUp(self):
         if not CHROME or not NODE:
             self.skipTest("NOT VERIFIED: needs Chrome and node to drive the grid")
@@ -53,13 +53,15 @@ class FilterInBrowserTests(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def drive(self):
+    def drive(self, script="browser_check.mjs", *args):
         base = f"http://127.0.0.1:{self.server.server_port}"
-        done = subprocess.run([NODE, str(HERE / "browser_check.mjs"), CHROME, base, self.app.token, str(Path(self.tmp.name) / "chrome"), K[0], K[2]],
+        done = subprocess.run([NODE, str(HERE / script), CHROME, base, self.app.token, str(Path(self.tmp.name) / "chrome"), *(args or (K[0], K[2]))],
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout.strip().splitlines()[-1])
 
+
+class FilterInBrowserTests(BrowserCase):
     def test_approving_hides_a_tile_under_unapproved_at_once_and_after_a_reload(self):
         out = self.drive()
         self.assertEqual(out["errors"], [])
@@ -93,6 +95,44 @@ class FilterInBrowserTests(unittest.TestCase):
 
     def test_the_modal_navigates_over_the_list_it_was_opened_from(self):
         self.assertCountEqual(self.drive()["modalNeighbours"], K)
+
+
+class CohortInBrowserTests(BrowserCase):
+    def setUp(self):
+        super().setUp()
+        d = self.app.cohort_dir
+        d.mkdir(parents=True)
+        (d / "cohort-1.json").write_text(json.dumps({"schema": "fn64.corpus-cohort.v1", "name": "cohort-1", "generated_at": "2026-12-16T00:00:00Z", "roms": [
+            {"rom": K[0], "checks": {"boots": True, "in_game": True, "play_10min": False}, "vi_rate_pct": 104.2,
+             "evidence": {"play_10min": "hung at minute 4"}, "signatures": ["stall:vi-wait", {"signature": "panic | crates/x.rs:1", "impact_rank": 7, "roms_unblocked": 3}, "stall:unlisted"]},
+            {"rom": K[2][:12], "checks": {"boots": False}, "signatures": ["stall:vi-wait"]}]}))
+        (d / "cohort-broken.json").write_text("{not json")
+        (d / "impact-queue.json").write_text(json.dumps({"schema": "fn64.corpus-impact-queue.v1", "queue": [{"rank": 1, "signature": "stall:vi-wait", "roms": 14}]}))
+
+    def test_the_cohort_filter_checklist_signatures_and_jer_verified(self):
+        out = self.drive("browser_cohort.mjs", K[0], K[2], K[1])
+        self.assertEqual(out["errors"], [])
+        self.assertIn("cohort-broken.json", out["problems"])
+        self.assertEqual(out["options"], ["any", "in a cohort (2)", "not in a cohort (1)", "cohort-1 (2)"])
+        self.assertCountEqual(out["inCohort"], [K[0], K[2]])
+        self.assertCountEqual(out["outOfCohort"], [K[1]])
+        self.assertEqual(out["noFilterChips"], out["chipsA"])
+        self.assertEqual(out["chipsA"], ["boots:pass", "game:pass", "10 min:fail", "speed:pass", "audio:unknown", "saves:unknown", "Jer:unknown"])
+        self.assertEqual(out["chipsB"], ["boots:fail", "game:unknown", "10 min:unknown", "speed:unknown", "audio:unknown", "saves:unknown", "Jer:unknown"])
+        self.assertIn("derived from a VI rate of 104.2%", " ".join(out["listA"]))
+        self.assertIn("hung at minute 4", " ".join(out["listA"]))
+        self.assertEqual(out["sigsA"], ["#1 stall:vi-wait", "#7 panic | crates/x.rs:1", "unranked stall:unlisted"])
+        self.assertEqual(out["outsiderBox"], "")
+        self.assertIn("stall:vi-wait", out["sigShared"]["chip"])
+        self.assertCountEqual(out["sigShared"]["keys"], [K[0], K[2]])
+        self.assertCountEqual(out["sigOnlyA"], [K[0]])
+        self.assertIn(K[0], out["unverifiedBefore"])
+        self.assertIn("Jer verified", out["buttonAfter"])
+        self.assertNotIn(K[0], out["unverifiedAfter"], "verified, but still listed as not verified until a reload")
+        self.assertCountEqual(out["verifiedReloaded"], [K[0]])
+        self.assertEqual(out["chipReloaded"][-1], "Jer ✓:jer")
+        self.assertCountEqual(out["failing"], [K[0], K[2]])
+        self.assertEqual(out["verifiedAfterUndo"], [])
 
 
 if __name__ == "__main__":

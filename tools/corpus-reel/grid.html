@@ -59,6 +59,14 @@
   .pill.reg { color:var(--text); } .pill.rev { color:var(--violet); border-color:var(--violet); } .pill.dump-good { color:var(--ok); border-color:var(--ok); }
   .pill.dump-bad, .pill.dump-overdump { color:var(--bad); border-color:var(--bad); } .pill.dump-hack { color:var(--warn); border-color:var(--warn); }
   .ttl { font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .pill.mism { border-style:dashed; color:var(--warn); border-color:var(--warn); }
+  .cks { display:inline-flex; flex-wrap:wrap; gap:2px; } .cklist .chk { justify-self:start; font-size:11px; padding:0 6px; }
+  .chk { white-space:nowrap; font-size:10px; padding:0 4px; border-radius:3px; border:1px solid var(--line); color:var(--dim); }
+  .chk.pass { color:var(--ok); border-color:var(--ok); background:#3fb27f22; } .chk.fail { color:var(--bad); border-color:var(--bad); background:#d9645a22; } .chk.unknown { border-style:dashed; }
+  .chk.jer { color:#fff; background:#2e7dd1; border-color:#2e7dd1; }
+  .cklist { display:grid; grid-template-columns:auto 1fr; gap:3px 10px; align-items:center; font-size:12px; } .cklist .why { color:var(--dim); }
+  .sig { font:11px ui-monospace, monospace; cursor:pointer; border:1px solid var(--line); border-radius:4px; padding:1px 5px; background:none; color:var(--text); text-align:left; word-break:break-all; } .sig.on { border-color:var(--blue); color:var(--blue); }
+  .sig .rk { color:var(--warn); font-weight:600; } .box:empty { display:none; }
+  .problems { color:var(--bad); font-size:12px; }
   .pill.logo { color:var(--violet); border-color:var(--violet); background:none; }
   .pill.scr.weak, .pill.snd.weak { color:var(--dim); border-style:dashed; }
   .pill.title.confirmed { color:#fff; background:#2e7dd1; border-color:#2e7dd1; }
@@ -146,6 +154,8 @@
   <label title="Boot, publisher and legal screens, found by what recurs across games plus text and layout; never title candidates">Logo <select id="logo"><option value="">any</option><option value="has">has a logo frame</option><option value="tile">the tile shows a logo</option><option value="only">only logo frames (no other picture)</option><option value="none">no logo frame</option></select></label>
   <label title="From the ROM header's country byte; the file name's tag only when the header has none">Country <select id="country"></select></label>
   <label title="From the file name's dump flags: [!] good, [b] bad, [o] overdump, [h] hack">Dump <select id="dump"></select></label>
+  <label title="ROMs in a ledger cohort (cohort-N.json): the small set being taken to a full checklist">Cohort <select id="cohort"></select></label>
+  <label title="The cohort checklist: the ledger's automated checks, and your own verification">Checklist <select id="cohortchk"><option value="">any</option><option value="verified">Jer verified</option><option value="unverified">not verified yet</option><option value="failing">something failing</option><option value="unknown">something unknown</option></select></label>
   <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="flag:lopsided">content on one side</option><option value="none">none</option></select></label>
   <label>Sort <select id="sort">
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
@@ -155,7 +165,7 @@
   <input type="search" id="q" placeholder="sha prefix, game code or title">
   <button id="review" class="primary">Review queue</button>
   <button id="approvesel">Approve selected (0)</button><button id="selshown">Select shown</button><button id="selclear">Clear</button>
-  <span id="err"></span><span id="count"></span>
+  <span id="err"></span><span id="cohortprobs" class="problems"></span><span id="sigchip"></span><span id="count"></span>
 </header>
 <main id="grid"></main>
 <div id="modal"><div class="card" id="card"></div></div>
@@ -168,6 +178,7 @@ const KEYS = { a: "approve", b: "visual_bug", p: "press", e: "expect", n: "note"
 const S = { tiles: [], tags: [], meta: {}, pins: [], appr: [], titles: [], stage: {}, shown: [], selected: new Set(), open: null, pick: null,
             kind: "note", draft: null, sel: null, queue: null, fam: new Map(), expanded: new Set(), passing: [], allv: localStorage.getItem("reel.allvariants.v1") === "1", reviewed: new Set(JSON.parse(localStorage.getItem("reel.reviewed.v1") || "[]")) };
 const $ = id => document.getElementById(id);
+S.cohort = { checks: [], cohorts: [], queue: null, problems: [], verified: {} }; S.sig = "";
 const esc = t => String(t ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const img = (t, n) => `/img/${t.id}/${n}.jpg`;
 const rank = t => t.d_tier == null ? -1 : D_RANK[t.d_tier];
@@ -245,6 +256,14 @@ function passes(t) {
   const sc = $("screen").value; if (sc && screenOf(t) !== sc) return false;
   const sa = $("screenany").value;
   if (sa && !Object.values(t.screen_labels || {}).some(l => l[1] >= SCREEN_MIN ? l[0] === sa : sa === "unknown")) return false;
+  const ch = $("cohort").value, cr = cohortRom(t);
+  if (ch === "__out__" ? cohortNames(t).length : ch && !cr) return false;
+  const ck = $("cohortchk").value;
+  if (ck) {
+    const states = cr ? S.cohort.checks.map(c => checkState(cr.checks[c.id])) : [];
+    if (ck === "verified" ? !(cr && verifiedAt(t)) : ck === "unverified" ? !(cr && !verifiedAt(t)) : ck === "failing" ? !states.includes("fail") : !states.includes("unknown")) return false;
+  }
+  if (S.sig && !(cr && cr.signatures.some(s => s.signature === S.sig))) return false;
   const co = $("country").value; if (co && (t.region || "__none__") !== co) return false;
   const du = $("dump").value; if (du && (t.dump_status || "unknown") !== du) return false;
   const au = $("audio").value;
@@ -338,6 +357,7 @@ function tileHtml(t, variantNote) {
     <div class="meta"><div class="row"><span class="id">${t.id}</span>${pills(t)}</div>
     ${variantNote ? "" : `<div class="ttl" title="${esc(t.title_raw || t.title)}">${esc(t.title)}</div>`}
     <div class="row">${idChips(t)}</div>
+    ${cohortChips(t) ? `<div class="row">${cohortChips(t)}</div>` : ""}
     ${extra || (!variantNote && famBadge(t)) ? `<div class="row">${variantNote ? "" : famBadge(t)}${extra}</div>` : ""}
     ${variantNote ? `<div class="row">${rolePill(t)}<span class="hint">${mb(t)}</span></div><div class="vnote">${esc(t.variant_note)}</div>` : ""}</div></div>`;
 }
@@ -399,6 +419,68 @@ async function act(fn) {
   try { return await fn(); } catch (err) { $("err").textContent = err.message; return null; }
 }
 async function loadAppr() { S.appr = (await api("/api/approvals")).approvals; }
+async function loadCohort() {
+  S.cohort = await api("/api/cohort");
+  const lines = S.cohort.problems.map(p => `${p.file}: ${p.error}`);
+  $("cohortprobs").textContent = lines.length ? "cohort data not read: " + lines.join(" · ") : "";
+  buildCohortControl();
+}
+// one cohort ROM's checklist: the entry from the chosen cohort (else the first that lists it), its checks as pass / fail / unknown
+const cohortNames = t => S.cohort.cohorts.filter(c => t.id in c.roms).map(c => c.name);
+function cohortRom(t) {
+  const want = $("cohort").value, c = S.cohort.cohorts.find(c => t.id in c.roms && (want === "" || want === "__in__" || want === "__out__" || c.name === want));
+  return c ? c.roms[t.id] : null;
+}
+const checkState = v => v === true ? "pass" : v === false ? "fail" : "unknown";
+const verifiedAt = t => S.cohort.verified[t.id] || null;
+const CHECK_SHORT = { boots: "boots", in_game: "game", play_10min: "10 min", full_speed: "speed", audio_correct: "audio", saves_persist: "saves" };
+function cohortChips(t) {
+  const r = cohortRom(t); if (!r) return "";
+  const chips = S.cohort.checks.map(c => `<span class="chk ${checkState(r.checks[c.id])}" title="${esc(c.label)}: ${checkState(r.checks[c.id])}">${CHECK_SHORT[c.id] || esc(c.id)}</span>`);
+  const jer = verifiedAt(t) ? `<span class="chk jer" title="you verified this ROM ${esc(verifiedAt(t))}">Jer ✓</span>` : `<span class="chk unknown" title="not verified by you yet">Jer</span>`;
+  return `<span class="cks" title="cohort checklist">${chips.join("")}${jer}</span>`;
+}
+const cohortGenerated = t => (S.cohort.cohorts.find(c => t.id in c.roms) || {}).generated_at || "";
+const sigRank = sig => (S.cohort.queue && S.cohort.queue.ranks[sig]) || null;
+// The live impact queue wins; a rank the cohort file carries is as of that file's generated_at.
+function sigButton(s, cohortAt) {
+  const sig = s.signature, live = sigRank(sig), rank = live ? live.rank : s.rank, roms = live ? live.roms : s.roms;
+  const src = live ? "impact queue" : s.rank != null ? `cohort file, as of ${cohortAt || "its writing"}` : "";
+  return `<button class="sig${S.sig === sig ? " on" : ""}" data-sig="${esc(sig)}" title="${rank != null ? `rank ${rank} (${src})${roms != null ? `, blocks ${roms} ROMs` : ""}${s.owner ? `, owner ${esc(s.owner)}` : ""}` : "not in the impact queue"}; click to show only cohort ROMs with this signature"><span class="rk">${rank != null ? "#" + rank : "unranked"}</span> ${esc(sig)}</button>`;
+}
+function drawCohortBox(t) {
+  const el = $("cohortbox"); if (!el) return;
+  const r = cohortRom(t);
+  if (!r) { el.innerHTML = ""; return; }
+  const names = cohortNames(t).join(", ");
+  el.innerHTML = `<h3>Cohort · ${esc(names)}</h3>
+    <div class="cklist">${S.cohort.checks.map(c => {
+      const st = checkState(r.checks[c.id]);
+      const why = r.evidence[c.id] || (r.derived.includes(c.id) ? `derived from a VI rate of ${r.vi_rate_pct}%` : st === "unknown" ? "not measured" : "");
+      return `<span class="chk ${st}">${st === "pass" ? "✓" : st === "fail" ? "✗" : "?"} ${esc(c.label)}</span><span class="why">${esc(why)}${c.id === "full_speed" && r.vi_rate_pct != null && !r.derived.includes(c.id) ? ` (VI rate ${r.vi_rate_pct}%)` : ""}</span>`;
+    }).join("")}</div>
+    <div class="row"><button id="jerverify" class="${verifiedAt(t) ? "primary" : ""}" title="your own verdict that this ROM really works; kept only in approvals.jsonl on this machine">${verifiedAt(t) ? "✓ Jer verified (click to undo)" : "Mark Jer verified"}</button></div>
+    ${r.signatures.length ? `<h3>Blocking signatures</h3><div class="row" style="flex-wrap:wrap">${r.signatures.map(s => sigButton(s, cohortGenerated(t))).join("")}</div>` : `<div class="hint">no blocking signatures listed</div>`}`;
+  $("jerverify").addEventListener("click", () => setVerified(t, !verifiedAt(t)));
+  el.querySelectorAll(".sig").forEach(b => b.addEventListener("click", () => setSig(b.dataset.sig)));
+}
+async function setVerified(t, on) {
+  const done = await act(() => api("/api/verify", { rom: t.id, verified: on }));
+  if (!done) return;
+  await loadCohort(); refreshTile(t); if (S.open === t) drawCohortBox(t);
+}
+function setSig(sig) { S.sig = S.sig === sig ? "" : sig; drawSigChip(); render(); }
+function drawSigChip() {
+  $("sigchip").innerHTML = S.sig ? `<button class="sig on" id="sigclear" title="clear the signature filter">signature: ${esc(S.sig)} ✕</button>` : "";
+  if (S.sig) $("sigclear").addEventListener("click", () => setSig(S.sig));
+}
+function buildCohortControl() {
+  const keep = $("cohort").value;
+  const inAny = S.tiles.filter(t => cohortNames(t).length).length;
+  $("cohort").innerHTML = `<option value="">any</option>` + (S.cohort.cohorts.length ? `<option value="__in__">in a cohort (${inAny})</option><option value="__out__">not in a cohort (${S.tiles.length - inAny})</option>` : "")
+    + S.cohort.cohorts.map(c => `<option value="${esc(c.name)}">${esc(c.name)} (${Object.keys(c.roms).filter(id => S.tiles.some(t => t.id === id)).length})</option>`).join("");
+  if ([...$("cohort").options].some(o => o.value === keep)) $("cohort").value = keep;
+}
 async function loadTitles() { S.titles = (await api("/api/titles")).titles; }
 
 // ---- title frames ----------------------------------------------------------------------------
@@ -668,6 +750,7 @@ function openModal(t, frame) {
   const queueBar = S.queue ? `<div class="bar"><button id="qprev">◀ prev (k)</button><button id="qskip">Skip (s)</button><button id="qnext">next ▶ (j)</button><span class="sp"></span><button id="qquit">Leave queue</button></div>` : "";
   $("card").innerHTML = `
     <h2><span class="id">${t.id}</span>${pills(t)}${badges(t)}<span class="title" title="${esc(t.title_raw || t.title)}">${esc(t.title)}</span>${idChips(t)}<button id="close">Close</button></h2>${q}${queueBar}
+    <div class="box" id="cohortbox"></div>
     ${big ? `<div class="box" id="titlebox"></div>` : ""}
     ${big ? `<div class="work"><div class="left">
         <div class="stage" id="stage"><img id="bigimg" alt="" draggable="false"><div id="overlay"></div><div class="rg draft" id="band" style="display:none"></div></div>
@@ -678,7 +761,7 @@ function openModal(t, frame) {
         ${famSize(t) > 1 ? `<div class="box" id="fambox"></div>` : ""}
         <div class="info">${esc(t.key)}${t.game_code ? `<br>${esc(t.game_code)} · header country ${esc(t.country)} · header version ${t.revision} · ${mb(t)}` : ""}<br>blocker: ${esc(t.blocker || "none recorded")}${t.tier_changed ? `<br>tier changed: ${esc(t.d_tier_prev || "?")} → ${esc(t.d_tier || "?")}` : ""}${t.newly_nu ? "<br>newly non-uniform" : ""}</div></div></div>`
       : `<div class="info">${t.frame_state === "blank" ? "The capture was black throughout." : "No capture has a frame for this ROM yet."}</div><div class="box" id="flagpanel"></div>`}`;
-  drawFlagPanel(t); drawFamilyBox(t); drawTitleBox(t);
+  drawFlagPanel(t); drawFamilyBox(t); drawTitleBox(t); drawCohortBox(t);
   if (big) { bindStage(); drawStage(); drawStrip(); drawApproval(); drawPinPanel(); drawSimilar(); }
   if (S.queue) drawQueueHead();
   $("modal").classList.add("open");
@@ -787,7 +870,7 @@ document.addEventListener("keydown", e => {
   else if (KEYS[k] === "approve") approveCurrent();
   else if (KEYS[k] && S.pick) { e.preventDefault(); setKind(KEYS[k]); }
 });
-for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "screen", "screenany", "audio", "logo", "country", "dump", "sort"]) $(id).addEventListener("change", render);
+for (const id of ["blocker", "frame", "flag", "appr", "pins", "pinkind", "title", "titleconf", "auto", "screen", "screenany", "audio", "logo", "country", "dump", "cohort", "cohortchk", "sort"]) $(id).addEventListener("change", render);
 $("q").addEventListener("input", render);
 $("review").addEventListener("click", startQueue);
 $("allv").checked = S.allv;
@@ -829,12 +912,13 @@ function buildControls() {
   $("screenany").innerHTML = `<option value="">any</option>` + SCREEN_LABELS.map(l => `<option value="${l}">${screenName(l)} (${anyCount(l)})</option>`).join("");
 }
 
+window.addEventListener("focus", () => act(async () => { await loadCohort(); render(); }));
 (async () => {
   await act(async () => {
     const [tiles, pins] = await Promise.all([api("/api/tiles"), api("/api/pins")]);
     S.tiles = tiles.tiles; S.tags = tiles.tags; S.pins = pins.pins; S.meta = pins;
     await Promise.all([loadAppr(), loadTitles()]);
-    buildFamilies(); buildControls(); render();
+    buildFamilies(); buildControls(); await loadCohort(); render();
   });
 })();
 </script>

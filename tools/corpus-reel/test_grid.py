@@ -264,6 +264,49 @@ class PinAndApprovalTests(ServerCase):
         self.assertEqual(self.call("POST", "/api/nope", "{}", headers=JSON)[0].status, 404)
 
 
+class CohortRouteTests(ServerCase):
+    def post(self, path, **body):
+        resp, data = self.call("POST", path, json.dumps(body), headers=JSON)
+        return resp.status, json.loads(data)
+
+    def test_the_cohort_routes_need_the_token(self):
+        self.assertEqual(self.call("GET", "/api/cohort", cookie=False)[0].status, 403)
+        self.assertEqual(self.call("POST", "/api/verify", "{}", cookie=False, headers=JSON)[0].status, 403)
+
+    def test_no_cohort_directory_serves_an_empty_view_and_nobody_verified(self):
+        resp, data = self.call("GET", "/api/cohort")
+        out = json.loads(data)
+        self.assertEqual((resp.status, out["cohorts"], out["queue"], out["problems"], out["verified"]), (200, [], None, [], {}))
+        self.assertEqual([c["id"] for c in out["checks"]], ["boots", "in_game", "play_10min", "full_speed", "audio_correct", "saves_persist"])
+
+    def test_verify_toggles_one_rom_and_is_kept_in_approvals_jsonl_beside_real_approvals(self):
+        self.assertEqual(self.post("/api/verify", rom=A[:12], verified=True)[0], 200)
+        self.assertEqual(set(json.loads(self.call("GET", "/api/cohort")[1])["verified"]), {A[:12]})
+        self.assertEqual(json.loads(self.call("GET", "/api/approvals")[1])["approvals"], [])
+        self.assertEqual(self.post("/api/verify", rom=A[:12], verified=False)[0], 200)
+        self.assertEqual(json.loads(self.call("GET", "/api/cohort")[1])["verified"], {})
+        ops = [json.loads(line)["op"] for line in (self.app.root / "approvals.jsonl").read_text().splitlines()]
+        self.assertEqual(ops, ["verify", "unverify"])
+
+    def test_verify_refuses_an_unknown_rom_and_a_non_boolean(self):
+        for body in ({"rom": "f" * 12, "verified": True}, {"rom": A[:12], "verified": "yes"}, {"rom": A, "verified": True}, {"verified": True}):
+            with self.subTest(body):
+                self.assertEqual(self.post("/api/verify", **body)[0], 400)
+        self.assertFalse((self.app.root / "approvals.jsonl").exists())
+
+    def test_a_cohort_file_is_served_with_its_queue_and_a_broken_one_is_a_problem(self):
+        d = self.app.cohort_dir
+        d.mkdir(parents=True)
+        (d / "cohort-1.json").write_text(json.dumps({"schema": "fn64.corpus-cohort.v1", "roms": [{"rom": A, "checks": {"boots": True}, "signatures": [{"signature": "stall:x", "impact_rank": 9}]}]}))
+        (d / "cohort-2.json").write_text("nope")
+        (d / "impact-queue.json").write_text(json.dumps({"schema": "fn64.corpus-impact-queue.v1", "queue": [{"rank": 3, "signature": "stall:x", "roms": 2}]}))
+        out = json.loads(self.call("GET", "/api/cohort")[1])
+        self.assertEqual(out["cohorts"][0]["roms"][A[:12]]["checks"]["boots"], True)
+        self.assertEqual(out["cohorts"][0]["roms"][A[:12]]["signatures"][0]["rank"], 9)
+        self.assertEqual(out["queue"]["ranks"]["stall:x"], {"rank": 3, "roms": 2})
+        self.assertEqual([p["file"] for p in out["problems"]], ["cohort-2.json"])
+
+
 class AutoFlagTests(ServerCase):
     post, pin, pins = PinAndApprovalTests.post, PinAndApprovalTests.pin, PinAndApprovalTests.pins
 

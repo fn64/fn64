@@ -40,6 +40,7 @@ sys.path.insert(0, str(HERE))
 import analysis  # noqa: E402
 import approvals  # noqa: E402
 import audio  # noqa: E402
+import cohort  # noqa: E402
 import library  # noqa: E402
 import pins  # noqa: E402
 import screens  # noqa: E402
@@ -96,6 +97,7 @@ class App:
         self.pins = PinStore(self.root / "pins.jsonl")
         self.approvals = ApprovalStore(self.root / "approvals.jsonl")
         self.titles = TitleStore(self.root / "titles.jsonl")
+        self.cohort_dir = Path(os.environ.get("FN64_COHORT_DIR", self.root.parent / "cohort"))
         self.ffmpeg = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
         self._phashes: dict[tuple[str, int, int], str] = {}
         self._looks: dict[tuple, float | None] = {}
@@ -205,6 +207,18 @@ class App:
         if key not in self._phashes:
             self._phashes[key] = approvals.image_phash(self.ffmpeg, path)
         return self._phashes[key]
+
+    def cohort_payload(self) -> dict:
+        return {**cohort.payload(self.cohort_dir), "verified": self.approvals.verified()}
+
+    def verify(self, body: dict) -> dict:
+        rom, on = body.get("rom"), body.get("verified")
+        if not isinstance(on, bool):
+            raise ApprovalError("verified must be true or false")
+        if not any(e.id == rom for e in self.entries()):
+            raise ApprovalError("no such ROM")
+        self.approvals.set_verified(rom, on)
+        return {"rom": rom, "verified": on}
 
     def approvals_payload(self) -> dict:
         """Every approval with its status; an approved one also says whether the library's frame has changed since."""
@@ -331,7 +345,7 @@ class App:
 
     def post(self, path: str, body: dict) -> dict | None:
         routes = {"/api/flag": lambda b: {"event": self.set_flag(b)}, "/api/pin": self.pin_op,
-                  "/api/approve": self.approve, "/api/revoke": self.revoke, "/api/title": self.title_op}
+                  "/api/approve": self.approve, "/api/revoke": self.revoke, "/api/verify": self.verify, "/api/title": self.title_op}
         return routes[path](body) if path in routes else None
 
     def authorized(self, query: dict, headers) -> tuple[bool, bool]:
@@ -408,9 +422,9 @@ def make_handler(app: App):
                 return
             if url.path == "/":
                 self.send(200, app.html, "text/html; charset=utf-8")
-            elif url.path in ("/api/tiles", "/api/pins", "/api/approvals", "/api/titles"):
+            elif url.path in ("/api/tiles", "/api/pins", "/api/approvals", "/api/titles", "/api/cohort"):
                 feed = {"/api/tiles": app.payload, "/api/pins": app.pins_payload, "/api/approvals": app.approvals_payload,
-                        "/api/titles": app.titles_payload}[url.path]
+                        "/api/titles": app.titles_payload, "/api/cohort": app.cohort_payload}[url.path]
                 try:
                     self.send_json(200, feed())
                 except (OSError, ValueError, SystemExit) as err:
