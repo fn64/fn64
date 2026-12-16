@@ -864,13 +864,19 @@ def cmd_resign(args) -> None:
                 todo.append((r["run_id"], r["rom_sha256"], new, "stored-text"))
         # Before pm 9d3c654a, build-slot's exit 128 meant a child killed by an unnamed signal. A row
         # whose own panic hook exited 128 keeps exit:128, and an earlier re-sign that missed it is undone.
+        # Historical Stage D exit crashes (rc=None, signature_class='exit') also re-sign from raw crash text.
         for r in conn.execute("SELECT run_id, rom_sha256, signature, rc, raw FROM results WHERE signature_class IN ('exit', 'signal')"):
             raw = json.loads(r["raw"]) if r["raw"] else {}
             raw = raw if isinstance(raw, dict) else {}
-            name = raw.get("signal") if isinstance(raw.get("signal"), str) else None
             if r["rc"] is not None and r["signature"].startswith("exit:"):
+                name = raw.get("signal") if isinstance(raw.get("signal"), str) else normalize.build_slot_signal_from_row(raw, r["rc"])
                 new = signature.signal_signature(r["rc"], name, panicked=normalize.panicked_without_site(raw))
                 todo.append((r["run_id"], r["rom_sha256"], new, "stored-rc"))
+            elif r["rc"] is None and isinstance(raw.get("crash"), dict):
+                crash = raw["crash"]
+                loc = crash.get("site") or crash.get("location") or ""
+                if exit_sig := signature.exit_crash_signature(loc, normalize.strings(crash)):
+                    todo.append((r["run_id"], r["rom_sha256"], exit_sig, "stored-text"))
     stored = {(r["run_id"], r["rom_sha256"]): r["signature"] for r in conn.execute("SELECT run_id, rom_sha256, signature FROM results")}
     todo = [t for t in todo if current.get(t[:2], stored[t[:2]]) != t[2]]
     with store.write_txn(conn):

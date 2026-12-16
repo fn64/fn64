@@ -1829,6 +1829,64 @@ class RecordTests(unittest.TestCase):
                                ROMS[4]: ("exit:128", "exit")})
         self.assertIn("0 results re-signed", self.cli("--no-summary", "resign")[1])
 
+    def test_build_slot_signal_line_in_runtime_and_stage_d_rows_and_resign(self):
+        line = "build-slot: child killed by signal:SIGSEGV (exit 139)"
+        rt_row = {"sha256": ROMS[0], "rc": 139, "stderr_tail": f"foo\n{line}"}
+        rt_res = normalize.runtime_result(ROMS[0], rt_row, "census-600f")
+        self.assertEqual(rt_res.signature, "signal:SIGSEGV")
+        self.assertEqual(sig.signature_class(rt_res.signature), "signal")
+
+        # Mismatched exit code, negative rc, panic-hook exit 128, or unrelated metadata never adopt the line.
+        self.assertEqual(normalize.runtime_result(ROMS[0], {"sha256": ROMS[0], "rc": 1, "stderr_tail": line}, "census-600f").signature, "exit:1")
+        self.assertEqual(normalize.runtime_result(ROMS[0], {"sha256": ROMS[0], "rc": -6, "stderr_tail": line}, "census-600f").signature, "signal:SIGABRT")
+        self.assertEqual(normalize.runtime_result(ROMS[0], {"sha256": ROMS[0], "rc": 128, "panic_msg": "x", "stderr_tail": line}, "census-600f").signature, "exit:128")
+        self.assertEqual(normalize.runtime_result(ROMS[0], {"sha256": ROMS[0], "rc": 139, "note": line}, "census-600f").signature, "exit:139")
+        self.assertEqual(sig.exit_crash_signature("exit:--1", line), "exit:--1")
+        self.assertEqual(sig.exit_crash_signature("exit:\u00b2", line), "exit:\u00b2")
+
+        d = self.root / "sd-build-slot"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({
+            ROMS[0]: {"d0": False, "d1": False, "d2": False, "fields": 12,
+                      "crash": {"location": "exit:139", "message": f"stderr | {line}"}},
+            ROMS[1]: {"d0": False, "d1": False, "d2": False, "fields": 12,
+                      "crash": {"location": "exit:128", "message": ""}},
+            ROMS[2]: {"d0": False, "d1": False, "d2": False, "fields": 12,
+                      "crash": {"location": "exit:1", "message": f"nonzero | {line}"}},
+        }))
+        sd_results = {r.rom_sha256: r for r in normalize.stage_d_results(normalize.Snapshot.read(d, "stage-d"))}
+        self.assertEqual((sd_results[ROMS[0]].signature, sd_results[ROMS[0]].signature_class, sd_results[ROMS[0]].panic_site),
+                         ("signal:SIGSEGV", "signal", None))
+        self.assertEqual((sd_results[ROMS[1]].signature, sd_results[ROMS[1]].signature_class, sd_results[ROMS[1]].panic_site),
+                         ("signal:unknown", "signal", None))
+        self.assertEqual((sd_results[ROMS[2]].signature, sd_results[ROMS[2]].signature_class, sd_results[ROMS[2]].panic_site),
+                         ("exit:1", "exit", None))
+
+        # Historical rows (runtime exit:139 and Stage D exit:139 | ... with rc=None, signature_class="exit") re-sign cleanly.
+        old_rt = store.Result(rom_sha256=ROMS[0], rc=139, signature="exit:139", signature_class="exit",
+                              raw=normalize._raw(rt_row))
+        old_sd = store.Result(rom_sha256=ROMS[1], d_tier="none",
+                              signature="exit:139 | stderr | build-slot: child killed by signal:SIGSEGV (exit N)",
+                              signature_class="exit", panic_site="exit:139",
+                              raw=json.dumps({"crash": {"location": "exit:139", "message": f"stderr | {line}"}}))
+        conn = store.connect(self.ldir)
+        with store.write_txn(conn):
+            rt_run = store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="census-600f", scope="main",
+                                                      label="old-rt", started_at="2026-12-01T00:00:00+00:00", recorded_at="t",
+                                                      source_file="f1", source_digest="d1"), [old_rt])
+            sd_run = store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="stage-d", scope="main",
+                                                      label="old-sd", started_at="2026-12-01T00:01:00+00:00", recorded_at="t",
+                                                      source_file="f2", source_digest="d2"), [old_sd])
+        rc, out = self.cli("--no-summary", "resign")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 results re-signed", out)
+        state = views.load_state(conn, self.index_rows())
+        self.assertEqual((state.results[rt_run][ROMS[0]]["signature"], state.results[rt_run][ROMS[0]]["signature_class"]),
+                         ("signal:SIGSEGV", "signal"))
+        self.assertEqual((state.results[sd_run][ROMS[1]]["signature"], state.results[sd_run][ROMS[1]]["signature_class"]),
+                         ("signal:SIGSEGV", "signal"))
+        self.assertIn("0 results re-signed", self.cli("--no-summary", "resign")[1])
+
     def test_an_unsupported_guest_instruction_signs_with_its_word_and_pc_and_resigns_old_rows(self):
         fault = ("unified catalog stopped on non-architectural guest fault after 841 instructions: CpuFault { at: "
                  "ExecutionKey { bank: BankId(37), pc: GuestPc(2148101984) }, kind: UnsupportedInstruction { word: 1260286579 } }; "

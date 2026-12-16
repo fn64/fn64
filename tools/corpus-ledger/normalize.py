@@ -330,13 +330,25 @@ def panicked_without_site(row: dict) -> bool:
     return bool(row.get("panic_msg")) or row.get("counters_from") == "panic_hook"
 
 
-def _signal_name(row: dict) -> str | None:
+SIGNAL_TEXT_FIELDS = ("stderr", "stderr_tail", "err_tail", "err", "tail", "message", "output", "log")
+
+
+def build_slot_signal_from_row(row: dict, rc: int | None) -> str | None:
+    """Extract a build-slot signal name matching `rc` from a row's output text fields."""
+    if panicked_without_site(row):
+        return None
+    return sig.build_slot_signal((row.get(k) for k in SIGNAL_TEXT_FIELDS), rc=rc)
+
+
+def _signal_name(row: dict, rc: int | None = None) -> str | None:
     """The signal build-slot named for a child it saw killed (`build-slot: child killed by
-    signal:<NAME> (exit N)`), which the nightly census carries as `signal`."""
+    signal:<NAME> (exit N)`), carried as `signal` or in the row's output text."""
     name = row.get("signal")
-    if name is not None and not (isinstance(name, str) and sig.SIGNAL_NAME.fullmatch(name)):
-        raise SourceError(f"signal {name!r} is not a signal name (SIGSEGV, SIGABRT, ...)")
-    return name
+    if name is not None:
+        if not (isinstance(name, str) and sig.SIGNAL_NAME.fullmatch(name)):
+            raise SourceError(f"signal {name!r} is not a signal name (SIGSEGV, SIGABRT, ...)")
+        return name
+    return build_slot_signal_from_row(row, rc)
 
 
 def runtime_result(rom: str, row: dict, kind: str) -> Result:
@@ -387,7 +399,7 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     elif res.timed_out:
         res.signature = sig.timeout_signature("wall")
     elif rc not in (0, None):
-        res.signature = sig.signal_signature(rc, _signal_name(row), panicked=panicked_without_site(row))
+        res.signature = sig.signal_signature(rc, _signal_name(row, rc), panicked=panicked_without_site(row))
     elif kind == "diag" and _top_spin_pc(row) and not res.vi_irqs:
         res.signature = sig.spin_signature(_top_spin_pc(row))
     elif rc == 0 and res.non_uniform is False and res.vi_irqs is not None:
@@ -576,11 +588,15 @@ def stage_d_results(snap: Snapshot) -> list[Result]:
                 res.fields_per_sec = round(run["vi_fields"] / res.cpu_s, 3)
         crash = v.get("crash")
         if crash:
+            loc = crash.get("site") or crash.get("location") or ""
             texts = list(strings([crash, run]))
-            res.signature = sig.selector_signature(sig.command_signature(
-                sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "", crate_relative=True),
-                texts), texts)
-            res.panic_site = sig.panic_site(crash.get("site") or crash.get("location") or "", crate_relative=True) or None
+            if exit_sig := sig.exit_crash_signature(loc, texts):
+                res.signature = exit_sig
+            else:
+                res.signature = sig.selector_signature(sig.command_signature(
+                    sig.panic_signature(loc, crash.get("message") or "", crate_relative=True),
+                    texts), texts)
+                res.panic_site = sig.panic_site(loc, crate_relative=True) or None
         elif v.get("blocker"):
             res.signature = f"stage-d:{v['blocker']}"
         res.signature_class = sig.signature_class(res.signature)

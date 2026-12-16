@@ -983,8 +983,10 @@ old text and later runs carry the new one.
 
 A child that build-slot runs and a signal kills exits `128 + signo` (SIGSEGV
 139, SIGABRT 134) and prints `build-slot: child killed by signal:<NAME>
-(exit N)` on stderr (pm 9d3c654a). The nightly census reads that line into
-the row's `signal` field, and the ledger signs the row `signal:<NAME>`; a
+(exit N)` on stderr (pm 9d3c654a). The nightly census and perf trials read
+that line into the row's `signal` field, and runtime JSONL rows or Stage D
+`exit:<n>` crash records carrying that line in their text also sign as
+`signal:<NAME>` (and `ledger resign` re-signs stored rows from it); a
 `signal` that is not a `SIG...` name refuses the row. Before pm 9d3c654a
 build-slot exited 128 for any signal and named none, so a row with `rc` 128
 and no `signal` signs `signal:unknown`. The exception is a row whose own panic

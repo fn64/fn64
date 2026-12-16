@@ -570,6 +570,21 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual((row["rc"], row["signal"]), (139, "SIGSEGV"))
         self.assertNotIn("signal", nightly.census_row(self.probe, nightly.Night.index(self.night("sig"))[0], [], self.sha))
 
+    def test_perf_timed_rows_carry_the_signal_build_slot_names(self):
+        night = self.night("perf-sig")
+        job = nightly_perf.PerfJob(night, {"id": "perf-aot", "work_dir": str(Path(self.tmp.name) / "pw")})
+        case = {"rank": 1, "sha256": ROMS[0], "pads": Path("/x/pads.json"), "pads_sha256": "0" * 64}
+        for n, body in (
+            (1, ""),
+            (2, ': > "$rec"'),
+            (3, 'printf \'{"outcome":"completed","vi_fields":10}\' > "$rec"'),
+        ):
+            probe = Path(self.tmp.name) / f"perf-killed-{n}"
+            probe.write_text(f"#!/bin/sh\nrec=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = \"--record\" ] && rec=\"$2\"; shift; done\n{body}\necho 'build-slot: child killed by signal:SIGABRT (exit 134)' >&2\nexit 134\n")
+            probe.chmod(0o755)
+            row = job.timed(probe, Path("/x/rom.z64"), case, n, Path(self.tmp.name))
+            self.assertEqual((row["rc"], row["signal"], row["outcome"]), (134, "SIGABRT", "failed"))
+
     def test_a_command_job_gets_its_tools_built_at_the_night_s_sha(self):
         job = {"id": "reel", "kind": "command", "priority": 1, "enabled": True, "tools": ["corpus-reel"],
                "argv": ["sh", "-c", 'printf %s "$FN64_NIGHTLY_BIN_CORPUS_REEL" > "$FN64_NIGHTLY_DIR/bin"']}

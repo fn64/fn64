@@ -216,6 +216,24 @@ def discover_signature(err: str) -> str:
 # Until pm 9d3c654a, build-slot exited 128 for a child killed by any signal and named none.
 UNKNOWN_SIGNAL_RC = 128
 SIGNAL_NAME = re.compile(r"SIG[A-Z0-9]+")
+# The run-pool wrapper (build-slot, pm 9d3c654a and later) exits 128+signo for a child killed by a
+# signal and names it on stderr.
+BUILD_SLOT_SIGNAL_RE = re.compile(r"build-slot: child killed by signal:(SIG[A-Z0-9]+) \(exit (\d+)\)")
+
+
+def build_slot_signal(texts, rc: int | None = None) -> str | None:
+    """The signal name from a `build-slot: child killed by signal:<NAME> (exit N)` line.
+    When `rc` is given, only a line whose exit N equals `rc` matches (and non-positive rc never matches)."""
+    if rc is not None and rc <= 0:
+        return None
+    seq = (texts,) if isinstance(texts, str) else texts
+    for text in seq:
+        if not isinstance(text, str):
+            continue
+        for m in BUILD_SLOT_SIGNAL_RE.finditer(text):
+            if rc is None or int(m.group(2)) == rc:
+                return m.group(1)
+    return None
 
 
 def signal_signature(rc: int, name: str | None = None, panicked: bool = False) -> str:
@@ -232,6 +250,17 @@ def signal_signature(rc: int, name: str | None = None, panicked: bool = False) -
         except ValueError:
             return f"signal:{-rc}"
     return f"exit:{rc}"
+
+
+def exit_crash_signature(loc: str, texts) -> str | None:
+    """A crash record whose location is `exit:<rc>` (no panic site) signs as a signal or exit."""
+    if not loc.startswith("exit:"):
+        return None
+    rc_str = loc.split(":", 1)[1]
+    if re.fullmatch(r"-?\d+", rc_str):
+        rc = int(rc_str)
+        return signal_signature(rc, build_slot_signal(texts, rc=rc))
+    return f"exit:{rc_str}"
 
 
 # The lane-2C census vocabulary for a run that stays uniform with rc 0.

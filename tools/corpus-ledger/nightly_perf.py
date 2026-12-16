@@ -215,13 +215,22 @@ class PerfJob:
         (d / "run.log").write_text(text)
         if p.returncode != 0 or not record.exists():
             row = {"rc": p.returncode, "outcome": "failed"}
+            if sig_name := signature.build_slot_signal(text, rc=p.returncode):
+                row["signal"] = sig_name
             if pm := re.search(r"panicked at ([^\n]*):\n([^\n]{0,300})", text):
                 row["panic_loc"], row["panic_msg"] = pm.group(1).split("/crates/")[-1], pm.group(2)
                 if sel := signature.combiner_selector(text[pm.start():]):
                     row["combiner_selector"] = sel
             if p.returncode != 0 and record.exists():
-                r = json.loads(record.read_text())
-                row.update(outcome=r.get("outcome", "failed"), vi_fields=r.get("vi_fields"))
+                try:
+                    r = json.loads(record.read_text())
+                except ValueError:
+                    r = {}
+                if isinstance(r, dict):
+                    if (outcome := r.get("outcome")) and outcome != "completed":
+                        row["outcome"] = outcome
+                    if "vi_fields" in r:
+                        row["vi_fields"] = r["vi_fields"]
             return row
         r = json.loads(record.read_text())
         cpu = r.get("field_cpu_ns") or []

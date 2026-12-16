@@ -150,12 +150,8 @@ def pads_from_holds(holds: list[dict], fields: int) -> list[list[int]]:
 def play_check(run: dict, target_fields: int) -> tuple[bool, str | None, str]:
     if crash := run.get("crash"):
         loc = crash.get("location") or ""
-        if loc.startswith("exit:"):
-            named = N.BUILD_SLOT_SIGNAL_RE.search(crash.get("message") or "")
-            rc = loc.split(":", 1)[1]
-            sig = signature.signal_signature(int(rc), named and named.group(1)) if rc.lstrip("-").isdigit() \
-                else f"exit:{rc}"
-            return False, sig, f"the run ended {loc} with no panic record"
+        if exit_sig := signature.exit_crash_signature(loc, crash.get("message") or ""):
+            return False, exit_sig, f"the run ended {loc} with no panic record"
         texts = [json.dumps(crash)]
         sig = signature.selector_signature(signature.command_signature(signature.panic_signature(
             crash.get("location") or "", crash.get("message") or "", crate_relative=True), texts), texts)
@@ -210,8 +206,8 @@ def replay_signature(log: str, rc: int, outcome: str | None) -> str:
     """Why a field replay ended early: its panic, else the signal that killed it, else its outcome or exit."""
     if m := PANIC_RE.search(log):
         return signature.panic_signature(m.group(1), m.group(2))
-    if m := N.BUILD_SLOT_SIGNAL_RE.search(log):
-        return signature.signal_signature(rc, m.group(1))
+    if sig_name := signature.build_slot_signal(log, rc=rc):
+        return signature.signal_signature(rc, sig_name)
     if rc != 0:
         return f"exit:{rc}"
     return f"perf:replay-{(outcome or 'no-record').replace(' ', '-')}"

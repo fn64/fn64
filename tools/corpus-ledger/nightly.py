@@ -729,7 +729,7 @@ class WindowClosed(Exception):
 
 # The run-pool wrapper (build-slot, pm 9d3c654a and later) exits 128+signo for a child killed by a
 # signal and names it on stderr.
-BUILD_SLOT_SIGNAL_RE = re.compile(r"build-slot: child killed by signal:(SIG[A-Z0-9]+) \(exit \d+\)")
+BUILD_SLOT_SIGNAL_RE = re.compile(r"build-slot: child killed by signal:(SIG[A-Z0-9]+) \(exit (\d+)\)")
 
 
 def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | None = None,
@@ -756,8 +756,11 @@ def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | 
         rc, txt = -999, ""
     txt = txt.replace(entry["path"], "<rom>")
     row = {"fn64_sha": sha, "sha256": entry["sha256"], "rc": rc}
-    if m := BUILD_SLOT_SIGNAL_RE.search(txt):
-        row["signal"] = m.group(1)
+    if rc > 0:
+        for m in BUILD_SLOT_SIGNAL_RE.finditer(txt):
+            if int(m.group(2)) == rc:
+                row["signal"] = m.group(1)
+                break
     if m := DONE_RE.search(txt):
         row.update(_counters(m.groups()[:8]), elapsed=float(m.group(9)), counters_from="done")
         end = txt.find("\n", m.start())
