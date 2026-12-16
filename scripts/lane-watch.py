@@ -20,6 +20,8 @@ past its cooldown, so a quiet loop prints nothing.
                   status-update); when it is missing or older than status_fresh_min and the lane is quiet in git and
                   processes, the finding is `status-check`, a request to refresh it. Git quiet alone never fires idle
   (f) lock-load   ship-lock held past ship_lock_min, or load1 above load_max for load_min minutes
+  (g') launchd-stale a periodic writer (heartbeats in the settings: the util sampler's fn64-util.jsonl, main-watch's alive.json)
+                  has not touched its file for max_min minutes: a stuck job, which writes nothing and so never trips (g)
   (g) launchd-tcc a launchd job's last tick logged EINTR, "Interrupted system call" or "Unable to read current working
                   directory" (the tick is what follows the last launchd_ok_markers line of its log; a log older than
                   launchd_fresh_min is history)
@@ -63,7 +65,7 @@ SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
 LOCAL_CONFIG = STATE_DIR / "lane-watch-local.json"
 STATUS_FILE = STATE_DIR / "lane-thread-status.json"
 DEFAULTS = {"status_fresh_min": 10, "known_breakage": [], "ignore_holders": [], "launchd_fresh_min": 30, "launchd_ok_markers": {},
-            "launchd_clear_markers": {}, "launchd_escalate": {}, "night_checks": {}}
+            "launchd_clear_markers": {}, "launchd_escalate": {}, "night_checks": {}, "heartbeats": {}}
 ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
 ACKS_FILE = STATE_DIR / "lane-watch-acks.json"
 UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
@@ -145,6 +147,7 @@ class Snapshot:
     thread_status: dict[str, ThreadStatus] = field(default_factory=dict)
     thread_status_at: float | None = None
     acks: dict[str, Ack] = field(default_factory=dict)
+    heartbeat_at: dict[str, float | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -316,6 +319,12 @@ def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
         if now - mtime <= config["launchd_fresh_min"] * 60 and any(TCC_PATTERN.search(line) for line in last_tick):
             found.append(Finding("launchd-tcc", job, "its last tick logged EINTR / Interrupted system call / Unable to read current "
                                  "working directory on the External volume" + ack_note, "TCC stall: tell the job's lane, check the plist's working directory, retry the tick"))
+    for name, at in snap.heartbeat_at.items():
+        limit = config["heartbeats"][name]["max_min"]
+        if at is None or now - at > limit * 60:
+            since = "never written" if at is None else f"silent {(now - at) / 60:.0f} min"
+            found.append(Finding("launchd-stale", name, f"periodic writer {since} (limit {limit} min)",
+                                 "a stuck launchd job: find its process (git under launchd?), tell the owning lane, restart the job"))
     return found
 
 
@@ -502,6 +511,9 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
                 snap.load_series.append((float(row["t"]), float(row["load1"])))
             except (ValueError, KeyError):
                 continue
+    for name, hb in config["heartbeats"].items():
+        hp = Path(os.path.expanduser(hb["path"].replace("{common}", str(common))))
+        snap.heartbeat_at[name] = hp.stat().st_mtime if hp.exists() else None
     for job, log in config["launchd_logs"].items():
         p = Path(log)
         if p.exists():
@@ -679,6 +691,11 @@ def self_test() -> None:
     assert acked([], when=at(15, 0), dates=frozenset()) == [], "(g) after the window: no night expected"
     assert acked(["nightly: outside the window"], tail=bad)[0].condition == "launchd-tcc", "(g) healthy launchd tick lapses the ack"
     assert ack_state("nightly", Ack("r", ["nightly: ok"]), at(7, 0), nc)[0] == "lapsed"
+
+    hb = {**config, "heartbeats": {"util": {"path": "x", "max_min": 10}}}
+    assert evaluate(Snapshot(now, heartbeat_at={"util": mins(2)}), hb) == [], "(g') a recent write is quiet"
+    assert evaluate(Snapshot(now, heartbeat_at={"util": mins(11)}), hb)[0].condition == "launchd-stale", "(g') silent past the limit"
+    assert evaluate(Snapshot(now, heartbeat_at={"util": None}), hb)[0].condition == "launchd-stale", "(g') never written"
 
     closed_item = Snapshot(now, assignments=[Assignment("lane2", "awaiting CoS assignment", mins(300), "t-lane2", 0.0, False)],
                            worktrees=[wt(unlanded=0, last_activity=mins(120))], thread_status={"t-lane2": ThreadStatus("completed", mins(90))}, thread_status_at=mins(1))

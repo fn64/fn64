@@ -129,5 +129,15 @@
       "grace_min": 15,
       "line_regex": "night (\\d{4}-\\d{2}-\\d{2}) at"
     }
+  },
+  "heartbeats": {
+    "util-sampler": {
+      "path": "~/.local/state/pm/fn64-util.jsonl",
+      "max_min": 10
+    },
+    "main-watch": {
+      "path": "{common}/fn64-main-watch/alive.json",
+      "max_min": 10
+    }
   }
 }

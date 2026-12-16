@@ -249,7 +249,8 @@ fires it: a long run and a stall look alike there. The steward fills `lane-threa
 also quiet in git, the finding is `status-check`, a request to refresh it; an assignment's `not_before` holds it back until
 a scheduled start; `"open": false` closes an item awaiting reassignment), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
 **launchd-tcc** (EINTR, "Interrupted system call" or "Unable to read current working directory" in a launchd job's last tick: the
-60 log lines after the job's last `launchd_ok_markers` line, on a log touched within `launchd_fresh_min` = 30 min). `lane-watch.py ack JOB REASON` acknowledges a known failure (state in
+60 log lines after the job's last `launchd_ok_markers` line, on a log touched within `launchd_fresh_min` = 30 min). **launchd-stale** is its counterpart for a job that writes nothing when stuck: each `heartbeats` entry (the util sampler's
+`fn64-util.jsonl`, main-watch's `alive.json`) names a file whose mtime must be under `max_min` (10) minutes old. `lane-watch.py ack JOB REASON` acknowledges a known failure (state in
 `lane-watch-acks.json`): (g) stays quiet for that job until a healthy launchd tick (`launchd_clear_markers`) follows, and speaks again if
 a `launchd_escalate` line appears after the ack or the night misses its start (`night_checks`: start, end, grace minutes). Settings, lane globs, `parked` branches (deliberately
 unlanded: a reason and a `parked_at` stamp; the entry stops hiding the branch `parked_hours` = 72 h later), and `known_flaky` live in
