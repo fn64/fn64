@@ -65,7 +65,15 @@ stated:
    for `probe_len_s` seconds. The prefix must match. Frames must first diverge
    within `response_window_s` of a delivered press, and differ on at least
    `probe_divergence_fraction` of fields from the first delivered read on.
-   A demo or attract loop that ignores the pad fails here.
+   A demo or attract loop that ignores the pad fails here. When this check
+   fails, a **poke** replay (`--poke-at-s probe_at_s`) taps START once at the
+   probe point of the muted run and stops at its first divergence from it.
+   START pauses or opens a menu in nearly any state, so a poke that changes
+   the frames within `response_window_s` shows the input path works and the
+   game's state (a CPU turn, a cutscene) ignored the policy's buttons:
+   `late_input_unused` instead of `late_input_ignored`. The verdict's `poke`
+   is `responds`, `ignored`, `not_read` (no poll during the tap) or
+   `nondeterministic`.
 2. **Polling continues:** a controller read in at least `poll_fraction` of
    seconds.
 3. **The screen is moving:** distinct frame hashes per field at least
@@ -87,7 +95,8 @@ A ROM that fails gets one **blocker**, the first failed check in this order:
 | `late_response` | Frames diverged, but too long after the press. |
 | `nondeterministic` | Control and driven differ before any input; emulator bug. |
 | `late_crash:<site>` | D1 passed, then a panic before `driven_s`. |
-| `late_input_ignored` | Late probe shows no response. |
+| `late_input_ignored` | Late probe shows no response, and a START poke changed nothing either (or was not run). |
+| `late_input_unused` | Late probe shows no response, but a START poke at the probe point changed the frames: input reaches the game, whose state ignored the policy's buttons. |
 | `probe_crash:<site>` / `probe_timeout` | The late-probe replay died before it could answer. |
 | `short_run` | A clean driven record shorter than `driven_s` (stale or misconfigured run). |
 | `polling_stopped` / `static_screen` / `audio_silent` | The matching late check failed. |
