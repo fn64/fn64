@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Lane babysitter: name the stalls nobody is watching, once per hour per lane and condition.
+
+A lane once sat idle for two hours on a fixed, gated commit because land.sh refused while main was briefly red.
+`scan` collects the live pipeline state, evaluates seven conditions, writes the full result to
+~/.local/state/pm/fn64-corpus-audit/lane-watch.json and prints one line per condition that fires and is
+past its cooldown, so a quiet loop prints nothing.
+
+  (a) unlanded    a lane worktree has commits main lacks, its owner is idle and nothing is gating it
+  (b) main-red    main-watch holds a red marker (failing step, known-flaky or not)
+  (c) refused     the train ejected a landing, the lane has not retried within refused_retry_min and has not
+                  landed since (ejections older than refused_max_hours are history)
+  (d) stuck-slot  a build/run slot held past slot_hold_min whose process tree used < slot_cpu_pct_max % CPU over
+                  slot_window_min and whose target dir wrote nothing in that window
+  (e) idle-lane   a lane with an open assignment (lane-assignments.json) has no activity for lane_idle_min
+  (f) lock-load   ship-lock held past ship_lock_min, or load1 above load_max for load_min minutes
+  (g) launchd-tcc a launchd job log shows EINTR / "Interrupted system call" in the last lines of its log (a later clean run clears it)
+
+Settings: .github/ci/lane-watch.json (lanes, skip_paths, parked, known_flaky, thresholds). Optional
+~/.local/state/pm/fn64-corpus-audit/lane-assignments.json: [{"lane", "item", "assigned_at" (epoch s)}]; without it
+(e) is reported as unconfigured, never guessed. Owner idleness is inferred from process cwds and worktree
+activity: a script cannot read thread status.
+
+  lane-watch.py scan [--repo DIR] [--no-write]      collect, evaluate, print new findings
+  lane-watch.py --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+REPO = Path("/Volumes/External/Code/fn64")
+STATE_DIR = Path.home() / ".local/state/pm/fn64-corpus-audit"
+OUT_FILE = STATE_DIR / "lane-watch.json"
+COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
+SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
+ASSIGNMENTS_FILE = STATE_DIR / "lane-assignments.json"
+UTIL_LOG = Path.home() / ".local/state/pm/fn64-util.jsonl"
+PM_BIN = Path.home() / ".config/pm/bin"
+GATING_COMMANDS = ("land.sh", "local-gate.sh", "land-train", "cargo", "nextest", "rustc")
+TCC_PATTERN = re.compile(r"Interrupted system call|\bEINTR\b")
+
+
+@dataclass(frozen=True)
+class WorktreeState:
+    path: str
+    branch: str
+    lane: str
+    unlanded: int
+    last_activity: float
+    busy: bool
+    gating: bool
+
+
+@dataclass(frozen=True)
+class SlotState:
+    pool: str
+    holder: str
+    pid: int
+    acquired_at: float
+    alive: bool
+    cpu_pct: float | None
+    target_idle_s: float | None
+
+
+@dataclass(frozen=True)
+class Ejection:
+    holder: str
+    reason: str
+    at: float
+
+
+@dataclass(frozen=True)
+class Assignment:
+    lane: str
+    item: str
+    assigned_at: float
+
+
+@dataclass
+class Snapshot:
+    now: float
+    worktrees: list[WorktreeState] = field(default_factory=list)
+    red: dict | None = None
+    ejections: list[Ejection] = field(default_factory=list)
+    landed_at: dict[str, float] = field(default_factory=dict)
+    slots: list[SlotState] = field(default_factory=list)
+    ship_lock_holder: str | None = None
+    ship_lock_age_s: float | None = None
+    load_series: list[tuple[float, float]] = field(default_factory=list)
+    launchd_tails: dict[str, tuple[float, list[str]]] = field(default_factory=dict)
+    assignments: list[Assignment] | None = None
+
+
+@dataclass(frozen=True)
+class Finding:
+    condition: str
+    lane: str
+    detail: str
+    action: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.lane}|{self.condition}"
+
+    def line(self) -> str:
+        return f"[{self.condition}] {self.lane}: {self.detail} -> {self.action}"
+
+
+def lane_name(path: str, config: dict) -> str:
+    for lane in config["lanes"]:
+        if any(fnmatch.fnmatch(path, g) for g in lane["path_globs"]):
+            return lane["name"]
+    return Path(path).name
+
+
+def evaluate(snap: Snapshot, config: dict) -> list[Finding]:
+    found: list[Finding] = []
+    now = snap.now
+    flaky = config.get("known_flaky", {})
+
+    for wt in snap.worktrees:
+        idle_min = (now - wt.last_activity) / 60
+        if (wt.unlanded > 0 and not wt.busy and not wt.gating and idle_min >= config["idle_min"]
+                and wt.branch not in config["parked"]):
+            found.append(Finding("unlanded", wt.lane, f"{wt.branch or wt.path} has {wt.unlanded} commit(s) not on main, "
+                                 f"idle {idle_min:.0f} min, nothing gating it",
+                                 "nudge the lane to run land.sh" + (" (main is red: wait for green)" if snap.red else "")))
+
+    if snap.red:
+        failed = ", ".join(str(s) for s in snap.red.get("failed", [])) or "unknown step"
+        owner = next((o for k, o in flaky.items() if k in failed), None)
+        verdict = f"known flake (owner {owner})" if owner else "not a known flake"
+        found.append(Finding("main-red", "main", f"red at {str(snap.red.get('head', '?'))[:12]}: {failed}; {verdict}",
+                             "tell lanes the failing step is a known flake" if owner else "escalate to the CoS"))
+
+    latest = {}
+    for e in snap.ejections:
+        latest[e.holder] = max(latest.get(e.holder, 0.0), e.at)
+    for holder, at in latest.items():
+        age = (now - at) / 60
+        if config["refused_retry_min"] <= age < config["refused_max_hours"] * 60 and snap.landed_at.get(holder, 0.0) < at:
+            reason = next(e.reason for e in snap.ejections if e.holder == holder and e.at == at)
+            retried = any(w.gating or w.busy for w in snap.worktrees if holder in (w.lane, Path(w.path).name))
+            if not retried:
+                found.append(Finding("refused", holder, f"train ejected the landing {age:.0f} min ago, no retry: {reason[:140]}",
+                                     "tell the lane to rebase on origin/main and run land.sh again"))
+
+    for s in snap.slots:
+        held = (now - s.acquired_at) / 60
+        if not s.alive:
+            found.append(Finding("stuck-slot", s.holder, f"{s.pool} slot held by dead pid {s.pid}", "release the stale slot"))
+        elif (held >= config["slot_hold_min"] and s.cpu_pct is not None and s.cpu_pct < config["slot_cpu_pct_max"]
+              and s.target_idle_s is not None and s.target_idle_s >= config["slot_window_min"] * 60):
+            found.append(Finding("stuck-slot", s.holder, f"{s.pool} slot held {held:.0f} min, tree CPU {s.cpu_pct:.1f}% "
+                                 f"over {config['slot_window_min']} min, target dir quiet {s.target_idle_s / 60:.0f} min (pid {s.pid})",
+                                 "probable hang; look before anything is killed"))
+
+    if snap.ship_lock_age_s is not None and snap.ship_lock_age_s >= config["ship_lock_min"] * 60:
+        found.append(Finding("lock-load", "ship-lock", f"held {snap.ship_lock_age_s / 60:.0f} min by {snap.ship_lock_holder}",
+                             "check the train; tell the holder if its gate hung"))
+    window = [v for t, v in snap.load_series if now - t <= config["load_min"] * 60]
+    span = max((t for t, _ in snap.load_series), default=0) - min((t for t, _ in snap.load_series if now - t <= config["load_min"] * 60), default=0)
+    if len(window) >= 5 and span >= config["load_min"] * 60 * 0.8 and min(window) > config["load_max"]:
+        found.append(Finding("lock-load", "load", f"load1 above {config['load_max']:.0f} for {config['load_min']} min "
+                             f"(min {min(window):.1f}, max {max(window):.1f})", "hold new gates; check build-slot holders"))
+
+    if snap.assignments is not None:
+        for a in snap.assignments:
+            lane_trees = [w for w in snap.worktrees if w.lane == a.lane]
+            active = max((w.last_activity for w in lane_trees), default=a.assigned_at)
+            busy = any(w.busy or w.gating for w in lane_trees)
+            idle = (now - max(active, a.assigned_at)) / 60
+            if not busy and idle >= config["lane_idle_min"]:
+                found.append(Finding("idle-lane", a.lane, f"no activity for {idle:.0f} min with open item {a.item}",
+                                     "ask the lane for status or reassign"))
+
+    for job, (mtime, tail) in snap.launchd_tails.items():
+        if now - mtime < 3600 and any(TCC_PATTERN.search(line) for line in tail):
+            found.append(Finding("launchd-tcc", job, "log tail shows EINTR / Interrupted system call on the External volume",
+                                 "TCC stall: re-grant the job's access, then restart it"))
+    return found
+
+
+def due(findings: list[Finding], cooldown: dict[str, float], now: float, cooldown_min: float) -> list[Finding]:
+    fire = []
+    for f in findings:
+        if now - cooldown.get(f.key, 0.0) >= cooldown_min * 60:
+            fire.append(f)
+    return fire
+
+
+def run(cmd: list[str], cwd: Path | None = None) -> str:
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def cwd_map() -> dict[int, str]:
+    out = run(["lsof", "-d", "cwd", "-Fpn"])
+    mapping: dict[int, str] = {}
+    pid = 0
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n"):
+            mapping[pid] = line[1:]
+    return mapping
+
+
+def process_table() -> dict[int, tuple[int, str, float]]:
+    table = {}
+    for line in run(["ps", "-axo", "pid=,ppid=,time=,command="]).splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            table[int(parts[0])] = (int(parts[1]), parts[3], cpu_seconds(parts[2]))
+    return table
+
+
+def cpu_seconds(text: str) -> float:
+    days, _, rest = text.rpartition("-")
+    fields = [float(x) for x in rest.split(":")]
+    secs = 0.0
+    for x in fields:
+        secs = secs * 60 + x
+    return secs + (float(days) * 86400 if days else 0.0)
+
+
+def tree_cpu(table: dict[int, tuple[int, str, float]], root: int) -> float:
+    kids: dict[int, list[int]] = {}
+    for pid, (ppid, _, _) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    total, stack = 0.0, [root]
+    while stack:
+        pid = stack.pop()
+        total += table.get(pid, (0, "", 0.0))[2]
+        stack.extend(kids.get(pid, []))
+    return total
+
+
+def collect_worktrees(repo: Path, config: dict, now: float, cwds: dict[int, str], table: dict) -> list[WorktreeState]:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mbp_poll", Path(__file__).with_name("mbp-poll.py"))
+    mbp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mbp)
+    landed = mbp.landed_keys(repo)
+    trees: list[WorktreeState] = []
+    blocks: list[dict[str, str]] = [{}]
+    for line in run(["git", "-C", str(repo), "worktree", "list", "--porcelain"]).splitlines():
+        if not line:
+            blocks.append({})
+            continue
+        k, _, v = line.partition(" ")
+        blocks[-1][k] = v
+    for block in blocks:
+        path = block.get("worktree", "")
+        if path and os.path.isdir(path) and "prunable" not in block and not any(fnmatch.fnmatch(path, g) for g in config["skip_paths"]):
+            branch = block.get("branch", "").removeprefix("refs/heads/")
+            unlanded = 0
+            if run(["git", "-C", path, "rev-parse", "--verify", "-q", "HEAD"]) and subprocess.run(
+                    ["git", "-C", path, "merge-base", "--is-ancestor", "HEAD", "origin/main"], capture_output=True).returncode != 0:
+                for cl in run(["git", "-C", path, "cherry", "origin/main", "HEAD"]).splitlines():
+                    if cl.startswith("+") and run(["git", "-C", path, "log", "-1", "--format=%at %s", cl.split()[1]]) not in landed:
+                        unlanded += 1
+            gitdir = run(["git", "--no-optional-locks", "-C", path, "rev-parse", "--absolute-git-dir"])
+            marks = [os.path.getmtime(p) for p in (f"{gitdir}/HEAD", f"{gitdir}/logs/HEAD") if os.path.exists(p)]
+            for st in run(["git", "--no-optional-locks", "-C", path, "status", "--porcelain"]).splitlines()[:50]:
+                f = os.path.join(path, st[3:].split(" -> ")[-1])
+                if os.path.exists(f):
+                    marks.append(os.path.getmtime(f))
+            inside = [pid for pid, c in cwds.items() if c == path or c.startswith(path + "/")]
+            gating = any(any(g in table.get(pid, (0, "", 0))[1] for g in GATING_COMMANDS) for pid in inside)
+            trees.append(WorktreeState(path, branch, lane_name(path, config), unlanded, max(marks, default=0.0), bool(inside), gating))
+    return trees
+
+
+def collect_slots(now: float, cwds: dict[int, str], table: dict, samples: dict[str, list[list[float]]]) -> list[SlotState]:
+    slots = []
+    for pool in ("build", "run"):
+        raw = run(["node", str(PM_BIN / "build-slot.mjs"), "status", "--pool", pool])
+        try:
+            holders = json.loads(raw).get("holders", [])
+        except ValueError:
+            continue
+        for h in holders:
+            pid = int(h["pid"])
+            acquired = time.mktime(time.strptime(h["acquired_at"][:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+            alive = pid in table
+            cpu = None
+            if alive:
+                series = samples.setdefault(f"{pool}:{pid}", [])
+                series.append([now, tree_cpu(table, pid)])
+                del series[:-40]
+                old = [s for s in series if now - s[0] >= 540]
+                if old:
+                    base = old[-1]
+                    cpu = max(0.0, 100.0 * (series[-1][1] - base[1]) / max(1.0, series[-1][0] - base[0]))
+            target_idle = None
+            tree_pids = [p for p in table if p == pid or table[p][0] == pid]
+            cwd = next((cwds[p] for p in tree_pids if p in cwds and "/fn64" in cwds[p]), None)
+            if cwd and os.path.isdir(os.path.join(cwd, "target")):
+                newest = 0.0
+                tdir = os.path.realpath(os.path.join(cwd, "target"))
+                for sub in ("debug/deps", "debug/.fingerprint", "debug/incremental", "debug"):
+                    p = os.path.join(tdir, sub)
+                    if os.path.isdir(p):
+                        newest = max(newest, os.path.getmtime(p))
+                target_idle = now - newest if newest else None
+            slots.append(SlotState(pool, h["holder"], pid, acquired, alive, cpu, target_idle))
+    return slots
+
+
+def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
+    now = time.time()
+    cwds, table = cwd_map(), process_table()
+    samples = json.loads(SAMPLES_FILE.read_text()) if SAMPLES_FILE.exists() else {}
+    snap = Snapshot(now=now)
+    snap.worktrees = collect_worktrees(repo, config, now, cwds, table)
+    snap.slots = collect_slots(now, cwds, table, samples)
+    common = Path(run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"]))
+    red = common / "fn64-main-red.json"
+    snap.red = json.loads(red.read_text()) if red.exists() else None
+    for f in (common / "fn64-land-train" / "results").glob("*.json"):
+        d = json.loads(f.read_text())
+        if d.get("status") == "landed":
+            snap.landed_at[str(d.get("holder"))] = max(snap.landed_at.get(str(d.get("holder")), 0.0), float(d.get("at", 0)))
+        if d.get("status") == "ejected":
+            snap.ejections.append(Ejection(str(d.get("holder")), str(d.get("reason", "")), float(d.get("at", 0))))
+    try:
+        lock = json.loads(run(["node", str(PM_BIN / "ship-lock.mjs"), "status", "--repo", str(repo)]) or "{}")
+        owner = lock.get("owner") or {}
+        if lock.get("locked") and owner.get("acquired_ms"):
+            snap.ship_lock_holder = owner.get("holder")
+            snap.ship_lock_age_s = now - owner["acquired_ms"] / 1000
+    except ValueError:
+        pass
+    if UTIL_LOG.exists():
+        for line in UTIL_LOG.read_text().splitlines()[-40:]:
+            try:
+                row = json.loads(line)
+                snap.load_series.append((float(row["t"]), float(row["load1"])))
+            except (ValueError, KeyError):
+                continue
+    for job, log in config["launchd_logs"].items():
+        p = Path(log)
+        if p.exists():
+            snap.launchd_tails[job] = (p.stat().st_mtime, p.read_text(errors="replace").splitlines()[-8:])
+    if ASSIGNMENTS_FILE.exists():
+        snap.assignments = [Assignment(a["lane"], a["item"], float(a["assigned_at"])) for a in json.loads(ASSIGNMENTS_FILE.read_text())]
+    return snap, samples
+
+
+def write_private(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(payload, f, indent=1)
+    os.replace(tmp, path)
+
+
+def scan(repo: Path, write: bool) -> list[Finding]:
+    config = json.loads(run(["git", "-C", str(repo), "show", "origin/main:.github/ci/lane-watch.json"]) or
+                        (Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
+    snap, samples = collect(repo, config)
+    findings = evaluate(snap, config)
+    cooldown = json.loads(COOLDOWN_FILE.read_text()) if COOLDOWN_FILE.exists() else {}
+    fire = due(findings, cooldown, snap.now, config["cooldown_min"])
+    if write:
+        for f in fire:
+            cooldown[f.key] = snap.now
+        write_private(COOLDOWN_FILE, cooldown)
+        write_private(SAMPLES_FILE, samples)
+        write_private(OUT_FILE, {"scan_at": snap.now, "assignments_configured": snap.assignments is not None,
+                                 "active": [f.line() for f in findings], "fired": [f.line() for f in fire]})
+    return fire
+
+
+def self_test() -> None:
+    config = json.loads((Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
+    now = 1_000_000.0
+    mins = lambda m: now - m * 60  # noqa: E731
+
+    def wt(**kw) -> WorktreeState:
+        base = dict(path="/w/a", branch="fix/x", lane="lane2", unlanded=1, last_activity=mins(60), busy=False, gating=False)
+        return WorktreeState(**{**base, **kw})
+
+    def conds(snap: Snapshot) -> set[str]:
+        return {f.condition for f in evaluate(snap, config)}
+
+    assert conds(Snapshot(now)) == set(), "an empty snapshot is quiet"
+    assert conds(Snapshot(now, worktrees=[wt()])) == {"unlanded"}, "(a) idle unlanded lane"
+    for quiet in (wt(unlanded=0), wt(busy=True), wt(gating=True), wt(last_activity=mins(5))):
+        assert conds(Snapshot(now, worktrees=[quiet])) == set(), f"(a) must stay quiet for {quiet}"
+    parked = {**config, "parked": {"fix/x": "deliberate"}}
+    assert evaluate(Snapshot(now, worktrees=[wt()]), parked) == [], "(a) a parked branch is quiet"
+
+    red = {"head": "abcdef0123456789", "failed": ["nextest: transport::tests::offers"]}
+    flaky = {**config, "known_flaky": {"transport::tests": "Lane 4"}}
+    f = evaluate(Snapshot(now, red=red), flaky)
+    assert [x.condition for x in f] == ["main-red"] and "known flake (owner Lane 4)" in f[0].detail, "(b) known flake named"
+    assert "not a known flake" in evaluate(Snapshot(now, red=red), config)[0].detail, "(b) unknown failure"
+    assert any("wait for green" in x.action for x in evaluate(Snapshot(now, red=red, worktrees=[wt()]), config)), "(a) names red main"
+
+    eject = Ejection("lane2", "commit does not apply", mins(30))
+    assert conds(Snapshot(now, ejections=[eject])) == {"refused"}, "(c) ejected 30 min ago, no retry"
+    assert conds(Snapshot(now, ejections=[Ejection("lane2", "x", mins(5))])) == set(), "(c) too recent to nag"
+    assert conds(Snapshot(now, ejections=[eject], worktrees=[wt(unlanded=0, gating=True)])) == set(), "(c) the lane retried"
+    assert conds(Snapshot(now, ejections=[eject], landed_at={"lane2": mins(10)})) == set(), "(c) landed since the ejection"
+    assert conds(Snapshot(now, ejections=[eject], landed_at={"lane2": mins(40)})) == {"refused"}, "(c) an older landing does not clear it"
+    assert conds(Snapshot(now, ejections=[Ejection("lane2", "x", mins(60 * 20))])) == set(), "(c) abandoned long ago"
+
+    def slot(**kw) -> SlotState:
+        base = dict(pool="build", holder="fn64-lane2", pid=7, acquired_at=mins(60), alive=True, cpu_pct=1.0, target_idle_s=900.0)
+        return SlotState(**{**base, **kw})
+
+    assert conds(Snapshot(now, slots=[slot()])) == {"stuck-slot"}, "(d) hung slot"
+    for ok in (slot(acquired_at=mins(10)), slot(cpu_pct=60.0), slot(target_idle_s=30.0), slot(cpu_pct=None), slot(target_idle_s=None)):
+        assert conds(Snapshot(now, slots=[ok])) == set(), f"(d) must stay quiet for {ok}"
+    assert "dead pid" in evaluate(Snapshot(now, slots=[slot(alive=False, acquired_at=mins(1))]), config)[0].detail
+
+    assert conds(Snapshot(now, ship_lock_holder="lane4", ship_lock_age_s=700)) == {"lock-load"}, "(f) lock held 11+ min"
+    assert conds(Snapshot(now, ship_lock_holder="lane4", ship_lock_age_s=300)) == set(), "(f) short lock"
+    hot = [(mins(m), 31.0) for m in range(11, 0, -1)]
+    assert conds(Snapshot(now, load_series=hot)) == {"lock-load"}, "(f) sustained load"
+    assert conds(Snapshot(now, load_series=hot[:-3] + [(mins(1), 12.0)])) == set(), "(f) a dip clears it"
+    assert conds(Snapshot(now, load_series=[(mins(1), 40.0)])) == set(), "(f) one hot sample is not sustained"
+
+    asg = [Assignment("lane2", "#301", mins(120))]
+    assert conds(Snapshot(now, assignments=asg, worktrees=[wt(unlanded=0, last_activity=mins(50))])) == {"idle-lane"}, "(e)"
+    assert conds(Snapshot(now, assignments=asg, worktrees=[wt(unlanded=0, last_activity=mins(50), busy=True)])) == set()
+    assert conds(Snapshot(now, assignments=None, worktrees=[wt(unlanded=0, last_activity=mins(50))])) == set(), "(e) unconfigured"
+
+    tcc = {"main-watch": (mins(2), ["x", "fatal: Unable to read current working directory: Interrupted system call"])}
+    assert conds(Snapshot(now, launchd_tails=tcc)) == {"launchd-tcc"}, "(g)"
+    assert conds(Snapshot(now, launchd_tails={"main-watch": (mins(300), tcc["main-watch"][1])})) == set(), "(g) stale log"
+    assert conds(Snapshot(now, launchd_tails={"main-watch": (mins(2), ["gate green"])})) == set()
+
+    findings = evaluate(Snapshot(now, worktrees=[wt()]), config)
+    assert due(findings, {}, now, 60) == findings
+    assert due(findings, {findings[0].key: mins(30)}, now, 60) == [], "cooldown: once per lane and condition per hour"
+    assert due(findings, {findings[0].key: mins(61)}, now, 60) == findings
+
+    assert cpu_seconds("1:02.50") == 62.5 and cpu_seconds("1-00:00:01") == 86401.0 and cpu_seconds("2:03:04.0") == 7384.0
+    table = {1: (0, "a", 5.0), 2: (1, "b", 7.0), 3: (2, "c", 1.0), 4: (99, "d", 100.0)}
+    assert tree_cpu(table, 1) == 13.0
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "out.json"
+        write_private(path, {"ok": True})
+        assert json.loads(path.read_text()) == {"ok": True} and oct(path.stat().st_mode & 0o777) == "0o600"
+    print("lane-watch self-test: ok")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--self-test", action="store_true")
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("scan")
+    s.add_argument("--repo", type=Path, default=REPO)
+    s.add_argument("--no-write", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if args.cmd != "scan":
+        ap.print_help()
+        return 2
+    for f in scan(args.repo, not args.no_write):
+        print(f.line())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

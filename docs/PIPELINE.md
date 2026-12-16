@@ -231,6 +231,23 @@ A branch whose name ends in `-diag` or `-hold`, or that `.github/ci/mbp-poll.jso
 `origin/main`), is never reported; `land <ref>` still lands any ref named explicitly.
 A MacBook receipt is never reused: the Studio gates the rebased tree itself.
 
+### Lane watch
+
+`scripts/lane-watch.py scan` is the babysitter's mechanical eye, run every ~5 min from the steward's poll loop through
+the launcher `~/.config/pm/bin/lane-watch.py` (which runs the copy on `origin/main`). It prints only findings past their
+cooldown (one per lane and condition per hour) and writes everything it sees to
+`~/.local/state/pm/fn64-corpus-audit/lane-watch.json`. Conditions: **unlanded** (a lane worktree has commits main lacks,
+nothing gating, idle past `idle_min`), **main-red** (the main-watch red marker, naming the failing step and whether
+`known_flaky` has an owner for it), **refused** (the train ejected a landing and the lane neither retried nor landed since),
+**stuck-slot** (slot held past `slot_hold_min` with the process tree under `slot_cpu_pct_max` % CPU and a quiet target dir
+over the window; a dead holder pid is reported at once), **idle-lane** (an open item in `lane-assignments.json` and no lane
+activity), **lock-load** (ship-lock held past `ship_lock_min`, or load1 over `load_max` for `load_min` minutes) and
+**launchd-tcc** (EINTR in the last lines of a launchd job's log). Settings, lane globs, `parked` branches (deliberately
+unlanded, with a reason) and `known_flaky` live in `.github/ci/lane-watch.json`. Owner idleness is inferred from process
+cwds and worktree activity, because a script cannot read thread status; without `lane-assignments.json` the idle-lane
+check does not run. A finding is a prompt to look, not a verdict: the only mechanical fixes are a nudge to retry
+`land.sh`, naming a known flake, and releasing a slot whose holder pid is dead; a live process is never killed.
+
 ## Post-land full gate (main-watch)
 
 `scripts/main-watch.py loop` runs `local-gate.sh --full` on each new `origin/main` head

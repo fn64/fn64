@@ -1,0 +1,88 @@
+{
+  "_doc": "scripts/lane-watch.py settings. lanes: path/branch globs -> lane name (first match; else the worktree folder name). skip_paths: standing worktrees never reported. parked: branch -> why its unlanded commits are known and deliberate. known_flaky: substring of a failing step/test -> owner. Thresholds are minutes unless noted.",
+  "lanes": [
+    {
+      "name": "lane7",
+      "path_globs": [
+        "*/feat-stage-a-coverage-*"
+      ]
+    },
+    {
+      "name": "gate-speed",
+      "path_globs": [
+        "*/gate-speed-*",
+        "*/chore-gate-speed-*"
+      ]
+    },
+    {
+      "name": "lane2",
+      "path_globs": [
+        "*/t3-fn64-lane2-*",
+        "*/t3-75031eef-*"
+      ]
+    },
+    {
+      "name": "lane3",
+      "path_globs": [
+        "*/t3-fn64-lane3-*"
+      ]
+    },
+    {
+      "name": "lane8",
+      "path_globs": [
+        "*/fn64-lane8-*"
+      ]
+    },
+    {
+      "name": "lane9",
+      "path_globs": [
+        "*/perf-slow-roms-*"
+      ]
+    },
+    {
+      "name": "lane10",
+      "path_globs": [
+        "*/perf-aot-build-cache-*"
+      ]
+    },
+    {
+      "name": "lane11",
+      "path_globs": [
+        "*/lane11-*",
+        "*/perf-mechanical-sweep-*"
+      ]
+    },
+    {
+      "name": "ledger",
+      "path_globs": [
+        "*/tools-corpus-ledger-*"
+      ]
+    }
+  ],
+  "skip_paths": [
+    "*/chore-pipeline-steward-*",
+    "*/steward-*",
+    "*/mbp-intake-*",
+    "*/fn64-main-watch/*",
+    "*/fn64-land-train/*",
+    "*/main-watch-*",
+    "/Volumes/External/Code/fn64"
+  ],
+  "parked": {},
+  "known_flaky": {},
+  "idle_min": 20,
+  "lane_idle_min": 30,
+  "refused_retry_min": 20,
+  "slot_hold_min": 45,
+  "slot_cpu_pct_max": 5.0,
+  "slot_window_min": 10,
+  "ship_lock_min": 10,
+  "load_max": 28.0,
+  "load_min": 10,
+  "cooldown_min": 60,
+  "launchd_logs": {
+    "main-watch": "/Users/jer/.local/state/pm/fn64-corpus-audit/gate-speed/main-watch-loop.log",
+    "corpus-nightly": "/Users/jer/.local/state/pm/fn64-corpus-audit/nightly/launchd.log"
+  },
+  "refused_max_hours": 8
+}
