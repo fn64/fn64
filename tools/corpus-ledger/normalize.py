@@ -293,6 +293,10 @@ def raw_kick_starts(record: dict) -> dict[str, int]:
 # A probe field carrying the text after a raw-DPC command location, for rows
 # whose panic_msg is cut before it.
 RAW_DPC_DETAIL = "raw_dpc_detail"
+# A probe field carrying a combiner admission refusal's selector
+# (`color slot D selects Shade`, signature.combiner_selector), for rows whose
+# panic_msg is cut before it.
+COMBINER_SELECTOR = "combiner_selector"
 
 
 def strings(obj) -> Iterator[str]:
@@ -312,6 +316,13 @@ def _detail_field(row: dict) -> str | None:
     if detail is not None and (not isinstance(detail, str) or not detail.strip()):
         raise SourceError(f"{RAW_DPC_DETAIL} must be the text after the raw-DPC command location; got {detail!r}")
     return detail
+
+
+def _selector_field(row: dict) -> str | None:
+    selector = row.get(COMBINER_SELECTOR)
+    if selector is not None and not (isinstance(selector, str) and sig.SELECTOR.fullmatch(selector)):
+        raise SourceError(f"{COMBINER_SELECTOR} must read `<color|alpha> slot <A-D> selects <input>`; got {selector!r}")
+    return selector
 
 
 def runtime_result(rom: str, row: dict, kind: str) -> Result:
@@ -353,7 +364,9 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
     )
     panic = _panic(row)
     if panic:
-        res.signature = sig.command_signature(sig.panic_signature(*panic, crate_relative=True), strings(row), _detail_field(row))
+        res.signature = sig.selector_signature(
+            sig.command_signature(sig.panic_signature(*panic, crate_relative=True), strings(row), _detail_field(row)),
+            strings(row), _selector_field(row))
         res.panic_site = sig.panic_site(panic[0], crate_relative=True)
     elif outcome == "sigbus":
         res.signature = "signal:SIGBUS"
@@ -518,8 +531,9 @@ def reel_results(snap: Snapshot) -> tuple[list[Result], set[str | None]]:
         if crash:
             # The reel's own key, byte for byte, so it matches the pass's signatures.json,
             # except that a raw-DPC command refusal keeps its reason (the reel's key cuts it).
-            res.signature = sig.command_signature(sig.panic_signature(crash.get("location") or "", crash.get("message") or ""),
-                                                  strings([crash, rec.get("crash_reason")]))
+            texts = list(strings([crash, rec.get("crash_reason")]))
+            res.signature = sig.selector_signature(
+                sig.command_signature(sig.panic_signature(crash.get("location") or "", crash.get("message") or ""), texts), texts)
             res.panic_site = sig.panic_site(crash.get("location") or "") or None
         elif res.timed_out:
             res.signature = sig.timeout_signature(cap.get("cap_kind") or "unknown")
@@ -548,9 +562,10 @@ def stage_d_results(snap: Snapshot) -> list[Result]:
                 res.fields_per_sec = round(run["vi_fields"] / res.cpu_s, 3)
         crash = v.get("crash")
         if crash:
-            res.signature = sig.command_signature(
+            texts = list(strings([crash, run]))
+            res.signature = sig.selector_signature(sig.command_signature(
                 sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "", crate_relative=True),
-                strings([crash, run]))
+                texts), texts)
             res.panic_site = sig.panic_site(crash.get("site") or crash.get("location") or "", crate_relative=True) or None
         elif v.get("blocker"):
             res.signature = f"stage-d:{v['blocker']}"

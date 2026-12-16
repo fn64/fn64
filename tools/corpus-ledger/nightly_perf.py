@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 import nightly as N
+import signature
 
 FIELDS = 600
 TIMEOUT_S = 300
@@ -210,6 +211,8 @@ class PerfJob:
             row = {"rc": p.returncode, "outcome": "failed"}
             if pm := re.search(r"panicked at ([^\n]*):\n([^\n]{0,300})", text):
                 row["panic_loc"], row["panic_msg"] = pm.group(1).split("/crates/")[-1], pm.group(2)
+                if sel := signature.combiner_selector(text[pm.start():]):
+                    row["combiner_selector"] = sel
             if p.returncode != 0 and record.exists():
                 r = json.loads(record.read_text())
                 row.update(outcome=r.get("outcome", "failed"), vi_fields=r.get("vi_fields"))

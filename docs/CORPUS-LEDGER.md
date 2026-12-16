@@ -717,11 +717,24 @@ stops before the detail signs `... (reason unknown)`, never the reason of
 another ROM, and is never linked to an issue by prefix. Map each reason to
 its issue with `ledger issue`.
 
+A combiner admission refusal (fn64-render-wgpu's `... combiner admission
+evaluates only ... color inputs (...); slot D selects Shade`, or its alpha
+form) names the refused selector after the 160-character cut. Without it,
+#358 (color) and #359 (alpha) hold shade and texel refusals alike. The ledger
+appends the selector to the signature:
+`...task_batch.rs:969 | ... combiner admission evaluates only ... [color slot
+D selects Shade]`. The selector comes from the probe's `combiner_selector`
+field (`<color|alpha> slot <A-D> selects <input>`; any other value refuses the
+row) when the row has one, else from the full message anywhere in the
+record. The nightly census and perf rows carry the field. A row cut before
+the selector keeps the unsplit signature.
+
 Results are append-only, so `ledger resign` re-signs stored rows into the
 `resign` table (append-only too; the latest entry for a result wins, and
 every view reads it in place of the stored signature):
 
-- `ledger resign` reads each stored panic row's own stored text.
+- `ledger resign` reads each stored panic row's own stored text, and its
+  `combiner_selector` field.
 - `ledger resign --run N --reasons FILE` takes a lane's reasons for one run
   whose stored rows were cut: lines of `<ROM sha256 prefix, 12+ characters>
   <text>`, the text ending `wire opcode 0x..: <detail>` or holding the
@@ -744,6 +757,9 @@ Sweep probes cut panic messages short, and reel passes from f99d143d file
 line-free keys. A signature inherits a reel issue number only when exactly one
 filed signature, at the same site or at its line-free site, begins with its
 message (stored with source `prefix-of-filed` or `line-free-of-filed`).
+A selector-split signature matches by its message without the selector, so
+each split keeps the unsplit refusal's issue until an issue is filed for
+that split. A split's own filed issue seeds no links to the other splits.
 `ledger issue` takes a signature a result carries, never a line-free key.
 Inherited links are recomputed from filed ones on every record and every
 `ledger issue`, so they never seed further links, drop when a second filed

@@ -155,7 +155,9 @@ def link_issue_prefixes(conn) -> None:
     signature, and reel passes from f99d143d on key a crash without its line
     (signature.line_free). A ledger signature shares an issue number only when
     exactly one filed signature, at its site or its line-free site, carries
-    the same message or one it is a prefix of. Inferred links are recomputed
+    the same message or one it is a prefix of. A combiner refusal split by its
+    selector (signature.selector_signature) matches by its unsplit message, so
+    each split keeps the filed issue until one is filed for it. Inferred links are recomputed
     from filed ones each time (inside the caller's write_txn), so they never
     seed further links, drop out when a second filed signature matches, and
     never overwrite a filed or manual issue."""
@@ -165,13 +167,16 @@ def link_issue_prefixes(conn) -> None:
     for sig, issue in filed:
         if " | " in sig:
             site, msg = sig.split(" | ", 1)
-            by_site.setdefault(site, []).append((sig, msg, issue))
+            # A selector's own filing names only that selector, so it seeds no prefix links.
+            if signature.without_selector(msg) == msg:
+                by_site.setdefault(site, []).append((sig, msg, issue))
     known = {s for s, _ in filed}
     for (sig,) in conn.execute("SELECT signature FROM results WHERE signature_class='panic' UNION SELECT signature FROM resign").fetchall():
         if sig in known or " | " not in sig:
             continue
         site, msg = sig.split(" | ", 1)
         free_site = signature.line_free(sig).split(" | ", 1)[0]
+        msg = signature.without_selector(msg)
         hits = [(issue, PREFIX_SOURCE) for _, fmsg, issue in by_site.get(site, []) if msg and fmsg.startswith(msg)]
         if free_site != site:
             hits += [(issue, LINE_FREE_SOURCE) for _, fmsg, issue in by_site.get(free_site, []) if msg and fmsg.startswith(msg)]
@@ -797,7 +802,9 @@ def cmd_resign(args) -> None:
         todo = []
         for r in conn.execute("SELECT run_id, rom_sha256, signature, raw FROM results WHERE signature_class='panic'"):
             raw = json.loads(r["raw"]) if r["raw"] else None
-            new = signature.command_signature(r["signature"], normalize.strings(raw))
+            texts = list(normalize.strings(raw))
+            selector = raw.get(normalize.COMBINER_SELECTOR) if isinstance(raw, dict) else None
+            new = signature.selector_signature(signature.command_signature(r["signature"], texts), texts, selector)
             # Stored text cut before the reason never undoes a reason a lane supplied.
             unknown = new.endswith(signature.REASON_UNKNOWN) and (r["run_id"], r["rom_sha256"]) in current
             if new != r["signature"] and not unknown:

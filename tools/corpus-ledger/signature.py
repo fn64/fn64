@@ -131,6 +131,42 @@ def command_signature(signature: str, texts: Iterable[str], detail: str | None =
     return f"{site} | {head} {_normalize_message(scrub_paths(detail))[:160].rstrip() if detail else REASON_UNKNOWN}"
 
 
+# fn64-render-wgpu's combiner admission refusals name the refused selector at
+# the end of a long message (`... ONE/ZERO color inputs (...); slot D selects
+# Shade`, crates/fn64-render-wgpu/src/targets/fragment/errors.rs). Probes cut
+# panic text before it, and the 160-character signature cut would drop it too.
+_COMBINER = "combiner admission evaluates only "
+_COMBINER_SELECTOR = re.compile(re.escape(_COMBINER) + r".*?\b(color|alpha) inputs\b.*?; slot ([ABCD]) selects (\w+)")
+SELECTOR = re.compile(r"(color|alpha) slot [ABCD] selects \w+")
+
+
+def combiner_selector(text: str) -> str | None:
+    """`color slot D selects Shade` from a full combiner admission refusal in `text`."""
+    m = _COMBINER_SELECTOR.search(text or "")
+    return f"{m.group(1)} slot {m.group(2)} selects {m.group(3)}" if m else None
+
+
+def selector_signature(signature: str, texts: Iterable[str], selector: str | None = None) -> str:
+    """A combiner admission refusal's signature with the refused selector after
+    its cut message: `<signature> [color slot D selects Shade]`. The selector
+    comes from `selector` (a probe field carrying it), else from the first of
+    `texts` that holds the full message. A row cut before the selector keeps
+    the signature it had, which still links to the filed issue. Any other
+    signature is returned unchanged."""
+    message = signature.split(" | ", 1)[1] if signature and " | " in signature else ""
+    if _COMBINER not in message or without_selector(message) != message:
+        return signature
+    if selector is None:
+        selector = next((s for s in map(combiner_selector, texts) if s), None)
+    return f"{signature} [{selector}]" if selector else signature
+
+
+def without_selector(message: str) -> str:
+    """A signature message without a selector_signature suffix."""
+    m = re.search(r" \[" + SELECTOR.pattern + r"\]$", message)
+    return message[:m.start()] if m else message
+
+
 def line_free(signature: str) -> str:
     """The reel's issue key for a ledger panic signature: since f99d143d the
     reel keys a crash by panic file and message, without the line."""

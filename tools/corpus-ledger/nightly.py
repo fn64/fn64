@@ -34,6 +34,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -341,13 +342,14 @@ class Night:
             todo = self.reuse(job, described, todo, rows_path, census_dir)
         log(self.dir, f"{job['id']}: {len(todo)} ROMs to run, {len(done)} already done")
         stop = threading.Event()
+        selector = self.night_module("signature").combiner_selector
 
         def one(entry: dict) -> None:
             if stop.is_set():
                 return
             self.admit()
             row = census_row(k10, entry, job.get("args", []), self.sha,
-                             census_dir / f"{entry['sha256']}.json" if census_dir else None)
+                             census_dir / f"{entry['sha256']}.json" if census_dir else None, selector)
             with self.lock:
                 append_jsonl(rows_path, row)
 
@@ -590,7 +592,8 @@ class WindowClosed(Exception):
         self.paused = paused
 
 
-def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | None = None) -> dict:
+def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | None = None,
+               selector: Callable[[str], str | None] | None = None) -> dict:
     """One k10-probe run, parsed the way the census rows in the ledger always
     were. With `diag`, the probe writes its unmodeled-path census there
     (docs/UNMODELED-CENSUS.md) and the row says whether it was collected."""
@@ -627,6 +630,9 @@ def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | 
     row["census"] = [line.split("] ", 1)[1] for line in txt.splitlines() if line.startswith("[fn64-k10-probe] census.")]
     if rc != 0 and (pm := re.search(r"panicked at ([^\n]*):\n([^\n]{0,300})", txt)):
         row["panic_loc"], row["panic_msg"] = pm.group(1).split("/crates/")[-1], pm.group(2)
+        # panic_msg is cut before a combiner refusal's selector; carry it whole (docs/CORPUS-LEDGER.md).
+        if selector and (s := selector(txt[pm.start():])):
+            row["combiner_selector"] = s
     if diag is not None:
         if diag.exists():
             os.chmod(diag, 0o600)
@@ -912,7 +918,7 @@ def clusters(state, run_id: int, top: int = 5) -> list[str]:
     ranked = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:top]
     if not ranked:
         return ["No failure signatures in tonight's default census."]
-    return [f"{i}. {len(roms)} ROMs: `{sig[:160]}` (e.g. {', '.join(r[:12] for r in sorted(roms)[:3])})"
+    return [f"{i}. {len(roms)} ROMs: `{sig}` (e.g. {', '.join(r[:12] for r in sorted(roms)[:3])})"
             for i, (sig, roms) in enumerate(ranked, 1)]
 
 

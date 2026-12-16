@@ -1779,6 +1779,54 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             store.connect(self.ldir).execute("UPDATE resign SET signature='x'")
 
+    COMBINER_SITE = "fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:969:5"
+    COMBINER_HEAD = ("execute_raw_dpc_task_batch: render-wgpu/raw-dpc-execute backend error: triangle combiner admission "
+                     "evaluates only TEXEL0/TEXEL1/PRIMITIVE/ENVIRONMENT/SHADE/ONE/ZERO color inputs (plus *_ALPHA, "
+                     "PRIM_LOD_FRAC, LOD_FRACTION where a per-pixel LOD stage runs, and COMBINED outside a two-cycle "
+                     "program's first cycle); ")
+
+    def combiner_crash(self, rom, selects=None, **extra):
+        msg = self.COMBINER_HEAD + (f"slot D selects {selects}" if selects else "")
+        return {"sha256": rom, "rc": 128, "panic_loc": self.COMBINER_SITE, "panic_msg": msg if selects else msg[:240], **extra}
+
+    def test_a_combiner_refusal_signs_its_selector_from_the_text_or_the_field(self):
+        rows = [self.combiner_crash(ROMS[0], "Shade"), self.combiner_crash(ROMS[1], "Texel0"),
+                self.combiner_crash(ROMS[2]), self.combiner_crash(ROMS[3], combiner_selector="color slot D selects Shade")]
+        sigs = [normalize.runtime_result(r["sha256"], r, "sweep-60f").signature for r in rows]
+        cut = sig.panic_signature(self.COMBINER_SITE, self.COMBINER_HEAD, crate_relative=True)
+        self.assertEqual(sigs, [cut + " [color slot D selects Shade]", cut + " [color slot D selects Texel0]",
+                                cut, cut + " [color slot D selects Shade]"])
+        self.assertEqual(sig.combiner_selector(self.COMBINER_HEAD.replace("color inputs", "alpha inputs") + "slot B selects Shade"),
+                         "alpha slot B selects Shade")
+        for bad in ("Shade", "color slot E selects Shade", 7):
+            with self.assertRaises(normalize.SourceError, msg=repr(bad)):
+                normalize.runtime_result(ROMS[4], self.combiner_crash(ROMS[4], combiner_selector=bad), "sweep-60f")
+
+    def test_selector_splits_keep_the_filed_issue_until_one_is_filed_and_resign_reads_the_field(self):
+        cut = sig.panic_signature(self.COMBINER_SITE, self.COMBINER_HEAD, crate_relative=True)
+        old = self.combiner_crash(ROMS[2], combiner_selector="color slot D selects Shade")
+        res = normalize.runtime_result(old["sha256"], old, "sweep-60f")
+        res.signature, res.raw, res.signature_class = cut, normalize._raw(old), "panic"
+        conn = store.connect(self.ldir)
+        with store.write_txn(conn):
+            run_id = store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main",
+                                                      label="pre-selector", started_at="2026-12-01T00:00:00+00:00", recorded_at="t",
+                                                      source_file="f", source_digest="d"), [res])
+            store.set_signature_meta(conn, cut, 358, None, "reel:test")
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a, "--no-html",
+                                  str(self.sweep("s.jsonl", [self.combiner_crash(ROMS[0], "Shade"),
+                                                             self.combiner_crash(ROMS[1], "Texel0")])))[0], 0)
+        rc, out = self.cli("--no-summary", "resign")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 results re-signed", out)
+        shade, texel = cut + " [color slot D selects Shade]", cut + " [color slot D selects Texel0]"
+        issue = lambda s: store.connect(self.ldir).execute("SELECT issue FROM signature_meta WHERE signature=?", (s,)).fetchone()[0]
+        self.assertEqual((issue(shade), issue(texel)), (358, 358))
+        self.assertEqual(self.cli("--no-summary", "issue", shade, "999")[0], 0)
+        self.assertEqual((issue(shade), issue(texel)), (999, 358))
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertEqual(state.results[run_id][ROMS[2]]["signature"], shade)
+
     def test_record_refuses_a_capture_row_under_a_runtime_kind(self):
         row = {"sha256": ROMS[0], "rc": 1, "mode": "capture-plain", "no_bank": True, "running": ["0x80000400"]}
         rc, out = self.cli("--no-summary", "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("cap.jsonl", [row])))

@@ -164,6 +164,19 @@ class NightlyTests(unittest.TestCase):
         out = subprocess.run([sys.executable, str(boot), str(repo)], capture_output=True, text=True, check=True).stdout
         self.assertEqual(out.strip(), f"main tick ['tick', '--repo', '{repo}']")
 
+    def test_a_census_row_carries_a_combiner_refusals_selector_past_the_cut(self):
+        sys.path.insert(0, str(TOOL))
+        import signature
+        head = "triangle combiner admission evaluates only TEXEL0/ONE/ZERO color inputs (plus " + "x" * 300 + "); "
+        probe = Path(self.tmp.name) / "combiner-probe"
+        probe.write_text(f"#!/bin/sh\nprintf 'thread main panicked at /x/crates/fn64-abi/src/a.rs:1:2:\\n{head}slot D selects Shade\\n' >&2\nexit 101\n")
+        probe.chmod(0o755)
+        entry = {"sha256": ROMS[0], "path": "/x/rom1.z64"}
+        row = nightly.census_row(probe, entry, [], self.sha, None, signature.combiner_selector)
+        self.assertEqual(len(row["panic_msg"]), 300)
+        self.assertEqual(row["combiner_selector"], "color slot D selects Shade")
+        self.assertNotIn("combiner_selector", nightly.census_row(self.probe, {**entry, "path": "rom3"}, [], self.sha))
+
     def test_queue_entries_are_checked_loudly(self):
         bad = [
             ([{"id": "x", "kind": "census", "priority": 1, "enabled": True}, {"id": "x", "kind": "census", "priority": 2}], "repeated"),
