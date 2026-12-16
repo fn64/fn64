@@ -3,7 +3,9 @@ per-sha funnel. Text for the CLI, one static HTML page for the dashboard."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -80,6 +82,7 @@ class State:
     raw: State | None = None
     twin_disagreements: list[dict] = field(default_factory=list)
     unattributed: list[tuple[int, str]] = field(default_factory=list)
+    home: frozenset[str] = field(default_factory=lambda: home_hosts())
 
     def key_of(self, rom: str) -> str:
         return self.aliases.get(rom, rom)
@@ -89,6 +92,57 @@ class State:
 
     def main_runs(self) -> list[dict]:
         return sorted((r for r in self.runs if r["scope"] == "main"), key=lambda r: self.order[r["run_id"]])
+
+    def headline_runs(self) -> list[dict]:
+        """The main runs the matrix, funnel and scoreboard read (see `evidence_only`)."""
+        return [r for r in self.main_runs() if evidence_only(r, self.home) is None]
+
+    def evidence_only(self) -> list[dict]:
+        """Main runs kept as evidence (diff, history, A/B bases) but never counted in the headline."""
+        return [{"run_id": r["run_id"], "kind": r["kind"], "fn64_sha": r["fn64_sha"], "host": r["host"], "reason": why}
+                for r in self.main_runs() if (why := evidence_only(r, self.home)) is not None]
+
+    def comparable(self, a: dict, b: dict) -> bool:
+        """Main runs one may be a regression baseline for the other: both counted in the
+        headline, or both evidence-only from one host, so a host or settings change never reads
+        as a regression."""
+        ea, eb = evidence_only(a, self.home), evidence_only(b, self.home)
+        return (ea is None) == (eb is None) and (ea is None or a["host"] == b["host"])
+
+
+def home_hosts() -> frozenset[str]:
+    """The census host class: the hosts whose main runs the headline counts. The ledger lives
+    on the census host, so by default that is this host; FN64_LEDGER_HOME_HOSTS (comma-separated)
+    names them instead. A run recorded with no host predates `--host` and was recorded here."""
+    named = os.environ.get("FN64_LEDGER_HOME_HOSTS")
+    return frozenset(h.strip() for h in named.split(",") if h.strip()) if named else frozenset({socket.gethostname()})
+
+
+# Kinds whose headline runs must carry the nightly's canonical settings when they record any.
+CANONICAL_KINDS = frozenset({"census-600f"})
+
+
+def canonical_census() -> tuple[str, dict]:
+    import nightly  # the nightly owns the census settings; imported here so it stays standalone
+
+    return nightly.canonical_census()
+
+
+def evidence_only(run: dict, home: frozenset[str]) -> str | None:
+    """Why a main run is evidence only, or None when the headline counts it: a run from
+    another host class, or a census run whose recorded identity or policy is not the nightly's
+    canonical one. A census run with no identity predates identities and counts until a
+    canonical run supersedes it ROM by ROM."""
+    if run["host"] is not None and run["host"] not in home:
+        return f"recorded on {run['host']}, not the census host"
+    if run["kind"] in CANONICAL_KINDS and run["identity"] is not None:
+        policy, settings = canonical_census()
+        ident = json.loads(run["identity"])
+        ident.pop("base", None)
+        ident["instrumentation"] = sorted(set(ident["instrumentation"]))
+        if run["policy"] != policy or ident != settings:
+            return "census settings differ from the nightly's canonical census"
+    return None
 
 
 def run_order(run) -> tuple:
@@ -166,9 +220,10 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
         key = row["rom_sha256"]
         return key if key in rows else inferred.get(key, key)
     raw_rows, _ = _collapse(runs, raw, row_of)
-    raw_state = State(runs, order, raw_rows, meta)
+    home = home_hosts()
+    raw_state = State(runs, order, raw_rows, meta, home=home)
     results, disagreements = _collapse(runs, raw, lambda row: aliases.get(row["rom_sha256"], row["rom_sha256"]))
-    return State(runs, order, results, meta, aliases, raw_state, disagreements, unattributed)
+    return State(runs, order, results, meta, aliases, raw_state, disagreements, unattributed, home)
 
 
 def _nu_reading(row) -> dict:
@@ -241,15 +296,15 @@ EARLY_WARNING_KINDS = frozenset({"sweep-60f"})
 
 
 def latest_matrix(state: State, roms: list[str], kinds: dict[str, str] = STAGE_KINDS) -> dict[str, dict]:
-    """Per ROM, per stage: the latest measured result among main-scope runs of
-    that stage's kind in `kinds`. `signature` is the latest census-600f
+    """Per ROM, per stage: the latest measured result among headline runs (main
+    scope, not evidence only) of that stage's kind in `kinds`. `signature` is the latest census-600f
     failure, else the latest sweep-60f one, else the Stage D blocker;
     `refusal` is the latest Stage A refusal."""
     def blank():
         return {"stages": {}, "signature": None, "sig_run": None, "sig60": None, "sig60_run": None, "refusal": None, "refusal_run": None, "d_sig": None, "d_run": None}
 
     out = {rom: blank() for rom in roms}
-    for run in state.main_runs():
+    for run in state.headline_runs():
         kind = run["kind"]
         for rom, row in state.results[run["run_id"]].items():
             cell = out.setdefault(rom, blank())
@@ -445,7 +500,8 @@ def regressions_vs_previous(state: State, run_id: int, base: str | None = None, 
     kind = run["kind"]
     if run["scope"] == "main":
         earlier = sorted((r for r in state.runs if r["kind"] == kind and r["scope"] == "main" and r["run_id"] != run_id
-                          and state.order[r["run_id"]] < state.order[run_id]), key=lambda r: state.order[r["run_id"]])
+                          and state.order[r["run_id"]] < state.order[run_id] and state.comparable(r, run)),
+                         key=lambda r: state.order[r["run_id"]])
     elif base is None:
         return []
     else:
@@ -567,10 +623,10 @@ def perf_trend(state: State, last: int = 8) -> dict:
 # --- funnel ----------------------------------------------------------------------
 
 def funnel(state: State, total: int) -> list[dict]:
-    """Per main sha: cumulative latest-per-ROM state over main runs up to that sha."""
+    """Per main sha: cumulative latest-per-ROM state over headline runs up to that sha."""
     acc: dict[str, dict] = {}
     rows, seen = [], []
-    for run in state.main_runs():
+    for run in state.headline_runs():
         for rom, row in state.results[run["run_id"]].items():
             cell = acc.setdefault(rom, {})
             for m in ("A", "B", "C", "NU"):
@@ -760,6 +816,7 @@ def scoreboard(state: State, index: list[dict]) -> dict:
 
     distinct, by_rows = tally(state, keys), tally(state.raw or state, rows)
     return {"distinct": distinct, "rows": by_rows, "definitions": SCOREBOARD_DEFINITIONS,
+            "evidence_only": state.evidence_only(),
             "runs": [{"run_id": rid, "kind": state.run(rid)["kind"], "fn64_sha": state.run(rid)["fn64_sha"],
                       "sha_confidence": state.run(rid)["sha_confidence"]} for rid in distinct["runs"]]}
 
@@ -853,6 +910,7 @@ def render_html(state: State, index: list[dict], titles: dict[str, str], out_pat
         "sigs": sigs,
         "sig_table": [{**e, "signature": sig_ix[e["signature"]]} for e in sig_rows],
         "funnel": funnel_both(state, index),
+        "evidence_only": state.evidence_only(),
         "perf": _perf_js(state, rom_ix),
         "matrix": [
             {"rom": rom_ix[rom], "stages": {k: [v[0], v[1]] for k, v in cell["stages"].items()},

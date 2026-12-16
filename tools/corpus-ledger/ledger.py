@@ -1084,6 +1084,9 @@ def cmd_scoreboard(args) -> None:
             other = f" + other {d['stage_b_other']} [{r['stage_b_other']}]" if d["stage_b_other"] or r["stage_b_other"] else ""
             print(f"    = clean {d['stage_b_clean']} [{r['stage_b_clean']}] + crashed after boot "
                   f"{d['stage_b_crashed_after_boot']} [{r['stage_b_crashed_after_boot']}]{other}")
+    if ev := board["evidence_only"]:
+        print(f"  evidence only, not counted: {len(ev)} main run(s); " + "; ".join(
+            f"#{e['run_id']} {e['kind']} ({e['reason']})" for e in ev))
     print(f"scoreboard: {ldir / 'scoreboard.json'}" + (f"; owned fields written to {target}" if target else "; latest-summary.json untouched"))
 
 

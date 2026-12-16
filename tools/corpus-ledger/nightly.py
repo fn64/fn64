@@ -640,6 +640,15 @@ def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | 
     return row
 
 
+def canonical_census() -> tuple[str, dict]:
+    """The headline's census (views.evidence_only): the default queue's census-default job, as its
+    policy and its identity without the base. A main census run recording other settings is evidence only."""
+    job = next(j for j in DEFAULT_QUEUE["jobs"] if j["id"] == "census-default")
+    ident = census_identity("", job)
+    del ident["base"]
+    return CENSUS_POLICY, {**ident, "instrumentation": sorted(set(ident["instrumentation"]))}
+
+
 def census_identity(sha: str, job: dict) -> dict:
     """Everything besides the build a census result depends on (store.parse_identity)."""
     return {"base": sha, "horizon_fields": CENSUS_FIELDS, "timeout_s": CENSUS_TIMEOUT_S,
@@ -715,6 +724,12 @@ def write_report(night: Night) -> None:
         a = (after.get("distinct", {}).get(key), after.get("rows", {}).get(key))
         delta = "" if None in (a[0], b[0]) else f"{a[0] - b[0]:+d} [{a[1] - b[1]:+d}]"
         out.append(f"| {name} | {b[0]} [{b[1]}] | {a[0]} [{a[1]}] | {delta} |")
+    if ev := after.get("evidence_only"):
+        reasons: dict[str, list[str]] = {}
+        for e in ev:
+            reasons.setdefault(e["reason"], []).append(f"#{e['run_id']}")
+        out += ["", f"Evidence only, not in these counts: {len(ev)} main run(s)."]
+        out += [f"- {why}: {', '.join(ids)}" for why, ids in reasons.items()]
     # An A/B arm's drops against its own base are the A/B section, not regressions.
     run_ids = {night.job_state(j["id"]).get("run_id") for j in night.jobs() if not j.get("diff_against")} - {None}
     regs = [r for k, r in L.logged_regressions(ldir / "regressions.jsonl").items() if k[0] in run_ids]

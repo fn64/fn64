@@ -44,7 +44,8 @@ Perf is the nightly AOT ms/VI per perf rank. Other run kinds show in history and
 <div id="h-head"></div><table id="h-t"></table></section>
 <section id="funnel"><p class="dim">Cumulative per main sha: each ROM counts with its latest result at or before that sha. Stage counts are measured
 independently (B does not require A), so they are not nested. Bars share one scale (the corpus size). Counts are distinct ROMs keyed by
-normalized-byte-order sha256; [bracketed] counts are index rows, which count a .z64/.n64/.v64 twin pair twice, as lanes reported before the index was deduplicated.</p><table id="f-t"></table></section>
+normalized-byte-order sha256; [bracketed] counts are index rows, which count a .z64/.n64/.v64 twin pair twice, as lanes reported before the index was deduplicated. Main runs from another host, or census runs with other settings than the nightly's, are evidence only:
+they show in diff and history but never in the matrix, funnel or scoreboard.</p><table id="f-t"></table><p class="dim" id="f-ev"></p></section>
 <section id="perf"><p class="dim">Nightly AOT host CPU per VI field (ms/VI, mean of the timed trials on a fixed field replay), latest main perf runs
 oldest first. ▲ marks a rise over the regression threshold against the previous run; the hotspots are self time from the night's xctrace CPU profile.</p>
 <table id="p-t"></table><h3>Shared hotspots, latest night</h3><p class="dim">Mean self-time share across the ranks that measured (0 where a frame is not in a rank's top 10).</p>
@@ -150,7 +151,8 @@ function drawFunnel(){const t=$('f-t');const head=el('tr',{},...['fn64 sha','las
   el('i',{style:`width:${Math.round(160*n/total)}px`}),el('span',{class:'mono',text:n}),el('span',{class:'mono dim',text:`[${rows}]`})));
  t.replaceChildren(el('thead',{},head),el('tbody',{},...D.funnel.map(f=>el('tr',{},el('td',{},el('code',{text:short(f.sha)})),el('td',{class:'dim',text:`#${f.run_id} ${f.kind} ${f.label}`}),
   el('td',{class:'num',text:`${f.total} [${f.rows.total}]`}),bar(f.A,f.total,f.measured.A,f.rows.A),bar(f.B,f.total,f.measured.B,f.rows.B),bar(f.C,f.total,f.measured.C,f.rows.C),
-  bar(f.NU,f.total,f.measured.NU,f.rows.NU),bar(f.D1,f.total,f.measured.D,f.rows.D1),bar(f.D2,f.total,f.measured.D,f.rows.D2)))))}
+  bar(f.NU,f.total,f.measured.NU,f.rows.NU),bar(f.D1,f.total,f.measured.D,f.rows.D1),bar(f.D2,f.total,f.measured.D,f.rows.D2)))))
+ $('f-ev').textContent=D.evidence_only.length?`Evidence only, not counted: ${D.evidence_only.map(e=>`#${e.run_id} ${e.kind} (${e.reason})`).join('; ')}`:''}
 // perf
 function drawPerf(){const P=D.perf,t=$('p-t');if(!P.runs.length){t.replaceChildren(el('tr',{},el('td',{class:'dim',text:'No perf runs recorded yet.'})));return}
  const pct=(a,b)=>(b/a-1)*100;

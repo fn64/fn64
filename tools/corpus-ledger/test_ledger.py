@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -496,6 +497,37 @@ class RecordTests(unittest.TestCase):
                                                          *desc(self.sha_b)[:-1], json.dumps(bad))[1])
         rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", "--sha", self.sha_b, str(self.sweep("i4.jsonl", rows[:1])))
         self.assertIn("results unkeyed (no --identity), so never reused", out)
+
+    def test_the_headline_counts_only_census_host_runs_with_the_canonical_settings(self):
+        import nightly
+
+        policy, settings = nightly.canonical_census()
+        desc = lambda **over: ["--mode", "dynamic", "--binary", "b" * 64, "--flags=", "--policy", policy, "--seed", "none",
+                               "--identity", json.dumps({**settings, "base": self.sha_b, **over})]
+        lit = [{"sha256": r, "rc": 0, "vi_irqs": 60, "gfx_tasks": 3, "blank": False, "first_nonuniform_field": 9} for r in ROMS[:2]]
+        dark = [{"sha256": r, "rc": 0, "vi_irqs": 60, "gfx_tasks": 0, "blank": True} for r in ROMS[:2]]
+
+        def record(name, rows, *argv):
+            rc, out = self.cli("--no-summary", "record", "--kind", "census-600f", *argv, str(self.sweep(name, rows)))
+            self.assertEqual(rc, 0, out)
+            return out
+
+        record("h1.jsonl", dark, "--sha", self.sha_a)
+        self.assertIn("0 regression", record("off.jsonl", lit, "--sha", self.sha_b, "--host", "elsewhere"))
+        # The census host's canonical run is never compared with the other host's lit rows.
+        self.assertIn("0 regression", record("h2.jsonl", dark, "--sha", self.sha_b, *desc()))
+        record("t40.jsonl", [{**r, "elapsed": 7.5} for r in lit], "--sha", self.sha_b, *desc(timeout_s=40))
+        board = views.scoreboard(ledger.state_of(store.connect(self.ldir), []), [{"sha256": r} for r in ROMS[:2]])
+        self.assertEqual((board["distinct"]["stage_c_rendered_gfx"], board["distinct"]["runs"]), (0, [3]))
+        self.assertEqual([(e["run_id"], e["reason"]) for e in board["evidence_only"]],
+                         [(2, "recorded on elsewhere, not the census host"),
+                          (4, "census settings differ from the nightly's canonical census")])
+        rc, out = self.cli("--no-summary", "scoreboard")
+        self.assertIn("evidence only, not counted: 2 main run(s); #2 census-600f (recorded on elsewhere", out)
+        # The other host's runs are the census host when its name is listed.
+        with mock.patch.dict(os.environ, {"FN64_LEDGER_HOME_HOSTS": f"{socket.gethostname()}, elsewhere"}):
+            board = views.scoreboard(ledger.state_of(store.connect(self.ldir), []), [{"sha256": r} for r in ROMS[:2]])
+        self.assertEqual([e["run_id"] for e in board["evidence_only"]], [4])
 
     def test_stage_d_dir_and_its_verdicts_are_one_source(self):
         d = self.root / "sd"

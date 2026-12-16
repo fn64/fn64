@@ -250,7 +250,10 @@ records them there:
 - Rows name ROMs by hash, so the MacBook's ROM paths don't matter. The Studio
   needs the commit: push a branch before you record a candidate run from it.
 - Put the MacBook's name in `--host`. Without it, `record` records the
-  Studio as the host.
+  Studio as the host. A main-scope run from another host is evidence only:
+  it never counts in the scoreboard (see [Scoreboard](#scoreboard)), but it
+  is a base for candidates from that host, so record an A/B's base as main
+  there as before.
 - Concurrent `record` calls are safe. Each one takes SQLite's write lock
   before it checks for a duplicate, waiting up to two minutes for the lock;
   reads take one snapshot; `ledger.html` is rendered from a snapshot taken
@@ -387,6 +390,24 @@ beside the ledger: Stage A, B, C, NU and D counts over distinct ROMs
 (normalized sha256) with index-row counts beside them. A, B, C and NU come
 from the latest main-scope result of their run kind (as in the matrix), D from
 the latest measured Stage D tier.
+
+The headline (scoreboard, matrix and funnel) reads only headline runs: main
+scope, recorded on the census host class, and for `census-600f`, carrying the
+nightly's canonical census settings when the run records an identity
+(`nightly.canonical_census()`: the default queue's `census-default` policy,
+horizon, timeout, knobs, instrumentation, environment and row schema). Every
+other main run is evidence only. It stays in `diff`, history and as a
+candidate's base, and `scoreboard.json` (`evidence_only`), `ledger.py
+scoreboard`, the dashboard's funnel and the nightly report list it with the
+reason. The census host class is this host (the ledger lives on the census
+host), or the hosts named in `FN64_LEDGER_HOME_HOSTS` (comma-separated); a
+run with no host predates `--host` and was recorded here. A census run with
+no identity predates identities: it counts until a canonical run measures
+the same ROM, so the first nightly census replaces it ROM by ROM.
+
+A main run is a regression baseline only for a run in the same class: a
+headline run for a headline run, an evidence-only run for evidence-only runs
+from its own host. A host or settings change never reads as a regression.
 
 In the audit's `latest-summary.json` the ledger owns only these fields, each
 on the basis it already had:

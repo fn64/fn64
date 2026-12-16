@@ -254,6 +254,24 @@ class NightlyTests(unittest.TestCase):
         night.record(night.q["jobs"][0], rows_path, flags="", binary=None, knobs="x")
         self.assertEqual(night.job_state("census-default")["run_id"], st["jobs"]["census-gk"]["run_id"] - 1)
 
+    def test_another_hosts_main_census_is_evidence_only_in_the_counts_and_the_regressions(self):
+        import ledger
+
+        lit = self.ldir.parent / "elsewhere.jsonl"
+        lit.write_text("".join(json.dumps({"sha256": r, "rc": 0, "vi_irqs": 600, "gfx_tasks": 9, "blank": False,
+                                           "first_nonuniform_field": 5}) + "\n" for r in ROMS))
+        self.assertEqual(ledger.main(["--dir", str(self.ldir), "--no-summary", "record", "--kind", "census-600f", "--sha",
+                                      self.sha, "--host", "elsewhere", "--no-html", str(lit)]), 0)
+        self.queue([{"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+                     "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}}])
+        night = self.night()
+        self.assertTrue(night.run())
+        report = (night.dir / "report.md").read_text()
+        self.assertIn("| C | 0 [0] | 3 [3] | +3 [+3] |", report)
+        self.assertIn("| NU | 0 [0] | 2 [2] | +2 [+2] |", report)
+        self.assertIn("Evidence only, not in these counts: 1 main run(s).\n- recorded on elsewhere, not the census host: #1", report)
+        self.assertIn("None logged for tonight's runs.", report)
+
     def test_a_failure_and_an_unfinished_window_alert(self):
         self.queue([{"id": "cmd", "kind": "command", "priority": 1, "enabled": True, "argv": ["false"]}])
         ns = argparse.Namespace(repo=str(REPO), ledger_dir=str(self.ldir), summary=None, roms=None, jobs=None,
