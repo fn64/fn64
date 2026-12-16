@@ -172,6 +172,13 @@ impl ControllerPak {
         &self.raw
     }
 
+    /// The same Pak with its current image treated as already persisted, so a
+    /// host flush writes nothing until the guest changes it.
+    pub(crate) fn persisted(mut self) -> Self {
+        self.dirty = false;
+        self
+    }
+
     /// Persist changed physical bytes. A failed write leaves them dirty.
     pub fn persist<E>(&mut self, write: impl FnOnce(&[u8]) -> Result<(), E>) -> Result<(), E> {
         if self.dirty {

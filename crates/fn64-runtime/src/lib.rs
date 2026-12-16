@@ -152,6 +152,7 @@ pub use save::{
 };
 pub use si::{
     ContInput, PifEvidenceSnapshot, PifModel, PortState, RumbleError, CONT_ABSENT, CONT_CARD_ON,
+    DEFAULT_PORT_ONE_STATE,
     CONT_TYPE_STANDARD,
 };
 pub use thread::{

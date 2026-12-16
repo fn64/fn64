@@ -87,7 +87,6 @@ pub struct ControllerOperationEvent {
 /// grouped: they are the peripherals `docs/DESIGN.md` section 1/2 describes
 /// as host-driven models with no coroutine of their own, as distinct from
 /// `Executor`'s scheduling/queue/timer state.
-#[derive(Default)]
 pub struct Peripherals {
     /// VI hardware state (mode/features/y-scale/blanked/last-swapped
     /// framebuffer) -- see `vi.rs` module doc.
@@ -135,6 +134,31 @@ pub struct RetraceTick {
     /// How many `OS_EVENT_VI` retrace ticks fired this call (see
     /// `RetraceSchedule::advance`'s doc comment for why this can be >1).
     pub event_vi_ticks: u32,
+}
+
+impl Default for Peripherals {
+    /// The PIF model's default port identities, each with the accessory
+    /// storage it needs: port 0's default Controller Pak is a freshly
+    /// formatted, empty Pak. It starts clean, so a host flush before the host
+    /// attaches its own persisted Pak cannot write the blank image over it.
+    fn default() -> Self {
+        let mut peripherals = Self {
+            vi: ViState::default(),
+            retrace: None,
+            pif: PifModel::default(),
+            controller_paks: Default::default(),
+            transfer_paks: Default::default(),
+            voice_units: Default::default(),
+            tasks: TaskLog::default(),
+        };
+        for port in 0..4 {
+            peripherals.set_controller_port_state(port, peripherals.pif.port_state(port));
+        }
+        peripherals.controller_paks = peripherals
+            .controller_paks
+            .map(|pak| pak.map(ControllerPak::persisted));
+        peripherals
+    }
 }
 
 impl Peripherals {
@@ -426,6 +450,27 @@ impl Peripherals {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn port_one_boots_with_a_formatted_empty_controller_pak() {
+        let peripherals = Peripherals::new();
+        assert_eq!(
+            peripherals.pif.port_state(0),
+            PortState::StandardControllerControllerPak
+        );
+        let pak = peripherals.controller_pak(0).expect("default Pak storage");
+        let mut checked = pak.clone();
+        checked.check_and_repair().expect("a default Pak mounts");
+        assert_eq!(checked.raw_image(), pak.raw_image(), "nothing to repair");
+        let snapshot = peripherals.evidence_snapshot();
+        let notes = &snapshot.controller_paks[0].as_ref().unwrap().notes;
+        assert!(notes.iter().all(Option::is_none), "no game notes");
+        assert_eq!(pak.free_bytes(), Ok(crate::pfs::PFS_CAPACITY));
+        let mut flushed = pak.clone();
+        flushed
+            .persist(|_| -> Result<(), ()> { panic!("an unchanged default Pak needs no write") })
+            .unwrap();
+    }
     use super::*;
     use crate::pfs::PfsKey;
 

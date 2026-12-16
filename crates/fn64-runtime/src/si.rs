@@ -105,11 +105,17 @@ pub struct PifEvidenceSnapshot {
     pub rumble_on: [bool; 4],
 }
 
+/// Port 1's accessory when no host configures one: a Controller Pak, the
+/// accessory a player saving progress would have inserted. A title that probes
+/// for one then reads a formatted, empty Pak instead of a "no Controller Pak"
+/// prompt; a host selects `StandardControllerNoPak` or the Rumble Pak instead.
+pub const DEFAULT_PORT_ONE_STATE: PortState = PortState::StandardControllerControllerPak;
+
 /// The minimal PIF/SI model: which of the 4 controller ports are populated.
-/// Per the task ("minimal PIF model reporting one standard controller, no
-/// pak"), port 0 defaults to `StandardControllerNoPak`, ports 1-3 to
-/// `Absent` -- the smallest configuration that answers "what does the game
-/// see when it probes" honestly for a single-player boot.
+/// Port 0 defaults to [`DEFAULT_PORT_ONE_STATE`], ports 1-3 to `Absent` --
+/// the smallest configuration that answers "what does the game see when it
+/// probes" honestly for a single-player boot. The Pak's storage lives in
+/// `Peripherals`, which attaches it with this default.
 #[derive(Copy, Clone, Debug)]
 pub struct PifModel {
     ports: [PortState; 4],
@@ -125,7 +131,7 @@ impl Default for PifModel {
     fn default() -> Self {
         PifModel {
             ports: [
-                PortState::StandardControllerNoPak,
+                DEFAULT_PORT_ONE_STATE,
                 PortState::Absent,
                 PortState::Absent,
                 PortState::Absent,
@@ -243,13 +249,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn port_zero_reports_standard_controller_no_pak() {
+    fn port_zero_reports_a_standard_controller_with_its_pak_inserted() {
         let pif = PifModel::new();
-        assert_eq!(pif.port_state(0), PortState::StandardControllerNoPak);
+        assert_eq!(pif.port_state(0), PortState::StandardControllerControllerPak);
         let resp = pif.query_response(0);
-        assert_eq!(resp, [0x05, 0x00, 0x00]);
-        assert_eq!(resp[2] & CONT_CARD_ON, 0, "no pak present");
+        assert_eq!(resp, [0x05, 0x00, CONT_CARD_ON]);
         assert_eq!(resp[2] & CONT_ABSENT, 0, "port 0 is populated");
+    }
+
+    #[test]
+    fn a_host_selected_no_pak_port_zero_reports_no_accessory() {
+        let mut pif = PifModel::new();
+        pif.set_port_state(0, PortState::StandardControllerNoPak);
+        assert_eq!(pif.query_response(0), [0x05, 0x00, 0x00]);
     }
 
     #[test]
@@ -382,6 +394,7 @@ mod tests {
     #[test]
     fn rumble_access_distinguishes_no_pak_from_wrong_device() {
         let mut pif = PifModel::new();
+        pif.set_port_state(0, PortState::StandardControllerNoPak);
         assert_eq!(pif.set_rumble(0, true), Err(RumbleError::NoPak));
         pif.set_port_state(0, PortState::StandardControllerControllerPak);
         assert_eq!(pif.set_rumble(0, true), Err(RumbleError::WrongDevice));

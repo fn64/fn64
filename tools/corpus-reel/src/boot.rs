@@ -37,6 +37,20 @@ pub struct BootInfo {
     pub host_kernel: bool,
 }
 
+/// Port 1's accessory: the runtime default (a formatted, empty Controller
+/// Pak) unless `FN64_PORT1_ACCESSORY` selects `rumble-pak` or `none`.
+fn port_one_accessory() -> fn64_runtime::PortState {
+    match std::env::var("FN64_PORT1_ACCESSORY").as_deref() {
+        Err(std::env::VarError::NotPresent) => fn64_runtime::DEFAULT_PORT_ONE_STATE,
+        Ok("controller-pak") => fn64_runtime::PortState::StandardControllerControllerPak,
+        Ok("rumble-pak") => fn64_runtime::PortState::StandardControllerRumblePak,
+        Ok("none") => fn64_runtime::PortState::StandardControllerNoPak,
+        other => panic!(
+            "FN64_PORT1_ACCESSORY={other:?}: expected controller-pak, rumble-pak or none"
+        ),
+    }
+}
+
 fn withheld_entry_runner(
     entry: ExecutionKey,
     _budget: InstructionBudget,
@@ -284,7 +298,7 @@ pub fn boot_with_program(
             }
         }
     }
-    let profile = fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty());
+    let profile = fn64_abi::BootDeviceProfile::neutral_v2(flash.is_empty());
     let save_type = save_type.unwrap_or(profile.save_type());
 
     let running_thread_global = match discover_guest_thread_globals(&boot_words, boot_va_start) {
@@ -358,6 +372,9 @@ pub fn boot_with_program(
         fn64_abi::set_flash_handle_vram(handle);
     }
     fn64_boot_harness::attach_controllers_for_driven_ports(profile.driven_ports());
+    let port_one = port_one_accessory();
+    fn64_abi::set_controller_port_state(0, port_one);
+    eprintln!("[{log_tag}] port1_accessory={port_one:?}");
 
     let (mut backend, session) =
         fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new");

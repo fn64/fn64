@@ -888,7 +888,7 @@ fn typed_raw_si_registers_run_separate_timed_pif_write_and_read_dmas() {
         (3..6)
             .map(|offset| view.read_u8(fn64_runtime::RdramAddr::from_offset(offset)))
             .collect::<Vec<_>>(),
-        vec![0x05, 0, 0]
+        vec![0x05, 0, fn64_runtime::CONT_CARD_ON]
     );
     fn64_cpu_runtime::set_mmio_hooks(previous.0, previous.1);
 }

@@ -450,9 +450,10 @@ mod tests {
     fn controller_pak_flush_reads_retained_slot_after_disconnect() {
         let tmp = tempfile::tempdir().unwrap();
         let (file, mut pak) = ControllerPakFile::open(tmp.path(), SHA_A).unwrap();
-        assert_eq!(
-            file.flush_port_one().unwrap_err().kind(),
-            io::ErrorKind::NotFound
+        file.flush_port_one().unwrap();
+        assert!(
+            !file.path.exists(),
+            "the runtime's default Pak is never written over the player's file"
         );
         let offset = fn64_runtime::pfs::PFS_BLOCK_SIZE * 8;
         let data = [0xD3; fn64_runtime::pfs::PFS_BLOCK_SIZE];

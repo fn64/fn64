@@ -1031,7 +1031,7 @@ mod tests {
         use fn64_runtime::{PifModel, PortState};
 
         let mut pif = PifModel::new();
-        assert_eq!(pif.port_state(0), PortState::StandardControllerNoPak);
+        assert_eq!(pif.port_state(0), fn64_runtime::DEFAULT_PORT_ONE_STATE);
         assert_eq!(pif.port_state(1), PortState::Absent);
 
         // Initial sync: P1 becomes StandardControllerRumblePak so Rumble Pak works immediately.

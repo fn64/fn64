@@ -557,13 +557,13 @@ fn os_si_raw_start_dma_fills_real_pif_query_responses() {
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
     crate::advance_virtual_time(2);
 
-    // Port 0: standard controller, no pak, not absent.
+    // Port 0: standard controller with its default Controller Pak, not absent.
     let view = fn64_runtime::RdramView::from_storage(&rdram);
     assert_eq!(
         (3..6)
             .map(|offset| view.read_u8(RdramAddr::from_offset(offset)))
             .collect::<Vec<_>>(),
-        vec![0x05, 0x00, 0x00]
+        vec![0x05, 0x00, fn64_runtime::CONT_CARD_ON]
     );
     // Port 1: absent bit set.
     assert_eq!(
@@ -1976,13 +1976,14 @@ fn os_cont_init_swizzles_status_and_writes_single_bitfield_byte() {
         0
     );
 
-    // Port 0 is a standard controller (type 0x0005). The swizzled entry
-    // [type_hi=0x00, type_lo=0x05, status=0x00, pad=0x00] lands at
+    // Port 0 is a standard controller (type 0x0005) with its default
+    // Controller Pak inserted. The swizzled entry
+    // [type_hi=0x00, type_lo=0x05, status=CONT_CARD_ON, pad=0x00] lands at
     // (0x40+o)^3, so logical byte 1 (0x05) is at host 0x40+ (1^3)=0x40+2.
     let logical = |base: usize, o: usize| rdram[(base + o) ^ 3];
     assert_eq!(logical(0x40, 0), 0x00, "port0 type_hi");
     assert_eq!(logical(0x40, 1), 0x05, "port0 type_lo (CONT_TYPE_STANDARD)");
-    assert_eq!(logical(0x40, 2), 0x00, "port0 status");
+    assert_eq!(logical(0x40, 2), fn64_runtime::CONT_CARD_ON, "port0 status");
     assert_eq!(logical(0x40, 3), 0x00, "port0 pad");
     // Port 1 absent -> [0,0,0,CONT_NO_RESPONSE_ERROR] swizzled.
     assert_eq!(logical(0x44, 3), CONT_NO_RESPONSE_ERROR, "port1 errno");
@@ -2039,6 +2040,7 @@ fn motor_init_start_and_stop_share_the_configured_accessory_state() {
 #[test]
 fn motor_init_returns_documented_no_pak_and_wrong_device_errors() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
     let mut rdram = vec![0u8; 0x100];
     let mut ctx = ctx_with(0x8000_0080, 0x8000_0040, 0);
 

@@ -901,6 +901,7 @@ mod tests {
     #[test]
     fn pfs_init_distinguishes_no_pak_and_wrong_device() {
         with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        crate::si::set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
         let mut rdram = vec![0u8; 0x100];
         let mut ctx = ctx_zeroed();
         ctx.r5 = 0x8000_0040;

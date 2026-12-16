@@ -1072,7 +1072,7 @@ fn boot_pif(boot: &[u8], start: u32) -> Result<fn64_abi::BootCapturePif, fn64_ab
         .collect();
     let pio = discover_programmed_io_host_bindings(&words, start);
     let flash = discover_flash_host_bindings(&words, start, &pio);
-    fn64_abi::BootCapturePif::new(fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty()))
+    fn64_abi::BootCapturePif::new(fn64_abi::BootDeviceProfile::neutral_v2(flash.is_empty()))
 }
 
 #[derive(Clone, Copy, Debug)]

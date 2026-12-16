@@ -11,7 +11,8 @@ pub struct BootDeviceProfile {
 }
 
 impl BootDeviceProfile {
-    pub fn neutral_v1(flash_bindings_empty: bool) -> Self {
+    /// v2: port 1 carries the runtime's default formatted, empty Controller Pak.
+    pub fn neutral_v2(flash_bindings_empty: bool) -> Self {
         let controllers = fn64_runtime::PifModel::default();
         Self {
             save_type: if flash_bindings_empty {
@@ -68,9 +69,13 @@ impl BootCapturePif {
         }
         let mut executor = Box::new(Executor::new());
         for (port, device) in profile.ports.into_iter().enumerate() {
+            // A Controller Pak is backed by the fresh, formatted, empty Pak the
+            // executor attaches with it: deterministic and never host storage.
             if !matches!(
                 device,
-                PortState::Absent | PortState::StandardControllerNoPak
+                PortState::Absent
+                    | PortState::StandardControllerNoPak
+                    | PortState::StandardControllerControllerPak
             ) {
                 return Err(BootPifError::MissingDevice { port, device });
             }
@@ -113,10 +118,10 @@ mod tests {
 
     #[test]
     fn neutral_boot_profiles_ignore_live_input_and_require_backed_devices() {
-        let mut profile = BootDeviceProfile::neutral_v1(true);
+        let mut profile = BootDeviceProfile::neutral_v2(true);
         assert_eq!(profile.save_type, SaveType::SramBanked);
         assert_eq!(
-            BootDeviceProfile::neutral_v1(false).save_type,
+            BootDeviceProfile::neutral_v2(false).save_type,
             SaveType::FlashRam
         );
         assert_eq!(profile.driven_ports(), [true, false, false, false]);
@@ -130,7 +135,7 @@ mod tests {
         pif.execute(Cycles::new(0), &mut frame).unwrap();
         assert_eq!(frame[3..7], [0; 4]);
         assert_eq!(frame[8], 0x84);
-        profile.ports[0] = PortState::StandardControllerControllerPak;
+        profile.ports[0] = PortState::StandardControllerRumblePak;
         assert!(matches!(
             BootCapturePif::new(profile),
             Err(BootPifError::MissingDevice { port: 0, .. })
@@ -146,14 +151,14 @@ mod tests {
         ] {
             let profile = BootDeviceProfile {
                 save_type,
-                ..BootDeviceProfile::neutral_v1(true)
+                ..BootDeviceProfile::neutral_v2(true)
             };
             assert!(matches!(
                 BootCapturePif::new(profile),
                 Err(BootPifError::MissingStorage(s)) if s == save_type
             ));
         }
-        let mut pif = BootCapturePif::new(BootDeviceProfile::neutral_v1(true)).unwrap();
+        let mut pif = BootCapturePif::new(BootDeviceProfile::neutral_v2(true)).unwrap();
         for header in [[1, 3, 0x77], [1, 63, 1], [3, 33, 2]] {
             let mut frame = [0; 64];
             frame[..3].copy_from_slice(&header);
@@ -166,7 +171,7 @@ mod tests {
 
     #[test]
     fn boot_pif_answers_each_read_and_drops_the_frame_for_a_challenge() {
-        let mut pif = BootCapturePif::new(BootDeviceProfile::neutral_v1(false)).unwrap();
+        let mut pif = BootCapturePif::new(BootDeviceProfile::neutral_v2(false)).unwrap();
         let mut latch = fn64_runtime::device::PifDmaLatch::default();
         let mut ram = [0; 64];
         let mut frame = [0; 64];

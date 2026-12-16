@@ -306,11 +306,11 @@ pub const VIEWPORT_HUD_ANCHOR_SETTING: SettingDecl =
 const CONTROLLER_PAK_SETTING: SettingDecl = SettingDecl {
     key: "controller-pak",
     label: "Controller Pak",
-    description: "Equip controller port 1 with a persistent Controller Pak.",
+    description: "Equip controller port 1 with a persistent Controller Pak. Off fits a Rumble Pak instead.",
     scope: SettingScope::Simulation,
     requires_restart: true,
     kind: SettingKind::Bool,
-    default: SettingDefault::Bool(false),
+    default: SettingDefault::Bool(true),
 };
 
 const STANDARD_TITLE_SETTINGS: &[SettingDecl] = &[CONTROLLER_PAK_SETTING];
@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn controller_pak_setting_changes_the_linked_title_simulation_digest() {
         let mut raw: BTreeMap<String, toml::Value> =
-            toml::from_str("controller-pak = true\nflash-handle-vram = 0x80001200").unwrap();
+            toml::from_str("controller-pak = false\nflash-handle-vram = 0x80001200").unwrap();
         assert_eq!(
             FlashHandleVram::take_from(&mut raw),
             Some(FlashHandleVram(0x8000_1200))
@@ -771,18 +771,19 @@ mod tests {
         );
         assert_eq!(
             active.effective("controller-pak"),
-            Some(SettingValue::Bool(true))
+            Some(SettingValue::Bool(false))
         );
         assert_eq!(
             default.effective("controller-pak"),
-            Some(SettingValue::Bool(false))
+            Some(SettingValue::Bool(true)),
+            "a player's Controller Pak is inserted unless they remove it"
         );
         assert_ne!(active.simulation_digest(), default.simulation_digest());
 
         let boot_digest = default.simulation_digest();
         default.set_and_apply(
             "controller-pak",
-            SettingValue::Bool(true),
+            SettingValue::Bool(false),
             &mut crate::video_config::VideoConfig::default(),
             false,
         );
