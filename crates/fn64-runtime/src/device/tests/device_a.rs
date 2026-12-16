@@ -1534,6 +1534,38 @@ use super::*;
 
 
     #[test]
+    fn raw_pi_odd_rom_reads_mask_only_the_first_partial_buffer() {
+        for (start, requested, written) in [
+            (0, 255, 256),
+            (0, 127, 128),
+            (0, 125, 125),
+            (0, 128, 128),
+            (0, 129, 130),
+            (0x7e0, 31, 31),
+            (0x7e0, 33, 34),
+            (0x7f8, 7, 7),
+            (0x7f8, 9, 10),
+        ] {
+            let mut device = DeviceFabric::new(
+                PiDma::new(InMemoryRom::new(vec![0xa5; 512])),
+                FixedPiTiming(Cycles::new(1)),
+            );
+            let mut ram = Rdram::new(4096);
+            device.write_mmio(PI_DRAM_ADDR_REG, start).unwrap();
+            device.write_mmio(PI_CART_ADDR_REG, 0x1000_0000).unwrap();
+            device.write_mmio(PI_WR_LEN_REG, requested - 1).unwrap();
+            assert_eq!(device.pending_pi_request().unwrap().len, written);
+            let events = device.advance_to(at(1), &mut ram).unwrap();
+            assert!(matches!(
+                events.as_slice(),
+                [DeviceNotification::PiDmaComplete(done)] if done.len == written
+            ));
+            assert_eq!(ram.read_bu(RdramAddr::from_offset(start + written - 1)), 0xa5);
+            assert_eq!(ram.read_bu(RdramAddr::from_offset(start + written)), 0);
+        }
+    }
+
+    #[test]
     fn raw_pi_length_registers_decode_direction_and_device_at_trigger() {
         let mut read = fabric();
         read.write_mmio(PI_DRAM_ADDR_REG, 0x20).unwrap();

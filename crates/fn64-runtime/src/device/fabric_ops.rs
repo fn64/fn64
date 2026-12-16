@@ -858,6 +858,21 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 } else {
                     (pi_raw_trace::PiLengthRegister::Write, DmaDirection::ToRdram)
                 };
+                // n64brew Peripheral Interface, "Internal process: first block".
+                // Only the first buffer masks an odd trailing byte, except
+                // for its final halfword. A 2 KiB page can end that block early.
+                let start = self.pi_dram_addr.offset();
+                let len = if direction == DmaDirection::ToRdram
+                    && matches!(device, PiDeviceAddress::RomOffset(_))
+                    && start.is_multiple_of(8)
+                    && !len.is_multiple_of(2)
+                    && (len >= 127 || len > 0x800 - (start & 0x7ff))
+                {
+                    len.checked_add(1)
+                        .ok_or(DeviceFault::PiLengthOverflow { encoded: value })?
+                } else {
+                    len
+                };
                 let request = PiDmaRequest {
                     direction,
                     dram_addr: self.pi_dram_addr,

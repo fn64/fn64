@@ -3240,6 +3240,13 @@ scheduler's own contract.
   lines and may wrap once; a transfer longer than the whole part traps. In the
   public PI register convention, `PI_WR_LEN` starts device-to-RDRAM and
   `PI_RD_LEN` starts RDRAM-to-device; a ROM write is a loud typed rejection.
+  For raw ROM reads into 8-byte-aligned RDRAM, PI writes the final
+  halfword in full if it reaches the end of the 128-byte buffer or comes
+  after the first block. A 2 KiB RDRAM page boundary can end that block
+  early. Admission, timing and completion share the resulting byte span.
+  Misaligned first-block holes remain unmodeled (n64brew
+  [Peripheral Interface](https://n64brew.dev/wiki/Peripheral_Interface),
+  “Internal process” and “Internal process: first block”).
   The managed API reports that read-only rejection at submission, whereas the
   raw ABI traps at its length-register boundary; that public API distinction is
   retained rather than relabeled as timed transfer parity.
