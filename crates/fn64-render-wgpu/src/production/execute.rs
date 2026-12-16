@@ -1007,7 +1007,7 @@ pub(super) fn destination_access_run(
     &accesses[start..end]
 }
 
-/// One transfer word's exact captured source-byte slice, bound first to the
+/// One transfer word's source bytes (captured or unpopulated), bound to the
 /// **access** the word names (`word.source_access_index()`, resolved
 /// against the load's own `source_access_index()` base) and then by
 /// `word.source_access_byte_offset()`/`defined_source_byte_mask()` within
@@ -1026,11 +1026,25 @@ pub(super) fn word_source_bytes<'a>(
 ) -> Option<&'a [u8]> {
     let relative = word.source_access_index().checked_sub(first_access_index)?;
     let expected = *source_accesses.get(usize::try_from(relative).ok()?)?;
-    let access_bytes = reads.bytes(word.source_access_index(), expected)?;
     let defined = word.defined_source_byte_mask().count_ones() as usize;
     let start = word.source_access_byte_offset() as usize;
     let end = start.checked_add(defined)?;
-    access_bytes.get(start..end)
+    if let ResourceRegion::UnpopulatedRdram(range) = expected.region() {
+        let slot = reads.by_access.get(usize::try_from(word.source_access_index()).ok()?)?;
+        if slot.is_some() || end > range.len() as usize {
+            return None;
+        }
+        // Count each source row once, even when the transfer spans many words.
+        if start == 0 {
+            fn64_diag::hit_words(
+                fn64_diag::Kind::Unmodeled,
+                "read.rdp_unpopulated_rdram_zero",
+                &[u64::from(range.start().get()) & !0xF_FFFF],
+            );
+        }
+        return [0; 8].get(..defined);
+    }
+    reads.bytes(word.source_access_index(), expected)?.get(start..end)
 }
 
 /// Maps captured logical source bytes into the eight physical TMEM fragment

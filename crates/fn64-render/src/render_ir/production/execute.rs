@@ -266,6 +266,7 @@ const fn access_purpose_name(purpose: AccessPurpose) -> &'static str {
         AccessPurpose::CommandDecode => "CommandDecode",
         AccessPurpose::UploadSource => "UploadSource",
         AccessPurpose::TmemLoadSource => "TmemLoadSource",
+        AccessPurpose::TmemUnpopulatedSource => "TmemUnpopulatedSource",
         AccessPurpose::TmemLoadDestination => "TmemLoadDestination",
         AccessPurpose::RenderTarget => "RenderTarget",
         AccessPurpose::DepthTarget => "DepthTarget",
@@ -387,7 +388,7 @@ impl ExactRawDpcPlanWriter {
     /// destination access, in the decoder's exact journal order.
     ///
     /// The decoder emits a load's accesses as one contiguous run of
-    /// `N` `TmemLoadSource` reads followed by `M` `TmemLoadDestination`
+    /// `N` TMEM source reads (backed or unpopulated) followed by `M` `TmemLoadDestination`
     /// writes (`tmem::wire::source_accesses` builds the source run,
     /// then `tmem::wire::transfer_plan` appends the destination run to
     /// the same vector). `N` is greater than one for every

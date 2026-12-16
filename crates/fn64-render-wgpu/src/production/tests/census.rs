@@ -499,6 +499,17 @@ fn word_source_bytes_refuses_a_different_exact_source_access() {
         ),
     );
     assert!(word_source_bytes(&reads, &source_accesses, 1, word).is_none());
+    source_accesses[0] = ResourceAccess::try_new(
+        original.operation(),
+        AccessMode::Read,
+        AccessPurpose::TmemUnpopulatedSource,
+        ResourceRegion::UnpopulatedRdram(
+            fn64_render_ir::PhysicalRange::try_new(0x800000, 0x800008).unwrap(),
+        ),
+    ).unwrap();
+    assert!(word_source_bytes(&reads, &source_accesses, 1, word).is_none());
+    let empty = CapturedGuestReadAuthority::default();
+    assert!(word_source_bytes(&empty, &source_accesses, 1, word).is_none());
 }
 
 #[test]

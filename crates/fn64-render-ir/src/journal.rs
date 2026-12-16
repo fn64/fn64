@@ -89,6 +89,8 @@ pub enum AccessPurpose {
     CaptureDestination,
     GuestReadbackSource,
     GuestReadbackDestination,
+    /// TMEM bus transfer without a guest-memory capture.
+    TmemUnpopulatedSource,
 }
 
 impl AccessPurpose {
@@ -109,6 +111,7 @@ impl AccessPurpose {
             Self::CaptureDestination => 13,
             Self::GuestReadbackSource => 14,
             Self::GuestReadbackDestination => 15,
+            Self::TmemUnpopulatedSource => 16,
         }
     }
 
@@ -129,6 +132,7 @@ impl AccessPurpose {
             13 => Ok(Self::CaptureDestination),
             14 => Ok(Self::GuestReadbackSource),
             15 => Ok(Self::GuestReadbackDestination),
+            16 => Ok(Self::TmemUnpopulatedSource),
             _ => Err(ValidationError::RecordInvalidTag {
                 field: "resource access purpose",
                 tag,
@@ -153,6 +157,7 @@ impl AccessPurpose {
             Self::CaptureDestination => "CaptureDestination",
             Self::GuestReadbackSource => "GuestReadbackSource",
             Self::GuestReadbackDestination => "GuestReadbackDestination",
+            Self::TmemUnpopulatedSource => "TmemUnpopulatedSource",
         }
     }
 }
@@ -229,12 +234,35 @@ pub enum ResourceRegion {
     RspDmem(DmemRange),
     Tmem(TmemRange),
     Host(HostResource),
+    /// A read wholly in the unpopulated part of the 24-bit RDP bus.
+    UnpopulatedRdram(PhysicalRange),
 }
 
+// The ABI models the hole above expanded RDRAM. Smaller bounded captures
+// do not prove that the omitted memory was absent on the guest.
+const EXPANDED_RDRAM_BYTES: u32 = 8 * 1024 * 1024;
+
 impl ResourceRegion {
+    /// Classifies a whole raw TMEM source row. Never truncate or wrap a
+    /// transfer across either the installed limit or the 24-bit bus limit.
+    pub fn tmem_source(
+        layout: crate::PhysicalMemoryLayout,
+        start: u32,
+        end: u32,
+    ) -> Result<Self, ValidationError> {
+        if layout.bytes() == EXPANDED_RDRAM_BYTES && start >= EXPANDED_RDRAM_BYTES {
+            Ok(Self::UnpopulatedRdram(PhysicalRange::try_new(start, end)?))
+        } else {
+            Ok(Self::Rdram {
+                resource: RdramResource::Buffer,
+                range: layout.range(start, end)?,
+            })
+        }
+    }
+
     pub const fn declared_bytes(self) -> u32 {
         match self {
-            Self::Rdram { range, .. } => range.len(),
+            Self::Rdram { range, .. } | Self::UnpopulatedRdram(range) => range.len(),
             Self::RspDmem(range) => range.len(),
             Self::Tmem(range) => range.len(),
             Self::Host(resource) => resource.bytes().get(),
@@ -244,6 +272,7 @@ impl ResourceRegion {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Rdram { .. } => "RDRAM",
+            Self::UnpopulatedRdram(_) => "unpopulated RDRAM",
             Self::RspDmem(_) => "RSP DMEM",
             Self::Tmem(_) => "TMEM",
             Self::Host(HostResource::Presentation { .. }) => "host presentation",
@@ -278,6 +307,7 @@ impl ResourceAccess {
             AccessPurpose::CommandDecode
             | AccessPurpose::UploadSource
             | AccessPurpose::TmemLoadSource
+            | AccessPurpose::TmemUnpopulatedSource
             | AccessPurpose::CopySource
             | AccessPurpose::ReinterpretSource
             | AccessPurpose::ViScanout
@@ -306,6 +336,12 @@ impl ResourceAccess {
                     resource: RdramResource::RawCommands,
                     ..
                 } | ResourceRegion::RspDmem(_)
+            ),
+            AccessPurpose::TmemUnpopulatedSource => matches!(
+                region,
+                ResourceRegion::UnpopulatedRdram(range)
+                    if range.layout().bytes() == crate::RDP_PHYSICAL_ADDRESS_BYTES
+                        && range.start().get() >= EXPANDED_RDRAM_BYTES
             ),
             AccessPurpose::TmemLoadDestination => matches!(region, ResourceRegion::Tmem(_)),
             AccessPurpose::UploadSource | AccessPurpose::TmemLoadSource => matches!(
@@ -566,6 +602,7 @@ impl ResourceJournal {
     pub(crate) fn matches_memory_layout(&self, layout: crate::PhysicalMemoryLayout) -> bool {
         self.accesses.iter().all(|access| match access.region {
             ResourceRegion::Rdram { range, .. } => range.layout() == layout,
+            ResourceRegion::UnpopulatedRdram(_) => layout.bytes() == EXPANDED_RDRAM_BYTES,
             _ => true,
         })
     }
@@ -588,6 +625,11 @@ pub(crate) fn hash_region(hash: &mut Sha256, region: ResourceRegion) {
         ResourceRegion::Rdram { resource, range } => {
             hash.update([1, resource.tag()]);
             hash.update(range.layout().bytes().to_be_bytes());
+            hash.update(range.start().get().to_be_bytes());
+            hash.update(range.end().to_be_bytes());
+        }
+        ResourceRegion::UnpopulatedRdram(range) => {
+            hash.update([5]);
             hash.update(range.start().get().to_be_bytes());
             hash.update(range.end().to_be_bytes());
         }
@@ -618,6 +660,37 @@ pub(crate) fn hash_region(hash: &mut Sha256, region: ResourceRegion) {
 mod tests {
     use super::*;
     use crate::PhysicalMemoryLayout;
+
+    #[test]
+    fn unpopulated_tmem_is_read_only_and_bound_to_expanded_rdram() {
+        let limit = EXPANDED_RDRAM_BYTES;
+        let layout = PhysicalMemoryLayout::try_new(limit).unwrap();
+        let small = PhysicalMemoryLayout::try_new(limit / 2).unwrap();
+        let bus = PhysicalMemoryLayout::try_new(crate::RDP_PHYSICAL_ADDRESS_BYTES).unwrap();
+        assert!(ResourceRegion::tmem_source(small, limit, limit + 8).is_err());
+        assert!(ResourceRegion::tmem_source(layout, limit - 2, limit + 6).is_err());
+        assert!(ResourceRegion::tmem_source(layout, bus.bytes() - 2, bus.bytes() + 6).is_err());
+        let region = ResourceRegion::tmem_source(layout, limit, limit + 8).unwrap();
+        let purpose = AccessPurpose::TmemUnpopulatedSource;
+        let access = |mode, purpose, region| {
+            ResourceAccess::try_new(OperationId::new(0), mode, purpose, region)
+        };
+        assert!(access(AccessMode::Write, purpose, region).is_err());
+        assert!(access(AccessMode::Read, AccessPurpose::TmemLoadSource, region).is_err());
+        assert!(access(AccessMode::Read, purpose, ResourceRegion::UnpopulatedRdram(
+            bus.range(limit - 8, limit).unwrap(),
+        )).is_err());
+        let source = access(AccessMode::Read, purpose, region).unwrap();
+        let journal = ResourceJournal::try_new(
+            ResourceJournalLimits::try_new(1, 8).unwrap(),
+            vec![source],
+        ).unwrap();
+        assert!(journal.matches_memory_layout(layout));
+        assert!(!journal.matches_memory_layout(small));
+        assert!(!journal.matches_memory_layout(bus));
+        assert_eq!(journal.declared_bytes(), 8);
+        assert!(!region.is_guest_visible());
+    }
 
     #[test]
     fn access_purpose_rejects_wrong_direction_and_resource_class() {

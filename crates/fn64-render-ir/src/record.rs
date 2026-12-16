@@ -979,6 +979,11 @@ fn encode_region(output: &mut Vec<u8>, region: ResourceRegion) {
             put_u32(output, range.start().get());
             put_u32(output, range.end());
         }
+        ResourceRegion::UnpopulatedRdram(range) => {
+            output.push(5);
+            put_u32(output, range.start().get());
+            put_u32(output, range.end());
+        }
         ResourceRegion::RspDmem(range) => {
             output.push(2);
             put_u32(output, range.start());
@@ -1037,6 +1042,10 @@ fn decode_region(
                 }),
             }
         }
+        5 => Ok(ResourceRegion::UnpopulatedRdram(crate::PhysicalRange::try_new(
+            reader.u32("unpopulated RDRAM start")?,
+            reader.u32("unpopulated RDRAM end")?,
+        )?)),
         tag => Err(ValidationError::RecordInvalidTag {
             field: "resource region kind",
             tag,
@@ -1224,6 +1233,27 @@ mod tests {
             record.replay(other.streams().to_vec()).unwrap_err(),
             ValidationError::ReplayStreamMismatch { index: 0 }
         );
+    }
+
+    #[test]
+    fn unpopulated_source_in_a_smaller_record_is_rejected_before_replay() {
+        let mut record = WorkloadRecord::from_packet(&packet(0xe9, 77));
+        let source = ResourceAccess::try_new(
+            OperationId::new(1),
+            AccessMode::Read,
+            AccessPurpose::TmemUnpopulatedSource,
+            ResourceRegion::UnpopulatedRdram(
+                crate::PhysicalRange::try_new(0x800000, 0x800008).unwrap(),
+            ),
+        ).unwrap();
+        record.journal = ResourceJournal::try_new(
+            ResourceJournalLimits::try_new(1, 8).unwrap(),
+            vec![source],
+        ).unwrap();
+        assert!(matches!(
+            WorkloadRecord::decode(&record.encode()),
+            Err(ValidationError::MemoryLayoutMismatch { expected: 0x1000 })
+        ));
     }
 
     #[test]
