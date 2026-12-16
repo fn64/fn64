@@ -424,6 +424,26 @@ class NightlyTests(unittest.TestCase):
         self.assertIn("do not read", nightly.ALERTS.read_text())
         self.assertFalse((night.dir / "FAILED").exists())
 
+    def test_a_command_job_gets_its_tools_built_at_the_night_s_sha(self):
+        job = {"id": "reel", "kind": "command", "priority": 1, "enabled": True, "tools": ["corpus-reel"],
+               "argv": ["sh", "-c", 'printf %s "$FN64_NIGHTLY_BIN_CORPUS_REEL" > "$FN64_NIGHTLY_DIR/bin"']}
+        self.queue([job])
+        night = self.night("tools")
+        built = []
+        with mock.patch.object(night, "binary", side_effect=lambda t: built.append(t) or self.probe):
+            night.run_generic(nightly.load_queue()["jobs"][0])
+        self.assertEqual(built, ["corpus-reel"])
+        self.assertEqual((night.dir / "reel" / "bin").read_text(), str(self.probe))
+        for tools in (["Bad"], "corpus-reel"):
+            self.queue([{**job, "tools": tools}])
+            with self.assertRaisesRegex(nightly.NightlyError, "tools"):
+                nightly.load_queue()
+        self.queue([{"id": "c", "kind": "census", "priority": 1, "tools": ["corpus-reel"]}])
+        with self.assertRaisesRegex(nightly.NightlyError, "tools"):
+            nightly.load_queue()
+        reel = next(j for j in nightly.DEFAULT_QUEUE["jobs"] if j["id"] == "reel-missing-tiles")
+        self.assertEqual(nightly.tool_env(reel["tools"][0]), "FN64_NIGHTLY_BIN_CORPUS_REEL")
+
     def test_a_failure_and_an_unfinished_window_alert(self):
         self.queue([{"id": "cmd", "kind": "command", "priority": 1, "enabled": True, "argv": ["false"]}])
         ns = argparse.Namespace(repo=str(REPO), ledger_dir=str(self.ldir), summary=None, roms=None, jobs=None,

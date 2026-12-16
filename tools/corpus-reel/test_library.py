@@ -103,8 +103,38 @@ class ScanTests(unittest.TestCase):
             driven.mkdir(parents=True)
             for f in fields:
                 (driven / f"snap-{f:05d}.png").write_bytes(b"")
-        got = library.scan_stage_d([self.root / "new", self.root / "old"], {A[:12]: A[:12]})
+        got = library.scan_stage_d([library.stage_d_root(self.root / "new"), library.stage_d_root(self.root / "old")], {A[:12]: A[:12]})
         self.assertEqual((got[A[:12]][0], [f for f, _ in got[A[:12]][1]]), ("new", [1800]))
+
+    def night(self, date, status, sha, roms=()):
+        night = self.root / "nightly" / date
+        (night / "stage-d" / "runs").mkdir(parents=True)
+        (night / "state.json").write_text(json.dumps({"sha": sha, "jobs": {"stage-d": {"status": status}}}))
+        for rom in roms:
+            driven = night / "stage-d" / "runs" / rom / "driven"
+            driven.mkdir(parents=True)
+            (driven / "snap-01800.png").write_bytes(b"")
+
+    def test_finished_nightly_stage_d_runs_come_first_newest_first_and_name_their_commit(self):
+        new, old = "1" * 40, "2" * 40
+        self.night("2026-12-16", "done", new, [A[:12]])
+        self.night("2026-12-15", "done", old, [A[:12], B[:12]])
+        self.night("2026-12-17", "running", "3" * 40, [A[:12], B[:12]])
+        (self.root / "nightly" / "selftest-2").mkdir()
+        roots = library.nightly_stage_d_roots(self.root / "nightly")
+        self.assertEqual([r.name for r in roots], ["nightly-2026-12-16-" + new[:12], "nightly-2026-12-15-" + old[:12]])
+        wave2 = self.root / "stageD-abcdef12" / "per" / B[:12] / "runs" / B[:12] / "driven"
+        wave2.mkdir(parents=True)
+        (wave2 / "snap-03600.png").write_bytes(b"")
+        got = library.scan_stage_d([*roots, library.stage_d_root(self.root / "stageD-abcdef12")], {A[:12]: A[:12], B[:12]: B[:12]})
+        self.assertEqual({k: v[0] for k, v in got.items()}, {A[:12]: roots[0].name, B[:12]: roots[1].name})
+        self.assertEqual(library.stage_d_sha(got[A[:12]][0]), new[:12])
+        self.assertEqual(library.shots_for(None, got[A[:12]])[0][-1].fn64_sha, new[:12])
+
+    def test_a_night_with_no_commit_is_refused_loudly(self):
+        self.night("2026-12-16", "done", "main")
+        with self.assertRaisesRegex(ValueError, "no fn64 commit"):
+            library.nightly_stage_d_roots(self.root / "nightly")
 
 
 class FlagTests(unittest.TestCase):
@@ -254,6 +284,23 @@ class MissingCaptureTests(unittest.TestCase):
                    entry("4" * 64, state="blank"), entry("5" * 64, b=None)]
         self.assertEqual([e.id for e in library.missing_captures(entries, set())], ["1" * 12])
         self.assertEqual(library.missing_captures(entries, {"1" * 12}), [])
+
+    def test_refresh_retakes_live_vi_roms_without_a_usable_frame_not_yet_captured_at_the_commit(self):
+        keys = {n: n * 64 for n in "123456"}
+        entries = [entry(keys["1"], state="none"), entry(keys["2"], state="blank"), entry(keys["3"], frames=("d-0030",)),
+                   entry(keys["4"], state="none", b=False), entry(keys["5"], state="blank"), entry(keys["6"], state="none")]
+        with tempfile.TemporaryDirectory() as tmp:
+            captures = Path(tmp)
+            for n, commit, mtime in (("2", "c" * 40, 100), ("5", "d" * 40, 200), ("6", "d" * 40, 50)):
+                play = captures / "roms" / (n * 12) / "play"
+                play.mkdir(parents=True)
+                (play / "record.json").write_text(json.dumps({"capture": {}, "fn64_commit": commit}))
+                os.utime(play / "record.json", (mtime, mtime))
+            records = library.capture_records(captures)
+        self.assertEqual(records["6" * 12], ("d" * 40, 50))
+        got = [e.id[0] for e in library.refresh_captures(entries, records, "d" * 40)]
+        self.assertEqual(got, ["1", "2"])
+        self.assertEqual([e.id[0] for e in library.refresh_captures(entries, records, "e" * 40)], ["1", "6", "2", "5"])
 
 
 class BuildTests(unittest.TestCase):

@@ -483,7 +483,8 @@ def cmd_build(args) -> int:
     ffmpeg = os.environ.get("FN64_REEL_FFMPEG", "ffmpeg")
     table = library.rom_table(Path(args.ledger_dir), Path(args.index))
     reel = library.scan_reel(Path(args.reel_root), table.ids, [root / "captures"])
-    stage_d = library.scan_stage_d([Path(p) for p in args.stage_d_root or library.STAGE_D_ROOTS], table.ids)
+    roots = [library.stage_d_root(Path(p)) for p in args.stage_d_root] if args.stage_d_root else library.default_stage_d_roots()
+    stage_d = library.scan_stage_d(roots, table.ids)
     entries = library.build_entries(table, reel, stage_d, root, ffmpeg, args.limit, family=library.family_fields(table))
     ocr_binary = None
     if not args.no_ocr:
@@ -599,19 +600,20 @@ CAPTURE_FIELDS = 1800
 CAPTURE_CAP_SECS = 120
 
 
-def cmd_capture_missing(args) -> int:
-    """Capture the missing ROMs with a cached capture binary, through reel.py's run-pool wrapper: no builds."""
+def capture_binary(path: str | None) -> Path:
+    binary = Path(path or "")
+    if not path or not binary.is_file():
+        raise SystemExit(f"no capture binary at {path}; get a cached one from scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA")
+    return binary
+
+
+def capture(todo: list[LibraryEntry], binary: Path, table, out_root: Path, jobs: int) -> None:
+    """Capture `todo` with a cached capture binary, through reel.py's run-pool wrapper: no builds. The
+    cache directory names the binary's commit."""
     from concurrent.futures import ThreadPoolExecutor
 
     import reel
 
-    binary = Path(args.bin)
-    if not binary.is_file():
-        raise SystemExit(f"no capture binary at {binary}; get a cached one from scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA")
-    root = Path(args.root)
-    table = library.rom_table(Path(args.ledger_dir), Path(args.index))
-    out_root = store.private_dir(root / "captures")
-    todo = library.missing_captures(library.read_library(root), library.captured_ids(out_root))
     reel.BIN = binary
     commit = {"commit": binary.parent.name, "dirty": False}
 
@@ -622,11 +624,41 @@ def cmd_capture_missing(args) -> int:
         rec = reel.capture_one(rom, "play", out_root, CAPTURE_FIELDS, commit, cap_secs=CAPTURE_CAP_SECS)
         return f"{entry.id}: stage {rec['stage']}, {rec['frames_captured']} frames"
 
-    jobs = max(1, min(args.jobs, MAX_CAPTURE_SLOTS))
     print(f"{len(todo)} ROMs to capture, {jobs} at a time", flush=True)
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         for line in pool.map(one, todo):
             print(line, flush=True)
+
+
+def cmd_capture_missing(args) -> int:
+    binary = capture_binary(args.bin)
+    root = Path(args.root)
+    table = library.rom_table(Path(args.ledger_dir), Path(args.index))
+    out_root = store.private_dir(root / "captures")
+    todo = library.missing_captures(library.read_library(root), library.captured_ids(out_root))
+    capture(todo, binary, table, out_root, max(1, min(args.jobs, MAX_CAPTURE_SLOTS)))
+    return 0
+
+
+def cmd_refresh(args) -> int:
+    """The nightly reel job: a build that takes tonight's Stage D snapshots, captures of the live-VI ROMs
+    still without a usable frame by tonight's binary, then a build that takes their frames."""
+    binary = capture_binary(args.bin)
+    commit = binary.parent.name
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit(f"{binary}: not in a probe-at-main cache directory named for its commit")
+    root = Path(args.root)
+    build = parser().parse_args(["--root", args.root, "--ledger-dir", args.ledger_dir, "--index", args.index, "build"])
+    print(f"before: {summary_line(library.read_library(root)) if (root / 'library.json').is_file() else 'no library'}", flush=True)
+    cmd_build(build)
+    print(f"with tonight's Stage D: {summary_line(library.read_library(root))}", flush=True)
+    table = library.rom_table(Path(args.ledger_dir), Path(args.index))
+    out_root = store.private_dir(root / "captures")
+    todo = library.refresh_captures(library.read_library(root), library.capture_records(out_root), commit)
+    capture(todo, binary, table, out_root, max(1, args.jobs))
+    if todo:
+        cmd_build(build)
+    print(f"after: {summary_line(library.read_library(root))}", flush=True)
     return 0
 
 
@@ -673,6 +705,10 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--bin", required=True, help="a cached fn64-corpus-reel binary (scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA)")
     c.add_argument("--jobs", type=int, default=MAX_CAPTURE_SLOTS, help=f"captures at once, at most {MAX_CAPTURE_SLOTS}")
     c.set_defaults(fn=cmd_capture_missing)
+    r = sub.add_parser("refresh", help="the nightly reel job: frames from the finished Stage D runs, then captures by one commit's binary of the live-VI ROMs with no usable frame")
+    r.add_argument("--bin", default=os.environ.get("FN64_NIGHTLY_BIN_CORPUS_REEL"), help="a cached fn64-corpus-reel binary (default: the night's, $FN64_NIGHTLY_BIN_CORPUS_REEL)")
+    r.add_argument("--jobs", type=int, default=int(os.environ.get("FN64_NIGHTLY_SLOTS") or MAX_CAPTURE_SLOTS), help="captures at once (default: the night's slots, $FN64_NIGHTLY_SLOTS)")
+    r.set_defaults(fn=cmd_refresh)
     s = sub.add_parser("serve", help="serve the grid")
     s.add_argument("--port", type=int, default=DEFAULT_PORT)
     s.add_argument("--lan", action="store_true", help="listen on all interfaces, not just 127.0.0.1")

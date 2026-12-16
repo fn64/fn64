@@ -568,7 +568,12 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   - `command`: a lane's own resumable `argv`. It gets
     `FN64_NIGHTLY_SHA`, `FN64_NIGHTLY_SRC`, `FN64_NIGHTLY_DIR`,
     `FN64_NIGHTLY_SLOTS` and `FN64_NIGHTLY_LOAD_CEILING`, plus its own
-    `env`, and runs in `cwd` (absolute) when one is given. A command that
+    `env`, and runs in `cwd` (absolute) when one is given. Each tool in its
+    `tools` list is built at the night's sha by `probe-at-main.sh`, and its
+    path comes in `FN64_NIGHTLY_BIN_<TOOL>` (`corpus-reel` gives
+    `FN64_NIGHTLY_BIN_CORPUS_REEL`). The `reel-missing-tiles` job runs
+    `tools/corpus-reel/grid.py refresh` this way, so the grid's tiles come
+    from that night's main (see `tools/corpus-reel/README.md`). A command that
     spans nights names a `pause_file` it obeys. The night deletes the file
     when the job starts. When the window closes, the night creates the file
     and allows 15 minutes for work in flight before it stops the job's

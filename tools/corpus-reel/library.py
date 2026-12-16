@@ -46,7 +46,8 @@ AUDIT = PM_STATE / "fn64-corpus-audit"
 DEFAULT_ROOT = AUDIT / "reel"
 DEFAULT_INDEX = AUDIT / "wave2/authorized-index-usa-full.json"
 REEL_ROOT = PM_STATE / "fn64-corpus-reel"
-# Newest first: a ROM takes all its Stage D snapshots from the first root that has any.
+NIGHTLY_HOME = Path(os.environ.get("FN64_NIGHTLY_HOME", AUDIT / "nightly"))
+# The wave2 Stage D runs, newest first, after every finished nightly stage-d job (default_stage_d_roots).
 STAGE_D_ROOTS = (
     AUDIT / "wave2/stageD-f271ac31",
     AUDIT / "wave2/stageD-65f02dfb",
@@ -228,17 +229,57 @@ def scan_reel(reel_root: Path, ids: dict[str, str], extra: tuple[Path, ...] | li
     return best
 
 
-def scan_stage_d(roots: tuple[Path, ...] | list[Path], ids: dict[str, str]) -> dict[str, tuple[str, list[tuple[int, Path]]]]:
-    """Per ROM id, the first root's driven-run snapshots as (field, path), earliest first."""
+@dataclass(frozen=True)
+class StageDRoot:
+    # ends in the fn64 commit the run used: stage_d_sha reads it
+    name: str
+    # one directory per ROM id
+    roms: Path
+    # a ROM's snapshot directory under its own; "{id}" is the ROM id
+    driven: str
+
+
+def stage_d_root(path: Path) -> StageDRoot:
+    """A Stage D directory in either layout: a nightly `stage-d` job dir (`runs/<id>/driven`, the commit
+    from its night's state.json) or a wave2 `stageD-<sha>` run (`per/<id>/runs/<id>/driven`)."""
+    state = path.parent / "state.json"
+    if (path / "runs").is_dir() and state.is_file():
+        sha = json.loads(state.read_text(encoding="utf-8")).get("sha")
+        if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)):
+            raise ValueError(f"{state}: no fn64 commit for the night's Stage D run")
+        return StageDRoot(f"nightly-{path.parent.name}-{sha[:ID_LEN]}", path / "runs", "driven")
+    return StageDRoot(path.name, path / "per", "runs/{id}/driven")
+
+
+def nightly_stage_d_roots(home: Path = NIGHTLY_HOME) -> list[StageDRoot]:
+    """Every night whose stage-d job finished, newest first. A night still running it, or one that
+    never reached it, is skipped: its snapshots are partial."""
+    nights = sorted((d for d in home.iterdir() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name)), reverse=True) if home.is_dir() else []
+    out = []
+    for night in nights:
+        try:
+            state = json.loads((night / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if ((state.get("jobs") or {}).get("stage-d") or {}).get("status") == "done" and (night / "stage-d" / "runs").is_dir():
+            out.append(stage_d_root(night / "stage-d"))
+    return out
+
+
+def default_stage_d_roots() -> list[StageDRoot]:
+    return [*nightly_stage_d_roots(), *(stage_d_root(p) for p in STAGE_D_ROOTS)]
+
+
+def scan_stage_d(roots: list[StageDRoot], ids: dict[str, str]) -> dict[str, tuple[str, list[tuple[int, Path]]]]:
+    """Per ROM id, the snapshots of the first root that has any, as (field, path), earliest first."""
     out: dict[str, tuple[str, list[tuple[int, Path]]]] = {}
     for root in roots:
-        per = root / "per"
-        if not per.is_dir():
+        if not root.roms.is_dir():
             continue
-        for rom in os.scandir(per):
+        for rom in os.scandir(root.roms):
             if rom.name not in ids or ids[rom.name] in out:
                 continue
-            driven = Path(rom.path) / "runs" / rom.name / "driven"
+            driven = Path(rom.path) / root.driven.format(id=rom.name)
             if not driven.is_dir():
                 continue
             snaps = sorted((int(m.group(1)), p) for p in driven.iterdir() if (m := SNAP_RE.fullmatch(p.name)))
@@ -469,6 +510,24 @@ def build_entries(table: RomTable, reel: dict[str, ReelRun], stage_d: dict, root
 def captured_ids(captures: Path) -> set[str]:
     """ROM ids a capture pass has already finished under `captures` (a record or the bin's own capture.json)."""
     return {p.parent.parent.name for name in ("record.json", "capture.json") for p in (captures / "roms").glob(f"*/play/{name}")}
+
+
+def capture_records(captures: Path) -> dict[str, tuple[str | None, float]]:
+    """Per ROM id captured under `captures`: the fn64 commit the capture ran (None when only the bin's
+    own capture.json is there) and when it finished."""
+    out = {}
+    for play in (captures / "roms").glob("*/play"):
+        if (found := read_capture(play)) is not None:
+            out[play.parent.name] = (found[2], found[1])
+    return out
+
+
+def refresh_captures(entries: list[LibraryEntry], records: dict[str, tuple[str | None, float]], commit: str) -> list[LibraryEntry]:
+    """ROMs the ledger says reach live VI that have no usable frame (none, or only black ones) and no
+    capture at `commit` yet; the least recently captured first, so a pass the window cuts short starts
+    the next night where it stopped."""
+    todo = [e for e in entries if e.stages["B"] is True and e.frame_state != "frame" and records.get(e.id, (None, 0.0))[0] != commit]
+    return sorted(todo, key=lambda e: (records.get(e.id, (None, 0.0))[1], e.id))
 
 
 def missing_captures(entries: list[LibraryEntry], done: set[str]) -> list[LibraryEntry]:

@@ -80,8 +80,10 @@ DEFAULT_QUEUE = {
         {"id": "stage-a-sweep", "kind": "command", "priority": 40, "enabled": False, "owner": "lane7",
          "argv": None, "note": "Lane 7: the Stage A sweep resumed from its checkpoint; fill argv, cwd, env, "
                                "pause_file, done_file and budget_min, then enable"},
-        {"id": "reel-missing-tiles", "kind": "command", "priority": 50, "enabled": False, "owner": "corpus-reel",
-         "argv": None, "note": "corpus-reel captures for tiles missing frames; fill argv and enable"},
+        {"id": "reel-missing-tiles", "kind": "command", "priority": 50, "enabled": True, "owner": "corpus-reel",
+         "tools": ["corpus-reel"], "argv": ["bash", "-c", 'exec python3 "$FN64_NIGHTLY_SRC/tools/corpus-reel/grid.py" refresh'],
+         "note": "the grid takes the night's Stage D snapshots, then the night's binary captures the live-VI "
+                 "ROMs that still have no usable frame"},
         {"id": "perf-aot", "kind": "perf", "priority": 35, "enabled": False, "owner": "lane8",
          "cases": None, "work_dir": None, "preset": PERF_PRESET, "trials": 2,
          "record": {"kind": "perf-aot", "scope": "main", "mode": "aot"},
@@ -195,6 +197,10 @@ def load_queue(path: Path | None = None) -> dict:
                 raise NightlyError(f"{path}: job {jid}: {key} must be an absolute path")
         if not (isinstance(job.get("env", {}), dict) and all(isinstance(v, str) for v in job.get("env", {}).values())):
             raise NightlyError(f"{path}: job {jid}: env must map names to strings")
+        tools = job.get("tools", [])
+        if not (isinstance(tools, list) and all(isinstance(t, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", t) for t in tools)
+                and (not tools or job["kind"] == "command")):
+            raise NightlyError(f"{path}: job {jid}: tools (probe-at-main tool names) are for command jobs")
         if (job.get("pause_file") or job.get("done_file")) and job["kind"] != "command":
             raise NightlyError(f"{path}: job {jid}: pause_file and done_file are for command jobs")
         budget = job.get("budget_min")
@@ -472,6 +478,7 @@ class Night:
         jdir = private_dir(self.dir / job["id"])
         env = {"FN64_NIGHTLY_SHA": self.sha, "FN64_NIGHTLY_SRC": str(self.src()), "FN64_NIGHTLY_DIR": str(jdir),
                "FN64_NIGHTLY_SLOTS": str(self.slots), "FN64_NIGHTLY_LOAD_CEILING": str(self.q["load_ceiling"]),
+               **{tool_env(t): str(self.binary(t)) for t in job.get("tools", [])},
                **{k: str(v) for k, v in job.get("env", {}).items()}}
         self.run_command(job, job["argv"], cwd=Path(job.get("cwd") or jdir), env=env)
         if job.get("record"):
@@ -626,6 +633,11 @@ class Night:
 
 
 SLOT_CLIS = ("$FN64_BUILD_SLOT_CLI", "~/.config/pm/bin/build-slot.mjs", "/Volumes/External/Code/pm/scripts/build-slot.mjs")
+
+
+def tool_env(tool: str) -> str:
+    """The variable a command job reads its `tools` binary from: corpus-reel is FN64_NIGHTLY_BIN_CORPUS_REEL."""
+    return "FN64_NIGHTLY_BIN_" + tool.upper().replace("-", "_")
 
 
 def run_pool_capacity() -> int:

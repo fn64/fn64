@@ -11,6 +11,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -558,6 +559,42 @@ class ServerFailureTests(ServerCase):
         resp, data = self.call("GET", "/api/tiles")
         self.assertEqual(resp.status, 500)
         self.assertIn("v10", json.loads(data)["error"])
+
+
+class RefreshTests(unittest.TestCase):
+    def test_refresh_builds_captures_the_frameless_by_the_binary_s_commit_then_builds_again(self):
+        commit = "e" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "reel"
+            binary = Path(tmp) / commit / "fn64-corpus-reel"
+            binary.parent.mkdir()
+            binary.write_text("")
+            builds, captured = [], []
+
+            def build(args):
+                builds.append(args.stage_d_root)
+                state = "frame" if len(builds) > 1 else "none"
+                library.write_library(store_dir(root), [library.LibraryEntry(A, A[:12], "T", {"A": True, "B": True, "C": None, "NU": None},
+                                                                             None, None, state, None, None, [])])
+                return 0
+
+            def capture(todo, binary_, table, out_root, jobs):
+                captured.append(([e.id for e in todo], binary_, jobs))
+
+            out = io.StringIO()
+            with mock.patch.object(grid, "cmd_build", build), mock.patch.object(grid, "capture", capture), \
+                    mock.patch.object(library, "rom_table", return_value=None), contextlib.redirect_stdout(out):
+                grid.main(["--root", str(root), "refresh", "--bin", str(binary), "--jobs", "12"])
+            self.assertEqual(builds, [None, None])
+            self.assertEqual(captured, [([A[:12]], binary, 12)])
+            self.assertIn("after: 1 tiles; 1 with a frame", out.getvalue())
+            with self.assertRaises(SystemExit):
+                grid.main(["--root", str(root), "refresh", "--bin", str(Path(tmp) / "nope")])
+
+
+def store_dir(root):
+    root.mkdir(exist_ok=True, mode=0o700)
+    return root
 
 
 def stat_mode(path):

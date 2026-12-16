@@ -52,13 +52,24 @@ filters, a sort, a click-to-enlarge view with a frame strip, and a flag button.
     python3 tools/corpus-reel/grid.py status
 
 - `library.py` is the data layer and `grid.py` is the web UI over it. The index,
-  `<root>/library.json` (`fn64.corpus-library.v6`; older indexes still read), holds per ROM: the key, a local display name,
+  `<root>/library.json` (`fn64.corpus-library.v9`; older indexes still read), holds per ROM: the key, a local display name,
   stage badges, the Stage D tier, the blocker, and frame paths relative to the root. A launcher
   reads that file and `flags.jsonl`; it needs nothing from the grid.
 - Stage badges and the blocker come from the corpus ledger, opened read-only (`mode=ro`); the grid
   never records anything. Rerun `build` to pick up new ledger runs.
 - Frames come only from earlier captures: the full runs here, Stage D snapshots, and the
-  `capture-missing` pass. `build` pulls them out with ffmpeg at `nice 10`, one at a time, and waits
+  `capture-missing` and `refresh` passes. `build` reads the Stage D snapshots of every night
+  whose `stage-d` job finished (`nightly/<date>/stage-d/runs/<id>/driven`), newest first, then the
+  wave2 `stageD-<sha>` runs. A ROM takes all its snapshots from the first of those that has any,
+  and the tile's source names the night and its commit. `--stage-d-root` replaces that list with
+  the directories it names, in either layout.
+- `refresh` is the nightly `reel-missing-tiles` job. It builds, so tonight's Stage D snapshots
+  count first. Then it captures, with the night's binary (`FN64_NIGHTLY_BIN_CORPUS_REEL`), every
+  live-VI ROM that still has no usable frame (none, or only black ones) and no capture by that
+  commit yet. The least recently captured go first, so a pass the window stops is picked up the
+  next night. It runs `FN64_NIGHTLY_SLOTS` captures at once (the run pool's size), and builds again
+  if it captured anything. Its job log has the tile counts before, after the Stage D build, and
+  after. `build` pulls them out with ffmpeg at `nice 10`, one at a time, and waits
   while the load average is over 24. `capture-missing` uses a cached capture binary
   (`scripts/probe-at-main.sh --tool corpus-reel --no-fetch --ref SHA`, never a build), at most two
   captures at once, each in a `run` pool slot through `reel.capture_one`.
