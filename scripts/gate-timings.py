@@ -112,6 +112,11 @@ def run_step(step, command):
     return code
 
 
+# At least 0.3 s of CPU by the child's own clock: cpu_s is rounded to 0.1 s, and a fixed amount of
+# work (sum(range(10**7)) took 0.05 s on Studio) can round to 0.0.
+BUSY = "import time\nt = time.process_time()\nwhile time.process_time() - t < 0.3: pass"
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         f = Path(tmp) / "t.jsonl"
@@ -136,7 +141,7 @@ def self_test():
         assert r.returncode == 3
         assert read(f, "r1")[-1]["step"] == "x y" and read(f, "r1")[-1]["exit"] == 3
         assert json.loads(f.read_text().splitlines()[-1])["argv"] == ["sh", "-c", "exit 3"]
-        r = subprocess.run(me + ["run", "--step", "busy", "--", sys.executable, "-c", "sum(range(10**7))"], env=dict(os.environ, **env))
+        r = subprocess.run(me + ["run", "--step", "busy", "--", sys.executable, "-c", BUSY], env=dict(os.environ, **env))
         assert r.returncode == 0 and json.loads(f.read_text().splitlines()[-1])["cpu_s"] > 0
         ev = Path(tmp) / "events.jsonl"
         r = subprocess.run(me + ["event", "admitted", "target_dir=/t", "jobs=6", "bad"],
