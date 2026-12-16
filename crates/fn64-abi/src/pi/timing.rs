@@ -566,7 +566,15 @@ pub(crate) fn advance_device_time(now: u64) -> u32 {
         vi_retrace_ticks = vi_retrace_ticks
             .checked_add(advance_device_time_step(step))
             .expect("VI retrace count overflow during one virtual-time advance");
-        if step == now || crate::si::controller_gate_hold_pending() {
+        if crate::si::controller_gate_hold_pending() {
+            break;
+        }
+        // The host already checked renderer joins for this boundary. Resuming
+        // a polling RSP while the fabric still held the previous time could
+        // schedule a new DPC retirement inside the advance, past that check.
+        // Retry only after the whole boundary commits, including any SI gate.
+        crate::task_dispatch::advance_lle_poll();
+        if step == now {
             break;
         }
     }
@@ -739,7 +747,6 @@ pub(crate) fn advance_device_time_before_dpc_retire(now: u64) -> u32 {
 }
 
 fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u32 {
-    crate::task_dispatch::advance_lle_poll();
     if crate::boot_probe_enabled() {
         let next = with_host(|host| host.device_fabric.next_deadline().map(|d| d.get()));
         if next.is_some_and(|d| d <= now) {

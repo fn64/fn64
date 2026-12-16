@@ -27,9 +27,11 @@ next lane doesn't argue it again and a capture can settle it later.
 - **Decision** — `run_pollable_slice` checks the last 64 steps of a
   65,536-step slice for a repeating state. After a proven poll, the ABI
   retries on a host or device boundary once the slice time has elapsed.
-  A changed SP status can wake a status poll sooner. This scheduling
-  interval is a host policy. Instruction accounting continues across
-  retries, including when no CPU write arrives.
+  A changed SP status can wake a status poll sooner. Device retries
+  follow the committed events at that boundary, including any SI input
+  gate. A resumed task schedules SP completion and DPC retirement from
+  that instant. This scheduling interval is a host policy. Instruction
+  accounting continues across retries, including when no CPU write arrives.
 - **Evidence** — [N64brew RSP Interface](https://n64brew.dev/wiki/Reality_Signal_Processor/Interface)
   defines software-controlled SP signals and the read DMA registers.
   The public RSP Programmer's Guide, “Task Yielding”, describes the CPU

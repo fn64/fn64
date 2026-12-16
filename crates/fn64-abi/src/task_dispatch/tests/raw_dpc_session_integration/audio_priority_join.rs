@@ -1351,3 +1351,70 @@ fn lle_poll_raw_graphics_joins_the_prior_owner_before_committing_dpc_registers()
     assert!(!async_lle_render_pending());
     teardown_gated();
 }
+
+#[test]
+fn lle_poll_resuming_at_a_device_boundary_schedules_retirement_from_that_boundary() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    let bytes = words_to_be_bytes(&one_load_block_then_full_sync_words());
+    let end = 0x300 + bytes.len() as u32;
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Dmem, 0x300),
+                &bytes,
+            )
+            .unwrap();
+        // Poll an eight-byte DMA until the CPU writes its first word, then
+        // kick one XBUS batch ending in FullSync.
+        write_imem_program(
+            memory,
+            &[
+                addiu_zero(3, 0x100),
+                mtc0(0, 0),
+                mtc0(3, 1),
+                mtc0(0, 2),
+                0x8c02_0000,
+                0x1040_fffb,
+                0,
+                addiu_zero(2, 0x300),
+                mtc0(2, 8),
+                addiu_zero(3, 0b10),
+                mtc0(3, 11),
+                addiu_zero(4, end),
+                mtc0(4, 9),
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    assert!(lle_poll_pending());
+    rdram[0x100..0x104].copy_from_slice(&1u32.to_ne_bytes());
+
+    // The first device event is later than both the poll slice and the
+    // entire batch latency. No retirement existed when the host chose it.
+    crate::vi::arm_vi_retrace(1_000_000);
+    let edge = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    let forbidden = forbid_blocking_join("handoff at the VI edge");
+    assert_eq!(crate::advance_virtual_time(edge).vi_retrace_ticks(), 1);
+    assert!(!lle_poll_pending());
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    let sp_done = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    let retirement = async_retirement_deadline().unwrap().get();
+    assert!(edge < sp_done && sp_done < retirement);
+    crate::advance_virtual_time(retirement - 1);
+    assert!(!dp_pending());
+    forbidden.disarm();
+    gate.release.send(()).unwrap();
+    crate::advance_virtual_time(retirement);
+    assert!(dp_pending());
+    assert!(!async_lle_render_pending());
+    teardown_gated();
+}
