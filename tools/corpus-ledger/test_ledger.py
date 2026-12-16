@@ -1808,6 +1808,34 @@ class RecordTests(unittest.TestCase):
                                ROMS[4]: ("exit:128", "exit")})
         self.assertIn("0 results re-signed", self.cli("--no-summary", "resign")[1])
 
+    def test_an_unsupported_guest_instruction_signs_with_its_word_and_pc_and_resigns_old_rows(self):
+        fault = ("unified catalog stopped on non-architectural guest fault after 841 instructions: CpuFault { at: "
+                 "ExecutionKey { bank: BankId(37), pc: GuestPc(2148101984) }, kind: UnsupportedInstruction { word: 1260286579 } }; "
+                 "current CP0 status=0x0400ff00")
+        cop2 = "cpu:unsupported-instruction COP2 word=0x4b1e7273 pc=0x80096f60"
+        self.assertEqual(sig.panic_signature("fn64-abi/src/recompiled/execution.rs:1184:5", fault, crate_relative=True), cop2)
+        self.assertEqual(sig.unsupported_instruction_signature(fault.replace("1260286579", str(0x04700498))),
+                         "cpu:unsupported-instruction REGIMM word=0x04700498 pc=0x80096f60")
+        self.assertIsNone(sig.unsupported_instruction_signature("a CpuFault of another kind"))
+        row = {"sha256": ROMS[0], "rc": 101, "vi_irqs": 4, "panic_loc": "crates/fn64-abi/src/recompiled/execution.rs:1184:5",
+               "panic_msg": fault}
+        res = normalize.runtime_result(ROMS[0], row, "census-600f")
+        self.assertEqual((res.signature, sig.signature_class(res.signature)), (cop2, "panic"))
+        self.assertEqual(ledger.owner_for(cop2, ledger.owner_rules()), "Lane 9 (boot crashes)")
+        # A row recorded before carries the collapsed text; resign reads its word and PC back from the stored raw.
+        res.signature = "crates/fn64-abi/src/recompiled/execution.rs:1184 | unified catalog stopped on N"
+        res.signature_class, res.raw = "panic", normalize._raw(row)
+        conn = store.connect(self.ldir)
+        with store.write_txn(conn):
+            run_id = store.insert_run(conn, store.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="census-600f", scope="main",
+                                                      label="old", started_at="2026-12-01T00:00:00+00:00", recorded_at="t",
+                                                      source_file="f", source_digest="d"), [res])
+        rc, out = self.cli("--no-summary", "resign")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 results re-signed", out)
+        state = views.load_state(conn, self.index_rows())
+        self.assertEqual(state.results[run_id][ROMS[0]]["signature"], cop2)
+
     def test_resign_reads_stored_text_and_a_lane_reasons_file_and_appends_only(self):
         site = "fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs:505:45"
         full = self.raw_dpc_crash(ROMS[0], "TMEM load exceeds the bounded resource-plan access count")

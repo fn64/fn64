@@ -81,11 +81,29 @@ def panic_site(location: str, *, crate_relative: bool = False) -> str:
     return re.sub(r"(:\d+):\d+$", r"\1", normalize_location(location or "", crate_relative=crate_relative))
 
 
+# fn64-abi's CpuFaultKind::UnsupportedInstruction: a guest word the recompiled CPU cannot run. Its word and PC tell
+# one missing instruction from another, so they stay in the signature instead of collapsing to N.
+_UNSUPPORTED = re.compile(r"pc: GuestPc\((\d+)\) \}, kind: UnsupportedInstruction \{ word: (\d+) \}")
+_MAJOR_OPCODE = {0x01: "REGIMM", 0x10: "COP0", 0x11: "COP1", 0x12: "COP2", 0x13: "COP3", 0x1C: "SPECIAL2", 0x1F: "SPECIAL3"}
+
+
+def unsupported_instruction_signature(message: str) -> str | None:
+    """`cpu:unsupported-instruction COP2 word=0x4b1e7273 pc=0x80096f60`, or None for any other message."""
+    if not (m := _UNSUPPORTED.search(message or "")):
+        return None
+    pc, word = int(m.group(1)), int(m.group(2))
+    op = _MAJOR_OPCODE.get(word >> 26, f"op=0x{word >> 26:02x}")
+    return f"cpu:unsupported-instruction {op} word=0x{word:08x} pc=0x{pc & 0xFFFFFFFF:08x}"
+
+
 def panic_signature(location: str, message: str, *, crate_relative: bool = False) -> str:
     """The reel's crash signature: site without column, first message line with
     hashes and numbers collapsed, cut at 160 characters. Ledger rows
     (`crate_relative`) also scrub absolute paths from the message; the reel's
-    issue keys stay byte for byte."""
+    issue keys stay byte for byte. An unsupported guest instruction is
+    `cpu:unsupported-instruction ...` with its word and PC."""
+    if cpu := unsupported_instruction_signature(message):
+        return cpu
     first = message.splitlines()[0] if message else ""
     if crate_relative:
         first = scrub_paths(first)

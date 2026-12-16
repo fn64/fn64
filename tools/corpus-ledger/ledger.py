@@ -852,7 +852,8 @@ def cmd_resign(args) -> None:
             raw = json.loads(r["raw"]) if r["raw"] else None
             texts = list(normalize.strings(raw))
             selector = raw.get(normalize.COMBINER_SELECTOR) if isinstance(raw, dict) else None
-            new = signature.selector_signature(signature.command_signature(r["signature"], texts), texts, selector)
+            new = signature.unsupported_instruction_signature("\n".join(texts)) \
+                or signature.selector_signature(signature.command_signature(r["signature"], texts), texts, selector)
             # Stored text cut before the reason never undoes a reason a lane supplied.
             unknown = new.endswith(signature.REASON_UNKNOWN) and (r["run_id"], r["rom_sha256"]) in current
             if new != r["signature"] and not unknown:

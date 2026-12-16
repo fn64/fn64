@@ -910,7 +910,12 @@ Ledger panic signatures keep the line (`a.rs:969 | panic N`); a reel key is
 their `signature.line_free` form (`a.rs | panic N`). Older reel passes, and
 their signatures.json, used the ledger's form. Sweep probes print locations
 relative to `crates/` (`fn64-abi/src/x.rs:1:2`), which the ledger reads as
-`crates/fn64-abi/...` where the reel, as before, cuts to the file name. Ledger
+`crates/fn64-abi/...` where the reel, as before, cuts to the file name. A
+panic that reports fn64-abi's `UnsupportedInstruction` fault is
+`cpu:unsupported-instruction <major opcode> word=0x... pc=0x...` instead,
+because the word and PC tell one missing instruction from another; owners.json
+routes it to Lane 9, and `ledger resign` re-signs stored rows from their raw
+text. Its class stays `panic`. Ledger
 signatures also remove absolute paths from a message, so no signature carries a
 host path, a user name, a worktree or a ROM file name, and the same panic reads
 the same from every checkout:
