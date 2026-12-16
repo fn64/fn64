@@ -735,11 +735,13 @@ mod tests {
         configure_ntsc();
         // 32000 Hz: dacRate = round(48681812/32000) = round(1521.3) = 1521;
         // true rate = 48681812 / 1521 = 32006. Distinct from the input.
+        assert_eq!(crate::ai_rate_hz(), None, "AI_DACRATE resets to 0: no rate programmed yet");
         let mut ctx = ctx_zeroed();
         ctx.r4 = 32000;
         ctx.r2 = 0xBADD_C0DE; // stale $v0 the bug would leave in place.
         unsafe { osAiSetFrequency_recomp(std::ptr::null_mut(), &mut ctx as *mut _) };
         assert_eq!(ctx.r2, 32006, "true DAC rate 48681812/1521");
+        assert_eq!(crate::ai_rate_hz(), Some(32006), "the programmed rate reads back as the shim returned it");
         let snapshot = with_host(|host| host.device_fabric.snapshot());
         assert_eq!(snapshot.ai_dacrate, 1_520);
         assert_eq!(snapshot.ai_bitrate, 15);

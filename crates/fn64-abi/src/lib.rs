@@ -1372,6 +1372,17 @@ pub fn configure_tv_type(tv_type: fn64_runtime::TvType) -> Option<u64> {
     })
 }
 
+/// The AI DAC sample rate in whole Hz, `VI_CLOCK / (AI_DACRATE + 1)` (the public AI register
+/// contract `osAiSetFrequency` returns), from the device fabric's `AI_DACRATE` however the guest
+/// wrote it. `None` until the guest programs a rate: the register resets to 0, which no admitted
+/// rate encodes.
+pub fn ai_rate_hz() -> Option<u32> {
+    with_host(|host| {
+        let dacrate = host.device_fabric.ai_dacrate();
+        (dacrate != 0).then(|| host.device_fabric.tv_type().unwrap_or_default().vi_clock_hz() / (dacrate + 1))
+    })
+}
+
 /// Active public video clock. Hosts that have not installed IPL state retain
 /// the historical NTSC default; real boot allocations call
 /// [`configure_tv_type`] before guest code starts.

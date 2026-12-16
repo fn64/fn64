@@ -199,6 +199,9 @@ struct Trace {
     /// Cumulative AI buffers and nonzero PCM samples, sampled once per second.
     ai_buffers: Vec<u64>,
     audio_nonzero: Vec<u64>,
+    /// `[field, hz]` each time the AI DAC rate the guest programmed (`fn64_abi::ai_rate_hz`)
+    /// changed, observed at the end of that field; 0 Hz means no rate is programmed.
+    ai_rate_changes: Vec<(u64, u32)>,
     /// Cumulative SI DMAs started (all PIF traffic, not only pad reads),
     /// sampled once per second: the guest's side of the polling cadence.
     si_dma: Vec<u64>,
@@ -234,6 +237,8 @@ struct Record<'a> {
     emulation_secs: f64,
     wall_secs: f64,
     crash: Option<CrashInfo>,
+    /// The AI DAC rate programmed when the run ended, in Hz; None when none was.
+    ai_rate_hz: Option<u32>,
     trace: &'a Trace,
 }
 
@@ -261,6 +266,7 @@ fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Re
         emulation_secs: run.emulation_secs,
         wall_secs: run.started.elapsed().as_secs_f64(),
         crash,
+        ai_rate_hz: run.trace.ai_rate_changes.last().map(|&(_, hz)| hz).filter(|&hz| hz != 0),
         trace: &run.trace,
     };
     let tmp = args.out_dir.join("run.json.tmp");
@@ -596,6 +602,7 @@ fn main() {
         let changed = latest.drain();
         let (gfx_tasks, _) = fn64_abi::task_counts();
         let audio_stats = fn64_abi::audio_output_stats();
+        let ai_rate_hz = fn64_abi::ai_rate_hz().unwrap_or(0);
         let si_dma = fn64_abi::device_trace_summary().si_dma_started;
         let snap = args.snap_every_fields > 0
             && (field / args.snap_every_fields) != ((field + delta) / args.snap_every_fields);
@@ -603,6 +610,9 @@ fn main() {
             run.emulation_secs = budget.used_secs();
             let t = &mut run.trace;
             t.gfx_tasks = gfx_tasks;
+            if t.ai_rate_changes.last().map_or(0, |&(_, hz)| hz) != ai_rate_hz {
+                t.ai_rate_changes.push((field, ai_rate_hz));
+            }
             if let Some(i) = current_hold {
                 if pad != PadState::NEUTRAL {
                     t.holds[i].reads = t.holds[i].reads.saturating_add(field_reads);

@@ -26,6 +26,14 @@ for every emulated 60 Hz VI field:
   anything.
 - **Audio:** cumulative AI buffers and nonzero PCM samples, sampled once per
   emulated second.
+- **AI rate (diagnostic):** the AI DAC rate the guest programmed,
+  `VI_CLOCK / (AI_DACRATE + 1)` from the device's `AI_DACRATE`, whether
+  `osAiSetFrequency` or a raw register write set it. The probe reads it at the
+  end of every field. `trace.ai_rate_changes` lists `[field, hz]` each time it
+  changes, with 0 Hz meaning no rate is programmed. `ai_rate_hz` is the rate
+  at the end of the run, or null if none is programmed. The probe boots every
+  ROM as NTSC, so a PAL game's rate reads against the NTSC video clock. No
+  verdict reads it yet.
 
 ## Attribution: why a divergence means "input did it"
 
