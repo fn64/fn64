@@ -221,10 +221,10 @@ pub(super) fn emit_bank_cop0_guard(
     let _ = writeln!(out, "            }}");
 }
 
-/// Emit the Status.CU1 check before any COP1-visible effect. A branch checks
-/// before its delay slot; a COP1 delay instruction checks after the branch has
+/// Guard optional coprocessors before any visible effect. A branch checks
+/// before its delay slot; a delay instruction checks after the branch has
 /// retired and therefore reports the branch EPC with Cause.BD set.
-pub(super) fn emit_bank_cop1_guard(
+pub(super) fn emit_bank_optional_coprocessor_guard(
     out: &mut String,
     instr: Instruction,
     fault_vram: u32,
@@ -233,10 +233,11 @@ pub(super) fn emit_bank_cop1_guard(
     bank: BankId,
     already_counted: bool,
 ) {
-    if !instr.requires_cop1() {
+    let Some(unit) = instr.optional_coprocessor() else {
         return;
-    }
-    let _ = writeln!(out, "            if ctx.cop0_status & (1 << 29) == 0 {{");
+    };
+    let bit = 28 + unit;
+    let _ = writeln!(out, "            if ctx.cop0_status & (1 << {bit}) == 0 {{");
     if !already_counted {
         let _ = writeln!(out, "                executed += 1;");
     }
@@ -254,7 +255,7 @@ pub(super) fn emit_bank_cop1_guard(
     let _ = writeln!(out, "                        branch_delay: {branch_delay},");
     let _ = writeln!(out, "                        instruction_code: 0,");
     let _ = writeln!(out, "                        bad_vaddr: None,");
-    let _ = writeln!(out, "                        coprocessor: Some(1),");
+    let _ = writeln!(out, "                        coprocessor: Some({unit}),");
     let _ = writeln!(out, "                    }},");
     let _ = writeln!(out, "                }}));");
     let _ = writeln!(out, "            }}");

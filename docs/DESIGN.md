@@ -1591,6 +1591,12 @@ renderer; generated shards retain their bounded low-memory profiles. The
 measured executor window fell from 49.584 s to 16.592 s without changing the
 step, simulation-time, device/task, or render-error observations.
 
+The arbitrary-PC interpreter and generated banks check Status.CU2 before
+any COP2 move, operation, branch or memory transfer. When clear, ExcCode 11
+and Cause.CE = 2 identify Coprocessor Unusable. A fault in a delay slot keeps
+the branch EPC and sets Cause.BD (NEC VR4300 User's Manual, p. 193).
+Enabled COP2 operations remain unsupported.
+
 Reserved words in a dense bank now emit the architectural RI
 exception (ExcCode 10), including
 precise EPC/BD in a delay slot, rather than failing Rust code generation. The

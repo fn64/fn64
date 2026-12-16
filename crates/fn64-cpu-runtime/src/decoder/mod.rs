@@ -1074,9 +1074,8 @@ pub enum Instruction {
 
     // --- COP2 (unused coprocessor) stubs (opcode 0x12) ---
     //
-    // COP2 is not wired to anything on the N64; libultra never uses it and no
-    // ordinary game touches it. We decode the move ops so an unexpected COP2
-    // instruction is a *named loud trap* rather than a bare `Unknown` word.
+    // Keep COP2 encodings distinct from reserved words. CU2 clear takes
+    // Coprocessor Unusable even when the operation itself is unsupported.
     /// Move-from COP2. `MFC2 rt, rd`.
     Mfc2 {
         rt: Reg,
@@ -1314,6 +1313,19 @@ impl Instruction {
                 | Bc1tl { .. }
                 | Bc1fl { .. }
         )
+    }
+
+    /// Optional units governed by Status.CU even in kernel mode. CP0 has a
+    /// separate kernel-mode override (VR4300 User's Manual, p. 193).
+    pub const fn optional_coprocessor(&self) -> Option<u8> {
+        use Instruction::*;
+        match self {
+            Mfc2 { .. } | Mtc2 { .. } | Cfc2 { .. } | Ctc2 { .. } | Dmfc2 { .. }
+            | Dmtc2 { .. } | Cop2Op { .. } | Lwc2 { .. } | Ldc2 { .. } | Swc2 { .. }
+            | Sdc2 { .. } => Some(2),
+            _ if self.requires_cop1() => Some(1),
+            _ => None,
+        }
     }
 
     /// Whether this instruction is a control-transfer whose *following*

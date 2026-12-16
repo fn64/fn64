@@ -938,6 +938,28 @@ fn programs() -> Vec<Program> {
             init_mem: &[],
         },
         Program {
+            name: "p_cop2_disabled_op",
+            bank: 0x44,
+            vram: BASE,
+            words: &[0x4A00_0001],
+            entry: BASE,
+            budget: 2,
+            init_regs: &[],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        Program {
+            name: "p_cop2_disabled_delay_load",
+            bank: 0x45,
+            vram: BASE,
+            words: &[0x1000_0001, 0xC802_0001, 0],
+            entry: BASE,
+            budget: 4,
+            init_regs: &[],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        Program {
             name: "p_cop0_user_mfc0",
             bank: 0x33,
             vram: BASE,
@@ -1675,6 +1697,23 @@ fn check(
     assert_float_to_float_case(name, bank, vram, &aot_run, &aot_state);
     assert_cop0_authority_case(name, bank, vram, &interp_run, &interp_state);
     assert_cop0_authority_case(name, bank, vram, &aot_run, &aot_state);
+
+    if name.starts_with("p_cop2_disabled_") {{
+        let delay = name == "p_cop2_disabled_delay_load";
+        let at = if delay {{ vram + 4 }} else {{ vram }};
+        assert_eq!(interp_run.instructions, if delay {{ 2 }} else {{ 1 }});
+        assert_eq!(interp_run.exit, BlockExit::Fault(CpuFault {{
+            at: ExecutionKey::new(bank, GuestPc::new(at)),
+            kind: CpuFaultKind::Exception {{
+                exception: CpuException::CoprocessorUnusable,
+                epc: GuestPc::new(vram),
+                branch_delay: delay,
+                instruction_code: 0,
+                bad_vaddr: None,
+                coprocessor: Some(2),
+            }},
+        }}));
+    }}
 
     if matches!(name, "p_jal" | "p_bgezal_taken" | "p_bgezall_taken") {{
         assert_eq!(interp_run.instructions, 2);

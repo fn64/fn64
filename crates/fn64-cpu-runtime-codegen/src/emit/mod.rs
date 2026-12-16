@@ -708,7 +708,7 @@ fn emit_dense_bank_runner_inner(
         if !instr.has_delay_slot() {
             emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(instr_word), dense_prev, instr_word);
         }
-        emit_bank_cop1_guard(&mut out, instr, vram, vram, false, bank, false);
+        emit_bank_optional_coprocessor_guard(&mut out, instr, vram, vram, false, bank, false);
         if instr.has_delay_slot() {
             let Some(delay_word) = words.get(index + 1).copied().or(delay_lookahead) else {
                 // When the preceding word (either inside this shard or at the
@@ -990,7 +990,7 @@ fn emit_sparse_bank_runner_inner(
         if !instr.has_delay_slot() {
             emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(raw[&vram]), sparse_prev, raw[&vram]);
         }
-        emit_bank_cop1_guard(&mut out, instr, vram, vram, false, bank.bank, false);
+        emit_bank_optional_coprocessor_guard(&mut out, instr, vram, vram, false, bank.bank, false);
         let delay_vram = vram.checked_add(4);
         let delay = delay_vram.and_then(|address| instrs.get(&address).copied());
         if instr.has_delay_slot() && delay.is_none() {
@@ -1227,7 +1227,7 @@ fn emit_bank_control_transfer(
                 emit_data_control_word(out, delay_vram);
             } else {
                 emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
-                emit_bank_cop1_guard(out, delay, delay_vram, vram, true, bank, true);
+                emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
                 if !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)

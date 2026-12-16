@@ -1548,6 +1548,8 @@ fn canonical_unified_unsupported_dynamic_word_is_loud_with_prior_count() {
     put_physical_word(&mut storage, dynamic_pc.get() & 0x1fff_ffff, 0x4800_0000); // mfc2 zero,cop2r0
     let mut mem = Rdram::new(&mut storage);
     let mut ctx = RsContext::new();
+    // CU2 clear takes the guest CpU vector before unsupported-op accounting.
+    ctx.cop0_status |= 1 << 30;
 
     let run = dispatch_unified_catalog_slice(
         &live,

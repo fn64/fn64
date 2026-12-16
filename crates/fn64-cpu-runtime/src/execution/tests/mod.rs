@@ -618,7 +618,7 @@ use programs::mapped_observation_bank;
     #[test]
     fn coprocessor_unusable_exception_records_cause_ce() {
         let bank = BankId::new(11);
-        for coprocessor in [0, 1] {
+        for coprocessor in [0, 1, 2] {
             let mut ctx = RecompContext::new();
             ctx.cop0_cause = 3 << 28;
             let fault = CpuFault {

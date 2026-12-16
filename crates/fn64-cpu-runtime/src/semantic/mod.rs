@@ -50,14 +50,13 @@
 //!
 //! COP1 transfers, memory operations, branches, arithmetic, conditional moves,
 //! comparisons, and conversions share the AOT lane's softfloat/FCSR helpers;
-//! disabled COP1 use becomes a typed Coprocessor Unusable fault. Their register
-//! accesses use the physical-FGR model: FR=0 singles address each physical low
+//! disabled COP1 or COP2 use becomes a typed Coprocessor Unusable fault.
+//! COP1 accesses use the physical-FGR model: FR=0 singles address each physical low
 //! word, FR=0 doubles require an even register and join adjacent low words, and
 //! FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
 //! (`ADDI`/`ADD`/`SUB`/`DADDI`/`DADD`/`DSUB`) raises a typed
 //! [`CpuException::IntegerOverflow`] without modifying the destination
-//! register. Explicitly OUT are COP2, `SYSCALL`/`BREAK`, conditional traps,
-//! 64-bit instruction admission, and the remaining privileged-CPU surface.
+//! register. Enabled COP2 operations remain unsupported.
 //! Unsupported decoded instructions remain loud [`StepFault::Unsupported`]s.
 //! Canonical 32-bit instruction translation is supplied by the one-unit
 //! [`crate::fetch::run_mapped_bank`] wrapper, which fetches by physical identity
@@ -1461,12 +1460,12 @@ impl Interp<'_> {
             });
         }
 
-        // Status.CU1 guard: a COP1-visible instruction with coprocessor 1
-        // disabled (Status bit 29 clear) is a Coprocessor Unusable exception
-        // (ExcCode 11, coprocessor 1), identical to the AOT bank lane's
-        // `emit_bank_cop1_guard`. Checked before the op runs so the two lanes
-        // agree on the fault vs. execute decision.
-        if instr.requires_cop1() && ctx.cop0_status & (1 << 29) == 0 {
+        // VR4300 §6, Coprocessor Unusable precedes memory access and
+        // unsupported-operation handling, including in a delay slot.
+        if let Some(unit) = instr
+            .optional_coprocessor()
+            .filter(|unit| ctx.cop0_status & (1 << (28 + unit)) == 0)
+        {
             return Err(StepFault::Cpu {
                 fault: CpuFault {
                     at: self.key(site.pc),
@@ -1476,7 +1475,7 @@ impl Interp<'_> {
                         branch_delay: site.branch_delay,
                         instruction_code: 0,
                         bad_vaddr: None,
-                        coprocessor: Some(1),
+                        coprocessor: Some(unit),
                     },
                 },
                 attempted: if site.branch_delay { 2 } else { 1 },

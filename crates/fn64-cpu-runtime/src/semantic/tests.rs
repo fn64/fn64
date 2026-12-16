@@ -1725,6 +1725,42 @@
     }
 
     #[test]
+    fn disabled_cop2_faults_before_decoding_effects_or_accessing_memory() {
+        for word in [
+            0x4802_0000, 0x4822_0000, 0x4842_0000, 0x4882_0000, 0x48A2_0000, 0x48C2_0000,
+            0x4900_0001, 0x4A00_0001, 0xC802_0001, 0xD802_0001, 0xE802_0001, 0xF802_0001,
+        ] {
+            let catalog = catalog_of(&[word]);
+            let mut ctx = RecompContext::new();
+            ctx.cop0_status = 1 << 29;
+            ctx.set_r(2, u64::MAX);
+            let result = run(&catalog, VA, 2, &mut ctx).unwrap();
+            assert_eq!(result.instructions, 1);
+            assert_eq!(ctx.r(2), u64::MAX);
+            assert!(matches!(
+                result.exit,
+                BlockExit::Fault(CpuFault {
+                    kind: CpuFaultKind::Exception {
+                        exception: CpuException::CoprocessorUnusable,
+                        coprocessor: Some(2),
+                        ..
+                    },
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn enabled_cop2_keeps_unsupported_operations_loud() {
+        let word = 0x4A00_0001;
+        let catalog = catalog_of(&[word]);
+        let mut ctx = RecompContext::new();
+        ctx.cop0_status = 1 << 30;
+        assert_eq!(run(&catalog, VA, 2, &mut ctx).unwrap_err().word, word);
+    }
+
+    #[test]
     fn disabled_cop1_moves_fault_before_fpr_or_fcsr_mutation() {
         for word in [
             0x4482_1800, // mtc1 $v0,$f3
