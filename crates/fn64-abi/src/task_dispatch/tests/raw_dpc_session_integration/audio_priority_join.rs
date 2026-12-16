@@ -558,8 +558,8 @@ pub(super) fn dispatch_and_park_gated_task(
 /// `threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification`
 /// uses, so the two runs coalesce into one transactional task batch. Member 0
 /// at DMEM `0x100` is a TMEM load; member 1 at `0x200` is a TMEM load plus
-/// FullSync. It must be TMEM-load bearing: the production plan/execute path
-/// refuses a batch that reaches execution with zero TMEM loads.
+/// FullSync. Both carry a TMEM load, so the batch stages a physical TMEM
+/// successor.
 pub(super) fn start_gated_batch(
     rdram: &mut [u8],
     gate: &GateHandles,

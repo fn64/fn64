@@ -2545,8 +2545,7 @@ fn sync_only_words() -> Vec<u32> {
 /// A packet of nothing but durable RDP register writes: `SetOtherMode`
 /// and `SetCombine`, which `PlanCollector` folds into
 /// `draw.other_mode`/`draw.combine` and pushes onto no command
-/// list. Two real wire commands, zero completable ones -- the only
-/// shape `NoCompletedLoads` still refuses.
+/// list. Two real wire commands and no load, draw or sync (#279).
 fn state_only_words() -> Vec<u32> {
     let mut words = Vec::new();
     // Two-cycle, so the folded value differs from the power-on register.

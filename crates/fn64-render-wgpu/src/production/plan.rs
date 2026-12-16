@@ -155,9 +155,6 @@ pub(super) struct PlanCollector {
     /// able to account for every command it carried instead of silently
     /// losing one.
     pub(super) full_sync_sites: Vec<(u32, fn64_render::RdpFullSyncSite)>,
-    /// A proven zero-pixel draw can retire a packet with no raster work.
-    pub(super) has_empty_texrect: bool,
-    pub(super) has_empty_fill: bool,
     /// The wire command index each admitted triangle was produced at,
     /// parallel to `triangles` and pushed at the same site each
     /// `PlannedTriangle` is.
@@ -245,8 +242,6 @@ impl PlanCollector {
             triangles: Vec::new(),
             fills: Vec::new(),
             full_sync_sites: Vec::new(),
-            has_empty_texrect: false,
-            has_empty_fill: false,
             triangle_commands: Vec::new(),
             texrect_commands: Vec::new(),
             raw_triangle_commands: Vec::new(),
@@ -278,7 +273,6 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                 if *source == TriangleSource::TextureRectangle
                     && texrect_accesses.is_some_and(|span| span.access_count == 0)
                 {
-                    self.has_empty_texrect = true;
                     return;
                 }
                 let triangle_index = self.triangles.len();
@@ -512,7 +506,6 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
             // rather than failing to compile.
             RawDpcSemanticCommandRef::FillRectangle(fill) => {
                 if fill.access_count == 0 {
-                    self.has_empty_fill = true;
                     return;
                 }
                 self.fills.push((

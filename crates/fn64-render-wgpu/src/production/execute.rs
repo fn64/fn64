@@ -195,7 +195,9 @@ pub(super) enum StagedOutcome {
     /// interrupt line, both scheduled by the device fabric, never by this
     /// backend. Both are genuinely completable packets with nothing for
     /// this backend to raster, which is a different statement from having
-    /// nothing to do.
+    /// nothing to do. A packet of state commands alone (#279) is the same
+    /// case: its whole effect is the durable state delta `plan_raw_dpc`
+    /// already applied.
     ///
     /// The variant makes no zero-write *claim*: the destination proves it.
     /// `complete_execution_preserving_physical` builds its own explicitly
@@ -353,8 +355,8 @@ pub enum WgpuRawDpcExecutionError {
     MissingCapturedSourceAccess {
         access_index: u32,
     },
-    /// A plan with no completable color draw, TMEM load, or full sync.
-    NoCompletedLoads,
+    /// A plan that carried no command at all.
+    NoCommands,
     Physical(PhysicalTmemError),
     Effect(ValidationError),
     Coordinator(ValidationError),
@@ -694,9 +696,7 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 formatter,
                 "submitted packet TMEM-source access index {access_index} has no captured binding"
             ),
-            Self::NoCompletedLoads => {
-                formatter.write_str("raw-DPC plan reached execution with zero TMEM loads")
-            }
+            Self::NoCommands => formatter.write_str("raw-DPC plan reached execution with no command"),
             Self::Physical(error) => write!(formatter, "physical TMEM staging failed: {error}"),
             Self::Effect(error) => write!(formatter, "backend effect report failed: {error}"),
             Self::Coordinator(error) => write!(formatter, "coordinator execution failed: {error}"),
@@ -1985,8 +1985,9 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
 /// its own proposed effects, and derive this transaction's
 /// `into_physical_successor` (T3 Phase A) candidate. Returns
 /// `StagedOutcome::NoPhysicalSuccessor` instead of staging anything when
-/// the plan has zero TMEM loads but still carries a completable command --
-/// an admitted triangle, a clipped-away texrect, or a `SYNC_FULL` site.
+/// the plan has zero TMEM loads and declares no write but still carries a
+/// command -- an admitted triangle, a clipped-away draw, a `SYNC_FULL` site,
+/// or state commands alone.
 pub(super) fn stage_and_report(
     collector: &mut ExecutionCollector<'_>,
     packet: &WorkloadPacket,
@@ -2467,7 +2468,7 @@ pub(super) fn stage_and_report(
             // (§1c: route to the coordinator's preserving-physical
             // completion, never to `complete_execution`, which has no
             // successor to offer for an empty transaction) from "this plan
-            // carries no command at all" (still `NoCompletedLoads`).
+            // carries no command at all" (`NoCommands`).
             //
             // **A `SYNC_FULL` site is such a command, and refusing it was
             // this guard's defect.** Measured on the real ROM through the
@@ -2498,12 +2499,22 @@ pub(super) fn stage_and_report(
             //
             // A clipped texrect or clipped fill also completes with no writes,
             // even when the packet stages no load and carries no other draw.
-            return if collector.plan.triangles.is_empty()
-                && collector.plan.full_sync_sites.is_empty()
-                && !collector.plan.has_empty_texrect
-                && !collector.plan.has_empty_fill
-            {
-                Err(WgpuRawDpcExecutionError::NoCompletedLoads)
+            //
+            // **So does a packet of state commands alone** (#279). The RDP
+            // consumes every command it is handed; `SetOtherMode`,
+            // `SetCombine`, `SetColorImage`, the colour registers and the
+            // pipe/tile/load syncs change RDP state and write no pixel (SGI
+            // *RDP Command Summary*). DPC_CURRENT still reaches END. This backend already applied the packet's state
+            // delta to its durable `rdp_state` at plan time, so completing
+            // here loses nothing. `fn64-render-reference` executes the same
+            // shape (`raw_dpc_and_f3dex2_hle_share_one_persistent_rdp_register_file`).
+            // Measured on two corpus ROMs: 29- and
+            // 33-command packets with no load, draw or sync aborted here
+            // within 50-76 fields of boot.
+            //
+            // Only a plan that carried no command at all is incoherent.
+            return if collector.plan.next_command_index == 0 {
+                Err(WgpuRawDpcExecutionError::NoCommands)
             } else {
                 Ok(StagedOutcome::NoPhysicalSuccessor)
             };

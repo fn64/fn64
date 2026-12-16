@@ -1011,9 +1011,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     // Valid 0-pixel hardware draw (RT64 `FixedRect::isEmpty()`
                     // early return / `fn64-render-reference/src/raster/draw.rs:460`).
                     // Preserve empty-texrect identity through the adapter with a
-                    // zero-count span so `PlanCollector` sets `has_empty_texrect`
-                    // and load-free packets retire cleanly instead of failing with
-                    // `NoCompletedLoads`.
+                    // zero-count span so `PlanCollector` skips it as a 0-pixel
+                    // draw rather than scheduling it.
                     writer.push_triangle(RdpTriangleCommand {
                         location,
                         raw_words: raw_words.into_boxed_slice(),

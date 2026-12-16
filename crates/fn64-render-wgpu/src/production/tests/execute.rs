@@ -2653,7 +2653,7 @@ fn a_triangle_only_packet_reaches_the_draw_rather_than_a_stage_and_report_refusa
 ///
 /// Measured on the real ROM through the all-Rust lane
 /// (`FN64_RECOMP=rs`, `FN64_RENDER=wgpu`), the packet that reached
-/// `NoCompletedLoads` is exactly one wire command --
+/// the zero-loads refusal (now `NoCommands`) is exactly one wire command --
 /// `wire_opcode = 0xE9` (`G_RDPFULLSYNC`), raw words
 /// `[0xE9000000, 0x07000000]` -- with **zero** loads, triangles,
 /// texrects and fills, and a single `ResourceAccess`:
@@ -2761,49 +2761,62 @@ fn the_sync_only_fixture_really_is_one_sync_command_with_no_executable_work() {
     );
 }
 
-/// **The arm the sync fix deliberately KEPT, pinned so it cannot be
-/// widened away.**
+/// **A packet of state commands alone retires with zero writes (#279).**
 ///
-/// Admitting the sync-only packet above narrowed `NoCompletedLoads` to
-/// "no load, no triangle, AND no sync". Without this test, deleting the
-/// refusal outright -- routing every load-free plan to
-/// `NoPhysicalSuccessor` -- passes the whole suite, so nothing would
-/// distinguish the correct narrowing from simply dropping the guard.
-/// (Measured: that exact mutant survives the suite without this test.)
-///
-/// The fixture is a packet of `SetOtherMode`/`SetCombine` and nothing
-/// else: pure durable RDP register writes, which `PlanCollector` folds
-/// into `draw.other_mode`/`draw.combine` and pushes onto no
-/// command list at all. It therefore carries zero loads, zero
-/// triangles, zero texrects, zero fills and zero `SYNC_FULL` sites --
-/// the one shape that genuinely has no command whose completion this
-/// backend could account for, and the only shape this refusal still
-/// names.
+/// The RDP consumes every command it is handed. `SetOtherMode` and
+/// `SetCombine` change RDP state and write no pixel, and DPC_CURRENT still
+/// reaches END (SGI *RDP Command Summary*). Two
+/// corpus ROMs aborted within 76 fields of boot on 29- and 33-command
+/// packets of this shape. `plan_raw_dpc` applies the packet's state delta to
+/// the durable `rdp_state`; this pins that the delta survives execution and
+/// publication, and that the packet takes the TMEM-preserving completion.
 #[test]
-fn a_plan_with_no_load_no_triangle_and_no_sync_is_still_refused_by_name() {
+fn a_state_only_plan_retires_with_zero_writes_and_keeps_its_state() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
 
     let planned = plan_with_no_reads(&mut backend, &session, state_only_words());
     let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+    let submission = bound.submission();
+    let initial_identity = backend.physical_tmem().identity();
 
-    match backend.execute_raw_dpc(bound) {
-        Err(RenderError::Backend { reason, .. }) => assert_eq!(
-            reason,
-            WgpuRawDpcExecutionError::NoCompletedLoads.to_string(),
-            "a plan carrying only durable register writes has no completable command;                  admitting it would mean the sync fix widened the refusal away instead of                  narrowing it"
-        ),
-        other => panic!(
-            "a plan with no load, no triangle and no sync must be refused by name, got                  {other:?}"
-        ),
-    }
+    let prepared = backend
+        .execute_raw_dpc(bound)
+        .expect("a packet of state commands alone must execute");
+    assert!(
+        !backend.has_pending_fill_publication(),
+        "a state-only packet stages no color-target write"
+    );
+    assert!(
+        backend
+            .staged_guest_render_target_writes(submission)
+            .is_empty(),
+        "a state-only packet stages no render-target write"
+    );
+    let committed = session.commit_zero_guest_writes(prepared).unwrap();
+
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    let capsule = session.seal_publication(committed, ready).unwrap();
+
+    let outcome = backend.publish_raw_dpc(capsule);
+    assert_eq!(outcome.submission(), submission);
+    assert_eq!(
+        backend.physical_tmem().identity(),
+        initial_identity,
+        "state commands touch no TMEM, so the preserving completion must be the one used"
+    );
+    assert!(
+        backend.rdp_state().other_mode() == crate::state::OtherMode::from_wire(1 << 20, 0),
+        "the packet's SetOtherMode must persist into the state the next packet plans against"
+    );
 }
 
-/// **Positive control for the refusal fixture above.** Proves the
-/// state-only packet really carries none of the three completable
-/// command kinds -- otherwise the refusal it asserts could be firing
-/// for some other reason entirely.
+/// **Positive control for the state-only fixture above.** Proves the
+/// packet really carries no load, draw or sync, so the test above
+/// exercises the state-only shape and not some other completion route.
 #[test]
-fn the_state_only_fixture_really_carries_no_completable_command() {
+fn the_state_only_fixture_really_carries_no_load_draw_or_sync() {
     let plan = plan_of_no_reads(state_only_words());
 
     assert!(plan.loads.is_empty(), "no TMEM loads");
@@ -2813,7 +2826,7 @@ fn the_state_only_fixture_really_carries_no_completable_command() {
     assert!(plan.full_sync_sites.is_empty(), "no SYNC_FULL sites");
     assert_eq!(
         plan.next_command_index, 2,
-        "the packet is exactly two wire commands -- SetOtherMode and SetCombine -- so the              emptiness asserted above is emptiness of COMPLETABLE work, not an empty stream"
+        "the packet is exactly two wire commands -- SetOtherMode and SetCombine -- so the              emptiness asserted above is an absence of draws, not an empty stream"
     );
     assert!(
         plan.draw.other_mode == crate::state::OtherMode::from_wire(1 << 20, 0)
@@ -5132,11 +5145,10 @@ fn full_extent_alpha_rejected_combined_fill_preserves_nonzero_guest_seed_and_mat
 }
 
 /// An XBUS packet whose ONLY draw is a completely off-right or scissored-away
-/// 0-pixel `FillRectangle` retires cleanly with 0 writes (`has_empty_fill`),
-/// whereas an XBUS state-only packet with no draw/load/sync still fails loudly
-/// with `NoCompletedLoads`.
+/// 0-pixel `FillRectangle` retires cleanly with 0 writes, and so does an XBUS
+/// packet of state commands alone (#279).
 #[test]
-fn clipped_away_fill_only_xbus_packet_retires_with_zero_writes_while_state_only_refuses() {
+fn clipped_away_fill_only_and_state_only_xbus_packets_retire_with_zero_writes() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
 
@@ -5159,35 +5171,44 @@ fn clipped_away_fill_only_xbus_packet_retires_with_zero_writes_while_state_only_
     scissored_away.extend([word(0x2d, 0), (16 << 12) | 16]);
     scissored_away.extend(fill_rectangle(6, 0, 10, 3));
 
-    for (label, words) in [("off-right", off_right), ("scissored-away", scissored_away)] {
+    let mut state_only = Vec::new();
+    state_only.extend(fill_cycle_other_mode(0));
+    state_only.extend(set_color_image_rgba16());
+    state_only.extend(set_fill_color(0x1234_5678));
+
+    for (label, words) in [
+        ("off-right", off_right),
+        ("scissored-away", scissored_away),
+        ("state-only", state_only),
+    ] {
         let planned = backend
             .plan_raw_dpc(session.plan_request(xbus_capture(words)))
-            .unwrap_or_else(|e| panic!("{label} XBUS clipped-fill packet must plan cleanly: {e}"));
+            .unwrap_or_else(|e| panic!("{label} XBUS packet must plan cleanly: {e}"));
         assert!(
             planned.guest_read_plan().reads().is_empty(),
-            "{label} 0-pixel fill must declare 0 guest reads"
+            "{label} packet must declare 0 guest reads"
         );
         assert_eq!(
             planned.declared_color_write_bytes(),
             0,
-            "{label} 0-pixel fill must declare 0 color write bytes"
+            "{label} packet must declare 0 color write bytes"
         );
         let bound = session
             .finalize_and_submit(planned, DeferredGuestReadCapture::new(Vec::new()))
             .unwrap();
         let submission = bound.submission();
         let prepared = backend.execute_raw_dpc(bound).unwrap_or_else(|e| {
-            panic!("{label} XBUS clipped-fill packet must retire cleanly: {e}")
+            panic!("{label} XBUS packet must retire cleanly: {e}")
         });
         assert!(
             backend
                 .staged_guest_render_target_writes(submission)
                 .is_empty(),
-            "{label} 0-pixel fill must stage 0 render-target writes"
+            "{label} packet must stage 0 render-target writes"
         );
         let committed = session
             .commit_zero_guest_writes(prepared)
-            .expect("0-write clipped fill commits through commit_zero_guest_writes");
+            .expect("0-write packet commits through commit_zero_guest_writes");
         let mut fabric = admitted_fabric();
         let token = fabric.pending_dpc_submission().unwrap().token;
         let ready = fabric.prepare_dpc_commit(token).unwrap();
@@ -5197,28 +5218,7 @@ fn clipped_away_fill_only_xbus_packet_retires_with_zero_writes_while_state_only_
 
     assert!(
         backend.color_targets().is_none(),
-        "retiring 0-pixel clipped fills must not fabricate a ColorTargetRegistry resident"
-    );
-
-    // Control: a state-only XBUS packet (no draw, no TMEM load, no FullSync)
-    // must STILL fail loudly with `NoCompletedLoads`.
-    let mut state_only = Vec::new();
-    state_only.extend(fill_cycle_other_mode(0));
-    state_only.extend(set_color_image_rgba16());
-    state_only.extend(set_fill_color(0x1234_5678));
-    let planned_state = backend
-        .plan_raw_dpc(session.plan_request(xbus_capture(state_only)))
-        .expect("state-only XBUS packet plans cleanly");
-    let bound_state = session
-        .finalize_and_submit(planned_state, DeferredGuestReadCapture::new(Vec::new()))
-        .unwrap();
-    let err = backend
-        .execute_raw_dpc(bound_state)
-        .expect_err("state-only XBUS packet must still refuse with NoCompletedLoads");
-    let msg = err.to_string();
-    assert!(
-        msg.contains(&WgpuRawDpcExecutionError::NoCompletedLoads.to_string()),
-        "expected NoCompletedLoads on state-only XBUS packet, got: {msg}"
+        "retiring 0-write packets must not fabricate a ColorTargetRegistry resident"
     );
 }
 
