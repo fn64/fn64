@@ -21,7 +21,7 @@ impl Load {
                 0xf400_0000 | (4 * s + 3) << 12 | (4 * t + 1),
                 (4 * (s + 1) + 2) << 12 | (4 * (t + 1) + 3),
             ),
-            Load::Tlut => (0xf000_0000 | s << 12 | t, 2 << 14),
+            Load::Tlut => (0xf000_0000 | s << 14 | t << 2, (s + 2) << 14 | t << 2),
         }
     }
 
@@ -30,7 +30,8 @@ impl Load {
     // Enumerate each source texel, coalescing shared 4-bit bytes within each row.
     fn source_rows(self, width: usize, size: u32, s: usize, t: usize) -> Vec<Vec<usize>> {
         if matches!(self, Load::Tlut) {
-            return vec![(0..6).collect()]; // Three 16-bit entries from the image base.
+            let start = 2 * (t * width + s);
+            return vec![(start..start + 6).collect()];
         }
         let rows = if matches!(self, Load::Tile) { 2 } else { 1 };
         (t..t + rows)
@@ -198,10 +199,20 @@ fn rejects_inverted_block_span() {
 
 #[test]
 fn palette_entry_count_boundary() {
-    let logical = [0x55; BASE + 516];
+    let mut logical = [0x55; BASE + 516];
+    logical[BASE + 12..BASE + 16].copy_from_slice(&[1, 2, 3, 4]);
     for mode in [DlMode::F3dex2, DlMode::RawRdp] {
         for layout in [RdramLayout::BigEndian, RdramLayout::WordNative] {
             let inspect = |w1| dump(&logical, (0xf000_0000, w1), 0xfd10_0007, BASE, mode, layout);
+            let shifted = dump(
+                &logical, (0xf000_0000 | 2 << 14 | 4, 3 << 14 | 4), 0xfd10_0003, BASE, mode, layout,
+            ).unwrap();
+            assert_eq!(shifted.byte_len, 4);
+            assert_eq!(shifted.sha256_hex, format!("{:x}", Sha256::digest([1, 2, 3, 4])));
+            assert!(matches!(
+                dump(&logical, (0xf000_0000 | 5 << 14, 4 << 14), 0xfd10_0000, BASE, mode, layout),
+                Err(InspectError::InvalidArgument(msg)) if msg.contains("inverted source span")
+            ));
             let full = inspect(255 << 14).unwrap();
             assert_eq!(full.byte_len, 512);
             let error = inspect(256 << 14).unwrap_err();

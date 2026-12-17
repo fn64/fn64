@@ -246,9 +246,8 @@ pub(crate) fn next_task_input_ranges(header: &fn64_runtime::OsTaskHeader) -> Vec
 /// - `SetMaskImage`/`SetZImage` (`raw_dpc/mod.rs:1274-1296`): same 24-bit
 ///   address mask as the color image, no alignment gate. The depth buffer is
 ///   read AND written by the RDP, so it is a genuine race surface.
-/// - `LoadTLUT` (`tmem/wire.rs:366-446`): `((w1 >> 14) & 0x03ff) + 1` entries
-///   of two bytes each, read from the staged texture image base with no S/T
-///   offset (the public macros require zero SL/TL).
+/// - `LoadTLUT` (`tmem/wire.rs::tlut_source`): two bytes per entry
+///   across the inclusive integer S span, with T striding by image width.
 ///
 /// A *missing* range is the unsafe direction -- it turns a true overlap into a
 /// reported disjoint -- which is why the depth buffer and the palette load are
@@ -395,16 +394,13 @@ fn batch_ranges_from_words(words: &[u32], rdram_bytes: u32) -> Vec<PhysRange> {
                 }
             }
             RDP_LOAD_TLUT => {
-                // A palette read from the staged texture image base. Entry
-                // count is `((w1 >> 14) & 0x03ff) + 1` and each entry is two
-                // bytes, because the public `gDPLoadTLUT*` macros always stage
-                // a 16-bit source image (tmem/wire.rs:433-441). Unlike the
-                // tile loads this reads from the image base with no S/T
-                // offset, which the macros enforce by requiring zero SL/TL.
-                if let Some((address, _width, _bytes_per_texel)) = texture_image {
-                    let entries = ((w1 >> 14) & 0x03ff) + 1;
-                    if let Some(bytes) = entries.checked_mul(2) {
-                        if let Some(range) = PhysRange::from_start_len(address, bytes) {
+                if let Some((address, width, _)) = texture_image {
+                    let row = ((w0 >> 2) & 0x03ff) * width;
+                    let first = (w0 >> 14) & 0x03ff;
+                    let last = (w1 >> 14) & 0x03ff;
+                    if let Some(span) = last.checked_sub(first) {
+                        let start = address + 2 * (row + first);
+                        if let Some(range) = PhysRange::from_start_len(start, 2 * (span + 1)) {
                             ranges.push(range);
                         }
                     }
@@ -854,6 +850,26 @@ mod tests {
             0x0010_0000 + 256 * 2,
             "256 entries of two bytes each"
         );
+    }
+
+    #[test]
+    fn load_tlut_nonzero_sl_covers_only_the_selected_entries() {
+        let ranges = batch_ranges_from_words(
+            &[0xfd10_0000, 0x1000, 0xf000_0000 | 568 << 14, 583 << 14],
+            0x0080_0000,
+        );
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].end), (0x1470, 0x1490));
+    }
+
+    #[test]
+    fn load_tlut_single_nonzero_row_accounts_for_stride() {
+        let ranges = batch_ranges_from_words(
+            &[0xfd10_000c, 0x1000, 0xf000_0000 | 3 << 14 | 5 << 2, 18 << 14 | 5 << 2],
+            0x0080_0000,
+        );
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].end), (0x1088, 0x10a8));
     }
 
     /// A next task reading the palette classifies OVERLAP.

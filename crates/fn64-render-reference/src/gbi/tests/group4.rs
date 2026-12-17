@@ -827,8 +827,17 @@ fn load_tlut_count_uses_all_ten_wire_bits() {
     // Public gbi.h encodes `count - 1` directly, without quarter-texel
     // scaling. Discarding the low two bits turns the normal 256-entry CI8
     // palette into 64 entries.
-    assert_eq!(load_tlut_count(255 << 14), 256);
-    assert_eq!(load_tlut_count(15 << 14), 16);
+    assert_eq!(load_tlut_span(0, 255 << 14, 1), (0, 256));
+    assert_eq!(load_tlut_span(0, 15 << 14, 1), (0, 16));
+    assert_eq!(load_tlut_span(568 << 14, 583 << 14, 1), (568, 16));
+    assert_eq!(load_tlut_span(1023 << 14, 1023 << 14, 1), (1023, 1));
+    assert_eq!(load_tlut_span(3 << 14 | 5 << 2, 18 << 14 | 5 << 2, 13), (68, 16));
+}
+
+#[test]
+#[should_panic(expected = "G_LOADTLUT reversed S span")]
+fn load_tlut_rejects_an_inverted_palette() {
+    load_tlut_span(5 << 14, 4 << 14, 1);
 }
 
 

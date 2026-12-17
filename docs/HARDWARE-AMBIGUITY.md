@@ -114,6 +114,32 @@ that path.
   to a backed target and compare against zero, retained TMEM, the low
   address alias and the preceding bus pattern.
 
+## LoadTLUT source span
+
+- **Decision** — For a single row with integral coordinates, LoadTLUT
+  reads 16-bit entries from SL through SH inclusive. The first source
+  entry is `TL * image_width + SL`. The tile descriptor selects the first
+  destination word. See `tlut_source` in
+  `crates/fn64-render-wgpu/src/tmem/wire.rs`, the reference GBI decoder,
+  the ABI render-join census and the TMEM inspector. Both wire decoders
+  and the reference reject reversed S. Fractional coordinates and multiple
+  rows remain temporary gaps in the raw and HLE wire decoders.
+- **Evidence** — The public libultra `gDPLoadTLUTCmd` macro sets SL to
+  zero and encodes the count minus one in SH. It cannot distinguish a
+  count from an endpoint for shifted loads. MIT RT64 `d9817c68`, HLE
+  `src/hle/rt64_rdp.cpp` lines 549–555, offsets the source and computes
+  the width from both endpoints. With diagnostic IPL3 stage 2 enabled,
+  `4e51142acac6` selected entries 568 through 583 at field 1994. Treating
+  SH alone as a count minus one would exceed the 256-entry palette.
+  The same batch selected entries 16 through 31 on row 1008 with image
+  width one, placing the first source entry at index 1024.
+- **Alternatives and capture** — SL could be ignored or could offset the
+  destination instead. On hardware, prime TMEM with a known palette and
+  supply distinct colors at source entries 0 through 7. Load entries
+  4 through 7 and render indices 0 through 7. Compare the first changed
+  index, number of changed entries and returned colors. Repeat with a
+  distinct second row and TL and TH both set to one.
+
 ## Active VI window with zero stride
 
 - **Decision** — `ViPresentation::source_blanked` treats zero effective

@@ -3211,6 +3211,82 @@ fn load_tile_plans_one_padded_access_per_row_for_fractional_and_full_rows() {
 }
 
 #[test]
+fn load_tlut_nonzero_sl_selects_only_the_inclusive_source_span() {
+    for (sl, sh) in [(568, 583), (1023, 1023), (768, 1023)] {
+        let mut words = set_texture_image(0, 2, 2, 1, 0x300).to_vec();
+        words.extend(set_tile(0, 6, 0, 256));
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_TLUT, sl << 14), 6 << 24 | sh << 14]);
+        let start = 0x300 + 2 * sl;
+        let end = 0x300 + 2 * (sh + 1);
+        let decoded = decode_raw_dpc(
+            submit(packet_with_tmem_sources(7, words, &[(start, end)])),
+            &RdpState::default(),
+        ).unwrap();
+        let RawDpcCommandKind::LoadTlut(load) = decoded.commands()[3].kind() else {
+            panic!("expected LoadTLUT");
+        };
+        let bound = decoded.resource_plan().bind_tmem_transfer(load).unwrap();
+        assert_eq!(bound.source_accesses(), [tmem_source_access(
+            PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap(), 1, start, end,
+        )]);
+        assert_eq!(bound.words().len(), (sh - sl + 1) as usize);
+        assert_eq!(bound.words()[0].source_access_byte_offset(), 0);
+        assert_eq!(bound.words()[0].physical(), crate::TmemTransferPhysicalWord::Linear(
+            fn64_render_ir::TmemRange::try_new(2048, 2056).unwrap(),
+        ));
+    }
+}
+
+#[test]
+fn load_tlut_single_nonzero_row_uses_texture_stride_and_offsets_s_once() {
+    for (width, row, sl, offset) in [(1, 1008, 16, 2048), (13, 5, 3, 136)] {
+        let mut words = set_texture_image(0, 2, 2, width, 0x300).to_vec();
+        words.extend(set_tile(0, 6, 0, 256));
+        words.extend(load_sync(0));
+        words.extend([
+            word(0, LOAD_TLUT, sl << 14 | row << 2),
+            6 << 24 | (sl + 15) << 14 | row << 2,
+        ]);
+        let start = 0x300 + offset;
+        let decoded = decode_raw_dpc(
+            submit(packet_with_tmem_sources(7, words, &[(start, start + 32)])),
+            &RdpState::default(),
+        ).unwrap();
+        let load = decoded.staged_state().tmem().last_load().unwrap();
+        let bound = decoded.resource_plan().bind_tmem_transfer(load).unwrap();
+        assert_eq!(bound.source_accesses(), [tmem_source_access(
+            PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap(), 1, start, start + 32,
+        )]);
+        assert_eq!(bound.words().len(), 16);
+    }
+}
+
+#[test]
+fn load_tlut_nonzero_sl_classifies_the_shifted_range_against_memory_limits() {
+    const LIMIT: u32 = 0x0080_0000;
+    let words = |base, sl: u32| {
+        let mut words = set_texture_image(0, 0, 2, 1, base).to_vec();
+        words.extend(set_tile(0, 7, 0, 256));
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_TLUT, sl << 14), 7 << 24 | (sl + 3) << 14]);
+        words
+    };
+    let packet = packet_with_tmem_sources_in_layout(LIMIT, 7, words(LIMIT - 8, 4), &[]);
+    assert_eq!(packet.owned_guest_read_bytes(), 0);
+    assert_eq!(packet.journal().accesses()[1].region(), ResourceRegion::UnpopulatedRdram(
+        fn64_render_ir::PhysicalRange::try_new(LIMIT, LIMIT + 8).unwrap()
+    ));
+    for (base, sl) in [(LIMIT - 8, 3), (0x00ff_fff8, 4)] {
+        let invalid = packet_with_unplanned_tmem_accesses_in_layout(LIMIT, 7, words(base, sl), &[], &[]);
+        assert!(matches!(
+            decode_raw_dpc(submit(invalid), &RdpState::default()),
+            Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason.contains("LoadTLUT source range")
+        ));
+    }
+}
+
+#[test]
 fn load_tlut_uses_all_ten_count_bits_and_rejects_the_257th_entry() {
     let mut words = Vec::new();
     words.extend(set_texture_image(0, 0, 2, 1, 0x300));
@@ -3326,14 +3402,15 @@ fn load_tlut_accepts_the_canonical_macro_four_bit_destination_descriptor() {
 }
 
 #[test]
-fn load_tlut_rejects_every_non_macro_coordinate_field() {
+fn load_tlut_rejects_reversed_s_fractional_fields_and_different_rows() {
     for (name, w0_payload, w1_payload, reason) in [
-        ("SL integer", 4 << 12, 0, "zero SL origin"),
-        ("TL integer", 4, 0, "zero TL origin"),
+        ("reversed S", 4 << 12, 0, "reversed S"),
+        ("reversed T", 4, 0, "single source row"),
+        ("multiple rows", 0, 4, "single source row"),
         ("SL fraction", 1 << 12, 0, "fractional"),
         ("TL fraction", 1, 0, "fractional"),
         ("count fraction", 0, 1 << 12, "fractional"),
-        ("TH", 0, 1, "zero TH"),
+        ("TH fraction", 0, 1, "fractional"),
     ] {
         let mut words = Vec::new();
         words.extend(set_texture_image(0, 0, 2, 1, 0x300));

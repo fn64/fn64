@@ -1,10 +1,10 @@
 //! Public RDP texture-command wire fields.
 //!
 //! Opcode and field masks are transcribed from the public SGI *Nintendo 64
-//! RDP Command Summary*, Tables 1, 3, and 6–10. LoadTLUT's restricted shape
-//! and ten-bit `count - 1` field follow public libultra `gbi.h`'s
-//! `gDPLoadTLUTCmd` macro. Fn64's M4.0/M4.1 design documents define ownership
-//! and transactional staging; RT64 is not a hardware authority here.
+//! RDP Command Summary*, Tables 1, 3, and 6–10. The zero-origin case of
+//! LoadTLUT follows public libultra `gbi.h`'s `gDPLoadTLUTCmd` macro.
+//! Fn64's M4.0/M4.1 design documents define ownership and transactional
+//! staging. RT64 supplies behavioral evidence only.
 
 use fn64_render_ir::{
     AccessMode, AccessPurpose, OperationId, PhysicalMemoryLayout, PhysicalRange,
@@ -257,22 +257,8 @@ pub(crate) fn decode_tmem_command_for_hle(
                 ));
             }
             let bounds = tile_size(w0, w1)?;
-            if bounds.low_s().raw() != 0
-                || bounds.low_t().raw() != 0
-                || bounds.high_t().raw() != 0
-                || (bounds.high_s().raw() & 0x3) != 0
-            {
-                return Err(TmemWireError::new(
-                    "LoadTlut requires canonical gDPLoadTLUTCmd bounds",
-                ));
-            }
-            let count = TlutEntryCount::try_new(bounds.high_s().integer() + 1)
-                .map_err(TmemWireError::new)?;
-            let byte_len = u32::from(count.get()) * 2;
-            let start = image.address().get();
-            let end = start
-                .checked_add(byte_len)
-                .ok_or(TmemWireError::new("LoadTlut source exceeds RDRAM"))?;
+            let TlutSource { entries: count, start, end } = tlut_source(image, bounds)?;
+            let byte_len = end - start;
             let range = layout
                 .range(start, end)
                 .map_err(|_| TmemWireError::new("LoadTlut source exceeds RDRAM"))?;
@@ -559,6 +545,36 @@ fn decode_load_tile(
     Ok((TmemCommand::LoadTile(load), accesses))
 }
 
+struct TlutSource {
+    entries: TlutEntryCount,
+    start: u32,
+    end: u32,
+}
+
+// MIT RT64 d9817c68, rt64_rdp.cpp:549-555. The public macro uses SL=0,
+// so its count-minus-one is just the inclusive high S in that special case.
+fn tlut_source(image: TextureImage, bounds: TileSize) -> Result<TlutSource, TmemWireError> {
+    if (bounds.low_s().raw() | bounds.low_t().raw()
+        | bounds.high_s().raw() | bounds.high_t().raw()) & 3 != 0
+    {
+        return Err(TmemWireError::new("LoadTLUT requires zero fractional coordinate fields"));
+    }
+    if bounds.low_t() != bounds.high_t() {
+        return Err(TmemWireError::new("LoadTLUT requires a single source row"));
+    }
+    let first = bounds.low_s().integer();
+    let last = bounds.high_s().integer();
+    let span = last.checked_sub(first)
+        .ok_or(TmemWireError::new("LoadTLUT reversed S span"))?;
+    let entries = TlutEntryCount::try_new(span + 1).map_err(TmemWireError::new)?;
+    // 10-bit coordinates, a stride of at most 4096 and a 24-bit base fit
+    // u32. Keep the full sum so the caller can reject a bus-limit crossing.
+    let row = u32::from(bounds.low_t().integer()) * u32::from(image.width());
+    let start = image.address().get() + 2 * (row + u32::from(first));
+    let end = start + 2 * u32::from(entries.get());
+    Ok(TlutSource { entries, start, end })
+}
+
 fn decode_load_tlut(
     w0: u32,
     w1: u32,
@@ -587,7 +603,7 @@ fn decode_load_tlut(
     // silent shrugs".
     if image.size() != PixelSize::Bits16 {
         return Err(TmemWireError::new(
-            "LoadTLUT public macro requires a 16-bit SetTextureImage source",
+            "LoadTLUT requires a 16-bit SetTextureImage source",
         ));
     }
     // The DESTINATION tile descriptor's `siz` is deliberately NOT constrained
@@ -602,40 +618,8 @@ fn decode_load_tlut(
     // sizes from `entries` and `image.size()`, and
     // `project_tmem_transfer_word`'s `Tlut` arm reads only `descriptor.tmem()`
     // and `line_words()`.
-    let low_s = (w0 >> 12) & 0x0fff;
-    let low_t = w0 & 0x0fff;
-    let count_fraction = (w1 >> 12) & 3;
-    let high_t = w1 & 0x0fff;
-    if low_s >> 2 != 0 {
-        return Err(TmemWireError::new(
-            "LoadTLUT public macro requires a zero SL origin",
-        ));
-    }
-    if low_t >> 2 != 0 {
-        return Err(TmemWireError::new(
-            "LoadTLUT public macro requires a zero TL origin",
-        ));
-    }
-    if low_s & 3 != 0 || low_t & 3 != 0 || count_fraction != 0 {
-        return Err(TmemWireError::new(
-            "LoadTLUT public macro requires zero fractional coordinate fields",
-        ));
-    }
-    if high_t != 0 {
-        return Err(TmemWireError::new(
-            "LoadTLUT public macro requires a zero TH field",
-        ));
-    }
-    let entries =
-        TlutEntryCount::try_new((((w1 >> 14) & 0x03ff) + 1) as u16).map_err(TmemWireError::new)?;
     let bounds = tile_size(w0, w1)?;
-    let bytes = u32::from(entries.get())
-        .checked_mul(2)
-        .ok_or(TmemWireError::new("LoadTLUT source byte count overflows"))?;
-    let start = image.address().get();
-    let end = start
-        .checked_add(bytes)
-        .ok_or(TmemWireError::new("LoadTLUT source range overflows"))?;
+    let TlutSource { entries, start, end } = tlut_source(image, bounds)?;
     let range = ResourceRegion::tmem_source(layout, start, end)
         .map_err(|_| TmemWireError::new("LoadTLUT source range is outside installed RDRAM"))?;
     let (source_plan, mut accesses) = source_accesses(
@@ -1517,6 +1501,24 @@ mod tlut_transfer_plan_tests {
     }
 
     #[test]
+    fn hle_load_tlut_nonzero_sl_checks_the_shifted_span_before_commit() {
+        let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        let mut state = TmemState::default();
+        let cmd = |state: &mut TmemState, [w0, w1]: [u32; 2]| {
+            decode_tmem_command_for_hle((w0 >> 24) as u8, w0, w1, layout, state)
+        };
+        cmd(&mut state, set_tile(7, 256)).unwrap();
+        cmd(&mut state, set_texture_image(3, LAYOUT_BYTES - 28)).unwrap();
+        let before = state.clone();
+        let tlut = |sh: u32| [word(LOAD_TLUT, 4 << 14 | 8), 7 << 24 | sh << 14 | 8];
+        assert!(cmd(&mut state, tlut(8)).is_err());
+        assert_eq!(state, before);
+        let load = cmd(&mut state, tlut(7)).unwrap().unwrap();
+        assert_eq!(load.source_ranges, [layout.range(LAYOUT_BYTES - 8, LAYOUT_BYTES).unwrap()]);
+        assert_eq!(load.transfer_words.get(), 4);
+    }
+
+    #[test]
     fn hle_set_texture_image_masks_the_bus_but_checks_the_full_tlut_read() {
         let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
         let mut state = TmemState::default();
@@ -1738,10 +1740,7 @@ mod tlut_transfer_plan_tests {
     }
 
     #[test]
-    fn low_s_low_t_count_fraction_and_high_t_stay_rejected_before_this_tasks_code_runs() {
-        // Regression fixtures: M4.3.1 must not loosen the pre-existing
-        // public-macro-shape gate (`decode_load_tlut`, already present
-        // before this task). Each nonzero field is independently hostile.
+    fn fractional_tlut_coordinates_stay_rejected() {
         let base = || {
             let mut words = Vec::new();
             words.extend(set_texture_image(1, 0x300));
@@ -1772,7 +1771,7 @@ mod tlut_transfer_plan_tests {
     #[test]
     fn a_source_descriptor_whose_declared_entry_count_reads_past_installed_rdram_is_rejected() {
         // `decode_load_tlut` derives its source range purely from
-        // `image.address() .. image.address() + entries * 2` -- it never
+        // `image.address() + 2 * SL` and the inclusive S span. It never
         // cross-checks `entries` against `SetTextureImage`'s own declared
         // `width` (just as `decode_load_tile` treats `image.width()` as a row
         // stride). The real backstop against a
