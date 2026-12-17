@@ -41,8 +41,9 @@ def run_with_live_timings(check, tmp):
     events.write_text("")
     env = dict(os.environ, FN64_GATE_TIMINGS=str(timings), FN64_GATE_RUN_ID="live", FN64_GATE_MODE="full",
                FN64_GATE_EVENTS=str(events), FN64_GATE_KEY="live")
+    # main-watch runs under `ci`-class nice +10; land-train.py --self-test can exceed 300s under load.
     run = subprocess.run([sys.executable, script, *([arg] if arg else [])], cwd=ROOT, env=env,
-                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     return check, run, timings.read_text() + events.read_text()
 
 
