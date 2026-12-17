@@ -1992,6 +1992,24 @@ The open integration steps are symbol/signature authority for the callees,
 interprocedural affine record-use recovery, handle-state recovery, and dynamic
 completion corroboration.
 
+**Boot PI-DMA wrappers with a shared byte offset.** For the public
+`osPiStartDma` operands above, a wrapper may keep both base arguments
+unchanged and add the same running byte count to each. The first call must
+still pass the original arguments. A register proved zero by the wrapper
+dataflow suffices for that first `addu`. On each DMA backedge the count must
+advance exactly once by the verified `min(remaining, cap)` used for the
+transfer and the subtraction. The existing cursor checks require the same
+clamp site and length argument for both addresses.
+
+For wrappers that take a byte count directly, the register holding a cap
+initialized outside the loop may also hold the chunk. A taken `bgtz` on
+the reduced remainder proves the last chunk equaled the cap, since a
+shorter chunk would have exhausted the remainder. Apply that fact only
+after executing the delay slot and only if the original clamp register
+still holds the verified chunk. A mutable load or an initial nonzero bias
+cannot stand in for an argument. Call-site constants, disjoint spans and
+executable corroboration remain separate requirements for admitting a bank.
+
 **Running-thread trust in boot PI-DMA wrappers.** A synchronous boot wrapper
 waits on `osRecvMesg`, whose blocking path calls `osStartThread`. That routine
 inserts a thread into the run queue through loaded `next` pointers, so the

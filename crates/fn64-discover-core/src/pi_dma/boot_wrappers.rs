@@ -315,6 +315,11 @@ enum WrapVal {
     Const(u32),
     Stack(i32),
     Arg(u8),
+    /// Bytes transferred since the zero-offset entry, before adding a base.
+    Offset {
+        step: ChunkStep,
+        stepped: bool,
+    },
     /// `stepped == true` means this cursor has already been advanced ONCE since
     /// the preceding `osPiStartDma` call; advancing again before the next DMA
     /// call yields `Unknown` so double-advances per loop iteration are rejected.
@@ -574,6 +579,7 @@ impl WrapVal {
     fn join_loop_header(self, back: Self) -> Self {
         use WrapVal::*;
         match (self, back) {
+            (Const(0), Offset { stepped: true, .. }) => back,
             (
                 Arg(l),
                 Rem {
@@ -618,6 +624,10 @@ impl WrapVal {
 
     fn reset_after_dma_call(self) -> Self {
         match self {
+            WrapVal::Offset { step, .. } => WrapVal::Offset {
+                step,
+                stepped: false,
+            },
             WrapVal::Cursor { base, step, .. } => WrapVal::Cursor {
                 base,
                 step,
@@ -1030,6 +1040,22 @@ impl WrapState {
             return WrapVal::Unknown;
         }
         self.stack.get(&slot).copied().unwrap_or(WrapVal::Unknown)
+    }
+
+    /// On a taken BGTZ backedge, rem - min(rem, cap) > 0 implies the
+    /// transferred chunk was exactly cap. The delay slot still needs its
+    /// symbolic chunk for the last cursor update.
+    fn restore_loop_cap(&mut self, tested: WrapVal) {
+        let WrapVal::Rem { step, reduced: true, .. } = tested else {
+            return;
+        };
+        let ClampSlot::Reg(reg) = step.origin.slot else {
+            return;
+        };
+        let reg = usize::from(reg);
+        if matches!(step_from_addend(self.regs[reg]), Some((chunk, _)) if chunk == step) {
+            self.set_reg(reg, WrapVal::Const(step.cap));
+        }
     }
 
     fn reset_stepped_after_dma_call(&mut self) {
@@ -1632,6 +1658,10 @@ fn build_wrapper_cfg(
 
 fn advance_cursor(base: WrapVal, step: ChunkStep, chunk_is_looped: bool) -> WrapVal {
     match base {
+        WrapVal::Const(0) if !chunk_is_looped => WrapVal::Offset { step, stepped: true },
+        WrapVal::Offset { step: prior, stepped: false } if prior == step && chunk_is_looped => {
+            WrapVal::Offset { step, stepped: true }
+        }
         // An unadvanced `Arg(p)` may only advance on the initial unlooped
         // iteration (`!chunk_is_looped`); on looped iterations (`rem_step.is_some()`),
         // advancing an unlooped saved `Arg(p)` instead of the loop cursor is rejected.
@@ -1851,19 +1881,19 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                                 (WrapVal::Const(x), WrapVal::Const(y)) => {
                                     WrapVal::Const(x.wrapping_add(y))
                                 }
-                                (WrapVal::Arg(_) | WrapVal::Cursor { .. }, other)
-                                    if step_from_addend(other).is_some() =>
-                                {
-                                    let (step, looped) = step_from_addend(other).unwrap();
-                                    advance_cursor(a, step, looped)
+                                (arg @ WrapVal::Arg(_), WrapVal::Const(0))
+                                | (WrapVal::Const(0), arg @ WrapVal::Arg(_)) => arg,
+                                (WrapVal::Arg(base), WrapVal::Offset { step, stepped: true })
+                                | (WrapVal::Offset { step, stepped: true }, WrapVal::Arg(base)) => {
+                                    WrapVal::Cursor { base, step, stepped: true }
                                 }
-                                (other, WrapVal::Arg(_) | WrapVal::Cursor { .. })
-                                    if step_from_addend(other).is_some() =>
-                                {
-                                    let (step, looped) = step_from_addend(other).unwrap();
-                                    advance_cursor(b, step, looped)
-                                }
-                                _ => WrapVal::Unknown,
+                                _ => step_from_addend(b)
+                                    .map(|(step, looped)| advance_cursor(a, step, looped))
+                                    .or_else(|| {
+                                        step_from_addend(a)
+                                            .map(|(step, looped)| advance_cursor(b, step, looped))
+                                    })
+                                    .unwrap_or(WrapVal::Unknown),
                             }
                         } else if funct == 0x25 {
                             match (a, b) {
@@ -2683,6 +2713,12 @@ fn run_wrapper_pass(
                 let branch_word = window[block.end - 2];
                 let delay_word = window[block.end - 1];
                 let guards = extract_branch_rem_guards(branch_word, block_idx, &state);
+                let loop_test = (branch_word >> 26 == 0x07
+                    && (branch_word >> 16) & 31 == 0
+                    && cfg.by_start.get(target).is_some_and(|&succ| {
+                        cfg.dma_loop_backedges.contains(&(block_idx, succ))
+                    }))
+                    .then(|| state.regs[((branch_word >> 21) & 31) as usize]);
                 let (taken_exhausted, fall_exhausted) =
                     extract_branch_exhausted_proofs(branch_word, &state);
                 let mut taken_state = state.clone();
@@ -2698,6 +2734,9 @@ fn run_wrapper_pass(
                     fall_state.exit_proof = Some(proof);
                 }
                 exec_wrap_word(&mut taken_state, delay_word);
+                if let Some(tested) = loop_test {
+                    taken_state.restore_loop_cap(tested);
+                }
                 if !*likely {
                     exec_wrap_word(&mut fall_state, delay_word);
                 }
@@ -6873,6 +6912,76 @@ mod tests {
             rejected.is_empty(),
             "pre-call offset wrapper must be rejected"
         );
+    }
+
+    #[test]
+    fn shared_offset_advances_once_by_the_dma_chunk() {
+        let base = 0x8000_0400;
+        let wrapper = base + 0x20;
+        let pi = base + 0x180;
+        let mut image = vec![NOP; 128];
+        image[0] = jal(wrapper);
+        image[2] = JR_RA;
+        let body = [
+            i_type(0x09, 29, 29, -48),
+            i_type(0x2b, 29, 31, 44),
+            r_type(4, 0, 20, 0x21), // dev
+            r_type(5, 0, 21, 0x21), // dram
+            r_type(6, 0, 18, 0x21), // remaining
+            i_type(0x09, 0, 16, 4096),
+            r_type(0, 0, 17, 0x21), // offset
+            r_type(18, 16, 2, 0x2a), // loop: remaining < cap
+            i_type(0x15, 2, 0, 1),
+            r_type(18, 0, 16, 0x21), // likely delay: chunk = remaining
+            r_type(0, 0, 6, 0x21),
+            r_type(21, 17, 2, 0x21),
+            r_type(20, 17, 7, 0x21),
+            i_type(0x2b, 29, 2, 16),
+            i_type(0x2b, 29, 16, 20),
+            jal(pi),
+            NOP,
+            r_type(18, 16, 18, 0x23),
+            NOP,
+            i_type(0x07, 18, 0, -13),
+            r_type(17, 16, 17, 0x21), // delay: offset += chunk
+            i_type(0x23, 29, 31, 44),
+            JR_RA,
+            i_type(0x09, 29, 29, 48),
+        ];
+        image[8..8 + body.len()].copy_from_slice(&body);
+        let infer = |words: &[u32]| infer_pi_start_dma_wrappers(words, base, VirtualAddress::new(pi));
+        let found = infer(&image);
+        assert_eq!(found.len(), 1);
+        let w = &found[0];
+        assert_eq!((w.device_register, w.dram_register, w.size_register), (4, 5, 6));
+        assert!(w.chunked);
+
+        for (index, mutation) in [
+            (6, i_type(0x09, 0, 17, 4)), // initial bias
+            (6, i_type(0x23, 20, 17, 0)), // load through an argument
+            (11, r_type(21, 0, 2, 0x21)), // only one cursor advances
+            (12, r_type(20, 17, 7, 0x25)), // bitwise OR
+            (18, r_type(17, 16, 17, 0x21)), // double advance
+            (19, i_type(0x07, 21, 0, -13)), // guard tests the wrong argument
+            (20, i_type(0x09, 17, 17, 4096)), // fixed increment
+            (20, r_type(0, 16, 17, 0x21)), // forget earlier chunks
+            (20, r_type(17, 18, 17, 0x21)), // advance by remainder
+        ] {
+            let mut bad = image.clone();
+            bad[8 + index] = mutation;
+            assert!(infer(&bad).is_empty(), "accepted mutation at {index}");
+        }
+
+        // Adding the chunk to a fresh zero loses all earlier transfers.
+        let mut restarted = image.clone();
+        restarted[8 + 18] = r_type(0, 0, 19, 0x21);
+        restarted[8 + 20] = r_type(19, 16, 17, 0x21);
+        assert!(infer(&restarted).is_empty());
+
+        // The taken edge proves the old chunk, never a delay-slot replacement.
+        image[8 + 18] = body[20];
+        image[8 + 20] = i_type(0x09, 0, 16, 1024);
+        assert!(infer(&image).is_empty());
     }
 
     #[test]
