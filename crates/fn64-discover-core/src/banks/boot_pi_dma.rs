@@ -344,31 +344,62 @@ fn bank_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool
     true
 }
 
-/// Recover non-overlapping, executable-corroborated physical code banks loaded
-/// from `boot` via constant `osPiStartDma` or verified 1-level wrapper calls.
-pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDmaReport {
+mod pairing;
+pub use pairing::{diagnose_boot_pi_dma_pairs, BootPiDmaPairs};
+
+struct IneligibleWrite {
+    phys_start: u32,
+    phys_end: u32,
+    va_start: u32,
+    rom_span: Option<(u32, u32)>,
+    source: CandidateSource,
+}
+
+struct BootScan {
+    boot_va_start: u32,
+    boot_va_end: u32,
+    boot_words: Vec<u32>,
+    boot_roots: Vec<u32>,
+    cfg: Cfg,
+    all_candidates: Vec<CandidateLoad>,
+    ineligible: Vec<IneligibleWrite>,
+    potential_writes: usize,
+    report: BootPiDmaReport,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ScanUnavailable {
+    BootMapping,
+    BootEntry,
+    PiBinding,
+    BootRoots,
+    RomLength,
+}
+
+fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, ScanUnavailable> {
     let mut report = BootPiDmaReport::default();
     let Some((boot_rom_start, boot_rom_end, boot_va_start, boot_va_end)) = proven_boot_mapping(db)
     else {
-        return report;
+        return Err(ScanUnavailable::BootMapping);
     };
     let Some(boot_phys) = direct_mapped_physical_span(boot_va_start, boot_va_end) else {
-        return report;
+        return Err(ScanUnavailable::BootMapping);
     };
     let Some(boot_bytes) = rom
         .bytes
         .get(boot_rom_start as usize..boot_rom_end as usize)
     else {
-        return report;
+        return Err(ScanUnavailable::BootMapping);
     };
     if !boot_bytes.len().is_multiple_of(4) {
-        return report;
+        return Err(ScanUnavailable::BootMapping);
     }
     let entry_point = rom.header.entry_point;
     if !entry_point.is_multiple_of(4)
         || !(boot_va_start <= entry_point && entry_point < boot_va_end)
     {
-        return report;
+        return Err(ScanUnavailable::BootEntry);
     }
 
     let boot_words: Vec<u32> = boot_bytes
@@ -378,32 +409,29 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
 
     let Ok(Some(pi_binding)) = discover_pi_start_dma_host_binding(&boot_words, boot_va_start)
     else {
-        return report;
+        return Err(ScanUnavailable::PiBinding);
     };
     let os_pi_start_dma = pi_binding.vram;
     if !(boot_va_start <= os_pi_start_dma && os_pi_start_dma < boot_va_end) {
-        return report;
+        return Err(ScanUnavailable::PiBinding);
     }
 
     let Some(boot_roots) =
         derive_boot_authority_roots(boot_bytes, boot_va_start, boot_va_end, entry_point)
     else {
-        return report;
+        return Err(ScanUnavailable::BootRoots);
     };
     let boot_closure = build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot_va_start, &boot_roots);
     let dom_index = DominatingChainIndex::build(&boot_closure.cfg, &boot_roots);
 
-    let rom_len = match u32::try_from(rom.bytes.len()) {
-        Ok(len) => len,
-        Err(_) => return report,
-    };
+    let rom_len = u32::try_from(rom.bytes.len()).map_err(|_| ScanUnavailable::RomLength)?;
 
     let mut candidates = BTreeMap::<CandidateKey, CandidateLoad>::new();
     // Retain physical RDRAM destination spans of ALL known `ToRdram` loads
     // whose source or alignment makes them ineligible (including boot-overlapping,
     // header `<0x1000`, SRAM/FlashRAM, or unaligned loads) so any eligible bank
     // whose physical destination they touch is still withheld.
-    let mut ineligible_rdram_write_spans = Vec::<(u32, u32)>::new();
+    let mut ineligible = Vec::new();
     let mut record_candidate =
         |dev_addr: Option<u32>, byte_len: u32, va_start: u32, source: CandidateSource| {
             let Some(va_end) = va_start.checked_add(byte_len) else {
@@ -415,24 +443,22 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
             if phys.end > RDRAM_WINDOW_BYTES {
                 return;
             }
-            if !va_start.is_multiple_of(4) {
-                ineligible_rdram_write_spans.push((phys.start, phys.end));
-                return;
-            }
-            let Some(dev_addr) = dev_addr else {
-                ineligible_rdram_write_spans.push((phys.start, phys.end));
+            let rom_span = dev_addr.and_then(|dev| {
+                normalize_cart_rom_device_address(dev, byte_len, rom_len)
+            });
+            let Some((rom_start, rom_end)) = rom_span.filter(|_| {
+                va_start.is_multiple_of(4)
+                    && !spans_overlap(phys.start, phys.end, boot_phys.start, boot_phys.end)
+            }) else {
+                ineligible.push(IneligibleWrite {
+                    phys_start: phys.start,
+                    phys_end: phys.end,
+                    va_start,
+                    rom_span,
+                    source,
+                });
                 return;
             };
-            let Some((rom_start, rom_end)) =
-                normalize_cart_rom_device_address(dev_addr, byte_len, rom_len)
-            else {
-                ineligible_rdram_write_spans.push((phys.start, phys.end));
-                return;
-            };
-            if spans_overlap(phys.start, phys.end, boot_phys.start, boot_phys.end) {
-                ineligible_rdram_write_spans.push((phys.start, phys.end));
-                return;
-            }
             let key = CandidateKey {
                 va_start,
                 va_end,
@@ -451,10 +477,12 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
                 .push(source);
         };
 
+    let mut potential_writes = 0;
     // Direct `osPiStartDma` calls: slice each call ONLY within its dominating
     // straight-line block chain so incoming branch edges cannot skip argument
     // setup (e.g. an `OS_WRITE` path bypassing `direction = 0`).
     for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(os_pi_start_dma) {
+        potential_writes += 1;
         let start_idx = ((slice_start - boot_va_start) / 4) as usize;
         let end_idx = ((slice_end - boot_va_start) / 4) as usize;
         let Some(subslice) = boot_words.get(start_idx..end_idx) else {
@@ -471,6 +499,9 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         for slice in direct_slices {
             if slice.call_pc.get() != call_pc {
                 continue;
+            }
+            if slice.direction.proven() == Some(&PiDmaDirection::FromRdram) {
+                potential_writes -= 1;
             }
             if slice.direction.proven() != Some(&PiDmaDirection::ToRdram) {
                 continue;
@@ -523,6 +554,7 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
             continue;
         }
         for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(wrapper.entry_va) {
+            potential_writes += 1;
             let start_idx = ((slice_start - boot_va_start) / 4) as usize;
             let end_idx = ((slice_end - boot_va_start) / 4) as usize;
             let Some(subslice) = boot_words.get(start_idx..end_idx) else {
@@ -586,6 +618,34 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
 
     let all_candidates: Vec<CandidateLoad> = candidates.into_values().collect();
     report.candidate_loads = all_candidates.len();
+    Ok(BootScan {
+        boot_va_start,
+        boot_va_end,
+        boot_words,
+        boot_roots,
+        cfg: boot_closure.cfg,
+        potential_writes,
+        all_candidates,
+        ineligible,
+        report,
+    })
+}
+
+/// Recover non-overlapping, executable-corroborated physical code banks loaded
+/// from `boot` via constant `osPiStartDma` or verified 1-level wrapper calls.
+pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDmaReport {
+    let Ok(BootScan {
+        boot_va_start,
+        boot_va_end,
+        cfg,
+        all_candidates,
+        ineligible,
+        mut report,
+        ..
+    }) = collect_boot_loads(rom, db)
+    else {
+        return BootPiDmaReport::default();
+    };
     if all_candidates.is_empty() {
         return report;
     }
@@ -604,11 +664,14 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
                     other.phys_start,
                     other.phys_end,
                 )
-        }) || ineligible_rdram_write_spans
-            .iter()
-            .any(|&(b_start, b_end)| {
-                spans_overlap(candidate.phys_start, candidate.phys_end, b_start, b_end)
-            });
+        }) || ineligible.iter().any(|other| {
+            spans_overlap(
+                candidate.phys_start,
+                candidate.phys_end,
+                other.phys_start,
+                other.phys_end,
+            )
+        });
         if overlaps_other {
             report.overlapping_candidates_withheld += 1;
         } else {
@@ -621,7 +684,7 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
 
     let final_admitted = corroborate_non_overlapping_candidates(
         rom,
-        &boot_closure.cfg,
+        &cfg,
         boot_va_start,
         boot_va_end,
         &non_overlapping,
@@ -902,6 +965,49 @@ mod tests {
         (rom, db)
     }
 
+    fn install_wrapper(boot: &mut [u32], wrapper_off: usize, pi_off: usize) {
+        let pi = BOOT_VA + pi_off as u32 * 4;
+        let body = [
+            i_type(0x09, 29, 29, -0x20),
+            i_type(0x2b, 29, 31, 0x1c),
+            r_type(4, 0, 7, 0x21),
+            i_type(0x2b, 29, 6, 0x14),
+            i_type(0x2b, 29, 5, 0x10),
+            jal(pi),
+            r_type(0, 0, 6, 0x21),
+            i_type(0x23, 29, 31, 0x1c),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x20),
+        ];
+        boot[wrapper_off..wrapper_off + body.len()].copy_from_slice(&body);
+        let pi_body = pi_start_dma_body(pi + 0x100);
+        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+        boot[pi_off + 0x40] = JR_RA;
+    }
+
+    pub(super) fn shared_slot_fixture(edit: impl FnOnce(&mut Vec<u32>)) -> (NormalizedRom, FactDb) {
+        let wrapper = BOOT_VA + 0x600;
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        let mut entry = Vec::new();
+        for (src, len, displacement) in [
+            (0x0010_2000, 0x1000, 0),
+            (0x0010_0000, 0x0800, 0x40),
+            (0x0010_2000, 0x1000, 0x80),
+        ] {
+            emit_const32(&mut entry, 4, src);
+            emit_const32(&mut entry, 5, 0x8020_0000);
+            entry.push(jal(wrapper));
+            entry.push(u_type(0x0d, 0, 6, len));
+            entry.push(jal(0x8020_0000 + displacement));
+            entry.push(NOP);
+        }
+        edit(&mut entry);
+        entry.extend([JR_RA, NOP]);
+        boot[..entry.len()].copy_from_slice(&entry);
+        install_wrapper(&mut boot, 0x180, 0x200);
+        build_rom_with_proven_boot(&boot, &[])
+    }
+
     #[test]
     fn admits_direct_kseg1_pidma_bank_corroborated_by_boot_call() {
         let pi_off_words = 0x200usize;
@@ -962,7 +1068,6 @@ mod tests {
         let wrapper_va = BOOT_VA + (wrapper_off as u32) * 4;
         let pi_off = 0x200usize;
         let pi_va = BOOT_VA + (pi_off as u32) * 4;
-        let pi_callee_va = pi_va + 0x100;
 
         let mut boot = vec![NOP; BOOT_LEN / 4];
         let mut entry = Vec::new();
@@ -1040,23 +1145,7 @@ mod tests {
 
         boot[..entry.len()].copy_from_slice(&entry);
 
-        let wrapper = [
-            i_type(0x09, 29, 29, -0x20),
-            i_type(0x2b, 29, 31, 0x1c),
-            r_type(4, 0, 7, 0x21),
-            i_type(0x2b, 29, 6, 0x14),
-            i_type(0x2b, 29, 5, 0x10),
-            jal(pi_va),
-            r_type(0, 0, 6, 0x21),
-            i_type(0x23, 29, 31, 0x1c),
-            JR_RA,
-            i_type(0x09, 29, 29, 0x20),
-        ];
-        boot[wrapper_off..wrapper_off + wrapper.len()].copy_from_slice(&wrapper);
-
-        let pi_body = pi_start_dma_body(pi_callee_va);
-        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
-        boot[pi_off + 0x40] = JR_RA;
+        install_wrapper(&mut boot, wrapper_off, pi_off);
 
         let valid_fn = [JR_RA, NOP];
         let invalid_fn = [UNDECODABLE_WORD, NOP];

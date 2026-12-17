@@ -34,6 +34,7 @@
 
 pub(super) mod build_profile;
 mod cargo_artifacts;
+pub(crate) mod diagnose_boot_pi_dma;
 mod driver_cache;
 pub(super) mod field_probe;
 

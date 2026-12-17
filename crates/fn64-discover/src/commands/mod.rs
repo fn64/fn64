@@ -11,6 +11,7 @@ pub mod candidate_cfg_probe;
 pub mod classify_callerless;
 pub mod compare_computed_flows;
 pub mod corpus_index;
+pub(crate) use gate_rom_recompile::diagnose_boot_pi_dma;
 pub mod diagnose_cold_unsupported;
 pub mod diagnose_open_indirects;
 pub mod fn64_discover_run;

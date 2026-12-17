@@ -2010,6 +2010,47 @@ still holds the verified chunk. A mutable load or an initial nonzero bias
 cannot stand in for an argument. Call-site constants, disjoint spans and
 executable corroboration remain separate requirements for admitting a bank.
 
+**Diagnosing shared boot PI-DMA destinations.**
+
+Run `fn64-discover diagnose-boot-pi-dma <rom>` locally. The private JSON
+report (`fn64.boot-pi-dma-pairs.v1`) identifies the normalized input by
+12 hex digits. It inspects the IPL3-proven boot image independently of
+which strategy wins. Optional `--cold-preparation` also runs the gate's
+existing automatic discovery and preparation without a capture. It reports
+a preparation refusal or the blocking destination count. Zero does not
+establish compilation, execution or a passing gate.
+
+The report groups known writes by physical RDRAM start. Each site gives
+the load call PC, wrapper if verified, half-open VA and physical bounds,
+and normalized ROM interval when known. Multiple calls to the same image
+retain their separate provenance. Groups sort by physical start and sites
+by call PC. More than 1,024 source sites or 256 groups returns
+`limit_exceeded` with counts and no pairs. `unavailable` identifies the
+failed scan prerequisite. Neither means a complete scan found zero pairs.
+
+An empty site `missing` list is a structural pair. It requires another
+distinct eligible image at the same VA, a verified wrapper and a unique
+return continuation that immediately calls into the exact bytes written.
+Both direct calls and delay slots must be proven code. Only a no-op or
+nontrapping register setup preserving the stack and link registers is
+accepted in those slots. Alternate entries, indirect transfers, conflicting
+aliases, shifted overlaps and known ineligible writes block the pair.
+A shorter replacement cannot supply a target in a longer image's tail.
+A known DMA write touching any proven boot instruction also blocks
+pairing, even through another KSEG alias. Missing reasons can overlap.
+Ineligible writes appear as separate site entries tagged `ineligible_write`.
+The `unresolved_calls` count covers proven direct PI and verified-wrapper
+call sites without bounded writes, excluding proven outbound transfers.
+It includes calls inside wrappers and calls with unknown direction.
+It does not count raw instruction matches outside the proven CFG.
+
+The boot CFG and the static PI-DMA slices above cannot prove submission
+success, completion of each chunk, freedom from conflicting writes through
+fetch, or which catalog generation is active. The report lists these
+remaining obligations even for pairs. It supplies no bank, fact, root,
+closure edge, pack input or runtime authority. Physical overlap continues
+to withhold the images.
+
 **Running-thread trust in boot PI-DMA wrappers.** A synchronous boot wrapper
 waits on `osRecvMesg`, whose blocking path calls `osStartThread`. That routine
 inserts a thread into the run queue through loaded `next` pointers, so the
