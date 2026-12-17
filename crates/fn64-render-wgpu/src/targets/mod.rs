@@ -42,6 +42,8 @@ pub(crate) use compute_batch::{
     HOT_OTHER_MODE_LOW,
 };
 pub use fill::{resolve_fill_pixel_rectangle, FillExecutionError};
+pub(crate) use fill::resolve_fill_bounds;
+pub(crate) use texrect::ClippedPixelBounds;
 #[cfg(test)]
 pub(crate) use fill::decode_fill_cycle_pixel;
 #[cfg(test)]

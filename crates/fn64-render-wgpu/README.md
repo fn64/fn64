@@ -101,15 +101,17 @@ integration and differential evidence.
 The CPU fragment terminal uses the per-pixel coverage count to resolve
 `FORCE_BL=0`, `AA_EN=1`, `IM_RD=1`, `B=FramebufferAlpha`, and `CVG_DST_SAVE`
 on combined fills, texture rectangles, and raw triangles. The diagnostic
-GPU triangle pipeline still refuses `FramebufferAlpha`. Fill row planning (`plan_fill`) intersects the scissor horizontally and
-vertically with `[0, image.width())` and the configured positive target height,
-matching the framebuffer bounds in `fn64-render-reference/src/raster/draw.rs`
-for integer-aligned non-field scissor edges (keeping post-clip `covers_target`
-for full-target `320x240` `CycleType::Fill` clears, retiring 0-pixel
-clipped-fill-only packets via `has_empty_fill`, as packets of state or
-discarded commands alone, such as one `SyncPipe`, also retire with zero writes,
-and making no silicon scanline stride-wrap, fractional-scissor
-rounding, or `SetScissor` field-mode filtering parity claim). Brand-new
+GPU triangle pipeline still refuses `FramebufferAlpha`.
+
+Fill and texture rectangles use the same clipped row bounds and field
+stride in the raw-DPC journal and CPU rasterizer. As in the reference
+rasterizer, Fill and combined cycles test pixel centres against the
+scissor, while Copy truncates its edges. Field modes 2 and 3 write
+only even and odd screen rows respectively. GPU tile compute defers
+these field draws to the CPU. See [D35](../../docs/rt64/RT64-LANE-DIVERGENCES.md#d35--rectangle-scissoring-399)
+for the comparison limits.
+
+Brand-new
 `ColorTargetKey`s without a resident predecessor emit at most one
 `RdramResource::ColorFramebuffer` guest-RDRAM seed read across partial
 `CycleType::Fill` fills, `OneCycle`/`TwoCycle` combined fills,

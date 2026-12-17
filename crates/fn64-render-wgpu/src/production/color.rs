@@ -2589,6 +2589,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                 };
                 let r = op.rect();
                 if schedule_pos == 0
+                    && r.row_step() == 1
                     && r.x0() == 0
                     && r.y0() == 0
                     && r.x1() + 1 == extent.width()

@@ -629,6 +629,31 @@ fn request_host_gpu_device() -> (wgpu::Device, wgpu::Queue) {
 }
 
 #[test]
+fn field_fill_preserves_disabled_rows_and_hidden_coverage() {
+    let key = test_key(4, 5, ColorTargetFormat::Rgba16);
+    let op = RdpFillRectOp::try_new(
+        key,
+        fill_other_mode(),
+        FillColor::from_wire(0xf800_f800),
+        crate::FillRectangle::from_wire_fields(0, 0, 12, 16),
+        RdpScissorRect::from_wire_quarter_pixels(2, 0, 0, 16, 20),
+    ).unwrap().unwrap();
+    assert!(!op.rect().covers(key.extent()));
+    let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(op)]).unwrap();
+    let mut cpu = CpuRdpRasterBackend::new();
+    let mut surface = cpu.create_surface(key, SurfaceSeed::ZeroedFullCoverage).unwrap();
+    let fence = cpu.submit_batch(&mut surface, RdpBatchDepthAttachment::None, &batch)
+        .unwrap().color_fence();
+    let result = cpu.readback_surface(&surface, fence).unwrap();
+    for y in 0..5 {
+        // Full coverage contributes the visible low bit to the untouched rows.
+        let (pixel, coverage) = if y % 2 == 0 { ([0xf8, 0], 1) } else { ([0, 1], 8) };
+        assert_eq!(&result.bytes[y * 8..][..8], &pixel.repeat(4));
+        assert_eq!(&result.coverage.cells()[y * 4..][..4], &[coverage; 4]);
+    }
+}
+
+#[test]
 fn intensity_fill_restarts_byte_phase_on_odd_width_rows() {
     let key = test_key(5, 2, ColorTargetFormat::Index8);
     let op = RdpFillRectOp::try_new(

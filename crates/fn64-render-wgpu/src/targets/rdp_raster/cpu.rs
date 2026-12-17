@@ -108,7 +108,7 @@ impl CpuRdpRasterBackend {
         let rect: FillPixelRectangle = op.rect();
         let fill_color = op.fill_color();
 
-        for y in rect.y0()..=rect.y1() {
+        for y in (rect.y0()..=rect.y1()).step_by(rect.row_step() as usize) {
             let row_base = (y * extent.width()) as usize;
             for x in rect.x0()..=rect.x1() {
                 let pixel_index = row_base + x as usize;
@@ -259,7 +259,7 @@ impl CpuRdpRasterBackend {
         let draw = op.draw();
         let width_usize = extent.width() as usize;
 
-        for src_row in clipped.first_row()..clipped.row_limit() {
+        for src_row in (clipped.first_row()..clipped.row_limit()).step_by(clipped.row_step as usize) {
             let dst_y = draw.top() + src_row;
             let row_base = dst_y as usize * width_usize;
             for src_col in clipped.first_column()..clipped.column_limit() {
@@ -414,7 +414,7 @@ impl CpuRdpRasterBackend {
         let mut handoff_checked = false;
 
         for y in bounds.y0()..(bounds.y0() + bounds.height()) {
-            if !triangle_span::line_enabled(op.scissor, y) {
+            if !op.scissor.line_enabled(y) {
                 continue;
             }
             let attr_span = triangle_span::AttributeSpanRow::new(tri, y as i32);

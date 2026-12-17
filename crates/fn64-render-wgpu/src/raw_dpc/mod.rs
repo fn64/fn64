@@ -1887,70 +1887,13 @@ fn plan_fill(
             reason: "FillRectangle supports only 8-bit, RGBA16 or RGBA32 color images",
         });
     }
-    let x0 = (u32::from(rectangle.upper_left_x) + 3) >> 2;
-    let y0 = (u32::from(rectangle.upper_left_y) + 3) >> 2;
-    let encoded_x1 = u32::from(rectangle.lower_right_x) >> 2;
-    let encoded_y1 = u32::from(rectangle.lower_right_y) >> 2;
-    if x0 > encoded_x1 || y0 > encoded_y1 {
-        // Reversed fill bounds draw zero pixels on hardware and in
-        // `fn64-render-reference` (`draw.rs`); declare no accesses.
-        return Ok(());
-    }
-    let (x1, y1) = match other_mode.cycle_type() {
-        CycleType::Fill => (encoded_x1, encoded_y1),
-        CycleType::OneCycle | CycleType::TwoCycle => {
-            let Some(x1) = encoded_x1.checked_sub(1) else {
-                return Ok(());
-            };
-            let Some(y1) = encoded_y1.checked_sub(1) else {
-                return Ok(());
-            };
-            if x0 > x1 || y0 > y1 {
-                return Ok(());
-            }
-            (x1, y1)
-        }
-        CycleType::Copy => unreachable!("copy cycle was refused above"),
-    };
-    // **The scissor narrows what this command WRITES, so it must narrow what
-    // the journal DECLARES.**
-    //
-    // Pinned RT64 intersects its current scissor with the draw rectangle
-    // (`src/hle/rt64_rdp.cpp:1214-1223`, commit `f0728a2`), so a scissored
-    // fill never touches pixels outside that intersection, and the executor
-    // (`targets::execute_fill_rectangle`, via `clip_fill_rectangle`) now
-    // does the same.
-    //
-    // Declaring the UNCLIPPED extent while executing the clipped one is
-    // precisely the hazard this function's own doc names sixty lines above:
-    // `fill_completed_writes` slices the full-extent buffer for every
-    // declared range *without checking the raster touched it*, so a
-    // declared-but-unpainted row would publish a real digest of whatever the
-    // buffer held there and carry it into guest RDRAM. Declaration and
-    // execution must agree on the geometry, and the scissor is part of that
-    // geometry.
-    //
-    // `None` means no `SetScissor` has been staged, in which case the
-    // consumer's honest widest bound is the whole target -- the same
-    // fallback `texrect_scissor_or_full_target` supplies on the execute
-    // side. The clip below is then a no-op, so an unscissored stream
-    // declares exactly what it declared before this change.
-    let full_extent = RenderTargetRectangle { x0, y0, x1, y1 };
-    let Some(mut rectangle) = clip_rectangle_to_scissor(full_extent, state.scissor()) else {
+    // Keep a configured zero height on the ZeroExtent error path.
+    let height = state.color_target_height().filter(|&h| h > 0).unwrap_or(u32::MAX);
+    let crate::targets::PrimitiveClip::Visible(rectangle) = crate::targets::resolve_fill_bounds(
+        rectangle, other_mode.cycle_type(), state.scissor(), image.width(), height,
+    ) else {
         return Ok(());
     };
-    if rectangle.x0 >= image.width() {
-        return Ok(());
-    }
-    rectangle.x1 = rectangle.x1.min(image.width() - 1);
-    // Match the framebuffer height bound in fn64-render-reference's raster/draw.rs.
-    // A configured zero height still reaches ZeroExtent at use.
-    if let Some(height) = state.color_target_height().filter(|&height| height > 0) {
-        if rectangle.y0 >= height {
-            return Ok(());
-        }
-        rectangle.y1 = rectangle.y1.min(height - 1);
-    }
     // **A partial fill declares a READ of the colour image it is patching
     // into, so the pixels it does not paint have a real value.**
     //
@@ -2020,19 +1963,19 @@ fn plan_fill(
     };
     if let Some(key) = key {
         refuse_rows_past_key(location, rectangle, key)?;
-        refuse_unmatched_scissor_on_short_key(location, state, key)?;
     }
     // Against the key's rows, not the configured height: a buffer flush
     // against the end of RDRAM keys fewer rows (#374), and a fill of all of
     // them leaves nothing to seed.
     let covers_rows = match (state.color_target_height(), key) {
         (None, _) => true,
-        (Some(_), Some(key)) => rectangle.y1 + 1 == key.extent().height(),
+        (Some(_), Some(key)) => rectangle.bottom() == key.extent().height(),
         (Some(_), None) => false,
     };
-    let covers_target = rectangle.x0 == 0
-        && rectangle.y0 == 0
-        && rectangle.x1 + 1 == image.width()
+    let covers_target = rectangle.row_step() == 1
+        && rectangle.left() == 0
+        && rectangle.top() == 0
+        && rectangle.right() == image.width()
         && covers_rows;
     // Only CycleType::Fill guarantees every pixel in the target is overwritten
     // unconditionally. OneCycle/TwoCycle combined fills run through alpha
@@ -2062,7 +2005,7 @@ fn plan_fill(
     } else {
         // Decode-only fallback when no host target height was configured:
         // size the seed against the rectangle's last covered row.
-        let height = rectangle.y1 + 1;
+        let height = rectangle.bottom();
         let key = derive_color_target_key(location, image, height, layout)?;
         Some(push_color_target_seed_access(
             location,
@@ -2094,51 +2037,13 @@ fn plan_fill(
 /// gap, not a shared rejection.
 fn refuse_rows_past_key(
     location: RawDpcCommandLocation,
-    rectangle: RenderTargetRectangle,
+    rectangle: crate::targets::ClippedPixelBounds,
     key: crate::targets::ColorTargetKey,
 ) -> Result<(), RawDpcDecodeError> {
-    if rectangle.y1 >= key.extent().height() {
+    if rectangle.bottom() > key.extent().height() {
         return Err(RawDpcDecodeError::InvalidCommand {
             location,
             reason: "destination rectangle covers a row past the last row resident in RDRAM",
-        });
-    }
-    Ok(())
-}
-
-/// **Temporary lane gap (#399): remove when wgpu clips field parity and
-/// fractional fill edges as the reference does.**
-///
-/// On a key cut short by the end of RDRAM (#374) -- every draw on such an
-/// image was refused before -- a fill or texture rectangle is drawn only
-/// under a scissor this executor clips exactly as `fn64-render-reference`
-/// does (`raster/draw.rs`): whole-pixel edges, which every cycle type rounds
-/// alike, and no field mode. Fractional fill edges and field parity are not
-/// matched yet (#399), so a short key keeps those draws refused, not drawn
-/// wrong.
-fn refuse_unmatched_scissor_on_short_key(
-    location: RawDpcCommandLocation,
-    state: &RdpState,
-    key: crate::targets::ColorTargetKey,
-) -> Result<(), RawDpcDecodeError> {
-    let short = state
-        .color_target_height()
-        .is_some_and(|height| key.extent().height() < height);
-    let unmatched = state.scissor().is_some_and(|scissor| {
-        scissor.mode() & 0b10 != 0
-            || [
-                scissor.upper_left_x(),
-                scissor.upper_left_y(),
-                scissor.lower_right_x(),
-                scissor.lower_right_y(),
-            ]
-            .iter()
-            .any(|edge| edge % 4 != 0)
-    });
-    if short && unmatched {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "destination rectangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not match",
         });
     }
     Ok(())
@@ -2222,40 +2127,6 @@ fn push_color_target_seed_access(
 pub struct FillSeedRead {
     command_index: u32,
     access_index: Option<u32>,
-}
-
-/// Intersects a whole-pixel destination rectangle with the staged
-/// scissor, in the scissor's own quarter-pixel domain, returning `None` when
-/// nothing survives.
-///
-/// Uses [`crate::targets::RdpScissorRect`]'s own pixel accessors rather than
-/// re-deriving the quarter-pixel rounding, so the decoder and the executor
-/// round the scissor identically by construction instead of by two
-/// agreeing-looking copies of `div_ceil`. The `ceil(q / 4)` rule is fn64's
-/// own reading and is not independently confirmed against an allowed
-/// hardware reference.
-fn clip_rectangle_to_scissor(
-    rectangle: RenderTargetRectangle,
-    scissor: Option<crate::targets::RdpScissorRect>,
-) -> Option<RenderTargetRectangle> {
-    let Some(scissor) = scissor else {
-        return Some(rectangle);
-    };
-    let RenderTargetRectangle { x0, y0, x1, y1 } = rectangle;
-    // Half-open intersection, then back to this struct's inclusive edges.
-    let first_x = x0.max(scissor.first_column());
-    let limit_x = (x1 + 1).min(scissor.column_limit());
-    let first_y = y0.max(scissor.first_row());
-    let limit_y = (y1 + 1).min(scissor.row_limit());
-    if first_x >= limit_x || first_y >= limit_y {
-        return None;
-    }
-    Some(RenderTargetRectangle {
-        x0: first_x,
-        y0: first_y,
-        x1: limit_x - 1,
-        y1: limit_y - 1,
-    })
 }
 
 /// Declares the exact ordered `ColorFramebuffer` write accesses one admitted
@@ -2399,7 +2270,7 @@ fn plan_texture_rectangle(
     {
         return Ok(());
     }
-    let crate::targets::PrimitiveClip::Visible(bounds) =
+    let crate::targets::PrimitiveClip::Visible(rectangle) =
         crate::targets::clip_texrect_pixel_bounds_for_cycle(
             (viewport.left as u32)..(viewport.right as u32),
             (viewport.top as u32)..(viewport.bottom as u32),
@@ -2420,22 +2291,11 @@ fn plan_texture_rectangle(
         });
         return Ok(());
     };
-    let rectangle = RenderTargetRectangle {
-        x0: bounds.left(),
-        y0: bounds.top(),
-        x1: bounds.right() - 1,
-        y1: bounds.bottom() - 1,
-    };
     let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
         let key = derive_color_target_key(location, image, target_height, layout)?;
         refuse_rows_past_key(location, rectangle, key)?;
-        refuse_unmatched_scissor_on_short_key(location, state, key)?;
         let already_resident = seeded_targets.holds_current_bytes(state, key);
-        let planned_rows = if rectangle.x0 == 0 && rectangle.x1 + 1 == image.width() {
-            1
-        } else {
-            usize::try_from(rectangle.y1 - rectangle.y0 + 1).expect("12-bit coordinates fit usize")
-        };
+        let planned_rows = rectangle.write_count(image.width());
         if planned
             .len()
             .checked_add(planned_rows + usize::from(!already_resident))
@@ -2834,17 +2694,6 @@ fn plan_raw_triangle(
     Ok(())
 }
 
-/// One admitted command's whole-pixel destination rectangle in the staged
-/// color image, already validated as forward-ordered and inside the image
-/// width by its own caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RenderTargetRectangle {
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-}
-
 /// Declares the exact ordered `ColorFramebuffer` write accesses one admitted
 /// destination rectangle covers, and records the run as a [`FillAccessSpan`].
 ///
@@ -2855,20 +2704,21 @@ struct RenderTargetRectangle {
 /// exists to catch. `reason` strings stay generic across both callers for
 /// that reason; the command that failed is already named by `location`.
 ///
-/// A full-image-width rectangle collapses to a single contiguous access; a
+/// A full-width, contiguous rectangle collapses to a single access. A field or
 /// partial-width one declares N disjoint per-row ranges strided by the image
 /// width, because collapsing those would declare untouched inter-row bytes as
 /// written.
 fn plan_render_target_rows(
     location: RawDpcCommandLocation,
     command_index: u32,
-    rectangle: RenderTargetRectangle,
+    rectangle: crate::targets::ClippedPixelBounds,
     image: ColorImage,
     layout: fn64_render_ir::PhysicalMemoryLayout,
     planned: &mut Vec<ResourceAccess>,
     fill_spans: &mut Vec<FillAccessSpan>,
 ) -> Result<(), RawDpcDecodeError> {
-    let RenderTargetRectangle { x0, y0, x1, y1 } = rectangle;
+    let (x0, y0) = (rectangle.left(), rectangle.top());
+    let (x1, y1) = (rectangle.right() - 1, rectangle.bottom() - 1);
     let bytes_per_pixel = image
         .size()
         .bytes_per_pixel()
@@ -2880,11 +2730,7 @@ fn plan_render_target_rows(
                 location,
                 reason: "destination rectangle row byte count overflows",
             })?;
-    let planned_rows = if x0 == 0 && x1 + 1 == image.width() {
-        1
-    } else {
-        usize::try_from(y1 - y0 + 1).expect("12-bit coordinates fit usize")
-    };
+    let planned_rows = rectangle.write_count(image.width());
     if planned
         .len()
         .checked_add(planned_rows)
@@ -2906,7 +2752,7 @@ fn plan_render_target_rows(
     let rows: Box<dyn Iterator<Item = (u32, u32)>> = if planned_rows == 1 {
         Box::new(core::iter::once((y0, y1)))
     } else {
-        Box::new((y0..=y1).map(|y| (y, y)))
+        Box::new((y0..=y1).step_by(rectangle.row_step() as usize).map(|y| (y, y)))
     };
     for (first_y, last_y) in rows {
         let pixel = first_y

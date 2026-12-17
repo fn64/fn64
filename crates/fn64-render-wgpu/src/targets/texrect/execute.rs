@@ -280,22 +280,14 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         assert_eq!(cov.len(), extent.pixels() as usize);
         cov.reconcile_unknown_visible(key, &bytes);
     }
-    // The rectangle actually written, after clipping -- narrower than
-    // `rectangle` whenever the scissor or the target bit into it. This is
-    // what the journal is told about, because it is what the pixel loop
-    // below touches; claiming the unclipped rectangle would declare rows
-    // this call never writes.
+    // The claim bounds the seeded result. The journal and the raster walk
+    // use the field stride within it, leaving intervening rows untouched.
     let drawn = TargetRectangle::try_new(
         draw.left() + clipped.first_column,
         draw.top() + clipped.first_row,
         clipped.column_limit - clipped.first_column,
         clipped.row_limit - clipped.first_row,
     )?;
-    // Planned, not just bounds-checked: `plan_rows` is the target's own
-    // row-planning authority and rejects the same out-of-bounds cases with
-    // its own named error. Calling it keeps this executor and the fill
-    // executor on one row planner. Handed the CLIPPED rectangle, which is
-    // the one whose rows are written.
     let _plan = candidate.plan_rows(drawn)?;
 
     let bytes_per_pixel = format.bytes_per_pixel() as usize;
@@ -327,7 +319,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     let row_bytes = row_pixels * bytes_per_pixel;
     let first_screen_row = (draw.top() + clipped.first_row) as usize;
     let row_count = (clipped.row_limit - clipped.first_row) as usize;
-    let drawn_pixels = u64::from(drawn.width()) * u64::from(drawn.height());
+    let drawn_pixels = u64::from(drawn.width()) * u64::from(drawn.height().div_ceil(clipped.row_step));
     let screen_slice =
         &mut bytes[first_screen_row * row_bytes..(first_screen_row + row_count) * row_bytes];
     let mut screen_coverage = coverage_state.as_mut().map(|cov| {
@@ -381,8 +373,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         row_bytes,
                         band_first_row,
                         band_row_limit,
-                        clipped.first_column,
-                        clipped.column_limit,
+                        clipped,
                         draw,
                         bytes_per_pixel,
                         rank_one,
@@ -416,8 +407,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         row_bytes,
                         band_first_row,
                         band_row_limit,
-                        clipped.first_column,
-                        clipped.column_limit,
+                        clipped,
                         draw,
                         bytes_per_pixel,
                         rank_one,
@@ -440,8 +430,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             row_bytes,
             clipped.first_row,
             clipped.row_limit,
-            clipped.first_column,
-            clipped.column_limit,
+            clipped,
             draw,
             bytes_per_pixel,
             rank_one,
@@ -486,7 +475,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         coverage_state,
     );
     if let Some(timing) = timing {
-        timing.finish(u64::from(drawn.width()) * u64::from(drawn.height()));
+        timing.finish(drawn_pixels);
     }
     Ok(crate::targets::PrimitiveClip::Visible(completed))
 }
@@ -499,8 +488,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     row_bytes: usize,
     first_row: u32,
     row_limit: u32,
-    first_column: u32,
-    column_limit: u32,
+    clipped: super::geometry::ClippedTexrectExtent,
     draw: TexrectDraw,
     bytes_per_pixel: usize,
     rank_one: Option<RankOneCi4Rgba16>,
@@ -518,12 +506,16 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
         prepared_sampler1.map(|(sampler, parity)| (sampler.bind(tmem), parity));
     let samples_any_tile =
         rank_one.is_some() || bound_sampler.is_some() || bound_sampler1.is_some();
-    for (band_row_idx, row) in (first_row..row_limit).enumerate() {
+    // Each band starts at an arbitrary physical row. Align it to the
+    // clipped field without rebasing the texture's T ramp or the byte slice.
+    let skip = (first_row - clipped.first_row) % clipped.row_step;
+    for row in (first_row + skip..row_limit).step_by(clipped.row_step as usize) {
+        let band_row_idx = (row - first_row) as usize;
         let row_slice = &mut band_bytes[band_row_idx * row_bytes..(band_row_idx + 1) * row_bytes];
         let mut row_cov = band_coverage
             .as_deref_mut()
             .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
-        for column in first_column..column_limit {
+        for column in clipped.first_column..clipped.column_limit {
             let (sampled_rgba, sampled_rgba1) = if samples_any_tile {
                 let (s, t) = draw.coordinates_at(column, row);
                 let coordinates = PointSampleCoordinates::new(

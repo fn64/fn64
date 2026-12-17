@@ -2358,6 +2358,42 @@ fn cross_backend_differential_primitive_boundary_matrix() {
     ));
     copy_base.extend([0x3C << 24, 0]);
     copy_base.extend(set_other_mode(2, 0));
+    // Keep the absolute field parity even when the draw starts on an odd
+    // line. The four texture rows are distinct so skipping must not slide T.
+    for mode in [2, 3] {
+        let mut scissor = set_scissor_words(1, 1, 13, 21);
+        scissor[1] |= mode << 24;
+        let ranges = if mode == 2 {
+            [(CBUF_ADDR + 64, 6), (CBUF_ADDR + 128, 6)]
+        } else {
+            [(CBUF_ADDR + 32, 6), (CBUF_ADDR + 96, 6)]
+        };
+        let mut packet = copy_base.clone();
+        // The reference validates Copy scissor alignment in four-pixel units.
+        packet.extend([word(0x2d, 0), (mode << 24) | (16 << 12) | 32]);
+        packet.extend([word(0x24, (60 << 12) | 16), 4, 0, (4096 << 16) | 1024]);
+        let copy_ranges = ranges.map(|(start, _)| (start, 8));
+        run_both("copy field", &packet, &flip_texture, &[CBUF_ADDR], Some(&copy_ranges));
+
+        for cycle in [3, 0, 1] {
+            let mut packet = copy_base.clone();
+            packet.extend(scissor);
+            packet.extend(set_other_mode(cycle, 0));
+            packet.extend(set_fill_color_words(0xf801_f801));
+            packet.extend([0x3a00_0000, 0xff00_00ff, 0x3cff_ffff, 0xfffd_f6db]);
+            let mut fill = packet.clone();
+            fill.extend(fill_rect_words(0, 4, 60, 20));
+            run_both("fill field", &fill, &flip_texture, &[CBUF_ADDR], Some(&ranges));
+            if cycle != 3 {
+                let mut fractional = packet.clone();
+                fractional.extend(fill_rect_words(1, 5, 11, 19));
+                run_both("combined fractional fill", &fractional, &flip_texture, &[CBUF_ADDR], Some(&ranges));
+                packet.extend([word(0x24, (64 << 12) | 20), 4, 0, 1024 << 16]);
+                run_both("combined texrect field", &packet, &flip_texture, &[CBUF_ADDR], Some(&ranges));
+            }
+        }
+    }
+
     for (name, bounds, scissor, ranges) in [
         (
             "copy texrect over target height",

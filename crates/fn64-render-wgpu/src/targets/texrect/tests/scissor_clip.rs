@@ -123,28 +123,17 @@ fn a_rectangle_inside_both_bounds_keeps_its_whole_span() {
     assert_eq!(clipped.rows(), 0..32);
 }
 
-/// The quarter-pixel bounds round UP, not down or to nearest.
-///
-/// `curover` fires on `>= clipxlshift` (angrylion `:2352`), making the
-/// high edge exclusive, and the low edge is driven out to `clipxhshift`
-/// (`:2351`), so both ends take the ceiling of `quarter / 4`. A scissor
-/// at quarter-pixel 41 therefore first admits pixel 11, not 10: pixel 10
-/// is only three-quarters covered on its right, and the RDP's clamp
-/// pushes the span past it.
-///
-/// Truncation would give 10 and 60 here, so this case genuinely
-/// distinguishes the two roundings; the exact multiples used elsewhere
-/// would not.
 #[test]
-fn a_fractional_scissor_edge_rounds_up_on_both_ends() {
+fn fractional_fill_scissors_select_pixel_centres_at_both_edges() {
     let rect = draw(0, 0, 64, 64, 64, 64);
-    // ulx = 41q -> ceil(41/4) = 11; lrx = 241q -> ceil(241/4) = 61.
-    let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 41, 41, 241, 241);
-    let clipped = clip(rect, scissor).expect_visible("a fractionally-scissored rectangle draws");
-    assert_eq!(clipped.columns(), 11..61);
-    assert_eq!(clipped.rows(), 11..61);
-    // Truncating division would have produced these instead.
-    assert_ne!(clipped.columns(), 10..60);
+    for (phase, offset) in [(0, 0), (1, 0), (2, 0), (3, 1)] {
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(
+            0, 40 + phase, 40 + phase, 240 + phase, 240 + phase,
+        );
+        let clipped = clip(rect, scissor).expect_visible("fractional scissor");
+        assert_eq!(clipped.columns(), 10 + offset..60 + offset);
+        assert_eq!(clipped.rows(), 10 + offset..60 + offset);
+    }
 }
 
 #[test]
@@ -206,19 +195,16 @@ fn clipping_does_not_move_the_texture_coordinate_ramp() {
     assert_ne!(rect.s_at(first), 0);
 }
 
-/// The mode field survives the latch and is not consulted by the clip.
-/// Carried so a reader can see it was decoded rather than dropped; the
-/// progressive full-frame path this executor serves draws every
-/// scanline. Ignoring the mode during clipping is fn64's own policy and
-/// is not independently confirmed against an allowed hardware reference.
 #[test]
-fn the_scissor_mode_field_round_trips_and_does_not_change_the_clip() {
-    let rect = draw(0, 0, 64, 64, 64, 64);
-    let plain = RdpScissorRect::from_wire_quarter_pixels(0, 40, 20, 240, 200);
-    let interlaced = RdpScissorRect::from_wire_quarter_pixels(3, 40, 20, 240, 200);
-    assert_eq!(plain.mode(), 0);
-    assert_eq!(interlaced.mode(), 3);
-    assert_eq!(clip(rect, plain), clip(rect, interlaced));
+fn field_scissor_selects_absolute_rows_after_target_clipping() {
+    let rect = draw(0, 1, 64, 64, 64, 64);
+    for mode in 0..4 {
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(mode, 40, 20, 240, 300);
+        let clipped = clip(rect, scissor).expect_visible("visible field");
+        let rows: Vec<_> = clipped.rows().step_by(clipped.row_step as usize).map(|y| y + 1).collect();
+        let expected: Vec<_> = (5..64).filter(|y| mode < 2 || y % 2 == u32::from(mode & 1)).collect();
+        assert_eq!(rows, expected);
+    }
 }
 
 /// Each of the four coordinates reaches its own axis and end. A clip

@@ -706,18 +706,8 @@ impl RdpFillRectOp {
         {
             return Err(RdpRasterError::UnsafeFillCycleBypass);
         }
-        let crate::targets::PrimitiveClip::Visible(pixel_rect) =
-            crate::targets::fill::resolve_fill_pixel_rectangle(
-                rectangle.upper_left_x(),
-                rectangle.upper_left_y(),
-                rectangle.lower_right_x(),
-                rectangle.lower_right_y(),
-            )
-        else {
-            return Ok(None);
-        };
         let crate::targets::PrimitiveClip::Visible(clipped) =
-            crate::targets::fill::clip_fill_rectangle(pixel_rect, scissor, key)
+            crate::targets::fill::clip_fill_rectangle(rectangle, other_mode.cycle_type(), scissor, key)
         else {
             return Ok(None);
         };

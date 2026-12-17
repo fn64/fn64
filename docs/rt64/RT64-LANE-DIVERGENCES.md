@@ -429,7 +429,7 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
 - **Status: FIXED (with explicit silicon stride-wrap, fractional-scissor, and
   field-scissor nonclaims).** `plan_fill`
   removes the pre-scissor `x1 >= image.width()` refusal and clips X to
-  `[0, image.width())` immediately after `clip_rectangle_to_scissor`, keeping
+  `[0, image.width())` in the shared rectangle clip, keeping
   `covers_target` computed on the post-clip rectangle so `320x240`
   `CycleType::Fill` clears count
   as full covers (`covers_target == true`, zero seed reads). Clipped-away
@@ -442,16 +442,7 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
      does **not** claim physical RDP silicon scanline stride-wrap behavior when
      both `FillRectangle` and `SetScissor` exceed `SetColorImage.width` (a
      hardware-vector frontier under `docs/RDP-SILICON-VECTORS.md`).
-  2. Parity is bounded to integer-aligned non-field scissor edges
-     (`SetScissor` field mode disabled); fractional-scissor right/bottom
-     rounding retains the pre-existing divergence between
-     `targets/texrect/geometry.rs` (`ceil(q/4)`) and
-     `fn64-render-reference/src/raster/draw.rs` (`ceil(q/4 - 0.5)`).
-  3. Field-mode scissors (`SetScissor` odd/even field filtering enabled) retain
-     the pre-existing divergence: `targets/fill.rs` paints every clipped row
-     and declares full coverage for full-extent `CycleType::Fill` draws,
-     whereas `fn64-render-reference/src/raster/draw.rs` skips rows that do not
-     match the active field parity.
+  2. D35 supersedes the former fractional and field scissor gaps.
 
 ### D29 — `TmemState` refused un-armed and consecutive TMEM loads without an intervening `LoadSync`
 
@@ -601,15 +592,8 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   `raw triangle covers a row past the last row resident in RDRAM`. A triangle
   row that the scissor removes is dropped from the declaration. The
   raw-triangle raster also clips samples within resident rows (D34).
-  As a temporary lane gap until #399 is fixed, fills and texrects on such a
-  key are refused under a field-mode scissor or one with a fractional edge.
-  Wgpu ignores field parity and rounds fractional fill-scissor edges
-  differently from the reference (#399); whole-pixel scissor edges match in
-  every cycle type. A short key can still reach the pre-existing fill and
-  texrect edge-rounding divergences in #402 (fractional combined-fill
-  rectangle edges, a fractional scissor that clips a fill to empty, Fill-cycle
-  texrect with UL == LR). Those already happen on full-height keys on main,
-  so #374 tracks them there. A short colour target indexes the prefix of
+  Rectangles use the same field and fractional clip on short and full
+  targets (D35). A short colour target indexes the prefix of
   a full-height Z image (#403). The linear depth workspace preserves both
   the earlier clear and rows beyond the colour target across packet and
   attachment changes, as in reference `load_rdp_depth_image`. A Z image
@@ -679,13 +663,31 @@ shapes at once.
 - **GPU limit.** The tile compute shader accepts a whole-pixel box.
   Fractional or field scissors require the CPU path. The separate
   compute replacement has no scissor input and requires a scissor that
-  admits the full target or an unset scissor. Fill and texrect
-  behavior remains separate (#399).
+  admits the full target or an unset scissor. See D35 for rectangles.
 - **Evidence.** `raw_triangle_scissor_matches_reference_pixels_and_declared_rows`
   compares RGBA16 pixels and checks the journal ranges.
   `raw_triangle_scissor_preserves_exact_checkerboard_samples` checks
   sloped edges under all 256 combinations of fractional edge phases
   and four field modes against direct sample tests.
+
+### D35 — rectangle scissoring (#399)
+
+- **Reference and wgpu.** Fill and texture rectangles select absolute
+  even rows in mode 2, odd rows in mode 3 and all rows in modes 0 and 1.
+  The scissor tests pixel centres in Fill, OneCycle and TwoCycle. Copy
+  truncates the fraction bits. The reference requires Copy scissor
+  edges aligned to four pixels, so only aligned Copy is compared.
+- **Converged.** The journal and CPU use the same clipped bounds and row
+  stride. Disabled rows neither require backing nor receive writes.
+  A field fill preserves the previous framebuffer, even at full width.
+  Tile compute defers field draws to the CPU. Combined fills also test
+  their own half-open edges at pixel centres, fixing the fractional
+  fill cases in #402. Fill-cycle texture rectangles remain a separate
+  gap in #402. These are renderer comparisons, without silicon capture.
+- **Evidence.** `cross_backend_differential_primitive_boundary_matrix`
+  compares the framebuffer and exact write ranges for both fields.
+  `overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram`
+  covers disabled rows beyond the installed memory and full-width seeds.
 
 ---
 

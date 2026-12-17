@@ -293,11 +293,7 @@ fn step_axis(start: i32, end: i32, index: u32, span: u32) -> i16 {
 /// comparison hardware performs, and a sub-pixel scissor edge would then clip
 /// the wrong column.
 ///
-/// `mode` is carried so the two-bit value survives the round trip, and is
-/// **not** consulted by the texrect clip: this executor renders progressive
-/// full-frame targets, where every scanline is drawn. This is fn64's own
-/// reading of the mode's role in this path and is not independently confirmed
-/// against an allowed hardware reference.
+/// Field modes select even (2) or odd (3) absolute framebuffer rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RdpScissorRect {
     upper_left_x: u16,
@@ -348,25 +344,12 @@ impl RdpScissorRect {
         self.lower_right_y
     }
 
-    /// The half-open pixel column range `[first, limit)` this scissor
-    /// admits, and likewise for rows.
-    ///
-    /// **The rounding is angrylion's, derived from its comparison and not
-    /// invented here.** The edgewalker's X clamp (`:2349-2363`) drives a
-    /// span endpoint to `clipxhshift = clip.xh << 1` on the low side and to
-    /// `clipxlshift = clip.xl << 1` on the high side, both in 1/8-pixel
-    /// units, and the span is then consumed at whole-pixel granularity by
-    /// `span[j].lx/rx`. A low edge at quarter-pixel `q` therefore first
-    /// admits pixel `ceil(q / 4)` -- any coverage strictly left of the
-    /// scissor edge is driven out -- and a high edge at `q` last admits the
-    /// pixel below it, giving an exclusive limit of `ceil(q / 4)` as well.
-    /// Both are the same ceiling because `clip.xl` is itself an exclusive
-    /// bound: `curover` fires on `>= clipxlshift`, not `>`.
-    ///
-    /// fn64's own reference renderer computes the identical thing at
-    /// `fn64-render-reference/src/raster/draw.rs:193-203`, differing only in
-    /// that it takes the rect pre-divided into `f32` pixels and so writes
-    /// the ceiling as `(scissor.ulx - 0.5).ceil()`.
+    pub(crate) const fn line_enabled(self, y: u32) -> bool {
+        self.mode & 2 == 0 || y % 2 == (self.mode & 1) as u32
+    }
+
+    // Conservative outer limits for extent discovery. Rectangle draws
+    // instead use the cycle-specific sample positions below.
     const fn quarter_to_pixel_ceil(quarter: u16) -> u32 {
         (quarter as u32).div_ceil(4)
     }
@@ -396,7 +379,7 @@ impl RdpScissorRect {
     /// - `Copy` (`draw.rs:368-375`): floor (`raw >> 2`) on all four edges.
     /// - `OneCycle` / `TwoCycle` (`draw.rs:450-458`): pixel-center
     ///   `(edge - 0.5).ceil()` = `(raw + 1) >> 2` on all four edges.
-    /// - `Fill`: existing `ceil(raw / 4)` (`div_ceil(4)`).
+    /// - Fill uses the same pixel centres as combined cycles for the scissor.
     pub(crate) const fn pixel_bounds_for_cycle(
         self,
         cycle_type: CycleType,
@@ -408,17 +391,11 @@ impl RdpScissorRect {
                 (self.lower_right_x as u32) >> 2,
                 (self.lower_right_y as u32) >> 2,
             ),
-            CycleType::OneCycle | CycleType::TwoCycle => (
+            CycleType::OneCycle | CycleType::TwoCycle | CycleType::Fill => (
                 (self.upper_left_x as u32 + 1) >> 2,
                 (self.upper_left_y as u32 + 1) >> 2,
                 (self.lower_right_x as u32 + 1) >> 2,
                 (self.lower_right_y as u32 + 1) >> 2,
-            ),
-            CycleType::Fill => (
-                self.first_column(),
-                self.first_row(),
-                self.column_limit(),
-                self.row_limit(),
             ),
         }
     }
@@ -445,6 +422,7 @@ pub struct ClippedTexrectExtent {
     pub(super) column_limit: u32,
     pub(super) first_row: u32,
     pub(super) row_limit: u32,
+    pub(in crate::targets) row_step: u32,
 }
 
 impl ClippedTexrectExtent {
@@ -479,7 +457,7 @@ impl ClippedTexrectExtent {
 
 /// Non-empty half-open surviving screen-pixel bounds `[left, right) x [top, bottom)`.
 ///
-/// Constructed only by [`clip_texrect_pixel_bounds`], so `left < right` and
+/// Constructed by [`clip_texrect_pixel_bounds_for_cycle`], so `left < right` and
 /// `top < bottom` hold by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClippedPixelBounds {
@@ -487,9 +465,22 @@ pub(crate) struct ClippedPixelBounds {
     top: u32,
     right: u32,
     bottom: u32,
+    row_step: u32,
 }
 
 impl ClippedPixelBounds {
+    pub(crate) const fn row_step(self) -> u32 {
+        self.row_step
+    }
+
+    pub(crate) fn write_count(self, width: u32) -> usize {
+        if self.row_step == 1 && self.left == 0 && self.right == width {
+            1
+        } else {
+            (self.bottom - self.top).div_ceil(self.row_step) as usize
+        }
+    }
+
     pub(crate) const fn left(self) -> u32 {
         self.left
     }
@@ -511,10 +502,8 @@ impl ClippedPixelBounds {
 /// an optional latched [`RdpScissorRect`] and a `(extent_width, extent_height)`
 /// target extent.
 ///
-/// Single clipping authority shared by `raw_dpc::plan_texture_rectangle`
-/// (journal write-footprint planning) and [`clip_texrect_extent`] (CPU texrect
-/// execution) so planner and executor agree on surviving screen bounds by
-/// construction.
+/// Shared by fill and texrect planning and execution. Both vertical
+/// endpoints address enabled rows (the bottom is stored exclusive).
 pub(crate) fn clip_texrect_pixel_bounds_for_cycle(
     columns: core::ops::Range<u32>,
     rows: core::ops::Range<u32>,
@@ -534,11 +523,25 @@ pub(crate) fn clip_texrect_pixel_bounds_for_cycle(
     if first_x >= limit_x || first_y >= limit_y {
         return crate::targets::PrimitiveClip::Empty;
     }
+    // Clip the endpoints before checking the last resident row. A disabled
+    // row beyond RDRAM cannot make an otherwise backed draw invalid.
+    let mut top = first_y;
+    let mut bottom = limit_y;
+    let mut row_step = 1;
+    if let Some(rect) = scissor.filter(|s| s.mode() & 2 != 0) {
+        top += u32::from(!rect.line_enabled(top));
+        bottom -= u32::from(!rect.line_enabled(bottom - 1));
+        if top >= bottom {
+            return crate::targets::PrimitiveClip::Empty;
+        }
+        row_step = 2;
+    }
     crate::targets::PrimitiveClip::Visible(ClippedPixelBounds {
         left: first_x,
-        top: first_y,
+        top,
         right: limit_x,
-        bottom: limit_y,
+        bottom,
+        row_step,
     })
 }
 
@@ -605,6 +608,7 @@ pub(crate) fn clip_texrect_extent_for_cycle(
         column_limit: bounds.right() - draw.left(),
         first_row: bounds.top() - draw.top(),
         row_limit: bounds.bottom() - draw.top(),
+        row_step: bounds.row_step(),
     })
 }
 

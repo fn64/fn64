@@ -28,28 +28,10 @@
 //! literal manual section number, get it from a fresh, cited read of the
 //! manual, not from this comment.)
 //!
-//! The apparent `raw_dpc/mod.rs:1059` `>>2` vs.
-//! `fn64-render-reference/src/raster/draw.rs:198-205` `.ceil()/.floor()`
-//! discrepancy the M4.3.3x audit flagged is **reconciled, not chosen-over**:
-//! they are not competing rounding rules on the same representation.
-//! `plan_fill` (`raw_dpc/mod.rs:1045-1058`) first *rejects* any
-//! `FillRectangle` whose low two fixed-point bits are nonzero ("coordinates
-//! must be whole pixels"), then `>>2` on an already-whole-pixel value is an
-//! exact, lossless integer division by 4 -- there is no fractional part left
-//! to round. The reference lane's `.ceil()`/`.floor()` handle the *general*
-//! case (including genuinely fractional quarter-pixel edges, which real RDP
-//! hardware and this decoder both permit on the wire but wgpu's decoder
-//! chooses not to admit past `plan_fill`). This module inherits `plan_fill`'s
-//! same whole-pixel restriction (see [`FillCoordinateError::FractionalEdge`])
-//! for the same reason `plan_fill` already established it, and for a fill
-//! cycle specifically the reference lane's own rounding at
-//! `draw.rs:198,203` (`rect.ulx.ceil()`, `rect.lrx.floor()`, an **inclusive**
-//! lower/right edge -- see `draw.rs:111`) reduces to plain integer edges
-//! whenever the input is already whole-pixel, so both lanes compute the same
-//! integer pixel range in the domain this slice admits. Fractional-edge Fill
-//! rectangles (genuinely sub-pixel, needing `.ceil()`/`.floor()` to do real
-//! rounding work) are out of scope for this slice; `FillCoordinateError`
-//! names that gap loudly rather than silently truncating.
+//! Both planning and execution use `resolve_fill_bounds`. Fill cycle
+//! includes the lower-right pixel. Combined cycles test pixel centres
+//! against half-open edges. In either case the scissor tests pixel centres
+//! and selects absolute scanlines, as in the reference raster/draw.rs.
 //!
 //! ## Z/framebuffer bypass hazard
 //!
@@ -135,7 +117,6 @@ fn require_safe_fill_cycle_bypass(other_mode: OtherMode) -> Result<(), FillExecu
     }
 }
 
-/// A `FillRectangle`'s four wire coordinates could not be resolved to a
 /// The whole-pixel, inclusive-edge rectangle a decoded `FillRectangle`
 /// resolves to. Inclusive lower/right edge matches
 /// `fn64-render-reference/src/raster/draw.rs:111` ("Fill cycle ... includes
@@ -146,6 +127,7 @@ pub struct FillPixelRectangle {
     y0: u32,
     x1: u32,
     y1: u32,
+    row_step: u32,
 }
 
 impl FillPixelRectangle {
@@ -161,6 +143,9 @@ impl FillPixelRectangle {
     pub const fn y1(self) -> u32 {
         self.y1
     }
+    pub(crate) const fn row_step(self) -> u32 {
+        self.row_step
+    }
     pub const fn width(self) -> u32 {
         self.x1 - self.x0 + 1
     }
@@ -172,7 +157,8 @@ impl FillPixelRectangle {
     ///
     /// Inclusive edges, so the last covered column is `x1`, not `x1 - 1`.
     pub const fn covers(self, extent: super::ColorTargetExtent) -> bool {
-        self.x0 == 0
+        self.row_step == 1
+            && self.x0 == 0
             && self.y0 == 0
             && self.x1 + 1 == extent.width()
             && self.y1 + 1 == extent.height()
@@ -183,9 +169,8 @@ impl FillPixelRectangle {
 /// pixel, inclusive-edge rectangle, returning [`super::PrimitiveClip::Empty`]
 /// when the resolved bounds are reversed (`x0 > x1` or `y0 > y1`).
 ///
-/// Truncating the quarter-pixel fraction (`raw >> 2`) and returning `Empty`
-/// for reversed bounds matches `fn64-render-reference/src/raster/draw.rs`
-/// (`pixel_min` / `draw_fill_rectangle`) and N64 hardware RDP behavior.
+/// Fill cycle includes the lower-right pixel. Combined cycles instead
+/// test pixel centres against half-open bounds in `resolve_fill_bounds`.
 pub fn resolve_fill_pixel_rectangle(
     upper_left_x: u16,
     upper_left_y: u16,
@@ -201,33 +186,60 @@ pub fn resolve_fill_pixel_rectangle(
     if x0 > x1 || y0 > y1 {
         return super::PrimitiveClip::Empty;
     }
-    super::PrimitiveClip::Visible(FillPixelRectangle { x0, y0, x1, y1 })
+    super::PrimitiveClip::Visible(FillPixelRectangle { x0, y0, x1, y1, row_step: 1 })
 }
 
-/// Clips one resolved fill rectangle against the scissor and target extent, returning
-/// [`super::PrimitiveClip::Empty`] when no pixel survives the intersection.
+/// Match the two fill paths in fn64-render-reference raster/draw.rs.
+/// Resolve wire edges once for both the write journal and the rasterizer.
+pub(crate) fn resolve_fill_bounds(
+    rectangle: crate::FillRectangle,
+    cycle: CycleType,
+    scissor: Option<RdpScissorRect>,
+    width: u32,
+    height: u32,
+) -> super::PrimitiveClip<super::ClippedPixelBounds> {
+    let (columns, rows) = match cycle {
+        CycleType::Fill => {
+            let super::PrimitiveClip::Visible(rect) = resolve_fill_pixel_rectangle(
+                rectangle.upper_left_x(),
+                rectangle.upper_left_y(),
+                rectangle.lower_right_x(),
+                rectangle.lower_right_y(),
+            ) else {
+                return super::PrimitiveClip::Empty;
+            };
+            (rect.x0..rect.x1 + 1, rect.y0..rect.y1 + 1)
+        }
+        CycleType::OneCycle | CycleType::TwoCycle => {
+            let centre = |q: u16| (u32::from(q) + 1) >> 2;
+            (
+                centre(rectangle.upper_left_x())..centre(rectangle.lower_right_x()),
+                centre(rectangle.upper_left_y())..centre(rectangle.lower_right_y()),
+            )
+        }
+        CycleType::Copy => unreachable!("Copy-cycle fills are refused before clipping"),
+    };
+    super::clip_texrect_pixel_bounds_for_cycle(columns, rows, scissor, width, height, cycle)
+}
+
 pub(in crate::targets) fn clip_fill_rectangle(
-    rectangle: FillPixelRectangle,
+    rectangle: crate::FillRectangle,
+    cycle: CycleType,
     scissor: RdpScissorRect,
     key: ColorTargetKey,
 ) -> super::PrimitiveClip<FillPixelRectangle> {
     let extent = key.extent();
-    let first_x = rectangle.x0().max(scissor.first_column());
-    let limit_x = (rectangle.x1() + 1)
-        .min(scissor.column_limit())
-        .min(extent.width());
-    let first_y = rectangle.y0().max(scissor.first_row());
-    let limit_y = (rectangle.y1() + 1)
-        .min(scissor.row_limit())
-        .min(extent.height());
-    if first_x >= limit_x || first_y >= limit_y {
+    let super::PrimitiveClip::Visible(bounds) =
+        resolve_fill_bounds(rectangle, cycle, Some(scissor), extent.width(), extent.height())
+    else {
         return super::PrimitiveClip::Empty;
-    }
+    };
     super::PrimitiveClip::Visible(FillPixelRectangle {
-        x0: first_x,
-        y0: first_y,
-        x1: limit_x - 1,
-        y1: limit_y - 1,
+        x0: bounds.left(),
+        y0: bounds.top(),
+        x1: bounds.right() - 1,
+        y1: bounds.bottom() - 1,
+        row_step: bounds.row_step(),
     })
 }
 
@@ -415,25 +427,10 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         Some(DitherSample::new(shading.draw_noise(), 0, 0)),
     )?;
 
-    let super::PrimitiveClip::Visible(decoded) = resolve_fill_pixel_rectangle(
-        rectangle.upper_left_x(),
-        rectangle.upper_left_y(),
-        rectangle.lower_right_x(),
-        rectangle.lower_right_y(),
-    ) else {
-        return Ok(super::PrimitiveClip::Empty);
-    };
-    if decoded.x0() >= decoded.x1() || decoded.y0() >= decoded.y1() {
-        return Ok(super::PrimitiveClip::Empty);
-    }
-    let exclusive = FillPixelRectangle {
-        x0: decoded.x0(),
-        y0: decoded.y0(),
-        x1: decoded.x1() - 1,
-        y1: decoded.y1() - 1,
-    };
     let key = candidate.key();
-    let super::PrimitiveClip::Visible(clipped) = clip_fill_rectangle(exclusive, scissor, key) else {
+    let super::PrimitiveClip::Visible(clipped) =
+        clip_fill_rectangle(rectangle, other_mode.cycle_type(), scissor, key)
+    else {
         return Ok(super::PrimitiveClip::Empty);
     };
     validate_visible_rectangle_blend(blend_state)?;
@@ -485,7 +482,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     // entire rectangle; only `NOISE` varies per pixel.
     let constant_rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
-    for row in plan.rows() {
+    for row in plan.rows().step_by(clipped.row_step() as usize) {
         let y = row.first_pixel() / extent.width();
         let x0 = row.first_pixel() % extent.width();
         for column in 0..row.pixel_count() {
@@ -601,16 +598,10 @@ pub(crate) fn execute_fill_rectangle_owned(
     }
     require_safe_fill_cycle_bypass(other_mode)?;
 
-    let super::PrimitiveClip::Visible(pixel_rect) = resolve_fill_pixel_rectangle(
-        rectangle.upper_left_x(),
-        rectangle.upper_left_y(),
-        rectangle.lower_right_x(),
-        rectangle.lower_right_y(),
-    ) else {
-        return Ok(super::PrimitiveClip::Empty);
-    };
     let key = candidate.key();
-    let super::PrimitiveClip::Visible(clipped) = clip_fill_rectangle(pixel_rect, scissor, key) else {
+    let super::PrimitiveClip::Visible(clipped) =
+        clip_fill_rectangle(rectangle, other_mode.cycle_type(), scissor, key)
+    else {
         return Ok(super::PrimitiveClip::Empty);
     };
     let rectangle = TargetRectangle::try_new(
@@ -676,7 +667,7 @@ pub(crate) fn execute_fill_rectangle_owned(
         assert_eq!(cov.len(), extent.pixels() as usize);
     }
 
-    for row in plan.rows() {
+    for row in plan.rows().step_by(clipped.row_step() as usize) {
         let target_x0 = row.first_pixel() % extent.width();
         for column in 0..row.pixel_count() {
             let target_x = target_x0 + column;

@@ -591,6 +591,11 @@ impl GpuRdpRasterBackend {
         key: ColorTargetKey,
         op: &RdpTexRectOp,
     ) -> Result<crate::targets::TexrectTileBinding, RdpRasterError> {
+        if op.scissor().is_some_and(|s| s.mode() & 2 != 0) {
+            return Err(RdpRasterError::GpuUnsupported(
+                "TextureRectangle requires field scissoring".into(),
+            ));
+        }
         if op.tile1().is_some() {
             return Err(RdpRasterError::GpuUnsupported(
                 "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
@@ -1311,6 +1316,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
         for cmd in batch.commands() {
             match cmd {
                 RdpDrawCommand::FillRect(op) => {
+                    if op.rect().row_step() != 1 {
+                        return Err(RdpRasterError::GpuUnsupported(
+                            "FillRectangle requires field scissoring".into(),
+                        ));
+                    }
                     let r = op.rect();
                     let word_offset = (ops_bytes.len() / 4) as u32;
                     ops_bytes.extend_from_slice(&Self::encode_fill_op(

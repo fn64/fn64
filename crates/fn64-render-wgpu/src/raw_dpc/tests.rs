@@ -3777,20 +3777,18 @@ fn set_scissor_words(prefix: u8, mode: u32, ulx: u32, uly: u32, lrx: u32, lry: u
 /// declared-but-unpainted row publishes a real digest of whatever the
 /// buffer held and carries it into guest RDRAM.
 ///
-/// Pinned on `clip_rectangle_to_scissor` directly rather than through a
-/// decoded packet: `plan_fill` is reached by two decode passes and the
-/// retained plan is not the one a journal probe reports, so a
-/// packet-level fixture asserts the wrong pass. This is the function
-/// whose result `plan_render_target_rows` is handed.
-///
-/// Every expectation is hand-derived from the wire. The scissor latches
-/// quarter-pixels and each edge becomes `ceil(q / 4)`
-/// (`RdpScissorRect::quarter_to_pixel_ceil`). This `ceil(q / 4)` rule is
-/// fn64's own reading and is not independently confirmed against an
-/// allowed hardware reference.
 #[test]
 fn a_scissored_fill_declares_only_the_rows_that_survive_the_clip() {
-    let rect = |x0, y0, x1, y1| RenderTargetRectangle { x0, y0, x1, y1 };
+    let rect = |x0, y0, x1, y1| (x0, y0, x1, y1);
+    let clip_rectangle_to_scissor = |(x0, y0, x1, y1): (u16, u16, u16, u16), scissor| {
+        let fill = FillRectangle::from_wire_fields(x0 * 4, y0 * 4, x1 * 4, y1 * 4);
+        match crate::targets::resolve_fill_bounds(fill, CycleType::Fill, scissor, 8, 8) {
+            crate::targets::PrimitiveClip::Empty => None,
+            crate::targets::PrimitiveClip::Visible(b) => Some((
+                b.left() as u16, b.top() as u16, (b.right() - 1) as u16, (b.bottom() - 1) as u16,
+            )),
+        }
+    };
     // Rows 0..=1 requested; scissor `lry = 4` admits `ceil(4/4) = 1`
     // row, so only row 0 survives. Full width either way.
     assert_eq!(
@@ -5405,29 +5403,30 @@ fn overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram() {
         );
     }
 
-    // On the short key a fill or texrect is drawn only under a scissor this
-    // executor clips as the reference does: whole-pixel edges, no field mode
-    // (#399). A full-height key is unaffected.
-    let rectangle_scissor_reason = "destination rectangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not match";
-    for (name, mode, draw) in [("texrect", COPY, texrect(0, 1)), ("fill", FILL, fill(0, 1))] {
-        for (case, scissor) in [
-            ("odd field", set_scissor_words(0, 0b11, 0, 0, 8 << 2, 4 << 2)),
-            ("fractional right edge", set_scissor_words(0, 0, 0, 0, 13, 4 << 2)),
-        ] {
-            let result = plan(15, mode, fb, scissor.clone(), draw.clone());
-            assert!(
-                matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason == rectangle_scissor_reason),
-                "{name} under a {case} scissor on the short key must refuse, got {:?}",
-                result.as_ref().err()
-            );
-            plan(16, mode, 0x1000, scissor, draw.clone()).unwrap_or_else(|error| {
-                panic!("{name} under a {case} scissor on a full-height key must plan: {error}")
-            });
-        }
-        let decoded = plan(17, mode, fb, set_scissor_words(0, 0, 0, 0, 8 << 2, 4 << 2), draw)
-            .unwrap_or_else(|error| panic!("{name} under a whole-pixel scissor must plan: {error}"));
-        assert_eq!(accesses(&decoded, AccessMode::Write), rows_0_and_1, "{name}");
+    // Both rectangle paths trim disabled rows before checking backing.
+    for (name, mode, draw) in [("texrect", COPY, texrect as fn(u32, u32) -> Vec<u32>), ("fill", FILL, fill)] {
+        let odd = set_scissor_words(0, 3, 0, 0, 32, 32);
+        let decoded = plan(15, mode, fb, odd.clone(), draw(0, 4)).unwrap();
+        assert_eq!(accesses(&decoded, AccessMode::Write), [fb + 16..fb + 24, fb + 48..fb + 56], "{name}");
+        let empty = plan(16, mode, fb, odd, draw(4, 4)).unwrap();
+        assert!(empty.resource_plan().accesses().iter().all(
+            |a| a.purpose() == AccessPurpose::CommandDecode
+        ), "{name}");
+        let fractional = plan(17, mode, fb, set_scissor_words(0, 0, 1, 1, 13, 16), draw(0, 1)).unwrap();
+        assert_eq!(accesses(&fractional, AccessMode::Write), [fb..fb + 6, fb + 16..fb + 22], "{name}");
     }
+
+    let mut full = fill(0, 3);
+    full[2] = word(0, FILL_RECTANGLE, (28 << 12) | 12);
+    let even = plan(18, FILL, fb, set_scissor_words(0, 2, 0, 0, 32, 16), full).unwrap();
+    let seeds: Vec<_> = even.resource_plan().accesses().iter()
+        .filter(|a| a.purpose() == AccessPurpose::TmemLoadSource)
+        .map(|a| a.region())
+        .collect();
+    assert!(matches!(seeds.as_slice(), [ResourceRegion::Rdram {
+        resource: RdramResource::ColorFramebuffer, range
+    }] if range.start().get() == fb && range.len() == 64));
+    assert_eq!(accesses(&even, AccessMode::Write), [fb..fb + 16, fb + 32..fb + 48]);
 
     // The row test is the reference's, per sample row and field parity. Row 4
     // of the image 0x48 below the end holds four resident pixels.

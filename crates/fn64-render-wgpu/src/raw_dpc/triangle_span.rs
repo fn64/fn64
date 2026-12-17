@@ -260,10 +260,6 @@ pub(crate) fn covered_rows(triangle: &RawTriangle, width: u32, height: u32) -> V
     scissored_rows(triangle, width, height, None)
 }
 
-pub(crate) fn line_enabled(rect: RdpScissorRect, y: u32) -> bool {
-    rect.mode() & 2 == 0 || y % 2 == u32::from(rect.mode() & 1)
-}
-
 /// Match the reference's `raw_pixel_coverage_with_row_edges`. A partial
 /// pixel survives if any one sample passes both the edges and the scissor.
 pub(crate) fn scissored_rows(
@@ -277,7 +273,7 @@ pub(crate) fn scissored_rows(
         .filter_map(|y| {
             let y = y as u32;
             if let Some(rect) = scissor {
-                if !line_enabled(rect, y)
+                if !rect.line_enabled(y)
                     || y * 4 >= u32::from(rect.lower_right_y())
                     || (y + 1) * 4 <= u32::from(rect.upper_left_y())
                 {

@@ -255,7 +255,7 @@ pub(crate) use execute::execute_texture_rectangle_owned;
 pub(crate) use geometry::clip_texrect_extent_for_cycle;
 #[cfg(test)]
 pub(crate) use geometry::clip_texrect_pixel_bounds;
-pub(crate) use geometry::clip_texrect_pixel_bounds_for_cycle;
+pub(crate) use geometry::{clip_texrect_pixel_bounds_for_cycle, ClippedPixelBounds};
 pub use geometry::{RdpScissorRect, TexrectAxis, TexrectDraw};
 
 #[cfg(test)]
