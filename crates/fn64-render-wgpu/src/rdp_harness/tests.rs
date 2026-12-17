@@ -1807,11 +1807,12 @@ fn cross_backend_differential_primitive_boundary_matrix() {
         ]
     }
 
-    let run_both = |name: &str,
-                    words: &[u32],
-                    texture_bytes: &[u8],
-                    watch_addrs: &[u32],
-                    texrect_ranges: Option<&[(u32, u32)]>| {
+    let run_target = |target_bytes: usize,
+                      name: &str,
+                      words: &[u32],
+                      texture_bytes: &[u8],
+                      watch_addrs: &[u32],
+                      texrect_ranges: Option<&[(u32, u32)]>| {
         // 1. Run on ReferenceBackend (native RDRAM word-swapped storage).
         let mut ref_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
         for (i, &w) in words.iter().enumerate() {
@@ -1949,7 +1950,7 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             let expected = ref_logical(addr);
             assert_eq!(
                 wgpu_bytes,
-                &expected[..],
+                &expected[..target_bytes],
                 "[{name}] WgpuBackend resident diverged from ReferenceBackend at target {addr:#x}"
             );
             let start = addr as usize;
@@ -1959,6 +1960,44 @@ fn cross_backend_differential_primitive_boundary_matrix() {
                 "[{name}] WgpuBackend guest RDRAM copyback diverged from ReferenceBackend at target {addr:#x}"
             );
         }
+        ref_logical(CBUF_ADDR)
+    };
+
+    // Programming Manual ch. 15, Fig. 15.5.4. Clipping preserves the
+    // absolute fill-byte phase. The next draw writes red as intensity.
+    {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(4, 0, 40, 32));
+        words.extend(set_other_mode(3, 0));
+        words.extend([(0x3f << 24) | (4 << 21) | (1 << 19) | (W - 1), CBUF_ADDR]);
+        words.extend(set_fill_color_words(0x1234_5678));
+        words.extend(fill_rect_words(0, 0, 60, 28));
+        words.extend([0x2f00_00f0, 0x0f0a_4000]);
+        words.extend([0x3a00_0000, 0xf050_20ff]);
+        words.extend([0x3cff_ffff, 0xfffd_f6db]);
+        words.extend([0x0880_0010, 0x0010_0004, 2 << 16, 0, 2 << 16, 0, 6 << 16, 0]);
+        let bytes = run_target(
+            (W * H) as usize,
+            "intensity-fill-triangle",
+            &words,
+            &[],
+            &[CBUF_ADDR],
+            None,
+        );
+        assert_eq!(
+            &bytes[..11],
+            &[0xa5, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0xa5]
+        );
+        assert_eq!(&bytes[18..22], &[0xf0; 4]);
+        assert!(bytes[(W * H) as usize..].iter().all(|&b| b == 0xa5));
+    }
+
+    let run_both = |name: &str,
+                    words: &[u32],
+                    texture: &[u8],
+                    addrs: &[u32],
+                    ranges: Option<&[(u32, u32)]>| {
+        run_target(TARGET_BYTES, name, words, texture, addrs, ranges);
     };
 
     // Case 1: Multi-SetColorImage (Z-buffer clear + color-buffer clear)
@@ -2866,6 +2905,86 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         }
         ref_frames
     };
+
+    // Index8 cannot store the four-sample coverage from the first
+    // packet. Full memory coverage on reload lets CLR_ON_CVG wrap.
+    {
+        let draw = |color, flags: u32| {
+            let mut p = Vec::new();
+            p.extend(set_scissor_words(W, H));
+            p.extend([(0x3f << 24) | (4 << 21) | (1 << 19) | (W - 1), CBUF_ADDR]);
+            p.extend(set_combine_primitive());
+            p.extend(set_prim_color_words(color));
+            p.extend([0x2f00_00f0, 0x0f0a_5100 | flags]); // CVG_X_ALPHA, CVG_DST_WRAP
+            p.extend([0x3601_0010, 0]);
+            p
+        };
+        let frames = run_sequence(
+            "intensity-coverage-reload",
+            &[draw(0x7000_0080, 0), draw(0xb000_0080, 0xc0)],
+        );
+        assert_eq!(frames[0][0], 0x70);
+        assert_eq!(frames[1][0], 0xb0);
+    }
+
+    // A later, shorter target supersedes the first before either member
+    // publishes. Capturing guest seeds cannot see this in-flight GPU fill.
+    #[cfg(feature = "host-gpu-tests")]
+    {
+        let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&crate::WgpuKnobs {
+            dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
+            ..Default::default()
+        })
+        .unwrap();
+        configure_extent(&mut backend, W, H);
+        let requests = [(2 << 19, 0x1235_1235), ((4 << 21) | (1 << 19), 0x7878_7878)]
+            .into_iter()
+            .map(|(layout, color)| {
+                let mut words = Vec::new();
+                words.extend(set_scissor_words(W, H));
+                words.extend(set_other_modes_fill());
+                words.extend([(0x3f << 24) | layout | (W - 1), CBUF_ADDR]);
+                words.extend(set_fill_color_words(color));
+                words.extend(fill_full_words(W, H));
+                session.plan_request(capture(words))
+            })
+            .collect();
+        let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
+        let bounds = planned
+            .into_iter()
+            .map(|member| {
+                let reads = member
+                    .guest_read_plan()
+                    .reads()
+                    .iter()
+                    .map(|read| {
+                        CapturedGuestRead::try_new(*read, vec![0; read.range().len() as usize])
+                            .unwrap()
+                    })
+                    .collect();
+                session
+                    .finalize_and_submit(member, DeferredGuestReadCapture::new(reads))
+                    .unwrap()
+            })
+            .collect();
+        let mut bytes = vec![0; TARGET_BYTES];
+        for member in backend.execute_raw_dpc_task_batch(bounds).unwrap() {
+            let id = member.submission();
+            let writes = backend.staged_guest_render_target_writes(id);
+            let committed = session
+                .commit_guest_render_target_writes(member, writes)
+                .unwrap();
+            for payload in backend.committed_guest_render_target_bytes(id) {
+                bytes[..payload.len()].copy_from_slice(&payload);
+            }
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+        }
+        assert_eq!(&bytes[..128], &[0x78; 128]);
+        assert_eq!(&bytes[128..], &[0x12, 0x35].repeat(64));
+    }
 
     // Case 1: In-packet FillRectangle Z-clear (0xfffcfffc) + G_ZS_PIXEL near-over-far and far-over-near.
     {

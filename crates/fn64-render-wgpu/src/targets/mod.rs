@@ -109,6 +109,9 @@ impl<T> PrimitiveClip<T> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorTargetFormat {
+    /// Programming Manual ch. 15, Fig. 15.5.4. The size field selects
+    /// intensity storage independently of the color image format field.
+    Index8,
     Rgba16,
     Rgba32,
 }
@@ -116,6 +119,7 @@ pub enum ColorTargetFormat {
 impl ColorTargetFormat {
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
+            Self::Index8 => 1,
             Self::Rgba16 => 2,
             Self::Rgba32 => 4,
         }
@@ -123,6 +127,7 @@ impl ColorTargetFormat {
 
     pub fn try_from_rdp(format: ImageFormat, size: PixelSize) -> Result<Self, TargetError> {
         match (format, size) {
+            (_, PixelSize::Bits8) => Ok(Self::Index8),
             (ImageFormat::Rgba, PixelSize::Bits16) => Ok(Self::Rgba16),
             (ImageFormat::Rgba, PixelSize::Bits32) => Ok(Self::Rgba32),
             _ => Err(TargetError::UnsupportedColorTargetFormat { format, size }),
@@ -1378,6 +1383,9 @@ impl ResidentColorTarget {
         fn64_render::RawDpcVisualTargetSnapshotRefusal,
     > {
         let format = match self.key.format() {
+            ColorTargetFormat::Index8 => {
+                return Err(fn64_render::RawDpcVisualTargetSnapshotRefusal::Unsupported)
+            }
             ColorTargetFormat::Rgba16 => fn64_render::RawDpcVisualTargetFormatV1::Rgba16,
             ColorTargetFormat::Rgba32 => fn64_render::RawDpcVisualTargetFormatV1::Rgba32,
         };

@@ -732,6 +732,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
             TexrectCombinerEvaluation::BlitsTheTexel => 0,
         },
         format: match format {
+            ColorTargetFormat::Index8 => 8,
             ColorTargetFormat::Rgba16 => 16,
             ColorTargetFormat::Rgba32 => 32,
         },

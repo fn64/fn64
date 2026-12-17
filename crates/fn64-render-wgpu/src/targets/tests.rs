@@ -345,14 +345,28 @@ fn execution_batch_treats_a_key_superseded_in_task_as_seedless() {
 }
 
 #[test]
+fn eight_bit_color_image_size_selects_intensity_storage() {
+    for format in [
+        ImageFormat::Rgba,
+        ImageFormat::ColorIndex,
+        ImageFormat::Intensity,
+        ImageFormat::IntensityAlpha,
+        ImageFormat::Yuv,
+    ] {
+        let target = ColorTargetFormat::try_from_rdp(format, PixelSize::Bits8).unwrap();
+        assert_eq!(target, ColorTargetFormat::Index8);
+        assert_eq!(target.bytes_per_pixel(), 1);
+    }
+}
+
+#[test]
 fn unsupported_rdp_formats_never_enter_target_ownership() {
     for (format, size) in [
         (ImageFormat::Yuv, PixelSize::Bits16),
-        (ImageFormat::ColorIndex, PixelSize::Bits8),
+        (ImageFormat::ColorIndex, PixelSize::Bits4),
         (ImageFormat::IntensityAlpha, PixelSize::Bits16),
-        (ImageFormat::Intensity, PixelSize::Bits8),
+        (ImageFormat::Intensity, PixelSize::Bits4),
         (ImageFormat::Rgba, PixelSize::Bits4),
-        (ImageFormat::Rgba, PixelSize::Bits8),
     ] {
         assert!(matches!(
             ColorTargetFormat::try_from_rdp(format, size),

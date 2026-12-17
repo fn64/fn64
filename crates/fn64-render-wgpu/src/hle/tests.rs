@@ -434,6 +434,40 @@ fn wgpu_backend_process_task_executes_admitted_hle_rgba16_and_rgba32_bit_exact()
 }
 
 #[test]
+fn intensity_hle_fill_publishes_one_byte_per_pixel() {
+    let (mut backend, _session) = WgpuBackend::try_new().unwrap();
+    backend.create(&RenderConfig::ntsc(16, 8)).unwrap();
+    let imem = [0x42u8; RSP_MEMORY_BANK_SIZE];
+    backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx2);
+    let mut rdram = vec![0xabu8; 0x20_000];
+    let mut rsp = make_rsp_memory(&imem);
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            (0xff48_000f, 0x0001_0000), // CI8
+            cmd_setscissor(0, 0, 16, 8),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x1234_5678),
+            cmd_fillrect(1, 0, 15, 7),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    let status = backend
+        .process_task(&mut rdram, &mut rsp, &make_task(0x0000, 0x2000), 0)
+        .unwrap();
+    assert_eq!(status, FrameStatus::Complete);
+    let view = RdramView::from_storage(&rdram);
+    for row in 0..8 {
+        let start = 0x10000 + 16 * row;
+        assert_eq!(view.read_u32(RdramAddr::from_offset(start)), 0xab34_5678);
+        assert_eq!(view.read_u32(RdramAddr::from_offset(start + 12)), 0x1234_5678);
+    }
+    assert_eq!(view.read_u32(RdramAddr::from_offset(0x10080)), 0xabab_abab);
+}
+
+#[test]
 fn wgpu_backend_process_task_falls_back_atomically_with_zero_rdram_mutation() {
     let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
     backend
@@ -453,7 +487,7 @@ fn wgpu_backend_process_task_falls_back_atomically_with_zero_rdram_mutation() {
     let mut rsp_admitted = make_rsp_memory(&admitted_imem);
     let mut rsp_unadmitted = make_rsp_memory(&unadmitted_imem);
 
-    // Valid FillRectangle followed by unsupported RDP opcode SetCombine (0xfc -> 0x3c).
+    // Valid FillRectangle followed by a 4-bit color target.
     write_dl_words(
         &mut rdram,
         0x2000,
@@ -463,7 +497,7 @@ fn wgpu_backend_process_task_falls_back_atomically_with_zero_rdram_mutation() {
             fill_mode_setothermode_h(true),
             cmd_setfillcolor(0xf801_f801),
             cmd_fillrect(0, 0, 15, 7),
-            (0xff48_000f, 0x0001_0000), // CI8 SetColorImage (0x3f) -> unsupported in HLE
+            (0xff40_000f, 0x0001_0000), // CI4 SetColorImage (0x3f) -> unsupported in HLE
             cmd_fullsync(),
             cmd_enddl(true),
         ],
@@ -1664,7 +1698,7 @@ fn wgpu_backend_hle_atomic_fallback_after_tmem_and_geometry_leaves_zero_mutation
             ((0xf5u32 << 24) | (2u32 << 19), 7u32 << 24),
             (0xe600_0000, 0),
             (0xf300_0000, (7u32 << 24) | (15u32 << 12) | 0x0800),
-            (0xff48_000f, 0x0001_0000), // unsupported CI8 SetColorImage -> must abort atomically
+            (0xff40_000f, 0x0001_0000), // unsupported CI4 SetColorImage -> must abort atomically
             cmd_fullsync(),
             cmd_enddl(true),
         ],

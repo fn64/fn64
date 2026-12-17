@@ -554,6 +554,9 @@ impl MemberPlan {
             target = key;
         }
         let kind = match (target, fill, draw) {
+            (Some(key), _, _) if key.format() == crate::ColorTargetFormat::Index8 => {
+                MemberKind::Other
+            }
             (Some(key), true, false) => MemberKind::Fill(key),
             (Some(key), false, true)
                 if super::plan::validate_geometry_span_packet(decoded, state, key).is_ok() =>
@@ -941,6 +944,7 @@ fn uniform_seed(bank: &PublishedGeometry) -> Option<[u8; 4]> {
         return None;
     }
     Some(match key.format() {
+        crate::ColorTargetFormat::Index8 => [first[0], first[0], first[0], 255],
         crate::ColorTargetFormat::Rgba16 => {
             fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([first[0], first[1]]))
         }
@@ -956,6 +960,7 @@ fn expand_seed(bank: &PublishedGeometry, scale: u32) -> Vec<u8> {
         let start = seed.len();
         for px in row.chunks_exact(bpp) {
             let color = match key.format() {
+                crate::ColorTargetFormat::Index8 => [px[0], px[0], px[0], 255],
                 crate::ColorTargetFormat::Rgba16 => {
                     fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([px[0], px[1]]))
                 }

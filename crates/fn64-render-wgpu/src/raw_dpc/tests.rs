@@ -4931,6 +4931,33 @@ fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_
     }
 }
 
+#[test]
+fn intensity_clear_syncs_the_tail_of_a_larger_resident_alias() {
+    let mut state = RdpState::default();
+    state.set_color_target_height(8);
+    let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+    let wide = crate::ColorTargetKey::try_new(
+        layout.address(0x2000).unwrap(),
+        crate::ColorTargetExtent::try_new(8, 8).unwrap(),
+        crate::ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    state.set_known_resident_targets(vec![wide]);
+    let words = vec![
+        word(0, SET_OTHER_MODE, 3 << 20),
+        0,
+        word(0, SET_COLOR_IMAGE, (4 << 21) | (1 << 19) | 7),
+        0x2000,
+        word(0, SET_FILL_COLOR, 0),
+        0,
+        word(0, FILL_RECTANGLE, (28 << 12) | 28),
+        0,
+    ];
+    let decoded = decode_raw_dpc_for_planning(submit(packet(7, words, &[])), &state).unwrap();
+    assert!(decoded.resource_plan().accesses().iter().any(|a| a.mode() == AccessMode::Read &&
+        matches!(a.region(), ResourceRegion::Rdram {range, ..} if crate::targets::physical_ranges_overlap(range, wide.range()))));
+}
+
 /// #374/#301: a fill-cycle fill that covers every row of a key cut short by
 /// the end of RDRAM covers the target, so it plans no seed read; one that
 /// leaves a resident row unpainted still seeds the whole key.

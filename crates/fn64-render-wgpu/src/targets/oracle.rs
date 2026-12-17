@@ -109,6 +109,7 @@ pub(crate) fn pack_device_pixels(
         })?;
     let mut bytes = Vec::with_capacity(byte_count);
     match format {
+        ColorTargetFormat::Index8 => bytes.extend(pixels.iter().map(|pixel| pixel.red)),
         ColorTargetFormat::Rgba16 => {
             for pixel in pixels {
                 let packed = (u16::from(pixel.red >> 3) << 11)
@@ -148,6 +149,7 @@ pub(crate) fn unpack_device_pixels(
 
     let mut pixels = Vec::with_capacity(bytes.len() / bytes_per_pixel);
     match format {
+        ColorTargetFormat::Index8 => pixels.extend(bytes.iter().map(|&i| Rgba8::new(i, i, i, 255))),
         ColorTargetFormat::Rgba16 => {
             for bytes in bytes.chunks_exact(2) {
                 let packed = u16::from_be_bytes([bytes[0], bytes[1]]);

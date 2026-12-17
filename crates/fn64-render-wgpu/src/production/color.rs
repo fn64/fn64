@@ -747,7 +747,8 @@ pub(super) fn stage_color_commands(
     // is already coherent on GPU (e.g. packet 2..N on the same framebuffer in
     // `DeferredGpuResident` mode): avoid touching or materializing host bytes
     // unless GPU execution declines and falls back to CPU.
-    let try_gpu_rdp_raster = collector.rdp_raster_session.is_some()
+    let try_gpu_rdp_raster = key.format() != crate::ColorTargetFormat::Index8
+        && collector.rdp_raster_session.is_some()
         && replacement.is_none()
         && !collector.collect_compute_probe
         && collector.ordered_cpu_color_batch.is_none()

@@ -575,6 +575,12 @@ impl<'a> GpuFramebufferHandle<'a> {
         format: ViPixelFormat,
     ) -> Result<Self, RenderError> {
         let target_format = match target_key.format() {
+            crate::targets::ColorTargetFormat::Index8 => {
+                return Err(RenderError::Backend {
+                    backend: "render-wgpu-vi-scanout",
+                    reason: "the VI cannot directly scan out an 8-bit color target".into(),
+                })
+            }
             crate::targets::ColorTargetFormat::Rgba16 => ViPixelFormat::Rgba16,
             crate::targets::ColorTargetFormat::Rgba32 => ViPixelFormat::Rgba32,
         };

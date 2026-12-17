@@ -216,6 +216,60 @@ mod tests {
     }
 
     #[test]
+    fn intensity_odd_base_updates_both_physical_halfwords() {
+        let mut hidden = RdramHiddenCoverage::new(layout());
+        for address in [0x4000, 0x4002] {
+            hidden.insert(
+                address,
+                HiddenSample {
+                    visible: 0x1235,
+                    bits: 2,
+                },
+            );
+        }
+        let key = key(0x4001, 2, 1, ColorTargetFormat::Index8);
+        let bytes = [0xab, 0xcd];
+        HiddenCoveragePublication::try_new(key, &bytes, &hidden.project(key, &bytes))
+            .unwrap()
+            .apply(&mut hidden);
+        assert_eq!(hidden.get(0x4000).unwrap().visible, 0x12ab);
+        assert_eq!(hidden.get(0x4002).unwrap().visible, 0xcd35);
+    }
+
+    #[test]
+    fn intensity_writes_preserve_hidden_bits_and_untouched_byte_lanes() {
+        let mut hidden = RdramHiddenCoverage::new(layout());
+        for address in [0x4000, 0x4002] {
+            hidden.insert(
+                address,
+                HiddenSample {
+                    visible: 0x1235,
+                    bits: 2,
+                },
+            );
+        }
+        let key = key(0x4000, 8, 1, ColorTargetFormat::Index8);
+        HiddenCoveragePublication::try_from_fragments(key, [(1, &[0xab, 0xcd][..], &[8, 8][..])])
+            .unwrap()
+            .apply(&mut hidden);
+        assert_eq!(
+            hidden.get(0x4000),
+            Some(HiddenSample {
+                visible: 0x12ab,
+                bits: 2
+            })
+        );
+        assert_eq!(
+            hidden.get(0x4002),
+            Some(HiddenSample {
+                visible: 0xcd35,
+                bits: 2
+            })
+        );
+        assert_eq!(hidden.project(key, &[0; 8]).cells(), &[8; 8]);
+    }
+
+    #[test]
     fn rgba32_refreshes_only_existing_visible_markers() {
         let mut hidden = RdramHiddenCoverage::new(layout());
         hidden.insert(
@@ -257,7 +311,7 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HiddenCoverageRunKind {
     Rgba16,
-    Rgba32Visible,
+    Visible,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,13 +394,38 @@ impl HiddenCoveragePublication {
                     actual: coverage.len(),
                 });
             }
+            if bytes.is_empty() {
+                continue;
+            }
             let first_pixel = byte_start / bytes_per_pixel;
+            let physical_start = key.address().get() as usize + byte_start;
+            let physical_end = physical_start + bytes.len();
+            let first_slot = physical_start / 2;
             payload.reserve(match key.format() {
+                ColorTargetFormat::Index8 => physical_end.div_ceil(2) - first_slot,
                 ColorTargetFormat::Rgba16 => expected_cells,
                 ColorTargetFormat::Rgba32 => bytes.len() / 2,
             });
             let fragment_payload_start = payload.len();
             match key.format() {
+                ColorTargetFormat::Index8 => {
+                    // As in reference framebuffer_io, refresh the visible
+                    // halfwords without replacing hidden bits. Sparse writes
+                    // may touch only one byte. The payload's upper half is
+                    // the mask of visible bits to preserve.
+                    for slot in first_slot..physical_end.div_ceil(2) {
+                        let mut update = 0xffff_0000;
+                        for lane in 0..2 {
+                            let offset = slot * 2 + lane;
+                            if (physical_start..physical_end).contains(&offset) {
+                                let shift = 8 * (1 - lane);
+                                update &= !(0xff << (16 + shift));
+                                update |= u32::from(bytes[offset - physical_start]) << shift;
+                            }
+                        }
+                        payload.push(update);
+                    }
+                }
                 ColorTargetFormat::Rgba16 => {
                     for (index, (pixel, count)) in bytes
                         .chunks_exact(2)
@@ -390,11 +469,12 @@ impl HiddenCoveragePublication {
                     }
                 }
             }
-            let first_slot = (key.address().get() as usize + byte_start) >> 1;
             let fragment_payload_len = payload.len() - fragment_payload_start;
             let kind = match key.format() {
                 ColorTargetFormat::Rgba16 => HiddenCoverageRunKind::Rgba16,
-                ColorTargetFormat::Rgba32 => HiddenCoverageRunKind::Rgba32Visible,
+                ColorTargetFormat::Index8 | ColorTargetFormat::Rgba32 => {
+                    HiddenCoverageRunKind::Visible
+                }
             };
             let mut offset = 0;
             while offset < fragment_payload_len {
@@ -422,9 +502,7 @@ impl HiddenCoveragePublication {
             let source = &self.payload[run.payload_start..run.payload_start + run.payload_len];
             match run.kind {
                 HiddenCoverageRunKind::Rgba16 => hidden.apply_rgba16_run(run.first_slot, source),
-                HiddenCoverageRunKind::Rgba32Visible => {
-                    hidden.apply_rgba32_visible_run(run.first_slot, source)
-                }
+                HiddenCoverageRunKind::Visible => hidden.apply_visible_run(run.first_slot, source),
             }
         }
     }
@@ -530,7 +608,7 @@ impl RdramHiddenCoverage {
         }
     }
 
-    fn apply_rgba32_visible_run(&mut self, first_slot: usize, source: &[u32]) {
+    fn apply_visible_run(&mut self, first_slot: usize, source: &[u32]) {
         debug_assert!(!source.is_empty());
         debug_assert_eq!(
             first_slot / Self::PAGE_SLOTS,
@@ -556,7 +634,8 @@ impl RdramHiddenCoverage {
             .zip(source.iter().copied())
         {
             if *destination != Self::EMPTY {
-                *destination = (*destination & 0x0003_0000) | visible;
+                let preserve = 0x0003_0000 | (visible >> 16);
+                *destination = (*destination & preserve) | (visible & 0xffff);
             }
         }
     }
@@ -578,6 +657,7 @@ impl RdramHiddenCoverage {
     pub(crate) fn project(&self, key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
         assert_eq!(bytes.len(), key.range().len() as usize);
         let cells: Vec<u8> = match key.format() {
+            ColorTargetFormat::Index8 => vec![Coverage::FULL.count(); bytes.len()],
             ColorTargetFormat::Rgba16 => bytes
                 .chunks_exact(2)
                 .enumerate()
@@ -694,12 +774,19 @@ impl ColorCoverageState {
         H: core::ops::Deref<Target = RdramHiddenCoverage>,
     {
         assert_eq!(bytes.len(), key.range().len() as usize);
+        // At a packet or target switch reference load_color_image imports
+        // Index8 as fully covered, even when the bytes stayed resident.
+        if key.format() == ColorTargetFormat::Index8 {
+            self.cells.fill(Coverage::FULL.count());
+            self.unknown_cells = 0;
+            return;
+        }
         if self.unknown_cells == 0 {
             return;
         }
         let hidden = match key.format() {
             ColorTargetFormat::Rgba16 => Some(hidden()),
-            ColorTargetFormat::Rgba32 => None,
+            ColorTargetFormat::Index8 | ColorTargetFormat::Rgba32 => None,
         };
         let base = key.address().get();
         for (index, cell) in self.cells.iter_mut().enumerate() {
@@ -707,6 +794,7 @@ impl ColorCoverageState {
                 continue;
             }
             *cell = match key.format() {
+                ColorTargetFormat::Index8 => Coverage::FULL.count(),
                 ColorTargetFormat::Rgba16 => {
                     let visible = u16::from_be_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
                     hidden
@@ -736,6 +824,7 @@ impl ColorCoverageState {
                 continue;
             }
             *cell = match key.format() {
+                ColorTargetFormat::Index8 => Coverage::FULL.count(),
                 ColorTargetFormat::Rgba16 => {
                     let visible = bytes[index * 2 + 1] & 1;
                     if visible == 0 {

@@ -743,6 +743,11 @@ fn build_hle_rdp_batches(
 fn seed_coverage_from_visible_bits(key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
     let mut cov = ColorCoverageState::unknown(key.extent());
     match key.format() {
+        ColorTargetFormat::Index8 => {
+            for idx in 0..bytes.len() {
+                cov.set_exact(idx, Coverage::FULL);
+            }
+        }
         ColorTargetFormat::Rgba16 => {
             for (idx, px) in bytes.chunks_exact(2).enumerate() {
                 let half = u16::from_be_bytes([px[0], px[1]]);

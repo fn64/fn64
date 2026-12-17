@@ -3684,7 +3684,19 @@ fn gpu_vi_scanout_from_rdp_color_cov_buffer_matches_cpu_golden_bit_exact_zero_wa
     let extent = ColorTargetExtent::try_new(width, height).unwrap();
     let origin_addr = 0x0001_0000u32;
 
-    for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
+    // Dither restore, AA, divot, gamma and gamma dither on each VI format.
+    for (format, vi_format, status) in [
+        (
+            ColorTargetFormat::Rgba16,
+            ViPixelFormat::Rgba16,
+            0x0001_001eu32,
+        ),
+        (
+            ColorTargetFormat::Rgba32,
+            ViPixelFormat::Rgba32,
+            0x0000_001fu32,
+        ),
+    ] {
         let key =
             ColorTargetKey::try_new(layout.address(origin_addr).unwrap(), extent, format).unwrap();
         let pixels = extent.pixels() as usize;
@@ -3753,10 +3765,6 @@ fn gpu_vi_scanout_from_rdp_color_cov_buffer_matches_cpu_golden_bit_exact_zero_wa
             .unwrap()
             .expect("GPU surface is resident");
 
-        let vi_format = match format {
-            ColorTargetFormat::Rgba16 => ViPixelFormat::Rgba16,
-            ColorTargetFormat::Rgba32 => ViPixelFormat::Rgba32,
-        };
         let wrong_format = match vi_format {
             ViPixelFormat::Rgba16 => ViPixelFormat::Rgba32,
             ViPixelFormat::Rgba32 => ViPixelFormat::Rgba16,
@@ -3778,10 +3786,6 @@ fn gpu_vi_scanout_from_rdp_color_cov_buffer_matches_cpu_golden_bit_exact_zero_wa
         )
         .is_err());
 
-        let status = match format {
-            ColorTargetFormat::Rgba16 => 0x0001_001eu32, // RGBA16 + dither restore + AA + divot + gamma + gamma dither
-            ColorTargetFormat::Rgba32 => 0x0000_001fu32, // RGBA32 + AA + divot + gamma + gamma dither
-        };
         let out_w = width * 2;
         let out_h = height - 2;
         let registers = live_registers(

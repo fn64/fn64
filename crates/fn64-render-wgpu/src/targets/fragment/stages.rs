@@ -440,6 +440,10 @@ pub(in crate::targets) fn require_blendable_mode_for(
 #[inline(always)]
 pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFramebufferSample {
     match format {
+        ColorTargetFormat::Index8 => BlendFramebufferSample {
+            rgba: [source[0], source[0], source[0], 255],
+            coverage_count: Coverage::FULL.count(),
+        },
         ColorTargetFormat::Rgba16 => {
             let packed = u16::from_be_bytes([source[0], source[1]]);
             let expand = |value: u16| -> u8 {
@@ -575,6 +579,7 @@ pub(in crate::targets) fn blend_and_write_pixel(
         // cannot affect the admitted full-fragment Clamp or Wrap result. Use
         // an endpoint with the same visible bit; image-read Save and partial
         // fragments with IM_RD are refused below.
+        ColorTargetFormat::Index8 => Coverage::FULL,
         ColorTargetFormat::Rgba16 => {
             if dest[1] & 1 == 0 {
                 Coverage::new(1)
@@ -719,6 +724,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
         });
     }
     let visible_memory_coverage = match format {
+        ColorTargetFormat::Index8 => memory_coverage,
         ColorTargetFormat::Rgba16 => {
             if dest[1] & 1 == 0 {
                 Coverage::new(1)
@@ -783,6 +789,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
 #[inline(always)]
 fn write_coverage_only(format: ColorTargetFormat, dest: &mut [u8], coverage: Coverage) {
     match format {
+        ColorTargetFormat::Index8 => {} // Coverage lives only in the target sidecar.
         ColorTargetFormat::Rgba16 => {
             dest[1] = (dest[1] & !1) | ((coverage.stored() >> 2) & 1);
         }
@@ -821,6 +828,7 @@ pub(super) fn write_pixel(
 ) {
     let [red, green, blue, alpha] = rgba;
     match format {
+        ColorTargetFormat::Index8 => dest[0] = red,
         ColorTargetFormat::Rgba16 => {
             let packed = (u16::from(red >> 3) << 11)
                 | (u16::from(green >> 3) << 6)
@@ -1349,6 +1357,7 @@ impl PreparedFragmentTerminal {
         #[cfg(debug_assertions)]
         {
             let visible_memory_coverage = match self.format {
+                ColorTargetFormat::Index8 => memory_coverage,
                 ColorTargetFormat::Rgba16 => {
                     if dest[1] & 1 == 0 {
                         Coverage::new(1)
@@ -1445,6 +1454,7 @@ impl PreparedFragmentTerminal {
             combined[3] = pixel_coverage.alpha();
         }
         let memory_coverage = match self.format {
+            ColorTargetFormat::Index8 => Coverage::FULL,
             ColorTargetFormat::Rgba16 => {
                 if dest[1] & 1 == 0 {
                     Coverage::new(1)

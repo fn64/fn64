@@ -658,6 +658,9 @@ pub(super) fn validate_geometry_after_clear(
     first_draw: Option<usize>,
 ) -> Result<(), String> {
     use crate::RawDpcCommandKind as Cmd;
+    if target.format() == crate::ColorTargetFormat::Index8 {
+        return Err("8-bit intensity draws require guest rasterization".into());
+    }
     let guest = target.extent();
     let mut mode = state.other_mode();
     let mut combine = state.combine();

@@ -1127,8 +1127,14 @@ impl RdpState {
 
     /// Replays one planned member's touch order: each written key supersedes
     /// every overlapping known key, exactly as publication will.
-    pub(crate) fn record_resident_targets(&mut self, targets: &[crate::targets::ColorTargetKey]) {
+    /// Returns true if a superseded resident has bytes outside its replacement.
+    pub(crate) fn record_resident_targets(
+        &mut self,
+        targets: &[crate::targets::ColorTargetKey],
+    ) -> bool {
+        let mut partial_alias = false;
         for &target in targets {
+            partial_alias |= self.partially_supersedes_resident(target);
             self.known_resident_targets.retain(|known| {
                 *known == target
                     || !crate::targets::physical_ranges_overlap(known.range(), target.range())
@@ -1137,6 +1143,19 @@ impl RdpState {
                 self.known_resident_targets.push(target);
             }
         }
+        partial_alias
+    }
+
+    pub(crate) fn partially_supersedes_resident(
+        &self,
+        target: crate::targets::ColorTargetKey,
+    ) -> bool {
+        let range = target.range();
+        self.known_resident_targets.iter().any(|known| {
+            let old = known.range();
+            (old.start().get() < range.start().get() || old.end() > range.end())
+                && crate::targets::physical_ranges_overlap(old, range)
+        })
     }
 
     pub(crate) fn clear_known_resident_targets(&mut self) {

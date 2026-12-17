@@ -10,6 +10,8 @@ use crate::tmem::TileIndex;
 /// satisfy. `PartialEq` is what the error genuinely supports.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TexrectExecutionError {
+    /// Temporary lane gap. Reference copies the raw source byte without decoding it.
+    UnsupportedIntensityCopy,
     /// Copy cycle blits the texel; one-cycle runs it through the color
     /// combiner; two-cycle runs both passes through
     /// [`crate::combiner::run_two_cycle`], carry and all. All three are
@@ -337,6 +339,7 @@ pub enum TexrectExecutionError {
 impl core::fmt::Display for TexrectExecutionError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::UnsupportedIntensityCopy => formatter.write_str("raw 8-bit texture copy is not implemented"),
             Self::UnsupportedCycleType { cycle_type } => write!(
                 formatter,
                 "execute_texture_rectangle admits Copy cycle (direct blit), OneCycle and \

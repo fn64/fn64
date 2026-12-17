@@ -114,6 +114,10 @@ impl CpuRdpRasterBackend {
                 let pixel_index = row_base + x as usize;
                 let offset = pixel_index * bpp;
                 match format {
+                    ColorTargetFormat::Index8 => {
+                        surface.bytes[offset] = decode_fill_cycle_pixel(fill_color, format, x).red;
+                        surface.coverage.set_exact(pixel_index, Coverage::FULL);
+                    }
                     ColorTargetFormat::Rgba16 => {
                         let halfword = if x.is_multiple_of(2) {
                             (fill_color.value() >> 16) as u16
@@ -166,6 +170,9 @@ impl CpuRdpRasterBackend {
         ) else {
             return Ok(());
         };
+        if format == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none() {
+            return Err(TexrectExecutionError::UnsupportedIntensityCopy.into());
+        }
         crate::targets::fragment::validate_visible_rectangle_blend(
             op.blend_registers().mode_state(op.other_mode()),
         )?;
@@ -555,6 +562,7 @@ impl RdpRasterBackend for CpuRdpRasterBackend {
                 cov.set_exact(pixel, Coverage::FULL);
             }
             let bytes = match key.format() {
+                ColorTargetFormat::Index8 => vec![0; expected_pixels],
                 ColorTargetFormat::Rgba16 => {
                     let mut b = vec![0u8; expected_pixels * 2];
                     for chunk in b.chunks_exact_mut(2) {

@@ -116,7 +116,24 @@ rounding, or `SetScissor` field-mode filtering parity claim). Brand-new
 `TextureRectangle` (with positive target height), and `RawTriangle` draws, with
 zero seed-read overhead for targets already resident in `ColorTargetRegistry`,
 written by an earlier member of the same `plan_raw_dpc_task_batch`, or first
-cleared by a full-extent `CycleType::Fill` fill.
+cleared by a full-extent `CycleType::Fill` fill. A full clear that replaces
+only part of an overlapping resident requests a seed to synchronize the
+older target's remaining bytes. Task batches with such aliases materialize
+GPU writes before publication because guest reads precede the whole batch.
+
+`ColorTargetFormat::Index8` stores one intensity byte per pixel for every
+8-bit color image (Programming Manual ch. 15, Fig. 15.5.4). As in
+`fn64-render-reference`'s `raster/draw.rs` and `backend/framebuffer_io.rs`,
+fill cycle selects the big-endian fill register byte at `x % 4`, measured
+from the target's left edge. Combined draws store red and read intensity
+as opaque grayscale. Each packet or target switch imports full coverage.
+Publication refreshes existing RGBA16 hidden-coverage markers while
+preserving their hidden bits, including sparse single-byte writes.
+The CPU rasterizer owns these intermediate surfaces. GPU tile raster,
+HD geometry draws, direct VI scanout and V1 visual snapshots require RGBA.
+Copy-cycle texture rectangles into 8-bit targets remain a lane gap. The
+reference copies the packed byte after source alpha comparison, which
+the decoded color path cannot substitute for packed IA8.
 
 `ColorTargetRegistry` is a cache over guest RDRAM, since any RDRAM address
 can be a color image. At or above `COLOR_TARGET_REGISTRY_CAPACITY` (6)

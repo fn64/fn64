@@ -1215,12 +1215,13 @@ fn raised_target_rows(
         return None;
     }
     // `(address, width, rows that fit in installed RDRAM)`; `None` rows for
-    // an image no colour target can key (4- and 8-bit).
+    // an image no colour target can key (4-bit).
     let bound = |address: u32, width: u32, size: PixelSize| {
         let bytes_per_pixel = match size {
             PixelSize::Bits16 => 2,
             PixelSize::Bits32 => 4,
-            PixelSize::Bits4 | PixelSize::Bits8 => return (address, width, None),
+            PixelSize::Bits8 => 1,
+            PixelSize::Bits4 => return (address, width, None),
         };
         let resident = layout
             .bytes()
@@ -1880,12 +1881,10 @@ fn plan_fill(
             reason: "FillRectangle requires staged SetFillColor",
         });
     }
-    if image.format() != ImageFormat::Rgba
-        || !matches!(image.size(), PixelSize::Bits16 | PixelSize::Bits32)
-    {
+    if crate::ColorTargetFormat::try_from_rdp(image.format(), image.size()).is_err() {
         return Err(RawDpcDecodeError::InvalidCommand {
             location,
-            reason: "FillRectangle supports only RGBA16 or RGBA32 color images",
+            reason: "FillRectangle supports only 8-bit, RGBA16 or RGBA32 color images",
         });
     }
     let x0 = (u32::from(rectangle.upper_left_x) + 3) >> 2;
@@ -2043,7 +2042,12 @@ fn plan_fill(
     let seed = if let Some(key) = key {
         let already_resident = seeded_targets.holds_current_bytes(state, key);
         seeded_targets.record(key);
-        if guaranteed_full_overwrite || already_resident {
+        // The ABI synchronizes an overlapping deferred GPU surface in
+        // full before capturing a seed. A smaller full clear still needs
+        // that sync or superseding the resident discards its untouched tail.
+        if already_resident
+            || (guaranteed_full_overwrite && !state.partially_supersedes_resident(key))
+        {
             None
         } else {
             Some(push_color_target_seed_access(
@@ -2360,9 +2364,7 @@ fn plan_texture_rectangle(
     // format declares no write rather than failing the decode, for the same
     // reason as above -- the executor, not the journal, is where an
     // unexecutable texrect must be refused by name.
-    if image.format() != ImageFormat::Rgba
-        || !matches!(image.size(), PixelSize::Bits16 | PixelSize::Bits32)
-    {
+    if crate::ColorTargetFormat::try_from_rdp(image.format(), image.size()).is_err() {
         return Ok(());
     }
     let height = state.color_target_height().unwrap_or(u32::MAX);
@@ -2683,16 +2685,14 @@ fn plan_raw_triangle(
     };
     // The same narrow colour-image subset `plan_fill` and
     // `plan_texture_rectangle` admit.
-    if image.format() != ImageFormat::Rgba
-        || !matches!(image.size(), PixelSize::Bits16 | PixelSize::Bits32)
-    {
+    if crate::ColorTargetFormat::try_from_rdp(image.format(), image.size()).is_err() {
         raw_triangle_drop_stats::bump(4);
         return Ok(());
     }
     let bytes_per_pixel = image
         .size()
         .bytes_per_pixel()
-        .expect("RGBA16/32 are byte-addressed");
+        .expect("admitted color targets are byte-addressed");
     // **Height is bounded by installed RDRAM, not by a target extent.**
     // `SetColorImage` carries a width and no height, and the executor's own
     // extent (`configured_target_extent`) does not exist at decode time. So
@@ -2980,7 +2980,7 @@ fn plan_render_target_rows(
     let bytes_per_pixel = image
         .size()
         .bytes_per_pixel()
-        .expect("RGBA16/32 are byte-addressed");
+        .expect("admitted color targets are byte-addressed");
     let row_bytes =
         (x1 - x0 + 1)
             .checked_mul(bytes_per_pixel)

@@ -1243,6 +1243,7 @@ pub(super) fn validate_seed_bytes_and_coverage(
         let cov = crate::coverage::Coverage::new(c);
         let expected_top_bit = (cov.stored() >> 2) & 1;
         let visible_top_bit = match key.format() {
+            crate::targets::ColorTargetFormat::Index8 => continue, // No coverage bit in the visible byte.
             crate::targets::ColorTargetFormat::Rgba16 => bytes[i * 2 + 1] & 1,
             crate::targets::ColorTargetFormat::Rgba32 => (bytes[i * 4 + 3] >> 7) & 1,
         };

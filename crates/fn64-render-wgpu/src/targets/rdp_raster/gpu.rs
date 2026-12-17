@@ -117,6 +117,28 @@ struct BatchBuffers {
     dispatch_stride: u32,
 }
 
+/// Format codes in rdp_tile_raster.wgsl.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum GpuColorFormat {
+    Rgba16 = 0,
+    Rgba32 = 1,
+}
+
+impl TryFrom<ColorTargetFormat> for GpuColorFormat {
+    type Error = RdpRasterError;
+
+    fn try_from(format: ColorTargetFormat) -> Result<Self, Self::Error> {
+        match format {
+            ColorTargetFormat::Rgba16 => Ok(Self::Rgba16),
+            ColorTargetFormat::Rgba32 => Ok(Self::Rgba32),
+            ColorTargetFormat::Index8 => Err(RdpRasterError::GpuUnsupported(
+                "8-bit intensity color targets use the CPU rasterizer".into(),
+            )),
+        }
+    }
+}
+
 /// GPU-resident `wgpu` Compute RDP Tile Rasterizer implementing
 /// [`RdpRasterBackend`] with lazy fence-guarded readback.
 pub(crate) struct GpuRdpRasterBackend {
@@ -274,9 +296,9 @@ impl GpuRdpRasterBackend {
         key: ColorTargetKey,
         color_cov_buf: &wgpu::Buffer,
     ) -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
-        let words_per_pixel: u64 = match key.format() {
-            ColorTargetFormat::Rgba16 => 1,
-            ColorTargetFormat::Rgba32 => 2,
+        let words_per_pixel: u64 = match GpuColorFormat::try_from(key.format())? {
+            GpuColorFormat::Rgba16 => 1,
+            GpuColorFormat::Rgba32 => 2,
         };
         let copy_color_bytes = (key.extent().pixels() as u64) * 4 * words_per_pixel;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -623,15 +645,15 @@ impl GpuRdpRasterBackend {
         Ok(())
     }
 
-    fn encode_fill_op(key: ColorTargetKey, op: RdpFillRectOp) -> [u8; FILL_OP_BYTES] {
+    fn encode_fill_op(
+        key: ColorTargetKey,
+        format_code: GpuColorFormat,
+        op: RdpFillRectOp,
+    ) -> [u8; FILL_OP_BYTES] {
         let rect = op.rect();
-        let format_code = match key.format() {
-            ColorTargetFormat::Rgba16 => 0u32,
-            ColorTargetFormat::Rgba32 => 1u32,
-        };
         let words = [
             key.extent().width(),
-            format_code,
+            format_code as u32,
             rect.x0(),
             rect.y0(),
             rect.width(),
@@ -648,6 +670,7 @@ impl GpuRdpRasterBackend {
 
     fn encode_texrect_op(
         key: ColorTargetKey,
+        format_code: GpuColorFormat,
         op: &RdpTexRectOp,
         tmem_state_idx: u32,
     ) -> Option<(u32, u32, [u8; TEXRECT_OP_BYTES])> {
@@ -666,10 +689,6 @@ impl GpuRdpRasterBackend {
         let dst_y0 = op.draw().top() + clipped.first_row();
         let (s_start, t_start, s_delta, t_delta, s_div, t_div, flipped) =
             op.draw().gpu_step_params();
-        let format_code = match key.format() {
-            ColorTargetFormat::Rgba16 => 0u32,
-            ColorTargetFormat::Rgba32 => 1u32,
-        };
         let cycle_code = match op.combiner().cycle_type() {
             CycleType::Copy => 0u32,
             CycleType::OneCycle => 1u32,
@@ -734,7 +753,7 @@ impl GpuRdpRasterBackend {
 
         let words: [u32; TEXRECT_OP_BYTES / 4] = [
             key.extent().width(),
-            format_code,
+            format_code as u32,
             dst_x0,
             dst_y0,
             clipped_width,
@@ -775,15 +794,12 @@ impl GpuRdpRasterBackend {
 
     fn encode_raw_triangle_op(
         key: ColorTargetKey,
+        format_code: GpuColorFormat,
         op: &RdpRawTriangleOp,
         tmem_state_idx: u32,
     ) -> [u8; TRI_OP_BYTES] {
         let tri = op.triangle();
         let bounds = op.bounds();
-        let format_code = match key.format() {
-            ColorTargetFormat::Rgba16 => 0u32,
-            ColorTargetFormat::Rgba32 => 1u32,
-        };
         let cycle_code = match op.combiner().cycle_type() {
             CycleType::OneCycle => 1u32,
             CycleType::TwoCycle => 2u32,
@@ -912,7 +928,7 @@ impl GpuRdpRasterBackend {
 
         let mut words = [0u32; TRI_OP_BYTES / 4];
         words[0] = key.extent().width();
-        words[1] = format_code;
+        words[1] = format_code as u32;
         words[2] = bounds.x0();
         words[3] = bounds.y0();
         words[4] = bounds.width();
@@ -975,11 +991,11 @@ impl GpuRdpRasterBackend {
     ) -> Result<Vec<u32>, RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
         match seed {
-            SurfaceSeed::ZeroedFullCoverage => Ok(match key.format() {
-                ColorTargetFormat::Rgba16 => {
+            SurfaceSeed::ZeroedFullCoverage => Ok(match GpuColorFormat::try_from(key.format())? {
+                GpuColorFormat::Rgba16 => {
                     vec![0x0001u32 | ((u32::from(Coverage::FULL.count())) << 16); pixels]
                 }
-                ColorTargetFormat::Rgba32 => {
+                GpuColorFormat::Rgba32 => {
                     let mut words = vec![0x0000_00e0u32; pixels * 2];
                     words[pixels..].fill(u32::from(Coverage::FULL.count()));
                     words
@@ -987,8 +1003,8 @@ impl GpuRdpRasterBackend {
             }),
             SurfaceSeed::Existing { bytes, coverage } => {
                 validate_seed_bytes_and_coverage(key, bytes, coverage)?;
-                match key.format() {
-                    ColorTargetFormat::Rgba16 => {
+                match GpuColorFormat::try_from(key.format())? {
+                    GpuColorFormat::Rgba16 => {
                         let mut words = Vec::with_capacity(pixels);
                         for (i, chunk) in bytes.chunks_exact(2).enumerate() {
                             let hw = u16::from_be_bytes([chunk[0], chunk[1]]);
@@ -997,7 +1013,7 @@ impl GpuRdpRasterBackend {
                         }
                         Ok(words)
                     }
-                    ColorTargetFormat::Rgba32 => {
+                    GpuColorFormat::Rgba32 => {
                         let mut words = Vec::with_capacity(pixels * 2);
                         for chunk in bytes.chunks_exact(4) {
                             words.push(u32::from_be_bytes([
@@ -1031,8 +1047,8 @@ impl GpuRdpRasterBackend {
     ) -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
         let mut cov = ColorCoverageState::unknown(key.extent());
-        let bytes = match key.format() {
-            ColorTargetFormat::Rgba16 => {
+        let bytes = match GpuColorFormat::try_from(key.format())? {
+            GpuColorFormat::Rgba16 => {
                 let mut bytes = Vec::with_capacity(pixels * 2);
                 for (i, chunk) in raw_color.chunks_exact(4).take(pixels).enumerate() {
                     let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -1048,7 +1064,7 @@ impl GpuRdpRasterBackend {
                 }
                 bytes
             }
-            ColorTargetFormat::Rgba32 => {
+            GpuColorFormat::Rgba32 => {
                 let mut bytes = Vec::with_capacity(pixels * 4);
                 for chunk in raw_color.chunks_exact(4).take(pixels) {
                     let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -1271,6 +1287,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             }
         };
 
+        let format_code = GpuColorFormat::try_from(resident_key.format())?;
         enum EncodedDispatch {
             Fill { word_offset: u32, wg_x: u32, wg_y: u32 },
             TexRect { word_offset: u32, wg_x: u32, wg_y: u32 },
@@ -1286,7 +1303,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 RdpDrawCommand::FillRect(op) => {
                     let r = op.rect();
                     let word_offset = (ops_bytes.len() / 4) as u32;
-                    ops_bytes.extend_from_slice(&Self::encode_fill_op(resident_key, *op));
+                    ops_bytes.extend_from_slice(&Self::encode_fill_op(
+                        resident_key,
+                        format_code,
+                        *op,
+                    ));
                     dispatches.push(EncodedDispatch::Fill {
                         word_offset,
                         wg_x: r.width().div_ceil(8),
@@ -1303,7 +1324,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                     let tmem_idx =
                         register_tmem(op.tmem().id(), op.tmem().projection(), tile_bytes);
                     if let Some((w, h, encoded)) =
-                        Self::encode_texrect_op(resident_key, op, tmem_idx)
+                        Self::encode_texrect_op(resident_key, format_code, op, tmem_idx)
                     {
                         let word_offset = (ops_bytes.len() / 4) as u32;
                         ops_bytes.extend_from_slice(&encoded);
@@ -1329,7 +1350,8 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                         }
                         None => 0u32,
                     };
-                    let encoded = Self::encode_raw_triangle_op(resident_key, op, tmem_idx);
+                    let encoded =
+                        Self::encode_raw_triangle_op(resident_key, format_code, op, tmem_idx);
                     let b = op.bounds();
                     let word_offset = (ops_bytes.len() / 4) as u32;
                     ops_bytes.extend_from_slice(&encoded);
@@ -1522,9 +1544,9 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
             return Ok(cached.clone());
         }
 
-        let words_per_pixel: u64 = match resident.key.format() {
-            ColorTargetFormat::Rgba16 => 1,
-            ColorTargetFormat::Rgba32 => 2,
+        let words_per_pixel: u64 = match GpuColorFormat::try_from(resident.key.format())? {
+            GpuColorFormat::Rgba16 => 1,
+            GpuColorFormat::Rgba32 => 2,
         };
         let copy_color_bytes = (resident.key.extent().pixels() as u64) * 4 * words_per_pixel;
         let staging = resident

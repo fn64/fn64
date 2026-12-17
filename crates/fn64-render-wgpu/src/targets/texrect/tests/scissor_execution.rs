@@ -192,6 +192,42 @@ fn pixel(pixels: &[Rgba8], x: u32, y: u32) -> Rgba8 {
 }
 
 #[test]
+fn intensity_copy_refuses_visible_draws_only() {
+    let target =
+        ColorTargetKey::try_new(key().address(), key().extent(), ColorTargetFormat::Index8)
+            .unwrap();
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(target).unwrap();
+    let draw = |scissor| {
+        execute_texture_rectangle(
+            &candidate,
+            copy_cycle_other_mode(),
+            full_rect_draw(),
+            tile(),
+            &FlatTmem::new(),
+            TextureLutMode::Disabled,
+            TexrectShading::new(
+                CombineParams::from_wire(0, 0),
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0),
+            ),
+            TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)),
+            scissor,
+            Cow::Owned(vec![0; target.range().len() as usize]),
+            None,
+        )
+    };
+    assert!(matches!(
+        draw(RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16)),
+        Err(TexrectExecutionError::UnsupportedIntensityCopy)
+    ));
+    assert!(matches!(
+        draw(RdpScissorRect::from_wire_quarter_pixels(0, 80, 80, 96, 96)),
+        Ok(crate::targets::PrimitiveClip::Empty)
+    ));
+}
+
+#[test]
 fn owned_and_borrowed_resident_inputs_produce_identical_texrect_bytes() {
     let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 16, 16, 48, 48);
     let borrowed = run_with_input_ownership(full_rect_draw(), scissor, false).unwrap();

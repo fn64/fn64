@@ -264,6 +264,9 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         // untouched so the caller retains ownership without cloning.
         return Ok(crate::targets::PrimitiveClip::Empty);
     };
+    if key.format() == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none() {
+        return Err(TexrectExecutionError::UnsupportedIntensityCopy);
+    }
     validate_visible_rectangle_blend(blend_state)?;
     let mut bytes = resident_bytes.take().ok_or_else(|| {
         if candidate.predecessor().is_some() {
@@ -628,6 +631,7 @@ mod texrect_timing_census {
 
     const fn target_format_code(format: ColorTargetFormat) -> u8 {
         match format {
+            ColorTargetFormat::Index8 => 8,
             ColorTargetFormat::Rgba16 => 16,
             ColorTargetFormat::Rgba32 => 32,
         }

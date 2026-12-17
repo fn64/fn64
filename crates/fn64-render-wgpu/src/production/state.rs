@@ -311,6 +311,7 @@ pub(super) struct PlannedRawDpcTaskMember {
 /// mid-batch failure cannot advance durable RDP state or leave parallel queue
 /// prefixes for a later execution call to mis-pair.
 pub(super) struct PlannedRawDpcTaskBatch {
+    readback_mode: crate::DpcReadbackMode,
     pub(super) members: VecDeque<PlannedRawDpcTaskMember>,
 }
 
@@ -2156,6 +2157,7 @@ impl WgpuBackend {
             let row_start = seed.len();
             for pixel in row.chunks_exact(bpp) {
                 let color = match key.format() {
+                    ColorTargetFormat::Index8 => [pixel[0], pixel[0], pixel[0], 255],
                     ColorTargetFormat::Rgba16 => {
                         fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([
                             pixel[0], pixel[1],
@@ -3054,6 +3056,7 @@ impl RawDpcBackend for WgpuBackend {
         let mut planned = Vec::with_capacity(requests.len());
         let mut members = VecDeque::with_capacity(requests.len());
         let mut batch_written_targets = Vec::new();
+        let mut readback_mode = self.probes.dpc_readback_mode;
         for request in requests {
             let carry_in = RawDpcCarryIn::capture(&next_state);
             let (member, delta, execution, geometry, written_targets) = plan_raw_dpc_inner(
@@ -3072,7 +3075,12 @@ impl RawDpcBackend for WgpuBackend {
             })?;
             next_state.apply(&delta);
             let carry_in = carry_in.with_planned_rows(&next_state);
-            next_state.record_resident_targets(&written_targets);
+            // All guest reads are captured before any member runs. If a
+            // later member supersedes only part of a surface, publish the
+            // earlier member's bytes now so the untouched part reaches RDRAM.
+            if next_state.record_resident_targets(&written_targets) {
+                readback_mode = crate::DpcReadbackMode::MaterializeHostDigest;
+            }
             batch_written_targets.extend(written_targets);
             members.push_back(PlannedRawDpcTaskMember {
                 carry_in,
@@ -3084,7 +3092,10 @@ impl RawDpcBackend for WgpuBackend {
         next_state.clear_known_resident_targets();
         self.pin_transaction_targets(&batch_written_targets);
         self.rdp_state = next_state;
-        self.pending_raw_dpc_task_batch = Some(PlannedRawDpcTaskBatch { members });
+        self.pending_raw_dpc_task_batch = Some(PlannedRawDpcTaskBatch {
+            members,
+            readback_mode,
+        });
         Ok(planned)
     }
 
@@ -3629,7 +3640,7 @@ impl RawDpcBackend for WgpuBackend {
                         ordered_cpu_batch,
                         task_cpu_phase_census.as_mut(),
                         rdp_raster_session,
-                        self.probes.dpc_readback_mode,
+                        planned_batch.readback_mode,
                         use_gpu_rdp_raster.then_some(&mut task_gpu_coherence),
                         Some(&pending_publications),
                     )

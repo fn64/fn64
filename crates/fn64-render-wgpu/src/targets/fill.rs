@@ -241,11 +241,13 @@ const fn expand_five(value: u8) -> u8 {
 /// Decodes one RDP fill-cycle `FillRectangle` pixel color for the pixel at
 /// column `x` (target-relative, not rectangle-relative), matching
 /// `fn64-render-reference/src/raster/draw.rs:130-190`'s `CycleType::Fill`
-/// branch bit-for-bit for RGBA16 (period 2) and RGBA32 (period 1).
-/// `Index8`/`ColorIndex` is out of scope (`draw.rs:144-151`, `plan_fill`
-/// already rejects non-RGBA formats before this is reachable).
+/// branch for intensity (period 4), RGBA16 (period 2) and RGBA32 (period 1).
 pub fn decode_fill_cycle_pixel(fill_color: FillColor, format: ColorTargetFormat, x: u32) -> Rgba8 {
     match format {
+        ColorTargetFormat::Index8 => {
+            let i = fill_color.value().to_be_bytes()[(x & 3) as usize];
+            Rgba8::new(i, i, i, 255)
+        }
         ColorTargetFormat::Rgba16 => {
             let halfword = if x.is_multiple_of(2) {
                 (fill_color.value() >> 16) as u16
@@ -692,6 +694,7 @@ pub(crate) fn execute_fill_rectangle_owned(
                 // (RGBA16 bit 0 -> 8 or 1; RGBA32 top 3 bits of byte 3 -> 1..=8),
                 // overwriting any stale partial coverage in RdramHiddenCoverage.
                 let fill_cov = match format {
+                    ColorTargetFormat::Index8 => crate::Coverage::FULL,
                     ColorTargetFormat::Rgba16 => {
                         let halfword = if target_x.is_multiple_of(2) {
                             (fill_color.value() >> 16) as u16
@@ -738,6 +741,7 @@ pub(crate) fn execute_fill_rectangle_owned(
 /// cycle pixel-pipeline packers replace it with stored coverage bit 2.
 fn write_pixel(format: ColorTargetFormat, dest: &mut [u8], pixel: Rgba8) {
     match format {
+        ColorTargetFormat::Index8 => dest[0] = pixel.red,
         ColorTargetFormat::Rgba16 => {
             let packed = (u16::from(pixel.red >> 3) << 11)
                 | (u16::from(pixel.green >> 3) << 6)

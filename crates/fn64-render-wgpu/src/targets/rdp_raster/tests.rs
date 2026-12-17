@@ -628,6 +628,32 @@ fn request_host_gpu_device() -> (wgpu::Device, wgpu::Queue) {
     (renderer.device().clone(), renderer.queue().clone())
 }
 
+#[test]
+fn intensity_fill_restarts_byte_phase_on_odd_width_rows() {
+    let key = test_key(5, 2, ColorTargetFormat::Index8);
+    let op = RdpFillRectOp::try_new(
+        key,
+        fill_other_mode(),
+        FillColor::from_wire(0x1234_5678),
+        crate::FillRectangle::from_wire_fields(0, 0, 16, 4),
+        full_scissor(5, 2),
+    )
+    .unwrap()
+    .unwrap();
+    let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(op)]).unwrap();
+    let mut cpu = CpuRdpRasterBackend::new();
+    let mut surface = cpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let fence = cpu
+        .submit_batch(&mut surface, RdpBatchDepthAttachment::None, &batch)
+        .unwrap()
+        .color_fence();
+    let result = cpu.readback_surface(&surface, fence).unwrap();
+    assert_eq!(&result.bytes[..], &[0x12, 0x34, 0x56, 0x78, 0x12].repeat(2));
+    assert_eq!(result.coverage.cells(), &[8; 10]);
+}
+
 #[cfg(feature = "host-gpu-tests")]
 #[test]
 fn gpu_and_cpu_fill_match_production_execute_fill_rectangle_bit_exact() {
