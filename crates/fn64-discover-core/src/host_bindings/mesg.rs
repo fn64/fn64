@@ -1067,30 +1067,90 @@ impl JamEvidence {
     }
 }
 
+/// Some register-resident builds schedule the manager load before the
+/// stack adjustment. Only accept that prefix when the same temporary feeds
+/// the first guard, across at most a save and an argument move.
+fn pi_frame(words: &[u32]) -> Option<(usize, i16)> {
+    if let Some(frame) = framed_entry(words) {
+        return Some((0, frame));
+    }
+    let &[upper, load, ..] = words else {
+        return None;
+    };
+    let guard = rt(upper);
+    if !matches!(guard, 2 | 3 | 8..=15 | 24 | 25)
+        || !is_lui(upper, guard)
+        || !is_lw(load, guard, guard)
+    {
+        return None;
+    }
+    let address = absolute_from_lui_offset(upper, imm(load));
+    let physical = crate::hardware_address::direct_mapped_physical_address(address)?;
+    if !physical.is_multiple_of(4) || physical >= fn64_cpu_runtime::RDRAM_LEN as u32 {
+        return None;
+    }
+    let frame = framed_entry(&words[2..])?;
+    for &word in words[3..].iter().take(3) {
+        if op(word) == 5 && rs(word) == guard && rt(word) == 0 {
+            return Some((2, frame));
+        }
+        let save = op(word) == 0x2b && rs(word) == 29 && matches!(rt(word), 16..=23 | 31)
+            && imm(word) >= 0 && imm(word) % 4 == 0
+            && i32::from(imm(word)) + 4 <= -i32::from(frame);
+        let copy = op(word) == 0 && matches!(word & 0x7ff, 0x21 | 0x25)
+            && matches!(rd(word), 16..=23) && rs(word) == 4 && rt(word) == 0;
+        if !save && !copy {
+            return None;
+        }
+    }
+    None
+}
+
+/// An inactive manager may return inline before the active request body.
+/// Trim only if all three paths still match in the proposed prefix.
+pub(super) fn pi_start_dma_body_words(words: &[u32], pc: u32) -> Option<usize> {
+    let (frame_index, frame) = pi_frame(words)?;
+    let restore = frame.checked_neg()?;
+    (frame_index + 3..=words.len()).find(|&end| {
+        is_jr_ra(words[end - 2])
+            && is_addiu(words[end - 1], 29, 29, restore)
+            && is_pi_start_dma(&words[..end], pc)
+    })
+}
+
 /// Public libultra Functions Reference, `osCreatePiManager` / `osPiStartDma`.
 /// Check the inactive-manager return and both initialized request directions
 /// independently so a type constant from an untaken branch cannot count.
 pub(super) fn is_pi_start_dma(words: &[u32], pc: u32) -> bool {
     use MesgAbiValue as V;
 
-    let Some(frame) = framed_entry(words) else {
+    let Some((frame_index, frame)) = pi_frame(words) else {
         return false;
     };
     let mut entry = MesgAbiState::new(
         frame,
         &[V::IoMessage, V::Priority, V::Direction, V::DeviceAddress],
     );
+    for &word in &words[..frame_index] {
+        entry.step(word);
+    }
     entry.stack.extend([
         (16, V::DramAddress),
         (20, V::ByteCount),
         (24, V::ReturnQueue),
     ]);
-    pi_dma_path(words, pc, &entry, false, false)
-        && pi_dma_path(words, pc, &entry, true, false)
-        && pi_dma_path(words, pc, &entry, true, true)
+    let path = |active, write| pi_dma_path(words, pc, &entry, frame_index + 1, active, write);
+    path(false, false) && path(true, false) && path(true, true)
 }
 
-fn pi_dma_path(words: &[u32], pc: u32, entry: &MesgAbiState, active: bool, write: bool) -> bool {
+fn pi_dma_path(
+    words: &[u32],
+    pc: u32,
+    entry: &MesgAbiState,
+    mut index: usize,
+    active: bool,
+    write: bool,
+) -> bool {
     use MesgAbiValue as V;
 
     let mut state = entry.clone();
@@ -1108,7 +1168,6 @@ fn pi_dma_path(words: &[u32], pc: u32, entry: &MesgAbiState, active: bool, write
     // without requiring one.
     const REQUIRED_FIELDS: u8 = (1 << 6) - 1;
     let mut fields = 0u8;
-    let mut index = 1;
     for _ in 0..words.len() {
         let Some(&word) = words.get(index) else {
             return false;

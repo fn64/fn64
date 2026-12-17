@@ -4034,7 +4034,7 @@ mod standalone_message_bindings {
         }
     }
 
-    fn legacy_pi(spill: bool) -> Vec<u32> {
+    fn legacy_pi(spill: bool, message_reg: u32) -> Vec<u32> {
         let mut words = vec![
             addiu(29, 29, -48),
             instruction(0x0f, 9, 0, -32000),
@@ -4054,7 +4054,7 @@ mod standalone_message_bindings {
             }
             (16, 17, 18, 19)
         } else {
-            (4, 5, 6, 7)
+            (message_reg, 5, 6, 7)
         };
         words.extend([
             instruction(5, 0, direction, 2),
@@ -4080,13 +4080,94 @@ mod standalone_message_bindings {
         words
     }
 
+    fn guard_first_pi() -> Vec<u32> {
+        let mut words = legacy_pi(false, 16);
+        words[..3].rotate_left(1);
+        words[0] = instruction(0x0f, 9, 0, 0x8002u16 as i16);
+        words.splice(3..6, [
+            sw(16, 29, 40),
+            move_reg(16, 4),
+            instruction(5, 0, 9, 3),
+            sw(31, 29, 44),
+        ]);
+        words
+    }
+
+    #[test]
+    fn dynamic_guard_first_pi_backing_covers_both_sides_of_the_guard() {
+        use super::super::dynamic::{
+            recognize_dynamic_code_generation_host_bindings, DynamicCodeGenerationImage,
+        };
+
+        let mut shared = guard_first_pi();
+        let epilogue = BASE + (shared.len() as u32 - 3) * 4;
+        shared[7] = 0x0800_0000 | ((epilogue >> 2) & 0x03ff_ffff);
+        let mut inline = guard_first_pi();
+        inline[5] = instruction(5, 0, 9, 4);
+        inline.splice(7..9, [addiu(2, 0, -1), 0x03e0_0008, addiu(29, 29, 48)]);
+        for mut words in [shared, inline] {
+            let end = words.len();
+            words.extend([addiu(8, 0, 1); 96]);
+            let image = DynamicCodeGenerationImage {
+                va_start: BASE,
+                words: &words,
+                already_bound: &[],
+            };
+            let result = recognize_dynamic_code_generation_host_bindings(&image).unwrap();
+            let binding = result.bindings.iter()
+                .find(|b| b.symbol == HostBindingSymbol::OsPiStartDma)
+                .unwrap();
+            assert_eq!(binding.vram, BASE);
+            assert_eq!(binding.backing_words as usize, end);
+        }
+    }
+
+    #[test]
+    fn legacy_pi_manager_load_can_precede_the_frame() {
+        let words = guard_first_pi();
+        let discover = |body: &[u32]| discover_pi_start_dma_host_binding(body, BASE);
+        let binding = HostBinding { symbol: HostBindingSymbol::OsPiStartDma, vram: BASE };
+        assert_eq!(discover(&words), Ok(Some(binding)));
+        assert_eq!(discover(&words[1..]), Ok(None));
+        assert_eq!(discover(&words[2..]), Ok(None));
+
+        for (before, after) in [
+            (words[0], instruction(0x0f, 9, 0, 0xa460u16 as i16)), // MMIO
+            (lw(9, 9, 16), lw(9, 8, 16)), // unrelated pointer
+            (lw(9, 9, 16), lw(9, 9, 17)), // misaligned guard
+            (move_reg(16, 4), move_reg(9, 4)), // lost guard
+            (instruction(5, 0, 9, 3), instruction(5, 0, 8, 3)), // different test
+            (addiu(2, 0, -1), addiu(2, 0, 0)),
+            (addiu(29, 29, 48), addiu(29, 29, 40)),
+            (addiu(8, 0, 11), addiu(8, 0, 15)),
+            (addiu(8, 0, 12), addiu(8, 0, 16)),
+            (lw(8, 29, 68), lw(8, 29, 72)),
+            (sw(7, 16, 12), sw(6, 16, 12)),
+        ] {
+            let mut broken = words.clone();
+            let index = broken.iter().position(|&word| word == before).unwrap();
+            broken[index] = after;
+            assert_eq!(discover(&broken), Ok(None), "mutated word {index}");
+        }
+
+        // An absolute exit linked for a different placement is not a local return.
+        let mut displaced = words.clone();
+        displaced[7] = 0x0800_0000 | (((BASE + 0x2000) >> 2) & 0x03ff_ffff);
+        assert_eq!(discover(&displaced), Ok(None));
+        let duplicate = [words.as_slice(), words.as_slice()].concat();
+        assert!(matches!(
+            discover(&duplicate),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { .. })
+        ));
+    }
+
     #[test]
     fn legacy_pi_requires_the_guard_direction_and_o32_message_fields() {
         let symbol = HostBindingSymbol::OsPiStartDma;
         assert!(!WM_BLOCK_RUNTIME_HOST_SYMBOLS.contains(&symbol));
         assert_eq!(discover_pi_start_dma_host_binding(&[], BASE), Ok(None));
         for spill in [false, true] {
-            let words = legacy_pi(spill);
+            let words = legacy_pi(spill, 4);
             assert_eq!(
                 discover_pi_start_dma_host_binding(&words, BASE),
                 Ok(Some(HostBinding { symbol, vram: BASE }))

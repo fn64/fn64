@@ -1992,6 +1992,27 @@ The open integration steps are symbol/signature authority for the callees,
 interprocedural affine record-use recovery, handle-state recovery, and dynamic
 completion corroboration.
 
+**Legacy PI manager load before frame setup.** The optional
+`osPiStartDma` host recognizer can start at the manager load when a
+compiler schedules it before the stack adjustment. The initial `lui` and
+`lw` must use the same caller-saved temporary and address an aligned word
+in direct-mapped RDRAM. The next instruction must allocate the frame.
+Within the next three instructions a `bne` must test that temporary
+against zero. Only in-frame saves and copies of the message argument to
+saved registers may intervene. The binding points at the load sequence.
+The verifier follows the original PCs, including branch delay slots.
+
+The public libultra `osCreatePiManager` and `osPiStartDma` contracts and
+the o32 layout above still govern the path checks. An inactive manager
+must return minus one with the stack restored. Both active directions
+must construct the corresponding request type and all required message
+fields. A jump to an epilogue linked for another placement does not
+prove the inactive return. The recognizer is shared by boot discovery
+and dynamic host binding. For a guard-first body, dynamic invalidation
+ends at a matching frame return and delay slot only if the entire path
+proof succeeds within that prefix. An inline inactive return cannot trim
+away the active request paths. A match alone grants no executable bank.
+
 **Boot PI-DMA wrappers with a shared byte offset.** For the public
 `osPiStartDma` operands above, a wrapper may keep both base arguments
 unchanged and add the same running byte count to each. The first call must

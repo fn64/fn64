@@ -199,7 +199,7 @@ pub const fn host_binding_recognizer_window_words(symbol: HostBindingSymbol) -> 
 /// Trim a recognizer's maximum window to the actual matched routine body so
 /// bytes belonging to subsequent routines or trailing `.data` are not folded
 /// into the binding's invalidation span.
-fn trimmed_body_words(window: &[u32], symbol: HostBindingSymbol) -> usize {
+fn trimmed_body_words(window: &[u32], vram: u32, symbol: HostBindingSymbol) -> usize {
     if window.is_empty() {
         return 1;
     }
@@ -255,6 +255,9 @@ fn trimmed_body_words(window: &[u32], symbol: HostBindingSymbol) -> usize {
                 .or_else(first_return_end)
                 .unwrap_or(window.len())
         }
+        HostBindingSymbol::OsPiStartDma if super::core::op(window[0]) == 0x0f => {
+            super::mesg::pi_start_dma_body_words(window, vram).unwrap_or(window.len())
+        }
         // Recognizers that may inspect past an early return: trim only at a
         // matching stack-frame teardown `jr $ra; addiu $sp, $sp, +frame`,
         // otherwise retain the bounded window.
@@ -297,7 +300,7 @@ fn backing_words_for_match(
         .min(remaining)
         .max(1);
     let window = &words[start_index..start_index + window_len];
-    let body_words = trimmed_body_words(window, symbol);
+    let body_words = trimmed_body_words(window, vram, symbol);
     u32::try_from(body_words).expect("recognizer body width fits in u32")
 }
 
