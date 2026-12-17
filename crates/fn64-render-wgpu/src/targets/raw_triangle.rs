@@ -276,7 +276,7 @@ fn base_tile_table<S: TmemByteSource + ?Sized>(
 /// full-extent result.
 ///
 /// `declared` is the DECODER's own `ResourceAccess` run for this triangle.
-/// This executor recomputes the row list from `triangle_span::covered_rows`
+/// This executor recomputes the row list from `triangle_span::scissored_rows`
 /// -- the same function the decoder called -- and refuses by name unless
 /// every declared range is exactly the byte range of the row at the same
 /// position.
@@ -317,6 +317,7 @@ pub fn execute_raw_triangle<'a, S: TmemByteSource + ?Sized>(
         candidate,
         other_mode,
         triangle,
+        None,
         shading,
         blend_registers,
         resident_bytes,
@@ -337,6 +338,7 @@ pub(crate) fn execute_raw_triangle_with_tile_table<'a, S: TmemByteSource + ?Size
     candidate: &CandidateColorTarget,
     other_mode: OtherMode,
     triangle: &RawTriangle,
+    scissor: Option<crate::targets::RdpScissorRect>,
     shading: TexrectShading,
     blend_registers: TexrectBlendRegisters,
     resident_bytes: impl Into<Cow<'a, [u8]>>,
@@ -350,6 +352,7 @@ pub(crate) fn execute_raw_triangle_with_tile_table<'a, S: TmemByteSource + ?Size
         candidate,
         other_mode,
         triangle,
+        scissor,
         shading,
         blend_registers,
         resident_bytes,
@@ -380,6 +383,7 @@ pub(crate) fn execute_raw_triangle_with_coverage<'a, S: TmemByteSource + ?Sized>
         candidate,
         other_mode,
         triangle,
+        None,
         shading,
         blend_registers,
         resident_bytes,
@@ -420,6 +424,7 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
         candidate,
         other_mode,
         triangle,
+        None,
         shading,
         blend_registers,
         resident_bytes,
@@ -437,6 +442,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     candidate: &CandidateColorTarget,
     other_mode: OtherMode,
     triangle: &RawTriangle,
+    scissor: Option<crate::targets::RdpScissorRect>,
     shading: TexrectShading,
     blend_registers: TexrectBlendRegisters,
     resident_bytes: impl Into<Cow<'a, [u8]>>,
@@ -615,7 +621,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     // the walk, and the decoder has no extent to bound it with. Instead the
     // extent is checked against the rows below, and a row outside it is a
     // named refusal rather than a silent clip.
-    let rows = triangle_span::covered_rows(triangle, extent.width(), extent.height());
+    let rows = triangle_span::scissored_rows(triangle, extent.width(), extent.height(), scissor);
     if rows.len() != declared.len() {
         return Err(
             TexrectExecutionError::TriangleRowCountDisagreesWithJournal {
@@ -677,7 +683,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     // empty draw and is not refused.
     if blend_state.unresolved_two_cycle_memory_handoff().is_some()
         && rows.iter().any(|row| {
-            let samples = triangle_span::AttributeSampleRow::new(triangle, row.y as i32);
+            let samples = row.samples(triangle);
             (row.x0..row.x1).any(|x| samples.coverage_mask(x as i32).is_some())
         })
     {
@@ -1968,7 +1974,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
         .as_ref()
         .map(|texture| first_row_parity(texture.tile));
     for row in rows {
-        let attribute_samples = triangle_span::AttributeSampleRow::new(triangle, row.y as i32);
+        let attribute_samples = row.samples(triangle);
         let attribute_span = triangle_span::AttributeSpanRow::new(triangle, row.y as i32);
         // The RDP latches one masked attribute origin per scanline. Adjacent
         // covered integer pixels therefore advance by the masked X slope;

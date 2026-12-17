@@ -441,6 +441,7 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
         candidate,
         draw_state.other_mode,
         &triangle,
+        draw_state.scissor,
         shading,
         blend_registers,
         resident_bytes,

@@ -78,6 +78,7 @@ pub enum TaskComputeAdmissionRefusal {
     AccessPurpose,
     AccessRegion,
     AccessOutsideTarget,
+    TriangleScissor,
     CommandOrder,
     EmptyDispatch,
     NoDispatches,
@@ -103,6 +104,7 @@ impl From<ComputeRasterAdmissionRefusal> for TaskComputeAdmissionRefusal {
             ComputeRasterAdmissionRefusal::AccessPurpose => Self::AccessPurpose,
             ComputeRasterAdmissionRefusal::AccessRegion => Self::AccessRegion,
             ComputeRasterAdmissionRefusal::AccessOutsideTarget => Self::AccessOutsideTarget,
+            ComputeRasterAdmissionRefusal::TriangleScissor => Self::TriangleScissor,
             ComputeRasterAdmissionRefusal::CommandOrder => Self::CommandOrder,
         }
     }

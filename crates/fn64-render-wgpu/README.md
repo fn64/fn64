@@ -121,6 +121,13 @@ only part of an overlapping resident requests a seed to synchronize the
 older target's remaining bytes. Task batches with such aliases materialize
 GPU writes before publication because guest reads precede the whole batch.
 
+Raw-DPC triangles use the scissor latched at each draw for both the
+declared guest writes and CPU coverage. The CPU clips individual samples
+and respects field parity, including on short targets. The tile compute
+path defers fractional and field scissors to the CPU. The separate
+compute replacement requires an unclipped target
+([D34](../../docs/rt64/RT64-LANE-DIVERGENCES.md#d34--raw-triangle-scissoring--cpu-converged-391)).
+
 `ColorTargetFormat::Index8` stores one intensity byte per pixel for every
 8-bit color image (Programming Manual ch. 15, Fig. 15.5.4). As in
 `fn64-render-reference`'s `raster/draw.rs` and `backend/framebuffer_io.rs`,

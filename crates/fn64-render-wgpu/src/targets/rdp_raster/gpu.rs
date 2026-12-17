@@ -633,6 +633,16 @@ impl GpuRdpRasterBackend {
     }
 
     fn validate_gpu_raw_triangle(op: &RdpRawTriangleOp) -> Result<(), RdpRasterError> {
+        // The compute shader receives only whole-pixel bounds. The CPU and
+        // reference paths can also clip samples and skip alternate lines.
+        let rect = op.scissor;
+        let edges = rect.upper_left_x() | rect.upper_left_y()
+            | rect.lower_right_x() | rect.lower_right_y();
+        if rect.mode() & 2 != 0 || edges & 3 != 0 {
+            return Err(RdpRasterError::GpuUnsupported(
+                "RawTriangle requires sample or field scissoring".into(),
+            ));
+        }
         if let Some(tex) = op.texture() {
             Self::validate_tile_for_gpu(tex.tile().descriptor(), tex.lut_mode(), tex.filter())?;
         }

@@ -5386,18 +5386,22 @@ fn overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram() {
         .unwrap_or_else(|error| panic!("fully scissored triangle must plan: {error}"));
     assert!(accesses(&decoded, AccessMode::Write).is_empty());
 
-    // Rows 4-5 are scissored away, but columns [5, 8) would also clip rows
-    // 0-3, which the CPU raster draws without a scissor (#391): refused
-    // rather than writing pixels the RDP would not.
-    // The same holds for a triangle wholly inside the resident rows: on a
-    // key cut short by the end of RDRAM, every triangle was refused before.
-    for (name, draw) in [("rows 0..6", triangle(0, 6)), ("rows 0..2", triangle(0, 2))] {
-        let result = plan(14, 0, fb, set_scissor_words(0, 0, 5 << 2, 0, 8 << 2, 8 << 2), draw);
-        assert!(
-            matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-                if reason == "raw triangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not apply"),
-            "{name}: a scissor that also clips kept rows must refuse, got {:?}",
-            result.as_ref().err()
+    // #391: A horizontal clip also applies to the rows inside a short key.
+    for image in [fb, 0x2000] {
+        let clip = |mode, left, bottom| {
+            let rect = set_scissor_words(0, mode, left, 0, 8 << 2, bottom);
+            plan(14, 0, image, rect, triangle(0, 6)).unwrap()
+        };
+        let outside = clip(0, 4 << 2, 8 << 2);
+        assert!(accesses(&outside, AccessMode::Write).is_empty());
+        assert!(!outside.resource_plan().accesses().iter().any(|access| matches!(
+            access.region(),
+            ResourceRegion::Rdram { resource: RdramResource::ColorFramebuffer, .. }
+        )));
+        let partial = clip(3, 2 << 2, 4 << 2);
+        assert_eq!(
+            accesses(&partial, AccessMode::Write),
+            [image + 20..image + 24, image + 52..image + 56],
         );
     }
 

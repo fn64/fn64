@@ -771,7 +771,7 @@ fn walk_rows<S: TmemByteSource + ?Sized, P: SpanProgram, const TRACK: bool>(
     };
     let width = draw.width as usize;
     for row in draw.rows {
-        let samples = triangle_span::AttributeSampleRow::new(draw.triangle, row.y as i32);
+        let samples = row.samples(draw.triangle);
         let context = RowContext {
             program,
             shade,
