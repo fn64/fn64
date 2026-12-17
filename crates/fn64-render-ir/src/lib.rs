@@ -19,6 +19,7 @@ mod journal;
 mod record;
 mod rsp_math;
 mod ticket;
+mod tmem_span;
 mod workload;
 
 pub use address::{
@@ -55,6 +56,7 @@ pub use rsp_math::{
     Mat4, RspFog, RspLight, RspLookAt, RspVertexTestZCb, RspViewport, Vec3, Vec4,
     RSP_LOOKAT_INDEX_ENABLED, RSP_LOOKAT_INDEX_LINEAR, RSP_LOOKAT_INDEX_SHIFT,
 };
+pub use tmem_span::{TmemLoadNoOpRule, TmemLoadSpan};
 pub use ticket::{
     effect_content_digest, BackendCompletionAuthority, BackendEffectReport, CompletedWrite,
     DecodedTicket, DeferredBackendEffectReport, GpuCompleteTicket, GpuCompletionReceipt,

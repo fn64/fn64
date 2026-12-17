@@ -44,6 +44,7 @@ pub use session::{
     MAX_STEP_FRAMES, SESSION_BUNDLE_SCHEMA_V1,
 };
 
+use fn64_render_ir::TmemLoadSpan;
 use fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
 use fn64_runtime::{RdramAddr, RdramView};
 use serde::{Deserialize, Serialize};
@@ -761,34 +762,18 @@ pub fn dump_tmem_textures(
                 };
             }
             G_LOADTILE | G_LOADBLOCK | G_LOADTLUT => {
-                let src = timg.ok_or_else(|| {
-                    InspectError::InvalidArgument(format!(
-                        "{} at {} has no G_SETTIMG texture source",
-                        cmd.mnemonic, cmd.addr_hex
-                    ))
-                })?;
-                let dram_phys = src.address.physical(rdram.len())?;
-                let tile_idx = ((w1 >> 24) & 0x7) as usize;
-                let tile = tiles[tile_idx];
-                let (fmt, siz) = match op {
-                    G_LOADTILE => (src.fmt, src.siz),
-                    G_LOADBLOCK => (tile.fmt, src.siz),
-                    G_LOADTLUT => (tile.fmt, tile.siz.max(src.siz)),
-                    _ => unreachable!(),
-                };
-                let size_bits = image_size_bits(siz);
-                let (first_texel, width, height, transfer_bits) = match op {
-                    G_LOADBLOCK => {
-                        let s = (w0 >> 12) & 0x0fff;
-                        let t = w0 & 0x0fff;
-                        let high_s = (w1 >> 12) & 0x0fff;
-                        if high_s < s {
-                            return Err(InspectError::InvalidArgument(format!(
-                                "G_LOADBLOCK at {} has inverted source span {s}..={high_s}",
-                                cmd.addr_hex
-                            )));
-                        }
-                        (t * src.width + s, high_s - s + 1, 1, size_bits)
+                // No-op loads consume no source or texture index, even
+                // when the current image cannot be resolved.
+                let (s, t, width, height) = match op {
+                    G_LOADBLOCK | G_LOADTILE => {
+                        let span = if op == G_LOADBLOCK {
+                            TmemLoadSpan::from_block_words(w0, w1)
+                        } else {
+                            TmemLoadSpan::from_tile_words(w0, w1)
+                        };
+                        let Ok(span) = span else { continue };
+                        let (s, t) = span.origin();
+                        (s, t, u32::from(span.width().get()), u32::from(span.rows().get()))
                     }
                     G_LOADTLUT => {
                         let first = (w0 >> 14) & 0x03ff;
@@ -805,23 +790,28 @@ pub fn dump_tmem_textures(
                                 cmd.addr_hex
                             )));
                         }
-                        (((w0 >> 2) & 0x03ff) * src.width + first, count, 1, 16)
-                    }
-                    G_LOADTILE => {
-                        let x = ((w0 >> 12) & 0x0fff) >> 2;
-                        let y = (w0 & 0x0fff) >> 2;
-                        let high_x = ((w1 >> 12) & 0x0fff) >> 2;
-                        let high_y = (w1 & 0x0fff) >> 2;
-                        if high_x < x || high_y < y {
-                            return Err(InspectError::InvalidArgument(format!(
-                                "G_LOADTILE at {} has inverted source bounds ({x}, {y})..=({high_x}, {high_y})",
-                                cmd.addr_hex
-                            )));
-                        }
-                        (y * src.width + x, high_x - x + 1, high_y - y + 1, size_bits)
+                        (first, (w0 >> 2) & 0x03ff, count, 1)
                     }
                     _ => unreachable!(),
                 };
+                let src = timg.ok_or_else(|| {
+                    InspectError::InvalidArgument(format!(
+                        "{} at {} has no G_SETTIMG texture source",
+                        cmd.mnemonic, cmd.addr_hex
+                    ))
+                })?;
+                let dram_phys = src.address.physical(rdram.len())?;
+                let tile_idx = ((w1 >> 24) & 0x7) as usize;
+                let tile = tiles[tile_idx];
+                let (fmt, siz) = match op {
+                    G_LOADTILE => (src.fmt, src.siz),
+                    G_LOADBLOCK => (tile.fmt, src.siz),
+                    G_LOADTLUT => (tile.fmt, tile.siz.max(src.siz)),
+                    _ => unreachable!(),
+                };
+                let size_bits = image_size_bits(siz);
+                let first_texel = t * src.width + s;
+                let transfer_bits = if op == G_LOADTLUT { 16 } else { size_bits };
                 let mut digest = Sha256::new();
                 let mut byte_len = 0;
                 for row in 0..height {

@@ -1,8 +1,9 @@
 use core::num::{NonZeroU16, NonZeroU64};
 
+pub(crate) use fn64_render_ir::TmemLoadNoOpRule;
 use fn64_render_ir::{
     JournalIdentity, OperationId, PhysicalAddress, PhysicalMemoryLayout, SubmissionIdentity,
-    TmemRange, WorkloadIdentity,
+    TmemLoadSpan, TmemRange, WorkloadIdentity,
 };
 
 use crate::{ImageFormat, PixelSize};
@@ -368,39 +369,13 @@ impl TileSize {
     /// 4 KiB (its "Pure insanity" `LOGE`, lines 3192-3197). That drop is
     /// paraLLEl-RDP's implementation limit, not a hardware rule, and this
     /// lane does not mirror it.
-    pub(crate) fn load_tile_extent(self) -> Result<LoadTileExtent, TmemLoadNoOpRule> {
-        let low_t = self.low_t.integer();
-        let high_t = self.high_t.integer();
-        if high_t < low_t {
-            return Err(TmemLoadNoOpRule::LoadTileEmptyRows);
-        }
-        let width = high_s_span_wrapped(self.low_s.integer(), self.high_s.integer());
-        let width = NonZeroU16::new(width).ok_or(TmemLoadNoOpRule::LoadTileZeroWidth)?;
-        let rows = NonZeroU16::new(high_t - low_t + 1).expect("high_t >= low_t");
-        Ok(LoadTileExtent { width, rows })
-    }
-}
-
-/// `(high - low + 1) mod 4096`: the RDP's 12-bit inclusive span.
-const fn high_s_span_wrapped(low: u16, high: u16) -> u16 {
-    high.wrapping_sub(low).wrapping_add(1) & 0x0fff
-}
-
-/// A nonempty LoadTile transfer: `width` texels per row (1..=4095, wrapped
-/// past 1024 only by an inverted S) for `rows` rows (1..=1024).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LoadTileExtent {
-    width: NonZeroU16,
-    rows: NonZeroU16,
-}
-
-impl LoadTileExtent {
-    pub(crate) const fn width(self) -> NonZeroU16 {
-        self.width
-    }
-
-    pub(crate) const fn rows(self) -> NonZeroU16 {
-        self.rows
+    pub(crate) fn load_tile_extent(self) -> Result<TmemLoadSpan, TmemLoadNoOpRule> {
+        TmemLoadSpan::tile(
+            self.low_s.raw(),
+            self.low_t.raw(),
+            self.high_s.raw(),
+            self.high_t.raw(),
+        )
     }
 }
 
@@ -422,32 +397,12 @@ impl LoadBlockTexelCount {
         source_s: TileCoordinate,
         high_s: TileCoordinate,
     ) -> Result<Self, TmemLoadNoOpRule> {
-        let count = high_s_span_wrapped(source_s.raw(), high_s.raw());
-        let count = NonZeroU16::new(count).ok_or(TmemLoadNoOpRule::LoadBlockZeroTexels)?;
-        if count.get() > 2048 {
-            return Err(TmemLoadNoOpRule::LoadBlockOverTexelLimit);
-        }
-        Ok(Self(count))
+        TmemLoadSpan::block_texels(source_s.raw(), high_s.raw()).map(Self)
     }
 
     pub(crate) const fn get(self) -> NonZeroU16 {
         self.0
     }
-}
-
-/// The hardware rule that makes a LoadTile or LoadBlock move no texels.
-/// See [`TileSize::load_tile_extent`] and [`LoadBlockTexelCount::from_wire`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TmemLoadNoOpRule {
-    /// LoadTile integer high T is below integer low T.
-    LoadTileEmptyRows,
-    /// LoadTile 12-bit wrapped width is zero (integer high S is low S - 1).
-    LoadTileZeroWidth,
-    /// LoadBlock 12-bit wrapped texel count is zero (high S is low S - 1,
-    /// or the span is exactly 4096).
-    LoadBlockZeroTexels,
-    /// LoadBlock texel count exceeds 2048.
-    LoadBlockOverTexelLimit,
 }
 
 /// A decoded LoadTile or LoadBlock that moves no texels: no TMEM write, no
