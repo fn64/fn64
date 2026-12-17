@@ -978,6 +978,88 @@ fn rom_reload_retires_active_direct_pif_work_with_its_route() {
 }
 
 #[test]
+#[cfg(not(feature = "recomp-rs"))]
+fn cartridge_write_latch_c_coroutine_samples_before_the_read_stall() {
+    thread_local! {
+        static RESULT: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+    unsafe extern "C" fn entry(_rdram: *mut u8, _ctx: *mut RecompContext) {
+        let cart = 0xffff_ffff_b000_0000;
+        crate::fn64_c_mmio_write_w(cart, 0x1234_5678);
+        let word = crate::fn64_c_mmio_read_w(cart + 4) as u32;
+        crate::fn64_c_mmio_write_w(cart, 0xabcd_0123);
+        let half = crate::fn64_c_mmio_read_subword(cart + 6, 2);
+        let rom = crate::fn64_c_mmio_read_w(cart) as u32;
+        RESULT.with(|result| *result.borrow_mut() = vec![word, half, rom]);
+    }
+
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    load_rom(vec![0; 64]);
+    with_host(|host| {
+        host.device_fabric
+            .set_pi_domain_timing(fn64_runtime::PiDomain::Domain1, RETAIL_PI_DOM1)
+    });
+    let mut rdram = vec![0u8; 0x1000];
+    unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
+    let mut steps = 0;
+    while crate::run_one_step() {
+        steps += 1;
+        assert!(steps < 10, "cartridge probe did not finish");
+    }
+    assert_eq!(crate::sim_time(), 3 * 194);
+    assert_eq!(RESULT.with(|result| result.take()), [0x1234_5678, 0x0123, 0]);
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}
+
+#[test]
+fn cartridge_write_latch_returns_the_first_word_once_across_addresses() {
+    load_rom(vec![0x11; 64]);
+    let status = 0xffff_ffff_a460_0010;
+    let cart = 0xffff_ffff_b000_0000;
+    assert!(write_raw_mmio_word(cart + 12, 1));
+    assert!(write_raw_mmio_word(cart + 16, 0));
+    assert!(write_raw_mmio_word(cart + 20, 2));
+    assert_eq!(read_raw_mmio_word(cart), Some(1));
+    assert_eq!(read_raw_mmio_word(cart), Some(0x1111_1111));
+    assert_eq!(read_raw_mmio_word(cart + 12), Some(0x1111_1111));
+    assert!(write_raw_mmio_word(cart, 0x3456_7890));
+    assert_eq!(read_raw_mmio_word(status), Some(fn64_runtime::PI_STATUS_IO_BUSY));
+    assert_eq!(read_raw_mmio_word(cart + 4), Some(0x3456_7890));
+    assert_eq!(read_raw_mmio_word(status), Some(0));
+}
+
+#[test]
+fn cartridge_write_latch_expires_with_the_bus_and_clears_on_pi_reset() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    load_rom(vec![0; 64]);
+    let cart = 0xffff_ffff_b000_0000;
+    let status = 0xffff_ffff_a460_0010;
+    with_host(|host| {
+        host.device_fabric.set_pi_domain_timing(
+            fn64_runtime::PiDomain::Domain1,
+            fn64_runtime::PiDomainTiming {
+                latency: 64,
+                pulse_width: 18,
+                page_size: 7,
+                release: 3,
+            },
+        );
+    });
+    assert!(write_raw_mmio_word(cart, 7));
+    advance_virtual_time(193);
+    assert_eq!(read_raw_mmio_word(status), Some(fn64_runtime::PI_STATUS_IO_BUSY));
+    assert!(write_raw_mmio_word(cart + 4, 8));
+    advance_virtual_time(194);
+    assert_eq!(read_raw_mmio_word(status), Some(0));
+    assert_eq!(read_raw_mmio_word(cart), Some(0));
+    assert!(write_raw_mmio_word(cart, 9));
+    assert!(write_raw_mmio_word(status, 1));
+    assert_eq!(read_raw_mmio_word(cart), Some(0));
+    assert_eq!(read_raw_mmio_word(status), Some(0));
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}
+
+#[test]
 fn raw_cartridge_window_reads_installed_rom_through_both_direct_segments() {
     load_rom(vec![0x10, 0x20, 0x30, 0x40, 0xAA, 0xBB, 0xCC, 0xDD]);
     assert_eq!(read_raw_mmio_word(0xFFFF_FFFF_B000_0000), Some(0x1020_3040));
@@ -2153,11 +2235,14 @@ fn hardware_probe_windows_return_expected_values_and_unmapped_regions_still_reje
 
     // 3. PI Domain 1 Address 2 (Cart ROM): in-range returns ROM bytes,
     // completely beyond-ROM programmed reads return AD16 open-bus (e.g.
-    // 0x10FF_B000 -> 0xB000_B000), direct writes are discarded.
+    // 0x10FF_B000 -> 0xB000_B000). A posted write leaves the ROM intact.
     assert_eq!(read_raw_mmio_word(0xffff_ffff_b000_0000), Some(0x1234_5678));
     assert_eq!(read_raw_mmio_word(0xffff_ffff_b0ff_b000), Some(0xb000_b000));
     assert_eq!(read_raw_mmio_word(0xffff_ffff_b1ff_fff0), Some(0xfff0_fff0));
     assert!(write_raw_mmio_word(0xffff_ffff_b0ff_b000, 0x1122_3344));
+
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_b000_0000), Some(0x1122_3344));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_b000_0000), Some(0x1234_5678));
 
     // osPiReadIo completely past end of ROM returns AD16 open-bus.
     let mut rdram = rdram_with_os_rom_base(0x1000);

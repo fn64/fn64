@@ -241,7 +241,11 @@ pub(crate) fn mmio_access_cycles(
 }
 
 pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
-    let value = read_raw_mmio_word_inner(vaddr);
+    read_raw_mmio_word_at(vaddr, Cycles::ZERO)
+}
+
+pub(crate) fn read_raw_mmio_word_at(vaddr: u64, elapsed: Cycles) -> Option<u32> {
+    let value = read_raw_mmio_word_inner(vaddr, elapsed);
     #[cfg(feature = "recomp-rs")]
     crate::recompiled::spin_telemetry::record_mmio_read(vaddr as u32, value);
     if let Some(value) = value {
@@ -270,7 +274,7 @@ fn census_counter_read(vaddr: u64, value: u32) {
     }
 }
 
-fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
+fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
     if crate::boot_probe_enabled() {
         let low = vaddr as u32;
         if (0xA480_0000..0xA480_0020).contains(&low) {
@@ -300,6 +304,10 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
                 host.rom_installed,
                 "direct cartridge ROM read at {vaddr:#018x} requires load_rom first"
             );
+            host.device_fabric.expire_cart_write(elapsed);
+            if let Some(word) = host.device_fabric.take_cart_write() {
+                return word;
+            }
             let pi_dma = host.device_fabric.pi_dma();
             if (offset as usize) >= pi_dma.rom_len() {
                 // Completely beyond populated mask ROM in PI_DOM1_ADDR2 (e.g.
@@ -347,6 +355,9 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
             }
         }
     }
+    if vaddr as u32 == 0xa460_0010 && live_device_mmio_addr(vaddr, false).is_some() {
+        with_host(|host| host.device_fabric.expire_cart_write(elapsed));
+    }
     if let Some(value) = read_live_device_mmio(vaddr) {
         return Some(value);
     }
@@ -368,6 +379,10 @@ fn read_raw_mmio_word_inner(vaddr: u64) -> Option<u32> {
 }
 
 pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
+    write_raw_mmio_word_at(vaddr, value, Cycles::ZERO)
+}
+
+pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) -> bool {
     let offset = RdramAddr::from_gpr(vaddr).offset();
     if offset < fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32 {
         return false;
@@ -406,9 +421,12 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
         });
         return true;
     }
-    if pi_dom1_addr3_physical(vaddr).is_some() || cartridge_rom_window_offset(vaddr).is_some() {
-        // Retail hardware discards direct CPU writes to absent PI Domain 1
-        // Address 3 (IS-Viewer/devkit) and read-only cartridge mask ROM.
+    if cartridge_rom_window_offset(vaddr).is_some() {
+        with_host(|host| host.device_fabric.post_cart_write(value, elapsed));
+        return true;
+    }
+    if pi_dom1_addr3_physical(vaddr).is_some() {
+        // The absent IS-Viewer/devkit window has no cartridge bus latch.
         fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom1_discard");
         return true;
     }

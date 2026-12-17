@@ -376,6 +376,9 @@ thread_local! {
     static MMIO_WRITE: std::cell::Cell<Option<MmioWrite>> = const {
         std::cell::Cell::new(None)
     };
+    // Instructions retired before this turn and within it. The executor
+    // charges them once, at the checkpoint, together with MMIO stalls.
+    static MMIO_RETIRED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
     static MMIO_STALL_CYCLES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static READ_OBSERVER: std::cell::Cell<Option<ReadObserver>> = const {
         std::cell::Cell::new(None)
@@ -503,11 +506,44 @@ pub fn set_mmio_hooks(
     read: Option<MmioRead>,
     write: Option<MmioWrite>,
 ) -> (Option<MmioRead>, Option<MmioWrite>) {
+    MMIO_RETIRED.with(|progress| progress.set((0, 0)));
     MMIO_STALL_CYCLES.with(|stall| stall.set(0));
     crate::cpi::reset_icache();
     let previous_read = MMIO_READ.with(|slot| slot.replace(read));
     let previous_write = MMIO_WRITE.with(|slot| slot.replace(write));
     (previous_read, previous_write)
+}
+
+/// Run one bank or mapped turn with the enclosing dispatch's retired
+/// instruction offset. Unified slices can nest a static dispatch.
+#[inline]
+pub fn with_mmio_turn<R>(retired: u32, run: impl FnOnce() -> R) -> R {
+    struct Restore((u32, u32));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MMIO_RETIRED.with(|progress| progress.set(self.0));
+        }
+    }
+    let _restore = MMIO_RETIRED.with(|progress| {
+        let prior = progress.get();
+        let base = prior.0.checked_add(retired).expect("nested MMIO offset overflow");
+        progress.set((base, 0));
+        Restore(prior)
+    });
+    run()
+}
+
+/// Publish the offset before the next access. A branch and delay slot
+/// share the start of their indivisible retirement unit.
+#[inline]
+pub(crate) fn set_mmio_turn_retired(retired: u32) {
+    MMIO_RETIRED.with(|progress| progress.set((progress.get().0, retired)));
+}
+
+/// Elapsed guest cycles at the current instruction, excluding its own stall.
+pub fn mmio_elapsed_cycles() -> u64 {
+    let (base, retired) = MMIO_RETIRED.with(std::cell::Cell::get);
+    u64::from(base) + u64::from(retired) + u64::from(mmio_stall_cycles())
 }
 
 /// Record CPU cycles a device access stalled the guest. The runner charges
@@ -538,6 +574,7 @@ pub fn mmio_stall_cycles() -> u32 {
 
 /// Drain the device-access stall cycles for the runner's checkpoint.
 pub fn take_mmio_stall_cycles() -> u32 {
+    MMIO_RETIRED.with(|progress| progress.set((0, 0)));
     MMIO_STALL_CYCLES.with(|stall| stall.replace(0))
 }
 

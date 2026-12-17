@@ -1395,6 +1395,13 @@ pub struct DeviceSnapshot {
     pub pi_domain2: PiDomainTiming,
 }
 
+/// First direct cartridge store still visible on the PI bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PiCartWrite {
+    pub word: u32,
+    pub expires_at: crate::EmulatedInstant,
+}
+
 /// Release-only, future-state-complete view of the modeled device fabric.
 ///
 /// [`DeviceSnapshot`] intentionally remains the compact guest-register view
@@ -1405,6 +1412,7 @@ pub struct DeviceSnapshot {
 pub struct DeviceEvidenceSnapshot {
     pub guest: DeviceSnapshot,
     pub pi_timing_policy: Vec<u8>,
+    pub cart_write: Option<PiCartWrite>,
     pub pending_pi: Option<PendingPiSnapshot>,
     pub current_ai: Option<PendingAiSnapshot>,
     pub queued_ai: Option<QueuedAiSnapshot>,

@@ -814,12 +814,13 @@ pub(super) fn dispatch_unified_catalog_slice(
         };
         let run = match target {
             UnifiedCatalogTargetV1::Static(entry) => {
-                let dispatched = live
-                    .dispatch_exposing_exceptions_at_budget(entry, turn_budget, ctx, mem)
-                    .map_err(|error| RunnersDispatchError::StaticCatalogDispatchFailed {
-                        entry,
-                        error: error.to_string(),
-                    })?;
+                let dispatched = fn64_cpu_runtime::with_mmio_turn(instructions, || {
+                    live.dispatch_exposing_exceptions_at_budget(entry, turn_budget, ctx, mem)
+                })
+                .map_err(|error| RunnersDispatchError::StaticCatalogDispatchFailed {
+                    entry,
+                    error: error.to_string(),
+                })?;
                 checked_add_unified_work(
                     &mut instructions,
                     &mut blocks,
@@ -841,14 +842,16 @@ pub(super) fn dispatch_unified_catalog_slice(
                 let catalog = units
                     .as_mut()
                     .expect("unified dynamic target exists without an installed dynamic catalog");
-                let result = catalog.activate_and_run_basic_block_view(
-                    attempted,
-                    turn_budget,
-                    ctx,
-                    mem,
-                    |va| !matches!(live.probe_transfer(source_bank, va.to_guest_pc()), Ok(None)),
-                    |bank| live.reserves_bank(bank),
-                );
+                let result = fn64_cpu_runtime::with_mmio_turn(instructions, || {
+                    catalog.activate_and_run_basic_block_view(
+                        attempted,
+                        turn_budget,
+                        ctx,
+                        mem,
+                        |va| !matches!(live.probe_transfer(source_bank, va.to_guest_pc()), Ok(None)),
+                        |bank| live.reserves_bank(bank),
+                    )
+                });
                 match result {
                     // Keep the activation view in the result slot through evidence recording.
                     Ok(ref dynamic) => {

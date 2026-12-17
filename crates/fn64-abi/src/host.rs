@@ -2570,6 +2570,7 @@ mod simulation_digest {
     structure!(DeviceEvidenceSnapshot {
         guest,
         pi_timing_policy,
+        cart_write,
         pending_pi,
         current_ai,
         queued_ai,
@@ -2608,6 +2609,8 @@ mod simulation_digest {
         page_size,
         release
     });
+    use fn64_runtime::device::PiCartWrite;
+    structure!(PiCartWrite { word, expires_at });
     structure!(PendingPiSnapshot { token, request });
     structure!(PiDmaRequest {
         direction,

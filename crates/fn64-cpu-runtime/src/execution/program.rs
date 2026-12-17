@@ -1468,13 +1468,13 @@ impl BlockProgram {
             }
             let turn_budget = InstructionBudget::new(remaining)
                 .expect("remaining budget was checked against InstructionBudget::MIN");
-            #[cfg(feature = "dev-interpreter")]
-            let run = match port.as_deref_mut() {
-                Some(port) => self.run_with_memory_port(entry, turn_budget, ctx, mem, port),
-                None => self.run(entry, turn_budget, ctx, mem),
-            };
-            #[cfg(not(feature = "dev-interpreter"))]
-            let run = self.run(entry, turn_budget, ctx, mem);
+            let run = crate::with_mmio_turn(instructions, || {
+                #[cfg(feature = "dev-interpreter")]
+                if let Some(port) = port.as_deref_mut() {
+                    return self.run_with_memory_port(entry, turn_budget, ctx, mem, port);
+                }
+                self.run(entry, turn_budget, ctx, mem)
+            });
             let run = BlockRun::new(
                 finalize_executable_write_exit(entry.bank, run.exit),
                 run.instructions,

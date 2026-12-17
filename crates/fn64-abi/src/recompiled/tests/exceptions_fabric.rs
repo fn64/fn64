@@ -624,6 +624,109 @@ fn typed_interrupt_masks_return_each_contexts_own_previous_value() {
 }
 
 #[test]
+fn cartridge_write_latch_function_lane_charges_each_read_once() {
+    fn entry(_ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+        let cart = 0xffff_ffff_b000_0000;
+        let status = 0xffff_ffff_a460_0010;
+        let _ = mem.load_w(cart);
+        mem.store_w(cart, 17);
+        let word = mem.load_w(cart + 4);
+        mem.store_w(0xffff_ffff_8000_0000, word as u32);
+        mem.store_w(cart, 23);
+        for _ in 0..33 {
+            let _ = mem.load_w(status);
+        }
+    }
+
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    crate::load_rom(vec![0; 64]);
+    with_host(|host| {
+        host.device_fabric.set_pi_domain_timing(
+            fn64_runtime::PiDomain::Domain1,
+            crate::test_support::RETAIL_PI_DOM1,
+        )
+    });
+    let mut bytes = [0; 8];
+    unsafe {
+        boot_thread0(bytes.as_mut_ptr(), bytes.len(), evidence_lookup, entry, 1, 10);
+    }
+    crate::run_to_idle();
+    assert_eq!(Rdram::new(&mut bytes).load_w(0xffff_ffff_8000_0000), 17);
+    assert_eq!(crate::sim_time(), 2 * 194 + 33 * 6);
+    assert_eq!(fn64_cpu_runtime::mmio_stall_cycles(), 0);
+    assert!(crate::device_evidence_snapshot().cart_write.is_none());
+    fn64_cpu_runtime::set_mmio_hooks(None, None);
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}
+
+#[test]
+fn cartridge_write_latch_uses_the_store_instant_within_and_across_slices() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    crate::load_rom(vec![0; 64]);
+    with_host(|host| {
+        host.device_fabric.set_pi_domain_timing(
+            fn64_runtime::PiDomain::Domain1,
+            crate::test_support::RETAIL_PI_DOM1,
+        )
+    });
+    let previous = fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    let mut bytes = [0; 4];
+    let mut mem = Rdram::new(&mut bytes);
+    let mut ctx = RsContext::new();
+    ctx.set_r32(4, 0xb000_0000u32 as i32);
+    ctx.set_r32(5, 0xa460_0010u32 as i32);
+    ctx.set_r32(6, 17);
+
+    // Load the cart, spend 250 instructions, post a store and checkpoint.
+    // No pre-store cycles should eat into the next slice's bus interval.
+    let mut words = vec![0x8c82_0000]; // lw v0, 0(a0)
+    words.extend([0; 250]);
+    words.push(0xac86_0000); // sw a2, 0(a0)
+    let split = words.len() as u32;
+    words.extend([0; 30]);
+    words.push(0x8c83_0004); // lw v1, 4(a0)
+    words.push(0xac86_0000);
+    words.push(0x8ca9_0000); // lw t1, 0(a1)
+    words.extend([0; 330]);
+    words.push(0x8ca7_0000); // lw a3, 0(a1)
+    words.push(0x8c88_0004); // lw t0, 4(a0)
+    let count = words.len() as u32;
+    let mut catalog = CodeCatalog::new();
+    catalog
+        .register(CodeBank::new(INSTALL_BANK, INSTALL_PC, words).unwrap())
+        .unwrap();
+    for (start, len) in [(0, split), (split, count - split)] {
+        let key = ExecutionKey::new(INSTALL_BANK, GuestPc::new(INSTALL_PC.get() + start * 4));
+        // Nested static dispatch inside a unified slice. The outer and
+        // inner runs have both retired work before the first store.
+        let (outer, inner) = if start == 0 { (210, 220) } else { (0, 0) };
+        let run = fn64_cpu_runtime::with_mmio_turn(outer, || {
+            fn64_cpu_runtime::with_mmio_turn(inner, || {
+                run_bank(
+                    &catalog,
+                    INSTALL_BANK,
+                    key,
+                    InstructionBudget::new(len).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                )
+                .unwrap()
+            })
+        });
+        assert_eq!(run.instructions, len);
+        let elapsed = outer + inner + len + fn64_cpu_runtime::take_mmio_stall_cycles();
+        crate::advance_virtual_time(crate::sim_time() + u64::from(elapsed));
+    }
+    fn64_cpu_runtime::set_mmio_hooks(previous.0, previous.1);
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    assert_eq!(ctx.r_u32(3), 17);
+    assert_ne!(ctx.r_u32(9) & fn64_runtime::PI_STATUS_IO_BUSY, 0);
+    assert_eq!(ctx.r_u32(7) & fn64_runtime::PI_STATUS_IO_BUSY, 0);
+    assert_eq!(ctx.r_u32(8), 0);
+}
+
+#[test]
 fn rust_lane_device_accesses_record_the_shared_region_table() {
     use crate::test_support::{MMIO_COST_PROBES, RETAIL_PI_DOM1};
     crate::load_rom(vec![0; 0x1000]);

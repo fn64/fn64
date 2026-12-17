@@ -1505,6 +1505,7 @@ impl Interp<'_> {
             };
         }
 
+        crate::runtime::set_mmio_turn_retired(retired_before);
         // After architectural alignment/TLB checks, precedence is structural:
         // modeled MMIO, then ordinary checked backing (including the legacy raw
         // hook), then immutable cartridge storage for a still-unbacked canonical

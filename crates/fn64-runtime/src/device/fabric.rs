@@ -45,6 +45,7 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     pub(crate) pi_dram_addr: RdramAddr,
     pub(crate) pi_cart_addr: u32,
     pub(crate) pi_status: u32,
+    pub(crate) cart_write: Option<PiCartWrite>,
     pub(crate) mi_pending: u32,
     pub(crate) mi_mask: u32,
     pub(crate) mi_interrupt_occurrences: [Option<InterruptOccurrence>; 6],
@@ -110,6 +111,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             pi_dram_addr: RdramAddr::from_offset(0),
             pi_cart_addr: 0,
             pi_status: 0,
+            cart_write: None,
             mi_pending: 0,
             mi_mask: 0,
             mi_interrupt_occurrences: [None; 6],
@@ -205,6 +207,42 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let dp_busy = self.dp_busy();
         self.dpc.accrue(self.now, to, dp_busy);
         self.now = to;
+        self.expire_cart_write(Cycles::ZERO);
+    }
+
+    /// Sample PI release at an interior CPU access without advancing other
+    /// devices or charging the executor a second time at the checkpoint.
+    pub fn expire_cart_write(&mut self, elapsed: Cycles) {
+        if self.cart_write.is_some_and(|pending| {
+            pending.expires_at <= self.now.checked_add(elapsed).expect("PI I/O clock overflow")
+        }) {
+            self.cart_write = None;
+        }
+    }
+
+    /// Direct stores leave the first word on the PI bus until a cart read
+    /// or bus release. They never modify the installed ROM. See the MIT
+    /// n64-systemtest cart_memory/write tests and HARDWARE-AMBIGUITY.
+    pub fn post_cart_write(&mut self, word: u32, elapsed: Cycles) {
+        self.expire_cart_write(elapsed);
+        if self.cart_write.is_none() {
+            let duration = Cycles::new(RcpPiTiming::direct_word_read_cycles(self.pi_domain1));
+            let expires_at = self
+                .now
+                .checked_add(elapsed)
+                .and_then(|start| start.checked_add(duration))
+                .expect("PI I/O deadline overflow");
+            self.cart_write = Some(PiCartWrite { word, expires_at });
+        }
+    }
+
+    /// A CPU cart read completes the outstanding programmed I/O transfer.
+    pub fn take_cart_write(&mut self) -> Option<u32> {
+        self.cart_write.take().map(|pending| pending.word)
+    }
+
+    pub(crate) fn pi_status_word(&self) -> u32 {
+        self.pi_status | if self.cart_write.is_some() { PI_STATUS_IO_BUSY } else { 0 }
     }
 
     /// Mutable access to the one PI storage engine for synchronous save-chip
@@ -315,7 +353,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             now: self.now,
             pi_dram_addr: self.pi_dram_addr,
             pi_cart_addr: self.pi_cart_addr,
-            pi_status: self.pi_status,
+            pi_status: self.pi_status_word(),
             ai_status: self.ai_status(),
             ai_length: self.ai_length(),
             ai_dram_addr: self.ai_dram_addr,
@@ -389,6 +427,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         DeviceEvidenceSnapshot {
             guest: self.snapshot(),
             pi_timing_policy,
+            cart_write: self.cart_write,
             pending_pi: self.pending_pi.map(|pending| PendingPiSnapshot {
                 token: pending.token,
                 request: pending.request,

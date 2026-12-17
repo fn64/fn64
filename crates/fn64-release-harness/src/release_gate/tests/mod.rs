@@ -219,6 +219,7 @@ fn snapshot(cycle: u64) -> DeviceEvidenceSnapshot {
             pi_domain2: PiDomainTiming::default(),
         },
         pi_timing_policy: b"test-policy".to_vec(),
+        cart_write: None,
         pending_pi: None,
         current_ai: None,
         queued_ai: None,

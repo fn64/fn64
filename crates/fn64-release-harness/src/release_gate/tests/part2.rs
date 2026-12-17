@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn cartridge_write_latch_binds_word_and_expiry_in_release_evidence() {
+    let pending = |word, deadline| {
+        let mut device = snapshot(42);
+        device.guest.pi_status |= fn64_runtime::PI_STATUS_IO_BUSY;
+        device.cart_write = Some(fn64_runtime::device::PiCartWrite {
+            word,
+            expires_at: fn64_runtime::EmulatedInstant::new(deadline),
+        });
+        device
+    };
+    let encode = |word, deadline| try_encode_device_component_v16(pending(word, deadline)).unwrap();
+    let legacy = |word, deadline| {
+        try_encode_device_component_v19_for_operational_v1(pending(word, deadline)).unwrap()
+    };
+    assert_eq!(legacy(1, 100), legacy(2, 101));
+    let first = encode(1, 100);
+    assert_eq!(first, encode(1, 100));
+    assert_ne!(first, encode(2, 100));
+    assert_ne!(first, encode(1, 101));
+}
+
+#[test]
+fn cartridge_write_latch_rejects_stale_or_inconsistent_release_snapshots() {
+    let mut device = snapshot(42);
+    for (busy, deadline) in [(false, Some(43)), (true, None), (true, Some(42))] {
+        device.guest.pi_status = if busy { fn64_runtime::PI_STATUS_IO_BUSY } else { 0 };
+        device.cart_write = deadline.map(|at| fn64_runtime::device::PiCartWrite {
+            word: 1,
+            expires_at: fn64_runtime::EmulatedInstant::new(at),
+        });
+        assert!(matches!(
+            try_encode_device_component_v16(device.clone()),
+            Err(GateError::InvalidPiCartWrite)
+        ));
+    }
+}
+
+#[test]
 fn device_evidence_wire_binds_every_future_state_family() {
     use fn64_runtime::{
         DpcSubmission, DpcSubmissionSource, PendingAiSnapshot, PendingDpcSnapshot,
@@ -340,7 +378,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
 }
 
 #[test]
-fn device_state_v21_rejects_incoherent_mi_interrupt_occurrences() {
+fn device_state_v22_rejects_incoherent_mi_interrupt_occurrences() {
     let occurrence = |source, event_sequence| fn64_runtime::InterruptOccurrence {
         source,
         at: fn64_runtime::EmulatedInstant::new(42),
@@ -717,7 +755,7 @@ fn device_state_v16_accepts_maximum_canonical_dpc_counters() {
 }
 
 #[test]
-fn device_state_v21_wire_binds_executor_and_abi_host_families() {
+fn device_state_v22_wire_binds_executor_and_abi_host_families() {
     use fn64_runtime::{
         EventRegistrationEvidenceSnapshot, ExecutorQueueEvidenceSnapshot,
         ExecutorRunningEvidenceSnapshot, MesgQueueEvidenceSnapshot, PendingResumeEvidenceSnapshot,
@@ -735,7 +773,7 @@ fn device_state_v21_wire_binds_executor_and_abi_host_families() {
         host.clone(),
         crate::ProgramEvidenceSnapshot::NoProgram,
     );
-    assert!(encoded.starts_with(b"fn64.device-evidence.v21\0"));
+    assert!(encoded.starts_with(b"fn64.device-evidence.v22\0"));
     assert!(!encoded.starts_with(b"fn64.device-evidence.v12\0"));
     let baseline = sha256_hex(&encode_device_snapshot(
         device.clone(),

@@ -1007,6 +1007,7 @@ pub fn post_straight_instruction_exit(
     budget: InstructionBudget,
     may_continue_locally: bool,
 ) -> Option<BlockExit> {
+    crate::runtime::set_mmio_turn_retired(executed);
     let resume = ExecutionKey::new(source_bank, next_pc);
     let pending = crate::runtime::take_post_instruction_boundaries();
     if pending.executable_write() {
@@ -1338,7 +1339,7 @@ where
         }
         let turn_budget = InstructionBudget::new(remaining)
             .expect("remaining budget was checked against InstructionBudget::MIN");
-        let run = runner.run(entry, turn_budget);
+        let run = crate::with_mmio_turn(instructions, || runner.run(entry, turn_budget));
         let run = BlockRun::new(
             finalize_executable_write_exit(entry.bank, run.exit),
             run.instructions,

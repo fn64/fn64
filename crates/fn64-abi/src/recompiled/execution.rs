@@ -1077,11 +1077,20 @@ fn pause_active_recompiled_thread() {
     crate::suspend_active_coroutine(fn64_runtime::Yield::PauseSelf);
 }
 
-/// The Rust lanes' word-MMIO hooks. Each handled access records its device
+// Whole functions have no slice exit at which to drain deferred stalls.
+// Sample first, so a cart read cannot expire its own posted word.
+fn read_function_mmio(vaddr: u64) -> Option<u32> {
+    let word = crate::pi::read_raw_mmio_word(vaddr)?;
+    crate::charge_function_mmio_access(vaddr, fn64_runtime::device::access_cost::MmioAccess::Read);
+    Some(word)
+}
+
+/// The Rust block lanes' word-MMIO hooks. Each handled access records its device
 /// stall (`fn64_runtime::device::access_cost`), which the runner charges at
 /// the slice's checkpoint; the generated-C lane charges the same table.
 pub(super) fn read_raw_mmio(vaddr: u64) -> Option<u32> {
-    let value = crate::pi::read_raw_mmio_word(vaddr)?;
+    let elapsed = fn64_runtime::Cycles::new(fn64_cpu_runtime::mmio_elapsed_cycles());
+    let value = crate::pi::read_raw_mmio_word_at(vaddr, elapsed)?;
     fn64_cpu_runtime::charge_mmio_stall_cycles(crate::pi::mmio_access_cycles(
         vaddr,
         fn64_runtime::device::access_cost::MmioAccess::Read,
@@ -1090,7 +1099,8 @@ pub(super) fn read_raw_mmio(vaddr: u64) -> Option<u32> {
 }
 
 pub(super) fn write_raw_mmio(vaddr: u64, value: u32) -> bool {
-    let handled = crate::pi::write_raw_mmio_word(vaddr, value);
+    let elapsed = fn64_runtime::Cycles::new(fn64_cpu_runtime::mmio_elapsed_cycles());
+    let handled = crate::pi::write_raw_mmio_word_at(vaddr, value, elapsed);
     if handled {
         fn64_cpu_runtime::charge_mmio_stall_cycles(crate::pi::mmio_access_cycles(
             vaddr,
@@ -1335,7 +1345,8 @@ unsafe fn boot_thread0_config(
     }
     unsafe { crate::register_process_rdram(rdram, rdram_len) };
     fn64_cpu_runtime::set_host_pause(Some(pause_active_recompiled_thread));
-    fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    // All writes in the shared bus table are posted (zero cycles).
+    fn64_cpu_runtime::set_mmio_hooks(Some(read_function_mmio), Some(crate::pi::write_raw_mmio_word));
     fn64_cpu_runtime::set_rcp_interrupt_line(super::runners::guest_rcp_interrupt_line());
     fn64_cpu_runtime::set_held_thread_switch(super::runners::host_held_thread_switch());
 

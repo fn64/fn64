@@ -674,3 +674,38 @@ that path.
 - **Settle:** an A/B of the diagnostic arm on the corpus. If nothing
   regresses, install stage 2 and the SP exit state by default and record
   6104 as the 6106/7106 build's `osCicId`.
+
+## 15. Direct cartridge write readback and expiry
+
+- **Decision.** A direct CPU store in PI Domain 1 Address 2 posts the first
+  bus word. Further stores leave it and its deadline alone. The next direct
+  cart read at any offset returns that word once. Reading, resetting PI or
+  reaching the deadline clears `PI_STATUS_IO_BUSY`. DMA busy is independent.
+  `DeviceFabric::post_cart_write` uses one direct word transfer at the
+  current Domain 1 timing as the expiry interval (194 CPU cycles at the
+  retail settings in `device/access_cost.rs`). Rust block runners sample the bus at
+  the checkpoint clock plus instructions already retired in the slice and
+  stalls already recorded. The store starts the interval at that offset.
+  Direct reads, further stores and PI status polls check expiry there, even
+  inside a slice. A checkpoint advances the clock once and preserves any
+  remaining interval. Typed Rust whole functions sample reads before
+  yielding for each stall, since they have no block checkpoint. Generated-C
+  cart reads also sample before yielding for their own bus stall. Other
+  generated-C device reads keep their old order.
+- **Evidence.** MIT n64-systemtest
+  [cart memory write tests](https://github.com/lemmy-64/n64-systemtest/blob/196f5421173220eb2f63a7a99c64795dc0ea0698/src/tests/cart_memory/write.rs)
+  exercise first-store priority, cross-address readback, IO busy and decay.
+  The decay test observes retention after 10 three-instruction iterations
+  and loss after 110. It does not establish a fixed cycle count. The
+  existing PI domain timing model supplies a duration between those bounds.
+  At 600 VI interrupts a9a3ad10d266 and b8b0db1259ca each issued over two
+  million discarded stores while traversing cartridge space.
+- **Limits.** Immediate discard loses the first read. Holding the value
+  indefinitely fails the long-delay case. The model covers the word
+  presented by the CPU MMIO hook. It does not settle subword lane driving,
+  the absent devkit window, accesses racing DMA or the latency of individual
+  stores. Branch and delay slot share a retirement instant. Pipeline and
+  fetch stalls charged only at turn exit are visible on subsequent turns.
+  Neither function lane counts instructions between charged accesses.
+  A hardware sweep of read delays and IO busy at several Domain 1 settings,
+  with and without concurrent DMA, would settle these boundaries.

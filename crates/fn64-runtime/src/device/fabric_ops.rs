@@ -392,7 +392,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             AI_BITRATE_REG => Ok(self.ai_bitrate),
             PI_DRAM_ADDR_REG => Ok(self.pi_dram_addr.offset()),
             PI_CART_ADDR_REG => Ok(self.pi_cart_addr),
-            PI_STATUS_REG => Ok(self.pi_status),
+            PI_STATUS_REG => Ok(self.pi_status_word()),
             PI_DOM1_LAT_REG => Ok(self.pi_domain1.latency as u32),
             PI_DOM1_PWD_REG => Ok(self.pi_domain1.pulse_width as u32),
             PI_DOM1_PGS_REG => Ok(self.pi_domain1.page_size as u32),
@@ -907,6 +907,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 if value & 0b1 != 0 {
                     self.pending_pi = None;
                     self.pi_status = 0;
+                    self.cart_write = None;
                 }
                 if value & 0b10 != 0 {
                     self.clear_interrupt(InterruptSource::Pi);

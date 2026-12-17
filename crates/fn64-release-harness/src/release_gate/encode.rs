@@ -725,18 +725,17 @@ fn encode_executor_control_body(
         push_u32(out, pending.thread);
         encode_resume(out, pending.resume);
     }
-    // Schema v35 predates `ExecutorControlEvidenceSnapshot::stopped_waits` and
-    // has a pinned empty-executor wire length/digest. Trap loudly if a
+    // Schema v36 retains the pinned empty-executor projection. Trap loudly if a
     // release-gate certification ever encounters a non-empty `stopped_waits`
     // set instead of silently omitting suspended `osStopThread` waits.
     assert!(
         snapshot.stopped_waits.is_empty(),
-        "release-gate schema v35 does not encode non-empty stopped_waits; \
+        "release-gate schema v36 does not encode non-empty stopped_waits; \
          bump DeviceState/report schema before certifying runs with suspended osStopThread waits"
     );
     assert!(
         snapshot.orphaned_waits.is_empty(),
-        "release-gate schema v35 does not encode non-empty orphaned_waits; \
+        "release-gate schema v36 does not encode non-empty orphaned_waits; \
          bump DeviceState/report schema before certifying runs with orphaned queue waits"
     );
     push_u64(out, snapshot.queues.len() as u64);
@@ -1075,10 +1074,9 @@ fn encode_abi_host_wire(
         identity,
         initialized,
         pending,
-        // DeviceState v21 (schema v35) pins the existing 8,902-byte wire
-        // layout; FlashMode, FlashEraseSetup, rdram_regs, and the device
-        // fabric's joybus_frame_configured are bound in live `fn64_abi::host`
-        // simulation digests and await a v36 wire bump.
+        // DeviceState v22 changes PI only. FlashMode, FlashEraseSetup,
+        // rdram_regs and joybus_frame_configured remain live simulation
+        // digest inputs pending separate release-wire support.
         mode: _,
         erase_setup: _,
     } = snapshot.flash;
@@ -1321,7 +1319,7 @@ pub(super) fn encode_program(out: &mut Vec<u8>, snapshot: crate::ProgramEvidence
 
 #[derive(Copy, Clone)]
 enum DeviceComponentWire {
-    CurrentV21,
+    CurrentV22,
     OperationalV1V19,
 }
 
@@ -1366,7 +1364,7 @@ fn validate_mi_interrupt_occurrences(snapshot: &DeviceEvidenceSnapshot) -> Resul
 pub(super) fn try_encode_device_component_v16(
     snapshot: DeviceEvidenceSnapshot,
 ) -> Result<Vec<u8>, GateError> {
-    try_encode_device_component(snapshot, DeviceComponentWire::CurrentV21)
+    try_encode_device_component(snapshot, DeviceComponentWire::CurrentV22)
 }
 
 pub(super) fn try_encode_device_component_v19_for_operational_v1(
@@ -1379,8 +1377,14 @@ fn try_encode_device_component(
     snapshot: DeviceEvidenceSnapshot,
     wire: DeviceComponentWire,
 ) -> Result<Vec<u8>, GateError> {
-    if matches!(wire, DeviceComponentWire::CurrentV21) {
+    if matches!(wire, DeviceComponentWire::CurrentV22) {
         validate_mi_interrupt_occurrences(&snapshot)?;
+        let busy = snapshot.guest.pi_status & fn64_runtime::PI_STATUS_IO_BUSY != 0;
+        if busy != snapshot.cart_write.is_some()
+            || snapshot.cart_write.is_some_and(|write| write.expires_at <= snapshot.guest.now)
+        {
+            return Err(GateError::InvalidPiCartWrite);
+        }
     }
     const DPC_COUNTER_MASK: u32 = 0x00ff_ffff;
     for (register, value) in [
@@ -1395,11 +1399,21 @@ fn try_encode_device_component(
     }
     let mut out = Vec::with_capacity(8 * 1024 + snapshot.save_bytes.as_ref().map_or(0, Vec::len));
     out.extend_from_slice(match wire {
-        DeviceComponentWire::CurrentV21 => b"fn64.device-evidence.v21\0",
+        DeviceComponentWire::CurrentV22 => b"fn64.device-evidence.v22\0",
         DeviceComponentWire::OperationalV1V19 => b"fn64.device-evidence.v19\0",
     });
     encode_guest_device_snapshot(&mut out, snapshot.guest);
     push_bytes(&mut out, &snapshot.pi_timing_policy);
+    if matches!(wire, DeviceComponentWire::CurrentV22) {
+        match snapshot.cart_write {
+            Some(write) => {
+                out.push(1);
+                push_u32(&mut out, write.word);
+                push_u64(&mut out, write.expires_at.get());
+            }
+            None => out.push(0),
+        }
+    }
 
     match snapshot.pending_pi {
         Some(pending) => {
@@ -1461,7 +1475,7 @@ fn try_encode_device_component(
     out.push(snapshot.si_dma_error as u8);
     push_u64(&mut out, snapshot.si_latency.get());
     push_u64(&mut out, snapshot.pif_control_latency.get());
-    if matches!(wire, DeviceComponentWire::CurrentV21) {
+    if matches!(wire, DeviceComponentWire::CurrentV22) {
         for occurrence in snapshot.mi_interrupt_occurrences {
             match occurrence {
                 Some(occurrence) => {
@@ -1483,8 +1497,7 @@ fn try_encode_device_component(
     }
     out.extend_from_slice(&snapshot.pif_ram);
     // Like FlashMode above, the parsed-Joybus-frame latch is bound in live
-    // `fn64_abi::host` simulation digests and awaits the v36 wire bump; the
-    // pinned v21 layout cannot carry it without changing under its own name.
+    // `fn64_abi::host` simulation digests only.
     let _ = snapshot.joybus_frame_configured;
 
     out.extend_from_slice(&snapshot.rsp_dmem);
@@ -1615,7 +1628,7 @@ pub fn operational_state_component_digests_v1(
 ) -> Result<OperationalStateComponentDigestsV1, GateError> {
     let device = try_encode_device_component_v19_for_operational_v1(snapshot)?;
     // V1 predates typed kernel ownership and exact MI occurrences. Preserve
-    // its exact v19 device wire while the release report uses DeviceState v21.
+    // its exact v19 device wire while the release report uses DeviceState v22.
     let executor = encode_executor_control_component_v1(executor);
     let abi_host = encode_abi_host_component_v1(host);
     Ok(OperationalStateComponentDigestsV1 {
