@@ -2343,10 +2343,12 @@ def self_test():
         gate_log.with_name("gone.log").rename(gate_log)
         assert t.full_receipt(tree)
         (t.receipts / tree).write_text("full v2\n")
-        assert t.full_receipt(tree), "v2 receipt rejected inside the grace window"
-        t.v2_until = 0
-        assert not t.full_receipt(tree), "v2 receipt accepted after the grace window"
-        t.v2_until = RECEIPT_V2_ACCEPT_UNTIL
+        from unittest.mock import patch
+
+        for offset, expected in ((-1, True), (0, False), (1, False)):
+            with patch.object(time, "time", return_value=t.v2_until + offset):
+                accepted = t.full_receipt(tree)
+            assert accepted is expected, f"unexpected v2 receipt result at cutoff {offset:+d}s"
         (t.receipts / tree).write_text(good)
         assert t.full_receipt(tree, True), "a full-scope receipt failed the --full check"
         scoped = subprocess.run(me + ["record-receipt", "--tree", tree, "--head", tree, "--steps", "20", "--holder", "selftest",
