@@ -873,11 +873,11 @@ the primitive traps by `G_TEXTURE` and tile instead of substituting white.
   See paraLLEl-RDP `tmem_update.comp`, lines 375-380 and 446, where
   `upload_y` starts at 0 for every load. `G_LOADBLOCK`'s TL is a 12-bit
   integer row.
-- **32-bit rows wrap inside their bank.** A split-bank load's descriptor must
+- **Split-bank RGBA32 rows wrap inside their bank.** The descriptor must
   start in low TMEM. A later row that passes 2 KiB wraps inside its half,
-  as `fn64-render-wgpu`'s 512-slot `SplitBankSlot` does. A YUV load still
-  reads logical texels only. `fn64-render-wgpu` refuses YUV loads, so no
-  differential covers that path.
+  as `fn64-render-wgpu`'s 512-slot `SplitBankSlot` does. Mirrored linear
+  loads wrap across the full 4 KiB. The reference YUV path reads logical
+  texels only. Both lanes support paired YUV16 loads.
 - **`G_LOADTLUT`** (`0xF0`) loads a color palette for indexed textures.
   The public `gDPLoadTLUTCmd` sets SL to zero, so SH in bits 14..23
   equals `count - 1`. For a shifted single row, the first entry is
@@ -888,14 +888,14 @@ the primitive traps by `G_TEXTURE` and tile instead of substituting white.
   initialization mask. `G_SETTILE`'s nine-bit TMEM base and line stride drive
   addressing; `G_LOADTILE` pads rows to 64-bit words, while `G_LOADBLOCK`
   applies its 1.11 `dxt` accumulator and line skip. Odd rows exchange the two
-  32-bit longs in each word. RGBA32 stores RG in low TMEM and BA in high TMEM;
-  YUV stores shared UV pairs low and the two Y samples high. These layouts and
-  transfers use `G_SETTIMG`'s source size even when the load tile carries a
-  different size. Each low/high edge's integer part selects the inclusive
-  source span while its raw fractional quarter remains in SL/TL/SH/TH as the
-  render origin; low and high fractions need not match.
-  These rules and
-  the load/render-tile separation follow Programming Manual
+  32-bit longs in each word. A 32-bit RGBA load tile stores RG low and BA
+  high for RGBA32 images. YUV stores UV low and both Y samples high.
+  `G_SETTIMG` controls the source width and texel size. For 32-bit images
+  loaded through 16-bit tiles, see [mirrored loads](../../docs/HARDWARE-AMBIGUITY.md#mirrored-32-bit-texture-loads).
+  Each low/high edge's integer part selects the inclusive source span.
+  Its raw fractional quarter remains in SL/TL/SH/TH as the render origin.
+  Low and high fractions can differ.
+  For the load/render-tile separation see Programming Manual
   [13.8, Texture Memory](https://ultra64.ca/files/documentation/online-manuals/man/pro-man/pro13/13-08.html),
   [13.9, Texture Loading](https://ultra64.ca/files/documentation/online-manuals/man/pro-man/pro13/13-09.html),
   and SGI *RDP Command Summary* Tables 7-10. A primitive snapshots TMEM with

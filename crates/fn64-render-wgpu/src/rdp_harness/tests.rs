@@ -6355,6 +6355,23 @@ fn cross_backend_differential_inverted_tmem_loads_are_hardware_no_ops() {
     block32.extend(load_block_words(1, 0, 0, 1025, 0));
     run_both("rgba32-load-block-of-1026-texels-lands-1024", &block32, wide_blobs);
 
+    // #329: 32-bit source, 16-bit load tile. Compare every byte and its
+    // validity across odd widths, overlapping rows and the full TMEM wrap.
+    for (name, line, base, load) in [
+        ("mirror-tile-padded", 3, 0, load_tile_words(1, 4, 4, 20, 8)),
+        ("mirror-tile-overlap", 1, 3, load_tile_words(1, 0, 0, 28, 8)),
+        ("mirror-tile-wrap", 2, 511, load_tile_words(1, 0, 0, 20, 4)),
+        ("mirror-block-tail", 0, 511, load_block_words(1, 0, 0, 4, 0x3ff)),
+        ("mirror-block-long", 0, 5, load_block_words(1, 0, 0, 1025, 0)),
+    ] {
+        let mut words = split[..10].to_vec();
+        words.extend(set_texture_image_words(0, 3, 8, WIDE_ADDR));
+        words.extend(set_tile_words(0, 2, line, base, 1, 2, 0, 0, 2, 0, 0));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend(load);
+        run_both(name, &words, wide_blobs);
+    }
+
     // Strided blocks (line 1, DXT 0x800), compared as TMEM bytes alone.
     // Words a block steps over stay undefined in both lanes, and words whose
     // destination relative to the tile base passes the end of TMEM do not

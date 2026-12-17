@@ -1465,7 +1465,7 @@ fn load_tile_unequal_fractional_edges_select_integer_span_and_retain_bounds() {
 
 
 #[test]
-fn load_tile_uses_texture_image_size_for_rgba32_split_storage() {
+fn load_tile_uses_rgba32_load_tile_for_split_storage() {
     let base = 0x100usize;
     let mut rdram = vec![0u8; base + 12];
     for (index, value) in [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]
@@ -1481,12 +1481,9 @@ fn load_tile_uses_texture_image_size_for_rgba32_split_storage() {
         timg_width: 2,
         ..Default::default()
     };
-    // The public Set Tile usage note requires a 16-bit load descriptor
-    // for RGBA32 even though the source-sized transfer is split across
-    // low/high TMEM halves.
     tex.tiles[7] = Tile {
         fmt: G_IM_FMT_RGBA,
-        siz: G_IM_SIZ_16B,
+        siz: G_IM_SIZ_32B,
         line: 1,
         ..Default::default()
     };
@@ -1513,24 +1510,20 @@ fn load_tile_uses_texture_image_size_for_rgba32_split_storage() {
 
 #[test]
 fn load_block_counts_source_sized_texels_with_mismatched_load_tile() {
-    let base = 0x100usize;
-    let mut rdram = vec![0u8; base + 12];
-    for (index, value) in [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
-        .into_iter()
-        .enumerate()
-    {
-        wr_u8(&mut rdram, base + index, value);
+    // Five 32-bit texels require three DMA words. The second overwrites
+    // the first, and the unpaired third includes the sixth texel as padding.
+    let mut rdram = [0; 24];
+    for i in 0..24 {
+        wr_u8(&mut rdram, i, i as u8);
     }
     let mut tex = TexState {
-        timg_addr: base as u32,
-        timg_fmt: G_IM_FMT_RGBA,
         timg_siz: G_IM_SIZ_32B,
-        timg_width: 2,
+        timg_width: 5,
         ..Default::default()
     };
     tex.tiles[7] = Tile {
-        fmt: G_IM_FMT_RGBA,
         siz: G_IM_SIZ_16B,
+        tmem: 511,
         ..Default::default()
     };
     load_block_into_tmem(
@@ -1539,20 +1532,103 @@ fn load_block_counts_source_sized_texels_with_mismatched_load_tile() {
         &[0; 16],
         7,
         u32::from(G_LOADBLOCK) << 24,
-        (7 << 24) | (1 << 12),
+        (7 << 24) | (4 << 12) | 0x3ff,
     );
-    tex.tiles[0] = Tile {
-        fmt: G_IM_FMT_RGBA,
-        siz: G_IM_SIZ_32B,
-        line: 1,
-        lrs: 4,
-        ..Default::default()
-    };
-    let texture = bind_texture_set(&tex, 0, 0, 0).expect("RGBA32 block must bind");
-    assert_eq!(texture.sample(0.0, 0.0), [0x11, 0x22, 0x33, 0x44]);
-    assert_eq!(texture.sample(1.0, 0.0), [0x55, 0x66, 0x77, 0x88]);
+    assert_eq!(&tex.tmem.bytes[4088..], &[8, 9, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(&tex.tmem.bytes[..8], &[16, 17, 18, 19, 20, 21, 22, 23]);
+    assert!(tex.tmem.valid[8..4088].iter().all(|&mask| mask == 0));
+    assert_eq!((tex.tiles[7].lrs, tex.tiles[7].lrt), (4, 0x3ff));
 }
 
+#[test]
+fn rgba32_image_through_sixteen_bit_load_tile_restarts_mirroring_each_row() {
+    let mut rdram = [0; 96];
+    for i in 0..96 {
+        wr_u8(&mut rdram, i, i as u8);
+    }
+    let mut tex = TexState {
+        timg_siz: G_IM_SIZ_32B,
+        timg_width: 8,
+        ..Default::default()
+    };
+    tex.tiles[7] = Tile {
+        siz: G_IM_SIZ_16B,
+        line: 3,
+        ..Default::default()
+    };
+    // S=1..5 at T=1..2. Source rows start at 36 and 68. Each row
+    // drops its first word and swaps the two longs only on transfer row 1.
+    load_tile_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        7,
+        (u32::from(G_LOADTILE) << 24) | (4 << 12) | 4,
+        (7 << 24) | (20 << 12) | 8,
+    );
+    assert_eq!(
+        &tex.tmem.bytes[..16],
+        &[44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59],
+    );
+    assert_eq!(
+        &tex.tmem.bytes[24..40],
+        &[80, 81, 82, 83, 76, 77, 78, 79, 88, 89, 90, 91, 84, 85, 86, 87],
+    );
+    assert_eq!(&tex.tmem.valid[16..24], &[0; 8]);
+    assert!(tex.tmem.valid[40..].iter().all(|&mask| mask == 0));
+}
+
+#[test]
+fn rgba32_mirrored_load_checks_the_padded_last_row_before_writing() {
+    let mut tex = TexState {
+        timg_siz: G_IM_SIZ_32B,
+        timg_width: 5,
+        ..Default::default()
+    };
+    tex.tiles[7] = Tile {
+        siz: G_IM_SIZ_16B,
+        line: 2,
+        lrs: 99,
+        ..Default::default()
+    };
+    // Two five-texel rows fit in 40 bytes, but their last DMA word
+    // extends through byte 43. No partial load or bounds update may land.
+    let error = panic_text(|| {
+        load_tile_into_tmem(
+            &[0; 40],
+            &mut tex,
+            &[0; 16],
+            7,
+            u32::from(G_LOADTILE) << 24,
+            (7 << 24) | (16 << 12) | 4,
+        );
+    });
+    assert!(error.contains("G_LOADTILE source texel 10 exceeds RDRAM"), "{error}");
+    assert!(!tex.tmem.is_initialized());
+    assert_eq!(tex.tiles[7].lrs, 99);
+}
+
+#[test]
+fn rgba32_block_through_sixteen_bit_tile_keeps_advancing_dxt_outside_mirrored_rows() {
+    let mut tex = TexState {
+        timg_siz: G_IM_SIZ_32B,
+        timg_width: 5,
+        ..Default::default()
+    };
+    tex.tiles[7].siz = G_IM_SIZ_16B;
+    // The third DMA word is the first to advance T. Pin the existing
+    // reference-only split until this pairing has an agreed row model.
+    load_block_into_tmem(
+        &[0x55; 24],
+        &mut tex,
+        &[0; 16],
+        7,
+        u32::from(G_LOADBLOCK) << 24,
+        (7 << 24) | (4 << 12) | 0x400,
+    );
+    assert_eq!(&tex.tmem.valid[2048..2056], &[0xff; 8]);
+    assert_eq!(&tex.tmem.valid[2060..2064], &[0xff; 4]);
+}
 
 /// Past the first source word, an RGBA32 block must keep packing four
 /// bytes per half per source word (paraLLEl-RDP `update_tmem_32`, RT64

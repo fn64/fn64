@@ -998,12 +998,10 @@ fn transfer_shape(
 /// A 32-bit image through a 16-bit tile is therefore not a split-bank load
 /// but `update_tmem_16`'s mirrored linear one.
 ///
-/// **Lane divergence (#329):** `fn64-render-reference` (`gbi/tmem.rs`
-/// `load_tile_into_tmem`/`load_block_into_tmem`) keys its layout on the
-/// IMAGE size (`timg_siz`) and checks no tile size, so it loads a 32-bit
-/// image through a 16-bit tile as split banks and accepts every shape this
-/// function refuses. Each refusal below is a temporary lane gap, not a
-/// hardware error.
+/// The reference mirrors the same 32-to-16 LoadTile and single-row
+/// LoadBlock transfers (`gbi/tmem.rs` `load_mirrored_rows`). For blocks
+/// that advance T and other unmodeled size pairs it retains its image-size
+/// policy (#329). Unsupported pairings here are temporary lane gaps.
 fn transfer_layout(
     image: TextureImage,
     descriptor: TileDescriptor,

@@ -93,6 +93,27 @@ that path.
   it with each combination of those two bits. Compare the rendered texels
   against the low pattern, the previous TMEM contents and zero.
 
+## Mirrored 32-bit texture loads
+
+- **Decision** — For a non-YUV 32-bit image and non-YUV 16-bit load tile,
+  each pair of 64-bit source words writes one linear TMEM word in order.
+  The second wins. An unpaired word lands whole. Each LoadTile row starts
+  a new pair sequence. LoadBlock uses this rule while every word stays on
+  T=0. If DXT advances T, wgpu still declines and the reference retains
+  its previous split-bank layout pending evidence.
+- **Evidence** — The reference `gbi/tmem.rs` function `load_mirrored_rows`
+  matches wgpu's `MirroredLinear64` (#329). The wgpu geometry tests compare
+  this mapping with the paraLLEl-RDP 388d70f TMEM update model. RT64
+  f0728a25 HLE also selects the RGBA32 split by load tile size. The public
+  load descriptor permits different image and tile sizes. The precise
+  overwrite rule remains unverified on hardware. Synthetic cases only,
+  with no known affected corpus hash.
+- **Alternatives and capture** — A source-sized split would populate both
+  halves. A linear copy without mirroring would keep every word. On hardware
+  prime both halves, load five distinct 32-bit texels plus a sixth padding
+  texel, then read both halves through RGBA16 tiles. Repeat with a second
+  row and with LoadBlock DXT just below and at the first T advance.
+
 ## TMEM reads from unpopulated RDRAM
 
 - **Decision** — On an 8 MiB system, raw LoadBlock, LoadTile and LoadTLUT
