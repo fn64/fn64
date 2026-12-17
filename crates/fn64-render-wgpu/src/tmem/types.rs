@@ -86,15 +86,16 @@ impl TmemDxt {
     }
 }
 
+/// Transfer length from inclusive ten-bit S endpoints. CI lookup remains eight-bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TlutEntryCount(NonZeroU16);
 
 impl TlutEntryCount {
     pub fn try_new(entries: u16) -> Result<Self, &'static str> {
         let entries = NonZeroU16::new(entries).ok_or("LoadTLUT entry count is zero")?;
-        (entries.get() <= 256)
+        (entries.get() <= 1024)
             .then_some(Self(entries))
-            .ok_or("LoadTLUT entry count exceeds the 256-entry TLUT")
+            .ok_or("LoadTLUT entry count exceeds the ten-bit source span")
     }
 
     pub const fn get(self) -> u16 {

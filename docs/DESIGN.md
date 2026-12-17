@@ -140,7 +140,7 @@ bytes where rows overlap. For packed 4-bit images it hashes the bytes
 containing the selected texels. A block contributes one contiguous span
 from `t * image_width + s`. The census includes whole DMA words for block
 and tile loads, so its ranges also cover padding outside the digest.
-`G_LOADTLUT` hashes 1–256 consecutive 16-bit entries starting at
+`G_LOADTLUT` hashes 1–1024 consecutive 16-bit entries starting at
 `TL * image_width + SL` in integer texels. The reference renderer models
 these spans independently in `crates/fn64-render-reference/src/gbi/tmem.rs`.
 

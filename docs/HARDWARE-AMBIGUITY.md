@@ -154,6 +154,21 @@ that path.
   SH alone as a count minus one would exceed the 256-entry palette.
   The same batch selected entries 16 through 31 on row 1008 with image
   width one, placing the first source entry at index 1024.
+- **Long transfers** — A 10-bit integer S span can select up to 1024
+  entries. The 256-entry limit applies to CI lookup. We require a starting
+  word in high TMEM, then write each 16-bit entry four times across one
+  word, advancing modulo 512 words. Later writes replace earlier ones.
+  At field 1845, `46bc15e6fa24` requested entries 0 through 1023 at word
+  256. SGI *RDP Command Summary* Table 10 describes the high-half start,
+  quadrication and normal indices 0 through 255. It leaves overflow
+  unspecified. MIT RT64 `d9817c68` uses both endpoints for the transfer
+  length and a full TMEM mask for ordinary TLUT writes
+  (`src/hle/rt64_rdp.cpp` lines 400–437 and 549–555). This is emulator
+  evidence. To distinguish this policy from clamping, ignoring the load
+  or wrapping within the high half, prime both halves on hardware and
+  load 257, 513 and 1024 distinct entries starting at word 256. Render
+  each half as RGBA16 with lookup disabled and compare words 0, 255,
+  256 and 511 to the corresponding source entries.
 - **Alternatives and capture** — SL could be ignored or could offset the
   destination instead. On hardware, prime TMEM with a known palette and
   supply distinct colors at source entries 0 through 7. Load entries

@@ -3287,39 +3287,28 @@ fn load_tlut_nonzero_sl_classifies_the_shifted_range_against_memory_limits() {
 }
 
 #[test]
-fn load_tlut_uses_all_ten_count_bits_and_rejects_the_257th_entry() {
-    let mut words = Vec::new();
-    words.extend(set_texture_image(0, 0, 2, 1, 0x300));
-    words.extend(set_tile(0, 7, 0, 256));
-    words.extend(load_sync(0));
-    words.extend([word(0, LOAD_TLUT, 0), 7 << 24 | 255 << 14]);
-    let decoded = decode_raw_dpc(
-        submit(packet_with_tmem_sources(7, words, &[(0x300, 0x500)])),
-        &RdpState::default(),
-    )
-    .unwrap();
-    let RawDpcCommandKind::LoadTlut(load) = decoded.commands()[3].kind() else {
-        panic!("expected LoadTLUT");
-    };
-    let TmemLoadKind::Tlut { entries, .. } = load.kind() else {
-        panic!("expected TLUT load kind");
-    };
-    assert_eq!(entries.get(), 256);
-    assert_eq!(load.source_plan().total_bytes(), 512);
-
-    let mut too_many = Vec::new();
-    too_many.extend(set_texture_image(0, 0, 2, 1, 0x300));
-    too_many.extend(set_tile(0, 7, 0, 256));
-    too_many.extend(load_sync(0));
-    too_many.extend([word(0, LOAD_TLUT, 0), 7 << 24 | 256 << 14]);
-    assert!(matches!(
-        decode_raw_dpc(
-            submit(packet(7, too_many, &[])),
-            &RdpState::default()
-        ),
-        Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason.contains("256-entry")
-    ));
+fn load_tlut_uses_the_full_ten_bit_source_span() {
+    for count in [256u32, 257, 512, 513, 1024] {
+        let mut words = Vec::new();
+        words.extend(set_texture_image(0, 0, 2, 1, 0x300));
+        words.extend(set_tile(0, 7, 0, 256));
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_TLUT, 0), 7 << 24 | (count - 1) << 14]);
+        let decoded = decode_raw_dpc(
+            submit(packet_with_tmem_sources(7, words, &[(0x300, 0x300 + 2 * count)])),
+            &RdpState::default(),
+        )
+        .unwrap();
+        let RawDpcCommandKind::LoadTlut(load) = decoded.commands()[3].kind() else {
+            panic!("expected LoadTLUT");
+        };
+        let TmemLoadKind::Tlut { entries, .. } = load.kind() else {
+            panic!("expected TLUT load kind");
+        };
+        assert_eq!(u32::from(entries.get()), count);
+        assert_eq!(load.source_plan().total_bytes(), 2 * count);
+        assert_eq!(load.transfer_plan().transfer_words().get(), count);
+    }
 }
 
 /// The canonical libultra `gDPLoadTLUT_pal16` destination tile is

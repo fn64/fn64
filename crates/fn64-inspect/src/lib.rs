@@ -784,12 +784,6 @@ pub fn dump_tmem_textures(
                                 cmd.addr_hex
                             ))
                         })? + 1;
-                        if count > 256 {
-                            return Err(InspectError::InvalidArgument(format!(
-                                "G_LOADTLUT at {} requested {count} entries, exceeding the 256-entry TLUT",
-                                cmd.addr_hex
-                            )));
-                        }
                         (first, (w0 >> 2) & 0x03ff, count, 1)
                     }
                     _ => unreachable!(),

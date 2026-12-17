@@ -6494,6 +6494,21 @@ fn cross_backend_differential_inverted_tmem_loads_are_hardware_no_ops() {
     block32.extend(load_block_words(1, 0, 0, 1025, 0));
     run_both("rgba32-load-block-of-1026-texels-lands-1024", &block32, wide_blobs);
 
+    // Exercise the low half, the first repeated word and two full TMEM passes.
+    assert_ne!(wide[..2], wide[1024..1026]);
+    for (name, base, first, last) in [
+        ("tlut-low-half", 256, 0, 256),
+        ("tlut-last-writer", 511, 7, 519),
+        ("tlut-two-passes", 256, 0, 1023),
+    ] {
+        let mut words = split[..10].to_vec();
+        words.extend(set_texture_image_words(0, 2, 1, WIDE_ADDR));
+        words.extend(set_tile_words(0, 0, 0, base, 7, 2, 0, 0, 2, 0, 0));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([0x30u32 << 24 | first << 14, 7 << 24 | last << 14]);
+        run_both(name, &words, wide_blobs);
+    }
+
     // #329: 32-bit source, 16-bit load tile. Compare every byte and its
     // validity across odd widths, overlapping rows and the full TMEM wrap.
     for (name, line, base, load) in [

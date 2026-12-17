@@ -828,6 +828,7 @@ fn load_tlut_count_uses_all_ten_wire_bits() {
     // scaling. Discarding the low two bits turns the normal 256-entry CI8
     // palette into 64 entries.
     assert_eq!(load_tlut_span(0, 255 << 14, 1), (0, 256));
+    assert_eq!(load_tlut_span(0, 1023 << 14, 1), (0, 1024));
     assert_eq!(load_tlut_span(0, 15 << 14, 1), (0, 16));
     assert_eq!(load_tlut_span(568 << 14, 583 << 14, 1), (568, 16));
     assert_eq!(load_tlut_span(1023 << 14, 1023 << 14, 1), (1023, 1));

@@ -109,10 +109,6 @@ pub(super) fn load_tlut_span(w0: u32, w1: u32, width: u16) -> (usize, usize) {
     let first = ((w0 >> 14) & 0x3ff) as usize;
     let last = ((w1 >> 14) & 0x3ff) as usize;
     let count = last.checked_sub(first).expect("G_LOADTLUT reversed S span") + 1;
-    assert!(
-        count <= 256,
-        "G_LOADTLUT requested {count} entries, exceeding the 256-entry TLUT"
-    );
     let row = ((w0 >> 2) & 0x3ff) as usize * usize::from(width);
     (row + first, count)
 }
