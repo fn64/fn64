@@ -79,7 +79,7 @@ use std::sync::{
     OnceLock,
 };
 
-use fn64_render::ir::RDP_PHYSICAL_ADDRESS_BYTES;
+use fn64_render::ir::{TmemLoadSpan, RDP_PHYSICAL_ADDRESS_BYTES};
 
 /// KSEG0/KSEG1 -> physical, as `osSpTaskLoad_recomp` masks `ucode_boot`.
 const GUEST_POINTER_MASK: u32 = 0x1fff_ffff;
@@ -95,7 +95,7 @@ const RDP_SET_TEXTURE_IMAGE: u8 = 0x3d;
 const RDP_LOAD_BLOCK: u8 = 0x33;
 const RDP_LOAD_TILE: u8 = 0x34;
 /// `LoadTLUT` -- a palette read from the staged texture image,
-/// `fn64-render-wgpu/src/tmem/wire.rs:366-446`.
+/// `fn64-render-wgpu/src/tmem/wire.rs` (`tlut_source`).
 const RDP_LOAD_TLUT: u8 = 0x30;
 
 /// A half-open physical byte range `[start, end)`.
@@ -232,17 +232,16 @@ pub(crate) fn next_task_input_ranges(header: &fn64_runtime::OsTaskHeader) -> Vec
 /// production decoder uses, so an unknown opcode stops the walk rather than
 /// desynchronising it into garbage ranges.
 ///
-/// Field arithmetic mirrors `fn64-render-wgpu`'s decoders, whose private
-/// `pub(crate)` visibility is why it is restated rather than called:
+/// Block and tile loads use the renderer's shared [`TmemLoadSpan`].
+/// Other fields mirror the private wgpu wire decoders:
 ///
 /// - `SetColorImage` (`raw_dpc/mod.rs:1236-1273`): size `(w0 >> 19) & 3`,
 ///   width `(w0 & 0x0fff) + 1`, address `w1 & 0x00ff_ffff`.
 /// - `SetTextureImage` (`tmem/wire.rs`): same size, width and address mask.
-/// - `LoadBlock` (`tmem/wire.rs:176-265`): S/T taken **raw** (no `>> 2`),
-///   `texels = high_s - source_s + 1`, byte count padded to whole 64-bit
-///   words (`div_ceil(8) * 8`) because the RDP copies whole words.
-/// - `LoadTile` (`tmem/wire.rs:267-360`): S/T are fixed-point, so `>> 2`;
-///   one padded row span per row, strided by the image width.
+/// - `LoadBlock` uses raw integer S/T and `LoadTile` uses 10.2 S/T.
+///   Both wrap the inclusive S count to 12 bits. No-ops contribute no
+///   range. Each transferred row starts at the image stride and includes
+///   the final DMA word's padding.
 /// - `SetMaskImage`/`SetZImage` (`raw_dpc/mod.rs:1274-1296`): same 24-bit
 ///   address mask as the color image, no alignment gate. The depth buffer is
 ///   read AND written by the RDP, so it is a genuine race surface.
@@ -321,74 +320,25 @@ fn batch_ranges_from_words(words: &[u32], rdram_bytes: u32) -> Vec<PhysRange> {
                 };
                 texture_image = Some((address, width, bytes_per_texel));
             }
-            RDP_LOAD_BLOCK => {
-                if let Some((address, _width, bytes_per_texel)) = texture_image {
-                    if bytes_per_texel > 0 {
-                        let source_s = (w0 >> 12) & 0x0fff;
-                        let source_t = w0 & 0x0fff;
-                        let high_s = (w1 >> 12) & 0x0fff;
-                        if high_s >= source_s {
-                            let texels = high_s - source_s + 1;
-                            let width = texture_image.map(|image| image.1).unwrap_or(1);
-                            let start_texel = source_t
-                                .checked_mul(width)
-                                .and_then(|value| value.checked_add(source_s));
-                            let block_bytes = texels
-                                .checked_mul(bytes_per_texel)
-                                .map(|bytes| bytes.div_ceil(8) * 8);
-                            if let (Some(start_texel), Some(block_bytes)) =
-                                (start_texel, block_bytes)
-                            {
-                                if let Some(first_byte) = start_texel.checked_mul(bytes_per_texel) {
-                                    if let Some(start) = address.checked_add(first_byte) {
-                                        if let Some(range) =
-                                            PhysRange::from_start_len(start, block_bytes)
-                                        {
-                                            ranges.push(range);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            RDP_LOAD_TILE => {
-                if let Some((address, image_width, bytes_per_texel)) = texture_image {
-                    if bytes_per_texel > 0 {
-                        // Fixed-point S/T: the integer texel is the raw field
-                        // shifted right by two.
-                        let low_s = ((w0 >> 12) & 0x0fff) >> 2;
-                        let low_t = (w0 & 0x0fff) >> 2;
-                        let high_s = ((w1 >> 12) & 0x0fff) >> 2;
-                        let high_t = (w1 & 0x0fff) >> 2;
-                        if high_s >= low_s && high_t >= low_t {
-                            let row_texels = high_s - low_s + 1;
-                            let padded_row_bytes = row_texels
-                                .checked_mul(bytes_per_texel)
-                                .map(|bytes| bytes.div_ceil(8) * 8);
-                            if let Some(padded_row_bytes) = padded_row_bytes {
-                                for row in low_t..=high_t {
-                                    let first_texel = row
-                                        .checked_mul(image_width)
-                                        .and_then(|value| value.checked_add(low_s));
-                                    let Some(first_texel) = first_texel else {
-                                        break;
-                                    };
-                                    let Some(first_byte) = first_texel.checked_mul(bytes_per_texel)
-                                    else {
-                                        break;
-                                    };
-                                    let Some(start) = address.checked_add(first_byte) else {
-                                        break;
-                                    };
-                                    if let Some(range) =
-                                        PhysRange::from_start_len(start, padded_row_bytes)
-                                    {
-                                        ranges.push(range);
-                                    }
-                                }
-                            }
+            RDP_LOAD_BLOCK | RDP_LOAD_TILE => {
+                let span = if opcode == RDP_LOAD_BLOCK {
+                    TmemLoadSpan::from_block_words(w0, w1)
+                } else {
+                    TmemLoadSpan::from_tile_words(w0, w1)
+                };
+                if let (Some((address, image_width, bytes_per_texel)), Ok(span)) =
+                    (texture_image.filter(|&(_, _, bytes)| bytes != 0), span)
+                {
+                    let (s, t) = span.origin();
+                    // At most 4096 texels per image row, 4096 source
+                    // rows and four bytes per texel, plus a 24-bit base.
+                    let row_bytes = u32::from(span.width().get()) * bytes_per_texel;
+                    let padded = row_bytes.div_ceil(8) * 8;
+                    for row in 0..u32::from(span.rows().get()) {
+                        let first = (t + row) * image_width + s;
+                        let start = address + first * bytes_per_texel;
+                        if let Some(range) = PhysRange::from_start_len(start, padded) {
+                            ranges.push(range);
                         }
                     }
                 }
@@ -775,6 +725,46 @@ mod tests {
             ranges[0].end, 0x0010_0008,
             "4 RGBA16 texels pad to one word"
         );
+    }
+
+    #[test]
+    fn wrapped_tmem_reads_include_each_padded_row_in_the_join() {
+        // I8, width 1024. A disjoint color target keeps a missing
+        // texture range from being classified as indeterminate.
+        let prefix = [0xff10_0007, 0x600000, 0xfd88_03ff, 0x1000];
+        for (load, start, row_bytes, rows) in [
+            ([0xf400_0000 | 4095 << 12 | 7, 3 << 12 | 11], 2047, 3080, 2),
+            ([0xf300_0000 | 4093 << 12 | 1, 0], 5117, 8, 1),
+            ([0xf300_0000 | 2049 << 12, 0], 2049, 2048, 1),
+            ([0xf300_0000, 2047 << 12], 0, 2048, 1),
+        ] {
+            let words = [prefix.as_slice(), load.as_slice()].concat();
+            let batch = batch_ranges_from_words(&words, 0x0080_0000);
+            assert_eq!(batch.len(), 1 + rows);
+            for (row, range) in batch[1..].iter().enumerate() {
+                let first = 0x1000 + start + row as u32 * 1024;
+                assert_eq!((range.start, range.end), (first, first + row_bytes));
+            }
+            let end = batch.last().unwrap().end;
+            let next = |address| [PhysRange::from_start_len(address, 1).unwrap()];
+            assert_eq!(classify(&next(end - 1), &batch), JoinClass::Overlap);
+            assert_eq!(classify(&next(end), &batch), JoinClass::Disjoint);
+        }
+    }
+
+    #[test]
+    fn no_op_tmem_spans_add_no_join_ranges_and_keep_the_image() {
+        for [w0, w1] in [
+            [0xf400_0004, 3],
+            [0xf400_7000, 3 << 12],
+            [0xf300_0000, 4095 << 12],
+            [0xf300_0000, 2048 << 12],
+            [0xf300_0000 | 2048 << 12, 0],
+        ] {
+            let words = [0xfd10_0007, 0x1000, w0, w1, 0xf300_0000, 0];
+            let batch = batch_ranges_from_words(&words, 0x0080_0000);
+            assert_eq!(batch, [PhysRange::from_start_len(0x1000, 8).unwrap()]);
+        }
     }
 
     #[test]

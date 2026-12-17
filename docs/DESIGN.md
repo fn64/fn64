@@ -74,7 +74,7 @@ fn64-discover-core ──> fn64-abi, fn64-cpu-runtime, fn64-cpu-runtime-codegen,
                         fn64-release-harness*, fn64-timing-trace
 fn64-cpu-runtime-codegen ──> fn64-cpu-runtime, fn64-recomp
 fn64-timing-trace ──> fn64-runtime
-fn64-inspect ──> fn64-runtime
+fn64-inspect ──> fn64-render-ir, fn64-runtime
 fn64-relay-local ──> fn64-runtime
 fn64-runtime, fn64-render-ir, fn64-cpu-runtime, fn64-recomp, fn64-diff, fn64-ui, fn64-app
                have no normal workspace dependencies
@@ -126,19 +126,23 @@ and recursive calls share the 16,384-command budget. The report admits
 their member lists. Exceeding either limit fails the scan. An unresolved
 `G_DL` call or branch fails traversal with the command address and target.
 
-`G_SETTIMG` latches the texture source. Each load requires its source bytes
-to be present in the snapshot. `G_LOADTILE` hashes the inclusive rectangle
-in row order using the source image width and texel size. For packed 4-bit
-images, each row contributes the bytes containing its selected texels.
-`G_LOADBLOCK` takes integer texel coordinates. It hashes the contiguous bytes
-covering `high_s - s + 1` texels starting at `t * image_width + s`, using the
-latched image size. An inverted span fails the load. `G_LOADTLUT` hashes
-1–256 consecutive 16-bit entries from the image base regardless of the
-command's origin fields. These source ranges follow the reference renderer
-in `crates/fn64-render-reference/src/gbi/{tmem,stream}.rs`, with one known
-gap. The renderers treat some inverted or over-2048 spans as hardware no-ops
-and others as 12-bit wrapped loads (`gbi/tmem.rs` `load_tile_extent`).
-Inspect hashing still fails every inverted span (#340).
+`G_SETTIMG` latches the texture source. The inspector, wgpu decoder and
+render-join census use `fn64_render_ir::TmemLoadSpan` (#340). `G_LOADTILE`
+truncates each 10.2 coordinate to integer texels. `G_LOADBLOCK` uses
+integer S and T directly. Both compute `(high_s - low_s + 1) & 0xfff`.
+A zero count, reversed tile T range or block count above 2048 moves no
+data. These commands require no image, produce no texture entry and add
+no census range. Other inverted S spans read forward from low S.
+
+Each actual load requires its selected source bytes in the snapshot.
+The inspector hashes each selected row in order, including repeated
+bytes where rows overlap. For packed 4-bit images it hashes the bytes
+containing the selected texels. A block contributes one contiguous span
+from `t * image_width + s`. The census includes whole DMA words for block
+and tile loads, so its ranges also cover padding outside the digest.
+`G_LOADTLUT` hashes 1–256 consecutive 16-bit entries starting at
+`TL * image_width + SL` in integer texels. The reference renderer models
+these spans independently in `crates/fn64-render-reference/src/gbi/tmem.rs`.
 
 Watch diff selections accept each registered label once, up to the session's
 watch limit (64 by default). Watch diffs and profile samples can cover up to
