@@ -103,16 +103,18 @@ pub(super) fn packed_nibble(byte: u8, texel_index: usize) -> u8 {
     }
 }
 
-/// Decode `G_LOADTLUT`'s 10-bit count field. Public `gbi.h` packs
-/// `count - 1` directly at bits 14..23; the low two bits are part of the
-/// count, not fixed-point padding.
-pub(super) fn load_tlut_count(w1: u32) -> usize {
-    let count = ((w1 >> 14) & 0x3ff) as usize + 1;
+/// Inclusive integer S endpoints. With SL=0, SH is the public macro's
+/// ten-bit count-minus-one. See HARDWARE-AMBIGUITY, LoadTLUT source span.
+pub(super) fn load_tlut_span(w0: u32, w1: u32, width: u16) -> (usize, usize) {
+    let first = ((w0 >> 14) & 0x3ff) as usize;
+    let last = ((w1 >> 14) & 0x3ff) as usize;
+    let count = last.checked_sub(first).expect("G_LOADTLUT reversed S span") + 1;
     assert!(
         count <= 256,
         "G_LOADTLUT requested {count} entries, exceeding the 256-entry TLUT"
     );
-    count
+    let row = ((w0 >> 2) & 0x3ff) as usize * usize::from(width);
+    (row + first, count)
 }
 
 #[cfg(test)]

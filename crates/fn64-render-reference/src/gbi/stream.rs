@@ -1218,12 +1218,8 @@ pub(super) fn decode_stream_impl(
                 t.lrt = lrt;
             }
             G_LOADTLUT => {
-                // G_LOADTLUT (§5.1): load a CI palette from the latched TIMG
-                // image. Public gbi.h packs `num - 1` directly into the
-                // 10-bit field at bits 14..23. TLUT entries are 16-bit
-                // RGBA5551 in RDRAM.
-                let count = load_tlut_count(w1);
-                let base = resolve_addr(&state.segments, state.tex.timg_addr);
+                let (first, count) = load_tlut_span(w0, w1, state.tex.timg_width);
+                let base = resolve_addr(&state.segments, state.tex.timg_addr) + 2 * first;
                 assert_texture_source_range(rdram, base, count - 1, G_IM_SIZ_16B, "G_LOADTLUT");
                 let tile_index = ((w1 >> 24) & 0x07) as usize;
                 let tmem_base = state.tex.tiles[tile_index].tmem;

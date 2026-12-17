@@ -298,14 +298,19 @@ mutated: decode consumes the submitted ticket, and staged state is move-only,
 queue-bound, submission-ordinal-bound, and exact-successor-sequence-bound.
 
 M4.1 additionally stages the public Set Texture Image, Set Tile, Set Tile
-Size, Load Sync, Load Block, Load Tile, and strict public-macro Load TLUT
+Size, Load Sync, Load Block, Load Tile, and single-row Load TLUT
 forms. Set Texture Image keeps the raw word intact. Both wire decoders use
 the low 24 bits as the physical address under the [Set Texture Image
 policy](../../docs/HARDWARE-AMBIGUITY.md#set-texture-image-address-width).
 Like the reference renderer's `G_SETTIMG`, the command only latches the
 register. A load checks the packet layout and the source range before
 requesting guest bytes. Block and tile reads include whole-word padding.
-Load TLUT reads exactly two bytes per entry.
+Load TLUT reads exactly two bytes per entry. Integer SL and SH select
+an inclusive [source span](../../docs/HARDWARE-AMBIGUITY.md#loadtlut-source-span)
+of up to 256 entries. TL and TH must select the same row. Its stride is
+the texture image width, so the first byte is at `base + 2 * (TL * width + SL)`.
+The destination still begins at the tile's TMEM word. Reversed spans,
+fractional coordinates and multiple rows remain unsupported in this lane.
 
 On an 8 MiB system the raw decoder journals a source wholly above installed
 memory and within the 24-bit bus as `TmemUnpopulatedSource`. It contributes

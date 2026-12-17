@@ -878,10 +878,11 @@ the primitive traps by `G_TEXTURE` and tile instead of substituting white.
   as `fn64-render-wgpu`'s 512-slot `SplitBankSlot` does. A YUV load still
   reads logical texels only. `fn64-render-wgpu` refuses YUV loads, so no
   differential covers that path.
-- **`G_LOADTLUT`** (`0xF0`): load a color palette into TMEM for CI (color-
-  indexed) textures. The public `gDPLoadTLUTCmd` wire layout stores
-  `count - 1` directly in bits 14..23; unlike S/T fields, this count has no
-  quarter-texel scaling. Each RGBA16 or IA16 entry is quadricated across the
+- **`G_LOADTLUT`** (`0xF0`) loads a color palette for indexed textures.
+  The public `gDPLoadTLUTCmd` sets SL to zero, so SH in bits 14..23
+  equals `count - 1`. For a shifted single row, the first entry is
+  `TL * image_width + SL` and the count is `SH - SL + 1` in integer
+  coordinates. Each RGBA16 or IA16 entry is quadricated across the
   four high-TMEM banks before a CI sample selects it.
 - The backend retains the complete 4 KiB physical image and a per-bit
   initialization mask. `G_SETTILE`'s nine-bit TMEM base and line stride drive

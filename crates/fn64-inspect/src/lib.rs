@@ -791,14 +791,21 @@ pub fn dump_tmem_textures(
                         (t * src.width + s, high_s - s + 1, 1, size_bits)
                     }
                     G_LOADTLUT => {
-                        let count = ((w1 >> 14) & 0x03ff) + 1;
+                        let first = (w0 >> 14) & 0x03ff;
+                        let last = (w1 >> 14) & 0x03ff;
+                        let count = last.checked_sub(first).ok_or_else(|| {
+                            InspectError::InvalidArgument(format!(
+                                "G_LOADTLUT at {} has inverted source span {first}..={last}",
+                                cmd.addr_hex
+                            ))
+                        })? + 1;
                         if count > 256 {
                             return Err(InspectError::InvalidArgument(format!(
                                 "G_LOADTLUT at {} requested {count} entries, exceeding the 256-entry TLUT",
                                 cmd.addr_hex
                             )));
                         }
-                        (0, count, 1, 16)
+                        (((w0 >> 2) & 0x03ff) * src.width + first, count, 1, 16)
                     }
                     G_LOADTILE => {
                         let x = ((w0 >> 12) & 0x0fff) >> 2;
