@@ -876,7 +876,7 @@ pub(crate) struct ResidentPublication<'registry> {
 }
 
 impl<'registry> ResidentPublication<'registry> {
-    pub(crate) fn publish(self) -> &'registry ResidentColorTarget {
+    pub(crate) fn publish(self, writes: Option<&[CompletedWrite]>) -> &'registry ResidentColorTarget {
         let key = self.initialized.candidate.key;
         let next = ResidentColorTarget {
             key,
@@ -895,8 +895,11 @@ impl<'registry> ResidentPublication<'registry> {
         if !self.registry.depth_buffers.surfaces.is_empty() {
             if let Some(device_bytes) = self.registry.residents[index].try_device_bytes() {
                 let bytes = device_bytes.device_bytes();
-                Arc::make_mut(&mut self.registry.depth_buffers)
-                    .sync_on_color_write_rect(key, bytes, rect);
+                let depths = Arc::make_mut(&mut self.registry.depth_buffers);
+                match writes {
+                    Some(writes) => depths.sync_on_color_ranges(key, bytes, writes.iter().map(color_range)),
+                    None => depths.sync_on_color_write_rect(key, bytes, rect),
+                }
             }
         }
         &self.registry.residents[index]
@@ -1084,11 +1087,15 @@ struct SparseColorPatch {
     bytes: Arc<[u8]>,
 }
 
-fn sparse_byte_offset(write: CompletedWrite, base: u32) -> usize {
+fn color_range(write: &CompletedWrite) -> PhysicalRange {
     let ResourceRegion::Rdram { range, .. } = write.access().region() else {
-        unreachable!("sparse checkpoint construction accepts only RDRAM writes")
+        unreachable!("completed colour writes target RDRAM")
     };
-    (range.start().get() - base) as usize
+    range
+}
+
+fn sparse_byte_offset(write: CompletedWrite, base: u32) -> usize {
+    (color_range(&write).start().get() - base) as usize
 }
 
 /// Journal-bound publication authority for one task-private color
@@ -1557,46 +1564,32 @@ impl RdramDepthBuffers {
         }
     }
 
-    fn sync_on_sparse_color_write(
+    // A colour resident can contain stale clear bytes under newer triangle Z.
+    // Only the journal's written intervals supersede those depth cells. A
+    // bounding box would also replace skipped fields and gaps between draws.
+    fn sync_on_color_ranges(
         &mut self,
         key: ColorTargetKey,
         bytes: &[u8],
-        patches: &[SparseColorPatch],
+        ranges: impl Iterator<Item = PhysicalRange> + Clone,
     ) {
-        let overlapping: Vec<u32> = self
-            .surfaces
-            .iter()
-            .filter_map(|(&addr, surface)| {
-                if surface.extends_at(addr, key) {
-                    return Some(addr);
-                }
-                patches
-                    .iter()
-                    .any(|patch| {
-                        let fn64_render_ir::ResourceRegion::Rdram { range, .. } =
-                            patch.write.access().region()
-                        else {
-                            return false;
-                        };
-                        Self::surface_overlaps(addr, surface.extent, range)
-                    })
-                    .then_some(addr)
-            })
-            .collect();
         let base = key.address.get();
-        for addr in overlapping {
-            if addr == base && key.format == ColorTargetFormat::Rgba16 {
-                if let Some(surface) = self.surfaces.get_mut(&addr) {
-                    let cells = surface.cells_for_write(key.extent, bytes);
-                    for patch in patches {
-                        let start = sparse_byte_offset(patch.write, base);
-                        overlay_fill_depth_bytes(cells, start, &patch.bytes);
-                    }
-                }
-            } else {
-                self.surfaces.remove(&addr);
+        self.surfaces.retain(|&addr, surface| {
+            if !surface.extends_at(addr, key)
+                && !ranges.clone().any(|range| Self::surface_overlaps(addr, surface.extent, range))
+            {
+                return true;
             }
-        }
+            if addr != base || key.format != ColorTargetFormat::Rgba16 {
+                return false;
+            }
+            let cells = surface.cells_for_write(key.extent, bytes);
+            for range in ranges.clone() {
+                let start = (range.start().get() - base) as usize;
+                overlay_fill_depth_bytes(cells, start, &bytes[start..start + range.len() as usize]);
+            }
+            true
+        });
     }
 }
 
@@ -1818,7 +1811,7 @@ pub(crate) struct CompletedTaskColorSegment<'a> {
 pub(crate) struct OwnedTaskColorSegment {
     first_predecessor: Option<TargetGeneration>,
     final_checkpoint: InitializedCandidateColorTarget,
-    written_rects: Vec<TargetRectangle>,
+    written_ranges: Vec<PhysicalRange>,
 }
 
 /// Infallible install authority for one already-validated task shadow.
@@ -1830,7 +1823,7 @@ pub(crate) struct PreparedOwnedTaskShadowInstall {
     expected_resident: Option<TargetGeneration>,
     expected_len: usize,
     expected_watermark: u64,
-    written_rects: Vec<TargetRectangle>,
+    written_ranges: Vec<PhysicalRange>,
     next: ResidentColorTarget,
 }
 
@@ -1876,13 +1869,14 @@ pub(crate) struct OrderedCpuColorContinuity {
     first_predecessor: Option<TargetGeneration>,
     tail_generation: TargetGeneration,
     tail_predecessor: Option<TargetGeneration>,
-    written_rects: Vec<TargetRectangle>,
+    written_ranges: Vec<PhysicalRange>,
 }
 
 impl OrderedCpuColorContinuity {
     pub(crate) fn start(
         reservation: OrderedCpuCandidateReservation,
         initialized: &InitializedCandidateColorTarget,
+        writes: &[CompletedWrite],
     ) -> Result<Self, TargetError> {
         reservation.validate(initialized)?;
         Ok(Self {
@@ -1890,7 +1884,7 @@ impl OrderedCpuColorContinuity {
             first_predecessor: initialized.candidate.predecessor,
             tail_generation: initialized.candidate.generation,
             tail_predecessor: initialized.candidate.predecessor,
-            written_rects: vec![initialized.rectangle],
+            written_ranges: writes.iter().map(color_range).collect(),
         })
     }
 
@@ -1898,6 +1892,7 @@ impl OrderedCpuColorContinuity {
         mut self,
         reservation: OrderedCpuCandidateReservation,
         initialized: &InitializedCandidateColorTarget,
+        writes: &[CompletedWrite],
     ) -> Result<Self, TargetError> {
         reservation.validate(initialized)?;
         let expected_predecessor = Some(self.tail_generation);
@@ -1913,7 +1908,7 @@ impl OrderedCpuColorContinuity {
         }
         self.tail_generation = initialized.candidate.generation;
         self.tail_predecessor = initialized.candidate.predecessor;
-        self.written_rects.push(initialized.rectangle);
+        self.written_ranges.extend(writes.iter().map(color_range));
         Ok(self)
     }
 
@@ -1937,7 +1932,7 @@ impl OrderedCpuColorContinuity {
         Ok(OwnedTaskColorSegment {
             first_predecessor: self.first_predecessor,
             final_checkpoint,
-            written_rects: self.written_rects,
+            written_ranges: self.written_ranges,
         })
     }
 }
@@ -2436,7 +2431,7 @@ impl ColorTargetRegistry {
         &mut self,
         initialized: InitializedCandidateColorTarget,
     ) -> Result<&ResidentColorTarget, TargetError> {
-        Ok(self.prepare_publication(initialized)?.publish())
+        Ok(self.prepare_publication(initialized)?.publish(None))
     }
 
     /// Installs the final task-private view of a completed compute segment
@@ -2447,6 +2442,7 @@ impl ColorTargetRegistry {
     pub(crate) fn commit_task_shadow_segment(
         &mut self,
         segment: CompletedTaskColorSegment<'_>,
+        writes: impl Iterator<Item = CompletedWrite> + Clone,
     ) -> Result<&ResidentColorTarget, TargetError> {
         let key = segment.key;
         let initialized = segment.final_checkpoint;
@@ -2455,7 +2451,6 @@ impl ColorTargetRegistry {
             initialized.candidate.generation,
             segment.first_predecessor,
         )?;
-        let rect = initialized.rectangle;
         let next = ResidentColorTarget {
             key,
             generation: initialized.candidate.generation,
@@ -2470,7 +2465,8 @@ impl ColorTargetRegistry {
         if !self.depth_buffers.surfaces.is_empty() {
             if let Some(device_bytes) = self.residents[index].try_device_bytes() {
                 let bytes = device_bytes.device_bytes();
-                Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(key, bytes, rect);
+                Arc::make_mut(&mut self.depth_buffers)
+                    .sync_on_color_ranges(key, bytes, writes.map(|write| color_range(&write)));
             }
         }
         Ok(&self.residents[index])
@@ -2543,7 +2539,7 @@ impl ColorTargetRegistry {
             expected_resident: actual,
             expected_len: self.residents.len(),
             expected_watermark: self.retired_watermark,
-            written_rects: segment.written_rects,
+            written_ranges: segment.written_ranges,
             next,
         })
     }
@@ -2564,9 +2560,7 @@ impl ColorTargetRegistry {
             if let Some(device_bytes) = self.residents[index].try_device_bytes() {
                 let bytes = device_bytes.device_bytes();
                 let depth_buffers = Arc::make_mut(&mut self.depth_buffers);
-                for rect in prepared.written_rects {
-                    depth_buffers.sync_on_color_write_rect(key, bytes, rect);
-                }
+                depth_buffers.sync_on_color_ranges(key, bytes, prepared.written_ranges.iter().copied());
             }
         }
         &self.residents[index]
@@ -2648,10 +2642,10 @@ impl ColorTargetRegistry {
                 .try_device_bytes()
                 .expect("a sparse checkpoint installs host-materialized bytes")
                 .device_bytes();
-            Arc::make_mut(&mut self.depth_buffers).sync_on_sparse_color_write(
+            Arc::make_mut(&mut self.depth_buffers).sync_on_color_ranges(
                 key,
                 bytes,
-                &checkpoint.patches,
+                checkpoint.patches.iter().map(|patch| color_range(&patch.write)),
             );
         }
         Ok(&self.residents[installed])
@@ -3556,7 +3550,7 @@ mod sparse_checkpoint_tests {
         );
         let allocation = initialized.device_bytes().device_bytes().as_ptr();
         let reservation = OrderedCpuCandidateReservation::new(&initialized.candidate);
-        let continuity = OrderedCpuColorContinuity::start(reservation, &initialized).unwrap();
+        let continuity = OrderedCpuColorContinuity::start(reservation, &initialized, &[]).unwrap();
         let before = registry.residents().to_vec();
         let prepared = registry
             .prepare_owned_task_shadow_install(continuity.finish(initialized).unwrap())
@@ -3594,7 +3588,7 @@ mod sparse_checkpoint_tests {
             Err(TargetError::OrderedCpuCandidateMismatch { .. })
         ));
 
-        let continuity = OrderedCpuColorContinuity::start(first_reservation, &first).unwrap();
+        let continuity = OrderedCpuColorContinuity::start(first_reservation, &first, &[]).unwrap();
         let (_second_candidate, _) = planner.begin_candidate(&registry, key).unwrap();
         let (third_candidate, _) = planner.begin_candidate(&registry, key).unwrap();
         let third_reservation = OrderedCpuCandidateReservation::new(&third_candidate);
@@ -3604,7 +3598,7 @@ mod sparse_checkpoint_tests {
             full,
         );
         assert!(matches!(
-            continuity.append(third_reservation, &third),
+            continuity.append(third_reservation, &third, &[]),
             Err(TargetError::DiscontinuousTaskColorSegment { .. })
         ));
     }

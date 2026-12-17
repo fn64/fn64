@@ -2549,7 +2549,9 @@ fn lower_schedule_for_gpu_rdp_raster(
             ColorCommandKind::Fill(index) => {
                 let (_, fill, fill_other_mode, fill_scissor, ..) = &collector.plan.fills[index];
                 let other_mode = *fill_other_mode;
-                if other_mode.cycle_type() != CycleType::Fill {
+                if other_mode.cycle_type() != CycleType::Fill
+                    || fill_scissor.is_some_and(|s| s.mode() & 2 != 0)
+                {
                     return GpuScheduleLowering::Ineligible(
                         GpuScheduleIneligibleReason::UnsupportedFillMode,
                     );
@@ -2588,13 +2590,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                     );
                 };
                 let r = op.rect();
-                if schedule_pos == 0
-                    && r.row_step() == 1
-                    && r.x0() == 0
-                    && r.y0() == 0
-                    && r.x1() + 1 == extent.width()
-                    && r.y1() + 1 == extent.height()
-                {
+                if schedule_pos == 0 && r.covers(extent) {
                     first_fill_covers_full_target = true;
                 }
                 let Ok(rect) = TargetRectangle::try_new(
@@ -2692,6 +2688,11 @@ fn lower_schedule_for_gpu_rdp_raster(
                 }
                 let scissor =
                     super::convert::texrect_scissor_or_full_target(draw_state.scissor, extent);
+                if scissor.mode() & 2 != 0 {
+                    return GpuScheduleLowering::Ineligible(
+                        GpuScheduleIneligibleReason::UnsupportedTexrectMode,
+                    );
+                }
                 if matches!(
                     crate::targets::texrect::clip_texrect_extent_for_cycle(
                         draw,

@@ -426,8 +426,7 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
 - **Which lane was right: REFERENCE** for integer-aligned non-field
   scissor-clipped and `[0, image.width())`-bounded fills (subject to the
   silicon stride-wrap, fractional-scissor, and field-scissor nonclaims below).
-- **Status: FIXED (with explicit silicon stride-wrap, fractional-scissor, and
-  field-scissor nonclaims).** `plan_fill`
+- **Status: FIXED (silicon stride-wrap unverified).** `plan_fill`
   removes the pre-scissor `x1 >= image.width()` refusal and clips X to
   `[0, image.width())` in the shared rectangle clip, keeping
   `covers_target` computed on the post-clip rectangle so `320x240`
@@ -679,8 +678,11 @@ shapes at once.
   edges aligned to four pixels, so only aligned Copy is compared.
 - **Converged.** The journal and CPU use the same clipped bounds and row
   stride. Disabled rows neither require backing nor receive writes.
-  A field fill preserves the previous framebuffer, even at full width.
-  Tile compute defers field draws to the CPU. Combined fills also test
+  A field fill preserves the other field, even at full width. When
+  colour aliases a Z buffer, full and sparse raw-DPC publications and
+  task shadows update depth only at declared byte ranges. A skipped
+  row keeps its triangle depth even when the colour image still holds
+  an older clear value. Tile compute defers field draws to the CPU. Combined fills also test
   their own half-open edges at pixel centres, fixing the fractional
   fill cases in #402. Fill-cycle texture rectangles remain a separate
   gap in #402. These are renderer comparisons, without silicon capture.
@@ -688,6 +690,10 @@ shapes at once.
   compares the framebuffer and exact write ranges for both fields.
   `overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram`
   covers disabled rows beyond the installed memory and full-width seeds.
+  `cross_backend_differential_depth_buffered_triangles_and_z_persistence`
+  and `field_clear_preserves_triangle_depth_in_task_shadows` compare
+  near and far draws across a field-only Z clear in separate submissions
+  and within one task batch.
 
 ---
 

@@ -82,7 +82,7 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
     let first = completed_cpu_accumulator(first, first_seed, first_coverage);
     let reservation = batch.active.take().unwrap();
     batch.continuity =
-        Some(crate::targets::OrderedCpuColorContinuity::start(reservation, &first).unwrap());
+        Some(crate::targets::OrderedCpuColorContinuity::start(reservation, &first, &[]).unwrap());
     batch.tail = Some(first);
 
     let (second, second_input) = batch.begin_member(&mut registry, key).unwrap();
@@ -103,7 +103,7 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
             .continuity
             .take()
             .unwrap()
-            .append(reservation, &second)
+            .append(reservation, &second, &[])
             .unwrap(),
     );
     batch.tail = Some(second);

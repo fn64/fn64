@@ -107,8 +107,10 @@ Fill and texture rectangles use the same clipped row bounds and field
 stride in the raw-DPC journal and CPU rasterizer. As in the reference
 rasterizer, Fill and combined cycles test pixel centres against the
 scissor, while Copy truncates its edges. Field modes 2 and 3 write
-only even and odd screen rows respectively. GPU tile compute defers
-these field draws to the CPU. See [D35](../../docs/rt64/RT64-LANE-DIVERGENCES.md#d35--rectangle-scissoring-399)
+only even and odd screen rows respectively. When a color target aliases
+depth, raw-DPC publication and task shadows overlay the declared byte
+ranges so skipped rows retain earlier depth updates. GPU tile compute
+defers these field draws to the CPU. See [D35](../../docs/rt64/RT64-LANE-DIVERGENCES.md#d35--rectangle-scissoring-399)
 for the comparison limits.
 
 Brand-new

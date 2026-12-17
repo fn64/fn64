@@ -546,6 +546,42 @@ fn depth_buffer_clear_survives_aliased_color_write_outside_z_footprint() {
     );
 }
 
+#[test]
+fn field_clear_preserves_triangle_depth_in_task_shadows() {
+    const COLOR: u32 = BASE + 0x400;
+    let draw = |depth: u32, color| {
+        let mut words = vec![word(0x2d, 0), (W << 14) | (H << 2)];
+        words.extend(set_other_mode(0, 0x0f0a_0034));
+        words.extend(set_combine(0x00ff_ffff, 0xfffd_f6db));
+        words.extend(set_prim_color(0, 0, color));
+        words.extend([word(0x2e, 0), depth << 16, word(0x3e, 0), BASE]);
+        words.extend(set_color_image(2, COLOR));
+        words.extend(flat_triangle_in_target_words());
+        words
+    };
+    for prior_target in [false, true] {
+        let mut diff = Differential::new();
+        let full = (0, 0, W - 1, H - 1);
+        diff.packet(fill_words(2, BASE, 0xfffc_fffc, full));
+        diff.packet(fill_words(2, COLOR, 0x0001_0001, full));
+        diff.packet(draw(0x2000, 0x00ff_00ff));
+        let mut clear = vec![word(0x2d, 0), (2 << 24) | (W << 14) | (H << 2)];
+        clear.extend(fill_words(2, BASE, 0xfffc_fffc, full));
+        if prior_target {
+            clear.extend(fill_words(2, COLOR, 0x0001_0001, (0, 0, 1, 0)));
+        }
+        diff.task_batch(vec![clear, draw(0x5000, 0xff00_00ff)]);
+        for (y, expected) in [(0, 0xf801u16), (1, 0x07c1), (2, 0xf801)] {
+            let addr = RdramAddr::from_offset(COLOR + (y * W + 3) * 2);
+            for memory in [&diff.reference_rdram, &diff.rdram] {
+                let mut pixel = [0; 2];
+                RdramView::from_storage(memory).copy_logical_bytes(addr, &mut pixel);
+                assert_eq!(u16::from_be_bytes(pixel), expected, "prior={prior_target}, row={y}");
+            }
+        }
+    }
+}
+
 /// B3 in-batch regression: when an ordered CPU accumulator flushes a depth-free
 /// triangle on shifted key B whose actual written rows lie strictly outside
 /// RGBA16 Z-buffer A, `install_prepared_owned_task_shadow` must sync only the

@@ -631,7 +631,7 @@ fn task_color_segment_installs_only_its_chain_final_checkpoint() {
     let expected_final_bytes = second.device_bytes().device_bytes().to_vec();
     let mut segment = CompletedTaskColorSegment::new(&first);
     segment.append(&second).unwrap();
-    let resident = registry.commit_task_shadow_segment(segment).unwrap();
+    let resident = registry.commit_task_shadow_segment(segment, std::iter::empty()).unwrap();
 
     assert_eq!(resident.generation().get(), 2);
     assert_eq!(resident.device_bytes().device_bytes(), expected_final_bytes);

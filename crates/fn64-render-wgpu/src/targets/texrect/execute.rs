@@ -508,6 +508,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
         rank_one.is_some() || bound_sampler.is_some() || bound_sampler1.is_some();
     // Each band starts at an arbitrary physical row. Align it to the
     // clipped field without rebasing the texture's T ramp or the byte slice.
+    debug_assert!(matches!(clipped.row_step, 1 | 2));
     let skip = (first_row - clipped.first_row) % clipped.row_step;
     for row in (first_row + skip..row_limit).step_by(clipped.row_step as usize) {
         let band_row_idx = (row - first_row) as usize;

@@ -1074,8 +1074,8 @@ impl OrderedCpuColorBatch {
             None => initialized.sparse_checkpoint(&pending.guest_writes)?,
         };
         self.continuity = Some(match self.continuity.take() {
-            Some(continuity) => continuity.append(reservation, &initialized)?,
-            None => OrderedCpuColorContinuity::start(reservation, &initialized)?,
+            Some(continuity) => continuity.append(reservation, &initialized, &pending.guest_writes)?,
+            None => OrderedCpuColorContinuity::start(reservation, &initialized, &pending.guest_writes)?,
         });
         self.tail = Some(initialized);
         pending.color = PendingColorPublication::Sparse(checkpoint);
@@ -3586,7 +3586,12 @@ impl RawDpcBackend for WgpuBackend {
                             private_color_targets
                                 .as_mut()
                                 .expect("a staged color completion built the private registry")
-                                .commit_task_shadow_segment(shadow_segment)
+                                .commit_task_shadow_segment(
+                                    shadow_segment,
+                                    completed_segment.iter().flat_map(|member| {
+                                        member.pending.guest_writes.iter().copied()
+                                    }),
+                                )
                         })
                         .map_err(WgpuRawDpcExecutionError::Target)
                         .map_err(RenderError::from)?;
@@ -3718,70 +3723,52 @@ impl RawDpcBackend for WgpuBackend {
                         .map_err(WgpuRawDpcExecutionError::Target)
                         .map_err(RenderError::from)?;
                         pending.readbacks = std::mem::take(&mut task_gpu_coherence.readbacks);
-                        if members.peek().is_some() {
+                        if members.peek().is_some() && !matches!(pending.color, PendingColorPublication::Sparse(_)) {
+                            let shadow_registry = private_color_targets
+                                .as_mut()
+                                .expect("a staged color completion built the private registry");
+                            let mut writes = pending.guest_writes.as_slice();
+                            for (index, prior) in pending.prior_targets.iter().enumerate() {
+                                let (own, rest) = writes.split_at(pending.prior_target_write_counts[index]);
+                                writes = rest;
+                                let prior_bytes = prior.device_bytes().device_bytes().len();
+                                task_compute_census::timed_shadow_clone(prior_bytes, || {
+                                    shadow_registry.commit_task_shadow_segment(
+                                        CompletedTaskColorSegment::new(prior),
+                                        own.iter().copied(),
+                                    )
+                                })
+                                .map_err(WgpuRawDpcExecutionError::Target)
+                                .map_err(RenderError::from)?;
+                                if matches!(pending.color, PendingColorPublication::Full(_)) {
+                                    task_gpu_coherence.invalidate_overlapping(prior.key().range());
+                                }
+                            }
                             match &pending.color {
                                 PendingColorPublication::Full(full) => {
-                                    let shadow_registry = private_color_targets
-                                        .as_mut()
-                                        .expect("a staged color completion built the private registry");
-                                    for prior in &pending.prior_targets {
-                                        let prior_bytes = prior.device_bytes().device_bytes().len();
-                                        task_compute_census::timed_shadow_clone(prior_bytes, || {
-                                            shadow_registry.commit_task_shadow_segment(
-                                                CompletedTaskColorSegment::new(prior),
-                                            )
-                                        })
-                                        .map_err(WgpuRawDpcExecutionError::Target)
-                                        .map_err(RenderError::from)?;
-                                        task_gpu_coherence
-                                            .invalidate_overlapping(prior.key().range());
-                                    }
-                                    let shadow_byte_count =
-                                        full.device_bytes().device_bytes().len();
-                                    task_compute_census::timed_shadow_clone(
-                                        shadow_byte_count,
-                                        || {
-                                            shadow_registry.commit_task_shadow_segment(
-                                                CompletedTaskColorSegment::new(full),
-                                            )
-                                        },
-                                    )
+                                    let byte_count = full.device_bytes().device_bytes().len();
+                                    task_compute_census::timed_shadow_clone(byte_count, || {
+                                        shadow_registry.commit_task_shadow_segment(
+                                            CompletedTaskColorSegment::new(full),
+                                            writes.iter().copied(),
+                                        )
+                                    })
                                     .map_err(WgpuRawDpcExecutionError::Target)
                                     .map_err(RenderError::from)?;
-                                    if !matches!(
-                                        pending.execution_backend,
-                                        ColorExecutionBackend::GpuRdpRaster(_)
-                                    ) {
-                                        task_gpu_coherence
-                                            .invalidate_overlapping(full.key().range());
-                                    }
-                                    for depth in &pending.staged_depths {
-                                        shadow_registry.publish_depth_surface(depth);
+                                    if !matches!(pending.execution_backend, ColorExecutionBackend::GpuRdpRaster(_)) {
+                                        task_gpu_coherence.invalidate_overlapping(full.key().range());
                                     }
                                 }
                                 PendingColorPublication::DeferredGpuResident(deferred) => {
-                                    let shadow_registry = private_color_targets
-                                        .as_mut()
-                                        .expect("a staged color completion built the private registry");
-                                    for prior in &pending.prior_targets {
-                                        let prior_bytes = prior.device_bytes().device_bytes().len();
-                                        task_compute_census::timed_shadow_clone(prior_bytes, || {
-                                            shadow_registry.commit_task_shadow_segment(
-                                                CompletedTaskColorSegment::new(prior),
-                                            )
-                                        })
-                                        .map_err(WgpuRawDpcExecutionError::Target)
-                                        .map_err(RenderError::from)?;
-                                    }
                                     shadow_registry
                                         .commit_task_shadow_deferred(deferred)
                                         .map_err(WgpuRawDpcExecutionError::Target)
                                         .map_err(RenderError::from)?;
-                                    for depth in &pending.staged_depths {
-                                        shadow_registry.publish_depth_surface(depth);
-                                    }
                                 }
-                                PendingColorPublication::Sparse(_) => {}
+                                PendingColorPublication::Sparse(_) => unreachable!("ordered CPU shadows flush separately"),
+                            }
+                            for depth in &pending.staged_depths {
+                                shadow_registry.publish_depth_surface(depth);
                             }
                         }
                         pending_publications.push_back(pending);
@@ -4342,13 +4329,16 @@ impl RawDpcBackend for WgpuBackend {
             let execution_backend = pending.execution_backend;
             let prior_keys: Vec<ColorTargetKey> =
                 pending.prior_targets.iter().map(|p| p.key()).collect();
-            for prior in pending.prior_targets {
+            let mut writes = pending.guest_writes.as_slice();
+            for (index, prior) in pending.prior_targets.into_iter().enumerate() {
+                let (own, rest) = writes.split_at(pending.prior_target_write_counts[index]);
+                writes = rest;
                 registry
                     .prepare_publication(prior)
                     .unwrap_or_else(|error| {
                         panic!("prior color-target publication rejected after guest commit: {error}")
                     })
-                    .publish();
+                    .publish(Some(own));
             }
             let committed_full_gen = match pending.color {
                 PendingColorPublication::Full(initialized) => {
@@ -4358,7 +4348,7 @@ impl RawDpcBackend for WgpuBackend {
                         .unwrap_or_else(|error| {
                             panic!("color-target publication rejected after guest commit: {error}")
                         })
-                        .publish();
+                        .publish(Some(writes));
                     Some(gen)
                 }
                 PendingColorPublication::DeferredGpuResident(deferred) => {

@@ -3197,6 +3197,33 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         p3.extend(set_prim_color_words(RED_RGBA8));
         p3.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
 
+        // A field-only depth clear must not reload the skipped rows from
+        // the old colour resident over the previous packet's triangle Z.
+        for mode in [2, 3] {
+            let mut scissor = set_scissor_words(W, H);
+            scissor[1] |= mode << 24;
+            let mut clear = scissor.to_vec();
+            clear.extend(set_z_image_words(ZBUF_ADDR));
+            clear.extend(set_other_modes_fill());
+            clear.extend(set_color_image_words(ZBUF_ADDR, W));
+            clear.extend(set_fill_color_words(0xfffc_fffc));
+            clear.extend(fill_full_words(W, H));
+
+            let mut probe = set_scissor_words(W, H).to_vec();
+            probe.extend(set_color_image_words(CBUF_ADDR, W));
+            probe.extend(set_z_image_words(ZBUF_ADDR));
+            probe.extend(set_combine_primitive());
+            probe.extend(set_other_modes_1cycle_z(true, true, 0, true));
+            probe.extend(set_prim_color_words(RED_RGBA8));
+            probe.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
+            let frames = run_sequence("field-depth-clear", &[p1.clone(), clear, probe]);
+            for y in 1..7 {
+                let off = ((y * W + 3) * 2) as usize;
+                let expected: u16 = if y % 2 == mode & 1 { 0xf801 } else { 0x07c1 };
+                assert_eq!(&frames[2][off..off + 2], &expected.to_be_bytes(), "mode {mode} y {y}");
+            }
+        }
+
         let frames = run_sequence("multi-packet-z-persistence-and-reclear", &[p1, p2, p3]);
         let px = |frame: usize, x: usize, y: usize| -> u16 {
             let off = (y * W as usize + x) * 2;
