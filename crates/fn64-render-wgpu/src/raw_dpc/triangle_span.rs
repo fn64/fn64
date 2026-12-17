@@ -1,16 +1,9 @@
 //! The covered-pixel geometry of one raw RDP triangle, derived from its own
 //! edge coefficients.
 //!
-//! **One derivation, two consumers.** The decoder calls
-//! [`covered_rows`] to declare per-row `ResourceAccess` runs into the
-//! journal; the CPU rasterizer calls [`row_span`] and
-//! [`pixel_coverage`] to produce the bytes those declarations promise. If
-//! these were two derivations, `fill_completed_writes` -- which slices the
-//! full-extent buffer for every declared range *without* checking the
-//! raster touched it -- would happily digest stale bytes for any row the
-//! decoder declared and the raster skipped. That passes `validate_effects`
-//! and reaches guest RDRAM. Convincing garbage. So the decoder's rows and
-//! the raster's rows are the same function, called twice.
+//! The raw-DPC decoder and CPU rasterizer share [`scissored_rows`] for
+//! their per-row write ranges. Boundary pixels use the same clipped
+//! checkerboard samples for coverage and the full-coverage fast path.
 //!
 //! # The `lft` bit (wire bit 23) is LEFT-major, not right-major
 //!
@@ -42,6 +35,7 @@
 //! against those same live-stream bytes, driven through the real decoder.
 
 use super::triangle::RawTriangle;
+use crate::targets::RdpScissorRect;
 use crate::CoverageMask;
 
 /// One pixel in Q16.16, the fixed-point format every X edge coefficient
@@ -252,24 +246,57 @@ pub(crate) struct CoveredRow {
     pub(crate) y: u32,
     pub(crate) x0: u32,
     pub(crate) x1: u32,
+    clip: Option<RdpScissorRect>,
 }
 
-/// Every scanline this triangle covers, in increasing Y, each with the
-/// exact `[x0, x1)` the rasterizer will walk.
-///
-/// **This is the decoder's declaration and the raster's loop bounds, from
-/// one call.** A row absent from this list is a row the journal must not
-/// declare; a row present is a row the raster must visit.
+impl CoveredRow {
+    pub(crate) fn samples(&self, triangle: &RawTriangle) -> AttributeSampleRow {
+        AttributeSampleRow::clipped(triangle, self.y as i32, self.clip)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn covered_rows(triangle: &RawTriangle, width: u32, height: u32) -> Vec<CoveredRow> {
+    scissored_rows(triangle, width, height, None)
+}
+
+pub(crate) fn line_enabled(rect: RdpScissorRect, y: u32) -> bool {
+    rect.mode() & 2 == 0 || y % 2 == u32::from(rect.mode() & 1)
+}
+
+/// Match the reference's `raw_pixel_coverage_with_row_edges`. A partial
+/// pixel survives if any one sample passes both the edges and the scissor.
+pub(crate) fn scissored_rows(
+    triangle: &RawTriangle,
+    width: u32,
+    height: u32,
+    scissor: Option<RdpScissorRect>,
+) -> Vec<CoveredRow> {
     let (min_y, max_y) = row_range(triangle, height);
     (min_y..max_y)
         .filter_map(|y| {
-            let (x0, x1) = row_pixel_range(triangle, y, width)?;
-            Some(CoveredRow {
-                y: y as u32,
-                x0,
-                x1,
-            })
+            let y = y as u32;
+            if let Some(rect) = scissor {
+                if !line_enabled(rect, y)
+                    || y * 4 >= u32::from(rect.lower_right_y())
+                    || (y + 1) * 4 <= u32::from(rect.upper_left_y())
+                {
+                    return None;
+                }
+            }
+            let (x0, x1) = row_pixel_range(triangle, y as i32, width)?;
+            // Keep the ordinary span walk for rows wholly inside the scissor.
+            let clip = scissor.filter(|rect| {
+                x0 * 4 < u32::from(rect.upper_left_x())
+                    || x1 * 4 > u32::from(rect.lower_right_x())
+                    || y * 4 < u32::from(rect.upper_left_y())
+                    || (y + 1) * 4 > u32::from(rect.lower_right_y())
+            });
+            let mut row = CoveredRow { y, x0, x1, clip };
+            if clip.is_some() {
+                (row.x0, row.x1) = row.samples(triangle).pixel_bounds(width)?;
+            }
+            Some(row)
         })
         .collect()
 }
@@ -641,9 +668,18 @@ pub(crate) struct AttributeSampleRow {
 }
 
 impl AttributeSampleRow {
+    #[cfg(test)]
     pub(crate) fn new(triangle: &RawTriangle, y: i32) -> Self {
-        let yh_eighth = i32::from(triangle.yh()) * 2;
-        let yl_eighth = i32::from(triangle.yl()) * 2;
+        Self::clipped(triangle, y, None)
+    }
+
+    pub(crate) fn clipped(triangle: &RawTriangle, y: i32, clip: Option<RdpScissorRect>) -> Self {
+        let mut yh_eighth = i32::from(triangle.yh()) * 2;
+        let mut yl_eighth = i32::from(triangle.yl()) * 2;
+        if let Some(rect) = clip {
+            yh_eighth = yh_eighth.max(i32::from(rect.upper_left_y()) * 2);
+            yl_eighth = yl_eighth.min(i32::from(rect.lower_right_y()) * 2);
+        }
         #[cfg(test)]
         let high_origin_eighth = i32::from(triangle.yh() & !3) * 2;
         let lines = core::array::from_fn(|index| {
@@ -652,7 +688,11 @@ impl AttributeSampleRow {
             if sample_y_eighth < yh_eighth || sample_y_eighth >= yl_eighth {
                 return None;
             }
-            let (left_x, right_x) = row_span(triangle, sample_y_eighth);
+            let (mut left_x, mut right_x) = row_span(triangle, sample_y_eighth);
+            if let Some(rect) = clip {
+                left_x = left_x.max(i64::from(rect.upper_left_x()) * (Q16_ONE / 4));
+                right_x = right_x.min(i64::from(rect.lower_right_x()) * (Q16_ONE / 4));
+            }
             let sample_x_eighths = sample_x_eighths(offset_y);
             let covered_x = sample_x_eighths.map(|offset_x| {
                 let offset_q16 = i64::from(offset_x) * Q16_ONE / 8;
@@ -678,6 +718,21 @@ impl AttributeSampleRow {
     #[cfg(test)]
     pub(crate) fn sample(&self, x: i32) -> Option<(i32, i64)> {
         self.coverage_and_sample(x).map(|(_, sample)| sample)
+    }
+
+    fn pixel_bounds(&self, width: u32) -> Option<(u32, u32)> {
+        let (mut first, mut limit) = (width, 0);
+        for line in self.lines.iter().flatten() {
+            for (start, end) in line.covered_x {
+                let start = start.max(0) as u32;
+                let end = (end.max(0) as u32).min(width);
+                if start < end {
+                    first = first.min(start);
+                    limit = limit.max(end);
+                }
+            }
+        }
+        (first < limit).then_some((first, limit))
     }
 
     pub(crate) fn coverage_mask(&self, x: i32) -> Option<CoverageMask> {

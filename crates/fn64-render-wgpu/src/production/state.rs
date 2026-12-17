@@ -665,6 +665,7 @@ impl ComputeRasterProbeBuilder {
         }
         let admission = match ComputeRasterDrawAdmission::try_new(
             candidate.key(),
+            draw.scissor,
             scheduled.command_index,
             scheduled.triangle_index.get(),
             program,

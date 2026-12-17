@@ -958,6 +958,7 @@ impl TrianglePixelBounds {
 pub(crate) struct RdpRawTriangleOp {
     target_key: ColorTargetKey,
     triangle: RawTriangle,
+    scissor: RdpScissorRect,
     bounds: TrianglePixelBounds,
     other_mode: OtherMode,
     combiner: CombinerProgram,
@@ -984,26 +985,16 @@ impl RdpRawTriangleOp {
         // RDP triangles are valid 0-pixel hardware no-ops (`Ok(None)`), never
         // `Err`, even if other registers carry unsupported modes.
         let extent = key.extent();
-        let rows = triangle_span::covered_rows(&triangle, extent.width(), extent.height());
-        let sc_x0 = scissor.first_column();
-        let sc_x1 = scissor.column_limit().min(extent.width());
-        let sc_y0 = scissor.first_row();
-        let sc_y1 = scissor.row_limit().min(extent.height());
+        let rows = triangle_span::scissored_rows(
+            &triangle, extent.width(), extent.height(), Some(scissor),
+        );
         let mut min_x = u32::MAX;
         let mut max_x = 0u32;
         let mut min_y = u32::MAX;
         let mut max_y = 0u32;
         for row in rows {
-            if row.y < sc_y0 || row.y >= sc_y1 {
-                continue;
-            }
-            let x0 = row.x0.max(sc_x0);
-            let x1 = row.x1.min(sc_x1);
-            if x0 >= x1 {
-                continue;
-            }
-            min_x = min_x.min(x0);
-            max_x = max_x.max(x1);
+            min_x = min_x.min(row.x0);
+            max_x = max_x.max(row.x1);
             min_y = min_y.min(row.y);
             max_y = max_y.max(row.y + 1);
         }
@@ -1071,6 +1062,7 @@ impl RdpRawTriangleOp {
         Ok(Some(Self {
             target_key: key,
             triangle,
+            scissor,
             bounds: TrianglePixelBounds {
                 x0: min_x,
                 y0: min_y,

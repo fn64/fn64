@@ -29,6 +29,68 @@ fn pinned_flat_frame() -> Frame {
         .run()
 }
 
+#[test]
+fn raw_triangle_scissor_matches_reference_pixels_and_declared_rows() {
+    // An 8x4 flat span, with AA coverage visible in the low bit of RGBA16.
+    for (case, mode, left, top, right, bottom, rows, columns) in [
+        ("horizontal", 0, 8, 0, 20, 16, &[0, 1, 2, 3][..], 2..5),
+        ("fractional top", 0, 0, 2, 32, 16, &[0, 1, 2, 3], 0..8),
+        ("fractional sides", 0, 3, 0, 21, 16, &[0, 1, 2, 3], 0..6),
+        ("even", 2, 0, 0, 32, 16, &[0, 2], 0..8),
+        ("odd", 3, 0, 0, 32, 16, &[1, 3], 0..8),
+        ("odd flag without field", 1, 0, 0, 32, 16, &[0, 1, 2, 3], 0..8),
+    ] {
+        let mut setup = Rdp::new(8, 4)
+            .cpu_raster_only()
+            .cycle(CycleType::One)
+            .other_mode_low(IMAGE_READ_DISABLED_ANTIALIAS_LOW)
+            .combine((0x00FF_FFFF, 0xFFFD_F6DB))
+            .prim_color(IMAGE_READ_DISABLED_PRIM_WIRE)
+            .state([word(0x2d, left << 12 | top), mode << 24 | right << 12 | bottom])
+            .triangle(Tri::flat().left_major().edges(0.0, 8.0).rows(0..4));
+        setup.other_mode_high = 0xf0; // disable dithering
+        let (_, frame, mismatches) = image_read_disabled_differential(setup);
+        assert!(mismatches.is_empty(), "{case}: {mismatches:?}");
+        let expected = rows.iter().map(|&y| {
+            (TARGET_ADDRESS + 2 * (y * 8 + columns.start), 2 * (columns.end - columns.start))
+        }).collect::<Vec<_>>();
+        assert_eq!(frame.write_ranges(), expected, "{case}");
+    }
+}
+
+#[test]
+fn raw_triangle_scissor_empty_or_reversed_emits_no_write() {
+    for (left, right) in [(16, 32), (8, 8), (12, 4)] {
+        let frame = Rdp::new(8, 4)
+            .cpu_raster_only()
+            .cycle(CycleType::One)
+            .combine_prim_passthrough()
+            .prim_color(PRIM_WIRE)
+            .state([word(0x2d, left << 12), right << 12 | 16])
+            .triangle(Tri::flat().left_major().edges(0.0, 4.0).rows(0..4))
+            .run();
+        assert!(frame.write_ranges().is_empty());
+        frame.assert_outside_untouched(0..0, 0..0);
+    }
+}
+
+#[test]
+fn raw_triangle_scissor_is_snapshotted_per_draw() {
+    let frame = Rdp::new(8, 4)
+        .cpu_raster_only()
+        .cycle(CycleType::One)
+        .combine_prim_passthrough()
+        .prim_color(PRIM_WIRE)
+        .state([word(0x2d, 0), 8 << 12 | 16])
+        .triangle(Tri::flat().left_major().edges(0.0, 8.0).rows(0..1))
+        .state([word(0x2d, 24 << 12), 32 << 12 | 16])
+        .triangle(Tri::flat().left_major().edges(0.0, 8.0).rows(1..2))
+        .run();
+    assert_eq!(frame.write_ranges(), [(TARGET_ADDRESS, 4), (TARGET_ADDRESS + 28, 4)]);
+    frame.assert_pixel(0, 0, PRIM_RGBA16);
+    frame.assert_pixel(7, 1, PRIM_RGBA16);
+}
+
 /// **The harness agrees with the pipeline the ROM path drives.**
 ///
 /// The pinned test's hand-derived footprint, re-derived here from the wire
@@ -875,7 +937,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("BlendEnabledNotDerivable", "requires an other-mode whose blend enable is ambiguous"),
         ("ReservedTextureDetail", "texture-only"),
         ("UnboundLodTile", "texture-only: requires a LOD tile"),
-        ("ScissoredAway", "the harness stages no scissor; the raw-triangle seam clips only to the target"),
+        ("ScissoredAway", "this fixture stages no scissor, so the target bounds apply"),
         ("UnsupportedLodTexel1", "texture-only: requires LOD with a second texel"),
         ("UnsupportedTextureConvertForTexel1", "texture-only: requires a second texel"),
         ("TriangleTextureBindingDisagreesWithOpcode", "no fixture here stages a texture without texture planes, or the reverse"),
@@ -5896,8 +5958,8 @@ fn image_read_disabled_differential(setup: Rdp) -> (Vec<u16>, Frame, Vec<(u32, u
 
     let (width, height) = (setup.width, setup.height);
     let target_bytes = (width * height * 2) as usize;
-    // The reference's scissor starts empty; the wgpu harness clips only to
-    // the target. A whole-target scissor makes the two packets agree.
+    // The reference starts with an empty scissor. Match wgpu's default
+    // full target until the stream supplies an explicit scissor.
     let mut words = vec![word(0x2d, 0), ((width * 4) << 12) | (height * 4)];
     words.extend(setup.clear_words());
     words.extend(setup.draw_words());

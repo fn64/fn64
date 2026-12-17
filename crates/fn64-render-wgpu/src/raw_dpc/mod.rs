@@ -2640,7 +2640,7 @@ pub mod raw_triangle_drop_stats {
 /// anywhere -- the exact over-declaration `plan_render_target_rows`' own
 /// per-row rule exists to prevent, one level up.
 ///
-/// **The row list is `triangle_span::covered_rows`, and so is the
+/// **The row list is `triangle_span::scissored_rows`, and so is the
 /// rasterizer's.** That shared call is what makes the declaration honest:
 /// there is no row here that the raster will skip and no row the raster
 /// visits that is not here.
@@ -2718,20 +2718,13 @@ fn plan_raw_triangle(
         raw_triangle_drop_stats::bump(5);
         return Ok(());
     };
-    let rows = triangle_span::covered_rows(triangle, image.width(), height);
+    let rows = triangle_span::scissored_rows(triangle, image.width(), height, state.scissor());
     if rows.is_empty() {
         raw_triangle_drop_stats::bump(6);
         return Ok(());
     }
     let key = derive_color_target_key(location, image, height, layout)?;
-    // The key stops at the last whole row resident in RDRAM (#374). A row
-    // past it that the scissor still admits is a write this executor cannot
-    // place, so it is refused by name. One the scissor removes writes
-    // nothing on hardware or in `fn64-render-reference`
-    // (`raster/draw.rs` clips spans to the scissor), so it is dropped from
-    // the declaration with every other row past the key -- the executor
-    // walks `covered_rows` against the same key height and visits exactly
-    // the rows kept here.
+    // Only scissor-visible spans must fit the resident rows (#374, #391).
     let key_rows = key.extent().height();
     // SetZImage is linear. A shorter colour target indexes the prefix
     // of the same depth surface, preserving any remaining rows (#403).
@@ -2748,41 +2741,11 @@ fn plan_raw_triangle(
             reason: "raw depth-tested triangle whose Z image runs past the end of RDRAM is not executed yet",
         });
     }
-    let scissor = state.scissor();
-    if rows.iter().any(|row| {
-        row.y >= key_rows
-            && scissor.is_none_or(|scissor| scissor_may_admit_row(scissor, triangle, *row))
-    }) {
+    if rows.iter().any(|row| row.y >= key_rows) {
         return Err(RawDpcDecodeError::InvalidCommand {
             location,
             reason: "raw triangle covers a row past the last row resident in RDRAM",
         });
-    }
-    // **Temporary lane gap (#391): remove when the CPU raw-triangle raster
-    // and this declaration clip to the scissor.**
-    //
-    // On a key cut short by the end of RDRAM, rows past it reach here only
-    // when the scissor removes them, and the CPU raster draws the kept rows
-    // without a scissor (#391). Before #374 every triangle on such a target
-    // was refused, so unless the scissor leaves every kept row whole -- it
-    // would also clip pixels this executor writes -- it stays refused,
-    // never drawn unclipped. A full-height key is untouched.
-    let rows: Vec<_> = rows.into_iter().filter(|row| row.y < key_rows).collect();
-    if key_rows < height
-        && scissor.is_some_and(|scissor| {
-            !rows
-                .iter()
-                .all(|row| scissor_contains_row(scissor, triangle, *row))
-        })
-    {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "raw triangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not apply",
-        });
-    }
-    if rows.is_empty() {
-        raw_triangle_drop_stats::bump(6);
-        return Ok(());
     }
     let mut ranges = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -2869,65 +2832,6 @@ fn plan_raw_triangle(
     raw_triangle_drop_stats::note_textured(triangle.flags().textured());
     raw_triangle_drop_stats::bump(8);
     Ok(())
-}
-
-/// Whether `scissor` can admit any sample of one covered triangle row, the
-/// row test `fn64-render-reference`'s raw triangle walk makes
-/// (`raster/draw.rs`, `draw_raw_rdp_triangle_impl`): field mode drops the
-/// other parity, and a row counts only when one of its four sample rows lies
-/// inside both the triangle's and the scissor's Y range, all compared in
-/// eighth-pixel units. Horizontally a row is out only when its whole pixel
-/// span misses the scissor, so a partly covered edge pixel still counts and
-/// any doubt ends in a refusal rather than a dropped row.
-fn scissor_may_admit_row(
-    scissor: crate::targets::RdpScissorRect,
-    triangle: &triangle::RawTriangle,
-    row: triangle_span::CoveredRow,
-) -> bool {
-    let field = scissor.mode() & 0b10 != 0;
-    let keep_odd = u32::from(scissor.mode() & 1);
-    if field && row.y % 2 != keep_odd {
-        return false;
-    }
-    let triangle_top = i64::from(triangle.yh()) * 2;
-    let triangle_bottom = i64::from(triangle.yl()) * 2;
-    let scissor_top = i64::from(scissor.upper_left_y()) * 2;
-    let scissor_bottom = i64::from(scissor.lower_right_y()) * 2;
-    let sampled = [1, 3, 5, 7].into_iter().any(|offset| {
-        let sample = i64::from(row.y) * 8 + offset;
-        (triangle_top..triangle_bottom).contains(&sample)
-            && (scissor_top..scissor_bottom).contains(&sample)
-    });
-    let left = (u64::from(row.x0) * 4).max(u64::from(scissor.upper_left_x()));
-    let right = (u64::from(row.x1) * 4).min(u64::from(scissor.lower_right_x()));
-    sampled && left < right
-}
-
-/// Whether `scissor` leaves one covered triangle row whole: its parity is
-/// kept in field mode, every sample row the triangle covers lies inside the
-/// scissor's Y range, and every pixel of `[x0, x1)` lies inside its X range,
-/// all in the units [`scissor_may_admit_row`] uses. When this holds, drawing
-/// the row without a scissor writes exactly what the RDP would.
-fn scissor_contains_row(
-    scissor: crate::targets::RdpScissorRect,
-    triangle: &triangle::RawTriangle,
-    row: triangle_span::CoveredRow,
-) -> bool {
-    let field = scissor.mode() & 0b10 != 0;
-    let keep_odd = u32::from(scissor.mode() & 1);
-    if field && row.y % 2 != keep_odd {
-        return false;
-    }
-    let triangle_rows = i64::from(triangle.yh()) * 2..i64::from(triangle.yl()) * 2;
-    let scissor_rows =
-        i64::from(scissor.upper_left_y()) * 2..i64::from(scissor.lower_right_y()) * 2;
-    let samples_inside = [1, 3, 5, 7].into_iter().all(|offset| {
-        let sample = i64::from(row.y) * 8 + offset;
-        !triangle_rows.contains(&sample) || scissor_rows.contains(&sample)
-    });
-    samples_inside
-        && u64::from(row.x0) * 4 >= u64::from(scissor.upper_left_x())
-        && u64::from(row.x1) * 4 <= u64::from(scissor.lower_right_x())
 }
 
 /// One admitted command's whole-pixel destination rectangle in the staged

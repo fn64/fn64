@@ -414,8 +414,11 @@ impl CpuRdpRasterBackend {
         let mut handoff_checked = false;
 
         for y in bounds.y0()..(bounds.y0() + bounds.height()) {
+            if !triangle_span::line_enabled(op.scissor, y) {
+                continue;
+            }
             let attr_span = triangle_span::AttributeSpanRow::new(tri, y as i32);
-            let cov_sampler = triangle_span::AttributeSampleRow::new(tri, y as i32);
+            let cov_sampler = triangle_span::AttributeSampleRow::clipped(tri, y as i32, Some(op.scissor));
             let row_base = y as usize * width_usize;
             for x in bounds.x0()..(bounds.x0() + bounds.width()) {
                 let Some(mask) = cov_sampler.coverage_mask(x as i32) else {

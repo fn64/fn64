@@ -599,15 +599,8 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   `destination rectangle covers a row past the last row resident in RDRAM`.
   Triangles refuse with
   `raw triangle covers a row past the last row resident in RDRAM`. A triangle
-  row that the scissor removes is dropped from the declaration and never
-  refused. In Y, whether the scissor removes a row is decided with the
-  reference's own test: per sample row, in eighth-pixel units, with field
-  parity. In X the planner tests the row's whole covered span, a conservative
-  superset of the reference's per-sample test, so doubt ends in a refusal. The
-  CPU triangle raster still ignores the scissor inside the key (#391). As a
-  temporary lane gap until #391 is fixed, a triangle on a key cut short this
-  way is drawn only when the scissor leaves every row it keeps whole. Otherwise it is refused with
-  `raw triangle on a colour image cut short by the end of RDRAM needs a scissor clip this executor does not apply`.
+  row that the scissor removes is dropped from the declaration. The
+  raw-triangle raster also clips samples within resident rows (D34).
   As a temporary lane gap until #399 is fixed, fills and texrects on such a
   key are refused under a field-mode scissor or one with a fractional edge.
   Wgpu ignores field parity and rounds fractional fill-scissor edges
@@ -673,6 +666,26 @@ shapes at once.
   axes and the shared diagonal. A sweep checks which corners contribute
   at all 1,024 subtexel positions. This concerns sample validity only,
   without inferring physical fetches on silicon.
+
+### D34 — raw-triangle scissoring · **CPU CONVERGED (#391)**
+
+- **Decision.** The raw-DPC planner and CPU raster use
+  `triangle_span::scissored_rows` with the scissor at the draw's stream
+  position. The reference's `raw_pixel_coverage_with_row_edges` tests
+  field parity and each checkerboard sample against half-open edges.
+  The CPU intersects the edge intervals with the same quarter-pixel
+  bounds before computing coverage. A fully clipped draw declares no
+  framebuffer seed or write. With no scissor set, target bounds apply.
+- **GPU limit.** The tile compute shader accepts a whole-pixel box.
+  Fractional or field scissors require the CPU path. The separate
+  compute replacement has no scissor input and requires a scissor that
+  admits the full target or an unset scissor. Fill and texrect
+  behavior remains separate (#399).
+- **Evidence.** `raw_triangle_scissor_matches_reference_pixels_and_declared_rows`
+  compares RGBA16 pixels and checks the journal ranges.
+  `raw_triangle_scissor_preserves_exact_checkerboard_samples` checks
+  sloped edges under all 256 combinations of fractional edge phases
+  and four field modes against direct sample tests.
 
 ---
 

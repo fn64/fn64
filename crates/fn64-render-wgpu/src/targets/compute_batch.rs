@@ -157,6 +157,7 @@ pub(crate) enum ComputeRasterAdmissionRefusal {
     AccessPurpose,
     AccessRegion,
     AccessOutsideTarget,
+    TriangleScissor,
     CommandOrder,
 }
 
@@ -175,12 +176,25 @@ pub(crate) struct ComputeRasterDrawAdmission {
 impl ComputeRasterDrawAdmission {
     pub(crate) fn try_new(
         target: ColorTargetKey,
+        scissor: Option<crate::targets::RdpScissorRect>,
         command_index: u32,
         triangle_index: usize,
         program: ComputeRasterProgramKey,
         tmem: TmemSnapshotIdentity,
         accesses: Vec<ResourceAccess>,
     ) -> Result<Self, ComputeRasterAdmissionRefusal> {
+        // ComputeCoverageTriangle carries no scissor. Only the CPU and
+        // reference paths handle a sample clip. The tile path has its own
+        // whole-pixel bounds.
+        if scissor.is_some_and(|rect| {
+            rect.mode() & 2 != 0
+                || rect.upper_left_x() != 0
+                || rect.upper_left_y() != 0
+                || u32::from(rect.lower_right_x()) < target.extent().width() * 4
+                || u32::from(rect.lower_right_y()) < target.extent().height() * 4
+        }) {
+            return Err(ComputeRasterAdmissionRefusal::TriangleScissor);
+        }
         if accesses.is_empty() {
             return Err(ComputeRasterAdmissionRefusal::EmptyAccesses);
         }
@@ -349,6 +363,7 @@ mod tests {
         let tmem = PhysicalTmemState::try_new().unwrap();
         ComputeRasterDrawAdmission::try_new(
             target,
+            None,
             command,
             command as usize,
             hot_program(target),
@@ -356,6 +371,32 @@ mod tests {
             vec![access(target, command)],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn raw_triangle_scissor_replacement_requires_all_target_samples() {
+        let key = target(ColorTargetFormat::Rgba16);
+        let tmem = PhysicalTmemState::try_new().unwrap();
+        let admit = |mode, x, y, right, bottom| {
+            let rect = crate::targets::RdpScissorRect::from_wire_quarter_pixels(
+                mode, x, y, right, bottom,
+            );
+            ComputeRasterDrawAdmission::try_new(
+                key, Some(rect), 0, 0, hot_program(key), tmem.snapshot(), vec![access(key, 0)],
+            )
+        };
+        assert!(admit(0, 0, 0, 1280, 960).is_ok());
+        assert!(admit(1, 0, 0, 1281, 961).is_ok());
+        for result in [
+            admit(2, 0, 0, 1280, 960),
+            admit(3, 0, 0, 1280, 960),
+            admit(0, 1, 0, 1280, 960),
+            admit(0, 0, 4, 1280, 960),
+            admit(0, 0, 0, 1279, 960),
+            admit(0, 0, 0, 1280, 959),
+        ] {
+            assert_eq!(result, Err(ComputeRasterAdmissionRefusal::TriangleScissor));
+        }
     }
 
     #[test]

@@ -934,3 +934,43 @@ fn depth_span_interpolation_clamps_near_far_plane_without_i32_wrap() {
         0x16000
     );
 }
+
+#[test]
+fn raw_triangle_scissor_preserves_exact_checkerboard_samples() {
+    // Two sloped edges. Compare all four fractional phases on each side
+    // against a direct point-in-rectangle test at each checkerboard sample.
+    let tri = decode(&wire(true, 16, 16, 0, 0, 0, px(1), px(1) / 2, px(5), px(1) / 2));
+    for mode in 0..4 {
+        for phases in 0..256u16 {
+            let left = 8 + (phases & 3);
+            let top = (phases >> 2) & 3;
+            let right = 20 + ((phases >> 4) & 3);
+            let bottom = 12 + (phases >> 6);
+            let rect = RdpScissorRect::from_wire_quarter_pixels(mode, left, top, right, bottom);
+            let rows = scissored_rows(&tri, 8, 4, Some(rect));
+            for y in 0..4 {
+                let row = rows.iter().find(|row| row.y == y);
+                let samples = row.map(|row| row.samples(&tri));
+                for x in 0..8 {
+                    let mut expected = 0;
+                    for (bit, (dx, dy)) in COVERAGE_SAMPLES.into_iter().enumerate() {
+                        let sx = 8 * x + dx;
+                        let sy = 8 * y as i32 + dy;
+                        if (mode < 2 || y % 2 == u32::from(mode & 1))
+                            && (i32::from(left) * 2..i32::from(right) * 2).contains(&sx)
+                            && (i32::from(top) * 2..i32::from(bottom) * 2).contains(&sy)
+                            && (16 + sy..80 + sy).contains(&(2 * sx))
+                        {
+                            expected |= 1 << bit;
+                        }
+                    }
+                    let actual = samples.as_ref().and_then(|s| s.coverage_mask(x));
+                    assert_eq!(actual.map_or(0, |m| m.0), expected, "{rect:?} at ({x}, {y})");
+                    assert_eq!(row.is_some_and(|r| (r.x0..r.x1).contains(&(x as u32))), expected != 0);
+                    let full = samples.as_ref().and_then(|s| s.full_coverage_span());
+                    assert_eq!(full.is_some_and(|(a, b)| (a..b).contains(&x)), expected == 0xff);
+                }
+            }
+        }
+    }
+}
