@@ -996,24 +996,32 @@ impl TextureCoordinateAccumulator5 {
     }
 }
 
-pub(super) fn filter_three_nearest_s10_5(samples: [[u8; 4]; 4], sf: i64, tf: i64) -> [u8; 4] {
-    debug_assert!((0..TextureCoordinateS10_5::SCALE).contains(&sf));
-    debug_assert!((0..TextureCoordinateS10_5::SCALE).contains(&tf));
-    std::array::from_fn(|channel| {
-        let [c00, c10, c01, c11] = samples.map(|sample| i64::from(sample[channel]));
-        let value = if sf + tf <= TextureCoordinateS10_5::SCALE {
-            c00 * TextureCoordinateS10_5::SCALE + sf * (c10 - c00) + tf * (c01 - c00)
-        } else {
-            c11 * TextureCoordinateS10_5::SCALE
-                + (TextureCoordinateS10_5::SCALE - sf) * (c01 - c11)
-                + (TextureCoordinateS10_5::SCALE - tf) * (c10 - c11)
-        };
-        // Preserve the reference lane's round-to-nearest output policy;
-        // public documentation does not establish the silicon filter
-        // accumulator width or tie rule.
-        ((value + TextureCoordinateS10_5::SCALE / 2) / TextureCoordinateS10_5::SCALE).clamp(0, 255)
-            as u8
-    })
+pub(super) fn filter_three_nearest_s10_5(
+    sf: i64,
+    tf: i64,
+    mut texel: impl FnMut(i64, i64) -> [u8; 4],
+) -> [u8; 4] {
+    const SCALE: i64 = TextureCoordinateS10_5::SCALE;
+    debug_assert!((0..SCALE).contains(&sf));
+    debug_assert!((0..SCALE).contains(&tf));
+    let weights = if sf + tf <= SCALE {
+        [SCALE - sf - tf, sf, tf, 0]
+    } else {
+        [0, SCALE - tf, SCALE - sf, sf + tf - SCALE]
+    };
+    let mut sums = [0_i64; 4];
+    for ((x, y), weight) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().zip(weights) {
+        // An unused neighbor can lie beyond the last initialized TMEM row.
+        if weight == 0 {
+            continue;
+        }
+        for (sum, channel) in sums.iter_mut().zip(texel(x, y)) {
+            *sum += weight * i64::from(channel);
+        }
+    }
+    // Weights sum to SCALE. Preserve the reference lane's round-to-nearest
+    // policy; the silicon accumulator width and tie rule remain unsettled.
+    sums.map(|value| ((value + SCALE / 2) / SCALE) as u8)
 }
 
 /// Which public texture-coordinate path owns clamp selection. Ordinary
@@ -1185,13 +1193,13 @@ impl Texture {
             "reserved RDP texture-filter mode reached sampler"
         );
 
-        let samples = [
-            texel(s0, t0),
-            texel(s0 + 1, t0),
-            texel(s0, t0 + 1),
-            texel(s0 + 1, t0 + 1),
-        ];
         if filter == TextureFilter::Average {
+            let samples = [
+                texel(s0, t0),
+                texel(s0 + 1, t0),
+                texel(s0, t0 + 1),
+                texel(s0 + 1, t0 + 1),
+            ];
             return std::array::from_fn(|channel| {
                 let sum = samples
                     .iter()
@@ -1201,9 +1209,7 @@ impl Texture {
             });
         }
 
-        let sf = s.fraction();
-        let tf = t.fraction();
-        filter_three_nearest_s10_5(samples, sf, tf)
+        filter_three_nearest_s10_5(s.fraction(), t.fraction(), |dx, dy| texel(s0 + dx, t0 + dy))
     }
 
     pub(super) fn relative_coordinates(

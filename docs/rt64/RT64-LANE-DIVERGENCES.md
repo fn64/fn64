@@ -660,17 +660,20 @@ its doc comment differ, measure the packet before believing either — the
 instrumentation that answered this took one run and ruled out four candidate
 shapes at once.
 
-### D33 — a zero-weight three-nearest corner over unwritten TMEM · **CORPUS ROM CRASH AT VI 38**
+### D33 — a zero-weight three-nearest corner over unwritten TMEM · **CONVERGED (#417)**
 
-- **wgpu.** The three-nearest filter reads only the selected triangle's three
-  corners, and a corner it weights zero may be unwritten (`weighted_corner`
-  in `tmem/sample.rs`, mirrored in `tmem_sample.wgsl`). Every other read
-  failure, and an unwritten byte under a nonzero weight, still refuses.
-- **Reference.** Reads all four corners and refuses any unwritten one (#417).
-- **Which lane is right: wgpu.** The RDP fetches every corner, but a corner
-  outside the selected triangle, or one with zero weight, cannot change the
-  sample, so the draw is valid. A 1:1 bilinear texrect over a tile loaded
-  exactly to its last row hit the zero-weight case on a corpus ROM.
+- **wgpu.** The CPU filter skips every zero-weight corner
+  (`weighted_corner` in `tmem/sample.rs`). Unwritten bytes that contribute
+  read as zero and count toward the power-on census. GPU diagnostics count
+  tile footprints (see [hardware ambiguity §6](../HARDWARE-AMBIGUITY.md#6-power-on-tmem-and-tile-state)).
+- **Reference.** `filter_three_nearest_s10_5` in `gbi/types.rs` fetches
+  only corners with positive weight. A missing contributing texel still
+  traps. The box average still requires all four corners.
+- **Evidence.** A 1:1 bilinear texrect reaching the last loaded row exposed
+  the zero-weight case at VI 38. Sparse TMEM tests cover both triangles,
+  axes and the shared diagonal. A sweep checks which corners contribute
+  at all 1,024 subtexel positions. This concerns sample validity only,
+  without inferring physical fetches on silicon.
 
 ---
 
@@ -1605,12 +1608,10 @@ same stated reason. Listed so a later lane does not re-audit them.
 - **`ReservedAlphaCompare`** (`targets/texrect.rs:476`). The reference panics on
   the same reserved encoding (`raster/blend.rs:8`, `:116`). wgpu's typed error
   is the better shape; the behavior agrees.
-- **`InvalidTexelByte`** (`tmem/read.rs:611`). The reference has the identical
-  uninitialized-TMEM trap (`gbi/state.rs:726-737`, matching panic text at
-  `gbi/tests/group4.rs:943`). Converged on what an unwritten byte is. Which
-  filter corners must be written is a separate divergence, D33 in §0. The
-  all-Rust blocker that once carried this error type was a coverage bug, not a
-  lane divergence.
+- **`InvalidTexelByte`** (historical). Both lanes ignore zero-weight
+  corners (D33 in §0). For an unwritten byte that contributes, the
+  reference still traps in `gbi/state.rs`. The wgpu CPU reader now uses
+  the power-on zero policy in `tmem/read.rs`.
 - **`Rgba32BaseOutsideLowHalf`** (`tmem/read.rs:310`). The reference asserts the
   same low-half rule for 32-bit (`gbi/state.rs:826-827`). Converged — and it is
   the contrast that makes D14's CI-tile constraint stand out as invented.

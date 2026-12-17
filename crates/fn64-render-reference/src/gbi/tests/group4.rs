@@ -490,7 +490,7 @@ fn texture_fixed_s10_5_filter_sweeps_both_triangle_halves_without_float_drift() 
                 .round()
                 .clamp(0.0, 255.0) as u8;
                 assert_eq!(
-                    filter_three_nearest_s10_5(samples, sf, tf),
+                    filter_three_nearest_s10_5(sf, tf, |x, y| samples[(2 * y + x) as usize]),
                     [expected; 4],
                     "seed={seed} sf={sf}/32 tf={tf}/32"
                 );
@@ -2085,4 +2085,93 @@ fn strided_load_block_drops_words_whose_destination_passes_tmem_end() {
     let linear = load(G_IM_SIZ_16B, 1200);
     let first_word: Vec<u8> = (0..8).map(|byte| read_u8(&rdram, byte)).collect();
     assert_eq!(linear.tmem.bytes[0..8], first_word[..], "word 0");
+}
+
+// Bit order is c00, c10, c01, c11. The mask is wider than the loaded
+// texels so an unwritten neighbor cannot alias a valid one through clamp.
+fn sparse_rgba16_cell(written: u8) -> Texture {
+    let mut tex = TexState::default();
+    let tile = Tile {
+        fmt: G_IM_FMT_RGBA,
+        siz: G_IM_SIZ_16B,
+        line: 1,
+        mask_s: 8,
+        mask_t: 8,
+        lrs: 4,
+        lrt: 4,
+        ..Default::default()
+    };
+    tex.tiles[0] = tile;
+    for (i, rgba) in [0xf801, 0x07c1, 0x003f, 0xffff].into_iter().enumerate() {
+        if written & (1 << i) != 0 {
+            std::rc::Rc::make_mut(&mut tex.tmem)
+                .write_texel(tile, i % 2, i / 2, i >= 2, tile.siz, rgba);
+        }
+    }
+    texture_for_tile(&tex, 0, 0, &tex.tmem).unwrap()
+}
+
+#[test]
+fn bilinear_tmem_ignores_unwritten_corners_outside_the_selected_triangle() {
+    for (written, fraction, expected) in [
+        (0b0111, 0.25, [128, 64, 64, 255]),
+        (0b1110, 0.75, [128, 191, 191, 255]),
+    ] {
+        assert_eq!(
+            sparse_rgba16_cell(written).sample_filtered(fraction, fraction, TextureFilter::Bilinear),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn bilinear_tmem_ignores_zero_weights_on_axes_and_diagonal() {
+    for (written, s, t, expected) in [
+        (0b0001, 0.0, 0.0, [255, 0, 0, 255]),
+        (0b0010, 1.0, 0.0, [0, 255, 0, 255]),
+        (0b1000, 1.0, 1.0, [255; 4]),
+        (0b0011, 0.5, 0.0, [128, 128, 0, 255]),
+        (0b0101, 0.0, 0.5, [128, 0, 128, 255]),
+        (0b0110, 0.25, 0.75, [0, 64, 191, 255]),
+    ] {
+        assert_eq!(
+            sparse_rgba16_cell(written).sample_filtered(s, t, TextureFilter::Bilinear),
+            expected,
+            "s={s} t={t}",
+        );
+    }
+}
+
+#[test]
+fn bilinear_tmem_visits_each_contributing_corner_once_across_the_fraction_grid() {
+    for sf in 0..32 {
+        for tf in 0..32 {
+            let mut reads = [0; 4];
+            filter_three_nearest_s10_5(sf, tf, |x, y| {
+                reads[(2 * y + x) as usize] += 1;
+                [0; 4]
+            });
+            let expected = [sf + tf < 32, sf > 0, tf > 0, sf + tf > 32];
+            assert_eq!(reads, expected.map(u8::from), "sf={sf} tf={tf}");
+        }
+    }
+}
+
+#[test]
+fn filtered_tmem_requires_every_contributing_corner() {
+    let step = 1.0 / 32.0;
+    for (missing, s, t) in [
+        (0, 0.5, 0.5 - step),
+        (1, step, 0.0),
+        (2, 0.0, step),
+        (3, 0.5, 0.5 + step),
+    ] {
+        let texture = sparse_rgba16_cell(0b1111 ^ (1 << missing));
+        for filter in [TextureFilter::Bilinear, TextureFilter::Average] {
+            let error = panic_text(|| {
+                texture.sample_filtered(s, t, filter);
+            });
+            assert!(error.contains("reads uninitialized TMEM bits"), "{error}");
+        }
+    }
 }

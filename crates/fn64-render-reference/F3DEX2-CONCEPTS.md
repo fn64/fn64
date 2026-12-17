@@ -918,12 +918,12 @@ the primitive traps by `G_TEXTURE` and tile instead of substituting white.
   only after the public tile shift, because left-shift encodings expand a
   valid input's integer magnitude; its width is not a silicon-register claim.
   Shift, origin subtraction, negative texel/fraction decomposition,
-  wrap/mirror/clamp inputs, and three-nearest weights therefore use exact
-  1/32-texel arithmetic instead of recomputing those boundaries through host
-  float. Interpolated host coordinates floor onto that grid at one named
-  bounded conversion boundary. Programming Manual 13.7 establishes the five
-  fraction bits and explains that left shifts consume them; it does not
-  establish reciprocal-to-grid rounding or the filter accumulator/tie rule.
+  wrap/mirror/clamp inputs, and three-nearest weights use exact 1/32-texel
+  arithmetic. Interpolated host coordinates floor onto this grid at the
+  bounded conversion boundary. Three-nearest fetches only texels with
+  positive weight. Box averaging reads all four corners. Programming Manual
+  13.7 explains how left shifts consume the five fraction bits but leaves
+  reciprocal rounding and the filter accumulator and tie rule unsettled.
 
 ### 5.2 YUV conversion
 
