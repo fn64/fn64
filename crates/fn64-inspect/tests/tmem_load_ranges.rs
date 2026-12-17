@@ -272,7 +272,7 @@ fn tmem_wrapped_spans_hash_only_the_selected_texels_in_row_order() {
 
 #[test]
 fn palette_entry_count_boundary() {
-    let mut logical = [0x55; BASE + 516];
+    let mut logical = [0x55; BASE + 2048];
     logical[BASE + 12..BASE + 16].copy_from_slice(&[1, 2, 3, 4]);
     for mode in [DlMode::F3dex2, DlMode::RawRdp] {
         for layout in [RdramLayout::BigEndian, RdramLayout::WordNative] {
@@ -286,14 +286,16 @@ fn palette_entry_count_boundary() {
                 dump(&logical, (0xf000_0000 | 5 << 14, 4 << 14), 0xfd10_0000, BASE, mode, layout),
                 Err(InspectError::InvalidArgument(msg)) if msg.contains("inverted source span")
             ));
-            let full = inspect(255 << 14).unwrap();
-            assert_eq!(full.byte_len, 512);
-            let error = inspect(256 << 14).unwrap_err();
-            assert!(
-                matches!(&error, InspectError::InvalidArgument(msg)
-                if msg.contains("G_LOADTLUT") && msg.contains("257")),
-                "{error}"
-            );
+            for count in [256, 257, 513, 1024] {
+                let entry = inspect((count - 1) << 14).unwrap();
+                let selected = &logical[BASE..BASE + 2 * count as usize];
+                assert_eq!(entry.byte_len, selected.len());
+                assert_eq!(entry.sha256_hex, format!("{:x}", Sha256::digest(selected)));
+            }
+            assert!(matches!(
+                dump(&logical, (0xf000_0000, 1023 << 14), 0xfd10_0000, BASE + 1, mode, layout),
+                Err(InspectError::OutOfBounds { len: 2048, .. })
+            ));
         }
     }
 }

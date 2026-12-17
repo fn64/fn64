@@ -324,9 +324,11 @@ register. A load checks the packet layout and the source range before
 requesting guest bytes. Block and tile reads include whole-word padding.
 Load TLUT reads exactly two bytes per entry. Integer SL and SH select
 an inclusive [source span](../../docs/HARDWARE-AMBIGUITY.md#loadtlut-source-span)
-of up to 256 entries. TL and TH must select the same row. Its stride is
+of up to 1024 entries. TL and TH must select the same row. Its stride is
 the texture image width, so the first byte is at `base + 2 * (TL * width + SL)`.
-The destination still begins at the tile's TMEM word. Reversed spans,
+The destination begins at the tile's TMEM word and wraps across all 512
+words. Later entries overwrite earlier ones. CI lookup still addresses
+256 entries in the high half. Reversed spans,
 fractional coordinates and multiple rows remain unsupported in this lane.
 
 On an 8 MiB system the raw decoder journals a source wholly above installed

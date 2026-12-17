@@ -882,8 +882,11 @@ the primitive traps by `G_TEXTURE` and tile instead of substituting white.
   The public `gDPLoadTLUTCmd` sets SL to zero, so SH in bits 14..23
   equals `count - 1`. For a shifted single row, the first entry is
   `TL * image_width + SL` and the count is `SH - SL + 1` in integer
-  coordinates. Each RGBA16 or IA16 entry is quadricated across the
-  four high-TMEM banks before a CI sample selects it.
+  coordinates. The transfer can select up to 1024 entries. It starts in
+  high TMEM, replicates each 16-bit entry across four banks and advances
+  modulo 512 words. Later entries overwrite earlier ones under the
+  [LoadTLUT policy](../../docs/HARDWARE-AMBIGUITY.md#loadtlut-source-span).
+  CI lookup still selects one of 256 high-half entries.
 - The backend retains the complete 4 KiB physical image and a per-bit
   initialization mask. `G_SETTILE`'s nine-bit TMEM base and line stride drive
   addressing; `G_LOADTILE` pads rows to 64-bit words, while `G_LOADBLOCK`

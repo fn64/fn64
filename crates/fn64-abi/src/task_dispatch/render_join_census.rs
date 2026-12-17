@@ -829,17 +829,12 @@ mod tests {
         // SetTextureImage: 16-bit (the public macros' required size), addr.
         let timg0 = (0xfdu32 << 24) | (2 << 19);
         let timg1 = 0x0010_0000;
-        // LoadTLUT with 256 entries: ((w1 >> 14) & 0x3ff) + 1 == 256.
-        let tlut0 = 0xf0u32 << 24;
-        let tlut1 = (255u32) << 14;
-        let ranges = batch_ranges_from_words(&[timg0, timg1, tlut0, tlut1], 0x0080_0000);
-        assert_eq!(ranges.len(), 1, "the palette load must produce a range");
-        assert_eq!(ranges[0].start, 0x0010_0000);
-        assert_eq!(
-            ranges[0].end,
-            0x0010_0000 + 256 * 2,
-            "256 entries of two bytes each"
-        );
+        for entries in [256, 257, 513, 1024] {
+            let tlut = [0xf000_0000, 7 << 24 | (entries - 1) << 14];
+            let ranges = batch_ranges_from_words(&[timg0, timg1, tlut[0], tlut[1]], 0x0080_0000);
+            assert_eq!(ranges.len(), 1);
+            assert_eq!((ranges[0].start, ranges[0].end), (timg1, timg1 + entries * 2));
+        }
     }
 
     #[test]

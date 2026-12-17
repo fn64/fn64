@@ -915,7 +915,7 @@ fn transfer_shape(
                 (logical, words, words, padding, words_per_row, rows)
             }
             TmemLoadKind::Tlut { entries, .. } => {
-                // SGI RDP Command Summary Table 9 / libultra gbi.h
+                // SGI RDP Command Summary Table 10 / libultra gbi.h
                 // gDPLoadTLUTCmd: the source is `entries` sequential 16-bit
                 // palette values (2 bytes/entry, already validated by
                 // `decode_load_tlut`'s `entries.get() * 2` source-byte
@@ -1238,14 +1238,8 @@ const fn pixel_size(raw: u32) -> PixelSize {
 
 #[cfg(test)]
 mod tlut_transfer_plan_tests {
-    //! M4.3.1: LoadTLUT destination transfer-plan tests. These decode
-    //! through the crate's public `decode_raw_dpc` entry point (the same
-    //! depth `raw_dpc::tests` and `tmem::physical::tests` already exercise)
-    //! rather than hand-assembling `TmemSourcePlanStart`'s identity/journal
-    //! plumbing, which is production-wired only inside `raw_dpc/mod.rs`
-    //! (out of this task's writable scope). Only wire-layer geometry is
-    //! asserted here; palette-byte decode is M4.3.4/M4.3.5 and physical
-    //! execution is M4.3.2 -- neither is claimed by these tests.
+    //! Decode through the raw packet or HLE command entry points to exercise
+    //! source admission, transfer geometry and HLE writes to physical TMEM.
 
     use fn64_render_ir::{
         AccessPurpose, CapturedGuestRead, DecodedTicket, DeferredGuestReadCapture,
@@ -1553,7 +1547,47 @@ mod tlut_transfer_plan_tests {
     }
 
     #[test]
-    fn maximum_256_entries_fills_the_high_bank_without_overflow() {
+    fn tlut_entry_count_is_bounded_by_the_wire_span() {
+        assert!(TlutEntryCount::try_new(0).is_err());
+        assert_eq!(TlutEntryCount::try_new(1024).unwrap().get(), 1024);
+        assert!(TlutEntryCount::try_new(1025).is_err());
+    }
+
+    #[test]
+    fn hle_tlut_two_passes_keep_the_last_entry_in_every_bank() {
+        use crate::tmem::{PhysicalTmemState, TmemByteSource};
+
+        let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        let mut state = TmemState::default();
+        let mut cmd = |[w0, w1]: [u32; 2]| {
+            decode_tmem_command_for_hle((w0 >> 24) as u8, w0, w1, layout, &mut state)
+        };
+        let base = LAYOUT_BYTES - 2048;
+        cmd(set_tile_sized(0, 7, 256)).unwrap();
+        cmd(set_texture_image(1, base)).unwrap();
+        let load = cmd(load_tlut(7, 1023)).unwrap().unwrap();
+        assert_eq!(load.source_ranges, [layout.range(base, LAYOUT_BYTES).unwrap()]);
+        let mut shadow = PhysicalTmemState::try_new().unwrap().snapshot_for_hle();
+        let mut next = 0u16;
+        shadow.apply_load(&load, |address, bytes| {
+            assert_eq!(address, base + 2 * u32::from(next));
+            bytes.copy_from_slice(&next.to_be_bytes());
+            next += 1;
+            true
+        }).unwrap();
+        assert_eq!(next, 1024);
+        // The second pass writes 512..767 high, then 768..1023 low.
+        for word in 0..512u16 {
+            let entry = if word < 256 { 768 + word } else { 256 + word };
+            for lane in 0..8 {
+                let expected = entry.to_be_bytes()[usize::from(lane % 2)];
+                assert_eq!(shadow.valid_byte(word * 8 + lane), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn palette_sized_load_fills_the_high_bank_without_overflow() {
         let load = decode_tlut(256, 256, (0x300, 0x500)).unwrap();
         let plan = load
             .transfer_plan();
@@ -1768,24 +1802,18 @@ mod tlut_transfer_plan_tests {
 
     #[test]
     fn a_source_descriptor_whose_declared_entry_count_reads_past_installed_rdram_is_rejected() {
-        // `decode_load_tlut` derives its source range purely from
-        // `image.address() + 2 * SL` and the inclusive S span. It never
-        // cross-checks `entries` against `SetTextureImage`'s own declared
-        // `width` (just as `decode_load_tile` treats `image.width()` as a row
-        // stride). The real backstop against a
-        // source-descriptor/entry-count combination that reads past what
-        // was actually captured is `PhysicalMemoryLayout::range`'s installed-
-        // RDRAM bounds check. This proves that backstop actually holds: the
-        // maximum *valid* entry count (256, `TlutEntryCount`'s own cap) at
-        // an address near the installed-layout boundary must still be
-        // rejected on its source range, rather than silently producing an
-        // out-of-bounds captured-range claim.
+        // Width is the row stride. Even the last entry of a long transfer
+        // must fit, including when its destination was already written.
         let mut words = Vec::new();
-        words.extend(set_texture_image(1, LAYOUT_BYTES - 0x100));
+        words.extend(set_texture_image(1, LAYOUT_BYTES - 2047));
         words.extend(set_tile(7, 256));
         words.extend(load_sync());
-        words.extend(load_tlut(7, 255));
-        assert!(decode_raw_dpc(submit(hostile_packet(words)), &RdpState::default()).is_err());
+        words.extend(load_tlut(7, 1023));
+        assert!(matches!(
+            decode_raw_dpc(submit(hostile_packet(words)), &RdpState::default()),
+            Err(RawDpcDecodeError::InvalidCommand { reason, .. })
+                if reason.contains("LoadTLUT source range")
+        ));
     }
 
     #[test]

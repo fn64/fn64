@@ -991,8 +991,8 @@ pub(super) struct TexState {
     /// The RDP's physical 4 KiB texture memory. Loads mutate this storage;
     /// render tiles merely reinterpret it.
     pub(super) tmem: std::rc::Rc<Tmem>,
-    /// `G_LOADTLUT` palette: up to 256 RGBA8888 entries decoded from the
-    /// TLUT image (CI textures index into this).
+    /// Source colors from the last `G_LOADTLUT` for the test decoder.
+    /// Live CI lookups read the 256 high-half entries from physical TMEM.
     pub(super) tlut: Vec<[u8; 4]>,
     /// `G_TEXTURE`: texturing enabled?
     pub(super) tex_enabled: bool,
