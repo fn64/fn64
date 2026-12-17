@@ -233,40 +233,9 @@ impl PointSampleRequest {
     }
 }
 
-/// Texture axis named by an addressing diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TextureAxis {
-    S,
-    T,
-}
-
-impl fmt::Display for TextureAxis {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::S => formatter.write_str("S"),
-            Self::T => formatter.write_str("T"),
-        }
-    }
-}
-
-/// Why a point coordinate could not be reduced to one addressed texel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum PointAddressError {
-    #[error(
-        "point-sampled {axis} clamp extent is reversed: low {low_raw:#05x}, high {high_raw:#05x}"
-    )]
-    ReversedClampExtent {
-        axis: TextureAxis,
-        low_raw: u16,
-        high_raw: u16,
-    },
-}
-
 /// Why a committed point sample could not be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PointSampleError {
-    #[error("{0}")]
-    Address(#[from] PointAddressError),
     #[error("{0}")]
     Read(#[from] PhysicalTexelReadError),
 }
@@ -274,8 +243,6 @@ pub enum PointSampleError {
 /// Why a committed four-corner texture-cell gather could not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TextureCellSampleError {
-    #[error("{0}")]
-    Address(#[from] PointAddressError),
     #[error("{corner} texture-cell read failed: {source}")]
     Read {
         corner: TextureCellCorner,
@@ -314,31 +281,27 @@ pub fn address_point_texel(
     tile: TileDescriptor,
     size: TileSize,
     request: PointSampleRequest,
-) -> Result<AddressedTmemTexel, PointAddressError> {
+) -> AddressedTmemTexel {
     let coordinates = request.coordinates();
-    let s = relative_axis_coordinate(coordinates.s(), tile.shift_s(), size.low_s());
-    let column = address_axis_texel(
+    let s = address_axis(
         TextureAxis::S,
-        s.base_texel,
+        coordinates.s(),
+        tile.shift_s(),
         size.low_s(),
         size.high_s(),
         tile.s_mode(),
         tile.mask_s(),
-    )?;
-    let t = relative_axis_coordinate(coordinates.t(), tile.shift_t(), size.low_t());
-    let row = address_axis_texel(
+    );
+    let t = address_axis(
         TextureAxis::T,
-        t.base_texel,
+        coordinates.t(),
+        tile.shift_t(),
         size.low_t(),
         size.high_t(),
         tile.t_mode(),
         tile.mask_t(),
-    )?;
-    Ok(AddressedTmemTexel::new(
-        column,
-        row,
-        request.first_row_parity(),
-    ))
+    );
+    AddressedTmemTexel::new(s.taps[0], t.taps[0], request.first_row_parity())
 }
 
 /// Addresses all four corners of the integer cell containing one S10.5 point.
@@ -360,47 +323,33 @@ pub fn address_texture_cell(
     tile: TileDescriptor,
     size: TileSize,
     request: PointSampleRequest,
-) -> Result<AddressedTextureCell, PointAddressError> {
+) -> AddressedTextureCell {
     let coordinates = request.coordinates();
-    let s = relative_axis_coordinate(coordinates.s(), tile.shift_s(), size.low_s());
-    let t = relative_axis_coordinate(coordinates.t(), tile.shift_t(), size.low_t());
-    let s0 = address_axis_texel(
+    let s = address_axis(
         TextureAxis::S,
-        s.base_texel,
+        coordinates.s(),
+        tile.shift_s(),
         size.low_s(),
         size.high_s(),
         tile.s_mode(),
         tile.mask_s(),
-    )?;
-    let s1 = address_axis_texel(
-        TextureAxis::S,
-        s.base_texel + 1,
-        size.low_s(),
-        size.high_s(),
-        tile.s_mode(),
-        tile.mask_s(),
-    )?;
-    let t0 = address_axis_texel(
+    );
+    let t = address_axis(
         TextureAxis::T,
-        t.base_texel,
+        coordinates.t(),
+        tile.shift_t(),
         size.low_t(),
         size.high_t(),
         tile.t_mode(),
         tile.mask_t(),
-    )?;
-    let t1 = address_axis_texel(
-        TextureAxis::T,
-        t.base_texel + 1,
-        size.low_t(),
-        size.high_t(),
-        tile.t_mode(),
-        tile.mask_t(),
-    )?;
+    );
+    let [s0, s1] = s.taps;
+    let [t0, t1] = t.taps;
     let parity = request.first_row_parity();
-    Ok(AddressedTextureCell {
+    AddressedTextureCell {
         fractions: TextureCellFractions {
-            s: s.fraction_five_bit,
-            t: t.fraction_five_bit,
+            s: s.fraction,
+            t: t.fraction,
         },
         corners: [
             AddressedTmemTexel::new(s0, t0, parity),
@@ -408,7 +357,7 @@ pub fn address_texture_cell(
             AddressedTmemTexel::new(s1, t0, parity),
             AddressedTmemTexel::new(s1, t1, parity),
         ],
-    })
+    }
 }
 
 /// Point-samples one texel from an immutable committed physical-TMEM state.
@@ -446,7 +395,7 @@ pub fn sample_point<S: TmemByteSource + ?Sized>(
     request: PointSampleRequest,
     lut_mode: TextureLutMode,
 ) -> Result<DecodedPhysicalTexel, PointSampleError> {
-    let addressed = address_point_texel(tile, size, request)?;
+    let addressed = address_point_texel(tile, size, request);
     read_texel(state, tile, addressed, lut_mode).map_err(Into::into)
 }
 
@@ -474,8 +423,7 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
             .map(average_texture_cell)
             .map_err(Into::into),
         TextureFilter::Bilinear => {
-            let addressed = address_texture_cell(tile, size, request)
-                .map_err(TextureCellSampleError::Address)?;
+            let addressed = address_texture_cell(tile, size, request);
             let fractions = addressed.fractions();
             let sf = i64::from(fractions.s_five_bit());
             let tf = i64::from(fractions.t_five_bit());
@@ -513,17 +461,105 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
     }
 }
 
-/// Per-axis addressing parameters resolved once at sampler construction, so
-/// the per-sample point path is pure arithmetic. The reversed-clamp error is
-/// precomputed as `reversed` and surfaced by [`Self::address`] at exactly the
-/// point the per-sample addressing path surfaces it today.
+#[derive(Clone, Copy)]
+pub(super) enum TextureAxis {
+    S,
+    T,
+}
+
+struct AxisSample {
+    taps: [u16; 2],
+    fraction: u8,
+}
+
+/// paraLLEl-RDP 1cecd042, texture.h clamp_and_shift_coord and sample_texture.
+/// A reversed clamped interval selects either zero or the ten-bit difference.
+/// Both have zero fraction. Resolve the two high taps once per prepared axis.
+#[derive(Clone, Copy)]
+pub(super) struct ReversedClamp {
+    high: i16,
+    high_taps: [u16; 2],
+}
+
+impl ReversedClamp {
+    pub(super) fn new(
+        axis: TextureAxis,
+        low: u32,
+        high: u32,
+        mask: u32,
+        clamp: bool,
+        mirror: bool,
+    ) -> Option<Self> {
+        if (mask != 0 && !clamp) || (high >> 2) >= (low >> 2) {
+            return None;
+        }
+        let endpoint = (high >> 2).wrapping_sub(low >> 2) & 0x3ff;
+        let mask = mask.min(10);
+        let mut taps = [endpoint, endpoint + 1].map(|coord| {
+            if mask == 0 {
+                return coord as u16;
+            }
+            let bit = 1 << mask;
+            let coord = if mirror && coord & bit != 0 {
+                !coord
+            } else {
+                coord
+            };
+            (coord & (bit - 1)) as u16
+        });
+        if matches!(axis, TextureAxis::T) {
+            // Reduce only the base. The neighbor can carry to row 256,
+            // or wrap back by at most 255 rows after masking.
+            let delta = (i32::from(taps[1]) - i32::from(taps[0])).max(-255);
+            taps[0] &= 0xff;
+            taps[1] = (i32::from(taps[0]) + delta) as u16;
+        }
+        Some(Self {
+            high: (high * TILE_TO_TEXEL_FRACTION_SCALE as u32) as i16,
+            high_taps: taps,
+        })
+    }
+
+    fn from_tile(
+        axis: TextureAxis,
+        low: TileCoordinate,
+        high: TileCoordinate,
+        mode: TileAddressMode,
+        mask: u8,
+    ) -> Option<Self> {
+        Self::new(
+            axis,
+            low.raw().into(),
+            high.raw().into(),
+            mask.into(),
+            mode.clamp(),
+            mode.mirror(),
+        )
+    }
+
+    pub(super) fn footprint(self) -> [u32; 4] {
+        [0, 1, self.high_taps[0].into(), self.high_taps[1].into()]
+    }
+
+    #[inline(always)]
+    fn sample(self, shifted: i64) -> AxisSample {
+        // Left shifts re-enter the signed 16-bit coordinate domain.
+        let taps = if shifted as i16 >= self.high {
+            self.high_taps
+        } else {
+            [0, 1]
+        };
+        AxisSample { taps, fraction: 0 }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PreparedAxisAddress {
     shift: u8,
     origin: i64,
     clamps: bool,
     clamp_max: i64,
-    reversed: Option<PointAddressError>,
+    reversed: Option<ReversedClamp>,
     mask: u8,
     low_mask: i64,
     mirror_bit: i64,
@@ -542,23 +578,12 @@ impl PreparedAxisAddress {
         debug_assert!(shift <= 15);
         debug_assert!(mask <= 15);
         let clamps = mask == 0 || mode.clamp();
-        let reversed_extent = clamps && high.integer() < low.integer();
-        let reversed = reversed_extent.then(|| PointAddressError::ReversedClampExtent {
-            axis,
-            low_raw: low.raw(),
-            high_raw: high.raw(),
-        });
-        // Only read on the clamped, non-reversed arm; the subtraction would
-        // underflow on the reversed arm and is unused when not clamping.
-        let clamp_max = if clamps && !reversed_extent {
-            i64::from(high.integer() - low.integer())
-        } else {
-            0
-        };
+        let reversed = ReversedClamp::from_tile(axis, low, high, mode, mask);
+        let clamp_max = i64::from(high.integer()) - i64::from(low.integer());
         Self {
             shift,
             origin: i64::from(low.raw()) * TILE_TO_TEXEL_FRACTION_SCALE,
-            clamps,
+            clamps: clamps && reversed.is_none(),
             clamp_max,
             reversed,
             mask,
@@ -573,7 +598,7 @@ impl PreparedAxisAddress {
     /// for the positive divisor 32, matching `div_euclid`/`rem_euclid` over
     /// every i64 (pinned by `prepared_relative_fraction_replaces_euclidean_division_exactly`).
     #[inline(always)]
-    fn relative(&self, coordinate: TextureCoordinateS10_5) -> (i64, u8) {
+    fn resolve(&self, coordinate: TextureCoordinateS10_5) -> AxisSample {
         let raw = i64::from(coordinate.raw());
         let shifted = match self.shift {
             0 => raw,
@@ -581,34 +606,35 @@ impl PreparedAxisAddress {
             11..=15 => raw * (1_i64 << (16 - self.shift)),
             _ => unreachable!("G_SETTILE shift is a four-bit field"),
         };
+        if let Some(clamp) = self.reversed {
+            return clamp.sample(shifted);
+        }
         let relative = shifted - self.origin;
-        (
-            relative >> TEXEL_FRACTION_BITS,
-            (relative & (TEXEL_FRACTION_SCALE - 1)) as u8,
-        )
+        let base = relative >> TEXEL_FRACTION_BITS;
+        AxisSample {
+            taps: [self.address(base), self.address(base + 1)],
+            fraction: (relative & (TEXEL_FRACTION_SCALE - 1)) as u8,
+        }
     }
 
     /// Clamp, then mirror/mask, one base texel; mirrors `address_axis_texel`
     /// with the per-axis parameters precomputed.
     #[inline(always)]
-    fn address(&self, coordinate: i64) -> Result<u16, PointAddressError> {
-        if let Some(error) = self.reversed {
-            return Err(error);
-        }
+    fn address(&self, coordinate: i64) -> u16 {
         let coordinate = if self.clamps {
             coordinate.clamp(0, self.clamp_max)
         } else {
             coordinate
         };
         if self.mask == 0 {
-            return Ok(coordinate as u16);
+            return coordinate as u16;
         }
         let addressed = if self.mirror && coordinate & self.mirror_bit != 0 {
             (!coordinate) & self.low_mask
         } else {
             coordinate & self.low_mask
         };
-        Ok(addressed as u16)
+        addressed as u16
     }
 }
 
@@ -703,61 +729,46 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
     }
 
     #[inline]
-    fn address_point(
-        &self,
-        request: PointSampleRequest,
-    ) -> Result<AddressedTmemTexel, PointAddressError> {
+    fn address_point(&self, request: PointSampleRequest) -> AddressedTmemTexel {
         let coordinates = request.coordinates();
-        let s = self.s_axis.relative(coordinates.s());
-        let column = self.s_axis.address(s.0)?;
-        let t = self.t_axis.relative(coordinates.t());
-        let row = self.t_axis.address(t.0)?;
-        Ok(AddressedTmemTexel::new(
-            column,
-            row,
-            request.first_row_parity(),
-        ))
+        let s = self.s_axis.resolve(coordinates.s());
+        let t = self.t_axis.resolve(coordinates.t());
+        AddressedTmemTexel::new(s.taps[0], t.taps[0], request.first_row_parity())
     }
 
     #[inline]
-    fn address_cell(
-        &self,
-        request: PointSampleRequest,
-    ) -> Result<AddressedTextureCell, PointAddressError> {
+    fn address_cell(&self, request: PointSampleRequest) -> AddressedTextureCell {
         let coordinates = request.coordinates();
-        let s = self.s_axis.relative(coordinates.s());
-        let t = self.t_axis.relative(coordinates.t());
-        let s0 = self.s_axis.address(s.0)?;
-        let s1 = self.s_axis.address(s.0 + 1)?;
-        let t0 = self.t_axis.address(t.0)?;
-        let t1 = self.t_axis.address(t.0 + 1)?;
+        let s = self.s_axis.resolve(coordinates.s());
+        let t = self.t_axis.resolve(coordinates.t());
+        let [s0, s1] = s.taps;
+        let [t0, t1] = t.taps;
         let parity = request.first_row_parity();
-        Ok(AddressedTextureCell {
-            fractions: TextureCellFractions { s: s.1, t: t.1 },
+        AddressedTextureCell {
+            fractions: TextureCellFractions {
+                s: s.fraction,
+                t: t.fraction,
+            },
             corners: [
                 AddressedTmemTexel::new(s0, t0, parity),
                 AddressedTmemTexel::new(s0, t1, parity),
                 AddressedTmemTexel::new(s1, t0, parity),
                 AddressedTmemTexel::new(s1, t1, parity),
             ],
-        })
+        }
     }
 
     #[inline]
     pub fn sample(&mut self, request: PointSampleRequest) -> Result<[u8; 4], TextureSampleError> {
         if self.filter == TextureFilter::Point {
-            let addressed = self
-                .address_point(request)
-                .map_err(PointSampleError::from)?;
+            let addressed = self.address_point(request);
             return self
                 .read(addressed)
                 .map_err(PointSampleError::from)
                 .map_err(Into::into);
         }
 
-        let addressed = self
-            .address_cell(request)
-            .map_err(TextureCellSampleError::Address)?;
+        let addressed = self.address_cell(request);
         if self.filter == TextureFilter::Bilinear {
             let fractions = addressed.fractions();
             let sf = i64::from(fractions.s_five_bit());
@@ -835,8 +846,7 @@ pub fn gather_texture_cell<S: TmemByteSource + ?Sized>(
     request: PointSampleRequest,
     lut_mode: TextureLutMode,
 ) -> Result<CommittedTextureCell, TextureCellSampleError> {
-    let addressed =
-        address_texture_cell(tile, size, request).map_err(TextureCellSampleError::Address)?;
+    let addressed = address_texture_cell(tile, size, request);
     let read = |corner| {
         read_texel(state, tile, addressed.corner(corner), lut_mode)
             .map_err(|source| TextureCellSampleError::Read { corner, source })
@@ -992,18 +1002,16 @@ fn filter_three_nearest_upper(
     [eval(0), eval(1), eval(2), eval(3)]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RelativeAxisCoordinate {
-    base_texel: i64,
-    fraction_five_bit: u8,
-}
-
 #[inline]
-fn relative_axis_coordinate(
+fn address_axis(
+    axis: TextureAxis,
     coordinate: TextureCoordinateS10_5,
     shift: u8,
     low: TileCoordinate,
-) -> RelativeAxisCoordinate {
+    high: TileCoordinate,
+    mode: TileAddressMode,
+    mask: u8,
+) -> AxisSample {
     debug_assert!(shift <= 15);
 
     let raw = i64::from(coordinate.raw());
@@ -1013,34 +1021,30 @@ fn relative_axis_coordinate(
         11..=15 => raw * (1_i64 << (16 - shift)),
         _ => unreachable!("G_SETTILE shift is a four-bit field"),
     };
+    if let Some(clamp) = ReversedClamp::from_tile(axis, low, high, mode, mask) {
+        return clamp.sample(shifted);
+    }
     let origin = i64::from(low.raw()) * TILE_TO_TEXEL_FRACTION_SCALE;
     let relative = shifted - origin;
-    RelativeAxisCoordinate {
-        base_texel: relative.div_euclid(TEXEL_FRACTION_SCALE),
-        fraction_five_bit: relative.rem_euclid(TEXEL_FRACTION_SCALE) as u8,
+    let base = relative.div_euclid(TEXEL_FRACTION_SCALE);
+    AxisSample {
+        taps: [base, base + 1].map(|coord| address_axis_texel(coord, low, high, mode, mask)),
+        fraction: relative.rem_euclid(TEXEL_FRACTION_SCALE) as u8,
     }
 }
 
 #[inline]
 fn address_axis_texel(
-    axis: TextureAxis,
     coordinate: i64,
     low: TileCoordinate,
     high: TileCoordinate,
     mode: TileAddressMode,
     mask: u8,
-) -> Result<u16, PointAddressError> {
+) -> u16 {
     debug_assert!(mask <= 15);
 
     let clamps = mask == 0 || mode.clamp();
-    let coordinate = if clamps {
-        if high.integer() < low.integer() {
-            return Err(PointAddressError::ReversedClampExtent {
-                axis,
-                low_raw: low.raw(),
-                high_raw: high.raw(),
-            });
-        }
+    let coordinate = if clamps && high.integer() >= low.integer() {
         let dimension = i64::from(high.integer() - low.integer() + 1);
         coordinate.clamp(0, dimension - 1)
     } else {
@@ -1048,7 +1052,7 @@ fn address_axis_texel(
     };
 
     if mask == 0 {
-        return Ok(coordinate as u16);
+        return coordinate as u16;
     }
 
     let low_mask = (1_i64 << mask) - 1;
@@ -1057,7 +1061,7 @@ fn address_axis_texel(
     } else {
         coordinate & low_mask
     };
-    Ok(addressed as u16)
+    addressed as u16
 }
 
 #[cfg(test)]
@@ -1553,8 +1557,7 @@ mod tests {
                 tile(mode(false, false), 15, shift, mode(false, false), 1, 0),
                 size(8, 0, 0, 0),
                 request(64, 0, TmemFirstRowParity::Even),
-            )
-            .unwrap();
+            );
             assert_eq!(addressed.column(), expected, "shift {shift}");
         }
 
@@ -1581,8 +1584,7 @@ mod tests {
                 tile(mode(false, false), 15, shift, mode(false, false), 1, 0),
                 size(0, 0, 0, 0),
                 request(-65, 0, TmemFirstRowParity::Even),
-            )
-            .unwrap();
+            );
             assert_eq!(addressed.column(), expected, "negative shift {shift}");
         }
     }
@@ -1617,8 +1619,7 @@ mod tests {
             clamp_tile,
             four_texel_row,
             request(past_extent, t_center, TmemFirstRowParity::Even),
-        )
-        .unwrap();
+        );
         assert_eq!(
             clamped.column(),
             3,
@@ -1631,8 +1632,7 @@ mod tests {
             wrap_tile,
             four_texel_row,
             request(past_extent, t_center, TmemFirstRowParity::Even),
-        )
-        .unwrap();
+        );
         assert_eq!(
             wrapped.column(),
             0,
@@ -1652,7 +1652,7 @@ mod tests {
         ];
         for ((s, t), expected) in cases {
             let addressed =
-                address_point_texel(tile, size, request(s, t, TmemFirstRowParity::Even)).unwrap();
+                address_point_texel(tile, size, request(s, t, TmemFirstRowParity::Even));
             assert_eq!((addressed.column(), addressed.row()), expected);
         }
     }
@@ -1663,8 +1663,7 @@ mod tests {
             tile(mode(false, false), 0, 0, mode(false, false), 0, 0),
             size(0, 0, 4, 4),
             request(16, 16, TmemFirstRowParity::Odd),
-        )
-        .unwrap();
+        );
         assert_eq!(cell.fractions().s_five_bit(), 16);
         assert_eq!(cell.fractions().t_five_bit(), 16);
         assert_eq!(corner_coordinates(cell), [(0, 0), (0, 1), (1, 0), (1, 1)]);
@@ -1689,8 +1688,7 @@ mod tests {
             tile(mode(false, false), 0, 1, mode(false, false), 0, 15),
             size(2, 1, 20, 20),
             request(208, 40, TmemFirstRowParity::Even),
-        )
-        .unwrap();
+        );
         assert_eq!(
             (cell.fractions().s_five_bit(), cell.fractions().t_five_bit()),
             (24, 8)
@@ -1704,8 +1702,7 @@ mod tests {
             tile(mode(false, false), 2, 0, mode(false, false), 2, 0),
             size(0, 0, 0, 0),
             request(-1, -33, TmemFirstRowParity::Even),
-        )
-        .unwrap();
+        );
         assert_eq!(
             (cell.fractions().s_five_bit(), cell.fractions().t_five_bit()),
             (31, 31)
@@ -1719,8 +1716,7 @@ mod tests {
             tile(mode(true, false), 2, 0, mode(true, false), 2, 0),
             size(0, 0, 0, 0),
             request(127, 128, TmemFirstRowParity::Even),
-        )
-        .unwrap();
+        );
         assert_eq!(
             corner_coordinates(mirrored),
             [(3, 3), (3, 2), (3, 3), (3, 2)]
@@ -1730,8 +1726,7 @@ mod tests {
             tile(mode(false, true), 2, 0, mode(false, false), 0, 0),
             size(3, 5, 12, 18),
             request(151, 167, TmemFirstRowParity::Even),
-        )
-        .unwrap();
+        );
         assert_eq!(
             (
                 clamped.fractions().s_five_bit(),
@@ -1754,8 +1749,7 @@ mod tests {
                     tile(mode(mirror, false), 15, 11, mode(false, false), 1, 0),
                     size(low_raw, 0, 0, 0),
                     request(raw, 0, TmemFirstRowParity::Even),
-                )
-                .unwrap();
+                );
                 assert_eq!(
                     (
                         s_cell.corner(TextureCellCorner::UpperLeft).column(),
@@ -1768,8 +1762,7 @@ mod tests {
                     tile(mode(false, false), 1, 0, mode(mirror, false), 15, 11),
                     size(0, low_raw, 0, 0),
                     request(0, raw, TmemFirstRowParity::Even),
-                )
-                .unwrap();
+                );
                 assert_eq!(
                     (
                         t_cell.corner(TextureCellCorner::UpperLeft).row(),
@@ -1784,8 +1777,7 @@ mod tests {
             tile(mode(false, false), 15, 11, mode(false, false), 15, 11),
             size(4, 0, 0, 0),
             request(-32_768, -1, TmemFirstRowParity::Odd),
-        )
-        .unwrap();
+        );
         assert_eq!(
             corner_coordinates(wrapped_joint),
             [(32_767, 32_767), (32_767, 0), (0, 32_767), (0, 0)]
@@ -1795,8 +1787,7 @@ mod tests {
             tile(mode(true, false), 15, 11, mode(true, false), 15, 11),
             size(4, 0, 0, 0),
             request(-32_768, -1, TmemFirstRowParity::Odd),
-        )
-        .unwrap();
+        );
         assert_eq!(corner_coordinates(mirrored_joint), [(32_767, 0); 4]);
     }
 
@@ -1807,8 +1798,8 @@ mod tests {
                 let tile = tile(mode(true, false), 15, shift, mode(false, true), 2, shift);
                 let size = size(3, 5, 12, 18);
                 let request = request(-65, 167, parity);
-                let point = address_point_texel(tile, size, request).unwrap();
-                let cell = address_texture_cell(tile, size, request).unwrap();
+                let point = address_point_texel(tile, size, request);
+                let cell = address_texture_cell(tile, size, request);
                 assert_eq!(point, cell.corner(TextureCellCorner::UpperLeft));
             }
         }
@@ -1828,8 +1819,8 @@ mod tests {
             ),
         ];
         for (tile, size, request, expected) in literal_cases {
-            let point = address_point_texel(tile, size, request).unwrap();
-            let cell = address_texture_cell(tile, size, request).unwrap();
+            let point = address_point_texel(tile, size, request);
+            let cell = address_texture_cell(tile, size, request);
             assert_eq!(point, expected);
             assert_eq!(cell.corner(TextureCellCorner::UpperLeft), expected);
         }
@@ -1849,8 +1840,7 @@ mod tests {
         ];
         for ((s, t), expected) in cases {
             let addressed =
-                address_point_texel(clamped, fractional, request(s, t, TmemFirstRowParity::Even))
-                    .unwrap();
+                address_point_texel(clamped, fractional, request(s, t, TmemFirstRowParity::Even));
             assert_eq!(
                 (addressed.column(), addressed.row()),
                 expected,
@@ -1869,13 +1859,11 @@ mod tests {
                 extent,
                 request(-1024, 0, TmemFirstRowParity::Even)
             )
-            .unwrap()
             .column(),
             0
         );
         assert_eq!(
             address_point_texel(implicit, extent, request(1024, 0, TmemFirstRowParity::Even))
-                .unwrap()
                 .column(),
             2
         );
@@ -1887,7 +1875,6 @@ mod tests {
                 size(0, 0, 44, 0),
                 request(20 * 32, 0, TmemFirstRowParity::Even),
             )
-            .unwrap()
             .column(),
             3,
             "clamp to texel 11 must occur before mask-2 mirror resolves it"
@@ -1921,8 +1908,7 @@ mod tests {
                     tile(mode(mirror, false), mask, 0, mode(false, false), 1, 0),
                     size(0, 0, 0, 0),
                     request(texel * 32, 0, TmemFirstRowParity::Even),
-                )
-                .unwrap();
+                );
                 assert_eq!(
                     s_addressed.column(),
                     expected,
@@ -1933,8 +1919,7 @@ mod tests {
                     tile(mode(false, false), 1, 0, mode(mirror, false), mask, 0),
                     size(0, 0, 0, 0),
                     request(0, texel * 32, TmemFirstRowParity::Even),
-                )
-                .unwrap();
+                );
                 assert_eq!(
                     t_addressed.row(),
                     expected,
@@ -1949,8 +1934,7 @@ mod tests {
                 tile(mode(true, false), 1, 0, mode(true, false), 2, 0),
                 size(0, 0, 0, 0),
                 request(s * 32, t * 32, TmemFirstRowParity::Odd),
-            )
-            .unwrap();
+            );
             assert_eq!((joint.column(), joint.row()), expected);
             assert_eq!(joint.first_row_parity(), TmemFirstRowParity::Odd);
         }
@@ -1975,8 +1959,7 @@ mod tests {
                     tile(mode(mirror, false), 15, 11, mode(false, false), 1, 0),
                     size(low_raw, 0, 0, 0),
                     request(raw, 0, TmemFirstRowParity::Even),
-                )
-                .unwrap();
+                );
                 assert_eq!(
                     s_addressed.column(),
                     expected,
@@ -1987,8 +1970,7 @@ mod tests {
                     tile(mode(false, false), 1, 0, mode(mirror, false), 15, 11),
                     size(0, low_raw, 0, 0),
                     request(0, raw, TmemFirstRowParity::Even),
-                )
-                .unwrap();
+                );
                 assert_eq!(
                     t_addressed.row(),
                     expected,
@@ -2001,34 +1983,151 @@ mod tests {
             tile(mode(true, false), 15, 11, mode(true, false), 15, 11),
             size(0, 0, 0, 0),
             request(-32_767, -1, TmemFirstRowParity::Odd),
-        )
-        .unwrap();
+        );
         assert_eq!((joint.column(), joint.row()), (32_766, 0));
         assert_eq!(joint.first_row_parity(), TmemFirstRowParity::Odd);
     }
 
-    #[test]
-    fn reversed_extent_is_required_only_for_a_clamped_axis() {
-        let reversed = size(12, 0, 4, 0);
-        assert_eq!(
-            address_point_texel(
-                tile(mode(false, false), 0, 0, mode(false, false), 1, 0),
-                reversed,
-                request(0, 0, TmemFirstRowParity::Even),
-            ),
-            Err(PointAddressError::ReversedClampExtent {
-                axis: TextureAxis::S,
-                low_raw: 12,
-                high_raw: 4,
-            })
-        );
+    fn assert_reversed_taps(is_t: bool, low: u16, mask: u8, mirror: bool, expected: [u16; 2]) {
+        let state = PhysicalTmemState::try_new().unwrap();
+        let plain = mode(false, false);
+        let active = mode(mirror, true);
+        let (desc, bounds) = if is_t {
+            (tile(plain, 0, 0, active, mask, 0), size(0, low, 0, 0))
+        } else {
+            (tile(active, mask, 0, plain, 0, 0), size(low, 0, 0, 0))
+        };
+        let req = request(0, 0, TmemFirstRowParity::Even);
+        let prepared = PreparedTextureSampler::try_new(
+            desc,
+            bounds,
+            TextureLutMode::Disabled,
+            TextureFilter::Average,
+        )
+        .unwrap();
+        let bound = prepared.bind(&state);
+        for point in [
+            address_point_texel(desc, bounds, req),
+            bound.address_point(req),
+        ] {
+            assert_eq!(if is_t { point.row() } else { point.column() }, expected[0]);
+        }
+        for cell in [
+            address_texture_cell(desc, bounds, req),
+            bound.address_cell(req),
+        ] {
+            let corners = corner_coordinates(cell);
+            let taps = if is_t {
+                [corners[0].1, corners[1].1]
+            } else {
+                [corners[0].0, corners[2].0]
+            };
+            assert_eq!(taps, expected, "low={low} mask={mask} mirror={mirror}");
+        }
+    }
 
+    #[test]
+    fn reversed_clamp_t_uses_low_byte_and_bounded_delta_after_masking() {
+        assert_reversed_taps(true, 0xc00, 9, false, [0, 1]);
+        assert_reversed_taps(true, 0xc04, 9, false, [255, 256]);
+        assert_reversed_taps(true, 0x804, 9, false, [255, 0]);
+        assert_reversed_taps(true, 0x804, 9, true, [255, 255]);
+        assert_reversed_taps(true, 4, 11, false, [255, 0]);
+        assert_reversed_taps(true, 4, 15, true, [255, 255]);
+    }
+
+    #[test]
+    fn reversed_clamp_s_caps_wide_masks_before_wrapping() {
+        for mask in 10..=15 {
+            assert_reversed_taps(false, 4, mask, false, [1023, 0]);
+        }
+    }
+
+    #[test]
+    fn reversed_clamp_s_caps_wide_masks_before_mirroring() {
+        for mask in 10..=15 {
+            assert_reversed_taps(false, 4, mask, true, [1023, 1023]);
+        }
+    }
+
+    #[test]
+    fn reversed_clamp_selects_the_ten_bit_endpoint_before_masking_and_filtering() {
+        // (low, high, shift, mask, mirror, raw S10.5, expected base, neighbor)
+        // The high comparison includes both fractional endpoint bits.
+        let cases = [
+            (0xffc, 0, 0, 0, false, -1, 0, 1),
+            (0xffc, 0, 0, 0, false, 0, 1, 2),
+            (4, 0, 0, 0, false, 0, 1023, 1024),
+            (0xffb, 7, 0, 0, false, 55, 0, 1),
+            (0xffb, 7, 0, 0, false, 56, 3, 4),
+            (0xfec, 4, 0, 0, false, 32, 6, 7),
+            (0x474, 0xfc, 0, 0, false, 2015, 0, 1),
+            (0x474, 0xfc, 0, 0, false, 2016, 802, 803),
+            (0xfec, 4, 1, 2, false, 64, 2, 3),
+            (0xfec, 4, 1, 2, true, 64, 1, 0),
+            (0xfec, 4, 15, 0, false, 16, 6, 7),
+            (0xfec, 4, 15, 0, false, 16384, 0, 1),
+        ];
+        let state = PhysicalTmemState::try_new().unwrap();
+        for (low, high, shift, mask, mirror, raw, base, next) in cases {
+            for s_axis in [true, false] {
+                let active = mode(mirror, mask != 0);
+                let plain = mode(false, false);
+                let (desc, bounds, req, expected) = if s_axis {
+                    (
+                        tile(active, mask, shift, plain, 0, 0),
+                        size(low, 0, high, 12),
+                        request(raw, 16, TmemFirstRowParity::Even),
+                        [(base, 0), (base, 1), (next, 0), (next, 1)],
+                    )
+                } else {
+                    (
+                        tile(plain, 0, 0, active, mask, shift),
+                        size(0, low, 12, high),
+                        request(16, raw, TmemFirstRowParity::Even),
+                        match base {
+                            1023 => [(0, 255), (0, 256), (1, 255), (1, 256)],
+                            802 => [(0, 34), (0, 35), (1, 34), (1, 35)],
+                            _ => [(0, base), (0, next), (1, base), (1, next)],
+                        },
+                    )
+                };
+                let prepared = PreparedTextureSampler::try_new(
+                    desc,
+                    bounds,
+                    TextureLutMode::Disabled,
+                    TextureFilter::Bilinear,
+                )
+                .unwrap();
+                let bound = prepared.bind(&state);
+                for point in [
+                    address_point_texel(desc, bounds, req),
+                    bound.address_point(req),
+                ] {
+                    assert_eq!((point.column(), point.row()), expected[0]);
+                }
+                for cell in [
+                    address_texture_cell(desc, bounds, req),
+                    bound.address_cell(req),
+                ] {
+                    assert_eq!(corner_coordinates(cell), expected);
+                    assert_eq!(
+                        (cell.fractions().s_five_bit(), cell.fractions().t_five_bit()),
+                        if s_axis { (0, 16) } else { (16, 0) }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_axis_with_clamp_off_ignores_reversed_extent() {
+        let reversed = size(12, 0, 4, 0);
         let addressed = address_point_texel(
             tile(mode(false, false), 2, 0, mode(false, false), 1, 0),
             reversed,
             request(3 * 32, 0, TmemFirstRowParity::Odd),
-        )
-        .unwrap();
+        );
         assert_eq!(addressed.column(), 0);
         assert_eq!(addressed.first_row_parity(), TmemFirstRowParity::Odd);
 
@@ -2036,8 +2135,7 @@ mod tests {
             tile(mode(false, false), 2, 0, mode(false, false), 3, 0),
             size(12, 12, 4, 4),
             request(143, 79, TmemFirstRowParity::Odd),
-        )
-        .unwrap();
+        );
         assert_eq!(
             (cell.fractions().s_five_bit(), cell.fractions().t_five_bit()),
             (15, 15)
@@ -2051,57 +2149,41 @@ mod tests {
     }
 
     #[test]
-    fn addressing_error_precedes_an_empty_state_read() {
+    fn reversed_clamp_preserves_physical_read_errors() {
         let state = PhysicalTmemState::try_new().unwrap();
-        let error = sample_committed_point(
-            &state,
-            tile(mode(false, false), 0, 0, mode(false, false), 1, 0),
-            size(12, 0, 4, 0),
-            request(0, 0, TmemFirstRowParity::Even),
-            TextureLutMode::Disabled,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            PointSampleError::Address(PointAddressError::ReversedClampExtent {
-                axis: TextureAxis::S,
-                ..
-            })
-        ));
-        assert!(!error.to_string().is_empty());
-        assert!(std::error::Error::source(&error).is_some());
-
-        let cell_error = gather_committed_texture_cell(
-            &state,
-            tile(mode(false, false), 0, 0, mode(false, false), 1, 0),
-            size(12, 0, 4, 0),
-            request(0, 0, TmemFirstRowParity::Even),
-            TextureLutMode::Disabled,
-        )
-        .unwrap_err();
-        assert_eq!(
-            cell_error,
-            TextureCellSampleError::Address(PointAddressError::ReversedClampExtent {
-                axis: TextureAxis::S,
-                low_raw: 12,
-                high_raw: 4,
-            })
+        let desc = TileDescriptor::from_wire(
+            ImageFormat::Rgba,
+            PixelSize::Bits32,
+            1,
+            TmemWordAddress::try_new(256).unwrap(),
+            0,
+            mode(false, false),
+            0,
+            0,
+            mode(false, false),
+            0,
+            0,
         );
-        assert!(!cell_error.to_string().is_empty());
-        assert!(std::error::Error::source(&cell_error).is_some());
-
+        let bounds = size(4, 4, 0, 0);
+        let req = request(0, 0, TmemFirstRowParity::Even);
+        let source = PhysicalTexelReadError::Rgba32BaseOutsideLowHalf {
+            byte_address: 0x800,
+        };
+        let point = sample_committed_point(&state, desc, bounds, req, TextureLutMode::Disabled)
+            .unwrap_err();
+        assert_eq!(point, PointSampleError::Read(source));
+        assert!(std::error::Error::source(&point).is_some());
+        let cell =
+            gather_committed_texture_cell(&state, desc, bounds, req, TextureLutMode::Disabled)
+                .unwrap_err();
         assert_eq!(
-            address_texture_cell(
-                tile(mode(false, false), 1, 0, mode(false, false), 0, 0),
-                size(12, 12, 4, 4),
-                request(0, 0, TmemFirstRowParity::Even),
-            ),
-            Err(PointAddressError::ReversedClampExtent {
-                axis: TextureAxis::T,
-                low_raw: 12,
-                high_raw: 4,
-            })
+            cell,
+            TextureCellSampleError::Read {
+                corner: TextureCellCorner::UpperLeft,
+                source
+            }
         );
+        assert!(std::error::Error::source(&cell).is_some());
     }
 
     #[test]

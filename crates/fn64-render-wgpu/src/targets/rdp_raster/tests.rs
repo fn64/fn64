@@ -940,6 +940,307 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
 
 #[cfg(feature = "host-gpu-tests")]
 #[test]
+fn reversed_clamp_filtered_triangle_mirrors_the_endpoint_on_gpu() {
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = super::gpu::GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let key = test_key(8, 8, ColorTargetFormat::Rgba16);
+    let (tmem, _) = make_rgba16_tmem_snapshot(8, 8, 1);
+    let mut descriptor = crate::targets::POWER_ON_NEUTRAL_TILE.0;
+    descriptor.format = NeutralImageFormat::Rgba;
+    descriptor.size = NeutralPixelSize::Bits16;
+    descriptor.line_words = 2;
+    descriptor.s_mode = NeutralTileAddressMode {
+        mirror: true,
+        clamp: true,
+    };
+    descriptor.mask_s = 2;
+    let tile = TexrectTileBinding::try_from_neutral(
+        descriptor,
+        fn64_render::NeutralTileSize {
+            low_s: 0xff0,
+            high_s: 4,
+            low_t: 0,
+            high_t: 28,
+        },
+    )
+    .unwrap();
+    let mode = one_cycle_bilerp_other_mode();
+    let tri = make_test_raw_triangle(
+        0x0a,
+        true,
+        0,
+        4,
+        8,
+        0,
+        8,
+        8,
+        0,
+        0,
+        0,
+        None,
+        Some(([48 << 16, 0, 0], [0; 3], [0; 3])),
+        None,
+    );
+    let op = RdpRawTriangleOp::try_new(
+        key,
+        mode,
+        tri,
+        TexrectShading::new(
+            combine_tex0_x_prim_one_cycle(),
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0xffff_ffff),
+        ),
+        TexrectBlendRegisters::default(),
+        Some(RdpTriangleTexture::new(tile, tmem, mode)),
+        None,
+        full_scissor(8, 8),
+    )
+    .unwrap()
+    .unwrap();
+    let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op)]).unwrap();
+    let mut gs = gpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let mut cs = cpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let gf = gpu
+        .submit_batch(&mut gs, RdpBatchDepthAttachment::None, &batch)
+        .unwrap();
+    let actual = gpu.readback_surface(&gs, gf.color_fence()).unwrap();
+    let cf = cpu
+        .submit_batch(&mut cs, RdpBatchDepthAttachment::None, &batch)
+        .unwrap();
+    let host = cpu.readback_surface(&cs, cf.color_fence()).unwrap();
+    assert_eq!(actual.bytes, host.bytes);
+    assert_eq!(actual.coverage.cells(), host.coverage.cells());
+    // S=1.5 clamps to 5. Mirror with mask 2 selects texel (2,0), fraction zero.
+    let expected = (13u16 << 11) | (13 << 6) | (11 << 1) | 1;
+    assert_eq!(&actual.bytes[36..38], &expected.to_be_bytes());
+    gpu.release_surface(gs).unwrap();
+    cpu.release_surface(cs).unwrap();
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn reversed_clamp_rasterizes_point_and_filtered_rectangles_on_gpu() {
+    let (tmem, normal) = make_rgba16_tmem_snapshot(8, 8, 1);
+    let coord = |v| crate::TileCoordinate::try_new(v).unwrap();
+    let reversed = TexrectTileBinding::new(
+        normal.descriptor(),
+        crate::TileSize::from_coordinates(coord(0xff0), coord(0xff8), coord(4), coord(8)),
+    );
+    check_reversed_rectangles(tmem, reversed, |x, y| {
+        // Input increments by half a texel. S reaches 1 at column 2 and
+        // T reaches 2 at row 4. The synthetic source then selects (5,4).
+        let u = if x < 2 { 0 } else { 5u16 };
+        let v = if y < 4 { 0 } else { 4u16 };
+        ((3 * u + v + 7) << 11)
+            | (((5 * v + u + 11) & 31) << 6)
+            | ((((u ^ v) * 3 + 5) & 31) << 1)
+            | 1
+    });
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn reversed_clamp_gpu_exposes_zero_weight_neighbors() {
+    // The three-nearest filter can assign zero weight to these taps.
+    // Check the production shader's addressed cell before interpolation.
+    let (device, queue) = request_host_gpu_device();
+    let source = [
+        crate::shader_manifest::TMEM_SAMPLE_WGSL,
+        r#"
+@group(0) @binding(0) var<storage, read_write> taps: array<vec4<u32>, 5>;
+@compute @workgroup_size(1)
+fn inspect_taps(@builtin(global_invocation_id) id: vec3<u32>) {
+    var tile: TileBindingParams;
+    tile.low_s = 4u;
+    tile.low_t = 4u;
+    tile.mask_s = 11u;
+    tile.mask_t = 11u;
+    tile.mode_s_clamp = 1u;
+    tile.mode_t_clamp = 1u;
+    var raw = 0i;
+    switch id.x {
+        case 1u: { tile.mode_s_mirror = 1u; tile.mode_t_mirror = 1u; }
+        case 2u: { tile.mask_t = 0u; }
+        case 3u: { tile.mode_s_clamp = 0u; tile.mode_t_clamp = 0u; }
+        case 4u: {
+            tile.low_s = 0u; tile.low_t = 0u;
+            tile.high_s = 4092u; tile.high_t = 4092u;
+            raw = 511i * 32i;
+        }
+        default: {}
+    }
+    let cell = address_texture_cell_wgsl(tile, raw, raw);
+    taps[id.x] = vec4<u32>(cell.s0, cell.s1, cell.t0, cell.t1);
+}
+"#,
+    ]
+    .concat();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("inspect_taps"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let expected: [[u32; 4]; 5] = [
+        [1023, 0, 255, 0],
+        [1023, 1023, 255, 255],
+        [1023, 0, 255, 256],
+        [2047, 0, 2047, 0],
+        [511, 512, 511, 512],
+    ];
+    let result = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: std::mem::size_of_val(&expected) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: result.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(expected.len() as u32, 1, 1);
+    }
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &result.slice(..), move |buf| {
+        tx.send(buf).unwrap();
+    });
+    let timeout = std::time::Duration::from_secs(30);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(timeout),
+        })
+        .unwrap();
+    let bytes = rx.recv_timeout(timeout).unwrap().unwrap();
+    let observed = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(observed, expected.as_flattened());
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn reversed_clamp_t_chooses_the_low_row_on_gpu() {
+    let mut proj = TmemGpuProjection {
+        bytes: [0; fn64_render_ir::TMEM_BYTES as usize],
+        validity_words: [u32::MAX; TMEM_VALIDITY_WORDS],
+    };
+    proj.bytes[..2].copy_from_slice(&0xf801u16.to_be_bytes());
+    proj.bytes[0x800..0x802].copy_from_slice(&0x003fu16.to_be_bytes());
+    let mut desc = crate::targets::POWER_ON_NEUTRAL_TILE.0;
+    desc.format = NeutralImageFormat::Rgba;
+    desc.size = NeutralPixelSize::Bits16;
+    desc.line_words = 1;
+    desc.t_mode.clamp = true;
+    desc.mask_t = 9;
+    let tile = TexrectTileBinding::try_from_neutral(
+        desc,
+        NeutralTileSize {
+            low_s: 0,
+            high_s: 0,
+            low_t: 0xc00,
+            high_t: 0,
+        },
+    )
+    .unwrap();
+    // The masked endpoint is 256. Row zero is red, row 256 is blue.
+    check_reversed_rectangles(TmemSnapshot::new(proj), tile, |_, _| 0xf801);
+}
+
+#[cfg(feature = "host-gpu-tests")]
+fn check_reversed_rectangles(
+    tmem: TmemSnapshot,
+    reversed: TexrectTileBinding,
+    pixel: impl Fn(usize, usize) -> u16,
+) {
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = super::gpu::GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let key = test_key(8, 8, ColorTargetFormat::Rgba16);
+    for mode in [one_cycle_point_other_mode(), one_cycle_bilerp_other_mode()] {
+        let draw = TexrectDraw::try_from_viewport_and_texcoords(
+            RectViewportPixels {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: 8,
+            },
+            [0.0, 0.0],
+            [4.0, 4.0],
+        )
+        .unwrap();
+        let op = RdpTexRectOp::try_new(
+            mode,
+            draw,
+            crate::targets::TexrectTileBindings::single(reversed),
+            tmem.clone(),
+            TextureLutMode::Disabled,
+            TexrectShading::new(
+                combine_tex0_x_prim_one_cycle(),
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0xffff_ffff),
+            ),
+            TexrectBlendRegisters::default(),
+            Some(full_scissor(8, 8)),
+        )
+        .unwrap();
+        let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(op)]).unwrap();
+        let mut gs = gpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let mut cs = cpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let gf = gpu
+            .submit_batch(&mut gs, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let actual = gpu.readback_surface(&gs, gf.color_fence()).unwrap();
+        let cf = cpu
+            .submit_batch(&mut cs, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let host = cpu.readback_surface(&cs, cf.color_fence()).unwrap();
+        assert_eq!(actual.bytes, host.bytes);
+        assert_eq!(actual.coverage.cells(), host.coverage.cells());
+        for y in 0..8 {
+            for x in 0..8 {
+                let expected = pixel(x, y);
+                let idx = (y * 8 + x) * 2;
+                assert_eq!(
+                    &actual.bytes[idx..idx + 2],
+                    &expected.to_be_bytes(),
+                    "at {x},{y}"
+                );
+            }
+        }
+        gpu.release_surface(gs).unwrap();
+        cpu.release_surface(cs).unwrap();
+    }
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
 fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     use super::gpu::GpuRdpRasterBackend;
 
@@ -1183,34 +1484,10 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
         Err(RdpRasterError::GpuUnsupported(_))
     ));
 
-    // 4. Sticky per-surface sampler error status: a reversed clamp extent in batch 1 (a
-    // shader-side refusal; never-loaded TMEM reads power-on zero and no longer refuses) is
-    // NOT erased by a subsequent clean fill in batch 2, and does NOT taint a second
-    // independent surface!
-    let reversed_tile = TexrectTileBinding::new(
-        tile.descriptor(),
-        crate::TileSize::from_coordinates(
-            crate::TileCoordinate::try_new(8).unwrap(),
-            tile.size().low_t(),
-            crate::TileCoordinate::try_new(4).unwrap(),
-            tile.size().high_t(),
-        ),
-    );
-    let bad_tmem_op = RdpTexRectOp::try_new(
-        one_cycle_point_other_mode(),
-        small_draw,
-        crate::targets::TexrectTileBindings::single(reversed_tile),
-        tmem.clone(),
-        TextureLutMode::Disabled,
-        TexrectShading::new(
-            combine_tex0_x_prim_one_cycle(),
-            Color4::from_wire(0),
-            PrimColor::from_wire(0, 0xffff_ffff),
-        ),
-        TexrectBlendRegisters::default(),
-        Some(full_scissor(16, 16)),
-    )
-    .unwrap();
+    // 4. A shader trap survives a clean fill but does not taint a second surface.
+    let mut trap_z = gpu
+        .create_z_buffer(test_z_key(0x40000, 16, 16), DepthSeed::MaxDepth)
+        .unwrap();
     let clean_fill = RdpFillRectOp::try_new(
         key,
         fill_other_mode(),
@@ -1226,8 +1503,8 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let _bad_f1 = gpu
         .submit_batch(
             &mut gpu_surf,
-            RdpBatchDepthAttachment::None,
-            &RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(bad_tmem_op)]).unwrap(),
+            RdpBatchDepthAttachment::Bound(&mut trap_z),
+            &interpenetrating_trap_batch(key),
         )
         .unwrap();
     let bad_f2 = gpu
@@ -1255,6 +1532,53 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     assert!(gpu.readback_surface(&clean_surf, clean_f).is_ok());
     gpu.release_surface(gpu_surf).unwrap();
     gpu.release_surface(clean_surf).unwrap();
+    gpu.release_z_buffer(trap_z).unwrap();
+}
+
+#[cfg(feature = "host-gpu-tests")]
+fn interpenetrating_trap_batch(key: ColorTargetKey) -> RdpDrawBatch {
+    let combine_shade = CombineParams::from_wire(
+        (15u32 << 5) | 31u32,
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32,
+    );
+    // Interpenetrating + IM_RD=1 on full existing coverage (8) + incoming coverage (8) => wraps -> sticky trap!
+    let tri_inter_wrap = make_test_raw_triangle(
+        0x0d,
+        true,
+        4,
+        10,
+        16,
+        4,
+        20,
+        20,
+        0,
+        0,
+        0,
+        Some([255 << 16, 0, 0, 255 << 16]),
+        None,
+        Some([0x1000_0000, 0, 0, 0]),
+    );
+    let inter_im_rd_mode = OtherMode::from_wire(
+        3u32 << 4,
+        0x0010 | 0x0020 | (1u32 << 6) | (1u32 << 10) | (2u32 << 8),
+    );
+    let op_inter_wrap = RdpRawTriangleOp::try_new(
+        key,
+        inter_im_rd_mode,
+        tri_inter_wrap,
+        TexrectShading::new(
+            combine_shade,
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0),
+        ),
+        TexrectBlendRegisters::default(),
+        None,
+        None,
+        full_scissor(key.extent().width(), key.extent().height()),
+    )
+    .unwrap()
+    .unwrap();
+    RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op_inter_wrap)]).unwrap()
 }
 
 #[cfg(feature = "host-gpu-tests")]
@@ -1950,41 +2274,7 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_a
     ));
     assert_eq!(backend.gpu_rdp_host_sync_state(key), None);
 
-    // Interpenetrating + IM_RD=1 on full existing coverage (8) + incoming coverage (8) => wraps -> sticky trap!
-    let tri_inter_wrap = make_test_raw_triangle(
-        0x0d,
-        true,
-        4,
-        10,
-        16,
-        4,
-        20,
-        20,
-        0,
-        0,
-        0,
-        Some([255 << 16, 0, 0, 255 << 16]),
-        None,
-        Some([0x1000_0000, 0, 0, 0]),
-    );
-    let inter_im_rd_mode = OtherMode::from_wire(
-        3u32 << 4,
-        0x0010 | 0x0020 | (1u32 << 6) | (1u32 << 10) | (2u32 << 8),
-    );
-    let op_inter_wrap = RdpRawTriangleOp::try_new(
-        key,
-        inter_im_rd_mode,
-        tri_inter_wrap,
-        TexrectShading::new(combine_shade, Color4::from_wire(0), PrimColor::from_wire(0, 0)),
-        TexrectBlendRegisters::default(),
-        None,
-        None,
-        full_scissor(32, 24),
-    )
-    .unwrap()
-    .unwrap();
-    let trap_batch =
-        RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op_inter_wrap)]).unwrap();
+    let trap_batch = interpenetrating_trap_batch(key);
     let trap_fences = backend
         .submit_gpu_rdp_batch(
             SurfaceSeed::ZeroedFullCoverage,

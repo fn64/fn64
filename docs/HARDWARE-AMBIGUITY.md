@@ -415,6 +415,9 @@ that path.
     `targets/fragment/shading.rs`), and per pixel under the LOD stage.
   - `tmem.gpu_tile_footprint` per GPU draw whose tile rows cover a
     never-loaded word (`TmemGpuProjection::tile_footprint_has_unwritten`).
+    For reversed clamp bounds it checks the two endpoints and adjacent
+    taps after addressing on each axis, excluding the gap between them
+    (render-wgpu README M4.3.3d).
     `shaders/tmem_sample.wgsl` reads such bytes as 0 and does not report
     them, so this counts draws that may read power-on bytes, not reads.
   A real load-emulation bug looks the same as power-on state, so it shows up

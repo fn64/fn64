@@ -1012,8 +1012,9 @@ The accelerated wave keeps dependency-safe work active in parallel:
     reader. An already-quantized signed S10.5 coordinate is shifted using the
     tile's four-bit encoding, reduced by the exact S10.2 low endpoint in
     integer five-fraction-bit space, floored with Euclidean division, and
-    addressed clamp-before-mirror/mask; mask zero implies clamp and a required
-    reversed clamp extent rejects before any physical read. Composition with
+    addressed clamp-before-mirror/mask. Mask zero implies clamp. Inverted
+    integer bounds use the inclusive high test and ten-bit endpoint
+    difference documented in the render-wgpu README. Composition with
     `read_committed_texel` preserves its exact state/generation identity and
     typed failures. First-row parity remains explicit caller input: the
     reference lane's render-ULT derivation and pinned RT64 raw-TMEM shader's

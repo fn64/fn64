@@ -158,10 +158,8 @@ fn set_tile(tile: u32, line: u32, tmem: u32) -> [u32; 2] {
 /// Field placement is `tmem::wire`'s own `tile_size` decode read
 /// backwards: **low** S/T live in w0 (bits 23:12 and 11:0), **high**
 /// S/T in w1 (same two positions), and the tile index in w1 bits 26:24.
-/// All four are raw 10.2 fixed-point fields. Getting this pair the
-/// wrong way round is not a silent error -- it produced a
-/// `ReversedClampExtent` refusal naming `low 0x01c, high 0x000`, which
-/// is how the swap was caught.
+/// All four are raw 10.2 fixed-point fields. Swapping the two pairs
+/// can still produce an addressable tile with different clamp endpoints.
 fn set_tile_size_words(tile: u32, high_s: u32, high_t: u32) -> [u32; 2] {
     [
         word(SET_TILE_SIZE_OPCODE, 0),

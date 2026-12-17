@@ -17,7 +17,7 @@ pub(crate) struct PreparedRawTriangleRaster<'a, S: TmemByteSource + ?Sized> {
     shading: TexrectShading,
     base_inputs: crate::CombinerInputs,
     shade: Option<[triangle_span::AttributePlane; 4]>,
-    texture_planes: Option<[triangle_span::AttributePlane; 3]>,
+    pub(super) texture_planes: Option<[triangle_span::AttributePlane; 3]>,
     texture: Option<(TexrectTileBinding, &'a S, TextureLutMode)>,
     perspective: bool,
     blend_state: crate::BlendModeState,
@@ -52,7 +52,10 @@ pub(crate) struct PreparedRawTriangleRowBinAttempt {
 
 fn row_bin_error_key(error: &(usize, TexrectExecutionError)) -> (usize, u32, u32) {
     match &error.1 {
-        TexrectExecutionError::Sample { column, row, .. } => (error.0, *row, *column),
+        TexrectExecutionError::Sample { column, row, .. }
+        | TexrectExecutionError::TriangleAttributeSampleMissing { column, row } => {
+            (error.0, *row, *column)
+        }
         _ => (error.0, u32::MAX, u32::MAX),
     }
 }

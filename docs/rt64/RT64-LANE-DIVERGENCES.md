@@ -538,6 +538,12 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   (docs/HARDWARE-AMBIGUITY.md entry 12); the diagnostic GPU `triangle_pipeline` fragment shader binds a single texture
   sample to both inputs.
 
+  For a reversed clamped tile+1, the reference can reject `TEXEL1` because
+  it has no decoded tile image. Wgpu addresses the physical tile using the
+  ten-bit endpoint difference (render-wgpu README M4.3.3d). The
+  `cross_backend_differential_texrect_texel1_and_texel1_alpha` fixture pins
+  that limitation and checks that both lanes ignore an unused tile+1.
+
 ### D31 — `TexrectDraw` rejected half-open `1024.0` and multi-wrap S10.5 endpoints with `TexcoordOutOfRange` · **MULTI-TITLE TEXRECT PARITY**
 
 - **wgpu** `crates/fn64-render-wgpu/src/targets/texrect/geometry.rs:48-67`

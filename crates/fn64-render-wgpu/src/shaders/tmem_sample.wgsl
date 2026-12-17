@@ -204,15 +204,10 @@ struct TileBindingParams {
 // binding / an out-of-bounds address / an unsupported production format --
 // card §6's failure-semantics list. `STATUS_OK` mirrors
 // `direct_texel_decode.wgsl`/`three_nearest_filter.wgsl`'s own `STATUS_*`
-// convention. `NO_TILE_BINDING` and `REVERSED_EXTENT` are deliberately
-// distinct (card audit repair: "distinct reversed-extent and no-tile
-// statuses") -- a missing `TileDescriptor` snapshot and a clamped axis whose
-// `high < low` (`PointAddressError::ReversedClampExtent` on the CPU oracle)
-// are different failure causes and must not collapse into one status code.
+// convention. Status 3 was retired when inverted clamp bounds became addressable.
 const TMEM_SAMPLE_STATUS_OK: u32 = 0u;
 const TMEM_SAMPLE_STATUS_NO_TILE_BINDING: u32 = 1u;
 const TMEM_SAMPLE_STATUS_INVALID_BYTE: u32 = 2u;
-const TMEM_SAMPLE_STATUS_REVERSED_EXTENT: u32 = 3u;
 const TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT: u32 = 4u;
 // The enabled-TLUT canonical-source refusal, mirroring `tmem/read.rs`'s
 // `validate_address_scope` -> `PhysicalTexelReadError::
@@ -529,16 +524,29 @@ fn relative_axis_coordinate(
     raw_s10_5: i32,
     shift: u32,
     low_raw: u32,
+    high_raw: u32,
+    clamps: bool,
     base_texel: ptr<function, i32>,
     fraction_five_bit: ptr<function, u32>,
 ) {
+    let reversed = clamps && (high_raw >> 2u) < (low_raw >> 2u);
+    // Presentation taps can enter with wider coordinates than the guest S10.5.
+    let raw = select(raw_s10_5, clamp(raw_s10_5, -32768i, 32767i), reversed);
     var shifted: i32;
     if shift == 0u {
-        shifted = raw_s10_5;
+        shifted = raw;
     } else if shift <= 10u {
-        shifted = raw_s10_5 >> shift;
+        shifted = raw >> shift;
     } else {
-        shifted = raw_s10_5 * (1i << (16u - shift));
+        shifted = raw * (1i << (16u - shift));
+    }
+    // Same inclusive high-edge test and ten-bit difference as ReversedClamp.
+    if reversed {
+        let endpoint = ((high_raw >> 2u) - (low_raw >> 2u)) & 1023u;
+        let signed_coord = (shifted << 16u) >> 16u;
+        *base_texel = select(0i, i32(endpoint), signed_coord >= i32(high_raw) * TILE_TO_TEXEL_FRACTION_SCALE);
+        *fraction_five_bit = 0u;
+        return;
     }
     let origin = i32(low_raw) * TILE_TO_TEXEL_FRACTION_SCALE;
     let relative = shifted - origin;
@@ -570,7 +578,7 @@ fn address_axis_texel(
 ) -> u32 {
     let clamps = mask == 0u || clamp_bit;
     var coordinate = coordinate_in;
-    if clamps {
+    if clamps && (high_raw >> 2u) >= (low_raw >> 2u) {
         let low_integer = i32(low_raw >> 2u);
         let high_integer = i32(high_raw >> 2u);
         let dimension = high_integer - low_integer + 1i;
@@ -579,8 +587,10 @@ fn address_axis_texel(
     if mask == 0u {
         return u32(coordinate);
     }
-    let low_mask = (1i << mask) - 1i;
-    if mirror && (coordinate & (1i << mask)) != 0i {
+    let reversed = clamps && (high_raw >> 2u) < (low_raw >> 2u);
+    let bits = select(mask, min(mask, 10u), reversed);
+    let low_mask = (1i << bits) - 1i;
+    if mirror && (coordinate & (1i << bits)) != 0i {
         return u32((~coordinate) & low_mask);
     }
     return u32(coordinate & low_mask);
@@ -588,10 +598,7 @@ fn address_axis_texel(
 
 // `address_texture_cell` (`tmem/sample.rs`): addresses all four corners of
 // the integer cell containing one S10.5 point, plus the cell's own 5-bit
-// S/T fractions. `out_ok` is false only when a clamped axis has a reversed
-// extent (`PointAddressError::ReversedClampExtent`) -- this slice's frozen
-// fixture never exercises that branch, but it is still checked and
-// propagated as a named failure (card §6), never silently ignored.
+// S/T fractions.
 struct AddressedCellWgsl {
     s0: u32,
     s1: u32,
@@ -605,31 +612,16 @@ fn address_texture_cell_wgsl(
     tile: TileBindingParams,
     raw_s: i32,
     raw_t: i32,
-    out_ok: ptr<function, bool>,
 ) -> AddressedCellWgsl {
     var result: AddressedCellWgsl;
-    *out_ok = true;
-
-    if tile.mode_s_clamp == 0u && tile.mask_s != 0u {
-        // Non-clamped axis: reversed-extent check does not apply (matches
-        // `address_axis_texel`'s own `clamps` gate).
-    } else if tile.high_s >> 2u < tile.low_s >> 2u {
-        *out_ok = false;
-    }
-    if tile.mode_t_clamp == 0u && tile.mask_t != 0u {
-    } else if tile.high_t >> 2u < tile.low_t >> 2u {
-        *out_ok = false;
-    }
-    if !(*out_ok) {
-        return result;
-    }
-
     var base_s: i32;
     var frac_s: u32;
-    relative_axis_coordinate(raw_s, tile.shift_s, tile.low_s, &base_s, &frac_s);
+    relative_axis_coordinate(raw_s, tile.shift_s, tile.low_s, tile.high_s,
+        tile.mask_s == 0u || tile.mode_s_clamp != 0u, &base_s, &frac_s);
     var base_t: i32;
     var frac_t: u32;
-    relative_axis_coordinate(raw_t, tile.shift_t, tile.low_t, &base_t, &frac_t);
+    relative_axis_coordinate(raw_t, tile.shift_t, tile.low_t, tile.high_t,
+        tile.mask_t == 0u || tile.mode_t_clamp != 0u, &base_t, &frac_t);
 
     let mirror_s = tile.mode_s_mirror != 0u;
     let clamp_s = tile.mode_s_clamp != 0u;
@@ -640,6 +632,12 @@ fn address_texture_cell_wgsl(
     result.s1 = address_axis_texel(base_s + 1i, tile.low_s, tile.high_s, mirror_s, clamp_s, tile.mask_s);
     result.t0 = address_axis_texel(base_t, tile.low_t, tile.high_t, mirror_t, clamp_t, tile.mask_t);
     result.t1 = address_axis_texel(base_t + 1i, tile.low_t, tile.high_t, mirror_t, clamp_t, tile.mask_t);
+    if (clamp_t || tile.mask_t == 0u) && (tile.high_t >> 2u) < (tile.low_t >> 2u) {
+        // sample_texture reduces T after masking and preserves the bounded neighbor delta.
+        let delta = max(i32(result.t1) - i32(result.t0), -255i);
+        result.t0 &= 255u;
+        result.t1 = u32(i32(result.t0) + delta);
+    }
     result.sf = frac_s;
     result.tf = frac_t;
     return result;
@@ -712,13 +710,7 @@ fn sample_committed_rgba16_three_nearest(
         return result;
     }
 
-    var addressed_ok = false;
-    let cell = address_texture_cell_wgsl(tile, raw_s, raw_t, &addressed_ok);
-    if !addressed_ok {
-        result.status = TMEM_SAMPLE_STATUS_REVERSED_EXTENT;
-        return result;
-    }
-
+    let cell = address_texture_cell_wgsl(tile, raw_s, raw_t);
     let sf = i32(cell.sf);
     let tf = i32(cell.tf);
     let lower = sf + tf <= TEXEL_FRACTION_SCALE;
@@ -778,18 +770,14 @@ fn sample_committed_rgba16_point_bound(raw_s: i32, raw_t: i32) -> TmemSampleResu
 
     let clamp_s = tmem_tile_binding.mask_s == 0u || tmem_tile_binding.mode_s_clamp != 0u;
     let clamp_t = tmem_tile_binding.mask_t == 0u || tmem_tile_binding.mode_t_clamp != 0u;
-    if (clamp_s && tmem_tile_binding.high_s >> 2u < tmem_tile_binding.low_s >> 2u)
-        || (clamp_t && tmem_tile_binding.high_t >> 2u < tmem_tile_binding.low_t >> 2u) {
-        result.status = TMEM_SAMPLE_STATUS_REVERSED_EXTENT;
-        return result;
-    }
-
     var base_s = 0i;
     var frac_s = 0u;
-    relative_axis_coordinate(raw_s, tmem_tile_binding.shift_s, tmem_tile_binding.low_s, &base_s, &frac_s);
+    relative_axis_coordinate(raw_s, tmem_tile_binding.shift_s, tmem_tile_binding.low_s, tmem_tile_binding.high_s,
+        clamp_s, &base_s, &frac_s);
     var base_t = 0i;
     var frac_t = 0u;
-    relative_axis_coordinate(raw_t, tmem_tile_binding.shift_t, tmem_tile_binding.low_t, &base_t, &frac_t);
+    relative_axis_coordinate(raw_t, tmem_tile_binding.shift_t, tmem_tile_binding.low_t, tmem_tile_binding.high_t,
+        clamp_t, &base_t, &frac_t);
     let column = address_axis_texel(
         base_s,
         tmem_tile_binding.low_s,
@@ -798,7 +786,7 @@ fn sample_committed_rgba16_point_bound(raw_s: i32, raw_t: i32) -> TmemSampleResu
         tmem_tile_binding.mode_s_clamp != 0u,
         tmem_tile_binding.mask_s,
     );
-    let row = address_axis_texel(
+    var row = address_axis_texel(
         base_t,
         tmem_tile_binding.low_t,
         tmem_tile_binding.high_t,
@@ -806,6 +794,9 @@ fn sample_committed_rgba16_point_bound(raw_s: i32, raw_t: i32) -> TmemSampleResu
         tmem_tile_binding.mode_t_clamp != 0u,
         tmem_tile_binding.mask_t,
     );
+    if clamp_t && (tmem_tile_binding.high_t >> 2u) < (tmem_tile_binding.low_t >> 2u) {
+        row &= 255u;
+    }
     var ok = false;
     result.color = tmem_sample_texel(tmem_tile_binding, column, row, &ok);
     result.status = select(TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_OK, ok);

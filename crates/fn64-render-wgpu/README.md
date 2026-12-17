@@ -619,11 +619,40 @@ allocation-free CPU point path over that reader. Its input coordinates are
 already-quantized signed S10.5 values: each axis applies the tile's public
 shift encoding, subtracts the exact S10.2 low endpoint in five-fraction-bit
 integer space, selects the containing texel with Euclidean division, and
-applies clamp before mirror/mask. Mask zero implies clamp. A required reversed
-clamp extent is a typed error; a nonzero-mask axis with clamp clear does not
-consult that unused extent. The sampler then delegates all physical address,
-validity, format, CI, and TLUT behavior to `read_committed_texel`, preserving
-its state/generation snapshot identity and errors.
+applies clamp before mirror/mask. Mask zero implies clamp. A nonzero-mask
+axis with clamp clear ignores the high endpoint. The sampler delegates
+physical addressing, validity, format, CI, and TLUT behavior to
+`read_committed_texel`, preserving its state/generation snapshot identity
+and errors.
+
+For a clamped axis whose high **integer** endpoint is below its low one,
+the Rust and WGSL samplers compare the shifted signed S10.5 coordinate
+with the inclusive high edge before subtracting the origin. Below that
+edge the base is zero. At or above it the base is the difference of the
+integer endpoints modulo 1024. The fraction is zero in both cases.
+For example, raw 10.2 bounds `0xffc..0x004` give base 2 at a shifted
+coordinate of 1.0 texel (raw S10.5 value 32). Changing the high edge to
+`0x005` moves the transition to 1.25 texels, so 1.0 then gives base 0.
+Filtering forms the neighbor at base + 1 before applying mirror and mask
+to each tap. On a reversed clamped axis the effective mask width is at
+most ten bits. For reversed T, take the low byte of the masked base row,
+then add the original masked neighbor difference bounded below by −255.
+This preserves a carry from 255 to 256 and permits a wrap from 255 to 0.
+Ordinary extents and masked axes with clamp clear keep their existing
+addressing.
+
+The GPU `NeverWritten` census checks the words for the zero and high
+endpoints and their neighbors on each reversed clamped axis. It checks
+the combinations of those S and T taps without counting untouched gaps
+between them. This remains a per-draw estimate of possible reads.
+
+The behavioral source is MIT paraLLEl-RDP at
+commit `1cecd042b`, `parallel-rdp/rdp_device.cpp`
+(`op_set_tile`) and `parallel-rdp/shaders/texture.h`
+([`clamp_and_shift_coord`](https://github.com/Themaister/parallel-rdp/blob/1cecd042b2619bc505c12bfdc713808386f2b54d/parallel-rdp/shaders/texture.h#L319-L342)
+and `sample_texture`, lines 502–522). This is a sampler model without
+silicon verification. The reference renderer can reject the corresponding
+tile image and supplies no texel oracle in that case.
 
 `PointSampleRequest` still requires explicit `TmemFirstRowParity`. The
 reference lane derives parity from the render tile's ULT while pinned RT64's
@@ -2235,13 +2264,9 @@ tile's `format`/`pixel_size` wire codes; `tmem_sample.wgsl`'s
 runs, reporting `TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT` for anything else —
 never a silent fallback to treating unknown bytes as RGBA16.
 
-**Distinct failure statuses** (an audit repair from this slice's own
-verification pass): `TMEM_SAMPLE_STATUS_NO_TILE_BINDING` (missing tile
-snapshot) and `TMEM_SAMPLE_STATUS_REVERSED_EXTENT`
-(`address_texture_cell_wgsl`'s clamped-axis `high < low` check, mirroring
-the CPU oracle's `PointAddressError::ReversedClampExtent`) are separate
-codes, not collapsed into one — a missing `TileDescriptor` and a reversed
-clamp extent are different failure causes.
+A missing tile snapshot still reports `TMEM_SAMPLE_STATUS_NO_TILE_BINDING`.
+The former reversed-extent status (3) is retired. Point and three-nearest
+sampling both apply the clamped-axis rule described under M4.3.3d.
 
 **Independent verification against implementation (this slice's own
 correction, not a copy of the card's prose):**

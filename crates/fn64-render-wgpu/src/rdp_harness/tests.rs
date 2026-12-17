@@ -4427,9 +4427,8 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
             .execute_raw_dpc(bound)
             .expect("TEXEL1 over an undefined tile1 reads power-on state");
 
-        // Negative control B: Reversed clamped extent on tile 5 (`uls > lrs`) makes tile 5 unbindable
-        // on ReferenceBackend (`selects TEXEL1 without a decoded tile+1 image`) and fails sampling on
-        // WgpuBackend (`ReversedClampRange`), while a Texel0-only draw over that same reversed tile 5 succeeds on both!
+        // The reference cannot decode the reversed tile+1 as an image.
+        // Both ignore it for TEXEL0. Only wgpu can address it for TEXEL1.
         let mut with_reversed_tile5_texel0 = Vec::new();
         with_reversed_tile5_texel0.extend(set_tile_words(0, 2, 1, 0, 5, 0, 2, 0, 0, 2, 0, 0));
         with_reversed_tile5_texel0.extend(set_tile_size_words(5, 8, 0, 0, 0));
@@ -4490,15 +4489,9 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
         let bound2 = session2
             .finalize_and_submit(planned2, read_capture2)
             .unwrap();
-        let wgpu_err2 = wgpu_backend2
+        wgpu_backend2
             .execute_raw_dpc(bound2)
-            .expect_err("WgpuBackend must reject TEXEL1 when tile+1 has a reversed clamp extent");
-        assert!(
-            wgpu_err2.to_string().contains("reversed")
-                || wgpu_err2.to_string().contains("clamp")
-                || wgpu_err2.to_string().contains("texel fetch failed"),
-            "unexpected WgpuBackend error for reversed-clamp tile1: {wgpu_err2}"
-        );
+            .expect("TEXEL1 uses the ten-bit clamp endpoint of tile+1");
 
         // Negative control C: G_TL_LOD (TEX_LOD_EN = 1 << 16) + TEXEL1 must trap loudly with
         // UnsupportedLodTexel1 rather than silently sampling tile1 = (tile + 1) & 7.

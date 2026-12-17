@@ -448,7 +448,9 @@ impl TmemGpuProjection {
     /// from this check instead: a may-read census, one hit per draw.
     ///
     /// Whole 64-bit words per row, so the odd-row exchange cannot move a
-    /// byte outside it. Mask and wrap past the extent, and the TLUT entries
+    /// byte outside it. Reversed clamp bounds use just the two endpoint
+    /// pairs, including their neighbors. For ordinary extents, mask and
+    /// wrap past the extent, and the TLUT entries
     /// an index selects, are not followed.
     pub(crate) fn tile_footprint_has_unwritten(&self, tile: TileBindingParams) -> bool {
         const TMEM_WORDS: u32 = (TMEM_LEN / 8) as u32;
@@ -468,16 +470,43 @@ impl TmemGpuProjection {
         let low_half = split_banks || tile.lut_mode != TLUT_MODE_DISABLED;
         let word_mask = if low_half { TMEM_WORDS / 2 - 1 } else { TMEM_WORDS - 1 };
         let bits_per_texel = if split_banks { 16 } else { 4 << tile.pixel_size.min(2) };
-        let rows = extent(tile.low_t, tile.high_t, tile.mask_t).min(TMEM_WORDS);
+        use super::sample::{ReversedClamp, TextureAxis};
+        // Keep ordinary axes dense and reversed axes sparse. A column
+        // contributes its own whole word, never the intervening gap.
+        let rows = ReversedClamp::new(
+            TextureAxis::T,
+            tile.low_t,
+            tile.high_t,
+            tile.mask_t,
+            tile.mode_t_clamp != 0,
+            tile.mode_t_mirror != 0,
+        );
+        let columns = ReversedClamp::new(
+            TextureAxis::S,
+            tile.low_s,
+            tile.high_s,
+            tile.mask_s,
+            tile.mode_s_clamp != 0,
+            tile.mode_s_mirror != 0,
+        );
+        let row_count = extent(tile.low_t, tile.high_t, tile.mask_t).min(TMEM_WORDS);
         let row_words = (extent(tile.low_s, tile.high_s, tile.mask_s) * bits_per_texel)
             .div_ceil(64)
             .min(TMEM_WORDS);
+        let indices = |axis: Option<ReversedClamp>, count: u32, texels_per_unit: u32| {
+            let dense = if axis.is_some() { 0 } else { count };
+            (0..dense).chain(
+                axis.into_iter()
+                    .flat_map(ReversedClamp::footprint)
+                    .map(move |texel| texel / texels_per_unit),
+            )
+        };
         let word_written = |word: u32| {
             let bits = self.validity_words[(word / 4) as usize] >> ((word % 4) * 8);
             bits & 0xff == 0xff
         };
-        (0..rows).any(|row| {
-            (0..row_words).any(|offset| {
+        indices(rows, row_count, 1).any(|row| {
+            indices(columns, row_words, 64 / bits_per_texel).any(|offset| {
                 let word = (tile.tmem_word_address + row * tile.line_words + offset) & word_mask;
                 !word_written(word) || (split_banks && !word_written(word + TMEM_WORDS / 2))
             })
@@ -552,6 +581,95 @@ mod tests {
             ..tile
         }));
         assert!(!written_words([]).tile_footprint_has_unwritten(TileBindingParams::unbound()));
+    }
+
+    #[test]
+    fn reversed_clamp_footprint_detects_word_one_and_respects_disabled_clamp() {
+        let tile = TileBindingParams {
+            tmem_word_address: 0,
+            low_s: 0xff0,
+            high_s: 4,
+            high_t: 0,
+            ..rgba16_footprint_tile()
+        };
+        let first = written_words([0]);
+        assert!(first.tile_footprint_has_unwritten(tile));
+        assert!(!written_words([0, 1]).tile_footprint_has_unwritten(tile));
+        assert!(!first.tile_footprint_has_unwritten(TileBindingParams { mask_s: 4, ..tile }));
+        assert!(!first.tile_footprint_has_unwritten(TileBindingParams { bound: 0, ..tile }));
+        // Clamp to 5, then mirror to 2 and 1 with mask 2.
+        assert!(!first.tile_footprint_has_unwritten(TileBindingParams {
+            mask_s: 2,
+            mode_s_clamp: 1,
+            mode_s_mirror: 1,
+            ..tile
+        }));
+    }
+
+    #[test]
+    fn reversed_clamp_footprint_checks_sparse_tap_products_and_wraps() {
+        // S endpoints 0 and 15 use words 0, 3 and 4 with their neighbors.
+        // T endpoints 0 and 264 reduce to rows 0 and 8, plus 1 and 9.
+        let tile = TileBindingParams {
+            tmem_word_address: 510,
+            line_words: 8,
+            low_s: 0xfc4,
+            high_s: 0,
+            low_t: 0xbe0,
+            high_t: 0,
+            ..rgba16_footprint_tile()
+        };
+        let words = [510, 1, 2, 6, 9, 10, 62, 65, 66, 70, 73, 74];
+        assert!(!written_words(words).tile_footprint_has_unwritten(tile));
+        for missing in words {
+            assert!(
+                written_words(words.into_iter().filter(|w| *w != missing))
+                    .tile_footprint_has_unwritten(tile),
+                "missed {missing}"
+            );
+        }
+        let tlut = TileBindingParams {
+            lut_mode: 2,
+            ..tile
+        };
+        let low = words.map(|w| w & 255);
+        assert!(!written_words(low).tile_footprint_has_unwritten(tlut));
+        let split = TileBindingParams {
+            pixel_size: 3,
+            ..tile
+        };
+        assert!(written_words(low).tile_footprint_has_unwritten(split));
+        assert!(!written_words(low.into_iter().flat_map(|w| [w, w + 256]))
+            .tile_footprint_has_unwritten(split));
+    }
+
+    #[test]
+    fn reversed_clamp_footprint_caps_wide_masks_and_preserves_t_neighbor_carry() {
+        let tile = TileBindingParams {
+            tmem_word_address: 0,
+            low_s: 4,
+            high_s: 0,
+            high_t: 0,
+            mask_s: 11,
+            mode_s_clamp: 1,
+            ..rgba16_footprint_tile()
+        };
+        assert!(!written_words([0, 255]).tile_footprint_has_unwritten(tile));
+        let rows = TileBindingParams {
+            tmem_word_address: 0,
+            low_t: 0x804,
+            high_t: 0,
+            ..rgba16_footprint_tile()
+        };
+        assert!(written_words([0, 1, 255]).tile_footprint_has_unwritten(rows));
+        assert!(!written_words([0, 1, 255, 256]).tile_footprint_has_unwritten(rows));
+        assert!(
+            !written_words([0, 1, 255]).tile_footprint_has_unwritten(TileBindingParams {
+                mask_t: 9,
+                mode_t_clamp: 1,
+                ..rows
+            })
+        );
     }
 
     #[test]
@@ -935,7 +1053,7 @@ mod tests {
             7
         );
 
-        // Reversed clamp extent stays untouched so the shader still rejects it loudly.
+        // Preserve both endpoints for the shader’s ten-bit clamp difference.
         let reversed = TileBindingParams {
             low_s: 127 << 2,
             high_s: 63 << 2,

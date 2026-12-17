@@ -47,26 +47,8 @@ struct FixtureDraw<'a> {
     triangle: RawTriangle,
     declared: Vec<fn64_render_ir::ResourceAccess>,
     source: FixtureTmem<'a>,
-    /// Binds a tile whose clamped S extent is reversed, so every textured
-    /// pixel of this draw refuses at raster time.
+    /// Omit the texture planes after preparation to force a per-pixel failure.
     refuses: bool,
-}
-
-fn reversed_extent_tile() -> TexrectTileBinding {
-    let mut descriptor = crate::targets::POWER_ON_NEUTRAL_TILE.0;
-    descriptor.format = fn64_render::NeutralImageFormat::ColorIndex;
-    descriptor.line_words = 8;
-    descriptor.s_mode.clamp = true;
-    TexrectTileBinding::try_from_neutral(
-        descriptor,
-        fn64_render::NeutralTileSize {
-            low_s: 8,
-            low_t: 0,
-            high_s: 4,
-            high_t: 124,
-        },
-    )
-    .unwrap()
 }
 
 fn draws(sources: &'static [&'static BenchTmem]) -> Vec<FixtureDraw<'static>> {
@@ -96,7 +78,7 @@ fn prepare<'a>(
     draws
         .iter()
         .map(|draw| {
-            PreparedRawTriangleRaster::try_new_exact(
+            let mut prepared = PreparedRawTriangleRaster::try_new_exact(
                 candidate,
                 OtherMode::from_wire(0x0018_acff, 0x0f0a_7008),
                 &draw.triangle,
@@ -108,17 +90,17 @@ fn prepare<'a>(
                 TexrectBlendRegisters::default(),
                 &draw.declared,
                 Some(RawTriangleTexture {
-                    tile: if draw.refuses {
-                        reversed_extent_tile()
-                    } else {
-                        coverage_fog_tile_binding()
-                    },
+                    tile: coverage_fog_tile_binding(),
                     tmem: &draw.source,
                     lut_mode: crate::TextureLutMode::Rgba16,
                 }),
                 resident_len,
             )
-            .unwrap()
+            .unwrap();
+            if draw.refuses {
+                prepared.texture_planes = None;
+            }
+            prepared
         })
         .collect()
 }
@@ -235,7 +217,10 @@ fn scalar(
 
 fn error_key(error: &(usize, TexrectExecutionError)) -> (usize, u32, u32) {
     match &error.1 {
-        TexrectExecutionError::Sample { column, row, .. } => (error.0, *row, *column),
+        TexrectExecutionError::Sample { column, row, .. }
+        | TexrectExecutionError::TriangleAttributeSampleMissing { column, row } => {
+            (error.0, *row, *column)
+        }
         _ => (error.0, u32::MAX, u32::MAX),
     }
 }
