@@ -631,7 +631,11 @@ pub(super) fn resolve_unified_catalog_target(
             ..
         }) => match live.activate_for_fetch(target_pc, mem) {
             Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
-            Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::UnmappedPc { .. }) => {
+            Err(
+                GenerationLookupError::AotMiss(_)
+                | GenerationLookupError::NoGenerationMatched { .. }
+                | GenerationLookupError::UnmappedPc { .. },
+            ) => {
                 live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
                 Ok(UnifiedCatalogTargetV1::Dynamic {
                     source_bank,
@@ -664,6 +668,44 @@ pub(super) fn resolve_unified_catalog_target(
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]
+fn resolve_unified_image_changed_target(
+    live: &CanonicalLiveBlockProgramV1,
+    rejected: ExecutionKey,
+    exit: BlockExit,
+    ctx: &RsContext,
+    mem: &Rdram<'_>,
+) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
+    // `rejected` just failed live-word verification against RDRAM. Try explicit
+    // generation activation first; if no distinct generation matches the live
+    // bytes, admit dynamically instead of re-selecting the same static entry.
+    match live.activate_for_fetch(rejected.pc, mem) {
+        Ok(entry) if entry != rejected => Ok(UnifiedCatalogTargetV1::Static(entry)),
+        Ok(entry) => Err(RunnersDispatchError::UnifiedCatalogNoProgress { key: entry, exit }),
+        Err(
+            GenerationLookupError::AotMiss(_)
+            | GenerationLookupError::NoGenerationMatched { .. }
+            | GenerationLookupError::UnmappedPc { .. },
+        ) => {
+            live.refresh_dynamic_host_bindings_at(rejected.pc, ctx, mem);
+            Ok(UnifiedCatalogTargetV1::Dynamic {
+                source_bank: rejected.bank,
+                target_pc: rejected.pc,
+            })
+        }
+        Err(error @ GenerationLookupError::AmbiguousLiveImage { .. }) => {
+            Err(RunnersDispatchError::GenerationActivationAmbiguous {
+                target_pc: rejected.pc,
+                error: error.to_string(),
+            })
+        }
+        Err(error) => Err(RunnersDispatchError::GenerationActivationNoOwner {
+            target_pc: rejected.pc,
+            error: error.to_string(),
+        }),
+    }
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
 pub(super) fn resolve_unified_catalog_entry(
     live: &CanonicalLiveBlockProgramV1,
     target_pc: GuestPc,
@@ -679,7 +721,11 @@ pub(super) fn resolve_unified_catalog_entry(
             },
         ) => match live.activate_for_fetch(target_pc, mem) {
             Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
-            Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::UnmappedPc { .. }) => {
+            Err(
+                GenerationLookupError::AotMiss(_)
+                | GenerationLookupError::NoGenerationMatched { .. }
+                | GenerationLookupError::UnmappedPc { .. },
+            ) => {
                 live.refresh_dynamic_host_bindings_at(target_pc, ctx, mem);
                 Ok(UnifiedCatalogTargetV1::Dynamic {
                     source_bank: fault.at.bank,
@@ -761,6 +807,7 @@ pub(super) fn dispatch_unified_catalog_slice(
     let stall_at_entry = fn64_cpu_runtime::mmio_stall_cycles();
     let mut instructions = 0u32;
     let mut blocks = 0u32;
+    let mut zero_progress_image_changed_pending = false;
     let census = dispatch_census::enabled();
     macro_rules! finish_slice {
         ($run:expr) => {{
@@ -843,6 +890,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                     .as_mut()
                     .expect("unified dynamic target exists without an installed dynamic catalog");
                 let result = fn64_cpu_runtime::with_mmio_turn(instructions, || {
+                    let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
                     catalog.activate_and_run_basic_block_view(
                         attempted,
                         turn_budget,
@@ -959,6 +1007,10 @@ pub(super) fn dispatch_unified_catalog_slice(
             live.assert_mutation_state_not_poisoned();
         }
 
+        if run.instructions > 0 {
+            zero_progress_image_changed_pending = false;
+        }
+
         if run.instructions == 0
             && matches!(
                 run.exit,
@@ -1016,12 +1068,30 @@ pub(super) fn dispatch_unified_catalog_slice(
                     blocks,
                 });
             }
-            BlockExit::ImageChanged { at, .. }
-            | BlockExit::Fault(CpuFault {
+            BlockExit::ImageChanged { at, .. } => {
+                if was_dynamic || (run.instructions == 0 && zero_progress_image_changed_pending) {
+                    return Err(RunnersDispatchError::UnifiedCatalogNoProgress {
+                        key: at,
+                        exit: run.exit,
+                    });
+                }
+                if run.instructions == 0 {
+                    zero_progress_image_changed_pending = true;
+                }
+                target = resolve_unified_image_changed_target(live, at, run.exit, ctx, mem)?;
+            }
+            BlockExit::Fault(CpuFault {
                 at,
                 kind: CpuFaultKind::NoActiveGeneration,
             }) => {
-                target = resolve_unified_catalog_target(live, at.bank, at.pc, ctx, mem)?;
+                let next = resolve_unified_catalog_target(live, at.bank, at.pc, ctx, mem)?;
+                if run.instructions == 0 && next == UnifiedCatalogTargetV1::Static(at) {
+                    return Err(RunnersDispatchError::UnifiedCatalogNoProgress {
+                        key: at,
+                        exit: run.exit,
+                    });
+                }
+                target = next;
             }
             BlockExit::Fault(fault) if !was_dynamic && dynamic_fallback_eligible(fault) => {
                 target = UnifiedCatalogTargetV1::Dynamic {

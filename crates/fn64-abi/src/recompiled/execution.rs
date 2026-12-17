@@ -453,6 +453,67 @@ fn register_live_executable_region_config(
     });
 }
 
+thread_local! {
+    static TRANSLATED_DISPATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII scope marking active translated guest execution (static AOT dispatch or
+/// dynamic mapped block execution) on the current thread.
+///
+/// Exact interleaving closed: active generation A executes raw `SP_STATUS` MMIO
+/// -> `dispatch_lle::run_segment` -> RSP DMA overwrites A's executable backing ->
+/// `notify_rsp_execution_or_hle_writeback` requests `ExecutableWrite` ->
+/// `CatalogNestedWriterTransactionV1::commit` retires A -> previously discarded
+/// the pending `ExecutableWrite` request while runner A was still on the stack,
+/// letting runner A continue locally or follow a direct `Transfer` under retired
+/// generation A. Preserving the boundary while `TRANSLATED_DISPATCH_DEPTH > 0`
+/// forces runner A to exit at its next instruction boundary, and dropping the
+/// outermost guard clears any unconsumed bit before the next dispatch.
+pub(super) struct TranslatedDispatchGuard {
+    _private: (),
+}
+
+impl TranslatedDispatchGuard {
+    pub(super) fn enter() -> Self {
+        TRANSLATED_DISPATCH_DEPTH.with(|depth| {
+            depth.set(
+                depth
+                    .get()
+                    .checked_add(1)
+                    .expect("translated dispatch depth overflow"),
+            );
+        });
+        Self { _private: () }
+    }
+}
+
+impl Drop for TranslatedDispatchGuard {
+    fn drop(&mut self) {
+        TRANSLATED_DISPATCH_DEPTH.with(|depth| {
+            let Some(next) = depth.get().checked_sub(1) else {
+                if !std::thread::panicking() {
+                    panic!("translated dispatch depth underflow");
+                }
+                return;
+            };
+            depth.set(next);
+            if next == 0 {
+                fn64_cpu_runtime::discard_executable_write_boundary();
+            }
+        });
+    }
+}
+
+fn in_translated_dispatch() -> bool {
+    TRANSLATED_DISPATCH_DEPTH.with(|depth| depth.get() > 0)
+}
+
+pub(super) fn discard_executable_write_boundary_if_external() {
+    if !in_translated_dispatch() {
+        fn64_cpu_runtime::discard_executable_write_boundary();
+    }
+}
+
 /// Apply DMA-originated executable writes after the device fabric has
 /// committed all bytes, but before it publishes completion messages or any
 /// guest coroutine can resume.
@@ -518,13 +579,13 @@ fn process_live_executable_writes_from_host_inner() {
         catalog.invalidate_pending_physical_writes_from_view(&view, |physical| unsafe {
             storage.read_u8(fn64_runtime::RdramAddr::from_offset(physical))
         });
-        fn64_cpu_runtime::discard_executable_write_boundary();
+        discard_executable_write_boundary_if_external();
         return;
     }
     let Some(live) = live else {
         PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
         PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
-        fn64_cpu_runtime::discard_executable_write_boundary();
+        discard_executable_write_boundary_if_external();
         return;
     };
     let (rdram, rdram_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
@@ -540,7 +601,7 @@ fn process_live_executable_writes_from_host_inner() {
     process_executable_writes(&live, |offset| unsafe {
         storage.read_u8(fn64_runtime::RdramAddr::from_offset(offset))
     });
-    fn64_cpu_runtime::discard_executable_write_boundary();
+    discard_executable_write_boundary_if_external();
 }
 
 /// Commit the active catalog host transaction's current mutation prefix before
@@ -745,7 +806,7 @@ impl CatalogNestedWriterTransactionV1 {
                     live.invalidate_pending_physical_writes_with(&mut read_physical_byte);
                 }
             }
-            fn64_cpu_runtime::discard_executable_write_boundary();
+            discard_executable_write_boundary_if_external();
             if let Some(transaction_id) = self.transaction_id {
                 live.mutation_state
                     .as_ref()

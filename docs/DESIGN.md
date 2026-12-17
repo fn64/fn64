@@ -2315,7 +2315,19 @@ out of generation A so the live owner can publish B before resolving a call,
 resume, or exception vector. Non-overlapping stores continue normally. The
 project-owned contiguous/sparse runner, emitted/interpreted delay-slot,
 deferred-continuation, and live stale-sentinel gates define this contract and
-prevent A's post-store sentinel from running. This is not a hardware-cache
+prevent A's post-store sentinel from running. Synchronous nested writer commits
+triggered from inside translated execution (such as raw `SP_STATUS` RSP
+execution under GuestKernel) scope the canonical generation-catalog borrow to
+transfer resolution so nested invalidation can retire A without borrow
+re-entrancy, and preserve any pending `ExecutableWrite` request while
+translated dispatch is active so the runner still exits at its next
+instruction boundary; external host-ABI flushes, device DMA drains, and
+outermost dispatch exit discard serviced requests so they cannot leak into a
+later turn. When dynamic mapped execution is enabled, static `ImageChanged`
+exits and total generation misses (`AotMiss`, `NoGenerationMatched`, or
+`UnmappedPc`) route through explicit generation activation or dynamic admission
+and reject repeated zero-progress retries loudly with
+`UnifiedCatalogNoProgress`. This is not a hardware-cache
 claim. Cache tags, silicon self-modifying-code rules, page-granular ownership,
 automatic executable detection, and a real translator/pack plus boot
 registration remain open, so this does not make real-ROM transplant/resume

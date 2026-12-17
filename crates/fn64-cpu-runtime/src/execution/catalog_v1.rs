@@ -527,6 +527,32 @@ impl CatalogBlockProgramV1 {
             .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
     }
 
+    /// Like [`Self::dispatch_exposing_exceptions_with_generations_at_budget`],
+    /// but borrows `generations` only during inter-block transfer resolution so
+    /// synchronous raw MMIO handlers invoked inside a generated block (such as
+    /// a GuestKernel `SP_STATUS` kick running RSP LLE and committing its nested
+    /// writer transaction) can mutably invalidate generations without tripping
+    /// a `RefCell` borrow conflict.
+    pub fn dispatch_exposing_exceptions_with_generation_cell_at_budget(
+        &self,
+        entry: ExecutionKey,
+        hosts: &HostFunctionCatalogV1,
+        late_hosts: &dyn LateHostBindings,
+        generations: &std::cell::RefCell<BackedPrecompiledGenerationCatalogV1>,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+    ) -> Result<DispatchRun, DispatchError> {
+        let mut resolver = CatalogGenerationTransferResolverV1 {
+            program: self,
+            hosts,
+            late_hosts,
+            generations,
+        };
+        self.program
+            .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
+    }
+
     pub fn set_entry(&mut self, entry: ExecutionKey) -> Result<(), CatalogBlockProgramErrorV1> {
         Self::validate_entry(&self.program, entry)?;
         self.entry = entry;
@@ -601,21 +627,42 @@ impl TransferResolver for CatalogStaticTransferResolverV1<'_> {
     }
 }
 
-struct CatalogGenerationTransferResolverV1<'a> {
+trait GenerationCatalogAccess {
+    fn with_generations<R>(&self, f: impl FnOnce(&BackedPrecompiledGenerationCatalogV1) -> R) -> R;
+}
+
+impl GenerationCatalogAccess for &BackedPrecompiledGenerationCatalogV1 {
+    #[inline]
+    fn with_generations<R>(&self, f: impl FnOnce(&BackedPrecompiledGenerationCatalogV1) -> R) -> R {
+        f(self)
+    }
+}
+
+impl GenerationCatalogAccess for &std::cell::RefCell<BackedPrecompiledGenerationCatalogV1> {
+    #[inline]
+    fn with_generations<R>(&self, f: impl FnOnce(&BackedPrecompiledGenerationCatalogV1) -> R) -> R {
+        let guard = self.borrow();
+        f(&guard)
+    }
+}
+
+struct CatalogGenerationTransferResolverV1<'a, G> {
     program: &'a CatalogBlockProgramV1,
     hosts: &'a HostFunctionCatalogV1,
     late_hosts: &'a dyn LateHostBindings,
-    generations: &'a BackedPrecompiledGenerationCatalogV1,
+    generations: G,
 }
 
-impl TransferResolver for CatalogGenerationTransferResolverV1<'_> {
+impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferResolverV1<'_, G> {
     fn resolve(
         &mut self,
         source_bank: BankId,
         target_pc: GuestPc,
     ) -> Result<ExecutionKey, CpuFault> {
-        self.program
-            .resolve_transfer_with_generations(source_bank, target_pc, self.generations)
+        self.generations.with_generations(|generations| {
+            self.program
+                .resolve_transfer_with_generations(source_bank, target_pc, generations)
+        })
     }
 
     fn resolve_call(

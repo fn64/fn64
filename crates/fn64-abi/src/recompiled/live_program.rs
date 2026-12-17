@@ -2652,13 +2652,21 @@ impl CanonicalLiveBlockProgramV1 {
         ctx: &mut RsContext,
         mem: &mut Rdram<'_>,
     ) -> Result<fn64_cpu_runtime::DispatchRun, fn64_cpu_runtime::DispatchError> {
+        // Exact re-entrancy closed: AOT static dispatch -> guest raw SP_STATUS
+        // MMIO under GuestKernel -> dispatch_lle::run_segment ->
+        // CatalogNestedWriterTransactionV1::commit -> generations.borrow_mut().
+        // Borrowing `self.generations` only inside transfer resolution ensures
+        // no immutable borrow is held while generated guest code executes, and
+        // `TranslatedDispatchGuard` preserves any pending `ExecutableWrite`
+        // boundary across that synchronous nested commit until the runner exits.
+        let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
         if let Some(generations) = &self.generations {
             return self
                 .install
-                .dispatch_exposing_exceptions_with_generations_at_budget(
+                .dispatch_exposing_exceptions_with_generation_cell_at_budget(
                     entry,
                     self,
-                    &generations.borrow(),
+                    generations.as_ref(),
                     budget,
                     ctx,
                     mem,
@@ -3033,6 +3041,7 @@ impl CanonicalLiveBlockProgramV1 {
                 self.invalidate_pending_physical_writes_with(&mut read_physical_byte);
             }
         }
+        super::execution::discard_executable_write_boundary_if_external();
         state
             .borrow_mut()
             .record_host_abi_boundary(token, first_new_entry);

@@ -6,6 +6,1071 @@ use super::*;
 use fn64_cpu_runtime::CodeSpan;
 
 #[test]
+fn guest_kernel_aot_raw_sp_status_kick_commits_nested_writer_without_generation_borrow_panic() {
+    fn raw_sp_kick_runner(
+        entry: ExecutionKey,
+        budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        assert_eq!(entry, ExecutionKey::new(INSTALL_BANK, INSTALL_PC));
+        assert!(budget.get() >= 1);
+        // Raw SP_STATUS clear-halt kick (bit 0 = clear HALT), exercising the
+        // exact GuestKernel AOT path: BlockProgram::dispatch -> raw MMIO ->
+        // dispatch_lle::run_segment -> CatalogNestedWriterTransactionV1::commit.
+        mem.store_w(0xFFFF_FFFF_A404_0010, 0x0000_0001);
+        BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    with_executor(|executor| {
+        *executor = fn64_runtime::Executor::new_with_kernel_authority(
+            fn64_runtime::KernelAuthority::guest_kernel(),
+        );
+    });
+    with_host(|host| *host = crate::HostState::default());
+
+    let expected_word = 0x2402_0001;
+    let bank = INSTALL_BANK;
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(bank, INSTALL_PC, vec![expected_word]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                bank,
+                raw_sp_kick_runner,
+                ProgramArtifactIdentity::new([0xc0; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(bank, INSTALL_PC),
+            InstructionBudget::new(4).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xc1; 32]),
+    );
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+
+    let mut rom = vec![0; 0x40];
+    rom[0x20..0x24].copy_from_slice(&expected_word.to_be_bytes());
+    crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+    crate::load_rom(rom.clone());
+    // Seed RSP IMEM[0] with `BREAK` (0x0000_000d) so the raw SP_STATUS kick
+    // executes through `dispatch_lle::run_segment` and commits its nested
+    // writer transaction synchronously.
+    with_host(|host| {
+        host.device_fabric
+            .rsp_memory_mut()
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_register(0x1000),
+                &0x0000_000du32.to_be_bytes(),
+            )
+            .unwrap();
+    });
+
+    let mut transaction = install
+        .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+        .unwrap();
+    transaction
+        .publish_resident_rom_image(0x20, 0x8000_7000, 4)
+        .unwrap();
+    let validated = transaction.commit().unwrap();
+
+    boot_thread0_validated_catalog_generation_program_v1(
+        validated,
+        install,
+        test_boot_context(INSTALL_PC),
+        0xb007,
+        fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+    )
+    .unwrap();
+
+    let mut steps = 0;
+    while !crate::is_thread_dead(0xb007) {
+        assert!(crate::run_one_step());
+        steps += 1;
+        assert!(steps < 4, "GuestKernel AOT test thread did not return");
+    }
+    assert!(crate::is_thread_dead(0xb007));
+    assert!(
+        crate::device_trace_summary().rcp_tasks_started >= 1,
+        "raw SP_STATUS kick must execute through dispatch_lle::run_segment"
+    );
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+}
+
+fn seed_rsp_dmem_to_rdram_overwrite_program(dram_offset: u16, replacement_words: &[u32; 2]) {
+    let mtc0 = |rt: u32, rd: u32| (0x10 << 26) | (0x04 << 21) | (rt << 16) | (rd << 11);
+    let imem_words = [
+        0x2401_0000u32,                          // addiu $1, $0, 0x0000 (DMEM offset 0)
+        mtc0(1, 0),                              // mtc0  $1, SP_MEM_ADDR
+        0x2402_0000u32 | u32::from(dram_offset), // addiu $2, $0, dram_offset
+        mtc0(2, 1),                              // mtc0  $2, SP_DRAM_ADDR
+        0x2403_0007u32,                          // addiu $3, $0, 7 (8-byte DMA)
+        mtc0(3, 3),                              // mtc0  $3, SP_WR_LEN (DMEM -> RDRAM)
+        0x0000_000du32,                          // break
+    ];
+    let dmem_bytes: Vec<u8> = replacement_words
+        .iter()
+        .copied()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let imem_bytes: Vec<u8> = imem_words.into_iter().flat_map(u32::to_be_bytes).collect();
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(fn64_runtime::RspMemAddr::from_register(0x0000), &dmem_bytes)
+            .unwrap();
+        memory
+            .write_bytes(fn64_runtime::RspMemAddr::from_register(0x1000), &imem_bytes)
+            .unwrap();
+    });
+}
+
+fn run_active_generation_rsp_dma_kick_test(
+    bank_a: BankId,
+    bank_b: BankId,
+    runner_a: fn(ExecutionKey, InstructionBudget, &mut RsContext, &mut Rdram<'_>) -> BlockRun,
+    runner_b: fn(ExecutionKey, InstructionBudget, &mut RsContext, &mut Rdram<'_>) -> BlockRun,
+    expected_marker: u32,
+) {
+    const SENTINEL_ADDR: u64 = 0xFFFF_FFFF_8000_0020;
+    const CODE_PHYS: u32 = 0x7000;
+    let image_a_words = [0x2402_0001u32, 0x2402_0002u32];
+    // Word 0 changes while word 1 at PC+4 stays identical, proving the
+    // boundary comes from ExecutableWrite rather than an incidental word miss.
+    let image_b_words = [0x2402_0009u32, 0x2402_0002u32];
+    let image_a: Vec<u8> = image_a_words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let image_b: Vec<u8> = image_b_words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+
+    with_executor(|executor| {
+        *executor = fn64_runtime::Executor::new_with_kernel_authority(
+            fn64_runtime::KernelAuthority::guest_kernel(),
+        );
+    });
+    with_host(|host| *host = crate::HostState::default());
+
+    let mut bytes = vec![0u8; 0x8000];
+    for (index, byte) in image_a.iter().copied().enumerate() {
+        bytes[(CODE_PHYS as usize + index) ^ 3] = byte;
+    }
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(bank_a, INSTALL_PC, image_a_words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                bank_a,
+                runner_a,
+                ProgramArtifactIdentity::new([0xd1; 32]),
+            ),
+        )
+        .unwrap();
+    program
+        .register(
+            CodeBank::new(bank_b, INSTALL_PC, image_b_words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                bank_b,
+                runner_b,
+                ProgramArtifactIdentity::new([0xd2; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(bank_a, INSTALL_PC),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xd3; 32]),
+    );
+    let mut catalog = PrecompiledGenerationCatalog::new();
+    for (id, bank, image) in [(1, bank_a, &image_a), (2, bank_b, &image_b)] {
+        catalog
+            .register(
+                PrecompiledGeneration::new(
+                    GenerationId::new(id),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 8),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 8),
+                    sha2::Sha256::digest(image).into(),
+                    vec![PrecompiledShard::new(
+                        bank,
+                        INSTALL_PC,
+                        GuestPc::new(INSTALL_PC.get() + 8),
+                    )
+                    .unwrap()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let backing = |id| {
+        PrecompiledGenerationBackingV1::new(
+            GenerationId::new(id),
+            vec![BackedExecutableSpanV1::new(INSTALL_PC, CODE_PHYS, 8).unwrap()],
+        )
+        .unwrap()
+    };
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing(1), backing(2)]).unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+
+    crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+    crate::load_rom(vec![0u8; 0x40]);
+    seed_rsp_dmem_to_rdram_overwrite_program(CODE_PHYS as u16, &image_b_words);
+
+    // SAFETY: `bytes` remains live until the test thread returns and host state resets.
+    unsafe {
+        boot_thread0_catalog_generation_program_v1(
+            bytes.as_mut_ptr(),
+            bytes.len(),
+            install,
+            test_boot_context(INSTALL_PC),
+            0xb008,
+            fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+        );
+    }
+
+    assert!(crate::run_one_step());
+    let after_kick = catalog_generation_install_evidence_snapshot().unwrap();
+    assert!(
+        after_kick.generations.active_segments.is_empty(),
+        "nested RSP DMA overwrite must retire generation A before resuming guest code"
+    );
+    assert_eq!(
+        Rdram::new(&mut bytes).load_w(SENTINEL_ADDR) as u32,
+        0,
+        "retired generation A must not continue past the SP_STATUS executable-write boundary"
+    );
+    assert!(!crate::is_thread_dead(0xb008));
+
+    let mut steps = 1;
+    while !crate::is_thread_dead(0xb008) {
+        assert!(crate::run_one_step());
+        steps += 1;
+        assert!(steps < 6, "generation B continuation did not return");
+    }
+    assert_eq!(
+        Rdram::new(&mut bytes).load_w(SENTINEL_ADDR) as u32,
+        expected_marker,
+        "continuation after RSP DMA overwrite must execute generation B"
+    );
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+}
+
+#[test]
+fn guest_kernel_aot_raw_sp_status_rsp_dma_preserves_executable_write_boundary_on_straight_kick() {
+    const BANK_A: BankId = BankId::new(0xca91);
+    const BANK_B: BankId = BankId::new(0xca92);
+    const SENTINEL_ADDR: u64 = 0xFFFF_FFFF_8000_0020;
+
+    fn straight_runner_a(
+        entry: ExecutionKey,
+        budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        assert_eq!(entry, ExecutionKey::new(BANK_A, INSTALL_PC));
+        // Emitted straight-instruction pattern: raw SP_STATUS kick followed by
+        // `post_straight_instruction_exit` before continuing locally to PC+4.
+        mem.store_w(0xFFFF_FFFF_A404_0010, 0x0000_0001);
+        if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(
+            BANK_A,
+            GuestPc::new(INSTALL_PC.get() + 4),
+            1,
+            budget,
+            true,
+        ) {
+            return BlockRun::new(
+                fn64_cpu_runtime::finalize_executable_write_exit(BANK_A, exit),
+                1,
+            );
+        }
+        mem.store_w(SENTINEL_ADDR, 0xDEAD_A001);
+        BlockRun::new(BlockExit::ThreadReturn, 2)
+    }
+
+    fn straight_runner_b(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        assert_eq!(
+            entry,
+            ExecutionKey::new(BANK_B, GuestPc::new(INSTALL_PC.get() + 4))
+        );
+        mem.store_w(SENTINEL_ADDR, 0xBEEF_B001);
+        BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    run_active_generation_rsp_dma_kick_test(
+        BANK_A,
+        BANK_B,
+        straight_runner_a,
+        straight_runner_b,
+        0xBEEF_B001,
+    );
+}
+
+#[test]
+fn guest_kernel_aot_raw_sp_status_rsp_dma_preserves_executable_write_boundary_on_delay_slot_kick() {
+    const BANK_A: BankId = BankId::new(0xca93);
+    const BANK_B: BankId = BankId::new(0xca94);
+    const SENTINEL_ADDR: u64 = 0xFFFF_FFFF_8000_0020;
+
+    fn delay_slot_runner_a(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        let next_pc = GuestPc::new(INSTALL_PC.get() + 4);
+        if entry.pc == INSTALL_PC {
+            // Emitted branch+delay-slot pattern: SP_STATUS kick in the delay
+            // slot exits through `finalize_executable_write_exit(Transfer)`.
+            mem.store_w(0xFFFF_FFFF_A404_0010, 0x0000_0001);
+            return BlockRun::new(
+                fn64_cpu_runtime::finalize_executable_write_exit(
+                    BANK_A,
+                    BlockExit::Transfer(ExecutionKey::new(BANK_A, next_pc)),
+                ),
+                2,
+            );
+        }
+        assert_eq!(entry, ExecutionKey::new(BANK_A, next_pc));
+        mem.store_w(SENTINEL_ADDR, 0xDEAD_A002);
+        BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    fn delay_slot_runner_b(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        assert_eq!(
+            entry,
+            ExecutionKey::new(BANK_B, GuestPc::new(INSTALL_PC.get() + 4))
+        );
+        mem.store_w(SENTINEL_ADDR, 0xBEEF_B002);
+        BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    run_active_generation_rsp_dma_kick_test(
+        BANK_A,
+        BANK_B,
+        delay_slot_runner_a,
+        delay_slot_runner_b,
+        0xBEEF_B002,
+    );
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
+fn canonical_unified_static_image_changed_falls_back_to_dynamic_without_looping() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STATIC_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    const BANK: BankId = BankId::new(0xca95);
+    const EXPECTED_WORD: u32 = 0x2402_0001; // addiu $v0, $zero, 1
+    const LIVE_WORD: u32 = 0x2402_0007; // addiu $v0, $zero, 7
+    let static_resume = GuestPc::new(INSTALL_PC.get() + 0x40);
+
+    fn mismatched_static_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        if entry.pc == GuestPc::new(INSTALL_PC.get() + 0x40) {
+            assert_eq!(ctx.r_u32(2), 7);
+            return BlockRun::new(BlockExit::ThreadReturn, 1);
+        }
+        let calls = STATIC_CALLS.with(|c| {
+            let next = c.get() + 1;
+            c.set(next);
+            next
+        });
+        assert!(
+            calls <= 1,
+            "unified dispatch re-selected the same mismatched static key {entry} ({calls} times)"
+        );
+        let Err(miss) = fn64_cpu_runtime::verify_precompiled_instruction_word(
+            entry.bank,
+            entry.pc,
+            EXPECTED_WORD,
+            mem,
+        ) else {
+            panic!("test fixture must present a live word mismatch at {entry}");
+        };
+        BlockRun::new(BlockExit::ImageChanged { at: entry, miss }, 0)
+    }
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    STATIC_CALLS.with(|c| c.set(0));
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::from_spans(
+                BANK,
+                vec![
+                    CodeSpan::new(BANK, INSTALL_PC, vec![EXPECTED_WORD]).unwrap(),
+                    CodeSpan::new(BANK, static_resume, vec![0]).unwrap(),
+                ],
+            )
+            .unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK,
+                mismatched_static_runner,
+                ProgramArtifactIdentity::new([0xd5; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(BANK, INSTALL_PC),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xd6; 32]),
+    );
+    let live = set_catalog_block_program(resolver, 0x8000);
+    live.enable_dynamic_mapped_execution();
+
+    let mut storage = vec![0u8; 0x8000];
+    let phys = INSTALL_PC.get() & 0x1fff_ffff;
+    let jump_to_resume = 0x0800_0000 | ((static_resume.get() >> 2) & 0x03ff_ffff);
+    // Live RDRAM holds modified code: `addiu $v0, $zero, 7; j static_resume; nop`.
+    put_physical_word(&mut storage, phys, LIVE_WORD);
+    put_physical_word(&mut storage, phys + 4, jump_to_resume);
+    put_physical_word(&mut storage, phys + 8, 0x0000_0000);
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RsContext::new();
+
+    let run = dispatch_unified_catalog_slice(
+        &live,
+        UnifiedCatalogTargetV1::Static(ExecutionKey::new(BANK, INSTALL_PC)),
+        InstructionBudget::new(64).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+
+    assert_eq!(run.exit, BlockExit::ThreadReturn);
+    assert_eq!(ctx.r_u32(2), 7);
+    assert_eq!(STATIC_CALLS.with(Cell::get), 1);
+    assert_eq!(run.instructions, 4);
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
+fn canonical_unified_image_changed_rejects_repeated_same_key_selection() {
+    const BANK: BankId = BankId::new(0xca96);
+    const LIVE_WORD: u32 = 0x2402_0001;
+    const CODE_PHYS: u32 = 0x7000;
+
+    fn always_mismatched_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        let miss = fn64_cpu_runtime::verify_precompiled_instruction_word(
+            entry.bank,
+            entry.pc,
+            0x2402_0099,
+            mem,
+        )
+        .unwrap_err();
+        BlockRun::new(BlockExit::ImageChanged { at: entry, miss }, 0)
+    }
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+
+    let image = LIVE_WORD.to_be_bytes();
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(BANK, INSTALL_PC, vec![LIVE_WORD]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK,
+                always_mismatched_runner,
+                ProgramArtifactIdentity::new([0xd7; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(BANK, INSTALL_PC),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xd8; 32]),
+    );
+    let mut catalog = PrecompiledGenerationCatalog::new();
+    catalog
+        .register(
+            PrecompiledGeneration::new(
+                GenerationId::new(1),
+                INSTALL_PC,
+                GuestPc::new(INSTALL_PC.get() + 4),
+                INSTALL_PC,
+                GuestPc::new(INSTALL_PC.get() + 4),
+                sha2::Sha256::digest(image).into(),
+                vec![PrecompiledShard::new(BANK, INSTALL_PC, GuestPc::new(INSTALL_PC.get() + 4))
+                    .unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let backing = PrecompiledGenerationBackingV1::new(
+        GenerationId::new(1),
+        vec![BackedExecutableSpanV1::new(INSTALL_PC, CODE_PHYS, 4).unwrap()],
+    )
+    .unwrap();
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing]).unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let live = set_catalog_generation_program(install, 0x8000);
+    live.enable_dynamic_mapped_execution();
+
+    let mut storage = vec![0u8; 0x8000];
+    put_physical_word(&mut storage, CODE_PHYS, LIVE_WORD);
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RsContext::new();
+
+    let error = dispatch_unified_catalog_slice(
+        &live,
+        UnifiedCatalogTargetV1::Static(ExecutionKey::new(BANK, INSTALL_PC)),
+        InstructionBudget::new(8).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RunnersDispatchError::UnifiedCatalogNoProgress {
+                key,
+                exit: BlockExit::ImageChanged { .. }
+            } if key == ExecutionKey::new(BANK, INSTALL_PC)
+        ),
+        "expected UnifiedCatalogNoProgress for repeated mismatched static key, got {error:?}"
+    );
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
+fn canonical_unified_two_generation_miss_falls_back_to_dynamic() {
+    const BANK_A: BankId = BankId::new(0xca97);
+    const BANK_B: BankId = BankId::new(0xca98);
+    const STATIC_BANK: BankId = BankId::new(0xca99);
+    const CODE_PHYS: u32 = 0x7000;
+    const GEN_A_WORD: u32 = 0x2402_0001;
+    const GEN_B_WORD: u32 = 0x2402_0002;
+    const LIVE_WORD: u32 = 0x2402_0009; // matches neither generation -> NoGenerationMatched
+    let static_resume = GuestPc::new(INSTALL_PC.get() + 0x40);
+
+    fn unused_generation_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        panic!("unmatched generation runner at {entry} must not execute")
+    }
+
+    fn resume_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        ctx: &mut RsContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        assert_eq!(entry.pc, GuestPc::new(INSTALL_PC.get() + 0x40));
+        assert_eq!(ctx.r_u32(2), 9);
+        BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+
+    let mut program = BlockProgram::new();
+    for (bank, word, id) in [(BANK_A, GEN_A_WORD, 0xd9), (BANK_B, GEN_B_WORD, 0xda)] {
+        program
+            .register(
+                CodeBank::new(bank, INSTALL_PC, vec![word]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    unused_generation_runner,
+                    ProgramArtifactIdentity::new([id; 32]),
+                ),
+            )
+            .unwrap();
+    }
+    program
+        .register(
+            CodeBank::new(STATIC_BANK, static_resume, vec![0]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                STATIC_BANK,
+                resume_runner,
+                ProgramArtifactIdentity::new([0xdb; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(BANK_A, INSTALL_PC),
+            InstructionBudget::new(64).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xdc; 32]),
+    );
+    let mut catalog = PrecompiledGenerationCatalog::new();
+    for (id, bank, word) in [(1, BANK_A, GEN_A_WORD), (2, BANK_B, GEN_B_WORD)] {
+        catalog
+            .register(
+                PrecompiledGeneration::new(
+                    GenerationId::new(id),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 4),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 4),
+                    sha2::Sha256::digest(word.to_be_bytes()).into(),
+                    vec![PrecompiledShard::new(
+                        bank,
+                        INSTALL_PC,
+                        GuestPc::new(INSTALL_PC.get() + 4),
+                    )
+                    .unwrap()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let backing = |id| {
+        PrecompiledGenerationBackingV1::new(
+            GenerationId::new(id),
+            vec![BackedExecutableSpanV1::new(INSTALL_PC, CODE_PHYS, 4).unwrap()],
+        )
+        .unwrap()
+    };
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing(1), backing(2)]).unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let live = set_catalog_generation_program(install, 0x8000);
+    live.enable_dynamic_mapped_execution();
+
+    let mut storage = vec![0u8; 0x8000];
+    let jump_to_resume = 0x0800_0000 | ((static_resume.get() >> 2) & 0x03ff_ffff);
+    put_physical_word(&mut storage, CODE_PHYS, LIVE_WORD);
+    put_physical_word(&mut storage, CODE_PHYS + 4, jump_to_resume);
+    put_physical_word(&mut storage, CODE_PHYS + 8, 0x0000_0000);
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RsContext::new();
+
+    // Entry resolution sees NoActiveGeneration -> activate_for_fetch returns
+    // NoGenerationMatched (2 candidates) -> must fall back to dynamic.
+    let target = resolve_unified_catalog_entry(&live, INSTALL_PC, &ctx, &mem).unwrap();
+    assert!(matches!(target, UnifiedCatalogTargetV1::Dynamic { .. }));
+    // Target resolution on NoActiveGeneration must do the same.
+    let target2 = resolve_unified_catalog_target(&live, BANK_A, INSTALL_PC, &ctx, &mem).unwrap();
+    assert!(matches!(target2, UnifiedCatalogTargetV1::Dynamic { .. }));
+
+    let run = dispatch_unified_catalog_slice(
+        &live,
+        target,
+        InstructionBudget::new(64).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+    assert_eq!(run.exit, BlockExit::ThreadReturn);
+    assert_eq!(ctx.r_u32(2), 9);
+    assert_eq!(run.instructions, 4);
+}
+
+#[test]
+fn external_host_abi_flush_discards_executable_write_boundary() {
+    const BANK_A: BankId = BankId::new(0xca9a);
+    const CODE_PHYS: u32 = 0x7000;
+    const WORD_A: u32 = 0x2402_0001;
+    const WORD_B: u32 = 0x2402_0002;
+
+    fn noop_runner(
+        _entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    fn64_cpu_runtime::discard_executable_write_boundary();
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(BANK_A, INSTALL_PC, vec![WORD_A]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_A,
+                noop_runner,
+                ProgramArtifactIdentity::new([0xdd; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(BANK_A, INSTALL_PC),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xde; 32]),
+    );
+    let mut catalog = PrecompiledGenerationCatalog::new();
+    catalog
+        .register(
+            PrecompiledGeneration::new(
+                GenerationId::new(1),
+                INSTALL_PC,
+                GuestPc::new(INSTALL_PC.get() + 4),
+                INSTALL_PC,
+                GuestPc::new(INSTALL_PC.get() + 4),
+                sha2::Sha256::digest(WORD_A.to_be_bytes()).into(),
+                vec![PrecompiledShard::new(
+                    BANK_A,
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 4),
+                )
+                .unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let backing = PrecompiledGenerationBackingV1::new(
+        GenerationId::new(1),
+        vec![BackedExecutableSpanV1::new(INSTALL_PC, CODE_PHYS, 4).unwrap()],
+    )
+    .unwrap();
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing]).unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let live = set_catalog_generation_program(install, 0x8000);
+
+    let mut storage = vec![0u8; 0x8000];
+    for (index, byte) in WORD_A.to_be_bytes().into_iter().enumerate() {
+        storage[(CODE_PHYS as usize + index) ^ 3] = byte;
+    }
+    let mem = Rdram::new(&mut storage);
+    // Activate generation 1 so the boundary observer treats writes into
+    // [CODE_PHYS, CODE_PHYS + 4) as an active executable overwrite.
+    let activated = live.activate_for_fetch(INSTALL_PC, &mem).unwrap();
+    assert_eq!(activated, ExecutionKey::new(BANK_A, INSTALL_PC));
+    live.invalidate_pending_physical_writes(&mem);
+    drop(mem);
+
+    let prior_thread = crate::ACTIVE_THREAD_ID.with(|id| id.replace(Some(0x99)));
+    let mut mem = Rdram::new(&mut storage);
+    let (transaction, _) = live.begin_host_abi_transaction(
+        INSTALL_PC,
+        ExecutionKey::new(BANK_A, INSTALL_PC),
+        &mem,
+    );
+    assert!(transaction.is_some());
+    // Simulate a host ABI shim overwriting active generation 1's backing.
+    for (index, byte) in WORD_B.to_be_bytes().into_iter().enumerate() {
+        mem.as_mut_slice()[(CODE_PHYS as usize + index) ^ 3] = byte;
+    }
+    live.finish_host_abi_transaction(transaction, &mem);
+    crate::ACTIVE_THREAD_ID.with(|id| id.set(prior_thread));
+
+    assert!(
+        !fn64_cpu_runtime::take_executable_write_boundary(),
+        "external host-ABI flush must not leave a stale ExecutableWrite boundary for the next dispatch"
+    );
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
+fn canonical_unified_image_changed_resets_after_progress_and_traps_second_zero_progress_hop() {
+    const BANK_STATIC: BankId = BankId::new(0xca9b);
+    const BANK_GEN: BankId = BankId::new(0xca9c);
+    const CODE_PHYS: u32 = 0x7000;
+    const WORD_LIVE: u32 = 0x2402_0005;
+
+    // Hop 1 (0 instructions): static bank reports ImageChanged -> activates BANK_GEN.
+    fn zero_progress_static_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        let miss = fn64_cpu_runtime::verify_precompiled_instruction_word(
+            entry.bank,
+            entry.pc,
+            0x2402_0099,
+            mem,
+        )
+        .unwrap_err();
+        BlockRun::new(BlockExit::ImageChanged { at: entry, miss }, 0)
+    }
+
+    // Hop 2 (also 0 instructions): newly activated BANK_GEN also reports ImageChanged.
+    fn zero_progress_gen_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        let miss = fn64_cpu_runtime::verify_precompiled_instruction_word(
+            entry.bank,
+            entry.pc,
+            0x2402_0088,
+            mem,
+        )
+        .unwrap_err();
+        BlockRun::new(BlockExit::ImageChanged { at: entry, miss }, 0)
+    }
+
+    // Positive-work variant: BANK_STATIC retires 1 instruction before ImageChanged,
+    // resetting the zero-progress guard so BANK_GEN can cleanly handle a 0-insn miss.
+    fn progress_then_image_changed_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        let miss = fn64_cpu_runtime::verify_precompiled_instruction_word(
+            entry.bank,
+            entry.pc,
+            0x2402_0099,
+            mem,
+        )
+        .unwrap_err();
+        BlockRun::new(BlockExit::ImageChanged { at: entry, miss }, 1)
+    }
+
+    fn succeeding_gen_runner(
+        _entry: ExecutionKey,
+        _budget: InstructionBudget,
+        ctx: &mut RsContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        ctx.set_r(2, 5);
+        BlockRun::new(BlockExit::ThreadReturn, 1)
+    }
+
+    // Part 1: two consecutive 0-instruction ImageChanged hops across distinct
+    // keys must trap with UnifiedCatalogNoProgress.
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(BANK_STATIC, INSTALL_PC, vec![0x2402_0099]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_STATIC,
+                zero_progress_static_runner,
+                ProgramArtifactIdentity::new([0xdf; 32]),
+            ),
+        )
+        .unwrap();
+    program
+        .register(
+            CodeBank::new(BANK_GEN, INSTALL_PC, vec![WORD_LIVE]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_GEN,
+                zero_progress_gen_runner,
+                ProgramArtifactIdentity::new([0xe1; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(BANK_STATIC, INSTALL_PC),
+            InstructionBudget::new(16).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xe2; 32]),
+    );
+    let mut catalog = PrecompiledGenerationCatalog::new();
+    for (id, bank, word) in [(1, BANK_STATIC, 0x2402_0099u32), (2, BANK_GEN, WORD_LIVE)] {
+        catalog
+            .register(
+                PrecompiledGeneration::new(
+                    GenerationId::new(id),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 4),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 4),
+                    sha2::Sha256::digest(word.to_be_bytes()).into(),
+                    vec![PrecompiledShard::new(
+                        bank,
+                        INSTALL_PC,
+                        GuestPc::new(INSTALL_PC.get() + 4),
+                    )
+                    .unwrap()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let backing = |id| {
+        PrecompiledGenerationBackingV1::new(
+            GenerationId::new(id),
+            vec![BackedExecutableSpanV1::new(INSTALL_PC, CODE_PHYS, 4).unwrap()],
+        )
+        .unwrap()
+    };
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing(1), backing(2)]).unwrap();
+    let live = set_catalog_generation_program(
+        CatalogGenerationInstallV1::new(resolver, generations).unwrap(),
+        0x8000,
+    );
+    live.enable_dynamic_mapped_execution();
+
+    let mut storage = vec![0u8; 0x8000];
+    put_physical_word(&mut storage, CODE_PHYS, WORD_LIVE);
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RsContext::new();
+    let err = dispatch_unified_catalog_slice(
+        &live,
+        UnifiedCatalogTargetV1::Static(ExecutionKey::new(BANK_STATIC, INSTALL_PC)),
+        InstructionBudget::new(16).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RunnersDispatchError::UnifiedCatalogNoProgress {
+                key,
+                exit: BlockExit::ImageChanged { .. }
+            } if key == ExecutionKey::new(BANK_GEN, INSTALL_PC)
+        ),
+        "second consecutive zero-progress ImageChanged hop must trap, got {err:?}"
+    );
+
+    // Part 2: positive progress before ImageChanged resets the guard and lets
+    // the activated generation complete cleanly.
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let mut program2 = BlockProgram::new();
+    program2
+        .register(
+            CodeBank::new(BANK_STATIC, INSTALL_PC, vec![0x2402_0099]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_STATIC,
+                progress_then_image_changed_runner,
+                ProgramArtifactIdentity::new([0xe3; 32]),
+            ),
+        )
+        .unwrap();
+    program2
+        .register(
+            CodeBank::new(BANK_GEN, INSTALL_PC, vec![WORD_LIVE]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_GEN,
+                succeeding_gen_runner,
+                ProgramArtifactIdentity::new([0xe4; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver2 = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program2,
+            ExecutionKey::new(BANK_STATIC, INSTALL_PC),
+            InstructionBudget::new(16).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xe5; 32]),
+    );
+    let mut catalog2 = PrecompiledGenerationCatalog::new();
+    for (id, bank, word) in [(1, BANK_STATIC, 0x2402_0099u32), (2, BANK_GEN, WORD_LIVE)] {
+        catalog2
+            .register(
+                PrecompiledGeneration::new(
+                    GenerationId::new(id),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 4),
+                    INSTALL_PC,
+                    GuestPc::new(INSTALL_PC.get() + 4),
+                    sha2::Sha256::digest(word.to_be_bytes()).into(),
+                    vec![PrecompiledShard::new(
+                        bank,
+                        INSTALL_PC,
+                        GuestPc::new(INSTALL_PC.get() + 4),
+                    )
+                    .unwrap()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let generations2 =
+        BackedPrecompiledGenerationCatalogV1::new(catalog2, vec![backing(1), backing(2)]).unwrap();
+    let live2 = set_catalog_generation_program(
+        CatalogGenerationInstallV1::new(resolver2, generations2).unwrap(),
+        0x8000,
+    );
+    live2.enable_dynamic_mapped_execution();
+    let run = dispatch_unified_catalog_slice(
+        &live2,
+        UnifiedCatalogTargetV1::Static(ExecutionKey::new(BANK_STATIC, INSTALL_PC)),
+        InstructionBudget::new(16).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+    assert_eq!(run.exit, BlockExit::ThreadReturn);
+    assert_eq!(run.instructions, 2);
+    assert_eq!(ctx.r_u32(2), 5);
+}
+
+#[test]
 fn validated_boot_owns_rdram_and_starts_journal_with_bootstrap_batch() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());

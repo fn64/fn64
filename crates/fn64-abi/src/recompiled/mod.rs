@@ -1958,17 +1958,17 @@ impl CatalogResolverInstallV1 {
             .resolve_transfer_with_generations(source_bank, target_pc, generations)
     }
 
-    fn dispatch_exposing_exceptions_with_generations_at_budget(
+    fn dispatch_exposing_exceptions_with_generation_cell_at_budget(
         &self,
         entry: ExecutionKey,
         late_hosts: &dyn fn64_cpu_runtime::LateHostBindings,
-        generations: &BackedPrecompiledGenerationCatalogV1,
+        generations: &std::cell::RefCell<BackedPrecompiledGenerationCatalogV1>,
         budget: InstructionBudget,
         ctx: &mut RsContext,
         mem: &mut Rdram<'_>,
     ) -> Result<fn64_cpu_runtime::DispatchRun, fn64_cpu_runtime::DispatchError> {
         self.program
-            .dispatch_exposing_exceptions_with_generations_at_budget(
+            .dispatch_exposing_exceptions_with_generation_cell_at_budget(
                 entry,
                 &self.host_functions,
                 late_hosts,
