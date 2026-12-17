@@ -5068,11 +5068,8 @@ fn fill_covering_every_resident_key_row_plans_no_seed() {
     assert_eq!(seed_reads(2), 1, "row 3 left unpainted");
 }
 
-/// #374: a depth-tested triangle on a colour key cut short by the end of
-/// RDRAM is refused by name (#403), while the same triangle on a full-height
-/// key still plans.
 #[test]
-fn depth_tested_triangle_on_a_short_key_is_refused_by_name() {
+fn depth_tested_triangle_accepts_short_color_but_requires_backed_z() {
     let mut state = RdpState::default();
     state.set_color_target_height(8);
     let triangle = crate::wire_words::EdgeWords {
@@ -5105,20 +5102,8 @@ fn depth_tested_triangle_on_a_short_key_is_refused_by_name() {
         "got {:?}",
         result.as_ref().err()
     );
-    let result = plan(LAYOUT_BYTES - 0x40);
-    assert!(
-        matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason == "raw depth-tested triangle on a colour image cut short by the end of RDRAM is not executed yet"),
-        "got {:?}",
-        result.as_ref().err()
-    );
-    let full = plan(0x1000);
-    assert!(
-        !matches!(&full, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason.contains("cut short")),
-        "a full-height key must not take the short-key refusal, got {:?}",
-        full.as_ref().err()
-    );
+    plan(LAYOUT_BYTES - 0x40).expect("the first two rows fit the four-row colour key");
+    plan(0x1000).expect("the same triangle fits a full-height colour key");
 }
 
 /// #374: a colour image staged under a larger capture and inherited by a

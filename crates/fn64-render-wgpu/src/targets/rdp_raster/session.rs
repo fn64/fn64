@@ -63,6 +63,7 @@ pub(crate) enum DepthAttachmentSeed<'a> {
 /// depth [`SurfaceGeneration`]s to `publish_raw_dpc`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GpuRdpCommitToken {
+    pub(crate) updates_depth: bool,
     pub(crate) color_key: ColorTargetKey,
     pub(crate) color_surface_gen: SurfaceGeneration,
     pub(crate) z_commit: Option<(ZBufferKey, SurfaceGeneration)>,

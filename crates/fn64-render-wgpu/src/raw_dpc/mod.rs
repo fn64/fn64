@@ -2733,23 +2733,11 @@ fn plan_raw_triangle(
     // walks `covered_rows` against the same key height and visits exactly
     // the rows kept here.
     let key_rows = key.extent().height();
-    // **Temporary lane gap (#403): remove when depth surfaces are keyed by
-    // the Z image's own extent.** The depth workspace and durable Z surfaces
-    // are looked up by the colour key's extent, so a key cut short by the end
-    // of RDRAM would miss a full-height Z clear and seed zero depth. Every
-    // draw on such a key was refused before #374; depth-tested ones still are.
+    // SetZImage is linear. A shorter colour target indexes the prefix
+    // of the same depth surface, preserving any remaining rows (#403).
+    // A Z image itself crossing the RDRAM boundary still needs bounded
+    // depth attachments and writeback (#380, temporary lane gap).
     let wants_depth = other_mode.depth_compare_enabled() || other_mode.depth_update_enabled();
-    if key_rows < height && wants_depth {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "raw depth-tested triangle on a colour image cut short by the end of RDRAM is not executed yet",
-        });
-    }
-    // **Temporary lane gap (#380, #403).** A Z image that runs past the end
-    // of RDRAM at the configured height can now have been cleared by a
-    // short colour key, whose surface the full-height depth lookup never
-    // matches, so it would seed zero depth where the reference reloads the
-    // resident clear. Depth-tested draws against such a Z image are refused.
     let z_overhangs = state.z_image().is_some_and(|z| {
         u64::from(z.address().get()) + u64::from(image.width()) * u64::from(height) * 2
             > u64::from(layout.bytes())

@@ -235,9 +235,16 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   `SetZImage` address under different color-image extents share its Z cells
   linearly, as RDRAM does and as `fn64-render-reference` does: each indexes
   them with its own width. The backing image keeps the widest linear range
-  across packet boundaries, including cells beyond a narrower draw. A
+  across packet boundaries, including cells beyond a narrower draw or
+  a color target shortened by the end of RDRAM (#403). The Z image must
+  still fit at the configured height (#380). A
   change of view materializes pending GPU depth writes before CPU raster
   so that a cached GPU attachment at another width cannot supply stale Z.
+  A task batch can consume a deferred clear or Z draw before its producer
+  publishes. Publication applies those readbacks in packet order, before
+  the consuming draw, and keeps guest writeback pending until RDRAM sync.
+  Within a batch, overlapping color and depth writes merge on the CPU.
+  A partial clear beyond a short view extends the durable depth image.
   See `fn64-render-reference/src/backend/framebuffer_io.rs` functions
   `load_rdp_depth_image` and `commit_rdp_depth_image` and the Programming
   Manual chapter 16, “Z Image Format”.

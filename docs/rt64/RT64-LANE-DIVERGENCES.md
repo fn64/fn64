@@ -616,13 +616,12 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   texrect edge-rounding divergences in #402 (fractional combined-fill
   rectangle edges, a fractional scissor that clips a fill to empty, Fill-cycle
   texrect with UL == LR). Those already happen on full-height keys on main,
-  so #374 tracks them there rather than adding refusals. Depth-tested
-  triangles on such a key are refused by name as a temporary lane gap
-  (#403). Depth surfaces are looked up by the colour key's extent, so a
-  short key would miss a full-height Z clear. For the same reason,
-  depth-tested triangles whose Z image runs past the end of RDRAM at the
-  configured height are refused too (#380, #403). Such a Z image may hold a
-  clear made through a short colour key. Graphics HLE falls back to LLE with
+  so #374 tracks them there. A short colour target indexes the prefix of
+  a full-height Z image (#403). The linear depth workspace preserves both
+  the earlier clear and rows beyond the colour target across packet and
+  attachment changes, as in reference `load_rdp_depth_image`. A Z image
+  that itself exceeds installed RDRAM at the configured height still
+  causes a named refusal (#380). Graphics HLE falls back to LLE with
   `HleFallbackReason::ColorTargetPastInstalledRdram`.
 - **reference.** `validate_reference_color_image` and `validate_rdp_depth_image`
   (`backend/validate.rs`, `backend/framebuffer_io.rs`) need only the first row

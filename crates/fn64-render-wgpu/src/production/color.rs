@@ -752,6 +752,11 @@ pub(super) fn stage_color_commands(
         && replacement.is_none()
         && !collector.collect_compute_probe
         && collector.ordered_cpu_color_batch.is_none()
+        // An earlier Z writer publishes after this draw executes. Merge a
+        // color clear through the shadow so that publication cannot evict it.
+        && !collector.task_gpu_coherence.as_deref().is_some_and(|task| {
+            task.has_depth_overlapping(key.range())
+        })
         && !schedule.is_empty();
     let prior_touched_color = prior_targets.iter().any(|p| p.key() == key);
     let gpu_color_coherent = try_gpu_rdp_raster
@@ -1995,7 +2000,10 @@ impl PacketDepthWorkspace {
                 let end = start.saturating_add(len);
                 entry_addr < end && start < entry_end
             });
-            if !overlaps_any {
+            let extends = entry_addr == base
+                && key.format() == ColorTargetFormat::Rgba16
+                && key.extent().pixels() > self.entries[idx].extent.pixels();
+            if !overlaps_any && !extends {
                 idx += 1;
                 continue;
             }
@@ -2929,13 +2937,18 @@ fn materialize_gpu_overlapping_into_registry(
     if dirty_colors.is_empty() && dirty_depths.is_empty() && !has_deferred_resident {
         return Ok(());
     }
+    let mut materialize_color =
+        |registry: &mut ColorTargetRegistry, rb: crate::targets::rdp_raster::SurfaceReadback| {
+            if let Some(task) = collector.task_gpu_coherence.as_deref_mut() {
+                task.readbacks
+                    .push(super::state::TaskGpuReadback::Color(rb.clone()));
+            }
+            registry.materialize_deferred_resident(rb.key, rb.generation, rb.bytes, rb.coverage)
+        };
     for color_key in dirty_colors {
-        let surface_gen = session.current_color_surface_gen(color_key);
         match session.materialize_lazy(color_key) {
             Ok(Some(rb)) => {
-                if let Some(sg) = surface_gen {
-                    registry.materialize_deferred_resident(color_key, sg, rb.bytes, rb.coverage)?;
-                }
+                materialize_color(registry, rb)?;
             }
             Ok(None) => {}
             Err(err) => {
@@ -2962,23 +2975,23 @@ fn materialize_gpu_overlapping_into_registry(
             .map_err(|err| WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()))?
         {
             if sg == expected_sg {
-                registry.materialize_deferred_resident(
-                    color_key,
-                    expected_sg,
-                    rb.bytes,
-                    rb.coverage,
-                )?;
+                materialize_color(registry, rb)?;
             }
         }
     }
     for z_key in dirty_depths {
         match session.materialize_z_lazy(z_key) {
             Ok(Some(z_rb)) => {
-                registry.publish_depth_surface(&crate::targets::StagedDepthSurface {
+                let depth = crate::targets::StagedDepthSurface {
                     address: z_key.address().get(),
                     extent: z_key.extent(),
                     cells: std::sync::Arc::new(z_rb.cells),
-                });
+                };
+                registry.publish_depth_surface(&depth);
+                if let Some(task) = collector.task_gpu_coherence.as_deref_mut() {
+                    task.readbacks
+                        .push(super::state::TaskGpuReadback::Depth(depth));
+                }
             }
             Ok(None) => {}
             Err(err) => {
@@ -3194,18 +3207,23 @@ fn try_execute_schedule_on_gpu_rdp_raster(
             || prior_targets.iter().any(|prior| {
                 prior.key().address().get() == address && prior.key().extent() != extent
             });
-        // An earlier CPU run may already have updated the task's shadow
-        // registry while the old GPU generation still appears committed.
-        let staged_on_cpu = collector.earlier_task_writes.is_some_and(|pending| {
+        // Until publication the old attachment can still appear committed.
+        // A preceding color clear will also evict it when that member publishes.
+        let shadow_changed = collector.earlier_task_writes.is_some_and(|pending| {
             pending.iter().any(|member| {
-                matches!(member.execution_backend, ColorExecutionBackend::Cpu)
-                    && member
-                        .staged_depths
+                zk.overlaps_range(member.color.key().range())
+                    || member
+                        .prior_targets
                         .iter()
-                        .any(|depth| depth.address == address)
+                        .any(|target| zk.overlaps_range(target.key().range()))
+                    || (matches!(member.execution_backend, ColorExecutionBackend::Cpu)
+                        && member
+                            .staged_depths
+                            .iter()
+                            .any(|depth| depth.address == address))
             })
         });
-        if other_extent || staged_on_cpu {
+        if other_extent || shadow_changed {
             return Ok(None);
         }
     }
@@ -3336,6 +3354,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
             }
         }
         let commit_token = GpuRdpCommitToken {
+            updates_depth,
             color_key: key,
             color_surface_gen,
             z_commit,
@@ -3436,6 +3455,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
         Some(color_rb.coverage),
     );
     let commit_token = GpuRdpCommitToken {
+        updates_depth,
         color_key: key,
         color_surface_gen: fences.color_fence().generation(),
         z_commit,

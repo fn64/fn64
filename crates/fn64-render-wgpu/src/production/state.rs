@@ -825,6 +825,14 @@ pub(super) fn validate_compute_probe_output(
 /// 20 control ROMs never held more than 4 residents.
 pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 6;
 
+/// A later member may consume GPU writes while only the task's private
+/// registry exists. Replay those reads before publishing the consumer so
+/// a deferred clear cannot overwrite its newer Z cells at the next sync.
+pub(super) enum TaskGpuReadback {
+    Color(crate::targets::rdp_raster::SurfaceReadback),
+    Depth(crate::targets::StagedDepthSurface),
+}
+
 /// One admitted color-target write, staged and validated during
 /// `execute_raw_dpc` but deliberately **not yet published** into the
 /// registry. Keyed by the submission it belongs to so `publish_raw_dpc` can
@@ -842,6 +850,7 @@ pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 6;
 /// `InitializedCandidateColorTarget` so the token carries both halves of the
 /// same staged fact and they cannot drift.
 pub(super) struct PendingFillPublication {
+    pub(super) readbacks: Vec<TaskGpuReadback>,
     pub(super) submission: fn64_render_ir::SubmissionIdentity,
     /// Earlier color targets published in the same packet before `color`
     /// (e.g. a Z-buffer clear preceding the main color-buffer clear/draws).
@@ -878,6 +887,14 @@ pub(super) enum PendingColorPublication {
 }
 
 impl PendingColorPublication {
+    pub(super) fn key(&self) -> ColorTargetKey {
+        match self {
+            Self::Full(initialized) => initialized.key(),
+            Self::Sparse(checkpoint) => checkpoint.key(),
+            Self::DeferredGpuResident(deferred) => deferred.key(),
+        }
+    }
+
     pub(super) fn full(&self) -> &InitializedCandidateColorTarget {
         match self {
             Self::Full(initialized) => initialized,
@@ -3691,7 +3708,7 @@ impl RawDpcBackend for WgpuBackend {
                         task.record_member_total(cpu_phase_attributed, cpu_elapsed);
                     }
                     if let Some(pending) = pending {
-                        let pending = task_cpu_phase_census::timed(
+                        let mut pending = task_cpu_phase_census::timed(
                             task_cpu_phase_census.as_mut(),
                             pending.cpu_phase_attributed,
                             task_cpu_phase_census::Phase::SparseCheckpoint,
@@ -3699,6 +3716,7 @@ impl RawDpcBackend for WgpuBackend {
                         )
                         .map_err(WgpuRawDpcExecutionError::Target)
                         .map_err(RenderError::from)?;
+                        pending.readbacks = std::mem::take(&mut task_gpu_coherence.readbacks);
                         if members.peek().is_some() {
                             match &pending.color {
                                 PendingColorPublication::Full(full) => {
@@ -4299,11 +4317,22 @@ impl RawDpcBackend for WgpuBackend {
                 .color_targets
                 .as_mut()
                 .expect("a staged fill publication implies the registry was built");
-            let target_key = match &pending.color {
-                PendingColorPublication::Full(initialized) => initialized.key(),
-                PendingColorPublication::Sparse(checkpoint) => checkpoint.key(),
-                PendingColorPublication::DeferredGpuResident(deferred) => deferred.key(),
-            };
+            for readback in pending.readbacks {
+                match readback {
+                    TaskGpuReadback::Color(rb) => {
+                        registry
+                            .materialize_deferred_resident(
+                                rb.key,
+                                rb.generation,
+                                rb.bytes,
+                                rb.coverage,
+                            )
+                            .expect("task shadow already validated the deferred color readback");
+                    }
+                    TaskGpuReadback::Depth(depth) => registry.publish_depth_surface(&depth),
+                }
+            }
+            let target_key = pending.color.key();
             let is_deferred_gpu = matches!(
                 pending.color,
                 PendingColorPublication::DeferredGpuResident(_)
@@ -4430,8 +4459,10 @@ impl RawDpcBackend for WgpuBackend {
                     self.rdram_stale_color_targets.insert(target_key);
                     self.rdram_stale_z_buffers
                         .retain(|zk| !zk.overlaps_range(target_key.range()));
-                    if let Some(z_key) = committed_z_key {
-                        if session.is_z_dirty_committed(z_key) {
+                    if let ColorExecutionBackend::GpuRdpRaster(token) = execution_backend {
+                        // A later member can already have read the attachment
+                        // into the task shadow. Guest memory still needs it.
+                        if let Some(z_key) = committed_z_key.filter(|_| token.updates_depth) {
                             self.rdram_stale_z_buffers
                                 .retain(|existing| !existing.overlaps_range(z_key.range()));
                             self.rdram_stale_z_buffers.insert(z_key);
@@ -4493,6 +4524,21 @@ impl RawDpcBackend for WgpuBackend {
                         zk.address() == addr && zk.extent() == depth.extent
                     });
                     session.invalidate_z_overlapping_range_except(range, keep);
+                    // Syncing a deferred color clear writes its old bytes first.
+                    // The CPU draw that consumed it owns the merged Z image.
+                    if keep.is_none()
+                        && self.rdram_stale_color_targets.iter().any(|key| {
+                            key.address().get() == depth.address
+                                && key.format() == ColorTargetFormat::Rgba16
+                        })
+                    {
+                        let z_key =
+                            crate::targets::rdp_raster::ZBufferKey::try_new(addr, depth.extent)
+                                .expect("a staged depth surface has a validated range");
+                        self.rdram_stale_z_buffers
+                            .retain(|old| !old.overlaps_range(range));
+                        self.rdram_stale_z_buffers.insert(z_key);
+                    }
                 }
             }
             // A published target overlapping any RDRAM-stale key may hold

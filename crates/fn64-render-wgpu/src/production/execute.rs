@@ -96,6 +96,7 @@ pub(super) struct ExecutionCollector<'coord> {
 /// if the batch aborts prior to `publish_raw_dpc`.
 #[derive(Default)]
 pub(super) struct TaskBatchGpuCoherence {
+    pub(super) readbacks: Vec<super::state::TaskGpuReadback>,
     color: HashMap<
         ColorTargetKey,
         (
@@ -110,6 +111,10 @@ pub(super) struct TaskBatchGpuCoherence {
 }
 
 impl TaskBatchGpuCoherence {
+    pub(super) fn has_depth_overlapping(&self, range: PhysicalRange) -> bool {
+        self.depth.keys().any(|key| key.overlaps_range(range))
+    }
+
     pub(super) fn is_color_coherent(
         &self,
         key: ColorTargetKey,
@@ -1535,6 +1540,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         submission,
                         prior_targets: staged.prior_targets,
                         prior_target_write_counts: staged.prior_target_write_counts,
+                        readbacks: Vec::new(),
                         staged_depths: staged.staged_depths,
                         color: staged.color,
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
@@ -1568,6 +1574,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         submission,
                         prior_targets: staged.prior_targets,
                         prior_target_write_counts: staged.prior_target_write_counts,
+                        readbacks: Vec::new(),
                         staged_depths: staged.staged_depths,
                         color: staged.color,
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,

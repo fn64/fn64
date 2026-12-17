@@ -3465,6 +3465,185 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         assert_eq!(px(10, 3), 0x07c1, "behind: rejected (green)");
     }
 
+    #[cfg(feature = "host-gpu-tests")]
+    let deferred_backend = || {
+        let (mut backend, session) = WgpuBackend::try_new_with_knobs(&crate::WgpuKnobs {
+            dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
+            ..Default::default()
+        })
+        .unwrap();
+        configure_extent(&mut backend, W, H);
+        (backend, session)
+    };
+
+    #[cfg(feature = "host-gpu-tests")]
+    fn publish_batch(
+        backend: &mut WgpuBackend,
+        session: &mut RawDpcAbiSession,
+        packets: &[Vec<u32>],
+    ) {
+        let requests = packets
+            .iter()
+            .map(|words| session.plan_request(capture(words.clone())))
+            .collect();
+        let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
+        let bounds = planned
+            .into_iter()
+            .map(|member| {
+                let reads = member
+                    .guest_read_plan()
+                    .reads()
+                    .iter()
+                    .map(|read| {
+                        let bytes = vec![0; read.range().len() as usize];
+                        CapturedGuestRead::try_new(*read, bytes).unwrap()
+                    })
+                    .collect();
+                session
+                    .finalize_and_submit(member, DeferredGuestReadCapture::new(reads))
+                    .unwrap()
+            })
+            .collect();
+        for member in backend.execute_raw_dpc_task_batch(bounds).unwrap() {
+            let writes = backend.staged_guest_render_target_writes(member.submission());
+            let committed = session
+                .commit_guest_render_target_writes(member, writes)
+                .unwrap();
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+        }
+    }
+
+    // #403. The last four rows of RDRAM hold a short color target.
+    // Its near draw must see the full Z clear and update only the prefix.
+    {
+        let short_addr = LAYOUT_BYTES - W * (H / 2) * 2;
+        let mode = [0x2f00_0030, 0x0030 | (2 << 8)];
+        let mut clear = set_scissor_words(W, H).to_vec();
+        clear.extend(set_z_image_words(ZBUF_ADDR));
+        clear.extend(set_other_modes_fill());
+        clear.extend(set_color_image_words(ZBUF_ADDR, W));
+        clear.extend(set_fill_color_words(0xfffc_fffc));
+        clear.extend(fill_full_words(W, H));
+
+        let draw = |addr, rows, color, z| {
+            let mut p = set_scissor_words(W, H).to_vec();
+            p.extend(set_z_image_words(ZBUF_ADDR));
+            p.extend(set_color_image_words(addr, W));
+            p.extend(set_combine_primitive());
+            p.extend(mode);
+            p.extend(set_prim_color_words(color));
+            p.extend(tri_z_box(0, W, 0, rows, z, 0, 0, 0));
+            p
+        };
+        let near = draw(short_addr, H / 2, GREEN_RGBA8, 0x2000 << 16);
+        let far = draw(CBUF_ADDR, H, RED_RGBA8, 0x5000 << 16);
+        let split = [clear, near, far];
+        let together = [split.concat()];
+        for packets in [&together[..], &split[..]] {
+            let frames = run_sequence("short-color-full-z", packets);
+            let last = frames.last().unwrap();
+            assert_eq!(&last[..2], &[0, 0], "near prefix hides far draw");
+            assert_eq!(
+                &last[TARGET_BYTES - 2..],
+                &[0xf8, 1],
+                "Z clear preserved beyond prefix"
+            );
+        }
+
+        #[cfg(feature = "host-gpu-tests")]
+        {
+            use crate::targets::rdp_raster::ZBufferKey;
+
+            let extent = crate::targets::ColorTargetExtent::try_new(W, H).unwrap();
+            let zk = ZBufferKey::try_new(
+                fn64_render_ir::PhysicalAddress::try_new(ZBUF_ADDR).unwrap(),
+                extent,
+            )
+            .unwrap();
+            let sync = |backend: &mut WgpuBackend, addr| {
+                let mut rdram = vec![0; LAYOUT_BYTES as usize];
+                let range =
+                    fn64_render_ir::PhysicalRange::try_new(addr, addr + TARGET_BYTES as u32)
+                        .unwrap();
+                backend
+                    .sync_gpu_resident_rdram_range(range, &mut rdram)
+                    .unwrap();
+                let mut bytes = [0; TARGET_BYTES];
+                fn64_runtime::RdramView::from_storage(&rdram)
+                    .copy_logical_bytes(fn64_runtime::RdramAddr::from_offset(addr), &mut bytes);
+                bytes
+            };
+            let depth = |backend: &WgpuBackend| {
+                let registry = backend.color_targets().unwrap();
+                let cells = registry.depth_surface(ZBUF_ADDR, extent).unwrap();
+                (cells[0].0, cells[cells.len() - 1].0)
+            };
+
+            // A deferred clear consumed by the short draw must not replay
+            // over the resulting Z surface when RDRAM catches up.
+            let (mut backend, mut session) = deferred_backend();
+            publish_batch(&mut backend, &mut session, &split[..2]);
+            let before = depth(&backend);
+            let clear_bytes = sync(&mut backend, ZBUF_ADDR);
+            assert!(before.0 < before.1);
+            assert_eq!(depth(&backend), before);
+            assert!(clear_bytes[..2] < clear_bytes[TARGET_BYTES - 2..]);
+
+            // The short draw reads the wide GPU attachment before either
+            // member publishes. Both parts must reach RDRAM.
+            let wide = [
+                split[0].clone(),
+                draw(CBUF_ADDR, H, BLUE_RGBA8, 0x6000 << 16),
+            ]
+            .concat();
+            let (mut backend, mut session) = deferred_backend();
+            publish_batch(
+                &mut backend,
+                &mut session,
+                &[wide.clone(), split[1].clone()],
+            );
+            let bytes = sync(&mut backend, ZBUF_ADDR);
+            assert!(bytes[..2] < bytes[TARGET_BYTES - 2..]);
+
+            // A partial clear consumes GPU Z too, but stages no depth draw.
+            let mut tail = split[0].clone();
+            *tail.last_mut().unwrap() = H / 2 * 4;
+            let (mut backend, mut session) = deferred_backend();
+            publish_batch(&mut backend, &mut session, &[wide, tail]);
+            let tail_bytes = sync(&mut backend, ZBUF_ADDR);
+            let (front, back) = depth(&backend);
+            assert!(front < back, "partial clear discarded earlier GPU depth");
+            assert!(tail_bytes[..2] < tail_bytes[TARGET_BYTES - 2..]);
+
+            // A batch clear supersedes the committed attachment before
+            // the far draw can reuse it.
+            let (mut backend, mut session) = deferred_backend();
+            let wide_near = [
+                split[0].clone(),
+                draw(CBUF_ADDR, H, GREEN_RGBA8, 0x2000 << 16),
+            ]
+            .concat();
+            publish_packet(
+                &mut backend,
+                &mut session,
+                wide_near,
+                &[vec![0; TARGET_BYTES]],
+            )
+            .unwrap();
+            assert!(backend.gpu_rdp_z_host_sync_state(zk).is_some());
+            publish_batch(
+                &mut backend,
+                &mut session,
+                &[split[0].clone(), split[2].clone()],
+            );
+            let color = sync(&mut backend, CBUF_ADDR);
+            assert_eq!(&color[..2], &[0xf8, 1]);
+        }
+    }
+
     // Case: one packet reaches the same SetZImage address under two color
     // image widths. Z memory is linear RDRAM and each draw indexes it with
     // its own width, so an 8-wide near box over rows 0..4 sets the first 32
@@ -3540,15 +3719,6 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         {
             use crate::targets::rdp_raster::{session::GpuZHostSyncState, ZBufferKey};
 
-            let deferred_backend = || {
-                let (mut backend, session) = WgpuBackend::try_new_with_knobs(&crate::WgpuKnobs {
-                    dpc_readback_mode: crate::DpcReadbackMode::DeferredGpuResident,
-                    ..Default::default()
-                })
-                .unwrap();
-                configure_extent(&mut backend, W, H);
-                (backend, session)
-            };
             let (mut backend, mut session) = deferred_backend();
             publish_packet(&mut backend, &mut session, split[0].clone(), &[]).unwrap();
             let zk = ZBufferKey::try_new(
@@ -3563,38 +3733,7 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
 
             // Both members execute before either publishes. The final wide
             // draw must see the narrow update, not the committed GPU image.
-            let requests = split[1..]
-                .iter()
-                .map(|words| session.plan_request(capture(words.clone())))
-                .collect();
-            let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
-            let bounds = planned
-                .into_iter()
-                .map(|member| {
-                    let reads = member
-                        .guest_read_plan()
-                        .reads()
-                        .iter()
-                        .map(|read| {
-                            let bytes = vec![0; read.range().len() as usize];
-                            CapturedGuestRead::try_new(*read, bytes).unwrap()
-                        })
-                        .collect();
-                    session
-                        .finalize_and_submit(member, DeferredGuestReadCapture::new(reads))
-                        .unwrap()
-                })
-                .collect();
-            for member in backend.execute_raw_dpc_task_batch(bounds).unwrap() {
-                let writes = backend.staged_guest_render_target_writes(member.submission());
-                let committed = session
-                    .commit_guest_render_target_writes(member, writes)
-                    .unwrap();
-                let mut fabric = admitted_fabric();
-                let token = fabric.pending_dpc_submission().unwrap().token;
-                let ready = fabric.prepare_dpc_commit(token).unwrap();
-                backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
-            }
+            publish_batch(&mut backend, &mut session, &split[1..]);
             let registry = backend.color_targets().unwrap();
             let color = registry
                 .residents()

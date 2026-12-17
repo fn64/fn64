@@ -1462,6 +1462,13 @@ pub(crate) struct RdramDepthBuffers {
 }
 
 impl DepthSurface {
+    // A clear entirely beyond a shorter view still adds a durable tail.
+    fn extends_at(&self, addr: u32, key: ColorTargetKey) -> bool {
+        key.address.get() == addr
+            && key.format == ColorTargetFormat::Rgba16
+            && key.extent.pixels() > self.extent.pixels()
+    }
+
     fn cells_for_write(&mut self, extent: ColorTargetExtent, bytes: &[u8]) -> &mut [DepthCell] {
         let cells = Arc::make_mut(&mut self.cells);
         if extent.pixels() > self.extent.pixels() {
@@ -1515,7 +1522,9 @@ impl RdramDepthBuffers {
             .surfaces
             .iter()
             .filter_map(|(&addr, surface)| {
-                Self::surface_overlaps_rect(addr, surface.extent, key, rect).then_some(addr)
+                (surface.extends_at(addr, key)
+                    || Self::surface_overlaps_rect(addr, surface.extent, key, rect))
+                .then_some(addr)
             })
             .collect();
         for addr in overlapping {
@@ -1556,6 +1565,9 @@ impl RdramDepthBuffers {
             .surfaces
             .iter()
             .filter_map(|(&addr, surface)| {
+                if surface.extends_at(addr, key) {
+                    return Some(addr);
+                }
                 patches
                     .iter()
                     .any(|patch| {
