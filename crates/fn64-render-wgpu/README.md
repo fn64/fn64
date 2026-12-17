@@ -357,17 +357,20 @@ coverage includes the tail. A LoadBlock lands only the words whose
 destination, relative to the tile base, stays below 512 units (TMEM words,
 or slots per split-bank half): paraLLEl-RDP `update_tmem_16` and
 `update_tmem_32` gather each unit from the source word that targets it
-without wrapping, so an RGBA32 block's texels past 1,024, or a strided
-block's words past the end of TMEM, are dropped rather than written last
+without wrapping, so a split-bank RGBA32 block's texels past 1,024, or a
+strided block's words past the end of TMEM, are dropped rather than written last
 (`landed_block_words`). Words a strided block steps over keep their prior
-state. One that was never written stays undefined, as it does in
-`fn64-render-reference`, and reading it traps. Wrapped LoadTile rows still land
+state. A never-written byte stays undefined. The reference traps on
+a contributing read and wgpu counts a power-on zero. Wrapped LoadTile rows still land
 sequentially, last writer wins, where paraLLEl's per-slot gather would
 keep each row's first lap; that divergence is known and unresolved. Texture Image alone owns
 source format, size, width, and address even when Set Tile declares another
 size. Direct four-bit loads fail loudly because the public guidance requires a
-16-bit load form. RGBA32 plans use low/high 2 KiB bank fragments and reject a
-load base outside low TMEM. A 16-bit YUV image through a YUV tile uses the same
+16-bit load form. With a 32-bit RGBA tile, RGBA32 plans use low/high 2 KiB
+bank fragments and reject a load base outside low TMEM. Through a non-YUV
+16-bit tile both lanes [mirror pairs of DMA words](../../docs/HARDWARE-AMBIGUITY.md#mirrored-32-bit-texture-loads)
+for LoadTile and for LoadBlock while T stays zero.
+A 16-bit YUV image through a YUV tile uses the same
 low/high bank split, but each source word's `U,Y0,V,Y1` bytes send the
 chroma pair to the low half and the luma pair to the high half (Manual 13.8
 and Figure 13.8.6); other YUV image sizes refuse as a temporary lane gap. Load TLUT does have a

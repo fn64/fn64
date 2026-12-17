@@ -16,9 +16,9 @@
 //! half, and odd rows exchange slot pairs (`types.rs` `SplitBankSlot`, after
 //! paraLLEl-RDP `update_tmem_32` and RT64 `tmemAdvance = 0x4`). Through a
 //! 16-bit tile it loads linearly, two source words per TMEM word with the
-//! later kept (`MirroredLinear64`, after paraLLEl `update_tmem_16`). Other
-//! unmodeled image/tile pairs refuse by name as temporary lane gaps;
-//! `fn64-render-reference` keys on the image size instead and accepts them.
+//! later kept (`MirroredLinear64`, after paraLLEl `update_tmem_16`). The
+//! reference agrees on these loads. A mirrored block advancing T is a
+//! temporary wgpu gap and still takes the reference's split-bank path.
 //! A 16-bit YUV image through a YUV tile splits like RGBA32, chroma low and
 //! luma high (Manual 13.8, Figure 13.8.6). TLUT's destination transfer-plan
 //! geometry (M4.3.1) and physical-lane mask (M4.3.1b) are frozen. Each

@@ -438,11 +438,11 @@ fn legacy_texture_rectangle_rejects_truncated_continuation_envelope() {
 
 
 #[test]
-fn display_list_rgba32_load_uses_public_sixteen_bit_load_descriptor() {
+fn display_list_rgba32_image_through_sixteen_bit_load_tile_reads_four_linear_texels() {
     const DL: usize = 0x1000;
     const IMAGE: usize = 0x1800;
     let mut rdram = vec![0u8; 0x2000];
-    for (index, value) in [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]
+    for (index, value) in [0xf8, 0x01, 0x07, 0xc1, 0x00, 0x3f, 0xff, 0xff]
         .into_iter()
         .enumerate()
     {
@@ -481,17 +481,17 @@ fn display_list_rgba32_load_uses_public_sixteen_bit_load_descriptor() {
         offset,
         ((G_SETTILE as u32) << 24)
             | ((G_IM_FMT_RGBA as u32) << 21)
-            | ((G_IM_SIZ_32B as u32) << 19)
+            | ((G_IM_SIZ_16B as u32) << 19)
             | (1 << 9),
         0,
     );
     offset += 8;
-    wr_cmd(&mut rdram, offset, (G_SETTILESIZE as u32) << 24, 4 << 12);
+    wr_cmd(&mut rdram, offset, (G_SETTILESIZE as u32) << 24, 12 << 12);
     offset += 8;
     wr_cmd(
         &mut rdram,
         offset,
-        ((G_TEXRECT as u32) << 24) | (8 << 12) | 4,
+        ((G_TEXRECT as u32) << 24) | (16 << 12) | 4,
         0,
     );
     offset += 8;
@@ -503,9 +503,11 @@ fn display_list_rgba32_load_uses_public_sixteen_bit_load_descriptor() {
     let RenderOp::TextureRectangle(rectangle) = &ops[0] else {
         panic!("expected texture rectangle, got {:?}", ops[0]);
     };
-    let texture = rectangle.texture.as_ref().expect("RGBA32 tile must bind");
-    assert_eq!(texture.sample(0.0, 0.0), [0x10, 0x20, 0x30, 0x40]);
-    assert_eq!(texture.sample(1.0, 0.0), [0x50, 0x60, 0x70, 0x80]);
+    let texture = rectangle.texture.as_ref().expect("RGBA16 tile must bind");
+    assert_eq!(texture.sample(0.0, 0.0), [255, 0, 0, 255]);
+    assert_eq!(texture.sample(1.0, 0.0), [0, 255, 0, 255]);
+    assert_eq!(texture.sample(2.0, 0.0), [0, 0, 255, 255]);
+    assert_eq!(texture.sample(3.0, 0.0), [255; 4]);
 }
 
 // --- Viewport mapping (priority 1) ----------------------------------

@@ -268,6 +268,41 @@ const fn odd_transfer_row(row: usize) -> bool {
     row & 1 != 0
 }
 
+fn uses_mirrored_words(image_size: u8, tile: Tile) -> bool {
+    image_size == G_IM_SIZ_32B && tile.siz == G_IM_SIZ_16B && tile.fmt != G_IM_FMT_YUV
+}
+
+/// A 16-bit tile advances one TMEM word per four texels, but the 32-bit
+/// source supplies only two per DMA word. Each pair writes the same eight
+/// bytes in order. An unpaired final word lands in full, including padding.
+/// See HARDWARE-AMBIGUITY.md, "Mirrored 32-bit texture loads".
+fn load_mirrored_rows(
+    rdram: &[u8],
+    tex: &mut TexState,
+    tile: Tile,
+    base: usize,
+    first_texel: usize,
+    extent: LoadTileExtent,
+    command: &str,
+) {
+    let stride = usize::from(tex.timg_width);
+    let texels_per_word = texels_per_dma_word(G_IM_SIZ_32B);
+    let words = extent.width.div_ceil(texels_per_word);
+    let last = first_texel + (extent.rows - 1) * stride + words * texels_per_word - 1;
+    assert_texture_source_range(rdram, base, last, G_IM_SIZ_32B, command);
+    let tmem = std::rc::Rc::make_mut(&mut tex.tmem);
+    for row in 0..extent.rows {
+        let source = base + (first_texel + row * stride) * 4;
+        let destination = Tmem::row_base(tile, row);
+        for word in 0..words {
+            for lane in 0..8 {
+                let value = read_u8(rdram, source + word * 8 + lane);
+                tmem.write_byte(destination + (word / 2) * 8 + lane, odd_transfer_row(row), value);
+            }
+        }
+    }
+}
+
 pub(super) fn load_tile_into_tmem(
     rdram: &[u8],
     tex: &mut TexState,
@@ -323,6 +358,16 @@ pub(super) fn load_tile_into_tmem(
                 );
             }
         }
+    } else if uses_mirrored_words(tex.timg_siz, tile) {
+        load_mirrored_rows(
+            rdram,
+            tex,
+            tile,
+            base,
+            source_y * usize::from(tex.timg_width) + source_x,
+            LoadTileExtent { width, rows },
+            "G_LOADTILE",
+        );
     } else {
         let transferred = width.next_multiple_of(texels_per_dma_word(tex.timg_siz));
         let last_index =
@@ -356,7 +401,7 @@ pub(super) fn load_tile_into_tmem(
     tile.lrt = high_t.0;
 }
 
-/// A 32-bit load writes split banks, so its descriptor must start in low
+/// A split-bank 32-bit load requires its descriptor to start in low
 /// TMEM; rows past the half then wrap inside it (`Tmem::write_texel`), as
 /// `fn64-render-wgpu`'s `SplitBankSlot::project` wraps modulo its 512
 /// half-bank slots.
@@ -428,6 +473,21 @@ pub(super) fn load_block_into_tmem(
                 ],
             );
         }
+    } else if uses_mirrored_words(tex.timg_siz, tile)
+        && (count.div_ceil(texels_per_dma_word(tex.timg_siz)) - 1) * dxt < 0x800
+    {
+        // Only a block whose last DMA word stays on T=0 is a single
+        // mirrored row. Advancing T remains a lane gap (#329): wgpu
+        // declines it and the reference retains its split-bank behavior.
+        load_mirrored_rows(
+            rdram,
+            tex,
+            tile,
+            base,
+            start,
+            LoadTileExtent { width: count, rows: 1 },
+            "G_LOADBLOCK",
+        );
     } else {
         // Table 8 defines DXT stepping per transferred 64-bit word, so the
         // number of command texels per word comes from the source image size,
@@ -466,10 +526,6 @@ pub(super) fn load_block_into_tmem(
             // `loadToTMEMCommon<RGBA32>`'s `tmemAdvance = 0x4`. Placing it
             // at a whole TMEM word, as every narrower size does, wrote only
             // the first four bytes of each low/high word.
-            //
-            // Lane divergence (#329): keyed on the IMAGE size, with no
-            // tile-size check. paraLLEl-RDP and RT64 key split banks on the
-            // load TILE's size, as fn64-render-wgpu's `transfer_layout` does.
             let (destination_word, column) = if tex.timg_siz == G_IM_SIZ_32B {
                 let slot = (usize::from(tile.tmem) * 2 + relative) & 0x01ff;
                 (slot / 2, (slot % 2) * 2 + offset % texels_per_word)
