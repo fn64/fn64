@@ -326,7 +326,11 @@ fn encode_test_device(
 }
 
 fn complete_digest() -> DeterministicDigest {
-    let cycle = 42;
+    complete_digest_with_device(snapshot(42))
+}
+
+fn complete_digest_with_device(device: DeviceEvidenceSnapshot) -> DeterministicDigest {
+    let cycle = device.guest.now.get();
     let mut gate = FixedCycleDigestGate::new(cycle);
     gate.capture(cycle, ArtifactKind::Framebuffer, b"fb")
         .unwrap();
@@ -338,7 +342,7 @@ fn complete_digest() -> DeterministicDigest {
     )
     .unwrap();
     gate.capture_device_snapshot(
-        snapshot(cycle),
+        device,
         executor_snapshot(),
         host_snapshot(),
         crate::ProgramEvidenceSnapshot::NoProgram,
@@ -442,3 +446,4 @@ mod part1;
 mod part2;
 mod part3;
 mod part4;
+mod sp_signals;

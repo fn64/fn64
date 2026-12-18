@@ -1361,7 +1361,7 @@ yield-buffer pointer to admitted microcode data. One typed lifecycle permits
 retires `Running`, and each authorization is load-consumed exactly once. Every production report in
 the exact-ten series must contain at least one individual recognized event whose text SHA,
 data length, and data SHA equal the admitted pair. Current report schema
-`fn64.release-gate.v36` also freezes the install-once audio-task execution
+`fn64.release-gate.v37` also freezes the install-once audio-task execution
 policy and admits only execution of the live RSP image through `LleAccuracy`;
 the
 `fn64.rsp-rdp-observations.v2` wire bind those fields.
@@ -1370,7 +1370,7 @@ This mechanism makes a correctly formed production contract launchable; it is
 not representative-ROM evidence by itself. Representative private NTSC
 full-ROM exact-ten series for reference and RT64 LLE/post-VI completed under
 schema v22 and were independently reverified locally on 2026-07-22. Both
-series are historical under schema v36 and require regeneration. They bind
+series are historical under schema v37 and require regeneration. They bind
 their then-current boundary-owned observations and the compiled unsupported-
 instrumentation identity. A retained public synthetic identified-native XBUS
 series binds the same denominator without acquiring private-ROM authority.
@@ -2424,7 +2424,7 @@ SP/DP completions raise their MI interrupt bits without injecting host
 `OsEvent` queue messages, and managed host-shim deliveries (`DirectPost`,
 `PendingSiCompletionOwner::OsEvent` and `PfsIsPlug`) continue to trap loudly.
 `fn64-shell` still defaults to `HostKernel` while the guest event-table and
-scheduler migration is incomplete. Report schema `fn64.release-gate.v36` binds
+scheduler migration is incomplete. Report schema `fn64.release-gate.v37` binds
 this authority as part of executor control state.
 
 Discovery-driven boots (`tools/corpus-reel/src/boot.rs`, shared by the reel,
@@ -2484,8 +2484,8 @@ parks the still-runnable guest; the outer scheduler advances central monotonic
 time through earlier device deadlines, commits due device events, acknowledges
 the named occurrence, consumes the work item, and only then may issue another
 guest run token. Same-cycle order is device, HostKernel work, then OS timer.
-ROM reload retires the work item and its retained route together. Schema v36
-and DeviceState v22 bind the exact occurrence, per-thread saved-mask lifecycle,
+ROM reload retires the work item and its retained route together. Schema v37
+and DeviceState v23 bind the exact occurrence, per-thread saved-mask lifecycle,
 and active HostKernel work while preserving operational v1's exact historical
 DeviceState-v19, executor-control, and ABI-host wires. Raw masked
 polling and GuestKernel IP2 remain untouched. Migrating managed PI/SI/AI/VI/SP/DP queue delivery onto
@@ -2655,7 +2655,7 @@ regular generated file under `src/`. Only the validated machine-local runtime
 path is normalized; extra targets, features, dependencies, build scripts, and
 symlinks are rejected. A stale or handwritten callable table therefore cannot
 silently claim a complete stream. The committed-VI release boundary freezes
-the exact `(cycle, artifact, link VRAM, symbol)` order and schema v36 binds its
+the exact `(cycle, artifact, link VRAM, symbol)` order and schema v37 binds its
 ordered and canonical unique/count digests as `typed_observed_function`.
 
 The same boundary freezes a separate ABI-owned RSP/RDP observation stream.
@@ -2669,7 +2669,7 @@ recognition and IMEM replacement events before one observation per committed
 DRAM or XBUS run, in submission order. For standalone MMIO and sp_dp requests,
 `dispatch_dpc_submission` records the observation as soon as the fabric commits.
 This history is separate from DeviceState, so ROM installation
-clears it and report schema `fn64.release-gate.v36` binds it independently.
+clears it and report schema `fn64.release-gate.v37` binds it independently.
 Each microcode recognition entry also binds the original task data address,
 exact logical byte length, and SHA-256 in the
 `fn64.rsp-rdp-observations.v2` wire.
@@ -3537,6 +3537,17 @@ scheduler's own contract.
   independently. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling)
   for the scheduling policy and public register sources.
 
+  For a raw kick that reaches BREAK without suspending, the interpreter
+  records each `MTC0 SP_STATUS` signal command at the end of its modeled
+  issue cycle. The ABI keeps the live SIG0–SIG7 bits when committing the
+  other registers. DeviceFabric queues the commands in issue order ahead
+  of the same task’s SP completion, including ties. Each event applies its
+  clear/set pairs to the then-current bits, so an intervening CPU command
+  can affect even a repeated write. BREAK alone sets no signal. A reload
+  discards the token and its events. The simulation digest and DeviceState
+  v23 both bind the ordered pending commands. See
+  [raw signal timing](HARDWARE-AMBIGUITY.md#raw-rsp-signal-publication).
+
   Known graphics/audio admission is
   classified by image shape. An ordinary boot-overlay task runs admitted
   rspboot through its real scalar interpreter until control first reaches an
@@ -3573,8 +3584,8 @@ scheduler's own contract.
   silently change unrelated callers. Unknown
   and custom tasks execute from that persistent image through the clean-room
   scalar/vector interpreter: IMEM DMA replaces a generation and resumes at the
-  saved PC; BREAK commits DMEM, RDRAM DMA writes, status, and DRAM/XBUS DPC
-  submissions before the guest resumes. Each submission owns exactly one
+  saved PC. BREAK commits DMEM, RDRAM DMA writes, status (subject to the raw
+  signal timing above), and DRAM/XBUS DPC submissions before the guest resumes. Each submission owns exactly one
   source-typed command image: logical XBUS bytes
   or canonical RDRAM words captured at CMD_END, never independently mutable
   copies of both. XBUS capture follows `DeviceFabric::validate_dpc_range`
@@ -4049,7 +4060,7 @@ scheduler's own contract.
   native pointers and registration order. Mapped-interpreter destination
   observations honestly retain no
   generated artifact and are operational/differential-only, not fixed-cycle
-  release evidence under schema v36; artifact-identified mapped AOT retains its
+  release evidence under schema v37; artifact-identified mapped AOT retains its
   real artifact and is eligible, while compatibility AOT without one is not.
   Refill and invalid fetch faults retain exact EPC/BD, BadVAddr, Context/EntryHi,
   and refill/common vector selection. The legacy whole-function boundary,
@@ -4781,7 +4792,7 @@ semantic metadata, mapper/RTC/timing state; high-level VI/retrace state; and
 the ABI manager's pending PI/SI delivery and VI-latch metadata. DeviceState v9
 added the owner-local executor control and complete modeled ABI HostState
 projections described below. Retained report schema v22 and DeviceState v9
-artifacts are historical only; they cannot satisfy current v36 verification.
+artifacts are historical only; they cannot satisfy current v37 verification.
 
 Device transition retention remains enabled by default and is required for
 that release evidence. Long exploratory runs may explicitly disable retention;

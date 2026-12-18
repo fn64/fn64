@@ -276,6 +276,19 @@ impl RspPipeline {
 
     /// Account one executed instruction at `pc`.
     pub fn issue(&mut self, op: &OpTiming, pc: u32, slot: Slot) {
+        self.issue_resolving_previous(op, pc, slot);
+    }
+
+    /// The bubble following a taken delay slot is outside its issue cycle.
+    pub(crate) fn last_issue_end(&self) -> u64 {
+        self.next_issue - u64::from(self.at_branch_target)
+    }
+
+    /// Return the previous instruction's final end of issue. A second
+    /// instruction that pairs can stall both units after the first issued
+    /// provisionally. An independent stall cannot move the previous end.
+    pub(crate) fn issue_resolving_previous(&mut self, op: &OpTiming, pc: u32, slot: Slot) -> u64 {
+        let previous = self.last_issue_end();
         let operands = ready_at(&self.gpr_ready, op.reads.gpr).max(ready_at(&self.vr_ready, op.reads.vr));
         let at_target = std::mem::take(&mut self.at_branch_target);
         let delay = matches!(slot, Slot::Delay { .. });
@@ -305,6 +318,7 @@ impl RspPipeline {
             self.next_issue += 1;
             self.at_branch_target = true;
         }
+        if paired_with.is_some() { cycle + 1 } else { previous }
     }
 }
 
@@ -339,6 +353,30 @@ mod tests {
     // addiu $4,$0,1 = 0x24040001; vaddc $v1,$v2,$v3 = 0x4a031054;
     // vlt $v4,$v1,$v5 = 0x4a050920; vadd $v6,$v7,$v8 = 0x4a083990;
     // sw $4,0($1) = 0xac240000; j 0x1010 = 0x08000404; nop = 0.
+
+    #[test]
+    fn only_a_paired_stall_retimes_the_previous_instruction() {
+        let previous_ends = |words: [u32; 4]| {
+            let mut pipe = RspPipeline::default();
+            let mut ends = [0; 4];
+            for (i, word) in words.into_iter().enumerate() {
+                let pc = 0x1000 + 4 * i as u32;
+                let timing = OpTiming::of(&decode(word, pc));
+                ends[i] = pipe.issue_resolving_previous(&timing, pc, S);
+            }
+            (ends, pipe.cycles())
+        };
+        // MTC0 + VLT wait for VADDC. An unpaired dependent SLL only
+        // stalls itself, even when the preceding MTC0 could open a pair.
+        assert_eq!(
+            previous_ends([0x24034000, 0x4a031054, 0x40832000, 0x4a050920]),
+            ([0, 1, 1, 5], 5)
+        );
+        assert_eq!(
+            previous_ends([0, 0x8c220000, 0x40832000, 0x00021840]),
+            ([0, 1, 2, 3], 5)
+        );
+    }
 
     #[test]
     fn independent_scalar_ops_take_one_cycle_each() {

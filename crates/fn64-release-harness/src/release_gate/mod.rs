@@ -5,7 +5,7 @@
 //! exact guest cycle. That keeps a missing observation distinct from a proved
 //! zero and prevents a shorter boot from masquerading as release closure.
 
-pub(crate) const REPORT_SCHEMA: &str = "fn64.release-gate.v36";
+pub(crate) const REPORT_SCHEMA: &str = "fn64.release-gate.v37";
 
 use crate::{
     FramebufferObservationSource, ObservationEvidenceError, ReleaseAudioTaskExecutionPolicy,

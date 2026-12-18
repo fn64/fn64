@@ -4138,24 +4138,22 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
     // Counted only once the interpreter accepted and ran the kick.
     with_executor(|exec| exec.start_raw_kick(header, admission));
     let Some(mut lle) = result else { return };
-    if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
-        crate::pi::start_live_rcp_task_with_latency(
-            fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-            lle.rsp_cycles,
-        )
-        .unwrap_or_else(|error| {
-            panic!("raw SP_STATUS clear-halt at SP_PC {pc:#06x} threaded SP completion: {error}")
-        });
-        schedule_raw_dpc_task_batch(pending, lle.rsp_cycles);
-        return;
-    }
-    crate::pi::start_live_rcp_task_with_latency(
-        rcp_completion_plan(lle.dp_full_sync, "raw SP kick"),
-        lle.rsp_cycles,
-    )
+    let plan = if lle.pending_raw_dpc_task_batch.is_some() {
+        fn64_runtime::RcpTaskCompletionPlan::SpOnly
+    } else {
+        rcp_completion_plan(lle.dp_full_sync, "raw SP kick")
+    };
+    let latency = fn64_runtime::Cycles::new(fn64_audio::rsp::rsp_cycles_to_master(lle.rsp_cycles));
+    with_host(|host| {
+        host.device_fabric
+            .start_rcp_task_with_signals(plan, latency, &lle.signal_writes)
+    })
     .unwrap_or_else(|error| {
         panic!("raw SP_STATUS clear-halt at SP_PC {pc:#06x} completion: {error}")
     });
+    if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
+        schedule_raw_dpc_task_batch(pending, lle.rsp_cycles);
+    }
     // No lineage to retire: a raw kick never entered `rsp_task_lineages`.
 }
 

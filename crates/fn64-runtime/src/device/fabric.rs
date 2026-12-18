@@ -409,6 +409,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     DeviceEvent::SpDma { token } => (token, ScheduledDeviceEventKind::SpDma),
                     DeviceEvent::Vi { token } => (token, ScheduledDeviceEventKind::Vi),
                     DeviceEvent::Sp { token } => (token, ScheduledDeviceEventKind::Sp),
+                    DeviceEvent::SpSignal { token, command } => {
+                        (token, ScheduledDeviceEventKind::SpSignal(command))
+                    }
                     DeviceEvent::Dp { token } => (token, ScheduledDeviceEventKind::Dp),
                     DeviceEvent::DpcRetire { token } => {
                         (token, ScheduledDeviceEventKind::DpcRetire)

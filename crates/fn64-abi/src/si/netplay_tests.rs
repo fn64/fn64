@@ -1186,6 +1186,10 @@ fn netplay_same_cycle_sp_dma_rewriting_the_raw_si_packet_is_admitted_on_the_new_
 /// busy and MI SI clear, and retries change nothing until the input arrives.
 #[test]
 fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
+    use fn64_runtime::{device::SpSignalWrite, RcpTaskCompletionPlan, ScheduledDeviceEventKind};
+    const SET_SIG2: u32 = 1 << 14;
+    const SIG2: u32 = 1 << 9;
+
     reset();
     let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
     let (ingress, source) =
@@ -1207,11 +1211,26 @@ fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
     let now = with_host(|host| host.device_fabric.now().get());
     with_host(|host| host.device_fabric.set_si_latency(Cycles::new(deadline - now)));
     start_raw_si_pif_to_dram(&mut rdram, 0);
+    // SP DMA advances the fabric to the shared cycle. SI must then hold
+    // the later signal in the queue until the controller input arrives.
+    with_host(|host| {
+        host.device_fabric
+            .start_rcp_task_with_signals(
+                RcpTaskCompletionPlan::SpOnly,
+                Cycles::new(deadline - now + 1),
+                &[SpSignalWrite {
+                    offset: Cycles::new(deadline - now),
+                    command: SET_SIG2,
+                }],
+            )
+            .unwrap();
+    });
     assert_eq!(
         shared_deadline_kinds(deadline),
         vec![
-            fn64_runtime::ScheduledDeviceEventKind::SpDma,
-            fn64_runtime::ScheduledDeviceEventKind::Si
+            ScheduledDeviceEventKind::SpDma,
+            ScheduledDeviceEventKind::Si,
+            ScheduledDeviceEventKind::SpSignal(SET_SIG2),
         ]
     );
 
@@ -1226,6 +1245,22 @@ fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
     assert_eq!(read_logical_bytes(base, 0x80, 4), vec![0xA5; 4]);
     assert_eq!(mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI, 0);
     assert!(with_host(|host| host.device_fabric.pending_si_request().is_some()));
+    let snapshot = || with_host(|host| host.device_fabric.evidence_snapshot());
+    let state = snapshot();
+    assert_eq!(state.guest.now.get(), deadline);
+    let [si, signal, completion] = state.scheduled_events.as_slice() else {
+        panic!("expected held SI, pending signal and SP completion");
+    };
+    assert_eq!(si.kind, ScheduledDeviceEventKind::Si);
+    assert_eq!(si.at, state.guest.now);
+    assert_eq!(signal.kind, ScheduledDeviceEventKind::SpSignal(SET_SIG2));
+    assert_eq!(signal.at, si.at);
+    assert!(si.sequence < signal.sequence);
+    assert_eq!(Some(signal.token), state.pending_sp_token);
+    assert_eq!(completion.kind, ScheduledDeviceEventKind::Sp);
+    assert_eq!(completion.token, signal.token);
+    assert_eq!(completion.at.get(), deadline + 1);
+    assert_eq!(state.guest.sp_status & SIG2, 0);
     let held = held_fingerprint(base, rdram.len());
     for _ in 0..4 {
         assert_eq!(
@@ -1233,6 +1268,7 @@ fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
             Some(wait)
         );
         assert_eq!(held_fingerprint(base, rdram.len()), held);
+        assert_eq!(snapshot(), state);
     }
 
     ingress.try_submit(session_bundle(ports, 0)).unwrap();
@@ -1247,6 +1283,17 @@ fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
         read_logical_bytes(base, 3, 4),
         scripted_input(0, ControllerPort::PORT_1).read_data_response()
     );
+    let released = snapshot();
+    assert_eq!(released.scheduled_events, [*completion]);
+    assert_eq!(released.guest.sp_status & SIG2, SIG2);
+    // A CPU clear after delivery must survive another pump and BREAK.
+    with_host(|host| host.device_fabric.write_sp_status(1 << 13));
+    for at in [deadline, deadline + 1] {
+        assert_eq!(crate::advance_virtual_time(at).controller_input_wait(), None);
+        assert_eq!(snapshot().guest.sp_status & SIG2, 0);
+    }
+    assert_eq!(snapshot().pending_sp_token, None);
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
 }
 
 /// Cycles of a 64-byte SP DMA from device time 0 (`sp_dma_setup_cycles` 8 plus
@@ -1812,6 +1859,38 @@ mod lockstep {
         assert_eq!(simulation_state_digest(), Err(InputFailed(failure)));
         drop(gate);
         reset();
+    }
+
+    #[test]
+    fn simulation_state_digest_binds_pending_sp_signal_order_and_deadlines() {
+        use fn64_runtime::{device::SpSignalWrite, Cycles, RcpTaskCompletionPlan};
+        let sample = |commands: [u32; 2], at| {
+            reset();
+            let mut rdram = physical_rdram();
+            register_rdram(&mut rdram);
+            let (_ingress, gate) = install_digest_gate(0);
+            with_host(|host| {
+                host.device_fabric
+                    .start_rcp_task_with_signals(
+                        RcpTaskCompletionPlan::SpOnly,
+                        Cycles::new(9),
+                        &commands.map(|command| SpSignalWrite {
+                            offset: Cycles::new(at),
+                            command,
+                        }),
+                    )
+                    .unwrap();
+            });
+            let digest = simulation_state_digest().unwrap();
+            drop(gate);
+            reset();
+            digest
+        };
+        let pair = [fn64_runtime::SP_SET_YIELD, fn64_runtime::SP_CLR_YIELD];
+        let first = sample(pair, 4);
+        assert_eq!(first, sample(pair, 4));
+        assert_ne!(first, sample(pair, 5));
+        assert_ne!(first, sample([pair[1], pair[0]], 4));
     }
 
     #[test]

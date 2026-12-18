@@ -814,6 +814,8 @@ pub struct RspMachine<'a> {
     /// Issue timing of everything this machine has executed (not part of
     /// the architectural state; a restored machine starts a fresh count).
     pub(crate) pipeline: crate::rsp::pipeline::RspPipeline,
+    signal_writes: Option<Vec<fn64_runtime::device::SpSignalWrite>>,
+    pending_signal: Option<u32>,
     /// The 4 KiB data memory the compute ops read/write.
     pub dmem: Dmem,
     /// Main memory (rdram), for DMA. Bounds-checked on every access.
@@ -863,6 +865,8 @@ impl<'a> RspMachine<'a> {
         RspMachine {
             ctx,
             pipeline: crate::rsp::pipeline::RspPipeline::default(),
+            signal_writes: None,
+            pending_signal: None,
             dmem: Dmem::new(),
             rdram,
             dma_rdram_ranges: std::iter::once(0..rdram_len).collect(),
@@ -1357,6 +1361,48 @@ impl<'a> RspMachine<'a> {
     /// BREAK sets HALT and BROKE (Programmer's Guide, BREAK and Table 4-2).
     pub fn break_rsp(&mut self) {
         self.sp_status |= 0x3;
+    }
+
+    /// Per-kick publication log, excluded from retained architectural state.
+    pub fn capture_signal_writes(&mut self) {
+        self.signal_writes = Some(Vec::new());
+        self.pending_signal = None;
+    }
+
+    /// End capture. A step limit or IMEM replacement can resume on this
+    /// machine, so callers drain only once the kick ends.
+    pub fn take_signal_writes(&mut self) -> Vec<fn64_runtime::device::SpSignalWrite> {
+        self.finish_signal(self.pipeline.last_issue_end());
+        self.signal_writes.take().unwrap_or_default()
+    }
+
+    pub(crate) fn issue_instruction(
+        &mut self,
+        timing: &crate::rsp::pipeline::OpTiming,
+        pc: u32,
+        slot: crate::rsp::pipeline::Slot,
+    ) {
+        let end = self.pipeline.issue_resolving_previous(timing, pc, slot);
+        self.finish_signal(end);
+    }
+
+    pub(crate) fn record_signal_write(&mut self, command: u32) {
+        let command = command & fn64_runtime::device::SP_SIGNAL_COMMANDS;
+        if self.signal_writes.is_some() && command != 0 {
+            self.pending_signal = Some(command);
+        }
+    }
+
+    fn finish_signal(&mut self, end: u64) {
+        if let Some(command) = self.pending_signal.take() {
+            // Keep an open pair across interpreter slices. Only a resolved
+            // cumulative RSP cycle can be converted to a device deadline.
+            let writes = self.signal_writes.as_mut().expect("active signal capture");
+            writes.push(fn64_runtime::device::SpSignalWrite {
+                offset: fn64_runtime::Cycles::new(crate::rsp::rsp_cycles_to_master(end)),
+                command,
+            });
+        }
     }
 
     fn write_sp_status(&mut self, command: u32) {

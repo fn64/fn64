@@ -43,6 +43,35 @@ next lane doesn't argue it again and a capture can settle it later.
   earlier. Vary a CPU store's delay on hardware and capture the first
   changed word, signal acknowledgement and SP interrupt time.
 
+## Raw RSP signal publication
+
+- **Decision** — For an uninterrupted raw kick, `RspMachine` records the
+  eight signal command pairs at the end of each modeled issue cycle. This
+  includes transfer stalls and excludes the bubble after a taken delay slot.
+  The issue rules in `fn64_audio::rsp::pipeline` choose pairs before stalls.
+  A vector partner can therefore move an earlier scalar write to a later
+  cycle. An open pair survives a slice limit. The next issue resolves it,
+  or the end of the run fixes the final unpaired cycle. A stall in an
+  unpaired successor leaves the write time unchanged.
+  Convert each cumulative count from kick, including
+  IMEM replacements, once with `rsp_cycles_to_master`. The existing SP
+  completion and MI deadline still use the full count through BREAK.
+  Retained polls and shim tasks keep their existing commit boundaries.
+- **Evidence** — The public signal and yield references under
+  [RSP polling](#rsp-polling) describe software control. The timing is a
+  model choice. On `d42bf9fd1a49`, a recorded-input trace at `8f238a282a25`
+  placed two late SIG2 sets 33,504 and 33,969 master cycles after the
+  respective CPU clears on the committed clock. Publishing the terminal
+  status at kick let the clears erase both future sets. A deadline-only
+  control preserved the earlier behavior. A synthetic split at an
+  instruction boundary independently checks clear-before and clear-after.
+- **Limits and capture** — CPU MMIO is sampled at committed slice time.
+  Close races can change order with finer CPU timing. A raw run still
+  executes synchronously, so an RSP read cannot observe a later CPU change
+  during that run. The model does not interleave every instruction. To
+  settle timing, vary CPU clear delays around a hardware RSP signal write,
+  including a delay slot, and record status samples and MI-SP assertion.
+
 ## Instruction fetch from unbacked physical ranges
 
 **Decision.** For static KSEG0/KSEG1 jumps, calls and taken branches,

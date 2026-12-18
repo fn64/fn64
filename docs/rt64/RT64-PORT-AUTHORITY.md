@@ -101,7 +101,7 @@ target. `blocked-windows` is an explicit distribution-certification blocker.
 - [ ] add focused fixtures for #264 inverted and empty VI, #260 RGBA16 fill coverage, #269 scissor aspect modes, and #281 present wait policy
 - [ ] run every Metal platform case in 20 fresh processes because Plume synchronization, residency, and teardown changed
 - [ ] rerun every additional source-pinned native feature gate
-- [ ] run the private schema-v36 full-ROM exact-ten series
+- [ ] run the private schema-v37 full-ROM exact-ten series
 - [ ] resolve or remove the dxc-bin and utf8conv Windows distribution blockers before claiming Windows closure
 
 ## Validation

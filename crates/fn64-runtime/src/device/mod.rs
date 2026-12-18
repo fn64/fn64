@@ -135,6 +135,16 @@ pub const SP_SET_YIELD: u32 = 1 << 10;
 pub const SP_CLR_YIELDED: u32 = 1 << 11;
 pub const SP_SET_YIELDED: u32 = 1 << 12;
 
+pub const SP_STATUS_SIGNALS: u32 = 0xff << 7;
+pub const SP_SIGNAL_COMMANDS: u32 = 0xffff << 9;
+
+/// One SP_STATUS signal command at a cumulative master-cycle offset from kick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpSignalWrite {
+    pub offset: Cycles,
+    pub command: u32,
+}
+
 fn apply_device_clear_set_pair(
     state: &mut u32,
     command: u32,
@@ -959,6 +969,8 @@ pub enum DeviceFault {
     SpBusy,
     #[error("RSP task completion without an in-flight task")]
     SpNotRunning,
+    #[error("invalid SP signal write at index {index}")]
+    InvalidSpSignalWrite { index: usize },
     #[error("SP DMA start while active and pending slots are full")]
     SpDmaFull,
     #[error("SP DMA rejected: {0}")]
@@ -1210,6 +1222,7 @@ pub(crate) enum DeviceEvent {
     SpDma { token: u64 },
     Vi { token: u64 },
     Sp { token: u64 },
+    SpSignal { token: u64, command: u32 },
     Dp { token: u64 },
     DpcRetire { token: u64 },
 }
@@ -1223,6 +1236,7 @@ pub enum ScheduledDeviceEventKind {
     SpDma,
     Vi,
     Sp,
+    SpSignal(u32),
     Dp,
     DpcRetire,
 }

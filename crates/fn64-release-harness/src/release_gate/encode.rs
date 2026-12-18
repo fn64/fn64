@@ -725,17 +725,17 @@ fn encode_executor_control_body(
         push_u32(out, pending.thread);
         encode_resume(out, pending.resume);
     }
-    // Schema v36 retains the pinned empty-executor projection. Trap loudly if a
+    // Schema v37 retains the pinned empty-executor projection. Trap loudly if a
     // release-gate certification ever encounters a non-empty `stopped_waits`
     // set instead of silently omitting suspended `osStopThread` waits.
     assert!(
         snapshot.stopped_waits.is_empty(),
-        "release-gate schema v36 does not encode non-empty stopped_waits; \
+        "release-gate schema v37 does not encode non-empty stopped_waits; \
          bump DeviceState/report schema before certifying runs with suspended osStopThread waits"
     );
     assert!(
         snapshot.orphaned_waits.is_empty(),
-        "release-gate schema v36 does not encode non-empty orphaned_waits; \
+        "release-gate schema v37 does not encode non-empty orphaned_waits; \
          bump DeviceState/report schema before certifying runs with orphaned queue waits"
     );
     push_u64(out, snapshot.queues.len() as u64);
@@ -1074,7 +1074,7 @@ fn encode_abi_host_wire(
         identity,
         initialized,
         pending,
-        // DeviceState v22 changes PI only. FlashMode, FlashEraseSetup,
+        // DeviceState v23 retains the v22 PI extension. FlashMode, FlashEraseSetup,
         // rdram_regs and joybus_frame_configured remain live simulation
         // digest inputs pending separate release-wire support.
         mode: _,
@@ -1319,8 +1319,68 @@ pub(super) fn encode_program(out: &mut Vec<u8>, snapshot: crate::ProgramEvidence
 
 #[derive(Copy, Clone)]
 enum DeviceComponentWire {
-    CurrentV22,
+    CurrentV23,
     OperationalV1V19,
+}
+
+fn validate_sp_signal_writes(
+    snapshot: &DeviceEvidenceSnapshot,
+    wire: DeviceComponentWire,
+) -> Result<(), GateError> {
+    use ScheduledDeviceEventKind::{Sp, SpSignal};
+    let events = &snapshot.scheduled_events;
+    let count = events.iter().filter(|e| matches!(e.kind, SpSignal(_))).count();
+    if count == 0 {
+        return Ok(());
+    }
+    if matches!(wire, DeviceComponentWire::OperationalV1V19) {
+        return Err(GateError::LegacyPendingSpSignalWrites);
+    }
+    let invalid = || GateError::InvalidSpSignalWrites;
+    let token = snapshot.pending_sp_token.ok_or_else(invalid)?;
+    // After any prefix has retired, the remaining writes still occupy the
+    // consecutive sequence numbers immediately preceding their SP token.
+    let first = token.checked_sub(count as u64).ok_or_else(invalid)?;
+    let mut next = first;
+    let mut previous = None;
+    let mut completed = false;
+    if !snapshot.guest.sp_busy || token >= snapshot.next_event_sequence {
+        return Err(invalid());
+    }
+    for event in events {
+        let key = (event.at, event.sequence);
+        if previous.is_some_and(|prior| prior >= key) {
+            return Err(invalid());
+        }
+        previous = Some(key);
+        match event.kind {
+            SpSignal(command) => {
+                if command == 0
+                    || command & !fn64_runtime::device::SP_SIGNAL_COMMANDS != 0
+                    // An earlier same-cycle event can commit before SI
+                    // holds the rest of the queue at the input gate.
+                    || event.at < snapshot.guest.now
+                    || event.sequence != next
+                    || event.token != token
+                {
+                    return Err(invalid());
+                }
+                next += 1;
+            }
+            Sp => {
+                if completed || next != token || event.sequence != token || event.token != token {
+                    return Err(invalid());
+                }
+                completed = true;
+            }
+            _ if (first..=token).contains(&event.sequence) => return Err(invalid()),
+            _ => {}
+        }
+    }
+    if !completed {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn validate_mi_interrupt_occurrences(snapshot: &DeviceEvidenceSnapshot) -> Result<(), GateError> {
@@ -1364,7 +1424,7 @@ fn validate_mi_interrupt_occurrences(snapshot: &DeviceEvidenceSnapshot) -> Resul
 pub(super) fn try_encode_device_component_v16(
     snapshot: DeviceEvidenceSnapshot,
 ) -> Result<Vec<u8>, GateError> {
-    try_encode_device_component(snapshot, DeviceComponentWire::CurrentV22)
+    try_encode_device_component(snapshot, DeviceComponentWire::CurrentV23)
 }
 
 pub(super) fn try_encode_device_component_v19_for_operational_v1(
@@ -1377,7 +1437,7 @@ fn try_encode_device_component(
     snapshot: DeviceEvidenceSnapshot,
     wire: DeviceComponentWire,
 ) -> Result<Vec<u8>, GateError> {
-    if matches!(wire, DeviceComponentWire::CurrentV22) {
+    if matches!(wire, DeviceComponentWire::CurrentV23) {
         validate_mi_interrupt_occurrences(&snapshot)?;
         let busy = snapshot.guest.pi_status & fn64_runtime::PI_STATUS_IO_BUSY != 0;
         if busy != snapshot.cart_write.is_some()
@@ -1386,6 +1446,7 @@ fn try_encode_device_component(
             return Err(GateError::InvalidPiCartWrite);
         }
     }
+    validate_sp_signal_writes(&snapshot, wire)?;
     const DPC_COUNTER_MASK: u32 = 0x00ff_ffff;
     for (register, value) in [
         ("DPC_CLOCK", snapshot.guest.dpc_clock),
@@ -1399,12 +1460,12 @@ fn try_encode_device_component(
     }
     let mut out = Vec::with_capacity(8 * 1024 + snapshot.save_bytes.as_ref().map_or(0, Vec::len));
     out.extend_from_slice(match wire {
-        DeviceComponentWire::CurrentV22 => b"fn64.device-evidence.v22\0",
+        DeviceComponentWire::CurrentV23 => b"fn64.device-evidence.v23\0",
         DeviceComponentWire::OperationalV1V19 => b"fn64.device-evidence.v19\0",
     });
     encode_guest_device_snapshot(&mut out, snapshot.guest);
     push_bytes(&mut out, &snapshot.pi_timing_policy);
-    if matches!(wire, DeviceComponentWire::CurrentV22) {
+    if matches!(wire, DeviceComponentWire::CurrentV23) {
         match snapshot.cart_write {
             Some(write) => {
                 out.push(1);
@@ -1475,7 +1536,7 @@ fn try_encode_device_component(
     out.push(snapshot.si_dma_error as u8);
     push_u64(&mut out, snapshot.si_latency.get());
     push_u64(&mut out, snapshot.pif_control_latency.get());
-    if matches!(wire, DeviceComponentWire::CurrentV22) {
+    if matches!(wire, DeviceComponentWire::CurrentV23) {
         for occurrence in snapshot.mi_interrupt_occurrences {
             match occurrence {
                 Some(occurrence) => {
@@ -1555,6 +1616,11 @@ fn try_encode_device_component(
             ScheduledDeviceEventKind::Sp => 5,
             ScheduledDeviceEventKind::Dp => 6,
             ScheduledDeviceEventKind::DpcRetire => 8,
+            ScheduledDeviceEventKind::SpSignal(command) => {
+                out.push(9);
+                push_u32(&mut out, command);
+                continue;
+            }
         });
     }
     push_u64(&mut out, snapshot.next_event_sequence);
@@ -1628,7 +1694,7 @@ pub fn operational_state_component_digests_v1(
 ) -> Result<OperationalStateComponentDigestsV1, GateError> {
     let device = try_encode_device_component_v19_for_operational_v1(snapshot)?;
     // V1 predates typed kernel ownership and exact MI occurrences. Preserve
-    // its exact v19 device wire while the release report uses DeviceState v22.
+    // its exact v19 device wire while the release report uses DeviceState v23.
     let executor = encode_executor_control_component_v1(executor);
     let abi_host = encode_abi_host_component_v1(host);
     Ok(OperationalStateComponentDigestsV1 {

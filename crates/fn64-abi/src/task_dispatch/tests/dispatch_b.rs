@@ -1792,6 +1792,7 @@ fn unknown_task_lle_executes_persistent_imem_through_break() {
     assert_eq!(
         result,
         LleTaskResult {
+            signal_writes: Vec::new(),
             steps: 3,
             rsp_cycles: 3,
             dp_full_sync: fn64_render::DpFullSyncStatus::NotReached,
@@ -2248,4 +2249,427 @@ fn lle_poll_refetches_dma_input_after_the_guest_updates_rdram() {
             0x1234_abcd
         );
     });
+}
+
+mod sig2_order {
+    use super::{kick_poll_program, with_executor, with_host};
+    use fn64_audio::rsp::{rsp_cycles_to_master, run_imem, runtime::RspMachine, RspExitReason};
+    use fn64_runtime::{InterruptSource, SpHaltWait, SP_STATUS_INTERRUPT_ON_BREAK as IOB};
+
+    const SIG2: u32 = 1 << 9;
+    const CLEAR: u32 = 1 << 13;
+    const STATUS: u64 = 0xffff_ffff_a404_0010;
+    const STOP: u32 = fn64_runtime::SP_STATUS_HALT | fn64_runtime::SP_STATUS_BROKE;
+    const SET_INDEX: usize = 32;
+
+    // Enable interrupt-on-break, then do independent scalar work around
+    // MTC0 r3, SP_STATUS. Only the explicit write can set SIG2.
+    fn program(set: bool) -> Vec<u32> {
+        let mut words = vec![0x2404_0100, 0x4084_2000, 0x2403_4000, 0x2402_0000];
+        words.resize(SET_INDEX, 0x2442_0001);
+        words.push(if set { 0x4083_2000 } else { 0 });
+        words.resize(41, 0x2442_0001);
+        words.push(0x0000_000d);
+        words
+    }
+
+    fn start(rdram: &mut [u8], words: &[u32]) {
+        with_executor(|e| *e = fn64_runtime::Executor::new());
+        crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+        kick_poll_program(rdram, words);
+        crate::pi::set_mi_interrupt_mask(InterruptSource::Sp.bit());
+    }
+
+    fn sample() -> (u32, bool) {
+        let pending = crate::device_snapshot().mi_pending & InterruptSource::Sp.bit() != 0;
+        assert_eq!(crate::pi::cpu_interrupt_pending(), pending);
+        (crate::pi::live_sp_status(), pending)
+    }
+
+    fn finish(deadline: u64) -> (u32, bool) {
+        crate::advance_virtual_time(deadline - 1);
+        assert!(!sample().1);
+        crate::advance_virtual_time(deadline);
+        let done = sample();
+        assert!(done.1);
+        assert_eq!(done.0 & STOP, STOP);
+        assert!(crate::pi::write_live_device_mmio(STATUS, 1 << 3));
+        assert_eq!(sample(), (done.0, false));
+        with_host(|h| *h = crate::HostState::default());
+        with_executor(|e| *e = fn64_runtime::Executor::new());
+        done
+    }
+
+    fn uninterrupted(set: bool, split: usize) {
+        // Reference ordering only. Stop after exactly 'split' instructions,
+        // apply the real fabric command and resume from the returned PC.
+        let words = program(set);
+        let mut scratch = [0u8; 4096];
+        let mut machine = RspMachine::new(&mut scratch);
+        machine.set_sp_status_raw(0);
+        let prefix = run_imem(&words, 0, &mut machine, split as u64);
+        assert_eq!(prefix.reason, RspExitReason::StepLimit);
+        assert_eq!(prefix.pc, 0x1000 + 4 * split as u32);
+        assert_eq!(prefix.steps, split as u64);
+        let mut fabric = crate::HostState::default().device_fabric;
+        fabric.commit_rsp_execution_state(prefix.pc, machine.sp_status());
+        let before = fabric.sp_status();
+        assert_eq!(
+            before,
+            IOB | if set && split > SET_INDEX { SIG2 } else { 0 }
+        );
+        fabric.write_sp_status(CLEAR);
+        assert_eq!(fabric.sp_status(), IOB);
+        machine.set_sp_status_raw(fabric.sp_status());
+        let suffix = run_imem(&words, prefix.pc, &mut machine, words.len() as u64);
+        assert_eq!(suffix.reason, RspExitReason::Broke);
+        assert_eq!(prefix.steps + suffix.steps, words.len() as u64);
+        let expected = machine.sp_status();
+        assert_eq!(
+            expected,
+            IOB | STOP | if set && split <= SET_INDEX { SIG2 } else { 0 }
+        );
+
+        // Raw dispatch has no instruction callback. Use the very same
+        // interpreter's accumulated issue cycles, strictly inside the task.
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &words);
+        let now = crate::sim_time();
+        let start_state = sample();
+        let at = now + rsp_cycles_to_master(prefix.rsp_cycles);
+        let deadline = now + rsp_cycles_to_master(prefix.rsp_cycles + suffix.rsp_cycles);
+        let signal_at = now + rsp_cycles_to_master((SET_INDEX + 1) as u64);
+        assert_eq!(deadline - now, 63);
+        assert_eq!(
+            crate::pi::live_sp_halt_wait(),
+            SpHaltWait::CompletesAt(fn64_runtime::EmulatedInstant::new(deadline))
+        );
+        assert_eq!(start_state, (IOB, false));
+        assert_eq!(
+            crate::next_device_deadline(),
+            Some(if set { signal_at } else { deadline })
+        );
+        if set && signal_at < at {
+            crate::advance_virtual_time(signal_at);
+            assert_eq!(sample(), (IOB | SIG2, false));
+            assert_eq!(crate::next_device_deadline(), Some(deadline));
+        }
+        assert!(now < at && at < deadline - 1);
+        crate::advance_virtual_time(at);
+        let visible = sample();
+        assert!(crate::pi::write_live_device_mmio(STATUS, CLEAR));
+        let cleared = sample();
+        if set && at < signal_at {
+            crate::advance_virtual_time(signal_at - 1);
+            assert_eq!(sample(), (IOB, false));
+            crate::advance_virtual_time(signal_at);
+            assert_eq!(sample(), (IOB | SIG2, false));
+        }
+        assert_eq!(crate::next_device_deadline(), Some(deadline));
+        let done = finish(deadline);
+        assert_eq!(
+            (visible, cleared, done),
+            ((before, false), (IOB, false), (expected, true))
+        );
+    }
+
+    #[test]
+    fn clear_before_late_write() {
+        uninterrupted(true, 16);
+    }
+
+    #[test]
+    fn clear_after_late_write() {
+        uninterrupted(true, 37);
+    }
+
+    #[test]
+    fn break_without_signal_write() {
+        uninterrupted(false, 16);
+    }
+
+    fn retained(split: usize) {
+        // Wait on SIG0. This is a real raw-dispatch suspension point.
+        let mut words = program(true);
+        words.splice(split..split, [0x4005_2000, 0x30a5_0080, 0x10a0_fffd, 0]);
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &words);
+        assert_eq!(
+            crate::pi::live_sp_halt_wait(),
+            SpHaltWait::RunningUnscheduled
+        );
+        assert_eq!(
+            sample(),
+            (IOB | if split > SET_INDEX { SIG2 } else { 0 }, false)
+        );
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            CLEAR | fn64_runtime::SP_SET_YIELD
+        ));
+        let released = IOB | fn64_runtime::SP_STATUS_YIELD;
+        assert_eq!(sample(), (released, false));
+        crate::advance_virtual_time(crate::sim_time() + 1);
+        let deadline = crate::next_device_deadline().expect("released poll reached BREAK");
+        let done = finish(deadline);
+        assert_eq!(
+            done,
+            (
+                released | STOP | if split <= SET_INDEX { SIG2 } else { 0 },
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn retained_clear_before_write() {
+        retained(16);
+    }
+
+    #[test]
+    fn retained_clear_after_write() {
+        retained(37);
+    }
+
+    #[test]
+    fn repeated_signal_commands_preserve_unrelated_cpu_bits() {
+        let mut words = program(true);
+        words[10..14].copy_from_slice(&[0x4083_2000, 0x4083_2000, 0x2405_2000, 0x4085_2000]);
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &words);
+        let now = crate::sim_time();
+        let other = fn64_runtime::SP_STATUS_YIELD;
+        // The third transfer incurs the pipeline's load/store spacing stall.
+        // Time the prefixes independently of the queued signal events.
+        let mut scratch = [0u8; 4096];
+        let mut reference = RspMachine::new(&mut scratch);
+        let mut pc = 0;
+        let mut elapsed = 0;
+        let mut retired = 0;
+        for (n, cycles, bits) in [
+            (11, 11, SIG2),
+            (12, 12, other | SIG2),
+            (14, 15, other),
+            (33, 34, other | SIG2),
+        ] {
+            let prefix = run_imem(&words, pc, &mut reference, n - retired);
+            assert_eq!(prefix.reason, RspExitReason::StepLimit);
+            retired += prefix.steps;
+            pc = prefix.pc;
+            elapsed += prefix.rsp_cycles;
+            assert_eq!(elapsed, cycles);
+            let at = now + rsp_cycles_to_master(elapsed);
+            assert_eq!(crate::next_device_deadline(), Some(at));
+            crate::advance_virtual_time(at);
+            assert_eq!(sample(), (IOB | bits, false));
+            if n == 11 {
+                assert!(crate::pi::write_live_device_mmio(
+                    STATUS,
+                    CLEAR | fn64_runtime::SP_SET_YIELD
+                ));
+                assert_eq!(sample(), (IOB | other, false));
+            }
+        }
+        let tail = run_imem(&words, pc, &mut reference, 42);
+        assert_eq!(tail.reason, RspExitReason::Broke);
+        let deadline = now + rsp_cycles_to_master(elapsed + tail.rsp_cycles);
+        assert_eq!(deadline - now, 65);
+        assert_eq!(crate::next_device_deadline(), Some(deadline));
+        assert_eq!(finish(deadline), (IOB | other | SIG2 | STOP, true));
+    }
+
+    #[test]
+    fn equal_deadlines_obey_command_order_then_complete_without_leaking() {
+        use fn64_runtime::{device::SpSignalWrite, Cycles, RcpTaskCompletionPlan::SpOnly};
+        let mut f = crate::HostState::default().device_fabric;
+        let t = Cycles::new(7);
+        let set = 1 << 14;
+        f.write_sp_status(1 << 8);
+        f.start_rcp_task_with_signals(
+            SpOnly,
+            t,
+            &[set, CLEAR, set].map(|command| SpSignalWrite { offset: t, command }),
+        )
+        .unwrap();
+        let mut memory = fn64_runtime::rdram::Rdram::new(4096);
+        f.advance_to(fn64_runtime::EmulatedInstant::new(6), &mut memory)
+            .unwrap();
+        assert_eq!(f.sp_status(), IOB);
+        assert!(!f.interrupt_pending(InterruptSource::Sp));
+        f.advance_to(fn64_runtime::EmulatedInstant::new(7), &mut memory)
+            .unwrap();
+        assert_eq!(f.sp_status(), IOB | SIG2 | STOP);
+        assert!(f.interrupt_pending(InterruptSource::Sp));
+        assert_eq!(f.next_deadline(), None);
+        f.write_sp_status(CLEAR | (1 << 3));
+        f.start_rcp_task_with_signals(SpOnly, t, &[]).unwrap();
+        assert_eq!(f.sp_status(), IOB);
+        assert!(!f.interrupt_pending(InterruptSource::Sp));
+        f.advance_to(fn64_runtime::EmulatedInstant::new(14), &mut memory)
+            .unwrap();
+        assert_eq!(f.sp_status(), IOB | STOP);
+        assert!(f.interrupt_pending(InterruptSource::Sp));
+        assert_eq!(f.next_deadline(), None);
+    }
+
+    const STALLED_PAIR: [u32; 5] = [
+        0x2403_4000,
+        0x4a03_1054,
+        0x4083_2000,
+        0x4a05_0920,
+        0x0000_000d,
+    ];
+
+    #[test]
+    fn stalled_vector_partner_delays_sig2_past_cpu_clear() {
+        // ADDIU + VADDC issue at 0. MTC0 pairs with VLT, which needs
+        // VADDC's result at 4. The pair ends at RSP cycle 5, BREAK at 6.
+        let mut rdram = [0; 4096];
+        start(&mut rdram, &STALLED_PAIR);
+        let deadline = crate::pi::live_sp_halt_wait();
+        let first = crate::next_device_deadline();
+        crate::advance_virtual_time(5);
+        let before_clear = sample();
+        assert!(crate::pi::write_live_device_mmio(STATUS, CLEAR));
+        crate::advance_virtual_time(7);
+        let before_set = sample();
+        crate::advance_virtual_time(8);
+        let after_set = sample();
+        let done = finish(9);
+        assert_eq!(
+            deadline,
+            SpHaltWait::CompletesAt(fn64_runtime::EmulatedInstant::new(9))
+        );
+        assert_eq!(
+            (first, before_clear, before_set, after_set, done),
+            (
+                Some(8),
+                (0, false),
+                (0, false),
+                (SIG2, false),
+                (STOP | SIG2, true)
+            )
+        );
+    }
+
+    #[test]
+    fn open_signal_survives_step_limit_until_pair_or_end() {
+        for resume in [false, true] {
+            let mut machine = RspMachine::new(&mut []);
+            machine.capture_signal_writes();
+            let prefix = run_imem(&STALLED_PAIR, 0, &mut machine, 3);
+            assert_eq!(prefix.reason, RspExitReason::StepLimit);
+            assert_eq!(prefix.rsp_cycles, 2);
+            if resume {
+                let tail = run_imem(&STALLED_PAIR, prefix.pc, &mut machine, 2);
+                assert_eq!(tail.reason, RspExitReason::Broke);
+                assert_eq!(prefix.rsp_cycles + tail.rsp_cycles, 6);
+            }
+            let writes = machine.take_signal_writes();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].command, 1 << 14);
+            assert_eq!(writes[0].offset.get(), if resume { 8 } else { 3 });
+            assert!(machine.take_signal_writes().is_empty());
+        }
+    }
+
+    #[test]
+    fn overlay_keeps_the_kick_time_origin() {
+        // Set SIG2, then DMA eight bytes from RDRAM 0x200 to the next
+        // two IMEM words at 0x1020. The replacement clears SIG2.
+        let words = [
+            0x2403_4000,
+            0x4083_2000,
+            0x2402_0200,
+            0x4082_0800,
+            0x2403_1020,
+            0x4083_0000,
+            0x2404_0007,
+            0x4084_1000,
+            0,
+            0,
+            0x0000_000d,
+        ];
+        let mut rdram = [0; 4096];
+        rdram[0x200..0x204].copy_from_slice(&0x2403_2000u32.to_ne_bytes());
+        rdram[0x204..0x208].copy_from_slice(&0x4083_2000u32.to_ne_bytes());
+        start(&mut rdram, &words);
+        // Transfer spacing puts the writes at RSP ends 2 and 14.
+        assert_eq!(crate::next_device_deadline(), Some(3));
+        crate::advance_virtual_time(3);
+        assert_eq!(sample(), (SIG2, false));
+        assert_eq!(crate::next_device_deadline(), Some(21));
+        crate::advance_virtual_time(21);
+        assert_eq!(sample(), (0, false));
+        assert_eq!(finish(23), (STOP, true));
+    }
+
+    #[test]
+    fn taken_delay_signal_precedes_branch_bubble() {
+        let mut words = program(false);
+        words[SET_INDEX - 1] = 0x1000_0002; // branch over one instruction
+        words[SET_INDEX] = 0x4083_2000;
+        let mut rdram = [0; 4096];
+        start(&mut rdram, &words);
+        let now = crate::sim_time();
+        let at = now + rsp_cycles_to_master((SET_INDEX + 1) as u64);
+        assert_eq!(crate::next_device_deadline(), Some(at));
+        crate::advance_virtual_time(at);
+        assert_eq!(sample(), (IOB | SIG2, false));
+        assert_eq!(finish(now + 63), (IOB | SIG2 | STOP, true));
+    }
+
+    #[test]
+    fn rejected_schedule_leaves_no_partial_task() {
+        use fn64_runtime::{device::SpSignalWrite, Cycles, DeviceFault, RcpTaskCompletionPlan};
+        let mut fabric = crate::HostState::default().device_fabric;
+        let before = fabric.evidence_snapshot();
+        let write = |at, command| SpSignalWrite {
+            offset: Cycles::new(at),
+            command,
+        };
+        for invalid in [
+            write(0, CLEAR),
+            write(1, CLEAR),
+            write(8, CLEAR),
+            write(2, 0),
+            write(3, CLEAR | 1),
+        ] {
+            assert_eq!(
+                fabric.start_rcp_task_with_signals(
+                    RcpTaskCompletionPlan::SpOnly,
+                    Cycles::new(7),
+                    &[write(2, CLEAR), invalid],
+                ),
+                Err(DeviceFault::InvalidSpSignalWrite { index: 1 })
+            );
+            assert_eq!(fabric.evidence_snapshot(), before);
+        }
+        assert_eq!(
+            fabric.start_rcp_task_with_signals(
+                RcpTaskCompletionPlan::SpThenDpFullSync,
+                Cycles::new(u64::MAX),
+                &[write(2, CLEAR)],
+            ),
+            Err(DeviceFault::DeadlineOverflow)
+        );
+        assert_eq!(fabric.evidence_snapshot(), before);
+    }
+
+    #[test]
+    fn reload_cancels_unpublished_writes_and_completion() {
+        let mut rdram = [0; 4096];
+        start(&mut rdram, &program(true));
+        assert_eq!(crate::next_device_deadline(), Some(50));
+        crate::load_rom(Vec::new());
+        with_host(|host| {
+            let state = host.device_fabric.evidence_snapshot();
+            assert!(state.pending_sp_token.is_none());
+            assert!(state.scheduled_events.is_empty());
+        });
+        crate::advance_virtual_time(64);
+        assert_eq!(sample().0 & SIG2, 0);
+        assert!(!sample().1);
+        with_host(|h| *h = crate::HostState::default());
+        with_executor(|e| *e = fn64_runtime::Executor::new());
+    }
 }

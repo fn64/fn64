@@ -212,6 +212,9 @@ unsafe fn run_segment(
     } else {
         begin_rsp_interpreter_phase(owner, &mut machine);
     }
+    if first_slice && task_addr.is_none() {
+        machine.capture_signal_writes();
+    }
     let mut total_steps = prior_steps;
     let mut total_rsp_cycles = 0u64;
     let mut overlays = 0u64;
@@ -340,6 +343,13 @@ unsafe fn run_segment(
     }
 
     dmem = machine.dmem_logical();
+    // Retained polls commit at suspension and overlay live CPU state at
+    // resume. Only an uninterrupted raw kick has one issue-time origin.
+    let signal_writes = if wait.is_none() {
+        machine.take_signal_writes()
+    } else {
+        Vec::new()
+    };
     let saved = wait.map(|input| (input, machine.snapshot_state()));
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
@@ -368,12 +378,16 @@ unsafe fn run_segment(
     if task_addr.is_none() && raw_dp_submission_count != 0 && async_lle_render_pending() {
         join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
     }
-    commit_rsp_memory_state(
-        &dmem,
-        &imem,
-        overlays,
-        rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0fff),
-    );
+    let mut registers =
+        rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0fff);
+    if !signal_writes.is_empty() {
+        // The terminal register image would publish late sets before an
+        // intervening CPU clear. Only queued commands own the signal bits.
+        use fn64_runtime::device::SP_STATUS_SIGNALS;
+        registers.sp_status = (registers.sp_status & !SP_STATUS_SIGNALS)
+            | (crate::pi::live_sp_status() & SP_STATUS_SIGNALS);
+    }
+    commit_rsp_memory_state(&dmem, &imem, overlays, registers);
     let committed_generation = with_host(|host| host.device_fabric.rsp_memory().imem_generation());
     assert_eq!(
         committed_generation,
@@ -725,6 +739,7 @@ unsafe fn run_segment(
     Some(LleTaskResult {
         steps: total_steps.max(1),
         rsp_cycles: total_rsp_cycles.max(1),
+        signal_writes,
         dp_full_sync,
         pending_raw_dpc_task_batch,
     })

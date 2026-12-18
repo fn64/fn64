@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn schema_v36_binds_thread_masks_pif_control_kernel_authority_and_pending_host_irq() {
+fn schema_v37_binds_thread_masks_pif_control_kernel_authority_and_pending_host_irq() {
     let bytes = encode_device_snapshot(
         snapshot(42),
         executor_snapshot(),
@@ -9,10 +9,10 @@ fn schema_v36_binds_thread_masks_pif_control_kernel_authority_and_pending_host_i
         crate::ProgramEvidenceSnapshot::NoProgram,
     );
     assert_eq!(bytes.len(), 8_903);
-    // DeviceState v22 adds a presence byte even with no posted cart write.
+    // DeviceState v23 keeps the v22 length when there are no SP signal events.
     assert_eq!(
         sha256_hex(&bytes),
-        "3907d1bdc42041ab91098aba3ce441ecb85460938e603ae97bb574b07c10e825"
+        "3a298a0140b697d0ff6f0c508355b1d99cb1245e6d42e9322739424400f66693"
     );
 }
 
@@ -76,10 +76,10 @@ fn operational_component_digests_isolate_device_executor_and_abi_host() {
 fn operational_v1_device_wire_is_the_exact_historical_v19_shape() {
     let device = snapshot(42);
     let v19 = try_encode_device_component_v19_for_operational_v1(device.clone()).unwrap();
-    let v22 = try_encode_device_component_v16(device.clone()).unwrap();
+    let v23 = try_encode_device_component_v16(device.clone()).unwrap();
     assert!(v19.starts_with(b"fn64.device-evidence.v19\0"));
-    assert!(v22.starts_with(b"fn64.device-evidence.v22\0"));
-    assert_ne!(v19, v22);
+    assert!(v23.starts_with(b"fn64.device-evidence.v23\0"));
+    assert_ne!(v19, v23);
     assert_eq!(v19.len(), 8_585);
     assert_eq!(
         sha256_hex(&v19),
@@ -133,7 +133,7 @@ fn operational_v1_device_wire_is_the_exact_historical_v19_shape() {
 }
 
 #[test]
-fn schema_v36_distinguishes_kernel_authority_while_operational_v1_stays_legacy() {
+fn schema_v37_distinguishes_kernel_authority_while_operational_v1_stays_legacy() {
     let host_kernel = executor_snapshot();
     let guest_kernel = fn64_runtime::Executor::new_with_kernel_authority(
         fn64_runtime::KernelAuthority::guest_kernel(),
@@ -163,7 +163,7 @@ fn schema_v36_distinguishes_kernel_authority_while_operational_v1_stays_legacy()
 }
 
 #[test]
-fn schema_v36_binds_pending_host_interrupt_service_while_operational_v1_stays_legacy() {
+fn schema_v37_binds_pending_host_interrupt_service_while_operational_v1_stays_legacy() {
     let device = snapshot(42);
     let executor = executor_snapshot();
     let baseline_host = host_snapshot();
@@ -192,7 +192,7 @@ fn schema_v36_binds_pending_host_interrupt_service_while_operational_v1_stays_le
 }
 
 #[test]
-fn schema_v36_binds_each_thread_rcp_interrupt_mask_while_operational_v1_stays_legacy() {
+fn schema_v37_binds_each_thread_rcp_interrupt_mask_while_operational_v1_stays_legacy() {
     use fn64_runtime::{SavedRcpInterruptMask, ThreadRcpInterruptMaskEvidenceSnapshot};
 
     let device = snapshot(42);
@@ -234,7 +234,7 @@ fn schema_v36_binds_each_thread_rcp_interrupt_mask_while_operational_v1_stays_le
 }
 
 #[test]
-fn schema_v36_binds_active_host_kernel_work_while_operational_v1_stays_legacy() {
+fn schema_v37_binds_active_host_kernel_work_while_operational_v1_stays_legacy() {
     use fn64_runtime::{
         EmulatedInstant, HostKernelAdapterProfile, HostKernelServiceClass,
         HostKernelWorkEvidenceSnapshot, InterruptOccurrence, InterruptSource,
@@ -293,7 +293,7 @@ fn schema_v36_binds_active_host_kernel_work_while_operational_v1_stays_legacy() 
 }
 
 #[test]
-fn schema_v36_release_snapshot_rejects_detached_host_interrupt_evidence() {
+fn schema_v37_release_snapshot_rejects_detached_host_interrupt_evidence() {
     use fn64_runtime::{
         EmulatedInstant, HostKernelAdapterProfile, HostKernelServiceClass,
         HostKernelWorkEvidenceSnapshot, InterruptOccurrence, InterruptSource,
@@ -1626,18 +1626,18 @@ fn live_gate_rejects_function_execution_destination_before_arm() {
 }
 
 #[test]
-fn schema_v36_fixed_cycle_digest_is_stable_and_complete() {
+fn schema_v37_fixed_cycle_digest_is_stable_and_complete() {
     assert_eq!(complete_digest(), complete_digest());
     assert_eq!(complete_digest().artifacts.len(), 5);
     // This root includes the internal device-evidence wire pinned above.
     assert_eq!(
         complete_digest().root_sha256,
-        "8518bc1b70f0be8c72a62381fad34506bc53c20f8a443415aa3933a725373187"
+        "60123ee83ad81f4756b52f4cf7776a46c1ba95408e2acdcbd62c348c0238d53f"
     );
 }
 
 #[test]
-fn schema_v36_report_wire_binds_rom_identity_class_and_tv_authorities() {
+fn schema_v37_report_wire_binds_rom_identity_class_and_tv_authorities() {
     let input = test_rom(b'E');
     let geometry = observations();
     let rom =

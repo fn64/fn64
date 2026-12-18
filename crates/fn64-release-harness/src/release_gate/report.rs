@@ -206,7 +206,7 @@ impl ReleaseGateReport {
         )
     }
 
-    /// Recompute the schema-v36 evidence digest after loading a retained JSON
+    /// Recompute the schema-v37 evidence digest after loading a retained JSON
     /// report. Acceptance always performs this check before inspecting the
     /// closure ledger.
     pub fn verify_integrity(&self) -> Result<(), GateError> {
@@ -409,6 +409,10 @@ pub enum GateError {
     },
     #[error("device evidence PI IO_BUSY and pending cartridge write are inconsistent or expired")]
     InvalidPiCartWrite,
+    #[error("device evidence has invalid pending SP signal writes")]
+    InvalidSpSignalWrites,
+    #[error("operational v1 DeviceState v19 cannot represent pending SP signal writes")]
+    LegacyPendingSpSignalWrites,
     #[error(
         "device evidence {register} value {value:#010x} exceeds the canonical 24-bit DPC counter domain"
     )]

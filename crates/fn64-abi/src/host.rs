@@ -2679,7 +2679,7 @@ mod simulation_digest {
         kind
     });
     variants!(ScheduledDeviceEventKind {
-        0 => Pi, 1 => Ai, 2 => Si, 3 => PifControl, 4 => SpDma, 5 => Vi, 6 => Sp, 7 => Dp, 8 => DpcRetire,
+        0 => Pi, 1 => Ai, 2 => Si, 3 => PifControl, 4 => SpDma, 5 => Vi, 6 => Sp, 7 => Dp, 8 => DpcRetire, 9 => SpSignal(command),
     });
     structure!(PendingEepromWriteSnapshot {
         offset,

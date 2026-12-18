@@ -378,7 +378,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
 }
 
 #[test]
-fn device_state_v22_rejects_incoherent_mi_interrupt_occurrences() {
+fn device_state_v23_rejects_incoherent_mi_interrupt_occurrences() {
     let occurrence = |source, event_sequence| fn64_runtime::InterruptOccurrence {
         source,
         at: fn64_runtime::EmulatedInstant::new(42),
@@ -755,7 +755,7 @@ fn device_state_v16_accepts_maximum_canonical_dpc_counters() {
 }
 
 #[test]
-fn device_state_v22_wire_binds_executor_and_abi_host_families() {
+fn device_state_v23_wire_binds_executor_and_abi_host_families() {
     use fn64_runtime::{
         EventRegistrationEvidenceSnapshot, ExecutorQueueEvidenceSnapshot,
         ExecutorRunningEvidenceSnapshot, MesgQueueEvidenceSnapshot, PendingResumeEvidenceSnapshot,
@@ -773,7 +773,7 @@ fn device_state_v22_wire_binds_executor_and_abi_host_families() {
         host.clone(),
         crate::ProgramEvidenceSnapshot::NoProgram,
     );
-    assert!(encoded.starts_with(b"fn64.device-evidence.v22\0"));
+    assert!(encoded.starts_with(b"fn64.device-evidence.v23\0"));
     assert!(!encoded.starts_with(b"fn64.device-evidence.v12\0"));
     let baseline = sha256_hex(&encode_device_snapshot(
         device.clone(),

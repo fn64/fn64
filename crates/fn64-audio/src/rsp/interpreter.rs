@@ -359,7 +359,7 @@ fn run_predecoded_imem(
             }
         }
         let timing = timing_at(idx).expect("in-bounds: `decoded[idx]` exists");
-        machine.pipeline.issue(&timing, pc, Slot::Sequential);
+        machine.issue_instruction(&timing, pc, Slot::Sequential);
         let reason = match instr {
             Instr::Break => {
                 machine.break_rsp();
@@ -412,6 +412,9 @@ fn run_predecoded_imem(
             }
             Instr::Mtc0 { rt, cop0 } => {
                 let value = machine.reg(rt);
+                if cop0 == 4 {
+                    machine.record_signal_write(value);
+                }
                 let reason = machine.write_cp0_at_step(
                     cop0,
                     value,
@@ -656,7 +659,7 @@ fn run_delay(
 ) -> Option<RspExitReason> {
     let delay = delay.map(|(instr, timing)| {
         let taken = resume_pc != next_pc(delay_pc);
-        machine.pipeline.issue(&timing, delay_pc, Slot::Delay { taken });
+        machine.issue_instruction(&timing, delay_pc, Slot::Delay { taken });
         instr
     });
     match delay {
@@ -696,6 +699,9 @@ fn run_delay(
         }
         Some(Instr::Mtc0 { rt, cop0 }) => {
             let value = machine.reg(rt);
+            if cop0 == 4 {
+                machine.record_signal_write(value);
+            }
             let reason = machine.write_cp0_at_step(cop0, value, step);
             if reason.is_some() {
                 machine.ctx.resume_address = resume_pc;

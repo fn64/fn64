@@ -149,6 +149,7 @@ fn unknown_task_lle_resolves_rspboot_style_imem_overlay_and_resumes() {
     assert_eq!(
         result,
         LleTaskResult {
+            signal_writes: Vec::new(),
             steps: 9,
             rsp_cycles: 12,
             dp_full_sync: fn64_render::DpFullSyncStatus::NotReached,

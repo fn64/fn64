@@ -241,6 +241,66 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.finish_rcp_task(plan, sp_latency)
     }
 
+    /// Publish only the signal pairs issued by an uninterrupted raw kick.
+    /// Reserve their sequences before the SP completion token so equal-cycle
+    /// writes run in issue order, before BREAK raises MI-SP.
+    pub fn start_rcp_task_with_signals(
+        &mut self,
+        plan: RcpTaskCompletionPlan,
+        latency: Cycles,
+        writes: &[SpSignalWrite],
+    ) -> Result<(), DeviceFault> {
+        if writes.is_empty() {
+            return self.start_rcp_task_with_latency(plan, latency);
+        }
+        if self.pending_sp.is_some() {
+            return Err(DeviceFault::SpBusy);
+        }
+        let dp = u64::from(plan.reaches_dp_full_sync());
+        if dp != 0 && self.pending_dp.is_some() {
+            return Err(DeviceFault::DpBusy);
+        }
+        let mut previous = Cycles::ZERO;
+        for (index, write) in writes.iter().enumerate() {
+            if write.offset == Cycles::ZERO
+                || write.offset < previous
+                || write.offset > latency
+                || write.command == 0
+                || write.command & !SP_SIGNAL_COMMANDS != 0
+            {
+                return Err(DeviceFault::InvalidSpSignalWrite { index });
+            }
+            previous = write.offset;
+        }
+        // Preflight both completion deadlines and all sequence allocations
+        // before exposing any part of the task to the device queue.
+        self.now
+            .checked_add(latency)
+            .and_then(|at| at.checked_add(Cycles::new(dp)))
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let first = self.next_event_sequence;
+        let token = first
+            .checked_add(writes.len() as u64)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        token
+            .checked_add(1 + dp)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        self.next_event_sequence = token;
+        self.start_rcp_task_with_latency(plan, latency)?;
+        for (index, write) in writes.iter().enumerate() {
+            let at = self
+                .now
+                .checked_add(write.offset)
+                .expect("preflighted SP deadline");
+            let event = DeviceEvent::SpSignal {
+                token,
+                command: write.command,
+            };
+            self.events.insert((at, first + index as u64), event);
+        }
+        Ok(())
+    }
+
     /// Mark an asynchronously chunked RSP task as running without fabricating
     /// a completion deadline. The retained token becomes schedulable exactly
     /// once through [`Self::finish_rcp_task`].
@@ -1417,6 +1477,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     notifications.push(notification);
                     self.record(DeviceTraceKind::NotificationReady(notification));
                     self.reschedule_vi_interrupt()?;
+                }
+                DeviceEvent::SpSignal { token, command } => {
+                    if self.pending_sp == Some(token) {
+                        // Replay even redundant commands against live state. A CPU
+                        // clear may have intervened since the last RSP set.
+                        self.write_sp_status(command);
+                    }
                 }
                 DeviceEvent::Sp { token } => {
                     if self.pending_sp != Some(token) {
