@@ -680,7 +680,13 @@ impl<'a> BootPrefixEvaluator<'a> {
                     2 => self.cop0_entry_lo0 = val,
                     3 => self.cop0_entry_lo1 = val,
                     5 => self.cop0_page_mask = val,
-                    6 => self.cop0_wired = val,
+                    6 => {
+                        let wired = val.concrete()?;
+                        if wired > 31 {
+                            return None;
+                        }
+                        self.cop0_wired = SymVal::Concrete(wired);
+                    }
                     10 => self.cop0_entry_hi = val,
                     _ => return None,
                 }

@@ -841,6 +841,93 @@ fn refuses_parked_slot_with_unknown_page_mask() {
 }
 
 #[test]
+fn refuses_out_of_range_or_unknown_wired_write_and_admits_valid_wired() {
+    let entry = 0x8000_0400;
+    let helper_va = 0x8000_0600;
+    let target_phys_va = 0x8000_2000;
+    let target_kuseg_va = 0x0020_2000;
+    let helper = os_map_tlb_helper_words();
+    let target_fn = vec![jr(RA), NOP];
+    let base_stub = build_stub_words(
+        &StubSpec {
+            sp: 0x803f_ffc0,
+            bss_range: None,
+            unmap_start_index: 30,
+            map_index: 31,
+            page_mask: 0x001f_e000,
+            vaddr: 0x0020_0000,
+            even_paddr: 0x0000_0000,
+            odd_paddr: 0x0010_0000,
+            flags: 7,
+            target_va: target_kuseg_va,
+            use_tlbwr: false,
+            via_call: true,
+            set_concrete_entry_hi: None,
+        },
+        helper_va,
+    );
+
+    // Out-of-range concrete CP0 Wired writes (`32` and `-1` -> `u32::MAX`)
+    // trap in `RecompContext::write_cop0` and must fail closed.
+    for bad_wired in [32i16, -1i16] {
+        let mut stub = vec![addiu(T0, ZERO, bad_wired), mtc0(T0, 6)];
+        stub.extend_from_slice(&base_stub);
+        let (rom, mut db) = make_synthetic_rom_with_boot_words(
+            entry,
+            &[
+                (entry, &stub),
+                (helper_va, &helper),
+                (target_phys_va, &target_fn),
+            ],
+        );
+        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
+        assert_eq!(
+            report.transfers_examined, 0,
+            "out-of-range Wired write ({bad_wired}) must abort boot prefix evaluation"
+        );
+        assert_eq!(
+            report.admitted_banks, 0,
+            "out-of-range Wired write ({bad_wired}) must admit 0 banks"
+        );
+    }
+
+    // Unknown/uninitialized GPR (`T5` = SymVal::Unknown) written to CP0 Wired
+    // cannot be proven <= 31 and must fail closed.
+    let mut unknown_stub = vec![mtc0(T5, 6)];
+    unknown_stub.extend_from_slice(&base_stub);
+    let (rom_unknown, mut db_unknown) = make_synthetic_rom_with_boot_words(
+        entry,
+        &[
+            (entry, &unknown_stub),
+            (helper_va, &helper),
+            (target_phys_va, &target_fn),
+        ],
+    );
+    let report_unknown = scan_boot_tlb_alias_banks(&rom_unknown, &mut db_unknown);
+    assert_eq!(report_unknown.transfers_examined, 0);
+    assert_eq!(report_unknown.admitted_banks, 0);
+
+    // Valid concrete CP0 Wired writes (`0` and `31`) still succeed.
+    for valid_wired in [0i16, 31i16] {
+        let mut stub = vec![addiu(T0, ZERO, valid_wired), mtc0(T0, 6)];
+        stub.extend_from_slice(&base_stub);
+        let (rom, mut db) = make_synthetic_rom_with_boot_words(
+            entry,
+            &[
+                (entry, &stub),
+                (helper_va, &helper),
+                (target_phys_va, &target_fn),
+            ],
+        );
+        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
+        assert_eq!(
+            report.admitted_banks, 1,
+            "valid Wired write ({valid_wired}) must still admit the alias bank"
+        );
+    }
+}
+
+#[test]
 fn refuses_when_alias_semantic_root_discovery_fails_closed() {
     let alias_va_start = 0x0020_0400u32;
     let mut words = vec![NOP; 256];
