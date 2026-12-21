@@ -45,7 +45,11 @@ impl CachedImemProgram {
                     | Instr::Jr { .. }
                     | Instr::Jalr { .. }
             );
-            for op in self.decoded[index..].iter().take(1 + usize::from(delay)) {
+            let slots = [
+                Some(instruction),
+                delay.then(|| self.decoded[(index + 1) & (IMEM_WORDS - 1)]),
+            ];
+            for op in slots.into_iter().flatten() {
                 match op {
                     Instr::Mfc0 { cop0: 10 | 11, .. }
                         if registers.dp_status() & fn64_runtime::DPC_STATUS_FREEZE != 0
@@ -131,5 +135,35 @@ mod tests {
             assert_eq!(result, run_cached_imem(&program, 0, &mut atomic, 512));
             assert_eq!(machine.snapshot_state(), atomic.snapshot_state());
         }
+    }
+
+    #[test]
+    fn branch_at_imem_end_detects_sp_status_poll_in_wrapped_delay_slot() {
+        let mut imem = [0u8; IMEM_BYTES];
+        // 0x1000 (wrapped delay slot for branch at 0x1ffc): mfc0 r2, SP_STATUS
+        imem[0..4].copy_from_slice(&0x4002_2000u32.to_be_bytes());
+        // 0x1004 (fallthrough after loop exits): break
+        imem[4..8].copy_from_slice(&0x0000_000du32.to_be_bytes());
+        // 0x1ff8: andi r2, r2, 0x0080 (SP_STATUS_YIELD / SIG0)
+        imem[0x0ff8..0x0ffc].copy_from_slice(&0x3042_0080u32.to_be_bytes());
+        // 0x1ffc: beq r2, r0, -2 (branches back to 0x1ff8; delay slot wraps to 0x1000)
+        imem[0x0ffc..0x1000].copy_from_slice(&0x1040_fffeu32.to_be_bytes());
+
+        let program = CachedImemProgram::from_be_bytes(&imem);
+        let mut machine = RspMachine::new(&mut []);
+
+        let (result, poll) = program.run_pollable_slice(0x1ff8, &mut machine, 512);
+        assert_eq!(result.reason, RspExitReason::StepLimit);
+        assert_eq!(
+            poll,
+            Some(RspPoll::Signal),
+            "sole MFC0 SP_STATUS in wrapped 0x1000 delay slot must be detected as Signal poll"
+        );
+
+        // Setting SIG0 wakes the loop and falls through the wrapped delay slot to 0x1004 BREAK.
+        machine.set_sp_status_raw(fn64_runtime::SP_STATUS_YIELD);
+        let (resumed, resumed_poll) = program.run_pollable_slice(result.pc, &mut machine, 512);
+        assert_eq!(resumed.reason, RspExitReason::Broke);
+        assert_eq!(resumed_poll, None);
     }
 }

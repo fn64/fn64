@@ -175,6 +175,7 @@ unsafe fn run_segment(
     let first_slice = matches!(segment, Segment::Start);
     let mut initial_imem = imem;
     let mut initial_generation = imem_generation;
+    let mut initial_recognized_family = None;
     let mut prior_steps = 0;
     let mut replacements = Vec::new();
     unsafe { trace_rsp_rdram_words(rdram, rdram_len) };
@@ -197,6 +198,7 @@ unsafe fn run_segment(
     if let Segment::Resume(pending) = segment {
         initial_imem = pending.initial_imem;
         initial_generation = pending.initial_generation;
+        initial_recognized_family = pending.initial_recognized_family;
         prior_steps = pending.steps;
         replacements = pending.replacements;
         continue_rsp_interpreter_phase(owner, &mut machine, pending.state);
@@ -333,6 +335,7 @@ unsafe fn run_segment(
                         .checked_add(overlays)
                         .expect("RSP IMEM generation evidence overflow"),
                     image: imem,
+                    recognized_family: None,
                 });
                 trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
             }
@@ -441,6 +444,19 @@ unsafe fn run_segment(
 
     if let Some((input, mut state)) = saved {
         if raw_dp_submission_count != 0 {
+            // Resolve backend-owned graphics microcode recognition BEFORE
+            // settling DPC work can hand the backend off to the worker thread,
+            // so a resumed poll hitting BREAK without touching DPC never
+            // borrows a worker-owned backend or pulls its retirement early.
+            resolve_graphics_microcode_recognitions(
+                task_addr,
+                recognize_graphics_microcode,
+                microcode_data,
+                authoritative_family,
+                &initial_imem,
+                &mut initial_recognized_family,
+                &mut replacements,
+            );
             // Settle DPC work already issued before entering the poll exactly
             // once here, so neither a later resume nor a CPU SP_SET_HALT can
             // drop, duplicate, or trip uncommitted-submission assertions.
@@ -481,6 +497,8 @@ unsafe fn run_segment(
             owner,
             input,
             state,
+            recognize_graphics_microcode,
+            initial_recognized_family,
             data: microcode_data,
             family: authoritative_family,
             observation: guest_task_observation,
@@ -506,16 +524,23 @@ unsafe fn run_segment(
     // needs a v3 wire and a schema bump. DPC observations carry no task address
     // and are emitted for both owners.
     if let Some(task_addr) = task_addr {
-        let recognition_data = if recognize_graphics_microcode {
-            Some(microcode_data.unwrap_or_else(|| {
+        resolve_graphics_microcode_recognitions(
+            Some(task_addr),
+            recognize_graphics_microcode,
+            microcode_data,
+            authoritative_family,
+            &initial_imem,
+            &mut initial_recognized_family,
+            &mut replacements,
+        );
+        let recognition_data = recognize_graphics_microcode.then(|| {
+            microcode_data.unwrap_or_else(|| {
                 panic!(
                     "RSP graphics task {:#010x} has no task-start microcode-data identity",
                     task_addr.offset()
                 )
-            }))
-        } else {
-            None
-        };
+            })
+        });
         if let Some(data) = recognition_data {
             observations.push(RspRdpObservationKind::MicrocodeRecognition {
                 task_addr,
@@ -524,7 +549,8 @@ unsafe fn run_segment(
                 data_addr: data.addr,
                 data_size: data.size,
                 data_sha256: data.sha256,
-                family: identify_microcode_pair(&initial_imem, data, authoritative_family),
+                family: initial_recognized_family
+                    .expect("initial graphics microcode recognition must be resolved"),
             });
         }
         for replacement in replacements {
@@ -546,7 +572,9 @@ unsafe fn run_segment(
                     data_addr: data.addr,
                     data_size: data.size,
                     data_sha256: data.sha256,
-                    family: identify_microcode_pair(&replacement.image, data, authoritative_family),
+                    family: replacement
+                        .recognized_family
+                        .expect("replacement graphics microcode recognition must be resolved"),
                 });
             }
         }
@@ -631,6 +659,47 @@ unsafe fn run_segment(
         dp_full_sync,
         pending_raw_dpc_task_batch,
     })
+}
+
+fn resolve_graphics_microcode_recognitions(
+    task_addr: Option<RdramAddr>,
+    recognize_graphics_microcode: bool,
+    microcode_data: Option<TaskMicrocodeDataIdentity>,
+    authoritative_family: Option<fn64_render::UcodeId>,
+    initial_imem: &[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
+    initial_recognized_family: &mut Option<Option<fn64_render::UcodeId>>,
+    replacements: &mut [PendingImemReplacement],
+) {
+    let Some(task_addr) = task_addr else {
+        return;
+    };
+    if !recognize_graphics_microcode {
+        return;
+    }
+    let data = microcode_data.unwrap_or_else(|| {
+        panic!(
+            "RSP graphics task {:#010x} has no task-start microcode-data identity",
+            task_addr.offset()
+        )
+    });
+    let needs_backend = initial_recognized_family.is_none()
+        || replacements.iter().any(|r| r.recognized_family.is_none());
+    if needs_backend && async_lle_render_pending() {
+        join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    }
+    if initial_recognized_family.is_none() {
+        *initial_recognized_family =
+            Some(identify_microcode_pair(initial_imem, data, authoritative_family));
+    }
+    for replacement in replacements {
+        if replacement.recognized_family.is_none() {
+            replacement.recognized_family = Some(identify_microcode_pair(
+                &replacement.image,
+                data,
+                authoritative_family,
+            ));
+        }
+    }
 }
 
 fn apply_rsp_sp_interrupt_effect(effect: Option<fn64_audio::rsp::runtime::RspSpInterruptEffect>) {
@@ -986,6 +1055,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
                         .checked_add(overlays)
                         .expect("RSP rspboot IMEM generation evidence overflow"),
                     image: imem,
+                    recognized_family: None,
                 });
             }
             fn64_audio::rsp::RspExitReason::StepLimit => {}

@@ -37,6 +37,12 @@ fn cancel_running_hle_continuation_on_cpu_halt() {
         }
     });
 
+    if pending.dp_full_sync == fn64_render::DpFullSyncStatus::Reached {
+        crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
+            panic!("CPU SP_SET_HALT failed to schedule already-reached HLE DP FullSync: {error}")
+        });
+    }
+
     commit_rsp_hle_compatibility(pending.task_addr, pending.rspboot_state);
     retire_running_rsp_task_lineage(pending.task_addr, "CPU SP_SET_HALT");
     complete_emulation_thread_guest_task(

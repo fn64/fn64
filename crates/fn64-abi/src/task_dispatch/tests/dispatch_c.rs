@@ -1048,6 +1048,166 @@ fn running_hle_continuation_settled_on_cpu_sp_set_halt_allows_replacement_task()
 }
 
 #[test]
+fn running_hle_continuation_with_reached_full_sync_preserves_dp_interrupt_on_cpu_sp_set_halt() {
+    use std::sync::{Arc, Mutex};
+
+    struct FullSyncContinueBackend {
+        cancelled: Arc<Mutex<Vec<fn64_render::RenderTaskContinuation>>>,
+        retained: Option<fn64_render::RenderTaskContinuation>,
+    }
+
+    impl RenderBackend for FullSyncContinueBackend {
+        fn create(&mut self, _cfg: &RenderConfig) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        no_rust_hidden_sidecar!();
+
+        fn process_task(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+        ) -> Result<FrameStatus, RenderError> {
+            panic!("resumable fixture must use process_task_chunk")
+        }
+
+        fn process_task_chunk(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+            step: fn64_render::RenderTaskStep,
+        ) -> Result<fn64_render::RenderTaskChunkStatus, RenderError> {
+            assert_eq!(step, fn64_render::RenderTaskStep::Start);
+            let token = fn64_render::RenderTaskContinuation::new(42);
+            self.retained = Some(token);
+            Ok(fn64_render::RenderTaskChunkStatus::Continue(token))
+        }
+
+        fn cancel_task_continuation(
+            &mut self,
+            token: fn64_render::RenderTaskContinuation,
+        ) -> Result<(), RenderError> {
+            assert_eq!(self.retained.take(), Some(token));
+            self.cancelled.lock().unwrap().push(token);
+            Ok(())
+        }
+
+        fn task_chunking(&self) -> fn64_render::RenderTaskChunking {
+            fn64_render::RenderTaskChunking::Resumable
+        }
+
+        fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
+            fn64_render::DpFullSyncStatus::Reached
+        }
+
+        fn present(
+            &mut self,
+            _request: fn64_render::PresentRequest<'_>,
+        ) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        fn resize(&mut self, _w: u32, _h: u32) {}
+
+        fn supported_ucodes(&self) -> &[UcodeId] {
+            &[]
+        }
+    }
+
+    impl RawDpcBackend for FullSyncContinueBackend {}
+
+    impl SettingsSink for FullSyncContinueBackend {}
+
+    const HEADER_OFF: usize = 0x40;
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; 0x400];
+    for (field, value) in [
+        (0x00, fn64_runtime::M_GFXTASK),
+        (0x38, 0x200u32),
+        (0x3c, 0x80u32),
+    ] {
+        rdram[HEADER_OFF + field..HEADER_OFF + field + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x8000_0000 + HEADER_OFF as u64;
+    admit_synthetic_hle_task(&mut rdram, HEADER_OFF, &mut ctx);
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    prepare_renderer_rdram(&mut rdram);
+    set_render_backend(
+        Box::new(FullSyncContinueBackend {
+            cancelled: Arc::clone(&cancelled),
+            retained: None,
+        }),
+        rdram.len(),
+    );
+
+    // Start chunk commits FullSync (`Reached`) and returns `Continue(42)`.
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert!(HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_some()));
+
+    // CPU halts the RSP before the next chunk runs.
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_SET_HALT,
+    ));
+    assert_eq!(
+        cancelled.lock().unwrap().as_slice(),
+        [fn64_render::RenderTaskContinuation::new(42)]
+    );
+    assert!(HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_none()));
+    with_host(|host| {
+        let snapshot = host.device_fabric.snapshot();
+        assert!(!snapshot.sp_busy, "SP task was halted by CPU SP_SET_HALT");
+        assert!(
+            snapshot.dp_busy,
+            "already-reached HLE DP FullSync must remain scheduled after CPU SP_SET_HALT"
+        );
+    });
+
+    // Advancing to the scheduled DP deadline raises MI_INTR.DP without raising
+    // a canceled SP interrupt.
+    let dp_deadline = crate::next_device_deadline().expect("DP FullSync deadline scheduled");
+    crate::advance_virtual_time(dp_deadline);
+    with_host(|host| {
+        assert!(
+            host.device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Dp),
+            "already-reached HLE DP FullSync must deliver DP interrupt"
+        );
+        assert!(
+            !host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Sp),
+            "canceled SP task must not deliver SP interrupt"
+        );
+        let snapshot = host.device_fabric.snapshot();
+        assert!(!snapshot.sp_busy);
+        assert!(!snapshot.dp_busy);
+    });
+
+    // Clear DP interrupt and confirm no duplicate DP or SP completion remains.
+    assert_eq!(crate::next_device_deadline(), None);
+    with_host(|host| {
+        host.device_fabric
+            .clear_interrupt(fn64_runtime::InterruptSource::Dp);
+    });
+    crate::advance_virtual_time(dp_deadline + SYNTHETIC_HLE_SP_LATENCY + 10);
+    with_host(|host| {
+        assert!(!host
+            .device_fabric
+            .interrupt_pending(fn64_runtime::InterruptSource::Dp));
+        assert!(!host
+            .device_fabric
+            .interrupt_pending(fn64_runtime::InterruptSource::Sp));
+    });
+    drop_backends();
+}
+
+#[test]
 fn direct_imem_chunk_yield_public_resume_completes_with_resumed_generation_owner() {
     use std::sync::{Arc, Mutex};
 

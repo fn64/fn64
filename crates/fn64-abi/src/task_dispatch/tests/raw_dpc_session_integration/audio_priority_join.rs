@@ -1689,3 +1689,95 @@ fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits
     );
     teardown_gated();
 }
+
+#[test]
+fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_panic() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let mut words = fill_load_and_copy_texrect_words();
+    words.extend_from_slice(&[0x2900_0000, 0x0000_0000]); // SYNC_FULL
+    let start_addr = 0x0002_0000u32;
+    let end_addr = start_addr + (words.len() * 4) as u32;
+    for (index, &word) in words.iter().enumerate() {
+        let offset = start_addr as usize + index * 4;
+        rdram[offset..offset + 4].copy_from_slice(&word.to_ne_bytes());
+    }
+    let len = end_addr - start_addr;
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        write_imem_program(
+            memory,
+            &[
+                0x3c02_0002,
+                mtc0(2, 8),
+                0x3443_0000 | (len & 0xffff),
+                mtc0(3, 9),
+                0x4005_2000, // mfc0 r5, SP_STATUS
+                0x30a5_0080, // andi r5, r5, SIG0
+                0x10a0_fffd, // beq r5, r0, loop
+                0,
+                0x0000_000d, // BREAK without touching DPC registers
+            ],
+        );
+    });
+    let task_addr = RdramAddr::from_offset(0x40);
+    install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
+    let data = TaskMicrocodeDataIdentity {
+        addr: RdramAddr::from_offset(0x1000),
+        size: 0x800,
+        sha256: [0x5Au8; 32],
+    };
+    crate::pi::set_live_sp_pc(0);
+    let suspended = unsafe {
+        start_pollable_lle(
+            rdram.as_mut_ptr(),
+            Some(task_addr),
+            None,
+            Some(data),
+            None,
+            None,
+        )
+    };
+    assert!(suspended.is_none());
+    assert!(lle_poll_pending());
+    assert!(async_lle_render_pending());
+
+    // Confirm the worker holds RENDER_BACKEND right now.
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    let retirement = async_retirement_deadline()
+        .expect("async batch retirement scheduled")
+        .get();
+
+    // Wake the graphics OSTask with SIG0 BEFORE the async batch retires. The
+    // resumed slice executes BREAK without touching DPC registers; it must
+    // complete cleanly without panicking on worker backend ownership and
+    // without pulling the async batch's retirement early.
+    let forbidden = forbid_blocking_join("resumed graphics OSTask BREAK while worker owns backend");
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::SP_SET_YIELD,
+    ));
+    let wake_at = device_now().max(crate::sim_time()) + 1;
+    assert!(wake_at < retirement);
+    crate::advance_virtual_time(wake_at);
+    assert!(!lle_poll_pending());
+    assert!(
+        async_lle_render_pending(),
+        "pre-resolved recognition must not force a premature blocking join"
+    );
+    forbidden.disarm();
+
+    // Now release the worker and retire the async batch at its scheduled deadline.
+    gate.release.send(()).unwrap();
+    crate::advance_virtual_time(retirement);
+    assert!(!async_lle_render_pending());
+    assert!(dp_pending());
+    teardown_gated();
+}

@@ -9,6 +9,8 @@ pub(super) struct PollingTask {
     pub owner: RspInterpreterOwner,
     pub input: RspPoll,
     pub state: fn64_audio::rsp::runtime::RspMachineState,
+    pub recognize_graphics_microcode: bool,
+    pub initial_recognized_family: Option<Option<fn64_render::UcodeId>>,
     pub data: Option<TaskMicrocodeDataIdentity>,
     pub family: Option<fn64_render::UcodeId>,
     pub observation: Option<crate::render_observation::PendingGuestTaskObservation>,
@@ -104,7 +106,7 @@ pub(crate) fn advance_lle_poll() {
         run_segment(
             rdram,
             addr,
-            addr.is_some(),
+            task.recognize_graphics_microcode,
             None,
             task.data,
             task.family,

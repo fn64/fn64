@@ -754,4 +754,5 @@ pub(crate) struct HleBootResult {
 pub(crate) struct PendingImemReplacement {
     pub(crate) generation: u64,
     pub(crate) image: [u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
+    pub(crate) recognized_family: Option<Option<fn64_render::UcodeId>>,
 }
