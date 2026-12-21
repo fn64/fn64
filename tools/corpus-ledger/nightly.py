@@ -937,6 +937,8 @@ class Night:
         if self.subset_night():
             log(self.dir, f"scoreboard: read only, the night's index is a subset ({self.index_path().name})")
         self.state["board_after"] = scoreboard_json(ledger, self.ledger_args(summary=not self.subset_night()), self.repo)
+        if reason := self.state["board_after"].get("summary_pending"):
+            log(self.dir, f"Summary withheld. {reason}")
         self.save()
         write_report(self)
         if closed:
@@ -1255,12 +1257,16 @@ def _counters(groups) -> dict:
 def scoreboard_json(ledger: Path, ledger_args: list[str], repo: Path) -> dict:
     p = subprocess.run([sys.executable, str(ledger), *ledger_args, "scoreboard"], capture_output=True, text=True,
                        env={**os.environ, "FN64_LEDGER_REPO": str(repo)})
-    if p.returncode != 0:
+    # Exit 3 means the ledger wrote the board but withheld the summary.
+    if p.returncode not in (0, 3):
         raise NightlyError(f"ledger scoreboard failed ({p.returncode}): {(p.stdout + p.stderr).strip()[-400:]}")
     path = re.search(r"scoreboard: (\S+scoreboard\.json)", p.stdout)
     if not path:
         raise NightlyError("ledger scoreboard printed no scoreboard.json path")
-    return json.loads(Path(path.group(1).rstrip(";")).read_text())
+    board = json.loads(Path(path.group(1).rstrip(";")).read_text())
+    if p.returncode == 3:
+        board["summary_pending"] = p.stderr.strip().splitlines()[-1].removeprefix("ledger: ")
+    return board
 
 
 # --- report -----------------------------------------------------------------------
@@ -1299,13 +1305,23 @@ def write_report(night: Night, dest: Path | None = None) -> None:
         status = "not reached" if js["status"] == "pending" else js["status"]
         out.append(f"| {job['id']} | {job['kind']} | {status} | {('#' + str(js['run_id'])) if js.get('run_id') else '-'} | "
                    f"{js.get('reused', '-')} |")
-    out += ["", "## Stage counts (latest main per ROM)", "",
+    out += ["", "## Stage counts (cold A, latest main per ROM for later stages)", "",
             "| stage | before (distinct [rows]) | after | delta |", "|---|---|---|---|"]
+
+    def counts(board, key):
+        if key == "stage_a_passed" and not board.get("stage_a_reference", {}).get("complete"):
+            return None
+        return board.get("distinct", {}).get(key), board.get("rows", {}).get(key)
+
+    def display(pair):
+        return f"{pair[0]} [{pair[1]}]" if pair else "incomplete cold coverage"
+
     for name, key in REPORT_COUNTS:
-        b = (before.get("distinct", {}).get(key), before.get("rows", {}).get(key))
-        a = (after.get("distinct", {}).get(key), after.get("rows", {}).get(key))
-        delta = "" if None in (a[0], b[0]) else f"{a[0] - b[0]:+d} [{a[1] - b[1]:+d}]"
-        out.append(f"| {name} | {b[0]} [{b[1]}] | {a[0]} [{a[1]}] | {delta} |")
+        b, a = counts(before, key), counts(after, key)
+        delta = "" if not a or not b or None in (*a, *b) else f"{a[0] - b[0]:+d} [{a[1] - b[1]:+d}]"
+        out.append(f"| {name} | {display(b)} | {display(a)} | {delta} |")
+    if reason := after.get("summary_pending"):
+        out += ["", f"**Summary withheld.** {reason}"]
     if ev := after.get("evidence_only"):
         reasons: dict[str, list[str]] = {}
         for e in ev:

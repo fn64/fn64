@@ -706,6 +706,51 @@ class NightlyTests(unittest.TestCase):
                 nightly.load_queue()
 
 
+    def test_nightly_reports_timeout_and_pending_migration_without_publishing(self):
+        root = Path(self.tmp.name)
+        self.queue([{"id": "census-default", "kind": "census", "priority": 1, "enabled": True, "args": [],
+                     "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}}])
+        night = self.night("pending")
+        self._sync_working_ledger_into_src(night.src())
+        summary = root / "summary.json"
+        night.summary = str(summary)
+        ledger = night.src() / "tools/corpus-ledger/ledger.py"
+
+        def record(rows):
+            path = root / "gates.jsonl"
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            subprocess.run([sys.executable, str(ledger), *night.ledger_args(False), "record", str(path),
+                            "--kind", "aot-gate", "--sha", self.sha, "--mode", "aot", "--binary", "d" * 64,
+                            "--flags=FN64_RECOMPILE_JOBS=2", "--policy", nightly_stage_a.STAGE_A_POLICY,
+                            "--seed", "none", "--identity", json.dumps(nightly_stage_a.stage_a_identity(self.sha)),
+                            "--no-html"], env={**os.environ, "FN64_LEDGER_REPO": str(REPO)}, capture_output=True, check=True)
+
+        gates = [self._cold_gate_pass(r) for r in ROMS]
+        record([*gates[:-1], dict(gates[-1], rc=-15, timeout=True)])
+        established = {"ledger": {"stage_a_basis": "cold-v1"}, "stage_a_passed": 3}
+        summary.write_text(json.dumps(established))
+        self.assertTrue(night.run())
+        report = (night.dir / "report.md").read_text()
+        self.assertIn("Summary withheld", report)
+        self.assertIn("| A | incomplete cold coverage | incomplete cold coverage |  |", report)
+        self.assertIn("complete cold coverage", report)
+        self.assertIn("| C | 0 [0] | 3 [3]", report)
+        self.assertEqual(night.state["board_after"]["rows"]["stage_a_cold_tested"], 2)
+        self.assertEqual(json.loads(summary.read_text()), established)
+        summary.write_text(json.dumps({**established, "stage_b_live_vi": 1}))
+        with self.assertRaisesRegex(nightly.NightlyError, "would lower stage_b_live_vi"):
+            night.run()
+        record(gates)
+        legacy = {"stage_a_passed": 3}
+        summary.write_text(json.dumps(legacy))
+        self.assertTrue(night.run())
+        self.assertIn("one-time migration", (night.dir / "report.md").read_text())
+        self.assertEqual(json.loads(summary.read_text()), legacy)
+        summary.write_text(json.dumps(established))
+        record([dict(gates[-1], rc=1, unsupported_destinations=1)])
+        with self.assertRaisesRegex(nightly.NightlyError, "would lower stage_a_passed"):
+            night.run()
+
     def test_stage_a_gates_every_rom_cold_at_the_night_s_sha_and_records_main_aot_gate(self):
         root = Path(self.tmp.name)
         gate = root / "fake-discover"

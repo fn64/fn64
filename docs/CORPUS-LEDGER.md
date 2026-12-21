@@ -852,6 +852,12 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
     is marked REGRESSION, followed by the main commits in the range. The
     section ends with the hotspots shared across ranks and each rank's top 10.
   `scoreboard` writes the summary's owned fields at the end of the night.
+  If an existing Stage A claim awaits migration or the cold reference is
+  incomplete, the ledger writes the board, leaves the whole summary untouched
+  and returns exit code 3. The nightly records the reason in its log and
+  report and still reports the other stages. It omits the Stage A delta when
+  coverage is incomplete. A measured cold drop after migration or a Stage B
+  drop still fails the night. Explicit migration errors remain failures.
   An ad hoc night over a chosen index (`FN64_LEDGER_INDEX` other than the
   corpus index, with no `--summary`) reads its scoreboard without writing
   them, since its counts cover only that subset.

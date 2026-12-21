@@ -55,6 +55,10 @@ class LedgerError(Exception):
     pass
 
 
+class StageASummaryPending(LedgerError):
+    """The board is available but the cold reference cannot be published yet."""
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -484,20 +488,25 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
     complete = board["stage_a_reference"]["complete"]
     established = ledger_block.get("stage_a_basis") == "cold-v1"
     has_old_claim = any(type(_field(data, k)) is int and _field(data, k) > 0 for k in SUMMARY_NO_DROP[:2])
+    pending = None
     if not complete and (has_old_claim or established or migration is not None):
-        raise LedgerError("Stage A summary requires complete cold coverage")
+        pending = "Stage A summary requires complete cold coverage"
+        if migration is not None:
+            raise LedgerError(pending)
     if migration is not None:
         if established or not has_old_claim or allow_drop or "stage_a_migration" in ledger_block:
             raise LedgerError("Stage A migration is one-time and cannot be combined with --allow-drop")
         ledger_block = {**ledger_block, "stage_a_migration": stage_a_migration(data, original, board, migration)}
-    elif has_old_claim and not established:
-        raise LedgerError("Stage A summary has a historical claim; use the reviewed one-time migration")
-    guarded = ("stage_b_live_vi",) if migration is not None else SUMMARY_NO_DROP
+    elif has_old_claim and not established and complete:
+        pending = "Stage A summary has a historical claim; use the reviewed one-time migration"
+    guarded = ("stage_b_live_vi",) if migration is not None or pending else SUMMARY_NO_DROP
     drops = [f"{k} {_field(data, k)} -> {new[k]}" for k in guarded
              if k in new and isinstance(_field(data, k), int) and new[k] < _field(data, k)]
     if drops and not allow_drop:
         raise LedgerError("the ledger would lower " + ", ".join(drops) + " in " + str(path) +
                           "; record the evidence behind the current numbers first, or pass --allow-drop")
+    if pending:
+        raise StageASummaryPending(pending)
     first = not (isinstance(data.get("ledger"), dict) and data["ledger"].get("owned_fields"))
     backup = ldir / "latest-summary.before-ledger.json"
     if first and not backup.exists():
@@ -1382,6 +1391,10 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     try:
         args.func(args)
+    except StageASummaryPending as err:
+        print(f"scoreboard: {ledger_dir(args) / 'scoreboard.json'}")
+        print(f"ledger: {err}", file=sys.stderr)
+        return 3
     except (LedgerError, normalize.SourceError, store.DuplicateRun, store.StoreError, ValueError) as err:
         print(f"ledger: {err}", file=sys.stderr)
         return 2
