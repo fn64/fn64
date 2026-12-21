@@ -4044,14 +4044,16 @@ fn a_backend_resident_present_is_refused_by_name_not_generically() {
     );
 }
 
-/// The production retrace records and traps on dither restoration over
-/// RGBA32. The reference renderer also restricts restoration to RGBA16.
+/// The production retrace records and traps on an unimplemented VI filter
+/// (`osViFade`).
 ///
 /// Supersedes `an_unimplemented_vi_filter_still_panics_the_production_retrace_path`,
 /// which asserted the AA mode 0 "coverage silhouette antialiasing" refusal
-/// before commit `1e91f5b0` implemented AA modes 0/1, divot, and gamma.
-/// Fade, repeat-line, reserved pixel types, and RGBA32 dither restoration
-/// still refuse loudly, so a shell arm is still not claimed complete.
+/// before commit `1e91f5b0` implemented AA modes 0/1, divot, and gamma, and
+/// later used RGBA32 + VI STATUS bit 16 before `fn64-render-wgpu` admitted
+/// bit 16 on RGBA32 as a hardware no-op (verified below).
+/// Fade, repeat-line, and reserved pixel types still refuse loudly, so a
+/// shell arm is still not claimed complete.
 #[test]
 fn an_unimplemented_vi_filter_combination_still_panics_the_production_retrace_path() {
     crate::load_rom(Vec::new());
@@ -4066,16 +4068,10 @@ fn an_unimplemented_vi_filter_combination_still_panics_the_production_retrace_pa
         host.runtime_rdram_len = rdram.len();
     });
 
-    // STATUS bit 16 enables restoration of the dither in five-bit color
-    // channels. Pixel type 3 selects RGBA32, which has eight-bit channels.
+    // `osViFade` is a genuinely unimplemented VI filter that the wgpu scanout
+    // still refuses by name.
     let mut presentation = ntsc_replicate_presentation(0, 320, 320, 240);
-    let fn64_render::ViScanoutState::Registers(registers) = presentation.scanout else {
-        unreachable!("the fixture builds a live register image");
-    };
-    let mut words = registers.words();
-    words[0] = (words[0] & !3) | 3 | (1 << 16);
-    presentation.scanout =
-        fn64_render::ViScanoutState::Registers(fn64_render::ViScanoutRegisters::from_words(words));
+    presentation.fade = Some(0);
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::task_dispatch::present_render_backend(
@@ -4085,18 +4081,131 @@ fn an_unimplemented_vi_filter_combination_still_panics_the_production_retrace_pa
     }));
     assert!(
         outcome.is_err(),
-        "the production retrace must panic on RGBA32 dither restoration"
+        "the production retrace must panic on unimplemented osViFade"
     );
     let reason = crate::last_render_error().expect("the failed present must be recorded");
     assert!(
-        reason.contains("VI STATUS bit 16 selects the dither-restoration filter")
-            && reason.contains("RGBA32 source"),
-        "the trap must name the filter and unsupported pixel format, got: {reason}"
+        reason.contains("osViFade") && reason.contains("implements no fade"),
+        "the trap must name the unimplemented fade filter, got: {reason}"
     );
     assert!(
         !reason.contains("out of scope"),
         "the refusal must be specific, got: {reason}"
     );
+    teardown();
+}
+
+/// Companion check on the production retrace path: VI STATUS bit 16
+/// (dither restoration) on an RGBA32 framebuffer is admitted as a hardware
+/// no-op and produces the exact same pixels as bit 16 clear.
+#[test]
+fn rgba32_dither_restoration_bit_16_presents_as_hardware_noop_on_the_production_retrace_path() {
+    const ORIGIN: u32 = 0x4000;
+    const WIDTH: u32 = 8;
+    const HEIGHT: u32 = 4;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let addr = ORIGIN + (y * WIDTH + x) * 4;
+                let r = (x * 31 + 10) as u8;
+                let g = (y * 60 + 20) as u8;
+                let b = ((x + y) * 20 + 5) as u8;
+                let a_cov = (7u8 << 5) | 0x1f;
+                view.write_u8(fn64_runtime::RdramAddr::from_offset(addr), r);
+                view.write_u8(fn64_runtime::RdramAddr::from_offset(addr + 1), g);
+                view.write_u8(fn64_runtime::RdramAddr::from_offset(addr + 2), b);
+                view.write_u8(fn64_runtime::RdramAddr::from_offset(addr + 3), a_cov);
+            }
+        }
+    }
+
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+    let _ = backend.create(&fn64_render::RenderConfig {
+        width: WIDTH,
+        height: HEIGHT,
+        tv_type: fn64_runtime::TvType::default(),
+    });
+    let inner = std::rc::Rc::new(std::cell::RefCell::new(backend));
+    set_render_backend(
+        Box::new(SharedWgpuBackend {
+            inner: std::rc::Rc::clone(&inner),
+        }),
+        rdram.len(),
+    );
+    set_raw_dpc_session(session);
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+
+    let build_rgba32_presentation = |dither_bit: bool| {
+        let mut presentation = ntsc_replicate_presentation(ORIGIN, WIDTH, WIDTH, HEIGHT);
+        let fn64_render::ViScanoutState::Registers(registers) = presentation.scanout else {
+            unreachable!("the fixture builds a live register image");
+        };
+        let mut words = registers.words();
+        words[0] = (words[0] & !3) | 3 | if dither_bit { 1 << 16 } else { 0 };
+        presentation.scanout = fn64_render::ViScanoutState::Registers(
+            fn64_render::ViScanoutRegisters::from_words(words),
+        );
+        presentation
+    };
+
+    let plain_presentation = build_rgba32_presentation(false);
+    crate::task_dispatch::present_render_backend(
+        plain_presentation,
+        fn64_runtime::EmulatedInstant::new(plain_presentation.noise_seed),
+    );
+    assert!(
+        crate::last_render_error().is_none(),
+        "plain RGBA32 present must not raise a backend error"
+    );
+    let plain_field = inner
+        .borrow()
+        .presented_field()
+        .expect("plain RGBA32 present must retain its field")
+        .clone();
+
+    let dither_presentation = build_rgba32_presentation(true);
+    crate::task_dispatch::present_render_backend(
+        dither_presentation,
+        fn64_runtime::EmulatedInstant::new(dither_presentation.noise_seed),
+    );
+    assert!(
+        crate::last_render_error().is_none(),
+        "RGBA32 with VI STATUS bit 16 must succeed as a hardware no-op"
+    );
+    let dither_field = inner
+        .borrow()
+        .presented_field()
+        .expect("RGBA32 bit-16 present must retain its field")
+        .clone();
+
+    assert_eq!((dither_field.width, dither_field.height), (WIDTH, HEIGHT));
+    assert_eq!(
+        dither_field.rgba8, plain_field.rgba8,
+        "VI STATUS bit 16 on RGBA32 must match bit 16 clear pixel-for-pixel"
+    );
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            assert_eq!(
+                dither_field.pixel(x, y),
+                Some([
+                    (x * 31 + 10) as u8,
+                    (y * 60 + 20) as u8,
+                    ((x + y) * 20 + 5) as u8,
+                    255,
+                ]),
+                "pixel ({x}, {y}) must match the written RGBA32 source"
+            );
+        }
+    }
+
     teardown();
 }
 
