@@ -851,6 +851,15 @@ The local toolchain defaulted to a 27.3 minimum OS in the native objects,
 changing both archive identities. Setting the deployment target to the
 previous 27.2 for this test reproduced both pinned archives byte for byte.
 The exact-ten comparison passed with those original identities.
+On 2026-12-21 the v37 fixture was refreshed to the Studio's default macOS
+SDK 27.3 (`Apple clang version 21.0.0`, `clang-2100.5.3.3`, `rustc 1.100.0`).
+Diffing the 27.3 and `MACOSX_DEPLOYMENT_TARGET=27.2` archives showed a
+single-byte change in each (`LC_BUILD_VERSION.minos` `27.2` → `27.3`), which
+propagated only to both archive digests, `native_program_sha256`, the 32-byte
+program identity embedded inside the 10,193-byte DeviceState wire,
+`artifact_root_sha256`, and `report_sha256`. All remaining fields and all
+other artifact channels were byte-for-byte identical, and setting
+`MACOSX_DEPLOYMENT_TARGET=27.2` reproduced the prior 27.2 golden verbatim.
 
 On 2026-12-16 the synthetic device image grew from 10,192 to 10,193 bytes
 for the absent PI write tag. Only the schema, DeviceState size and digest,

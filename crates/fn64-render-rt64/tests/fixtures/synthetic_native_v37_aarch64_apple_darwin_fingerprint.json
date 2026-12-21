@@ -2,9 +2,9 @@
   "build_target": "aarch64-apple-darwin",
   "host_os": "macos",
   "host_arch": "aarch64",
-  "generated_archive_sha256": "8eff3ce6e21cf529cad2d16731e0f2dafd7a89e09b6b343385fa0a32f354d3fa",
-  "bridge_archive_sha256": "e4df8cd128f00442fa43547b3b8ce51669295dbc0c390ec7647deb59e3ce2c72",
-  "native_program_sha256": "66fdde7aa8a9b9e37460c0ec011dad6d3226a55d9bfe37a6552cf842ced68e3a",
+  "generated_archive_sha256": "953ed3271f14896a5a4897914ba45bc627edcf1097dfec7e3c8e129933e05875",
+  "bridge_archive_sha256": "1973b3a374c288fbc62d1fc1f08055b603f6a097ca352958bb01778e61ff78d8",
+  "native_program_sha256": "91126453b08627688d82a2f22196f923f9612073f51d74350b3cd7aa2fb9b900",
   "schema": "fn64.release-gate.v37",
   "scenario": "synthetic-native-archive-runtime-device-render-fixed-cycle-v1",
   "input_sha256": "2f649b8679196b22f2809dcdb012294ca0153faff2d772141762d42155241c76",
@@ -28,7 +28,7 @@
     {
       "kind": "device_state",
       "bytes": 10193,
-      "sha256": "1ac0c9bb38f494a91a15989388167d7269d04560e1042e5d9134400ca7e8b0cd"
+      "sha256": "a1afb1253bea4932bb6b7267f535e5cb65ca7de0900feae49f05bf703705a3df"
     },
     {
       "kind": "timing_trace",
@@ -36,7 +36,7 @@
       "sha256": "f4175a8c17b1426592ad77a42280819aad72eb76ff216da830ea5234091162c8"
     }
   ],
-  "artifact_root_sha256": "3af92a720b7e6671008dd24c03250c28a7eb5b498ef12ff05200166aa00f65a3",
+  "artifact_root_sha256": "35b1a7e19f9970443ed424fc2337ed9fe0d6552812e3711d9bfd96df26dc4784",
   "unsupported_instrumentation": {
     "schema": "fn64.unsupported-instrumentation.v1",
     "sha256": "3914d8875574ec7f6c8a051fb22c464f5710f756910cfa4e0a15ec0a8b19c5e6"
@@ -124,7 +124,7 @@
   "execution_destinations": {
     "source": {
       "kind": "native_archive",
-      "artifact_sha256": "66fdde7aa8a9b9e37460c0ec011dad6d3226a55d9bfe37a6552cf842ced68e3a"
+      "artifact_sha256": "91126453b08627688d82a2f22196f923f9612073f51d74350b3cd7aa2fb9b900"
     },
     "total_observations": 1,
     "unique_destinations": 1,
@@ -190,5 +190,5 @@
       }
     ]
   },
-  "report_sha256": "5876e21cdaa013ceda443a429419aaf159f11257ccb76586834a772d1760e279"
+  "report_sha256": "a7d76ec48acb4209e58c7faf078c00cb9e2331e94ea257aa3a5b7dbfbf23ac95"
 }
