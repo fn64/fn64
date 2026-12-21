@@ -404,9 +404,10 @@ adds each ROM's links.
 
 `record` (unless `--no-html`), `render` and `scoreboard` write `scoreboard.json`
 beside the ledger: Stage A, B, C, NU and D counts over distinct ROMs
-(normalized sha256) with index-row counts beside them. A, B, C and NU come
-from the latest main-scope result of their run kind (as in the matrix), D from
-the latest measured Stage D tier.
+(normalized sha256) with index-row counts beside them. B, C and NU come
+from the latest main-scope result of their run kind, and D from the latest
+measured Stage D tier. The scoreboard's Stage A reference is cold discovery.
+The matrix and funnel retain the original run history.
 
 The headline (scoreboard, matrix and funnel) reads only headline runs: main
 scope, recorded on the census host class, and for `census-600f`, carrying the
@@ -429,18 +430,12 @@ from its own host. A host or settings change never reads as a regression.
 In the audit's `latest-summary.json` the ledger owns only these fields, each
 on the basis it already had:
 
-- `stage_a_passed`, `stage_a_total`: index rows.
-- `stage_a_distinct.passed`, `stage_a_distinct.total`: distinct ROMs.
-  `stage_a_distinct.note` is regenerated from the same counts: index rows,
-  distinct ROMs, and the distinct cold/boot-captured split once every pass
-  records its `gate_input`. It carries no other number, so it cannot go
-  stale; a hand edit is replaced at the next `scoreboard`.
-- `stage_a_provenance.cold`, `stage_a_provenance.boot_captured`: index rows
-  whose latest main Stage A pass compiled the cold ROM or a boot-capture
-  receipt. The ledger owns these only while every such pass records its
-  `gate_input` (below); until then the lanes' values stand. The rest of
-  `stage_a_provenance` stays Lane 7's. `scoreboard` always prints the split,
-  with the passes whose input is unknown.
+- `stage_a_passed`, `stage_a_total`: cold passes and index rows, published
+  when the cold reference covers the full index.
+- `stage_a_distinct.passed`, `stage_a_distinct.total`: cold passes and distinct
+  ROMs. `stage_a_distinct.note` records the normalization basis. Each indexed
+  file projects its normalized ROM's Stage A outcome. The old lane-owned
+  `stage_a_provenance` retains its historical meaning.
 - `stage_c_rendered_gfx`, `stage_c_nonuniform`, `stage_c_definition`: index
   rows whose latest main census-600f result rendered gfx (`gfx_tasks > 0` or a
   raw-kick gfx start) or ever presented a non-uniform image. 600 fields is the
@@ -493,6 +488,68 @@ with whatever else that block holds.
   both the write and the check.
   `reconcile` reads `--summary` or the audit's file and skips the fields the
   ledger owns.
+
+### Stage A evidence
+
+The cold reference uses the newest eligible exact main revision under the
+nightly cold policy and canonical gate settings. It merges consecutive
+segments with the same revision, binary, flags, policy, seed and complete
+identity. Each row must have its matching result key, measured revision and
+recorded cold input. Latest attempts within that series take precedence.
+Missing evidence, timeouts, and conflicting twin outcomes leave coverage
+incomplete. Historical attributions remain available for investigation.
+
+The assisted column uses the newest capture series at the cold revision.
+Record it as a separate AOT policy with a complete gate identity whose
+`knobs` include `capture-profile=<profile>`. The profile must describe all
+capture settings and change when those settings change. Record the exact
+revision in `fn64_sha`, the original input in `gate_input`, the gate exit in
+`rc`, and the gate report fields at the top level. For attempts that reached
+the gate, record the exact receipt used as `receipt_sha256` and its producing
+revision as `receipt_fn64_sha`. A completed capture refusal before the gate
+can be recorded with `stage: "capture"` and a nonzero exit. Positive evidence
+requires the gate's build-and-harness report with zero unsupported
+destinations and its modeled task count. The gate validates the receipt.
+The ledger checks the recorded evidence and trusts its producer to bind the
+report to the submitted receipt.
+
+The scoreboard reports assisted passes over completed assisted attempts,
+splits passes by whether any RSP tasks were modeled, and counts the union
+with cold passes once per normalized ROM. A cold refusal remains a refusal
+when assisted succeeds. Cold parity takes cold gate passes at the night's
+revision.
+
+### Rehearse the one-time Stage A migration
+
+Run this on private copies of the ledger, full index and saved summary.
+Preserve the exact original summary bytes outside the rehearsal directory.
+Use `--dir <copy> --index <copy> --no-summary scoreboard` to generate the
+board against the independently verified, full-coverage cold reference.
+Check its counts, revision and run provenance. Review any alias disagreement
+before authorizing the new basis.
+
+Create a private JSON manifest with these keys:
+
+- `summary_sha256` is the SHA-256 of the saved summary file bytes.
+- `cold_fingerprint` is the reviewed board's `stage_a_reference.fingerprint`.
+- `historical_audit` contains `cold_rows`, `assisted_rows`,
+  `stale_candidate_rows` and `verified_cold_rows`. Record the reconstructed
+  historical split and the number of stale candidate rows it attributed to
+  cold. Keep the row-level audit and candidate annotations in private
+  evidence. The original aggregate and lane provenance are preserved in the
+  summary's migration record.
+
+On the copied inputs run
+`ledger.py --dir <copy> --index <copy> --summary <copy> scoreboard --migrate-stage-a <manifest>`.
+Inspect `ledger.stage_a_migration` and the new cold counts. Rerun an ordinary
+scoreboard and confirm the transition record persists. Reapply the migration
+to confirm the one-time guard. In independent copies, change the policy or
+profile, omit cold evidence, add normalized twins, and replace a verified
+cold pass with a refusal. An incomplete cold snapshot must refuse summary
+publication, and a genuine cold count drop must continue to refuse an
+ordinary write. Verify that Stage B still blocks migration if its count
+would fall. Use the fingerprint from the reviewed baseline for attempts to
+migrate changed evidence. Keep the live files untouched until review.
 
 ## What the columns mean
 

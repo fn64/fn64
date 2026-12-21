@@ -13,6 +13,7 @@ from pathlib import Path
 
 import signature as sig
 from normalize import RUNTIME_KINDS, nu_ever
+import stage_a
 import store
 from store import EXACT_SHA, write_private
 
@@ -261,6 +262,11 @@ def _collapse(runs, raw, key_of) -> tuple[dict[int, dict[str, sqlite3.Row]], lis
             if len(rows) > 1:
                 differ = [m for m in METRICS if len({metric(r, m, run["kind"]) for r in rows}) > 1]
                 differ += ["D tier"] if len({r["d_tier"] for r in rows}) > 1 else []
+                if run["kind"] == "aot-gate":
+                    gate_evidence = {(r["gate_input"], stage_a.verdict(json.loads(r["raw"] or "{}"),
+                                                                      run["fn64_sha"], r["gate_input"])) for r in rows}
+                    if len(gate_evidence) > 1:
+                        differ.append("Stage A evidence")
                 if differ or len({r["signature"] for r in rows}) > 1:
                     disagreements.append({"run_id": run["run_id"], "rom": key, "metrics": differ,
                                           "signatures": sorted({r["signature"] or "" for r in rows})})
@@ -677,13 +683,25 @@ def reuse_lookup(state: State, kind: str, keys: dict[str, str]) -> dict[str, tup
     raw = state.raw or state
     wanted = {k: rom for rom, k in keys.items()}
     found: dict[str, tuple[dict, sqlite3.Row]] = {}
+    if kind == "aot-gate":
+        from nightly_stage_a import STAGE_A_POLICY
+    else:
+        STAGE_A_POLICY = None
+
     for run in sorted(raw.runs, key=lambda r: raw.order[r["run_id"]]):
         if run["scope"] != "main" or run["kind"] != kind:
             continue
         for row in raw.results[run["run_id"]].values():
             rom = wanted.get(row["result_key"])
-            if rom is not None and reusable(row, kind):
-                found[rom] = (run, row)
+            if rom is None or not reusable(row, kind):
+                continue
+            if kind == "aot-gate" and run["policy"] == STAGE_A_POLICY:
+                source = json.loads(row["raw"] or "{}")
+                if (run["recorded_scope"] != "main" or run["recorded_kind"] != kind
+                        or run["sha_confidence"] not in EXACT_SHA or row["gate_input"] != "cold"
+                        or stage_a.verdict(source, run["fn64_sha"], "cold") is None):
+                    continue
+            found[rom] = (run, row)
     return found
 
 
@@ -870,10 +888,13 @@ def chain(state: State, sha: str, roms: list[str], mode: str | None = None) -> d
 # --- scoreboard ----------------------------------------------------------------------
 
 SCOREBOARD_DEFINITIONS = {
-    "stage_a_passed": "ROMs whose latest main-scope aot-gate result passed (rc == 0, no unsupported destinations)",
-    "stage_a_cold": "stage_a_passed ROMs whose passing gate compiled the cold ROM (gate_input cold)",
-    "stage_a_captured": "stage_a_passed ROMs whose passing gate compiled a boot-capture receipt (gate_input capture)",
-    "stage_a_input_unknown": "stage_a_passed ROMs whose passing gate row records no gate_input",
+    "stage_a_passed": "Cold Stage A passes at the selected main revision",
+    "stage_a_cold_tested": "Completed cold attempts in the selected comparable run series",
+    "stage_a_assisted_tested": "Completed capture attempts in one comparable series at the cold revision",
+    "stage_a_assisted_passed": "Capture successes with a completed gate report",
+    "stage_a_assisted_modeled": "Capture successes whose gate report records modeled RSP tasks",
+    "stage_a_assisted_unmodeled": "Capture successes whose gate report records zero modeled RSP tasks",
+    "stage_a_union_passed": "Same-revision union of cold and capture successes",
     "stage_b_live_vi": "ROMs whose latest main-scope sweep-60f result has vi_irqs > 0, whatever its exit code",
     "stage_b_clean": "stage_b_live_vi ROMs whose result exited 0",
     "stage_b_crashed_after_boot": "stage_b_live_vi ROMs that booted and then panicked; the probe's panic hook printed their counters",
@@ -906,6 +927,17 @@ def scoreboard(state: State, index: list[dict]) -> dict:
     keys = index_keys(state, index)
     rows = [e["sha256"] for e in index]
 
+    revision, cold, assisted = stage_a.columns(state, set(keys))
+    stage_a_sets = {
+        "stage_a_passed": cold.passed,
+        "stage_a_cold_tested": cold.tested,
+        "stage_a_assisted_tested": assisted.tested,
+        "stage_a_assisted_passed": assisted.passed,
+        "stage_a_assisted_modeled": assisted.modeled,
+        "stage_a_assisted_unmodeled": assisted.passed - assisted.modeled,
+        "stage_a_union_passed": cold.passed | assisted.passed,
+    }
+
     def tally(st: State, roms: list[str]) -> dict:
         m = latest_matrix(st, roms)
         cells = [m[r] for r in roms]
@@ -916,10 +948,9 @@ def scoreboard(state: State, index: list[dict]) -> dict:
         crashed_after_boot = sum(1 for row in b_rows if row["rc"] != 0 and counters_from(row) == store.PANIC_HOOK)
         clean = sum(1 for row in b_rows if row["rc"] == 0)
         tiers = [c["stages"]["D"][0] for c in cells if "D" in c["stages"]]
-        a_inputs = [st.results[m[r]["stages"]["A"][1]][r]["gate_input"] for r in roms if m[r]["stages"].get("A", (None,))[0] is True]
-        return {"total": len(roms), "stage_a_passed": stage("A"),
-                "stage_a_cold": a_inputs.count("cold"), "stage_a_captured": a_inputs.count("capture"),
-                "stage_a_input_unknown": a_inputs.count(None), "stage_b_live_vi": stage("B"),
+        return {"total": len(roms),
+                **{name: sum(state.key_of(r) in members for r in roms) for name, members in stage_a_sets.items()},
+                "stage_b_live_vi": stage("B"),
                 "stage_b_clean": clean, "stage_b_crashed_after_boot": crashed_after_boot,
                 "stage_b_other": len(b_rows) - clean - crashed_after_boot,
                 "stage_c_rendered_gfx": stage("C"), "stage_c_nonuniform": stage("NU"),
@@ -929,11 +960,15 @@ def scoreboard(state: State, index: list[dict]) -> dict:
                 "stage_c_rendered_gfx_60f": early_stage("C"), "stage_c_nonuniform_60f": early_stage("NU"),
                 "stage_d_measured": len(tiers), "stage_d1_input_responsive": sum(D_RANK[t] >= 2 for t in tiers),
                 "stage_d_playable": sum(t == "D2" for t in tiers),
-                "runs": sorted({v[1] for c in cells for v in c["stages"].values()})}
+                "runs": sorted(cold.runs | assisted.runs |
+                               {v[1] for c in cells for name, v in c["stages"].items() if name != "A"})}
 
     distinct, by_rows = tally(state, keys), tally(state.raw or state, rows)
     return {"distinct": distinct, "rows": by_rows, "definitions": SCOREBOARD_DEFINITIONS,
             "evidence_only": state.evidence_only(),
+            "stage_a_reference": {"revision": revision, "complete": bool(keys) and cold.tested == set(keys),
+                                  "cold_runs": sorted(cold.runs), "assisted_runs": sorted(assisted.runs),
+                                  "fingerprint": stage_a.fingerprint(revision, [(r, state.key_of(r)) for r in rows], cold)},
             "runs": [{"run_id": rid, "kind": state.run(rid)["kind"], "fn64_sha": state.run(rid)["fn64_sha"],
                       "sha_confidence": state.run(rid)["sha_confidence"]} for rid in distinct["runs"]]}
 

@@ -384,10 +384,6 @@ SUMMARY_OWNED = ("stage_a_passed", "stage_a_total", "stage_a_distinct.passed", "
 STAGE_C_DEFINITION = ("latest main-scope census-600f result per index row (600 fields is the canonical horizon): "
                       "rendered_gfx = gfx_tasks > 0 or a raw-kick gfx start; nonuniform = ever presented a non-uniform "
                       "image; sweep-60f is an early-warning column only (ledger.rows.*_60f)")
-# Owned only while every latest-main Stage A pass records its gate_input; the
-# lane's hand-kept split stands until then. Counts are over index rows, the
-# basis the lane's stage_a_provenance used.
-SUMMARY_OWNED_WHEN_KNOWN = ("stage_a_provenance.cold", "stage_a_provenance.boot_captured")
 # Pass counts the ledger never lowers on its own: a drop means a lane's
 # evidence is not recorded yet (record it first) or a real regression
 # (pass --allow-drop once it is understood).
@@ -418,22 +414,20 @@ PANIC_HOOK_NOTE = "stage_b_panic_hook_note"
 def distinct_note(board: dict) -> str:
     """Only numbers the ledger computes: a hand-kept split in this note went stale."""
     d, r = board["distinct"], board["rows"]
-    split = (f"; {d['stage_a_cold']} cold + {d['stage_a_captured']} boot-captured"
-             if d["stage_a_input_unknown"] == 0 else "")
     return (f"{r['total']} index rows dedupe to {d['total']} distinct ROMs by normalized-byte-order sha256 "
-            f"(written by ledger scoreboard){split}")
+            "(written by ledger scoreboard)")
 
 
 def owned_values(board: dict) -> dict:
     d, r = board["distinct"], board["rows"]
-    return {"stage_a_passed": r["stage_a_passed"], "stage_a_total": r["total"],
-            "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
-            "stage_a_distinct.note": distinct_note(board),
-            "stage_b_live_vi": r["stage_b_live_vi"],
-            "stage_c_rendered_gfx": r["stage_c_rendered_gfx"], "stage_c_nonuniform": r["stage_c_nonuniform"],
-            "stage_c_definition": STAGE_C_DEFINITION,
-            **({"stage_a_provenance.cold": r["stage_a_cold"], "stage_a_provenance.boot_captured": r["stage_a_captured"]}
-               if r["stage_a_input_unknown"] == 0 else {})}
+    values = {"stage_b_live_vi": r["stage_b_live_vi"],
+              "stage_c_rendered_gfx": r["stage_c_rendered_gfx"], "stage_c_nonuniform": r["stage_c_nonuniform"],
+              "stage_c_definition": STAGE_C_DEFINITION}
+    if board["stage_a_reference"]["complete"]:
+        values.update({"stage_a_passed": r["stage_a_passed"], "stage_a_total": r["total"],
+                       "stage_a_distinct.passed": d["stage_a_passed"], "stage_a_distinct.total": d["total"],
+                       "stage_a_distinct.note": distinct_note(board)})
+    return values
 
 
 def warn_if_stale(path: Path, board: dict) -> None:
@@ -451,24 +445,63 @@ def warn_if_stale(path: Path, board: dict) -> None:
               f"run `ledger.py{target} scoreboard` to update it", file=sys.stderr)
 
 
-def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow_drop: bool = False) -> None:
+def stage_a_migration(data: dict, summary_bytes: bytes, board: dict, manifest: dict) -> dict:
+    """Bind the one-time change of counting basis to independently reviewed snapshots."""
+    reference = board["stage_a_reference"]
+    if (not isinstance(manifest, dict)
+            or set(manifest) != {"summary_sha256", "cold_fingerprint", "historical_audit"}
+            or manifest["summary_sha256"] != hashlib.sha256(summary_bytes).hexdigest()
+            or manifest["cold_fingerprint"] != reference["fingerprint"] or not reference["complete"]):
+        raise LedgerError("Stage A migration needs the reviewed summary and complete cold reference fingerprints")
+    audit = manifest["historical_audit"]
+    fields = {"cold_rows", "assisted_rows", "stale_candidate_rows", "verified_cold_rows"}
+    if (not isinstance(audit, dict) or set(audit) != fields
+            or any(type(v) is not int or v < 0 for v in audit.values())
+            or audit["cold_rows"] + audit["assisted_rows"] != data.get("stage_a_passed")
+            or audit["verified_cold_rows"] + audit["stale_candidate_rows"] != audit["cold_rows"]):
+        raise LedgerError("Stage A migration historical audit does not reconcile to the saved claim")
+    if (board["rows"]["stage_a_passed"] < audit["verified_cold_rows"]
+            or type(_field(data, "stage_a_distinct.passed")) is not int):
+        raise LedgerError("Stage A migration requires the saved distinct claim and at least the verified cold row count")
+    return {"saved_claim": {k: data[k] for k in ("stage_a_passed", "stage_a_total", "stage_a_distinct",
+                                                  "stage_a_provenance", "headline", "status_summary") if k in data},
+            "historical_audit": audit, "cold_reference": reference,
+            "previous_ledger": {k: data["ledger"][k] for k in ("rows", "distinct", "headline", "generated_at", "runs")
+                                if isinstance(data.get("ledger"), dict) and k in data["ledger"]},
+            "cold_rows": board["rows"]["stage_a_passed"], "cold_distinct": board["distinct"]["stage_a_passed"]}
+
+
+def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow_drop: bool = False, migration: dict | None = None) -> None:
     """Rewrite only the fields the ledger owns; every other field, and any
     unknown key under "ledger", stays as the lanes wrote it. The first rewrite
     keeps the file it found beside the ledger. Refuses to lower a pass count
     unless allow_drop, and refuses to replace a file that changed meanwhile."""
-    text = path.read_text(encoding="utf-8")
-    data = json.loads(text)
+    original = path.read_bytes()
+    data = json.loads(original)
     d, r = board["distinct"], board["rows"]
     new = owned_values(board)
-    drops = [f"{k} {_field(data, k)} -> {new[k]}" for k in SUMMARY_NO_DROP
-             if isinstance(_field(data, k), int) and new[k] < _field(data, k)]
+    ledger_block = data.get("ledger") if isinstance(data.get("ledger"), dict) else {}
+    complete = board["stage_a_reference"]["complete"]
+    established = ledger_block.get("stage_a_basis") == "cold-v1"
+    has_old_claim = any(type(_field(data, k)) is int and _field(data, k) > 0 for k in SUMMARY_NO_DROP[:2])
+    if not complete and (has_old_claim or established or migration is not None):
+        raise LedgerError("Stage A summary requires complete cold coverage")
+    if migration is not None:
+        if established or not has_old_claim or allow_drop or "stage_a_migration" in ledger_block:
+            raise LedgerError("Stage A migration is one-time and cannot be combined with --allow-drop")
+        ledger_block = {**ledger_block, "stage_a_migration": stage_a_migration(data, original, board, migration)}
+    elif has_old_claim and not established:
+        raise LedgerError("Stage A summary has a historical claim; use the reviewed one-time migration")
+    guarded = ("stage_b_live_vi",) if migration is not None else SUMMARY_NO_DROP
+    drops = [f"{k} {_field(data, k)} -> {new[k]}" for k in guarded
+             if k in new and isinstance(_field(data, k), int) and new[k] < _field(data, k)]
     if drops and not allow_drop:
         raise LedgerError("the ledger would lower " + ", ".join(drops) + " in " + str(path) +
                           "; record the evidence behind the current numbers first, or pass --allow-drop")
     first = not (isinstance(data.get("ledger"), dict) and data["ledger"].get("owned_fields"))
     backup = ldir / "latest-summary.before-ledger.json"
     if first and not backup.exists():
-        store.write_private(backup, text)
+        store.write_private(backup, original.decode("utf-8"))
     for k, v in new.items():
         if "." in k:
             head, tail = k.split(".", 1)
@@ -479,10 +512,11 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
             data[k] = v
     crashed = (f", {r['stage_b_crashed_after_boot']} of them booted and later crashed"
                if r["stage_b_crashed_after_boot"] else "")
-    headline = (f"Stage A {r['stage_a_passed']}/{r['total']} rows, {d['stage_a_passed']}/{d['total']} distinct; "
+    headline = ((f"Cold Stage A {r['stage_a_passed']}/{r['total']} rows, {d['stage_a_passed']}/{d['total']} distinct; "
+                 if complete else "Cold Stage A coverage incomplete; ") +
+
                 f"Stage B {r['stage_b_live_vi']}/{r['total']} rows vi_irqs>0{crashed} (latest main 60f). "
                 f"Corpus ledger {generated_at}.")
-    ledger_block = data.get("ledger") if isinstance(data.get("ledger"), dict) else {}
     if r["stage_b_crashed_after_boot"] and PANIC_HOOK_NOTE not in ledger_block:
         # Written once, by the first scoreboard that counts panic-hook rows, so
         # the step in stage_b_live_vi it causes stays explained.
@@ -490,19 +524,21 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
             "note": "B now counts ROMs that boot and later crash (measurement fix, not runtime progress)",
             "delta": f"+{r['stage_b_crashed_after_boot']} rows (+{d['stage_b_crashed_after_boot']} distinct) in stage_b_live_vi",
             "first_counted": generated_at}}
-    data["ledger"] = {**ledger_block, "generated_at": generated_at, "owned_fields": list(new), "headline": headline,
+    if complete:
+        ledger_block = {**ledger_block, "stage_a_basis": "cold-v1"}
+    data["ledger"] = {**ledger_block, "stage_a_reference": board["stage_a_reference"], "generated_at": generated_at, "owned_fields": list(new), "headline": headline,
                       "basis": "rows = index rows; distinct = normalized-byte-order sha256",
                       "distinct": {k: v for k, v in d.items() if k != "runs"}, "rows": {k: v for k, v in r.items() if k != "runs"},
                       "definitions": board["definitions"], "runs": board["runs"], "doc": "docs/CORPUS-LEDGER.md#scoreboard"}
     # Lanes edit this file by hand and by script without a lock: re-read just
     # before replacing it, so an edit made meanwhile is refused, not reverted.
     # A write landing between this check and the replace is still possible.
-    if path.read_text(encoding="utf-8") != text:
+    if path.read_bytes() != original:
         raise LedgerError(f"{path} changed while the scoreboard was computed; run `ledger.py scoreboard` again")
     store.write_private(path, json.dumps(data, indent=2) + "\n")
 
 
-def render(conn, ldir: Path, index: list[dict], summary: Path | None = None, allow_drop: bool = False, strict: bool = False) -> Path:
+def render(conn, ldir: Path, index: list[dict], summary: Path | None = None, allow_drop: bool = False, strict: bool = False, migration: dict | None = None) -> Path:
     """Writes the summary's owned fields only when strict (`scoreboard`); otherwise warns if they are stale."""
     # Snapshot and write under one lock: two lanes recording at once otherwise
     # race, and the one holding the older snapshot can write last.
@@ -516,7 +552,7 @@ def render(conn, ldir: Path, index: list[dict], summary: Path | None = None, all
         board = views.scoreboard(state, index)
         store.write_private(ldir / "scoreboard.json", json.dumps({"generated_at": generated, **board}, indent=2) + "\n")
         if summary is not None and strict:
-            update_summary(summary, board, ldir, generated, allow_drop)
+            update_summary(summary, board, ldir, generated, allow_drop, migration)
         elif summary is not None:
             warn_if_stale(summary, board)
     finally:
@@ -1073,10 +1109,7 @@ def cmd_gate_input(args) -> None:
     todo = [a for a in attrs if current.get(a[:2]) != a[2]]
     with store.write_txn(conn):
         store.add_gate_inputs(conn, todo, f"file:{path.name}", now_iso())
-    state = state_of(conn, index)
-    board = views.scoreboard(state, index)["rows"]
-    print(f"{len(todo)} attributions added ({len(attrs) - len(todo)} already held); latest-main Stage A passes: "
-          f"cold {board['stage_a_cold']} + capture {board['stage_a_captured']} + unknown {board['stage_a_input_unknown']} rows")
+    print(f"{len(todo)} attributions added ({len(attrs) - len(todo)} already held)")
     print(f"dashboard: {render(conn, ledger_dir(args), index, summary_target(args))}")
 
 
@@ -1160,15 +1193,27 @@ def cmd_scoreboard(args) -> None:
     conn = store.connect(ldir)
     index = load_index(Path(args.index))
     target = summary_target(args)
-    render(conn, ldir, index, target, args.allow_drop, strict=True)
+    migration = None
+    if args.migrate_stage_a:
+        if not args.summary or target is None or args.allow_drop:
+            raise LedgerError("--migrate-stage-a requires an explicit --summary and excludes --allow-drop")
+        try:
+            migration = json.loads(Path(args.migrate_stage_a).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise LedgerError("cannot read Stage A migration manifest") from None
+        if not isinstance(migration, dict):
+            raise LedgerError("Stage A migration manifest must be a JSON object")
+    render(conn, ldir, index, target, args.allow_drop, strict=True, migration=migration)
     board = json.loads((ldir / "scoreboard.json").read_text(encoding="utf-8"))
     d, r = board["distinct"], board["rows"]
     for k in ("stage_a_passed", "stage_b_live_vi", "stage_c_rendered_gfx", "stage_c_nonuniform", "stage_d_measured",
               "stage_d1_input_responsive", "stage_d_playable"):
         print(f"  {k:28s} {d[k]:4d} of {d['total']}   [{r[k]} of {r['total']} rows]")
         if k == "stage_a_passed":
-            unknown = f" + gate input unknown {d['stage_a_input_unknown']} [{r['stage_a_input_unknown']}]" if r["stage_a_input_unknown"] else ""
-            print(f"    = cold {d['stage_a_cold']} [{r['stage_a_cold']}] + capture {d['stage_a_captured']} [{r['stage_a_captured']}]{unknown}")
+            print(f"    cold tested {d['stage_a_cold_tested']}/{d['total']}; "
+                  f"assisted {d['stage_a_assisted_passed']}/{d['stage_a_assisted_tested']} tested "
+                  f"({d['stage_a_assisted_modeled']} modeled, {d['stage_a_assisted_unmodeled']} zero modeled tasks); "
+                  f"same-revision union {d['stage_a_union_passed']}/{d['total']}")
         if k == "stage_c_nonuniform":
             print(f"    early warning, sweep-60f: gfx {d['stage_c_rendered_gfx_60f']} [{r['stage_c_rendered_gfx_60f']}], "
                   f"NU {d['stage_c_nonuniform_60f']} [{r['stage_c_nonuniform_60f']}]")
@@ -1323,6 +1368,7 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("scoreboard", help="regenerate scoreboard.json and latest-summary.json's ledger-owned fields")
     p.add_argument("--allow-drop", action="store_true", help="write owned pass counts even where they fall below the file's")
+    p.add_argument("--migrate-stage-a", metavar="MANIFEST", help="apply a reviewed one-time cold reference migration")
     p.set_defaults(func=cmd_scoreboard)
 
     p = sub.add_parser("alias", help="key ROMs by normalized-byte-order sha256 (collapses .z64/.n64/.v64 twins)")

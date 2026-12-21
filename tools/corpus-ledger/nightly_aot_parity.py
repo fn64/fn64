@@ -438,11 +438,23 @@ class AotParityJob:
         self.rotating_slice = int(job.get("rotating_slice", ROTATING_SLICE))
 
     def _stage_a_passes(self) -> set[str]:
+        import stage_a
+        import views
+
         sa_path = self.night.dir / "stage-a" / "aot-gate.jsonl"
         if sa_path.is_file():
             rows = [json.loads(x) for x in sa_path.read_text().splitlines() if x.strip()]
-            return {r["sha256"] for r in rows if r.get("passed") or (r.get("rc") == 0 and not r.get("timeout"))}
-        return self._ledger_stage_passes("aot-gate")
+            return {r["sha256"] for r in rows if stage_a.verdict(r, self.night.sha, "cold") == (True, False)}
+        conn = self._ledger_connect()
+        if conn is None:
+            return set()
+        try:
+            index = self.night.index()
+            state = views.load_state(conn, [e["sha256"] for e in index])
+            _, cold, _ = stage_a.columns(state, set(views.index_keys(state, index)), self.night.sha)
+            return {e["sha256"] for e in index if state.key_of(e["sha256"]) in cold.passed}
+        finally:
+            conn.close()
 
     def _stage_d_tiers(self) -> tuple[set[str], set[str]]:
         sd_path = self.night.dir / "stage-d" / "verdicts.json"
@@ -462,27 +474,6 @@ class AotParityJob:
         if not (ldir / "ledger.sqlite").is_file():
             return None
         return S.connect(ldir)
-
-    def _ledger_stage_passes(self, kind: str) -> set[str]:
-        conn = self._ledger_connect()
-        if conn is None:
-            return set()
-        try:
-            run = conn.execute(
-                "SELECT run_id FROM runs WHERE scope='main' AND kind=? ORDER BY run_id DESC LIMIT 1",
-                (kind,),
-            ).fetchone()
-            if not run:
-                return set()
-            return {
-                r[0]
-                for r in conn.execute(
-                    "SELECT rom_sha256 FROM results WHERE run_id=? AND stage_a='pass'",
-                    (run[0],),
-                )
-            }
-        finally:
-            conn.close()
 
     def _ledger_stage_d_tiers(self) -> tuple[set[str], set[str]]:
         conn = self._ledger_connect()

@@ -1656,15 +1656,99 @@ class RecordTests(unittest.TestCase):
         board = views.scoreboard(state, json.loads(self.index.read_text())["entries"])
         self.assertEqual((board["distinct"]["stage_d_measured"], board["distinct"]["stage_d1_input_responsive"]), (1, 1))
 
+    def record_stage_a(self, name, roms, passes, *, revision=None, policy=None, lane="cold", **source):
+        from nightly_stage_a import STAGE_A_POLICY, stage_a_identity
+
+        revision = revision or self.sha_a
+        identity = stage_a_identity(revision)
+        if lane == "capture":
+            identity["knobs"] = ["gate-rom-recompile", "capture-profile=test"]
+        rows = [dict({"sha256": rom, "fn64_sha": revision, "gate_input": lane,
+                      "schema": identity["schema"], "rc": 0 if rom in passes else 1,
+                      "unsupported_destinations": 0 if rom in passes else 1,
+                      "rustc_compiles": True, "harness_runs": True, "runner_sha256": "d" * 64,
+                      "boot_capture_rsp_modeled_tasks": 0}, **source) for rom in roms]
+        rc, out = self.cli("--no-summary", "record", "--kind", "aot-gate", "--mode", "aot",
+                           "--sha", revision, "--binary", "e" * 64, "--flags=test", "--seed", "none",
+                           "--policy", policy or STAGE_A_POLICY, "--identity", json.dumps(identity),
+                           "--no-html", str(self.sweep(name, rows)))
+        self.assertEqual(rc, 0, out)
+
+    def test_stage_a_columns_do_not_mix_policy_revision_or_normalized_twins(self):
+        capture = {"lane": "capture", "receipt_fn64_sha": self.sha_a, "receipt_sha256": "c" * 64}
+        self.record_stage_a("cold.jsonl", ROMS, ROMS[:2])
+        aliases = self.root / "aliases.json"
+        aliases.write_text(json.dumps({ROMS[3]: ROMS[2]}))
+        rc, out = self.cli("--no-summary", "alias", str(aliases))
+        self.assertEqual(rc, 0, out)
+        self.record_stage_a("assisted.jsonl", [ROMS[0], ROMS[3], ROMS[4]], [ROMS[0], ROMS[3]],
+                            policy="capture-v1", boot_capture_rsp_modeled_tasks=2, **capture)
+        self.record_stage_a("older-assist.jsonl", [ROMS[4]], [ROMS[4]], revision=self.sha_b,
+                            policy="capture-v1", **{**capture, "receipt_fn64_sha": self.sha_b})
+        self.assertEqual(self.cli("--no-summary", "scoreboard")[0], 0)
+        board = json.loads((self.ldir / "scoreboard.json").read_text())
+        self.assertTrue(board["stage_a_reference"]["complete"])
+        d = board["distinct"]
+        self.assertEqual([d[k] for k in ("stage_a_passed", "stage_a_assisted_tested", "stage_a_assisted_passed",
+                                         "stage_a_assisted_modeled", "stage_a_union_passed")], [2, 3, 2, 2, 3])
+        self.record_stage_a("assist-policy-change.jsonl", ROMS[0:1], ROMS[0:1],
+                            policy="capture-v2", **{**capture, "receipt_sha256": None})
+        self.assertEqual(self.cli("--no-summary", "scoreboard")[0], 0)
+        d = json.loads((self.ldir / "scoreboard.json").read_text())["distinct"]
+        self.assertEqual([d[k] for k in ("stage_a_passed", "stage_a_assisted_tested", "stage_a_union_passed")], [2, 0, 2])
+
+    def test_stage_a_migration_binds_review_and_keeps_drop_guards(self):
+        import hashlib
+
+        self.record_stage_a("cold.jsonl", ROMS, ROMS[:3])
+        summary = self.root / "summary.json"
+        hand = {"stage_a_passed": 5, "stage_a_distinct": {"passed": 5},
+                "stage_a_provenance": {"cold": 2, "boot_captured": 3}, "stage_b_live_vi": 1}
+        summary.write_text(json.dumps(hand))
+        args = ("--summary", str(summary), "scoreboard")
+        self.assertIn("reviewed one-time migration", self.cli(*args, "--allow-drop")[1])
+        board = json.loads((self.ldir / "scoreboard.json").read_text())
+        manifest = self.root / "migration.json"
+        def review():
+            manifest.write_text(json.dumps({
+                "summary_sha256": hashlib.sha256(summary.read_bytes()).hexdigest(),
+                "cold_fingerprint": board["stage_a_reference"]["fingerprint"],
+                "historical_audit": {"cold_rows": 3, "assisted_rows": 2, "stale_candidate_rows": 1, "verified_cold_rows": 2},
+            }))
+        review()
+        migrate = (*args, "--migrate-stage-a", str(manifest))
+        self.assertIn("would lower stage_b_live_vi", self.cli(*migrate)[1])
+        self.assertEqual(json.loads(summary.read_text()), hand)
+        self.assertEqual(self.cli("--no-summary", "record", "--kind", "sweep-60f", "--sha", self.sha_a,
+                                  "--no-html", str(self.sweep("b.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 1}])))[0], 0)
+        summary.write_text(json.dumps(hand) + "\n")
+        self.assertIn("fingerprints", self.cli(*migrate)[1])
+        review()
+        rc, out = self.cli(*migrate)
+        self.assertEqual(rc, 0, out)
+        migrated = json.loads(summary.read_text())
+        self.assertEqual(migrated["stage_a_passed"], 3)
+        self.assertEqual(migrated["ledger"]["stage_a_migration"]["saved_claim"]["stage_a_provenance"],
+                         hand["stage_a_provenance"])
+        self.assertIn("one-time", self.cli(*migrate)[1])
+        self.record_stage_a("partial.jsonl", ROMS[:1], [], revision=self.sha_b)
+        self.assertIn("complete cold coverage", self.cli(*args, "--allow-drop")[1])
+        self.record_stage_a("drop.jsonl", ROMS, ROMS[1:3], revision=self.sha_b)
+        self.assertIn("would lower stage_a_passed 3 -> 2", self.cli(*args)[1])
+        self.assertEqual(json.loads(summary.read_text()), migrated)
+        summary.write_text(json.dumps(hand))
+        review()
+        self.assertIn("fingerprints", self.cli(*migrate)[1])
+        self.assertEqual(json.loads(summary.read_text()), hand)
+
     def test_scoreboard_owns_only_its_fields_and_never_lowers_a_pass_count(self):
-        gate = [{"sha256": r, "rc": 0} for r in ROMS[:2]]
         sweep = [{"sha256": r, "rc": 0, "vi_irqs": 5, "gfx_tasks": 1, "blank": False} for r in ROMS[:4]]
         summary = self.root / "latest-summary.json"
         hand = {"stage_a_passed": 999, "stage_a_distinct": {"passed": 1, "total": 9, "note": "lane note"},
                 "stage_a_provenance": {"cold": 1}, "stage_c_rendered_gfx": 170, "stage_d_playable": 7,
-                "status_summary": {"headline": "hand", "other": 1}, "ledger": {"other": "keep"}}
+                "status_summary": {"headline": "hand", "other": 1}, "ledger": {"other": "keep", "stage_a_basis": "cold-v1"}}
         summary.write_text(json.dumps(hand))
-        self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, "--no-html", str(self.sweep("g.jsonl", gate)))[0], 0)
+        self.record_stage_a("g.jsonl", ROMS, ROMS[:2])
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--no-html", str(self.sweep("s.jsonl", sweep)))[0], 0)
         rc, out = self.cli("--summary", str(summary), "scoreboard")
         self.assertNotEqual(rc, 0)
@@ -1672,7 +1756,8 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(json.loads(summary.read_text()), hand)
         rc, out = self.cli("--summary", str(summary), "record", "--kind", "diag", "--sha", self.sha_a, str(self.sweep("d.jsonl", [{"sha256": ROMS[0], "rc": 0}])))
         self.assertEqual(rc, 0, out)
-        self.assertIn("WARNING: latest-summary.json is stale (stage_a_passed 999 -> 2", out)
+        self.assertIn("WARNING: latest-summary.json is stale", out)
+        self.assertIn("stage_a_passed 999 -> 2", out)
         self.assertEqual(json.loads(summary.read_text()), hand)
 
         rc, out = self.cli("--summary", str(summary), "scoreboard", "--allow-drop")
@@ -1690,7 +1775,6 @@ class RecordTests(unittest.TestCase):
         self.assertGreater(data["ledger"]["rows"]["stage_c_rendered_gfx_60f"], 0)
         self.assertEqual(data["ledger"]["other"], "keep")
         self.assertEqual(set(data["ledger"]["owned_fields"]), set(ledger.SUMMARY_OWNED))
-        self.assertEqual(json.loads((self.ldir / "latest-summary.before-ledger.json").read_text()), hand)
         self.assertEqual(stat.S_IMODE(summary.stat().st_mode), 0o600)
         board = json.loads((self.ldir / "scoreboard.json").read_text())
         self.assertEqual(board["distinct"]["total"], 5)
@@ -2177,7 +2261,7 @@ class RecordTests(unittest.TestCase):
         rc, out = self.cli("--summary", str(summary), "render")
         self.assertNotIn("is stale", out)
 
-    def test_gate_input_is_recorded_attributed_and_owns_the_provenance_split_only_when_complete(self):
+    def test_gate_input_is_recorded_and_attributed_as_historical_evidence(self):
         bad = [{"sha256": ROMS[0], "rc": 0, "gate_input": "warm"}]
         rc, out = self.cli("--no-summary", "record", "--kind", "aot-gate", "--sha", self.sha_a, str(self.sweep("bad.jsonl", bad)))
         self.assertEqual(rc, 2, out)
@@ -2193,8 +2277,8 @@ class RecordTests(unittest.TestCase):
         summary.write_text(json.dumps({"stage_a_provenance": {"cold": 9, "boot_captured": 9, "source": "lane"}}))
         rc, out = self.cli("--summary", str(summary), "scoreboard")
         self.assertEqual(rc, 0, out)
-        self.assertIn("= cold 0 [0] + capture 1 [1] + gate input unknown 3 [3]", out)
-        self.assertTrue(json.loads(summary.read_text())["stage_a_distinct"]["note"].endswith("(written by ledger scoreboard)"))
+        self.assertIn("cold tested 0/5; assisted 0/0 tested", out)
+        self.assertNotIn("stage_a_passed", json.loads(summary.read_text()))
         self.assertEqual(json.loads(summary.read_text())["stage_a_provenance"], {"cold": 9, "boot_captured": 9, "source": "lane"})
 
         attrs = self.root / "attr.txt"
@@ -2212,16 +2296,14 @@ class RecordTests(unittest.TestCase):
         attrs.write_text(f"# run 1 gated cold except one replayed receipt\n1 * cold\n1 {ROMS[1][:12]} capture\n")
         rc, out = self.cli("--no-summary", "gate-input", str(attrs))
         self.assertEqual(rc, 0, out)
-        self.assertIn("2 attributions added (0 already held); latest-main Stage A passes: cold 2 + capture 2 + unknown 0 rows", out)
+        self.assertIn("2 attributions added (0 already held)", out)
         self.assertIn("0 attributions added (2 already held)", self.cli("--no-summary", "gate-input", str(attrs))[1])
         rc, out = self.cli("--summary", str(summary), "scoreboard")
         self.assertEqual(rc, 0, out)
-        self.assertIn("= cold 2 [2] + capture 2 [2]\n", out)
+        self.assertIn("cold tested 0/5; assisted 0/0 tested", out)
         data = json.loads(summary.read_text())
-        self.assertEqual(data["stage_a_provenance"], {"cold": 2, "boot_captured": 2, "source": "lane"})
-        self.assertEqual(data["stage_a_distinct"]["note"], "5 index rows dedupe to 5 distinct ROMs by normalized-byte-order "
-                                                           "sha256 (written by ledger scoreboard); 2 cold + 2 boot-captured")
-        self.assertIn("stage_a_provenance.cold", data["ledger"]["owned_fields"])
+        self.assertEqual(data["stage_a_provenance"], {"cold": 9, "boot_captured": 9, "source": "lane"})
+        self.assertNotIn("stage_a_provenance.cold", data["ledger"]["owned_fields"])
         with self.assertRaises(sqlite3.DatabaseError):
             conn.execute("UPDATE gate_input_attr SET gate_input='capture'")
 
@@ -2230,10 +2312,10 @@ class RecordTests(unittest.TestCase):
                                   str(self.sweep("g.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
         summary = self.root / "latest-summary.json"
         summary.write_text(json.dumps({"stage_a_passed": 0, "other": 1}))
-        real = Path.read_text
+        real = Path.read_bytes
         calls = []
 
-        def read_text(path, *a, **k):
+        def read_bytes(path, *a, **k):
             text = real(path, *a, **k)
             if path == summary:
                 calls.append(1)
@@ -2242,7 +2324,7 @@ class RecordTests(unittest.TestCase):
                     return real(path, *a, **k)
             return text
 
-        with unittest.mock.patch.object(Path, "read_text", read_text):
+        with unittest.mock.patch.object(Path, "read_bytes", read_bytes):
             rc, out = self.cli("--summary", str(summary), "scoreboard")
         self.assertNotEqual(rc, 0)
         self.assertIn("changed while the scoreboard was computed", out)

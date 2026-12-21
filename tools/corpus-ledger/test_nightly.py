@@ -1074,7 +1074,9 @@ class NightlyTests(unittest.TestCase):
             "import json, os, sys\n"
             "open(os.environ['GATE_CALLS'], 'a').write(os.environ['FN64_DISCOVER_ROM'] + '\\n')\n"
             "refused = os.environ['FN64_DISCOVER_ROM'].endswith('rom2.z64')\n"
-            "report = {'unsupported_destinations': 2 if refused else 0, 'internal_name': 'X', 'rustc_compiles': not refused}\n"
+            "report = {'schema': 'fn64.rom-recompile-report.v1', 'unsupported_destinations': 2 if refused else 0, "
+            "'internal_name': 'X', 'rustc_compiles': not refused, 'harness_runs': not refused, "
+            "'runner_sha256': 'd' * 64, 'boot_capture_rsp_modeled_tasks': 0}\n"
             "open(os.environ['FN64_RECOMPILE_REPORT'], 'w').write(json.dumps(report))\n"
             "if refused:\n"
             "    print('gate_rom_recompile: FAILED: 2 unsupported destination(s) block a full-game gate', file=sys.stderr)\n"
@@ -1107,8 +1109,14 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT COUNT(DISTINCT result_key) FROM results WHERE run_id IN (1, 2)").fetchone()[0], 3)
 
     def _sync_working_ledger_into_src(self, src: Path) -> None:
-        for fname in ("views.py", "normalize.py", "nightly_aot_parity.py", "nightly_perf.py", "nightly_stage_a.py"):
+        for fname in ("ledger.py", "stage_a.py", "views.py", "normalize.py", "nightly_aot_parity.py", "nightly_perf.py", "nightly_stage_a.py"):
             shutil.copy2(TOOL / fname, src / "tools/corpus-ledger" / fname)
+
+    def _cold_gate_pass(self, rom: str) -> dict:
+        return {"sha256": rom, "fn64_sha": self.sha, "gate_input": "cold", "rc": 0,
+                "schema": nightly_stage_a.STAGE_A_ROW_SCHEMA, "unsupported_destinations": 0,
+                "boot_capture_rsp_modeled_tasks": 0, "runner_sha256": "d" * 64,
+                "rustc_compiles": True, "harness_runs": True}
 
     @staticmethod
     def _write_fake_stage_d_script(path: Path) -> None:
@@ -1351,7 +1359,7 @@ class NightlyTests(unittest.TestCase):
                 self.assertEqual(job_obj.max_roms, 20, "AotParityJob must enforce hard 20-ROM ceiling")
                 sa_dir = nightly.private_dir(n.dir / "stage-a")
                 (sa_dir / "aot-gate.jsonl").write_text(
-                    "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in (ROMS[0], ROMS[2]))
+                    "".join(json.dumps(self._cold_gate_pass(r)) + "\n" for r in (ROMS[0], ROMS[2]))
                 )
                 sd_dir = nightly.private_dir(n.dir / "stage-d")
                 (sd_dir / "verdicts.json").write_text(
@@ -1382,7 +1390,7 @@ class NightlyTests(unittest.TestCase):
             n3.save()
             sa_dir = nightly.private_dir(n3.dir / "stage-a")
             (sa_dir / "aot-gate.jsonl").write_text(
-                "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in (ROMS[0], ROMS[2]))
+                "".join(json.dumps(self._cold_gate_pass(r)) + "\n" for r in (ROMS[0], ROMS[2]))
             )
             sd_dir = nightly.private_dir(n3.dir / "stage-d")
             (sd_dir / "verdicts.json").write_text(
@@ -1516,7 +1524,7 @@ class NightlyTests(unittest.TestCase):
             n_iso.save()
             sa_dir = nightly.private_dir(n_iso.dir / "stage-a")
             (sa_dir / "aot-gate.jsonl").write_text(
-                "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in ROMS)
+                "".join(json.dumps(self._cold_gate_pass(r)) + "\n" for r in ROMS)
             )
             sd_dir = nightly.private_dir(n_iso.dir / "stage-d")
             (sd_dir / "verdicts.json").write_text(
@@ -1675,7 +1683,7 @@ class NightlyTests(unittest.TestCase):
         n.save()
         sa_dir = nightly.private_dir(n.dir / "stage-a")
         (sa_dir / "aot-gate.jsonl").write_text(
-            "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in (ROMS[0], ROMS[2]))
+            "".join(json.dumps(self._cold_gate_pass(r)) + "\n" for r in (ROMS[0], ROMS[2]))
         )
         sd_dir = nightly.private_dir(n.dir / "stage-d")
         (sd_dir / "verdicts.json").write_text(
@@ -1802,7 +1810,7 @@ class NightlyTests(unittest.TestCase):
         n_nl.save()
         sa_nl = nightly.private_dir(n_nl.dir / "stage-a")
         (sa_nl / "aot-gate.jsonl").write_text(
-            "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in (ROMS[0], ROMS[2]))
+            "".join(json.dumps(self._cold_gate_pass(r)) + "\n" for r in (ROMS[0], ROMS[2]))
         )
         sd_nl = nightly.private_dir(n_nl.dir / "stage-d")
         (sd_nl / "verdicts.json").write_text(
