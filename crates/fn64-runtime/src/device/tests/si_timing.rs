@@ -1,0 +1,152 @@
+use super::*;
+use crate::device::si_timing::{master_cycles_from_us, SI_DMA_BASE_CYCLES};
+
+fn pad_read_frame(channels: usize) -> [u8; 64] {
+    let mut frame = [0u8; 64];
+    let mut cursor = 0usize;
+    for _ in 0..channels {
+        frame[cursor] = 1;
+        frame[cursor + 1] = 4;
+        frame[cursor + 2] = 0x01;
+        cursor += 7;
+    }
+    frame[cursor] = 0xFE;
+    frame[63] = 0x01;
+    frame
+}
+
+#[test]
+fn hardware_si_dma_distinguishes_wr64b_from_joybus_rd64b_and_controller_reads() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(0x200);
+    let four_port = pad_read_frame(4);
+    rdram.dma_write_bytes(0x40, &four_port);
+
+    // WR64B charges only the 64-byte SI DMA serialization overhead (64 us).
+    fabric.write_mmio(SI_DRAM_ADDR_REG, 0x40).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
+    let write_deadline = fabric.next_deadline().unwrap();
+    assert_eq!(write_deadline, at(SI_DMA_BASE_CYCLES.get()));
+    fabric
+        .advance_to_with_pif(write_deadline, &mut rdram, |_, _, _| {
+            unreachable!("WR64B only parses the frame")
+        })
+        .unwrap();
+    fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+
+    // RD64B executes the 4-port 0x01 Joybus frame: 64 + 100 + 4 * 174 = 860 us.
+    fabric.write_mmio(SI_DRAM_ADDR_REG, 0x80).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
+    let read_deadline = fabric.next_deadline().unwrap();
+    let expected_four_port = master_cycles_from_us(64 + 100 + 4 * 174);
+    assert_eq!(
+        read_deadline.get() - write_deadline.get(),
+        expected_four_port
+    );
+    let mut executed = false;
+    fabric
+        .advance_to_with_pif(read_deadline, &mut rdram, |_, _, _| executed = true)
+        .unwrap();
+    assert!(executed);
+    fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+
+    // Controller Manager 1-port read stages and times its own frame atomically:
+    // 64 + 100 + 174 = 338 us, strictly shorter than the prior 4-port frame.
+    let one_port = pad_read_frame(1);
+    let before = fabric.now();
+    fabric
+        .start_controller_si_dma(
+            SiDmaRequest {
+                kind: SiDmaKind::ControllerRead,
+                dram_addr: RdramAddr::from_offset(0),
+            },
+            one_port,
+        )
+        .unwrap();
+    let one_port_deadline = fabric.next_deadline().unwrap();
+    let expected_one_port = master_cycles_from_us(64 + 100 + 174);
+    assert_eq!(one_port_deadline.get() - before.get(), expected_one_port);
+    assert!(expected_one_port < expected_four_port);
+}
+
+#[test]
+fn set_si_latency_override_pins_all_si_dmas_and_is_bound_in_evidence_snapshot() {
+    let mut fabric = fabric();
+    assert_eq!(fabric.si_latency_override(), None);
+    assert_eq!(fabric.evidence_snapshot().si_latency, Cycles::ZERO);
+
+    fabric.set_si_latency(Cycles::new(19));
+    assert_eq!(fabric.si_latency_override(), Some(Cycles::new(19)));
+    assert_eq!(fabric.evidence_snapshot().si_latency, Cycles::new(19));
+
+    fabric
+        .start_controller_si_dma(
+            SiDmaRequest {
+                kind: SiDmaKind::ControllerRead,
+                dram_addr: RdramAddr::from_offset(0),
+            },
+            pad_read_frame(4),
+        )
+        .unwrap();
+    assert_eq!(fabric.next_deadline(), Some(at(19)));
+
+    let mut rdram = Rdram::new(64);
+    fabric
+        .advance_to_with_pif(at(19), &mut rdram, |_, _, _| {})
+        .unwrap();
+
+    fabric.clear_si_latency_override();
+    assert_eq!(fabric.si_latency_override(), None);
+    assert_eq!(fabric.evidence_snapshot().si_latency, Cycles::ZERO);
+
+    fabric
+        .start_si_dma(SiDmaRequest {
+            kind: SiDmaKind::PifToDram,
+            dram_addr: RdramAddr::from_offset(0),
+        })
+        .unwrap();
+    assert_eq!(
+        fabric.next_deadline(),
+        Some(at(19 + master_cycles_from_us(64 + 100 + 4 * 174)))
+    );
+}
+
+#[test]
+fn start_controller_si_dma_leaves_pif_ram_untouched_on_busy_or_overflow() {
+    let mut busy = fabric();
+    let initial = pad_read_frame(1);
+    busy.start_controller_si_dma(
+        SiDmaRequest {
+            kind: SiDmaKind::ControllerRead,
+            dram_addr: RdramAddr::from_offset(0),
+        },
+        initial,
+    )
+    .unwrap();
+    assert_eq!(
+        busy.start_controller_si_dma(
+            SiDmaRequest {
+                kind: SiDmaKind::ControllerQuery,
+                dram_addr: RdramAddr::from_offset(0),
+            },
+            pad_read_frame(4),
+        ),
+        Err(DeviceFault::SiBusy)
+    );
+    assert_eq!(*busy.pif_ram(), initial);
+
+    let mut overflow = fabric();
+    assert!(overflow.advance_clock_if_idle(at(u64::MAX - 10)));
+    assert_eq!(
+        overflow.start_controller_si_dma(
+            SiDmaRequest {
+                kind: SiDmaKind::ControllerRead,
+                dram_addr: RdramAddr::from_offset(0),
+            },
+            pad_read_frame(4),
+        ),
+        Err(DeviceFault::DeadlineOverflow)
+    );
+    assert_eq!(*overflow.pif_ram(), [0u8; 64]);
+    assert!(!overflow.evidence_snapshot().joybus_frame_configured);
+}

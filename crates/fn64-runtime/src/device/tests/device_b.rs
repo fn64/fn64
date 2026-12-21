@@ -142,12 +142,14 @@ use super::*;
         };
         left.start_si_dma(request).unwrap();
         right.start_si_dma(request).unwrap();
+        let left_deadline = left.next_deadline().unwrap();
+        let right_deadline = right.next_deadline().unwrap();
         let mut left_rdram = Rdram::new(64);
         let mut right_rdram = Rdram::new(64);
-        left.advance_to_with_pif(at(1), &mut left_rdram, |_, _, _| {})
+        left.advance_to_with_pif(left_deadline, &mut left_rdram, |_, _, _| {})
             .unwrap();
         right
-            .advance_to_with_pif(at(1), &mut right_rdram, |_, _, _| {})
+            .advance_to_with_pif(right_deadline, &mut right_rdram, |_, _, _| {})
             .unwrap();
         assert_ne!(left_rdram.read_bytes(0, 64), right_rdram.read_bytes(0, 64));
     }

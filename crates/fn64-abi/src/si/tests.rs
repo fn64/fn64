@@ -35,18 +35,17 @@ fn read_logical_bytes(rdram: &[u8], offset: u32, len: usize) -> Vec<u8> {
 /// does for every frame it wants run, then read it back, which runs it.
 fn raw_si_round_trip(rdram: &mut [u8]) {
     write_logical_bytes(rdram, 63, &[0x01]);
-    let write_deadline = crate::sim_time().saturating_add(1);
     let mut ctx = ctx_zeroed();
     ctx.r4 = 1;
     ctx.r5 = 0x8000_0000;
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, 0);
-    crate::advance_virtual_time(write_deadline);
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
 
     ctx.r4 = 0;
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, 0);
-    crate::advance_virtual_time(write_deadline + 1);
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
 }
 
 fn reset_controller_manager() {
@@ -72,7 +71,12 @@ fn os_si_device_busy_tracks_the_live_timed_si_channel() {
     unsafe { __osSiDeviceBusy_recomp(std::ptr::null_mut(), &mut busy) };
     assert_eq!(busy.r2, 1);
 
-    crate::advance_virtual_time(1);
+    let deadline = crate::next_device_deadline().unwrap();
+    crate::advance_virtual_time(deadline - 1);
+    unsafe { __osSiDeviceBusy_recomp(std::ptr::null_mut(), &mut busy) };
+    assert_eq!(busy.r2, 1);
+
+    crate::advance_virtual_time(deadline);
     unsafe { __osSiDeviceBusy_recomp(std::ptr::null_mut(), &mut busy) };
     assert_eq!(busy.r2, 0);
 }
@@ -96,7 +100,7 @@ fn complete_controller_poll(kind: ControllerPollKind, channels: u8) {
         exec.set_event_mesg(OS_EVENT_SI, queue, 0xCAFE);
     });
     start_controller_poll(queue, kind, usize::from(channels)).unwrap();
-    crate::advance_virtual_time(crate::sim_time().saturating_add(1));
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
     assert_eq!(
         with_executor(|exec| exec.recv_mesg(999, queue, false)),
         fn64_runtime::RecvMesgOutcome::Delivered(0xCAFE)
@@ -430,7 +434,7 @@ fn controller_read_is_unavailable_before_deadline_and_latched_after_completion()
         .expect("premature Controller Manager read panic has context");
     assert!(message.contains("before the SI/PIF transaction completed"));
 
-    crate::advance_virtual_time(1);
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
     // Input changes after byte commit belong to the next poll, not this
     // already-completed packet.
     set_controller_state(0, 0x4000, 12, -34);
@@ -458,7 +462,7 @@ fn sustained_controller_reads_publish_each_poll_once_with_fresh_input() {
     for (buttons, stick_x, stick_y) in [(0x8000, 11, -12), (0x4000, -21, 22)] {
         set_controller_state(0, buttons, stick_x, stick_y);
         start_controller_poll(queue, ControllerPollKind::Read, 1).unwrap();
-        crate::advance_virtual_time(crate::sim_time().saturating_add(1));
+        crate::advance_virtual_time(crate::next_device_deadline().unwrap());
         assert_eq!(
             with_executor(|exec| exec.recv_mesg(999, queue, false)),
             fn64_runtime::RecvMesgOutcome::Delivered(0xCAFE)
@@ -487,7 +491,7 @@ fn controller_read_latches_start_channel_prefix() {
     });
     start_controller_poll(queue, ControllerPollKind::Read, 1).unwrap();
     with_host(|host| host.controller_manager.set_channels(2));
-    crate::advance_virtual_time(1);
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
 
     let mut rdram = vec![0xA5; 0x30];
     let mut get = ctx_zeroed();
@@ -514,7 +518,7 @@ fn high_level_input_evidence_excludes_voice_ports() {
     assert_eq!(
         crate::copy_controller_operations(),
         vec![fn64_runtime::ControllerOperationEvent {
-            at: Cycles::new(1),
+            at: Cycles::new(crate::sim_time()),
             port: 1,
             device: fn64_runtime::ControllerOperationDevice::StandardController,
             operation: fn64_runtime::ControllerOperationKind::Read,
@@ -551,11 +555,11 @@ fn os_si_raw_start_dma_fills_real_pif_query_responses() {
     ctx.r5 = 0x8000_0000; // dramAddr vram -> rdram offset 0
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
     assert_eq!(ctx.r2, 0);
-    crate::advance_virtual_time(1);
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
 
     ctx.r4 = 0; // OS_READ: PIF -> DRAM response copy.
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
-    crate::advance_virtual_time(2);
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
 
     // Port 0: standard controller, no pak, not absent.
     let view = fn64_runtime::RdramView::from_storage(&rdram);
@@ -1116,7 +1120,9 @@ fn same_cycle_eeprom_maturity_pfs_and_eeprom_read_keep_wire_order() {
             .start_eeprom_write(Cycles::ZERO, 1, [0x5a; EEPROM_BLOCK_BYTES])
             .unwrap()
     });
-    // The frame runs at the round trip's read, one cycle after its write.
+    // Pin SI latency to 1 cycle so the round trip's read lands on the exact
+    // EEPROM maturity cycle under test.
+    with_host(|host| host.device_fabric.set_si_latency(Cycles::new(1)));
     crate::advance_virtual_time(deadline.get() - 2);
 
     let mut packet = [0u8; 64];
@@ -1307,6 +1313,7 @@ fn raw_rumble_probe_and_write_share_the_high_level_motor_latch() {
     raw_write[38] = 0xFE;
     write_logical_bytes(&mut rdram, 0, &raw_write);
     raw_si_round_trip(&mut rdram);
+    let write_at = Cycles::new(crate::sim_time());
     assert_eq!(read_logical_bytes(&rdram, 37, 1), vec![0xEB]);
     assert!(rumble_active(0));
 
@@ -1331,13 +1338,13 @@ fn raw_rumble_probe_and_write_share_the_high_level_motor_latch() {
         crate::copy_controller_operations(),
         vec![
             fn64_runtime::ControllerOperationEvent {
-                at: Cycles::new(2),
+                at: write_at,
                 port: 0,
                 device: fn64_runtime::ControllerOperationDevice::RumblePak,
                 operation: fn64_runtime::ControllerOperationKind::Control,
             },
             fn64_runtime::ControllerOperationEvent {
-                at: Cycles::new(2),
+                at: write_at,
                 port: 0,
                 device: fn64_runtime::ControllerOperationDevice::RumblePak,
                 operation: fn64_runtime::ControllerOperationKind::Control,
@@ -1593,7 +1600,9 @@ fn raw_controller_pak_blocks_and_high_level_files_share_data_pages() {
     raw_read[3..5].copy_from_slice(&encoded_second.to_be_bytes());
     raw_read[38] = 0xFE;
     write_logical_bytes(&mut rdram, 0, &raw_read);
+    let write_at = Cycles::new(crate::sim_time());
     raw_si_round_trip(&mut rdram);
+    let read_at = Cycles::new(crate::sim_time());
     assert_eq!(read_logical_bytes(&rdram, 5, 32), semantic_payload);
     assert_eq!(
         read_logical_bytes(&rdram, 37, 1),
@@ -1603,14 +1612,14 @@ fn raw_controller_pak_blocks_and_high_level_files_share_data_pages() {
         crate::copy_save_operations(),
         vec![
             fn64_runtime::SaveOperationEvent {
-                at: Cycles::new(2),
+                at: write_at,
                 device: fn64_runtime::SaveType::ControllerPak,
                 operation: fn64_runtime::SaveOperationKind::Write,
                 offset: u32::from(first_data_address),
                 len: ACCESSORY_BLOCK_BYTES as u32,
             },
             fn64_runtime::SaveOperationEvent {
-                at: Cycles::new(4),
+                at: read_at,
                 device: fn64_runtime::SaveType::ControllerPak,
                 operation: fn64_runtime::SaveOperationKind::Read,
                 offset: u32::from(second_block),
@@ -2070,7 +2079,7 @@ fn controller_dma_completion_raises_the_shared_mi_si_source() {
         with_executor(|exec| exec.recv_mesg(99, queue, false)),
         fn64_runtime::RecvMesgOutcome::WouldBlock
     );
-    crate::advance_virtual_time(1);
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
 
     let pending = crate::pi::read_live_device_mmio(0xFFFF_FFFF_A430_0008).unwrap();
     assert_ne!(pending & fn64_runtime::InterruptSource::Si.bit(), 0);
@@ -2163,7 +2172,7 @@ fn raw_si_dma(rdram: &mut [u8], direction: u64) {
     dma.r5 = 0x8000_0000;
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut dma) };
     assert_eq!(dma.r2, 0);
-    crate::advance_virtual_time(crate::sim_time().saturating_add(1));
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
 }
 
 fn cic_challenge_packet(control: u8) -> [u8; 64] {

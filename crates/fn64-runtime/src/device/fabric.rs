@@ -73,7 +73,7 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     pub(crate) si_dram_addr: RdramAddr,
     pub(crate) si_dma_error: bool,
     pub(crate) pending_si: Option<PendingSi>,
-    pub(crate) si_latency: Cycles,
+    pub(crate) si_latency_override: Option<Cycles>,
     pub(crate) pif_control_latency: Cycles,
     pub(crate) pif_ram: [u8; 64],
     pub(crate) pif_latch: PifDmaLatch,
@@ -143,7 +143,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             si_dram_addr: RdramAddr::from_offset(0),
             si_dma_error: false,
             pending_si: None,
-            si_latency: Cycles::new(1),
+            si_latency_override: None,
             // Ten aligned black-box reference runs retained 4,616 R4300
             // master cycles for the direct terminate-boot transaction. This
             // is a deterministic compatibility policy, not a silicon-timing
@@ -463,7 +463,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
             }),
             si_dma_error: self.si_dma_error,
-            si_latency: self.si_latency,
+            si_latency: self.si_latency_override.unwrap_or(Cycles::ZERO),
             pif_control_latency: self.pif_control_latency,
             mi_interrupt_occurrences: self.mi_interrupt_occurrences,
             pif_ram: self.pif_ram,
@@ -1577,9 +1577,34 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(())
     }
 
+    /// Install an explicit fixed SI DMA completion latency, overriding the
+    /// hardware Joybus wire-timing model (primarily for deterministic unit and
+    /// shared-deadline netplay tests).
     pub fn set_si_latency(&mut self, latency: Cycles) {
         assert!(latency.get() > 0, "SI latency must be nonzero");
-        self.si_latency = latency;
+        self.si_latency_override = Some(latency);
+    }
+
+    /// Restore the default hardware Joybus SI DMA timing model after a
+    /// [`Self::set_si_latency`] override.
+    pub fn clear_si_latency_override(&mut self) {
+        self.si_latency_override = None;
+    }
+
+    /// Explicit SI DMA latency override if installed, or `None` when the
+    /// hardware Joybus timing model is active.
+    pub const fn si_latency_override(&self) -> Option<Cycles> {
+        self.si_latency_override
+    }
+
+    fn effective_si_latency(
+        &self,
+        kind: SiDmaKind,
+        pif_ram: &[u8; 64],
+        pif_latch: PifDmaLatch,
+    ) -> Cycles {
+        self.si_latency_override
+            .unwrap_or_else(|| si_timing::si_dma_hardware_latency(kind, pif_ram, pif_latch))
     }
 
     pub fn set_pif_control_latency(&mut self, latency: Cycles) {
@@ -2056,15 +2081,59 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             self.si_dma_error = true;
             return Err(DeviceFault::SiBusy);
         }
+        let latency = self.effective_si_latency(request.kind, &self.pif_ram, self.pif_latch);
         let deadline = self
             .now
-            .checked_add(self.si_latency)
+            .checked_add(latency)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         let token = self.next_event_sequence;
         self.next_event_sequence = self
             .next_event_sequence
             .checked_add(1)
             .ok_or(DeviceFault::DeadlineOverflow)?;
+        self.si_dram_addr = request.dram_addr;
+        self.pending_si = Some(PendingSi::Dma { token, request });
+        self.events
+            .insert((deadline, token), DeviceEvent::Si { token });
+        self.record(DeviceTraceKind::SiDmaStarted(request));
+        Ok(())
+    }
+
+    /// Admit a Controller Manager SI request and atomically stage its 64-byte
+    /// PIF command image so hardware Joybus wire latency is computed from the
+    /// staged frame itself, while preserving the invariant that a rejected
+    /// overlap or deadline overflow leaves live PIF RAM untouched.
+    pub fn start_controller_si_dma(
+        &mut self,
+        request: SiDmaRequest,
+        command: [u8; 64],
+    ) -> Result<(), DeviceFault> {
+        assert!(
+            matches!(
+                request.kind,
+                SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead
+            ),
+            "controller SI DMA requires ControllerQuery or ControllerRead"
+        );
+        if self.pending_si.is_some() {
+            self.si_dma_error = true;
+            return Err(DeviceFault::SiBusy);
+        }
+        let latch = PifDmaLatch {
+            joybus_frame_configured: true,
+        };
+        let latency = self.effective_si_latency(request.kind, &command, latch);
+        let deadline = self
+            .now
+            .checked_add(latency)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let token = self.next_event_sequence;
+        self.next_event_sequence = self
+            .next_event_sequence
+            .checked_add(1)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        self.pif_ram = command;
+        self.pif_latch = latch;
         self.si_dram_addr = request.dram_addr;
         self.pending_si = Some(PendingSi::Dma { token, request });
         self.events

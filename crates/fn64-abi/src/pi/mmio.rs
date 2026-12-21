@@ -1130,12 +1130,11 @@ pub(crate) fn start_live_controller_si_dma(
         "Controller Manager attempted to stage a non-controller SI request"
     );
     with_host(|host| {
-        host.device_fabric.start_si_dma(request)?;
+        host.device_fabric.start_controller_si_dma(request, command)?;
         assert!(
             host.pending_si_completion.is_none(),
             "SI hardware accepted a request while prior completion ownership remained live"
         );
-        host.device_fabric.stage_controller_pif_command(command);
         host.pending_si_completion = Some(PendingSiCompletion { request, owner });
         Ok(())
     })

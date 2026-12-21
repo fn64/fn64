@@ -576,6 +576,11 @@ mod tests {
             unsafe { storage.read_u8(RdramAddr::from_gpr(RESULT_VRAM)) },
             0xA5
         );
+        crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+        assert_eq!(
+            unsafe { storage.read_u8(RdramAddr::from_gpr(RESULT_VRAM)) },
+            0xA5
+        );
         let kinds = crate::copy_device_trace()
             .into_iter()
             .map(|event| event.kind)
@@ -766,7 +771,7 @@ mod tests {
         );
         assert!(pending.runtime_peripherals.completed_pfs_is_plug.is_empty());
 
-        crate::advance_virtual_time(1);
+        crate::advance_virtual_time(crate::next_device_deadline().unwrap());
         let completed = crate::host_evidence_snapshot();
         assert!(completed
             .runtime_peripherals

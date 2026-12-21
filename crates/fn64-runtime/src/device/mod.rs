@@ -1476,6 +1476,8 @@ pub struct DeviceEvidenceSnapshot {
     pub pending_dpc: Option<PendingDpcSnapshot>,
     pub pending_si: Option<PendingSiSnapshot>,
     pub si_dma_error: bool,
+    /// Fixed SI DMA latency override installed via `DeviceFabric::set_si_latency`,
+    /// or `Cycles::ZERO` when the default hardware Joybus timing model is active.
     pub si_latency: Cycles,
     pub pif_control_latency: Cycles,
     pub mi_interrupt_occurrences: [Option<InterruptOccurrence>; 6],
@@ -1508,6 +1510,7 @@ mod fabric;
 mod fabric_ops;
 mod pi_raw_trace;
 mod pif_dma;
+mod si_timing;
 pub use fabric::*;
 pub use fabric_ops::ReadyDpcFabricCommit;
 pub use pif_dma::PifDmaLatch;
