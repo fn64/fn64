@@ -352,9 +352,8 @@ impl core::fmt::Display for TexrectExecutionError {
             } => write!(
                 formatter,
                 "{primitive} combiner admission evaluates only TEXEL0/TEXEL1/PRIMITIVE/\
-                 ENVIRONMENT/SHADE/ONE/ZERO color inputs (plus *_ALPHA, PRIM_LOD_FRAC, \
-                 LOD_FRACTION where a per-pixel LOD stage runs, and COMBINED outside a two-cycle \
-                 program's first cycle); slot {slot:?} selects {input:?}"
+                 ENVIRONMENT/SHADE/COMBINED/ONE/ZERO color inputs (plus *_ALPHA, PRIM_LOD_FRAC, \
+                 and LOD_FRACTION where a per-pixel LOD stage runs); slot {slot:?} selects {input:?}"
             ),
             Self::UnsupportedAlphaInput {
                 primitive,
@@ -363,9 +362,8 @@ impl core::fmt::Display for TexrectExecutionError {
             } => write!(
                 formatter,
                 "{primitive} combiner admission evaluates only TEXEL0/TEXEL1/PRIMITIVE/\
-                 ENVIRONMENT/SHADE/PRIM_LOD_FRAC/ONE/ZERO alpha inputs (plus LOD_FRACTION where \
-                 a per-pixel LOD stage runs, and COMBINED outside a two-cycle program's first \
-                 cycle); slot {slot:?} selects {input:?}"
+                 ENVIRONMENT/SHADE/COMBINED/PRIM_LOD_FRAC/ONE/ZERO alpha inputs (plus LOD_FRACTION \
+                 where a per-pixel LOD stage runs); slot {slot:?} selects {input:?}"
             ),
             Self::ReservedTextureDetail => formatter.write_str(
                 "raw triangle LOD stage refuses the reserved texture-detail encoding 3 (sharpen \

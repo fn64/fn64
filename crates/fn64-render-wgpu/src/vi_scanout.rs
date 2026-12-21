@@ -248,7 +248,8 @@ fn source_rows(registers: ViScanoutRegisters, output_height: u32, filters: ViFil
         .expect("VI vertical coordinate sum overflow");
     let last_center = last >> ViScaleAxis::FRACTION_BITS;
     let resample_extra = u64::from(filters.antialias_mode.resampling_enabled());
-    let restoration_halo = u64::from(filters.dither_filter);
+    let restoration_halo =
+        u64::from(filters.dither_filter && filters.pixel_type == ViPixelType::Rgba16);
     last_center
         .checked_add(resample_extra.max(restoration_halo))
         .and_then(|value| value.checked_add(1))
@@ -309,9 +310,10 @@ fn admitted_filters(vi: ViPresentation) -> Result<(), ViScanoutRefusal> {
     if vi.repeat_line {
         return Err(ViScanoutRefusal::RepeatLine);
     }
-    if filters.dither_filter && filters.pixel_type != ViPixelType::Rgba16 {
-        return Err(ViScanoutRefusal::DitherRestorationNonRgba16);
-    }
+    // VI STATUS bit 16 (dither restoration) applies only to 5-bit-per-channel
+    // RGBA16 sources; on RGBA32 hardware treats bit 16 as a no-op because
+    // there is no five-bit dither to restore (`ViFilterConfig::from_presentation`
+    // maps it to `ViDitherRestore::Disabled` for RGBA32).
     Ok(())
 }
 
@@ -386,7 +388,10 @@ impl SourceGeometry {
     }
 
     fn bounded(mut self, rdram_len: usize, filters: ViFilterControl) -> Result<Self, RenderError> {
-        let halo = u64::from(filters.antialias_mode.resampling_enabled() || filters.dither_filter);
+        let halo = u64::from(
+            filters.antialias_mode.resampling_enabled()
+                || (filters.dither_filter && filters.pixel_type == ViPixelType::Rgba16),
+        );
         self.rows = fn64_render::ViSourceFootprint {
             origin: self.origin,
             stride_pixels: self.stride_pixels,

@@ -962,6 +962,10 @@ impl TmemTransferPlan {
         self.layout
     }
 
+    pub(crate) const fn kind(self) -> TmemLoadKind {
+        self.kind
+    }
+
     pub const fn epoch(self) -> TmemLoadEpoch {
         self.epoch
     }

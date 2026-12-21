@@ -950,7 +950,7 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
     // which slot can express the selector rather than assuming one.
     let color_probe_for = |target: ColorInput| -> (ColorInputSlot, CombineParams) {
         for index in 0u32..32 {
-            let params = pack_second_cycle([1, 1, index, 1], [7, 7, 7, 7]);
+            let params = pack_second_cycle([1, 8, index, 1], [7, 7, 7, 7]);
             if core::mem::discriminant(&params.decode_color(ColorInputSlot::C, true))
                 == core::mem::discriminant(&target)
             {
@@ -1415,65 +1415,59 @@ fn combined_is_admitted_outside_the_first_slice_of_two_cycles() {
 }
 
 /// **The alpha `Combined` and the colour `CombinedAlpha` selectors go
-/// through the same slice gate as the plain colour `Combined`.**
-///
-/// Both are distinct decode paths --
-/// `alphaInputABD` index `0` is `AlphaInput::Combined`
-/// (`combiner.rs`'s `alpha_input_abd`), and `colorInputC` index `7` is
-/// `ColorInput::CombinedAlpha` (`color_input_c`) -- and RT64 resolves
-/// both from the same accumulator (`rt64_color_combiner.h:486-487`
-/// `C_COMBINED_ALPHA -> combinerColor.a`, `517-518` `A_COMBINED ->
-/// combinerAlpha`). A gate that admitted the plain colour selector but
-/// left either of these unguarded would let a two-cycle cycle-0
-/// program through the one door this repair deliberately keeps shut.
-///
-/// Written because mutants that bypassed `admits_alpha`'s gate and that
-/// dropped `CombinedAlpha` from `admits_color`'s guarded set both
-/// SURVIVED the admission tests above.
+/// through the same slice gate as the plain colour `Combined`**, and all
+/// three resolve to RT64's zero-initialized accumulator in both one-cycle
+/// mode and cycle 0 of two-cycle mode.
 #[test]
 fn the_alpha_and_combined_alpha_selectors_share_the_slice_gate() {
     // Alpha slot A = COMBINED (index 0) in cycle 0 of a two-cycle
     // program; every colour slot and the rest of alpha are Zero.
     let alpha_combined_first = merge_cycles(
         pack_first_cycle([8, 8, 16, 7], [0, 7, 7, 7]),
-        pack_second_cycle([8, 8, 16, 7], [7, 7, 7, 7]),
+        pack_second_cycle([8, 8, 16, 7], [7, 7, 7, 0]),
     );
     let shading = TexrectShading::new(
         alpha_combined_first,
         Color4::from_wire(ENV_WIRE),
         PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
     );
+    shading
+        .validate_combiner_program(CombinerProgramCycles::BothSlices)
+        .expect("alpha COMBINED in cycle 0 of a two-cycle program reads zero-initialized accumulator");
     assert_eq!(
-        shading.validate_combiner_program(CombinerProgramCycles::BothSlices),
-        Err(TexrectExecutionError::UnsupportedAlphaInput {
-            primitive: CombinerPrimitive::TextureRectangle,
-            slot: AlphaInputSlot::A,
-            input: AlphaInput::Combined,
-        }),
-        "alpha COMBINED in cycle 0 of a two-cycle program must be refused"
+        combine_one_texel(
+            alpha_combined_first,
+            shading.base_inputs(),
+            [0x18, 0x40, 0xC8, 0xFF],
+            TexrectCombinerEvaluation::TwoCycle,
+        ),
+        [0, 0, 0, 0]
     );
     shading
         .validate_combiner_program(CombinerProgramCycles::OnlySecondSlice)
-        .expect("the same word read as one-cycle names no COMBINED at all");
+        .expect("the same word read as one-cycle admits cleanly");
 
     // Colour slot C = COMBINED_ALPHA (index 7) in cycle 0.
     let combined_alpha_first = merge_cycles(
-        pack_first_cycle([8, 8, 7, 7], [7, 7, 7, 7]),
-        pack_second_cycle([8, 8, 16, 7], [7, 7, 7, 7]),
+        pack_first_cycle([3, 8, 7, 7], [7, 7, 7, 7]),
+        pack_second_cycle([8, 8, 16, 0], [7, 7, 7, 0]),
     );
     let shading = TexrectShading::new(
         combined_alpha_first,
         Color4::from_wire(ENV_WIRE),
         PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
     );
+    shading
+        .validate_combiner_program(CombinerProgramCycles::BothSlices)
+        .expect("COMBINED_ALPHA in cycle 0 of a two-cycle program reads zero-initialized accumulator");
     assert_eq!(
-        shading.validate_combiner_program(CombinerProgramCycles::BothSlices),
-        Err(TexrectExecutionError::UnsupportedColorInput {
-            primitive: CombinerPrimitive::TextureRectangle,
-            slot: ColorInputSlot::C,
-            input: ColorInput::CombinedAlpha,
-        }),
-        "COMBINED_ALPHA in cycle 0 of a two-cycle program must be refused"
+        combine_one_texel(
+            combined_alpha_first,
+            shading.base_inputs(),
+            [0x18, 0x40, 0xC8, 0xFF],
+            TexrectCombinerEvaluation::TwoCycle,
+        ),
+        [0, 0, 0, 0]
     );
 
     // ...and both are ADMITTED in one-cycle mode, where the zero
@@ -1497,36 +1491,36 @@ fn the_alpha_and_combined_alpha_selectors_share_the_slice_gate() {
     .expect("one-cycle COMBINED_ALPHA reads the zero-initialized accumulator");
 }
 
-/// **A two-cycle program's FIRST slice still refuses `Combined`.**
-///
-/// The widening above is not "admit COMBINED everywhere". This pins the
-/// arm the repair KEEPS: no measurement in this repo covers a
-/// `COMBINED` read in cycle 0 of a two-cycle program.
+/// **A two-cycle program's FIRST slice admits `Combined` and reads RT64's
+/// zero-initialized accumulator.**
 #[test]
-fn combined_in_the_first_slice_of_two_cycles_is_still_refused() {
-    // Cycle 0 slot A = COMBINED (index 0); cycle 1 is an
-    // all-Zero/Primitive program that admits cleanly on its own.
+fn combined_in_the_first_slice_of_two_cycles_reads_zero_accumulator() {
+    // Cycle 0: (COMBINED - ZERO) * ONE + PRIMITIVE -> PRIMITIVE when COMBINED == 0;
+    // cycle 1 passes COMBINED through.
     let program = merge_cycles(
         pack_first_cycle([0, 8, 16, 3], [7, 7, 7, 3]),
-        pack_second_cycle([8, 8, 16, 3], [7, 7, 7, 3]),
+        pack_second_cycle([8, 8, 16, 0], [7, 7, 7, 0]),
     );
     let shading = TexrectShading::new(
         program,
         Color4::from_wire(ENV_WIRE),
         PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
     );
+    shading
+        .validate_combiner_program(CombinerProgramCycles::BothSlices)
+        .expect("cycle 0 COMBINED reads zero-initialized accumulator");
     assert_eq!(
-        shading.validate_combiner_program(CombinerProgramCycles::BothSlices),
-        Err(TexrectExecutionError::UnsupportedColorInput {
-            primitive: CombinerPrimitive::TextureRectangle,
-            slot: ColorInputSlot::A,
-            input: ColorInput::Combined,
-        }),
-        "cycle 0 of a two-cycle program has no first-cycle result behind COMBINED"
+        combine_one_texel(
+            program,
+            shading.base_inputs(),
+            [0x18, 0x40, 0xC8, 0xFF],
+            TexrectCombinerEvaluation::TwoCycle,
+        ),
+        Color4::from_wire(PRIM_WIRE).rgba8()
     );
     shading
         .validate_combiner_program(CombinerProgramCycles::OnlySecondSlice)
-        .expect("the same wire word read as one-cycle names no COMBINED at all");
+        .expect("the same wire word read as one-cycle admits cleanly");
 }
 
 /// **`Texel1` is admitted in BOTH slices of a texrect two-cycle program (recording
@@ -1870,4 +1864,56 @@ fn unset_constant_registers_count_never_written_diags() {
             "NeverWritten rdp.key_unset 1"
         ]
     );
+}
+
+#[test]
+fn two_cycle_first_pass_combined_slot_d_is_admitted_and_matches_zero_init() {
+    // Cycle 0: color = (0-0)*0 + COMBINED (slot D = 0), alpha = (0-0)*0 + COMBINED (slot D = 0).
+    // Cycle 1: color = (PRIMITIVE - 0) * SHADE + 0, alpha = (PRIMITIVE - 0) * SHADE + 0.
+    let program = CombineParams::from_wire(0xfcff_fe64, 0xff70_71ff);
+    assert_eq!(
+        program.decode_color(ColorInputSlot::D, false),
+        ColorInput::Combined
+    );
+    assert_eq!(
+        program.decode_alpha(AlphaInputSlot::D, false),
+        AlphaInput::Combined
+    );
+    let shading = TexrectShading::new(
+        program,
+        Color4::from_wire(ENV_WIRE),
+        PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
+    );
+    shading
+        .validate_combiner_program(CombinerProgramCycles::BothSlices)
+        .expect("cycle-0 COMBINED in 2-cycle mode must be admitted");
+
+    // Also verify cycle-0 COMBINED carried into cycle 1 evaluates as zero-initialized
+    // identically across run_two_cycle, PreparedCombiner, and combine_one_texel.
+    let carry_zero = merge_cycles(
+        pack_first_cycle([8, 8, 16, 0], [7, 7, 7, 0]),
+        pack_second_cycle([8, 8, 16, 0], [7, 7, 7, 0]),
+    );
+    let carry_shading = TexrectShading::new(
+        carry_zero,
+        Color4::from_wire(ENV_WIRE),
+        PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
+    );
+    carry_shading
+        .validate_combiner_program(CombinerProgramCycles::BothSlices)
+        .expect("cycle-0 COMBINED carried to cycle 1 must be admitted");
+    let base = carry_shading.base_inputs();
+    let texel = [0x18, 0x40, 0xc8, 0xff];
+    let evaluated = combine_one_texel(
+        carry_zero,
+        base,
+        texel,
+        TexrectCombinerEvaluation::TwoCycle,
+    );
+    assert_eq!(evaluated, [0, 0, 0, 0]);
+    let prepared = crate::combiner::PreparedCombiner::new(carry_zero, base, true, false);
+    assert_eq!(prepared.combine_rgba8(texel, [0.5, 0.25, 0.75, 1.0]), [0, 0, 0, 0]);
+    let (full, alpha_cmp) = crate::combiner::run_two_cycle(carry_zero, base);
+    assert_eq!(full, [0.0; 4]);
+    assert_eq!(alpha_cmp, 0.0);
 }

@@ -456,7 +456,7 @@ fn the_harness_reaches_unsupported_color_input_for_lod_fraction_without_a_lod_st
     let refusal = Rdp::new(16, 8)
         .cycle(CycleType::One)
         .combine(crate::wire_words::combine_wire(
-            [8, 8, 13, D_SLOT_PRIMITIVE],
+            [D_SLOT_PRIMITIVE, 8, 13, D_SLOT_PRIMITIVE],
             [7, 7, 7, D_SLOT_PRIMITIVE],
         ))
         .prim_color(PRIM_WIRE)

@@ -528,27 +528,43 @@ fn lod_stage_observable(
 /// Whether a raw triangle drawn under `other_mode` and `shading` runs the
 /// per-pixel LOD stage. Lanes without the stage route such a triangle to
 /// the CPU rasterizer rather than drawing it from the base tile.
+///
+/// An untextured triangle carries no S/T/W planes, so its texture derivatives
+/// are zero (`docs/HARDWARE-AMBIGUITY.md` Entry 2). It still enters the LOD
+/// stage whenever `uses_lod` holds and the combiner reads `LOD_FRACTION`
+/// (e.g. a two-cycle combiner reading `LOD_FRACTION` without `tex_lod_en`).
 pub(crate) fn triangle_runs_lod_stage(
     other_mode: OtherMode,
     triangle: &RawTriangle,
     shading: TexrectShading,
 ) -> bool {
-    triangle.flags().textured()
-        && CombinerProgramCycles::from_cycle_type(other_mode.cycle_type())
-            .is_some_and(|cycles| lod_stage_observable(other_mode, shading, cycles))
+    CombinerProgramCycles::from_cycle_type(other_mode.cycle_type()).is_some_and(|cycles| {
+        if triangle.flags().textured() {
+            lod_stage_observable(other_mode, shading, cycles)
+        } else {
+            uses_lod(other_mode, shading, cycles) && shading.reads_lod_fraction(cycles)
+        }
+    })
 }
 
 impl LodStage {
-    /// `None` for an untextured triangle, one paraLLEl runs without LOD, or
-    /// one whose program cannot observe the LOD. The reserved detail
-    /// encoding 3 is refused by name.
+    /// `None` for a triangle paraLLEl runs without LOD, or one whose program
+    /// cannot observe the LOD. An untextured triangle enters only when
+    /// `uses_lod` holds and the combiner reads `LOD_FRACTION` (evaluating
+    /// [`Self::select_untextured`] with zero S/T/W derivatives). The reserved
+    /// detail encoding 3 is refused by name.
     pub(crate) fn try_admit(
         other_mode: OtherMode,
         triangle: &RawTriangle,
         shading: TexrectShading,
         cycles: CombinerProgramCycles,
     ) -> Result<Option<Self>, TexrectExecutionError> {
-        if !triangle.flags().textured() || !lod_stage_observable(other_mode, shading, cycles) {
+        let observable = if triangle.flags().textured() {
+            lod_stage_observable(other_mode, shading, cycles)
+        } else {
+            uses_lod(other_mode, shading, cycles) && shading.reads_lod_fraction(cycles)
+        };
+        if !observable {
             return Ok(None);
         }
         let mode = TextureLodMode::from_other_mode(other_mode);
@@ -579,6 +595,23 @@ impl LodStage {
             self.max_level,
             self.min_lod,
             lod_texel_coordinates(stw, planes, self.step, self.divide),
+            self.mode,
+        )
+    }
+
+    /// Evaluates [`compute_lod`] for an untextured triangle whose absent S/T/W
+    /// texture planes have zero coordinates and zero derivatives.
+    pub(crate) fn select_untextured(self) -> LodSelection {
+        compute_lod(
+            self.base_tile,
+            self.max_level,
+            self.min_lod,
+            LodTexelCoordinates {
+                st: [0, 0],
+                st_dx: [0, 0],
+                st_dy: [0, 0],
+                overflow: PerspectiveOverflow::InRange,
+            },
             self.mode,
         )
     }

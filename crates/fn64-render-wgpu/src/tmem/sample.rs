@@ -2155,7 +2155,7 @@ mod tests {
             ImageFormat::Rgba,
             PixelSize::Bits32,
             1,
-            TmemWordAddress::try_new(256).unwrap(),
+            TmemWordAddress::try_new(0).unwrap(),
             0,
             mode(false, false),
             0,
@@ -2166,15 +2166,17 @@ mod tests {
         );
         let bounds = size(4, 4, 0, 0);
         let req = request(0, 0, TmemFirstRowParity::Even);
-        let source = PhysicalTexelReadError::Rgba32BaseOutsideLowHalf {
-            byte_address: 0x800,
-        };
-        let point = sample_committed_point(&state, desc, bounds, req, TextureLutMode::Disabled)
+        let source = PhysicalTexelReadError::Indexed(
+            crate::tmem::IndexedTexelResolveError::UnsupportedIndexSize {
+                size: PixelSize::Bits32,
+            },
+        );
+        let point = sample_committed_point(&state, desc, bounds, req, TextureLutMode::Rgba16)
             .unwrap_err();
         assert_eq!(point, PointSampleError::Read(source));
         assert!(std::error::Error::source(&point).is_some());
         let cell =
-            gather_committed_texture_cell(&state, desc, bounds, req, TextureLutMode::Disabled)
+            gather_committed_texture_cell(&state, desc, bounds, req, TextureLutMode::Rgba16)
                 .unwrap_err();
         assert_eq!(
             cell,

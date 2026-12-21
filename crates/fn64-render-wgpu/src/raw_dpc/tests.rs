@@ -2014,6 +2014,75 @@ fn unpopulated_palette_preserves_transfer_without_capturing_guest_bytes() {
 }
 
 #[test]
+fn load_tile_on_expanded_rdram_wraps_24bit_bus_and_splits_unpopulated_boundary() {
+    // 8 MiB expanded RDRAM layout: LoadTile starting at 0x00ff_ffff (24-bit bus top)
+    // wraps across 0x0100_0000 -> 0x0000_0000, splitting row 0 into 1 unpopulated byte +
+    // 127 backed bytes, while row 1 starts at 0x0000_007f..0x0000_00ff.
+    let layout = PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+    let mut words = set_texture_image(0, 0, 3, 32, 0x00ff_ffff).to_vec();
+    words.extend([word(0, SET_TILE, (3 << 19) | (8 << 9)), 7 << 24]);
+    words.extend(load_sync(0));
+    words.extend([word(0, LOAD_TILE, 0), (7 << 24) | ((31 * 4) << 12) | (1 * 4)]);
+    let packet = packet_with_tmem_sources_in_layout(0x0080_0000, 7, words, &[]);
+    let decoded = decode_raw_dpc(submit(packet), &RdpState::default())
+        .expect("LoadTile at 0x00ff_ffff on 8 MiB layout must wrap modulo 24 bits");
+    let RawDpcCommandKind::LoadTile(load) = decoded.commands()[3].kind() else {
+        panic!("expected LoadTile");
+    };
+    let bound = decoded.resource_plan().bind_tmem_transfer(load).unwrap();
+    let sources = bound.source_accesses();
+    assert_eq!(sources.len(), 3);
+    assert_eq!(
+        sources[0].region(),
+        ResourceRegion::UnpopulatedRdram(
+            fn64_render_ir::PhysicalRange::try_new(0x00ff_ffff, 0x0100_0000).unwrap()
+        )
+    );
+    assert_eq!(
+        sources[1].region(),
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: layout.range(0x0000_0000, 0x0000_007f).unwrap(),
+        }
+    );
+    assert_eq!(
+        sources[2].region(),
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: layout.range(0x0000_007f, 0x0000_00ff).unwrap(),
+        }
+    );
+    assert_eq!(bound.words().len(), 32);
+
+    // Also test crossing the 8 MiB installed->unpopulated boundary (0x007f_fffc..0x0080_000c).
+    let mut cross_words = set_texture_image(0, 0, 3, 4, 0x007f_fffc).to_vec();
+    cross_words.extend([word(0, SET_TILE, (3 << 19) | (2 << 9)), 7 << 24]);
+    cross_words.extend(load_sync(0));
+    cross_words.extend([word(0, LOAD_TILE, 0), (7 << 24) | ((3 * 4) << 12)]);
+    let cross_packet = packet_with_tmem_sources_in_layout(0x0080_0000, 7, cross_words, &[]);
+    let cross_decoded = decode_raw_dpc(submit(cross_packet), &RdpState::default())
+        .expect("LoadTile crossing 8 MiB boundary must split into backed + unpopulated segments");
+    let RawDpcCommandKind::LoadTile(cross_load) = cross_decoded.commands()[3].kind() else {
+        panic!("expected LoadTile");
+    };
+    let cross_bound = cross_decoded.resource_plan().bind_tmem_transfer(cross_load).unwrap();
+    assert_eq!(cross_bound.source_accesses().len(), 2);
+    assert_eq!(
+        cross_bound.source_accesses()[0].region(),
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: layout.range(0x007f_fffc, 0x0080_0000).unwrap(),
+        }
+    );
+    assert_eq!(
+        cross_bound.source_accesses()[1].region(),
+        ResourceRegion::UnpopulatedRdram(
+            fn64_render_ir::PhysicalRange::try_new(0x0080_0000, 0x0080_000c).unwrap()
+        )
+    );
+}
+
+#[test]
 fn unbacked_texture_image_is_checked_on_load_and_can_be_replaced() {
     let mut words = set_texture_image(0, 0, 2, 8, 0xff80_0200).to_vec();
     words.extend(set_tile(0, 7, 2, 0));
@@ -2780,9 +2849,41 @@ fn rgba32_split_banks_follow_the_load_tile_size() {
     );
     assert_transfer_geometry_matches_destination_union(&decoded, mirrored_load);
 
-    assert!(
-        refused_reason(rgba32_block_words(2, 3, 256, 0, 1, 0), (0x200, 0x208))
-            .contains("outside low TMEM")
+    // High-half split-bank base (tmem=256) aliases modulo 256 words to word 0
+    // in each 2 KiB half, matching paraLLEl-RDP `update_tmem_32` and RT64.
+    let aliased = decode_raw_dpc(
+        submit(packet_with_tmem_sources(
+            7,
+            rgba32_block_words(2, 3, 256, 0, 1, 0),
+            &[(0x200, 0x208)],
+        )),
+        &RdpState::default(),
+    )
+    .expect("RGBA32 LoadBlock at tmem=256 must alias to word 0");
+    let RawDpcCommandKind::LoadBlock(aliased_load) = aliased.commands()[3].kind() else {
+        panic!("expected LoadBlock");
+    };
+    assert_eq!(
+        aliased_load.transfer_plan().layout(),
+        crate::TmemTransferLayout::SplitBanks64
+    );
+    let aliased_transfer = aliased
+        .resource_plan()
+        .bind_tmem_transfer(aliased_load)
+        .unwrap();
+    assert_eq!(
+        aliased_transfer
+            .words()
+            .iter()
+            .map(|word| (word.destination_word(), word.physical()))
+            .collect::<Vec<_>>(),
+        vec![(
+            0,
+            crate::TmemTransferPhysicalWord::SplitBanks {
+                low: fn64_render_ir::TmemRange::try_new(0, 4).unwrap(),
+                high: fn64_render_ir::TmemRange::try_new(2048, 2052).unwrap(),
+            },
+        )]
     );
 }
 
@@ -3277,13 +3378,43 @@ fn load_tlut_nonzero_sl_classifies_the_shifted_range_against_memory_limits() {
     assert_eq!(packet.journal().accesses()[1].region(), ResourceRegion::UnpopulatedRdram(
         fn64_render_ir::PhysicalRange::try_new(LIMIT, LIMIT + 8).unwrap()
     ));
-    for (base, sl) in [(LIMIT - 8, 3), (0x00ff_fff8, 4)] {
-        let invalid = packet_with_unplanned_tmem_accesses_in_layout(LIMIT, 7, words(base, sl), &[], &[]);
-        assert!(matches!(
-            decode_raw_dpc(submit(invalid), &RdpState::default()),
-            Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason.contains("LoadTLUT source range")
-        ));
-    }
+    // On 8 MiB expanded RDRAM, crossing 0x0080_0000 splits backed + unpopulated,
+    // and starting at 0x0100_0000 wraps modulo 24 bits to 0x0000_0000..0x0000_0008.
+    let cross_pkt = packet_with_tmem_sources_in_layout(LIMIT, 7, words(LIMIT - 8, 3), &[]);
+    let layout_8m = PhysicalMemoryLayout::try_new(LIMIT).unwrap();
+    assert_eq!(
+        cross_pkt.journal().accesses()[1].region(),
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: layout_8m.range(LIMIT - 2, LIMIT).unwrap(),
+        }
+    );
+    assert_eq!(
+        cross_pkt.journal().accesses()[2].region(),
+        ResourceRegion::UnpopulatedRdram(
+            fn64_render_ir::PhysicalRange::try_new(LIMIT, LIMIT + 6).unwrap()
+        )
+    );
+    let wrap_pkt = packet_with_tmem_sources_in_layout(LIMIT, 7, words(0x00ff_fff8, 4), &[]);
+    assert_eq!(
+        wrap_pkt.journal().accesses()[1].region(),
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: layout_8m.range(0, 8).unwrap(),
+        }
+    );
+    // Smaller bounded captures still reject any read crossing installed bounds.
+    let invalid = packet_with_unplanned_tmem_accesses_in_layout(
+        LAYOUT_BYTES,
+        7,
+        words(LAYOUT_BYTES - 8, 3),
+        &[],
+        &[],
+    );
+    assert!(matches!(
+        decode_raw_dpc(submit(invalid), &RdpState::default()),
+        Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason.contains("LoadTLUT source range")
+    ));
 }
 
 #[test]

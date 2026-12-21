@@ -416,18 +416,20 @@ fn decode_load_block(
         .div_ceil(8)
         .checked_mul(8)
         .ok_or(TmemWireError::new("LoadBlock padded byte count overflows"))?;
-    let range = source_row_region(
+    let mut ranges = Vec::with_capacity(1);
+    push_source_row_regions(
         layout,
         image,
         start_texel,
         block_bytes,
         "LoadBlock source range",
+        &mut ranges,
     )?;
     let (source_plan, mut accesses) = source_accesses(
         source_identity,
         first_access_index,
         first_operation,
-        vec![range],
+        ranges,
     )?;
     let size = TileSize::from_wire(
         source_s,
@@ -508,21 +510,27 @@ fn decode_load_tile(
                 "LoadTile exceeds the bounded resource-plan access count",
             ));
         }
-        (low_t..=high_t)
-            .map(|row| {
-                let first = row
-                    .checked_mul(u32::from(image.width()))
-                    .and_then(|value| value.checked_add(low_s))
-                    .ok_or(TmemWireError::new("LoadTile source texel offset overflows"))?;
-                source_row_region(
-                    layout,
-                    image,
-                    first,
-                    padded_row_bytes,
-                    "LoadTile source row",
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?
+        let mut ranges = Vec::with_capacity(rows);
+        for row in low_t..=high_t {
+            let first = row
+                .checked_mul(u32::from(image.width()))
+                .and_then(|value| value.checked_add(low_s))
+                .ok_or(TmemWireError::new("LoadTile source texel offset overflows"))?;
+            push_source_row_regions(
+                layout,
+                image,
+                first,
+                padded_row_bytes,
+                "LoadTile source row",
+                &mut ranges,
+            )?;
+            if ranges.len() > MAX_RESOURCE_ACCESSES {
+                return Err(TmemWireError::new(
+                    "LoadTile exceeds the bounded resource-plan access count",
+                ));
+            }
+        }
+        ranges
     };
     let (source_plan, mut accesses) =
         source_accesses(source_identity, first_access_index, first_operation, ranges)?;
@@ -620,13 +628,19 @@ fn decode_load_tlut(
     // and `line_words()`.
     let bounds = tile_size(w0, w1)?;
     let TlutSource { entries, start, end } = tlut_source(image, bounds)?;
-    let range = ResourceRegion::tmem_source(layout, start, end)
-        .map_err(|_| TmemWireError::new("LoadTLUT source range is outside installed RDRAM"))?;
+    let mut ranges = Vec::with_capacity(1);
+    push_source_byte_regions(
+        layout,
+        u64::from(start),
+        end - start,
+        "LoadTLUT source range is outside installed RDRAM",
+        &mut ranges,
+    )?;
     let (source_plan, mut accesses) = source_accesses(
         source_identity,
         first_access_index,
         first_operation,
-        vec![range],
+        ranges,
     )?;
     let kind = TmemLoadKind::Tlut { bounds, entries };
     // M4.3.1 closes LoadTLUT's destination/quadrication claim using the same
@@ -1024,11 +1038,9 @@ fn transfer_layout(
                  (temporary lane gap)",
             ));
         }
-        if descriptor.tmem().get() >= 256 {
-            return Err(TmemWireError::new(
-                "split-bank TMEM load base is outside low TMEM",
-            ));
-        }
+        // `SplitBankSlot::project` wraps `descriptor.tmem()` modulo 256 words
+        // into each 2 KiB half, matching paraLLEl-RDP `update_tmem_32`'s
+        // `(tmem_offset & 0x7ff) >> 1` and RT64 `RDP_TMEM_MASK16`.
         return Ok(TmemTransferLayout::SplitBanks64);
     }
     // From a non-YUV image the YUV split is unmodeled here. Temporary lane gap.
@@ -1047,11 +1059,8 @@ fn transfer_layout(
                     "non-RGBA 32-bit load tile is unsupported (temporary lane gap)",
                 ));
             }
-            if descriptor.tmem().get() >= 256 {
-                return Err(TmemWireError::new(
-                    "split-bank TMEM load base is outside low TMEM",
-                ));
-            }
+            // `SplitBankSlot::project` wraps `descriptor.tmem()` modulo 256 words
+            // into each 2 KiB half, matching paraLLEl-RDP `update_tmem_32` and RT64.
             Ok(TmemTransferLayout::SplitBanks64)
         }
         (PixelSize::Bits32, PixelSize::Bits16) => Ok(TmemTransferLayout::MirroredLinear64),
@@ -1153,15 +1162,81 @@ fn source_row_range(
     layout.range(start, end).map_err(|_| TmemWireError::new(context))
 }
 
-fn source_row_region(
+const EXPANDED_RDRAM_BYTES: u32 = 8 * 1024 * 1024;
+
+fn push_source_row_regions(
     layout: PhysicalMemoryLayout,
     image: TextureImage,
     first_texel: u32,
     byte_count: u32,
     context: &'static str,
-) -> Result<ResourceRegion, TmemWireError> {
-    let (start, end) = source_row_bounds(image, first_texel, byte_count, context)?;
-    ResourceRegion::tmem_source(layout, start, end).map_err(|_| TmemWireError::new(context))
+    out: &mut Vec<ResourceRegion>,
+) -> Result<(), TmemWireError> {
+    let bytes_per_texel = match image.size() {
+        PixelSize::Bits4 => {
+            return Err(TmemWireError::new(
+                "direct four-bit TMEM loads are unsupported; load through a public 16-bit form",
+            ));
+        }
+        size => size
+            .bytes_per_pixel()
+            .expect("only four-bit pixels are sub-byte"),
+    };
+    let first_byte = u64::from(first_texel)
+        .checked_mul(u64::from(bytes_per_texel))
+        .ok_or(TmemWireError::new("TMEM load source byte offset overflows"))?;
+    let raw_start = u64::from(image.address().get())
+        .checked_add(first_byte)
+        .ok_or(TmemWireError::new(context))?;
+    push_source_byte_regions(layout, raw_start, byte_count, context, out)
+}
+
+/// Pushes one or more contiguous `ResourceRegion`s covering `byte_count` bytes
+/// from `raw_start`. On an 8 MiB expanded-RDRAM layout, a row crossing the
+/// 8 MiB installed-memory boundary or wrapping across the 24-bit RDP bus
+/// limit (`0x0100_0000`) splits into contiguous backed and unpopulated
+/// segments modulo `0x0100_0000` (`docs/HARDWARE-AMBIGUITY.md`). Smaller
+/// bounded layouts retain strict non-wrapping bounds.
+fn push_source_byte_regions(
+    layout: PhysicalMemoryLayout,
+    raw_start: u64,
+    byte_count: u32,
+    context: &'static str,
+    out: &mut Vec<ResourceRegion>,
+) -> Result<(), TmemWireError> {
+    if byte_count == 0 {
+        return Err(TmemWireError::new(context));
+    }
+    let bus_bytes = u64::from(fn64_render_ir::RDP_PHYSICAL_ADDRESS_BYTES);
+    let raw_end = raw_start
+        .checked_add(u64::from(byte_count))
+        .ok_or(TmemWireError::new(context))?;
+    if raw_end <= bus_bytes {
+        if let Ok(region) = ResourceRegion::tmem_source(layout, raw_start as u32, raw_end as u32) {
+            out.push(region);
+            return Ok(());
+        }
+    }
+    if layout.bytes() != EXPANDED_RDRAM_BYTES {
+        return Err(TmemWireError::new(context));
+    }
+    let bus_mask = fn64_render_ir::RDP_PHYSICAL_ADDRESS_BYTES - 1;
+    let mut cur = (raw_start as u32) & bus_mask;
+    let mut remaining = byte_count;
+    while remaining > 0 {
+        let boundary = if cur < EXPANDED_RDRAM_BYTES {
+            EXPANDED_RDRAM_BYTES
+        } else {
+            fn64_render_ir::RDP_PHYSICAL_ADDRESS_BYTES
+        };
+        let chunk = remaining.min(boundary - cur);
+        let region = ResourceRegion::tmem_source(layout, cur, cur + chunk)
+            .map_err(|_| TmemWireError::new(context))?;
+        out.push(region);
+        cur = (cur + chunk) & bus_mask;
+        remaining -= chunk;
+    }
+    Ok(())
 }
 
 fn source_row_bounds(
@@ -1933,5 +2008,81 @@ mod tlut_transfer_plan_tests {
         assert_eq!(second_plan.transfer_words(), crate::tmem::TmemTransferWordCount::new(2));
         assert_eq!(first_plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
         assert_eq!(second_plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0)).unwrap(), 256);
+    }
+
+    #[test]
+    fn split_bank_tmem_load_aliases_high_half_base_for_rgba32_and_yuv() {
+        // RGBA32 LoadBlock at tmem=384 (aliases to 128) and LoadTile at tmem=256 (aliases to 0),
+        // plus YUV16 LoadTile at tmem=256.
+        let mut block_words = Vec::new();
+        block_words.extend(set_texture_image_sized(3, 1, 0x300));
+        block_words.extend(set_tile_sized(3, 7, 384));
+        block_words.extend(load_sync());
+        // 4 RGBA32 texels = 2 64-bit source words (16 bytes), dxt = 256.
+        block_words.extend([word(LOAD_BLOCK, 0), (7 << 24) | (3 << 12) | 256]);
+        let decoded_block = decode_raw_dpc(
+            submit(packet_with_tmem_sources(block_words, &[(0x300, 0x310)])),
+            &RdpState::default(),
+        )
+        .expect("RGBA32 LoadBlock with tmem=384 must alias into the 2 KiB halves");
+        let RawDpcCommandKind::LoadBlock(load_b) = decoded_block.commands()[3].kind() else {
+            panic!("expected LoadBlock");
+        };
+        assert_eq!(
+            load_b
+                .transfer_plan()
+                .destination_word(crate::tmem::TmemTransferWordIndex::new(0))
+                .unwrap(),
+            128
+        );
+
+        let mut tile_words = Vec::new();
+        tile_words.extend(set_texture_image_sized(3, 4, 0x300));
+        tile_words.extend([word(SET_TILE, (3 << 19) | (2 << 9) | 256), 7 << 24]);
+        tile_words.extend(load_sync());
+        tile_words.extend([word(LOAD_TILE, 0), (7 << 24) | ((3 * 4) << 12) | (1 * 4)]);
+        let decoded_tile = decode_raw_dpc(
+            submit(packet_with_tmem_sources(
+                tile_words,
+                &[(0x300, 0x310), (0x310, 0x320)],
+            )),
+            &RdpState::default(),
+        )
+        .expect("RGBA32 LoadTile with tmem=256 must alias to word 0");
+        let RawDpcCommandKind::LoadTile(load_t) = decoded_tile.commands()[3].kind() else {
+            panic!("expected LoadTile");
+        };
+        assert_eq!(
+            load_t
+                .transfer_plan()
+                .destination_word(crate::tmem::TmemTransferWordIndex::new(0))
+                .unwrap(),
+            0
+        );
+
+        // YUV16 (fmt=1, siz=2) LoadTile at tmem=256.
+        let mut yuv_words = Vec::new();
+        yuv_words.extend([word(SET_TEXTURE_IMAGE, (1 << 21) | (2 << 19) | 3), 0x300]);
+        yuv_words.extend([
+            word(SET_TILE, (1 << 21) | (2 << 19) | (1 << 9) | 256),
+            7 << 24,
+        ]);
+        yuv_words.extend(load_sync());
+        yuv_words.extend([word(LOAD_TILE, 0), (7 << 24) | ((3 * 4) << 12)]);
+        let decoded_yuv = decode_raw_dpc(
+            submit(packet_with_tmem_sources(yuv_words, &[(0x300, 0x308)])),
+            &RdpState::default(),
+        )
+        .expect("YUV16 LoadTile with tmem=256 must alias to word 0");
+        let RawDpcCommandKind::LoadTile(load_y) = decoded_yuv.commands()[3].kind() else {
+            panic!("expected LoadTile");
+        };
+        assert_eq!(
+            load_y
+                .transfer_plan()
+                .destination_word(crate::tmem::TmemTransferWordIndex::new(0))
+                .unwrap(),
+            0
+        );
     }
 }

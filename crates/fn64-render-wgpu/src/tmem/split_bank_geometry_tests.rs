@@ -680,3 +680,67 @@ fn rgba32_block_through_sixteen_bit_tile_mirrors_like_parallel_rdp() {
         assert_same_image(&fn64, &parallel);
     }
 }
+
+/// Split-bank loads with `tmem >= 256` (high-half word base) alias modulo 256
+/// words into each 2 KiB half, matching paraLLEl-RDP `update_tmem_32`'s
+/// `(tmem_offset & 0x7ff) >> 1`.
+#[test]
+fn rgba32_high_half_base_block_and_tile_match_parallel_rdp() {
+    // LoadBlock at tmem=384, line=0, 256 texels, dxt=256.
+    const BLOCK_TEXELS: u16 = 256;
+    const BLOCK_DXT: u16 = 256;
+    const BLOCK_TMEM: u16 = 384;
+    let block_src = source_texels(usize::from(BLOCK_TEXELS));
+    let block_words = BLOCK_TEXELS / 2;
+    let fn64_b = fn64_scatter(
+        rgba32_tile(0, BLOCK_TMEM),
+        block(BLOCK_TEXELS, BLOCK_DXT),
+        block_words,
+        block_words,
+        &block_src,
+        |w| usize::from(w) * 8,
+    );
+    let parallel_b = parallel_gather(
+        &parallel_block(i32::from(BLOCK_TEXELS), i32::from(BLOCK_DXT), 0),
+        BLOCK_TMEM,
+        &block_src,
+        |row, col| ((row * i32::from(BLOCK_TEXELS) + col) * 4) as usize,
+    );
+    assert_same_image(&fn64_b, &parallel_b);
+    let fn64_b_aliased = fn64_scatter(
+        rgba32_tile(0, BLOCK_TMEM & 0xff),
+        block(BLOCK_TEXELS, BLOCK_DXT),
+        block_words,
+        block_words,
+        &block_src,
+        |w| usize::from(w) * 8,
+    );
+    assert_same_image(&fn64_b, &fn64_b_aliased);
+
+    // LoadTile at tmem=256, line=4, 16x16 texels.
+    const TILE_W: u16 = 16;
+    const TILE_H: u16 = 16;
+    const TILE_LINE: u16 = 4;
+    const TILE_TMEM: u16 = 256;
+    let tile_src = source_texels(usize::from(TILE_W * TILE_H));
+    let words_per_row = TILE_W / 2;
+    let fn64_t = fn64_scatter(
+        rgba32_tile(TILE_LINE, TILE_TMEM),
+        tile(TILE_W, TILE_H),
+        words_per_row * TILE_H,
+        words_per_row,
+        &tile_src,
+        |w| usize::from(w) * 8,
+    );
+    let parallel_t = parallel_gather(
+        &ParallelUpload::Tile {
+            width: i32::from(TILE_W),
+            height: i32::from(TILE_H),
+            stride: i32::from(TILE_LINE) * 4,
+        },
+        TILE_TMEM,
+        &tile_src,
+        |row, col| ((row * i32::from(TILE_W) + col) * 4) as usize,
+    );
+    assert_same_image(&fn64_t, &parallel_t);
+}

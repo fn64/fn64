@@ -492,8 +492,10 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     let texel_available = textured && texels.is_some();
     // paraLLEl-RDP runs `compute_lod_2cycle` when `tex_lod_en` is set or a
     // two-cycle combiner reads LOD_FRACTION, whether or not a texel is
-    // sampled; see `lod`'s module doc.
-    let lod_stage = if texel_available {
+    // sampled; see `lod`'s module doc. An untextured triangle has zero S/T/W
+    // planes and evaluates a triangle-constant `LOD_FRACTION` via
+    // `LodStage::select_untextured`.
+    let lod_stage = if texel_available || (!textured && shading.reads_lod_fraction(cycles)) {
         LodStage::try_admit(other_mode, triangle, shading, cycles)?
     } else {
         None
@@ -524,7 +526,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
                 err
             }
         })?;
-    let base_inputs = validated.base_inputs();
+    let mut base_inputs = validated.base_inputs();
     let validated = validated.with_noise_target_generation(candidate.generation().get());
     let tile_usage = validated.tile_usage(cycles);
     if tile_usage.needs_tile1() && other_mode.texture_convert() != 6 {
@@ -552,7 +554,12 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
                 tmem: texels.tmem,
             }),
         ),
-        (Some(_), None) => unreachable!("a LOD stage is admitted only with a texel source"),
+        (Some(stage), None) => {
+            // Untextured triangle reading `LOD_FRACTION`: zero S/T/W
+            // derivatives make `compute_lod` constant across the triangle.
+            base_inputs.lod_fraction = stage.select_untextured().fraction.combiner_input();
+            (None, None, None)
+        }
         (None, Some(texels)) if tile_usage.needs_any() => {
             let tile = TexrectTileBinding::or_power_on(tiles.get(triangle.tile()), "rdp.tile_unset");
             let tile1 = if tile_usage.needs_tile1() {

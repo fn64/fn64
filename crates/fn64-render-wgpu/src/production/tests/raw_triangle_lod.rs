@@ -532,3 +532,60 @@ fn detail_shifts_the_selected_pair_up_one_level() {
         &[(4, [4, 16, 16]), (6, [16, 16, 16]), (7, [28, 28, 4])],
     );
 }
+
+#[test]
+fn untextured_two_cycle_triangle_reading_lod_fraction_evaluates_zero_derivative_lod() {
+    // 1. Alpha-C LOD_FRACTION on an untextured 2-cycle triangle (e.g.
+    //    cycle 0 = PRIMITIVE, cycle 1 = (COMBINED - COMBINED) * LOD_FRACTION + COMBINED).
+    let mut words = Vec::new();
+    words.extend([word(0x2f, TWO_CYCLE_NO_TEX_LOD), OTHER_MODE_LOW]);
+    words.extend(set_color_image_rgba16());
+    words.extend([word(0x2d, 0), ((W << 2) << 12) | (H << 2)]);
+    words.extend(set_prim_color(0, 0, PRIM_RGBA));
+    words.extend([word(SET_ENV_COLOR, 0), ENV_RGBA]);
+    words.extend(set_combine(0xfcf7_fe00, 0xf001_f600));
+    words.extend(
+        crate::rdp_harness::Tri::flat()
+            .left_major()
+            .edges(4.0, 12.0)
+            .rows(1..4)
+            .words(),
+    );
+    let fb = wgpu_execute(words).expect("untextured 2-cycle alpha-C LOD_FRACTION must execute");
+    assert_rows(&fb, &[(1, [28; 3]), (2, [28; 3]), (3, [28; 3])]);
+
+    // 2. Observable color-C LOD_FRACTION on an untextured 2-cycle triangle:
+    //    S=T=W=0 -> max_d=0. With max_level=0 (default on flat tri) and Clamp detail,
+    //    compute_lod returns distant=true -> lod_frac = 0xff (255/256), so
+    //    ENV(33) + (PRIM(231) - ENV(33)) * 255/256 = 230 -> 5-bit 28.
+    let mut obs_words = Vec::new();
+    obs_words.extend([word(0x2f, TWO_CYCLE_NO_TEX_LOD), OTHER_MODE_LOW]);
+    obs_words.extend(set_color_image_rgba16());
+    obs_words.extend([word(0x2d, 0), ((W << 2) << 12) | (H << 2)]);
+    obs_words.extend(set_prim_color(0, 0, PRIM_RGBA));
+    obs_words.extend([word(SET_ENV_COLOR, 0), ENV_RGBA]);
+    obs_words.extend(LOD_FRACTION_ONLY_COMBINE);
+    obs_words.extend(
+        crate::rdp_harness::Tri::flat()
+            .left_major()
+            .edges(4.0, 12.0)
+            .rows(1..4)
+            .words(),
+    );
+    let obs_fb = wgpu_execute(obs_words)
+        .expect("untextured 2-cycle color-C LOD_FRACTION must execute");
+    assert_rows(&obs_fb, &[(1, [28; 3]), (2, [28; 3]), (3, [28; 3])]);
+
+    // 3. One-cycle textured triangle with `tex_lod = false` and dead alpha-C
+    //    `(COMBINED - COMBINED) * LOD_FRACTION + COMBINED` (wire 0xfc00_0000 / 0x0000_8040):
+    //    slot C multiplies an exact zero (`A == B`), so no LOD stage is required.
+    let dead_one_cycle = LodStream {
+        other_mode_high: ONE_CYCLE_NO_TEX_LOD,
+        combine: set_combine(0xfc00_0000, 0x0000_8040),
+        ..LodStream::trilinear()
+    };
+    assert!(!runs_lod_stage(&dead_one_cycle));
+    let dead_fb = wgpu_execute(dead_one_cycle.words())
+        .expect("one-cycle dead (A == B) LOD_FRACTION multiplier must execute");
+    assert_rows(&dead_fb, &[(1, LEVEL_RGB[0]), (4, LEVEL_RGB[0])]);
+}

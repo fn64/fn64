@@ -1052,6 +1052,87 @@ pub(super) fn word_source_bytes<'a>(
     reads.bytes(word.source_access_index(), expected)?.get(start..end)
 }
 
+/// Reads one transfer word's source bytes, falling back to assembling across
+/// adjacent segments into `scratch` only when a single row/span was split
+/// across the 8 MiB installed-memory boundary or the 24-bit RDP bus wrap
+/// (`0x0100_0000`). Ordinary non-split overruns stay refused.
+pub(super) fn word_source_bytes_buf<'a>(
+    reads: &'a CapturedGuestReadAuthority,
+    source_accesses: &[ResourceAccess],
+    first_access_index: u32,
+    word: TmemTransferWord,
+    scratch: &'a mut [u8; 8],
+) -> Option<&'a [u8]> {
+    let relative = usize::try_from(word.source_access_index().checked_sub(first_access_index)?).ok()?;
+    let expected = *source_accesses.get(relative)?;
+    let defined = word.defined_source_byte_mask().count_ones() as usize;
+    let start = word.source_access_byte_offset() as usize;
+    let end = start.checked_add(defined)?;
+    if end <= expected.region().declared_bytes() as usize {
+        return word_source_bytes(reads, source_accesses, first_access_index, word);
+    }
+    if defined > scratch.len() || start >= expected.region().declared_bytes() as usize {
+        return None;
+    }
+    const EXPANDED_RDRAM_BYTES: u32 = 8 * 1024 * 1024;
+    const BUS_BYTES: u32 = fn64_render_ir::RDP_PHYSICAL_ADDRESS_BYTES;
+    const BUS_MASK: u32 = BUS_BYTES - 1;
+    let region_bounds = |region: ResourceRegion| -> Option<(u32, u32)> {
+        match region {
+            ResourceRegion::Rdram { range, .. } | ResourceRegion::UnpopulatedRdram(range) => {
+                Some((range.start().get(), range.end()))
+            }
+            _ => None,
+        }
+    };
+    let mut filled = 0usize;
+    let mut seg_idx = relative;
+    let mut seg_offset = start;
+    let mut prev_end: Option<u32> = None;
+    while filled < defined {
+        let access = *source_accesses.get(seg_idx)?;
+        let (seg_start, seg_end) = region_bounds(access.region())?;
+        if let Some(prev) = prev_end {
+            // Only bridge exact 8 MiB / 24-bit bus splits where the next
+            // segment begins immediately at `prev` modulo 24 bits.
+            if (prev != EXPANDED_RDRAM_BYTES && prev != BUS_BYTES) || (prev & BUS_MASK) != seg_start
+            {
+                return None;
+            }
+        }
+        let seg_len = access.region().declared_bytes() as usize;
+        if seg_offset >= seg_len {
+            return None;
+        }
+        let take = (defined - filled).min(seg_len - seg_offset);
+        let access_index = first_access_index.checked_add(u32::try_from(seg_idx).ok()?)?;
+        if let ResourceRegion::UnpopulatedRdram(range) = access.region() {
+            let slot = reads.by_access.get(usize::try_from(access_index).ok()?)?;
+            if slot.is_some() {
+                return None;
+            }
+            if seg_offset == 0 {
+                fn64_diag::hit_words(
+                    fn64_diag::Kind::Unmodeled,
+                    "read.rdp_unpopulated_rdram_zero",
+                    &[u64::from(range.start().get()) & !0xF_FFFF],
+                );
+            }
+            scratch[filled..filled + take].fill(0);
+        } else {
+            let slice = reads
+                .bytes(access_index, access)?
+                .get(seg_offset..seg_offset + take)?;
+            scratch[filled..filled + take].copy_from_slice(slice);
+        }
+        filled += take;
+        prev_end = Some(seg_end);
+        seg_idx += 1;
+        seg_offset = 0;
+    }
+    Some(&scratch[..defined])
+}
+
 /// Maps captured logical source bytes into the eight physical TMEM fragment
 /// lanes for a single transfer word.
 ///
@@ -2434,11 +2515,13 @@ pub(super) fn stage_and_report(
             task_cpu_phase_census::SourceSubphase::WordStageAndBlockValidity,
             || -> Result<(), WgpuRawDpcExecutionError> {
                 while let Some(word) = staged.next_expected_word() {
-                    let bytes = word_source_bytes(
+                    let mut word_scratch = [0u8; 8];
+                    let bytes = word_source_bytes_buf(
                         &collector.reads,
                         source_accesses,
                         load.source_access_index(),
                         word,
+                        &mut word_scratch,
                     )
                     .ok_or(WgpuRawDpcExecutionError::MissingCapturedSource { command_index })?;
                     let physical_lanes = map_physical_lanes(load.shape(), load.tile_descriptor().format, word, bytes)

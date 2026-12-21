@@ -774,23 +774,14 @@ fn preflight(
     Ok(ReadKind::Indexed { palette })
 }
 
-/// The one address-scope preflight, now carrying only the refusal that
-/// survives hardware comparison.
-///
-/// The enabled-TLUT low-half rule has NOT been dropped -- it moved from a
-/// refusal to a mask, in [`AddressScope`] below, which is what RT64 does.
-/// See that type's doc for the citation.
+/// Split-bank (RGBA32 / YUV16) and TLUT-enabled tiles confine addressing to
+/// one 2 KiB half by masking (`TMEM_LOW_HALF_MASK = 0x7ff`), matching RT64's
+/// `TextureDecoder.hlsli` (`RDP_TMEM_MASK16`) and paraLLEl-RDP `update_tmem_32`.
+/// No base-address refusal remains here.
 fn validate_address_scope(
-    tile: TileDescriptor,
-    kind: ReadKind,
+    _tile: TileDescriptor,
+    _kind: ReadKind,
 ) -> Result<(), PhysicalTexelReadError> {
-    let base = tile.tmem().get() * 8;
-    if matches!(kind, ReadKind::Direct) && tile.size() == PixelSize::Bits32 && base >= 0x0800 {
-        return Err(PhysicalTexelReadError::Rgba32BaseOutsideLowHalf { byte_address: base });
-    }
-    if matches!(kind, ReadKind::Yuv) && base >= 0x0800 {
-        return Err(PhysicalTexelReadError::YuvBaseOutsideLowHalf { byte_address: base });
-    }
     Ok(())
 }
 
@@ -1288,15 +1279,18 @@ mod tests {
         assert_eq!(read(1, 1), [0x71, 0x50, 0x60, 0xff]);
 
         let high = tile(ImageFormat::Yuv, PixelSize::Bits16, 0x100, 0);
-        assert!(matches!(
+        assert_eq!(
             read_texel(
                 &source,
                 high,
                 AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even),
                 TextureLutMode::Disabled,
-            ),
-            Err(PhysicalTexelReadError::YuvBaseOutsideLowHalf { byte_address: 0x800 })
-        ));
+            )
+            .expect("YUV16 base at 0x100 wraps modulo 256 words into both halves")
+            .texel()
+            .rgba8888(),
+            [0x30, 0x10, 0x20, 0xff]
+        );
     }
 
     fn tile(format: ImageFormat, size: PixelSize, tmem: u16, palette: u8) -> TileDescriptor {
@@ -1499,16 +1493,33 @@ mod tests {
         let state = PhysicalTmemState::try_new().unwrap();
         let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
 
+        // RGBA32 base 256 (0x800) aliases modulo 256 words to base 0 (0x000
+        // low + 0x800 high), matching `SplitBankSlot::project`, RT64, and paraLLEl-RDP.
+        let mut rgba32_source = SparseSource::new();
+        rgba32_source.write(0x000, 0x12);
+        rgba32_source.write(0x001, 0x34);
+        rgba32_source.write(0x800, 0x56);
+        rgba32_source.write(0x801, 0x78);
+        assert_eq!(
+            read_texel(
+                &rgba32_source,
+                tile(ImageFormat::Rgba, PixelSize::Bits32, 256, 0),
+                addressed,
+                TextureLutMode::Disabled,
+            )
+            .map(|sample| sample.texel().rgba8888()),
+            Ok([0x12, 0x34, 0x56, 0x78])
+        );
+        // Empty state still reads power-on zero cleanly for base 256.
         assert_eq!(
             read_committed_texel(
                 &state,
                 tile(ImageFormat::Rgba, PixelSize::Bits32, 256, 0),
                 addressed,
                 TextureLutMode::Disabled,
-            ),
-            Err(PhysicalTexelReadError::Rgba32BaseOutsideLowHalf {
-                byte_address: 0x800,
-            })
+            )
+            .map(|sample| sample.texel().rgba8888()),
+            Ok([0, 0, 0, 0])
         );
         // 0x800 & 0x7ff == 0x000: the wrap target, hand-computed. Index 1
         // there selects red; the unwrapped 0x800 would read entry 0's high
@@ -1912,25 +1923,37 @@ mod tests {
         );
     }
 
-    /// WALL 3's kept half. Masking must not turn into "no rule at all":
-    /// an RGBA32 tile based in the high half is a genuinely different
-    /// refusal (`Rgba32BaseOutsideLowHalf`) that RT64 also does not
-    /// share, and it stays exactly as it was. This is the mutation
-    /// guard on the arm that is KEPT.
+    /// RGBA32 tiles based in the high half (`tmem >= 256`) wrap modulo 256
+    /// words into each 2 KiB half via `rgba32_low_address`, matching
+    /// `SplitBankSlot::project`, RT64 `RDP_TMEM_MASK16`, and paraLLEl-RDP.
     #[test]
-    fn the_rgba32_high_half_base_refusal_is_untouched_by_the_ci_wrap() {
-        let state = PhysicalTmemState::try_new().unwrap();
-        assert_eq!(
-            read_committed_texel(
-                &state,
-                tile(ImageFormat::Rgba, PixelSize::Bits32, 256, 0),
-                AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even),
-                TextureLutMode::Disabled,
-            ),
-            Err(PhysicalTexelReadError::Rgba32BaseOutsideLowHalf {
-                byte_address: 0x800,
-            })
-        );
+    fn rgba32_high_half_base_wraps_modulo_256_words_into_both_halves() {
+        let mut source = SparseSource::new();
+        // tmem=384 aliases to tmem=128 -> low byte 0x400, high byte 0xc00.
+        source.write(0x400, 0xaa);
+        source.write(0x401, 0xbb);
+        source.write(0xc00, 0xcc);
+        source.write(0xc01, 0xdd);
+        let high = read_texel(
+            &source,
+            tile(ImageFormat::Rgba, PixelSize::Bits32, 384, 0),
+            AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even),
+            TextureLutMode::Disabled,
+        )
+        .unwrap()
+        .texel()
+        .rgba8888();
+        let low = read_texel(
+            &source,
+            tile(ImageFormat::Rgba, PixelSize::Bits32, 128, 0),
+            AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even),
+            TextureLutMode::Disabled,
+        )
+        .unwrap()
+        .texel()
+        .rgba8888();
+        assert_eq!(high, [0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(high, low);
     }
 
     /// WALL 4, before/after pin. A TLUT word whose lanes disagree must

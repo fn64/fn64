@@ -437,6 +437,89 @@ fn word_source_bytes_refuses_a_word_that_overruns_its_own_row() {
         word_source_bytes(&reads, &source_accesses, 1, overrun).is_none(),
         "a word may not read past the end of the row it names"
     );
+    let mut scratch = [0u8; 8];
+    assert!(
+        word_source_bytes_buf(&reads, &source_accesses, 1, overrun, &mut scratch).is_none(),
+        "word_source_bytes_buf must still refuse a non-boundary overrun"
+    );
+}
+
+#[test]
+fn word_source_bytes_buf_bridges_24bit_bus_wrap_and_8mib_split() {
+    use fn64_render_ir::{OperationId, PhysicalMemoryLayout, PhysicalRange, RdramResource};
+
+    let layout = PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
+    // Row split at 24-bit bus wrap: 1 unpopulated byte at 0x00ff_ffff..0x0100_0000
+    // followed by 15 backed bytes at 0x0000_0000..0x0000_000f.
+    let unpop_access = ResourceAccess::try_new(
+        OperationId::new(1),
+        AccessMode::Read,
+        AccessPurpose::TmemUnpopulatedSource,
+        ResourceRegion::UnpopulatedRdram(PhysicalRange::try_new(0x00ff_ffff, 0x0100_0000).unwrap()),
+    )
+    .unwrap();
+    let backed_range = layout.range(0x0000_0000, 0x0000_000f).unwrap();
+    let backed_access = ResourceAccess::try_new(
+        OperationId::new(2),
+        AccessMode::Read,
+        AccessPurpose::TmemLoadSource,
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: backed_range,
+        },
+    )
+    .unwrap();
+    let source_accesses = [unpop_access, backed_access];
+    let backed_bytes: Vec<u8> = (1u8..=15).collect();
+    let mut reads = CapturedGuestReadAuthority::default();
+    reads.by_access.resize_with(3, || None);
+    reads.by_access[2] = Some(IndexedCapturedGuestRead {
+        access: backed_access,
+        bytes: CapturedGuestReadBytes::copied(&backed_bytes),
+    });
+    let word0 = TmemTransferWord::new(
+        crate::tmem::TmemTransferWordIndex::new(0),
+        0,
+        1,
+        0,
+        0xff,
+        0xff,
+        0,
+        0,
+        false,
+        crate::TmemTransferPhysicalWord::Linear(
+            fn64_render_ir::TmemRange::try_new(0, 8).unwrap(),
+        ),
+    );
+    let mut scratch = [0xffu8; 8];
+    let bytes0 = word_source_bytes_buf(&reads, &source_accesses, 1, word0, &mut scratch)
+        .expect("word straddling 0x0100_0000 must bridge unpopulated + wrapped backed bytes");
+    assert_eq!(bytes0, &[0, 1, 2, 3, 4, 5, 6, 7]);
+
+    let word1 = TmemTransferWord::new(
+        crate::tmem::TmemTransferWordIndex::new(1),
+        8,
+        2,
+        7,
+        0xff,
+        0xff,
+        1,
+        0,
+        false,
+        crate::TmemTransferPhysicalWord::Linear(
+            fn64_render_ir::TmemRange::try_new(8, 16).unwrap(),
+        ),
+    );
+    let bytes1 = word_source_bytes_buf(&reads, &source_accesses, 1, word1, &mut scratch)
+        .expect("word wholly inside wrapped segment must read directly");
+    assert_eq!(bytes1, &[8, 9, 10, 11, 12, 13, 14, 15]);
+}
+
+#[test]
+fn word_source_bytes_refuses_out_of_run_access_indices() {
+    const ROW_BYTES: usize = 8;
+    let rows = [vec![0xaa_u8; ROW_BYTES], vec![0xbb_u8; ROW_BYTES]];
+    let (reads, source_accesses) = indexed_source_rows(1, &rows);
 
     // A word naming an access outside the run is refused too, in both
     // directions.

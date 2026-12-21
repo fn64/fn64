@@ -349,17 +349,12 @@ fn tmem_and_rdram_decoders_produce_identical_hashes_across_direct_and_tlut_forma
         TexturePackError::InvalidTmemByte { address: 2 }
     ));
 
-    // 6. RGBA32 base address outside low-half TMEM (>= 0x0800) must fail
-    // loudly with `Rgba32BaseOutsideLowHalf`, matching `tmem::PreparedTexelReader`.
-    let bad_rgba32_tile = make_tile_binding(256, 1, 2, 2, 0, 3, 0, TLUT_MODE_DISABLED);
-    let err = decode_tmem_tile(&rgba32_tmem, bad_rgba32_tile)
-        .expect_err("RGBA32 base outside low half must fail");
-    assert!(matches!(
-        err,
-        TexturePackError::Rgba32BaseOutsideLowHalf {
-            byte_address: 0x0800
-        }
-    ));
+    // 6. RGBA32 base address >= 256 (0x0800) wraps modulo 256 words into each
+    // 2 KiB half, matching `tmem::PreparedTexelReader` and `SplitBankSlot::project`.
+    let wrapped_rgba32_tile = make_tile_binding(256, 1, 2, 2, 0, 3, 0, TLUT_MODE_DISABLED);
+    let (wrapped_tmem, _) =
+        decode_tmem_tile(&rgba32_tmem, wrapped_rgba32_tile).expect("RGBA32 base 256 wraps to 0");
+    assert_eq!(wrapped_tmem, r32_tmem);
 }
 
 #[test]

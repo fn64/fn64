@@ -491,7 +491,7 @@ impl CombinerProgramSlice {
     /// Whether `Combined`/`CombinedAlpha` names a value this executor can
     /// resolve in this pass.
     ///
-    /// **True everywhere except a two-cycle program's FIRST pass.** The
+    /// **True in every slice, including cycle 0 of two-cycle mode.** The
     /// authority is RT64's pinned `5473732a`,
     /// `src/shared/rt64_color_combiner.h`:
     ///
@@ -500,37 +500,19 @@ impl CombinerProgramSlice {
     ///   combinerAlpha;` (lines 517-518) are **unconditional**. RT64 has no
     ///   refusal, no cycle guard and no special case for the selector.
     /// - `run()` (line 611) zero-initializes `combinerColor = float4(0, 0,
-    ///   0, 0)` (line 612) and then, for a one-cycle program
-    ///   (`twoCycle == false`), makes exactly one
-    ///   `runCycle(inputs, 1, false, combinerColor)` call (line 620). So a
-    ///   one-cycle program's `COMBINED` reads that zero.
-    /// - The input wrap that turns the accumulator into a genuine *carry*
-    ///   is gated on
-    ///   `const bool secondCycle = twoCycle && secondCycleInputs` (line
-    ///   577) and runs only in lines 580-601. A one-cycle program skips it,
-    ///   leaving the zero untouched.
+    ///   0, 0)` (line 612) before both one-cycle and two-cycle cycle-0
+    ///   evaluation, and gates the cross-cycle input wrap on
+    ///   `const bool secondCycle = twoCycle && secondCycleInputs` (line 577).
     ///
-    /// So `COMBINED` in one-cycle mode is **defined behaviour reading a
-    /// hardware zero**, not undefined behaviour and not a value this
-    /// executor invents. [`crate::combiner::run_one_cycle`] has always
-    /// evaluated it that way (`combiner.rs`'s `combiner_color_in =
-    /// [0.0; 3]` / `combiner_alpha_in = 0.0`, citing the same RT64
-    /// zero-init), and `two_cycle_carries_the_accumulator_one_cycle_cannot`
-    /// pins the arithmetic. This predicate was the only thing refusing a
-    /// program the evaluator behind it already handled correctly.
-    ///
-    /// Measured on the real WM2000 ROM on the all-Rust stack: a texrect
-    /// latches `combine` = `low 0xfc15fea3` / `high 0xf00ff23f` and runs it
-    /// in ONE-cycle mode. `parseColorInputB`'s second-cycle field is
-    /// `(high >> 24) & 0xF` = `0`, and selector `0` is `C_COMBINED`
-    /// (`rt64_color_combiner.h:23`). The run aborted at 1,887 VI swaps on
-    /// this predicate.
-    ///
-    /// **`FirstOfTwoCycles` stays refused**, and that is not conservatism:
-    /// this executor's two-cycle arithmetic for a `COMBINED` read in cycle
-    /// 0 is covered by no measurement in this repo.
+    /// Both CPU evaluators (`combiner.rs`'s `run_one_cycle`, `run_two_cycle`,
+    /// `PreparedTwoCycleCombiner`, `PreparedCombiner`) and the GPU WGSL shader
+    /// (`shaders/color_combiner.wgsl`'s `run_combiner`) initialize cycle 0's
+    /// accumulator to `[0.0; 4]` with no wrap, so cycle 0 `COMBINED` /
+    /// `COMBINED_ALPHA` reads `0.0` identically across CPU and GPU
+    /// (`docs/HARDWARE-AMBIGUITY.md`).
     const fn resolves_the_combined_selector(self) -> bool {
-        !matches!(self, Self::FirstOfTwoCycles)
+        let _ = self;
+        true
     }
 
     /// `Shade` and `ShadeAlpha` are admitted for every primitive. A shaded raw
@@ -808,6 +790,8 @@ impl TexrectShading {
         let mut constant_reads = ConstantRegisterReads::default();
         for slice in cycles.evaluated_slices() {
             let second_cycle = slice.reads_second_bitfield_slice();
+            let ca = combine.decode_color(ColorInputSlot::A, second_cycle);
+            let cb = combine.decode_color(ColorInputSlot::B, second_cycle);
             for slot in [
                 ColorInputSlot::A,
                 ColorInputSlot::B,
@@ -815,13 +799,23 @@ impl TexrectShading {
                 ColorInputSlot::D,
             ] {
                 let input = combine.decode_color(slot, second_cycle);
-                if !slice.admits_color(
-                    input,
-                    texel0_available,
-                    texel1_available,
-                    lod_fraction,
-                    constants.is_some(),
-                ) {
+                // When `A == B` in `(A - B) * C + D`, slot C multiplies an
+                // exact zero (`(x - x) * lod_frac == 0` for every finite
+                // fixed-point `lod_frac`), so an unobservable `LOD_FRACTION`
+                // in slot C (e.g. a `0, 0, 0, COMBINED` idiom) requires no
+                // per-pixel LOD stage -- matching `tile_usage`'s `ca != cb`
+                // rule below.
+                let dead_lod_multiplier =
+                    slot == ColorInputSlot::C && input == ColorInput::LodFraction && ca == cb;
+                if !dead_lod_multiplier
+                    && !slice.admits_color(
+                        input,
+                        texel0_available,
+                        texel1_available,
+                        lod_fraction,
+                        constants.is_some(),
+                    )
+                {
                     return Err(TexrectExecutionError::UnsupportedColorInput {
                         primitive,
                         slot,
@@ -845,6 +839,8 @@ impl TexrectShading {
                     ColorInput::Primitive | ColorInput::PrimitiveAlpha | ColorInput::PrimLodFrac
                 );
             }
+            let aa = combine.decode_alpha(AlphaInputSlot::A, second_cycle);
+            let ab = combine.decode_alpha(AlphaInputSlot::B, second_cycle);
             for slot in [
                 AlphaInputSlot::A,
                 AlphaInputSlot::B,
@@ -852,12 +848,16 @@ impl TexrectShading {
                 AlphaInputSlot::D,
             ] {
                 let input = combine.decode_alpha(slot, second_cycle);
-                if !slice.admits_alpha(
-                    input,
-                    texel0_available,
-                    texel1_available,
-                    lod_fraction,
-                ) {
+                let dead_lod_multiplier =
+                    slot == AlphaInputSlot::C && input == AlphaInput::LodFraction && aa == ab;
+                if !dead_lod_multiplier
+                    && !slice.admits_alpha(
+                        input,
+                        texel0_available,
+                        texel1_available,
+                        lod_fraction,
+                    )
+                {
                     return Err(TexrectExecutionError::UnsupportedAlphaInput {
                         primitive,
                         slot,
@@ -1009,19 +1009,27 @@ impl TexrectShading {
         }
     }
 
-    /// Whether any slot of an evaluated slice selects `LOD_FRACTION`
+    /// Whether any slot of an evaluated slice observably reads `LOD_FRACTION`
     /// (paraLLEl `combiner_accesses_lod_frac`: only the colour and alpha C
-    /// slots can, and the decode only yields it there).
+    /// slots can, and a dead `(A - A) * LOD_FRACTION` zero-multiplier cannot
+    /// observe it).
     pub(crate) fn reads_lod_fraction(self, cycles: CombinerProgramCycles) -> bool {
         cycles.evaluated_slices().iter().any(|slice| {
             let second_cycle = slice.reads_second_bitfield_slice();
-            matches!(
-                self.combine.decode_color(ColorInputSlot::C, second_cycle),
-                ColorInput::LodFraction
-            ) || matches!(
-                self.combine.decode_alpha(AlphaInputSlot::C, second_cycle),
-                AlphaInput::LodFraction
-            )
+            let ca = self.combine.decode_color(ColorInputSlot::A, second_cycle);
+            let cb = self.combine.decode_color(ColorInputSlot::B, second_cycle);
+            let aa = self.combine.decode_alpha(AlphaInputSlot::A, second_cycle);
+            let ab = self.combine.decode_alpha(AlphaInputSlot::B, second_cycle);
+            (ca != cb
+                && matches!(
+                    self.combine.decode_color(ColorInputSlot::C, second_cycle),
+                    ColorInput::LodFraction
+                ))
+                || (aa != ab
+                    && matches!(
+                        self.combine.decode_alpha(AlphaInputSlot::C, second_cycle),
+                        AlphaInput::LodFraction
+                    ))
         })
     }
 

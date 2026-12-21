@@ -984,14 +984,9 @@ fn every_unimplemented_vi_filter_is_refused_by_its_own_name() {
     let cases: [(u32, bool, bool, ViScanoutRefusal); 2] = [
         // AA modes 0/1 (silhouette AA), AA mode 2 (resample only), divot
         // (bit 4), gamma (bit 3), and dither restoration over RGBA16 are all
-        // implemented. Bit 16 over RGBA32 has no five-bit dither to restore
-        // and stays refused.
-        (
-            (base & !3) | 3 | (1 << 16),
-            false,
-            false,
-            ViScanoutRefusal::DitherRestorationNonRgba16,
-        ),
+        // implemented (and bit 16 over RGBA32 is a hardware no-op). Reserved
+        // pixel type 1 and osViFade stay refused.
+        ((base & !3) | 1, false, false, ViScanoutRefusal::ReservedPixelType),
         (base, true, false, ViScanoutRefusal::Fade),
     ];
 
@@ -1156,12 +1151,9 @@ fn a_blanked_field_selecting_silhouette_aa_is_black_not_a_refusal() {
 }
 
 /// The blanked admission is scoped to blanked fields only: an *unblanked*
-/// field selecting silhouette AA still refuses by name.
-///
-/// This is the guard that the ordering fix did not weaken the refusal. The
-/// only difference from the test above is the pixel type.
+/// field selecting an unimplemented filter (`osViFade`) still refuses by name.
 #[test]
-fn an_unblanked_field_selecting_silhouette_aa_still_refuses_by_name() {
+fn an_unblanked_field_selecting_fade_still_refuses_by_name() {
     let rdram = fresh_rdram();
     let status = (3 << status::TYPE.offset) | (1 << 16);
     let filters = fn64_render::ViFilterControl::from_status(status);
@@ -1179,14 +1171,16 @@ fn an_unblanked_field_selecting_silhouette_aa_still_refuses_by_name() {
         u32::from(ViScaleAxis::ONE),
     );
     let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
-    let error = scan_out_guest_rdram(presentation(registers), &memory)
-        .expect_err("an RGBA32 field selecting dither restoration must still refuse");
+    let mut vi = presentation(registers);
+    vi.fade = Some(0);
+    let error = scan_out_guest_rdram(vi, &memory)
+        .expect_err("an unblanked field selecting fade must still refuse");
     match error {
         RenderError::Backend { backend, reason } => {
             assert_eq!(backend, "render-wgpu-vi-scanout");
-            assert_eq!(reason, ViScanoutRefusal::DitherRestorationNonRgba16.reason());
+            assert_eq!(reason, ViScanoutRefusal::Fade.reason());
         }
-        other => panic!("expected the named dither-restoration refusal, got {other:?}"),
+        other => panic!("expected the named fade refusal, got {other:?}"),
     }
 }
 
@@ -3918,4 +3912,60 @@ fn vi_zero_stride_preserves_output_extent_without_a_source_read() {
     }
     let reserved = live_registers(1, 0, 0, 0, 4, 0, 4, 1024, 1024);
     assert!(scan_out_guest_rdram(presentation(reserved), &memory).is_err());
+}
+
+#[test]
+fn rgba32_with_dither_filter_bit_16_is_a_hardware_noop_without_extra_halo_row() {
+    let mut rdram = fresh_rdram();
+    // Place an RGBA32 4x2 framebuffer flush against the end of RDRAM so any
+    // spurious bottom dither-restoration halo row would fail bounds checking.
+    let stride = 4u32;
+    let height = 2u32;
+    let origin = rdram.len() as u32 - stride * height * 4;
+    for y in 0..height {
+        for x in 0..stride {
+            let addr = origin + (y * stride + x) * 4;
+            let r = (x * 50 + 20) as u8;
+            let g = (y * 90 + 40) as u8;
+            let b = ((x + y) * 40 + 10) as u8;
+            let a_cov = (7u8 << 5) | 0x1f;
+            let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+            view.write_u8(fn64_runtime::RdramAddr::from_offset(addr), r);
+            view.write_u8(fn64_runtime::RdramAddr::from_offset(addr + 1), g);
+            view.write_u8(fn64_runtime::RdramAddr::from_offset(addr + 2), b);
+            view.write_u8(fn64_runtime::RdramAddr::from_offset(addr + 3), a_cov);
+        }
+    }
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    // AA mode 3 (no resample, no AA), RGBA32 (3), with and without bit 16.
+    let status_plain = (3 << status::TYPE.offset) | (3 << status::AA_MODE.offset);
+    let status_dither = status_plain | (1 << 16);
+    let regs_plain = live_registers(
+        status_plain,
+        origin,
+        stride,
+        0,
+        stride,
+        0,
+        height * 2,
+        u32::from(ViScaleAxis::ONE),
+        u32::from(ViScaleAxis::ONE),
+    );
+    let regs_dither = live_registers(
+        status_dither,
+        origin,
+        stride,
+        0,
+        stride,
+        0,
+        height * 2,
+        u32::from(ViScaleAxis::ONE),
+        u32::from(ViScaleAxis::ONE),
+    );
+    let plain = scan_out_guest_rdram(presentation(regs_plain), &memory).unwrap();
+    let dither = scan_out_guest_rdram(presentation(regs_dither), &memory)
+        .expect("VI STATUS bit 16 on RGBA32 must be treated as a hardware no-op");
+    assert_eq!(dither.width, plain.width);
+    assert_eq!(dither.height, plain.height);
+    assert_eq!(dither.rgba8, plain.rgba8);
 }

@@ -737,6 +737,21 @@ fn transfer_record(
     let sources = accesses
         .get(source_start..source_end)
         .ok_or(TmemLoadSourcePlanError::AccessSliceOutOfBounds)?;
+    let words_per_row = u32::from(plan.words_per_row().max(1));
+    let expected_row_bytes = words_per_row
+        .checked_mul(8)
+        .ok_or(TmemLoadSourcePlanError::AccessSliceOutOfBounds)?;
+    let direct_row_indexed = sources.len() == 1
+        || (sources.len() == usize::from(plan.row_count())
+            && sources
+                .iter()
+                .all(|access| access.region().declared_bytes() == expected_row_bytes));
+    let word_stream_stride: u32 = match plan.kind() {
+        crate::TmemLoadKind::Tlut { .. } => 2,
+        crate::TmemLoadKind::Block { .. } | crate::TmemLoadKind::Tile { .. } => 8,
+    };
+    let mut seg_idx: usize = 0;
+    let mut seg_start_byte: u64 = 0;
     let mut words = Vec::with_capacity(plan.transfer_words().get() as usize);
     for index in plan.transfer_words().indices() {
         let geometry = plan
@@ -750,31 +765,45 @@ fn transfer_record(
         // The declared source reads are PADDED to whole 64-bit words (each
         // row reads `words_per_row * 8` bytes, because hardware copies whole
         // words), so consecutive accesses are no longer contiguous in logical
-        // texel space. Walking their lengths against a LOGICAL offset -- what
-        // this did -- binds later rows into the wrong access as soon as a row
-        // carries any padding.
-        //
-        // Each transfer word's row and position within it are already known
-        // from the plan's own geometry, so the binding is direct: access
-        // `first + row`, offset `within_row * 8`. A single-access plan
-        // (LoadBlock, LoadTLUT) has `row == 0` and reduces to the previous
-        // behaviour.
-        let words_per_row = u32::from(plan.words_per_row().max(1));
-        let row = index.get() / words_per_row;
-        let within_row = index.get() % words_per_row;
-        let source_ordinal = if sources.len() == 1 { 0 } else { row };
+        // texel space. When every row maps 1:1 to a source access, index
+        // directly; when a row split across the 8 MiB / 24-bit bus boundary,
+        // advance a cursor over the padded source-byte stream.
+        let (source_ordinal, source_access_byte_offset) = if direct_row_indexed {
+            let row = index.get() / words_per_row;
+            let within_row = index.get() % words_per_row;
+            let ordinal = if sources.len() == 1 { 0 } else { row };
+            let offset = if sources.len() == 1 {
+                logical_offset
+            } else {
+                within_row
+                    .checked_mul(8)
+                    .ok_or(TmemLoadSourcePlanError::AccessSliceOutOfBounds)?
+            };
+            (ordinal, offset)
+        } else {
+            let stream_byte = u64::from(index.get()) * u64::from(word_stream_stride);
+            while seg_idx < sources.len() {
+                let seg_len = u64::from(sources[seg_idx].region().declared_bytes());
+                if stream_byte < seg_start_byte + seg_len {
+                    break;
+                }
+                seg_start_byte += seg_len;
+                seg_idx += 1;
+            }
+            if seg_idx >= sources.len() {
+                return Err(TmemLoadSourcePlanError::AccessSliceOutOfBounds);
+            }
+            let ordinal = u32::try_from(seg_idx)
+                .map_err(|_| TmemLoadSourcePlanError::AccessSliceOutOfBounds)?;
+            let offset = u32::try_from(stream_byte - seg_start_byte)
+                .map_err(|_| TmemLoadSourcePlanError::AccessSliceOutOfBounds)?;
+            (ordinal, offset)
+        };
         let source_access_index = plan
             .source()
             .first_access_index()
             .checked_add(source_ordinal)
             .ok_or(TmemLoadSourcePlanError::AccessSliceOutOfBounds)?;
-        let source_access_byte_offset = if sources.len() == 1 {
-            logical_offset
-        } else {
-            within_row
-                .checked_mul(8)
-                .ok_or(TmemLoadSourcePlanError::AccessSliceOutOfBounds)?
-        };
         if usize::try_from(source_ordinal).unwrap_or(usize::MAX) >= sources.len() {
             return Err(TmemLoadSourcePlanError::AccessSliceOutOfBounds);
         }

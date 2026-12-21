@@ -150,6 +150,7 @@ use execute::{
 #[cfg(test)]
 use execute::{
     compute_program_attribution_from_members, merged_fill_and_tmem_writes, word_source_bytes,
+    word_source_bytes_buf,
 };
 
 pub use color::TaskComputeAdmissionRefusal;

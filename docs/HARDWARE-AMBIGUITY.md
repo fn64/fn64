@@ -146,12 +146,16 @@ that path.
 ## TMEM reads from unpopulated RDRAM
 
 - **Decision** — On an 8 MiB system, raw LoadBlock, LoadTile and LoadTLUT
-  take zeroes for a complete source range in `[0x00800000, 0x01000000)`.
-  `ResourceRegion::tmem_source` classifies each range. The production
-  executor in `crates/fn64-render-wgpu/src/production/execute.rs` supplies the bytes
-  and counts each such source in the unmodeled census. The transfer still
-  overwrites TMEM. A single range crossing either boundary remains a
-  temporary lane gap. Smaller captures retain their installed bounds.
+  take zeroes for reads in `[0x00800000, 0x01000000)` and wrap addresses
+  modulo the 24-bit RDP bus (`0x01000000`). `ResourceRegion::tmem_source`
+  classifies each contiguous segment, and `push_source_byte_regions` in
+  `crates/fn64-render-wgpu/src/tmem/wire.rs` splits a row or span crossing
+  `0x00800000` or wrapping past `0x01000000` into contiguous backed (`Rdram`)
+  and unpopulated (`UnpopulatedRdram`) segments while `word_source_bytes_buf`
+  in `crates/fn64-render-wgpu/src/production/execute.rs` bridges any 64-bit
+  word straddling such a boundary and counts `read.rdp_unpopulated_rdram_zero`.
+  The transfer still overwrites TMEM. Smaller captures retain their installed
+  bounds.
 - **Evidence** — The SGI *RDP Command Summary* describes the load fields,
   but does not establish the return value of an absent memory module.
   This follows the CPU and SP DMA policy in fn64 (see the unpopulated
@@ -777,3 +781,39 @@ that path.
   Neither function lane counts instructions between charged accesses.
   A hardware sweep of read delays and IO busy at several Domain 1 settings,
   with and without concurrent DMA, would settle these boundaries.
+
+## 16. Cycle-0 `COMBINED` in two-cycle mode & untextured two-cycle `LOD_FRACTION`
+
+- **Decision.**
+  1. `CombinerProgramSlice::resolves_the_combined_selector` in
+     `crates/fn64-render-wgpu/src/targets/fragment/shading.rs` admits
+     `COMBINED` and `COMBINED_ALPHA` in cycle 0 of two-cycle mode. Both CPU
+     evaluators (`crates/fn64-render-wgpu/src/combiner.rs`) and the GPU WGSL
+     shader (`crates/fn64-render-wgpu/src/shaders/color_combiner.wgsl`)
+     zero-initialize the combiner accumulator (`[0.0; 4]`) before cycle 0
+     with no carry wrap, matching one-cycle `COMBINED` and MIT RT64
+     `src/shared/rt64_color_combiner.h:611-634`.
+  2. For an untextured two-cycle triangle whose combiner reads `LOD_FRACTION`,
+     `LodStage::select_untextured` in
+     `crates/fn64-render-wgpu/src/targets/raw_triangle/lod.rs` evaluates
+     `compute_lod` over zero S/T/W coordinates and zero derivatives (the same
+     zero-plane rule Entry 2 uses for untextured `TEXEL0`). One-cycle
+     `LOD_FRACTION` without `tex_lod_en` remains refused by name.
+- **Alternatives.**
+  - Carry the previous pixel's cycle-1 combiner output into cycle 0 (a
+    cross-pixel pipeline hazard on real hardware that breaks parallel pixel
+    evaluation and has no documented reset value on the first pixel of a
+    span).
+  - Refuse both draws (the previous behavior, which aborted Stage D raw-DPC
+    task batches).
+- **Sources.** MIT RT64 (`rt64_color_combiner.h:470-471,517-518,611-634`)
+  unconditionally reads the zero-initialized `combinerColor` in cycle 0.
+  MIT paraLLEl-RDP (`rdp_renderer.cpp` `deduce_static_texture_state`) runs
+  the LOD stage in two-cycle mode whenever `LOD_FRACTION` is read; neither
+  public SGI docs nor n64brew settle the hardware value of `LOD_FRACTION` on
+  an untextured triangle command lacking S/T/W coefficients.
+- **Settle.** Raw-DPC silicon vectors drawing (a) a two-cycle triangle whose
+  cycle 0 outputs `COMBINED` after a colored triangle, checking whether pixel
+  0 and pixel `x > 0` read zero or the prior pixel's cycle-1 output, and
+  (b) an untextured two-cycle triangle blending `PRIMITIVE` and `ENVIRONMENT`
+  by `LOD_FRACTION` under `max_level = 0` and `max_level = 2`.

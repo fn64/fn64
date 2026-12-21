@@ -273,7 +273,7 @@ impl ViFilterConfig {
         admitted_filters(vi).map_err(ViScanoutRefusal::into_error)?;
         let filters = vi.scanout.filters();
         let resample = registers.resample();
-        let dither_restore = if filters.dither_filter {
+        let dither_restore = if filters.dither_filter && format == ViPixelFormat::Rgba16 {
             ViDitherRestore::Enabled
         } else {
             ViDitherRestore::Disabled
