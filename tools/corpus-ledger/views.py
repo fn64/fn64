@@ -568,9 +568,18 @@ TIMING_FIELDS = ("elapsed", "elapsed_s", "elapsed_secs", "secs", "cpu", "fields_
 def reusable(row, kind: str) -> bool:
     """A complete correctness result: keyed, measured, and not cut short by a
     timeout. Perf rows are timings and are never reused."""
-    if kind in store.PERF_KINDS or row["result_key"] is None or row["timed_out"] or row["rc"] in (None, -999):
+    if kind in store.PERF_KINDS or row["result_key"] is None or row["timed_out"]:
         return False
     if sig.signature_class(row["signature"]) == "timeout":
+        return False
+    if kind == "stage-d":
+        return measured_tier(row) is not None and row["d_blocker"] not in (
+            "timeout",
+            "probe_timeout",
+            "probe_missing",
+            "control_missing",
+        )
+    if row["rc"] in (None, -999):
         return False
     return kind not in RUNTIME_KINDS or stage_reached(row, kind) is not None
 

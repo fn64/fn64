@@ -24,6 +24,7 @@ and raises a macOS notification.
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures as cf
 import fcntl
 import functools
@@ -39,6 +40,7 @@ import sys
 import tarfile
 import threading
 import time
+import tomllib
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -62,7 +64,7 @@ RUN_SLOT_WAIT_S = 7200
 PROBE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1", "FN64_NO_AUDIO": "1"}
 CENSUS_FIELDS, CENSUS_TIMEOUT_S = 600, 120
 CENSUS_FLAGS = ["--fields", str(CENSUS_FIELDS), "--timeout-secs", str(CENSUS_TIMEOUT_S), "--pace-60hz", "--press-a-at", "60"]
-JOB_KINDS = ("census", "stage-d", "command", "perf", "stage-a", "cohort")
+JOB_KINDS = ("census", "stage-d", "command", "perf", "stage-a", "cohort", "aot-parity")
 POLL_S = 15
 PAUSE_GRACE_S = 900
 # A `fn64-discover build-aot-probe --profile` value (build_profile.rs).
@@ -75,14 +77,17 @@ DEFAULT_QUEUE = {
          "args": [], "diag_census": True, "record": {"kind": "census-600f", "scope": "main"}},
         {"id": "census-host-kernel", "kind": "census", "priority": 20, "enabled": True, "owner": "lane11",
          "args": ["--host-kernel"], "diag_census": True, "diff_against": "census-default",
+         "skip_if_sha_unchanged": True,
          "record": {"kind": "census-600f", "scope": "candidate", "label": "host-kernel"},
          "note": "HostKernel arm (Lane 11): the default arm plus exactly --host-kernel, until the host path is fixed or retired"},
         {"id": "census-entry-count-05s", "kind": "census", "priority": 21, "enabled": True, "owner": "lane11",
          "args": ["--diag-entry-count", "23437500"], "diag_census": True, "diff_against": "census-default",
+         "skip_if_sha_unchanged": True,
          "record": {"kind": "census-600f", "scope": "candidate", "label": "entry-count-05s"},
          "note": "Entry CP0 Count sweep (Lane 11, docs/HARDWARE-AMBIGUITY.md #3): the hardware lower bound"},
         {"id": "census-entry-count-10s", "kind": "census", "priority": 22, "enabled": True, "owner": "lane11",
          "args": ["--diag-entry-count", "46875000"], "diag_census": True, "diff_against": "census-default",
+         "skip_if_sha_unchanged": True,
          "record": {"kind": "census-600f", "scope": "candidate", "label": "entry-count-10s"},
          "note": "Entry CP0 Count sweep (Lane 11): twice the lower bound, to see whether results are flat above it"},
         {"id": "stage-d", "kind": "stage-d", "priority": 30, "enabled": True, "owner": "lead-2c",
@@ -91,8 +96,13 @@ DEFAULT_QUEUE = {
          "work_dir": None, "parallel": 3, "record": {"kind": "aot-gate", "scope": "main", "mode": "aot"},
          "note": "Stage A, cold, at the night's sha on every index ROM; fill work_dir (an absolute build "
                  "directory, the perf job's to share its build), then enable"},
+        {"id": "aot-parity", "kind": "aot-parity", "priority": 42, "enabled": False, "owner": "nightly",
+         "work_dir": None, "preset": PERF_PRESET,
+         "record": {"kind": "aot-600f", "scope": "main", "mode": "aot"},
+         "note": "600-field AOT-vs-Dynamic parity on up to 20 Stage A ∩ Stage D ROMs/night "
+                 "(nightly_aot_parity.py); fill work_dir (the perf job's to share its build), then enable"},
         {"id": "cohort", "kind": "cohort", "priority": 36, "enabled": False, "owner": "ledger",
-         "work_dir": None, "parallel": 2,
+         "work_dir": None, "parallel": 2, "skip_if_sha_unchanged": True,
          "note": "the approved cohorts' automated checks (nightly_cohort.py); fill work_dir (the perf job's, to "
                  "share its build), then enable"},
         {"id": "stage-a-sweep", "kind": "command", "priority": 45, "enabled": False, "owner": "lane7",
@@ -104,6 +114,7 @@ DEFAULT_QUEUE = {
                  "ROMs that still have no usable frame"},
         {"id": "perf-aot", "kind": "perf", "priority": 35, "enabled": False, "owner": "lane8",
          "cases": None, "work_dir": None, "preset": PERF_PRESET, "trials": 2,
+         "skip_if_sha_unchanged": True,
          "record": {"kind": "perf-aot", "scope": "main", "mode": "aot"},
          "note": "AOT ms/VI and self-time hotspots for the perf ranks; fill cases (a private cases.json) and "
                  "work_dir (an absolute build directory), then enable"},
@@ -228,11 +239,16 @@ def load_queue(path: Path | None = None) -> dict:
         if job.get("enabled") and job.get("pause_file") and budget is None:
             raise NightlyError(f"{path}: job {jid}: an enabled job with a pause_file needs budget_min, so it "
                                "cannot hold the window from the jobs after it")
-        if job.get("enabled") and job["kind"] in ("stage-a", "cohort") and not (
+        if job.get("enabled") and job["kind"] in ("stage-a", "cohort", "aot-parity") and not (
                 isinstance(job.get("work_dir"), str) and os.path.isabs(job["work_dir"])
                 and isinstance(job.get("parallel", 3), int) and job.get("parallel", 3) >= 1):
             raise NightlyError(f"{path}: job {jid}: an enabled {job['kind']} job needs work_dir (an absolute path) and "
                                "parallel (a positive integer) if given")
+        if "skip_if_sha_unchanged" in job and not isinstance(job["skip_if_sha_unchanged"], bool):
+            raise NightlyError(f"{path}: job {jid}: skip_if_sha_unchanged must be a boolean")
+        if job.get("canaries") is not None and not (
+                job["kind"] == "aot-parity" and isinstance(job["canaries"], str) and os.path.isabs(job["canaries"])):
+            raise NightlyError(f"{path}: job {jid}: canaries (an absolute path) is for aot-parity jobs")
         if job.get("enabled") and job["kind"] == "perf":
             for key in ("cases", "work_dir"):
                 if not (isinstance(job.get(key), str) and os.path.isabs(job[key])):
@@ -456,19 +472,26 @@ class Night:
                           f"{self.q['load_ceiling']}", described=keyed)
         return [rows_path]
 
-    def reuse(self, job: dict, described: list[str], todo: list[dict], rows_path: Path,
-              census_dir: Path | None) -> list[dict]:
-        """Take from main every ROM whose result under this exact description
-        is already there (ledger.py reuse); return the ROMs left to run."""
+    def reuse_query(self, job: dict, described: list[str], rom_shas: list[str]) -> list[dict]:
+        """Ask `ledger.py reuse` which ROMs in `rom_shas` already have a reusable
+        main-scope result under this exact description."""
+        if not rom_shas:
+            return []
         roms = private_dir(self.dir / job["id"]) / "reuse-roms.txt"
-        roms.write_text("".join(e["sha256"] + "\n" for e in todo))
+        roms.write_text("".join(sha + "\n" for sha in rom_shas))
         p = subprocess.run([sys.executable, str(self.src() / "tools/corpus-ledger/ledger.py"), *self.ledger_args(False),
                             "reuse", "--kind", job["record"]["kind"], "--sha", self.sha, *described, "--roms", str(roms),
                             "--json"], capture_output=True, text=True, env={**os.environ, "FN64_LEDGER_REPO": str(self.repo)})
         line = next((x for x in p.stdout.splitlines() if x.startswith("{")), None)
         if p.returncode != 0 or line is None:
             raise NightlyError(f"{job['id']}: ledger reuse failed ({p.returncode}): {(p.stdout + p.stderr).strip()[-400:]}")
-        found = json.loads(line)["reused"]
+        return json.loads(line)["reused"]
+
+    def reuse(self, job: dict, described: list[str], todo: list[dict], rows_path: Path,
+              census_dir: Path | None) -> list[dict]:
+        """Take from main every ROM whose result under this exact description
+        is already there (ledger.py reuse); return the ROMs left to run."""
+        found = self.reuse_query(job, described, [e["sha256"] for e in todo])
         for item in found:
             row = item["row"]
             if census_dir is not None:
@@ -493,16 +516,95 @@ class Night:
     def run_stage_d(self, job: dict) -> list[Path]:
         src = self.src()
         sd = src / "tools/stage-d"
+        stage_d_bin = self.binary("stage-d")
         bin_dir = private_dir(sd / "target/release")
-        shutil.copy2(self.binary("stage-d"), bin_dir / "fn64-stage-d")
+        shutil.copy2(stage_d_bin, bin_dir / "fn64-stage-d")
         out = private_dir(self.dir / job["id"])
-        if not (out / "selection.json").exists():
-            write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": self.stage_c_roms(job)})
-        cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
-               "--max-parallel", str(self.slots), "--load-ceiling", str(self.q["load_ceiling"])]
-        self.run_command(job, cmd, cwd=src)
-        self.record(job, out, flags="", binary=bin_dir / "fn64-stage-d", knobs=f"nightly {self.dir.name}, stage_d.py run")
+        crit_path = sd / "criteria.toml"
+        policy_path = sd / "policy/explore.toml"
+        crit = tomllib.loads(crit_path.read_text())
+        policy_doc = tomllib.loads(policy_path.read_text())
+        policy_sha = file_sha256(policy_path)
+        seed = str(policy_doc.get("seed", "1"))
+        ident = stage_d_identity(self.sha, crit, policy_path, crit_path)
+        keyed = ["--policy", policy_sha, "--seed", seed, f"--identity={json.dumps(ident)}"]
+        described = ["--mode", "dynamic", "--binary", file_sha256(stage_d_bin), "--flags=", *keyed]
+        roms = self.stage_c_roms(job)
+        reused_map: dict[str, dict] = {}
+        if roms and job.get("reuse", True):
+            found = self.reuse_query(job, described, [r["sha256"] for r in roms])
+            reused_map = {item["rom"]: item["row"] for item in found}
+            js = self.job_state(job["id"])
+            js["reused"] = len(reused_map)
+            self.save()
+            if found:
+                runs = sorted({f"#{item['row']['reused_from']['run_id']}" for item in found})
+                log(self.dir, f"{job['id']}: {len(found)} ROMs reused from main run(s) {', '.join(runs)}")
+        missing = [r for r in roms if r["sha256"] not in reused_map]
+        if missing:
+            write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": missing})
+            cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
+                   "--max-parallel", str(self.slots), "--load-ceiling", str(self.q["load_ceiling"])]
+            self.run_command(job, cmd, cwd=src)
+            verdicts = json.loads((out / "verdicts.json").read_text()) if (out / "verdicts.json").is_file() else {}
+            if reused_map:
+                merged = {**reused_map, **verdicts}
+                write_json(out / "verdicts.json", merged)
+                write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": roms})
+                summary = json.loads((out / "summary.json").read_text()) if (out / "summary.json").is_file() else {}
+                write_json(out / "summary.json", {
+                    **_stage_d_summary(merged),
+                    "criteria": crit,
+                    "policy": policy_path.name,
+                    "timing": summary.get("timing") or {"roms": 0, "missing_census": len(merged)},
+                })
+        elif reused_map:
+            write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": roms})
+            write_json(out / "verdicts.json", reused_map)
+            timing = self._copy_reused_stage_d_timing(reused_map, out)
+            write_json(out / "summary.json", {
+                **_stage_d_summary(reused_map),
+                "criteria": crit,
+                "policy": policy_path.name,
+                "timing": timing,
+            })
+        else:
+            if not (out / "selection.json").exists():
+                write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": roms})
+            cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
+                   "--max-parallel", str(self.slots), "--load-ceiling", str(self.q["load_ceiling"])]
+            self.run_command(job, cmd, cwd=src)
+        self.record(job, out, flags="", binary=bin_dir / "fn64-stage-d",
+                    knobs=f"nightly {self.dir.name}, stage_d.py run", described=keyed)
         return [out]
+
+    def _copy_reused_stage_d_timing(self, reused_map: dict[str, dict], out: Path) -> dict:
+        run_ids = sorted({row["reused_from"]["run_id"] for row in reused_map.values() if row.get("reused_from")})
+        timing: dict = {"roms": 0, "missing_census": len(reused_map), "reused_from_runs": run_ids}
+        if len(run_ids) != 1:
+            return timing
+        tools = str(self.src() / "tools/corpus-ledger")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import store as S
+        ldir = Path(self.ledger_dir) if self.ledger_dir else S.DEFAULT_DIR
+        if not (ldir / "ledger.sqlite").is_file():
+            return timing
+        conn = S.connect(ldir)
+        try:
+            row = conn.execute("SELECT source_file FROM runs WHERE run_id=?", (run_ids[0],)).fetchone()
+        finally:
+            conn.close()
+        if not row or not row["source_file"]:
+            return timing
+        src_dir = Path(os.path.expanduser(row["source_file"]))
+        src_timing = src_dir / "timing-verdicts.jsonl"
+        if src_timing.is_file():
+            dst_timing = out / "timing-verdicts.jsonl"
+            shutil.copyfile(src_timing, dst_timing)
+            os.chmod(dst_timing, 0o600)
+            timing["copied_from_run"] = run_ids[0]
+        return timing
 
     def stage_c_roms(self, job: dict) -> list[dict]:
         """Stage D runs every ROM that rendered gfx in tonight's census
@@ -523,6 +625,43 @@ class Night:
 
     def run_cohort(self, job: dict) -> list[Path]:
         return self.night_module("nightly_cohort").CohortJob(self, job).run()
+
+    def run_aot_parity(self, job: dict) -> list[Path]:
+        return self.night_module("nightly_aot_parity").AotParityJob(self, job).run()
+
+    def already_ran_at_sha(self, job: dict) -> str | None:
+        """Prior evidence that `job` already completed at `self.sha` (for `skip_if_sha_unchanged`)."""
+        spec = job.get("record")
+        if spec:
+            tools = str(self.src() / "tools/corpus-ledger")
+            if tools not in sys.path:
+                sys.path.insert(0, tools)
+            import store as S
+            ldir = Path(self.ledger_dir) if self.ledger_dir else S.DEFAULT_DIR
+            if (ldir / "ledger.sqlite").is_file():
+                conn = S.connect(ldir)
+                try:
+                    suffix = "-" + spec.get("label", job["id"])
+                    rows = conn.execute(
+                        "SELECT run_id, label FROM runs WHERE fn64_sha=? AND kind=? AND scope=? ORDER BY run_id DESC",
+                        (self.sha, spec["kind"], spec.get("scope", "main")),
+                    ).fetchall()
+                    for r in rows:
+                        if str(r["label"]).endswith(suffix):
+                            return f"ledger run #{r['run_id']}"
+                finally:
+                    conn.close()
+        if HOME.is_dir():
+            for st_file in sorted(HOME.glob("*/state.json"), reverse=True):
+                if st_file.parent == self.dir:
+                    continue
+                try:
+                    st = json.loads(st_file.read_text())
+                except (OSError, ValueError):
+                    continue
+                if st.get("sha") == self.sha and st.get("jobs", {}).get(job["id"], {}).get("status") == "done":
+                    return f"night {st_file.parent.name}"
+        return None
 
     def night_module(self, name: str):
         """A job module from the night's own export, like its ledger code."""
@@ -611,8 +750,7 @@ class Night:
                "--label", f"nightly-{self.dir.name}-{spec.get('label', job['id'])}", f"--knobs={knobs}", "--no-html"]
         if spec.get("scope") == "candidate":
             cmd += ["--base", self.sha] + (["--ab-arm"] if job.get("diff_against") else [])
-        if spec["kind"] != "stage-d":
-            cmd += ["--mode", spec.get("mode", "dynamic"), f"--flags={flags}"]  # `=`: a value may itself start with "--"
+        cmd += ["--mode", spec.get("mode", "dynamic"), f"--flags={flags}"]  # `=`: a value may itself start with "--"
         if binary is not None:
             cmd += ["--binary", str(binary)]
         cmd += described
@@ -644,7 +782,8 @@ class Night:
             self.state["board_before"] = scoreboard_json(ledger, self.ledger_args(summary=False), self.repo)
             self.save()
         runners = {"census": self.run_census, "stage-d": self.run_stage_d, "command": self.run_generic,
-                   "perf": self.run_perf, "stage-a": self.run_stage_a, "cohort": self.run_cohort}
+                   "perf": self.run_perf, "stage-a": self.run_stage_a, "cohort": self.run_cohort,
+                   "aot-parity": self.run_aot_parity}
         closed = False
         for job in self.jobs():
             js = self.job_state(job["id"])
@@ -653,6 +792,12 @@ class Night:
             if job.get("done_file") and Path(job["done_file"]).exists():
                 js.update(status="done", note=f"{job['done_file']} exists; not run")
                 self.save()
+                continue
+            if job.get("skip_if_sha_unchanged") and (prev := self.already_ran_at_sha(job)):
+                js.update(status="done", skipped="sha unchanged",
+                          note=f"skipped: {job['id']} already ran at {self.sha[:12]} ({prev})")
+                self.save()
+                log(self.dir, f"job {job['id']} skipped: sha {self.sha[:12]} unchanged ({prev})")
                 continue
             js.update(status="running", started_at=js.get("started_at") or utc_now().isoformat(timespec="seconds"))
             self.save()
@@ -802,6 +947,40 @@ def census_identity(sha: str, job: dict) -> dict:
             "env": dict(PROBE_ENV), "schema": CENSUS_ROW_SCHEMA}
 
 
+def stage_d_identity(sha: str, crit: dict, policy_path: Path, crit_path: Path | None = None) -> dict:
+    """Everything besides the build a Stage D result depends on (store.parse_identity)."""
+    crit_path = crit_path or (policy_path.parent.parent / "criteria.toml")
+    return {
+        "base": sha,
+        "horizon_fields": int(crit["driven_s"]) * 60,
+        "timeout_s": 900,
+        "knobs": [f"policy_sha256={file_sha256(policy_path)}", f"criteria_sha256={file_sha256(crit_path)}"],
+        "instrumentation": ["diag-census"],
+        "env": {},
+        "schema": "fn64.stage-d.run.v1",
+    }
+
+
+def _stage_d_summary(verdicts: dict[str, dict]) -> dict:
+    """Same aggregate counters as tools/stage-d/stage_d.py:summarize."""
+    blockers = collections.Counter(v.get("blocker", "none") for v in verdicts.values() if not v.get("d2"))
+    crash_sites = collections.Counter(
+        v["crash"]["site"] for v in verdicts.values() if v.get("crash") and v["crash"].get("site")
+    )
+    return {
+        "roms": len(verdicts),
+        "d0_survived": sum(bool(v.get("d0")) for v in verdicts.values()),
+        "d1_input_responsive": sum(bool(v.get("d1")) for v in verdicts.values()),
+        "d2_sustained_play": sum(bool(v.get("d2")) for v in verdicts.values()),
+        "d2_except_audio": sum(
+            (bool(v.get("d1")) and v.get("d2_failed") == ["audio_silent"]) or bool(v.get("d2"))
+            for v in verdicts.values()
+        ),
+        "blockers": dict(blockers.most_common()),
+        "crash_sites": dict(crash_sites.most_common()),
+    }
+
+
 def file_sha256(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -925,6 +1104,9 @@ def write_report(night: Night, dest: Path | None = None) -> None:
     perf_run = next((night.job_state(j["id"]).get("run_id") for j in night.jobs() if j["kind"] == "perf"), None)
     if perf_run:
         out += ["", "## Perf (AOT ms/VI)", ""] + perf_section(night, V, state, perf_run, regs)
+    parity_job = next((j for j in night.jobs() if j["kind"] == "aot-parity"), None)
+    if parity_job and (night.dir / parity_job["id"] / "aot-600f.jsonl").is_file():
+        out += ["", "## AOT parity (600f)", ""] + aot_parity_section(night, parity_job)
     report = dest or night.dir / "report.md"
     report.write_text("\n".join(out) + "\n")
     os.chmod(report, 0o600)
@@ -1075,6 +1257,24 @@ def frozen_section(night: Night, job: dict) -> list[str]:
             f"{', '.join(r[:12] for r in d['roms'][:3])} |" for d in ranked]
     if not ranked:
         out.append("| none | - | 0 | 0 | 0 | - |")
+    return out
+
+
+def aot_parity_section(night: Night, job: dict) -> list[str]:
+    """Summary of tonight's 600-field AOT-vs-Dynamic parity checks."""
+    rows = [json.loads(x) for x in (night.dir / job["id"] / "aot-600f.jsonl").read_text().splitlines() if x.strip()]
+    if not rows:
+        return ["No AOT parity rows tonight."]
+    passed = sum(bool(r.get("parity_ok")) for r in rows)
+    out = [f"{passed} of {len(rows)} ROMs matched dynamic K10 across 600 fields.", "",
+           "| ROM | bucket | status | vi_fields | gfx_tasks | first_diff | aot ms/VI | dyn ms/VI |",
+           "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        ams = f"{r['aot_ms_per_vi']:.2f}" if r.get("aot_ms_per_vi") is not None else "-"
+        dms = f"{r['dynamic_ms_per_vi']:.2f}" if r.get("dynamic_ms_per_vi") is not None else "-"
+        diff = str(r["first_diff_field"]) if r.get("first_diff_field") is not None else "-"
+        out.append(f"| {r['sha256'][:12]} | {r.get('selection_bucket', '-')} | {r.get('parity_status', '-')} | "
+                   f"{r.get('vi_fields', '-')} | {r.get('gfx_tasks', '-')} | {diff} | {ams} | {dms} |")
     return out
 
 

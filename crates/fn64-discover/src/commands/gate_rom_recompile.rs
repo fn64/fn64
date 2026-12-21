@@ -37,8 +37,12 @@ mod cargo_artifacts;
 pub(crate) mod diagnose_boot_pi_dma;
 mod driver_cache;
 pub(super) mod field_probe;
+mod unsupported_summary;
 
 use build_profile::{BuildProfile, CompilerFlags};
+use unsupported_summary::{
+    summarize_blocking_unsupported, UnsupportedDestinationReasonsSummaryV1,
+};
 use fn64_cpu_runtime::execution::{BankId, UnbackedFetchRegion};
 use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
@@ -168,6 +172,10 @@ struct RecompileReportV1 {
     block_aot_bytes: u64,
     dynamic_mips_destinations: u64,
     unsupported_destinations: u64,
+    /// Bounded aggregate breakdown of blocking `unsupported_destinations` by
+    /// `DestinationReason` and incoming edge kind (zero ROM titles/paths/hashes).
+    #[serde(skip_serializing_if = "UnsupportedDestinationReasonsSummaryV1::is_empty")]
+    unsupported_destination_reasons: UnsupportedDestinationReasonsSummaryV1,
     /// `outside_all_mappings` targets compiled as `stagea:impossible-target`
     /// and `stagea:absent-device-target` faults; not in `unsupported_destinations`.
     #[serde(skip_serializing_if = "is_zero")]
@@ -224,6 +232,7 @@ fn run_impl() -> Result<(), String> {
         composed,
         board,
         blocking_unsupported,
+        unsupported_reasons,
         stubs,
         stub_regions,
         whole_pack,
@@ -358,6 +367,7 @@ fn run_impl() -> Result<(), String> {
             block_aot_bytes: block.bytes,
             dynamic_mips_destinations: board.tally(DestinationClass::DynamicMips).destinations,
             unsupported_destinations: blocking_unsupported,
+            unsupported_destination_reasons: unsupported_reasons,
             impossible_target_stubs: stubs.no_device,
             absent_device_target_stubs: stubs.absent_device,
             total_destinations: board.total_destinations,
@@ -511,6 +521,7 @@ struct PreparedRomRecompile {
     composed: ValidatedComposedSnapshotsV2,
     board: ClosureScoreboard,
     blocking_unsupported: u64,
+    unsupported_reasons: UnsupportedDestinationReasonsSummaryV1,
     stubs: UnbackedTargetStubs,
     stub_regions: BTreeMap<u32, UnbackedFetchRegion>,
     whole_pack: BlockPackV1,
@@ -661,6 +672,7 @@ fn prepare_rom_recompile(
     };
     let board = scoreboard(composed.snapshots());
     let audit = unsupported_destination_audit_v1(composed.snapshots());
+    let unsupported_reasons = summarize_blocking_unsupported(&audit);
     let stubs = unbacked_target_stubs(&audit);
     let stub_regions: BTreeMap<u32, UnbackedFetchRegion> = audit
         .iter()
@@ -690,6 +702,7 @@ fn prepare_rom_recompile(
         composed,
         board,
         blocking_unsupported,
+        unsupported_reasons,
         stubs,
         stub_regions,
         whole_pack,
@@ -3398,6 +3411,17 @@ mod tests {
         let baseline =
             prepare_rom_recompile(&rom, make_boot_facts(), selected_strategy, None).unwrap();
         assert_eq!(baseline.board.unsupported, 1);
+        assert_eq!(
+            baseline
+                .unsupported_reasons
+                .by_reason
+                .get("outside_all_mappings"),
+            Some(&1)
+        );
+        assert!(
+            !baseline.unsupported_reasons.by_edge_kind.is_empty(),
+            "blocking unsupported destination must record incoming edge kind"
+        );
         let baseline_classified = classified_destinations(baseline.composed.snapshots());
         assert!(baseline_classified.iter().any(|dest| {
             dest.va == 0x8020_0000 && dest.reason == DestinationReason::OutsideAllMappings
@@ -3481,6 +3505,7 @@ mod tests {
             prepared.board.unsupported, 0,
             "captured bank at 0x8020_0000 must discharge the unsupported destination"
         );
+        assert!(prepared.unsupported_reasons.is_empty());
         assert_eq!(prepared.materialized.len(), 2);
         assert!(!prepared.pack_json.is_empty());
 

@@ -22,6 +22,7 @@ from unittest import mock
 TOOL = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOL))
 import nightly  # noqa: E402
+import nightly_aot_parity  # noqa: E402
 import nightly_perf  # noqa: E402
 import nightly_stage_a  # noqa: E402
 import nightly_cohort  # noqa: E402
@@ -1063,6 +1064,235 @@ class NightlyTests(unittest.TestCase):
         keys = db.execute("SELECT run_id, COUNT(result_key) FROM results GROUP BY run_id").fetchall()
         self.assertEqual(keys, [(1, 3), (2, 3), (3, 3), (4, 3)])
         self.assertEqual(db.execute("SELECT COUNT(DISTINCT result_key) FROM results WHERE run_id IN (1, 3)").fetchone()[0], 3)
+
+    def test_stage_a_keys_results_and_reuses_all_rows_on_unchanged_sha(self):
+        root = Path(self.tmp.name)
+        calls_file = root / "gate-calls.txt"
+        gate = root / "fake-discover-reuse"
+        gate.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "open(os.environ['GATE_CALLS'], 'a').write(os.environ['FN64_DISCOVER_ROM'] + '\\n')\n"
+            "refused = os.environ['FN64_DISCOVER_ROM'].endswith('rom2.z64')\n"
+            "report = {'unsupported_destinations': 2 if refused else 0, 'internal_name': 'X', 'rustc_compiles': not refused}\n"
+            "open(os.environ['FN64_RECOMPILE_REPORT'], 'w').write(json.dumps(report))\n"
+            "if refused:\n"
+            "    print('gate_rom_recompile: FAILED: 2 unsupported destination(s) block a full-game gate', file=sys.stderr)\n"
+            "sys.exit(1 if refused else 0)\n"
+        )
+        gate.chmod(0o755)
+        artifacts = root / "discover.jsonl"
+        artifacts.write_text("{}\n")
+        self.queue([{"id": "stage-a", "kind": "stage-a", "priority": 1, "enabled": True,
+                     "work_dir": str(root / "work"), "parallel": 2,
+                     "record": {"kind": "aot-gate", "scope": "main", "mode": "aot"}}])
+        env = {"GATE_CALLS": str(calls_file)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (gate, artifacts)), \
+                mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()):
+            self.assertTrue(self.night("sa1").run())
+            self.assertEqual(len(calls_file.read_text().splitlines()), 3)
+            calls_file.unlink()
+            n2 = self.night("sa2")
+            self.assertTrue(n2.run())
+        self.assertFalse(calls_file.exists(), "unchanged SHA must reuse 100% of stage-a rows without gating")
+        rows = [json.loads(x) for x in (n2.dir / "stage-a" / "aot-gate.jsonl").read_text().splitlines()]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({r["reused_from"]["run_id"] for r in rows}, {1})
+        self.assertEqual(n2.state["jobs"]["stage-a"]["reused"], 3)
+        import sqlite3
+        db = sqlite3.connect(self.ldir / "ledger.sqlite")
+        self.assertEqual(db.execute("SELECT run_id, COUNT(result_key) FROM results GROUP BY run_id").fetchall(),
+                         [(1, 3), (2, 3)])
+        self.assertEqual(db.execute("SELECT COUNT(DISTINCT result_key) FROM results WHERE run_id IN (1, 2)").fetchone()[0], 3)
+
+    def test_stage_d_keys_results_and_reuses_all_rows_on_unchanged_sha(self):
+        root = Path(self.tmp.name)
+        sd_calls = root / "stage-d-calls.txt"
+        fake_sd = root / "fake-stage-d"
+        fake_sd.write_text(
+            "#!/usr/bin/env python3\n"
+            "import hashlib, json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "opt = dict(zip(args[0::2], args[1::2]))\n"
+            "open(os.environ['SD_CALLS'], 'a').write(opt['--rom'] + '\\n')\n"
+            "pol_sha = hashlib.sha256(open(opt['--policy'], 'rb').read()).hexdigest()\n"
+            "out = opt['--out-dir']\n"
+            "os.makedirs(out, exist_ok=True)\n"
+            "fields = int(float(opt['--seconds']) * 60)\n"
+            "muted = opt.get('--mute-from-s') is not None\n"
+            "mute_from = int(float(opt['--mute-from-s']) * 60) if muted else None\n"
+            "div_at = max(180, mute_from) if muted else fields\n"
+            "frames = ['%016x' % (f if f < div_at else 0) for f in range(fields)]\n"
+            "secs = fields // 60\n"
+            "trace = {'frame': frames, 'flags': [3] * fields, 'polls': [1] * fields,\n"
+            "         'holds': [] if mute_from == 0 else [{'from': 180, 'to': fields, 'buttons': 4096, 'stick': [0, 0], 'reads': 9}],\n"
+            "         'ai_buffers': list(range(1, secs + 1)), 'audio_nonzero': list(range(1, secs + 1)),\n"
+            "         'si_dma': [0] * secs, 'gfx_tasks': 5, 'snaps': []}\n"
+            "doc = {'schema': 'fn64.stage-d.run.v1', 'policy_sha256': pol_sha, 'target_fields': fields,\n"
+            "       'vi_fields': fields, 'timed_out': False, 'crash': None, 'trace': trace}\n"
+            "if mute_from is not None: doc['mute_from'] = mute_from\n"
+            "json.dump(doc, open(os.path.join(out, 'run.json'), 'w'))\n"
+        )
+        fake_sd.chmod(0o755)
+        self.queue([
+            {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+             "record": {"kind": "census-600f", "scope": "main"}},
+            {"id": "stage-d", "kind": "stage-d", "priority": 30, "enabled": True, "select_from": "census-default",
+             "record": {"kind": "stage-d", "scope": "main"}},
+        ])
+        with mock.patch.dict(os.environ, {"SD_CALLS": str(sd_calls)}):
+            n1 = self.night("sd1")
+            n1.state["binaries"]["stage-d"] = str(fake_sd)
+            n1.save()
+            # Keep stage-d fast by shortening criteria horizons inside the exported src.
+            src1 = n1.src()
+            crit_path = src1 / "tools/stage-d/criteria.toml"
+            crit_text = crit_path.read_text().replace("driven_s = 180", "driven_s = 10").replace(
+                "d1_horizon_s = 90", "d1_horizon_s = 5").replace("probe_at_s = 100", "probe_at_s = 6").replace(
+                "probe_len_s = 20", "probe_len_s = 4").replace("late_window_s = 60", "late_window_s = 4").replace(
+                "stall_s = 30", "stall_s = 3")
+            crit_path.write_text(crit_text)
+            # Ensure exported ledger views matches the working tree before commit.
+            shutil.copy2(TOOL / "views.py", src1 / "tools/corpus-ledger/views.py")
+            self.assertTrue(n1.run())
+            self.assertTrue(sd_calls.exists())
+            sd_calls.unlink()
+
+            n2 = self.night("sd2")
+            n2.state["binaries"]["stage-d"] = str(fake_sd)
+            n2.save()
+            src2 = n2.src()
+            (src2 / "tools/stage-d/criteria.toml").write_text(crit_text)
+            shutil.copy2(TOOL / "views.py", src2 / "tools/corpus-ledger/views.py")
+            self.assertTrue(n2.run())
+        self.assertFalse(sd_calls.exists(), "unchanged SHA must reuse 100% of stage-d verdicts without running stage_d.py")
+        self.assertEqual(n2.state["jobs"]["stage-d"]["reused"], 3)
+        verdicts = json.loads((n2.dir / "stage-d" / "verdicts.json").read_text())
+        self.assertEqual(sorted(verdicts), sorted(ROMS))
+        self.assertTrue(all(v["d2"] and v["reused_from"]["run_id"] == 2 for v in verdicts.values()))
+        import sqlite3
+        db = sqlite3.connect(self.ldir / "ledger.sqlite")
+        sd_runs = db.execute("SELECT run_id, exec_mode, flags, COUNT(x.result_key) FROM runs r "
+                             "JOIN results x USING (run_id) WHERE r.kind='stage-d' GROUP BY r.run_id").fetchall()
+        self.assertEqual(sd_runs, [(2, "dynamic", "", 3), (4, "dynamic", "", 3)])
+        self.assertEqual(db.execute("SELECT COUNT(DISTINCT result_key) FROM results WHERE run_id IN (2, 4)").fetchone()[0], 3)
+
+    def test_skip_if_sha_unchanged_skips_candidate_arm_and_cohort_on_second_night(self):
+        self.queue([
+            {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+             "record": {"kind": "census-600f", "scope": "main"}},
+            {"id": "census-gk", "kind": "census", "priority": 20, "enabled": True, "args": ["--force-guest-kernel"],
+             "diff_against": "census-default", "skip_if_sha_unchanged": True,
+             "record": {"kind": "census-600f", "scope": "candidate", "label": "forced-guest"}},
+            {"id": "cmd-once", "kind": "command", "priority": 30, "enabled": True, "skip_if_sha_unchanged": True,
+             "argv": ["sh", "-c", 'echo ran >> "$FN64_NIGHTLY_DIR/ran.txt"']},
+        ])
+        n1 = self.night("sk1")
+        self.assertTrue(n1.run())
+        calls = self.probe.parent / "calls"
+        self.assertEqual(len(calls.read_text().splitlines()), 6)
+        calls.unlink()
+        n2 = self.night("sk2")
+        self.assertTrue(n2.run())
+        self.assertFalse(calls.exists(), "default reused 100% and candidate arm skipped on unchanged SHA")
+        self.assertEqual(n2.state["jobs"]["census-gk"]["skipped"], "sha unchanged")
+        self.assertEqual(n2.state["jobs"]["cmd-once"]["skipped"], "sha unchanged")
+        self.assertFalse((n2.dir / "cmd-once" / "ran.txt").exists())
+
+    def test_aot_parity_selection_comparison_and_reuse(self):
+        # Pure selection: new_d1 -> canaries -> deterministic rotating slice of D2.
+        pool = [f"{i:064x}" for i in range(1, 31)]
+        picked1 = nightly_aot_parity.select_parity_roms(
+            stage_a_pass=set(pool),
+            stage_d1=set(pool),
+            stage_d2=set(pool),
+            prior_verified=set(pool[2:]),
+            canaries=[pool[5], pool[6]],
+            night_name="2026-12-20",
+            rotating_slice=15,
+            max_roms=20,
+        )
+        self.assertEqual(len(picked1), 19)  # 2 new_d1 + 2 canaries + 15 rotating
+        self.assertEqual([b for _, b in picked1[:4]], ["new_d1", "new_d1", "canary", "canary"])
+        self.assertEqual(sum(b == "rotating_d2" for _, b in picked1), 15)
+        picked2 = nightly_aot_parity.select_parity_roms(
+            stage_a_pass=set(pool), stage_d1=set(pool), stage_d2=set(pool),
+            prior_verified=set(pool[2:]), canaries=[pool[5], pool[6]],
+            night_name="2026-12-21", rotating_slice=15, max_roms=20,
+        )
+        rot1 = {s for s, b in picked1 if b == "rotating_d2"}
+        rot2 = {s for s, b in picked2 if b == "rotating_d2"}
+        self.assertNotEqual(rot1, rot2, "rotating slice advances deterministically across dates")
+
+        # Pure record comparison: pass, frame divergence, counter mismatch, aot crash.
+        base = {"outcome": "completed", "vi_fields": 600, "gfx_tasks": 12, "first_nonuniform_field": 5,
+                "frame_hashes": [f"h{i}" for i in range(600)], "field_cpu_ns": [10_000_000] * 600}
+        ok = nightly_aot_parity.compare_records(base, base, 0, 0)
+        self.assertTrue(ok["parity_ok"] and ok["parity_status"] == "pass" and ok["aot_ms_per_vi"] == 10.0)
+        div_hashes = list(base["frame_hashes"])
+        div_hashes[299] = "DIFF"
+        div = nightly_aot_parity.compare_records(base, {**base, "frame_hashes": div_hashes}, 0, 0)
+        self.assertEqual((div["parity_ok"], div["parity_status"], div["first_diff_field"]), (False, "frame_divergence", 300))
+        cnt = nightly_aot_parity.compare_records(base, {**base, "gfx_tasks": 11}, 0, 0)
+        self.assertEqual((cnt["parity_ok"], cnt["parity_status"]), (False, "counter_mismatch"))
+        crash = nightly_aot_parity.compare_records(base, {"outcome": "failed"}, 0, 101)
+        self.assertEqual((crash["parity_ok"], crash["parity_status"]), (False, "aot_crash"))
+
+        # End-to-end mocked AotParityJob: records aot-600f with result_keys and reuses 100% on unchanged SHA.
+        root = Path(self.tmp.name)
+        tools = root / "parity-tools"
+        tools.mkdir()
+        (tools / "discover").write_text(FAKE_DISCOVER)
+        (tools / "discover").chmod(0o755)
+        parity_calls = root / "parity-calls.txt"
+        fake_bin = tools / "parity-probe"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+            "open(os.environ['PARITY_CALLS'], 'a').write(os.path.basename(sys.argv[0]) + ':' + os.path.basename(opt['--rom']) + '\\n')\n"
+            "n = int(opt['--fields'])\n"
+            "json.dump({'path': 'aot', 'outcome': 'completed', 'vi_fields': n, 'vi_irqs': n, 'gfx_tasks': 8,\n"
+            "           'audio_tasks': 2, 'first_nonuniform_field': 4, 'frame_hashes': [f'f{i}' for i in range(n)],\n"
+            "           'field_cpu_ns': [12_000_000] * n}, open(opt['--record'], 'w'))\n"
+        )
+        fake_bin.chmod(0o755)
+        k10_file = tools / "k10.jsonl"
+        k10_file.write_text("{}\n")
+        self.queue([{"id": "aot-parity", "kind": "aot-parity", "priority": 42, "enabled": True,
+                     "work_dir": str(root / "work"), "preset": nightly.PERF_PRESET,
+                     "record": {"kind": "aot-600f", "scope": "main", "mode": "aot"}}])
+        env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(fake_bin), "PARITY_CALLS": str(parity_calls)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (tools / "discover", k10_file)), \
+                mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()):
+            for date in ("ap1", "ap2"):
+                n = self.night(date)
+                n.state["binaries"]["k10-probe"] = str(fake_bin)
+                n.save()
+                # Provide Stage A passes and Stage D2 verdicts for ROMS[0] and ROMS[2] (rom2 is refused by FAKE_DISCOVER).
+                sa_dir = nightly.private_dir(n.dir / "stage-a")
+                (sa_dir / "aot-gate.jsonl").write_text(
+                    "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in (ROMS[0], ROMS[2]))
+                )
+                sd_dir = nightly.private_dir(n.dir / "stage-d")
+                (sd_dir / "verdicts.json").write_text(
+                    json.dumps({r: {"d0": True, "d1": True, "d2": True} for r in (ROMS[0], ROMS[2])})
+                )
+                self.assertTrue(n.run())
+                if date == "ap1":
+                    self.assertEqual(len(parity_calls.read_text().splitlines()), 4)  # 2 ROMs x (dyn + aot)
+                    parity_calls.unlink()
+                else:
+                    self.assertFalse(parity_calls.exists(), "unchanged SHA must reuse 100% of aot-parity rows")
+                    self.assertEqual(n.state["jobs"]["aot-parity"]["reused"], 2)
+                    self.assertIn("## AOT parity (600f)", (n.dir / "report.md").read_text())
+        import sqlite3
+        db = sqlite3.connect(self.ldir / "ledger.sqlite")
+        self.assertEqual(db.execute("SELECT run_id, kind, exec_mode, COUNT(x.result_key) FROM runs r "
+                                    "JOIN results x USING (run_id) GROUP BY r.run_id").fetchall(),
+                         [(1, "aot-600f", "aot", 2), (2, "aot-600f", "aot", 2)])
 
 
 if __name__ == "__main__":
