@@ -1254,10 +1254,12 @@ fn retain_disjoint_blocks(blocks: &mut Vec<PackBlockView<'_>>) -> usize {
 /// `InvalidInstruction` word never classified as `ProvenCode`), the cut strands
 /// the control transfer without its architectural delay word. Re-attach
 /// exactly that one unadmitted delay-slot word whenever it is either
-/// `ProvenCode` or word-aligned within the bank's unique proven backing span,
-/// while leaving already-complete control-in-delay-slot pairs untouched. The
-/// proof state and owner geometry remain unchanged; this only supplies the
-/// architectural delay word required for sound emission.
+/// `ProvenCode` or unclassified (`None` / `WordClass::Unknown`) and
+/// word-aligned within the bank's unique proven backing span (never folding
+/// explicit data blockers such as `WordClass::ProvenData` or
+/// `WordClass::Conflict`), while leaving already-complete control-in-delay-slot
+/// pairs untouched. The proof state and owner geometry remain unchanged; this
+/// only supplies the architectural delay word required for sound emission.
 fn complete_severed_delay_slots(
     blocks: &[PackBlockView<'_>],
     word_class: &BTreeMap<u32, WordClass>,
@@ -1292,25 +1294,41 @@ fn complete_severed_delay_slots(
                 && !last_word_in_predecessor_delay_slot
                 && !admitted.contains(&delay_slot_va)
             {
-                if word_class.get(&delay_slot_va) == Some(&WordClass::ProvenCode) {
-                    geom.end_va =
-                        geom.end_va
-                            .checked_add(4)
-                            .ok_or_else(|| BlockPackError::InvalidGeometry {
+                match word_class.get(&delay_slot_va) {
+                    Some(WordClass::ProvenCode) => {
+                        geom.end_va = geom.end_va.checked_add(4).ok_or_else(|| {
+                            BlockPackError::InvalidGeometry {
                                 bank: block.bank.to_string(),
                                 start_va: block.start_va,
-                            })?;
-                    extend_backing_end(&mut geom.backing, 4).ok_or_else(|| {
-                        BlockPackError::InvalidGeometry {
-                            bank: block.bank.to_string(),
-                            start_va: block.start_va,
+                            }
+                        })?;
+                        extend_backing_end(&mut geom.backing, 4).ok_or_else(|| {
+                            BlockPackError::InvalidGeometry {
+                                bank: block.bank.to_string(),
+                                start_va: block.start_va,
+                            }
+                        })?;
+                    }
+                    None | Some(WordClass::Unknown) => {
+                        if let Some((extended_end_va, extended_backing)) =
+                            backed_delay_slot_extension(
+                                block,
+                                rom,
+                                facts,
+                                limits,
+                                materialized_cache,
+                            )
+                        {
+                            geom.end_va = extended_end_va;
+                            geom.backing = extended_backing;
                         }
-                    })?;
-                } else if let Some((extended_end_va, extended_backing)) =
-                    backed_delay_slot_extension(block, rom, facts, limits, materialized_cache)
-                {
-                    geom.end_va = extended_end_va;
-                    geom.backing = extended_backing;
+                    }
+                    Some(
+                        WordClass::ProvenData
+                        | WordClass::Conflict
+                        | WordClass::CandidateData
+                        | WordClass::CandidateCode,
+                    ) => {}
                 }
             }
             Ok(geom)
@@ -1361,10 +1379,12 @@ fn materialize_block_tail_words(
 }
 
 /// Resolve and verify the one-word backing extension for a severed control
-/// transfer whose delay slot was not tagged `WordClass::ProvenCode` (e.g., an
-/// `InvalidInstruction` word truncated into a separate refused block by
-/// `canonicalize_blocks`). Only admits a word strictly inside the bank's
-/// unique proven backing image that materializes cleanly.
+/// transfer whose delay slot is unclassified (`None` or `WordClass::Unknown`,
+/// e.g., an `InvalidInstruction` word truncated into a separate refused block
+/// by `canonicalize_blocks`). Callers must never invoke this fallback for
+/// explicit data blockers (`WordClass::ProvenData` or `WordClass::Conflict`).
+/// Only admits a word strictly inside the bank's unique proven backing image
+/// that materializes cleanly.
 fn backed_delay_slot_extension(
     block: &PackBlockView<'_>,
     rom: &NormalizedRom,

@@ -835,22 +835,43 @@ fn main() {{
         facts
     }
 
+    fn extract_match_arm(src: &str, pc: u32) -> &str {
+        let header = format!("        {pc:#010X} => {{\n");
+        let start = src
+            .find(&header)
+            .unwrap_or_else(|| panic!("missing match arm for {pc:#010X}:\n{src}"));
+        let body = &src[start + header.len()..];
+        let end = body
+            .find("\n        }\n")
+            .unwrap_or_else(|| panic!("unterminated match arm for {pc:#010X}:\n{src}"));
+        &body[..end]
+    }
+
     #[test]
     fn severed_unclassified_backed_delay_slot_is_folded_and_emits_reserved_exception() {
         // Reproduces the exact `MissingArchitecturalDelayWord` failure mode:
         // a control transfer whose delay slot decodes as `Instruction::Unknown`
-        // (never marked `WordClass::ProvenCode`) was truncated at the invalid
-        // leader into a `Fallthrough` block. Both multi-word and 1-word
-        // severed blocks must fold the backed delay word so dense sharding
-        // emits the architectural `ReservedInstruction` exception instead of
-        // failing with `MissingArchitecturalDelayWord`.
-        let beql: u32 = 0x5345_4c45;
-        let invalid_word: u32 = 0x4354_0000;
+        // (left unclassified as `None` or `WordClass::Unknown`) was truncated
+        // at the invalid leader into a `Fallthrough` block. Both multi-word
+        // and 1-word severed blocks must fold the backed delay word so dense
+        // sharding emits the architectural `ReservedInstruction` exception
+        // inside the branch arm (with taken-only execution for branch-likely)
+        // instead of failing with `MissingArchitecturalDelayWord`.
+        let beqzl: u32 = 0x5100_0002;
+        let invalid_word: u32 = 0xec00_003f;
+        assert!(matches!(
+            fn64_cpu_runtime::decode(beqzl),
+            fn64_cpu_runtime::Instruction::Beql {
+                rs: 8,
+                rt: 0,
+                off: 2,
+            }
+        ));
         assert!(matches!(
             fn64_cpu_runtime::decode(invalid_word),
             fn64_cpu_runtime::Instruction::Unknown { .. }
         ));
-        let rom = rom_with(&[NOP, beql, invalid_word, beql, invalid_word]);
+        let rom = rom_with(&[NOP, beqzl, invalid_word, beqzl, invalid_word]);
         let facts = proven_physical_boot_facts(20);
 
         let multi_word = reachable_block(
@@ -865,10 +886,13 @@ fn main() {{
                 next: ENTRY_PC + 16,
             },
         );
+        // Exercise both `None` (ENTRY_PC + 8) and `Some(WordClass::Unknown)`
+        // (ENTRY_PC + 16) unclassified delay slots.
         let word_class = BTreeMap::from([
             (ENTRY_PC, WordClass::ProvenCode),
             (ENTRY_PC + 4, WordClass::ProvenCode),
             (ENTRY_PC + 12, WordClass::ProvenCode),
+            (ENTRY_PC + 16, WordClass::Unknown),
         ]);
         let mut cache = MaterializedBackingSpanCacheV1::default();
         let geometry = complete_severed_delay_slots(
@@ -905,8 +929,11 @@ fn main() {{
             }
         );
 
-        // Verify the dense shard emitter accepts the completed words and emits
-        // the hardware-accurate ReservedInstruction exception for the delay slot.
+        // Verify the dense shard emitter accepts the completed words and,
+        // inside the branch arm specifically, emits the hardware-accurate
+        // ReservedInstruction exception ONLY on the taken path of `beqzl`
+        // with exact delay-slot PC, branch EPC, and `branch_delay: true`,
+        // while the not-taken path annuls the delay slot and falls through.
         for (idx, geom) in geometry.iter().enumerate() {
             let bytes = materialize_pack_backing_span(
                 &rom,
@@ -942,11 +969,111 @@ fn main() {{
                 fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
             )
             .expect("completed severed block must emit without MissingArchitecturalDelayWord");
+
+            let branch_pc = geom.end_va - 8;
+            let delay_pc = geom.end_va - 4;
+            let fallthrough_pc = geom.end_va;
+            let branch_arm = extract_match_arm(&src, branch_pc);
+            let taken_marker = "            if ctx.r(8) == 0i64 as u64 {\n";
+            let (before_taken, after_if) = branch_arm
+                .split_once(taken_marker)
+                .unwrap_or_else(|| panic!("missing branch-likely taken guard:\n{branch_arm}"));
+            let (taken_body, not_taken_tail) = after_if
+                .split_once("\n            }\n")
+                .unwrap_or_else(|| panic!("unterminated branch-likely taken block:\n{branch_arm}"));
+
             assert!(
-                src.contains("CpuException::ReservedInstruction"),
-                "folded invalid delay word must emit ReservedInstruction:\n{src}"
+                !before_taken.contains("ReservedInstruction")
+                    && !before_taken.contains("BlockExit::Fault"),
+                "delay-slot fault must not execute before branch-likely condition:\n{branch_arm}"
+            );
+            assert!(
+                taken_body.contains(&format!(
+                    "at: ExecutionKey::new(BankId::new({BANK_A:#018X}), GuestPc::new({delay_pc:#010X})),"
+                )),
+                "branch arm taken path must fault at delay-slot PC {delay_pc:#010X}:\n{taken_body}"
+            );
+            assert!(
+                taken_body.contains("exception: CpuException::ReservedInstruction,"),
+                "branch arm taken path must emit ReservedInstruction:\n{taken_body}"
+            );
+            assert!(
+                taken_body.contains(&format!("epc: GuestPc::new({branch_pc:#010X}),")),
+                "branch arm taken path must report branch PC {branch_pc:#010X} as EPC:\n{taken_body}"
+            );
+            assert!(
+                taken_body.contains("branch_delay: true,")
+                    && !taken_body.contains("branch_delay: false,"),
+                "branch arm taken path must set branch_delay: true:\n{taken_body}"
+            );
+            assert!(
+                !not_taken_tail.contains("ReservedInstruction")
+                    && !not_taken_tail.contains("BlockExit::Fault"),
+                "not-taken path of branch-likely must annul the invalid delay slot:\n{not_taken_tail}"
+            );
+            assert!(
+                not_taken_tail.contains(&format!("GuestPc::new({fallthrough_pc:#010X})")),
+                "not-taken path of branch-likely must fall through to {fallthrough_pc:#010X}:\n{not_taken_tail}"
             );
         }
+    }
+
+    #[test]
+    fn severed_proven_data_delay_slot_is_not_folded() {
+        let beqzl: u32 = 0x5100_0002;
+        let invalid_word: u32 = 0xec00_003f;
+        let rom = rom_with(&[NOP, beqzl, invalid_word]);
+        let facts = proven_physical_boot_facts(12);
+        let block = reachable_block(
+            ENTRY_PC,
+            ENTRY_PC + 8,
+            BlockTerminator::Fallthrough { next: ENTRY_PC + 8 },
+        );
+        let word_class = BTreeMap::from([
+            (ENTRY_PC, WordClass::ProvenCode),
+            (ENTRY_PC + 4, WordClass::ProvenCode),
+            (ENTRY_PC + 8, WordClass::ProvenData),
+        ]);
+        let geometry = complete_severed_delay_slots(
+            &[PackBlockView::from(&block)],
+            &word_class,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut MaterializedBackingSpanCacheV1::default(),
+        )
+        .unwrap();
+        assert_eq!(geometry[0].end_va, ENTRY_PC + 8);
+        assert_eq!(geometry[0].backing, block.backing);
+    }
+
+    #[test]
+    fn severed_conflict_delay_slot_is_not_folded() {
+        let beqzl: u32 = 0x5100_0002;
+        let invalid_word: u32 = 0xec00_003f;
+        let rom = rom_with(&[NOP, beqzl, invalid_word]);
+        let facts = proven_physical_boot_facts(12);
+        let block = reachable_block(
+            ENTRY_PC,
+            ENTRY_PC + 8,
+            BlockTerminator::Fallthrough { next: ENTRY_PC + 8 },
+        );
+        let word_class = BTreeMap::from([
+            (ENTRY_PC, WordClass::ProvenCode),
+            (ENTRY_PC + 4, WordClass::ProvenCode),
+            (ENTRY_PC + 8, WordClass::Conflict),
+        ]);
+        let geometry = complete_severed_delay_slots(
+            &[PackBlockView::from(&block)],
+            &word_class,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut MaterializedBackingSpanCacheV1::default(),
+        )
+        .unwrap();
+        assert_eq!(geometry[0].end_va, ENTRY_PC + 8);
+        assert_eq!(geometry[0].backing, block.backing);
     }
 
     #[test]
