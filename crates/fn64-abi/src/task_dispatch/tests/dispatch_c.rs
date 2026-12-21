@@ -1207,6 +1207,215 @@ fn running_hle_continuation_with_reached_full_sync_preserves_dp_interrupt_on_cpu
     drop_backends();
 }
 
+fn run_yield_resume_halt_full_sync_scenario(keep_dp_busy_at_halt: bool) {
+    use std::sync::{Arc, Mutex};
+
+    struct YieldResumeFullSyncBackend {
+        cancelled: Arc<Mutex<Vec<fn64_render::RenderTaskContinuation>>>,
+        retained: Option<fn64_render::RenderTaskContinuation>,
+    }
+
+    impl RenderBackend for YieldResumeFullSyncBackend {
+        fn create(&mut self, _cfg: &RenderConfig) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        no_rust_hidden_sidecar!();
+
+        fn process_task(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+        ) -> Result<FrameStatus, RenderError> {
+            panic!("resumable fixture must use process_task_chunk")
+        }
+
+        fn process_task_chunk(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+            step: fn64_render::RenderTaskStep,
+        ) -> Result<fn64_render::RenderTaskChunkStatus, RenderError> {
+            match step {
+                fn64_render::RenderTaskStep::Start => {
+                    let token = fn64_render::RenderTaskContinuation::new(10);
+                    self.retained = Some(token);
+                    Ok(fn64_render::RenderTaskChunkStatus::Continue(token))
+                }
+                fn64_render::RenderTaskStep::Resume(token) if token.get() == 10 => {
+                    assert_eq!(self.retained.take(), Some(token));
+                    let next = fn64_render::RenderTaskContinuation::new(11);
+                    self.retained = Some(next);
+                    Ok(fn64_render::RenderTaskChunkStatus::Continue(next))
+                }
+                other => panic!("unexpected render task step: {other:?}"),
+            }
+        }
+
+        fn cancel_task_continuation(
+            &mut self,
+            token: fn64_render::RenderTaskContinuation,
+        ) -> Result<(), RenderError> {
+            assert_eq!(self.retained.take(), Some(token));
+            self.cancelled.lock().unwrap().push(token);
+            Ok(())
+        }
+
+        fn task_chunking(&self) -> fn64_render::RenderTaskChunking {
+            fn64_render::RenderTaskChunking::Resumable
+        }
+
+        fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
+            // Cumulative: remains Reached after chunk 1 committed FullSync.
+            fn64_render::DpFullSyncStatus::Reached
+        }
+
+        fn present(
+            &mut self,
+            _request: fn64_render::PresentRequest<'_>,
+        ) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        fn resize(&mut self, _w: u32, _h: u32) {}
+
+        fn supported_ucodes(&self) -> &[UcodeId] {
+            &[]
+        }
+    }
+
+    impl RawDpcBackend for YieldResumeFullSyncBackend {}
+
+    impl SettingsSink for YieldResumeFullSyncBackend {}
+
+    const HEADER_OFF: usize = 0x40;
+    const YIELD_DATA: u32 = 0x200;
+    const YIELD_SIZE: u32 = 0x80;
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; 0x400];
+    for (field, value) in [
+        (0x00, fn64_runtime::M_GFXTASK),
+        (0x38, YIELD_DATA),
+        (0x3c, YIELD_SIZE),
+    ] {
+        rdram[HEADER_OFF + field..HEADER_OFF + field + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x8000_0000 + HEADER_OFF as u64;
+    admit_synthetic_hle_task(&mut rdram, HEADER_OFF, &mut ctx);
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    prepare_renderer_rdram(&mut rdram);
+    set_render_backend(
+        Box::new(YieldResumeFullSyncBackend {
+            cancelled: Arc::clone(&cancelled),
+            retained: None,
+        }),
+        rdram.len(),
+    );
+
+    // 1. Start chunk commits FullSync (`Reached`) and returns `Continue(10)`.
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+
+    // 2. Guest triggers SIG0 yield, which schedules SP then DP FullSync.
+    unsafe { osSpTaskYield_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    advance_hle_render_task();
+    let sp_deadline = crate::next_device_deadline().expect("yield SP deadline scheduled");
+    crate::advance_virtual_time(sp_deadline);
+    let dp_deadline = crate::next_device_deadline().expect("yield DP FullSync deadline scheduled");
+    with_host(|host| {
+        assert!(host
+            .device_fabric
+            .interrupt_pending(fn64_runtime::InterruptSource::Sp));
+        assert!(
+            host.device_fabric.snapshot().dp_busy,
+            "yield DP FullSync must still be pending right after SP completes"
+        );
+        host.device_fabric
+            .clear_interrupt(fn64_runtime::InterruptSource::Sp);
+    });
+    if !keep_dp_busy_at_halt {
+        crate::advance_virtual_time(dp_deadline);
+        with_host(|host| {
+            assert!(host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Dp));
+            host.device_fabric
+                .clear_interrupt(fn64_runtime::InterruptSource::Dp);
+        });
+    }
+    unsafe { osSpTaskYielded_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, u64::from(fn64_runtime::OS_TASK_YIELDED));
+
+    // 3. Reload & resume into a second `Continue(11)` (renderer still reports cumulative Reached).
+    unsafe { osSpTaskLoad_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert!(HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_some()));
+
+    // 4. CPU issues SP_SET_HALT: cancels token 11 without scheduling a
+    // duplicate DP FullSync or panicking on DpBusy while the yield's DP is pending.
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_SET_HALT,
+    ));
+    assert_eq!(
+        cancelled.lock().unwrap().as_slice(),
+        [fn64_render::RenderTaskContinuation::new(11)]
+    );
+    assert!(HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_none()));
+
+    if keep_dp_busy_at_halt {
+        // The original yield's DP FullSync still completes cleanly once at dp_deadline.
+        with_host(|host| {
+            let snapshot = host.device_fabric.snapshot();
+            assert!(!snapshot.sp_busy);
+            assert!(snapshot.dp_busy);
+        });
+        crate::advance_virtual_time(dp_deadline);
+        with_host(|host| {
+            assert!(host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Dp));
+            assert!(!host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Sp));
+        });
+    } else {
+        with_host(|host| {
+            let snapshot = host.device_fabric.snapshot();
+            assert!(!snapshot.sp_busy);
+            assert!(!snapshot.dp_busy);
+        });
+        assert_eq!(crate::next_device_deadline(), None);
+        crate::advance_virtual_time(crate::sim_time() + SYNTHETIC_HLE_SP_LATENCY + 10);
+        with_host(|host| {
+            assert!(
+                !host
+                    .device_fabric
+                    .interrupt_pending(fn64_runtime::InterruptSource::Dp),
+                "halting after an already-delivered yield FullSync must not fire a duplicate DP interrupt"
+            );
+            assert!(!host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Sp));
+        });
+    }
+    drop_backends();
+}
+
+#[test]
+fn running_hle_continuation_yield_resume_halt_does_not_duplicate_dp_interrupt() {
+    run_yield_resume_halt_full_sync_scenario(false);
+}
+
+#[test]
+fn running_hle_continuation_yield_resume_halt_while_dp_pending_avoids_dp_busy_panic() {
+    run_yield_resume_halt_full_sync_scenario(true);
+}
+
 #[test]
 fn direct_imem_chunk_yield_public_resume_completes_with_resumed_generation_owner() {
     use std::sync::{Arc, Mutex};

@@ -995,6 +995,7 @@ pub(crate) struct HleRenderContinuation {
     pub(crate) rdram: usize,
     pub(crate) output_addr: u32,
     pub(crate) dp_full_sync: fn64_render::DpFullSyncStatus,
+    pub(crate) dp_full_sync_scheduled: bool,
     pub(crate) completion_latency: u64,
     pub(crate) rspboot_state: Option<fn64_audio::rsp::runtime::RspMachineState>,
     pub(crate) admission_generation: RspTaskAdmissionGeneration,
@@ -1095,7 +1096,8 @@ pub(crate) fn advance_hle_render_task() {
         let completion_latency = pending.completion_latency;
         let task_addr = pending.task_addr;
         let rspboot_state = pending.rspboot_state.clone();
-        let dp_full_sync = pending.dp_full_sync;
+        let dp_full_sync = if pending.dp_full_sync_scheduled { fn64_render::DpFullSyncStatus::NotReached } else { pending.dp_full_sync };
+        pending.dp_full_sync_scheduled |= dp_full_sync == fn64_render::DpFullSyncStatus::Reached;
         let observation = pending.guest_task_observation.take();
         HLE_RENDER_CONTINUATION.with(|cell| cell.replace(Some(pending)));
         crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELDED);
@@ -3366,7 +3368,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             return;
         } else if is_gfx {
             let retained = HLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take());
-            let (step, output_addr, prior_full_sync, resumed_internal, resumed_observation) =
+            let (step, output_addr, prior_full_sync, prior_full_sync_scheduled, resumed_internal, resumed_observation) =
                 match retained {
                     Some(mut pending) => {
                         assert_eq!(
@@ -3402,6 +3404,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                             fn64_render::RenderTaskStep::Resume(pending.token),
                             pending.output_addr,
                             pending.dp_full_sync,
+                            pending.dp_full_sync_scheduled,
                             true,
                             pending.guest_task_observation.take(),
                         )
@@ -3410,6 +3413,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                         fn64_render::RenderTaskStep::Start,
                         render_output_addr(),
                         fn64_render::DpFullSyncStatus::NotReached,
+                        false,
                         false,
                         guest_task_observation.take(),
                     ),
@@ -3438,6 +3442,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                             rdram: rdram as usize,
                             output_addr,
                             dp_full_sync: prior_full_sync,
+                            dp_full_sync_scheduled: prior_full_sync_scheduled,
                             completion_latency: chunk_completion_latency,
                             rspboot_state: hle_compatibility_state.clone(),
                             admission_generation,

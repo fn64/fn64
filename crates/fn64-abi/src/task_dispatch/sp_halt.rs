@@ -37,7 +37,9 @@ fn cancel_running_hle_continuation_on_cpu_halt() {
         }
     });
 
-    if pending.dp_full_sync == fn64_render::DpFullSyncStatus::Reached {
+    if pending.dp_full_sync == fn64_render::DpFullSyncStatus::Reached
+        && !pending.dp_full_sync_scheduled
+    {
         crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
             panic!("CPU SP_SET_HALT failed to schedule already-reached HLE DP FullSync: {error}")
         });
