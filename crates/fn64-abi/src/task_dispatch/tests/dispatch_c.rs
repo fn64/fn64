@@ -1416,6 +1416,237 @@ fn running_hle_continuation_yield_resume_halt_while_dp_pending_avoids_dp_busy_pa
     run_yield_resume_halt_full_sync_scenario(true);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PostYieldResumeOutcome {
+    ImmediateComplete,
+    ContinueThenComplete,
+    ContinueThenSecondYield,
+}
+
+fn run_yield_resume_completion_full_sync_scenario(
+    outcome: PostYieldResumeOutcome,
+    keep_dp_busy_at_resume: bool,
+) {
+    struct ResumeFullSyncBackend {
+        outcome: PostYieldResumeOutcome,
+    }
+
+    impl RenderBackend for ResumeFullSyncBackend {
+        fn create(&mut self, _cfg: &RenderConfig) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        no_rust_hidden_sidecar!();
+
+        fn process_task(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+        ) -> Result<FrameStatus, RenderError> {
+            panic!("resumable fixture must use process_task_chunk")
+        }
+
+        fn process_task_chunk(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+            step: fn64_render::RenderTaskStep,
+        ) -> Result<fn64_render::RenderTaskChunkStatus, RenderError> {
+            match (self.outcome, step) {
+                (_, fn64_render::RenderTaskStep::Start) => Ok(
+                    fn64_render::RenderTaskChunkStatus::Continue(
+                        fn64_render::RenderTaskContinuation::new(20),
+                    ),
+                ),
+                (
+                    PostYieldResumeOutcome::ImmediateComplete,
+                    fn64_render::RenderTaskStep::Resume(token),
+                ) if token.get() == 20 => Ok(fn64_render::RenderTaskChunkStatus::Complete),
+                (
+                    PostYieldResumeOutcome::ContinueThenComplete
+                    | PostYieldResumeOutcome::ContinueThenSecondYield,
+                    fn64_render::RenderTaskStep::Resume(token),
+                ) if token.get() == 20 => Ok(fn64_render::RenderTaskChunkStatus::Continue(
+                    fn64_render::RenderTaskContinuation::new(21),
+                )),
+                (
+                    PostYieldResumeOutcome::ContinueThenComplete,
+                    fn64_render::RenderTaskStep::Resume(token),
+                ) if token.get() == 21 => Ok(fn64_render::RenderTaskChunkStatus::Complete),
+                other => panic!("unexpected render task step: {other:?}"),
+            }
+        }
+
+        fn task_chunking(&self) -> fn64_render::RenderTaskChunking {
+            fn64_render::RenderTaskChunking::Resumable
+        }
+
+        fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
+            // Cumulative: remains Reached after chunk 1 committed FullSync.
+            fn64_render::DpFullSyncStatus::Reached
+        }
+
+        fn present(
+            &mut self,
+            _request: fn64_render::PresentRequest<'_>,
+        ) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        fn resize(&mut self, _w: u32, _h: u32) {}
+
+        fn supported_ucodes(&self) -> &[UcodeId] {
+            &[]
+        }
+    }
+
+    impl RawDpcBackend for ResumeFullSyncBackend {}
+    impl SettingsSink for ResumeFullSyncBackend {}
+
+    const HEADER_OFF: usize = 0x40;
+    const YIELD_DATA: u32 = 0x200;
+    const YIELD_SIZE: u32 = 0x80;
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; 0x400];
+    for (field, value) in [
+        (0x00, fn64_runtime::M_GFXTASK),
+        (0x38, YIELD_DATA),
+        (0x3c, YIELD_SIZE),
+    ] {
+        rdram[HEADER_OFF + field..HEADER_OFF + field + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x8000_0000 + HEADER_OFF as u64;
+    admit_synthetic_hle_task(&mut rdram, HEADER_OFF, &mut ctx);
+    prepare_renderer_rdram(&mut rdram);
+    set_render_backend(Box::new(ResumeFullSyncBackend { outcome }), rdram.len());
+
+    // 1. Start chunk commits FullSync (`Reached`) and returns `Continue(20)`.
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+
+    // 2. First SIG0 yield schedules SP then DP FullSync.
+    unsafe { osSpTaskYield_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    advance_hle_render_task();
+    let sp_deadline = crate::next_device_deadline().expect("yield SP deadline scheduled");
+    crate::advance_virtual_time(sp_deadline);
+    let dp_deadline = crate::next_device_deadline().expect("yield DP FullSync deadline scheduled");
+    with_host(|host| {
+        assert!(host
+            .device_fabric
+            .interrupt_pending(fn64_runtime::InterruptSource::Sp));
+        assert!(host.device_fabric.snapshot().dp_busy);
+        host.device_fabric
+            .clear_interrupt(fn64_runtime::InterruptSource::Sp);
+    });
+    if !keep_dp_busy_at_resume {
+        crate::advance_virtual_time(dp_deadline);
+        with_host(|host| {
+            assert!(host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Dp));
+            host.device_fabric
+                .clear_interrupt(fn64_runtime::InterruptSource::Dp);
+        });
+    }
+    unsafe { osSpTaskYielded_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, u64::from(fn64_runtime::OS_TASK_YIELDED));
+
+    // 3. Reload & resume the yielded task.
+    unsafe { osSpTaskLoad_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+
+    match outcome {
+        PostYieldResumeOutcome::ImmediateComplete => {}
+        PostYieldResumeOutcome::ContinueThenComplete => {
+            advance_hle_render_task();
+        }
+        PostYieldResumeOutcome::ContinueThenSecondYield => {
+            unsafe { osSpTaskYield_recomp(rdram.as_mut_ptr(), &mut ctx) };
+            advance_hle_render_task();
+        }
+    }
+
+    // 4. Advance all remaining deadlines:
+    //    - If yield DP was still pending, it delivers exactly once alongside SP.
+    //    - If yield DP was already delivered & acked, SP completes with ZERO duplicate DP.
+    let mut dp_deliveries = 0u32;
+    let mut sp_deliveries = 0u32;
+    while let Some(deadline) = crate::next_device_deadline() {
+        crate::advance_virtual_time(deadline);
+        with_host(|host| {
+            if host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Dp)
+            {
+                dp_deliveries += 1;
+                host.device_fabric
+                    .clear_interrupt(fn64_runtime::InterruptSource::Dp);
+            }
+            if host
+                .device_fabric
+                .interrupt_pending(fn64_runtime::InterruptSource::Sp)
+            {
+                sp_deliveries += 1;
+                host.device_fabric
+                    .clear_interrupt(fn64_runtime::InterruptSource::Sp);
+            }
+        });
+    }
+    assert_eq!(sp_deliveries, 1, "resumed phase must deliver SP once");
+    assert_eq!(
+        dp_deliveries,
+        u32::from(keep_dp_busy_at_resume),
+        "already-scheduled yield DP FullSync must never be scheduled a second time"
+    );
+    drop_backends();
+}
+
+#[test]
+fn hle_yield_reached_full_sync_resume_immediate_complete_delivered_dp_does_not_duplicate() {
+    run_yield_resume_completion_full_sync_scenario(PostYieldResumeOutcome::ImmediateComplete, false);
+}
+
+#[test]
+fn hle_yield_reached_full_sync_resume_immediate_complete_pending_dp_avoids_dp_busy() {
+    run_yield_resume_completion_full_sync_scenario(PostYieldResumeOutcome::ImmediateComplete, true);
+}
+
+#[test]
+fn hle_yield_reached_full_sync_resume_continue_then_complete_delivered_dp_does_not_duplicate() {
+    run_yield_resume_completion_full_sync_scenario(
+        PostYieldResumeOutcome::ContinueThenComplete,
+        false,
+    );
+}
+
+#[test]
+fn hle_yield_reached_full_sync_resume_continue_then_complete_pending_dp_avoids_dp_busy() {
+    run_yield_resume_completion_full_sync_scenario(
+        PostYieldResumeOutcome::ContinueThenComplete,
+        true,
+    );
+}
+
+#[test]
+fn hle_yield_reached_full_sync_resume_second_yield_delivered_dp_does_not_duplicate() {
+    run_yield_resume_completion_full_sync_scenario(
+        PostYieldResumeOutcome::ContinueThenSecondYield,
+        false,
+    );
+}
+
+#[test]
+fn hle_yield_reached_full_sync_resume_second_yield_pending_dp_avoids_dp_busy() {
+    run_yield_resume_completion_full_sync_scenario(
+        PostYieldResumeOutcome::ContinueThenSecondYield,
+        true,
+    );
+}
+
 #[test]
 fn direct_imem_chunk_yield_public_resume_completes_with_resumed_generation_owner() {
     use std::sync::{Arc, Mutex};

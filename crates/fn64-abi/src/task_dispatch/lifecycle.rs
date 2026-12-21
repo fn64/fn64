@@ -1096,7 +1096,7 @@ pub(crate) fn advance_hle_render_task() {
         let completion_latency = pending.completion_latency;
         let task_addr = pending.task_addr;
         let rspboot_state = pending.rspboot_state.clone();
-        let dp_full_sync = if pending.dp_full_sync_scheduled { fn64_render::DpFullSyncStatus::NotReached } else { pending.dp_full_sync };
+        let dp_full_sync = unscheduled_hle_dp_full_sync(pending.dp_full_sync, pending.dp_full_sync_scheduled);
         pending.dp_full_sync_scheduled |= dp_full_sync == fn64_render::DpFullSyncStatus::Reached;
         let observation = pending.guest_task_observation.take();
         HLE_RENDER_CONTINUATION.with(|cell| cell.replace(Some(pending)));
@@ -1130,10 +1130,9 @@ pub(crate) fn advance_hle_render_task() {
             retain_running_hle_continuation(pending, result, "resume HLE chunk")
         }
         fn64_render::RenderTaskChunkStatus::Complete => {
-            let full_sync = merge_dp_full_sync(
-                pending.dp_full_sync,
-                result.dp_full_sync,
-                "complete HLE chunk",
+            let full_sync = unscheduled_hle_dp_full_sync(
+                merge_dp_full_sync(pending.dp_full_sync, result.dp_full_sync, "complete HLE chunk"),
+                pending.dp_full_sync_scheduled,
             );
             crate::pi::finish_live_rcp_task(
                 rcp_completion_plan(full_sync, "complete HLE chunk"),
@@ -3426,9 +3425,10 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                 .saturating_add(1);
             let result = unsafe { dispatch_gfx_task_chunk(rdram, &hle_header, step, output_addr) };
             match result.status {
-                fn64_render::RenderTaskChunkStatus::Complete => {
-                    merge_dp_full_sync(prior_full_sync, result.dp_full_sync, "complete HLE task")
-                }
+                fn64_render::RenderTaskChunkStatus::Complete => unscheduled_hle_dp_full_sync(
+                    merge_dp_full_sync(prior_full_sync, result.dp_full_sync, "complete HLE task"),
+                    prior_full_sync_scheduled,
+                ),
                 fn64_render::RenderTaskChunkStatus::Continue(token) => {
                     crate::pi::begin_live_rcp_task().unwrap_or_else(|error| {
                         panic!("osSpTaskStartGo_recomp chunked HLE admission: {error}")

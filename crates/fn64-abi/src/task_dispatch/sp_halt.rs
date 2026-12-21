@@ -1,5 +1,19 @@
 use super::*;
 
+/// Suppress duplicate DP FullSync scheduling on any HLE continuation exit path
+/// (`SIG0` yield, resumed completion, or CPU `SP_SET_HALT`) once the task's
+/// cumulative `DpFullSyncStatus::Reached` has already been scheduled.
+pub(super) fn unscheduled_hle_dp_full_sync(
+    full_sync: fn64_render::DpFullSyncStatus,
+    already_scheduled: bool,
+) -> fn64_render::DpFullSyncStatus {
+    if already_scheduled {
+        fn64_render::DpFullSyncStatus::NotReached
+    } else {
+        full_sync
+    }
+}
+
 /// Settle all in-flight SP task ownership when the guest CPU issues an
 /// effective `SP_SET_HALT` (`SP_SET_HALT` without `SP_CLR_HALT`).
 ///
@@ -37,8 +51,8 @@ fn cancel_running_hle_continuation_on_cpu_halt() {
         }
     });
 
-    if pending.dp_full_sync == fn64_render::DpFullSyncStatus::Reached
-        && !pending.dp_full_sync_scheduled
+    if unscheduled_hle_dp_full_sync(pending.dp_full_sync, pending.dp_full_sync_scheduled)
+        == fn64_render::DpFullSyncStatus::Reached
     {
         crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
             panic!("CPU SP_SET_HALT failed to schedule already-reached HLE DP FullSync: {error}")
