@@ -11,14 +11,18 @@
 //!    without executing unknown branches, unsupported instructions, `tlbwr`,
 //!    unaligned/MMIO accesses, or writes to executed instruction words.
 //! 3. All 32 VR4300 TLB entries (`0..32`) are explicitly written via `tlbwi`
-//!    before the transfer. Each entry is either:
+//!    before the transfer. Every entry must have a concrete `PageMask` in the
+//!    7 VR4300 page masks (zero reserved bits; boot-entry `CP0 PageMask` starts
+//!    at `0` per `docs/HARDWARE-AMBIGUITY.md` #16 matching `RecompContext::new`
+//!    and `derive_cic_boot_context`, while any write of an unknown or
+//!    unsupported `PageMask` fails closed) and concrete `EntryHi`, `EntryLo0`,
+//!    and `EntryLo1`. Each entry is either:
 //!    - a parked invalid KSEG0/KSEG1 entry (`0x8000_0000 <= EntryHi < 0xc000_0000`,
 //!      `EntryLo0.V == 0`, `EntryLo1.V == 0`), which cannot match any `KUSEG` or
 //!      `KSEG2` virtual address under any valid VR4300 `PageMask` or `ASID`
 //!      (VR4300 User's Manual §6.3–6.4: `PageMask` masks at most bits `[24:13]`,
 //!      leaving bits `[31:25]` unconditionally compared), or
-//!    - an active entry with concrete `PageMask` in the 7 VR4300 page masks
-//!      (zero reserved bits), concrete `EntryHi`, `EntryLo0`, and `EntryLo1`.
+//!    - an active entry.
 //! 4. Runtime-delegated address translation via
 //!    [`fn64_cpu_runtime::runtime::RecompContext::translate_instruction_address_diagnostic_v1`]
 //!    maps `target_va` uniquely to `target_physical` without faults, unsupported
@@ -53,8 +57,6 @@ use crate::snapshot::derive_boot_authority_roots;
 use fn64_cpu_runtime::decoder::{decode, Instruction, Reg};
 use fn64_cpu_runtime::runtime::RecompContext;
 use std::collections::{BTreeMap, BTreeSet};
-
-mod secondary;
 
 const RDRAM_WINDOW_BYTES: u32 = 0x0080_0000;
 const MIN_KUSEG_VA: u32 = 0x0000_1000;
@@ -112,10 +114,11 @@ struct RecordedTlbSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValidatedTlbSlot {
-    /// Parked in KSEG0/KSEG1 with both `V` bits clear; mathematically disjoint
-    /// from all `KUSEG`/`KSEG2` addresses under every valid VR4300 `PageMask`
-    /// and every ASID.
+    /// Parked in KSEG0/KSEG1 with both `V` bits clear and a concrete,
+    /// supported `PageMask`; mathematically disjoint from all `KUSEG`/`KSEG2`
+    /// addresses under every valid VR4300 `PageMask` and every ASID.
     ParkedInvalid {
+        page_mask: u32,
         entry_hi: u32,
         entry_lo0: u32,
         entry_lo1: u32,
@@ -131,6 +134,10 @@ enum ValidatedTlbSlot {
 
 impl ValidatedTlbSlot {
     fn from_recorded(slot: RecordedTlbSlot) -> Option<Self> {
+        let page_mask = slot.page_mask.concrete()?;
+        if (page_mask & !PAGE_MASK_BITS) != 0 || !SUPPORTED_PAGE_MASKS.contains(&page_mask) {
+            return None;
+        }
         let entry_hi = slot.entry_hi.concrete()?;
         let entry_lo0 = slot.entry_lo0.concrete()?;
         let entry_lo1 = slot.entry_lo1.concrete()?;
@@ -138,14 +145,11 @@ impl ValidatedTlbSlot {
         let both_invalid = (entry_lo0 & ENTRY_LO_VALID == 0) && (entry_lo1 & ENTRY_LO_VALID == 0);
         if is_kseg0_or_kseg1 && both_invalid {
             return Some(Self::ParkedInvalid {
+                page_mask,
                 entry_hi,
                 entry_lo0,
                 entry_lo1,
             });
-        }
-        let page_mask = slot.page_mask.concrete()?;
-        if (page_mask & !PAGE_MASK_BITS) != 0 || !SUPPORTED_PAGE_MASKS.contains(&page_mask) {
-            return None;
         }
         Some(Self::Active {
             page_mask,
@@ -337,7 +341,12 @@ impl<'a> BootPrefixEvaluator<'a> {
             cop0_index: SymVal::Unknown,
             cop0_entry_lo0: SymVal::Unknown,
             cop0_entry_lo1: SymVal::Unknown,
-            cop0_page_mask: SymVal::Unknown,
+            // Boot-entry `CP0 PageMask` is initialized to 0 (4 KiB) to match
+            // `RecompContext::new()` and `derive_cic_boot_context` (see
+            // `docs/HARDWARE-AMBIGUITY.md` #16; VR4300 Cold Reset leaves
+            // `PageMask` undefined, while libultra `osUnmapTLBAll` parks slots
+            // 0..=30 without an explicit `mtc0 *, PageMask`).
+            cop0_page_mask: SymVal::Concrete(0),
             cop0_wired: SymVal::Unknown,
             cop0_entry_hi: SymVal::Unknown,
             tlb_slots: [None; 32],
@@ -709,113 +718,6 @@ impl<'a> BootPrefixEvaluator<'a> {
         self.execute_non_control(delay_inst)
     }
 
-    pub(super) fn seed_for_leaf_probe(
-        &mut self,
-        args: [u32; 4],
-        sp: u32,
-        ra: u32,
-        stack_words: &[(i16, u32)],
-    ) -> Option<()> {
-        for (idx, &val) in args.iter().enumerate() {
-            self.gpr[4 + idx] = SymVal::Concrete(val);
-        }
-        self.gpr[29] = SymVal::Concrete(sp);
-        self.gpr[31] = SymVal::Concrete(ra);
-        for &(off, val) in stack_words {
-            let addr = sp.wrapping_add(i32::from(off) as u32);
-            self.write_mem_word(addr, SymVal::Concrete(val))?;
-        }
-        Some(())
-    }
-
-    pub(super) fn cop0_entry_hi_value(&self) -> SymVal {
-        self.cop0_entry_hi
-    }
-
-    pub(super) fn tlb_slot(&self, idx: usize) -> Option<RecordedTlbSlot> {
-        self.tlb_slots.get(idx).copied().flatten()
-    }
-
-    pub(super) fn run_leaf_until_return(
-        &mut self,
-        entry_pc: u32,
-        sentinel_ra: u32,
-        max_steps: usize,
-    ) -> Option<()> {
-        let mut pc = entry_pc;
-        let limit = self.steps.saturating_add(max_steps);
-        while self.steps < limit {
-            let word = self.fetch_boot_word(pc)?;
-            let inst = decode(word);
-            self.steps += 1;
-            match inst {
-                Instruction::Beq { rs, rt, off } => {
-                    let taken = self.read_gpr(rs).concrete()? == self.read_gpr(rt).concrete()?;
-                    let target = branch_target(pc, off)?;
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    pc = if taken { target } else { pc.checked_add(8)? };
-                }
-                Instruction::Bne { rs, rt, off } => {
-                    let taken = self.read_gpr(rs).concrete()? != self.read_gpr(rt).concrete()?;
-                    let target = branch_target(pc, off)?;
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    pc = if taken { target } else { pc.checked_add(8)? };
-                }
-                Instruction::Blez { rs, off } => {
-                    let taken = (self.read_gpr(rs).concrete()? as i32) <= 0;
-                    let target = branch_target(pc, off)?;
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    pc = if taken { target } else { pc.checked_add(8)? };
-                }
-                Instruction::Bgtz { rs, off } => {
-                    let taken = (self.read_gpr(rs).concrete()? as i32) > 0;
-                    let target = branch_target(pc, off)?;
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    pc = if taken { target } else { pc.checked_add(8)? };
-                }
-                Instruction::Bltz { rs, off } => {
-                    let taken = (self.read_gpr(rs).concrete()? as i32) < 0;
-                    let target = branch_target(pc, off)?;
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    pc = if taken { target } else { pc.checked_add(8)? };
-                }
-                Instruction::Bgez { rs, off } => {
-                    let taken = (self.read_gpr(rs).concrete()? as i32) >= 0;
-                    let target = branch_target(pc, off)?;
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    pc = if taken { target } else { pc.checked_add(8)? };
-                }
-                Instruction::J { target } => {
-                    let dest = jump_target(pc, target);
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    pc = dest;
-                }
-                Instruction::Jr { rs: 31 } => {
-                    let target = self.read_gpr(31).concrete()?;
-                    if target != sentinel_ra {
-                        return None;
-                    }
-                    self.execute_delay_slot(pc.checked_add(4)?)?;
-                    return Some(());
-                }
-                Instruction::Jal { .. }
-                | Instruction::Jr { .. }
-                | Instruction::Jalr { .. }
-                | Instruction::Beql { .. }
-                | Instruction::Bnel { .. }
-                | Instruction::Blezl { .. }
-                | Instruction::Bgtzl { .. }
-                | Instruction::Bltzl { .. }
-                | Instruction::Bgezl { .. } => return None,
-                other => {
-                    self.execute_non_control(other)?;
-                    pc = pc.checked_add(4)?;
-                }
-            }
-        }
-        None
-    }
-
     fn run(mut self, entry_pc: u32) -> Option<BootPrefixTransfer> {
         let mut pc = entry_pc;
         while self.steps < MAX_BOOT_PREFIX_STEPS {
@@ -1025,13 +927,14 @@ fn build_validated_runtime(
         runtime.write_cop0(0, index as u32);
         match slot {
             ValidatedTlbSlot::ParkedInvalid {
+                page_mask,
                 entry_hi,
                 entry_lo0,
                 entry_lo1,
             } => {
                 runtime.write_cop0(2, entry_lo0);
                 runtime.write_cop0(3, entry_lo1);
-                runtime.write_cop0(5, 0);
+                runtime.write_cop0(5, page_mask);
                 runtime.write_cop0(10, entry_hi);
             }
             ValidatedTlbSlot::Active {
@@ -1277,6 +1180,23 @@ fn alias_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32, root: 
     true
 }
 
+fn verify_alias_view_gate7(
+    bank_name: &str,
+    alias_bytes: &[u8],
+    alias_va_start: u32,
+    alias_va_end: u32,
+    target_va: u32,
+) -> bool {
+    let Some(alias_roots) =
+        derive_boot_authority_roots(alias_bytes, alias_va_start, alias_va_end, target_va)
+    else {
+        return false;
+    };
+    let alias_closure =
+        build_cfg_value_set_closed(bank_name, alias_bytes, alias_va_start, &alias_roots);
+    alias_cfg_decodes_cleanly(&alias_closure.cfg, alias_bytes, alias_va_start, target_va)
+}
+
 /// Recover a proven boot-installed TLB execution view backed by unmodified
 /// bytes of `boot`, when the boot prefix deterministically initializes all 32
 /// TLB slots and transfers to a corroborated `KUSEG`/`KSEG2` entry point.
@@ -1332,6 +1252,7 @@ pub fn scan_boot_tlb_alias_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootTl
     // Gate 3: all 32 TLB slots must have been explicitly written via `tlbwi`
     // and every slot must validate as either parked-invalid or concrete-active.
     let mut validated_slots = [ValidatedTlbSlot::ParkedInvalid {
+        page_mask: 0,
         entry_hi: KSEG0_START,
         entry_lo0: 0,
         entry_lo1: 0,
@@ -1423,15 +1344,11 @@ pub fn scan_boot_tlb_alias_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootTl
     // Gate 7: the admitted alias view must decode cleanly from `target_va`
     // (and any `osCreateThread` / semantic-callback entries inside it).
     let bank_name = "boot_tlb_alias_0".to_owned();
-    let alias_roots =
-        derive_boot_authority_roots(alias_bytes, alias_va_start, alias_va_end, transfer.target_va)
-            .unwrap_or_else(|| vec![transfer.target_va]);
-    let alias_closure =
-        build_cfg_value_set_closed(&bank_name, alias_bytes, alias_va_start, &alias_roots);
-    if !alias_cfg_decodes_cleanly(
-        &alias_closure.cfg,
+    if !verify_alias_view_gate7(
+        &bank_name,
         alias_bytes,
         alias_va_start,
+        alias_va_end,
         transfer.target_va,
     ) {
         return report;
@@ -1466,832 +1383,8 @@ pub fn scan_boot_tlb_alias_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootTl
     )
     .expect("first conclusion for boot_tlb_alias bank");
     report.admitted_banks = 1;
-
-    // Attempt secondary TLB-mapped bank recovery from verified
-    // `PI-DMA -> osMapTLB` pairs inside `boot_tlb_alias_0`.
-    let primary_active_slots: BTreeSet<u8> = validated_slots
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, slot)| matches!(slot, ValidatedTlbSlot::Active { .. }).then_some(idx as u8))
-        .collect();
-    let secondary_ctx = secondary::PrimaryAliasContext {
-        rom,
-        boot_va_start,
-        boot_va_end,
-        alias_bank: &bank_name,
-        alias_bytes,
-        alias_va_start,
-        alias_va_end,
-        alias_cfg: &alias_closure.cfg,
-        primary_active_slots,
-    };
-    report.admitted_banks += secondary::scan_secondary_tlb_mapped_banks(&secondary_ctx, db);
     report
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::banks::{discover_boot_bank, BOOT_COPY_ROM_START, BOOT_COPY_SIZE};
-    use crate::{run_discovery_auto, DiscoveryStrategy};
-
-    // Minimal MIPS instruction encoders for clean-room synthetic fixtures.
-    const NOP: u32 = 0x0000_0000;
-    const TLBWI: u32 = 0x4200_0002;
-    const TLBWR: u32 = 0x4200_0006;
-    const BREAK: u32 = 0x0000_000d;
-
-    fn lui(rt: u32, imm: u16) -> u32 {
-        (0x0f << 26) | (rt << 16) | u32::from(imm)
-    }
-    fn ori(rt: u32, rs: u32, imm: u16) -> u32 {
-        (0x0d << 26) | (rs << 21) | (rt << 16) | u32::from(imm)
-    }
-    fn addiu(rt: u32, rs: u32, imm: i16) -> u32 {
-        (0x09 << 26) | (rs << 21) | (rt << 16) | u32::from(imm as u16)
-    }
-    fn addi(rt: u32, rs: u32, imm: i16) -> u32 {
-        (0x08 << 26) | (rs << 21) | (rt << 16) | u32::from(imm as u16)
-    }
-    fn and_r(rd: u32, rs: u32, rt: u32) -> u32 {
-        (rs << 21) | (rt << 16) | (rd << 11) | 0x24
-    }
-    fn or_r(rd: u32, rs: u32, rt: u32) -> u32 {
-        (rs << 21) | (rt << 16) | (rd << 11) | 0x25
-    }
-    fn sltu(rd: u32, rs: u32, rt: u32) -> u32 {
-        (rs << 21) | (rt << 16) | (rd << 11) | 0x2b
-    }
-    fn srl(rd: u32, rt: u32, sa: u32) -> u32 {
-        (rt << 16) | (rd << 11) | ((sa & 31) << 6) | 0x02
-    }
-    fn lw(rt: u32, base: u32, off: i16) -> u32 {
-        (0x23 << 26) | (base << 21) | (rt << 16) | u32::from(off as u16)
-    }
-    fn sw(rt: u32, base: u32, off: i16) -> u32 {
-        (0x2b << 26) | (base << 21) | (rt << 16) | u32::from(off as u16)
-    }
-    fn beq(rs: u32, rt: u32, off: i16) -> u32 {
-        (0x04 << 26) | (rs << 21) | (rt << 16) | u32::from(off as u16)
-    }
-    fn bne(rs: u32, rt: u32, off: i16) -> u32 {
-        (0x05 << 26) | (rs << 21) | (rt << 16) | u32::from(off as u16)
-    }
-    fn jal(target: u32) -> u32 {
-        (0x03 << 26) | ((target >> 2) & 0x03ff_ffff)
-    }
-    fn jr(rs: u32) -> u32 {
-        (rs << 21) | 0x08
-    }
-    fn jalr(rd: u32, rs: u32) -> u32 {
-        (rs << 21) | (rd << 11) | 0x09
-    }
-    fn mfc0(rt: u32, cop0d: u32) -> u32 {
-        (0x10 << 26) | (rt << 16) | (cop0d << 11)
-    }
-    fn mtc0(rt: u32, cop0d: u32) -> u32 {
-        (0x10 << 26) | (0x04 << 21) | (rt << 16) | (cop0d << 11)
-    }
-
-    const ZERO: u32 = 0;
-    const AT: u32 = 1;
-    const V0: u32 = 2;
-    const A0: u32 = 4;
-    const A1: u32 = 5;
-    const A2: u32 = 6;
-    const A3: u32 = 7;
-    const T0: u32 = 8;
-    const T1: u32 = 9;
-    const T5: u32 = 13;
-    const T6: u32 = 14;
-    const T7: u32 = 15;
-    const T8: u32 = 24;
-    const T9: u32 = 25;
-    const SP: u32 = 29;
-    const RA: u32 = 31;
-
-    /// Build a minimal valid big-endian N64 ROM image with a known CIC-6102
-    /// IPL3 header (using `Ipl3Build::Cic6102` bytes if available, or by
-    /// directly seeding `FactDb` for unit tests).
-    fn make_synthetic_rom_with_boot_words(
-        entry_point: u32,
-        placements: &[(u32, &[u32])],
-    ) -> (NormalizedRom, FactDb) {
-        let total_len = (BOOT_COPY_ROM_START + BOOT_COPY_SIZE) as usize;
-        let mut bytes = vec![0u8; total_len];
-        bytes[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        bytes[8..12].copy_from_slice(&entry_point.to_be_bytes());
-        for &(va, words) in placements {
-            assert!(va >= entry_point);
-            let mut rom_off = BOOT_COPY_ROM_START as usize + (va - entry_point) as usize;
-            for &word in words {
-                bytes[rom_off..rom_off + 4].copy_from_slice(&word.to_be_bytes());
-                rom_off += 4;
-            }
-        }
-        let rom = crate::normalize(&bytes).expect("synthetic ROM normalizes");
-        let mut db = FactDb::new();
-        let mapping = db.insert(Fact::RomMapping {
-            bank: BOOT_BANK.to_owned(),
-            rom_space: RomAddressSpace::Physical,
-            rom_start: BOOT_COPY_ROM_START,
-            rom_end: BOOT_COPY_ROM_START + BOOT_COPY_SIZE,
-            va_start: entry_point,
-            va_end: entry_point + BOOT_COPY_SIZE,
-        });
-        let entry_addr = BankAddr::new(BOOT_BANK, entry_point);
-        let entry_fact = db.insert(Fact::FunctionEntryClaim {
-            target: entry_addr.clone(),
-            detector: crate::facts::CandidateDetector::HardwareEntrypoint,
-            evidence: crate::facts::FunctionEntryEvidence::RomHeaderEntrypoint,
-            proposed_state: ProofState::Proven,
-        });
-        db.conclude(
-            format!("bank:{BOOT_BANK}"),
-            ProofState::Proven,
-            vec![mapping],
-            "synthetic_test_boot",
-        )
-        .unwrap();
-        db.conclude(
-            crate::facts::function_entry_subject(&entry_addr),
-            ProofState::Proven,
-            vec![entry_fact],
-            "synthetic_test_boot_entry",
-        )
-        .unwrap();
-        (rom, db)
-    }
-
-    /// Standard leaf helper mirroring libultra `osMapTLB(index, pageMask, vaddr, evenPaddr, oddPaddr, asid_flags)`
-    /// where `flags` has bits `[2:0]` (`7` -> `D=1, V=1, G=1`) and `-1` marks an invalid half-page.
-    fn os_map_tlb_helper_words() -> Vec<u32> {
-        vec![
-            lw(T8, SP, 16),          // +0x00: oddPaddr
-            addi(T0, ZERO, 7),       // +0x04
-            lw(T9, SP, 20),          // +0x08: flags
-            addi(T7, ZERO, -1),      // +0x0c
-            and_r(T9, T9, T0),       // +0x10
-            ori(T9, T9, 0x0018),     // +0x14: C=3 (cached)
-            mfc0(T0, 10),            // +0x18: save EntryHi
-            mtc0(A0, 0),             // +0x1c: Index
-            mtc0(A1, 5),             // +0x20: PageMask
-            mtc0(A2, 10),            // +0x24: EntryHi
-            beq(A3, T7, 5),          // +0x28 -> +0x40
-            addi(T6, ZERO, 1),       // +0x2c: G=1, V=0
-            srl(T5, A3, 6),          // +0x30
-            or_r(T5, T5, T9),        // +0x34
-            beq(ZERO, ZERO, 2),      // +0x38 -> +0x44
-            mtc0(T5, 2),             // +0x3c: EntryLo0
-            mtc0(T6, 2),             // +0x40: EntryLo0 = 1 (invalid, global)
-            beq(T8, T7, 4),          // +0x44 -> +0x58
-            mtc0(T6, 3),             // +0x48: EntryLo1 = 1 (invalid, global)
-            srl(T5, T8, 6),          // +0x4c
-            or_r(T5, T5, T9),        // +0x50
-            mtc0(T5, 3),             // +0x54: EntryLo1
-            TLBWI,                   // +0x58
-            NOP,                     // +0x5c
-            NOP,                     // +0x60
-            mtc0(T0, 10),            // +0x64: restore EntryHi
-            jr(RA),                  // +0x68
-            NOP,                     // +0x6c
-        ]
-    }
-
-    struct StubSpec {
-        sp: u32,
-        bss_range: Option<(u32, u32)>,
-        unmap_start_index: i16,
-        map_index: i16,
-        page_mask: u32,
-        vaddr: u32,
-        even_paddr: u32,
-        odd_paddr: u32,
-        flags: i16,
-        target_va: u32,
-        use_tlbwr: bool,
-        via_call: bool,
-        set_concrete_entry_hi: Option<u32>,
-    }
-
-    fn build_stub_words(spec: &StubSpec, helper_va: u32) -> Vec<u32> {
-        let mut w = Vec::new();
-        w.push(lui(SP, (spec.sp >> 16) as u16));
-        w.push(ori(SP, SP, (spec.sp & 0xffff) as u16));
-        if let Some((bss_start, bss_end)) = spec.bss_range {
-            w.push(lui(T0, (bss_start >> 16) as u16));
-            w.push(ori(T0, T0, (bss_start & 0xffff) as u16));
-            w.push(lui(T1, (bss_end >> 16) as u16));
-            w.push(ori(T1, T1, (bss_end & 0xffff) as u16));
-            w.push(beq(T0, T1, 5));
-            w.push(NOP);
-            // loop body:
-            w.push(addiu(T0, T0, 4));
-            w.push(sltu(AT, T0, T1));
-            w.push(bne(AT, ZERO, -3));
-            w.push(sw(ZERO, T0, -4));
-        }
-        if spec.unmap_start_index >= 0 {
-            w.push(addiu(A0, ZERO, spec.unmap_start_index));
-            let loop_idx = w.len() as i32;
-            w.push(mfc0(T0, 10));
-            w.push(mtc0(A0, 0));
-            w.push(lui(T1, 0x8000));
-            w.push(mtc0(T1, 10));
-            w.push(mtc0(ZERO, 2));
-            w.push(mtc0(ZERO, 3));
-            w.push(NOP);
-            w.push(if spec.use_tlbwr { TLBWR } else { TLBWI });
-            w.push(NOP);
-            w.push(mtc0(T0, 10));
-            w.push(NOP);
-            let branch_idx = w.len() as i32;
-            let off = (loop_idx - (branch_idx + 1)) as i16;
-            w.push(bne(A0, ZERO, off));
-            w.push(addi(A0, A0, -1));
-        }
-        w.push(addiu(A0, ZERO, spec.map_index));
-        w.push(lui(A1, (spec.page_mask >> 16) as u16));
-        w.push(ori(A1, A1, (spec.page_mask & 0xffff) as u16));
-        w.push(lui(A2, (spec.vaddr >> 16) as u16));
-        w.push(ori(A2, A2, (spec.vaddr & 0xffff) as u16));
-        if spec.even_paddr == u32::MAX {
-            w.push(addiu(A3, ZERO, -1));
-        } else {
-            w.push(lui(A3, (spec.even_paddr >> 16) as u16));
-            w.push(ori(A3, A3, (spec.even_paddr & 0xffff) as u16));
-        }
-        if spec.odd_paddr == u32::MAX {
-            w.push(addiu(T1, ZERO, -1));
-        } else {
-            w.push(lui(T1, (spec.odd_paddr >> 16) as u16));
-            w.push(ori(T1, T1, (spec.odd_paddr & 0xffff) as u16));
-        }
-        w.push(sw(T1, SP, 16));
-        w.push(addiu(T0, ZERO, spec.flags));
-        w.push(jal(helper_va));
-        w.push(sw(T0, SP, 20));
-        if let Some(eh) = spec.set_concrete_entry_hi {
-            w.push(lui(T0, (eh >> 16) as u16));
-            w.push(ori(T0, T0, (eh & 0xffff) as u16));
-            w.push(mtc0(T0, 10));
-        }
-        w.push(lui(A0, (spec.target_va >> 16) as u16));
-        w.push(ori(A0, A0, (spec.target_va & 0xffff) as u16));
-        if spec.via_call {
-            w.push(jalr(RA, A0));
-        } else {
-            w.push(jr(A0));
-        }
-        w.push(NOP);
-        w.push(BREAK);
-        w
-    }
-
-    #[test]
-    fn admits_complete_32_slot_global_odd_page_alias_clipped_before_bss() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0010_2000;
-        let bss_start = 0x8005_0000;
-        let bss_end = 0x8006_0000;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x8006_8000,
-                bss_range: Some((bss_start, bss_end)),
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0000_0000,
-                even_paddr: u32::MAX,
-                odd_paddr: 0x0000_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![addiu(V0, ZERO, 42), jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
-        assert_eq!(report.transfers_examined, 1);
-        assert_eq!(report.admitted_banks, 1);
-
-        let mappings = db.proven_rom_mappings();
-        assert_eq!(mappings.len(), 2);
-        let alias = mappings
-            .iter()
-            .find_map(|fact| match fact {
-                Fact::RomMapping {
-                    bank,
-                    rom_start,
-                    rom_end,
-                    va_start,
-                    va_end,
-                    ..
-                } if bank == "boot_tlb_alias_0" => Some((*rom_start, *rom_end, *va_start, *va_end)),
-                _ => None,
-            })
-            .expect("admitted boot_tlb_alias_0 mapping");
-        // Must start at 0x0010_0400 (phys 0x400) and clip strictly BEFORE BSS 0x0005_0000.
-        assert_eq!(alias.0, BOOT_COPY_ROM_START);
-        assert_eq!(alias.1, BOOT_COPY_ROM_START + (0x0005_0000 - 0x0000_0400));
-        assert_eq!(alias.2, 0x0010_0400);
-        assert_eq!(alias.3, 0x0015_0000);
-    }
-
-    #[test]
-    fn admits_complete_32_slot_even_and_odd_1mib_alias_without_bss() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x800a_81b0;
-        let target_kuseg_va = 0x002a_81b0;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![addiu(V0, ZERO, 1), jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
-        assert_eq!(report.admitted_banks, 1);
-
-        let alias = db
-            .proven_rom_mappings()
-            .into_iter()
-            .find_map(|fact| match fact {
-                Fact::RomMapping {
-                    bank,
-                    va_start,
-                    va_end,
-                    rom_start,
-                    rom_end,
-                    ..
-                } if bank == "boot_tlb_alias_0" => Some((*rom_start, *rom_end, *va_start, *va_end)),
-                _ => None,
-            })
-            .expect("admitted alias");
-        // Full 1 MiB boot bank mapped contiguously across the 0x0030_0000 page boundary.
-        assert_eq!(alias.0, BOOT_COPY_ROM_START);
-        assert_eq!(alias.1, BOOT_COPY_ROM_START + BOOT_COPY_SIZE);
-        assert_eq!(alias.2, 0x0020_0400);
-        assert_eq!(alias.3, 0x0030_0400);
-    }
-
-    #[test]
-    fn admits_non_global_mapping_when_entry_hi_asid_is_proven_concrete() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000, // ASID = 0
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 6, // D=1, V=1, G=0!
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: Some(0x0000_0000), // ASID = 0 matches!
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
-        assert_eq!(report.admitted_banks, 1);
-
-        // Mismatched ASID (1 vs 0) must fail closed.
-        let mismatch_stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000, // ASID = 0
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 6, // G=0
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: Some(0x0000_0001), // ASID = 1 mismatches!
-            },
-            helper_va,
-        );
-        let (rom_mismatch, mut db_mismatch) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &mismatch_stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        assert_eq!(
-            scan_boot_tlb_alias_banks(&rom_mismatch, &mut db_mismatch).admitted_banks,
-            0
-        );
-    }
-
-    #[test]
-    fn refuses_when_only_one_tlb_slot_is_written() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: -1, // 0..30 left unwritten -> only 1/32 proven
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
-        assert_eq!(report.transfers_examined, 1);
-        assert_eq!(report.admitted_banks, 0);
-        assert_eq!(db.proven_rom_mappings().len(), 1);
-    }
-
-    #[test]
-    fn refuses_when_31_of_32_slots_are_written() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 29, // slot 30 left unwritten!
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
-        assert_eq!(report.admitted_banks, 0);
-    }
-
-    #[test]
-    fn refuses_non_global_mapping_when_entry_hi_is_unknown() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 6, // G=0 while EntryHi was restored from unknown initial value
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
-        assert_eq!(report.admitted_banks, 0);
-    }
-
-    #[test]
-    fn refuses_when_bss_write_overlaps_target_physical() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: Some((0x8000_1800, 0x8000_3000)), // overwrites target_phys_va!
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        let report = scan_boot_tlb_alias_banks(&rom, &mut db);
-        assert_eq!(report.admitted_banks, 0);
-    }
-
-    #[test]
-    fn refuses_unsupported_page_mask_and_tlbwr() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![jr(RA), NOP];
-
-        // Unsupported PageMask = 0x0000_2000
-        let bad_mask_stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x0000_2000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &bad_mask_stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        assert_eq!(scan_boot_tlb_alias_banks(&rom, &mut db).admitted_banks, 0);
-
-        // TLBWR in loop
-        let tlbwr_stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: true,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let (rom2, mut db2) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &tlbwr_stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        assert_eq!(scan_boot_tlb_alias_banks(&rom2, &mut db2).admitted_banks, 0);
-    }
-
-    #[test]
-    fn refuses_unclean_decode_at_alias_target() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-
-        let stub = build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        );
-        let helper = os_map_tlb_helper_words();
-        // Reserved / invalid opcode word at target
-        let bad_target = vec![0xffff_ffff];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &bad_target),
-            ],
-        );
-        assert_eq!(scan_boot_tlb_alias_banks(&rom, &mut db).admitted_banks, 0);
-    }
-
-    #[test]
-    fn refuses_self_modifying_boot_prefix_write() {
-        let entry = 0x8000_0400;
-        let helper_va = 0x8000_0500;
-        let target_phys_va = 0x8000_2000;
-        let target_kuseg_va = 0x0020_2000;
-
-        let mut stub = vec![
-            lui(T0, 0x8000),
-            ori(T0, T0, 0x0400),
-            sw(ZERO, T0, 0), // overwrites executed entry_point word!
-        ];
-        stub.extend(build_stub_words(
-            &StubSpec {
-                sp: 0x803f_ffc0,
-                bss_range: None,
-                unmap_start_index: 30,
-                map_index: 31,
-                page_mask: 0x001f_e000,
-                vaddr: 0x0020_0000,
-                even_paddr: 0x0000_0000,
-                odd_paddr: 0x0010_0000,
-                flags: 7,
-                target_va: target_kuseg_va,
-                use_tlbwr: false,
-                via_call: true,
-                set_concrete_entry_hi: None,
-            },
-            helper_va,
-        ));
-        let helper = os_map_tlb_helper_words();
-        let target_fn = vec![jr(RA), NOP];
-
-        let (rom, mut db) = make_synthetic_rom_with_boot_words(
-            entry,
-            &[
-                (entry, &stub),
-                (helper_va, &helper),
-                (target_phys_va, &target_fn),
-            ],
-        );
-        assert_eq!(scan_boot_tlb_alias_banks(&rom, &mut db).admitted_banks, 0);
-    }
-
-    #[test]
-    fn span_set_clips_around_multiple_written_ranges() {
-        let mut spans = SpanSet::default();
-        spans.insert(0x0000_1000, 0x0000_1004);
-        spans.insert(0x0000_1004, 0x0000_1008);
-        spans.insert(0x0005_0000, 0x0006_0000);
-        assert_eq!(spans.spans, vec![(0x1000, 0x1008), (0x5_0000, 0x6_0000)]);
-        assert_eq!(
-            spans.maximal_unwritten_subspan(0x0400, 0x10_0400, 0x2000),
-            Some((0x1008, 0x5_0000))
-        );
-        assert_eq!(
-            spans.maximal_unwritten_subspan(0x0400, 0x10_0400, 0x1004),
-            None
-        );
-    }
-
-    #[test]
-    fn refuses_unproven_boot_bank_without_panicking() {
-        let total_len = (BOOT_COPY_ROM_START + BOOT_COPY_SIZE) as usize;
-        let mut bytes = vec![0u8; total_len];
-        bytes[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        bytes[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
-        let rom = crate::normalize(&bytes).unwrap();
-        let mut db = FactDb::new();
-        let _ = discover_boot_bank(&rom, &mut db);
-        assert_eq!(
-            db.conclusion("bank:boot").unwrap().state,
-            ProofState::Open
-        );
-        assert_eq!(scan_boot_tlb_alias_banks(&rom, &mut db).admitted_banks, 0);
-        let auto = run_discovery_auto(&bytes).unwrap();
-        assert_eq!(auto.selected, DiscoveryStrategy::BootBankOpen);
-    }
-}
+mod tests;

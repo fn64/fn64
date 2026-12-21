@@ -817,3 +817,32 @@ that path.
   0 and pixel `x > 0` read zero or the prior pixel's cycle-1 output, and
   (b) an untextured two-cycle triangle blending `PRIMITIVE` and `ENVIRONMENT`
   by `LOD_FRACTION` under `max_level = 0` and `max_level = 2`.
+
+## 17. Boot-entry CP0 PageMask
+
+- **Decision.** At the IPL3-to-header-entry handoff, fn64 models CP0 `PageMask`
+  (`$5`) as `0` (4 KiB pages): `RecompContext::new()`
+  (`crates/fn64-cpu-runtime/src/runtime/mod.rs`), `derive_cic_boot_context`
+  (`tools/corpus-reel/src/boot.rs`), and `BootPrefixEvaluator::new`
+  (`crates/fn64-discover-core/src/banks/boot_tlb_alias/mod.rs`) all initialize
+  `cop0_page_mask` to `0`. `BootTlbAlias` still requires every TLB entry —
+  both parked KSEG0/KSEG1 invalid entries and active entries — to hold a
+  concrete supported VR4300 `PageMask` with zero reserved bits, and passes that
+  exact recorded `PageMask` to `RecompContext::translate_instruction_address_diagnostic_v1`
+  without substituting `0` for any unknown or unsupported mask.
+- **Evidence.** The NEC VR4300 User's Manual (§5.3.4, Cold Reset) leaves CP0
+  `PageMask` undefined after Cold Reset, PIF IPL1 (`0xbfc0_0000`) writes only
+  CP0 `Status` (`$12`) and `Config` (`$16`), and measured retail IPL3 images
+  (`0x40..0x1000`) write only `Cause` (`$13`), `Count` (`$9`), `Compare`
+  (`$11`), `TagLo` (`$28`), and `TagHi` (`$29`). Standard libultra
+  `osUnmapTLBAll` boot stubs park TLB slots `0..=30` (`EntryHi = 0x8000_0000`,
+  `EntryLo0 = EntryLo1 = 0`, `tlbwi`) before the first `mtc0 *, PageMask` inside
+  `osMapTLB`, relying on the boot handoff's `PageMask` value.
+- **Alternatives and capture.** Leaving `cop0_page_mask` symbolic (`Unknown`)
+  at boot entry causes every `osUnmapTLBAll`-first ROM to fail closed when
+  parked slots are validated against `RecompContext`'s strict 32-slot
+  `PageMask` check; skipping `PageMask` validation on parked slots would hide
+  explicit unsupported or unknown `PageMask` writes that trap at runtime.
+  Settle with a real-N64 hardware capture executing `mfc0 $5` (`PageMask`)
+  immediately at cartridge entry across cold and warm resets to verify whether
+  console power-on leaves `PageMask` at `0` or a non-canonical bit pattern.

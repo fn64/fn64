@@ -2091,44 +2091,31 @@ overlapping the trusted words; or the callee may clobber its caller's frame.
 Each admitted wrapper that relies on it is counted as
 `thread_global_trust_wrappers` in the `BootPiDma` strategy outcome.
 
-**Boot TLB-mapped execution views and secondary PI-DMA TLB banks.** When no
-earlier strategy corroborates a bank, `DiscoveryStrategy::BootTlbAlias`
-(`boot_tlb_alias`) runs a bounded deterministic boot-prefix evaluator over the
-IPL3-proven `boot` image from the ROM header entrypoint through the first
-indirect jump or call (`jalr`/`jr`). Every control-flow transfer, CP0 TLB
-write, and memory store must remain concrete; unknown branches, `tlbwr`, MMIO
-accesses, self-modifying writes to proven code, or step/loop limits fail
-closed without admitting a bank. To prevent unmodeled reset TLB state from
-leaking into translation, all 32 VR4300 TLB entries (`0..=31`) must be
-explicitly written via `tlbwi` before the indirect transfer: parked entries
-must hold KSEG0/KSEG1 `EntryHi` (`0x8000_0000..0xc000_0000`) with both valid
-bits clear (`EntryLo0.V == 0 && EntryLo1.V == 0`), and active entries must
-have concrete supported `PageMask`, `EntryHi`, `EntryLo0`, and `EntryLo1`.
-Virtual-to-physical translation delegates directly to the runtime's
-`RecompContext::translate_instruction_address_diagnostic_v1` (verified across
-all 256 ASIDs when transfer-time `EntryHi` is unknown, requiring `Global == 1`
-on all active slots). The admitted primary `KUSEG` bank (`boot_tlb_alias_0`)
-is clipped strictly to unmodified physical `boot` bytes disjoint from observed
-BSS/stack writes, corroborated by a `boot` CFG `ResolvedIndirect` call edge,
-and required to decode cleanly across its reachable CFG.
-
-Once `boot_tlb_alias_0` is admitted, `scan_secondary_tlb_mapped_banks` checks
-for a secondary `KUSEG` code bank loaded into RDRAM via PI-DMA and mapped via
-`osMapTLB` within `boot_tlb_alias_0`. Admission requires six causal gates:
-(1) hardware verification of `osPiRawStartDma(dir, dev, dram, size)` against
-the PI MMIO registers (`0xa460_0000`, `0xa460_0004`, `0xa460_000c` on
-`OS_READ`, and `0xa460_0010` busy poll); (2) worker-thread request-struct
-layout derivation from host-bound `osRecvMesg` to `osPiRawStartDma`; (3)
-submitter and single-level `OS_READ` wrapper verification matching the derived
-queue and request offsets; (4) behavioral `osMapTLB` verification over
-concrete probes (global single/dual-page mapping plus non-global negative);
-(5) coupled `DMA -> osMapTLB` pairing proving exact physical buffer identity
-(concrete physical RDRAM address or matching symbolic KSEG0 register),
-global+valid page flags, a TLB index disjoint from primary active entries, and
-a valid cartridge ROM interval fitting inside the mapped pages; and (6)
-authoritative direct-call corroboration from `boot_tlb_alias_0` with clean
-CFG decode. Unmatched or partially verified loaders fail closed with zero
-secondary banks admitted.
+**Boot TLB-mapped execution views.** When no earlier strategy corroborates a
+bank, `DiscoveryStrategy::BootTlbAlias` (`boot_tlb_alias`) runs a bounded
+deterministic boot-prefix evaluator over the IPL3-proven `boot` image from the
+ROM header entrypoint through the first indirect jump or call (`jalr`/`jr`).
+Every control-flow transfer, CP0 TLB write, and memory store must remain
+concrete; unknown branches, `tlbwr`, MMIO accesses, self-modifying writes to
+proven code, or step/loop limits fail closed without admitting a bank. To
+prevent unmodeled reset TLB state from leaking into translation, all 32 VR4300
+TLB entries (`0..=31`) must be explicitly written via `tlbwi` before the
+indirect transfer. Every slot — both parked invalid KSEG0/KSEG1 entries
+(`0x8000_0000..0xc000_0000`, `EntryLo0.V == 0 && EntryLo1.V == 0`) and active
+entries — must record a concrete supported VR4300 `PageMask` (zero reserved
+bits; boot-entry `CP0 PageMask` starts at `0` per
+[HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md#16-boot-entry-cp0-pagemask),
+matching `RecompContext::new` and `derive_cic_boot_context`, while any write of
+an unknown or unsupported `PageMask` fails closed) plus concrete `EntryHi`,
+`EntryLo0`, and `EntryLo1`. Virtual-to-physical translation delegates directly
+to the runtime's `RecompContext::translate_instruction_address_diagnostic_v1`
+with each slot's exact recorded `PageMask` (verified across all 256 ASIDs when
+transfer-time `EntryHi` is unknown, requiring `Global == 1` on all active
+slots). The admitted primary `KUSEG`/`KSEG2` bank (`boot_tlb_alias_0`) is
+clipped strictly to unmodified physical `boot` bytes disjoint from observed
+BSS/stack writes, corroborated by a `boot` CFG `ResolvedIndirect` transfer
+edge, and required to pass fail-closed semantic-root discovery and clean CFG
+decode across its reachable CFG.
 
 The first symbol-search prerequisite is now isolated in `host_bindings` as a
 candidate filter and remains unwired. Authoritative bank-qualified roots,
