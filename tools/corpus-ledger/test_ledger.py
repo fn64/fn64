@@ -1728,8 +1728,11 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         migrated = json.loads(summary.read_text())
         self.assertEqual(migrated["stage_a_passed"], 3)
-        self.assertEqual(migrated["ledger"]["stage_a_migration"]["saved_claim"]["stage_a_provenance"],
-                         hand["stage_a_provenance"])
+        saved = migrated["ledger"]["stage_a_migration"]["saved_claim"]
+        self.assertEqual(saved, {k: hand[k] for k in ("stage_a_passed", "stage_a_distinct", "stage_a_provenance")})
+        self.assertEqual(self.cli(*args)[0], 0)
+        migrated = json.loads(summary.read_text())
+        self.assertEqual(migrated["ledger"]["stage_a_migration"]["saved_claim"], saved)
         self.assertIn("one-time", self.cli(*migrate)[1])
         self.record_stage_a("partial.jsonl", ROMS[:1], [], revision=self.sha_b)
         self.assertIn("complete cold coverage", self.cli(*args, "--allow-drop")[1])

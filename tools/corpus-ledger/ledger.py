@@ -505,9 +505,9 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
     for k, v in new.items():
         if "." in k:
             head, tail = k.split(".", 1)
-            if not isinstance(data.get(head), dict):
-                data[head] = {}
-            data[head][tail] = v
+            # The migration record retains the original nested claim.
+            previous = data[head] if isinstance(data.get(head), dict) else {}
+            data[head] = {**previous, tail: v}
         else:
             data[k] = v
     crashed = (f", {r['stage_b_crashed_after_boot']} of them booted and later crashed"
