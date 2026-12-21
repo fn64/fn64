@@ -115,8 +115,9 @@ def delivered_presses(run: dict, start: int = 0) -> list[Delivered]:
     return out
 
 
-def first_divergence(a: list[str], b: list[str], start: int = 0) -> int | None:
-    for f in range(start, min(len(a), len(b))):
+def first_divergence(a: list[str], b: list[str], start: int = 0, end: int | None = None) -> int | None:
+    stop = min(len(a), len(b)) if end is None else min(len(a), len(b), end)
+    for f in range(start, stop):
         if a[f] != b[f]:
             return f
     return None
@@ -166,10 +167,15 @@ def late_metrics(run: dict, crit: dict) -> dict:
 def stall_of(run: dict, crit: dict) -> str | None:
     """`stalled` / `stalled_black` when no frame changed in the last stall_s."""
     flags = run["trace"]["flags"]
-    tail = flags[-crit["stall_s"] * FPS:]
-    if len(flags) < crit["stall_s"] * FPS or any(f & 1 for f in tail):
+    stall_fields = crit["stall_s"] * FPS
+    if stall_fields <= 0 or len(flags) < stall_fields:
         return None
-    return "stalled" if flags[-1] & 2 else "stalled_black"
+    tail = flags[-stall_fields:]
+    # tail[0]'s bit 0 marks the transition from the field preceding the tail
+    # into the first tail frame, not movement within the terminal tail.
+    if any(f & 1 for f in tail[1:]):
+        return None
+    return "stalled" if tail[-1] & 2 else "stalled_black"
 
 
 def crash_of(run: dict | None) -> dict | None:
@@ -179,36 +185,48 @@ def crash_of(run: dict | None) -> dict | None:
     return {"site": normalize_site(c.get("location")), "message": c.get("message", "")[:300], "field": c.get("field")}
 
 
-def responds(driven: dict, muted: dict, mute_from: int, crit: dict) -> dict:
+def responds(
+    driven: dict,
+    muted: dict,
+    mute_from: int,
+    crit: dict,
+    required_end: int | None = None,
+) -> dict:
     """Did input delivered from `mute_from` on change the frames?
 
     The muted run must match the driven run on every field before
     `mute_from`; otherwise the comparison proves nothing (nondeterminism).
+    When `required_end` is given (D2 late probe), the muted run must complete
+    cleanly through `required_end`, and comparison is capped at `required_end`.
     """
     if "trace" not in muted:
         return {"verdict": "muted_run_failed", "crash": crash_of(muted)}
     a, b = driven["trace"]["frame"], muted["trace"]["frame"]
-    if first_divergence(a[:mute_from], b[:mute_from]) is not None:
-        return {"verdict": "nondeterministic", "prefix_divergence": first_divergence(a, b)}
+    prefix_div = first_divergence(a, b, 0, mute_from)
+    if prefix_div is not None:
+        return {"verdict": "nondeterministic", "prefix_divergence": prefix_div}
+    if muted.get("crash") or muted.get("timed_out") or (
+        required_end is not None and (len(b) < required_end or muted.get("stopped_at_divergence") is not None)
+    ):
+        out = {"verdict": "muted_run_failed", "crash": crash_of(muted), "compared_to": len(b)}
+        if required_end is not None:
+            out["required_end"] = required_end
+        return out
+    compare_end = min(len(a), len(b), required_end) if required_end is not None else min(len(a), len(b))
     presses = delivered_presses(driven, mute_from)
     if not presses:
         return {"verdict": "no_delivered_input"}
     first_in = presses[0].field
-    div = first_divergence(a, b, mute_from)
+    div = first_divergence(a, b, mute_from, compare_end)
     if div is None:
-        if len(b) < len(a) and (muted.get("crash") or muted.get("timed_out")):
-            # The muted run ended early: the comparison window is too short
-            # to call the input ignored.
-            return {"verdict": "muted_run_failed", "crash": crash_of(muted), "compared_to": len(b)}
-        return {"verdict": "no_divergence", "first_delivered": first_in, "compared_to": min(len(a), len(b))}
+        return {"verdict": "no_divergence", "first_delivered": first_in, "compared_to": compare_end}
     if div < first_in:
         # Divergence before any delivered read after the mute point cannot be
         # attributed to input; the runs differ for another reason.
         return {"verdict": "nondeterministic", "prefix_divergence": div}
     last_press = max(p.field for p in presses if p.field <= div)
     latency = div - last_press
-    end = min(len(a), len(b))
-    span = range(div, end)
+    span = range(div, compare_end)
     divergent_fields = sum(a[f] != b[f] for f in span)
     post_fields = len(span)
     frac = divergent_fields / post_fields if post_fields else 0.0
@@ -283,7 +301,8 @@ def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit:
     if probe is None:
         out["blocker"] = "probe_missing"
         return out
-    p = responds(driven, probe, crit["probe_at_s"] * FPS, crit)
+    probe_end = (crit["probe_at_s"] + crit["probe_len_s"]) * FPS
+    p = responds(driven, probe, crit["probe_at_s"] * FPS, crit, required_end=probe_end)
     out["probe_detail"] = p
     late_input_ok = (
         p["verdict"] == "responds"

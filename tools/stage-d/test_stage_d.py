@@ -257,6 +257,92 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(v_late_hang["d2"])
         self.assertEqual(v_late_hang["blocker"], "static_screen")
 
+    def test_exact_stall_window_terminal_freeze_fails_stalled_and_static_screen(self):
+        # Active earlier animation followed by exactly stall_s * FPS (1,800) identical terminal
+        # fields: flags[freeze_at] has bit 0 set from the transition INTO the frozen frame,
+        # while all 1,799 subsequent tail fields have bit 0 clear.
+        stall_fields = CRIT["stall_s"] * FPS
+        self.assertEqual(stall_fields, 1800)
+
+        driven, control, probe = self.full_play()
+        freeze_at = N - stall_fields
+        driven["trace"]["frame"][freeze_at:] = ["hung"] * stall_fields
+        driven["trace"]["flags"][freeze_at] = 3
+        driven["trace"]["flags"][freeze_at + 1:] = [2] * (stall_fields - 1)
+        self.assertEqual(stage_d.stall_of(driven, CRIT), "stalled")
+        v = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v["d2"])
+        self.assertEqual(v["blocker"], "static_screen")
+        self.assertIn("static_screen", v["d2_failed"])
+
+        # Same exact 1,800-field terminal freeze on a black/uniform frame reports stalled_black.
+        driven_black, _, _ = self.full_play()
+        driven_black["trace"]["frame"][freeze_at:] = ["black"] * stall_fields
+        driven_black["trace"]["flags"][freeze_at] = 1
+        driven_black["trace"]["flags"][freeze_at + 1:] = [0] * (stall_fields - 1)
+        self.assertEqual(stage_d.stall_of(driven_black, CRIT), "stalled_black")
+
+        # 1,799 identical terminal fields still has one transition strictly inside the 1,800-field tail.
+        driven_short, _, _ = self.full_play()
+        short_freeze_at = N - (stall_fields - 1)
+        driven_short["trace"]["frame"][short_freeze_at:] = ["hung"] * (stall_fields - 1)
+        driven_short["trace"]["flags"][short_freeze_at] = 3
+        driven_short["trace"]["flags"][short_freeze_at + 1:] = [2] * (stall_fields - 2)
+        self.assertIsNone(stage_d.stall_of(driven_short, CRIT))
+
+    def test_failed_or_truncated_probe_after_divergence_fails_d2(self):
+        driven, control, _ = self.full_play()
+        p = CRIT["probe_at_s"] * FPS
+        probe_end = (CRIT["probe_at_s"] + CRIT["probe_len_s"]) * FPS
+        first_after = min(h["from"] for h in driven["trace"]["holds"] if h["from"] >= p)
+        div_len = CRIT["probe_min_divergent_fields"]
+
+        # 1. Probe diverges for 30 fields then crashes early before probe_end.
+        crash_frames = animated(first_after) + ["muted"] * div_len
+        probe_crash = run(
+            crash_frames,
+            holds=driven["trace"]["holds"],
+            mute=p,
+            crash={"location": "/abs/fn64/crates/fn64-abi/src/x.rs:42:1", "message": "boom", "field": len(crash_frames)},
+        )
+        v_crash = stage_d.verdict(driven, control, probe_crash, CRIT)
+        self.assertFalse(v_crash["d2"], v_crash)
+        self.assertEqual(v_crash["probe_detail"]["verdict"], "muted_run_failed")
+        self.assertEqual(v_crash["blocker"], "probe_crash:crates/fn64-abi/src/x.rs:42")
+
+        # 2. Probe diverges for 30 fields then times out early.
+        probe_timeout = run(crash_frames, holds=driven["trace"]["holds"], mute=p, timed_out=True)
+        v_timeout = stage_d.verdict(driven, control, probe_timeout, CRIT)
+        self.assertFalse(v_timeout["d2"], v_timeout)
+        self.assertEqual(v_timeout["probe_detail"]["verdict"], "muted_run_failed")
+        self.assertEqual(v_timeout["blocker"], "probe_timeout")
+
+        # 3. Cleanly truncated probe shorter than probe_end even after >= 30 divergent fields.
+        probe_short = run(crash_frames, holds=driven["trace"]["holds"], mute=p)
+        v_short = stage_d.verdict(driven, control, probe_short, CRIT)
+        self.assertFalse(v_short["d2"], v_short)
+        self.assertEqual(v_short["probe_detail"]["verdict"], "muted_run_failed")
+        self.assertEqual(v_short["blocker"], "probe_timeout")
+
+        # 4. Probe extending past probe_end is capped cleanly at probe_end.
+        probe_long = run(
+            animated(first_after) + ["muted"] * (probe_end - first_after + 600),
+            holds=driven["trace"]["holds"],
+            mute=p,
+        )
+        v_long = stage_d.verdict(driven, control, probe_long, CRIT)
+        self.assertTrue(v_long["d2"], v_long)
+        self.assertEqual(v_long["probe_detail"]["post_divergence_fields"], probe_end - first_after)
+        self.assertEqual(v_long["probe_detail"]["divergent_fields"], probe_end - first_after)
+
+        # Divergence occurring only AFTER probe_end does not count as a probe response.
+        probe_after = run(animated(probe_end) + ["late"] * 600, holds=driven["trace"]["holds"], mute=p)
+        v_after = stage_d.verdict(driven, control, probe_after, CRIT)
+        self.assertFalse(v_after["d2"], v_after)
+        self.assertEqual(v_after["probe_detail"]["verdict"], "no_divergence")
+        self.assertEqual(v_after["probe_detail"]["compared_to"], probe_end)
+        self.assertEqual(v_after["blocker"], "late_input_ignored")
+
     def test_negative_control_polling_stopped_stall_still_fails(self):
         driven, control, _ = self.full_play()
         p = CRIT["probe_at_s"] * FPS
