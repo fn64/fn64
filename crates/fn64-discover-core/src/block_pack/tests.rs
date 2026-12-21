@@ -813,3 +813,261 @@ fn main() {{
         )
         .unwrap());
     }
+
+    fn proven_physical_boot_facts(byte_len: u32) -> FactDb {
+        let mut facts = FactDb::new();
+        let mapping = facts.insert(Fact::RomMapping {
+            bank: "boot".into(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: ROM_BASE,
+            rom_end: ROM_BASE + byte_len,
+            va_start: ENTRY_PC,
+            va_end: ENTRY_PC + byte_len,
+        });
+        facts
+            .conclude(
+                "bank:boot",
+                ProofState::Proven,
+                vec![mapping],
+                "test physical bank",
+            )
+            .unwrap();
+        facts
+    }
+
+    #[test]
+    fn severed_unclassified_backed_delay_slot_is_folded_and_emits_reserved_exception() {
+        // Reproduces the exact `MissingArchitecturalDelayWord` failure mode:
+        // a control transfer whose delay slot decodes as `Instruction::Unknown`
+        // (never marked `WordClass::ProvenCode`) was truncated at the invalid
+        // leader into a `Fallthrough` block. Both multi-word and 1-word
+        // severed blocks must fold the backed delay word so dense sharding
+        // emits the architectural `ReservedInstruction` exception instead of
+        // failing with `MissingArchitecturalDelayWord`.
+        let beql: u32 = 0x5345_4c45;
+        let invalid_word: u32 = 0x4354_0000;
+        assert!(matches!(
+            fn64_cpu_runtime::decode(invalid_word),
+            fn64_cpu_runtime::Instruction::Unknown { .. }
+        ));
+        let rom = rom_with(&[NOP, beql, invalid_word, beql, invalid_word]);
+        let facts = proven_physical_boot_facts(20);
+
+        let multi_word = reachable_block(
+            ENTRY_PC,
+            ENTRY_PC + 8,
+            BlockTerminator::Fallthrough { next: ENTRY_PC + 8 },
+        );
+        let single_word = reachable_block(
+            ENTRY_PC + 12,
+            ENTRY_PC + 16,
+            BlockTerminator::Fallthrough {
+                next: ENTRY_PC + 16,
+            },
+        );
+        let word_class = BTreeMap::from([
+            (ENTRY_PC, WordClass::ProvenCode),
+            (ENTRY_PC + 4, WordClass::ProvenCode),
+            (ENTRY_PC + 12, WordClass::ProvenCode),
+        ]);
+        let mut cache = MaterializedBackingSpanCacheV1::default();
+        let geometry = complete_severed_delay_slots(
+            &[
+                PackBlockView::from(&multi_word),
+                PackBlockView::from(&single_word),
+            ],
+            &word_class,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut cache,
+        )
+        .unwrap();
+
+        assert_eq!(geometry[0].start_va, ENTRY_PC);
+        assert_eq!(geometry[0].end_va, ENTRY_PC + 12);
+        assert_eq!(
+            geometry[0].backing,
+            BankBackingSpanV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: ROM_BASE,
+                rom_end: ROM_BASE + 12,
+            }
+        );
+        assert_eq!(geometry[1].start_va, ENTRY_PC + 12);
+        assert_eq!(geometry[1].end_va, ENTRY_PC + 20);
+        assert_eq!(
+            geometry[1].backing,
+            BankBackingSpanV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: ROM_BASE + 12,
+                rom_end: ROM_BASE + 20,
+            }
+        );
+
+        // Verify the dense shard emitter accepts the completed words and emits
+        // the hardware-accurate ReservedInstruction exception for the delay slot.
+        for (idx, geom) in geometry.iter().enumerate() {
+            let bytes = materialize_pack_backing_span(
+                &rom,
+                Some(&facts),
+                "boot",
+                geom.start_va,
+                geom.end_va,
+                &geom.backing,
+                MaterializedImageLimitsV1::default(),
+                &mut cache,
+            )
+            .unwrap();
+            let words: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_be_bytes)
+                .collect();
+            let src = fn64_cpu_runtime_codegen::emit_dense_bank_shard_runner_function(
+                &fn64_cpu_runtime_codegen::DenseBankShardInput {
+                    name: &format!("shard_{idx}"),
+                    bank: BankId::new(BANK_A),
+                    image_vram_start: ENTRY_PC,
+                    image_vram_end: ENTRY_PC + 20,
+                    artifact_vram_start: ENTRY_PC,
+                    artifact_vram_end: ENTRY_PC + 20,
+                    shard_vram_start: geom.start_va,
+                    words: &words,
+                    delay_lookahead: None,
+                    verify_live_words: false,
+                },
+                fn64_cpu_runtime_codegen::LinkCallLowering::Pinned(&[]),
+            )
+            .expect("completed severed block must emit without MissingArchitecturalDelayWord");
+            assert!(
+                src.contains("CpuException::ReservedInstruction"),
+                "folded invalid delay word must emit ReservedInstruction:\n{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn severed_unclassified_backed_delay_slot_is_folded_for_materialized_image() {
+        let (rom, facts, receipt, _output) = materialized_fixture();
+        let receipt_sha256 = evaluated_image_receipt_sha256_v1(&receipt);
+        let block = ReachableCodeBlock {
+            bank: "boot".into(),
+            start_va: ENTRY_PC,
+            end_va: ENTRY_PC + 8,
+            authoritative_roots: crate::block_proof::AuthoritativeReachabilityRoots::new([
+                ENTRY_PC,
+            ])
+            .unwrap(),
+            backing: BankBackingSpanV1::Materialized {
+                receipt_sha256: receipt_sha256.clone(),
+                output_start: 0,
+                output_end: 8,
+            },
+            terminator: BlockTerminator::Fallthrough { next: ENTRY_PC + 8 },
+        };
+        // Delay slot at ENTRY_PC + 8 is intentionally absent from `word_class`.
+        let word_class = BTreeMap::from([
+            (ENTRY_PC, WordClass::ProvenCode),
+            (ENTRY_PC + 4, WordClass::ProvenCode),
+        ]);
+        let geometry = complete_severed_delay_slots(
+            &[PackBlockView::from(&block)],
+            &word_class,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut MaterializedBackingSpanCacheV1::default(),
+        )
+        .unwrap();
+        assert_eq!(geometry[0].end_va, ENTRY_PC + 12);
+        assert_eq!(
+            geometry[0].backing,
+            BankBackingSpanV1::Materialized {
+                receipt_sha256,
+                output_start: 0,
+                output_end: 12,
+            }
+        );
+    }
+
+    #[test]
+    fn severed_delay_slot_past_bank_backing_end_is_not_extended() {
+        // ROM has 12 bytes, but the proven bank image ends at 8 bytes.
+        let rom = rom_with(&[NOP, JR_RA, NOP]);
+        let facts = proven_physical_boot_facts(8);
+        let block = reachable_block(
+            ENTRY_PC,
+            ENTRY_PC + 8,
+            BlockTerminator::Fallthrough { next: ENTRY_PC + 8 },
+        );
+        let word_class = BTreeMap::from([
+            (ENTRY_PC, WordClass::ProvenCode),
+            (ENTRY_PC + 4, WordClass::ProvenCode),
+        ]);
+        let geometry = complete_severed_delay_slots(
+            &[PackBlockView::from(&block)],
+            &word_class,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut MaterializedBackingSpanCacheV1::default(),
+        )
+        .unwrap();
+        assert_eq!(geometry[0].end_va, ENTRY_PC + 8);
+    }
+
+    #[test]
+    fn control_in_predecessor_delay_slot_is_not_extended_even_when_backed() {
+        // `[NOP, JR_RA, JR_RA]` already has the second `JR_RA` sitting in the
+        // first `JR_RA`'s delay slot. Even when a fourth word exists in the
+        // proven bank backing span, `complete_severed_delay_slots` must NOT
+        // absorb that unrelated word.
+        let rom = rom_with(&[NOP, JR_RA, JR_RA, NOP]);
+        let facts = proven_physical_boot_facts(16);
+        let control = reachable_block(ENTRY_PC, ENTRY_PC + 12, BlockTerminator::Return);
+        let word_class = BTreeMap::from([
+            (ENTRY_PC, WordClass::ProvenCode),
+            (ENTRY_PC + 4, WordClass::ProvenCode),
+            (ENTRY_PC + 8, WordClass::ProvenCode),
+        ]);
+        let geometry = complete_severed_delay_slots(
+            &[PackBlockView::from(&control)],
+            &word_class,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut MaterializedBackingSpanCacheV1::default(),
+        )
+        .unwrap();
+        assert_eq!(geometry[0].end_va, ENTRY_PC + 12);
+    }
+
+    #[test]
+    fn admitted_unclassified_delay_slot_is_not_duplicated() {
+        let rom = rom_with(&[NOP, JR_RA, NOP, JR_RA, NOP]);
+        let facts = proven_physical_boot_facts(20);
+        let control = reachable_block(
+            ENTRY_PC,
+            ENTRY_PC + 8,
+            BlockTerminator::Fallthrough { next: ENTRY_PC + 8 },
+        );
+        let next = reachable_block(ENTRY_PC + 8, ENTRY_PC + 20, BlockTerminator::Return);
+        let word_class = BTreeMap::from([
+            (ENTRY_PC, WordClass::ProvenCode),
+            (ENTRY_PC + 4, WordClass::ProvenCode),
+        ]);
+        let geometry = complete_severed_delay_slots(
+            &[PackBlockView::from(&control), PackBlockView::from(&next)],
+            &word_class,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut MaterializedBackingSpanCacheV1::default(),
+        )
+        .unwrap();
+        assert_eq!(geometry[0].end_va, ENTRY_PC + 8);
+        assert_eq!(geometry[1].start_va, ENTRY_PC + 8);
+    }

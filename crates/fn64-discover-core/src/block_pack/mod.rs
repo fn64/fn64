@@ -1156,16 +1156,6 @@ struct CompletedGeometry {
     backing: BankBackingSpanV1,
 }
 
-/// Realize the "control transfer and its delay slot are one architecturally
-/// inseparable unit" invariant (DISCOVER-DESIGN Phase 4) at emission time.
-///
-/// `canonicalize_blocks` cuts a block at any later-discovered leader inside it,
-/// replacing the control terminator with `Fallthrough` and handing the trailing
-/// words to the leader's block. When the leader lands *on* a delay slot, the cut
-/// can strand the control transfer from a contested leader block that is later
-/// dropped. Re-attach exactly that one proven, unadmitted delay-slot word. The
-/// proof state and owner geometry remain unchanged; this only regroups already
-/// proven code for emission.
 /// The block geometry emission consumes, borrowed from either assessment
 /// kind.
 ///
@@ -1254,6 +1244,20 @@ fn retain_disjoint_blocks(blocks: &mut Vec<PackBlockView<'_>>) -> usize {
     dropped
 }
 
+/// Realize the "control transfer and its delay slot are one architecturally
+/// inseparable unit" invariant (DISCOVER-DESIGN Phase 4) at emission time.
+///
+/// `canonicalize_blocks` cuts a block at any later-discovered leader inside it,
+/// replacing the terminator with `Fallthrough` and handing the trailing words
+/// to the leader's block. When the leader lands *on* a delay slot whose block
+/// is later dropped or refused (for example, a contested leader or an
+/// `InvalidInstruction` word never classified as `ProvenCode`), the cut strands
+/// the control transfer without its architectural delay word. Re-attach
+/// exactly that one unadmitted delay-slot word whenever it is either
+/// `ProvenCode` or word-aligned within the bank's unique proven backing span,
+/// while leaving already-complete control-in-delay-slot pairs untouched. The
+/// proof state and owner geometry remain unchanged; this only supplies the
+/// architectural delay word required for sound emission.
 fn complete_severed_delay_slots(
     blocks: &[PackBlockView<'_>],
     word_class: &BTreeMap<u32, WordClass>,
@@ -1275,60 +1279,127 @@ fn complete_severed_delay_slots(
                 backing: block.backing.clone(),
             };
             let delay_slot_va = block.end_va;
-            let last_start_va =
-                block
-                    .end_va
-                    .checked_sub(4)
-                    .ok_or_else(|| BlockPackError::InvalidGeometry {
-                        bank: block.bank.to_string(),
-                        start_va: block.start_va,
-                    })?;
-            let last_backing = backing_last_word(&block.backing).ok_or_else(|| {
-                BlockPackError::InvalidGeometry {
-                    bank: block.bank.to_string(),
-                    start_va: block.start_va,
-                }
-            })?;
-            let last_bytes = materialize_pack_backing_span(
-                rom,
-                Some(facts),
-                &block.bank,
-                last_start_va,
-                block.end_va,
-                &last_backing,
-                limits,
-                materialized_cache,
-            )?;
-            let last_word: [u8; 4] =
-                last_bytes
-                    .try_into()
-                    .map_err(|_| BlockPackError::InvalidGeometry {
-                        bank: block.bank.to_string(),
-                        start_va: block.start_va,
-                    })?;
-            let last_word_control =
-                fn64_cpu_runtime::decode(u32::from_be_bytes(last_word)).has_delay_slot();
+            let (prev_word, last_word) =
+                materialize_block_tail_words(block, rom, facts, limits, materialized_cache)?;
+            let last_word_control = fn64_cpu_runtime::decode(last_word).has_delay_slot();
+            // When the preceding word in the same block is already a control
+            // transfer, `last_word` sits in its architectural delay slot rather
+            // than being a severed control transfer of its own; dense emission
+            // already handles it via `in_predecessor_delay_slot`.
+            let last_word_in_predecessor_delay_slot =
+                prev_word.is_some_and(|word| fn64_cpu_runtime::decode(word).has_delay_slot());
             if last_word_control
-                && word_class.get(&delay_slot_va) == Some(&WordClass::ProvenCode)
+                && !last_word_in_predecessor_delay_slot
                 && !admitted.contains(&delay_slot_va)
             {
-                geom.end_va =
-                    geom.end_va
-                        .checked_add(4)
-                        .ok_or_else(|| BlockPackError::InvalidGeometry {
+                if word_class.get(&delay_slot_va) == Some(&WordClass::ProvenCode) {
+                    geom.end_va =
+                        geom.end_va
+                            .checked_add(4)
+                            .ok_or_else(|| BlockPackError::InvalidGeometry {
+                                bank: block.bank.to_string(),
+                                start_va: block.start_va,
+                            })?;
+                    extend_backing_end(&mut geom.backing, 4).ok_or_else(|| {
+                        BlockPackError::InvalidGeometry {
                             bank: block.bank.to_string(),
                             start_va: block.start_va,
-                        })?;
-                extend_backing_end(&mut geom.backing, 4).ok_or_else(|| {
-                    BlockPackError::InvalidGeometry {
-                        bank: block.bank.to_string(),
-                        start_va: block.start_va,
-                    }
-                })?;
+                        }
+                    })?;
+                } else if let Some((extended_end_va, extended_backing)) =
+                    backed_delay_slot_extension(block, rom, facts, limits, materialized_cache)
+                {
+                    geom.end_va = extended_end_va;
+                    geom.backing = extended_backing;
+                }
             }
             Ok(geom)
         })
         .collect()
+}
+
+fn materialize_block_tail_words(
+    block: &PackBlockView<'_>,
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    limits: MaterializedImageLimitsV1,
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
+) -> Result<(Option<u32>, u32), BlockPackError> {
+    let invalid = || BlockPackError::InvalidGeometry {
+        bank: block.bank.to_string(),
+        start_va: block.start_va,
+    };
+    let byte_len = block
+        .end_va
+        .checked_sub(block.start_va)
+        .filter(|&len| len >= 4 && len.is_multiple_of(4))
+        .ok_or_else(invalid)?;
+    let tail_len = if byte_len >= 8 { 8 } else { 4 };
+    let tail_start_va = block.end_va.checked_sub(tail_len).ok_or_else(invalid)?;
+    let tail_backing = backing_tail_bytes(block.backing, tail_len).ok_or_else(invalid)?;
+    let tail_bytes = materialize_pack_backing_span(
+        rom,
+        Some(facts),
+        block.bank,
+        tail_start_va,
+        block.end_va,
+        &tail_backing,
+        limits,
+        materialized_cache,
+    )?;
+    if tail_bytes.len() != tail_len as usize {
+        return Err(invalid());
+    }
+    if tail_len == 8 {
+        let prev = u32::from_be_bytes(tail_bytes[0..4].try_into().map_err(|_| invalid())?);
+        let last = u32::from_be_bytes(tail_bytes[4..8].try_into().map_err(|_| invalid())?);
+        Ok((Some(prev), last))
+    } else {
+        let last = u32::from_be_bytes(tail_bytes[0..4].try_into().map_err(|_| invalid())?);
+        Ok((None, last))
+    }
+}
+
+/// Resolve and verify the one-word backing extension for a severed control
+/// transfer whose delay slot was not tagged `WordClass::ProvenCode` (e.g., an
+/// `InvalidInstruction` word truncated into a separate refused block by
+/// `canonicalize_blocks`). Only admits a word strictly inside the bank's
+/// unique proven backing image that materializes cleanly.
+fn backed_delay_slot_extension(
+    block: &PackBlockView<'_>,
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    limits: MaterializedImageLimitsV1,
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
+) -> Option<(u32, BankBackingSpanV1)> {
+    let delay_slot_va = block.end_va;
+    if !delay_slot_va.is_multiple_of(4) {
+        return None;
+    }
+    let extended_end_va = delay_slot_va.checked_add(4)?;
+    let mut expected_backing = block.backing.clone();
+    extend_backing_end(&mut expected_backing, 4)?;
+    let crate::facts::BankBackingSpanResolutionV1::Unique(resolved_backing) =
+        facts.resolve_proven_bank_backing_span(block.bank, block.start_va, extended_end_va)
+    else {
+        return None;
+    };
+    if resolved_backing != expected_backing {
+        return None;
+    }
+    let delay_backing = backing_last_word(&resolved_backing)?;
+    let delay_bytes = materialize_pack_backing_span(
+        rom,
+        Some(facts),
+        block.bank,
+        delay_slot_va,
+        extended_end_va,
+        &delay_backing,
+        limits,
+        materialized_cache,
+    )
+    .ok()?;
+    (delay_bytes.len() == 4).then_some((extended_end_va, resolved_backing))
 }
 
 fn validate_completed_geometry(
