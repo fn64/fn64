@@ -519,6 +519,57 @@ with cold passes once per normalized ROM. A cold refusal remains a refusal
 when assisted succeeds. Cold parity takes cold gate passes at the night's
 revision.
 
+### Opt-in assisted retry pilot (#884)
+
+Run one explicitly authorized input from the checkout with a private request
+and a new directory name. The audit root must exist outside the checkout.
+
+```sh
+python3 -B tools/corpus-ledger/stage_a_capture.py \
+  --audit-root "$AUDIT_ROOT" --request "$PRIVATE_REQUEST" --out "$NEW_RUN_NAME"
+```
+
+The request is a JSON object from the trusted cold producer. Keep the
+request, index, aliases, exclusions and all generated files private.
+Use absolute paths and the following fields.
+
+| Field | Value |
+| --- | --- |
+| `sha256` | One raw input digest from the authorized index |
+| `aliases` | Map of raw digests to normalized keys for the index and cold rows, including identity mappings |
+| `index`, `exclusions` | Authorized index with `entries` and the strict #455 manifest with `strict_exclusions_for_697` |
+| `cold`, `cold_sha256` | Original nightly cold JSONL and its file digest |
+| `artifacts`, `artifacts_sha256` | Successful discover Cargo messages from that same build and their file digest |
+| `run` | Exact cold metadata from `stage_a_capture.run_metadata(revision, binary_digest, False)` using the cold producer's full main revision and executable digest |
+
+The producer vouches for the build-to-revision mapping, unchanged Cargo
+dependencies, current authorization and complete cold evidence. The pilot
+checks the pinned files and the executable named by Cargo. It rejects
+excluded identities and paths, ambiguous twins and duplicate cold rows.
+A fresh cold refusal must have completed compilation and the harness, with
+every blocking destination classified as `outside_all_mappings`. Reused or
+incomplete cold records do not qualify. The pilot checks both digests of a
+private input snapshot against the authorized metadata.
+
+One run slot covers the [deterministic ladder](rfcs/deterministic-boot-capture.md)
+and full gate. The 3,600-second budget starts after slot admission.
+The selector tries stop at 20M and 200M instructions, then modeled at
+20M and 200M. Only the first zero goes to the gate. The pilot accepts
+only its own fresh two-run receipt, bounds JSON size and allocations before
+parsing (128 MiB and 4,096 banks), and checks the selected configuration,
+input and modeled task count. The existing gate retains replay, admission,
+materialization and compilation authority. The pilot checks the runner
+source digest against gate output and requires actual probe output.
+
+The new directory holds private diagnostics and, for measured attempts,
+`aot-gate.jsonl` plus `run.json` with the separate `stage-a-capture-v1`
+policy and identity. Exit 0 means a verified assisted pass. Exit 1 means
+a completed failure, including a positive minimum or no selection
+(`stage: "capture"` without a full gate). Exit 2 means incomplete evidence.
+Timeouts terminate the child process group and leave coverage incomplete.
+Keep the original cold rows unchanged. The driver has no ledger writes,
+publication step or nightly registration.
+
 ### Rehearse the one-time Stage A migration
 
 Run this on private copies of the ledger, full index and saved summary.

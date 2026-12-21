@@ -1,0 +1,312 @@
+"""Synthetic CLI doubles for the assisted-only pilot. No corpus or ledger access."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import normalize
+import stage_a_capture as pilot
+
+
+FAKE = r"""
+import json, os, sys
+from pathlib import Path
+
+home = Path(__file__).parent
+env = os.environ
+assert Path(env["TMPDIR"]).parent.parent == home
+assert "FN64_INJECTED" not in env
+if sys.argv[1] == "select-boot-capture":
+    assert "FN64_BOOT_CAPTURE_RECEIPT" not in env
+    assert sys.argv[2] == "--rom" and sys.argv[4] == "--output"
+    assert Path(sys.argv[3]).parent == Path(env["TMPDIR"])
+    s = (home / "selection").read_text()
+    print(s)
+    if json.loads(s)["selected_index"] is None:
+        sys.exit("no capture passed gate preparation")
+    with Path(sys.argv[5]).open("xb") as dest:
+        dest.write((home / "receipt").read_bytes())
+else:
+    assert sys.argv[1:] == ["gate-rom-recompile"]
+    assert env["FN64_RECOMPILE_JOBS"] == "2"
+    assert Path(env["FN64_DISCOVER_ROM"]).parent == Path(env["TMPDIR"])
+    assert Path(env["FN64_BOOT_CAPTURE_RECEIPT"]).read_bytes() == (home / "receipt").read_bytes()
+    assert Path(env["FN64_CARGO_ARTIFACTS"]) == home / "artifacts"
+    g = json.loads((home / "report").read_text())
+    print("rom_sha256=" + g["normalized_rom_sha256"])
+    print(f"generated runners: banks=1 sha256={g['runner_sha256']} rustc_compiles=true harness_runs=true")
+    print("runner: bank=x first_pc=0")
+    print("runner: bank=x typed_fault=AddressErrorLoad")
+    Path(env["FN64_RECOMPILE_REPORT"]).write_text(json.dumps(g))
+"""
+
+
+def write(path, data):
+    path.write_text(json.dumps(data))
+
+
+def attempt(i, score):
+    policy, budget = pilot.LADDER[i]
+    a = dict(rsp_launch_policy=policy, instruction_budget=budget)
+    if score is None:
+        return a | dict(status="capture_refused", error="private")
+    return a | dict(status="prepared", unsupported_destinations=score, rsp_modeled_tasks=int(i >= 2))
+
+
+class PilotTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name).resolve()
+        self.out = root / "out"
+        self.source = root / "source"
+        self.source.write_bytes(next(iter(pilot.romkey._ORDER)).to_bytes(4, "big") + bytes(60))
+        self.raw = pilot.nightly.file_sha256(self.source)
+        self.rev = "a" * 40
+        self.exe = root / "discover"
+        self.exe.write_text(f"#!{sys.executable}\n" + FAKE)
+        self.exe.chmod(0o700)
+        cargo = root / "artifacts"
+        cargo.write_text(json.dumps(dict(reason="compiler-artifact", target=dict(name="fn64-discover"),
+                                         executable=str(self.exe))) + '\n{"reason":"build-finished","success":true}\n')
+        self.index = {"entries": [dict(sha256=self.raw, path=str(self.source))]}
+        write(root / "index", self.index)
+        self.block = dict(excluded_unseen_candidate_sha256=[str(i) * 64 for i in range(4)],
+                          excluded_unseen_candidate_paths=[str(root / "excluded")])
+        write(root / "exclusions", {"strict_exclusions_for_697": self.block})
+        self.report = dict(schema=pilot.cold.STAGE_A_ROW_SCHEMA, schema_version=1, banks=1, emitted_banks=1,
+                           pack_blocks=1, pack_words=1, emitted_code_bytes=4, unreached_overlay_banks=[],
+                           exact_aot_bytes=0, block_aot_bytes=4, dynamic_mips_destinations=0, total_destinations=1,
+                           unsupported_destinations=0, gate_input="capture", normalized_rom_sha256=self.raw,
+                           rustc_compiles=True, harness_runs=True, runner_sha256="d"*64,
+                           boot_capture_rsp_modeled_tasks=1, internal_name="private")
+        write(root / "report", self.report)
+        self.cold = {k: v for k, v in self.report.items() if k not in pilot.cold.REPORT_DROP}
+        self.cold.update(sha256=self.raw, fn64_sha=self.rev, rc=1, passed=False, gate_input="cold",
+                         boot_capture_rsp_modeled_tasks=0, unsupported_destinations=1,
+                         err_tail="gate_rom_recompile: FAILED: 1 unsupported destination(s) block a full-game gate",
+                         unsupported_destination_reasons=dict(by_reason={"outside_all_mappings": 1},
+                                                              by_edge_kind={"call": 1},
+                                                              by_reason_and_edge_kind={"outside_all_mappings:call": 1}))
+        write(root / "cold", self.cold)
+        self.req = dict(sha256=self.raw, aliases={self.raw: self.raw}, index=str(root / "index"),
+                        exclusions=str(root / "exclusions"), cold=str(root / "cold"), artifacts=str(cargo),
+                        cold_sha256=pilot.nightly.file_sha256(root / "cold"),
+                        artifacts_sha256=pilot.nightly.file_sha256(cargo),
+                        run=pilot.run_metadata(self.rev, pilot.nightly.file_sha256(self.exe), False))
+        self.prepare([2, None, 0], 2)
+        self.job = pilot.admit(self.req)
+
+    def prepare(self, scores, winner):
+        attempts = [attempt(i, n) for i, n in enumerate(scores)]
+        self.selection = dict(normalized_rom_sha256=self.raw, selected_index=winner, attempts=attempts)
+        write(self.root / "selection", self.selection)
+        if winner is not None:
+            self.receipt = dict(schema="fn64.boot-capture-receipt.v1", normalized_rom_sha256=self.raw,
+                                deterministic_runs=2, instruction_budget=attempts[winner]["instruction_budget"],
+                                retired_instructions=4, banks=[dict(bytes=list(range(4)), seed_roots=[4])])
+            if winner >= 2:
+                self.receipt.update(rsp_launch_policy=pilot.MODELED, rsp_modeled_tasks=1)
+            write(self.root / "receipt", self.receipt)
+
+    def run_pilot(self, code, out=None):
+        path = out or self.out
+        self.assertEqual(pilot.execute(self.job, path, time.monotonic()), code)
+        return json.loads((path / "aot-gate.jsonl").read_text())
+
+    def test_cli_and_ledger_roundtrip(self):
+        write(self.root / "request", self.req)
+        args = [sys.executable, "-B", pilot.__file__, "--audit-root", self.root,
+                "--request", self.root / "request", "--out", "out"]
+        env = dict(os.environ, FN64_RUN_SLOT_HELD="1", FN64_BOOT_CAPTURE_RECEIPT="ignored", FN64_INJECTED="yes")
+        p = subprocess.run(args, env=env, capture_output=True)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        row = json.loads((self.out / "aot-gate.jsonl").read_text())
+        meta = json.loads((self.out / "run.json").read_text())
+        ident = pilot.store.parse_identity(json.dumps(meta["identity"]))
+        self.assertIn("capture-profile=" + pilot.PROFILE, ident["knobs"])
+        self.assertNotEqual(meta["policy"], pilot.cold.STAGE_A_POLICY)
+        self.assertEqual(meta["binary_sha256"], row["binary_sha256"])
+        result, = normalize.from_rows([row], "aot-gate", normalize.make_resolver([self.raw]))
+        self.assertEqual((result.gate_input, result.stage_a), ("capture", "pass"))
+        self.assertEqual(pilot.stage_a.verdict(json.loads(result.raw), self.rev, "capture"), (True, True))
+        self.assertNotIn("private", result.raw)
+        for field, file in [("report", "gate.json"), ("receipt", "receipt.json"), ("selector", "selector.stdout")]:
+            self.assertEqual(row[field + "_sha256"], pilot.nightly.file_sha256(self.out / file))
+        self.assertEqual(self.req["cold_sha256"], pilot.nightly.file_sha256(self.root / "cold"))
+        self.assertEqual(self.out.stat().st_mode & 0o077, 0)
+        self.assertTrue(all(not p.stat().st_mode & 0o077 for p in self.out.iterdir()))
+        self.assertEqual(subprocess.run(args, env=env, capture_output=True).returncode, 2)
+
+    def test_slot_no_opt_out_or_input_identity(self):
+        args = ["pilot", "--audit-root", str(self.root), "--request", "request", "--out", "out"]
+        with patch.object(sys, "argv", args), patch.dict(os.environ, {"FN64_BUILD_SLOT": "off"}, clear=True), \
+                patch.object(os, "execve", side_effect=SystemExit) as run, self.assertRaises(SystemExit):
+            pilot.main()
+        _, cmd, env = run.call_args.args
+        self.assertEqual(cmd[1:4], ["--pool", "run", "--holder"])
+        self.assertRegex(cmd[4], "^capture-[0-9a-f]{16}$")
+        self.assertNotIn("FN64_BUILD_SLOT", env)
+
+    def test_stop_zero_and_diagnostic_refusals(self):
+        self.prepare([0], 0)
+        write(self.root / "report", self.report | dict(boot_capture_rsp_modeled_tasks=0))
+        self.assertEqual(pilot.stage_a.verdict(self.run_pilot(0), self.rev, "capture"), (True, False))
+        for scores, i in [([None]*4, None), ([3, 2, 2, 4], 1)]:
+            self.prepare(scores, i)
+            out = self.root / f"diagnostic{i}"
+            row = self.run_pilot(1, out)
+            self.assertEqual(row["stage"], "capture")
+            self.assertFalse((out / "gate.stdout").exists())
+            self.assertEqual(pilot.stage_a.verdict(row, self.rev, "capture"), (False, False))
+
+    def test_invalid_cold_and_mixed_reasons(self):
+        for k, v in dict(fn64_sha="b"*40, sha256="b"*64, schema="bad", gate_input="capture",
+                         normalized_rom_sha256="c"*64, passed=True, timeout=True, gate_timeout=True,
+                         err_tail="panic", signal=9, receipt_sha256="d"*64, unsupported_destinations=0,
+                         rustc_compiles=False, harness_runs=False, runner_sha256="", pack_words=False,
+                         boot_capture_rsp_modeled_tasks=1).items():
+            with self.subTest(field=k), self.assertRaises(ValueError):
+                pilot.check_cold(self.cold | {k: v}, self.rev, self.raw, self.raw)
+        for rc in (0, True, -9, 101, 124, 139):
+            with self.assertRaises(ValueError):
+                pilot.check_cold(self.cold | dict(rc=rc), self.rev, self.raw, self.raw)
+        for summary in ({"other": 1}, {"outside_all_mappings": 1, "other": 1}, {},
+                        {"outside_all_mappings": True}, {"outside_all_mappings": 2}):
+            self.cold["unsupported_destination_reasons"]["by_reason"] = summary
+            with self.assertRaises(ValueError):
+                pilot.check_cold(self.cold, self.rev, self.raw, self.raw)
+
+    def test_ambiguous_or_stale_evidence(self):
+        for field in ("binary_sha256", "fn64_sha", "policy", "identity", "flags", "seed", "scope"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                pilot.admit(self.req | dict(run=self.req["run"] | {field: "b"*64}))
+        for field in ("cold_sha256", "artifacts_sha256"):
+            with self.assertRaises(ValueError):
+                pilot.admit(self.req | {field: "b"*64})
+        c = self.root / "cold"
+        c.write_text(c.read_text() + "\n" + c.read_text())
+        with self.assertRaises(ValueError):
+            pilot.admit(self.req | dict(cold_sha256=pilot.nightly.file_sha256(c)))
+        self.source.write_bytes(self.source.read_bytes() + bytes(4))
+        with self.assertRaises(ValueError):
+            self.run_pilot(0)
+        self.assertFalse((self.out / "selector.stdout").exists())
+
+    def test_seal_before_input_access(self):
+        path = self.root / "exclusions"
+        cases = [self.block, {}, {**self.block, "excluded_unseen_candidate_sha256": []},
+                 {**self.block, "excluded_unseen_candidate_paths": [str(self.source)]},
+                 {**self.block, "excluded_sha256": [self.raw]}]
+        for i, block in enumerate(cases):
+            write(path, block if i == 0 else {"strict_exclusions_for_697": block})
+            with patch.object(pilot, "bounded", wraps=pilot.bounded) as read, self.assertRaises((KeyError, ValueError)):
+                pilot.admit(self.req)
+            self.assertNotIn(self.source, [c.args[0] for c in read.call_args_list])
+        write(path, {"strict_exclusions_for_697": self.block})
+        with self.assertRaises(ValueError):
+            pilot.admit(self.req | dict(aliases={self.raw: "1" * 64}))
+        self.index["entries"].append(self.index["entries"][0])
+        write(self.root / "index", self.index)
+        with self.assertRaises(ValueError):
+            pilot.admit(self.req)
+
+    def test_ladder_order_exhaustion_earliest_minimum_and_exit(self):
+        for scores, winner in [([1], 0), ([0, 0], 0), ([2, 2, 3, 4], 1), ([1, 0], 0), ([None]*3, None)]:
+            self.prepare(scores, winner)
+            with self.assertRaises(ValueError):
+                pilot.selection(self.selection, self.raw, int(winner is None))
+        self.prepare([0], 0)
+        for code in (-9, 1, 101):
+            with self.assertRaises(ValueError):
+                pilot.selection(self.selection, self.raw, code)
+        for field, v in dict(instruction_budget=21, rsp_launch_policy=pilot.MODELED, status="unknown",
+                             rsp_modeled_tasks=1, unsupported_destinations=False).items():
+            self.prepare([0], 0)
+            self.selection["attempts"][0][field] = v
+            with self.assertRaises(ValueError):
+                pilot.selection(self.selection, self.raw, 0)
+
+    def test_receipt_size_and_allocation_before_parse(self):
+        path = self.root / "receipt"
+        with path.open("wb") as f:
+            f.truncate(pilot.MAX_RECEIPT + 1)
+        for data in (None, b"[" * (pilot.MAX_BANKS * 2 + 2), b"," * (11 * pilot.MIB)):
+            if data:
+                path.write_bytes(data)
+            with patch.object(pilot, "parse", side_effect=AssertionError), self.assertRaises(ValueError):
+                pilot.check_receipt(path, self.raw, {})
+        with self.assertRaises(ValueError):
+            pilot.parse(b'{"a":0,"a":1}')
+
+    def test_invalid_receipt_never_replayed(self):
+        for field, v in dict(deterministic_runs=1, instruction_budget=1, rsp_launch_policy=pilot.STOP,
+                             rsp_modeled_tasks=0, normalized_rom_sha256="c"*64, banks=[], schema="bad").items():
+            write(self.root / "receipt", self.receipt | {field: v})
+            out = self.root / field
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.run_pilot(0, out)
+            self.assertFalse((out / "gate.stdout").exists())
+
+    def test_report_and_runner_binding(self):
+        self.run_pilot(0)
+        for field, v in dict(gate_input="cold", unsupported_destinations=1, rustc_compiles=False,
+                             harness_runs=False, runner_sha256="e"*64, normalized_rom_sha256="b"*64,
+                             boot_capture_rsp_modeled_tasks=0).items():
+            write(self.out / "gate.json", self.report | {field: v})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                pilot.gate_evidence(self.out, self.raw, 1, 0)
+        write(self.out / "gate.json", self.report)
+        with self.assertRaises(ValueError):
+            pilot.gate_evidence(self.out, self.raw, 1, -9)
+        (self.out / "gate.stdout").write_text("")
+        with self.assertRaises(ValueError):
+            pilot.gate_evidence(self.out, self.raw, 1, 0)
+
+    def test_changed_build_or_external_receipt(self):
+        with self.assertRaises(ValueError):
+            pilot.admit(self.req | dict(receipt="external"))
+        self.exe.write_text(self.exe.read_text() + "\n")
+        with self.assertRaises(ValueError):
+            self.run_pilot(0)
+        self.assertFalse((self.out / "selector.stdout").exists())
+
+    def test_tamper_during_replay_and_combined_budget(self):
+        invoke = pilot.invoke
+        deadlines = []
+
+        def tamper(cmd, env, out, label, deadline):
+            deadlines.append(deadline)
+            rc = invoke(cmd, env, out, label, deadline)
+            if label == "gate":
+                path = Path(env["FN64_BOOT_CAPTURE_RECEIPT"])
+                path.chmod(0o600)
+                path.write_bytes(path.read_bytes() + b" ")
+            return rc
+
+        with patch.object(pilot, "invoke", tamper), self.assertRaises(ValueError):
+            self.run_pilot(0)
+        self.assertEqual(len(deadlines), 2)
+        self.assertEqual(deadlines[0], deadlines[1])
+        self.assertFalse((self.out / "aot-gate.jsonl").exists())
+
+    def test_shared_timeout_and_descendants(self):
+        with patch.object(pilot.cold, "GATE_TIMEOUT_S", 0):
+            row = self.run_pilot(2)
+        self.assertTrue(row["timeout"])
+        self.assertIsNone(pilot.stage_a.verdict(row, self.rev, "capture"))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            pilot.invoke(["/bin/sh", "-c", '(sleep 0.5; touch "$OUT/leaked") & echo ready; wait'],
+                         dict(os.environ, OUT=str(self.root)), self.root, "slow", time.monotonic() + 0.2)
+        self.assertEqual((self.root / "slow.stdout").read_text().strip(), "ready")
+        time.sleep(0.55)
+        self.assertFalse((self.root / "leaked").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
