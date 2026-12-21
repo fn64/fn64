@@ -118,13 +118,21 @@ stated:
 
 1. **Late input still matters.** Replay the driven run muted from `probe_at_s`
    for `probe_len_s` seconds. The prefix must match. Frames must first diverge
-   within `response_window_s` of a delivered press, and differ on at least
-   `probe_divergence_fraction` of fields from the first delivered read on.
-   A demo or attract loop that ignores the pad fails here.
+   within `response_window_s` of a delivered press, and over the post-response
+   window `[divergence, probe_end)` differ on at least
+   `probe_divergence_fraction` of fields and at least
+   `probe_min_divergent_fields` fields. Measuring from `divergence` avoids
+   penalizing valid responses triggered late in the probe window while the
+   minimum-field floor still rejects transient glitches and unresponsive loops.
 2. **Polling continues:** a controller read in at least `poll_fraction` of
    seconds.
-3. **The screen is moving:** distinct frame hashes per field at least
-   `distinct_fraction`. A still menu, a blinking prompt or a hang fails here.
+3. **The screen is moving:** not stalled over the last `stall_s` seconds, at
+   least `nonblank_fraction` non-black/non-uniform fields, and either distinct
+   frame hashes per field at least `distinct_fraction`, or non-blank frame
+   transitions per field at least `change_fraction` with distinct hashes per
+   field at least `cyclic_distinct_fraction`. Live cyclic 6–30 Hz scenes pass
+   while frozen screens, late blank freezes, and small blinking prompts still
+   fail here.
 4. **Audio is alive:** nonzero PCM in at least `audio_fraction` of seconds.
    The summary also reports "D2 except audio", so audio bugs show up as their
    own count and don't hide the rest.
@@ -160,10 +168,18 @@ parameters come from a policy file (`tools/stage-d/policy/explore.toml`):
   `nudge_initial_s` and backs off by `nudge_backoff` up to `nudge_max_s`.
 - **Wander phase:** seeded stick holds in `directions` directions with button
   combinations from `wander.buttons`. A static polled screen (dialog, pause,
-  game over) gets `wander.waiting_taps` instead.
+  game over) gets `wander.waiting_taps` instead. An animated polled screen also
+  gets periodic clean taps (neutral stick) from `wander.nudge_taps` every
+  `wander.nudge_every_s` seconds (`explore-v3`), so animated title loops,
+  animated menus, and D-pad-only screens still receive `START` and D-pad edges
+  during the late probe window.
 - Both tap cycles include a D-pad move before a confirm. Without it a prompt
   whose cursor starts on an option that returns to the same prompt (a
   missing Controller Pak's "retry") holds the run for good.
+
+Policy (`explore.toml`) and criteria (`criteria.toml`) changes automatically
+rotate the Stage D corpus-ledger identity (`policy_sha256` and
+`criteria_sha256`), keeping runs under prior revisions cleanly separated.
 
 Every hold is recorded with its reason and how many reads saw it, so a reader
 can audit each decision.

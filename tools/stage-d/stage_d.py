@@ -138,12 +138,26 @@ def per_second_fraction(cumulative: list[int], lo_s: int, hi_s: int) -> float:
 def late_metrics(run: dict, crit: dict) -> dict:
     t = run["trace"]
     lo, hi = late_window(run, crit)
-    frames = t["frame"][lo:hi]
+    all_frames = t["frame"]
+    all_flags = t["flags"]
+    frames = all_frames[lo:hi]
+    flags = all_flags[lo:hi]
     polls = t["polls"]
     poll_secs = [any(polls[s * FPS:(s + 1) * FPS]) for s in range(lo // FPS, hi // FPS)]
+    n = len(frames)
+    nonblank = sum(1 for fl in flags if fl & 2)
+    nb_changes = 0
+    for idx in range(lo, hi):
+        if not (all_flags[idx] & 2):
+            continue
+        changed = (all_frames[idx] != all_frames[idx - 1]) if idx > 0 else bool(all_flags[idx] & 1)
+        if changed:
+            nb_changes += 1
     return {
         "poll_fraction": sum(poll_secs) / len(poll_secs) if poll_secs else 0.0,
-        "distinct_fraction": len(set(frames)) / len(frames) if frames else 0.0,
+        "distinct_fraction": len(set(frames)) / n if n else 0.0,
+        "change_fraction": nb_changes / n if n else 0.0,
+        "nonblank_fraction": nonblank / n if n else 0.0,
         "audio_fraction": per_second_fraction(t["audio_nonzero"], lo // FPS, hi // FPS),
         "ai_fraction": per_second_fraction(t["ai_buffers"], lo // FPS, hi // FPS),
     }
@@ -194,13 +208,17 @@ def responds(driven: dict, muted: dict, mute_from: int, crit: dict) -> dict:
     last_press = max(p.field for p in presses if p.field <= div)
     latency = div - last_press
     end = min(len(a), len(b))
-    span = range(first_in, end)
-    frac = sum(a[f] != b[f] for f in span) / len(span) if span else 0.0
+    span = range(div, end)
+    divergent_fields = sum(a[f] != b[f] for f in span)
+    post_fields = len(span)
+    frac = divergent_fields / post_fields if post_fields else 0.0
     return {
         "verdict": "responds" if latency <= crit["response_window_s"] * FPS else "late_response",
         "first_delivered": first_in,
         "divergence": div,
         "latency_fields": latency,
+        "divergent_fields": divergent_fields,
+        "post_divergence_fields": post_fields,
         "divergence_fraction": round(frac, 3),
     }
 
@@ -267,10 +285,27 @@ def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit:
         return out
     p = responds(driven, probe, crit["probe_at_s"] * FPS, crit)
     out["probe_detail"] = p
+    late_input_ok = (
+        p["verdict"] == "responds"
+        and p["divergent_fields"] >= crit["probe_min_divergent_fields"]
+        and p["post_divergence_fields"] > 0
+        and (p["divergent_fields"] / p["post_divergence_fields"]) >= crit["probe_divergence_fraction"]
+    )
+    screen_live = (
+        stall_of(driven, crit) is None
+        and late["nonblank_fraction"] >= crit["nonblank_fraction"]
+        and (
+            late["distinct_fraction"] >= crit["distinct_fraction"]
+            or (
+                late["change_fraction"] >= crit["change_fraction"]
+                and late["distinct_fraction"] >= crit["cyclic_distinct_fraction"]
+            )
+        )
+    )
     checks = [
-        ("late_input_ignored", p["verdict"] == "responds" and p["divergence_fraction"] >= crit["probe_divergence_fraction"]),
+        ("late_input_ignored", late_input_ok),
         ("polling_stopped", late["poll_fraction"] >= crit["poll_fraction"]),
-        ("static_screen", late["distinct_fraction"] >= crit["distinct_fraction"]),
+        ("static_screen", screen_live),
         ("audio_silent", late["audio_fraction"] >= crit["audio_fraction"]),
     ]
     if p["verdict"] == "nondeterministic":

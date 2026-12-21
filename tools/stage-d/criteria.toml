@@ -11,9 +11,10 @@ response_window_s = 5
 # D2 late probe: replay the driven run, muting input from probe_at_s.
 probe_at_s = 100
 probe_len_s = 20
-# Fraction of probe-window fields (from the first delivered read after
-# probe_at_s) whose frame differs between driven and muted runs.
-probe_divergence_fraction = 0.5
+# Post-response divergence over [divergence, probe_end): at least this fraction
+# of fields AND at least probe_min_divergent_fields fields must differ.
+probe_divergence_fraction = 0.25
+probe_min_divergent_fields = 30
 
 # A run whose presented frame never changes during its last stall_s seconds
 # is "stalled" (frozen or black), reported apart from input_ignored.
@@ -23,7 +24,13 @@ stall_s = 30
 late_window_s = 60
 # Seconds with at least one controller read.
 poll_fraction = 0.9
-# Distinct frame hashes per field: ~0 for a still or blinking screen.
+# Screen liveness (not stalled in the last stall_s seconds, and at least
+# nonblank_fraction non-black/non-uniform fields): either distinct frame hashes
+# per field >= distinct_fraction, OR non-blank frame transitions per field >=
+# change_fraction with distinct hashes per field >= cyclic_distinct_fraction.
 distinct_fraction = 0.2
+change_fraction = 0.1
+cyclic_distinct_fraction = 0.05
+nonblank_fraction = 0.5
 # Seconds in which the guest delivered nonzero PCM.
 audio_fraction = 0.5

@@ -169,6 +169,112 @@ class Verdicts(unittest.TestCase):
         v = stage_d.verdict({"crash": {"location": "exit:-10", "message": "", "field": None}}, None, None, CRIT)
         self.assertEqual(v["blocker"], "crash:exit:-10")
 
+    def test_late_probe_post_response_window_passes_mid_window_press(self):
+        driven, control, _ = self.full_play()
+        p = CRIT["probe_at_s"] * FPS
+        probe_end = (CRIT["probe_at_s"] + CRIT["probe_len_s"]) * FPS
+        # Effective response arrives 16.5s into the 20s probe window (only 210 fields left),
+        # so full-window fraction would be 0.175 < 0.50, but post-response is 210/210 = 1.0.
+        div = p + 990
+        probe = run(animated(div) + ["muted"] * (probe_end - div), holds=driven["trace"]["holds"], mute=p)
+        v = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertTrue(v["d2"], v)
+        self.assertEqual(v["probe_detail"]["divergent_fields"], probe_end - div)
+        self.assertEqual(v["probe_detail"]["post_divergence_fields"], probe_end - div)
+        self.assertEqual(v["probe_detail"]["divergence_fraction"], 1.0)
+
+    def test_late_probe_rejects_short_tail_blip_and_sparse_glitches(self):
+        driven, control, _ = self.full_play()
+        p = CRIT["probe_at_s"] * FPS
+        probe_end = (CRIT["probe_at_s"] + CRIT["probe_len_s"]) * FPS
+        # 15-field blip right before probe_end: 15/15 = 1.0 fraction, but below min divergent fields.
+        div = probe_end - 15
+        probe_tail = run(animated(div) + ["muted"] * 15, holds=driven["trace"]["holds"], mute=p)
+        v_tail = stage_d.verdict(driven, control, probe_tail, CRIT)
+        self.assertFalse(v_tail["d2"])
+        self.assertEqual(v_tail["blocker"], "late_input_ignored")
+
+        # Sparse 4-field flash mid-window: both below min fields and below post-response fraction.
+        frames = list(driven["trace"]["frame"][:probe_end])
+        for offset in (250, 251, 252, 900):
+            frames[p + offset] = f"glitch-{offset}"
+        probe_glitch = run(frames, holds=driven["trace"]["holds"], mute=p)
+        v_glitch = stage_d.verdict(driven, control, probe_glitch, CRIT)
+        self.assertFalse(v_glitch["d2"])
+        self.assertEqual(v_glitch["blocker"], "late_input_ignored")
+
+    def test_cyclic_live_scene_passes_static_screen(self):
+        driven, control, probe = self.full_play()
+        lo = N - CRIT["late_window_s"] * FPS
+        # 30 Hz scene cycling through 360 unique frames: distinct_fraction = 0.10 (< 0.20),
+        # nonblank change_fraction = 0.50 (>= 0.10), distinct >= cyclic_distinct_fraction (0.05).
+        cycle = []
+        flags = []
+        for i in range(N - lo):
+            frame_idx = (i // 2) % 360
+            cycle.append(f"cyc-{frame_idx}")
+            flags.append(3 if i % 2 == 0 else 2)
+        driven["trace"]["frame"][lo:] = cycle
+        driven["trace"]["flags"][lo:] = flags
+        v = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertTrue(v["d2"], v)
+        self.assertAlmostEqual(v["late"]["distinct_fraction"], 0.1, places=3)
+        self.assertGreaterEqual(v["late"]["change_fraction"], 0.49)
+
+    def test_blinking_prompt_and_blank_or_late_freezes_fail_static_screen(self):
+        # 1. Negative control: blank freeze (uniq=1, changes=0, nonblank=0) despite responsive probe.
+        driven, control, probe = self.full_play()
+        lo = N - CRIT["late_window_s"] * FPS
+        driven["trace"]["frame"][lo:] = ["black"] * (N - lo)
+        driven["trace"]["flags"][lo:] = [0] * (N - lo)
+        v_blank = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_blank["d2"])
+        self.assertEqual(v_blank["blocker"], "static_screen")
+
+        # 2. High-rate blinking 10-frame prompt: high change_fraction but tiny distinct_fraction.
+        driven, control, probe = self.full_play()
+        driven["trace"]["frame"][lo:] = [f"blink-{i % 10}" for i in range(N - lo)]
+        driven["trace"]["flags"][lo:] = [3] * (N - lo)
+        v_blink = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_blink["d2"])
+        self.assertEqual(v_blink["blocker"], "static_screen")
+
+        # 3. Late black freeze after 7s of live frames: nonblank_fraction low + stalled_black.
+        driven, control, probe = self.full_play()
+        freeze_at = lo + 400
+        driven["trace"]["frame"][freeze_at:] = ["black"] * (N - freeze_at)
+        driven["trace"]["flags"][freeze_at:] = [0] * (N - freeze_at)
+        v_late_black = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_late_black["d2"])
+        self.assertEqual(v_late_black["blocker"], "static_screen")
+
+        # 4. Late non-blank freeze for final 35s (> stall_s=30s) even with 1,500 earlier unique frames.
+        driven, control, probe = self.full_play()
+        freeze_at = N - (CRIT["stall_s"] + 5) * FPS
+        driven["trace"]["frame"][freeze_at:] = ["hung"] * (N - freeze_at)
+        driven["trace"]["flags"][freeze_at:] = [2] * (N - freeze_at)
+        v_late_hang = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_late_hang["d2"])
+        self.assertEqual(v_late_hang["blocker"], "static_screen")
+
+    def test_negative_control_polling_stopped_stall_still_fails(self):
+        driven, control, _ = self.full_play()
+        p = CRIT["probe_at_s"] * FPS
+        probe_end = (CRIT["probe_at_s"] + CRIT["probe_len_s"]) * FPS
+        # Game freezes and stops polling right before the late probe window.
+        driven["trace"]["polls"][p:] = [0] * (N - p)
+        driven["trace"]["frame"][p:] = ["frozen"] * (N - p)
+        driven["trace"]["flags"][p:] = [2] * (N - p)
+        driven["trace"]["holds"] = [h for h in driven["trace"]["holds"] if h["to"] <= p]
+        probe = run(driven["trace"]["frame"][:probe_end], polls=driven["trace"]["polls"][:probe_end],
+                    holds=driven["trace"]["holds"], mute=p)
+        v = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v["d2"])
+        self.assertEqual(v["probe_detail"]["verdict"], "no_delivered_input")
+        self.assertEqual(v["blocker"], "late_input_ignored")
+        self.assertIn("polling_stopped", v["d2_failed"])
+        self.assertIn("static_screen", v["d2_failed"])
+
 
 class Sites(unittest.TestCase):
     def test_normalize(self):

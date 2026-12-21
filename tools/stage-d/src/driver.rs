@@ -70,6 +70,10 @@ struct RawWander {
     directions: u32,
     buttons: Vec<Vec<String>>,
     waiting_taps: Vec<Vec<String>>,
+    #[serde(default)]
+    nudge_every_s: Option<f64>,
+    #[serde(default)]
+    nudge_taps: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +97,8 @@ pub struct Policy {
     directions: u32,
     wander_buttons: Vec<u16>,
     waiting_taps: Vec<u16>,
+    wander_nudge_fields: Option<u64>,
+    wander_nudge_taps: Vec<u16>,
 }
 
 pub fn button_mask(name: &str) -> Result<u16, PolicyError> {
@@ -166,6 +172,28 @@ impl Policy {
         if nudge_max_fields < nudge_initial_fields {
             return Err(PolicyError::Invalid("nudge_max_s < nudge_initial_s"));
         }
+        let (wander_nudge_fields, wander_nudge_taps) =
+            match (raw.wander.nudge_every_s, raw.wander.nudge_taps) {
+                (None, None) => (None, Vec::new()),
+                (Some(s), Some(taps)) => {
+                    if !s.is_finite() || s <= 0.0 {
+                        return Err(PolicyError::Invalid("wander.nudge_every_s must be > 0"));
+                    }
+                    let fields = secs(s, "wander.nudge_every_s")?.max(1);
+                    let parsed = masks(&taps)?;
+                    if parsed.is_empty() || parsed.contains(&0) {
+                        return Err(PolicyError::Invalid(
+                            "wander.nudge_taps must be non-empty and press something",
+                        ));
+                    }
+                    (Some(fields), parsed)
+                }
+                _ => {
+                    return Err(PolicyError::Invalid(
+                        "wander.nudge_every_s and wander.nudge_taps must be set together",
+                    ));
+                }
+            };
         Ok(Self {
             name: raw.name,
             sha256_hex: Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(),
@@ -186,6 +214,8 @@ impl Policy {
             directions: raw.wander.directions,
             wander_buttons,
             waiting_taps,
+            wander_nudge_fields,
+            wander_nudge_taps,
         })
     }
 }
@@ -247,6 +277,8 @@ pub struct Driver {
     nudge_interval: u64,
     menu_cursor: usize,
     waiting_cursor: usize,
+    last_wander_nudge: Option<u64>,
+    wander_nudge_cursor: usize,
 }
 
 impl Driver {
@@ -262,6 +294,8 @@ impl Driver {
             last_hold_start: None,
             menu_cursor: 0,
             waiting_cursor: 0,
+            last_wander_nudge: None,
+            wander_nudge_cursor: 0,
         }
     }
 
@@ -334,7 +368,18 @@ impl Driver {
         } else if self.waiting(field) {
             let b = p.waiting_taps[self.waiting_cursor % p.waiting_taps.len()];
             self.waiting_cursor += 1;
+            self.last_wander_nudge = Some(field);
             Some(self.tap(field, b, Reason::Waiting))
+        } else if p.wander_nudge_fields.is_some_and(|every| {
+            let since = self
+                .last_wander_nudge
+                .map_or_else(|| field.saturating_sub(p.menu_until_field), |s| field.saturating_sub(s));
+            since >= every
+        }) {
+            let b = p.wander_nudge_taps[self.wander_nudge_cursor % p.wander_nudge_taps.len()];
+            self.wander_nudge_cursor += 1;
+            self.last_wander_nudge = Some(field);
+            Some(self.tap(field, b, Reason::Nudge))
         } else {
             let (dirs, mag) = (p.directions, f64::from(p.stick_magnitude));
             let angle = self.rng.below(u64::from(dirs)) as f64 * std::f64::consts::TAU / f64::from(dirs);
@@ -452,6 +497,49 @@ mod tests {
     }
 
     #[test]
+    fn animated_wander_exercises_start_and_dpad_during_late_probe_window() {
+        let start = button_mask("START").unwrap();
+        let ddown = button_mask("DDOWN").unwrap();
+        let dright = button_mask("DRIGHT").unwrap();
+        let a_btn = button_mask("A").unwrap();
+        let probe_start = 100 * FIELDS_PER_SECOND;
+        let probe_end = 120 * FIELDS_PER_SECOND;
+        let obs = |f: u64| FieldObservation { polled: true, frame_changed: f % 2 == 0 };
+
+        // Shipped policy exercises START, D-pad, A, and analog stick during [100s, 120s].
+        let p = Policy::parse(EXPLORE).unwrap();
+        let holds = run(&p, probe_end, obs);
+        let in_probe: Vec<&Hold> =
+            holds.iter().filter(|h| h.to_field > probe_start && h.from_field < probe_end).collect();
+        assert!(in_probe.iter().any(|h| h.reason == Reason::Nudge && h.pad.buttons == start));
+        assert!(in_probe.iter().any(|h| h.reason == Reason::Nudge && h.pad.buttons == ddown));
+        assert!(in_probe.iter().any(|h| h.reason == Reason::Nudge && h.pad.buttons == dright));
+        assert!(in_probe.iter().any(|h| h.reason == Reason::Nudge && h.pad.buttons == a_btn));
+        assert!(in_probe.iter().any(|h| h.reason == Reason::Wander && (h.pad.stick_x != 0 || h.pad.stick_y != 0)));
+        // Wander nudges must stay bounded (clean neutral-stick taps, minority of probe time).
+        let nudge_fields: u64 = in_probe
+            .iter()
+            .filter(|h| h.reason == Reason::Nudge)
+            .map(|h| {
+                assert_eq!(h.pad.stick_x, 0);
+                assert_eq!(h.pad.stick_y, 0);
+                h.to_field - h.from_field
+            })
+            .sum();
+        assert!(nudge_fields < 120, "nudges should stay compact, got {nudge_fields} fields");
+
+        // Across seeds, [100s, 120s] always delivers at least one START and one D-pad edge.
+        let dpad = ddown | dright | button_mask("DUP").unwrap() | button_mask("DLEFT").unwrap();
+        for seed in 1..=20 {
+            let seeded = Policy::parse(&EXPLORE.replace("seed = 1", &format!("seed = {seed}"))).unwrap();
+            let h = run(&seeded, probe_end, obs);
+            let w: Vec<&Hold> = h.iter().filter(|x| x.to_field > probe_start && x.from_field < probe_end).collect();
+            assert!(w.iter().any(|x| x.pad.buttons & start != 0), "seed {seed} missed START in probe");
+            assert!(w.iter().any(|x| x.pad.buttons & dpad != 0), "seed {seed} missed D-pad in probe");
+        }
+    }
+
+    #[test]
     fn rejects_bad_policies() {
         assert!(matches!(
             Policy::parse(&EXPLORE.replace("\"START\"", "\"TURBO\"")),
@@ -465,5 +553,20 @@ mod tests {
             Policy::parse(&EXPLORE.replace("nudge_backoff = 1.5", "nudge_backoff = 0.5")),
             Err(PolicyError::Invalid(_))
         ));
+        assert!(matches!(
+            Policy::parse(&EXPLORE.replace("nudge_every_s = 2.5", "nudge_every_s = 0.0")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            Policy::parse(&EXPLORE.replace("nudge_every_s = 2.5\n", "")),
+            Err(PolicyError::Invalid(_))
+        ));
+        // Omitting both wander.nudge_* keys remains valid (legacy explore-v2 shape).
+        let legacy = EXPLORE
+            .lines()
+            .filter(|l| !l.starts_with("nudge_every_s") && !l.starts_with("nudge_taps"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Policy::parse(&legacy).unwrap();
     }
 }
