@@ -1010,7 +1010,7 @@ fn guest_task_outcome_from_sp_status(status: u32) -> crate::GuestTaskOutcome {
     }
 }
 
-fn complete_emulation_thread_guest_task(
+pub(super) fn complete_emulation_thread_guest_task(
     observation: Option<crate::render_observation::PendingGuestTaskObservation>,
     rsp_dispatch_lane: crate::GuestRspDispatchLane,
     rdp_execution: crate::GuestTaskRdpExecution,

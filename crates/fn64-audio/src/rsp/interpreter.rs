@@ -328,16 +328,25 @@ fn run_predecoded_imem(
             };
         };
         steps += 1;
-        let delay_word = words.get(idx + 1).copied();
+        let delay_idx = if idx + 1 < words.len() {
+            Some(idx + 1)
+        } else if words.len() == IMEM_WORDS {
+            // Hardware 12-bit IMEM PC wraps from 0x1ffc to 0x1000 for the delay slot.
+            Some(0)
+        } else {
+            None
+        };
+        let delay_pc = next_pc(pc);
+        let delay_word = delay_idx.map(|i| words[i]);
         // In-bounds: `words.get(idx)` succeeded above and
         // `decoded.len() == words.len()`.
         let instr = decoded[idx];
         // `Some` iff `delay_word` is `Some`, by construction of the table.
-        let delay = decoded.get(idx + 1).copied().zip(timing_at(idx + 1));
+        let delay = delay_idx.and_then(|i| decoded.get(i).copied().zip(timing_at(i)));
         debug_assert_eq!(instr, decode(word, pc));
         debug_assert_eq!(
             delay.map(|(instr, _)| instr),
-            delay_word.map(|delay_word| decode(delay_word, pc.wrapping_add(4)))
+            delay_word.map(|delay_word| decode(delay_word, delay_pc))
         );
         if let Some((trace_limit, trace_gprs)) = trace {
             let sequence = EXEC_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -511,7 +520,7 @@ fn run_predecoded_imem(
                 let reason = run_delay(
                     machine,
                     delay,
-                    pc.wrapping_add(4),
+                    delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
@@ -542,7 +551,7 @@ fn run_predecoded_imem(
                 let reason = run_delay(
                     machine,
                     delay,
-                    pc.wrapping_add(4),
+                    delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
@@ -554,7 +563,7 @@ fn run_predecoded_imem(
                 let reason = run_delay(
                     machine,
                     delay,
-                    pc.wrapping_add(4),
+                    delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
@@ -567,7 +576,7 @@ fn run_predecoded_imem(
                 let reason = run_delay(
                     machine,
                     delay,
-                    pc.wrapping_add(4),
+                    delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
@@ -579,7 +588,7 @@ fn run_predecoded_imem(
                 let reason = run_delay(
                     machine,
                     delay,
-                    pc.wrapping_add(4),
+                    delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
@@ -592,7 +601,7 @@ fn run_predecoded_imem(
                 let reason = run_delay(
                     machine,
                     delay,
-                    pc.wrapping_add(4),
+                    delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
@@ -1091,6 +1100,62 @@ mod tests {
             let _ = cache.get_or_compile(&img);
         }
         assert_eq!(cache.len(), ImemProgramCache::MAX_ENTRIES);
+    }
+
+    #[test]
+    fn branch_at_imem_end_executes_wrapped_delay_slot_at_0x1000() {
+        let mut words = vec![0u32; IMEM_WORDS];
+        // 0x1000 (delay slot for 0x1ffc): addiu r4, r4, 7
+        words[0] = (0x09 << 26) | (4 << 21) | (4 << 16) | 7;
+        // 0x1004 (fallthrough of not-taken branch at 0x1ffc): addiu r5, r0, 0x11; break
+        words[1] = (0x09 << 26) | (5 << 16) | 0x11;
+        words[2] = 0x0000_000d;
+        // 0x1010 (taken target of branch at 0x1ffc, imm = +4 from 0x1000): addiu r5, r0, 0x22; break
+        words[4] = (0x09 << 26) | (5 << 16) | 0x22;
+        words[5] = 0x0000_000d;
+        // 0x1ffc: beq r2, r0, +4 (target = (0x1ffc + 4 + 16) & 0x0ffc | 0x1000 = 0x1010)
+        words[IMEM_WORDS - 1] = (0x04 << 26) | (2 << 21) | 4;
+
+        let mut rdram = vec![0u8; 64];
+
+        // Taken branch at 0x1ffc executes delay slot at 0x1000 and lands at 0x1010.
+        {
+            let mut taken = RspMachine::new(&mut rdram);
+            taken.set_reg(2, 0);
+            let res = run_imem(&words, 0x1ffc, &mut taken, 32);
+            assert_eq!(res.reason, RspExitReason::Broke);
+            assert_eq!(taken.reg(4), 7, "wrapped delay slot at 0x1000 must execute");
+            assert_eq!(taken.reg(5), 0x22, "taken branch must land at 0x1010");
+        }
+
+        // Not-taken branch at 0x1ffc executes delay slot at 0x1000 and falls through to 0x1004.
+        {
+            let mut not_taken = RspMachine::new(&mut rdram);
+            not_taken.set_reg(2, 1);
+            let res = run_imem(&words, 0x1ffc, &mut not_taken, 32);
+            assert_eq!(res.reason, RspExitReason::Broke);
+            assert_eq!(
+                not_taken.reg(4),
+                7,
+                "wrapped delay slot at 0x1000 must execute on fallthrough"
+            );
+            assert_eq!(
+                not_taken.reg(5),
+                0x11,
+                "not-taken branch at 0x1ffc must wrap fallthrough to 0x1004"
+            );
+        }
+
+        // Indirect jr at 0x1ffc also executes wrapped delay slot at 0x1000.
+        words[IMEM_WORDS - 1] = (3 << 21) | 0x08; // jr r3
+        {
+            let mut indirect = RspMachine::new(&mut rdram);
+            indirect.set_reg(3, 0x1012); // unaligned -> canonical 0x1010
+            let res = run_imem(&words, 0x1ffe, &mut indirect, 32);
+            assert_eq!(res.reason, RspExitReason::Broke);
+            assert_eq!(indirect.reg(4), 7);
+            assert_eq!(indirect.reg(5), 0x22);
+        }
     }
 
     #[test]

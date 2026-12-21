@@ -1062,6 +1062,85 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
     }
 
     #[test]
+    fn sp_status_conflicting_halt_and_intr_pairs_are_noops_from_both_states() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+
+        // Initial state: HALT=1, MI_INTR.SP=0.
+        assert_ne!(fabric.sp_status() & SP_STATUS_HALT, 0);
+        assert!(!fabric.interrupt_pending(InterruptSource::Sp));
+
+        // Conflicting CLR_HALT | SET_HALT preserves HALT=1 and does not start RSP.
+        assert_eq!(
+            fabric
+                .write_mmio(SP_STATUS_REG, SP_CLR_HALT | SP_SET_HALT)
+                .unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_ne!(fabric.sp_status() & SP_STATUS_HALT, 0);
+
+        // Conflicting CLR_INTR | SET_INTR preserves MI_INTR.SP=0.
+        assert_eq!(
+            fabric
+                .write_mmio(SP_STATUS_REG, SP_CLR_INTR | SP_SET_INTR)
+                .unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert!(!fabric.interrupt_pending(InterruptSource::Sp));
+
+        // Move to opposite states: HALT=0 (with in-flight SP task), MI_INTR.SP=1.
+        assert_eq!(
+            fabric.write_mmio(SP_STATUS_REG, SP_CLR_HALT | SP_SET_INTR).unwrap(),
+            DeviceMmioWriteEffect::RspStartRequested { pc: 0 }
+        );
+        assert_eq!(fabric.sp_status() & SP_STATUS_HALT, 0);
+        assert!(fabric.interrupt_pending(InterruptSource::Sp));
+        fabric
+            .start_rcp_task_with_signals(
+                RcpTaskCompletionPlan::SpOnly,
+                Cycles::new(10),
+                &[SpSignalWrite {
+                    offset: Cycles::new(4),
+                    command: SP_CLR_INTR | SP_SET_INTR,
+                }],
+            )
+            .unwrap();
+
+        // Conflicting CLR_HALT | SET_HALT while running preserves HALT=0 and keeps pending_sp.
+        assert_eq!(
+            fabric
+                .write_mmio(SP_STATUS_REG, SP_CLR_HALT | SP_SET_HALT)
+                .unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(fabric.sp_status() & SP_STATUS_HALT, 0);
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(10)));
+
+        // Conflicting CLR_INTR | SET_INTR while pending preserves MI_INTR.SP=1.
+        assert_eq!(
+            fabric
+                .write_mmio(SP_STATUS_REG, SP_CLR_INTR | SP_SET_INTR)
+                .unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert!(fabric.interrupt_pending(InterruptSource::Sp));
+
+        // Deferred SpSignal replay with CLR_INTR | SET_INTR also preserves MI_INTR.SP=1.
+        fabric.advance_to(at(4), &mut rdram).unwrap();
+        assert!(fabric.interrupt_pending(InterruptSource::Sp));
+
+        // Clear then verify deferred/immediate SET -> CLR -> SET sequence.
+        fabric.write_sp_status(SP_CLR_INTR);
+        assert!(!fabric.interrupt_pending(InterruptSource::Sp));
+        fabric.write_sp_status(SP_SET_INTR);
+        assert!(fabric.interrupt_pending(InterruptSource::Sp));
+        fabric.write_sp_status(SP_CLR_INTR);
+        assert!(!fabric.interrupt_pending(InterruptSource::Sp));
+        fabric.write_sp_status(SP_SET_INTR);
+        assert!(fabric.interrupt_pending(InterruptSource::Sp));
+    }
+
+    #[test]
     fn raw_dp_full_sync_completes_dp_without_starting_sp() {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(0x100);

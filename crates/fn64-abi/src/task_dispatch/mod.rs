@@ -47,12 +47,14 @@ mod rsp_commit;
 mod rsp_lineage;
 mod rsp_phase;
 mod setup;
+mod sp_halt;
 
 pub use lifecycle::*;
 pub use rsp_commit::*;
 pub use rsp_lineage::*;
 pub use rsp_phase::*;
 pub(crate) use setup::*;
+pub(crate) use sp_halt::*;
 
 #[cfg(test)]
 mod tests;

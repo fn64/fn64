@@ -868,6 +868,186 @@ fn chunked_hle_observes_sig0_between_commits_and_consumes_resume_once() {
 }
 
 #[test]
+fn running_hle_continuation_settled_on_cpu_sp_set_halt_allows_replacement_task() {
+    use std::sync::{Arc, Mutex};
+
+    struct CancellableChunkBackend {
+        steps: Arc<Mutex<Vec<fn64_render::RenderTaskStep>>>,
+        cancelled: Arc<Mutex<Vec<fn64_render::RenderTaskContinuation>>>,
+        retained: Option<fn64_render::RenderTaskContinuation>,
+        next_token: u64,
+    }
+
+    impl RenderBackend for CancellableChunkBackend {
+        fn create(&mut self, _cfg: &RenderConfig) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        no_rust_hidden_sidecar!();
+
+        fn process_task(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+        ) -> Result<FrameStatus, RenderError> {
+            panic!("resumable fixture must use process_task_chunk")
+        }
+
+        fn process_task_chunk(
+            &mut self,
+            _rdram: &mut [u8],
+            _rsp_memory: &mut fn64_runtime::RspMemory,
+            _task: &fn64_render::OsTask,
+            _output_addr: u32,
+            step: fn64_render::RenderTaskStep,
+        ) -> Result<fn64_render::RenderTaskChunkStatus, RenderError> {
+            self.steps.lock().unwrap().push(step);
+            match step {
+                fn64_render::RenderTaskStep::Start => {
+                    if let Some(existing) = self.retained {
+                        return Err(RenderError::Backend {
+                            backend: "cancellable-chunk-test",
+                            reason: format!(
+                                "cannot start a new task while continuation token {} is retained",
+                                existing.get()
+                            ),
+                        });
+                    }
+                    let token = fn64_render::RenderTaskContinuation::new(self.next_token);
+                    self.next_token += 1;
+                    self.retained = Some(token);
+                    Ok(fn64_render::RenderTaskChunkStatus::Continue(token))
+                }
+                fn64_render::RenderTaskStep::Resume(token) => {
+                    assert_eq!(self.retained.take(), Some(token));
+                    Ok(fn64_render::RenderTaskChunkStatus::Complete)
+                }
+            }
+        }
+
+        fn cancel_task_continuation(
+            &mut self,
+            token: fn64_render::RenderTaskContinuation,
+        ) -> Result<(), RenderError> {
+            assert_eq!(self.retained.take(), Some(token));
+            self.cancelled.lock().unwrap().push(token);
+            Ok(())
+        }
+
+        fn task_chunking(&self) -> fn64_render::RenderTaskChunking {
+            fn64_render::RenderTaskChunking::Resumable
+        }
+
+        fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
+            fn64_render::DpFullSyncStatus::NotReached
+        }
+
+        fn present(
+            &mut self,
+            _request: fn64_render::PresentRequest<'_>,
+        ) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        fn resize(&mut self, _w: u32, _h: u32) {}
+
+        fn supported_ucodes(&self) -> &[UcodeId] {
+            &[]
+        }
+    }
+
+    impl RawDpcBackend for CancellableChunkBackend {}
+
+    impl SettingsSink for CancellableChunkBackend {}
+
+    const HEADER_OFF: usize = 0x40;
+    const REPLACEMENT_OFF: usize = 0xC0;
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; 0x400];
+    for header in [HEADER_OFF, REPLACEMENT_OFF] {
+        for (field, value) in [
+            (0x00, fn64_runtime::M_GFXTASK),
+            (0x38, 0x200u32),
+            (0x3c, 0x80u32),
+        ] {
+            rdram[header + field..header + field + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+    }
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x8000_0000 + HEADER_OFF as u64;
+    admit_synthetic_hle_task(&mut rdram, HEADER_OFF, &mut ctx);
+    // Copy the admitted synthetic rspboot/ucode offsets into REPLACEMENT_OFF
+    // before `prepare_renderer_rdram` grows `rdram` to 4 MiB.
+    let boot_fields: [u8; 16] = rdram[HEADER_OFF + 0x08..HEADER_OFF + 0x18]
+        .try_into()
+        .unwrap();
+    rdram[REPLACEMENT_OFF + 0x08..REPLACEMENT_OFF + 0x18].copy_from_slice(&boot_fields);
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    prepare_renderer_rdram(&mut rdram);
+    set_render_backend(
+        Box::new(CancellableChunkBackend {
+            steps: Arc::clone(&steps),
+            cancelled: Arc::clone(&cancelled),
+            retained: None,
+            next_token: 1,
+        }),
+        rdram.len(),
+    );
+
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert!(HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_some()));
+
+    // Conflicting CLR_HALT | SET_HALT must NOT cancel the running continuation.
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_CLR_HALT | fn64_runtime::device::SP_SET_HALT,
+    ));
+    assert!(cancelled.lock().unwrap().is_empty());
+    assert!(HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_some()));
+
+    // Effective CPU SP_SET_HALT settles the running continuation, backend
+    // token, interpreter phase, and task lineage immediately.
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_SET_HALT,
+    ));
+    assert_eq!(
+        cancelled.lock().unwrap().as_slice(),
+        [fn64_render::RenderTaskContinuation::new(1)]
+    );
+    assert!(HLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_none()));
+
+    // A subsequent HLE scheduling boundary must NOT panic (SpNotRunning) or
+    // invoke the canceled continuation.
+    advance_hle_render_task();
+    assert_eq!(steps.lock().unwrap().len(), 1);
+
+    // A replacement HLE task admits, starts, and completes cleanly on token 2.
+    ctx.r4 = 0x8000_0000 + REPLACEMENT_OFF as u64;
+    unsafe { osSpTaskLoad_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    advance_hle_render_task();
+    assert_eq!(
+        steps.lock().unwrap().as_slice(),
+        [
+            fn64_render::RenderTaskStep::Start,
+            fn64_render::RenderTaskStep::Start,
+            fn64_render::RenderTaskStep::Resume(fn64_render::RenderTaskContinuation::new(2)),
+        ]
+    );
+    crate::advance_virtual_time(crate::sim_time() + SYNTHETIC_HLE_SP_LATENCY);
+    with_host(|host| {
+        let snapshot = host.device_fabric.snapshot();
+        assert!(!snapshot.sp_busy);
+        assert!(!snapshot.dp_busy);
+    });
+    drop_backends();
+}
+
+#[test]
 fn direct_imem_chunk_yield_public_resume_completes_with_resumed_generation_owner() {
     use std::sync::{Arc, Mutex};
 

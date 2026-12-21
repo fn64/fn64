@@ -2139,35 +2139,41 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
 
     /// Apply the SP status command register's documented clear/set pairs.
     pub fn write_sp_status(&mut self, command: u32) {
-        if command & (1 << 0) != 0 {
-            self.sp_status &= !SP_STATUS_HALT;
-        }
-        if command & (1 << 1) != 0 {
-            self.sp_status |= SP_STATUS_HALT;
-            // Halting the RSP stops any in-flight task immediately so its
-            // deferred completion and signal writes cannot fire while halted
-            // or collide with a subsequent clear-halt start.
-            if let Some(token) = self.pending_sp.take() {
-                self.events.retain(|_, event| {
-                    !matches!(
-                        event,
-                        DeviceEvent::Sp { token: event_token }
-                            | DeviceEvent::SpSignal {
-                                token: event_token,
-                                ..
-                            } if *event_token == token
-                    )
-                });
+        match decode_exclusive_clear_set(command, SP_CLR_HALT, SP_SET_HALT) {
+            Some(ExclusiveClearSetCommand::Clear) => {
+                self.sp_status &= !SP_STATUS_HALT;
             }
+            Some(ExclusiveClearSetCommand::Set) => {
+                self.sp_status |= SP_STATUS_HALT;
+                // Halting the RSP stops any in-flight task immediately so its
+                // deferred completion and signal writes cannot fire while halted
+                // or collide with a subsequent clear-halt start.
+                if let Some(token) = self.pending_sp.take() {
+                    self.events.retain(|_, event| {
+                        !matches!(
+                            event,
+                            DeviceEvent::Sp { token: event_token }
+                                | DeviceEvent::SpSignal {
+                                    token: event_token,
+                                    ..
+                                } if *event_token == token
+                        )
+                    });
+                }
+            }
+            None => {}
         }
         if command & (1 << 2) != 0 {
             self.sp_status &= !SP_STATUS_BROKE;
         }
-        if command & (1 << 3) != 0 {
-            self.clear_interrupt(InterruptSource::Sp);
-        }
-        if command & (1 << 4) != 0 {
-            self.raise_interrupt(InterruptSource::Sp);
+        match decode_exclusive_clear_set(command, SP_CLR_INTR, SP_SET_INTR) {
+            Some(ExclusiveClearSetCommand::Clear) => {
+                self.clear_interrupt(InterruptSource::Sp);
+            }
+            Some(ExclusiveClearSetCommand::Set) => {
+                self.raise_interrupt(InterruptSource::Sp);
+            }
+            None => {}
         }
         apply_device_clear_set_pair(&mut self.sp_status, command, 5, 6, SP_STATUS_SINGLE_STEP);
         apply_device_clear_set_pair(

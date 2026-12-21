@@ -2693,16 +2693,34 @@ mod sig2_order {
         let done = finish(second_deadline.get());
         assert_eq!(done, (IOB | SIG2 | STOP, true));
 
-        // Now start a polling RSP task that loops on SIG0, then force-halt it.
+        // Now start a polling RSP task that loops on SIG0, then verify
+        // conflicting CLR_HALT | SET_HALT is a no-op before force-halting it.
         let poll_loop = [0x4005_2000u32, 0x30a5_0080, 0x10a0_fffd, 0, 0x0000_000d];
         start(&mut rdram, &poll_loop);
         assert!(crate::task_dispatch::lle_poll_pending());
-        assert!(crate::pi::write_live_device_mmio(STATUS, 1 << 1));
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            fn64_runtime::device::SP_CLR_HALT | fn64_runtime::device::SP_SET_HALT,
+        ));
+        assert!(
+            crate::task_dispatch::lle_poll_pending(),
+            "conflicting CLR_HALT | SET_HALT must not cancel an active polling task"
+        );
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            fn64_runtime::device::SP_SET_HALT,
+        ));
         assert!(!crate::task_dispatch::lle_poll_pending());
         assert_eq!(crate::pi::live_sp_halt_wait(), SpHaltWait::Halted);
 
-        // A new raw kick succeeds cleanly after halting the polling task.
-        start(&mut rdram, &[0x0000_000d]);
+        // Restart directly on the same live fabric (no ROM reload / host reset):
+        // overwrite IMEM[0] with BREAK, reset SP_PC = 0, and clear HALT.
+        assert!(crate::pi::write_live_device_mmio(0xA400_1000, 0x0000_000d));
+        crate::pi::set_live_sp_pc(0);
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            fn64_runtime::device::SP_CLR_HALT,
+        ));
         let done_after = crate::next_device_deadline().expect("post-halt kick scheduled");
         assert_eq!(finish(done_after), (STOP, true));
         with_host(|h| *h = crate::HostState::default());

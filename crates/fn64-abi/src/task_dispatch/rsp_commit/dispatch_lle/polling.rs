@@ -39,14 +39,29 @@ pub(crate) fn abandon_lle_poll() {
 }
 
 /// Settle a suspended polling RSP phase when the guest CPU explicitly halts
-/// the RSP via `SP_SET_HALT`. Its memory and registers were already committed
-/// at suspension; only the in-flight interpreter ownership and task lineage
-/// remain to release.
+/// the RSP via `SP_SET_HALT`. Its memory, registers, and any already-issued
+/// DPC submissions were committed at suspension; only the in-flight
+/// interpreter ownership, observation, and task lineage remain to release.
 pub(crate) fn cancel_lle_poll_on_cpu_halt() {
-    let Some(task) = POLLING.with(|pending| pending.borrow_mut().take()) else {
+    let Some(mut task) = POLLING.with(|pending| pending.borrow_mut().take()) else {
         return;
     };
+    let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
+    task.state.sync_dpc_transaction_status(live_dpc_status);
     commit_rsp_interpreter_phase(task.owner, task.state.into_architectural_state());
+    if let Some(observation) = task.observation.take() {
+        let rdp_execution = if observation.kind() == crate::GuestTaskKind::Audio {
+            crate::GuestTaskRdpExecution::NotApplicable
+        } else {
+            crate::GuestTaskRdpExecution::Unavailable
+        };
+        complete_emulation_thread_guest_task(
+            Some(observation),
+            crate::GuestRspDispatchLane::Interpreted,
+            rdp_execution,
+            crate::GuestTaskOutcome::Completed,
+        );
+    }
     if let RspInterpreterOwner::Task { offset, .. } = task.owner {
         retire_rsp_task_lineage_after_synchronous_result(
             RdramAddr::from_offset(offset),

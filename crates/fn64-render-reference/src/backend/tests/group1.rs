@@ -1528,3 +1528,78 @@ fn raw_shade_triangle_rasterizes_component_gradient() {
     assert_eq!(pixel(2, 4), 0x2801);
     assert_eq!(pixel(3, 4), 0x4801);
 }
+
+#[test]
+fn reference_cancel_task_continuation_releases_retained_token_for_next_task() {
+    const DL: usize = 0x100;
+    const TARGET: u32 = 0x400;
+    let mut rdram = vec![0u8; 0x1000];
+    let commands: [(u32, u32); 5] = [
+        (0xef00_0000 | (3 << 20), 0),
+        (0xff10_0003, TARGET),
+        (0xf700_0000, 0xf801_f801),
+        (0xf600_0000 | ((3 * 4) << 12) | 4, 0),
+        (0xdf00_0000, 0),
+    ];
+    for (index, (w0, w1)) in commands.into_iter().enumerate() {
+        let offset = DL + index * 8;
+        rdram[offset..offset + 4].copy_from_slice(&w0.to_ne_bytes());
+        rdram[offset + 4..offset + 8].copy_from_slice(&w1.to_ne_bytes());
+    }
+    let task = OsTask {
+        task_type: fn64_render::M_GFXTASK,
+        data_ptr: DL as u32,
+        ..OsTask::default()
+    };
+    let mut backend = ReferenceBackend::new()
+        .with_f3dex2()
+        .with_f3dex2_ucode_text(&[0; fn64_runtime::RSP_MEMORY_BANK_SIZE]);
+    backend.create(&RenderConfig::ntsc(4, 2)).unwrap();
+    let mut rsp = fn64_runtime::RspMemory::new();
+
+    let token = match backend
+        .process_task_chunk(
+            &mut rdram,
+            &mut rsp,
+            &task,
+            0,
+            fn64_render::RenderTaskStep::Start,
+        )
+        .unwrap()
+    {
+        fn64_render::RenderTaskChunkStatus::Continue(token) => token,
+        status => panic!("expected Continue, got {status:?}"),
+    };
+
+    // Wrong token is rejected and keeps the active continuation retained.
+    let wrong = fn64_render::RenderTaskContinuation::new(token.get() + 99);
+    assert!(backend.cancel_task_continuation(wrong).is_err());
+
+    // Starting a new task before cancellation is rejected.
+    assert!(backend
+        .process_task_chunk(
+            &mut rdram,
+            &mut rsp,
+            &task,
+            0,
+            fn64_render::RenderTaskStep::Start,
+        )
+        .is_err());
+
+    // Matching token releases the continuation so a replacement task starts cleanly.
+    backend.cancel_task_continuation(token).unwrap();
+    assert!(backend.cancel_task_continuation(token).is_err());
+    let next = backend
+        .process_task_chunk(
+            &mut rdram,
+            &mut rsp,
+            &task,
+            0,
+            fn64_render::RenderTaskStep::Start,
+        )
+        .unwrap();
+    assert!(matches!(
+        next,
+        fn64_render::RenderTaskChunkStatus::Continue(new_token) if new_token != token
+    ));
+}

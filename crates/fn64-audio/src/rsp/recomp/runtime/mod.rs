@@ -539,6 +539,17 @@ impl RspArchitecturalState {
     pub fn dp_submissions(&self) -> &[RspDpSubmission] {
         &self.dp_submissions
     }
+
+    /// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
+    /// `DMA_BUSY`, `CMD_BUSY`) against the live fabric `DPC_STATUS` value so a
+    /// retained snapshot cannot resurrect retired busy bits on resume or halt.
+    pub fn sync_dpc_transaction_status(&mut self, live_dpc_status: u32) {
+        const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
+            | fn64_runtime::DPC_STATUS_DMA_BUSY
+            | fn64_runtime::DPC_STATUS_CMD_BUSY;
+        self.dp_status =
+            (self.dp_status & !DPC_LIVE_TX_BITS) | (live_dpc_status & DPC_LIVE_TX_BITS);
+    }
 }
 
 /// Complete non-memory interpreter state. Architectural state is kept as an
@@ -727,6 +738,13 @@ impl RspMachineState {
 
     pub const fn diagnostic_steps(&self) -> u64 {
         self.diagnostic_steps
+    }
+
+    /// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
+    /// `DMA_BUSY`, `CMD_BUSY`) in this retained machine snapshot.
+    pub fn sync_dpc_transaction_status(&mut self, live_dpc_status: u32) {
+        self.architectural
+            .sync_dpc_transaction_status(live_dpc_status);
     }
 
     /// Convert an rspboot-to-ucode handoff into the bounded state retained
@@ -1043,6 +1061,16 @@ impl<'a> RspMachine<'a> {
     /// begins. BUSY/FULL remain owned by the outer device fabric.
     pub fn set_sp_status_raw(&mut self, status: u32) {
         self.sp_status = status;
+    }
+
+    /// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
+    /// `DMA_BUSY`, `CMD_BUSY`) against the live fabric `DPC_STATUS` value.
+    pub fn sync_dpc_transaction_status(&mut self, live_dpc_status: u32) {
+        const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
+            | fn64_runtime::DPC_STATUS_DMA_BUSY
+            | fn64_runtime::DPC_STATUS_CMD_BUSY;
+        self.dp_status =
+            (self.dp_status & !DPC_LIVE_TX_BITS) | (live_dpc_status & DPC_LIVE_TX_BITS);
     }
 
     /// Overlay the registers owned authoritatively by the outer device
@@ -1397,7 +1425,16 @@ impl<'a> RspMachine<'a> {
     }
 
     pub(crate) fn record_signal_write(&mut self, command: u32) {
-        let command = command & fn64_runtime::device::SP_DEFERRED_STATUS_COMMANDS;
+        let mut command = command & fn64_runtime::device::SP_DEFERRED_STATUS_COMMANDS;
+        if fn64_runtime::device::decode_exclusive_clear_set(
+            command,
+            fn64_runtime::device::SP_CLR_INTR,
+            fn64_runtime::device::SP_SET_INTR,
+        )
+        .is_none()
+        {
+            command &= !fn64_runtime::device::SP_INTR_COMMANDS;
+        }
         if self.signal_writes.is_some() && command != 0 {
             self.pending_signal = Some(command);
         }
@@ -1422,15 +1459,34 @@ impl<'a> RspMachine<'a> {
     }
 
     fn write_sp_status(&mut self, command: u32) {
-        set_clear_pair(&mut self.sp_status, command, 0, 1, 0); // HALT
+        match fn64_runtime::device::decode_exclusive_clear_set(
+            command,
+            fn64_runtime::device::SP_CLR_HALT,
+            fn64_runtime::device::SP_SET_HALT,
+        ) {
+            Some(fn64_runtime::device::ExclusiveClearSetCommand::Clear) => {
+                self.sp_status &= !1;
+            }
+            Some(fn64_runtime::device::ExclusiveClearSetCommand::Set) => {
+                self.sp_status |= 1;
+            }
+            None => {}
+        }
         if command & (1 << 2) != 0 {
             self.sp_status &= !(1 << 1); // clear BROKE; no set command exists
         }
-        if command & fn64_runtime::device::SP_CLR_INTR != 0 {
-            self.sp_interrupt_effect = Some(RspSpInterruptEffect::Clear);
-        }
-        if command & fn64_runtime::device::SP_SET_INTR != 0 {
-            self.sp_interrupt_effect = Some(RspSpInterruptEffect::Set);
+        match fn64_runtime::device::decode_exclusive_clear_set(
+            command,
+            fn64_runtime::device::SP_CLR_INTR,
+            fn64_runtime::device::SP_SET_INTR,
+        ) {
+            Some(fn64_runtime::device::ExclusiveClearSetCommand::Clear) => {
+                self.sp_interrupt_effect = Some(RspSpInterruptEffect::Clear);
+            }
+            Some(fn64_runtime::device::ExclusiveClearSetCommand::Set) => {
+                self.sp_interrupt_effect = Some(RspSpInterruptEffect::Set);
+            }
+            None => {}
         }
         set_clear_pair(&mut self.sp_status, command, 5, 6, 5); // single step
         set_clear_pair(&mut self.sp_status, command, 7, 8, 6); // interrupt on break

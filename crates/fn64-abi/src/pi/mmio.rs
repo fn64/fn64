@@ -1194,8 +1194,8 @@ pub(crate) fn set_live_sp_pc(pc: u32) {
 
 pub(crate) fn write_live_sp_status(command: u32) {
     with_host(|host| host.device_fabric.write_sp_status(command));
-    if command & (1 << 1) != 0 {
-        crate::task_dispatch::cancel_lle_poll_on_cpu_halt();
+    if fn64_runtime::device::sp_status_command_sets_halt(command) {
+        crate::task_dispatch::cancel_in_flight_sp_work_on_cpu_halt();
     }
 }
 
@@ -1414,11 +1414,18 @@ pub(crate) fn observe_live_interrupt_mmio(vaddr: u64, value: u32) {
     let addr = vaddr as u32;
     match addr {
         0xA404_0010 => {
-            if value & (1 << 3) != 0 {
-                clear_device_interrupt(fn64_runtime::InterruptSource::Sp);
-            }
-            if value & (1 << 4) != 0 {
-                raise_device_interrupt(fn64_runtime::InterruptSource::Sp);
+            match fn64_runtime::device::decode_exclusive_clear_set(
+                value,
+                fn64_runtime::device::SP_CLR_INTR,
+                fn64_runtime::device::SP_SET_INTR,
+            ) {
+                Some(fn64_runtime::device::ExclusiveClearSetCommand::Clear) => {
+                    clear_device_interrupt(fn64_runtime::InterruptSource::Sp);
+                }
+                Some(fn64_runtime::device::ExclusiveClearSetCommand::Set) => {
+                    raise_device_interrupt(fn64_runtime::InterruptSource::Sp);
+                }
+                None => {}
             }
         }
         0xA430_0000 if value & (1 << 11) != 0 => {
@@ -1521,8 +1528,8 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         }
         (effect, rdram, rdram_len)
     });
-    if addr.get() == 0xA404_0010 && value & (1 << 1) != 0 {
-        crate::task_dispatch::cancel_lle_poll_on_cpu_halt();
+    if addr.get() == 0xA404_0010 && fn64_runtime::device::sp_status_command_sets_halt(value) {
+        crate::task_dispatch::cancel_in_flight_sp_work_on_cpu_halt();
     }
     match effect {
         fn64_runtime::DeviceMmioWriteEffect::None => {}

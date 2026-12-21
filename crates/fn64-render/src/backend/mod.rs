@@ -146,6 +146,20 @@ pub trait RenderBackend {
         DpFullSyncStatus::Unidentified
     }
 
+    /// Cancel an active resumable task continuation abandoned by an explicit
+    /// guest CPU `SP_SET_HALT` before the task reached `Complete` or `Yielded`.
+    ///
+    /// Atomic backends retain no continuation state and ignore the call.
+    /// Resumable backends must release the matching continuation so a later
+    /// task can start without colliding with stranded renderer ownership.
+    fn cancel_task_continuation(
+        &mut self,
+        token: RenderTaskContinuation,
+    ) -> Result<(), RenderError> {
+        let _ = token;
+        Ok(())
+    }
+
     /// Present one VI field from the most recently rendered framebuffer
     /// (scan it to screen, or for a headless backend, finalize it as
     /// retrievable). Distinct from `process_task` because each hardware VI

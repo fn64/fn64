@@ -1,0 +1,48 @@
+use super::*;
+
+/// Settle all in-flight SP task ownership when the guest CPU issues an
+/// effective `SP_SET_HALT` (`SP_SET_HALT` without `SP_CLR_HALT`).
+///
+/// The device fabric has already set `SP_STATUS_HALT` and canceled any
+/// scheduled `DeviceEvent::Sp` / `DeviceEvent::SpSignal` events. This helper
+/// releases any corresponding host-side SP task continuation:
+/// 1. A suspended LLE polling phase (`POLLING`), and
+/// 2. A running resumable HLE graphics continuation (`HLE_RENDER_CONTINUATION`
+///    in `Running` phase), leaving `Suspended` (yielded) continuations intact.
+pub(crate) fn cancel_in_flight_sp_work_on_cpu_halt() {
+    cancel_lle_poll_on_cpu_halt();
+    cancel_running_hle_continuation_on_cpu_halt();
+}
+
+fn cancel_running_hle_continuation_on_cpu_halt() {
+    let pending = HLE_RENDER_CONTINUATION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        match slot.as_ref() {
+            Some(pending) if pending.phase == HleRenderContinuationPhase::Running => slot.take(),
+            _ => None,
+        }
+    });
+    let Some(mut pending) = pending else {
+        return;
+    };
+
+    RENDER_BACKEND.with(|cell| {
+        if let Some(backend) = cell.borrow_mut().as_mut() {
+            backend
+                .backend_mut("cancel HLE continuation on CPU SP_SET_HALT")
+                .cancel_task_continuation(pending.token)
+                .unwrap_or_else(|error| {
+                    panic!("CPU SP_SET_HALT failed to cancel HLE continuation: {error}")
+                });
+        }
+    });
+
+    commit_rsp_hle_compatibility(pending.task_addr, pending.rspboot_state);
+    retire_running_rsp_task_lineage(pending.task_addr, "CPU SP_SET_HALT");
+    complete_emulation_thread_guest_task(
+        pending.guest_task_observation.take(),
+        crate::GuestRspDispatchLane::Translated,
+        crate::GuestTaskRdpExecution::Unavailable,
+        crate::GuestTaskOutcome::Completed,
+    );
+}

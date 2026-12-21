@@ -279,6 +279,34 @@ impl ReferenceBackend {
         fn64_render::RenderTaskContinuation::new(value)
     }
 
+    pub(super) fn cancel_reference_task_continuation(
+        &mut self,
+        token: fn64_render::RenderTaskContinuation,
+    ) -> Result<(), RenderError> {
+        match self.continuation.take() {
+            Some(state) if state.token == token => Ok(()),
+            Some(state) => {
+                let retained = state.token;
+                self.continuation = Some(state);
+                Err(RenderError::Backend {
+                    backend: "reference-task-continuation",
+                    reason: format!(
+                        "cannot cancel continuation token {}: token {} is retained",
+                        token.get(),
+                        retained.get()
+                    ),
+                })
+            }
+            None => Err(RenderError::Backend {
+                backend: "reference-task-continuation",
+                reason: format!(
+                    "cannot cancel continuation token {}: no continuation is retained",
+                    token.get()
+                ),
+            }),
+        }
+    }
+
     pub(super) fn prepare_reference_task(
         &mut self,
         rdram: &mut [u8],

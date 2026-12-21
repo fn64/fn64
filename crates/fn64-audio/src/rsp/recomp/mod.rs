@@ -291,10 +291,13 @@ mod round_trip_tests {
     /// to what the emitter emits (same RspMachine calls). Runs until `break`
     /// or an unknown op. Returns the exit reason.
     fn run(words: &[u32], base: u32, m: &mut RspMachine) -> RspExitReason {
+        const IMEM_WORDS: usize = 1024;
+        let canonical = |addr: u32| 0x1000 | (addr & 0x0FFC);
         let n = words.len();
-        let base = 0x1000 | (base & 0x0FFF);
+        let base = canonical(base);
+        let full_imem = n == IMEM_WORDS && base == 0x1000;
         let mut pc = if m.ctx.resume_address != 0 {
-            let resume = 0x1000 | (m.ctx.resume_address & 0x0FFF);
+            let resume = canonical(m.ctx.resume_address);
             m.ctx.resume_address = 0;
             resume
         } else {
@@ -306,13 +309,20 @@ mod round_trip_tests {
             if steps > 100_000 {
                 panic!("interpreter ran away (no break) — likely a branch bug");
             }
+            if pc < base {
+                return trap_unhandled_jump(pc);
+            }
             let idx = ((pc - base) / 4) as usize;
             if idx >= n {
                 return trap_unhandled_jump(pc);
             }
+            let next_pc = canonical(pc.wrapping_add(4));
+            let fallthrough_pc = canonical(pc.wrapping_add(8));
             let instr = decode(words[idx], pc);
             let delay = if idx + 1 < n {
-                Some(decode(words[idx + 1], pc + 4))
+                Some(decode(words[idx + 1], next_pc))
+            } else if full_imem {
+                Some(decode(words[0], next_pc))
             } else {
                 None
             };
@@ -321,26 +331,26 @@ mod round_trip_tests {
                     m.break_rsp();
                     return RspExitReason::Broke;
                 }
-                Instr::Nop => pc += 4,
+                Instr::Nop => pc = next_pc,
                 Instr::Lui { rt, imm } => {
                     m.set_reg(rt, (imm as u32) << 16);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::AluImm { op, rt, rs, imm } => {
                     exec_alu_imm(m, op, rt, rs, imm);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::AluReg { op, rd, rs, rt } => {
                     exec_alu_reg(m, op, rd, rs, rt);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Shift { op, rd, rt, sa } => {
                     exec_shift(m, op, rd, rt, sa as u32, None);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::ShiftVar { op, rd, rt, rs } => {
                     exec_shift(m, op, rd, rt, 0, Some(rs));
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Store {
                     op,
@@ -349,7 +359,7 @@ mod round_trip_tests {
                     off,
                 } => {
                     exec_store(m, op, rt, b, off);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Load {
                     op,
@@ -358,18 +368,18 @@ mod round_trip_tests {
                     off,
                 } => {
                     exec_load(m, op, rt, b, off);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Branch { op, rs, rt, target } => {
                     let taken = match op {
                         crate::rsp::decode::BranchOp::Beq => m.reg(rs) == m.reg(rt),
                         crate::rsp::decode::BranchOp::Bne => m.reg(rs) != m.reg(rt),
                     };
-                    let next_pc = if taken { target as u32 } else { pc + 8 };
-                    if let Some(reason) = run_delay(m, delay, pc + 4, next_pc) {
+                    let branch_next = if taken { target as u32 } else { fallthrough_pc };
+                    if let Some(reason) = run_delay(m, delay, next_pc, branch_next) {
                         return reason;
                     }
-                    pc = next_pc;
+                    pc = branch_next;
                 }
                 Instr::BranchZ {
                     op,
@@ -388,11 +398,11 @@ mod round_trip_tests {
                     if let Some(ret) = link {
                         m.set_reg(31, ret as u32);
                     }
-                    let next_pc = if taken { target as u32 } else { pc + 8 };
-                    if let Some(reason) = run_delay(m, delay, pc + 4, next_pc) {
+                    let branch_next = if taken { target as u32 } else { fallthrough_pc };
+                    if let Some(reason) = run_delay(m, delay, next_pc, branch_next) {
                         return reason;
                     }
-                    pc = next_pc;
+                    pc = branch_next;
                 }
                 Instr::Vu {
                     op,
@@ -414,7 +424,7 @@ mod round_trip_tests {
                         OpStatus::Executed => {}
                         OpStatus::Unimplemented(o) => return trap_unknown_vu(pc, o),
                     }
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::VLoad {
                     op,
@@ -425,7 +435,7 @@ mod round_trip_tests {
                 } => {
                     let bv = m.reg(b);
                     m.vload(op, vt, elem, bv, off);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::VStore {
                     op,
@@ -436,69 +446,69 @@ mod round_trip_tests {
                 } => {
                     let bv = m.reg(b);
                     m.vstore(op, vt, elem, bv, off);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Mfc0 { rt, cop0 } => {
                     let value = m.read_cp0(cop0);
                     m.set_reg(rt, value);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Mtc0 { rt, cop0 } => {
                     let value = m.reg(rt);
                     if let Some(reason) = m.write_cp0(cop0, value) {
-                        m.ctx.resume_address = pc + 4;
+                        m.ctx.resume_address = next_pc;
                         return reason;
                     }
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Mfc2 { rt, vs, elem } => {
                     let value = m.mfc2(vs, elem);
                     m.set_reg(rt, value);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Mtc2 { rt, vs, elem } => {
                     let value = m.reg(rt);
                     m.mtc2(vs, elem, value);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Cfc2 { rt, cd } => {
                     let value = m.cfc2(cd);
                     m.set_reg(rt, value);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 Instr::Ctc2 { rt, cd } => {
                     let value = m.reg(rt);
                     m.ctc2(cd, value);
-                    pc += 4;
+                    pc = next_pc;
                 }
                 // Control transfers with the delay slot run on the fallthrough
                 // path (well-formed ucode never nests a branch in a delay slot).
                 Instr::Jump { target } => {
-                    let next_pc = target as u32;
-                    if let Some(reason) = run_delay(m, delay, pc + 4, next_pc) {
+                    let branch_next = target as u32;
+                    if let Some(reason) = run_delay(m, delay, next_pc, branch_next) {
                         return reason;
                     }
-                    pc = next_pc;
+                    pc = branch_next;
                 }
                 Instr::Jal { target, ret } => {
                     m.set_reg(31, ret as u32);
-                    let next_pc = target as u32;
-                    if let Some(reason) = run_delay(m, delay, pc + 4, next_pc) {
+                    let branch_next = target as u32;
+                    if let Some(reason) = run_delay(m, delay, next_pc, branch_next) {
                         return reason;
                     }
-                    pc = next_pc;
+                    pc = branch_next;
                 }
                 Instr::Jr { rs } => {
-                    let jt = 0x1000 | (m.reg(rs) & 0x0FFC);
-                    if let Some(reason) = run_delay(m, delay, pc + 4, jt) {
+                    let jt = canonical(m.reg(rs));
+                    if let Some(reason) = run_delay(m, delay, next_pc, jt) {
                         return reason;
                     }
                     pc = jt;
                 }
                 Instr::Jalr { rd, rs, ret } => {
-                    let jt = 0x1000 | (m.reg(rs) & 0x0FFC);
+                    let jt = canonical(m.reg(rs));
                     m.set_reg(rd, ret as u32);
-                    if let Some(reason) = run_delay(m, delay, pc + 4, jt) {
+                    if let Some(reason) = run_delay(m, delay, next_pc, jt) {
                         return reason;
                     }
                     pc = jt;
@@ -1033,10 +1043,95 @@ mod round_trip_tests {
         };
         let sequential = emit_module(&[mtc0(3, 2), brk()], 0x1000, "overlay_seq");
         assert!(sequential.contains("m.ctx.resume_address = 0x1004;"));
-        assert!(sequential.contains("let resume = 0x1000 | (m.ctx.resume_address & 0x0FFF);"));
+        assert!(sequential.contains("let resume = 0x1000 | (m.ctx.resume_address & 0x0FFC);"));
 
         let delayed = emit_module(&[jr(2), mtc0(3, 2)], 0x1000, "overlay_delay");
         assert!(delayed.contains("m.ctx.resume_address = jt; break 'run r;"));
+    }
+
+    #[test]
+    fn recompiler_canonicalizes_pcs_and_wraps_branch_delay_slot_at_0x1ffc() {
+        let mut words = vec![0u32; 1024];
+        // 0x1000 (wrapped delay slot of branch at 0x1ffc): addiu r4, r4, 7
+        words[0] = addiu(4, 4, 7);
+        // 0x1004 (wrapped fallthrough of not-taken branch at 0x1ffc): addiu r5, r0, 0x11; break
+        words[1] = addiu(5, 0, 0x11);
+        words[2] = brk();
+        // 0x1010 (taken target): addiu r5, r0, 0x22; break
+        words[4] = addiu(5, 0, 0x22);
+        words[5] = brk();
+        // 0x1ffc: beq r2, r0, +4 (delay slot wraps to 0x1000, fallthrough wraps to 0x1004)
+        words[1023] = (0x04 << 26) | (2 << 21) | 4;
+
+        let emitted = emit_module(&words, 0x1002, "wrap_test");
+        assert!(
+            emitted.contains("let resume = 0x1000 | (m.ctx.resume_address & 0x0FFC);"),
+            "resume_address must mask to word-aligned 0x0FFC"
+        );
+        assert!(
+            emitted.contains("} else { 0x1000 };"),
+            "unaligned base_vram must canonicalize to 0x1000"
+        );
+        assert!(
+            !emitted.contains("0x2000") && !emitted.contains("0x2004"),
+            "emitted PCs must never escape the 0x1000..=0x1FFC IMEM window"
+        );
+        let arm_1ffc = emitted
+            .split("0x1FFC => {")
+            .nth(1)
+            .expect("0x1FFC arm emitted")
+            .split("            _ =>")
+            .next()
+            .unwrap();
+        assert_eq!(
+            arm_1ffc
+                .matches("let v = m.reg(4).wrapping_add(0x00000007); m.set_reg(4, v);")
+                .count(),
+            2,
+            "0x1FFC branch arm must inline wrapped 0x1000 delay slot on both taken and fallthrough paths:\n{arm_1ffc}"
+        );
+        assert!(
+            arm_1ffc.contains("pc = 0x1010;") && arm_1ffc.contains("pc = 0x1004;"),
+            "0x1FFC branch must target 0x1010 and wrap fallthrough to 0x1004:\n{arm_1ffc}"
+        );
+
+        // Also verify a sequential instruction at 0x1FFC wraps next_pc to 0x1000.
+        let mut seq_words = vec![0u32; 1024];
+        seq_words[0] = brk();
+        seq_words[1023] = addiu(4, 0, 9);
+        let seq_emitted = emit_module(&seq_words, 0x1000, "wrap_seq");
+        assert!(!seq_emitted.contains("0x2000"));
+        let seq_arm_1ffc = seq_emitted
+            .split("0x1FFC => {")
+            .nth(1)
+            .expect("0x1FFC arm emitted")
+            .split("            _ =>")
+            .next()
+            .unwrap();
+        assert!(
+            seq_arm_1ffc.contains("pc = 0x1000;"),
+            "sequential 0x1FFC arm must wrap next_pc to 0x1000:\n{seq_arm_1ffc}"
+        );
+
+        // Execute through the recompiler oracle with unaligned resume_address = 0x1ffe.
+        let mut rdram = vec![0u8; 64];
+        {
+            let mut taken = RspMachine::new(&mut rdram);
+            taken.ctx.resume_address = 0x1ffe;
+            taken.set_reg(2, 0);
+            assert_eq!(run(&words, 0x1000, &mut taken), RspExitReason::Broke);
+            assert_eq!(taken.reg(4), 7);
+            assert_eq!(taken.reg(5), 0x22);
+        }
+
+        {
+            let mut not_taken = RspMachine::new(&mut rdram);
+            not_taken.ctx.resume_address = 0x1fff;
+            not_taken.set_reg(2, 1);
+            assert_eq!(run(&words, 0x1000, &mut not_taken), RspExitReason::Broke);
+            assert_eq!(not_taken.reg(4), 7);
+            assert_eq!(not_taken.reg(5), 0x11);
+        }
     }
 
     #[test]

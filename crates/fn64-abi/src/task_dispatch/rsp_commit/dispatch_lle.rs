@@ -203,9 +203,15 @@ unsafe fn run_segment(
         machine.ctx.steps = prior_steps;
         // CPU CLR_FREEZE may have drained the range after suspension.
         // Restoring stale CURRENT here would reissue it or poll forever.
+        // For all other poll types, synchronize fabric-owned DPC transaction
+        // status bits so an async render retirement that happened during
+        // suspension cannot be resurrected on resume.
         if pending.input == fn64_audio::rsp::interpreter::RspPoll::FrozenDpc {
             let fabric = with_host(|host| host.device_fabric.rsp_execution_state());
             machine.overlay_device_execution_state(fabric);
+        } else {
+            let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
+            machine.sync_dpc_transaction_status(live_dpc_status);
         }
         machine.set_sp_status_raw(crate::pi::live_sp_status());
     } else if let Some(state) = machine_state {
@@ -370,10 +376,12 @@ unsafe fn run_segment(
         Vec::new()
     };
     let sp_interrupt_effect = machine.take_sp_interrupt_effect();
-    let saved = wait.map(|input| (input, machine.snapshot_state()));
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
     let dp_submissions = deferred_dpc_history.take_submissions();
+    // Snapshot AFTER draining deferred_dpc_history so a suspended polling
+    // snapshot never retains uncommitted DPC submissions or before-images.
+    let mut saved = wait.map(|input| (input, machine.snapshot_state()));
     let final_architectural_state = machine.snapshot_architectural_state();
     let guest_task_outcome =
         if final_architectural_state.sp_status() & fn64_runtime::SP_STATUS_YIELDED == 0 {
@@ -407,6 +415,9 @@ unsafe fn run_segment(
         join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
         let post_join_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
         sync_post_join_dpc_transaction_status(&mut registers, post_join_status);
+        if let Some((_, state)) = saved.as_mut() {
+            state.sync_dpc_transaction_status(post_join_status);
+        }
     }
     if !signal_writes.is_empty() {
         // The terminal register image would publish late sets before an
@@ -417,18 +428,7 @@ unsafe fn run_segment(
     }
     commit_rsp_memory_state(&dmem, &imem, overlays, registers);
     if saved.is_some() || !(first_slice && task_addr.is_none()) {
-        if let Some(effect) = sp_interrupt_effect {
-            with_host(|host| match effect {
-                fn64_audio::rsp::runtime::RspSpInterruptEffect::Clear => {
-                    host.device_fabric
-                        .clear_interrupt(fn64_runtime::InterruptSource::Sp);
-                }
-                fn64_audio::rsp::runtime::RspSpInterruptEffect::Set => {
-                    host.device_fabric
-                        .raise_interrupt(fn64_runtime::InterruptSource::Sp);
-                }
-            });
-        }
+        apply_rsp_sp_interrupt_effect(sp_interrupt_effect);
     }
     let committed_generation = with_host(|host| host.device_fabric.rsp_memory().imem_generation());
     assert_eq!(
@@ -439,7 +439,41 @@ unsafe fn run_segment(
         "RSP transactional IMEM replacement count diverged from the committed fabric generation"
     );
 
-    if let Some((input, state)) = saved {
+    if let Some((input, mut state)) = saved {
+        if raw_dp_submission_count != 0 {
+            // Settle DPC work already issued before entering the poll exactly
+            // once here, so neither a later resume nor a CPU SP_SET_HALT can
+            // drop, duplicate, or trip uncommitted-submission assertions.
+            let mut suspended_observation = None;
+            let settled = unsafe {
+                settle_rsp_dp_submissions(
+                    rdram,
+                    task_addr,
+                    raw_dp_submission_count,
+                    dp_submissions,
+                    &deferred_dpc_history,
+                    &mut suspended_observation,
+                    guest_task_outcome,
+                    gfx_started,
+                    &mut raw_rdp_ns,
+                )
+            };
+            if let Some(mut pending) = settled.pending_raw_dpc_task_batch {
+                let mut dpc = settled.dpc_observations;
+                dpc.append(&mut pending.observations);
+                pending.observations = dpc;
+                schedule_raw_dpc_task_batch(pending, total_rsp_cycles.max(1));
+            } else {
+                record_rsp_rdp_observations(settled.dpc_observations);
+                if settled.dp_full_sync == fn64_render::DpFullSyncStatus::Reached {
+                    crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
+                        panic!("suspended RSP DPC FullSync completion: {error}")
+                    });
+                }
+            }
+            let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
+            state.sync_dpc_transaction_status(live_dpc_status);
+        }
         if first_slice {
             crate::pi::begin_live_rcp_task().expect("polling RSP must own an idle SP token");
         }
@@ -523,6 +557,116 @@ unsafe fn run_segment(
         );
     }
 
+    let settled = unsafe {
+        settle_rsp_dp_submissions(
+            rdram,
+            task_addr,
+            raw_dp_submission_count,
+            dp_submissions,
+            &deferred_dpc_history,
+            &mut guest_task_observation,
+            guest_task_outcome,
+            gfx_started,
+            &mut raw_rdp_ns,
+        )
+    };
+    let dp_full_sync = settled.dp_full_sync;
+    let dpc_observations = settled.dpc_observations;
+    let mut pending_raw_dpc_task_batch = settled.pending_raw_dpc_task_batch;
+    let completed_guest_task_observation = settled.completed_guest_task_observation;
+
+    observations.extend(dpc_observations);
+    if let Some(pending) = pending_raw_dpc_task_batch.as_mut() {
+        let mut dpc = core::mem::take(&mut pending.observations);
+        observations.append(&mut dpc);
+        pending.observations = observations;
+    } else {
+        record_rsp_rdp_observations(observations);
+    }
+    commit_rsp_interpreter_phase(owner, final_architectural_state);
+
+    if let Some(observation) = completed_guest_task_observation {
+        crate::render_observation::record_completed_guest_task(observation);
+    }
+
+    if let Some(observation) = guest_task_observation.take() {
+        let rdp_execution = if observation.kind() == crate::GuestTaskKind::Audio {
+            crate::GuestTaskRdpExecution::NotApplicable
+        } else {
+            crate::GuestTaskRdpExecution::Unavailable
+        };
+        crate::render_observation::record_completed_guest_task(observation.complete(
+            guest_task_outcome,
+            crate::emulated_now(),
+            crate::GuestRspDispatchLane::Interpreted,
+            rdp_execution,
+            crate::GuestTaskQueueIdentity::NotApplicable,
+            crate::RenderBatchHostThread::Emulation,
+            None,
+        ));
+    }
+
+    if let Some(started) = gfx_started {
+        let elapsed_ns = started.elapsed().as_nanos() as u64;
+        GFX_NS.with(|total| {
+            total.set(total.get().saturating_add(elapsed_ns));
+        });
+        GFX_CALLS.with(|calls| calls.set(calls.get() + 1));
+        GFX_LLE_NS.with(|total| total.set(total.get().saturating_add(elapsed_ns)));
+        GFX_LLE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        GFX_LLE_RSP_NS.with(|total| total.set(total.get().saturating_add(rsp_execution_ns)));
+        GFX_LLE_RDP_NS.with(|total| total.set(total.get().saturating_add(raw_rdp_ns)));
+    }
+    if let Some(started) = non_gfx_started {
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        AUDIO_LLE_NS.with(|total| total.set(total.get().saturating_add(elapsed_ns)));
+        AUDIO_LLE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+        AUDIO_LLE_RSP_NS.with(|total| total.set(total.get().saturating_add(rsp_execution_ns)));
+    }
+
+    Some(LleTaskResult {
+        steps: total_steps.max(1),
+        rsp_cycles: total_rsp_cycles.max(1),
+        signal_writes,
+        dp_full_sync,
+        pending_raw_dpc_task_batch,
+    })
+}
+
+fn apply_rsp_sp_interrupt_effect(effect: Option<fn64_audio::rsp::runtime::RspSpInterruptEffect>) {
+    if let Some(effect) = effect {
+        with_host(|host| match effect {
+            fn64_audio::rsp::runtime::RspSpInterruptEffect::Clear => {
+                host.device_fabric
+                    .clear_interrupt(fn64_runtime::InterruptSource::Sp);
+            }
+            fn64_audio::rsp::runtime::RspSpInterruptEffect::Set => {
+                host.device_fabric
+                    .raise_interrupt(fn64_runtime::InterruptSource::Sp);
+            }
+        });
+    }
+}
+
+struct SettledRspDpSubmissions {
+    dp_full_sync: fn64_render::DpFullSyncStatus,
+    dpc_observations: Vec<RspRdpObservationKind>,
+    pending_raw_dpc_task_batch: Option<PendingRawDpcTaskBatch>,
+    completed_guest_task_observation: Option<crate::GuestTaskObservation>,
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn settle_rsp_dp_submissions(
+    rdram: *mut u8,
+    task_addr: Option<RdramAddr>,
+    raw_dp_submission_count: usize,
+    dp_submissions: Vec<fn64_audio::rsp::runtime::RspDpSubmission>,
+    deferred_dpc_history: &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
+    guest_task_observation: &mut Option<crate::render_observation::PendingGuestTaskObservation>,
+    guest_task_outcome: crate::GuestTaskOutcome,
+    gfx_started: Option<std::time::Instant>,
+    raw_rdp_ns: &mut u64,
+) -> SettledRspDpSubmissions {
     let coalesced_dp_runs = coalesce_dp_submissions(dp_submissions);
     maybe_report_rsp_dpc_task_shape(task_addr, raw_dp_submission_count, &coalesced_dp_runs);
     let mut dp_full_sync = fn64_render::DpFullSyncStatus::NotReached;
@@ -579,13 +723,13 @@ unsafe fn run_segment(
         let dispatch = dispatch_raw_dpc_task_batch_via_session(
             rdram,
             coalesced_dp_runs,
-            &deferred_dpc_history,
+            deferred_dpc_history,
             guest_task_observation
                 .take()
                 .map(|observation| (observation, guest_task_outcome)),
         );
         if let Some(started) = started {
-            raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
+            *raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
         }
         match dispatch {
             RawDpcTaskBatchDispatch::Complete(
@@ -647,10 +791,10 @@ unsafe fn run_segment(
                 stream,
                 transaction,
                 ack,
-                &deferred_dpc_history,
+                deferred_dpc_history,
             );
             if let Some(started) = rdp_started {
-                raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
+                *raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
             }
             dpc_observations.extend(stream_observations);
             if full_sync == fn64_render::DpFullSyncStatus::Reached {
@@ -719,7 +863,7 @@ unsafe fn run_segment(
                 )
             };
             if let Some(started) = rdp_started {
-                raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
+                *raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
             }
             transaction.commit();
             dpc_observations.push(observation);
@@ -729,62 +873,12 @@ unsafe fn run_segment(
         }
     }
 
-    observations.extend(dpc_observations);
-    if let Some(pending) = pending_raw_dpc_task_batch.as_mut() {
-        let mut dpc = core::mem::take(&mut pending.observations);
-        observations.append(&mut dpc);
-        pending.observations = observations;
-    } else {
-        record_rsp_rdp_observations(observations);
-    }
-    commit_rsp_interpreter_phase(owner, final_architectural_state);
-
-    if let Some(observation) = completed_guest_task_observation {
-        crate::render_observation::record_completed_guest_task(observation);
-    }
-
-    if let Some(observation) = guest_task_observation.take() {
-        let rdp_execution = if observation.kind() == crate::GuestTaskKind::Audio {
-            crate::GuestTaskRdpExecution::NotApplicable
-        } else {
-            crate::GuestTaskRdpExecution::Unavailable
-        };
-        crate::render_observation::record_completed_guest_task(observation.complete(
-            guest_task_outcome,
-            crate::emulated_now(),
-            crate::GuestRspDispatchLane::Interpreted,
-            rdp_execution,
-            crate::GuestTaskQueueIdentity::NotApplicable,
-            crate::RenderBatchHostThread::Emulation,
-            None,
-        ));
-    }
-
-    if let Some(started) = gfx_started {
-        let elapsed_ns = started.elapsed().as_nanos() as u64;
-        GFX_NS.with(|total| {
-            total.set(total.get().saturating_add(elapsed_ns));
-        });
-        GFX_CALLS.with(|calls| calls.set(calls.get() + 1));
-        GFX_LLE_NS.with(|total| total.set(total.get().saturating_add(elapsed_ns)));
-        GFX_LLE_CALLS.with(|calls| calls.set(calls.get() + 1));
-        GFX_LLE_RSP_NS.with(|total| total.set(total.get().saturating_add(rsp_execution_ns)));
-        GFX_LLE_RDP_NS.with(|total| total.set(total.get().saturating_add(raw_rdp_ns)));
-    }
-    if let Some(started) = non_gfx_started {
-        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        AUDIO_LLE_NS.with(|total| total.set(total.get().saturating_add(elapsed_ns)));
-        AUDIO_LLE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
-        AUDIO_LLE_RSP_NS.with(|total| total.set(total.get().saturating_add(rsp_execution_ns)));
-    }
-
-    Some(LleTaskResult {
-        steps: total_steps.max(1),
-        rsp_cycles: total_rsp_cycles.max(1),
-        signal_writes,
+    SettledRspDpSubmissions {
         dp_full_sync,
+        dpc_observations,
         pending_raw_dpc_task_batch,
-    })
+        completed_guest_task_observation,
+    }
 }
 
 /// Execute the admitted rspboot until control first reaches bytes loaded by
@@ -915,6 +1009,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
                 .expect("four OSTask DMEM bytes"),
         )
     });
+    let sp_interrupt_effect = machine.take_sp_interrupt_effect();
     let dp_submissions = machine.take_dp_submissions();
     let machine_state = machine.snapshot_state();
     let final_architectural_state = machine_state.architectural_state().clone();
@@ -941,6 +1036,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         overlays,
         rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0ffc),
     );
+    apply_rsp_sp_interrupt_effect(sp_interrupt_effect);
     let committed_generation = with_host(|host| host.device_fabric.rsp_memory().imem_generation());
     assert_eq!(
         committed_generation,

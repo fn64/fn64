@@ -132,6 +132,8 @@ pub const SP_STATUS_YIELD: u32 = SP_STATUS_SIGNAL_0;
 pub const SP_STATUS_YIELDED: u32 = SP_STATUS_SIGNAL_1;
 
 /// SP status-register commands from the public `rcp.h` register contract.
+pub const SP_CLR_HALT: u32 = 1 << 0;
+pub const SP_SET_HALT: u32 = 1 << 1;
 pub const SP_CLR_INTR: u32 = 1 << 3;
 pub const SP_SET_INTR: u32 = 1 << 4;
 pub const SP_CLR_YIELD: u32 = 1 << 9;
@@ -143,6 +145,40 @@ pub const SP_STATUS_SIGNALS: u32 = 0xff << 7;
 pub const SP_SIGNAL_COMMANDS: u32 = 0xffff << 9;
 pub const SP_INTR_COMMANDS: u32 = SP_CLR_INTR | SP_SET_INTR;
 pub const SP_DEFERRED_STATUS_COMMANDS: u32 = SP_SIGNAL_COMMANDS | SP_INTR_COMMANDS;
+
+/// Decoded effect of a mutually-exclusive clear/set command bit pair.
+///
+/// On N64 `SP_STATUS`, setting both the clear and set bits of the same pair
+/// (such as `SP_CLR_HALT | SP_SET_HALT` or `SP_CLR_INTR | SP_SET_INTR`) is a
+/// hardware no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusiveClearSetCommand {
+    Clear,
+    Set,
+}
+
+/// Decode a mutually-exclusive clear/set command bit pair. Returns `None` when
+/// neither bit is set or when both bits are set simultaneously.
+pub const fn decode_exclusive_clear_set(
+    command: u32,
+    clear_mask: u32,
+    set_mask: u32,
+) -> Option<ExclusiveClearSetCommand> {
+    match (command & clear_mask != 0, command & set_mask != 0) {
+        (true, false) => Some(ExclusiveClearSetCommand::Clear),
+        (false, true) => Some(ExclusiveClearSetCommand::Set),
+        _ => None,
+    }
+}
+
+/// Returns true when an `SP_STATUS` command effectively requests `SET_HALT`
+/// (`SP_SET_HALT` without `SP_CLR_HALT`).
+pub const fn sp_status_command_sets_halt(command: u32) -> bool {
+    matches!(
+        decode_exclusive_clear_set(command, SP_CLR_HALT, SP_SET_HALT),
+        Some(ExclusiveClearSetCommand::Set)
+    )
+}
 
 /// One SP_STATUS signal command at a cumulative master-cycle offset from kick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

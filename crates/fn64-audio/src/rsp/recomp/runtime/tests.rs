@@ -1214,32 +1214,56 @@ fn boot_sets_stack_pointer() {
 }
 
 #[test]
-fn mtc0_sp_status_records_sp_intr_commands_in_clear_then_set_order() {
-    use fn64_runtime::device::{SP_CLR_INTR, SP_SET_INTR};
+fn mtc0_sp_status_conflicting_halt_and_intr_pairs_are_noops_and_sequence_tracks_latest() {
+    use fn64_runtime::device::{SP_CLR_HALT, SP_CLR_INTR, SP_SET_HALT, SP_SET_INTR};
 
     let mut rdram = vec![0u8; 16];
     let mut m = RspMachine::new(&mut rdram);
     assert_eq!(m.take_sp_interrupt_effect(), None);
 
+    // HALT conflicting pair is a no-op from both initial states (clear and set).
+    m.write_cp0(4, SP_CLR_HALT);
+    assert_eq!(m.sp_status() & 1, 0);
+    m.write_cp0(4, SP_CLR_HALT | SP_SET_HALT);
+    assert_eq!(m.sp_status() & 1, 0);
+
+    m.write_cp0(4, SP_SET_HALT);
+    assert_eq!(m.sp_status() & 1, 1);
+    m.write_cp0(4, SP_CLR_HALT | SP_SET_HALT);
+    assert_eq!(m.sp_status() & 1, 1);
+
+    // INTR conflicting pair is a no-op from both None, Clear, and Set states.
+    m.write_cp0(4, SP_CLR_INTR | SP_SET_INTR);
+    assert_eq!(m.take_sp_interrupt_effect(), None);
+
+    m.write_cp0(4, SP_CLR_INTR);
+    m.write_cp0(4, SP_CLR_INTR | SP_SET_INTR);
+    assert_eq!(
+        m.take_sp_interrupt_effect(),
+        Some(RspSpInterruptEffect::Clear)
+    );
+
+    m.write_cp0(4, SP_SET_INTR);
+    m.write_cp0(4, SP_CLR_INTR | SP_SET_INTR);
+    assert_eq!(
+        m.take_sp_interrupt_effect(),
+        Some(RspSpInterruptEffect::Set)
+    );
+
+    // Deferred signal capture also ignores conflicting SP_CLR_INTR | SP_SET_INTR.
+    m.capture_signal_writes();
+    m.record_signal_write(SP_CLR_INTR | SP_SET_INTR);
+    assert!(m.take_signal_writes().is_empty());
+
+    // SET_INTR -> CLR_INTR -> SET_INTR sequence records the final Set effect.
+    m.write_cp0(4, SP_SET_INTR);
+    m.write_cp0(4, SP_CLR_INTR);
     m.write_cp0(4, SP_SET_INTR);
     assert_eq!(
         m.take_sp_interrupt_effect(),
         Some(RspSpInterruptEffect::Set)
     );
     assert_eq!(m.take_sp_interrupt_effect(), None);
-
-    m.write_cp0(4, SP_CLR_INTR);
-    assert_eq!(
-        m.take_sp_interrupt_effect(),
-        Some(RspSpInterruptEffect::Clear)
-    );
-
-    // Clear runs before set when both bits appear in one write.
-    m.write_cp0(4, SP_CLR_INTR | SP_SET_INTR);
-    assert_eq!(
-        m.take_sp_interrupt_effect(),
-        Some(RspSpInterruptEffect::Set)
-    );
 
     // Non-interrupt status writes leave the effect untouched.
     m.write_cp0(4, 1 << 16); // SP_SET_SIG3 only

@@ -105,6 +105,13 @@ impl RenderBackend for ReferenceBackend {
         self.process_reference_task_chunk(rdram, rsp_memory, task, output_addr, step)
     }
 
+    fn cancel_task_continuation(
+        &mut self,
+        token: fn64_render::RenderTaskContinuation,
+    ) -> Result<(), RenderError> {
+        self.cancel_reference_task_continuation(token)
+    }
+
     fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
         self.last_dp_full_sync
     }

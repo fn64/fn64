@@ -1469,3 +1469,223 @@ fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
     });
     teardown_gated();
 }
+
+#[test]
+fn suspended_poll_with_prior_dp_end_submission_settles_once_and_cancels_cleanly_on_cpu_halt() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let mut words = fill_load_and_copy_texrect_words();
+    words.extend_from_slice(&[0x2900_0000, 0x0000_0000]); // SYNC_FULL
+    let start_addr = 0x0002_0000u32;
+    let end_addr = start_addr + (words.len() * 4) as u32;
+    for (index, &word) in words.iter().enumerate() {
+        let offset = start_addr as usize + index * 4;
+        rdram[offset..offset + 4].copy_from_slice(&word.to_ne_bytes());
+    }
+
+    // RSP submits [start_addr, end_addr) via DP_START/DP_END, then enters a
+    // signal poll loop waiting on SIG0.
+    //   lui   r2, 0x0002
+    //   mtc0  r2, c8        ; DP_START = 0x0002_0000
+    //   ori   r3, r2, len
+    //   mtc0  r3, c9        ; DP_END   = 0x0002_0000 + len
+    // loop:
+    //   mfc0  r5, c4        ; SP_STATUS
+    //   andi  r5, r5, 0x80  ; SIG0
+    //   beq   r5, r0, loop
+    //   nop
+    //   break
+    let len = end_addr - start_addr;
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        write_imem_program(
+            memory,
+            &[
+                0x3c02_0002,
+                mtc0(2, 8),
+                0x3443_0000 | (len & 0xffff),
+                mtc0(3, 9),
+                0x4005_2000,
+                0x30a5_0080,
+                0x10a0_fffd,
+                0,
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+
+    // Poll is suspended, and the prior DP_END submission was already handed off
+    // to the renderer worker exactly once.
+    assert!(lle_poll_pending());
+    assert!(async_lle_render_pending());
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+
+    // CPU explicitly halts the RSP while suspended. Must NOT panic on
+    // non-empty dp_submissions in commit_rsp_interpreter_phase.
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_SET_HALT,
+    ));
+    assert!(!lle_poll_pending());
+
+    // Let the already-issued async RDP batch retire cleanly.
+    gate.release.send(()).unwrap();
+    let retirement = async_retirement_deadline()
+        .expect("already-issued RDP batch remains scheduled after SP_SET_HALT")
+        .get();
+    crate::advance_virtual_time(retirement);
+    assert!(!async_lle_render_pending());
+    assert!(dp_pending(), "already-issued RDP batch retires cleanly once");
+
+    // Verify no second execution entered the worker gate.
+    assert!(
+        gate.entered.try_recv().is_err(),
+        "already-issued DPC submission must execute exactly once"
+    );
+
+    // Subsequent raw RSP kick on the same fabric succeeds cleanly.
+    assert!(crate::pi::write_live_device_mmio(0xA400_1000, 0x0000_000d));
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_CLR_HALT,
+    ));
+    let sp_done = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    crate::advance_virtual_time(sp_done);
+    teardown_gated();
+}
+
+#[test]
+fn poll_resume_after_pre_suspend_gated_join_does_not_resurrect_dpc_tx_bits() {
+    const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
+        | fn64_runtime::DPC_STATUS_DMA_BUSY
+        | fn64_runtime::DPC_STATUS_CMD_BUSY;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let first = start_gated_batch(&mut rdram, &gate, 1);
+    crate::advance_virtual_time(first.sp_done_at);
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    assert!(async_lle_render_pending());
+
+    let prior_end = with_host(|host| host.device_fabric.snapshot().dpc_end);
+    let lower_end = prior_end.checked_sub(8).expect("prior DPC_END > 8");
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        write_imem_program(
+            memory,
+            &[
+                addiu_zero(2, lower_end),
+                mtc0(2, 9), // DP_END <= CURRENT -> 0 submissions, mutates DPC
+                0x4005_2000, // mfc0 r5, SP_STATUS
+                0x30a5_0080, // andi r5, r5, SIG0
+                0x10a0_fffd, // beq r5, r0, loop
+                0,
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    assert!(!async_lle_render_pending());
+    assert!(lle_poll_pending());
+
+    // Wake the poll with SIG0 so Segment::Resume restores the saved snapshot and BREAKs.
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::SP_SET_YIELD,
+    ));
+    crate::advance_virtual_time(device_now().max(crate::sim_time()) + 1);
+    assert!(!lle_poll_pending());
+    with_host(|host| {
+        let snap = host.device_fabric.snapshot();
+        assert_eq!(snap.dpc_end, lower_end);
+        assert_eq!(
+            snap.dpc_status & DPC_LIVE_TX_BITS,
+            0,
+            "resumed poll after pre-suspend join must not resurrect retired DPC tx bits"
+        );
+    });
+    teardown_gated();
+}
+
+#[test]
+fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits() {
+    const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
+        | fn64_runtime::DPC_STATUS_DMA_BUSY
+        | fn64_runtime::DPC_STATUS_CMD_BUSY;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let first = start_gated_batch(&mut rdram, &gate, 1);
+    crate::advance_virtual_time(first.sp_done_at);
+    assert!(async_lle_render_pending());
+    assert_ne!(
+        with_host(|host| host.device_fabric.snapshot().dpc_status) & DPC_LIVE_TX_BITS,
+        0,
+        "async render batch must still hold live DPC tx bits when poll suspends"
+    );
+
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        write_imem_program(
+            memory,
+            &[
+                0x4005_2000, // mfc0 r5, SP_STATUS
+                0x30a5_0080, // andi r5, r5, SIG0
+                0x10a0_fffd, // beq r5, r0, loop
+                0,
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    assert!(lle_poll_pending());
+    assert!(async_lle_render_pending());
+
+    // Retire the async render batch WHILE the poll is suspended.
+    gate.release.send(()).unwrap();
+    crate::advance_virtual_time(first.deadline);
+    assert!(!async_lle_render_pending());
+    assert!(lle_poll_pending());
+    assert_eq!(
+        with_host(|host| host.device_fabric.snapshot().dpc_status) & DPC_LIVE_TX_BITS,
+        0
+    );
+
+    // Now wake the suspended poll and let it BREAK; it must not resurrect
+    // the pre-retirement DPC tx bits captured before suspension.
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::SP_SET_YIELD,
+    ));
+    crate::advance_virtual_time(device_now().max(crate::sim_time()) + 1);
+    assert!(!lle_poll_pending());
+    assert_eq!(
+        with_host(|host| host.device_fabric.snapshot().dpc_status) & DPC_LIVE_TX_BITS,
+        0,
+        "resumed poll after retirement during suspension must not resurrect DPC tx bits"
+    );
+    teardown_gated();
+}
