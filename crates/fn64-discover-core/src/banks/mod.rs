@@ -1800,6 +1800,9 @@ pub use boot_pi_dma::{
     diagnose_boot_pi_dma_pairs, scan_boot_pi_dma_banks, BootPiDmaPairs, BootPiDmaReport,
 };
 
+mod boot_tlb_alias;
+pub use boot_tlb_alias::{scan_boot_tlb_alias_banks, BootTlbAliasReport};
+
 mod request_dma;
 pub use request_dma::*;
 

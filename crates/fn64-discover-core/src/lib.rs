@@ -922,6 +922,10 @@ pub enum DiscoveryStrategy {
     /// `boot` via constant `osPiStartDma` or CFG-verified 1-level wrapper calls
     /// and corroborated by authoritative cross-bank transfers.
     BootPiDma,
+    /// Mechanically recovered `KUSEG`/`KSEG2` execution view installed by a
+    /// deterministic boot prefix that writes all 32 VR4300 TLB entries via
+    /// `tlbwi` and transfers to unmodified bytes of `boot`.
+    BootTlbAlias,
     /// Load addresses inferred from `jal` statistics with NO table of any kind
     /// ([`delta_vote::prove_region`] over the ledger's unclaimed runs). Weakest
     /// evidence class here and
@@ -938,6 +942,7 @@ impl DiscoveryStrategy {
             Self::RecoveredVrom => "recovered_vrom",
             Self::RecoveredOverlays => "recovered_overlays",
             Self::BootPiDma => "boot_pi_dma",
+            Self::BootTlbAlias => "boot_tlb_alias",
             Self::UntabledDeltaVote => "untabled_delta_vote",
         }
     }
@@ -1382,6 +1387,40 @@ pub fn run_discovery_auto_with_limits(
         }
     }
 
+    // When neither table-based overlay family nor direct boot PI-DMA
+    // corroborated, attempt fail-closed recovery of a complete-32-entry
+    // boot-installed TLB execution view backed by unmodified bytes of `boot`.
+    if best.is_none() {
+        let mut boot_tlb_db = baseline_db.clone();
+        let boot_tlb_report = banks::scan_boot_tlb_alias_banks(&rom, &mut boot_tlb_db);
+        let boot_tlb_mappings = boot_tlb_db.proven_rom_mappings().len();
+        outcomes.push(StrategyOutcome {
+            strategy: DiscoveryStrategy::BootTlbAlias,
+            candidate_tables: 0,
+            admitted_tables: 0,
+            admitted_intervals: boot_tlb_report.admitted_banks,
+            decoded_file_limit_hits: 0,
+            proven_mappings: boot_tlb_mappings,
+            supported_mappings: 0,
+            request_dma_open_rows: 0,
+            request_dma_incomplete: false,
+            request_dma_input_limit_hit: false,
+            physical_wrapper_candidates_examined: 0,
+            wrapper_semantic_proof_unavailable: 0,
+            physical_wrapper_candidate_limit_hit: false,
+            wrapper_shape_rejections: WrapperRejectionCounts::default(),
+            thread_global_trust_wrappers: 0,
+        });
+        if boot_tlb_mappings > baseline_mappings {
+            best = Some((
+                DiscoveryStrategy::BootTlbAlias,
+                boot_tlb_db,
+                boot_tlb_mappings,
+                0,
+            ));
+        }
+    }
+
     // Last resort: infer load addresses from the instruction encoding itself.
     //
     // Every strategy above recognises a STRUCTURE and is bound to the engine
@@ -1697,6 +1736,7 @@ mod tests {
                 DiscoveryStrategy::RecoveredVrom,
                 DiscoveryStrategy::RecoveredOverlays,
                 DiscoveryStrategy::BootPiDma,
+                DiscoveryStrategy::BootTlbAlias,
                 DiscoveryStrategy::UntabledDeltaVote,
             ],
             "every strategy attempted must report an outcome, in evaluation order"

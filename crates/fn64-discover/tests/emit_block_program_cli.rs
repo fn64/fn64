@@ -313,6 +313,7 @@ fn legacy_discovery_invocation_remains_available_without_a_subcommand() {
             "recovered_vrom",
             "recovered_overlays",
             "boot_pi_dma",
+            "boot_tlb_alias",
             "untabled_delta_vote",
         ],
         "the fixture ROM has no overlay geometry, but every attempt must still be reported"

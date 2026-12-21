@@ -351,6 +351,7 @@ enum DiscoveryStrategyWire {
     RecoveredVrom,
     RecoveredOverlays,
     BootPiDma,
+    BootTlbAlias,
     UntabledDeltaVote,
 }
 
@@ -631,11 +632,29 @@ fn validate_discovery(discovery: &DiscoveryReceipt) -> Result<(), SnapshotWorksp
                         .proven_mappings
                         .saturating_add(discovery.outcomes[3].admitted_intervals)
         }
+        Some([DiscoveryStrategyWire::BootPiDma, DiscoveryStrategyWire::BootTlbAlias]) => {
+            discovery.selected == DiscoveryStrategyWire::BootTlbAlias
+                && discovery.outcomes[3].admitted_intervals == 0
+                && discovery.outcomes[3].proven_mappings == discovery.outcomes[0].proven_mappings
+                && discovery.outcomes[4].admitted_intervals > 0
+                && discovery.outcomes[4].proven_mappings
+                    == discovery.outcomes[0]
+                        .proven_mappings
+                        .saturating_add(discovery.outcomes[4].admitted_intervals)
+        }
         Some([DiscoveryStrategyWire::UntabledDeltaVote]) => true,
         Some([DiscoveryStrategyWire::BootPiDma, DiscoveryStrategyWire::UntabledDeltaVote]) => {
             discovery.selected != DiscoveryStrategyWire::BootPiDma
                 && discovery.outcomes[3].admitted_intervals == 0
                 && discovery.outcomes[3].proven_mappings == discovery.outcomes[0].proven_mappings
+        }
+        Some([DiscoveryStrategyWire::BootPiDma, DiscoveryStrategyWire::BootTlbAlias, DiscoveryStrategyWire::UntabledDeltaVote]) => {
+            discovery.selected != DiscoveryStrategyWire::BootPiDma
+                && discovery.selected != DiscoveryStrategyWire::BootTlbAlias
+                && discovery.outcomes[3].admitted_intervals == 0
+                && discovery.outcomes[3].proven_mappings == discovery.outcomes[0].proven_mappings
+                && discovery.outcomes[4].admitted_intervals == 0
+                && discovery.outcomes[4].proven_mappings == discovery.outcomes[0].proven_mappings
         }
         _ => false,
     };
