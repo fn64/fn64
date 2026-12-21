@@ -977,15 +977,19 @@ fn typed_raw_si_registers_run_separate_timed_pif_write_and_read_dmas() {
         mem.store_w(0xFFFF_FFFF_A480_0010, 0);
         assert_eq!(mem.load_w(0xFFFF_FFFF_A480_0018) & 1, 1);
     }
-    crate::advance_virtual_time(1);
+    let write_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    crate::advance_virtual_time(write_deadline);
     {
         let mut mem = Rdram::new(&mut bytes);
         assert_eq!(mem.load_w(0xFFFF_FFFF_A480_0018) as u32, 1 << 12);
         mem.store_w(0xFFFF_FFFF_A480_0018, 0);
         mem.store_w(0xFFFF_FFFF_A480_0000, 0);
         mem.store_w(0xFFFF_FFFF_A480_0004, 0);
+        assert_eq!(mem.load_w(0xFFFF_FFFF_A480_0018) & 1, 1);
     }
-    crate::advance_virtual_time(2);
+    let read_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    assert!(read_deadline > write_deadline);
+    crate::advance_virtual_time(read_deadline);
     let view = fn64_runtime::RdramView::from_storage(&bytes);
     assert_eq!(
         (3..6)

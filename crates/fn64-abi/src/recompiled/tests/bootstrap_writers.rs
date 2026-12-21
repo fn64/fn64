@@ -830,7 +830,8 @@ fn public_si_runtime_state_path_requires_fresh_completed_device_lifecycle() {
         SiWriterRuntimeStateErrorV1::PendingDeviceSi
     );
 
-    crate::pi::advance_device_time(1);
+    let deadline = crate::next_device_deadline().expect("SI DMA deadline");
+    crate::pi::advance_device_time(deadline);
     let trace = crate::copy_device_trace();
     assert_eq!(trace.len(), 5);
     assert!(matches!(
