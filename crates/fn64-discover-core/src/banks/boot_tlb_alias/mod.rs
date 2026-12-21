@@ -13,7 +13,7 @@
 //! 3. All 32 VR4300 TLB entries (`0..32`) are explicitly written via `tlbwi`
 //!    before the transfer. Every entry must have a concrete `PageMask` in the
 //!    7 VR4300 page masks (zero reserved bits; boot-entry `CP0 PageMask` starts
-//!    at `0` per `docs/HARDWARE-AMBIGUITY.md` #16 matching `RecompContext::new`
+//!    at `0` per `docs/HARDWARE-AMBIGUITY.md` #17 matching `RecompContext::new`
 //!    and `derive_cic_boot_context`, while any write of an unknown or
 //!    unsupported `PageMask` fails closed) and concrete `EntryHi`, `EntryLo0`,
 //!    and `EntryLo1`. Each entry is either:
@@ -343,7 +343,7 @@ impl<'a> BootPrefixEvaluator<'a> {
             cop0_entry_lo1: SymVal::Unknown,
             // Boot-entry `CP0 PageMask` is initialized to 0 (4 KiB) to match
             // `RecompContext::new()` and `derive_cic_boot_context` (see
-            // `docs/HARDWARE-AMBIGUITY.md` #16; VR4300 Cold Reset leaves
+            // `docs/HARDWARE-AMBIGUITY.md` #17; VR4300 Cold Reset leaves
             // `PageMask` undefined, while libultra `osUnmapTLBAll` parks slots
             // 0..=30 without an explicit `mtc0 *, PageMask`).
             cop0_page_mask: SymVal::Concrete(0),

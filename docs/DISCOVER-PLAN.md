@@ -2104,7 +2104,7 @@ indirect transfer. Every slot — both parked invalid KSEG0/KSEG1 entries
 (`0x8000_0000..0xc000_0000`, `EntryLo0.V == 0 && EntryLo1.V == 0`) and active
 entries — must record a concrete supported VR4300 `PageMask` (zero reserved
 bits; boot-entry `CP0 PageMask` starts at `0` per
-[HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md#16-boot-entry-cp0-pagemask),
+[HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md#17-boot-entry-cp0-pagemask),
 matching `RecompContext::new` and `derive_cic_boot_context`, while any write of
 an unknown or unsupported `PageMask` fails closed) plus concrete `EntryHi`,
 `EntryLo0`, and `EntryLo1`. Virtual-to-physical translation delegates directly
