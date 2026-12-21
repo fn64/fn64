@@ -1426,9 +1426,12 @@ class NightlyTests(unittest.TestCase):
         good = root / "good-aot.jsonl"
         good.write_text(json.dumps({
             "sha256": ROMS[2], "rc": 0, "vi_irqs": 600, "vi_fields": 600, "gfx_tasks": 5, "mode": "aot",
-            "parity_ok": True, "parity_status": "pass", "outcome": "completed", "dynamic_outcome": "completed",
+            "parity_ok": True, "parity_status": "pass", "outcome": "completed",
+            "aot_outcome": "completed", "dynamic_outcome": "completed",
+            "aot_rc": 0, "dynamic_rc": 0,
             "parity_counters_match": True, "parity_checkpoints_match": True,
-            "aot_complete": True, "dynamic_complete": True, "timed_out": False,
+            "aot_complete": True, "dynamic_complete": True,
+            "timed_out": False, "aot_timed_out": False, "dynamic_timed_out": False,
         }) + "\n")
         self.assertEqual(ledger.main(["--dir", str(self.ldir), "--no-summary", "record", "--kind", "aot-600f",
                                       "--sha", self.sha, "--mode", "aot", "--no-html", str(good)]), 0)
@@ -1558,6 +1561,260 @@ class NightlyTests(unittest.TestCase):
                     pads=n_iso.dir / "aot-parity" / ROMS[0][:12] / "pads-600f.json",
                     pads_sha="a" * 64,
                 )
+
+    def test_r2_finding5_stage_d_reuse_rejects_missing_empty_and_malformed_holds(self):
+        root = Path(self.tmp.name)
+        # Unit-level equivalence between nightly.load_stage_d_driven_holds / _is_valid_stage_d_driven
+        # and nightly_aot_parity._load_driven_holds.
+        bad_docs = [
+            None,
+            {},
+            {"trace": {}},
+            {"trace": {"holds": []}},
+            {"trace": {"holds": ["not-a-dict"]}},
+            {"trace": {"holds": [{"from": True, "to": 200, "buttons": 1, "stick": [0, 0]}]}},
+            {"trace": {"holds": [{"from": 200, "to": 100, "buttons": 1, "stick": [0, 0]}]}},
+            {"trace": {"holds": [{"from": 100, "to": 200, "buttons": "A", "stick": [0, 0]}]}},
+            {"trace": {"holds": [{"from": 100, "to": 200, "buttons": 1, "stick": [0]}]}},
+            {"trace": {"holds": [{"from": 100, "to": 200, "buttons": 1, "stick": [0, False]}]}},
+        ]
+        for idx, doc in enumerate(bad_docs):
+            p = root / f"holds-bad-{idx}.json"
+            if doc is not None:
+                p.write_text(json.dumps(doc))
+            self.assertFalse(nightly._is_valid_stage_d_driven(p), doc)
+            self.assertIsNone(nightly.load_stage_d_driven_holds(p), doc)
+            self.assertIsNone(nightly_aot_parity._load_driven_holds(p), doc)
+        good_p = root / "holds-good.json"
+        good_p.write_text(json.dumps({"trace": {"holds": [{"from": 60, "to": 600, "buttons": 4096, "stick": [3, -2]}]}}))
+        self.assertTrue(nightly._is_valid_stage_d_driven(good_p))
+        self.assertEqual(nightly.load_stage_d_driven_holds(good_p), nightly_aot_parity._load_driven_holds(good_p))
+
+        # End-to-end Stage D reuse restoration drops ROMs with empty or malformed holds and reruns ONLY them.
+        sd_calls = root / "sd-holds-calls.txt"
+        fake_sd = root / "fake-stage-d-holds"
+        self._write_fake_stage_d_script(fake_sd)
+        self.queue([
+            {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [],
+             "record": {"kind": "census-600f", "scope": "main"}},
+            {"id": "stage-d", "kind": "stage-d", "priority": 30, "enabled": True, "select_from": "census-default",
+             "record": {"kind": "stage-d", "scope": "main"}},
+        ])
+        with mock.patch.dict(os.environ, {"SD_CALLS": str(sd_calls)}):
+            n1 = self.night("sdh1")
+            n1.state["binaries"]["stage-d"] = str(fake_sd)
+            n1.save()
+            src1 = n1.src()
+            crit_path = src1 / "tools/stage-d/criteria.toml"
+            crit_text = crit_path.read_text().replace("driven_s = 180", "driven_s = 10").replace(
+                "d1_horizon_s = 90", "d1_horizon_s = 5").replace("probe_at_s = 100", "probe_at_s = 6").replace(
+                "probe_len_s = 20", "probe_len_s = 4").replace("late_window_s = 60", "late_window_s = 4").replace(
+                "stall_s = 30", "stall_s = 3")
+            crit_path.write_text(crit_text)
+            self._sync_working_ledger_into_src(src1)
+            self.assertTrue(n1.run())
+            sd_calls.unlink()
+
+            # Corrupt ROMS[0] driven holds to empty [] and ROMS[1] driven holds to malformed entry; leave ROMS[2] valid.
+            p0 = n1.dir / "stage-d" / "runs" / ROMS[0][:12] / "driven" / "run.json"
+            d0 = json.loads(p0.read_text())
+            d0["trace"]["holds"] = []
+            p0.write_text(json.dumps(d0))
+            p1 = n1.dir / "stage-d" / "runs" / ROMS[1][:12] / "driven" / "run.json"
+            d1 = json.loads(p1.read_text())
+            d1["trace"]["holds"] = [{"from": "bad", "to": 600, "buttons": 0, "stick": [0, 0]}]
+            p1.write_text(json.dumps(d1))
+
+            n2 = self.night("sdh2")
+            n2.state["binaries"]["stage-d"] = str(fake_sd)
+            n2.save()
+            src2 = n2.src()
+            (src2 / "tools/stage-d/criteria.toml").write_text(crit_text)
+            self._sync_working_ledger_into_src(src2)
+            self.assertTrue(n2.run())
+
+        self.assertEqual(n2.state["jobs"]["stage-d"]["reused"], 1)
+        called = sd_calls.read_text().splitlines()
+        self.assertTrue(any("rom1.z64" in c for c in called), called)
+        self.assertTrue(any("rom2.z64" in c for c in called), called)
+        self.assertFalse(any("rom3.z64" in c for c in called), called)
+        verdicts2 = json.loads((n2.dir / "stage-d" / "verdicts.json").read_text())
+        self.assertIn("reused_from", verdicts2[ROMS[2]])
+        self.assertNotIn("reused_from", verdicts2[ROMS[0]])
+        self.assertNotIn("reused_from", verdicts2[ROMS[1]])
+
+    def test_r2_finding6_aot_parity_resume_validates_full_identity(self):
+        root = Path(self.tmp.name)
+        tools = root / "resume-tools"
+        tools.mkdir()
+        (tools / "discover").write_text(FAKE_DISCOVER)
+        (tools / "discover").chmod(0o755)
+        parity_calls = root / "resume-calls.txt"
+        fake_bin = tools / "parity-probe"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+            "open(os.environ['PARITY_CALLS'], 'a').write(os.path.basename(sys.argv[0]) + ':' + os.path.basename(opt['--rom']) + '\\n')\n"
+            "n = int(opt['--fields'])\n"
+            "json.dump({'path': 'aot', 'outcome': 'completed', 'vi_fields': n, 'vi_irqs': n, 'gfx_tasks': 8,\n"
+            "           'audio_tasks': 2, 'first_nonuniform_field': 4, 'frame_hashes': [f'f{i}' for i in range(n)],\n"
+            "           'field_cpu_ns': [12_000_000] * n}, open(opt['--record'], 'w'))\n"
+        )
+        fake_bin.chmod(0o755)
+        k10_file = tools / "k10.jsonl"
+        k10_file.write_text("{}\n")
+
+        self.queue([{"id": "aot-parity", "kind": "aot-parity", "priority": 42, "enabled": True,
+                     "work_dir": str(root / "work"), "preset": nightly.PERF_PRESET,
+                     "record": {"kind": "aot-600f", "scope": "main", "mode": "aot"}}])
+
+        n = self.night("ap-resume")
+        self._sync_working_ledger_into_src(n.src())
+        n.state["binaries"]["k10-probe"] = str(fake_bin)
+        n.save()
+        sa_dir = nightly.private_dir(n.dir / "stage-a")
+        (sa_dir / "aot-gate.jsonl").write_text(
+            "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in (ROMS[0], ROMS[2]))
+        )
+        sd_dir = nightly.private_dir(n.dir / "stage-d")
+        (sd_dir / "verdicts.json").write_text(
+            json.dumps({r: {"d0": True, "d1": True, "d2": True} for r in (ROMS[0], ROMS[2])})
+        )
+        holds = [{"from": 180, "to": 600, "buttons": 4096, "stick": [3, -2], "reads": 5}]
+        for r in (ROMS[0], ROMS[2]):
+            ddir = nightly.private_dir(sd_dir / "runs" / r[:12] / "driven")
+            (ddir / "run.json").write_text(json.dumps({"schema": "fn64.stage-d.run.v1", "trace": {"holds": holds}}))
+
+        # Pre-compute the exact current identity to craft one matching checkpoint row (ROMS[0])
+        # and one stale checkpoint row (ROMS[2], matching sha256 only with a stale dynamic_binary_sha256).
+        pads = nightly_aot_parity.pads_from_holds(holds, nightly_aot_parity.FIELDS)
+        pads_tmp = root / "tmp-pads.json"
+        nightly.write_json(pads_tmp, pads)
+        pads_sha = nightly.file_sha256(pads_tmp)
+        discover_sha = nightly.file_sha256(tools / "discover")
+        k10_sha = nightly.file_sha256(k10_file)
+        dyn_sha = nightly.file_sha256(fake_bin)
+        replay_digest = nightly_aot_parity.replay_inputs_digest({ROMS[0]: pads_sha, ROMS[2]: pads_sha})
+        ident = nightly_aot_parity.aot_parity_identity(
+            self.sha, nightly.PERF_PRESET, discover_sha, k10_sha, dyn_sha, replay_digest
+        )
+        ident_sha = nightly_aot_parity.identity_digest(ident)
+
+        matching_row = {
+            "sha256": ROMS[0], "fn64_sha": self.sha, "mode": "aot", "preset": nightly.PERF_PRESET,
+            "selection_bucket": "new_d1", "rc": 0, "outcome": "completed",
+            "vi_fields": 600, "vi_irqs": 600, "gfx_tasks": 8, "first_nonuniform_field": 4,
+            "parity_ok": True, "parity_status": "pass",
+            "parity_counters_match": True, "parity_checkpoints_match": True,
+            "aot_complete": True, "dynamic_complete": True,
+            "aot_outcome": "completed", "dynamic_outcome": "completed",
+            "aot_rc": 0, "dynamic_rc": 0,
+            "timed_out": False, "aot_timed_out": False, "dynamic_timed_out": False,
+            "aot_builder_sha256": discover_sha, "k10_artifacts_sha256": k10_sha,
+            "dynamic_binary_sha256": dyn_sha, "replay_inputs_sha256": replay_digest,
+            "identity_sha256": ident_sha, "replay_sha256": pads_sha,
+            "resumed_marker": "valid-kept",
+        }
+        stale_row = {
+            **matching_row,
+            "sha256": ROMS[2],
+            "dynamic_binary_sha256": "0" * 64,
+            "identity_sha256": "f" * 64,
+            "parity_ok": False,
+            "parity_status": "frame_divergence",
+            "resumed_marker": "stale-must-be-dropped",
+        }
+        # Unit check: every single identity field mismatch is rejected by _resumed_row_matches_identity.
+        check_kw = dict(
+            expected_sha=ROMS[0], expected_fn64_sha=self.sha, expected_preset=nightly.PERF_PRESET,
+            expected_discover_sha=discover_sha, expected_k10_artifacts_sha=k10_sha,
+            expected_dynamic_sha=dyn_sha, expected_replay_inputs_sha=replay_digest,
+            expected_identity_sha=ident_sha, expected_replay_sha=pads_sha,
+        )
+        self.assertTrue(nightly_aot_parity._resumed_row_matches_identity(matching_row, **check_kw))
+        for field in (
+            "fn64_sha", "preset", "aot_builder_sha256", "k10_artifacts_sha256",
+            "dynamic_binary_sha256", "replay_inputs_sha256", "identity_sha256", "replay_sha256",
+        ):
+            mut = dict(matching_row)
+            mut[field] = "bad"
+            self.assertFalse(nightly_aot_parity._resumed_row_matches_identity(mut, **check_kw), field)
+            mut_missing = dict(matching_row)
+            del mut_missing[field]
+            self.assertFalse(nightly_aot_parity._resumed_row_matches_identity(mut_missing, **check_kw), f"missing {field}")
+
+        ap_dir = nightly.private_dir(n.dir / "aot-parity")
+        (ap_dir / "aot-600f.jsonl").write_text(json.dumps(matching_row) + "\n" + json.dumps(stale_row) + "\n")
+
+        env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(fake_bin), "PARITY_CALLS": str(parity_calls)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (tools / "discover", k10_file)), \
+                mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()):
+            self.assertTrue(n.run())
+
+        # Only ROMS[2] (rom3.z64) ran; ROMS[0] was resumed cleanly; stale row was discarded before recording!
+        calls = parity_calls.read_text().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(all("rom3.z64" in c for c in calls), calls)
+        final_rows = [json.loads(x) for x in (ap_dir / "aot-600f.jsonl").read_text().splitlines() if x.strip()]
+        self.assertEqual(len(final_rows), 2)
+        by_sha = {r["sha256"]: r for r in final_rows}
+        self.assertEqual(by_sha[ROMS[0]].get("resumed_marker"), "valid-kept")
+        self.assertNotIn("resumed_marker", by_sha[ROMS[2]])
+        self.assertTrue(by_sha[ROMS[2]]["parity_ok"])
+        self.assertEqual(by_sha[ROMS[2]]["identity_sha256"], ident_sha)
+
+    def test_r2_finding7_verified_parity_fails_closed_on_missing_fields(self):
+        good = {
+            "parity_ok": True,
+            "parity_status": "pass",
+            "parity_counters_match": True,
+            "parity_checkpoints_match": True,
+            "aot_complete": True,
+            "dynamic_complete": True,
+            "aot_outcome": "completed",
+            "dynamic_outcome": "completed",
+            "outcome": "completed",
+            "aot_rc": 0,
+            "dynamic_rc": 0,
+            "timed_out": False,
+            "aot_timed_out": False,
+            "dynamic_timed_out": False,
+        }
+        self.assertTrue(nightly_aot_parity._is_verified_parity_raw(good))
+        for required_key in (
+            "aot_complete",
+            "dynamic_complete",
+            "aot_outcome",
+            "dynamic_outcome",
+            "aot_rc",
+            "dynamic_rc",
+            "timed_out",
+            "aot_timed_out",
+            "dynamic_timed_out",
+            "parity_ok",
+            "parity_status",
+            "parity_counters_match",
+            "parity_checkpoints_match",
+        ):
+            missing = dict(good)
+            del missing[required_key]
+            self.assertFalse(
+                nightly_aot_parity._is_verified_parity_raw(missing),
+                f"missing {required_key} must fail closed",
+            )
+        for bad_mut in (
+            {"aot_rc": 1},
+            {"dynamic_rc": 1},
+            {"aot_rc": False},
+            {"dynamic_rc": False},
+            {"aot_outcome": "failed"},
+            {"dynamic_outcome": "failed"},
+            {"aot_complete": False},
+            {"dynamic_complete": False},
+        ):
+            self.assertFalse(nightly_aot_parity._is_verified_parity_raw({**good, **bad_mut}), bad_mut)
 
 
 if __name__ == "__main__":

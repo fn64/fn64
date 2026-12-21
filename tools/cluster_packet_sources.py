@@ -2,6 +2,7 @@
 for tools/cluster-packet.py."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -20,7 +21,9 @@ DEFAULT_LEDGER_DIR = Path(os.environ.get("FN64_LEDGER_DIR", PM_STATE / "fn64-cor
 DEFAULT_INDEX = Path(os.environ.get("FN64_LEDGER_INDEX", PM_STATE / "fn64-corpus-audit/wave2/authorized-index-usa-full.json"))
 DEFAULT_EXCLUSIONS = Path(os.environ.get("FN64_BLIND_EXCLUSIONS", PM_STATE / "fn64-corpus-audit/697/scout-paths.json"))
 DEFAULT_CANARIES = PM_STATE / "fn64-corpus-audit/canaries-v1.json"
-DEFAULT_TITLE_DENYLIST = PM_STATE / "fn64-corpus-audit/clean-room/title-denylist.json"
+DEFAULT_TITLE_DENYLIST = Path(
+    os.environ.get("FN64_TITLE_DENYLIST", PM_STATE / "fn64-corpus-audit/clean-room/title-denylist.json")
+)
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX12_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{12,}(?![A-Za-z0-9])|_[0-9a-fA-F]{12,}")
@@ -420,6 +423,37 @@ def load_index(path: Path, blind_shas: set[str], blind_paths: set[str]) -> dict[
     return out
 
 
+def verify_rom_on_disk(
+    rom_path: str | None,
+    expected_sha: str,
+    aliases: dict[str, str],
+    blind_keys: set[str],
+    blind_paths: set[str],
+) -> str | None:
+    """Fail-closed on-disk ROM validation: file must exist, be readable, not match #455
+    exclusions by path or content hash, and match the representative's recorded sha256."""
+    if not isinstance(rom_path, str) or not rom_path.strip() or rom_path.strip() == "<missing-rom-path>":
+        return "unresolved representative (missing rom_path)"
+    if canonical_paths(rom_path) & blind_paths:
+        return "#455 blind ROM path"
+    p = Path(os.path.expanduser(rom_path))
+    if not p.is_file():
+        return "target ROM file missing on disk"
+    try:
+        with p.open("rb") as fh:
+            disk_sha = hashlib.file_digest(fh, "sha256").hexdigest().lower()
+    except OSError:
+        return "target ROM file unreadable on disk"
+    if disk_sha in blind_keys or aliases.get(disk_sha, disk_sha) in blind_keys:
+        return "#455 blind ROM content hash on disk"
+    exp = (expected_sha or "").lower()
+    if not HEX64.fullmatch(exp):
+        return "unresolved representative (missing valid sha256)"
+    if disk_sha != exp:
+        return "target ROM on-disk SHA-256 does not match representative sha256"
+    return None
+
+
 def _resolve_verified_member(
     sha: str,
     row_path: str | None,
@@ -646,6 +680,8 @@ def extract_stage_a_clusters(
             if row.get("unsupported_destination_reasons"):
                 diag["unsupported_destination_reasons"] = row["unsupported_destination_reasons"]
             if enrich and g["cluster_id"] == "stage-a.unsupported-destinations" and Path(discover).is_file():
+                if reason := verify_rom_on_disk(rom_path, sha, aliases, blind_keys, bpaths):
+                    raise RuntimeError(f"FATAL: refusing Stage A enrichment for {sha[:12]}: {reason}")
                 diag["cold_unsupported_diagnostic"] = _run_diagnose_cold_unsupported(discover, rom_path)
             reps.append({
                 "slot": f"rep{idx_num}", "sha256": sha, "rom_key": rom_key, "rom_path": rom_path,

@@ -1109,17 +1109,44 @@ def _is_complete_stage_d_verdict(v) -> bool:
     return True
 
 
-def _is_valid_stage_d_driven(path: Path) -> bool:
+def _is_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def load_stage_d_driven_holds(path: Path) -> list[dict] | None:
+    """Load and validate non-empty Stage D driven holds from a run.json, or None if missing/malformed.
+    Shared by Stage D reuse restoration and AOT parity replay restoration."""
     if not path.is_file():
-        return False
+        return None
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     if not isinstance(doc, dict):
-        return False
+        return None
     trace = doc.get("trace")
-    return isinstance(trace, dict) and isinstance(trace.get("holds"), list)
+    if not isinstance(trace, dict):
+        return None
+    holds = trace.get("holds")
+    if not isinstance(holds, list) or not holds:
+        return None
+    for h in holds:
+        if not isinstance(h, dict):
+            return None
+        if not _is_int(h.get("from")) or not _is_int(h.get("to")):
+            return None
+        if h["from"] < 0 or h["to"] < h["from"]:
+            return None
+        if not _is_int(h.get("buttons")):
+            return None
+        stick = h.get("stick")
+        if not (isinstance(stick, list) and len(stick) == 2 and all(_is_int(v) for v in stick)):
+            return None
+    return holds
+
+
+def _is_valid_stage_d_driven(path: Path) -> bool:
+    return load_stage_d_driven_holds(path) is not None
 
 
 def _read_timing_verdicts_by_rom(path: Path, *, strict: bool = False) -> dict[str, list[dict]] | None:

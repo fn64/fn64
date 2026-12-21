@@ -1,6 +1,7 @@
 """Unit tests for tools/cluster-packet.py and tools/cluster_packet_sources.py."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -46,23 +47,41 @@ class ClusterPacketTests(unittest.TestCase):
         self.roms_dir = self.root / "private-roms"
         self.roms_dir.mkdir()
 
-        # 4 blind ROMs + 12 normal ROMs (including 1 byte-order twin pair).
-        self.blind = [_sha(100 + i) for i in range(4)]
-        self.normal = [_sha(i) for i in range(1, 13)]
-        self.twin_raw = _sha(999)
+        # 4 blind ROMs + 12 normal ROMs (including 1 byte-order twin pair) with real content SHA-256s.
+        def _make_rom(filename: str, payload: bytes) -> tuple[str, Path]:
+            p = self.roms_dir / filename
+            p.write_bytes(payload)
+            return hashlib.sha256(payload).hexdigest(), p
 
+        self.normal = []
+        self.normal_paths = []
         entries = []
-        for i, sha in enumerate(self.normal, 1):
-            p = self.roms_dir / f"SecretGameTitle{i:02d}.z64"
-            p.write_bytes(b"z" * (1000 * i))
-            entries.append({"sha256": sha, "path": str(p), "cart_id": f"NX{i:02d}", "size": 1000 * i})
-        twin_p = self.roms_dir / "SecretGameTitle01-v64.v64"
-        twin_p.write_bytes(b"z" * 1000)
-        entries.append({"sha256": self.twin_raw, "path": str(twin_p), "cart_id": "NX01", "size": 1000})
-        for i, sha in enumerate(self.blind, 1):
-            p = self.roms_dir / f"BlindHoldout{i}.z64"
-            p.write_bytes(b"b" * 512)
-            entries.append({"sha256": sha, "path": str(p), "cart_id": f"BL0{i}", "size": 512})
+        for i in range(1, 13):
+            payload = f"normal-{i:02d}:".encode() + (b"z" * (1000 * i))
+            sha, p = _make_rom(f"SecretGameTitle{i:02d}.z64", payload)
+            self.normal.append(sha)
+            self.normal_paths.append(p)
+            entries.append({"sha256": sha, "path": str(p), "cart_id": f"NX{i:02d}", "size": len(payload)})
+
+        twin_payload = b"twin-v64:" + (b"z" * 1000)
+        self.twin_raw, twin_p = _make_rom("SecretGameTitle01-v64.v64", twin_payload)
+        entries.append({"sha256": self.twin_raw, "path": str(twin_p), "cart_id": "NX01", "size": len(twin_payload)})
+
+        self.blind = []
+        self.blind_paths = []
+        for i in range(1, 5):
+            payload = f"blind-{i:02d}:".encode() + (b"b" * 512)
+            sha, p = _make_rom(f"BlindHoldout{i}.z64", payload)
+            self.blind.append(sha)
+            self.blind_paths.append(p)
+            entries.append({"sha256": sha, "path": str(p), "cart_id": f"BL0{i}", "size": len(payload)})
+
+        self.denylist_path = self.root / "title-denylist.json"
+        self.denylist_path.write_text(json.dumps({
+            "schema": "fn64.title-denylist.v1",
+            "names": ["unindexedfantasytask"],
+            "cart_ids": ["ZZ99"],
+        }))
 
         self.index_path = self.root / "index.json"
         self.index_path.write_text(json.dumps({"entries": entries}))
@@ -229,6 +248,7 @@ class ClusterPacketTests(unittest.TestCase):
             "--ledger-dir", str(self.ledger_dir),
             "--index", str(self.index_path),
             "--exclusions", str(self.excl_path),
+            "--title-denylist", str(self.denylist_path),
             "--discover-bin", str(self.fake_discover),
             "--out", str(self.out_dir),
             *extra,
@@ -332,6 +352,7 @@ class ClusterPacketTests(unittest.TestCase):
                 "--ledger-dir", str(self.ledger_dir),
                 "--index", str(self.index_path),
                 "--blind-manifest", str(bad_manifest),
+                "--title-denylist", str(self.denylist_path),
                 "--out", str(self.root / "out-bad"),
             ])
             self.assertEqual(rc_b, 2, bad_manifest)
@@ -347,19 +368,21 @@ class ClusterPacketTests(unittest.TestCase):
 
     def test_finding2_alias_and_path_exclusion_before_grouping_and_in_repro_argv_env(self):
         # Add a 5th ROM excluded ONLY by symlinked path + an aliased twin of blind[0], plus an unresolved ROM.
-        blind_by_path_sha = _sha(501)
-        blind_by_path_twin = _sha(502)
-        blind_alias_twin = _sha(503)
-        unresolved_sha = _sha(504)
-
         real_p = self.roms_dir / "HiddenByPath.z64"
-        real_p.write_bytes(b"h" * 512)
+        real_bytes = b"hidden-by-path:" + (b"h" * 512)
+        real_p.write_bytes(real_bytes)
+        blind_by_path_sha = hashlib.sha256(real_bytes).hexdigest()
         sym_p = self.roms_dir / "HiddenByPathLink.z64"
         os.symlink(real_p, sym_p)
         twin_p = self.roms_dir / "HiddenByPathTwin.v64"
-        twin_p.write_bytes(b"h" * 512)
+        twin_bytes = b"hidden-by-path-twin:" + (b"h" * 512)
+        twin_p.write_bytes(twin_bytes)
+        blind_by_path_twin = hashlib.sha256(twin_bytes).hexdigest()
         alias_twin_p = self.roms_dir / "Blind0Twin.v64"
-        alias_twin_p.write_bytes(b"b" * 512)
+        alias_twin_bytes = b"blind-0-twin:" + (b"b" * 512)
+        alias_twin_p.write_bytes(alias_twin_bytes)
+        blind_alias_twin = hashlib.sha256(alias_twin_bytes).hexdigest()
+        unresolved_sha = _sha(504)
 
         idx_doc = json.loads(self.index_path.read_text())
         idx_doc["entries"].extend([
@@ -587,6 +610,114 @@ class ClusterPacketTests(unittest.TestCase):
         doc["representatives"][0]["sha256"] = self.blind[0]
         pkt.write_text(json.dumps(doc))
         self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 2)
+
+    def test_r2_finding2_repro_and_enrichment_fail_closed_on_disk_sha(self):
+        # Generate a valid Stage A packet first.
+        self.assertEqual(CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "2")), 0)
+        pkt = self.out_dir / "stage-a.unsupported-destinations.json"
+        doc = json.loads(pkt.read_text())
+        rep_rom = Path(doc["representatives"][0]["rom_path"])
+        orig_bytes = rep_rom.read_bytes()
+
+        marker = self.root / "r2-spawned.txt"
+        old_marker = os.environ.get("SPAWN_MARKER")
+        os.environ["SPAWN_MARKER"] = str(marker)
+        try:
+            # 1) On-disk content mismatch (swapped to different non-blind bytes) -> repro refuses.
+            rep_rom.write_bytes(b"completely-different-rom-bytes")
+            self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 2)
+
+            # 2) On-disk content swapped to a #455 blind ROM's bytes -> repro refuses.
+            rep_rom.write_bytes(self.blind_paths[0].read_bytes())
+            self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 2)
+
+            # 3) Target ROM missing on disk -> repro refuses.
+            rep_rom.unlink()
+            self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 2)
+
+            # 4) Target ROM unreadable on disk -> repro refuses.
+            rep_rom.write_bytes(orig_bytes)
+            if os.geteuid() != 0:
+                os.chmod(rep_rom, 0o000)
+                try:
+                    self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 2)
+                finally:
+                    os.chmod(rep_rom, 0o600)
+
+            # 5) Clean rep_rom, but repro_env points to a different normal ROM (SHA mismatch) -> repro refuses.
+            tampered = json.loads(json.dumps(doc))
+            tampered["representatives"][0]["repro_env"]["FN64_DISCOVER_ROM"] = str(self.normal_paths[0])
+            tpkt = self.root / "tampered-env-mismatch.json"
+            tpkt.write_text(json.dumps(tampered))
+            self.assertEqual(CP.main(self._repro_argv(tpkt, "--slot", "rep1")), 2)
+
+            # 6) Bundle --enrich-stage-a MUST validate on-disk SHA against rep + #455 exclusions BEFORE invoking discover!
+            # Case 6a: swapped to blind ROM bytes on disk.
+            rep_rom.write_bytes(self.blind_paths[0].read_bytes())
+            self.assertEqual(
+                CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "2", "--enrich-stage-a",
+                                        "--out", str(self.root / "out-enrich-blind"))),
+                2,
+            )
+            # Case 6b: swapped to mismatched non-blind bytes on disk.
+            rep_rom.write_bytes(b"wrong-content-for-enrichment")
+            self.assertEqual(
+                CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "2", "--enrich-stage-a",
+                                        "--out", str(self.root / "out-enrich-mismatch"))),
+                2,
+            )
+            # Case 6c: missing ROM file on disk.
+            rep_rom.unlink()
+            self.assertEqual(
+                CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "2", "--enrich-stage-a",
+                                        "--out", str(self.root / "out-enrich-missing"))),
+                2,
+            )
+            self.assertFalse(marker.exists(), "discover/repro subprocess must NEVER run when on-disk ROM validation fails")
+        finally:
+            rep_rom.write_bytes(orig_bytes)
+            os.chmod(rep_rom, 0o600)
+            if old_marker is None:
+                os.environ.pop("SPAWN_MARKER", None)
+            else:
+                os.environ["SPAWN_MARKER"] = old_marker
+
+    def test_r2_finding3_title_denylist_fails_closed(self):
+        index = json.loads(self.index_path.read_text())["entries"]
+        index_map = {e["sha256"]: e for e in index}
+
+        missing = self.root / "no-denylist.json"
+        malformed = self.root / "bad-denylist.json"
+        malformed.write_text("{not json")
+        wrong_schema = self.root / "wrong-schema-denylist.json"
+        wrong_schema.write_text(json.dumps({"schema": "wrong.v1", "names": ["foo"]}))
+        empty_names = self.root / "empty-denylist.json"
+        empty_names.write_text(json.dumps({"schema": "fn64.title-denylist.v1", "names": [], "cart_ids": ["ZZ99"]}))
+        unreadable = self.root / "unreadable-denylist.json"
+        unreadable.write_text(json.dumps({"schema": "fn64.title-denylist.v1", "names": ["foo"]}))
+
+        bad_lists = [missing, malformed, wrong_schema, empty_names]
+        if os.geteuid() != 0:
+            os.chmod(unreadable, 0o000)
+            bad_lists.append(unreadable)
+        try:
+            for bad in bad_lists:
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed RuntimeError for {bad}"):
+                    CP.assert_public_sanitized("# Clean ranking\n", index_map, denylist_path=bad)
+                rc = CP.main([
+                    "--night", "2026-12-20",
+                    "--nightly-home", str(self.nightly_home),
+                    "--ledger-dir", str(self.ledger_dir),
+                    "--index", str(self.index_path),
+                    "--exclusions", str(self.excl_path),
+                    "--title-denylist", str(bad),
+                    "--discover-bin", str(self.fake_discover),
+                    "--out", str(self.root / f"out-{bad.stem}"),
+                ])
+                self.assertEqual(rc, 2, f"bundle must exit 2 for bad denylist {bad}")
+        finally:
+            if unreadable.exists():
+                os.chmod(unreadable, 0o600)
 
 
 if __name__ == "__main__":

@@ -97,6 +97,65 @@ def aot_parity_identity(
     }
 
 
+def identity_digest(ident: dict) -> str:
+    """Canonical SHA-256 digest of a full aot-parity identity object."""
+    canonical = json.dumps(ident, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _resumed_row_matches_identity(
+    row: dict,
+    *,
+    expected_sha: str,
+    expected_fn64_sha: str,
+    expected_preset: str,
+    expected_discover_sha: str,
+    expected_k10_artifacts_sha: str,
+    expected_dynamic_sha: str,
+    expected_replay_inputs_sha: str,
+    expected_identity_sha: str,
+    expected_replay_sha: str | None,
+) -> bool:
+    """Validate that a checkpoint row resumed from aot-600f.jsonl matches the full current identity."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("sha256") != expected_sha:
+        return False
+    if row.get("fn64_sha") != expected_fn64_sha:
+        return False
+    if row.get("preset") != expected_preset:
+        return False
+    if row.get("aot_builder_sha256") != expected_discover_sha:
+        return False
+    if row.get("k10_artifacts_sha256") != expected_k10_artifacts_sha:
+        return False
+    if row.get("dynamic_binary_sha256") != expected_dynamic_sha:
+        return False
+    if row.get("replay_inputs_sha256") != expected_replay_inputs_sha:
+        return False
+    if row.get("identity_sha256") != expected_identity_sha:
+        return False
+    if expected_replay_sha is None:
+        return row.get("parity_status") == "missing_replay"
+    return row.get("replay_sha256") == expected_replay_sha
+
+
+def _write_jsonl_atomic(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        path.unlink(missing_ok=True)
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def pads_from_holds(holds: list[dict], fields: int = FIELDS) -> list[list[int]]:
     """600-field K10 field replay ([buttons, stick_x, stick_y]) from Stage D holds."""
     pads = [[0, 0, 0] for _ in range(fields)]
@@ -283,51 +342,34 @@ def _extract_failure_details(text: str, rc: int) -> dict:
 
 
 def _is_verified_parity_raw(raw: dict) -> bool:
-    """Explicit parity-pass evidence: both arms completed, not timed out, counters & checkpoints matched."""
+    """Explicit parity-pass evidence: both arms completed with rc==0, not timed out,
+    counters & checkpoints matched. Fails closed when any required field is missing."""
     if not isinstance(raw, dict):
         return False
-    if raw.get("timed_out") or raw.get("aot_timed_out") or raw.get("dynamic_timed_out"):
+    if raw.get("timed_out") is not False:
+        return False
+    if raw.get("aot_timed_out") is not False or raw.get("dynamic_timed_out") is not False:
         return False
     if raw.get("parity_ok") is not True or raw.get("parity_status") != "pass":
         return False
     if raw.get("parity_counters_match") is not True or raw.get("parity_checkpoints_match") is not True:
         return False
-    if raw.get("aot_complete", True) is not True or raw.get("dynamic_complete", True) is not True:
+    if raw.get("aot_complete") is not True or raw.get("dynamic_complete") is not True:
         return False
-    if raw.get("aot_outcome", raw.get("outcome")) != "completed":
+    if raw.get("aot_outcome") != "completed" or raw.get("dynamic_outcome") != "completed":
         return False
-    if raw.get("dynamic_outcome", "completed") != "completed":
+    aot_rc = raw.get("aot_rc")
+    dyn_rc = raw.get("dynamic_rc")
+    if isinstance(aot_rc, bool) or aot_rc != 0:
+        return False
+    if isinstance(dyn_rc, bool) or dyn_rc != 0:
         return False
     return True
 
 
 def _load_driven_holds(path: Path) -> list[dict] | None:
     """Load non-empty Stage D driven holds from a run.json, or None if missing/malformed."""
-    if not path.is_file():
-        return None
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(doc, dict):
-        return None
-    trace = doc.get("trace")
-    if not isinstance(trace, dict):
-        return None
-    holds = trace.get("holds")
-    if not isinstance(holds, list) or not holds:
-        return None
-    for h in holds:
-        if not isinstance(h, dict):
-            return None
-        if not isinstance(h.get("from"), int) or not isinstance(h.get("to"), int):
-            return None
-        if not isinstance(h.get("buttons"), int):
-            return None
-        stick = h.get("stick")
-        if not (isinstance(stick, list) and len(stick) == 2 and all(isinstance(v, int) for v in stick)):
-            return None
-    return holds
+    return N.load_stage_d_driven_holds(path)
 
 
 class AotParityJob:
@@ -615,13 +657,27 @@ class AotParityJob:
         pads: Path | None = None,
         pads_sha: str | None = None,
         discover_sha: str | None = None,
+        k10_artifacts_sha: str | None = None,
         dynamic_sha: str | None = None,
+        replay_inputs_sha: str | None = None,
+        identity_sha: str | None = None,
     ) -> dict:
         sha = entry["sha256"]
         rom = Path(entry["path"])
         rdir = N.private_dir(self.jdir / sha[:12])
         discover_sha = discover_sha or N.file_sha256(discover)
+        k10_artifacts_sha = k10_artifacts_sha or N.file_sha256(k10_msgs)
         dynamic_sha = dynamic_sha or N.file_sha256(dynamic)
+        ident_meta = {
+            "aot_builder_sha256": discover_sha,
+            "k10_artifacts_sha256": k10_artifacts_sha,
+            "dynamic_binary_sha256": dynamic_sha,
+            "dynamic_binary": str(dynamic),
+        }
+        if replay_inputs_sha is not None:
+            ident_meta["replay_inputs_sha256"] = replay_inputs_sha
+        if identity_sha is not None:
+            ident_meta["identity_sha256"] = identity_sha
         if pads is None or pads_sha is None:
             prep = self._prepare_replay(sha, rdir)
             if prep is None:
@@ -630,11 +686,7 @@ class AotParityJob:
                     bucket=bucket,
                     status="missing_replay",
                     reason=f"missing Stage D driven replay trace for {sha[:12]}",
-                    extra={
-                        "aot_builder_sha256": discover_sha,
-                        "dynamic_binary_sha256": dynamic_sha,
-                        "dynamic_binary": str(dynamic),
-                    },
+                    extra=ident_meta,
                 )
             pads, pads_sha, _driven_path = prep
         case = {"rank": f"parity-{sha[:12]}", "sha256": sha}
@@ -646,9 +698,7 @@ class AotParityJob:
             "selection_bucket": bucket,
             "replay_path": str(pads),
             "replay_sha256": pads_sha,
-            "aot_builder_sha256": discover_sha,
-            "dynamic_binary_sha256": dynamic_sha,
-            "dynamic_binary": str(dynamic),
+            **ident_meta,
         }
         try:
             b = self.perf.build(case, rom, discover, k10_msgs, src)
@@ -723,11 +773,6 @@ class AotParityJob:
         if not picked:
             N.log(self.night.dir, f"{self.job['id']}: 0 ROMs in Stage A ∩ Stage D1; nothing to verify")
             return []
-        done = (
-            {json.loads(x)["sha256"] for x in self.rows.read_text().splitlines() if x.strip()}
-            if self.rows.exists()
-            else set()
-        )
         buckets = dict(picked)
         src = self.perf.src()
         discover, k10_msgs = self.perf.tools(src, k10=True)
@@ -744,7 +789,7 @@ class AotParityJob:
             except (OSError, ValueError):
                 sd_verdicts = {}
 
-        # Restore actual Stage D driven replay traces for every picked ROM BEFORE reuse/identity.
+        # Restore actual Stage D driven replay traces for every picked ROM BEFORE resume/reuse/identity.
         replays: dict[str, tuple[Path, str]] = {}
         missing_replay_shas: list[str] = []
         for sha, _ in picked:
@@ -754,25 +799,6 @@ class AotParityJob:
                 missing_replay_shas.append(sha)
             else:
                 replays[sha] = (prep[0], prep[1])
-
-        for sha in missing_replay_shas:
-            if sha not in done:
-                N.log(self.night.dir, f"{self.job['id']}: refusing {sha[:12]}: missing Stage D driven replay trace")
-                N.append_jsonl(
-                    self.rows,
-                    self._error_row(
-                        sha=sha,
-                        bucket=buckets[sha],
-                        status="missing_replay",
-                        reason=f"missing Stage D driven replay trace for {sha[:12]}",
-                        extra={
-                            "aot_builder_sha256": discover_sha,
-                            "dynamic_binary_sha256": dynamic_sha,
-                            "dynamic_binary": str(dynamic),
-                        },
-                    ),
-                )
-                done.add(sha)
 
         pads_shas = {sha: psha for sha, (_, psha) in replays.items()}
         replay_digest = replay_inputs_digest(pads_shas)
@@ -788,8 +814,80 @@ class AotParityJob:
             dynamic_sha,
             replay_digest,
         )
+        ident_sha = identity_digest(ident)
         keyed = ["--policy", PARITY_POLICY, "--seed", "none", f"--identity={json.dumps(ident)}"]
         described = ["--mode", "aot", "--binary", discover_sha, f"--flags={flags}", *keyed]
+
+        # Validate any checkpoint rows already on disk against the full current identity;
+        # discard stale/mismatched rows so they can never be recorded under a new identity.
+        picked_set = {sha for sha, _ in picked}
+        kept_by_sha: dict[str, dict] = {}
+        total_existing = 0
+        dropped_existing = 0
+        if self.rows.exists():
+            for line in self.rows.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                total_existing += 1
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    dropped_existing += 1
+                    continue
+                rsha = row.get("sha256") if isinstance(row, dict) else None
+                if not isinstance(rsha, str) or rsha not in picked_set:
+                    dropped_existing += 1
+                    continue
+                expected_rsha = replays[rsha][1] if rsha in replays else None
+                if not _resumed_row_matches_identity(
+                    row,
+                    expected_sha=rsha,
+                    expected_fn64_sha=self.night.sha,
+                    expected_preset=self.preset,
+                    expected_discover_sha=discover_sha,
+                    expected_k10_artifacts_sha=k10_artifacts_sha,
+                    expected_dynamic_sha=dynamic_sha,
+                    expected_replay_inputs_sha=replay_digest,
+                    expected_identity_sha=ident_sha,
+                    expected_replay_sha=expected_rsha,
+                ):
+                    dropped_existing += 1
+                    continue
+                if rsha in kept_by_sha:
+                    dropped_existing += 1
+                kept_by_sha[rsha] = row
+            if dropped_existing:
+                _write_jsonl_atomic(self.rows, list(kept_by_sha.values()))
+                N.log(
+                    self.night.dir,
+                    f"{self.job['id']}: discarded {dropped_existing} of {total_existing} stale/mismatched "
+                    f"resumed checkpoint row(s) before continuing",
+                )
+        done = set(kept_by_sha)
+
+        ident_extra = {
+            "aot_builder_sha256": discover_sha,
+            "k10_artifacts_sha256": k10_artifacts_sha,
+            "dynamic_binary_sha256": dynamic_sha,
+            "dynamic_binary": str(dynamic),
+            "replay_inputs_sha256": replay_digest,
+            "identity_sha256": ident_sha,
+        }
+
+        for sha in missing_replay_shas:
+            if sha not in done:
+                N.log(self.night.dir, f"{self.job['id']}: refusing {sha[:12]}: missing Stage D driven replay trace")
+                N.append_jsonl(
+                    self.rows,
+                    self._error_row(
+                        sha=sha,
+                        bucket=buckets[sha],
+                        status="missing_replay",
+                        reason=f"missing Stage D driven replay trace for {sha[:12]}",
+                        extra=ident_extra,
+                    ),
+                )
+                done.add(sha)
 
         todo = [index[sha] for sha, _ in picked if sha not in done and sha in replays]
         reused_count = 0
@@ -803,12 +901,13 @@ class AotParityJob:
                     continue
                 if row.get("replay_sha256") != replays[sha][1]:
                     continue
-                if row.get("dynamic_binary_sha256") not in (None, dynamic_sha):
+                if row.get("dynamic_binary_sha256") != dynamic_sha:
                     continue
+                row["fn64_sha"] = self.night.sha
+                row["preset"] = self.preset
                 row["replay_path"] = str(replays[sha][0])
                 row["replay_sha256"] = replays[sha][1]
-                row["dynamic_binary"] = str(dynamic)
-                row["dynamic_binary_sha256"] = dynamic_sha
+                row.update(ident_extra)
                 N.append_jsonl(self.rows, row)
                 taken.add(sha)
             reused_count = len(taken)
@@ -840,7 +939,10 @@ class AotParityJob:
                     pads=pads_path,
                     pads_sha=pads_sha,
                     discover_sha=discover_sha,
+                    k10_artifacts_sha=k10_artifacts_sha,
                     dynamic_sha=dynamic_sha,
+                    replay_inputs_sha=replay_digest,
+                    identity_sha=ident_sha,
                 )
             except (KeyboardInterrupt, SystemExit, N.WindowClosed, N.JobPaused):
                 raise
@@ -855,9 +957,7 @@ class AotParityJob:
                     extra={
                         "replay_path": str(pads_path),
                         "replay_sha256": pads_sha,
-                        "aot_builder_sha256": discover_sha,
-                        "dynamic_binary_sha256": dynamic_sha,
-                        "dynamic_binary": str(dynamic),
+                        **ident_extra,
                     },
                 )
             N.append_jsonl(self.rows, row)

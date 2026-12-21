@@ -2394,6 +2394,7 @@ class RecordTests(unittest.TestCase):
             "parity_checkpoints_match": True, "aot_complete": True, "dynamic_complete": True,
             "aot_timed_out": False, "dynamic_timed_out": False, "timed_out": False,
             "aot_outcome": "completed", "dynamic_outcome": "completed", "outcome": "completed",
+            "aot_rc": 0, "dynamic_rc": 0,
         }
         self.assertTrue(views.reusable({**base_row, "raw": json.dumps(good_raw)}, "aot-600f"))
         for mut in (
@@ -2401,9 +2402,39 @@ class RecordTests(unittest.TestCase):
             {"parity_ok": False, "parity_status": "dynamic_timeout", "dynamic_timed_out": True, "timed_out": True},
             {"parity_ok": False, "parity_status": "aot_timeout", "aot_timed_out": True, "timed_out": True},
             {"dynamic_complete": False},
+            {"aot_complete": False},
+            {"aot_rc": 1},
+            {"dynamic_rc": 1},
+            {"aot_rc": False},
+            {"dynamic_rc": False},
+            {"aot_outcome": "failed"},
+            {"dynamic_outcome": "failed"},
             {"parity_ok": False, "parity_status": "missing_replay"},
         ):
             self.assertFalse(views.reusable({**base_row, "raw": json.dumps({**good_raw, **mut})}, "aot-600f"), mut)
+        # Finding #7: fail closed when any required arm-completeness, outcome, rc, or timeout field is omitted.
+        for required_key in (
+            "aot_complete",
+            "dynamic_complete",
+            "aot_outcome",
+            "dynamic_outcome",
+            "aot_rc",
+            "dynamic_rc",
+            "timed_out",
+            "aot_timed_out",
+            "dynamic_timed_out",
+            "parity_ok",
+            "parity_status",
+            "parity_counters_match",
+            "parity_checkpoints_match",
+        ):
+            missing = dict(good_raw)
+            del missing[required_key]
+            self.assertFalse(
+                views.reusable({**base_row, "raw": json.dumps(missing)}, "aot-600f"),
+                f"missing {required_key} must fail closed",
+            )
+        self.assertFalse(views.reusable({**base_row, "rc": 1, "raw": json.dumps(good_raw)}, "aot-600f"))
 
     def test_tool_files_hold_no_rom_hashes(self):
         for p in TOOL.iterdir():

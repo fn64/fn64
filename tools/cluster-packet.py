@@ -20,7 +20,6 @@ Privacy & clean-room invariants:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -112,32 +111,54 @@ def _word_boundary_match(text: str, needle_norm: str) -> bool:
     return False
 
 
-def _check_title_denylist(text: str, denylist_path: Path | None) -> None:
+def _load_title_denylist(denylist_path: Path | None) -> tuple[list[str], list[str]]:
+    """Fail-closed loader for title-denylist.json: rejects missing, unreadable, malformed JSON,
+    wrong schema, invalid entries, or empty title lists."""
     path = denylist_path if denylist_path is not None else S.DEFAULT_TITLE_DENYLIST
     if not path.is_file():
-        return
+        raise RuntimeError(f"title denylist not found: {path}")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
+    except (OSError, ValueError) as err:
+        raise RuntimeError(f"unreadable or malformed title denylist {path}: {err}") from None
     if not isinstance(doc, dict) or doc.get("schema") != "fn64.title-denylist.v1":
-        return
-    names = doc.get("names") or []
-    if names:
-        chars: list[str] = []
-        starts: set[int] = set()
-        ends: set[int] = set()
-        for tok in TOKEN_RE.finditer(text):
-            for part in CAMEL_RE.split(tok.group()):
-                starts.add(len(chars))
-                chars.extend(part.lower())
-                ends.add(len(chars))
-        joined = "".join(chars)
-        pat = re.compile("|".join(re.escape(n) for n in sorted(names, key=len, reverse=True) if n))
-        for m in pat.finditer(joined):
-            if m.start() in starts and m.end() in ends:
-                raise RuntimeError("sanitization violation: denylisted retail title appeared in ranking-public.md")
-    cart_ids = [c for c in (doc.get("cart_ids") or []) if isinstance(c, str) and re.fullmatch(r"[A-Za-z0-9]{4}", c)]
+        raise RuntimeError(f"malformed title denylist {path}: expected fn64.title-denylist.v1 JSON object")
+    raw_names = doc.get("names")
+    if not isinstance(raw_names, list):
+        raise RuntimeError(f"malformed title denylist {path}: 'names' must be a list")
+    names: list[str] = []
+    for n in raw_names:
+        if not isinstance(n, str) or not n.strip():
+            raise RuntimeError(f"malformed title denylist {path}: invalid entry in 'names'")
+        names.append(n)
+    raw_cart_ids = doc.get("cart_ids")
+    if raw_cart_ids is not None and not isinstance(raw_cart_ids, list):
+        raise RuntimeError(f"malformed title denylist {path}: 'cart_ids' must be a list")
+    cart_ids: list[str] = []
+    for c in (raw_cart_ids or []):
+        if not isinstance(c, str) or not re.fullmatch(r"[A-Za-z0-9]{4}", c):
+            raise RuntimeError(f"malformed title denylist {path}: invalid entry in 'cart_ids'")
+        cart_ids.append(c)
+    if not names:
+        raise RuntimeError(f"empty title denylist {path}: 'names' must be non-empty")
+    return names, cart_ids
+
+
+def _check_title_denylist(text: str, denylist_path: Path | None) -> None:
+    names, cart_ids = _load_title_denylist(denylist_path)
+    chars: list[str] = []
+    starts: set[int] = set()
+    ends: set[int] = set()
+    for tok in TOKEN_RE.finditer(text):
+        for part in CAMEL_RE.split(tok.group()):
+            starts.add(len(chars))
+            chars.extend(part.lower())
+            ends.add(len(chars))
+    joined = "".join(chars)
+    pat = re.compile("|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)))
+    for m in pat.finditer(joined):
+        if m.start() in starts and m.end() in ends:
+            raise RuntimeError("sanitization violation: denylisted retail title appeared in ranking-public.md")
     if cart_ids:
         cid_pat = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, cart_ids)) + r")(?![A-Za-z0-9])", re.I)
         if cid_pat.search(text):
@@ -285,17 +306,6 @@ def render_ranking_public(
     return "\n".join(lines) + "\n"
 
 
-def _file_sha256_if_exists(path_str: str) -> str | None:
-    p = Path(os.path.expanduser(path_str))
-    if not p.is_file():
-        return None
-    try:
-        with p.open("rb") as fh:
-            return hashlib.file_digest(fh, "sha256").hexdigest().lower()
-    except OSError:
-        return None
-
-
 def _validate_repro_target(
     lane: str,
     rep: dict[str, Any],
@@ -321,14 +331,8 @@ def _validate_repro_target(
     if resolved_keys & blind_keys:
         return "#455 blind ROM sha/alias in packet"
 
-    if not isinstance(rom_path, str) or not rom_path.strip() or rom_path.strip() == "<missing-rom-path>":
-        return "unresolved representative (missing rom_path)"
-    if S.canonical_paths(rom_path) & blind_paths:
-        return "#455 blind ROM path in packet"
-    if (disk_sha := _file_sha256_if_exists(rom_path)) and (
-        disk_sha in blind_keys or aliases.get(disk_sha, disk_sha) in blind_keys
-    ):
-        return "#455 blind ROM content hash on disk"
+    if reason := S.verify_rom_on_disk(rom_path, sha, aliases, blind_keys, blind_paths):
+        return reason
 
     def check_string_for_blind_sha(val: str) -> bool:
         low = val.lower()
@@ -347,10 +351,8 @@ def _validate_repro_target(
         if cpaths & blind_paths or any(bp in val for bp in blind_paths if len(bp) >= 6):
             return "#455 blind ROM path referenced in repro arguments/env"
         if is_rom or ROM_EXT_RE.search(val):
-            if (fsha := _file_sha256_if_exists(val)) and (
-                fsha in blind_keys or aliases.get(fsha, fsha) in blind_keys
-            ):
-                return "#455 blind ROM content hash referenced in repro arguments/env"
+            if reason := S.verify_rom_on_disk(val, sha, aliases, blind_keys, blind_paths):
+                return f"{reason} (referenced in repro arguments/env)"
         if is_replay or "/runs/" in val or "/aot-parity/" in val or "pads-600f.json" in val:
             parts = Path(os.path.expanduser(val)).parts
             for part in parts:
@@ -426,15 +428,18 @@ def bundle(args: argparse.Namespace) -> int:
     ledger_dir = Path(args.ledger_dir).expanduser()
     index_path = Path(args.index).expanduser()
     excl_path = Path(args.exclusions).expanduser()
-    out_dir = private_dir(Path(args.out or (nightly_home.parent / "packets" / args.night)).expanduser())
+    denylist_path = Path(args.title_denylist).expanduser()
 
     try:
+        _load_title_denylist(denylist_path)
         blind_keys, blind_paths, aliases, index, full_index = S.resolve_exclusion_context(
             excl_path, ledger_dir, index_path
         )
     except RuntimeError as err:
         print(f"cluster-packet: {err}", file=sys.stderr)
         return 2
+
+    out_dir = private_dir(Path(args.out or (nightly_home.parent / "packets" / args.night)).expanduser())
 
     sha = night_sha(night_dir)
     bins = S.resolve_cached_binaries(night_dir, sha, {
@@ -445,59 +450,68 @@ def bundle(args: argparse.Namespace) -> int:
     stage_a_timings = S.load_stage_a_timings(ledger_dir, aliases)
 
     raw_packets: list[dict[str, Any]] = []
-    if args.lane in ("all", "stage-a"):
-        raw_packets.extend(S.extract_stage_a_clusters(
-            night_dir, index, aliases, blind_keys, bins, args.reps, args.enrich_stage_a,
-            blind_paths=blind_paths, stage_a_timings=stage_a_timings,
-        ))
-    if args.lane in ("all", "stage-d"):
-        raw_packets.extend(S.extract_stage_d_clusters(
-            night_dir, index, aliases, blind_keys, bins, args.reps,
-            blind_paths=blind_paths,
-        ))
-    if args.lane in ("all", "aot-parity"):
-        raw_packets.extend(S.extract_aot_parity_clusters(
-            night_dir, index, aliases, blind_keys, bins, args.reps,
-            blind_paths=blind_paths, out_dir=out_dir, fn64_sha=sha,
-        ))
+    try:
+        if args.lane in ("all", "stage-a"):
+            raw_packets.extend(S.extract_stage_a_clusters(
+                night_dir, index, aliases, blind_keys, bins, args.reps, args.enrich_stage_a,
+                blind_paths=blind_paths, stage_a_timings=stage_a_timings,
+            ))
+        if args.lane in ("all", "stage-d"):
+            raw_packets.extend(S.extract_stage_d_clusters(
+                night_dir, index, aliases, blind_keys, bins, args.reps,
+                blind_paths=blind_paths,
+            ))
+        if args.lane in ("all", "aot-parity"):
+            raw_packets.extend(S.extract_aot_parity_clusters(
+                night_dir, index, aliases, blind_keys, bins, args.reps,
+                blind_paths=blind_paths, out_dir=out_dir, fn64_sha=sha,
+            ))
 
-    eligible = [p for p in raw_packets if p["roms_affected"] >= args.min_cluster and p.get("representatives")]
-    eligible.sort(key=lambda p: (-p["roms_affected"], p["lane"], p["cluster_id"]))
+        eligible = [p for p in raw_packets if p["roms_affected"] >= args.min_cluster and p.get("representatives")]
+        eligible.sort(key=lambda p: (-p["roms_affected"], p["lane"], p["cluster_id"]))
 
-    generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    canary_file = str(Path(args.canaries).expanduser())
-    written: list[dict[str, Any]] = []
-    for pkt in eligible:
-        pkt_path = out_dir / f"{pkt['cluster_id']}.json"
-        # Final belt-and-suspenders guard: no blind or unresolved ROM ever enters a written packet.
-        for rep in pkt["representatives"]:
-            if reason := _validate_repro_target(
-                pkt["lane"], rep, aliases=aliases, blind_keys=blind_keys, blind_paths=blind_paths
-            ):
-                raise RuntimeError(f"FATAL: representative failed safety guard before serialization: {reason}")
-        doc = {
-            "schema": PACKET_SCHEMA,
-            "generated_at": generated_at,
-            "night": args.night,
-            "fn64_sha": sha,
-            "cluster_id": pkt["cluster_id"],
-            "lane": pkt["lane"],
-            "roms_affected": pkt["roms_affected"],
-            "signature": pkt["signature"],
-            "suspected_sites": pkt["suspected_sites"],
-            "sub_breakdown": pkt["sub_breakdown"],
-            "representatives": pkt["representatives"],
-            "one_command_repro": f"python3 tools/cluster-packet.py repro {pkt_path} --slot rep1",
-            "canary_file": canary_file,
-        }
+        # Final belt-and-suspenders guard: verify ALL representatives before writing any packet.
+        for pkt in eligible:
+            for rep in pkt["representatives"]:
+                if reason := _validate_repro_target(
+                    pkt["lane"], rep, aliases=aliases, blind_keys=blind_keys, blind_paths=blind_paths
+                ):
+                    raise RuntimeError(f"FATAL: representative failed safety guard before serialization: {reason}")
+
+        generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        canary_file = str(Path(args.canaries).expanduser())
+        pending_docs: list[tuple[Path, dict[str, Any]]] = []
+        for pkt in eligible:
+            pkt_path = out_dir / f"{pkt['cluster_id']}.json"
+            doc = {
+                "schema": PACKET_SCHEMA,
+                "generated_at": generated_at,
+                "night": args.night,
+                "fn64_sha": sha,
+                "cluster_id": pkt["cluster_id"],
+                "lane": pkt["lane"],
+                "roms_affected": pkt["roms_affected"],
+                "signature": pkt["signature"],
+                "suspected_sites": pkt["suspected_sites"],
+                "sub_breakdown": pkt["sub_breakdown"],
+                "representatives": pkt["representatives"],
+                "one_command_repro": f"python3 tools/cluster-packet.py repro {pkt_path} --slot rep1",
+                "canary_file": canary_file,
+            }
+            pending_docs.append((pkt_path, doc))
+
+        written = [doc for _, doc in pending_docs]
+        ranking_md = render_ranking_public(
+            night=args.night, fn64_sha=sha, lane=args.lane,
+            min_cluster=args.min_cluster, packets=written,
+        )
+        assert_public_sanitized(ranking_md, full_index, denylist_path=denylist_path)
+    except RuntimeError as err:
+        print(f"cluster-packet: {err}", file=sys.stderr)
+        return 2
+
+    for pkt_path, doc in pending_docs:
         write_private(pkt_path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
-        written.append(doc)
-
-    ranking_md = render_ranking_public(
-        night=args.night, fn64_sha=sha, lane=args.lane,
-        min_cluster=args.min_cluster, packets=written,
-    )
-    assert_public_sanitized(ranking_md, full_index)
     write_private(out_dir / "ranking-public.md", ranking_md)
     print(f"cluster-packet: wrote {len(written)} packet(s) and ranking-public.md to {out_dir}")
     return 0
@@ -586,6 +600,7 @@ def build_bundle_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ledger-dir", default=str(S.DEFAULT_LEDGER_DIR))
     ap.add_argument("--index", default=str(S.DEFAULT_INDEX))
     ap.add_argument("--exclusions", "--blind-manifest", dest="exclusions", default=str(S.DEFAULT_EXCLUSIONS))
+    ap.add_argument("--title-denylist", default=str(S.DEFAULT_TITLE_DENYLIST))
     ap.add_argument("--canaries", default=str(S.DEFAULT_CANARIES))
     ap.add_argument("--discover-bin", default=None)
     ap.add_argument("--stage-d-bin", default=None)
