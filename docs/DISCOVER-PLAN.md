@@ -2117,6 +2117,21 @@ BSS/stack writes, corroborated by a `boot` CFG `ResolvedIndirect` transfer
 edge, and required to pass fail-closed semantic-root discovery and clean CFG
 decode across its reachable CFG.
 
+`boot_tlb_alias::flow::follow_exact_call` is a standalone exact call follower
+for later boot TLB alias proofs. Nothing calls it yet, and it changes no bank
+admission, dispatch, or verdict. From a typed code image, a
+concrete entry PC, SP, and return continuation, it executes one call to that
+continuation within a step budget. Branch and jump operands are read before
+the delay slot runs. Every load and store is reduced to a physical RDRAM byte
+range through KSEG0/KSEG1, so aliases share bytes and protection. Callee
+registers without a given value travel as opaque entry values that survive
+only a full-word spill and reload. The call is refused for an unknown branch,
+address, or jump operand; a load of bytes with no value; a store into the
+code image or a caller-protected range; a TLB-mapped or non-RDRAM access; an
+instruction outside the modeled subset (COP0, HI/LO, branch-likely, unaligned
+or doubleword access, traps); an exhausted budget; or a return that leaves
+SP or any o32 callee-saved register different from its entry value.
+
 The first symbol-search prerequisite is now isolated in `host_bindings` as a
 candidate filter and remains unwired. Authoritative bank-qualified roots,
 `ProvenCode`, and executable ranges constrain where it may look, but they do

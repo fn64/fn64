@@ -4,6 +4,9 @@
 //! raw COP0 state. This module delegates address translation to the execution
 //! runtime and intersects the result with an independently proven physical
 //! backing interval. It does not mint a ROM mapping or mutate the fact log.
+//! [`flow`] follows one bounded exact call for later proofs over that state.
+
+pub mod flow;
 
 use crate::resolve::{ConstantTlbTransferAnalysisV1, TlbTransferBlockerV1, TlbWriteProofV1};
 use fn64_cpu_runtime::runtime::{InstructionTranslationDiagnosticErrorV1, RecompContext};
