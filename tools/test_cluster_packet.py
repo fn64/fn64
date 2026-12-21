@@ -24,10 +24,11 @@ def _load_cluster_packet():
 
 
 CP = _load_cluster_packet()
+S = CP.S
 
 
 def _sha(n: int) -> str:
-    return f"{n:064x}"
+    return f"{n:012x}" + ("0" * 52)
 
 
 class ClusterPacketTests(unittest.TestCase):
@@ -82,11 +83,13 @@ class ClusterPacketTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        # Night state + fake discover script.
+        # Fake discover script.
         self.fake_discover = self.root / "fake-discover"
         self.fake_discover.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
+            "if os.environ.get('SPAWN_MARKER'):\n"
+            "    open(os.environ['SPAWN_MARKER'], 'a').write('ran\\n')\n"
             "if sys.argv[1:] == ['gate-rom-recompile']:\n"
             "    sys.exit(0 if os.environ.get('MAKE_PASS') == '1' else 1)\n"
             "if sys.argv[1] == 'diagnose-cold-unsupported':\n"
@@ -97,9 +100,48 @@ class ClusterPacketTests(unittest.TestCase):
             "sys.exit(2)\n"
         )
         self.fake_discover.chmod(0o755)
+
+        # Fake Dynamic K10 + AOT parity probe scripts.
+        self.fake_dyn = self.root / "fake-k10-probe"
+        self.fake_dyn.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+            "if os.environ.get('PARITY_ARM_LOG'):\n"
+            "    open(os.environ['PARITY_ARM_LOG'], 'a').write('dyn:' + opt['--field-replay'] + '\\n')\n"
+            "n = int(opt['--fields'])\n"
+            "pads = json.load(open(opt['--field-replay']))\n"
+            "assert len(pads) >= n\n"
+            "json.dump({'path': 'dynamic', 'outcome': 'completed', 'vi_fields': n, 'vi_irqs': n,\n"
+            "           'gfx_tasks': 8, 'first_nonuniform_field': 4,\n"
+            "           'frame_hashes': [f'f{i}' for i in range(n)],\n"
+            "           'field_cpu_ns': [15_000_000] * n}, open(opt['--record'], 'w'))\n"
+        )
+        self.fake_dyn.chmod(0o755)
+
+        self.fake_aot = self.root / "fake-aot-probe"
+        self.fake_aot.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "opt = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+            "if os.environ.get('PARITY_ARM_LOG'):\n"
+            "    open(os.environ['PARITY_ARM_LOG'], 'a').write('aot:' + opt['--field-replay'] + '\\n')\n"
+            "n = int(opt['--fields'])\n"
+            "pads = json.load(open(opt['--field-replay']))\n"
+            "assert len(pads) >= n\n"
+            "hashes = [f'f{i}' for i in range(n)]\n"
+            "if os.environ.get('MAKE_PARITY_PASS') != '1':\n"
+            "    hashes[299] = 'DIFF'\n"
+            "json.dump({'path': 'aot', 'outcome': 'completed', 'vi_fields': n, 'vi_irqs': n,\n"
+            "           'gfx_tasks': 8, 'first_nonuniform_field': 4,\n"
+            "           'frame_hashes': hashes,\n"
+            "           'field_cpu_ns': [10_000_000] * n}, open(opt['--record'], 'w'))\n"
+        )
+        self.fake_aot.chmod(0o755)
+
         (self.night_dir / "state.json").write_text(json.dumps({
             "sha": "9a6c97623aa22d6ed134112d4ecef8e0a2789c7e",
-            "binaries": {"stage-d": "/bin/true", "k10-probe": "/bin/true"},
+            "binaries": {"stage-d": "/bin/true", "k10-probe": str(self.fake_dyn)},
         }))
 
         # Stage A: 6 normal + twin + 2 blind ROMs fail with unsupported destinations;
@@ -158,12 +200,21 @@ class ClusterPacketTests(unittest.TestCase):
             }
         (self.night_dir / "stage-d" / "verdicts.json").write_text(json.dumps(verdicts))
 
-        # AOT parity: 5 normal ROMs with frame_divergence + 1 blind ROM.
-        ap_rows = [
-            {"sha256": sha, "parity_ok": False, "parity_status": "frame_divergence",
-             "first_diff_field": 600 - 50 * i, "aot_ms_per_vi": 10.5, "dynamic_ms_per_vi": 18.2}
-            for i, sha in enumerate(self.normal[:5], 1)
-        ] + [{"sha256": self.blind[3], "parity_ok": False, "parity_status": "frame_divergence", "first_diff_field": 1}]
+        # AOT parity: 5 normal ROMs with frame_divergence + persisted replay pads + 1 blind ROM.
+        ap_rows = []
+        for i, sha in enumerate(self.normal[:5], 1):
+            rdir = self.night_dir / "aot-parity" / sha[:12]
+            rdir.mkdir(parents=True)
+            pads_file = rdir / "pads-600f.json"
+            pads_file.write_text(json.dumps([[4096 if f == 180 else 0, 0, 0] for f in range(600)]))
+            os.chmod(pads_file, 0o600)
+            ap_rows.append({
+                "sha256": sha, "parity_ok": False, "parity_status": "frame_divergence",
+                "first_diff_field": 600 - 50 * i, "aot_ms_per_vi": 10.5, "dynamic_ms_per_vi": 18.2,
+                "replay_path": str(pads_file), "aot_binary": str(self.fake_aot),
+                "dynamic_binary": str(self.fake_dyn),
+            })
+        ap_rows.append({"sha256": self.blind[3], "parity_ok": False, "parity_status": "frame_divergence", "first_diff_field": 1})
         (self.night_dir / "aot-parity" / "aot-600f.jsonl").write_text(
             "".join(json.dumps(r) + "\n" for r in ap_rows)
         )
@@ -183,6 +234,15 @@ class ClusterPacketTests(unittest.TestCase):
             *extra,
         ]
 
+    def _repro_argv(self, pkt: Path, *extra: str) -> list[str]:
+        return [
+            "repro", str(pkt),
+            "--exclusions", str(self.excl_path),
+            "--ledger-dir", str(self.ledger_dir),
+            "--index", str(self.index_path),
+            *extra,
+        ]
+
     def test_bundles_packets_filters_blind_roms_enforces_perms_and_sanitizes_ranking(self):
         rc = CP.main(self._base_argv("--lane", "all", "--min-cluster", "5", "--reps", "3", "--enrich-stage-a"))
         self.assertEqual(rc, 0)
@@ -192,11 +252,13 @@ class ClusterPacketTests(unittest.TestCase):
         self.assertTrue(ranking_path.is_file())
         self.assertEqual(stat.S_IMODE(ranking_path.stat().st_mode), 0o600)
         ranking = ranking_path.read_text(encoding="utf-8")
-        # Zero titles, filenames, cart IDs, or ROM directory paths in ranking-public.md.
+        # Zero titles, filenames, cart IDs, absolute paths, or 12+ hex hashes in ranking-public.md.
         self.assertNotIn("SecretGameTitle", ranking)
         self.assertNotIn("BlindHoldout", ranking)
         self.assertNotIn("NX01", ranking)
         self.assertNotIn("private-roms", ranking)
+        self.assertNotIn(str(self.out_dir), ranking)
+        self.assertIn("`stage-a.unsupported-destinations.json`", ranking)
 
         # Verify expected packets and 0600 permissions.
         expected = {
@@ -234,22 +296,287 @@ class ClusterPacketTests(unittest.TestCase):
         self.assertEqual(sd_crash["roms_affected"], 5)
         self.assertEqual([r["sha256"] for r in sd_crash["representatives"]], [self.normal[10], self.normal[9], self.normal[8]])
 
-        # Verify AOT parity ordering (earliest first_diff_field first).
+        # Verify AOT parity ordering (earliest first_diff_field first) and persisted 0600 replay path.
         ap = json.loads((self.out_dir / "aot-parity.frame-divergence.json").read_text())
         self.assertEqual(ap["roms_affected"], 5)
         self.assertEqual([r["sha256"] for r in ap["representatives"]], [self.normal[4], self.normal[3], self.normal[2]])
+        for rep in ap["representatives"]:
+            rp = Path(rep["replay_path"])
+            self.assertTrue(rp.is_file())
+            self.assertEqual(stat.S_IMODE(rp.stat().st_mode), 0o600)
+            self.assertIn("compare", rep["repro_argv"])
+            self.assertIn("--replay", rep["repro_argv"])
+            self.assertIn("--aot-bin", rep["repro_argv"])
+            self.assertIn("--dynamic-bin", rep["repro_argv"])
+
+    def test_finding1_fail_closed_blind_manifest_in_all_modes(self):
+        # First create one valid packet for repro tests.
+        self.assertEqual(CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "2")), 0)
+        pkt = self.out_dir / "stage-a.unsupported-destinations.json"
+
+        missing = self.root / "does-not-exist.json"
+        malformed = self.root / "bad.json"
+        malformed.write_text("{not valid json")
+        too_few = self.root / "only-three.json"
+        too_few.write_text(json.dumps({"excluded_sha256": self.blind[:3]}))
+        bad_entry = self.root / "bad-entry.json"
+        bad_entry.write_text(json.dumps({"excluded_sha256": [*self.blind[:3], "not-a-sha"]}))
+
+        for bad_manifest in (missing, malformed, too_few, bad_entry):
+            with self.assertRaises(RuntimeError):
+                S.load_blind_exclusions(bad_manifest)
+            # Bundle mode fails closed with --blind-manifest override.
+            rc_b = CP.main([
+                "--night", "2026-12-20",
+                "--nightly-home", str(self.nightly_home),
+                "--ledger-dir", str(self.ledger_dir),
+                "--index", str(self.index_path),
+                "--blind-manifest", str(bad_manifest),
+                "--out", str(self.root / "out-bad"),
+            ])
+            self.assertEqual(rc_b, 2, bad_manifest)
+            # Repro mode fails closed with --blind-manifest override.
+            rc_r = CP.main([
+                "repro", str(pkt),
+                "--slot", "rep1",
+                "--blind-manifest", str(bad_manifest),
+                "--ledger-dir", str(self.ledger_dir),
+                "--index", str(self.index_path),
+            ])
+            self.assertEqual(rc_r, 2, bad_manifest)
+
+    def test_finding2_alias_and_path_exclusion_before_grouping_and_in_repro_argv_env(self):
+        # Add a 5th ROM excluded ONLY by symlinked path + an aliased twin of blind[0], plus an unresolved ROM.
+        blind_by_path_sha = _sha(501)
+        blind_by_path_twin = _sha(502)
+        blind_alias_twin = _sha(503)
+        unresolved_sha = _sha(504)
+
+        real_p = self.roms_dir / "HiddenByPath.z64"
+        real_p.write_bytes(b"h" * 512)
+        sym_p = self.roms_dir / "HiddenByPathLink.z64"
+        os.symlink(real_p, sym_p)
+        twin_p = self.roms_dir / "HiddenByPathTwin.v64"
+        twin_p.write_bytes(b"h" * 512)
+        alias_twin_p = self.roms_dir / "Blind0Twin.v64"
+        alias_twin_p.write_bytes(b"b" * 512)
+
+        idx_doc = json.loads(self.index_path.read_text())
+        idx_doc["entries"].extend([
+            {"sha256": blind_by_path_sha, "path": str(real_p), "cart_id": "HP01", "size": 512},
+            {"sha256": blind_by_path_twin, "path": str(twin_p), "cart_id": "HP01", "size": 512},
+            {"sha256": blind_alias_twin, "path": str(alias_twin_p), "cart_id": "BL01", "size": 512},
+        ])
+        self.index_path.write_text(json.dumps(idx_doc))
+
+        excl_doc = json.loads(self.excl_path.read_text())
+        excl_doc["strict_exclusions_for_697"]["excluded_unseen_candidate_paths"].append(str(sym_p))
+        self.excl_path.write_text(json.dumps(excl_doc))
+
+        conn = sqlite3.connect(self.ledger_dir / "ledger.sqlite")
+        conn.execute("INSERT INTO rom_alias VALUES (?, ?)", (blind_by_path_twin, blind_by_path_sha))
+        conn.execute("INSERT INTO rom_alias VALUES (?, ?)", (blind_alias_twin, self.blind[0]))
+        conn.commit()
+        conn.close()
+
+        # Append all 4 tricky rows to Stage A unsupported-destinations (should NOT change count 6!).
+        sa_path = self.night_dir / "stage-a" / "aot-gate.jsonl"
+        extra = [
+            {"sha256": sha, "passed": False, "rc": 1, "unsupported_destinations": 1, "secs": 0.05,
+             "err_tail": "gate_rom_recompile: FAILED: 1 unsupported destination(s) block a full-game gate"}
+            for sha in (blind_by_path_sha, blind_by_path_twin, blind_alias_twin, unresolved_sha)
+        ]
+        sa_path.write_text(sa_path.read_text() + "".join(json.dumps(r) + "\n" for r in extra))
+
+        self.assertEqual(CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "3")), 0)
+        pkt_path = self.out_dir / "stage-a.unsupported-destinations.json"
+        pkt = json.loads(pkt_path.read_text())
+        self.assertEqual(pkt["roms_affected"], 6)
+        self.assertEqual(pkt["sub_breakdown"]["n=1"], 1)
+
+        # Now verify `repro` refuses tampered argv/env/alias BEFORE spawning subprocess!
+        marker = self.root / "spawned.txt"
+        old_marker = os.environ.get("SPAWN_MARKER")
+        os.environ["SPAWN_MARKER"] = str(marker)
+        try:
+            base_doc = json.loads(pkt_path.read_text())
+            attacks = [
+                # Aliased twin of blind[0] in metadata
+                lambda r: r.update({"sha256": blind_alias_twin, "rom_key": blind_alias_twin}),
+                # Clean metadata, but FN64_DISCOVER_ROM points to blind ROM symlink
+                lambda r: r["repro_env"].update({"FN64_DISCOVER_ROM": str(sym_p)}),
+                # Clean metadata, but positional ROM path in repro_argv points to blind path
+                lambda r: r["repro_argv"].append(str(self.roms_dir / "BlindHoldout1.z64")),
+                # Clean metadata, but --replay points to a blind ROM's sha12 prefix dir
+                lambda r: r["repro_argv"].extend(["--replay", f"/tmp/aot-parity/{self.blind[1][:12]}/pads-600f.json"]),
+                # Unresolved placeholder rom_path
+                lambda r: r.update({"rom_path": "<missing-rom-path>"}),
+            ]
+            for idx, mutate in enumerate(attacks):
+                tampered = json.loads(json.dumps(base_doc))
+                mutate(tampered["representatives"][0])
+                tpath = self.root / f"tampered-{idx}.json"
+                tpath.write_text(json.dumps(tampered))
+                rc = CP.main(self._repro_argv(tpath, "--slot", "rep1"))
+                self.assertEqual(rc, 2, f"attack {idx} must be refused")
+            self.assertFalse(marker.exists(), "subprocess must NEVER be spawned when repro refuses target")
+        finally:
+            if old_marker is None:
+                os.environ.pop("SPAWN_MARKER", None)
+            else:
+                os.environ["SPAWN_MARKER"] = old_marker
+
+    def test_finding3_allowlisted_public_sanitization_and_assertions(self):
+        # Inject free-form unknown errors, non-repo crash site, custom bank, and unknown reason keys.
+        sa_path = self.night_dir / "stage-a" / "aot-gate.jsonl"
+        weird_sa = [
+            {"sha256": sha, "passed": False, "rc": 1, "unsupported_destinations": 0, "secs": 1.0,
+             "err_tail": f"gate_rom_recompile: FAILED: weird crash in /Users/alice/MyGame (USA).z64 at 0xdeadbeef1234"}
+            for sha in self.normal[:5]
+        ]
+        sa_path.write_text("".join(json.dumps(r) + "\n" for r in weird_sa))
+
+        sd_path = self.night_dir / "stage-d" / "verdicts.json"
+        weird_sd = {
+            sha: {
+                "d0": False, "d1": False, "d2": False,
+                "blocker": "crash:/Users/alice/private/SecretGameTitle01.z64:99",
+                "crash": {"site": "/Users/alice/private/SecretGameTitle01.z64:99", "message": "oops", "field": 10},
+            }
+            for sha in self.normal[:5]
+        }
+        sd_path.write_text(json.dumps(weird_sd))
+
+        self.assertEqual(CP.main(self._base_argv("--lane", "all", "--min-cluster", "5", "--reps", "2")), 0)
+        ranking = (self.out_dir / "ranking-public.md").read_text(encoding="utf-8")
+        self.assertIn("`unknown-diagnostic`", ranking)
+        self.assertIn("`stage-d crash at unknown-diagnostic`", ranking)
+        self.assertNotIn("/Users/", ranking)
+        self.assertNotIn("alice", ranking)
+        self.assertNotIn("MyGame", ranking)
+        self.assertNotIn("deadbeef1234", ranking)
+
+        # Verify expanded assert_public_sanitized assertions.
+        index = json.loads(self.index_path.read_text())["entries"]
+        index_map = {e["sha256"]: e for e in index}
+        denylist = self.root / "title-denylist.json"
+        denylist.write_text(json.dumps({
+            "schema": "fn64.title-denylist.v1",
+            "names": ["unindexedfantasytask"],
+            "cart_ids": ["ZZ99"],
+        }))
+        CP.assert_public_sanitized("# Clean ranking\n- stage-a.missing-delay-word: 7 ROMs\n", index_map, denylist_path=denylist)
+
+        bad_samples = [
+            "Leaked SecretGameTitle01 here",
+            "Leaked cart NX01 here",
+            "Leaked hash deadbeef1234 here",
+            "Leaked path /Users/jer/state/packet.json",
+            "Leaked path /Volumes/External/roms/foo",
+            "Leaked home ~/private/packet.json",
+            "Leaked rom extension testrom.z64",
+            "Leaked region tag Unknown Title (USA)",
+            "Leaked denylisted Unindexed Fantasy Task here",
+            "Leaked denylisted cart ZZ99 here",
+            "| 1 | `stage-a.custom` | `stage-a` | 5 | `freeform leak` | `-` | `stage-a.custom.json` |",
+            "| 1 | `stage-a.timeout` | `stage-a` | 5 | `stage-a:timeout` | `/abs/site.rs:1` | `stage-a.timeout.json` |",
+            "| 1 | `stage-a.timeout` | `stage-a` | 5 | `stage-a:timeout` | `-` | `/tmp/stage-a.timeout.json` |",
+        ]
+        for sample in bad_samples:
+            with self.assertRaises(RuntimeError, msg=f"expected rejection for: {sample}"):
+                CP.assert_public_sanitized(sample, index_map, denylist_path=denylist)
+
+    def test_finding9_aot_parity_repro_runs_both_arms_with_replay(self):
+        self.assertEqual(CP.main(self._base_argv("--lane", "aot-parity", "--min-cluster", "5", "--reps", "2")), 0)
+        pkt = self.out_dir / "aot-parity.frame-divergence.json"
+        arm_log = self.root / "parity-arms.log"
+        env_patch = {"PARITY_ARM_LOG": str(arm_log)}
+        old = {k: os.environ.get(k) for k in ("PARITY_ARM_LOG", "MAKE_PARITY_PASS")}
+        os.environ.update(env_patch)
+        os.environ.pop("MAKE_PARITY_PASS", None)
+        try:
+            # Divergent AOT vs Dynamic -> non-zero exit code, BOTH arms ran with persisted replay.
+            self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 1)
+            lines = arm_log.read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("dyn:"))
+            self.assertTrue(lines[1].startswith("aot:"))
+            self.assertEqual(lines[0].split(":", 1)[1], lines[1].split(":", 1)[1])
+
+            # Passing AOT vs Dynamic -> exit code 0.
+            arm_log.unlink()
+            os.environ["MAKE_PARITY_PASS"] = "1"
+            self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 0)
+            self.assertEqual(len(arm_log.read_text().splitlines()), 2)
+
+            # Tampering packet to run dynamic K10 alone without parity compare must be refused.
+            doc = json.loads(pkt.read_text())
+            doc["representatives"][0]["repro_argv"] = [str(self.fake_dyn), "--rom", doc["representatives"][0]["rom_path"]]
+            bad_pkt = self.root / "bad-parity.json"
+            bad_pkt.write_text(json.dumps(doc))
+            self.assertEqual(CP.main(self._repro_argv(bad_pkt, "--slot", "rep1")), 2)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_finding10_stage_a_fastest_rep_prefers_under_10s_and_cached_ledger_timings(self):
+        # Seed cached Stage A cpu_s timings in ledger.sqlite for reused rows that omit `secs`.
+        conn = sqlite3.connect(self.ledger_dir / "ledger.sqlite")
+        conn.execute("CREATE TABLE runs (run_id INTEGER PRIMARY KEY, kind TEXT NOT NULL)")
+        conn.execute("CREATE TABLE results (run_id INTEGER NOT NULL, rom_sha256 TEXT NOT NULL, cpu_s REAL)")
+        conn.execute("INSERT INTO runs VALUES (1, 'aot-gate')")
+        # normal[0]: unsup=1 but slow (45s); normal[1]: unsup=3 but fast (1.5s); normal[2]: unsup=2 and fast (3.0s).
+        timings = {
+            self.normal[0]: 45.0,
+            self.normal[1]: 1.5,
+            self.normal[2]: 3.0,
+            self.normal[3]: 8.0,
+            self.normal[4]: 25.0,
+        }
+        for sha, secs in timings.items():
+            conn.execute("INSERT INTO results VALUES (1, ?, ?)", (sha, secs))
+        conn.commit()
+        conn.close()
+
+        # Reused Stage A rows omit `secs` completely!
+        sa_rows = [
+            {"sha256": self.normal[0], "passed": False, "rc": 1, "unsupported_destinations": 1,
+             "err_tail": "gate_rom_recompile: FAILED: 1 unsupported destination(s) block a full-game gate"},
+            {"sha256": self.normal[1], "passed": False, "rc": 1, "unsupported_destinations": 3,
+             "err_tail": "gate_rom_recompile: FAILED: 3 unsupported destination(s) block a full-game gate"},
+            {"sha256": self.normal[2], "passed": False, "rc": 1, "unsupported_destinations": 2,
+             "err_tail": "gate_rom_recompile: FAILED: 2 unsupported destination(s) block a full-game gate"},
+            {"sha256": self.normal[3], "passed": False, "rc": 1, "unsupported_destinations": 4,
+             "err_tail": "gate_rom_recompile: FAILED: 4 unsupported destination(s) block a full-game gate"},
+            {"sha256": self.normal[4], "passed": False, "rc": 1, "unsupported_destinations": 1,
+             "err_tail": "gate_rom_recompile: FAILED: 1 unsupported destination(s) block a full-game gate"},
+        ]
+        (self.night_dir / "stage-a" / "aot-gate.jsonl").write_text("".join(json.dumps(r) + "\n" for r in sa_rows))
+
+        self.assertEqual(CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "3")), 0)
+        pkt = json.loads((self.out_dir / "stage-a.unsupported-destinations.json").read_text())
+        # All 3 fast (<10s) ROMs MUST beat the 45s and 25s ROMs even though those had unsup=1;
+        # among the <10s ROMs, smallest unsup wins: normal[2] (unsup=2, 3s), normal[1] (unsup=3, 1.5s), normal[3] (unsup=4, 8s).
+        self.assertEqual(
+            [r["sha256"] for r in pkt["representatives"]],
+            [self.normal[2], self.normal[1], self.normal[3]],
+        )
+        self.assertEqual([r["baseline_secs"] for r in pkt["representatives"]], [3.0, 1.5, 8.0])
 
     def test_repro_subcommand_runs_slot_and_all_reps_and_refuses_blind_rom(self):
         self.assertEqual(CP.main(self._base_argv("--lane", "stage-a", "--min-cluster", "5", "--reps", "2")), 0)
         pkt = self.out_dir / "stage-a.unsupported-destinations.json"
         # Dry run always succeeds.
-        self.assertEqual(CP.main(["repro", str(pkt), "--slot", "rep1", "--dry-run", "--exclusions", str(self.excl_path)]), 0)
+        self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1", "--dry-run")), 0)
         # Failing repro returns non-zero; passing repro (after fix) returns 0.
-        self.assertEqual(CP.main(["repro", str(pkt), "--slot", "rep1", "--exclusions", str(self.excl_path)]), 1)
+        self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 1)
         old = os.environ.get("MAKE_PASS")
         os.environ["MAKE_PASS"] = "1"
         try:
-            self.assertEqual(CP.main(["repro", str(pkt), "--all-reps", "--exclusions", str(self.excl_path)]), 0)
+            self.assertEqual(CP.main(self._repro_argv(pkt, "--all-reps")), 0)
         finally:
             if old is None:
                 os.environ.pop("MAKE_PASS", None)
@@ -259,16 +586,7 @@ class ClusterPacketTests(unittest.TestCase):
         doc = json.loads(pkt.read_text())
         doc["representatives"][0]["sha256"] = self.blind[0]
         pkt.write_text(json.dumps(doc))
-        self.assertEqual(CP.main(["repro", str(pkt), "--slot", "rep1", "--exclusions", str(self.excl_path)]), 2)
-
-    def test_sanitizer_rejects_leaked_title_or_cart_id(self):
-        index = json.loads(self.index_path.read_text())["entries"]
-        index_map = {e["sha256"]: e for e in index if e["sha256"] not in self.blind}
-        CP.assert_public_sanitized("# Clean ranking\n- stage-a.missing-delay-word: 7 ROMs\n", index_map)
-        with self.assertRaises(RuntimeError):
-            CP.assert_public_sanitized("Leaked SecretGameTitle01 here", index_map)
-        with self.assertRaises(RuntimeError):
-            CP.assert_public_sanitized("Leaked cart NX01 here", index_map)
+        self.assertEqual(CP.main(self._repro_argv(pkt, "--slot", "rep1")), 2)
 
 
 if __name__ == "__main__":

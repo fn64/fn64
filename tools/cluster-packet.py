@@ -10,14 +10,17 @@ Repro mode:
     python3 tools/cluster-packet.py repro <packet.json> [--slot rep1 | --all-reps] [--dry-run]
 
 Privacy & clean-room invariants:
-  - Output directory is 0700; every packet JSON and ranking file inside is 0600.
-  - Strictly filters out the 4 sealed blind ROMs (#455) by raw sha256, normalized rom_key,
-    and resolved path before counting, selecting representatives, or executing repros.
-  - ranking-public.md contains ZERO ROM titles, filenames, cart IDs, or raw ROM paths.
+  - Output directory is 0700; every packet JSON, replay trace, and ranking file inside is 0600.
+  - Fails closed unless a valid #455 blind-ROM manifest (>=4 distinct ROMs) is loaded in ALL modes.
+  - Resolves all #455 blind ROM identities (raw sha256, aliased rom_key, canonical paths) BEFORE
+    counting, selecting representatives, or executing repros, and validates all repro argv/env.
+  - ranking-public.md uses strictly allowlisted public categories, repo-relative sites, and relative
+    packet filenames — ZERO ROM titles, filenames, cart IDs, 12+ hex hashes, or absolute paths.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -37,6 +40,29 @@ import cluster_packet_sources as S  # noqa: E402
 
 PACKET_SCHEMA = "fn64.cluster-packet.v1"
 LANES = ("all", "stage-a", "stage-d", "aot-parity")
+
+ABS_PATH_RE = re.compile(
+    r"(?:^|[\s`\"'(])(?:/(?:Users|Volumes|home|var|tmp|private|opt|etc|mnt|root)/|~/|[A-Za-z]:\\)"
+)
+HEX12_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{12,}(?![A-Za-z0-9])|_[0-9a-fA-F]{12,}|0x[0-9a-fA-F]{8,}")
+ROM_EXT_RE = re.compile(r"\.(?:z64|v64|n64|ndd|rom)\b", re.IGNORECASE)
+REGION_TAG_RE = re.compile(
+    r"\((?:USA|Europe|Japan|World|En(?:,[A-Za-z]{2})*|Rev\s*[A-Za-z0-9]+|Beta|Proto|Unl)\b|\[!\]",
+    re.IGNORECASE,
+)
+STEM_STRIP_TAGS_RE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
+NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
+TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+CAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
+CLUSTER_ID_RE = re.compile(r"^(?:stage-a|stage-d|aot-parity)\.[a-z0-9._-]+$")
+REL_PKT_RE = re.compile(r"^[a-z0-9._-]+\.json$")
+PATH_FLAGS = frozenset({
+    "--rom", "--replay", "--field-replay", "--aot-bin", "--dynamic-bin",
+    "--discover-bin", "--k10-artifacts", "--out-dir", "--policy",
+})
+ROM_PATH_FLAGS = frozenset({"--rom"})
+REPLAY_PATH_FLAGS = frozenset({"--replay", "--field-replay"})
+ROM_ENV_KEYS = frozenset({"FN64_DISCOVER_ROM"})
 
 
 def private_dir(path: Path) -> Path:
@@ -66,8 +92,123 @@ def night_sha(night_dir: Path) -> str:
     return "unknown"
 
 
-def assert_public_sanitized(text: str, index: dict[str, dict[str, Any]]) -> None:
-    """Fail closed if any ROM filename, stem, cart ID, or raw ROM path leaks into ranking-public.md."""
+def _word_boundary_match(text: str, needle_norm: str) -> bool:
+    if len(needle_norm) < 4:
+        return False
+    chars: list[str] = []
+    starts: set[int] = set()
+    ends: set[int] = set()
+    for tok in TOKEN_RE.finditer(text):
+        for part in CAMEL_RE.split(tok.group()):
+            starts.add(len(chars))
+            chars.extend(part.lower())
+            ends.add(len(chars))
+    joined = "".join(chars)
+    pos = joined.find(needle_norm)
+    while pos != -1:
+        if pos in starts and (pos + len(needle_norm)) in ends:
+            return True
+        pos = joined.find(needle_norm, pos + 1)
+    return False
+
+
+def _check_title_denylist(text: str, denylist_path: Path | None) -> None:
+    path = denylist_path if denylist_path is not None else S.DEFAULT_TITLE_DENYLIST
+    if not path.is_file():
+        return
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(doc, dict) or doc.get("schema") != "fn64.title-denylist.v1":
+        return
+    names = doc.get("names") or []
+    if names:
+        chars: list[str] = []
+        starts: set[int] = set()
+        ends: set[int] = set()
+        for tok in TOKEN_RE.finditer(text):
+            for part in CAMEL_RE.split(tok.group()):
+                starts.add(len(chars))
+                chars.extend(part.lower())
+                ends.add(len(chars))
+        joined = "".join(chars)
+        pat = re.compile("|".join(re.escape(n) for n in sorted(names, key=len, reverse=True) if n))
+        for m in pat.finditer(joined):
+            if m.start() in starts and m.end() in ends:
+                raise RuntimeError("sanitization violation: denylisted retail title appeared in ranking-public.md")
+    cart_ids = [c for c in (doc.get("cart_ids") or []) if isinstance(c, str) and re.fullmatch(r"[A-Za-z0-9]{4}", c)]
+    if cart_ids:
+        cid_pat = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, cart_ids)) + r")(?![A-Za-z0-9])", re.I)
+        if cid_pat.search(text):
+            raise RuntimeError("sanitization violation: denylisted cart ID appeared in ranking-public.md")
+
+
+def _validate_public_table_and_breakdowns(text: str) -> None:
+    """Verify any rendered ranking table rows and sub-breakdown lines strictly adhere to allowlists."""
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if len(cells) != 7 or not cells[0].isdigit():
+                continue
+            cid = cells[1].strip("`")
+            lane = cells[2].strip("`")
+            sig = cells[4].strip("`").replace("\\|", "|")
+            sites_cell = cells[5]
+            pkt_cell = cells[6].strip("`")
+            if not CLUSTER_ID_RE.fullmatch(cid):
+                raise RuntimeError("sanitization violation: non-allowlisted cluster ID in ranking-public.md")
+            if lane not in ("stage-a", "stage-d", "aot-parity"):
+                raise RuntimeError("sanitization violation: unknown lane in ranking-public.md")
+            if not S.is_allowed_public_signature(sig):
+                raise RuntimeError("sanitization violation: non-allowlisted signature in ranking-public.md")
+            if sites_cell != "-":
+                for raw_site in sites_cell.split(","):
+                    site = raw_site.strip().strip("`")
+                    if S.sanitize_repo_site(site) != site:
+                        raise RuntimeError("sanitization violation: non-repo-relative site in ranking-public.md")
+            if not REL_PKT_RE.fullmatch(pkt_cell):
+                raise RuntimeError("sanitization violation: non-relative packet reference in ranking-public.md")
+        elif "sub-breakdown `" in s:
+            m = re.search(r"sub-breakdown `(\{.*\})`$", s)
+            if not m:
+                raise RuntimeError("sanitization violation: malformed sub-breakdown in ranking-public.md")
+            try:
+                sub = json.loads(m.group(1))
+            except ValueError:
+                raise RuntimeError("sanitization violation: invalid sub-breakdown JSON in ranking-public.md") from None
+            if not isinstance(sub, dict):
+                raise RuntimeError("sanitization violation: non-object sub-breakdown in ranking-public.md")
+            for k, v in sub.items():
+                if k == "by_reason" and isinstance(v, dict):
+                    for rk in v:
+                        if rk not in S.ALLOWED_UNSUPPORTED_REASONS:
+                            raise RuntimeError("sanitization violation: non-allowlisted reason key in ranking-public.md")
+                elif k not in S.ALLOWED_PUBLIC_SUB_KEYS:
+                    raise RuntimeError("sanitization violation: non-allowlisted sub-breakdown key in ranking-public.md")
+
+
+def assert_public_sanitized(
+    text: str,
+    index: dict[str, dict[str, Any]],
+    *,
+    denylist_path: Path | None = None,
+) -> None:
+    """Fail closed if any 12+ hex hash, absolute path, ROM extension/tag, indexed/unindexed title,
+    raw ROM stem, cart ID, or non-allowlisted diagnostic leaks into ranking-public.md."""
+    if HEX12_RE.search(text):
+        raise RuntimeError("sanitization violation: 12+ hex hash appeared in ranking-public.md")
+    if ABS_PATH_RE.search(text):
+        raise RuntimeError("sanitization violation: absolute filesystem path appeared in ranking-public.md")
+    if ROM_EXT_RE.search(text):
+        raise RuntimeError("sanitization violation: ROM filename extension appeared in ranking-public.md")
+    if REGION_TAG_RE.search(text):
+        raise RuntimeError("sanitization violation: ROM region/dump tag appeared in ranking-public.md")
+
+    _validate_public_table_and_breakdowns(text)
+    _check_title_denylist(text, denylist_path)
+
     low = text.lower()
     rom_dirs: set[str] = set()
     for entry in index.values():
@@ -77,11 +218,20 @@ def assert_public_sanitized(text: str, index: dict[str, dict[str, Any]]) -> None
                 raise RuntimeError("sanitization violation: raw ROM path appeared in ranking-public.md")
             rom_dirs.add(str(Path(p).parent).lower())
             name = Path(p).name.lower()
-            if len(name) >= 5 and name in low:
+            if len(name) >= 4 and name in low:
                 raise RuntimeError("sanitization violation: ROM filename appeared in ranking-public.md")
-            stem = Path(p).stem.lower()
-            if len(stem) >= 6 and stem in low:
+            stem = Path(p).stem
+            stem_low = stem.lower()
+            if len(stem_low) >= 6 and stem_low in low:
                 raise RuntimeError("sanitization violation: ROM title stem appeared in ranking-public.md")
+            base_stem = STEM_STRIP_TAGS_RE.sub("", stem).strip()
+            for candidate in (stem, base_stem):
+                norm = NON_ALNUM_RE.sub("", candidate.lower())
+                if len(norm) >= 6 and norm in NON_ALNUM_RE.sub("", low):
+                    if _word_boundary_match(text, norm):
+                        raise RuntimeError("sanitization violation: ROM title stem appeared in ranking-public.md")
+                elif len(norm) >= 4 and _word_boundary_match(text, norm):
+                    raise RuntimeError("sanitization violation: ROM stem token appeared in ranking-public.md")
         cid = str(entry.get("cart_id") or "")
         if re.fullmatch(r"[A-Za-z0-9]{4}", cid):
             if re.search(rf"(?<![A-Za-z0-9]){re.escape(cid)}(?![A-Za-z0-9])", text):
@@ -98,14 +248,14 @@ def render_ranking_public(
     lane: str,
     min_cluster: int,
     packets: list[dict[str, Any]],
-    out_dir: Path,
 ) -> str:
+    short_sha = fn64_sha[:10] if fn64_sha and fn64_sha != "unknown" else "unknown"
     lines = [
         f"# Cluster Factory Stage 0 Ranking ({night})",
         "",
-        f"- **fn64_sha:** `{fn64_sha[:12]}`",
+        f"- **fn64_sha:** `{short_sha}`",
         f"- **Lane filter:** `{lane}` · **Min cluster floor:** `>= {min_cluster}` distinct ROMs",
-        "- **Privacy:** Aggregate counts, normalized signatures, suspected `file:line` sites, and private packet paths only. Zero ROM titles, filenames, cart IDs, or raw ROM paths.",
+        "- **Privacy:** Aggregate counts, allowlisted signatures, repo-relative `file:line` sites, and relative packet filenames only. Zero ROM titles, filenames, cart IDs, 12+ hex hashes, or absolute paths.",
         "",
     ]
     if not packets:
@@ -116,19 +266,155 @@ def render_ranking_public(
         "|---:|---|---|---:|---|---|---|",
     ]
     for rank, pkt in enumerate(packets, 1):
-        sig = pkt["signature"].replace("|", "\\|")
-        sites = ", ".join(f"`{s}`" for s in pkt["suspected_sites"][:3]) or "-"
-        pkt_path = str(out_dir / f"{pkt['cluster_id']}.json")
+        raw_sig = str(pkt.get("signature") or S.UNKNOWN_DIAGNOSTIC)
+        safe_sig = raw_sig if S.is_allowed_public_signature(raw_sig) else S.UNKNOWN_DIAGNOSTIC
+        sig = safe_sig.replace("|", "\\|")
+        safe_sites = [s for s in (S.sanitize_repo_site(x) for x in pkt.get("suspected_sites") or []) if s]
+        sites = ", ".join(f"`{s}`" for s in safe_sites[:3]) or "-"
+        pkt_rel = f"{pkt['cluster_id']}.json"
         lines.append(
             f"| {rank} | `{pkt['cluster_id']}` | `{pkt['lane']}` | {pkt['roms_affected']} "
-            f"| `{sig}` | {sites} | `{pkt_path}` |"
+            f"| `{sig}` | {sites} | `{pkt_rel}` |"
         )
     lines.append("")
     for pkt in packets:
-        if pkt.get("sub_breakdown"):
-            summary = json.dumps(pkt["sub_breakdown"], sort_keys=True)
+        safe_sub = S.sanitize_sub_breakdown(pkt.get("sub_breakdown") or {})
+        if safe_sub:
+            summary = json.dumps(safe_sub, sort_keys=True)
             lines.append(f"- **`{pkt['cluster_id']}`** ({pkt['roms_affected']} ROMs): sub-breakdown `{summary}`")
     return "\n".join(lines) + "\n"
+
+
+def _file_sha256_if_exists(path_str: str) -> str | None:
+    p = Path(os.path.expanduser(path_str))
+    if not p.is_file():
+        return None
+    try:
+        with p.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest().lower()
+    except OSError:
+        return None
+
+
+def _validate_repro_target(
+    lane: str,
+    rep: dict[str, Any],
+    *,
+    aliases: dict[str, str],
+    blind_keys: set[str],
+    blind_paths: set[str],
+) -> str | None:
+    """Validate representative metadata, replay path, argv, and env against expanded #455 exclusions.
+    Returns an error reason string if refused, or None if safe to execute."""
+    blind_prefixes = {k[:12] for k in blind_keys if len(k) >= 12}
+
+    sha = str(rep.get("sha256") or "").lower()
+    rom_key = str(rep.get("rom_key") or "").lower()
+    rom_path = rep.get("rom_path")
+    if not S.HEX64.fullmatch(sha):
+        return "unresolved representative (missing valid sha256)"
+    if rom_key and not S.HEX64.fullmatch(rom_key):
+        return "malformed representative rom_key"
+    resolved_keys = {sha, aliases.get(sha, sha)}
+    if rom_key:
+        resolved_keys.update((rom_key, aliases.get(rom_key, rom_key)))
+    if resolved_keys & blind_keys:
+        return "#455 blind ROM sha/alias in packet"
+
+    if not isinstance(rom_path, str) or not rom_path.strip() or rom_path.strip() == "<missing-rom-path>":
+        return "unresolved representative (missing rom_path)"
+    if S.canonical_paths(rom_path) & blind_paths:
+        return "#455 blind ROM path in packet"
+    if (disk_sha := _file_sha256_if_exists(rom_path)) and (
+        disk_sha in blind_keys or aliases.get(disk_sha, disk_sha) in blind_keys
+    ):
+        return "#455 blind ROM content hash on disk"
+
+    def check_string_for_blind_sha(val: str) -> bool:
+        low = val.lower()
+        for m in re.finditer(r"[0-9a-f]{64}", low):
+            h = m.group(0)
+            if h in blind_keys or aliases.get(h, h) in blind_keys:
+                return True
+        return False
+
+    def check_path_candidate(val: str, *, is_rom: bool = False, is_replay: bool = False) -> str | None:
+        if not val or val.strip() == "<missing-rom-path>":
+            return "unresolved path placeholder in repro arguments/env" if is_rom else None
+        if check_string_for_blind_sha(val):
+            return "#455 blind ROM sha referenced in repro arguments/env"
+        cpaths = S.canonical_paths(val)
+        if cpaths & blind_paths or any(bp in val for bp in blind_paths if len(bp) >= 6):
+            return "#455 blind ROM path referenced in repro arguments/env"
+        if is_rom or ROM_EXT_RE.search(val):
+            if (fsha := _file_sha256_if_exists(val)) and (
+                fsha in blind_keys or aliases.get(fsha, fsha) in blind_keys
+            ):
+                return "#455 blind ROM content hash referenced in repro arguments/env"
+        if is_replay or "/runs/" in val or "/aot-parity/" in val or "pads-600f.json" in val:
+            parts = Path(os.path.expanduser(val)).parts
+            for part in parts:
+                pl = part.lower()
+                for pref in blind_prefixes:
+                    if pl == pref or pl.startswith(f"{pref}-") or pl.startswith(f"{pref}."):
+                        return "#455 blind ROM replay path referenced in repro arguments/env"
+        return None
+
+    replay_path = rep.get("replay_path")
+    if replay_path is not None:
+        if not isinstance(replay_path, str) or not replay_path.strip():
+            return "malformed replay_path in representative"
+        if reason := check_path_candidate(replay_path, is_replay=True):
+            return reason
+
+    argv = rep.get("repro_argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        return f"slot {rep.get('slot')} missing valid repro_argv"
+
+    expect_flag: str | None = None
+    for idx, arg in enumerate(argv):
+        if expect_flag is not None:
+            is_rom = expect_flag in ROM_PATH_FLAGS
+            is_replay = expect_flag in REPLAY_PATH_FLAGS
+            if reason := check_path_candidate(arg, is_rom=is_rom, is_replay=is_replay):
+                return reason
+            expect_flag = None
+            continue
+        if arg in PATH_FLAGS:
+            expect_flag = arg
+            continue
+        if "=" in arg and arg.startswith("-"):
+            flag_name, flag_val = arg.split("=", 1)
+            if flag_name in PATH_FLAGS:
+                if reason := check_path_candidate(
+                    flag_val,
+                    is_rom=(flag_name in ROM_PATH_FLAGS),
+                    is_replay=(flag_name in REPLAY_PATH_FLAGS),
+                ):
+                    return reason
+                continue
+        if idx > 0 and not arg.startswith("-"):
+            # Positional argument: validate against blind paths, ROM hashes, and replay prefixes.
+            if reason := check_path_candidate(arg, is_rom=bool(ROM_EXT_RE.search(arg))):
+                return reason
+        elif check_string_for_blind_sha(arg):
+            return "#455 blind ROM sha referenced in repro_argv"
+
+    env_extra = rep.get("repro_env") or {}
+    if not isinstance(env_extra, dict):
+        return "malformed repro_env"
+    for k, v in env_extra.items():
+        ks, vs = str(k), str(v)
+        if reason := check_path_candidate(vs, is_rom=(ks in ROM_ENV_KEYS or "ROM" in ks.upper())):
+            return reason
+
+    if lane == "aot-parity":
+        if not replay_path:
+            return "aot-parity representative missing replay_path"
+        if "compare" not in argv or "--replay" not in argv or "--aot-bin" not in argv or "--dynamic-bin" not in argv:
+            return "aot-parity repro must invoke two-arm parity comparison runner with --replay, --aot-bin, and --dynamic-bin"
+
+    return None
 
 
 def bundle(args: argparse.Namespace) -> int:
@@ -142,33 +428,40 @@ def bundle(args: argparse.Namespace) -> int:
     excl_path = Path(args.exclusions).expanduser()
     out_dir = private_dir(Path(args.out or (nightly_home.parent / "packets" / args.night)).expanduser())
 
-    require_four = excl_path == S.DEFAULT_EXCLUSIONS and excl_path.is_file()
-    blind_shas, blind_paths = S.load_blind_exclusions(excl_path, require_min_four=require_four)
-    aliases = S.load_aliases(ledger_dir)
-    blind_keys = S.expand_blind_keys(blind_shas, aliases)
-    index = S.load_index(index_path, blind_keys, blind_paths)
+    try:
+        blind_keys, blind_paths, aliases, index, full_index = S.resolve_exclusion_context(
+            excl_path, ledger_dir, index_path
+        )
+    except RuntimeError as err:
+        print(f"cluster-packet: {err}", file=sys.stderr)
+        return 2
+
     sha = night_sha(night_dir)
     bins = S.resolve_cached_binaries(night_dir, sha, {
         "fn64-discover": args.discover_bin,
         "stage-d": args.stage_d_bin,
         "k10-probe": args.k10_bin,
     })
+    stage_a_timings = S.load_stage_a_timings(ledger_dir, aliases)
 
     raw_packets: list[dict[str, Any]] = []
     if args.lane in ("all", "stage-a"):
         raw_packets.extend(S.extract_stage_a_clusters(
-            night_dir, index, aliases, blind_keys, bins, args.reps, args.enrich_stage_a
+            night_dir, index, aliases, blind_keys, bins, args.reps, args.enrich_stage_a,
+            blind_paths=blind_paths, stage_a_timings=stage_a_timings,
         ))
     if args.lane in ("all", "stage-d"):
         raw_packets.extend(S.extract_stage_d_clusters(
-            night_dir, index, aliases, blind_keys, bins, args.reps
+            night_dir, index, aliases, blind_keys, bins, args.reps,
+            blind_paths=blind_paths,
         ))
     if args.lane in ("all", "aot-parity"):
         raw_packets.extend(S.extract_aot_parity_clusters(
-            night_dir, index, aliases, blind_keys, bins, args.reps
+            night_dir, index, aliases, blind_keys, bins, args.reps,
+            blind_paths=blind_paths, out_dir=out_dir, fn64_sha=sha,
         ))
 
-    eligible = [p for p in raw_packets if p["roms_affected"] >= args.min_cluster]
+    eligible = [p for p in raw_packets if p["roms_affected"] >= args.min_cluster and p.get("representatives")]
     eligible.sort(key=lambda p: (-p["roms_affected"], p["lane"], p["cluster_id"]))
 
     generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -176,12 +469,12 @@ def bundle(args: argparse.Namespace) -> int:
     written: list[dict[str, Any]] = []
     for pkt in eligible:
         pkt_path = out_dir / f"{pkt['cluster_id']}.json"
-        # Final belt-and-suspenders guard: no blind ROM ever enters a written packet.
+        # Final belt-and-suspenders guard: no blind or unresolved ROM ever enters a written packet.
         for rep in pkt["representatives"]:
-            if rep["sha256"] in blind_keys or rep.get("rom_key") in blind_keys:
-                raise RuntimeError("FATAL: #455 blind ROM reached packet serializer")
-            if rep.get("rom_path") and os.path.realpath(rep["rom_path"]) in blind_paths:
-                raise RuntimeError("FATAL: #455 blind ROM path reached packet serializer")
+            if reason := _validate_repro_target(
+                pkt["lane"], rep, aliases=aliases, blind_keys=blind_keys, blind_paths=blind_paths
+            ):
+                raise RuntimeError(f"FATAL: representative failed safety guard before serialization: {reason}")
         doc = {
             "schema": PACKET_SCHEMA,
             "generated_at": generated_at,
@@ -202,9 +495,9 @@ def bundle(args: argparse.Namespace) -> int:
 
     ranking_md = render_ranking_public(
         night=args.night, fn64_sha=sha, lane=args.lane,
-        min_cluster=args.min_cluster, packets=written, out_dir=out_dir,
+        min_cluster=args.min_cluster, packets=written,
     )
-    assert_public_sanitized(ranking_md, index)
+    assert_public_sanitized(ranking_md, full_index)
     write_private(out_dir / "ranking-public.md", ranking_md)
     print(f"cluster-packet: wrote {len(written)} packet(s) and ranking-public.md to {out_dir}")
     return 0
@@ -215,14 +508,26 @@ def run_repro(args: argparse.Namespace) -> int:
     if not pkt_path.is_file():
         print(f"cluster-packet repro: packet not found: {pkt_path}", file=sys.stderr)
         return 2
-    doc = json.loads(pkt_path.read_text(encoding="utf-8"))
-    if doc.get("schema") != PACKET_SCHEMA:
-        print(f"cluster-packet repro: unexpected schema {doc.get('schema')!r}", file=sys.stderr)
+    try:
+        doc = json.loads(pkt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        print(f"cluster-packet repro: unreadable packet {pkt_path}: {err}", file=sys.stderr)
+        return 2
+    if not isinstance(doc, dict) or doc.get("schema") != PACKET_SCHEMA:
+        print(f"cluster-packet repro: unexpected schema {doc.get('schema') if isinstance(doc, dict) else type(doc).__name__!r}",
+              file=sys.stderr)
         return 2
 
     excl_path = Path(args.exclusions).expanduser()
-    require_four = excl_path == S.DEFAULT_EXCLUSIONS and excl_path.is_file()
-    blind_shas, blind_paths = S.load_blind_exclusions(excl_path, require_min_four=require_four)
+    ledger_dir = Path(args.ledger_dir).expanduser()
+    index_path = Path(args.index).expanduser()
+    try:
+        blind_keys, blind_paths, aliases, _index, _full_index = S.resolve_exclusion_context(
+            excl_path, ledger_dir, index_path
+        )
+    except RuntimeError as err:
+        print(f"cluster-packet repro: {err}", file=sys.stderr)
+        return 2
 
     reps = doc.get("representatives") or []
     if args.all_reps:
@@ -233,19 +538,17 @@ def run_repro(args: argparse.Namespace) -> int:
         print(f"cluster-packet repro: no representative matches slot={args.slot!r}", file=sys.stderr)
         return 2
 
+    lane = str(doc.get("lane") or "")
     worst_rc = 0
     for rep in chosen:
-        sha = str(rep.get("sha256") or "").lower()
-        rom_key = str(rep.get("rom_key") or "").lower()
+        if reason := _validate_repro_target(
+            lane, rep, aliases=aliases, blind_keys=blind_keys, blind_paths=blind_paths
+        ):
+            print(f"cluster-packet repro: REFUSED: {reason}", file=sys.stderr)
+            return 2
         rom_path = rep.get("rom_path")
-        if sha in blind_shas or rom_key in blind_shas or (rom_path and os.path.realpath(rom_path) in blind_paths):
-            print("cluster-packet repro: REFUSED: #455 blind ROM in packet", file=sys.stderr)
-            return 2
-        argv = rep.get("repro_argv")
+        argv = rep["repro_argv"]
         env_extra = rep.get("repro_env") or {}
-        if not isinstance(argv, list) or not argv:
-            print(f"cluster-packet repro: slot {rep.get('slot')} missing repro_argv", file=sys.stderr)
-            return 2
         if args.dry_run:
             safe_argv = [a.replace(rom_path, "<rom>") if rom_path else a for a in argv]
             print(f"[dry-run] {doc['cluster_id']} {rep['slot']}: {' '.join(safe_argv)}")
@@ -282,7 +585,7 @@ def build_bundle_parser() -> argparse.ArgumentParser:
     ap.add_argument("--nightly-home", default=str(S.DEFAULT_NIGHTLY_HOME))
     ap.add_argument("--ledger-dir", default=str(S.DEFAULT_LEDGER_DIR))
     ap.add_argument("--index", default=str(S.DEFAULT_INDEX))
-    ap.add_argument("--exclusions", default=str(S.DEFAULT_EXCLUSIONS))
+    ap.add_argument("--exclusions", "--blind-manifest", dest="exclusions", default=str(S.DEFAULT_EXCLUSIONS))
     ap.add_argument("--canaries", default=str(S.DEFAULT_CANARIES))
     ap.add_argument("--discover-bin", default=None)
     ap.add_argument("--stage-d-bin", default=None)
@@ -298,7 +601,9 @@ def build_repro_parser() -> argparse.ArgumentParser:
     grp.add_argument("--all-reps", action="store_true", help="run every representative in the packet")
     ap.add_argument("--dry-run", action="store_true", help="validate and print scrubbed command without executing")
     ap.add_argument("--timeout", type=int, default=180, help="per-representative timeout in seconds")
-    ap.add_argument("--exclusions", default=str(S.DEFAULT_EXCLUSIONS))
+    ap.add_argument("--exclusions", "--blind-manifest", dest="exclusions", default=str(S.DEFAULT_EXCLUSIONS))
+    ap.add_argument("--ledger-dir", default=str(S.DEFAULT_LEDGER_DIR))
+    ap.add_argument("--index", default=str(S.DEFAULT_INDEX))
     return ap
 
 

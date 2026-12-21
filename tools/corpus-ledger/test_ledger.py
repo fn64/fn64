@@ -2324,6 +2324,87 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(ledger.owner_for("refuse:OutsideAllMappings", rules), "Lane 3 (#721/#765 Stage A)")
         self.assertEqual(ledger.owner_for("stall:no-vi/no-pi", rules), "Lane 4 (early boot)")
 
+    def test_stage_d_reusable_requires_validated_complete_verdict_and_preserves_snaps(self):
+        d = self.root / "sd-reuse-strict"
+        d.mkdir()
+        verdicts = {
+            # Complete D2 verdict with snaps -> reusable & snaps preserved in raw.
+            ROMS[0]: {
+                "d0": True, "d1": True, "d2": True, "fields": 10800, "timed_out": False,
+                "crash": None, "snaps": ["snap-01800.png", "snap-03600.png"],
+            },
+            # Complete D1 verdict with non-crash blocker -> reusable.
+            ROMS[1]: {
+                "d0": True, "d1": True, "d2": False, "fields": 10800, "timed_out": False,
+                "crash": None, "blocker": "late_input_ignored", "snaps": ["snap-01800.png"],
+                "probe_detail": {"verdict": "no_divergence"},
+            },
+            # Empty verdict dict (previously defaulted to tier "none") -> NOT reusable!
+            ROMS[2]: {},
+            # Crash verdict -> NOT reusable!
+            ROMS[3]: {
+                "d0": False, "d1": True, "d2": False, "fields": 5000, "timed_out": False,
+                "blocker": "late_crash:crates/fn64-abi/src/a.rs:10",
+                "crash": {"site": "crates/fn64-abi/src/a.rs:10", "message": "boom", "field": 5000},
+            },
+            # Short run -> NOT reusable!
+            ROMS[4]: {
+                "d0": False, "d1": True, "d2": False, "fields": 4000, "timed_out": False,
+                "crash": None, "blocker": "short_run",
+            },
+        }
+        (d / "verdicts.json").write_text(json.dumps(verdicts))
+        ident = json.dumps({
+            "base": self.sha_b, "horizon_fields": 10800, "timeout_s": 900,
+            "knobs": ["policy_sha256=p"], "instrumentation": ["diag-census"],
+            "env": {}, "schema": "fn64.stage-d.run.v1",
+        })
+        desc = ["--mode", "dynamic", "--binary", "b" * 64, "--flags=", "--policy", "p" * 64,
+                "--seed", "1", "--identity", ident]
+        rc, out = self.cli("--no-summary", "record", "--kind", "stage-d", "--sha", self.sha_b, *desc, str(d))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.cli("reuse", "--kind", "stage-d", "--sha", self.sha_b, "--json", *desc)
+        self.assertEqual(rc, 0, out)
+        got = json.loads(next(line for line in out.splitlines() if line.startswith("{")))
+        self.assertEqual([r["rom"] for r in got["reused"]], [ROMS[0], ROMS[1]])
+        self.assertEqual(got["reused"][0]["row"]["snaps"], ["snap-01800.png", "snap-03600.png"])
+
+        # Additional rejected Stage D edge cases directly on views.reusable.
+        for bad_raw, blocker in (
+            ({"d0": True, "d1": True, "d2": False, "fields": 10800, "timed_out": False, "crash": None, "blocker": "probe_crash:crates/a.rs:1"}, "probe_crash:crates/a.rs:1"),
+            ({"d0": True, "d1": False, "d2": False, "fields": 10800, "timed_out": False, "crash": None, "blocker": "crash:crates/a.rs:1"}, "crash:crates/a.rs:1"),
+            ({"d0": True, "d1": False, "d2": False, "fields": 10800, "timed_out": True, "crash": None, "blocker": "timeout"}, "timeout"),
+            ({"d0": True, "d1": True, "d2": True, "fields": 0, "timed_out": False, "crash": None}, None),
+            ({"d0": True, "d1": True, "d2": False, "fields": 10800, "timed_out": False, "crash": None}, None),
+        ):
+            row = {
+                "result_key": "k", "timed_out": int(bool(bad_raw.get("timed_out"))), "signature": None,
+                "signature_class": None, "d_tier": "D1", "d_blocker": blocker, "raw": json.dumps(bad_raw), "rc": None,
+            }
+            self.assertFalse(views.reusable(row, "stage-d"), (bad_raw, blocker))
+
+    def test_aot_600f_reusable_rejects_timed_out_and_divergent_parity_rows(self):
+        base_row = {
+            "result_key": "k", "timed_out": 0, "signature": None, "signature_class": None,
+            "rc": 0, "vi_irqs": 600, "vi_fields": 600, "gfx_tasks": 8, "raw_kick_gfx": None,
+            "non_uniform": 1, "audio_nonzero": 1, "d_tier": None, "d_blocker": None,
+        }
+        good_raw = {
+            "parity_ok": True, "parity_status": "pass", "parity_counters_match": True,
+            "parity_checkpoints_match": True, "aot_complete": True, "dynamic_complete": True,
+            "aot_timed_out": False, "dynamic_timed_out": False, "timed_out": False,
+            "aot_outcome": "completed", "dynamic_outcome": "completed", "outcome": "completed",
+        }
+        self.assertTrue(views.reusable({**base_row, "raw": json.dumps(good_raw)}, "aot-600f"))
+        for mut in (
+            {"parity_ok": False, "parity_status": "frame_divergence", "parity_checkpoints_match": False},
+            {"parity_ok": False, "parity_status": "dynamic_timeout", "dynamic_timed_out": True, "timed_out": True},
+            {"parity_ok": False, "parity_status": "aot_timeout", "aot_timed_out": True, "timed_out": True},
+            {"dynamic_complete": False},
+            {"parity_ok": False, "parity_status": "missing_replay"},
+        ):
+            self.assertFalse(views.reusable({**base_row, "raw": json.dumps({**good_raw, **mut})}, "aot-600f"), mut)
+
     def test_tool_files_hold_no_rom_hashes(self):
         for p in TOOL.iterdir():
             if p.is_file() and p.suffix in (".py", ".json", ".html", ".md"):

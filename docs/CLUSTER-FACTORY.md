@@ -126,13 +126,17 @@ retail game titles, cart IDs, or ROM bytes:
   directories, `0600` files). Never commit packets, briefs, ROM paths, or
   recompiled output to git.
 - **Sanitized public summaries:** `ranking-public.md` and FactoryOS ticket
-  descriptions may contain only aggregate counts, normalized failure signatures,
-  suspected `file:line` locations, and private packet paths. `tools/cluster-packet.py`
-  enforces a fail-closed check rejecting any ROM filename, title stem, cart ID,
-  or raw ROM directory path before writing `ranking-public.md`.
-- **Sealed blind holdout (`#455`):** Both bundling and `repro` execution load
-  the `#455` 4-ROM exclusion manifest and filter out every blind ROM by raw
-  SHA-256, normalized `rom_key`, and resolved path before counting or execution.
+  descriptions may contain only aggregate counts, allowlisted normalized
+  signatures, repo-relative `crates/...` or `tools/...` locations, and relative
+  packet filenames. `tools/cluster-packet.py` enforces a fail-closed check
+  rejecting any 12+ hex hash, absolute path, ROM extension/region tag, ROM
+  filename, title stem, cart ID, or non-allowlisted diagnostic before writing
+  `ranking-public.md`.
+- **Sealed blind holdout (`#455`):** Both bundling and `repro` execution fail
+  closed unless a valid `#455` exclusion manifest (`>= 4` distinct ROM entries)
+  is loaded, resolve all blind ROM identities (raw SHA-256, aliased `rom_key`,
+  and canonical paths) before counting or execution, and validate all `repro`
+  arguments and environment variables before spawning any subprocess.
 - **Clean-room sources only:** Follow `docs/CLEAN-ROOM.md` and `AGENTS.md` on
   every cluster fix; run `scripts/lint-docs.py` and
   `scripts/lint-clean-room-names.py` before landing.

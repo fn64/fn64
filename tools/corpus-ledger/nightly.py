@@ -530,43 +530,72 @@ class Night:
         keyed = ["--policy", policy_sha, "--seed", seed, f"--identity={json.dumps(ident)}"]
         described = ["--mode", "dynamic", "--binary", file_sha256(stage_d_bin), "--flags=", *keyed]
         roms = self.stage_c_roms(job)
-        reused_map: dict[str, dict] = {}
+        reused_verdicts: dict[str, dict] = {}
+        reused_timing_by_rom: dict[str, list[dict]] = {}
         if roms and job.get("reuse", True):
             found = self.reuse_query(job, described, [r["sha256"] for r in roms])
-            reused_map = {item["rom"]: item["row"] for item in found}
+            reused_verdicts, reused_timing_by_rom = self._restore_reused_stage_d(found, out)
             js = self.job_state(job["id"])
-            js["reused"] = len(reused_map)
+            js["reused"] = len(reused_verdicts)
             self.save()
-            if found:
-                runs = sorted({f"#{item['row']['reused_from']['run_id']}" for item in found})
-                log(self.dir, f"{job['id']}: {len(found)} ROMs reused from main run(s) {', '.join(runs)}")
-        missing = [r for r in roms if r["sha256"] not in reused_map]
+            if reused_verdicts:
+                runs = sorted({f"#{v['reused_from']['run_id']}" for v in reused_verdicts.values() if v.get("reused_from")})
+                log(self.dir, f"{job['id']}: {len(reused_verdicts)} ROMs reused from main run(s) {', '.join(runs)}")
+        missing = [r for r in roms if r["sha256"] not in reused_verdicts]
+        reused_run_ids = sorted({
+            v["reused_from"]["run_id"]
+            for v in reused_verdicts.values()
+            if isinstance(v.get("reused_from"), dict) and v["reused_from"].get("run_id") is not None
+        })
         if missing:
             write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": missing})
             cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
                    "--max-parallel", str(self.slots), "--load-ceiling", str(self.q["load_ceiling"])]
             self.run_command(job, cmd, cwd=src)
-            verdicts = json.loads((out / "verdicts.json").read_text()) if (out / "verdicts.json").is_file() else {}
-            if reused_map:
-                merged = {**reused_map, **verdicts}
-                write_json(out / "verdicts.json", merged)
+            fresh_verdicts = json.loads((out / "verdicts.json").read_text()) if (out / "verdicts.json").is_file() else {}
+            if reused_verdicts:
+                fresh_timing_by_rom = _read_timing_verdicts_by_rom(out / "timing-verdicts.jsonl")
+                merged_verdicts: dict[str, dict] = {}
+                merged_timing_rows: list[dict] = []
+                for entry in roms:
+                    sha = entry["sha256"]
+                    sha12 = sha[:12]
+                    if sha in fresh_verdicts:
+                        merged_verdicts[sha] = fresh_verdicts[sha]
+                        merged_timing_rows.extend(fresh_timing_by_rom.get(sha12, []))
+                    elif sha in reused_verdicts:
+                        merged_verdicts[sha] = reused_verdicts[sha]
+                        merged_timing_rows.extend(reused_timing_by_rom.get(sha12, []))
                 write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": roms})
-                summary = json.loads((out / "summary.json").read_text()) if (out / "summary.json").is_file() else {}
+                write_json(out / "verdicts.json", merged_verdicts)
+                _write_timing_verdicts(out / "timing-verdicts.jsonl", merged_timing_rows)
+                timing_summary = _stage_d_timing_summary(
+                    merged_timing_rows, [r["sha256"] for r in roms], reused_run_ids
+                )
                 write_json(out / "summary.json", {
-                    **_stage_d_summary(merged),
+                    **_stage_d_summary(merged_verdicts),
                     "criteria": crit,
                     "policy": policy_path.name,
-                    "timing": summary.get("timing") or {"roms": 0, "missing_census": len(merged)},
+                    "timing": timing_summary,
                 })
-        elif reused_map:
+        elif reused_verdicts:
             write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": roms})
-            write_json(out / "verdicts.json", reused_map)
-            timing = self._copy_reused_stage_d_timing(reused_map, out)
+            ordered_verdicts = {r["sha256"]: reused_verdicts[r["sha256"]] for r in roms if r["sha256"] in reused_verdicts}
+            merged_timing_rows = [
+                row
+                for r in roms
+                for row in reused_timing_by_rom.get(r["sha256"][:12], [])
+            ]
+            write_json(out / "verdicts.json", ordered_verdicts)
+            _write_timing_verdicts(out / "timing-verdicts.jsonl", merged_timing_rows)
+            timing_summary = _stage_d_timing_summary(
+                merged_timing_rows, [r["sha256"] for r in roms], reused_run_ids
+            )
             write_json(out / "summary.json", {
-                **_stage_d_summary(reused_map),
+                **_stage_d_summary(ordered_verdicts),
                 "criteria": crit,
                 "policy": policy_path.name,
-                "timing": timing,
+                "timing": timing_summary,
             })
         else:
             if not (out / "selection.json").exists():
@@ -578,33 +607,112 @@ class Night:
                     knobs=f"nightly {self.dir.name}, stage_d.py run", described=keyed)
         return [out]
 
-    def _copy_reused_stage_d_timing(self, reused_map: dict[str, dict], out: Path) -> dict:
-        run_ids = sorted({row["reused_from"]["run_id"] for row in reused_map.values() if row.get("reused_from")})
-        timing: dict = {"roms": 0, "missing_census": len(reused_map), "reused_from_runs": run_ids}
-        if len(run_ids) != 1:
-            return timing
+    def _source_dirs_for_runs(self, run_ids: list[int]) -> dict[int, Path]:
+        if not run_ids:
+            return {}
         tools = str(self.src() / "tools/corpus-ledger")
         if tools not in sys.path:
             sys.path.insert(0, tools)
         import store as S
         ldir = Path(self.ledger_dir) if self.ledger_dir else S.DEFAULT_DIR
         if not (ldir / "ledger.sqlite").is_file():
-            return timing
+            return {}
         conn = S.connect(ldir)
         try:
-            row = conn.execute("SELECT source_file FROM runs WHERE run_id=?", (run_ids[0],)).fetchone()
+            marks = ",".join("?" for _ in run_ids)
+            rows = conn.execute(f"SELECT run_id, source_file FROM runs WHERE run_id IN ({marks})", run_ids).fetchall()
         finally:
             conn.close()
-        if not row or not row["source_file"]:
-            return timing
-        src_dir = Path(os.path.expanduser(row["source_file"]))
-        src_timing = src_dir / "timing-verdicts.jsonl"
-        if src_timing.is_file():
-            dst_timing = out / "timing-verdicts.jsonl"
-            shutil.copyfile(src_timing, dst_timing)
-            os.chmod(dst_timing, 0o600)
-            timing["copied_from_run"] = run_ids[0]
-        return timing
+        out: dict[int, Path] = {}
+        for row in rows:
+            sf = row["source_file"]
+            if not sf:
+                continue
+            p = Path(os.path.expanduser(sf))
+            if p.is_file() and p.name == "verdicts.json":
+                p = p.parent
+            if p.is_dir():
+                out[int(row["run_id"])] = p
+        return out
+
+    def _restore_reused_stage_d(self, found: list[dict], out: Path) -> tuple[dict[str, dict], dict[str, list[dict]]]:
+        """Restore complete source Stage D verdicts, per-ROM timing rows, and driven replay
+        artifacts across every referenced source run. Drops any ROM whose source artifacts
+        are missing or incomplete so it is rerun cleanly."""
+        if not found:
+            return {}, {}
+        run_ids = sorted({
+            int(item["row"]["reused_from"]["run_id"])
+            for item in found
+            if isinstance(item.get("row", {}).get("reused_from"), dict)
+            and item["row"]["reused_from"].get("run_id") is not None
+        })
+        src_dirs = self._source_dirs_for_runs(run_ids)
+        verdicts_cache: dict[Path, dict[str, dict] | None] = {}
+        timing_cache: dict[Path, dict[str, list[dict]] | None] = {}
+
+        def load_verdicts(sdir: Path) -> dict[str, dict] | None:
+            if sdir not in verdicts_cache:
+                vpath = sdir / "verdicts.json"
+                try:
+                    doc = json.loads(vpath.read_text(encoding="utf-8")) if vpath.is_file() else None
+                    verdicts_cache[sdir] = doc if isinstance(doc, dict) else None
+                except (OSError, ValueError):
+                    verdicts_cache[sdir] = None
+            return verdicts_cache[sdir]
+
+        def load_timing(sdir: Path) -> dict[str, list[dict]] | None:
+            if sdir not in timing_cache:
+                tpath = sdir / "timing-verdicts.jsonl"
+                timing_cache[sdir] = _read_timing_verdicts_by_rom(tpath, strict=True) if tpath.is_file() else None
+            return timing_cache[sdir]
+
+        restored_verdicts: dict[str, dict] = {}
+        restored_timing: dict[str, list[dict]] = {}
+        dropped: list[tuple[str, str]] = []
+        for item in found:
+            sha = item["rom"]
+            sha12 = sha[:12]
+            rf = (item.get("row") or {}).get("reused_from")
+            rid = int(rf["run_id"]) if isinstance(rf, dict) and rf.get("run_id") is not None else None
+            sdir = src_dirs.get(rid) if rid is not None else None
+            if sdir is None:
+                dropped.append((sha12, f"source run #{rid} dir missing"))
+                continue
+            src_verdicts = load_verdicts(sdir)
+            raw_v = src_verdicts.get(sha) if src_verdicts else None
+            if not _is_complete_stage_d_verdict(raw_v):
+                dropped.append((sha12, "source verdict missing or incomplete"))
+                continue
+            src_driven_dir = sdir / "runs" / sha12 / "driven"
+            src_driven = src_driven_dir / "run.json"
+            if not _is_valid_stage_d_driven(src_driven):
+                dropped.append((sha12, "source driven/run.json missing or invalid"))
+                continue
+            src_timing = load_timing(sdir)
+            t_rows = src_timing.get(sha12) if src_timing is not None else None
+            if not t_rows or any(r.get("status") == "no_census" for r in t_rows):
+                dropped.append((sha12, "source timing-verdicts.jsonl rows missing"))
+                continue
+            dst_driven_dir = private_dir(out / "runs" / sha12 / "driven")
+            for fname in ("run.json", "diag-census.json"):
+                src_f = src_driven_dir / fname
+                if src_f.is_file():
+                    dst_f = dst_driven_dir / fname
+                    shutil.copyfile(src_f, dst_f)
+                    os.chmod(dst_f, 0o600)
+            for snap_f in sorted(src_driven_dir.glob("snap-*.png")):
+                if snap_f.is_file():
+                    dst_s = dst_driven_dir / snap_f.name
+                    shutil.copyfile(snap_f, dst_s)
+                    os.chmod(dst_s, 0o600)
+            restored_verdicts[sha] = {**raw_v, "reused_from": rf}
+            restored_timing[sha12] = t_rows
+        if dropped:
+            sample = ", ".join(f"{s} ({why})" for s, why in dropped[:5])
+            more = f" +{len(dropped) - 5} more" if len(dropped) > 5 else ""
+            log(self.dir, f"stage-d: dropped {len(dropped)} candidate reuse ROM(s) for rerun: {sample}{more}")
+        return restored_verdicts, restored_timing
 
     def stage_c_roms(self, job: dict) -> list[dict]:
         """Stage D runs every ROM that rendered gfx in tonight's census
@@ -959,6 +1067,118 @@ def stage_d_identity(sha: str, crit: dict, policy_path: Path, crit_path: Path | 
         "env": {},
         "schema": "fn64.stage-d.run.v1",
     }
+
+
+STAGE_D_BAD_BLOCKERS = frozenset({
+    "timeout",
+    "probe_timeout",
+    "probe_missing",
+    "control_missing",
+    "no_record",
+    "short_run",
+    "nondeterministic",
+    "muted_run_failed",
+})
+
+
+def _is_complete_stage_d_verdict(v) -> bool:
+    if not isinstance(v, dict) or not v:
+        return False
+    for k in ("d0", "d1", "d2"):
+        if not isinstance(v.get(k), bool):
+            return False
+    if not v["d0"] or v.get("timed_out") is not False:
+        return False
+    if v.get("crash") is not None or v.get("control_crash") is not None:
+        return False
+    fields = v.get("fields")
+    if isinstance(fields, bool) or not isinstance(fields, int) or fields <= 0:
+        return False
+    blocker = v.get("blocker")
+    if blocker is not None:
+        if not isinstance(blocker, str) or not blocker:
+            return False
+        if blocker.startswith(("crash:", "late_crash:", "probe_crash:")) or blocker in STAGE_D_BAD_BLOCKERS:
+            return False
+    if not v["d2"] and not blocker:
+        return False
+    for detail_key in ("d1_detail", "probe_detail"):
+        detail = v.get(detail_key)
+        if isinstance(detail, dict) and detail.get("verdict") in ("muted_run_failed", "nondeterministic"):
+            return False
+    return True
+
+
+def _is_valid_stage_d_driven(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    trace = doc.get("trace")
+    return isinstance(trace, dict) and isinstance(trace.get("holds"), list)
+
+
+def _read_timing_verdicts_by_rom(path: Path, *, strict: bool = False) -> dict[str, list[dict]] | None:
+    if not path.is_file():
+        return None if strict else {}
+    by_rom: dict[str, list[dict]] = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("rom"), str):
+                if strict:
+                    return None
+                continue
+            by_rom.setdefault(row["rom"], []).append(row)
+    except (OSError, ValueError):
+        return None if strict else {}
+    return by_rom
+
+
+def _write_timing_verdicts(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        path.unlink(missing_ok=True)
+        return
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def _stage_d_timing_summary(timing_rows: list[dict], rom_shas: list[str],
+                            reused_run_ids: list[int] | None = None) -> dict:
+    """Recompute canonical Stage D timing summary matching stage_d.py:timing_check."""
+    rom_ids = sorted({s[:12] for s in rom_shas})
+    by_rom: dict[str, list[dict]] = {}
+    for row in timing_rows:
+        rid = str(row.get("rom") or "")
+        if rid:
+            by_rom.setdefault(rid, []).append(row)
+    measured = 0
+    missing_census = 0
+    failing: dict[str, int] = {}
+    for rid in rom_ids:
+        rrows = by_rom.get(rid)
+        if not rrows or any(r.get("status") == "no_census" for r in rrows):
+            missing_census += 1
+            continue
+        measured += 1
+        for r in rrows:
+            if r.get("status") == "fail":
+                inv = str(r["invariant"])
+                failing[inv] = failing.get(inv, 0) + 1
+    out: dict = {"roms": measured, "missing_census": missing_census}
+    if measured > 0 or failing:
+        out["failing_roms_by_invariant"] = dict(sorted(failing.items()))
+    if reused_run_ids:
+        out["reused_from_runs"] = sorted(set(reused_run_ids))
+    return out
 
 
 def _stage_d_summary(verdicts: dict[str, dict]) -> dict:

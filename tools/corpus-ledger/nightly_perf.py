@@ -31,6 +31,7 @@ import signature
 
 FIELDS = 600
 TIMEOUT_S = 300
+BUILD_TIMEOUT_S = 1800
 SLOT_WAIT_S = 10800
 RUN_ENV = {"FN64_ABSENT_N64DD": "1", "FN64_MPROTECT_BARRIER": "1"}
 # The K10 runtime the AOT drivers link against, built as Lane 8's play runs built it.
@@ -165,14 +166,31 @@ class PerfJob:
             raise N.NightlyError(f"perf: {msgs} names {len(exes)} {target} executables")
         return exes[0]
 
-    def build(self, case: dict, rom: Path, discover: Path, k10: Path, src: Path) -> dict:
+    def build(self, case: dict, rom: Path, discover: Path, k10: Path, src: Path,
+              *, build_timeout_s: int = BUILD_TIMEOUT_S) -> dict:
         bdir = N.private_dir(self.work / "bin" / self.sha[:12])
         out, receipt = bdir / str(case["rank"]), bdir / f"{case['rank']}.receipt.json"
+        expected_inputs = {
+            "fn64_sha": self.sha,
+            "profile": self.preset,
+            "discover_sha256": sha256(discover),
+            "k10_artifacts_sha256": sha256(k10),
+            "rom_sha256": case.get("sha256") or sha256(rom),
+        }
         if receipt.exists():
-            b = json.loads(receipt.read_text())
-            if b.get("status") == "refused" or (out.is_file() and sha256(out) == b.get("binary_sha256")):
+            try:
+                b = json.loads(receipt.read_text())
+            except (OSError, ValueError):
+                b = None
+            inputs_ok = isinstance(b, dict) and all(b.get(k) == v for k, v in expected_inputs.items())
+            artifact_ok = isinstance(b, dict) and (
+                (b.get("status") == "refused" and not out.exists())
+                or (b.get("status") == "built" and out.is_file() and sha256(out) == b.get("binary_sha256"))
+            )
+            if inputs_ok and artifact_ok:
                 return b
-            receipt.unlink()
+            receipt.unlink(missing_ok=True)
+            out.unlink(missing_ok=True)
         out.unlink(missing_ok=True)
         cmd = self.slotted("build", f"{case['rank']}", ["bash", "-c", 'export FN64_RECOMPILE_JOBS="${CARGO_BUILD_JOBS:-2}"; exec "$@"',
                                                          "direct", discover, "build-aot-probe", "--rom", rom,
@@ -180,21 +198,45 @@ class PerfJob:
         env = clean_env(TMPDIR=str(self.tmp), FN64_AOT_ROOT=str(self.work / "aot-cache"), CARGO_TARGET_DIR=str(self.work / "target"),
                         **RUN_ENV)
         tmp = receipt.with_suffix(".tmp")
-        with tmp.open("w") as stdout, (bdir / f"{case['rank']}.build.log").open("a") as log:
-            rc = subprocess.run(cmd, cwd=src, env=env, stdout=stdout, stderr=log).returncode
+        wait_budget = 0 if os.environ.get("FN64_RUN_SLOT") == "off" else SLOT_WAIT_S
+        build_log = bdir / f"{case['rank']}.build.log"
+        try:
+            with tmp.open("w") as stdout, build_log.open("a") as log:
+                rc = subprocess.run(
+                    cmd, cwd=src, env=env, stdout=stdout, stderr=log,
+                    timeout=build_timeout_s + wait_budget,
+                ).returncode
+        except subprocess.TimeoutExpired:
+            tmp.unlink(missing_ok=True)
+            out.unlink(missing_ok=True)
+            raise N.NightlyError(
+                f"perf rank {case['rank']}: build-aot-probe timed out after {build_timeout_s}s; see {build_log}"
+            ) from None
         try:
             b = json.loads(tmp.read_text())
-        except ValueError:
+        except (OSError, ValueError):
+            tmp.unlink(missing_ok=True)
+            out.unlink(missing_ok=True)
             raise N.NightlyError(f"perf rank {case['rank']}: build-aot-probe exited {rc} without a receipt; "
-                                 f"see {bdir / (str(case['rank']) + '.build.log')}") from None
-        if b.get("fn64_sha") != self.sha or b.get("profile") != self.preset:
-            raise N.NightlyError(f"perf rank {case['rank']}: receipt is for {b.get('fn64_sha')} / {b.get('profile')}")
+                                 f"see {build_log}") from None
+        finally:
+            tmp.unlink(missing_ok=True)
+        if not isinstance(b, dict) or b.get("fn64_sha") != self.sha or b.get("profile") != self.preset:
+            out.unlink(missing_ok=True)
+            got_sha = b.get("fn64_sha") if isinstance(b, dict) else None
+            got_prof = b.get("profile") if isinstance(b, dict) else None
+            raise N.NightlyError(f"perf rank {case['rank']}: receipt is for {got_sha} / {got_prof}")
         if b.get("status") == "built" and rc == 0 and out.is_file():
             b["binary_sha256"] = sha256(out)
         elif not (b.get("status") == "refused" and rc == 1 and not out.exists()):
+            out.unlink(missing_ok=True)
             raise N.NightlyError(f"perf rank {case['rank']}: build-aot-probe exited {rc} with status {b.get('status')!r}")
+        b.update({
+            "discover_sha256": expected_inputs["discover_sha256"],
+            "k10_artifacts_sha256": expected_inputs["k10_artifacts_sha256"],
+            "rom_sha256": expected_inputs["rom_sha256"],
+        })
         N.write_json(receipt, b)
-        tmp.unlink()
         return b
 
     # -- measuring --

@@ -565,6 +565,86 @@ TIMING_FIELDS = ("elapsed", "elapsed_s", "elapsed_secs", "secs", "cpu", "fields_
                  "fields_per_second", "pump_thread_cpu_ms_per_field", "ms_per_vi", "trials_ms", "field_cpu_ns", "load1")
 
 
+STAGE_D_NON_REUSABLE_BLOCKERS = frozenset({
+    "timeout",
+    "probe_timeout",
+    "probe_missing",
+    "control_missing",
+    "no_record",
+    "short_run",
+    "nondeterministic",
+    "muted_run_failed",
+})
+STAGE_D_CRASH_BLOCKER_PREFIXES = ("crash:", "late_crash:", "probe_crash:")
+
+
+def _stage_d_verdict_complete(row) -> bool:
+    """Validate that a stored Stage D row holds a complete, non-crashing, non-truncated verdict."""
+    if measured_tier(row) is None:
+        return False
+    if row["signature_class"] in ("panic", "signal", "timeout"):
+        return False
+    blocker = row["d_blocker"]
+    if blocker is not None:
+        if blocker.startswith(STAGE_D_CRASH_BLOCKER_PREFIXES) or blocker in STAGE_D_NON_REUSABLE_BLOCKERS:
+            return False
+    try:
+        raw = json.loads(row["raw"] or "")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(raw, dict) or not raw:
+        return False
+    for key in ("d0", "d1", "d2"):
+        if not isinstance(raw.get(key), bool):
+            return False
+    if not raw["d0"]:
+        return False
+    if raw.get("timed_out") is not False:
+        return False
+    if raw.get("crash") is not None or raw.get("control_crash") is not None:
+        return False
+    fields = raw.get("fields")
+    if isinstance(fields, bool) or not isinstance(fields, int) or fields <= 0:
+        return False
+    raw_blocker = raw.get("blocker")
+    if raw_blocker is not None:
+        if not isinstance(raw_blocker, str) or not raw_blocker:
+            return False
+        if raw_blocker.startswith(STAGE_D_CRASH_BLOCKER_PREFIXES) or raw_blocker in STAGE_D_NON_REUSABLE_BLOCKERS:
+            return False
+    if not raw["d2"] and not raw_blocker:
+        return False
+    for detail_key in ("d1_detail", "probe_detail"):
+        detail = raw.get(detail_key)
+        if isinstance(detail, dict) and detail.get("verdict") in ("muted_run_failed", "nondeterministic"):
+            return False
+    return True
+
+
+def _aot_parity_row_reusable(row) -> bool:
+    """For aot-600f parity rows, require explicit parity pass with both arms complete and not timed out."""
+    try:
+        raw = json.loads(row["raw"] or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("timed_out") or raw.get("aot_timed_out") or raw.get("dynamic_timed_out"):
+        return False
+    if "parity_ok" in raw or "parity_status" in raw:
+        if raw.get("parity_ok") is not True or raw.get("parity_status") != "pass":
+            return False
+        if raw.get("parity_counters_match") is not True or raw.get("parity_checkpoints_match") is not True:
+            return False
+        if raw.get("aot_complete", True) is not True or raw.get("dynamic_complete", True) is not True:
+            return False
+        if raw.get("aot_outcome", raw.get("outcome")) != "completed":
+            return False
+        if raw.get("dynamic_outcome", "completed") != "completed":
+            return False
+    return True
+
+
 def reusable(row, kind: str) -> bool:
     """A complete correctness result: keyed, measured, and not cut short by a
     timeout. Perf rows are timings and are never reused."""
@@ -573,13 +653,10 @@ def reusable(row, kind: str) -> bool:
     if sig.signature_class(row["signature"]) == "timeout":
         return False
     if kind == "stage-d":
-        return measured_tier(row) is not None and row["d_blocker"] not in (
-            "timeout",
-            "probe_timeout",
-            "probe_missing",
-            "control_missing",
-        )
+        return _stage_d_verdict_complete(row)
     if row["rc"] in (None, -999):
+        return False
+    if kind == "aot-600f" and not _aot_parity_row_reusable(row):
         return False
     return kind not in RUNTIME_KINDS or stage_reached(row, kind) is not None
 

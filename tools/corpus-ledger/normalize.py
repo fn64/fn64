@@ -600,7 +600,7 @@ def stage_d_results(snap: Snapshot) -> list[Result]:
         elif v.get("blocker"):
             res.signature = f"stage-d:{v['blocker']}"
         res.signature_class = sig.signature_class(res.signature)
-        res.raw = json.dumps({k: val for k, val in v.items() if k not in ("snaps",)}, sort_keys=True)
+        res.raw = json.dumps(v, sort_keys=True)
         out.append(res)
     return out
 

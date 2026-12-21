@@ -1,24 +1,32 @@
 """The nightly `aot-parity` job: lightweight 600-field AOT-vs-Dynamic parity check.
 
-Selects up to ~20 ROMs per night from the convergence of Stage A (cold) and Stage D:
-  1. New Stage A ∩ Stage D1 entries not yet verified under `aot-600f` on a prior main run.
+Selects up to 20 ROMs per night from the convergence of Stage A (cold) and Stage D:
+  1. New Stage A ∩ Stage D1 entries not yet parity-verified (`parity_ok: true`) under
+     `aot-600f` on a prior main run.
   2. Pinned canaries (up to 5, from the job's `canaries` file or `canaries-v1.json`).
   3. A deterministic rotating slice of 15 from Stage A ∩ Stage D2 (covering the full
      converged pool roughly every 10 nights).
 
 For each selected ROM, reuses `PerfJob`'s `work_dir` to build the AOT probe at the job's
-preset, replays the first 600 fields of Stage D's recorded input holds (or neutral zero
-pads if no Stage D trace is on disk) on both dynamic K10 and AOT, and compares:
-  - exit 0 / outcome == "completed"
+preset, restores the actual Stage D driven input holds (refusing with `missing_replay`
+rather than falling back to neutral pads when trace evidence is unavailable), replays the
+first 600 fields on both dynamic K10 and AOT, and compares:
+  - exit 0 / outcome == "completed" / vi_fields == 600 / not timed_out on BOTH arms
   - vi_fields, gfx_tasks, first_nonuniform_field
   - checkpoint frame hashes at fields 120, 300, and 600
   - ms/VI on both paths
 
-Rows record to the ledger under kind `aot-600f` with a complete `--identity`, so an
-unchanged main sha reuses 100% of cached rows without rebuilding or executing ROMs.
+Rows record to the ledger under kind `aot-600f` with a complete `--identity` keyed on
+both AOT and Dynamic binaries plus the replay inputs digest, so an unchanged main sha and
+unchanged replay inputs reuse cached passing parity rows cleanly.
+
+CLI comparison mode (used by `tools/cluster-packet.py repro` for `aot-parity` packets):
+    python3 tools/corpus-ledger/nightly_aot_parity.py compare \\
+        --rom <rom> --replay <pads-600f.json> --dynamic-bin <k10-probe> --aot-bin <aot-bin>
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -26,8 +34,13 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 from datetime import date as _date
 from pathlib import Path
+
+_LEDGER_DIR = Path(__file__).resolve().parent
+if str(_LEDGER_DIR) not in sys.path:
+    sys.path.insert(0, str(_LEDGER_DIR))
 
 import nightly as N
 import nightly_perf
@@ -39,20 +52,40 @@ CHECKPOINTS = (120, 300, 600)
 ROTATING_SLICE = 15
 MAX_CANARIES = 5
 DEFAULT_MAX_ROMS = 20
+MAX_ROMS_CEILING = 20
 PARITY_POLICY = "aot-600f-stage-d-holds-v1"
 PARITY_ROW_SCHEMA = "fn64.aot-parity-600f.v1"
 DEFAULT_CANARIES = N.PM_STATE / "fn64-corpus-audit/canaries-v1.json"
 
 
-def aot_parity_identity(sha: str, preset: str, k10_artifacts_sha: str | None = None) -> dict:
+def replay_inputs_digest(pads_shas: dict[str, str]) -> str:
+    """Deterministic SHA-256 digest covering every ROM's resolved replay pads."""
+    canonical = json.dumps(
+        {k.lower(): v.lower() for k, v in sorted(pads_shas.items())},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def aot_parity_identity(
+    sha: str,
+    preset: str,
+    aot_builder_sha: str,
+    k10_artifacts_sha: str,
+    dynamic_k10_sha: str,
+    replay_inputs_sha: str,
+) -> dict:
     """Everything besides the discover binary a parity result depends on (store.parse_identity)."""
     knobs = [
         f"--fields={FIELDS}",
         f"--profile={preset}",
         f"checkpoints={','.join(map(str, CHECKPOINTS))}",
+        f"aot_builder_sha256={aot_builder_sha}",
+        f"k10_artifacts_sha256={k10_artifacts_sha}",
+        f"dynamic_k10_sha256={dynamic_k10_sha}",
+        f"replay_inputs_sha256={replay_inputs_sha}",
     ]
-    if k10_artifacts_sha:
-        knobs.append(f"k10_artifacts_sha256={k10_artifacts_sha}")
     return {
         "base": sha,
         "horizon_fields": FIELDS,
@@ -95,20 +128,23 @@ def select_parity_roms(
     rotating_slice: int = ROTATING_SLICE,
     max_roms: int = DEFAULT_MAX_ROMS,
 ) -> list[tuple[str, str]]:
-    """Deterministic selection of (sha256, selection_bucket) pairs up to `max_roms`.
+    """Deterministic selection of (sha256, selection_bucket) pairs up to `min(max_roms, 20)`.
 
     Priority order:
       1. `new_d1`: Stage A ∩ Stage D1 ROMs not in `prior_verified`.
       2. `canary`: pinned canaries present in Stage A ∩ Stage D1 (up to MAX_CANARIES).
       3. `rotating_d2`: deterministic rotating slice of `rotating_slice` from Stage A ∩ Stage D2.
     """
+    cap = max(0, min(int(max_roms), MAX_ROMS_CEILING))
+    if cap == 0:
+        return []
     a_and_d1 = sorted(stage_a_pass & stage_d1)
     a_and_d2 = sorted(stage_a_pass & stage_d2)
     selected: list[tuple[str, str]] = []
     seen: set[str] = set()
 
     def add(sha: str, bucket: str) -> None:
-        if sha not in seen and len(selected) < max_roms:
+        if sha not in seen and len(selected) < cap:
             seen.add(sha)
             selected.append((sha, bucket))
 
@@ -124,12 +160,12 @@ def select_parity_roms(
             add(sha, "canary")
             canary_added += 1
 
-    if a_and_d2 and rotating_slice > 0 and len(selected) < max_roms:
+    if a_and_d2 and rotating_slice > 0 and len(selected) < cap:
         n = len(a_and_d2)
         start = (day_ordinal(night_name) * rotating_slice) % n
         picked = 0
         for offset in range(n):
-            if picked >= rotating_slice or len(selected) >= max_roms:
+            if picked >= rotating_slice or len(selected) >= cap:
                 break
             sha = a_and_d2[(start + offset) % n]
             if sha not in seen:
@@ -163,28 +199,45 @@ def mean_ms_per_vi(record: dict) -> float | None:
     return round(statistics.mean(valid) / 1e6, 4) if valid else None
 
 
-def compare_records(dyn: dict, aot: dict, dyn_rc: int, aot_rc: int) -> dict:
+def _arm_timed_out(rec: dict, rc: int) -> bool:
+    return rc == -15 or bool(rec.get("timed_out")) or rec.get("outcome") == "timeout"
+
+
+def _arm_complete(rec: dict, rc: int, timed_out: bool, fields: int) -> bool:
+    return (
+        rc == 0
+        and not timed_out
+        and rec.get("outcome") == "completed"
+        and rec.get("vi_fields") == fields
+    )
+
+
+def compare_records(dyn: dict, aot: dict, dyn_rc: int, aot_rc: int, *, fields: int = FIELDS) -> dict:
     """Compare dynamic and AOT 600-field probe records into parity verdict fields."""
     dyn_cp = checkpoint_hashes(dyn.get("frame_hashes"))
     aot_cp = checkpoint_hashes(aot.get("frame_hashes"))
     counters_dyn = {k: dyn.get(k) for k in ("vi_fields", "gfx_tasks", "first_nonuniform_field")}
     counters_aot = {k: aot.get(k) for k in ("vi_fields", "gfx_tasks", "first_nonuniform_field")}
-    counters_match = (
-        aot_rc == 0
-        and dyn_rc == 0
-        and aot.get("outcome") == "completed"
-        and dyn.get("outcome") == "completed"
-        and counters_aot == counters_dyn
-    )
+
+    aot_to = _arm_timed_out(aot, aot_rc)
+    dyn_to = _arm_timed_out(dyn, dyn_rc)
+    aot_complete = _arm_complete(aot, aot_rc, aot_to, fields)
+    dyn_complete = _arm_complete(dyn, dyn_rc, dyn_to, fields)
+
+    counters_match = aot_complete and dyn_complete and counters_aot == counters_dyn
     checkpoints_match = (
         counters_match
         and all(v is not None for v in aot_cp.values())
         and aot_cp == dyn_cp
     )
     diff_field = first_frame_diff(dyn.get("frame_hashes"), aot.get("frame_hashes"))
-    if aot_rc != 0 or aot.get("outcome") != "completed":
+    if aot_to:
+        status = "aot_timeout"
+    elif dyn_to:
+        status = "dynamic_timeout"
+    elif not aot_complete:
         status = "aot_crash"
-    elif dyn_rc != 0 or dyn.get("outcome") != "completed":
+    elif not dyn_complete:
         status = "dynamic_crash"
     elif not counters_match:
         status = "counter_mismatch"
@@ -192,6 +245,8 @@ def compare_records(dyn: dict, aot: dict, dyn_rc: int, aot_rc: int) -> dict:
         status = "frame_divergence"
     else:
         status = "pass"
+    aot_outcome = aot.get("outcome") or ("timeout" if aot_to else ("completed" if aot_rc == 0 else "failed"))
+    dyn_outcome = dyn.get("outcome") or ("timeout" if dyn_to else ("completed" if dyn_rc == 0 else "failed"))
     return {
         "parity_ok": status == "pass",
         "parity_status": status,
@@ -203,6 +258,15 @@ def compare_records(dyn: dict, aot: dict, dyn_rc: int, aot_rc: int) -> dict:
         "dynamic_counters": counters_dyn,
         "aot_ms_per_vi": mean_ms_per_vi(aot),
         "dynamic_ms_per_vi": mean_ms_per_vi(dyn),
+        "aot_rc": aot_rc,
+        "dynamic_rc": dyn_rc,
+        "aot_outcome": aot_outcome,
+        "dynamic_outcome": dyn_outcome,
+        "aot_timed_out": aot_to,
+        "dynamic_timed_out": dyn_to,
+        "aot_complete": aot_complete,
+        "dynamic_complete": dyn_complete,
+        "timed_out": aot_to or dyn_to,
     }
 
 
@@ -218,6 +282,54 @@ def _extract_failure_details(text: str, rc: int) -> dict:
     return out
 
 
+def _is_verified_parity_raw(raw: dict) -> bool:
+    """Explicit parity-pass evidence: both arms completed, not timed out, counters & checkpoints matched."""
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("timed_out") or raw.get("aot_timed_out") or raw.get("dynamic_timed_out"):
+        return False
+    if raw.get("parity_ok") is not True or raw.get("parity_status") != "pass":
+        return False
+    if raw.get("parity_counters_match") is not True or raw.get("parity_checkpoints_match") is not True:
+        return False
+    if raw.get("aot_complete", True) is not True or raw.get("dynamic_complete", True) is not True:
+        return False
+    if raw.get("aot_outcome", raw.get("outcome")) != "completed":
+        return False
+    if raw.get("dynamic_outcome", "completed") != "completed":
+        return False
+    return True
+
+
+def _load_driven_holds(path: Path) -> list[dict] | None:
+    """Load non-empty Stage D driven holds from a run.json, or None if missing/malformed."""
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    trace = doc.get("trace")
+    if not isinstance(trace, dict):
+        return None
+    holds = trace.get("holds")
+    if not isinstance(holds, list) or not holds:
+        return None
+    for h in holds:
+        if not isinstance(h, dict):
+            return None
+        if not isinstance(h.get("from"), int) or not isinstance(h.get("to"), int):
+            return None
+        if not isinstance(h.get("buttons"), int):
+            return None
+        stick = h.get("stick")
+        if not (isinstance(stick, list) and len(stick) == 2 and all(isinstance(v, int) for v in stick)):
+            return None
+    return holds
+
+
 class AotParityJob:
     def __init__(self, night: "N.Night", job: dict):
         self.night, self.job = night, job
@@ -225,7 +337,8 @@ class AotParityJob:
         self.jdir = N.private_dir(night.dir / job["id"])
         self.rows = self.jdir / "aot-600f.jsonl"
         self.preset = job.get("preset", N.PERF_PRESET)
-        self.max_roms = int(job.get("max_roms", DEFAULT_MAX_ROMS))
+        requested_max = int(job.get("max_roms", DEFAULT_MAX_ROMS))
+        self.max_roms = max(1, min(requested_max, MAX_ROMS_CEILING))
         self.rotating_slice = int(job.get("rotating_slice", ROTATING_SLICE))
 
     def _stage_a_passes(self) -> set[str]:
@@ -296,15 +409,28 @@ class AotParityJob:
             conn.close()
 
     def _prior_verified_aot_600f(self) -> set[str]:
+        """ROMs with explicit recorded parity-pass evidence (`parity_ok: true`, both arms
+        completed without timeout) on a prior main `aot-600f` run."""
         conn = self._ledger_connect()
         if conn is None:
             return set()
         try:
             rows = conn.execute(
-                "SELECT DISTINCT x.rom_sha256 FROM results x JOIN runs r USING (run_id) "
-                "WHERE r.scope='main' AND r.kind='aot-600f' AND x.rc=0"
+                "SELECT x.rom_sha256, x.raw, x.timed_out FROM results x JOIN runs r USING (run_id) "
+                "WHERE r.scope='main' AND r.kind='aot-600f' AND x.rc=0 "
+                "AND (x.timed_out IS NULL OR x.timed_out=0)"
             ).fetchall()
-            return {r[0] for r in rows}
+            verified: set[str] = set()
+            for rom, raw_text, timed_out in rows:
+                if timed_out or not raw_text:
+                    continue
+                try:
+                    raw = json.loads(raw_text)
+                except ValueError:
+                    continue
+                if _is_verified_parity_raw(raw):
+                    verified.add(rom)
+            return verified
         finally:
             conn.close()
 
@@ -321,17 +447,87 @@ class AotParityJob:
             return []
         return [c["sha256"] for c in entries if isinstance(c, dict) and isinstance(c.get("sha256"), str)]
 
-    def _pads_for(self, sha: str, work: Path) -> Path:
-        holds: list[dict] = []
-        driven = self.night.dir / "stage-d" / "runs" / sha[:12] / "driven" / "run.json"
-        if driven.is_file():
-            try:
-                holds = json.loads(driven.read_text()).get("trace", {}).get("holds") or []
-            except ValueError:
-                holds = []
+    def _stage_d_run_source_dir(self, run_id: int) -> Path | None:
+        conn = self._ledger_connect()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute("SELECT source_file FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        finally:
+            conn.close()
+        if not row or not row["source_file"]:
+            return None
+        p = Path(os.path.expanduser(row["source_file"]))
+        if p.is_file() and p.name == "verdicts.json":
+            p = p.parent
+        return p if p.is_dir() else None
+
+    def _latest_ledger_stage_d_driven(self, sha: str) -> Path | None:
+        conn = self._ledger_connect()
+        if conn is None:
+            return None
+        try:
+            rows = conn.execute(
+                "SELECT r.source_file FROM results x JOIN runs r USING (run_id) "
+                "WHERE r.scope='main' AND r.kind='stage-d' AND x.rom_sha256=? "
+                "ORDER BY r.run_id DESC",
+                (sha,),
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            sf = row["source_file"]
+            if not sf:
+                continue
+            p = Path(os.path.expanduser(sf))
+            if p.is_file() and p.name == "verdicts.json":
+                p = p.parent
+            cand = p / "runs" / sha[:12] / "driven" / "run.json"
+            if cand.is_file():
+                return cand
+        return None
+
+    def _resolve_stage_d_driven(self, sha: str, sd_verdicts: dict | None = None) -> tuple[list[dict], Path] | None:
+        """Locate and validate the actual Stage D driven replay trace for `sha`, following
+        `reused_from.run_id` and ledger main `stage-d` history when Stage D was reused."""
+        candidates: list[Path] = [self.night.dir / "stage-d" / "runs" / sha[:12] / "driven" / "run.json"]
+        if sd_verdicts is None:
+            sd_path = self.night.dir / "stage-d" / "verdicts.json"
+            if sd_path.is_file():
+                try:
+                    sd_verdicts = json.loads(sd_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    sd_verdicts = {}
+        if isinstance(sd_verdicts, dict):
+            v = sd_verdicts.get(sha)
+            rf = v.get("reused_from") if isinstance(v, dict) else None
+            if isinstance(rf, dict) and rf.get("run_id") is not None:
+                sdir = self._stage_d_run_source_dir(int(rf["run_id"]))
+                if sdir is not None:
+                    candidates.append(sdir / "runs" / sha[:12] / "driven" / "run.json")
+        if ledger_cand := self._latest_ledger_stage_d_driven(sha):
+            candidates.append(ledger_cand)
+
+        seen: set[Path] = set()
+        for cand in candidates:
+            if cand in seen:
+                continue
+            seen.add(cand)
+            holds = _load_driven_holds(cand)
+            if holds is not None:
+                return holds, cand
+        return None
+
+    def _prepare_replay(self, sha: str, work: Path, sd_verdicts: dict | None = None) -> tuple[Path, str, Path] | None:
+        """Materialize 600-field pads from actual Stage D driven holds, or None if unavailable.
+        Never falls back to neutral zero pads."""
+        resolved = self._resolve_stage_d_driven(sha, sd_verdicts)
+        if resolved is None:
+            return None
+        holds, driven_path = resolved
         pads_path = work / "pads-600f.json"
         N.write_json(pads_path, pads_from_holds(holds, FIELDS))
-        return pads_path
+        return pads_path, N.file_sha256(pads_path), driven_path
 
     def _run_probe(self, binary: Path, rom: Path, pads: Path, record: Path, label: str, src: Path) -> tuple[int, dict, str]:
         record.unlink(missing_ok=True)
@@ -346,6 +542,7 @@ class AotParityJob:
             ],
             src,
         )
+        wait_budget = 0 if os.environ.get("FN64_RUN_SLOT") == "off" else nightly_perf.SLOT_WAIT_S
         try:
             p = subprocess.run(
                 cmd,
@@ -353,7 +550,7 @@ class AotParityJob:
                 capture_output=True,
                 text=True,
                 errors="replace",
-                timeout=TIMEOUT_S + 120 + nightly_perf.SLOT_WAIT_S,
+                timeout=TIMEOUT_S + 120 + wait_budget,
             )
             rc, text = p.returncode, (p.stdout + p.stderr).replace(str(rom), "<rom>")
         except subprocess.TimeoutExpired:
@@ -369,32 +566,114 @@ class AotParityJob:
                 data = {}
         return rc, data, text
 
-    def measure_one(self, entry: dict, bucket: str, discover: Path, k10_msgs: Path, dynamic: Path, src: Path) -> dict:
+    def _error_row(
+        self,
+        *,
+        sha: str,
+        bucket: str,
+        status: str,
+        reason: str,
+        rc: int = 1,
+        timed_out: bool = False,
+        extra: dict | None = None,
+    ) -> dict:
+        row = {
+            "sha256": sha,
+            "fn64_sha": self.night.sha,
+            "mode": "aot",
+            "preset": self.preset,
+            "selection_bucket": bucket,
+            "rc": rc,
+            "outcome": "timeout" if timed_out else status,
+            "timed_out": timed_out,
+            "aot_timed_out": timed_out and status == "aot_timeout",
+            "dynamic_timed_out": timed_out and status == "dynamic_timeout",
+            "aot_complete": False,
+            "dynamic_complete": False,
+            "vi_irqs": 0,
+            "vi_fields": 0,
+            "gfx_tasks": 0,
+            "parity_ok": False,
+            "parity_status": status,
+            "parity_counters_match": False,
+            "parity_checkpoints_match": False,
+            "err_tail": reason[:300],
+        }
+        if extra:
+            row.update(extra)
+        return row
+
+    def measure_one(
+        self,
+        entry: dict,
+        bucket: str,
+        discover: Path,
+        k10_msgs: Path,
+        dynamic: Path,
+        src: Path,
+        *,
+        pads: Path | None = None,
+        pads_sha: str | None = None,
+        discover_sha: str | None = None,
+        dynamic_sha: str | None = None,
+    ) -> dict:
         sha = entry["sha256"]
         rom = Path(entry["path"])
         rdir = N.private_dir(self.jdir / sha[:12])
-        pads = self._pads_for(sha, rdir)
-        case = {"rank": f"parity-{sha[:12]}"}
-        b = self.perf.build(case, rom, discover, k10_msgs, src)
+        discover_sha = discover_sha or N.file_sha256(discover)
+        dynamic_sha = dynamic_sha or N.file_sha256(dynamic)
+        if pads is None or pads_sha is None:
+            prep = self._prepare_replay(sha, rdir)
+            if prep is None:
+                return self._error_row(
+                    sha=sha,
+                    bucket=bucket,
+                    status="missing_replay",
+                    reason=f"missing Stage D driven replay trace for {sha[:12]}",
+                    extra={
+                        "aot_builder_sha256": discover_sha,
+                        "dynamic_binary_sha256": dynamic_sha,
+                        "dynamic_binary": str(dynamic),
+                    },
+                )
+            pads, pads_sha, _driven_path = prep
+        case = {"rank": f"parity-{sha[:12]}", "sha256": sha}
         base = {
             "sha256": sha,
             "fn64_sha": self.night.sha,
             "mode": "aot",
             "preset": self.preset,
             "selection_bucket": bucket,
+            "replay_path": str(pads),
+            "replay_sha256": pads_sha,
+            "aot_builder_sha256": discover_sha,
+            "dynamic_binary_sha256": dynamic_sha,
+            "dynamic_binary": str(dynamic),
         }
+        try:
+            b = self.perf.build(case, rom, discover, k10_msgs, src)
+        except (KeyboardInterrupt, SystemExit, N.WindowClosed, N.JobPaused):
+            raise
+        except (N.NightlyError, OSError, ValueError) as err:
+            msg = str(err).replace(str(rom), "<rom>")
+            is_to = "timed out" in msg.lower()
+            return self._error_row(
+                sha=sha,
+                bucket=bucket,
+                status="aot_timeout" if is_to else "build_error",
+                reason=msg,
+                rc=-15 if is_to else 1,
+                timed_out=is_to,
+                extra={k: v for k, v in base.items() if k not in ("sha256", "fn64_sha", "mode", "preset", "selection_bucket")},
+            )
         if b.get("status") != "built":
-            return {
-                **base,
-                "rc": 1,
-                "outcome": "build_refused",
-                "vi_irqs": 0,
-                "vi_fields": 0,
-                "gfx_tasks": 0,
-                "parity_ok": False,
-                "parity_status": "build_refused",
-                "err_tail": str(b.get("reason") or "AOT build refused")[:300],
-            }
+            return self._error_row(
+                sha=sha,
+                bucket=bucket,
+                status="build_refused",
+                reason=str(b.get("reason") or "AOT build refused"),
+                extra={k: v for k, v in base.items() if k not in ("sha256", "fn64_sha", "mode", "preset", "selection_bucket")},
+            )
         aot_bin = self.perf.work / "bin" / self.night.sha[:12] / case["rank"]
         dyn_rc, dyn_rec, _dyn_log = self._run_probe(
             dynamic, rom, pads, rdir / "dynamic-record.json", f"parity-dyn-{sha[:12]}", src
@@ -404,12 +683,13 @@ class AotParityJob:
         )
         parity = compare_records(dyn_rec, aot_rec, dyn_rc, aot_rc)
         first_nu = aot_rec.get("first_nonuniform_field")
+        effective_rc = aot_rc if aot_rc != 0 else (dyn_rc if dyn_rc != 0 else 0)
         row = {
             **base,
             "binary_sha256": b.get("binary_sha256"),
-            "rc": aot_rc,
-            "outcome": aot_rec.get("outcome") or ("completed" if aot_rc == 0 else "failed"),
-            "timed_out": aot_rc == -15 or bool(aot_rec.get("timed_out")),
+            "aot_binary": str(aot_bin),
+            "rc": effective_rc,
+            "outcome": "completed" if parity["parity_ok"] else ("timeout" if parity["timed_out"] else parity["parity_status"]),
             "vi_fields": aot_rec.get("vi_fields"),
             "vi_irqs": aot_rec.get("vi_irqs", aot_rec.get("vi_fields")),
             "gfx_tasks": aot_rec.get("gfx_tasks"),
@@ -449,21 +729,139 @@ class AotParityJob:
             else set()
         )
         buckets = dict(picked)
-        todo = [index[sha] for sha, _ in picked if sha not in done]
         src = self.perf.src()
         discover, k10_msgs = self.perf.tools(src, k10=True)
-        flags = f"--fields {FIELDS} --profile {self.preset}"
-        ident = aot_parity_identity(self.night.sha, self.preset, N.file_sha256(k10_msgs))
+        dynamic = self.night.binary("k10-probe")
+        discover_sha = N.file_sha256(discover)
+        k10_artifacts_sha = N.file_sha256(k10_msgs)
+        dynamic_sha = N.file_sha256(dynamic)
+
+        sd_verdicts: dict | None = None
+        sd_path = self.night.dir / "stage-d" / "verdicts.json"
+        if sd_path.is_file():
+            try:
+                sd_verdicts = json.loads(sd_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                sd_verdicts = {}
+
+        # Restore actual Stage D driven replay traces for every picked ROM BEFORE reuse/identity.
+        replays: dict[str, tuple[Path, str]] = {}
+        missing_replay_shas: list[str] = []
+        for sha, _ in picked:
+            rdir = N.private_dir(self.jdir / sha[:12])
+            prep = self._prepare_replay(sha, rdir, sd_verdicts)
+            if prep is None:
+                missing_replay_shas.append(sha)
+            else:
+                replays[sha] = (prep[0], prep[1])
+
+        for sha in missing_replay_shas:
+            if sha not in done:
+                N.log(self.night.dir, f"{self.job['id']}: refusing {sha[:12]}: missing Stage D driven replay trace")
+                N.append_jsonl(
+                    self.rows,
+                    self._error_row(
+                        sha=sha,
+                        bucket=buckets[sha],
+                        status="missing_replay",
+                        reason=f"missing Stage D driven replay trace for {sha[:12]}",
+                        extra={
+                            "aot_builder_sha256": discover_sha,
+                            "dynamic_binary_sha256": dynamic_sha,
+                            "dynamic_binary": str(dynamic),
+                        },
+                    ),
+                )
+                done.add(sha)
+
+        pads_shas = {sha: psha for sha, (_, psha) in replays.items()}
+        replay_digest = replay_inputs_digest(pads_shas)
+        flags = (
+            f"--fields {FIELDS} --profile {self.preset} "
+            f"--aot-builder-sha256={discover_sha} --dynamic-k10-sha256={dynamic_sha}"
+        )
+        ident = aot_parity_identity(
+            self.night.sha,
+            self.preset,
+            discover_sha,
+            k10_artifacts_sha,
+            dynamic_sha,
+            replay_digest,
+        )
         keyed = ["--policy", PARITY_POLICY, "--seed", "none", f"--identity={json.dumps(ident)}"]
-        described = ["--mode", "aot", "--binary", N.file_sha256(discover), f"--flags={flags}", *keyed]
+        described = ["--mode", "aot", "--binary", discover_sha, f"--flags={flags}", *keyed]
+
+        todo = [index[sha] for sha, _ in picked if sha not in done and sha in replays]
+        reused_count = 0
         if todo and self.job.get("reuse", True):
-            todo = self.night.reuse(self.job, described, todo, self.rows, census_dir=None)
-        N.log(self.night.dir, f"{self.job['id']}: {len(todo)} ROMs to check, {len(picked) - len(todo)} done/reused")
-        if todo:
-            dynamic = self.night.binary("k10-probe")
-            for entry in todo:
-                row = self.measure_one(entry, buckets[entry["sha256"]], discover, k10_msgs, dynamic, src)
+            found = self.night.reuse_query(self.job, described, [e["sha256"] for e in todo])
+            taken: set[str] = set()
+            for item in found:
+                sha = item["rom"]
+                row = item["row"]
+                if not _is_verified_parity_raw(row):
+                    continue
+                if row.get("replay_sha256") != replays[sha][1]:
+                    continue
+                if row.get("dynamic_binary_sha256") not in (None, dynamic_sha):
+                    continue
+                row["replay_path"] = str(replays[sha][0])
+                row["replay_sha256"] = replays[sha][1]
+                row["dynamic_binary"] = str(dynamic)
+                row["dynamic_binary_sha256"] = dynamic_sha
                 N.append_jsonl(self.rows, row)
+                taken.add(sha)
+            reused_count = len(taken)
+            js = self.night.job_state(self.job["id"])
+            js["reused"] = js.get("reused", 0) + reused_count
+            self.night.save()
+            if taken:
+                runs = sorted({
+                    f"#{item['row']['reused_from']['run_id']}"
+                    for item in found
+                    if item["rom"] in taken and item["row"].get("reused_from")
+                })
+                N.log(self.night.dir, f"{self.job['id']}: {reused_count} ROMs reused from main run(s) {', '.join(runs)}")
+            todo = [e for e in todo if e["sha256"] not in taken]
+
+        N.log(self.night.dir, f"{self.job['id']}: {len(todo)} ROMs to check, {reused_count} reused, "
+                              f"{len(missing_replay_shas)} missing replay")
+        for entry in todo:
+            sha = entry["sha256"]
+            pads_path, pads_sha = replays[sha]
+            try:
+                row = self.measure_one(
+                    entry,
+                    buckets[sha],
+                    discover,
+                    k10_msgs,
+                    dynamic,
+                    src,
+                    pads=pads_path,
+                    pads_sha=pads_sha,
+                    discover_sha=discover_sha,
+                    dynamic_sha=dynamic_sha,
+                )
+            except (KeyboardInterrupt, SystemExit, N.WindowClosed, N.JobPaused):
+                raise
+            except (N.NightlyError, OSError, ValueError) as err:
+                msg = str(err).replace(entry["path"], "<rom>")
+                N.log(self.night.dir, f"{self.job['id']}: isolated error on {sha[:12]}: {msg[:200]}")
+                row = self._error_row(
+                    sha=sha,
+                    bucket=buckets[sha],
+                    status="build_error",
+                    reason=msg,
+                    extra={
+                        "replay_path": str(pads_path),
+                        "replay_sha256": pads_sha,
+                        "aot_builder_sha256": discover_sha,
+                        "dynamic_binary_sha256": dynamic_sha,
+                        "dynamic_binary": str(dynamic),
+                    },
+                )
+            N.append_jsonl(self.rows, row)
+
         self.night.record(
             self.job,
             self.rows,
@@ -473,3 +871,149 @@ class AotParityJob:
             described=keyed,
         )
         return [self.rows]
+
+
+def _run_standalone_probe(
+    binary: Path,
+    rom: Path,
+    replay: Path,
+    record: Path,
+    *,
+    fields: int,
+    timeout_s: int,
+) -> tuple[int, dict, str]:
+    cmd = [
+        str(binary),
+        "--rom", str(rom),
+        "--fields", str(fields),
+        "--timeout-secs", str(timeout_s),
+        "--field-replay", str(replay),
+        "--record", str(record),
+    ]
+    try:
+        p = subprocess.run(
+            cmd,
+            env=nightly_perf.clean_env(**nightly_perf.RUN_ENV),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_s + 60,
+        )
+        rc, text = p.returncode, (p.stdout + p.stderr).replace(str(rom), "<rom>")
+    except subprocess.TimeoutExpired:
+        rc, text = -15, "timeout"
+    data: dict = {}
+    if record.is_file():
+        try:
+            loaded = json.loads(record.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+    return rc, data, text
+
+
+def run_compare(argv: list[str]) -> int:
+    """Two-arm AOT-vs-Dynamic parity comparison runner used by `cluster-packet.py repro`."""
+    ap = argparse.ArgumentParser(prog="nightly_aot_parity.py compare")
+    ap.add_argument("--rom", required=True)
+    ap.add_argument("--replay", required=True)
+    ap.add_argument("--dynamic-bin", required=True)
+    ap.add_argument("--aot-bin", required=True)
+    ap.add_argument("--discover-bin", default=None)
+    ap.add_argument("--k10-artifacts", default=None)
+    ap.add_argument("--preset", default=N.PERF_PRESET)
+    ap.add_argument("--fields", type=int, default=FIELDS)
+    ap.add_argument("--timeout-secs", type=int, default=120)
+    args = ap.parse_args(argv)
+
+    rom = Path(args.rom).expanduser()
+    replay = Path(args.replay).expanduser()
+    dyn_bin = Path(args.dynamic_bin).expanduser()
+    aot_bin = Path(args.aot_bin).expanduser()
+
+    if not rom.is_file():
+        print("aot-parity compare: ROM file not found", file=sys.stderr)
+        return 2
+    if not replay.is_file():
+        print(f"aot-parity compare: replay file not found: {replay}", file=sys.stderr)
+        return 2
+    try:
+        pads = json.loads(replay.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        print(f"aot-parity compare: unreadable replay file: {err}", file=sys.stderr)
+        return 2
+    if not isinstance(pads, list) or len(pads) < args.fields:
+        print(f"aot-parity compare: invalid replay pads (need list of >= {args.fields} fields)", file=sys.stderr)
+        return 2
+    if not dyn_bin.is_file():
+        print(f"aot-parity compare: dynamic K10 binary not found: {dyn_bin}", file=sys.stderr)
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="fn64-aot-parity-") as td:
+        tdir = Path(td)
+        os.chmod(tdir, 0o700)
+        if not aot_bin.is_file():
+            if not (args.discover_bin and args.k10_artifacts and Path(args.discover_bin).is_file()
+                    and Path(args.k10_artifacts).is_file()):
+                print(f"aot-parity compare: AOT binary not found: {aot_bin}", file=sys.stderr)
+                return 2
+            aot_bin = tdir / "aot-probe"
+            build_cmd = [
+                str(args.discover_bin), "build-aot-probe",
+                "--rom", str(rom),
+                "--probe-artifacts", str(args.k10_artifacts),
+                "--profile", args.preset,
+                "--out", str(aot_bin),
+            ]
+            try:
+                bp = subprocess.run(
+                    build_cmd,
+                    env=nightly_perf.clean_env(FN64_RECOMPILE_JOBS="2", **nightly_perf.RUN_ENV),
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=nightly_perf.BUILD_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired:
+                print("aot-parity compare: AOT build timed out", file=sys.stderr)
+                return 124
+            if bp.returncode != 0 or not aot_bin.is_file():
+                print(f"aot-parity compare: AOT build failed (rc={bp.returncode})", file=sys.stderr)
+                return 1
+
+        dyn_rc, dyn_rec, _dyn_log = _run_standalone_probe(
+            dyn_bin, rom, replay, tdir / "dynamic-record.json",
+            fields=args.fields, timeout_s=args.timeout_secs,
+        )
+        aot_rc, aot_rec, _aot_log = _run_standalone_probe(
+            aot_bin, rom, replay, tdir / "aot-record.json",
+            fields=args.fields, timeout_s=args.timeout_secs,
+        )
+        parity = compare_records(dyn_rec, aot_rec, dyn_rc, aot_rc, fields=args.fields)
+        summary = {
+            "parity_ok": parity["parity_ok"],
+            "parity_status": parity["parity_status"],
+            "first_diff_field": parity["first_diff_field"],
+            "aot_rc": parity["aot_rc"],
+            "dynamic_rc": parity["dynamic_rc"],
+            "aot_timed_out": parity["aot_timed_out"],
+            "dynamic_timed_out": parity["dynamic_timed_out"],
+            "aot_ms_per_vi": parity["aot_ms_per_vi"],
+            "dynamic_ms_per_vi": parity["dynamic_ms_per_vi"],
+        }
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if parity["parity_ok"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "compare":
+        return run_compare(argv[1:])
+    print("usage: nightly_aot_parity.py compare --rom <rom> --replay <pads> --dynamic-bin <bin> --aot-bin <bin>",
+          file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
