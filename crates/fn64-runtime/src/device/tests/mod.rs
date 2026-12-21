@@ -74,6 +74,7 @@
             .unwrap();
     }
 
+mod ai_carry;
 mod device_a;
 mod device_b;
 mod dpc_counters;

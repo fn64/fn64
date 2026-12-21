@@ -58,6 +58,7 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     pub(crate) ai_bitrate: u32,
     pub(crate) current_ai: Option<PendingAi>,
     pub(crate) queued_ai: Option<QueuedAi>,
+    pub(crate) ai_dma_address_carry: bool,
     pub(crate) next_ai_dma_id: u64,
     pub(crate) dpc: DpcRegisters,
     pub(crate) pending_dpc: Option<PendingDpc>,
@@ -124,6 +125,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             ai_bitrate: 0,
             current_ai: None,
             queued_ai: None,
+            ai_dma_address_carry: false,
             next_ai_dma_id: 1,
             dpc: DpcRegisters {
                 start: 0,
@@ -446,6 +448,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 id: queued.id,
                 request: queued.request,
             }),
+            ai_dma_address_carry: self.ai_dma_address_carry,
             pending_dpc: self.pending_dpc.map(|pending| PendingDpcSnapshot {
                 submission: pending.submission,
                 rollback_start: pending.rollback.start,
@@ -757,6 +760,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
 
     pub const fn ai_dram_addr(&self) -> RdramAddr {
         self.ai_dram_addr
+    }
+
+    /// Pending 8 KiB (`0x2000`) delayed address carry latched when the last
+    /// accepted nonzero AI DMA ended on an 8 KiB page boundary
+    /// (`(addr + len) & 0x1fff == 0`, ISC `ares/n64/ai/ai.cpp:38-45`).
+    pub const fn ai_dma_address_carry(&self) -> bool {
+        self.ai_dma_address_carry
     }
 
     pub const fn ai_control(&self) -> u32 {
@@ -1835,12 +1845,22 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if request.len & !AI_LEN_MASK != 0 {
             return Err(DeviceFault::InvalidAiDmaLength { len: request.len });
         }
-        if address
+        // Hardware AI splits its 24-bit DMA address counter into bits 0..=12
+        // (8 KiB page offset) and bits 13..=23 (page number) with a one-cycle
+        // delayed carry latch (`ares/n64/ai/ai.cpp:38-45`). A nonzero transfer
+        // ending on an exact 8 KiB boundary leaves the carry latched for the
+        // first word of the subsequent nonzero transfer, adding +0x2000 mod 2^24.
+        let effective_address = address.wrapping_add(if self.ai_dma_address_carry {
+            AI_DMA_CARRY_PAGE_BYTES
+        } else {
+            0
+        }) & AI_DRAM_ADDR_MASK;
+        if effective_address
             .checked_add(request.len)
             .is_none_or(|end| end > AI_DRAM_DOMAIN_END)
         {
             return Err(DeviceFault::AiDmaRangeOverflow {
-                address,
+                address: effective_address,
                 len: request.len,
             });
         }
@@ -1857,6 +1877,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if self.current_ai.is_some() && self.queued_ai.is_some() {
             return Err(DeviceFault::AiFull);
         }
+        let effective_request = AiDmaRequest {
+            dram_addr: RdramAddr::from_offset(effective_address),
+            ..request
+        };
+        let next_carry = effective_address.wrapping_add(request.len) & AI_DMA_CARRY_PAGE_MASK == 0;
         let id = AiDmaId::new(self.next_ai_dma_id);
         let next_ai_dma_id = self
             .next_ai_dma_id
@@ -1864,19 +1889,22 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .ok_or(DeviceFault::DeadlineOverflow)?;
         let start = if let Some(current) = self.current_ai {
             if current.deadline != current.started_at && self.ai_control & 1 != 0 {
-                self.prepare_ai_dma(id, request, current.deadline)?;
+                self.prepare_ai_dma(id, effective_request, current.deadline)?;
             }
             self.ai_dram_addr = request.dram_addr;
-            self.queued_ai = Some(QueuedAi { id, request });
+            self.queued_ai = Some(QueuedAi {
+                id,
+                request: effective_request,
+            });
             None
         } else {
             if self.ai_control & 1 != 0 {
-                let prepared = self.prepare_ai_dma(id, request, self.now)?;
+                let prepared = self.prepare_ai_dma(id, effective_request, self.now)?;
                 self.ai_dram_addr = request.dram_addr;
                 self.commit_ai_dma(prepared);
                 Some(AiDmaStart {
                     id,
-                    request,
+                    request: effective_request,
                     started_at: self.now,
                     dacrate: self.ai_dacrate,
                 })
@@ -1888,7 +1916,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.current_ai = Some(PendingAi {
                     id,
                     token: self.next_event_sequence,
-                    request,
+                    request: effective_request,
                     started_at: self.now,
                     deadline: self.now,
                 });
@@ -1896,8 +1924,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 None
             }
         };
+        self.ai_dma_address_carry = next_carry;
         self.next_ai_dma_id = next_ai_dma_id;
-        Ok(AiDmaAdmission { id, request, start })
+        Ok(AiDmaAdmission {
+            id,
+            request: effective_request,
+            start,
+        })
     }
 
     /// Enqueue one masked-zero (`(value & AI_LEN_MASK) == 0`) raw `AI_LEN_REG`

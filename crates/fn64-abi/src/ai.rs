@@ -194,11 +194,23 @@ pub unsafe extern "C" fn osAiSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut Reco
             ctx.r2 = u64::MAX;
             return;
         }
+        // Public libultra `osAiSetNextBuffer` workaround (`hdwrBugFlag`): when
+        // the prior nonzero AI DMA ended on an 8 KiB (`0x2000`) boundary, RCP
+        // hardware adds a delayed +0x2000 carry to the next transfer's start
+        // address, so libultra pre-subtracts 0x2000 before programming
+        // `AI_DRAM_ADDR`. Applying the same adjustment here keeps HostKernel
+        // callers round-tripping through the shared hardware carry latch.
+        let programmed_addr = if crate::pi::live_ai_dma_address_carry() {
+            buf_addr.wrapping_sub(fn64_runtime::AI_DMA_CARRY_PAGE_BYTES) & 0x00ff_fff8
+        } else {
+            buf_addr
+        };
         assert!(
             crate::pi::write_raw_mmio_word(AI_CONTROL_REG, AI_CONTROL_DMA_ON),
             "osAiSetNextBuffer_recomp: authoritative AI_CONTROL register is unmapped"
         );
-        let accepted = match unsafe { crate::pi::submit_live_ai_dma(rdram, buf_addr, size) } {
+        let accepted = match unsafe { crate::pi::submit_live_ai_dma(rdram, programmed_addr, size) }
+        {
             Ok(()) => true,
             Err(DeviceFault::AiFull) => false,
             Err(error) => panic!("osAiSetNextBuffer_recomp: {error}"),
@@ -1234,5 +1246,107 @@ mod tests {
             assert_eq!(submit.r2, 0);
             assert_eq!(managed, raw, "masked-zero size={size}");
         }
+    }
+
+    fn seed_guest_pcm_samples(rdram: &mut [u8], base_offset: usize, samples: &[i16]) {
+        for (index, sample) in samples.iter().enumerate() {
+            let physical = (base_offset + index * 2) ^ 2;
+            rdram[physical..physical + 2].copy_from_slice(&sample.to_ne_bytes());
+        }
+    }
+
+    fn install_capture_audio_backend(
+        rdram: &mut [u8],
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<Vec<i16>>>> {
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureBackend(Arc<Mutex<Vec<Vec<i16>>>>);
+        impl fn64_audio::AudioBackend for CaptureBackend {
+            fn create(
+                &mut self,
+                _cfg: &fn64_audio::AudioConfig,
+            ) -> Result<(), fn64_audio::AudioError> {
+                Ok(())
+            }
+            fn queue_samples(
+                &mut self,
+                pcm: fn64_audio::GuestPcm16<'_>,
+            ) -> Result<(), fn64_audio::AudioError> {
+                self.0.lock().unwrap().push(pcm.samples().to_vec());
+                Ok(())
+            }
+            fn frames_remaining(
+                &self,
+            ) -> Result<fn64_audio::HostFrameCount, fn64_audio::AudioError> {
+                Ok(fn64_audio::HostFrameCount::new(0))
+            }
+            fn set_frequency(&mut self, _sample_rate_hz: fn64_audio::GuestSampleRateHz) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        crate::set_audio_backend(Box::new(CaptureBackend(captured.clone())), rdram.len());
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+        captured
+    }
+
+    #[test]
+    fn raw_ai_8kib_boundary_delivers_live_pcm_from_carried_page() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let expected_first: [i16; 4] = [973, 973, -342, -341];
+        // Keep 0x2000..0x4000 zeroed and place live PCM at 0x4000..0x6000.
+        // Guest libultra writes 0x4000/0x2000 first (setting the 8 KiB carry),
+        // then writes 0x2000/0x2000 (pre-subtracting 0x2000 for hdwrBugFlag).
+        seed_guest_pcm_samples(&mut rdram, 0x4000, &expected_first);
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0010, 0x08a4));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0014, 0x0f));
+        assert!(crate::pi::write_raw_mmio_word(
+            AI_CONTROL_REG,
+            AI_CONTROL_DMA_ON
+        ));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x4000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x2000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x2000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x2000));
+
+        let buffers = captured.lock().unwrap();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(&buffers[0][..4], &expected_first);
+        assert_eq!(
+            &buffers[1][..4],
+            &expected_first,
+            "second raw AI DMA must read 0x4000 (0x2000 + delayed 0x2000 carry), not zeroed 0x2000"
+        );
+    }
+
+    #[test]
+    fn os_ai_set_next_buffer_recomp_round_trips_8kib_boundary_via_hdwr_bug_workaround() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let expected_first: [i16; 4] = [1551, -1951, 545, 1744];
+        seed_guest_pcm_samples(&mut rdram, 0x4000, &expected_first);
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        let mut freq = ctx_with(22_000, 0, 0);
+        unsafe { osAiSetFrequency_recomp(rdram.as_mut_ptr(), &mut freq) };
+        let mut first = ctx_with(0xFFFF_FFFF_8000_4000, 0x2000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut first) };
+        assert_eq!(first.r2, 0);
+        let mut second = ctx_with(0xFFFF_FFFF_8000_4000, 0x2000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut second) };
+        assert_eq!(second.r2, 0);
+
+        let buffers = captured.lock().unwrap();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(&buffers[0][..4], &expected_first);
+        assert_eq!(
+            &buffers[1][..4],
+            &expected_first,
+            "HostKernel osAiSetNextBuffer_recomp must pre-subtract 0x2000 so hardware carry restores 0x4000"
+        );
     }
 }

@@ -1332,6 +1332,10 @@ pub(crate) fn live_ai_length() -> u32 {
     with_host(|host| host.device_fabric.ai_length())
 }
 
+pub(crate) fn live_ai_dma_address_carry() -> bool {
+    with_host(|host| host.device_fabric.ai_dma_address_carry())
+}
+
 pub(crate) fn read_live_rcp_interrupt_mmio(vaddr: u64) -> Option<u32> {
     let addr = vaddr as u32;
     with_host(|host| {

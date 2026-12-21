@@ -3372,7 +3372,17 @@ scheduler's own contract.
   `osAiSetNextBuffer_recomp` routes `(size & 0x0003_FFF8) == 0` (including
   sub-8-byte sizes) through the same shared masked-zero FIFO path, enables
   `AI_CONTROL`, latches `AI_DRAM_ADDR` and `AI_LEN`, returns `0`, and pushes
-  zero PCM bytes to `AudioBackend`. This is deterministic reference-derived
+  zero PCM bytes to `AudioBackend`. `DeviceFabric` also models the RCP AI
+  hardware's 8 KiB (`0x2000`) delayed address carry latch (ISC
+  `ares/n64/ai/ai.cpp` lines 38–45): whenever an accepted nonzero AI DMA ends
+  on an exact 8 KiB page boundary (`(effective_addr + len) & 0x1fff == 0`),
+  the next nonzero AI DMA adds `+0x2000` modulo the 24-bit AI address mask
+  (`0x00ff_fff8`), while masked-zero slots and rejected full-FIFO writes leave
+  the carry latch unchanged. Retail guest libultra's `osAiSetNextBuffer`
+  pre-subtracts `0x2000` (`hdwrBugFlag`) when a buffer ends on an 8 KiB
+  boundary so hardware carry restores the true buffer address; HostKernel's
+  `osAiSetNextBuffer_recomp` applies the matching pre-subtraction so both
+  GuestKernel and HostKernel share the same hardware register path. This is deterministic reference-derived
   guest-time ordering, not a silicon-level cycle-exact AI bus or DAC-phase
   timing claim. Its DAC divisor uses the same IPL-selected NTSC/PAL/MPAL video
   clock as VI. Exact AI bus clock-domain phase, per-edge `AI_LEN` decrement

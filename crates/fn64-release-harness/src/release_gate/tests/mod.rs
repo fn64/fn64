@@ -223,6 +223,7 @@ fn snapshot(cycle: u64) -> DeviceEvidenceSnapshot {
         pending_pi: None,
         current_ai: None,
         queued_ai: None,
+        ai_dma_address_carry: false,
         pending_dpc: None,
         pending_si: None,
         si_dma_error: false,

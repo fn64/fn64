@@ -52,6 +52,8 @@ pub const DPC_STATUS_CLEAR_CMD_COUNTER_COMMAND: u32 = 1 << 8;
 pub const DPC_STATUS_CLEAR_CLOCK_COUNTER_COMMAND: u32 = 1 << 9;
 
 const AI_DRAM_ADDR_MASK: u32 = 0x00ff_fff8;
+pub const AI_DMA_CARRY_PAGE_BYTES: u32 = 0x2000;
+const AI_DMA_CARRY_PAGE_MASK: u32 = AI_DMA_CARRY_PAGE_BYTES - 1;
 const AI_LEN_MASK: u32 = 0x0003_fff8;
 const AI_DRAM_DOMAIN_END: u32 = 0x0100_0000;
 const AI_DACRATE_MASK: u32 = 0x0000_3fff;
@@ -1430,6 +1432,7 @@ pub struct DeviceEvidenceSnapshot {
     pub pending_pi: Option<PendingPiSnapshot>,
     pub current_ai: Option<PendingAiSnapshot>,
     pub queued_ai: Option<QueuedAiSnapshot>,
+    pub ai_dma_address_carry: bool,
     pub pending_dpc: Option<PendingDpcSnapshot>,
     pub pending_si: Option<PendingSiSnapshot>,
     pub si_dma_error: bool,

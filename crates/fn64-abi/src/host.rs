@@ -2574,6 +2574,7 @@ mod simulation_digest {
         pending_pi,
         current_ai,
         queued_ai,
+        ai_dma_address_carry,
         pending_dpc,
         pending_si,
         si_dma_error,

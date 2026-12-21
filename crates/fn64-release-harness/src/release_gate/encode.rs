@@ -1503,6 +1503,11 @@ fn try_encode_device_component(
         }
         None => out.push(0),
     }
+    // Like FlashMode and joybus_frame_configured, the AI 8 KiB delayed-carry
+    // latch is bound in live `fn64_abi::host` simulation digests and awaits a
+    // DeviceState wire bump; the pinned v23/v19 layouts cannot carry it
+    // without changing under their own names.
+    let _ = snapshot.ai_dma_address_carry;
     match snapshot.pending_dpc {
         Some(pending) => {
             out.push(1);
