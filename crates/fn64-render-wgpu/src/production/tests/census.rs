@@ -516,6 +516,135 @@ fn word_source_bytes_buf_bridges_24bit_bus_wrap_and_8mib_split() {
 }
 
 #[test]
+fn word_source_bytes_buf_rejects_malformed_cross_row_bridge_at_8mib_and_24bit_boundaries() {
+    use fn64_render_ir::{OperationId, PhysicalMemoryLayout, PhysicalRange, RdramResource};
+
+    let layout = PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
+    let row0_bytes = [0xaa_u8; 8];
+    let row1_bytes = [0xbb_u8; 8];
+
+    // Case 1: two independent adjacent 8-byte rows meeting at 0x0080_0000.
+    let row0_8m = ResourceAccess::try_new(
+        OperationId::new(1),
+        AccessMode::Read,
+        AccessPurpose::TmemLoadSource,
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: layout.range(0x007f_fff8, 0x0080_0000).unwrap(),
+        },
+    )
+    .unwrap();
+    let row1_8m = ResourceAccess::try_new(
+        OperationId::new(2),
+        AccessMode::Read,
+        AccessPurpose::TmemUnpopulatedSource,
+        ResourceRegion::UnpopulatedRdram(PhysicalRange::try_new(0x0080_0000, 0x0080_0008).unwrap()),
+    )
+    .unwrap();
+    let accesses_8m = [row0_8m, row1_8m];
+    let mut reads_8m = CapturedGuestReadAuthority::default();
+    reads_8m.by_access.resize_with(3, || None);
+    reads_8m.by_access[1] = Some(IndexedCapturedGuestRead {
+        access: row0_8m,
+        bytes: CapturedGuestReadBytes::copied(&row0_bytes),
+    });
+
+    // Case 2: two independent adjacent 8-byte rows meeting at 0x0100_0000 (wrapping to 0x0000_0000).
+    let row0_24b = ResourceAccess::try_new(
+        OperationId::new(1),
+        AccessMode::Read,
+        AccessPurpose::TmemUnpopulatedSource,
+        ResourceRegion::UnpopulatedRdram(PhysicalRange::try_new(0x00ff_fff8, 0x0100_0000).unwrap()),
+    )
+    .unwrap();
+    let row1_24b = ResourceAccess::try_new(
+        OperationId::new(2),
+        AccessMode::Read,
+        AccessPurpose::TmemLoadSource,
+        ResourceRegion::Rdram {
+            resource: RdramResource::Buffer,
+            range: layout.range(0x0000_0000, 0x0000_0008).unwrap(),
+        },
+    )
+    .unwrap();
+    let accesses_24b = [row0_24b, row1_24b];
+    let mut reads_24b = CapturedGuestReadAuthority::default();
+    reads_24b.by_access.resize_with(3, || None);
+    reads_24b.by_access[2] = Some(IndexedCapturedGuestRead {
+        access: row1_24b,
+        bytes: CapturedGuestReadBytes::copied(&row1_bytes),
+    });
+
+    for (label, reads, accesses, expected_row0, expected_row1) in [
+        ("0x0080_0000", &reads_8m, &accesses_8m, row0_bytes, [0u8; 8]),
+        ("0x0100_0000", &reads_24b, &accesses_24b, [0u8; 8], row1_bytes),
+    ] {
+        let mut scratch = [0xffu8; 8];
+        // Valid row-aligned reads still succeed directly.
+        let valid0 = TmemTransferWord::new(
+            crate::tmem::TmemTransferWordIndex::new(0),
+            0,
+            1,
+            0,
+            0xff,
+            0xff,
+            0,
+            0,
+            false,
+            crate::TmemTransferPhysicalWord::Linear(
+                fn64_render_ir::TmemRange::try_new(0, 8).unwrap(),
+            ),
+        );
+        let valid1 = TmemTransferWord::new(
+            crate::tmem::TmemTransferWordIndex::new(1),
+            8,
+            2,
+            0,
+            0xff,
+            0xff,
+            1,
+            1,
+            true,
+            crate::TmemTransferPhysicalWord::Linear(
+                fn64_render_ir::TmemRange::try_new(8, 16).unwrap(),
+            ),
+        );
+        assert_eq!(
+            word_source_bytes_buf(reads, accesses, 1, valid0, &mut scratch),
+            Some(expected_row0.as_slice()),
+            "{label}: valid row 0 must still read cleanly"
+        );
+        assert_eq!(
+            word_source_bytes_buf(reads, accesses, 1, valid1, &mut scratch),
+            Some(expected_row1.as_slice()),
+            "{label}: valid row 1 must still read cleanly"
+        );
+
+        // Malformed offset-4 words attempting to bridge across independent rows must be rejected.
+        for word_index in [0u32, 1u32] {
+            let malformed = TmemTransferWord::new(
+                crate::tmem::TmemTransferWordIndex::new(word_index),
+                4,
+                1,
+                4,
+                0xff,
+                0xff,
+                0,
+                0,
+                false,
+                crate::TmemTransferPhysicalWord::Linear(
+                    fn64_render_ir::TmemRange::try_new(0, 8).unwrap(),
+                ),
+            );
+            assert!(
+                word_source_bytes_buf(reads, accesses, 1, malformed, &mut scratch).is_none(),
+                "{label}: malformed offset-4 word (index {word_index}) must not bridge across independent adjacent rows"
+            );
+        }
+    }
+}
+
+#[test]
 fn word_source_bytes_refuses_out_of_run_access_indices() {
     const ROW_BYTES: usize = 8;
     let rows = [vec![0xaa_u8; ROW_BYTES], vec![0xbb_u8; ROW_BYTES]];

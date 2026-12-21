@@ -3917,8 +3917,9 @@ fn vi_zero_stride_preserves_output_extent_without_a_source_read() {
 #[test]
 fn rgba32_with_dither_filter_bit_16_is_a_hardware_noop_without_extra_halo_row() {
     let mut rdram = fresh_rdram();
-    // Place an RGBA32 4x2 framebuffer flush against the end of RDRAM so any
-    // spurious bottom dither-restoration halo row would fail bounds checking.
+    // Place an RGBA32 4x2 framebuffer flush against the end of RDRAM and also
+    // assert the derived source row count directly before `fit_filter_rows`
+    // clips at RDRAM's end so an unnecessary bottom halo row cannot be masked.
     let stride = 4u32;
     let height = 2u32;
     let origin = rdram.len() as u32 - stride * height * 4;
@@ -3962,8 +3963,29 @@ fn rgba32_with_dither_filter_bit_16_is_a_hardware_noop_without_extra_halo_row() 
         u32::from(ViScaleAxis::ONE),
         u32::from(ViScaleAxis::ONE),
     );
-    let plain = scan_out_guest_rdram(presentation(regs_plain), &memory).unwrap();
-    let dither = scan_out_guest_rdram(presentation(regs_dither), &memory)
+    let plain_vi = presentation(regs_plain);
+    let dither_vi = presentation(regs_dither);
+    let (plain_geom, _, plain_h) = SourceGeometry::derive(plain_vi, regs_plain)
+        .unwrap()
+        .expect("unblanked RGBA32 scanout must derive source geometry");
+    let (dither_geom, _, dither_h) = SourceGeometry::derive(dither_vi, regs_dither)
+        .unwrap()
+        .expect("unblanked RGBA32+bit16 scanout must derive source geometry");
+    assert_eq!(plain_h, height);
+    assert_eq!(dither_h, height);
+    assert_eq!(plain_geom.rows, u64::from(height));
+    assert_eq!(
+        dither_geom.rows,
+        u64::from(height),
+        "derived RGBA32 source row count must not include a bottom dither-restoration halo row"
+    );
+    assert_eq!(
+        source_rows(regs_dither, height, dither_vi.scanout.filters()),
+        u64::from(height),
+        "source_rows must not request an extra bottom halo row for RGBA32 with bit 16 set"
+    );
+    let plain = scan_out_guest_rdram(plain_vi, &memory).unwrap();
+    let dither = scan_out_guest_rdram(dither_vi, &memory)
         .expect("VI STATUS bit 16 on RGBA32 must be treated as a hardware no-op");
     assert_eq!(dither.width, plain.width);
     assert_eq!(dither.height, plain.height);

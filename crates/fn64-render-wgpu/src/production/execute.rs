@@ -1074,6 +1074,23 @@ pub(super) fn word_source_bytes_buf<'a>(
     if defined > scratch.len() || start >= expected.region().declared_bytes() as usize {
         return None;
     }
+    // Every row in the padded source stream contributes a whole multiple of
+    // `defined` bytes, so a legitimate boundary-straddling word always begins
+    // at `word.index() * defined` in the cumulative padded stream. Rejecting
+    // mismatched stream offsets prevents a malformed offset (e.g. offset 4 on
+    // an 8-byte row ending at 0x0080_0000 or 0x0100_0000) from bridging into
+    // an independent adjacent row.
+    let prefix_bytes = source_accesses[..relative]
+        .iter()
+        .try_fold(0u64, |acc, access| {
+            acc.checked_add(u64::from(access.region().declared_bytes()))
+        })?;
+    let stream_offset = prefix_bytes.checked_add(u64::from(word.source_access_byte_offset()))?;
+    let expected_stream_offset =
+        u64::from(word.index().get()).checked_mul(u64::try_from(defined).ok()?)?;
+    if stream_offset != expected_stream_offset {
+        return None;
+    }
     const EXPANDED_RDRAM_BYTES: u32 = 8 * 1024 * 1024;
     const BUS_BYTES: u32 = fn64_render_ir::RDP_PHYSICAL_ADDRESS_BYTES;
     const BUS_MASK: u32 = BUS_BYTES - 1;

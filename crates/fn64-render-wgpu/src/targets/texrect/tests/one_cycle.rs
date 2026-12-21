@@ -1495,11 +1495,20 @@ fn the_alpha_and_combined_alpha_selectors_share_the_slice_gate() {
 /// zero-initialized accumulator.**
 #[test]
 fn combined_in_the_first_slice_of_two_cycles_reads_zero_accumulator() {
-    // Cycle 0: (COMBINED - ZERO) * ONE + PRIMITIVE -> PRIMITIVE when COMBINED == 0;
-    // cycle 1 passes COMBINED through.
+    // Cycle 0: (COMBINED - ZERO) * PRIMITIVE + PRIMITIVE -> PRIMITIVE only when
+    // COMBINED == 0 (since every RGB channel of PRIM_WIRE is nonzero); cycle 1
+    // passes COMBINED through.
     let program = merge_cycles(
-        pack_first_cycle([0, 8, 16, 3], [7, 7, 7, 3]),
+        pack_first_cycle([0, 8, 3, 3], [7, 7, 7, 3]),
         pack_second_cycle([8, 8, 16, 0], [7, 7, 7, 0]),
+    );
+    assert_eq!(
+        program.decode_color(ColorInputSlot::A, false),
+        ColorInput::Combined
+    );
+    assert_eq!(
+        program.decode_color(ColorInputSlot::C, false),
+        ColorInput::Primitive
     );
     let shading = TexrectShading::new(
         program,
