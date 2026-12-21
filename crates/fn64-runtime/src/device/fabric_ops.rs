@@ -266,7 +266,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 || write.offset < previous
                 || write.offset > latency
                 || write.command == 0
-                || write.command & !SP_SIGNAL_COMMANDS != 0
+                || write.command & !SP_DEFERRED_STATUS_COMMANDS != 0
             {
                 return Err(DeviceFault::InvalidSpSignalWrite { index });
             }

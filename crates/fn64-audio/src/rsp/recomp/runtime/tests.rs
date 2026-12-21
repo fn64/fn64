@@ -1213,6 +1213,39 @@ fn boot_sets_stack_pointer() {
     assert_eq!(m.reg(0), 0); // r0 hardwired zero
 }
 
+#[test]
+fn mtc0_sp_status_records_sp_intr_commands_in_clear_then_set_order() {
+    use fn64_runtime::device::{SP_CLR_INTR, SP_SET_INTR};
+
+    let mut rdram = vec![0u8; 16];
+    let mut m = RspMachine::new(&mut rdram);
+    assert_eq!(m.take_sp_interrupt_effect(), None);
+
+    m.write_cp0(4, SP_SET_INTR);
+    assert_eq!(
+        m.take_sp_interrupt_effect(),
+        Some(RspSpInterruptEffect::Set)
+    );
+    assert_eq!(m.take_sp_interrupt_effect(), None);
+
+    m.write_cp0(4, SP_CLR_INTR);
+    assert_eq!(
+        m.take_sp_interrupt_effect(),
+        Some(RspSpInterruptEffect::Clear)
+    );
+
+    // Clear runs before set when both bits appear in one write.
+    m.write_cp0(4, SP_CLR_INTR | SP_SET_INTR);
+    assert_eq!(
+        m.take_sp_interrupt_effect(),
+        Some(RspSpInterruptEffect::Set)
+    );
+
+    // Non-interrupt status writes leave the effect untouched.
+    m.write_cp0(4, 1 << 16); // SP_SET_SIG3 only
+    assert_eq!(m.take_sp_interrupt_effect(), None);
+}
+
 impl RspMachine<'_> {
     // test-only helper
     fn ctc2_read_vcc(&self) -> u16 {

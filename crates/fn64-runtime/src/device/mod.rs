@@ -132,6 +132,8 @@ pub const SP_STATUS_YIELD: u32 = SP_STATUS_SIGNAL_0;
 pub const SP_STATUS_YIELDED: u32 = SP_STATUS_SIGNAL_1;
 
 /// SP status-register commands from the public `rcp.h` register contract.
+pub const SP_CLR_INTR: u32 = 1 << 3;
+pub const SP_SET_INTR: u32 = 1 << 4;
 pub const SP_CLR_YIELD: u32 = 1 << 9;
 pub const SP_SET_YIELD: u32 = 1 << 10;
 pub const SP_CLR_YIELDED: u32 = 1 << 11;
@@ -139,6 +141,8 @@ pub const SP_SET_YIELDED: u32 = 1 << 12;
 
 pub const SP_STATUS_SIGNALS: u32 = 0xff << 7;
 pub const SP_SIGNAL_COMMANDS: u32 = 0xffff << 9;
+pub const SP_INTR_COMMANDS: u32 = SP_CLR_INTR | SP_SET_INTR;
+pub const SP_DEFERRED_STATUS_COMMANDS: u32 = SP_SIGNAL_COMMANDS | SP_INTR_COMMANDS;
 
 /// One SP_STATUS signal command at a cumulative master-cycle offset from kick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -306,13 +306,13 @@ fn emit_instr(
             out.push_str(&format!("{ind}pc = 0x{target:04X};\n"));
         }
         Instr::Jr { rs } => {
-            out.push_str(&format!("{ind}let jt = 0x1000 | (m.reg({rs}) & 0x0FFF);\n"));
+            out.push_str(&format!("{ind}let jt = 0x1000 | (m.reg({rs}) & 0x0FFC);\n"));
             emit_delay(out, ind, delay, pc + 4, "jt");
             out.push_str(&format!("{ind}pc = jt;\n"));
         }
         Instr::Jalr { rd, rs, ret } => {
             out.push_str(&format!(
-                "{ind}let jt = 0x1000 | (m.reg({rs}) & 0x0FFF); m.set_reg({rd}, 0x{ret:04X});\n"
+                "{ind}let jt = 0x1000 | (m.reg({rs}) & 0x0FFC); m.set_reg({rd}, 0x{ret:04X});\n"
             ));
             emit_delay(out, ind, delay, pc + 4, "jt");
             out.push_str(&format!("{ind}pc = jt;\n"));

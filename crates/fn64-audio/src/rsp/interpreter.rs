@@ -281,15 +281,14 @@ fn run_predecoded_imem(
         decoded.len(),
         "predecoded IMEM table length must match word slice length"
     );
-    assert!(pc.is_multiple_of(4), "RSP PC {pc:#x} is not word-aligned");
     assert!(step_budget > 0, "RSP interpreter budget must be nonzero");
 
     let mut pc = if machine.ctx.resume_address != 0 {
-        let resume = 0x1000 | (machine.ctx.resume_address & 0x0fff);
+        let resume = canonical_rsp_pc(machine.ctx.resume_address);
         machine.ctx.resume_address = 0;
         resume
     } else {
-        0x1000 | (pc & 0x0fff)
+        canonical_rsp_pc(pc)
     };
     let step_base = machine.ctx.steps;
     let cycle_base = machine.pipeline.cycles();
@@ -507,7 +506,7 @@ fn run_predecoded_imem(
                 let resume = if taken {
                     target as u32
                 } else {
-                    pc.wrapping_add(8)
+                    canonical_rsp_pc(pc.wrapping_add(8))
                 };
                 let reason = run_delay(
                     machine,
@@ -538,7 +537,7 @@ fn run_predecoded_imem(
                 let resume = if taken {
                     target as u32
                 } else {
-                    pc.wrapping_add(8)
+                    canonical_rsp_pc(pc.wrapping_add(8))
                 };
                 let reason = run_delay(
                     machine,
@@ -576,7 +575,7 @@ fn run_predecoded_imem(
                 reason
             }
             Instr::Jr { rs } => {
-                let resume = 0x1000 | (machine.reg(rs) & 0x0fff);
+                let resume = canonical_rsp_pc(machine.reg(rs));
                 let reason = run_delay(
                     machine,
                     delay,
@@ -588,7 +587,7 @@ fn run_predecoded_imem(
                 reason
             }
             Instr::Jalr { rd, rs, ret } => {
-                let resume = 0x1000 | (machine.reg(rs) & 0x0fff);
+                let resume = canonical_rsp_pc(machine.reg(rs));
                 machine.set_reg(rd, ret as u32);
                 let reason = run_delay(
                     machine,
@@ -646,8 +645,15 @@ fn predecode_timings(decoded: &[Instr]) -> Vec<OpTiming> {
     decoded.iter().map(OpTiming::of).collect()
 }
 
+/// N64 RSP hardware `SP_PC` is a 10-bit word index into 4 KiB IMEM, so bits
+/// `0..1` are ignored on loads, `JR`/`JALR` targets, and sequential wrap.
+#[inline]
+const fn canonical_rsp_pc(pc: u32) -> u32 {
+    0x1000 | (pc & 0x0ffc)
+}
+
 fn next_pc(pc: u32) -> u32 {
-    0x1000 | (pc.wrapping_add(4) & 0x0fff)
+    canonical_rsp_pc(pc.wrapping_add(4))
 }
 
 fn run_delay(
@@ -908,6 +914,85 @@ mod tests {
         assert_eq!(result.reason, RspExitReason::StepLimit);
         assert_eq!(result.pc, 0x100c);
         assert_eq!(result.steps, 3);
+    }
+
+    #[test]
+    fn unaligned_entry_pc_resume_address_and_jr_jalr_mask_low_two_bits() {
+        let mut words = vec![0u32; IMEM_WORDS];
+        let addiu = |rt: u32, imm: u16| (0x09 << 26) | (rt << 16) | u32::from(imm);
+        let jr = |rs: u32| (rs << 21) | 0x08;
+        let jalr = |rd: u32, rs: u32| (rs << 21) | (rd << 11) | 0x09;
+        // 0x1000: addiu r2, r0, 0x101e (unaligned target -> masks to 0x101c)
+        // 0x1004: jr r2
+        // 0x1008: addiu r3, r0, 1 (delay slot)
+        // 0x101c: addiu r4, r0, 0x102e (unaligned target -> masks to 0x102c)
+        // 0x1020: jalr r5, r4 (r5 = 0x028)
+        // 0x1024: addiu r6, r0, 2 (delay slot)
+        // 0x102c: addiu r7, r0, 3
+        // 0x1030: break
+        words[0] = addiu(2, 0x101e);
+        words[1] = jr(2);
+        words[2] = addiu(3, 1);
+        words[7] = addiu(4, 0x102e);
+        words[8] = jalr(5, 4);
+        words[9] = addiu(6, 2);
+        words[11] = addiu(7, 3);
+        words[12] = 0x0000_000d;
+
+        let mut rdram = vec![0u8; 0x100];
+        let mut machine = RspMachine::new(&mut rdram);
+
+        // Start from unaligned PC 0x1002 (masks to 0x1000) and stop right after JR.
+        let first = run_imem(&words, 0x1002, &mut machine, 2);
+        assert_eq!(first.reason, RspExitReason::StepLimit);
+        assert_eq!(first.pc, 0x101c);
+        assert_eq!(machine.reg(3), 1);
+
+        // Resuming from the returned PC (and passing through unaligned JALR) completes.
+        let second = run_imem(&words, first.pc, &mut machine, 10);
+        assert_eq!(second.reason, RspExitReason::Broke);
+        assert_eq!(second.pc, 0x1030);
+        assert_eq!(machine.reg(5), 0x028);
+        assert_eq!(machine.reg(6), 2);
+        assert_eq!(machine.reg(7), 3);
+
+        // Unaligned resume_address and 0x1ffe entry both mask to 0x1ffc.
+        words[1023] = 0x0000_000d; // 0x1ffc: break
+        machine.ctx.resume_address = 0x1ffe;
+        let resumed = run_imem(&words, 0, &mut machine, 4);
+        assert_eq!(resumed.reason, RspExitReason::Broke);
+        assert_eq!(resumed.pc, 0x1ffc);
+
+        let direct = run_imem(&words, 0x1ffe, &mut machine, 4);
+        assert_eq!(direct.reason, RspExitReason::Broke);
+        assert_eq!(direct.pc, 0x1ffc);
+    }
+
+    #[test]
+    fn untaken_branch_at_imem_tail_wraps_pc_into_canonical_window() {
+        let mut words = vec![0u32; IMEM_WORDS];
+        // 0x1ff8: bne r0, r0, +1 (never taken; fall-through wraps 0x2000 -> 0x1000)
+        words[1022] = (0x05 << 26) | 1;
+        words[1023] = 0; // nop delay slot
+        words[0] = 0x0000_000d; // break
+        let mut rdram = vec![0u8; 0x100];
+        let mut machine = RspMachine::new(&mut rdram);
+
+        let first = run_imem(&words, 0x1ff8, &mut machine, 1);
+        assert_eq!(first.reason, RspExitReason::StepLimit);
+        assert_eq!(first.pc, 0x1000);
+        let second = run_imem(&words, first.pc, &mut machine, 2);
+        assert_eq!(second.reason, RspExitReason::Broke);
+        assert_eq!(second.pc, 0x1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "RSP interpreter budget must be nonzero")]
+    fn zero_step_budget_remains_rejected() {
+        let words = vec![0x0000_000du32; 4];
+        let mut rdram = vec![0u8; 0x100];
+        let mut machine = RspMachine::new(&mut rdram);
+        let _ = run_imem(&words, 0, &mut machine, 0);
     }
 
     #[test]

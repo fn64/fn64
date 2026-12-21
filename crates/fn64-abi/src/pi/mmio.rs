@@ -1194,6 +1194,9 @@ pub(crate) fn set_live_sp_pc(pc: u32) {
 
 pub(crate) fn write_live_sp_status(command: u32) {
     with_host(|host| host.device_fabric.write_sp_status(command));
+    if command & (1 << 1) != 0 {
+        crate::task_dispatch::cancel_lle_poll_on_cpu_halt();
+    }
 }
 
 pub(crate) fn live_sp_status() -> u32 {
@@ -1518,6 +1521,9 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         }
         (effect, rdram, rdram_len)
     });
+    if addr.get() == 0xA404_0010 && value & (1 << 1) != 0 {
+        crate::task_dispatch::cancel_lle_poll_on_cpu_halt();
+    }
     match effect {
         fn64_runtime::DeviceMmioWriteEffect::None => {}
         effect @ (fn64_runtime::DeviceMmioWriteEffect::AiFrequencyChanged { .. }

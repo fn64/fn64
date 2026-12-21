@@ -489,14 +489,14 @@ mod round_trip_tests {
                     pc = next_pc;
                 }
                 Instr::Jr { rs } => {
-                    let jt = 0x1000 | (m.reg(rs) & 0x0FFF);
+                    let jt = 0x1000 | (m.reg(rs) & 0x0FFC);
                     if let Some(reason) = run_delay(m, delay, pc + 4, jt) {
                         return reason;
                     }
                     pc = jt;
                 }
                 Instr::Jalr { rd, rs, ret } => {
-                    let jt = 0x1000 | (m.reg(rs) & 0x0FFF);
+                    let jt = 0x1000 | (m.reg(rs) & 0x0FFC);
                     m.set_reg(rd, ret as u32);
                     if let Some(reason) = run_delay(m, delay, pc + 4, jt) {
                         return reason;

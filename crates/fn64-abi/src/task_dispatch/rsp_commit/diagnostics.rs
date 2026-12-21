@@ -255,6 +255,49 @@ pub(crate) fn commit_rsp_memory_state(
     });
 }
 
+/// Returns true when an RSP execution image modified any DPC register relative
+/// to the fabric's live state (e.g. a raw `DP_END <= CURRENT` or `DP_STATUS`
+/// write that produced zero DPC submissions).
+pub(super) fn rsp_dpc_registers_differ(
+    a: &fn64_runtime::RspExecutionState,
+    b: &fn64_runtime::RspExecutionState,
+) -> bool {
+    (
+        a.dpc_start,
+        a.dpc_end,
+        a.dpc_current,
+        a.dpc_status,
+        a.dpc_clock,
+        a.dpc_busy,
+        a.dpc_pipe_busy,
+        a.dpc_tmem_busy,
+    ) != (
+        b.dpc_start,
+        b.dpc_end,
+        b.dpc_current,
+        b.dpc_status,
+        b.dpc_clock,
+        b.dpc_busy,
+        b.dpc_pipe_busy,
+        b.dpc_tmem_busy,
+    )
+}
+
+/// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
+/// `DMA_BUSY`, `CMD_BUSY`) after joining an async render batch so a subsequent
+/// RSP register commit with zero new submissions does not resurrect retired
+/// busy bits inherited from the pre-join fabric snapshot.
+pub(super) fn sync_post_join_dpc_transaction_status(
+    registers: &mut fn64_runtime::RspExecutionState,
+    live_dpc_status: u32,
+) {
+    const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
+        | fn64_runtime::DPC_STATUS_DMA_BUSY
+        | fn64_runtime::DPC_STATUS_CMD_BUSY;
+    registers.dpc_status =
+        (registers.dpc_status & !DPC_LIVE_TX_BITS) | (live_dpc_status & DPC_LIVE_TX_BITS);
+}
+
 /// One hardware command stream assembled from consecutive DPC submissions.
 ///
 /// `start..end` is the source range the stream was fetched from, and its

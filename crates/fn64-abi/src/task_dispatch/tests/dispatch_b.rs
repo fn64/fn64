@@ -2672,4 +2672,132 @@ mod sig2_order {
         with_host(|h| *h = crate::HostState::default());
         with_executor(|e| *e = fn64_runtime::Executor::new());
     }
+
+    #[test]
+    fn raw_sp_set_halt_before_completion_allows_restart_and_cancels_polling_task() {
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &program(true));
+        let first_deadline = crate::next_device_deadline().expect("first kick scheduled");
+        // CPU force-halts the RSP before the deferred SP completion fires.
+        assert!(crate::pi::write_live_device_mmio(STATUS, 1 << 1));
+        assert_eq!(crate::pi::live_sp_halt_wait(), SpHaltWait::Halted);
+        assert_eq!(crate::next_device_deadline(), None);
+
+        // Reload PC and clear HALT immediately -- must not panic with SpBusy.
+        crate::pi::set_live_sp_pc(0);
+        assert!(crate::pi::write_live_device_mmio(STATUS, 1 << 0));
+        let SpHaltWait::CompletesAt(second_deadline) = crate::pi::live_sp_halt_wait() else {
+            panic!("second kick must schedule SP completion");
+        };
+        assert!(second_deadline.get() >= first_deadline);
+        let done = finish(second_deadline.get());
+        assert_eq!(done, (IOB | SIG2 | STOP, true));
+
+        // Now start a polling RSP task that loops on SIG0, then force-halt it.
+        let poll_loop = [0x4005_2000u32, 0x30a5_0080, 0x10a0_fffd, 0, 0x0000_000d];
+        start(&mut rdram, &poll_loop);
+        assert!(crate::task_dispatch::lle_poll_pending());
+        assert!(crate::pi::write_live_device_mmio(STATUS, 1 << 1));
+        assert!(!crate::task_dispatch::lle_poll_pending());
+        assert_eq!(crate::pi::live_sp_halt_wait(), SpHaltWait::Halted);
+
+        // A new raw kick succeeds cleanly after halting the polling task.
+        start(&mut rdram, &[0x0000_000d]);
+        let done_after = crate::next_device_deadline().expect("post-halt kick scheduled");
+        assert_eq!(finish(done_after), (STOP, true));
+        with_host(|h| *h = crate::HostState::default());
+        with_executor(|e| *e = fn64_runtime::Executor::new());
+    }
+
+    #[test]
+    fn polling_rsp_mtc0_set_intr_wakes_cpu_to_clear_signal_and_resume() {
+        // Mirrors persistent RSP handshake:
+        //   lui  r1, 0x0001
+        //   ori  r1, r1, 0x0010     ; SP_SET_SIG3 | SP_SET_INTR
+        //   mtc0 r1, c4             ; raise SIG3 and MI_INTR.SP
+        //   ori  r28, r0, 0x0400
+        // loop:
+        //   andi r28, r28, 0x0400
+        //   bne  r28, r0, loop
+        //   mfc0 r28, c4            ; delay slot reads SP_STATUS
+        //   ori  r2, r0, 0x005a
+        //   sw   r2, 0x0010(r0)     ; prove post-wake execution ran
+        //   break
+        const SIG3: u32 = 1 << 10;
+        const CLR_SIG3: u32 = 1 << 15;
+        let words = [
+            0x3c01_0001u32,
+            0x3421_0010,
+            0x4081_2000,
+            0x341c_0400,
+            0x339c_0400,
+            0x1780_fffe,
+            0x401c_2000,
+            0x3402_005a,
+            0xac02_0010,
+            0x0000_000d,
+        ];
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &words);
+
+        // Suspended in polling state with SIG3 set AND MI_INTR.SP raised!
+        assert!(crate::task_dispatch::lle_poll_pending());
+        assert_eq!(sample(), (SIG3, true));
+
+        // CPU SP ISR acknowledges SP interrupt and clears SIG3.
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            fn64_runtime::device::SP_CLR_INTR | CLR_SIG3,
+        ));
+        assert_eq!(sample(), (0, false));
+
+        // Next device boundary wakes the polling RSP to write DMEM[0x10] and BREAK.
+        crate::advance_virtual_time(crate::sim_time() + 1);
+        assert!(!crate::task_dispatch::lle_poll_pending());
+        let marker = with_host(|host| {
+            let dmem = host
+                .device_fabric
+                .rsp_memory()
+                .bank(fn64_runtime::RspMemoryBank::Dmem);
+            u32::from_be_bytes(dmem[0x10..0x14].try_into().unwrap())
+        });
+        assert_eq!(marker, 0x005a);
+        let deadline = crate::next_device_deadline().expect("resumed task reached BREAK");
+        assert_eq!(finish(deadline), (STOP, true));
+    }
+
+    #[test]
+    fn uninterrupted_raw_kick_mtc0_set_intr_fires_before_break() {
+        let mut words = [0u32; 16];
+        // ori r3, r0, 0x0010 (SP_SET_INTR); mtc0 r3, c4; nops; break
+        words[0] = 0x3403_0010;
+        words[1] = 0x4083_2000;
+        words[15] = 0x0000_000d;
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &words);
+        let now = crate::sim_time();
+        let intr_at = crate::next_device_deadline().expect("SP_SET_INTR event scheduled");
+        let SpHaltWait::CompletesAt(break_at) = crate::pi::live_sp_halt_wait() else {
+            panic!("expected scheduled BREAK completion");
+        };
+        assert!(now < intr_at && intr_at < break_at.get());
+
+        // Before the MTC0 deadline, MI_INTR.SP is still clear.
+        crate::advance_virtual_time(intr_at - 1);
+        assert_eq!(sample(), (0, false));
+
+        // At the MTC0 deadline, MI_INTR.SP fires while RSP is still running.
+        crate::advance_virtual_time(intr_at);
+        assert_eq!(sample(), (0, true));
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            fn64_runtime::device::SP_CLR_INTR,
+        ));
+        assert_eq!(sample(), (0, false));
+
+        // BREAK then raises MI_INTR.SP again at completion.
+        assert_eq!(finish(break_at.get()), (STOP, true));
+        with_host(|h| *h = crate::HostState::default());
+        with_executor(|e| *e = fn64_runtime::Executor::new());
+    }
 }

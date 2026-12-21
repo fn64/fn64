@@ -1011,12 +1011,6 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             .finish_rcp_task(RcpTaskCompletionPlan::SpOnly, Cycles::new(5))
             .unwrap();
         assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(5)));
-        fabric.write_sp_status(1 << 1);
-        assert_eq!(
-            fabric.sp_halt_wait(),
-            SpHaltWait::CompletesAt(at(5)),
-            "a raw SET_HALT does not retire the in-flight completion token"
-        );
         fabric.advance_to(at(5), &mut rdram).unwrap();
         assert_eq!(fabric.sp_halt_wait(), SpHaltWait::Halted);
 
@@ -1025,6 +1019,46 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             fabric.sp_halt_wait(),
             SpHaltWait::NoTaskInFlight { status } if status & SP_STATUS_HALT == 0
         ));
+    }
+
+    #[test]
+    fn raw_sp_set_halt_cancels_in_flight_sp_completion_and_signals() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        fabric
+            .start_rcp_task_with_signals(
+                RcpTaskCompletionPlan::SpOnly,
+                Cycles::new(10),
+                &[SpSignalWrite {
+                    offset: Cycles::new(4),
+                    command: SP_SET_YIELDED,
+                }],
+            )
+            .unwrap();
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(10)));
+
+        // CPU force-halts the RSP before its scheduled completion.
+        assert_eq!(
+            fabric.write_mmio(SP_STATUS_REG, 1 << 1).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::Halted);
+        assert_eq!(fabric.next_deadline(), None);
+
+        // Advancing past the canceled deadlines must not apply stale signals or raise SP.
+        assert!(fabric.advance_to(at(10), &mut rdram).unwrap().is_empty());
+        assert_eq!(fabric.sp_status() & SP_STATUS_YIELDED, 0);
+        assert!(!fabric.interrupt_pending(InterruptSource::Sp));
+
+        // A subsequent clear-halt starts a new task cleanly without SpBusy.
+        assert_eq!(
+            fabric.write_mmio(SP_STATUS_REG, 1 << 0).unwrap(),
+            DeviceMmioWriteEffect::RspStartRequested { pc: 0 }
+        );
+        fabric
+            .start_rcp_task_with_signals(RcpTaskCompletionPlan::SpOnly, Cycles::new(5), &[])
+            .unwrap();
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(15)));
     }
 
     #[test]

@@ -806,6 +806,14 @@ pub trait RspRdramCoherenceHook {
     fn before_dma(&mut self, access: RspDmaAccessKind, span: RspRdramDmaSpan, rdram: &mut [u8]);
 }
 
+/// Side effect of RSP `MTC0 c4` (`SP_STATUS`) bits 3 (`SP_CLR_INTR`) and 4
+/// (`SP_SET_INTR`) on `MI_INTR.SP`, recorded across an interpreter slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RspSpInterruptEffect {
+    Clear,
+    Set,
+}
+
 /// (a checked slice) — never a raw pointer inside this type — so every DMA
 /// access is bounds-checked.
 pub struct RspMachine<'a> {
@@ -816,6 +824,7 @@ pub struct RspMachine<'a> {
     pub(crate) pipeline: crate::rsp::pipeline::RspPipeline,
     signal_writes: Option<Vec<fn64_runtime::device::SpSignalWrite>>,
     pending_signal: Option<u32>,
+    sp_interrupt_effect: Option<RspSpInterruptEffect>,
     /// The 4 KiB data memory the compute ops read/write.
     pub dmem: Dmem,
     /// Main memory (rdram), for DMA. Bounds-checked on every access.
@@ -867,6 +876,7 @@ impl<'a> RspMachine<'a> {
             pipeline: crate::rsp::pipeline::RspPipeline::default(),
             signal_writes: None,
             pending_signal: None,
+            sp_interrupt_effect: None,
             dmem: Dmem::new(),
             rdram,
             dma_rdram_ranges: std::iter::once(0..rdram_len).collect(),
@@ -1387,10 +1397,16 @@ impl<'a> RspMachine<'a> {
     }
 
     pub(crate) fn record_signal_write(&mut self, command: u32) {
-        let command = command & fn64_runtime::device::SP_SIGNAL_COMMANDS;
+        let command = command & fn64_runtime::device::SP_DEFERRED_STATUS_COMMANDS;
         if self.signal_writes.is_some() && command != 0 {
             self.pending_signal = Some(command);
         }
+    }
+
+    /// Drain the final `MI_INTR.SP` clear/set effect written via `MTC0 c4`
+    /// (`SP_STATUS` bits 3/4) during this interpreter slice.
+    pub fn take_sp_interrupt_effect(&mut self) -> Option<RspSpInterruptEffect> {
+        self.sp_interrupt_effect.take()
     }
 
     fn finish_signal(&mut self, end: u64) {
@@ -1409,6 +1425,12 @@ impl<'a> RspMachine<'a> {
         set_clear_pair(&mut self.sp_status, command, 0, 1, 0); // HALT
         if command & (1 << 2) != 0 {
             self.sp_status &= !(1 << 1); // clear BROKE; no set command exists
+        }
+        if command & fn64_runtime::device::SP_CLR_INTR != 0 {
+            self.sp_interrupt_effect = Some(RspSpInterruptEffect::Clear);
+        }
+        if command & fn64_runtime::device::SP_SET_INTR != 0 {
+            self.sp_interrupt_effect = Some(RspSpInterruptEffect::Set);
         }
         set_clear_pair(&mut self.sp_status, command, 5, 6, 5); // single step
         set_clear_pair(&mut self.sp_status, command, 7, 8, 6); // interrupt on break

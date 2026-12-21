@@ -38,6 +38,23 @@ pub(crate) fn abandon_lle_poll() {
     POLLING.with(|pending| pending.take());
 }
 
+/// Settle a suspended polling RSP phase when the guest CPU explicitly halts
+/// the RSP via `SP_SET_HALT`. Its memory and registers were already committed
+/// at suspension; only the in-flight interpreter ownership and task lineage
+/// remain to release.
+pub(crate) fn cancel_lle_poll_on_cpu_halt() {
+    let Some(task) = POLLING.with(|pending| pending.borrow_mut().take()) else {
+        return;
+    };
+    commit_rsp_interpreter_phase(task.owner, task.state.into_architectural_state());
+    if let RspInterpreterOwner::Task { offset, .. } = task.owner {
+        retire_rsp_task_lineage_after_synchronous_result(
+            RdramAddr::from_offset(offset),
+            "CPU SP_SET_HALT",
+        );
+    }
+}
+
 pub(crate) fn take_poll_observation(
 ) -> Option<crate::render_observation::PendingGuestTaskObservation> {
     POLLING.with(|pending| pending.borrow_mut().as_mut()?.observation.take())

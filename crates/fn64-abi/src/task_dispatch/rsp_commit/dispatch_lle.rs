@@ -55,7 +55,8 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 mod polling;
 use polling::PollingTask;
 pub(crate) use polling::{
-    abandon_lle_poll, advance_lle_poll, lle_poll_pending, take_poll_observation,
+    abandon_lle_poll, advance_lle_poll, cancel_lle_poll_on_cpu_halt, lle_poll_pending,
+    take_poll_observation,
 };
 
 enum Segment {
@@ -335,10 +336,28 @@ unsafe fn run_segment(
                     break;
                 }
             }
-            reason => panic!(
-                "RSP LLE task stopped at PC {:#06x} after {total_steps} instructions: {reason:?}",
-                result.pc
-            ),
+            reason => {
+                if let (Some(dir), Some((initial_dmem, initial_imem, initial_pc))) =
+                    (debug_dir.as_ref(), debug_initial.as_ref())
+                {
+                    dump_lle_debug_state(
+                        dir,
+                        initial_dmem,
+                        initial_imem,
+                        *initial_pc,
+                        &imem,
+                        &machine,
+                        result.pc,
+                        total_steps,
+                        overlays,
+                        &debug_pc_ring,
+                    );
+                }
+                panic!(
+                    "RSP LLE task stopped at PC {:#06x} after {total_steps} instructions: {reason:?}",
+                    result.pc
+                )
+            }
         }
     }
 
@@ -350,6 +369,7 @@ unsafe fn run_segment(
     } else {
         Vec::new()
     };
+    let sp_interrupt_effect = machine.take_sp_interrupt_effect();
     let saved = wait.map(|input| (input, machine.snapshot_state()));
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
@@ -371,15 +391,23 @@ unsafe fn run_segment(
     );
     #[cfg(feature = "recomp-rs")]
     catalog_writer.commit(unsafe { std::slice::from_raw_parts(rdram, rdram_len) });
-    // A raw kick can turn out to be a graphics producer after the
-    // previous SP completion but before its DPC retirement. Join that
-    // transaction before replacing its registers. An audio kick with
-    // no DP work still runs independently of the renderer.
-    if task_addr.is_none() && raw_dp_submission_count != 0 && async_lle_render_pending() {
-        join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
-    }
     let mut registers =
-        rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0fff);
+        rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0ffc);
+    // An RSP slice can touch DPC state after the previous SP completion but
+    // before its async DPC retirement -- either by submitting new DPC work or
+    // by mutating DPC registers (such as `DP_END <= CURRENT` or `DP_STATUS`).
+    // Join the prior async transaction before committing mutated DPC registers.
+    // An independent audio kick that leaves DPC registers untouched still runs
+    // without waiting on the renderer.
+    let dpc_mutated = raw_dp_submission_count != 0
+        || with_host(|host| {
+            rsp_dpc_registers_differ(&registers, &host.device_fabric.rsp_execution_state())
+        });
+    if dpc_mutated && async_lle_render_pending() {
+        join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+        let post_join_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
+        sync_post_join_dpc_transaction_status(&mut registers, post_join_status);
+    }
     if !signal_writes.is_empty() {
         // The terminal register image would publish late sets before an
         // intervening CPU clear. Only queued commands own the signal bits.
@@ -388,6 +416,20 @@ unsafe fn run_segment(
             | (crate::pi::live_sp_status() & SP_STATUS_SIGNALS);
     }
     commit_rsp_memory_state(&dmem, &imem, overlays, registers);
+    if saved.is_some() || !(first_slice && task_addr.is_none()) {
+        if let Some(effect) = sp_interrupt_effect {
+            with_host(|host| match effect {
+                fn64_audio::rsp::runtime::RspSpInterruptEffect::Clear => {
+                    host.device_fabric
+                        .clear_interrupt(fn64_runtime::InterruptSource::Sp);
+                }
+                fn64_audio::rsp::runtime::RspSpInterruptEffect::Set => {
+                    host.device_fabric
+                        .raise_interrupt(fn64_runtime::InterruptSource::Sp);
+                }
+            });
+        }
+    }
     let committed_generation = with_host(|host| host.device_fabric.rsp_memory().imem_generation());
     assert_eq!(
         committed_generation,
@@ -897,7 +939,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         &dmem,
         &imem,
         overlays,
-        rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0fff),
+        rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0ffc),
     );
     let committed_generation = with_host(|host| host.device_fabric.rsp_memory().imem_generation());
     assert_eq!(

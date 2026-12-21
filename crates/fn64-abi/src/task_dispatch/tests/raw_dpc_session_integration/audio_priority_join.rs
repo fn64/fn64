@@ -1418,3 +1418,54 @@ fn lle_poll_resuming_at_a_device_boundary_schedules_retirement_from_that_boundar
     assert!(!async_lle_render_pending());
     teardown_gated();
 }
+
+#[test]
+fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let first = start_gated_batch(&mut rdram, &gate, 1);
+    crate::advance_virtual_time(first.sp_done_at);
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    assert!(async_lle_render_pending());
+
+    let prior_end = with_host(|host| host.device_fabric.snapshot().dpc_end);
+    let lower_end = prior_end.checked_sub(8).expect("prior DPC_END > 8");
+    // Kick a raw RSP program that writes DP_END <= CURRENT (producing zero new
+    // DPC submissions while still mutating DPC_END) and then executes BREAK.
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        write_imem_program(
+            memory,
+            &[
+                addiu_zero(2, lower_end),
+                mtc0(2, 9), // DP_END = lower_end <= CURRENT -> 0 submissions
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+
+    // Joining retired the prior async batch, committed the new DP_END, and did
+    // NOT resurrect retired transaction busy/valid status bits.
+    assert!(!async_lle_render_pending());
+    with_host(|host| {
+        let snap = host.device_fabric.snapshot();
+        assert_eq!(snap.dpc_end, lower_end);
+        assert_eq!(
+            snap.dpc_status
+                & (fn64_runtime::DPC_STATUS_END_VALID
+                    | fn64_runtime::DPC_STATUS_DMA_BUSY
+                    | fn64_runtime::DPC_STATUS_CMD_BUSY),
+            0,
+            "retired async batch busy/valid bits must not survive zero-submission commit"
+        );
+    });
+    teardown_gated();
+}

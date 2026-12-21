@@ -2144,6 +2144,21 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
         if command & (1 << 1) != 0 {
             self.sp_status |= SP_STATUS_HALT;
+            // Halting the RSP stops any in-flight task immediately so its
+            // deferred completion and signal writes cannot fire while halted
+            // or collide with a subsequent clear-halt start.
+            if let Some(token) = self.pending_sp.take() {
+                self.events.retain(|_, event| {
+                    !matches!(
+                        event,
+                        DeviceEvent::Sp { token: event_token }
+                            | DeviceEvent::SpSignal {
+                                token: event_token,
+                                ..
+                            } if *event_token == token
+                    )
+                });
+            }
         }
         if command & (1 << 2) != 0 {
             self.sp_status &= !SP_STATUS_BROKE;
