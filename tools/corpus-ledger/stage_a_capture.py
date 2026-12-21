@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 import nightly
 import nightly_perf
@@ -142,25 +143,59 @@ def check_cold(row: dict, revision: str, raw: str, key: str) -> None:
             "mixed or ambiguous refusal")
 
 
+def lexical(path: Path) -> Path:
+    # The Studio volume can equate different Unicode spellings and case.
+    return Path(unicodedata.normalize("NFD", os.path.normpath(str(path))).casefold())
+
+
+def exclusions(block: dict) -> tuple[set[str], set[Path]]:
+    # Resolving an excluded path would itself stat the sealed input.
+    def group(*fields: str) -> list:
+        items = []
+        for field in fields:
+            values = block.get(field, [])
+            require(isinstance(values, list), "invalid exclusion list")
+            items.extend(values)
+        return items
+
+    require(block["excluded_unseen_candidate_paths"] and block["excluded_unseen_candidate_sha256"],
+            "missing strict exclusions")
+    hashes = group("excluded_unseen_candidate_sha256", "quarantined_prefix_only_non_historical_sha256",
+                   "excluded_sha256")
+    names = group("excluded_unseen_candidate_paths", "quarantined_prefix_only_non_historical_paths",
+                  "excluded_invalid_or_oversize_paths", "excluded_paths")
+    require(all(isinstance(k, str) and digest(k.lower()) for k in hashes)
+            and all(isinstance(n, str) and Path(n).is_absolute() for n in names), "invalid exclusion")
+    keys = {k.lower() for k in hashes}
+    paths = {lexical(Path(n)) for n in names}
+    require(min(len(keys), len(paths)) >= blind.MIN_BLIND_EXCLUSIONS, "incomplete exclusions")
+    if "fn64_455_state_dir" in block:
+        directory = Path(block["fn64_455_state_dir"])
+        require(directory.is_absolute(), "invalid excluded directory")
+        paths.add(lexical(directory))
+    return keys, paths
+
+
 def authorized(req: dict) -> tuple[Path, str]:
     raw, aliases = req["sha256"], req["aliases"]
     require(all(digest(k) and digest(v) for k, v in aliases.items()), "invalid aliases")
     key = aliases[raw]
-    exclusions = Path(req["exclusions"])
-    block = parse(bounded(exclusions, 16 * MIB))["strict_exclusions_for_697"]
-    require(block["excluded_unseen_candidate_paths"] and block["excluded_unseen_candidate_sha256"],
-            "missing strict exclusions")
-    sealed, paths = blind.load_blind_exclusions(exclusions)
+    block = parse(bounded(Path(req["exclusions"]), 16 * MIB))["strict_exclusions_for_697"]
+    sealed, paths = exclusions(block)
     sealed = blind.expand_blind_keys(sealed, aliases)
     require(raw not in sealed and key not in sealed, "excluded identity")
     entries = parse(bounded(Path(req["index"]), 16 * MIB))["entries"]
     matches = [e for e in entries if aliases[e["sha256"]] == key]
     require(len(matches) == 1 and matches[0]["sha256"] == raw, "ambiguous or unauthorized input")
     path = Path(matches[0]["path"])
-    require(path.is_absolute() and os.path.abspath(path) not in paths, "excluded path")
-    canonical = blind.canonical_paths(str(path))
-    require(not canonical & paths and all(os.path.abspath(e["path"]) not in canonical
-                                         for e in entries if e is not matches[0]), "excluded or ambiguous path")
+    name = lexical(path)
+    require(path.anchor == "/" and ".." not in path.parts
+            and not any(name.is_relative_to(p) for p in paths)
+            and all(lexical(Path(e["path"])) != name for e in entries if e is not matches[0]),
+            "excluded or ambiguous path")
+    # Walk top down. Never resolve a link into a sealed directory or file.
+    for component in (*reversed(path.parents), path):
+        require(not stat.S_ISLNK(component.lstat().st_mode), "symlink in input path")
     return path, key
 
 
@@ -278,12 +313,7 @@ def invoke(cmd: list, env: dict, out: Path, label: str, deadline: float) -> int:
 
 def gate_evidence(out: Path, key: str, tasks: int, rc: int) -> dict:
     report = out / "gate.json"
-    if rc == 1 and not report.exists():
-        err = bounded(out / "gate.stderr")
-        require(err.startswith(b"gate_rom_recompile: FAILED: ") and b"panicked at" not in err,
-                "abnormal gate failure")
-        return {"rc": rc, "passed": False, "err_class": "capture gate failed"}
-    require(rc == 0, "inconsistent gate exit")
+    require(rc == 0, "incomplete gate after zero selection")
     data = bounded(report)
     g = parse(data)
     check_report(g, "capture", tasks)
@@ -304,7 +334,7 @@ def gate_evidence(out: Path, key: str, tasks: int, rc: int) -> dict:
 
 def retry(job: Pilot, out: Path, tmp: Path, deadline: float) -> dict:
     source = tmp / "input"
-    source.write_bytes(bounded(job.source, 128 * MIB))
+    source.write_bytes(bounded(job.source, 64 * MIB))
     key, _, raw = romkey.normalized_sha256(source)
     require((key, raw) == (job.key, job.raw), "stale input")
     source.chmod(0o400)
@@ -322,8 +352,10 @@ def retry(job: Pilot, out: Path, tmp: Path, deadline: float) -> dict:
                   selector_rc=rc, attempts=[{k: v for k, v in a.items() if k != "error"}
                                             for a in report["attempts"]])
     if index is None:
-        require(not os.path.lexists(receipt)
-                and bounded(out / "selector.stderr").strip() == b"no capture passed gate preparation",
+        diagnostics = bounded(out / "selector.stderr").splitlines()
+        require(not os.path.lexists(receipt) and diagnostics
+                and not any(b"panicked at" in line for line in diagnostics)
+                and diagnostics[-1] == b"no capture passed gate preparation",
                 "inconsistent selector failure")
         return result | dict(stage="capture", rc=1, passed=False)
     attempt = report["attempts"][index]
@@ -391,7 +423,8 @@ def main() -> int:
         raise TimeoutError
 
     signal.signal(signal.SIGALRM, expired)
-    signal.alarm(cold.GATE_TIMEOUT_S)
+    # Give the shared subprocess deadline time to tear down its process group.
+    signal.alarm(cold.GATE_TIMEOUT_S + 60)
     try:
         job = admit(parse(bounded(args.request)))
         return execute(job, root / args.out, start)

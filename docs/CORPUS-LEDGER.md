@@ -542,10 +542,14 @@ Use absolute paths and the following fields.
 | `artifacts`, `artifacts_sha256` | Successful discover Cargo messages from that same build and their file digest |
 | `run` | Exact cold metadata from `stage_a_capture.run_metadata(revision, binary_digest, False)` using the cold producer's full main revision and executable digest |
 
+Use the cold build’s Rust toolchain in the pilot checkout.
 The producer vouches for the build-to-revision mapping, unchanged Cargo
 dependencies, current authorization and complete cold evidence. The pilot
 checks the pinned files and the executable named by Cargo. It rejects
-excluded identities and paths, ambiguous twins and duplicate cold rows.
+excluded identities and paths, symlinks in the input path, ambiguous twins
+and duplicate cold rows. The exclusion manifest must contain at least four
+distinct digests and four distinct absolute paths. Excluded paths are compared
+lexically without querying the filesystem. Input snapshots are limited to 64 MiB.
 A fresh cold refusal must have completed compilation and the harness, with
 every blocking destination classified as `outside_all_mappings`. Reused or
 incomplete cold records do not qualify. The pilot checks both digests of a
@@ -564,9 +568,12 @@ source digest against gate output and requires actual probe output.
 The new directory holds private diagnostics and, for measured attempts,
 `aot-gate.jsonl` plus `run.json` with the separate `stage-a-capture-v1`
 policy and identity. Exit 0 means a verified assisted pass. Exit 1 means
-a completed failure, including a positive minimum or no selection
+a completed selector refusal from a positive minimum or no selection
 (`stage: "capture"` without a full gate). Exit 2 means incomplete evidence.
-Timeouts terminate the child process group and leave coverage incomplete.
+After a zero selection, a gate failure leaves coverage incomplete, as does
+a slot failure. Require a completed evidence row before counting an attempt.
+The shared deadline terminates the child process group on timeout. A
+separate alarm allows 60 seconds for cleanup without extending eligibility.
 Keep the original cold rows unchanged. The driver has no ledger writes,
 publication step or nightly registration.
 

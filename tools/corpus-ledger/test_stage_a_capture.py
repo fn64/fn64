@@ -28,6 +28,7 @@ if sys.argv[1] == "select-boot-capture":
     s = (home / "selection").read_text()
     print(s)
     if json.loads(s)["selected_index"] is None:
+        print("diagnostic from the evaluator", file=sys.stderr)
         sys.exit("no capture passed gate preparation")
     with Path(sys.argv[5]).open("xb") as dest:
         dest.write((home / "receipt").read_bytes())
@@ -77,7 +78,7 @@ class PilotTests(unittest.TestCase):
         self.index = {"entries": [dict(sha256=self.raw, path=str(self.source))]}
         write(root / "index", self.index)
         self.block = dict(excluded_unseen_candidate_sha256=[str(i) * 64 for i in range(4)],
-                          excluded_unseen_candidate_paths=[str(root / "excluded")])
+                          excluded_unseen_candidate_paths=[str(root / f"excluded{i}") for i in range(4)])
         write(root / "exclusions", {"strict_exclusions_for_697": self.block})
         self.report = dict(schema=pilot.cold.STAGE_A_ROW_SCHEMA, schema_version=1, banks=1, emitted_banks=1,
                            pack_blocks=1, pack_words=1, emitted_code_bytes=4, unreached_overlay_banks=[],
@@ -198,10 +199,29 @@ class PilotTests(unittest.TestCase):
             self.run_pilot(0)
         self.assertFalse((self.out / "selector.stdout").exists())
 
+    def test_no_filesystem_lookups_on_sealed_paths(self):
+        forbidden = set(self.block["excluded_unseen_candidate_paths"])
+        original = os.lstat
+
+        def guard(path, *args, **kwargs):
+            self.assertNotIn(os.fspath(path), forbidden)
+            return original(path, *args, **kwargs)
+
+        with patch.object(os, "lstat", guard):
+            self.assertEqual(pilot.authorized(self.req)[0], self.source)
+            entry = self.index["entries"][0]
+            link = self.root / "link"
+            link.symlink_to(next(iter(forbidden)))
+            for name in (str(link), str(link / "child"), *forbidden):
+                entry["path"] = name
+                write(self.root / "index", self.index)
+                with self.assertRaises(ValueError):
+                    pilot.authorized(self.req)
+
     def test_seal_before_input_access(self):
         path = self.root / "exclusions"
         cases = [self.block, {}, {**self.block, "excluded_unseen_candidate_sha256": []},
-                 {**self.block, "excluded_unseen_candidate_paths": [str(self.source)]},
+                 {**self.block, "excluded_unseen_candidate_paths": [str(self.source), *self.block["excluded_unseen_candidate_paths"]]},
                  {**self.block, "excluded_sha256": [self.raw]}]
         for i, block in enumerate(cases):
             write(path, block if i == 0 else {"strict_exclusions_for_697": block})
@@ -267,6 +287,12 @@ class PilotTests(unittest.TestCase):
         (self.out / "gate.stdout").write_text("")
         with self.assertRaises(ValueError):
             pilot.gate_evidence(self.out, self.raw, 1, 0)
+
+    def test_missing_gate_artifacts_are_incomplete(self):
+        self.out.mkdir()
+        (self.out / "gate.stderr").write_text("gate_rom_recompile: FAILED: runtime artifacts: rlib missing")
+        with self.assertRaises(ValueError):
+            pilot.gate_evidence(self.out, self.raw, 1, 1)
 
     def test_changed_build_or_external_receipt(self):
         with self.assertRaises(ValueError):
