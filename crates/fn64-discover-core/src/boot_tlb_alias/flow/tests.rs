@@ -230,12 +230,59 @@ fn return_continuation_requires_the_link_to_be_preserved() {
         R::UnmodeledInstruction { pc: pc(0), word }
     );
 
-    let fallthrough = FlowEntry::new(BASE, STACK, pc(2)).unwrap();
-    let proof = run_with(&[NOP, NOP], &fallthrough, &[], 2).unwrap();
-    assert_eq!(proof.steps, 2);
-    let in_slot = FlowEntry::new(BASE, STACK, pc(3)).unwrap();
-    let refusal = run_with(&[NOP, NOP, imm(0x04, 0, 0, -3), NOP], &in_slot, &[], 10).unwrap_err();
-    assert_eq!(refusal, R::ContinuationInDelaySlot { pc: pc(3) });
+    let stray = |words: &[u32], ra: u32, t0: u32| {
+        let entry = FlowEntry::new(BASE, STACK, ra).unwrap();
+        let got = run_with(words, &entry.with_gpr(T0, t0).unwrap(), &[], 10);
+        assert_eq!(got.unwrap_err(), R::StrayContinuation { pc: ra });
+    };
+    stray(&[NOP, NOP], pc(2), 0);
+    stray(&[NOP, NOP, imm(0x04, 0, 0, -3), NOP], pc(3), 0);
+    stray(&[NOP, imm(0x04, 0, 0, -3), NOP], pc(0) - 4, 0);
+    stray(&[jr(T0), NOP], CONTINUATION, CONTINUATION);
+    stray(&[special(T0, 0, T1, 0x09), NOP], CONTINUATION, CONTINUATION);
+    stray(&[special(T0, 0, 31, 0x09), NOP], CONTINUATION, CONTINUATION);
+}
+
+#[test]
+fn reserved_encoding_fields_must_be_zero() {
+    let alu = [0x04, 0x06, 0x07, 0x21, 0x2b].map(|f| special(T0, T0, T1, f));
+    let [sll, srl, sra] = [0x00, 0x02, 0x03].map(|f| special(0, T0, T1, f) | 1 << 6);
+    let [blez, bgtz] = [0x06, 0x07].map(|op| imm(op, 0, 0, 0));
+    let jalr = special(T0, 0, T1, 0x09);
+    let [rs, rt, rd, sa] = [21, 16, 11, 6].map(|at| 0x1f << at);
+    let cases = [
+        (rs, vec![sll, srl, sra, lui(T1, 1)]),
+        (rt, vec![jr(T0), jalr, blez, bgtz]),
+        (rd, vec![jr(T0)]),
+        (sa, [&alu[..], &[jr(T0), jalr]].concat()),
+    ];
+    let program = |word| [lui(T0, 0x8000), ori(T0, T0, 0x1010), word, NOP, jr(31), NOP];
+    for (field, words) in cases {
+        for valid in words {
+            assert!(run(&program(valid)).is_ok(), "{valid:#010x}");
+            for bit in (0..32).map(|b| field & 1 << b).filter(|&bit| bit != 0) {
+                let word = valid | bit;
+                let got = refused(&program(word));
+                assert_eq!(got, R::UnmodeledInstruction { pc: pc(2), word });
+            }
+        }
+    }
+}
+
+#[test]
+fn stack_pointer_is_checked_after_every_step_even_if_restored() {
+    let (copy, restore) = (special(29, 0, T0, 0x25), special(T0, 0, 29, 0x25));
+    let add = |rt| special(29, rt, 29, 0x21);
+    let cases = [
+        ([addiu(29, 29, -4), NOP], 1, Known(STACK - 4)),
+        ([add(A0), NOP], 1, Unknown),
+        ([lui(T1, 0x2000), add(T1)], 2, Known(STACK | 0x2000_0000)),
+        ([lui(T1, 0x0061), add(T1)], 2, Known(STACK + 0x0061_0000)),
+    ];
+    for ([first, second], at, value) in cases {
+        let got = refused(&[copy, first, second, restore, jr(31), NOP]);
+        assert_eq!(got, R::StackPointer { pc: pc(at), value });
+    }
 }
 
 #[test]
@@ -321,7 +368,7 @@ fn malformed_inputs_are_unrepresentable() {
     for sp in [STACK + 4, 0x0020_0000, 0x8090_0000] {
         assert_eq!(entry_error(sp, CONTINUATION), Some(D::StackPointer));
     }
-    for ra in [CONTINUATION + 2, BASE] {
+    for ra in [CONTINUATION + 2, BASE, 0, 0xa460_0000] {
         assert_eq!(entry_error(STACK, ra), Some(D::ReturnAddress));
     }
     for reg in [0, 29, 31, 32] {

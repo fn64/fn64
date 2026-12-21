@@ -2119,18 +2119,24 @@ decode across its reachable CFG.
 
 `boot_tlb_alias::flow::follow_exact_call` is a standalone exact call follower
 for later boot TLB alias proofs. Nothing calls it yet, and it changes no bank
-admission, dispatch, or verdict. From a typed code image, a
-concrete entry PC, SP, and return continuation, it executes one call to that
-continuation within a step budget. Branch and jump operands are read before
-the delay slot runs. Every load and store is reduced to a physical RDRAM byte
-range through KSEG0/KSEG1, so aliases share bytes and protection. Callee
-registers without a given value travel as opaque entry values that survive
-only a full-word spill and reload. The call is refused for an unknown branch,
-address, or jump operand; a load of bytes with no value; a store into the
-code image or a caller-protected range; a TLB-mapped or non-RDRAM access; an
-instruction outside the modeled subset (COP0, HI/LO, branch-likely, unaligned
-or doubleword access, traps); an exhausted budget; or a return that leaves
-SP or any o32 callee-saved register different from its entry value.
+admission, dispatch, or verdict. From a typed code image, a concrete entry PC,
+SP, and RDRAM return continuation, it executes one call within a step budget.
+The call returns only through a canonical `jr $ra` holding the continuation,
+after its delay slot; reaching the continuation any other way is refused.
+Registers are modeled as 32-bit images, on the precondition that the caller's
+registers hold sign-extended o32 values; nothing is claimed about upper halves.
+Branch and jump operands are read before the delay slot runs. Every load and
+store is reduced to a physical RDRAM byte range through KSEG0/KSEG1, so aliases
+share bytes and protection. Callee registers without a given value travel as
+opaque entry values that survive only a full-word spill and reload. The call is
+refused for an unknown branch, address, or jump operand; a load of bytes with no
+value; a store into the code image or a caller-protected range; a TLB-mapped or
+non-RDRAM access; an instruction outside the modeled subset (COP0, HI/LO,
+branch-likely, unaligned or doubleword access, traps) or with a nonzero
+reserved field; an SP that after any step is not concrete, 8-byte aligned, in
+RDRAM, and in its entry KSEG segment; an exhausted budget; or a return that
+leaves SP or any o32 callee-saved register different from its entry value. The
+reported lowest SP is an observation; no ownership of stack bytes is inferred.
 
 The first symbol-search prerequisite is now isolated in `host_bindings` as a
 candidate filter and remains unwired. Authoritative bank-qualified roots,

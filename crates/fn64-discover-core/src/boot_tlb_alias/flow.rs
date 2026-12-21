@@ -1,9 +1,11 @@
 //! Exact bounded MIPS call following for boot TLB alias proofs.
 //!
 //! [`follow_exact_call`] interprets one call from a concrete entry PC, stack
-//! pointer and return continuation until control transfers to that
-//! continuation. Values are 32-bit o32 register images: doubleword
-//! instructions are refused, so every value stays sign-extended. Branch and
+//! pointer and return continuation until a canonical `jr $ra` holding that
+//! continuation completes its delay slot; reaching the continuation any other
+//! way is refused. Precondition: the caller's registers hold sign-extended
+//! 32-bit o32 values. Only those 32-bit images are modeled and doubleword
+//! instructions are refused; nothing is claimed about upper halves. Branch and
 //! jump operands are read before the delay slot executes, and a link register
 //! is written before it (MIPS IV ISA, JAL/JALR operation sections). Memory
 //! effects are canonical physical RDRAM byte ranges reached through KSEG0 or
@@ -14,9 +16,11 @@
 //! branch, address and jump operands; loads of bytes it holds no value for;
 //! stores into the code image or caller-protected bytes through any alias;
 //! TLB-mapped and non-RDRAM accesses; instructions outside its subset (COP0,
-//! HI/LO, branch-likely, unaligned and doubleword accesses, traps); budget
-//! exhaustion; and a return that does not restore SP and every o32
-//! callee-saved register to its entry value.
+//! HI/LO, branch-likely, unaligned and doubleword accesses, traps) or with a
+//! nonzero reserved field; an SP that after any step is not concrete, 8-byte
+//! aligned, in RDRAM and in its entry KSEG segment; budget exhaustion; and a
+//! return that does not restore SP and every o32 callee-saved register's
+//! 32-bit image to its entry value.
 
 use crate::hardware_address::direct_mapped_physical_address;
 use fn64_cpu_runtime::decoder::{decode, Instruction, Reg};
@@ -26,6 +30,7 @@ use std::collections::BTreeMap;
 const RDRAM_BYTES: u32 = 0x0080_0000;
 const SP: Reg = 29;
 const RA: Reg = 31;
+const JR_RA: u32 = 0x03e0_0008;
 /// o32 callee-saved registers: `s0..s7`, `gp`, `sp`, `s8`.
 const CALLEE_SAVED: [Reg; 11] = [16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30];
 
@@ -135,12 +140,11 @@ pub struct FlowEntry {
 impl FlowEntry {
     /// `ra` is the continuation the call must return to.
     pub fn new(pc: u32, sp: u32, ra: u32) -> Result<Self, InputDefect> {
-        let stack_in_rdram =
-            direct_mapped_physical_address(sp).is_some_and(|p| (8..=RDRAM_BYTES).contains(&p));
-        if !sp.is_multiple_of(8) || !stack_in_rdram {
+        if !valid_stack(sp) {
             return Err(InputDefect::StackPointer);
         }
-        if !ra.is_multiple_of(4) || ra == pc {
+        let in_rdram = direct_mapped_physical_address(ra).is_some_and(|p| p < RDRAM_BYTES);
+        if !ra.is_multiple_of(4) || !in_rdram || ra == pc {
             return Err(InputDefect::ReturnAddress);
         }
         let mut gprs = [None; 32];
@@ -177,8 +181,13 @@ pub enum FlowRefusal {
     ControlInDelaySlot {
         pc: u32,
     },
-    ContinuationInDelaySlot {
+    /// Control reached the continuation other than by the return.
+    StrayContinuation {
         pc: u32,
+    },
+    StackPointer {
+        pc: u32,
+        value: FlowValue,
     },
     UnknownOperand {
         pc: u32,
@@ -220,8 +229,8 @@ pub struct MemoryEffect {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FlowProof {
     pub steps: u32,
-    /// Lowest concrete SP virtual address observed; `[lowest_sp, entry sp)`
-    /// is the call's own frame.
+    /// Lowest SP observed after any step. An observation only: no ownership
+    /// of the bytes below the entry SP is inferred.
     pub lowest_sp: u32,
     pub gprs: [FlowValue; 32],
     pub effects: Vec<MemoryEffect>,
@@ -245,34 +254,55 @@ pub fn follow_exact_call(
         memory: BTreeMap::new(),
     };
     let continuation = entry.gprs[usize::from(RA)].expect("FlowEntry::new sets ra");
-    let mut lowest_sp = entry.gprs[usize::from(SP)].expect("FlowEntry::new sets sp");
-    let mut pc = entry.pc;
-    let mut delayed = None;
-    let mut steps = 0;
+    let entry_sp = entry.gprs[usize::from(SP)].expect("FlowEntry::new sets sp");
+    let (mut pc, mut lowest_sp, mut steps) = (entry.pc, entry_sp, 0);
+    // Pending transfer target, and whether it is the return to `continuation`.
+    let mut delayed: Option<(u32, bool)> = None;
     loop {
-        if pc == continuation {
-            return match delayed {
-                None => machine.finish(steps, lowest_sp),
-                Some(_) => Err(FlowRefusal::ContinuationInDelaySlot { pc }),
-            };
-        }
         if steps == budget.max_steps {
             return Err(FlowRefusal::BudgetExhausted { steps });
         }
         steps += 1;
         let word = machine.fetch(pc)?;
         let transfer = machine.execute(pc, word)?;
-        if let FlowValue::Known(sp) = machine.gprs[usize::from(SP)] {
-            lowest_sp = lowest_sp.min(sp);
+        match machine.get(SP) {
+            FlowValue::Known(sp) if valid_stack(sp) && sp >> 29 == entry_sp >> 29 => {
+                lowest_sp = lowest_sp.min(sp);
+            }
+            value => return Err(FlowRefusal::StackPointer { pc, value }),
         }
         pc = match (delayed.take(), transfer) {
             (Some(_), Some(_)) => return Err(FlowRefusal::ControlInDelaySlot { pc }),
-            (Some(target), None) => target,
+            (Some((_, true)), None) => return machine.finish(steps, lowest_sp),
+            (Some((target, false)), None) => target,
             (None, transfer) => {
-                delayed = transfer;
+                delayed = transfer.map(|to| (to, word == JR_RA && to == continuation));
                 pc.wrapping_add(4)
             }
         };
+        if pc == continuation {
+            return Err(FlowRefusal::StrayContinuation { pc });
+        }
+    }
+}
+
+fn valid_stack(sp: u32) -> bool {
+    sp.is_multiple_of(8)
+        && direct_mapped_physical_address(sp).is_some_and(|p| (8..=RDRAM_BYTES).contains(&p))
+}
+
+/// Fields the modeled encodings fix at zero (MIPS IV ISA, instruction
+/// descriptions); `decode` ignores them.
+fn reserved_fields(word: u32) -> u32 {
+    let (rs, rt, rd, sa) = (0x1f << 21, 0x1f << 16, 0x1f << 11, 0x1f << 6);
+    match (word >> 26, word & 0x3f) {
+        (0x00, 0x00 | 0x02 | 0x03) => rs,
+        (0x00, 0x08) => rt | rd | sa,
+        (0x00, 0x09) => rt | sa,
+        (0x00, 0x04 | 0x06 | 0x07 | 0x21 | 0x23..=0x27 | 0x2a | 0x2b) => sa,
+        (0x06 | 0x07, _) => rt,
+        (0x0f, _) => rs,
+        _ => 0,
     }
 }
 
@@ -373,6 +403,9 @@ impl Machine<'_> {
     fn execute(&mut self, pc: u32, word: u32) -> Result<Option<u32>, FlowRefusal> {
         use FlowValue::Known;
         use Instruction as I;
+        if word & reserved_fields(word) != 0 {
+            return Err(FlowRefusal::UnmodeledInstruction { pc, word });
+        }
         let jump = |target: u32| (pc.wrapping_add(4) & 0xf000_0000) | (target << 2);
         let (rd, op, a, b) = match decode(word) {
             I::Nop => return Ok(None),
