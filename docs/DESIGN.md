@@ -3421,9 +3421,16 @@ scheduler's own contract.
   runs the PIF for the commit, the netplay gate, and same-cycle DPC ordering.
   The netplay input gate therefore admits at the read.
   Completion order is
-  `PIF/RDRAM bytes -> SI idle -> MI SI -> OS_EVENT_SI`; the current one-cycle
-  deadline is an explicit policy because the public register definitions do
-  not supply a transfer-cycle formula. Direct CPU stores to the final PIF word
+  `PIF/RDRAM bytes -> SI idle -> MI SI -> OS_EVENT_SI`. Hardware SI DMA latency
+  (`crates/fn64-runtime/src/device/si_timing.rs`) charges the 64-byte SI-to-PIF
+  serial transfer overhead (`64 us` = `6,000` master cycles) on `WR64B` and
+  unconfigured `RD64B`, and adds `100 us` PIF-NUS frame dispatch plus
+  per-channel Joybus wire time walked across up to 5 hardware channels in
+  `pif_ram[..63]` on PIF-executing reads (`174 us` wire time per `tx=1, rx=4`
+  pad read, `1,000 us` per `0xFD` or `0x40` reset channel; `240 us` for a
+  CIC-NUS-6105 `0x02` challenge); `DeviceFabric::set_si_latency` retains an
+  explicit fixed-cycle override for deterministic unit and shared-deadline
+  tests. Direct CPU stores to the final PIF word
   share that same typed SI owner. The admitted terminate-boot control `0x08`
   makes both public SI busy bits visible immediately, then a monotonic device
   event clears the PIF control byte and SI owner before raising MI SI; it has no
@@ -3458,9 +3465,11 @@ scheduler's own contract.
   current channel prefix into that same device-owned packet. Their getters
   decode only the completed PIF RAM image: input changes after completion and
   later `osContSetCh` calls cannot rewrite or expand an already-finished poll.
-  The fixed SI compatibility latency remains channel-independent because the
-  public manual gives only approximate per-channel savings, not an exact cycle
-  formula. Device evidence retains the exact pending request and complete PIF
+  Because `DeviceFabric::start_controller_si_dma` stages the manager's
+  channel-prefixed packet atomically at request admission, hardware Joybus
+  wire latency scales with the active `osContSetCh` channel count (while absent
+  ports still charge full RX wire time rather than per-port timeout; see
+  [`HARDWARE-AMBIGUITY.md`](HARDWARE-AMBIGUITY.md) #18). Device evidence retains the exact pending request and complete PIF
   command/response bytes without a host pointer. As elsewhere in the native-C
   lane, `osContInit`'s suspended coroutine continuation (including its guest
   output destinations) remains outside portable executor evidence; no broader
@@ -3486,10 +3495,11 @@ scheduler's own contract.
   26, “Controller Manager,” plus the public `osContSetCh` function page. Raw
   controller query/read commands are implemented; other raw PIF device commands
   remain loud gaps. The manual also describes approximate polling-time savings
-  as channels are removed, but does not provide a transfer-cycle formula. The
-  fabric's explicit one-cycle SI compatibility policy therefore does not yet
-  vary by controller count; channel-count-dependent `osContSetCh` timing
-  parity remains unverified. The fabric also
+  as channels are removed, but does not provide an exact transfer-cycle
+  formula; the fabric's hardware Joybus wire-timing model now varies with the
+  active `osContSetCh` channel prefix, while exact PIF MCU dispatch overhead
+  and per-port absent timeouts remain deterministic approximations tracked in
+  [`HARDWARE-AMBIGUITY.md`](HARDWARE-AMBIGUITY.md) #18. The fabric also
   owns the RSP's persistent 4 KiB DMEM/IMEM, PC, status, atomic semaphore, and
   double-buffered SP DMA. DMA forces public 64-bit alignment, decodes
   length/count/skip rows, commits at an eight-setup-cycle plus one-cycle-per-

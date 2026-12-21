@@ -148,8 +148,7 @@ fn capture_at_si_gate(
         dram_addr: RdramAddr::from_offset(0),
     };
     fabric.set_si_latency(Cycles::new(7));
-    fabric.start_si_dma(request).unwrap();
-    fabric.stage_controller_pif_command([0; 64]);
+    fabric.start_controller_si_dma(request, [0; 64]).unwrap();
     fabric
         .start_rcp_task_with_signals(
             RcpTaskCompletionPlan::SpOnly,

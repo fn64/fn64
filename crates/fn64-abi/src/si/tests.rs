@@ -2294,3 +2294,63 @@ fn pif_control_0x01_with_cic6105_like_payload_still_traps_as_joybus_overrun() {
         execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
     });
 }
+
+#[test]
+fn pif_tx_skip_and_reset_flags_consume_full_footprint_and_respect_five_channel_limit() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x100]);
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
+    set_controller_port_state(1, fn64_runtime::PortState::StandardControllerNoPak);
+    set_controller_state(0, 0xAAAA, 10, 20);
+    set_controller_state(1, 0x5555, -15, 25);
+
+    // For each flagged TX byte on channel 0 (`0x81` skip, `0x41` reset, `0xC1`
+    // skip overriding reset), channel 0 must consume its full 7-byte footprint
+    // without touching RX bytes or requesting live input on port 0, while
+    // channel 1 executes normally and reads port 1's state.
+    for flagged_tx in [0x81u8, 0x41u8, 0xC1u8] {
+        let mut packet = [0u8; 64];
+        packet[0..7].copy_from_slice(&[flagged_tx, 0x04, 0x01, 0xDE, 0xAD, 0xBE, 0xEF]);
+        packet[7..14].copy_from_slice(&[0x01, 0x04, 0x01, 0, 0, 0, 0]);
+        packet[14] = 0xFE;
+
+        let reads = standard_controller_read_ports(&packet, |port| {
+            with_executor(|exec| exec.pif().port_state(port))
+        });
+        assert_eq!(
+            reads,
+            fn64_runtime::ControllerPortSet::from_ports([fn64_runtime::ControllerPort::PORT_2]),
+            "flagged_tx={flagged_tx:#04x} must skip port 0 read admission and admit port 1"
+        );
+
+        crate::pi::with_pi_dma("pif tx flag test", |pi_dma| {
+            execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+        });
+        assert_eq!(
+            &packet[3..7],
+            &[0xDE, 0xAD, 0xBE, 0xEF],
+            "flagged_tx={flagged_tx:#04x} must leave channel 0 RX bytes untouched"
+        );
+        assert_eq!(
+            &packet[10..14],
+            &[0x55, 0x55, (-15i8) as u8, 25u8],
+            "flagged_tx={flagged_tx:#04x} must advance cleanly to channel 1"
+        );
+    }
+
+    // Five skipped channels exhaust all 5 hardware slots; trailing unmodeled
+    // bytes after channel 5 are ignored by both preflight and execution.
+    let mut five_then_garbage = [0xFDu8; 64];
+    five_then_garbage[0..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+    five_then_garbage[5..12].copy_from_slice(&[0x01, 0x04, 0x99, 0, 0, 0, 0]);
+    five_then_garbage[63] = 0;
+    assert!(
+        standard_controller_read_ports(&five_then_garbage, |port| {
+            with_executor(|exec| exec.pif().port_state(port))
+        })
+        .is_empty()
+    );
+    crate::pi::with_pi_dma("pif 5-channel limit test", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut five_then_garbage, pi_dma)
+    });
+}

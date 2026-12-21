@@ -719,25 +719,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(())
     }
 
-    /// Stage one complete Controller Manager command image in the physical
-    /// PIF RAM owned by this fabric. The caller must first acquire the SI
-    /// engine with a typed controller request; otherwise a failed overlap
-    /// could overwrite the command belonging to the live transfer.
-    pub fn stage_controller_pif_command(&mut self, command: [u8; 64]) {
-        assert!(
-            matches!(
-                self.pending_si_request(),
-                Some(SiDmaRequest {
-                    kind: SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead,
-                    ..
-                })
-            ),
-            "controller PIF command staged without an accepted Controller Manager SI request"
-        );
-        self.pif_ram = command;
-        self.pif_latch.joybus_frame_configured = true;
-    }
-
     /// Exact physical PIF RAM image. Controller Manager getters decode only
     /// this completed device-owned transaction, never a second live sample.
     pub const fn pif_ram(&self) -> &[u8; 64] {
@@ -2077,6 +2058,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     pub fn start_si_dma(&mut self, request: SiDmaRequest) -> Result<(), DeviceFault> {
+        assert!(
+            matches!(request.kind, SiDmaKind::DramToPif | SiDmaKind::PifToDram),
+            "Controller Manager SI DMA {:?} must use start_controller_si_dma",
+            request.kind
+        );
         if self.pending_si.is_some() {
             self.si_dma_error = true;
             return Err(DeviceFault::SiBusy);

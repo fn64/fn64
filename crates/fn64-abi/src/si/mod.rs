@@ -4,6 +4,10 @@ mod boot_capture;
 pub use boot_capture::{BootCapturePif, BootDeviceProfile, BootPifError};
 
 const EEPROM_CHANNEL: usize = 4;
+const PIF_JOYBUS_CHANNELS: usize = EEPROM_CHANNEL + 1;
+const PIF_TX_FLAG_SKIP: u8 = 0x80;
+const PIF_TX_FLAG_RESET: u8 = 0x40;
+const PIF_TX_LEN_MASK: u8 = 0x3F;
 const EEPROM_BLOCK_BYTES: usize = 8;
 const PIF_CHANNEL_NO_RESPONSE: u8 = 0x80;
 const ACCESSORY_BLOCK_BYTES: usize = 32;
@@ -193,13 +197,19 @@ impl PifExecutionObservations {
 }
 
 /// One step of the Joybus command-block walk. The final byte of PIF RAM
-/// holds the control bits (n64brew PIF-NUS). Execution and authoritative-poll
-/// preflight share this decoder to identify each command's channel.
+/// holds the control bits (n64brew PIF-NUS). Execution, authoritative-poll
+/// preflight, and `fn64-runtime`'s Joybus wire-timing parser share this
+/// channel grammar.
 enum PifWalkStep {
-    /// `0x00`/`0x80` (skip bit, zero TX) and `0xFD` skip this Joybus channel
-    /// without consuming an RX length byte (n64brew PIF-NUS frame format).
-    SkipChannel,
-    /// `0xFF` dummy byte.
+    /// Skipped channel (`0x00`, `0x80`, `0xC0`, or a non-zero TX with bit
+    /// `0x80` set, which takes precedence over `0x40` reset) advancing to
+    /// `next` without executing a Joybus handshake.
+    SkipChannel { next: usize },
+    /// Reset channel (`0xFD`, `0x40`, or a non-zero TX with bit `0x40` set and
+    /// `0x80` clear) advancing to `next` without executing a Joybus data
+    /// command.
+    ResetChannel { next: usize },
+    /// `0xFF` dummy byte (does not consume a channel slot).
     Dummy,
     /// `0xFE` format end in either length slot.
     End,
@@ -239,10 +249,20 @@ fn decode_pif_step(pif_ram: &[u8; 64], cursor: usize) -> Result<PifWalkStep, Pif
     let command_block = &pif_ram[..PIF_CONTROLLER_CONTROL];
     let raw_tx = command_block[cursor];
     match raw_tx {
-        0x00 | 0x80 | 0xFD => return Ok(PifWalkStep::SkipChannel),
-        0xFE => return Ok(PifWalkStep::End),
         0xFF => return Ok(PifWalkStep::Dummy),
+        0xFE => return Ok(PifWalkStep::End),
+        0xFD => return Ok(PifWalkStep::ResetChannel { next: cursor + 1 }),
         _ => {}
+    }
+    let skip = raw_tx & PIF_TX_FLAG_SKIP != 0;
+    let reset = raw_tx & PIF_TX_FLAG_RESET != 0;
+    let tx_size = raw_tx & PIF_TX_LEN_MASK;
+    if tx_size == 0 {
+        return Ok(if !skip && reset {
+            PifWalkStep::ResetChannel { next: cursor + 1 }
+        } else {
+            PifWalkStep::SkipChannel { next: cursor + 1 }
+        });
     }
     let raw_rx = *command_block
         .get(cursor + 1)
@@ -253,12 +273,17 @@ fn decode_pif_step(pif_ram: &[u8; 64], cursor: usize) -> Result<PifWalkStep, Pif
     let command = *command_block
         .get(cursor + 2)
         .ok_or(PifWalkError::TruncatedHeader)?;
-    let tx_size = raw_tx & 0x3F;
-    let rx_size = raw_rx & 0x3F;
+    let rx_size = raw_rx & PIF_TX_LEN_MASK;
     let rx_off = cursor + 2 + tx_size as usize;
     let next = rx_off + rx_size as usize;
     if next > PIF_CONTROLLER_CONTROL {
         return Err(PifWalkError::Overrun { tx_size, rx_size });
+    }
+    if skip {
+        return Ok(PifWalkStep::SkipChannel { next });
+    }
+    if reset {
+        return Ok(PifWalkStep::ResetChannel { next });
     }
     Ok(PifWalkStep::Command(PifCommandHeader {
         tx_size,
@@ -384,11 +409,11 @@ fn preflight_frame(
     let mut reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
     let mut cursor = 0usize;
-    while cursor < PIF_CONTROLLER_CONTROL {
+    while cursor < PIF_CONTROLLER_CONTROL && port < PIF_JOYBUS_CHANNELS {
         let header = match decode_pif_step(pif_ram, cursor) {
-            Ok(PifWalkStep::SkipChannel) => {
+            Ok(PifWalkStep::SkipChannel { next } | PifWalkStep::ResetChannel { next }) => {
                 port += 1;
-                cursor += 1;
+                cursor = next;
                 continue;
             }
             Ok(PifWalkStep::Dummy) => {
@@ -472,7 +497,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     let mut executed_reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
     let mut cursor = 0usize;
-    while cursor < PIF_CONTROLLER_CONTROL {
+    while cursor < PIF_CONTROLLER_CONTROL && port < PIF_JOYBUS_CHANNELS {
         let PifCommandHeader {
             tx_size,
             rx_size,
@@ -481,9 +506,9 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
             next,
             ..
         } = match decode_pif_step(pif_ram, cursor).unwrap_or_else(|err| err.trap(pif_ram, cursor)) {
-            PifWalkStep::SkipChannel => {
+            PifWalkStep::SkipChannel { next } | PifWalkStep::ResetChannel { next } => {
                 port += 1;
-                cursor += 1;
+                cursor = next;
                 continue;
             }
             PifWalkStep::Dummy => {
@@ -1626,7 +1651,9 @@ fn completed_controller_channels(
         } = match decode_pif_step(packet, cursor).unwrap_or_else(|err| err.trap(packet, cursor)) {
             PifWalkStep::End => break,
             PifWalkStep::Command(header) => header,
-            PifWalkStep::SkipChannel | PifWalkStep::Dummy => {
+            PifWalkStep::SkipChannel { .. }
+            | PifWalkStep::ResetChannel { .. }
+            | PifWalkStep::Dummy => {
                 panic!(
                     "completed Controller Manager packet has an unexpected escape at {cursor:#x}"
                 )

@@ -149,4 +149,66 @@ fn start_controller_si_dma_leaves_pif_ram_untouched_on_busy_or_overflow() {
     );
     assert_eq!(*overflow.pif_ram(), [0u8; 64]);
     assert!(!overflow.evidence_snapshot().joybus_frame_configured);
+
+    let mut seq_overflow = fabric();
+    seq_overflow.next_event_sequence = u64::MAX;
+    assert_eq!(
+        seq_overflow.start_controller_si_dma(
+            SiDmaRequest {
+                kind: SiDmaKind::ControllerRead,
+                dram_addr: RdramAddr::from_offset(0),
+            },
+            pad_read_frame(4),
+        ),
+        Err(DeviceFault::DeadlineOverflow)
+    );
+    assert_eq!(*seq_overflow.pif_ram(), [0u8; 64]);
+    assert!(!seq_overflow.evidence_snapshot().joybus_frame_configured);
+    assert_eq!(seq_overflow.pending_si_request(), None);
+    assert_eq!(seq_overflow.next_deadline(), None);
+}
+
+#[test]
+fn repeated_rd64b_without_intervening_wr64b_retains_full_joybus_latency() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(0x200);
+    let four_port = pad_read_frame(4);
+    rdram.dma_write_bytes(0x40, &four_port);
+
+    fabric.write_mmio(SI_DRAM_ADDR_REG, 0x40).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
+    let write_done = fabric.next_deadline().unwrap();
+    fabric
+        .advance_to_with_pif(write_done, &mut rdram, |_, _, _| {
+            unreachable!("WR64B only parses the frame")
+        })
+        .unwrap();
+    fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+
+    let expected_read = master_cycles_from_us(64 + 100 + 4 * 174);
+    for poll in 0..2 {
+        let start = fabric.now();
+        fabric.write_mmio(SI_DRAM_ADDR_REG, 0x80).unwrap();
+        fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
+        let deadline = fabric.next_deadline().unwrap();
+        assert_eq!(
+            deadline.get() - start.get(),
+            expected_read,
+            "poll {poll} must charge full 4-port Joybus wire latency"
+        );
+        fabric
+            .advance_to_with_pif(deadline, &mut rdram, |_, _, _| {})
+            .unwrap();
+        fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+    }
+}
+
+#[test]
+#[should_panic(expected = "must use start_controller_si_dma")]
+fn start_si_dma_rejects_controller_manager_requests() {
+    let mut fabric = fabric();
+    let _ = fabric.start_si_dma(SiDmaRequest {
+        kind: SiDmaKind::ControllerRead,
+        dram_addr: RdramAddr::from_offset(0),
+    });
 }

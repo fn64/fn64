@@ -846,3 +846,49 @@ that path.
   Settle with a real-N64 hardware capture executing `mfc0 $5` (`PageMask`)
   immediately at cartridge entry across cold and warm resets to verify whether
   console power-on leaves `PageMask` at `0` or a non-canonical bit pattern.
+
+## 18. SI/PIF Joybus DMA latency approximations
+
+- **Decision.** `DeviceFabric` computes hardware SI DMA latency deterministically
+  from `(SiDmaKind, pif_ram, PifDmaLatch)` in
+  `crates/fn64-runtime/src/device/si_timing.rs`:
+  - `WR64B` (`DramToPif`) and unconfigured `RD64B` (`PifToDram` with neither
+    a configured Joybus frame nor a CIC challenge) charge `64 us` (`6,000`
+    VR4300 master cycles = `4,000` RCP cycles at 62.5 MHz) for the 64-byte
+    SI-to-PIF serial bus transfer.
+  - A PIF-executing Joybus read (`RD64B`, `ControllerQuery`, `ControllerRead`)
+    adds `100 us` PIF-NUS MCU frame-dispatch overhead plus per-channel Joybus
+    wire time walked across the 5 hardware channels (`0..=4`) in
+    `pif_ram[..63]` (`32 us/byte` + `3 us` console stop + `4 us` device stop +
+    `7 us` turnaround/gap = `174 us` for a `tx=1, rx=4` pad read; `1,000 us`
+    for `0xFD` or `0x40` channel reset; `0 us` for `0x80`-skipped channels).
+  - A CIC-NUS-6105 challenge (`pif_ram[63] & 0x02 != 0`) on `RD64B` adds
+    `240 us` (`304 us` total).
+  - `DeviceFabric::set_si_latency` preserves an explicit fixed-cycle override
+    for deterministic unit and shared-deadline tests; `DeviceEvidenceSnapshot`
+    binds hardware mode as `Cycles::ZERO` vs nonzero override cycles.
+- **Evidence.** Public `n64brew.dev` (`Serial_Interface`, `PIF-NUS`,
+  `Joybus_Protocol`) documents deferred `RD64B` execution, the 5-channel PIF
+  frame layout, `0x80` skip / `0x40` reset flags, `4 us/bit` wire timing, stop
+  bits, and `1 ms` channel resets; ISC `ares` (`n64/si`, `n64/pif/hle.cpp`)
+  provides the `~4,000`-RCP-cycle (`64 us`) 64-byte SI DMA baseline;
+  `docs/timing-invariants.toml` records the `[150.0, 3000.0] us` steady-state
+  `si.read_latency` envelope. Three terms are not fixed by a public silicon
+  formula and stay explicit approximations:
+  1. `100 us` PIF-NUS MCU frame-dispatch overhead (giving a `164 us` floor for
+     an empty configured Joybus frame vs ~200–240 us hardware empty-poll
+     observations).
+  2. `240 us` CIC-NUS-6105 15-byte challenge-response exchange.
+  3. **Absent-port RX wire time:** `DeviceFabric` stays self-contained and does
+     not query `Executor::pif()` port presence, so an absent controller port in
+     a Joybus frame charges full `rx_size` wire time (`174 us` for `0x01`)
+     rather than a `~100 us` no-response timeout (making a 4-port `0x01` read
+     `860 us`, within the ~620–900 us real-hardware 1-to-4-pad range).
+- **Alternatives and capture.** Mirroring `PifModel` port presence into
+  `DeviceFabric` would distinguish present vs absent timeouts (~74 us per
+  absent port) at the cost of a `DeviceEvidenceSnapshot` wire bump and
+  duplicated port state. Settle exact per-frame PIF MCU dispatch, CIC-6105
+  challenge duration, and absent-port timeout cycles by measuring CP0 `Count`
+  deltas from `SI_PIF_ADDR_RD64B_REG` write to `SI_STATUS` idle on real N64
+  hardware across empty, 1-port, 4-port (present and absent), accessory,
+  `0xFD`/`0x40` reset, and CIC-6105 frames.
