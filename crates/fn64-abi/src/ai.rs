@@ -1642,4 +1642,60 @@ mod tests {
         assert_eq!(buffers.len(), 3);
         assert_eq!(&buffers[2][..4], &at_6000);
     }
+
+    #[test]
+    fn raw_mmio_full_fifo_zero_len_after_arm_vi_retrace_does_not_panic() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0010, 0x08a4));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0014, 0x0f));
+        assert!(crate::pi::write_raw_mmio_word(
+            AI_CONTROL_REG,
+            AI_CONTROL_DMA_ON
+        ));
+
+        // Fill slot 0 (non-boundary) and slot 1 (ends on 0x2000 boundary -> carry=true).
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x1000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x80));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x1000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x1000));
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+        assert_eq!(captured.lock().unwrap().len(), 2);
+        let full_before = with_host(|host| host.device_fabric.evidence_snapshot());
+
+        // Clear the typed TV standard so `ai_sample_rate_hz()` would fail with
+        // `AiClockUnconfigured`, then issue raw zero / masked-zero AI_LEN writes.
+        crate::vi::arm_vi_retrace(10);
+        assert_eq!(
+            with_host(|host| host.device_fabric.ai_sample_rate_hz()),
+            Err(fn64_runtime::DeviceFault::AiClockUnconfigured)
+        );
+
+        assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A450_0004, 0));
+        assert!(crate::pi::write_live_device_mmio(
+            0xFFFF_FFFF_A450_0004,
+            0x7
+        ));
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+        assert_eq!(captured.lock().unwrap().len(), 2);
+
+        // Restore TV standard to snapshot AI FIFO and carry state end-to-end.
+        configure_ntsc();
+        let full_after = with_host(|host| host.device_fabric.evidence_snapshot());
+        assert_eq!(full_after.current_ai, full_before.current_ai);
+        assert_eq!(full_after.queued_ai, full_before.queued_ai);
+        assert_eq!(
+            full_after.ai_dma_address_carry,
+            full_before.ai_dma_address_carry
+        );
+        assert_eq!(full_after.next_ai_dma_id, full_before.next_ai_dma_id);
+        assert_eq!(
+            full_after.guest.ai_dram_addr,
+            full_before.guest.ai_dram_addr
+        );
+        assert_eq!(full_after.guest.ai_status, full_before.guest.ai_status);
+    }
 }

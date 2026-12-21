@@ -1758,6 +1758,60 @@ mod lockstep {
     }
 
     #[test]
+    fn simulation_state_digest_isolates_ai_dma_address_carry() {
+        let mut rdram = physical_rdram();
+        let sample = |rdram: &mut [u8], dma_addr: u32| {
+            reset();
+            rdram.fill(0);
+            register_rdram(rdram);
+            crate::load_rom(vec![0; 64]);
+            crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+            mmio_write(0xA450_0010, 0x08a4);
+            mmio_write(0xA450_0008, 1);
+            mmio_write(0xA450_0000, dma_addr);
+            mmio_write(0xA450_0004, 0x1000);
+            let deadline = crate::next_device_deadline().unwrap();
+            assert_eq!(
+                crate::advance_virtual_time(deadline).controller_input_wait(),
+                None
+            );
+            // Clear MI_INTR_AI and normalize AI_DRAM_ADDR so every field in
+            // DeviceEvidenceSnapshot, AbiHostEvidenceSnapshot, and
+            // ExecutorControlEvidenceSnapshot matches except `ai_dma_address_carry`.
+            mmio_write(0xA450_000C, 0);
+            mmio_write(0xA450_0000, 0x1000);
+            let (_ingress, gate) = install_digest_gate(0);
+            let device = with_host(|host| host.device_fabric.evidence_snapshot());
+            let host = crate::host_evidence_snapshot();
+            let executor = with_executor(|exec| exec.control_evidence_snapshot());
+            let digest = simulation_state_digest().unwrap();
+            drop(gate);
+            (device, host, executor, digest)
+        };
+
+        // 0x1000 + 0x1000 = 0x2000 (exact 8 KiB boundary -> carry = true)
+        let (device_carry, host_carry, exec_carry, digest_carry) = sample(&mut rdram, 0x1000);
+        // 0x1008 + 0x1000 = 0x2008 (non-boundary -> carry = false)
+        let (device_plain, host_plain, exec_plain, digest_plain) = sample(&mut rdram, 0x1008);
+
+        assert!(device_carry.ai_dma_address_carry);
+        assert!(!device_plain.ai_dma_address_carry);
+        let mut device_plain_flipped = device_plain.clone();
+        device_plain_flipped.ai_dma_address_carry = true;
+        assert_eq!(
+            device_carry, device_plain_flipped,
+            "every DeviceEvidenceSnapshot field other than ai_dma_address_carry must be identical"
+        );
+        assert_eq!(host_carry, host_plain);
+        assert_eq!(exec_carry, exec_plain);
+        assert_ne!(
+            digest_carry, digest_plain,
+            "flipping only ai_dma_address_carry must change simulation_state_digest"
+        );
+        reset();
+    }
+
+    #[test]
     fn simulation_state_digest_binds_poll_ordinal_but_excludes_live_input_and_host_addresses() {
         let mut first = physical_rdram();
         let mut second = physical_rdram();

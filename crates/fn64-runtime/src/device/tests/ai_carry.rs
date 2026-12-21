@@ -260,3 +260,46 @@ fn raw_mmio_full_fifo_ignores_dram_addr_and_nonzero_len_without_mutating_carry()
     );
     assert!(!fabric.ai_dma_address_carry());
 }
+
+#[test]
+fn raw_mmio_full_fifo_zero_len_ignores_without_clock_fault_or_state_mutation() {
+    let mut fabric = fabric();
+    fabric.configure_tv_type(TvType::Ntsc).unwrap();
+    fabric.write_mmio(AI_DACRATE_REG, 1_520).unwrap();
+    fabric.write_mmio(AI_CONTROL_REG, 1).unwrap();
+
+    // Fill slot 0 (non-boundary) and slot 1 (ends on 0x2000 boundary -> carry=true).
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_1000).unwrap();
+    fabric.write_mmio(AI_LEN_REG, 0x80).unwrap();
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_1000).unwrap();
+    fabric.write_mmio(AI_LEN_REG, 0x1000).unwrap();
+    assert!(fabric.ai_dma_address_carry());
+    let current_before = fabric.current_ai;
+    let queued_before = fabric.queued_ai;
+    let status_before = fabric.read_mmio(AI_STATUS_REG).unwrap();
+    let dram_before = fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap();
+    let next_id_before = fabric.next_ai_dma_id;
+
+    // Clear the typed TV standard so `ai_sample_rate_hz()` would fail with
+    // `AiClockUnconfigured` if the full-FIFO check did not run first.
+    fabric.arm_vi(Cycles::new(10)).unwrap();
+    assert_eq!(
+        fabric.ai_sample_rate_hz(),
+        Err(DeviceFault::AiClockUnconfigured)
+    );
+
+    assert_eq!(
+        fabric.write_mmio(AI_LEN_REG, 0).unwrap(),
+        DeviceMmioWriteEffect::None
+    );
+    assert_eq!(
+        fabric.write_mmio(AI_LEN_REG, 0x7).unwrap(),
+        DeviceMmioWriteEffect::None
+    );
+    assert!(fabric.ai_dma_address_carry());
+    assert_eq!(fabric.current_ai, current_before);
+    assert_eq!(fabric.queued_ai, queued_before);
+    assert_eq!(fabric.read_mmio(AI_STATUS_REG).unwrap(), status_before);
+    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), dram_before);
+    assert_eq!(fabric.next_ai_dma_id, next_id_before);
+}

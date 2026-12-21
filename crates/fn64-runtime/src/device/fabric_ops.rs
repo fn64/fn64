@@ -483,15 +483,18 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 return Ok(DeviceMmioWriteEffect::None);
             }
             AI_LEN_REG => {
+                // Hardware ignores AI_LEN writes (both nonzero and masked-zero)
+                // while the 2-slot AI FIFO is full (`ares/n64/ai/io.cpp`:
+                // `if (io.dmaCount < 2)`). Check this before the masked-zero
+                // path or AI clock lookup so a full FIFO never faults even if
+                // `tv_type` was cleared. Typed `start_ai_dma` / `accept_ai_dma`
+                // still return `Err(AiFull)`.
+                if self.ai_fifo_full() {
+                    return Ok(DeviceMmioWriteEffect::None);
+                }
                 let len = value & AI_LEN_MASK;
                 if len == 0 {
                     return self.accept_raw_zero_ai_len();
-                }
-                // Hardware ignores AI_LEN writes while the 2-slot AI FIFO is
-                // full (`ares/n64/ai/io.cpp`: `if (io.dmaCount < 2)`). Typed
-                // `start_ai_dma` / `accept_ai_dma` still return `Err(AiFull)`.
-                if self.ai_fifo_full() {
-                    return Ok(DeviceMmioWriteEffect::None);
                 }
                 let request = AiDmaRequest {
                     dram_addr: self.ai_dram_addr,
