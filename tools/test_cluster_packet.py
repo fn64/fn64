@@ -693,10 +693,12 @@ class ClusterPacketTests(unittest.TestCase):
         wrong_schema.write_text(json.dumps({"schema": "wrong.v1", "names": ["foo"]}))
         empty_names = self.root / "empty-denylist.json"
         empty_names.write_text(json.dumps({"schema": "fn64.title-denylist.v1", "names": [], "cart_ids": ["ZZ99"]}))
+        norm_empty_name = self.root / "norm-empty-denylist.json"
+        norm_empty_name.write_text(json.dumps({"schema": "fn64.title-denylist.v1", "names": ["--- !!!"], "cart_ids": ["ZZ99"]}))
         unreadable = self.root / "unreadable-denylist.json"
         unreadable.write_text(json.dumps({"schema": "fn64.title-denylist.v1", "names": ["foo"]}))
 
-        bad_lists = [missing, malformed, wrong_schema, empty_names]
+        bad_lists = [missing, malformed, wrong_schema, empty_names, norm_empty_name]
         if os.geteuid() != 0:
             os.chmod(unreadable, 0o000)
             bad_lists.append(unreadable)
@@ -718,6 +720,22 @@ class ClusterPacketTests(unittest.TestCase):
         finally:
             if unreadable.exists():
                 os.chmod(unreadable, 0o600)
+
+        # Unnormalized denylist entry ("Retail Title") must normalize to catch both "retailtitle" and "Retail Title".
+        mixed_denylist = self.root / "mixed-denylist.json"
+        mixed_denylist.write_text(json.dumps({
+            "schema": "fn64.title-denylist.v1",
+            "names": ["Retail Title"],
+            "cart_ids": ["ZZ99"],
+        }))
+        for leaked in (
+            "Leaked retailtitle here",
+            "Leaked Retail Title here",
+            "Leaked Retail-Title here",
+        ):
+            with self.assertRaises(RuntimeError, msg=f"expected normalized denylist to catch: {leaked}"):
+                CP.assert_public_sanitized(leaked, index_map, denylist_path=mixed_denylist)
+        CP.assert_public_sanitized("# Clean ranking without matches\n", index_map, denylist_path=mixed_denylist)
 
 
 if __name__ == "__main__":

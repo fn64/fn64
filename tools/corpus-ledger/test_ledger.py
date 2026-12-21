@@ -2435,6 +2435,17 @@ class RecordTests(unittest.TestCase):
                 f"missing {required_key} must fail closed",
             )
         self.assertFalse(views.reusable({**base_row, "rc": 1, "raw": json.dumps(good_raw)}, "aot-600f"))
+        # Unconditionally fail closed when ALL parity evidence keys are absent (legacy/empty raw rows).
+        for missing_all in (
+            None,
+            "",
+            "{}",
+            json.dumps({"sha256": ROMS[0], "rc": 0, "vi_irqs": 600, "vi_fields": 600, "gfx_tasks": 8}),
+        ):
+            self.assertFalse(
+                views.reusable({**base_row, "raw": missing_all}, "aot-600f"),
+                f"aot-600f row without parity evidence must fail closed: {missing_all!r}",
+            )
 
     def test_tool_files_hold_no_rom_hashes(self):
         for p in TOOL.iterdir():

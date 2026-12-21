@@ -621,54 +621,36 @@ def _stage_d_verdict_complete(row) -> bool:
     return True
 
 
-_AOT_PARITY_ROW_KEYS = frozenset({
-    "parity_ok",
-    "parity_status",
-    "parity_counters_match",
-    "parity_checkpoints_match",
-    "aot_complete",
-    "dynamic_complete",
-    "aot_outcome",
-    "dynamic_outcome",
-    "aot_rc",
-    "dynamic_rc",
-    "aot_timed_out",
-    "dynamic_timed_out",
-})
-
-
 def _aot_parity_row_reusable(row) -> bool:
-    """For aot-600f parity rows, require explicit parity pass with both arms complete,
-    rc==0, completed outcomes, and not timed out. Fails closed when required fields are missing."""
+    """For aot-600f rows, unconditionally require explicit parity pass evidence with both arms
+    complete, rc==0, completed outcomes, and explicit False timeout flags. Fails closed when
+    any required field is absent."""
     try:
-        raw = json.loads(row["raw"] or "{}")
+        raw = json.loads(row["raw"] or "")
     except (TypeError, ValueError):
         return False
     if not isinstance(raw, dict):
         return False
-    if raw.get("timed_out") or raw.get("aot_timed_out") or raw.get("dynamic_timed_out"):
+    if isinstance(row["rc"], bool) or row["rc"] != 0:
         return False
-    if any(k in raw for k in _AOT_PARITY_ROW_KEYS):
-        if row["rc"] != 0:
-            return False
-        if raw.get("timed_out") is not False:
-            return False
-        if raw.get("aot_timed_out") is not False or raw.get("dynamic_timed_out") is not False:
-            return False
-        if raw.get("parity_ok") is not True or raw.get("parity_status") != "pass":
-            return False
-        if raw.get("parity_counters_match") is not True or raw.get("parity_checkpoints_match") is not True:
-            return False
-        if raw.get("aot_complete") is not True or raw.get("dynamic_complete") is not True:
-            return False
-        if raw.get("aot_outcome") != "completed" or raw.get("dynamic_outcome") != "completed":
-            return False
-        aot_rc = raw.get("aot_rc")
-        dyn_rc = raw.get("dynamic_rc")
-        if isinstance(aot_rc, bool) or aot_rc != 0:
-            return False
-        if isinstance(dyn_rc, bool) or dyn_rc != 0:
-            return False
+    if raw.get("timed_out") is not False:
+        return False
+    if raw.get("aot_timed_out") is not False or raw.get("dynamic_timed_out") is not False:
+        return False
+    if raw.get("parity_ok") is not True or raw.get("parity_status") != "pass":
+        return False
+    if raw.get("parity_counters_match") is not True or raw.get("parity_checkpoints_match") is not True:
+        return False
+    if raw.get("aot_complete") is not True or raw.get("dynamic_complete") is not True:
+        return False
+    if raw.get("aot_outcome") != "completed" or raw.get("dynamic_outcome") != "completed":
+        return False
+    aot_rc = raw.get("aot_rc")
+    dyn_rc = raw.get("dynamic_rc")
+    if isinstance(aot_rc, bool) or aot_rc != 0:
+        return False
+    if isinstance(dyn_rc, bool) or dyn_rc != 0:
+        return False
     return True
 
 

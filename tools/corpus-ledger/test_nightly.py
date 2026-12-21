@@ -1744,8 +1744,36 @@ class NightlyTests(unittest.TestCase):
             del mut_missing[field]
             self.assertFalse(nightly_aot_parity._resumed_row_matches_identity(mut_missing, **check_kw), f"missing {field}")
 
+        # Unit check: bare identity-only dicts and incomplete result rows are rejected.
+        bare_identity_row = {
+            "sha256": ROMS[0], "fn64_sha": self.sha, "preset": nightly.PERF_PRESET,
+            "aot_builder_sha256": discover_sha, "k10_artifacts_sha256": k10_sha,
+            "dynamic_binary_sha256": dyn_sha, "replay_inputs_sha256": replay_digest,
+            "identity_sha256": ident_sha, "replay_sha256": pads_sha,
+        }
+        self.assertFalse(nightly_aot_parity._resumed_row_matches_identity(bare_identity_row, **check_kw))
+        self.assertFalse(
+            nightly_aot_parity._resumed_row_matches_identity(
+                {**bare_identity_row, "parity_status": "pass", "parity_ok": True},
+                **check_kw,
+            )
+        )
+        self.assertFalse(
+            nightly_aot_parity._resumed_row_matches_identity(
+                {**bare_identity_row, "parity_status": "", "parity_ok": False, "rc": 1, "outcome": "failed"},
+                **check_kw,
+            )
+        )
+
         ap_dir = nightly.private_dir(n.dir / "aot-parity")
-        (ap_dir / "aot-600f.jsonl").write_text(json.dumps(matching_row) + "\n" + json.dumps(stale_row) + "\n")
+        # Include valid matching row, stale row, bare identity-only row for ROMS[2], and invalid UTF-8 bytes.
+        bare_rom2 = {**bare_identity_row, "sha256": ROMS[2]}
+        (ap_dir / "aot-600f.jsonl").write_bytes(
+            (json.dumps(matching_row) + "\n").encode("utf-8")
+            + b'{"sha256": "' + b"\xff\xfe\x80" + b'"}\n'
+            + (json.dumps(bare_rom2) + "\n").encode("utf-8")
+            + (json.dumps(stale_row) + "\n").encode("utf-8")
+        )
 
         env = {"FAKE_SHA": self.sha, "FAKE_AOT": str(fake_bin), "PARITY_CALLS": str(parity_calls)}
         with mock.patch.dict(os.environ, env), \
@@ -1753,7 +1781,7 @@ class NightlyTests(unittest.TestCase):
                 mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()):
             self.assertTrue(n.run())
 
-        # Only ROMS[2] (rom3.z64) ran; ROMS[0] was resumed cleanly; stale row was discarded before recording!
+        # Only ROMS[2] (rom3.z64) ran; ROMS[0] was resumed cleanly; invalid UTF-8, bare, and stale rows were discarded!
         calls = parity_calls.read_text().splitlines()
         self.assertEqual(len(calls), 2, calls)
         self.assertTrue(all("rom3.z64" in c for c in calls), calls)
@@ -1764,6 +1792,44 @@ class NightlyTests(unittest.TestCase):
         self.assertNotIn("resumed_marker", by_sha[ROMS[2]])
         self.assertTrue(by_sha[ROMS[2]]["parity_ok"])
         self.assertEqual(by_sha[ROMS[2]]["identity_sha256"], ident_sha)
+
+        # Missing trailing newline on a checkpoint with ONLY valid rows must still rewrite atomically
+        # with a trailing newline before subsequent appends, preventing two JSON objects on one line!
+        parity_calls.unlink()
+        n_nl = self.night("ap-resume-no-nl")
+        self._sync_working_ledger_into_src(n_nl.src())
+        n_nl.state["binaries"]["k10-probe"] = str(fake_bin)
+        n_nl.save()
+        sa_nl = nightly.private_dir(n_nl.dir / "stage-a")
+        (sa_nl / "aot-gate.jsonl").write_text(
+            "".join(json.dumps({"sha256": r, "passed": True, "rc": 0}) + "\n" for r in (ROMS[0], ROMS[2]))
+        )
+        sd_nl = nightly.private_dir(n_nl.dir / "stage-d")
+        (sd_nl / "verdicts.json").write_text(
+            json.dumps({r: {"d0": True, "d1": True, "d2": True} for r in (ROMS[0], ROMS[2])})
+        )
+        for r in (ROMS[0], ROMS[2]):
+            ddir = nightly.private_dir(sd_nl / "runs" / r[:12] / "driven")
+            (ddir / "run.json").write_text(json.dumps({"schema": "fn64.stage-d.run.v1", "trace": {"holds": holds}}))
+        ap_nl = nightly.private_dir(n_nl.dir / "aot-parity")
+        # Write valid matching_row WITHOUT trailing newline!
+        (ap_nl / "aot-600f.jsonl").write_bytes(json.dumps(matching_row).encode("utf-8"))
+        self.queue([{"id": "aot-parity", "kind": "aot-parity", "priority": 42, "enabled": True,
+                     "work_dir": str(root / "work"), "preset": nightly.PERF_PRESET, "reuse": False,
+                     "record": {"kind": "aot-600f", "scope": "main", "mode": "aot"}}])
+        n_nl.q = nightly.load_queue()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(nightly_perf.PerfJob, "tools", lambda job, src, k10=True: (tools / "discover", k10_file)), \
+                mock.patch.object(nightly_perf.PerfJob, "src", lambda job: job.night.src()):
+            self.assertTrue(n_nl.run())
+        nl_bytes = (ap_nl / "aot-600f.jsonl").read_bytes()
+        self.assertTrue(nl_bytes.endswith(b"\n"))
+        nl_lines = [line for line in nl_bytes.decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(nl_lines), 2, "each JSON object must be on its own line")
+        parsed_nl = {json.loads(line)["sha256"]: json.loads(line) for line in nl_lines}
+        self.assertEqual(set(parsed_nl), {ROMS[0], ROMS[2]})
+        self.assertEqual(parsed_nl[ROMS[0]].get("resumed_marker"), "valid-kept")
+        self.assertEqual(len(parity_calls.read_text().splitlines()), 2)
 
     def test_r2_finding7_verified_parity_fails_closed_on_missing_fields(self):
         good = {

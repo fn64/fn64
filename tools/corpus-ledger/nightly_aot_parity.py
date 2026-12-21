@@ -103,6 +103,55 @@ def identity_digest(ident: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_VALID_PARITY_STATUSES = frozenset({
+    "pass",
+    "aot_timeout",
+    "dynamic_timeout",
+    "aot_crash",
+    "dynamic_crash",
+    "counter_mismatch",
+    "frame_divergence",
+    "missing_replay",
+    "build_error",
+    "build_refused",
+})
+
+
+def _resumed_row_has_result_evidence(row: dict) -> bool:
+    """Require explicit completed/classified result evidence on resumed checkpoint rows
+    so bare identity-only or partial dicts can never skip measurement."""
+    if not isinstance(row, dict):
+        return False
+    status = row.get("parity_status")
+    if not isinstance(status, str) or status not in _VALID_PARITY_STATUSES:
+        return False
+    parity_ok = row.get("parity_ok")
+    if not isinstance(parity_ok, bool):
+        return False
+    rc = row.get("rc")
+    if isinstance(rc, bool) or not isinstance(rc, int):
+        return False
+    outcome = row.get("outcome")
+    if not isinstance(outcome, str) or not outcome.strip():
+        return False
+    if status == "pass":
+        return rc == 0 and outcome == "completed" and _is_verified_parity_raw(row)
+    if parity_ok is not False:
+        return False
+    for flag in (
+        "timed_out",
+        "aot_timed_out",
+        "dynamic_timed_out",
+        "aot_complete",
+        "dynamic_complete",
+        "parity_counters_match",
+        "parity_checkpoints_match",
+    ):
+        if not isinstance(row.get(flag), bool):
+            return False
+    return True
+
+
 def _resumed_row_matches_identity(
     row: dict,
     *,
@@ -116,8 +165,11 @@ def _resumed_row_matches_identity(
     expected_identity_sha: str,
     expected_replay_sha: str | None,
 ) -> bool:
-    """Validate that a checkpoint row resumed from aot-600f.jsonl matches the full current identity."""
+    """Validate that a checkpoint row resumed from aot-600f.jsonl matches the full current
+    identity and carries explicit result evidence."""
     if not isinstance(row, dict):
+        return False
+    if not _resumed_row_has_result_evidence(row):
         return False
     if row.get("sha256") != expected_sha:
         return False
@@ -137,6 +189,8 @@ def _resumed_row_matches_identity(
         return False
     if expected_replay_sha is None:
         return row.get("parity_status") == "missing_replay"
+    if row.get("parity_status") == "missing_replay":
+        return False
     return row.get("replay_sha256") == expected_replay_sha
 
 
@@ -818,20 +872,26 @@ class AotParityJob:
         keyed = ["--policy", PARITY_POLICY, "--seed", "none", f"--identity={json.dumps(ident)}"]
         described = ["--mode", "aot", "--binary", discover_sha, f"--flags={flags}", *keyed]
 
-        # Validate any checkpoint rows already on disk against the full current identity;
-        # discard stale/mismatched rows so they can never be recorded under a new identity.
+        # Validate any checkpoint rows already on disk against the full current identity
+        # and explicit result evidence; discard corrupt/stale/mismatched rows and normalize
+        # missing trailing newlines so subsequent appends never concatenate JSON objects.
         picked_set = {sha for sha, _ in picked}
         kept_by_sha: dict[str, dict] = {}
         total_existing = 0
         dropped_existing = 0
+        needs_rewrite = False
         if self.rows.exists():
-            for line in self.rows.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
+            raw_bytes = self.rows.read_bytes()
+            if raw_bytes and not raw_bytes.endswith(b"\n"):
+                needs_rewrite = True
+            for raw_line in raw_bytes.split(b"\n"):
+                if not raw_line.strip():
                     continue
                 total_existing += 1
                 try:
+                    line = raw_line.decode("utf-8")
                     row = json.loads(line)
-                except ValueError:
+                except (UnicodeDecodeError, ValueError):
                     dropped_existing += 1
                     continue
                 rsha = row.get("sha256") if isinstance(row, dict) else None
@@ -856,13 +916,19 @@ class AotParityJob:
                 if rsha in kept_by_sha:
                     dropped_existing += 1
                 kept_by_sha[rsha] = row
-            if dropped_existing:
+            if dropped_existing or needs_rewrite:
                 _write_jsonl_atomic(self.rows, list(kept_by_sha.values()))
-                N.log(
-                    self.night.dir,
-                    f"{self.job['id']}: discarded {dropped_existing} of {total_existing} stale/mismatched "
-                    f"resumed checkpoint row(s) before continuing",
-                )
+                if dropped_existing:
+                    N.log(
+                        self.night.dir,
+                        f"{self.job['id']}: discarded {dropped_existing} of {total_existing} stale/mismatched "
+                        f"resumed checkpoint row(s) before continuing",
+                    )
+                else:
+                    N.log(
+                        self.night.dir,
+                        f"{self.job['id']}: normalized resumed checkpoint trailing newline before continuing",
+                    )
         done = set(kept_by_sha)
 
         ident_extra = {

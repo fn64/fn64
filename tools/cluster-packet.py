@@ -127,10 +127,16 @@ def _load_title_denylist(denylist_path: Path | None) -> tuple[list[str], list[st
     if not isinstance(raw_names, list):
         raise RuntimeError(f"malformed title denylist {path}: 'names' must be a list")
     names: list[str] = []
+    seen_names: set[str] = set()
     for n in raw_names:
         if not isinstance(n, str) or not n.strip():
             raise RuntimeError(f"malformed title denylist {path}: invalid entry in 'names'")
-        names.append(n)
+        norm = NON_ALNUM_RE.sub("", n.lower())
+        if not norm:
+            raise RuntimeError(f"malformed title denylist {path}: entry in 'names' normalizes to empty")
+        if norm not in seen_names:
+            seen_names.add(norm)
+            names.append(norm)
     raw_cart_ids = doc.get("cart_ids")
     if raw_cart_ids is not None and not isinstance(raw_cart_ids, list):
         raise RuntimeError(f"malformed title denylist {path}: 'cart_ids' must be a list")
