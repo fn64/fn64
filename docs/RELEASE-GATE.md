@@ -860,6 +860,18 @@ program identity embedded inside the 10,193-byte DeviceState wire,
 `artifact_root_sha256`, and `report_sha256`. All remaining fields and all
 other artifact channels were byte-for-byte identical, and setting
 `MACOSX_DEPLOYMENT_TARGET=27.2` reproduced the prior 27.2 golden verbatim.
+Later on 2026-12-21, after modeling hardware Joybus SI DMA latency in
+`DeviceFabric` (`crates/fn64-runtime/src/device/si_timing.rs`) and pumping
+pre-VI device deadlines in `synthetic_fixed_cycle_release.rs`, the v37 fixture
+was refreshed again for the real Joybus SI cycle schedule: `osContInit`
+(68,625 cycles) plus `osContStartReadData` (80,625 cycles) shift the three
+RSP/RDP observation cycles from `750 / 1000 / 1000` to `149500 / 149750 /
+149750` (`+148,750` cycles) and update `device_state` (same 10,193 bytes,
+binding `si_latency = 0` hardware mode), `timing_trace` (same 823 bytes),
+`rsp_rdp.ordered_sha256`, `artifact_root_sha256`, and `report_sha256`. Both
+native archives, `framebuffer`, `audio`, `memory`, `unsupported_instrumentation`,
+all 13 `closure` counts, `execution_destinations`, and all RSP/RDP payload
+digests remained byte-for-byte identical.
 
 On 2026-12-16 the synthetic device image grew from 10,192 to 10,193 bytes
 for the absent PI write tag. Only the schema, DeviceState size and digest,

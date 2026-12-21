@@ -28,15 +28,15 @@
     {
       "kind": "device_state",
       "bytes": 10193,
-      "sha256": "a1afb1253bea4932bb6b7267f535e5cb65ca7de0900feae49f05bf703705a3df"
+      "sha256": "a15352e6aca2fd0388d9cdbc8fcb45c5e20c1d966cc64376c3e0ffb621337a7a"
     },
     {
       "kind": "timing_trace",
       "bytes": 823,
-      "sha256": "f4175a8c17b1426592ad77a42280819aad72eb76ff216da830ea5234091162c8"
+      "sha256": "d1194c410a6e9796f16575d19568bcf2784519560b929258ffb181c23ea1939e"
     }
   ],
-  "artifact_root_sha256": "35b1a7e19f9970443ed424fc2337ed9fe0d6552812e3711d9bfd96df26dc4784",
+  "artifact_root_sha256": "a70bd7692022a71e7835618df3f1418acd8a83e76c6500c9bedb235143bedb1b",
   "unsupported_instrumentation": {
     "schema": "fn64.unsupported-instrumentation.v1",
     "sha256": "3914d8875574ec7f6c8a051fb22c464f5710f756910cfa4e0a15ec0a8b19c5e6"
@@ -155,10 +155,10 @@
   },
   "rsp_rdp": {
     "total_observations": 3,
-    "ordered_sha256": "26250d6e4fad515cbce83881fb6373d4ef1744fe5a19f1bee331ed7c9b93518d",
+    "ordered_sha256": "2a95dc7acacbb0320025cf48a1be4ead779496c6cbf24a6d81e3365b82a0eab7",
     "ordered": [
       {
-        "guest_cycle": 750,
+        "guest_cycle": 149500,
         "observation": {
           "kind": "dram_dpc_committed",
           "start": 2048,
@@ -167,7 +167,7 @@
         }
       },
       {
-        "guest_cycle": 1000,
+        "guest_cycle": 149750,
         "observation": {
           "kind": "microcode_recognition",
           "task_address": 1536,
@@ -180,7 +180,7 @@
         }
       },
       {
-        "guest_cycle": 1000,
+        "guest_cycle": 149750,
         "observation": {
           "kind": "xbus_dpc_committed",
           "start": 0,
@@ -190,5 +190,5 @@
       }
     ]
   },
-  "report_sha256": "a7d76ec48acb4209e58c7faf078c00cb9e2331e94ea257aa3a5b7dbfbf23ac95"
+  "report_sha256": "3cd4415a37cf2fceb4db8a5ff1b4c90a70244ae0261acc5290de3078072624b3"
 }

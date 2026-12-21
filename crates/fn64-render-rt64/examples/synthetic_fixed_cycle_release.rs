@@ -200,7 +200,19 @@ fn run_invocation(invocation: ReleaseInvocation) -> Result<(), Box<dyn Error>> {
     unsafe {
         fn64_abi::boot_thread0(rdram.as_mut_ptr(), rdram.len(), synthetic_entry, 1, 10);
     }
-    fn64_abi::run_to_idle();
+    // Pump guest execution and any pre-VI device deadlines (hardware Joybus SI
+    // DMA, PI/AI DMA, RSP completions) up to, but not including, the scheduled
+    // VI boundary owned by `commit_scheduled_vi_boundary_with_program`.
+    loop {
+        fn64_abi::run_to_idle();
+        let Some(deadline) = fn64_abi::next_device_deadline() else {
+            break;
+        };
+        if deadline >= fixed_cycle {
+            break;
+        }
+        fn64_abi::advance_virtual_time(deadline);
+    }
     let audio_execution = u32::from_ne_bytes(
         rdram[AUDIO_EXECUTION_MARKER..AUDIO_EXECUTION_MARKER + 4]
             .try_into()
