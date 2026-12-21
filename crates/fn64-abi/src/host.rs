@@ -1667,6 +1667,11 @@ mod tests {
         crate::set_debug_hardware(crate::DebugHardware::Isv);
         current = host_evidence_snapshot();
         assert_ne!(current, previous);
+        previous = current;
+
+        with_host(|host| host.ai_next_buffer_bug_flag = true);
+        current = host_evidence_snapshot();
+        assert_ne!(current, previous);
     }
 
     #[test]
@@ -2733,6 +2738,7 @@ mod simulation_digest {
         next_synthetic_thread_id,
         registered_rdram,
         debug_hardware,
+        ai_next_buffer_bug_flag,
     });
     structure!(RuntimePeripheralEvidenceSnapshot {
         peripherals,

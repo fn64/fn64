@@ -1670,6 +1670,16 @@ mod lockstep {
             ("PI DRAM address", |_| mmio_write(0xA460_0000, 8)),
             ("SI DRAM address", |_| mmio_write(0xA480_0000, 8)),
             ("AI bit rate", |_| mmio_write(0xA450_0014, 1)),
+            ("AI hardware carry latch", |_| {
+                crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+                mmio_write(0xA450_0010, 0x08a4);
+                mmio_write(0xA450_0008, 1);
+                mmio_write(0xA450_0000, 0x1000);
+                mmio_write(0xA450_0004, 0x1000);
+            }),
+            ("HostKernel AI hdwrBugFlag", |_| {
+                with_host(|host| host.ai_next_buffer_bug_flag = true);
+            }),
             ("SP memory address", |_| mmio_write(0xA404_0000, 8)),
             ("DPC start address", |_| mmio_write(0xA410_0000, 8)),
             ("Flash identity", |_| {

@@ -196,3 +196,67 @@ fn ai_dma_carry_full_fifo_rejection_does_not_mutate_latch() {
         })
     );
 }
+
+#[test]
+fn raw_mmio_full_fifo_ignores_dram_addr_and_nonzero_len_without_mutating_carry() {
+    let mut fabric = fabric();
+    fabric.configure_tv_type(TvType::Ntsc).unwrap();
+    fabric.write_mmio(AI_DACRATE_REG, 1_520).unwrap();
+    fabric.write_mmio(AI_CONTROL_REG, 1).unwrap();
+    let sample_rate_hz = fabric.ai_sample_rate_hz().unwrap();
+
+    // Fill slot 0 (non-boundary) and slot 1 (ends on 0x2000 boundary -> carry=true).
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_1000).unwrap();
+    fabric.write_mmio(AI_LEN_REG, 0x80).unwrap();
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_1000).unwrap();
+    fabric.write_mmio(AI_LEN_REG, 0x1000).unwrap();
+    assert!(fabric.ai_dma_address_carry());
+    let full_before = fabric.evidence_snapshot();
+
+    // While FULL, raw MMIO writes to AI_DRAM_ADDR and nonzero AI_LEN are ignored
+    // (matching ares/n64/ai/io.cpp): no error, raw address preserved, carry unchanged.
+    assert_eq!(
+        fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_4000).unwrap(),
+        DeviceMmioWriteEffect::None
+    );
+    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x0000_1000);
+    assert_eq!(
+        fabric.write_mmio(AI_LEN_REG, 0x80).unwrap(),
+        DeviceMmioWriteEffect::None
+    );
+    assert!(fabric.ai_dma_address_carry());
+    assert_eq!(fabric.evidence_snapshot(), full_before);
+
+    // Typed start_ai_dma still reports DeviceFault::AiFull.
+    assert_eq!(
+        fabric.start_ai_dma(AiDmaRequest {
+            dram_addr: RdramAddr::from_offset(0x0000_4000),
+            len: 0x80,
+            sample_rate_hz,
+        }),
+        Err(DeviceFault::AiFull)
+    );
+
+    // Drain slot 0; a subsequent raw MMIO enqueue succeeds and observes the preserved carry.
+    let mut rdram = Rdram::new(0);
+    let d1 = fabric.current_ai.unwrap().deadline;
+    fabric.advance_to(d1, &mut rdram).unwrap();
+    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x0000_1000);
+
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_4000).unwrap();
+    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x0000_4000);
+    let after = fabric.write_mmio(AI_LEN_REG, 0x80).unwrap();
+    assert_eq!(
+        after,
+        DeviceMmioWriteEffect::AiDmaAccepted(AiDmaAdmission {
+            id: AiDmaId(3),
+            request: AiDmaRequest {
+                dram_addr: RdramAddr::from_offset(0x0000_6000),
+                len: 0x80,
+                sample_rate_hz,
+            },
+            start: None,
+        })
+    );
+    assert!(!fabric.ai_dma_address_carry());
+}

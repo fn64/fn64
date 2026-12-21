@@ -183,6 +183,7 @@ fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
         }
         super::ipl3_rsp::finish(ipl3, device_fabric.rsp_memory_mut());
         host.device_fabric = device_fabric;
+        host.ai_next_buffer_bug_flag = false;
         host.rom_installed = true;
         host.installed_rom = Some(installed_rom);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Unidentified;
@@ -1075,8 +1076,8 @@ pub(crate) unsafe fn submit_live_ai_dma(
     len: u32,
 ) -> Result<(), DeviceFault> {
     // The public shim reports a full two-slot FIFO without issuing either
-    // register write. Raw MMIO retains its architectural write-through
-    // behavior, but a rejected libultra call must not replace AI_DRAM_ADDR.
+    // register write. Raw MMIO ignores full-FIFO AI_DRAM_ADDR/AI_LEN writes
+    // (matching ares/n64/ai/io.cpp), while this typed helper returns AiFull.
     if with_host(|host| host.device_fabric.ai_status()) & fn64_runtime::AI_STATUS_FULL != 0 {
         return Err(DeviceFault::AiFull);
     }
@@ -1330,10 +1331,6 @@ pub(crate) fn live_ai_status() -> u32 {
 
 pub(crate) fn live_ai_length() -> u32 {
     with_host(|host| host.device_fabric.ai_length())
-}
-
-pub(crate) fn live_ai_dma_address_carry() -> bool {
-    with_host(|host| host.device_fabric.ai_dma_address_carry())
 }
 
 pub(crate) fn read_live_rcp_interrupt_mmio(vaddr: u64) -> Option<u32> {

@@ -194,14 +194,20 @@ pub unsafe extern "C" fn osAiSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut Reco
             ctx.r2 = u64::MAX;
             return;
         }
-        // Public libultra `osAiSetNextBuffer` workaround (`hdwrBugFlag`): when
-        // the prior nonzero AI DMA ended on an 8 KiB (`0x2000`) boundary, RCP
-        // hardware adds a delayed +0x2000 carry to the next transfer's start
-        // address, so libultra pre-subtracts 0x2000 before programming
-        // `AI_DRAM_ADDR`. Applying the same adjustment here keeps HostKernel
-        // callers round-tripping through the shared hardware carry latch.
-        let programmed_addr = if crate::pi::live_ai_dma_address_carry() {
-            buf_addr.wrapping_sub(fn64_runtime::AI_DMA_CARRY_PAGE_BYTES) & 0x00ff_fff8
+        // Public libultra `osAiSetNextBuffer` workaround (`hdwrBugFlag`):
+        // HostKernel tracks its own software workaround flag independently of
+        // `DeviceFabric`'s hardware `ai_dma_address_carry` latch. When the
+        // prior accepted nonzero managed buffer ended on an 8 KiB (`0x2000`)
+        // boundary, pre-subtract 0x2000 (mod 24-bit AI address domain) before
+        // programming `AI_DRAM_ADDR` so hardware's delayed +0x2000 carry
+        // restores `buf_addr`. Masked-zero calls (`(size & AI_LEN_MASK) == 0`)
+        // perform no RDRAM transfer and neither consume nor mutate the
+        // software flag, matching hardware's masked-zero FIFO behavior.
+        let masked_len = size & fn64_runtime::AI_LEN_MASK;
+        let bug_flag = with_host(|host| host.ai_next_buffer_bug_flag);
+        let programmed_addr = if masked_len != 0 && bug_flag {
+            buf_addr.wrapping_sub(fn64_runtime::AI_DMA_CARRY_PAGE_BYTES)
+                & fn64_runtime::AI_DRAM_ADDR_MASK
         } else {
             buf_addr
         };
@@ -218,6 +224,13 @@ pub unsafe extern "C" fn osAiSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut Reco
         if !accepted {
             ctx.r2 = u64::MAX;
             return;
+        }
+        if masked_len != 0 {
+            let next_bug_flag = (buf_addr & fn64_runtime::AI_DRAM_ADDR_MASK)
+                .wrapping_add(masked_len)
+                & fn64_runtime::AI_DMA_CARRY_PAGE_MASK
+                == 0;
+            with_host(|host| host.ai_next_buffer_bug_flag = next_bug_flag);
         }
         ctx.r2 = 0;
     })
@@ -1348,5 +1361,285 @@ mod tests {
             &expected_first,
             "HostKernel osAiSetNextBuffer_recomp must pre-subtract 0x2000 so hardware carry restores 0x4000"
         );
+    }
+
+    #[test]
+    fn mixed_raw_mmio_and_managed_ai_keep_hardware_carry_and_hdwr_bug_flag_separate() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let at_2000: [i16; 4] = [111, -111, 222, -222];
+        let at_4000: [i16; 4] = [333, -333, 444, -444];
+        let at_6000: [i16; 4] = [555, -555, 666, -666];
+        seed_guest_pcm_samples(&mut rdram, 0x2000, &at_2000);
+        seed_guest_pcm_samples(&mut rdram, 0x4000, &at_4000);
+        seed_guest_pcm_samples(&mut rdram, 0x6000, &at_6000);
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        let mut freq = ctx_with(22_000, 0, 0);
+        unsafe { osAiSetFrequency_recomp(rdram.as_mut_ptr(), &mut freq) };
+        assert!(crate::pi::write_raw_mmio_word(
+            AI_CONTROL_REG,
+            AI_CONTROL_DMA_ON
+        ));
+
+        // 1) Raw MMIO boundary-ending DMA sets ONLY hardware ai_dma_address_carry,
+        //    NOT HostKernel's software ai_next_buffer_bug_flag.
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x4000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x2000));
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+        assert!(!crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+
+        // Subsequent managed call must NOT pre-subtract because its own software
+        // hdwrBugFlag is false; hardware carry therefore shifts 0x4000 -> 0x6000.
+        let mut managed = ctx_with(0xFFFF_FFFF_8000_4000, 0x2000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut managed) };
+        assert_eq!(managed.r2, 0);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x4000,
+            "managed call must not pre-subtract when only raw MMIO set hardware carry"
+        );
+        assert!(crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        // Drain slot 0 so FIFO has room, then issue a raw non-boundary DMA that
+        // consumes and clears hardware carry while leaving software hdwrBugFlag set.
+        let d1 = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(d1);
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x2000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x100));
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+        assert!(crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+
+        // Drain slot 0 again, then managed call sees software hdwrBugFlag == true
+        // and pre-subtracts 0x2000 -> 0x2000; hardware carry is false so PCM reads 0x2000.
+        let d2 = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(d2);
+        let mut managed2 = ctx_with(0xFFFF_FFFF_8000_4000, 0x100, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut managed2) };
+        assert_eq!(managed2.r2, 0);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x2000
+        );
+        assert!(!crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        let buffers = captured.lock().unwrap();
+        assert_eq!(buffers.len(), 4);
+        assert_eq!(&buffers[0][..4], &at_4000);
+        assert_eq!(&buffers[1][..4], &at_6000);
+        assert_eq!(&buffers[2][..4], &at_4000);
+        assert_eq!(&buffers[3][..4], &at_2000);
+    }
+
+    #[test]
+    fn os_ai_set_next_buffer_recomp_masked_zero_preserves_hdwr_bug_flag() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let at_4000: [i16; 4] = [701, -701, 802, -802];
+        seed_guest_pcm_samples(&mut rdram, 0x4000, &at_4000);
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        let mut freq = ctx_with(22_000, 0, 0);
+        unsafe { osAiSetFrequency_recomp(rdram.as_mut_ptr(), &mut freq) };
+
+        // Case A: bug_flag starts false; a zero-length call at an 8 KiB-aligned
+        // address (0x2000 + 0) must NOT spuriously arm ai_next_buffer_bug_flag.
+        let mut zero_aligned = ctx_with(0xFFFF_FFFF_8000_2000, 0, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut zero_aligned) };
+        assert_eq!(zero_aligned.r2, 0);
+        assert!(!crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+        let d_zero1 = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(d_zero1);
+
+        // Nonzero boundary-ending call at 0x4000..0x6000 plays from 0x4000 and arms both flags.
+        let mut boundary = ctx_with(0xFFFF_FFFF_8000_4000, 0x2000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut boundary) };
+        assert_eq!(boundary.r2, 0);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x4000
+        );
+        assert!(crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        // Case B: while bug_flag is true, masked-zero calls (0 and sub-8-byte 4)
+        // neither pre-subtract nor clear ai_next_buffer_bug_flag.
+        let mut zero_midpage = ctx_with(0xFFFF_FFFF_8000_0400, 4, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut zero_midpage) };
+        assert_eq!(zero_midpage.r2, 0);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x0400
+        );
+        assert!(crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        // Drain both slots; next nonzero call must still cancel carry cleanly.
+        let d_boundary = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(d_boundary);
+        let d_zero2 = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(d_zero2);
+
+        let mut after_zero = ctx_with(0xFFFF_FFFF_8000_4000, 0x1000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut after_zero) };
+        assert_eq!(after_zero.r2, 0);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x2000
+        );
+        assert!(!crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        let buffers = captured.lock().unwrap();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(&buffers[0][..4], &at_4000);
+        assert_eq!(&buffers[1][..4], &at_4000);
+    }
+
+    #[test]
+    fn os_ai_set_next_buffer_recomp_fifo_full_retry_does_not_corrupt_flags() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let at_6000: [i16; 4] = [919, -919, 1020, -1020];
+        seed_guest_pcm_samples(&mut rdram, 0x6000, &at_6000);
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        let mut freq = ctx_with(22_000, 0, 0);
+        unsafe { osAiSetFrequency_recomp(rdram.as_mut_ptr(), &mut freq) };
+
+        // Fill slot 0 (non-boundary) and slot 1 (ends on 0x6000 -> both flags true).
+        let mut s0 = ctx_with(0xFFFF_FFFF_8000_1000, 0x100, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut s0) };
+        assert_eq!(s0.r2, 0);
+        let mut s1 = ctx_with(0xFFFF_FFFF_8000_4000, 0x2000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut s1) };
+        assert_eq!(s1.r2, 0);
+        assert!(crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        // Full FIFO retry with a non-boundary buffer returns -1 without clearing flags.
+        let mut full_retry = ctx_with(0xFFFF_FFFF_8000_6000, 0x100, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut full_retry) };
+        assert_eq!(full_retry.r2, u64::MAX);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x4000
+        );
+        assert!(crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        // Drain slot 0 and retry: pre-subtraction + carry restores 0x6000 and clears both flags.
+        let d0 = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(d0);
+        let mut accepted_retry = ctx_with(0xFFFF_FFFF_8000_6000, 0x100, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut accepted_retry) };
+        assert_eq!(accepted_retry.r2, 0);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x4000
+        );
+        assert!(!crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        // Now both flags are false and FIFO is full again; a boundary-ending full retry
+        // must return -1 without setting either flag.
+        let mut full_boundary = ctx_with(0xFFFF_FFFF_8000_4000, 0x2000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut full_boundary) };
+        assert_eq!(full_boundary.r2, u64::MAX);
+        assert!(!crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        let buffers = captured.lock().unwrap();
+        assert_eq!(buffers.len(), 3);
+        assert_eq!(&buffers[2][..4], &at_6000);
+    }
+
+    #[test]
+    fn os_ai_set_next_buffer_recomp_kseg0_base_wraps_physical_subtraction_and_restores_zero() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let at_zero: [i16; 4] = [1234, -1234, 2345, -2345];
+        seed_guest_pcm_samples(&mut rdram, 0x0000, &at_zero);
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        let mut freq = ctx_with(22_000, 0, 0);
+        unsafe { osAiSetFrequency_recomp(rdram.as_mut_ptr(), &mut freq) };
+
+        // Transfer 1 ends at 0x6000 -> arms both hardware carry and software bug flag.
+        let mut first = ctx_with(0xFFFF_FFFF_8000_4000, 0x2000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut first) };
+        assert_eq!(first.r2, 0);
+        assert!(crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+
+        // Transfer 2 targets KSEG0 base 0x8000_0000 (physical 0x0000_0000):
+        // software pre-subtraction writes 0x00ff_e000, hardware +0x2000 mod 2^24 restores 0x0000_0000.
+        let mut base_buf = ctx_with(0xFFFF_FFFF_8000_0000, 0x1000, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut base_buf) };
+        assert_eq!(base_buf.r2, 0);
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x00ff_e000,
+            "KSEG0 base pre-subtraction must wrap within the 24-bit AI address domain"
+        );
+        assert!(!crate::host_evidence_snapshot().ai_next_buffer_bug_flag);
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        let buffers = captured.lock().unwrap();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(&buffers[1][..4], &at_zero);
+    }
+
+    #[test]
+    fn raw_mmio_full_fifo_nonzero_write_ignores_without_panicking() {
+        configure_ntsc();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let mut rdram = vec![0u8; 0x10_000];
+        let at_6000: [i16; 4] = [414, -414, 515, -515];
+        seed_guest_pcm_samples(&mut rdram, 0x6000, &at_6000);
+        let captured = install_capture_audio_backend(&mut rdram);
+
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0010, 0x08a4));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0014, 0x0f));
+        assert!(crate::pi::write_raw_mmio_word(
+            AI_CONTROL_REG,
+            AI_CONTROL_DMA_ON
+        ));
+
+        // Fill slot 0 (non-boundary) and slot 1 (ends on 0x2000 boundary -> carry=true).
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x1000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x80));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x1000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x1000));
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+        assert_eq!(captured.lock().unwrap().len(), 2);
+
+        // 3rd raw MMIO write while FULL must not panic, must preserve AI_DRAM_ADDR
+        // and ai_dma_address_carry, and must not deliver extra PCM.
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x4000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x80));
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x1000
+        );
+        assert!(with_host(|host| host.device_fabric.ai_dma_address_carry()));
+        assert_eq!(captured.lock().unwrap().len(), 2);
+
+        // Drain slot 0 and enqueue via raw MMIO: preserved carry shifts 0x4000 -> 0x6000.
+        let d0 = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(d0);
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x4000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0x80));
+        assert!(!with_host(|host| host.device_fabric.ai_dma_address_carry()));
+
+        let buffers = captured.lock().unwrap();
+        assert_eq!(buffers.len(), 3);
+        assert_eq!(&buffers[2][..4], &at_6000);
     }
 }

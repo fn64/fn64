@@ -1075,6 +1075,7 @@ pub struct AbiHostEvidenceSnapshot {
     pub next_synthetic_thread_id: ThreadId,
     pub registered_rdram: RegisteredRdramEvidenceSnapshot,
     pub debug_hardware: debug::DebugHardware,
+    pub ai_next_buffer_bug_flag: bool,
 }
 
 /// Host-side, non-guest state this crate owns beyond the executor: the
@@ -1113,6 +1114,10 @@ struct HostState {
     /// Explicit raw Joybus packets retain their encoded channel addressing;
     /// high-level query/read adapters poll only this manager-selected prefix.
     controller_manager: ControllerManagerState,
+    /// HostKernel's software `osAiSetNextBuffer` 8 KiB boundary workaround flag
+    /// (public libultra static `hdwrBugFlag`), tracked independently of
+    /// `DeviceFabric`'s hardware `ai_dma_address_carry` latch.
+    ai_next_buffer_bug_flag: bool,
     /// Public `OSViMode` register image queued by `osViSetMode`; the VI
     /// manager applies it at the next V-blank rather than at the shim call.
     pending_vi_mode: Option<PendingViMode>,
@@ -1310,6 +1315,7 @@ impl Default for HostState {
             pending_host_interrupt_routes: std::collections::VecDeque::new(),
             completed_pfs_is_plug: std::collections::BTreeMap::new(),
             controller_manager: ControllerManagerState::default(),
+            ai_next_buffer_bug_flag: false,
             pending_vi_mode: None,
             active_vi_mode: None,
             pending_vi_control: None,
@@ -1571,6 +1577,7 @@ fn classify_host_evidence_fields(host: &HostState) {
         pending_host_interrupt_routes: _,
         completed_pfs_is_plug: _,
         controller_manager: _,
+        ai_next_buffer_bug_flag: _,
         pending_vi_mode: _,
         active_vi_mode: _,
         pending_vi_control: _,
@@ -1759,6 +1766,7 @@ pub fn host_evidence_snapshot() -> AbiHostEvidenceSnapshot {
                     .expect("registered RDRAM length exceeds evidence wire"),
             },
             debug_hardware: host.debug_hardware,
+            ai_next_buffer_bug_flag: host.ai_next_buffer_bug_flag,
         }
     })
 }

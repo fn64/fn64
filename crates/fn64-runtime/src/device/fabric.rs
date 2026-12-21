@@ -758,6 +758,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         status
     }
 
+    pub(crate) const fn ai_fifo_full(&self) -> bool {
+        self.current_ai.is_some() && self.queued_ai.is_some()
+    }
+
     pub const fn ai_dram_addr(&self) -> RdramAddr {
         self.ai_dram_addr
     }
@@ -1874,7 +1878,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 register: register_rate,
             });
         }
-        if self.current_ai.is_some() && self.queued_ai.is_some() {
+        if self.ai_fifo_full() {
             return Err(DeviceFault::AiFull);
         }
         let effective_request = AiDmaRequest {
@@ -1955,7 +1959,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// admission or start effect.
     pub(crate) fn accept_raw_zero_ai_len(&mut self) -> Result<DeviceMmioWriteEffect, DeviceFault> {
         let sample_rate_hz = self.ai_sample_rate_hz()?;
-        if self.current_ai.is_some() && self.queued_ai.is_some() {
+        if self.ai_fifo_full() {
             return Ok(DeviceMmioWriteEffect::None);
         }
         let id = AiDmaId::new(self.next_ai_dma_id);

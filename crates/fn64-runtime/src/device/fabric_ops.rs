@@ -475,13 +475,23 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.validate_mmio(addr)?;
         match addr {
             AI_DRAM_ADDR_REG => {
-                self.ai_dram_addr = RdramAddr::from_offset(value & AI_DRAM_ADDR_MASK);
+                // Hardware ignores AI_DRAM_ADDR writes while the 2-slot AI FIFO
+                // is full (`ares/n64/ai/io.cpp`: `if (io.dmaCount < 2)`).
+                if !self.ai_fifo_full() {
+                    self.ai_dram_addr = RdramAddr::from_offset(value & AI_DRAM_ADDR_MASK);
+                }
                 return Ok(DeviceMmioWriteEffect::None);
             }
             AI_LEN_REG => {
                 let len = value & AI_LEN_MASK;
                 if len == 0 {
                     return self.accept_raw_zero_ai_len();
+                }
+                // Hardware ignores AI_LEN writes while the 2-slot AI FIFO is
+                // full (`ares/n64/ai/io.cpp`: `if (io.dmaCount < 2)`). Typed
+                // `start_ai_dma` / `accept_ai_dma` still return `Err(AiFull)`.
+                if self.ai_fifo_full() {
+                    return Ok(DeviceMmioWriteEffect::None);
                 }
                 let request = AiDmaRequest {
                     dram_addr: self.ai_dram_addr,

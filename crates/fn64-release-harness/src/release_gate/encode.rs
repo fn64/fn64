@@ -1075,12 +1075,13 @@ fn encode_abi_host_wire(
         initialized,
         pending,
         // DeviceState v23 retains the v22 PI extension. FlashMode, FlashEraseSetup,
-        // rdram_regs and joybus_frame_configured remain live simulation
-        // digest inputs pending separate release-wire support.
+        // rdram_regs, joybus_frame_configured, and ai_next_buffer_bug_flag remain
+        // live simulation digest inputs pending separate release-wire support.
         mode: _,
         erase_setup: _,
     } = snapshot.flash;
     let _ = snapshot.rdram_regs;
+    let _ = snapshot.ai_next_buffer_bug_flag;
     match write_buffer {
         Some(bytes) => {
             out.push(1);

@@ -3374,15 +3374,27 @@ scheduler's own contract.
   `AI_CONTROL`, latches `AI_DRAM_ADDR` and `AI_LEN`, returns `0`, and pushes
   zero PCM bytes to `AudioBackend`. `DeviceFabric` also models the RCP AI
   hardware's 8 KiB (`0x2000`) delayed address carry latch (ISC
-  `ares/n64/ai/ai.cpp` lines 38–45): whenever an accepted nonzero AI DMA ends
-  on an exact 8 KiB page boundary (`(effective_addr + len) & 0x1fff == 0`),
-  the next nonzero AI DMA adds `+0x2000` modulo the 24-bit AI address mask
-  (`0x00ff_fff8`), while masked-zero slots and rejected full-FIFO writes leave
-  the carry latch unchanged. Retail guest libultra's `osAiSetNextBuffer`
-  pre-subtracts `0x2000` (`hdwrBugFlag`) when a buffer ends on an 8 KiB
-  boundary so hardware carry restores the true buffer address; HostKernel's
-  `osAiSetNextBuffer_recomp` applies the matching pre-subtraction so both
-  GuestKernel and HostKernel share the same hardware register path. This is deterministic reference-derived
+  `ares/n64/ai/ai.cpp` lines 38–45) and full-FIFO raw MMIO ignore semantics
+  (ISC `ares/n64/ai/io.cpp`): whenever an accepted nonzero AI DMA ends on an
+  exact 8 KiB page boundary (`(effective_addr + len) & 0x1fff == 0`), the next
+  nonzero AI DMA adds `+0x2000` modulo the 24-bit AI address mask
+  (`0x00ff_fff8`), while masked-zero slots and full-FIFO writes leave the carry
+  latch unchanged. Raw `AI_DRAM_ADDR_REG` and `AI_LEN_REG` writes while both
+  FIFO slots are occupied (`AI_STATUS_FIFO_FULL`) are ignored without mutating
+  `AI_DRAM_ADDR` or `ai_dma_address_carry` (typed `start_ai_dma` /
+  `accept_ai_dma` preserve `DeviceFault::AiFull`). Retail guest libultra's
+  `osAiSetNextBuffer` maintains a software `hdwrBugFlag` and pre-subtracts
+  `0x2000` when a buffer ends on an 8 KiB boundary so hardware carry restores
+  the true buffer address. HostKernel's `osAiSetNextBuffer_recomp` tracks its
+  own software workaround flag (`ai_next_buffer_bug_flag` in per-instance
+  `HostState`, bound in live `fn64_abi::host` simulation digests alongside
+  `ai_dma_address_carry`) independently of the RCP hardware carry latch: a
+  full-FIFO call returns `-1` without mutating either flag or hardware state;
+  an accepted nonzero call pre-subtracts `0x2000` (modulo `0x00ff_fff8`) iff
+  `ai_next_buffer_bug_flag` is set and updates it from
+  `((buf_addr & 0x00ff_fff8) + masked_len) & 0x1fff == 0`; and an accepted
+  masked-zero call (`(size & 0x0003_FFF8) == 0`) neither pre-subtracts nor
+  mutates `ai_next_buffer_bug_flag`, matching hardware's masked-zero FIFO path. This is deterministic reference-derived
   guest-time ordering, not a silicon-level cycle-exact AI bus or DAC-phase
   timing claim. Its DAC divisor uses the same IPL-selected NTSC/PAL/MPAL video
   clock as VI. Exact AI bus clock-domain phase, per-edge `AI_LEN` decrement
