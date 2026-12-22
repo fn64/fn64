@@ -1,0 +1,377 @@
+//! The "Couch Console" home view.
+
+use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+
+use super::cover::{cover_art, paint_cover};
+use super::logo::paint_controller_port;
+use super::model::{CouchCommand, CouchGame, CouchHomeSnapshot, HomeTab, PortOccupant};
+use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
+use super::widgets::{
+    card_frame, child_at, drop_zone, hline, port_badge, port_status, primary_button, tab,
+};
+
+const TOP_BAR: f32 = 60.0;
+const COUCH_BAR: f32 = 76.0;
+const MARGIN: f32 = 24.0;
+const CARD: Vec2 = Vec2::new(132.0, 176.0);
+/// Room around the shelf for the selection ring.
+const RING: f32 = 6.0;
+
+#[derive(Debug, Default)]
+pub(super) struct HomeState {
+    pub tab: HomeTab,
+    pub selected: usize,
+    /// Set when the selection moved without the pointer.
+    pub reveal_selected: bool,
+    pub join_code: String,
+}
+
+pub(super) fn draw_home(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    state: &mut HomeState,
+    hovering_file: bool,
+    notice: Option<&str>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let screen = ui.ctx().content_rect();
+    ui.painter().rect_filled(screen, CornerRadius::ZERO, CANVAS);
+    let top = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOP_BAR));
+    let bottom = Rect::from_min_max(
+        egui::pos2(
+            screen.left(),
+            (screen.bottom() - COUCH_BAR).max(top.bottom()),
+        ),
+        screen.max,
+    );
+    let body = Rect::from_min_max(
+        egui::pos2(screen.left(), top.bottom()),
+        egui::pos2(screen.right(), bottom.top()),
+    )
+    .shrink2(Vec2::new(MARGIN.min(screen.width() * 0.04), 12.0));
+
+    draw_top_bar(&mut child_at(ui, top), top, snapshot, state);
+    hline(ui, screen, top.bottom());
+
+    let mut body_ui = child_at(ui, body);
+    egui::ScrollArea::vertical()
+        .id_salt("fn64-couch-home")
+        .auto_shrink([false, false])
+        .show(&mut body_ui, |ui| {
+            if let Some(error) = snapshot.error.or(notice) {
+                ui.label(RichText::new(error).color(ALERT));
+            }
+            if let Some(status) = snapshot.status {
+                ui.label(RichText::new(status).color(TEXT_MUTED));
+            }
+            match state.tab {
+                HomeTab::Library => {
+                    draw_library(ui, snapshot, state, hovering_file, commands);
+                }
+                HomeTab::Multiplayer => draw_multiplayer(ui, snapshot, state, commands),
+                HomeTab::AddRom => {
+                    let height = (ui.available_height() - 4.0).max(180.0);
+                    draw_drop_prompt(
+                        ui,
+                        Vec2::new(ui.available_width(), height),
+                        hovering_file,
+                        commands,
+                    );
+                }
+            }
+        });
+
+    ui.painter()
+        .rect_filled(bottom, CornerRadius::ZERO, SURFACE);
+    hline(ui, screen, bottom.top());
+    draw_couch_bar(
+        ui,
+        bottom.shrink2(Vec2::new(12.0, 10.0)),
+        snapshot,
+        commands,
+    );
+}
+
+fn draw_top_bar(ui: &mut Ui, rect: Rect, snapshot: &CouchHomeSnapshot<'_>, state: &mut HomeState) {
+    ui.set_min_size(rect.size());
+    ui.horizontal_centered(|ui| {
+        ui.add_space(16.0);
+        let (mark, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        paint_controller_port(ui.painter(), mark, TEXT, CANVAS);
+        ui.label(RichText::new("fn64").heading().strong());
+        ui.add_space(20.0);
+        for (value, label) in [
+            (HomeTab::Library, "Library"),
+            (HomeTab::Multiplayer, "Multiplayer"),
+            (HomeTab::AddRom, "Add ROM"),
+        ] {
+            if tab(ui, label, state.tab == value) {
+                state.tab = value;
+            }
+            ui.add_space(6.0);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(16.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(snapshot.controller.unwrap_or("No controller")).color(TEXT_MUTED),
+                )
+                .truncate(),
+            );
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            let color = if snapshot.controller.is_some() {
+                EMERALD
+            } else {
+                HAIRLINE
+            };
+            ui.painter().circle_filled(dot.center(), 4.0, color);
+        });
+    });
+}
+
+fn draw_library(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    state: &mut HomeState,
+    hovering_file: bool,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let selected = snapshot.games.get(state.selected);
+    // Short windows shrink the hero and covers so the shelf stays on screen.
+    let body_height = ui.available_height();
+    let hero_height = (body_height * 0.45).clamp(148.0, 210.0);
+    let card_height = (body_height - hero_height - 72.0).clamp(96.0, CARD.y);
+    let card = CARD * (card_height / CARD.y);
+    let width = ui.available_width();
+    match selected {
+        None => draw_drop_prompt(ui, Vec2::new(width, hero_height), hovering_file, commands),
+        Some(game) => {
+            let gap = ui.spacing().item_spacing.x;
+            let drop_width = ((width - gap) * 0.36).floor();
+            ui.horizontal_top(|ui| {
+                draw_drop_prompt(
+                    ui,
+                    Vec2::new(drop_width, hero_height),
+                    hovering_file,
+                    commands,
+                );
+                draw_hero(
+                    ui,
+                    game,
+                    Vec2::new(width - drop_width - gap, hero_height),
+                    commands,
+                );
+            });
+        }
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new("LIBRARY").color(TEXT_MUTED).small().strong());
+    if snapshot.games.is_empty() {
+        ui.label(RichText::new("No ROMs yet. Drop one above to begin.").color(TEXT_MUTED));
+        return;
+    }
+    let reveal = std::mem::take(&mut state.reveal_selected);
+    egui::ScrollArea::horizontal()
+        .id_salt("fn64-couch-shelf")
+        .show(ui, |ui| {
+            ui.add_space(RING);
+            ui.horizontal_top(|ui| {
+                ui.add_space(RING);
+                for (index, game) in snapshot.games.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.set_width(card.x);
+                        // Clickable but not focusable: the shelf has its own
+                        // gamepad cursor, the amber ring.
+                        let (rect, response) = ui.allocate_exact_size(card, Sense::CLICK);
+                        paint_cover(
+                            ui.painter(),
+                            rect,
+                            cover_art(game.content_hash, game.title),
+                            game.title,
+                        );
+                        let is_selected = index == state.selected;
+                        if is_selected || response.hovered() {
+                            let color = if is_selected { AMBER } else { TEXT_MUTED };
+                            ui.painter().rect_stroke(
+                                rect.expand(3.0),
+                                CornerRadius::same(10),
+                                Stroke::new(2.0, color),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        if is_selected && reveal {
+                            ui.scroll_to_rect(rect.expand(8.0), None);
+                        }
+                        if response.clicked() {
+                            state.selected = index;
+                        }
+                        if response.double_clicked() {
+                            commands.push(CouchCommand::Play {
+                                id: game.id.to_owned(),
+                            });
+                        }
+                        ui.add(egui::Label::new(game.title).truncate());
+                    });
+                    ui.add_space(8.0);
+                }
+            });
+            ui.add_space(6.0);
+        });
+}
+
+fn draw_drop_prompt(
+    ui: &mut Ui,
+    size: Vec2,
+    hovering_file: bool,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    drop_zone(ui, rect, hovering_file);
+    let inner = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 24.0, 110.0));
+    let mut content = child_at(ui, inner);
+    content.vertical_centered(|ui| {
+        let title = if hovering_file {
+            "Release to add"
+        } else {
+            "Drop a ROM here"
+        };
+        ui.label(RichText::new(title).size(18.0).strong());
+        ui.label(
+            RichText::new(".z64  .n64  .v64")
+                .monospace()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+        if ui.button("Open ROM...").clicked() {
+            commands.push(CouchCommand::OpenRomDialog);
+        }
+    });
+}
+
+fn draw_hero(ui: &mut Ui, game: &CouchGame<'_>, size: Vec2, commands: &mut Vec<CouchCommand>) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(12),
+        SURFACE,
+        Stroke::new(1.0, HAIRLINE),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink((rect.height() * 0.08).min(16.0));
+    let art_size = Vec2::new(inner.height() * 0.75, inner.height());
+    let art = Rect::from_min_size(inner.min, art_size);
+    paint_cover(
+        ui.painter(),
+        art,
+        cover_art(game.content_hash, game.title),
+        game.title,
+    );
+    let text = Rect::from_min_max(egui::pos2(art.right() + 18.0, inner.top()), inner.max);
+    let mut content = child_at(ui, text);
+    content.add_space((inner.height() * 0.1).min(18.0));
+    content.add(egui::Label::new(RichText::new(game.title).heading().strong()).truncate());
+    if let Some(detail) = game.detail {
+        content.add(egui::Label::new(RichText::new(detail).color(TEXT_MUTED)).truncate());
+    }
+    content.add_space(8.0);
+    content.horizontal_wrapped(|ui| {
+        if primary_button(ui, "Play Now").clicked() {
+            commands.push(CouchCommand::Play {
+                id: game.id.to_owned(),
+            });
+        }
+        if ui.button("Host 4P Online").clicked() {
+            commands.push(CouchCommand::HostOnline {
+                id: game.id.to_owned(),
+            });
+        }
+    });
+}
+
+fn draw_multiplayer(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    state: &mut HomeState,
+    commands: &mut Vec<CouchCommand>,
+) {
+    ui.add_space(8.0);
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Host").strong());
+        if let Some(room) = snapshot.room {
+            ui.label(RichText::new(room.code).monospace().size(24.0).color(AMBER));
+            if ui.button("Copy Room Link").clicked() {
+                commands.push(CouchCommand::CopyRoomLink);
+            }
+        } else if let Some(game) = snapshot.games.get(state.selected) {
+            ui.label(RichText::new(game.title).color(TEXT_MUTED));
+            if primary_button(ui, "Host 4P Online").clicked() {
+                commands.push(CouchCommand::HostOnline {
+                    id: game.id.to_owned(),
+                });
+            }
+        } else {
+            ui.label(RichText::new("Add a ROM to host a room.").color(TEXT_MUTED));
+        }
+    });
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Join").strong());
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut state.join_code)
+                    .hint_text("Room code")
+                    .margin(egui::Margin::symmetric(10, 7))
+                    .desired_width(180.0)
+                    .char_limit(64),
+            );
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let code = state.join_code.trim();
+            let join = ui.add_enabled(!code.is_empty(), egui::Button::new("Join Room"));
+            if (join.clicked() || enter) && !code.is_empty() {
+                commands.push(CouchCommand::JoinRoom {
+                    code: code.to_owned(),
+                });
+            }
+        });
+    });
+}
+
+fn draw_couch_bar(
+    ui: &mut Ui,
+    rect: Rect,
+    snapshot: &CouchHomeSnapshot<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let gap = 10.0;
+    let width = (rect.width() - 3.0 * gap) / 4.0;
+    for (index, port) in snapshot.ports.iter().enumerate() {
+        let slot = Rect::from_min_size(
+            egui::pos2(rect.left() + index as f32 * (width + gap), rect.top()),
+            Vec2::new(width, rect.height()),
+        );
+        let mut content = child_at(ui, slot);
+        content.horizontal_centered(|ui| {
+            port_badge(ui, index, port);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(10.0);
+                if port.occupant == PortOccupant::Empty {
+                    if ui.button("Invite").clicked() {
+                        commands.push(CouchCommand::InvitePort {
+                            port: index as u8 + 1,
+                        });
+                    }
+                } else {
+                    ui.add(egui::Label::new(RichText::new(port.name).strong()).truncate());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(port_status(port)).small().color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        });
+    }
+}

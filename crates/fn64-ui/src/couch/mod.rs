@@ -1,0 +1,36 @@
+//! Desktop App v0.1: the "Couch Console" home view and the in-game "Couch
+//! Drawer" docked beside a 4:3 game viewport.
+//!
+//! Follows the crate's one-way boundary: the host builds an immutable snapshot,
+//! [`CouchUi`] renders it and returns typed [`CouchCommand`]s. The UI never
+//! touches disk, network, audio, or emulator state, so a control only changes
+//! appearance once the host reflects the command in its next snapshot.
+//!
+//! Host integration per frame:
+//! 1. Feed window events to [`CouchUi::on_window_event`]; when it returns
+//!    `true`, do not also forward the event to the game.
+//! 2. Call [`CouchUi::run_home`] or [`CouchUi::run_game`].
+//! 3. While in game, render into [`compute_game_viewport_rect`].
+//! 4. Paint with [`CouchUi::prepare_gpu_frame`], `encode_gpu_frame`, and
+//!    `finish_gpu_frame` (`wgpu-renderer` feature).
+
+mod cover;
+mod drawer;
+mod home;
+mod layout;
+mod logo;
+mod model;
+mod theme;
+mod ui;
+mod widgets;
+
+pub use cover::{cover_art, CoverArt, CoverMotif};
+pub use layout::{compute_drawer_rect, compute_game_viewport_rect, ViewportRect};
+pub use logo::paint_controller_port;
+pub use model::{
+    ChatLine, CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode,
+    ExportStatus, GameAspect, GameSnapshot, HomeTab, InternalResolution, PortOccupant, RoomInfo,
+    TexturePack, ViewFilter, VisualsState,
+};
+pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
+pub use ui::{CouchFrame, CouchUi, ROM_EXTENSIONS};
