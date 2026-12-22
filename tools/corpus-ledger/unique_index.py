@@ -83,6 +83,7 @@ def project_index(
         best = min(members, key=lambda member: (
             member.order != "z64",
             not member.entry["path"].lower().endswith(".z64"),
+            # A swapped file can be indexed under both its on-disk and normalized keys.
             member.entry["sha256"] == key,
             member.entry["sha256"],
         ))

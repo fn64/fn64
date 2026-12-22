@@ -894,7 +894,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   - job status;
   - A, B, C, NU, D1 and D2 before and after, with deltas. D2 uses the full
     index as its denominator. A unique index shows one count per stage.
-    Historical indexes with twins also show their row counts in brackets;
+    Historical indexes with twins also show their row counts in brackets.
+    The report omits the row delta when either index is unique or the row
+    totals differ.
   - regressions logged for the night's main runs, with the main commits
     since each baseline and any Behavior changes row among them, and the
     approved reel frames whose ROM's Stage D tier dropped since approval

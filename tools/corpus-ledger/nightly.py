@@ -1292,10 +1292,12 @@ def stage_count_lines(before: dict, after: dict) -> list[str]:
             values.append(f"{value}/{total}" if key == "stage_d_playable" and total is not None else str(value))
         return " [".join(values) + ("]" if len(values) == 2 else "")
 
-    split = show_rows(before) or show_rows(after)
-    heading = "before (distinct [rows])" if split else "before"
+    comparable_rows = (show_rows(before) and show_rows(after)
+                       and count(before, "rows", "total") == count(after, "rows", "total"))
+    heading = "before (distinct [rows])" if show_rows(before) else "before"
+    after_heading = "after (distinct [rows])" if show_rows(after) else "after"
     lines = ["", "## Stage counts (cold A, latest main per ROM for later stages)", "",
-             f"| stage | {heading} | after | delta |", "|---|---|---|---|"]
+             f"| stage | {heading} | {after_heading} | delta |", "|---|---|---|---|"]
     for name, key in REPORT_COUNTS:
         b, a = count(before, "distinct", key), count(after, "distinct", key)
         cold_pending = key == "stage_a_passed" and any(
@@ -1303,7 +1305,7 @@ def stage_count_lines(before: dict, after: dict) -> list[str]:
         delta = ""
         if a is not None and b is not None and not cold_pending:
             delta = f"{a - b:+d}"
-            if split:
+            if comparable_rows:
                 rb, ra = count(before, "rows", key), count(after, "rows", key)
                 if rb is not None and ra is not None:
                     delta += f" [{ra - rb:+d}]"

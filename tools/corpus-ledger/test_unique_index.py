@@ -232,7 +232,9 @@ class UniqueIndexTests(unittest.TestCase):
                   "rows": {"total": 5, "stage_d_playable": 2, "stage_d_measured": 2}}
         distinct = {"total": 3, "stage_d_playable": 1, "stage_d_measured": 2}
         active = {"distinct": distinct, "rows": dict(distinct)}
-        self.assertIn("| D2 | 1/3 [2/5] | 1/3 | +0 [-1] |", nightly.stage_count_lines(before, active))
+        self.assertIn("| D2 | 1/3 [2/5] | 1/3 | +0 |", nightly.stage_count_lines(before, active))
+        self.assertIn("| D2 | 1/3 | 1/3 [2/5] | +0 |", nightly.stage_count_lines(active, before))
+        self.assertIn("| D2 | 1/3 [2/5] | 1/3 [2/5] | +0 [+0] |", nightly.stage_count_lines(before, before))
         self.assertIn("| D2 | 1/3 | 1/3 | +0 |", nightly.stage_count_lines(active, active))
 
 

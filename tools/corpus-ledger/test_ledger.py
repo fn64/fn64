@@ -2544,4 +2544,7 @@ class RecordTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    # CI runs this file directly. Discovery loads the projection suite separately.
+    from test_unique_index import UniqueIndexTests
+
     unittest.main()
