@@ -554,6 +554,14 @@ class SaveManifest(unittest.TestCase):
             self.analyze(record)
         self.analyze(record | {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}})
 
+    def test_record_digest_must_agree_with_the_binding(self):
+        stage_d.bind_out(self.out, self.manifest)
+        crash = {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}}
+        for bad in ({"rom_sha256": "0" * 64}, {"rom_sha256": "0" * 64} | crash, {"rom_sha256": None}):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.analyze(self.record() | bad)
+        self.analyze(self.record() | {"rom_sha256": None} | crash)
+
     def test_resume_checks_old_records_before_it_captures(self):
         stage_d.bind_out(self.out, self.manifest)
         self.analyze(self.record())

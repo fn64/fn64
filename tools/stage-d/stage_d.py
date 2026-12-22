@@ -258,7 +258,12 @@ def save_binding_matches(run: dict, expected: save_manifest.Expected | None) -> 
                 and "save_binding" not in run and run.get("crash") is None and isinstance(run[SAVE_REJECTED], str))
     if expected is None or "trace" not in run:
         return "save_binding" not in run
-    return expected.accepts(run.get("save_binding"), crashed=bool(run.get("crash")))
+    crashed = bool(run.get("crash"))
+    if not expected.accepts(run.get("save_binding"), crashed):
+        return False
+    # A crash during boot is recorded before the probe knows the ROM digest.
+    rom = run.get("rom_sha256")
+    return rom == expected.fields["input_digest"] or (rom is None and crashed)
 
 
 def same_save_binding(records) -> bool:
