@@ -512,14 +512,14 @@ mod tests {
         let rdram = boot();
         set_audio_stage_census_enabled(true);
         rdram[PCM..PCM + 0x20].fill(1);
-        // Two 8-byte lines, 4 bytes apart: [0, 8) and [12, 20).
-        let program = [&dma_to_pcm(0x0040_1007)[..], &[BREAK]].concat();
+        // Two 8-byte lines, 8 bytes apart: [0, 8) and [16, 24).
+        let program = [&dma_to_pcm(0x0080_1007)[..], &[BREAK]].concat();
         kick(&program, 0, fn64_runtime::M_AUDTASK);
         let written: Vec<usize> = (0..0x20).filter(|&at| rdram[PCM + at] == 0).collect();
-        assert_eq!(written, (0..8).chain(12..20).collect::<Vec<_>>());
+        assert_eq!(written, (0..8).chain(16..24).collect::<Vec<_>>());
 
-        rdram[PCM + 8..PCM + 12].fill(0); // the CPU clears what the RSP skipped
-        submit_bytes(PCM + 8, 8);
+        rdram[PCM + 8..PCM + 16].fill(0); // the CPU clears what the RSP skipped
+        submit_bytes(PCM + 8, 16);
         assert_eq!(
             audio_stage_counts(),
             Some(AudioStageCounts {
