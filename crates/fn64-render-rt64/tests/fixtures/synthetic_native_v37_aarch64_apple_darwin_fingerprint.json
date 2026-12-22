@@ -27,8 +27,8 @@
     },
     {
       "kind": "device_state",
-      "bytes": 10193,
-      "sha256": "a15352e6aca2fd0388d9cdbc8fcb45c5e20c1d966cc64376c3e0ffb621337a7a"
+      "bytes": 10201,
+      "sha256": "4d48d796a4de31a1ddfc1db535b640c1d75e34772ec22bce6c78dc1d6c6f1821"
     },
     {
       "kind": "timing_trace",
@@ -36,7 +36,7 @@
       "sha256": "d1194c410a6e9796f16575d19568bcf2784519560b929258ffb181c23ea1939e"
     }
   ],
-  "artifact_root_sha256": "a70bd7692022a71e7835618df3f1418acd8a83e76c6500c9bedb235143bedb1b",
+  "artifact_root_sha256": "2e222e79fc5cb2a09221d92b51f7ec95ddb673ddf67338a632f5bccb941eb535",
   "unsupported_instrumentation": {
     "schema": "fn64.unsupported-instrumentation.v1",
     "sha256": "25cb560043dcc5857e41ce12607cea8f5bbb923546569cb4e0002a4f4359822c"
@@ -190,5 +190,5 @@
       }
     ]
   },
-  "report_sha256": "bd17c2609d122851b9704a64676813d22781c3dc6f29168ead2cc9a4adc482a9"
+  "report_sha256": "3a0b6ea7d3a6e63421ec65882a48ab8cd3de2af4291abfb60bc5047e352af664"
 }
