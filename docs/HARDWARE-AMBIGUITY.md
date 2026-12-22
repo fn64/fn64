@@ -892,3 +892,26 @@ that path.
   deltas from `SI_PIF_ADDR_RD64B_REG` write to `SI_STATUS` idle on real N64
   hardware across empty, 1-port, 4-port (present and absent), accessory,
   `0xFD`/`0x40` reset, and CIC-6105 frames.
+
+## 19. Receive bytes after a no-response handshake
+
+- **Decision.** A status query (`0x00` or `0xFF`) to an empty controller port
+  sets bit 7 of that channel's RX length and leaves its receive bytes as the
+  guest wrote them (`execute_pif_commands` in `crates/fn64-abi/src/si/mod.rs`),
+  as pad, accessory and EEPROM commands to a missing device already do. Both
+  flag bits are cleared before each run, so a repeat read of the same frame
+  follows a port that was attached or removed in between. Boot capture runs
+  the same walk.
+- **Evidence.** n64brew `PIF-NUS` ("RX byte: special flags", revision 5759)
+  documents that the PIF firmware resets the top two RX bits at the start of
+  execution and sets `0x80` when no device is connected. It does not say what
+  the receive bytes hold. ISC `ares` (`n64/pif/hle.cpp`, `PIF::joyRun`, at
+  `0d1152de1c65`) writes them only after a valid response.
+- **Alternatives.** The PIF could clear or overwrite them. fn64 used to write
+  `00 00 80` with bit 7 clear, which told a raw reader that a device had
+  answered.
+- **Affected ROMs.** Any ROM that runs its own Joybus code and reads the
+  receive bytes of an empty port, or bit 7 of its RX length. The inputs
+  surveyed for #941 are not listed here.
+- **Capture.** On hardware, fill each channel's receive bytes with a distinct
+  value, run `0x00` and `0xFF` with one pad attached, and dump PIF RAM.

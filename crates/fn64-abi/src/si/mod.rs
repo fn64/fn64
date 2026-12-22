@@ -522,19 +522,21 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
         match command {
             0x00 | 0xFF if port < EEPROM_CHANNEL => {
                 require_pif_shape(command, port, tx_size, rx_size, 1, 3);
-                let mut response = executor.pif().query_response(port);
-                if matches!(
-                    executor.pif().port_state(port),
-                    fn64_runtime::PortState::VoiceRecognitionUnit
-                ) {
-                    response[2] = u8::from(
-                        executor
-                            .voice_unit(port)
-                            .expect("VRU identity exists without VoiceUnit state")
-                            .initialized(),
-                    );
+                let state = executor.pif().port_state(port);
+                if state == fn64_runtime::PortState::Absent {
+                    mark_no_response(pif_ram, cursor);
+                } else {
+                    let mut response = executor.pif().query_response(port);
+                    if state == fn64_runtime::PortState::VoiceRecognitionUnit {
+                        response[2] = u8::from(
+                            executor
+                                .voice_unit(port)
+                                .expect("VRU identity exists without VoiceUnit state")
+                                .initialized(),
+                        );
+                    }
+                    pif_ram[rx_off..next].copy_from_slice(&response);
                 }
-                pif_ram[rx_off..next].copy_from_slice(&response);
             }
             0x00 | 0xFF if port == EEPROM_CHANNEL => {
                 require_pif_shape(command, port, tx_size, rx_size, 1, 3);
@@ -982,7 +984,8 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// save backing store as the high-level EEPROM shims. Raw Rumble Pak
 /// probe/read/write uses the same typed port identity and motor latch as the
 /// high-level motor shims, including the public address and data CRCs. A
-/// non-EEPROM save device reports the PIF no-response bit; malformed packet
+/// non-EEPROM save device or an empty controller port reports the PIF
+/// no-response bit and leaves the receive bytes alone; malformed packet
 /// shapes and address checksums trap with command/channel context, while a
 /// physical 4-Kbit EEPROM ignores its upper two block-address bits. Controller
 /// Pak block I/O uses the same physical image as the high-level PFS model;

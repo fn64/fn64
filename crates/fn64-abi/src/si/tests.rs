@@ -41,8 +41,14 @@ fn raw_si_round_trip(rdram: &mut [u8]) {
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, 0);
     crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+    raw_si_read(rdram);
+}
 
+/// Read PIF RAM into RDRAM 0, which runs the frame the PIF already holds.
+fn raw_si_read(rdram: &mut [u8]) {
+    let mut ctx = ctx_zeroed();
     ctx.r4 = 0;
+    ctx.r5 = 0x8000_0000;
     unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
     assert_eq!(ctx.r2, 0);
     crate::advance_virtual_time(crate::next_device_deadline().unwrap());
@@ -529,7 +535,7 @@ fn high_level_input_evidence_excludes_voice_ports() {
 /// `__osSiRawStartDma_recomp` is real this wave (replacing the prior
 /// loud trap) -- verifies a port-0 status-query channel (tx_size=1,
 /// rx_size=3) gets `PifModel::query_response(0)`'s real bytes written
-/// back, and that an absent port (1) gets `CONT_ABSENT` set.
+/// back, and that an absent port (1) gets the PIF no-response bit.
 #[test]
 fn os_si_raw_start_dma_fills_real_pif_query_responses() {
     let mut rdram = vec![0u8; 64];
@@ -569,11 +575,76 @@ fn os_si_raw_start_dma_fills_real_pif_query_responses() {
             .collect::<Vec<_>>(),
         vec![0x05, 0x00, 0x00]
     );
-    // Port 1: absent bit set.
+    // Port 1: no response, so its receive bytes stay as the guest wrote them.
     assert_eq!(
-        view.read_u8(RdramAddr::from_offset(11)) & fn64_runtime::CONT_ABSENT,
-        fn64_runtime::CONT_ABSENT
+        view.read_u8(RdramAddr::from_offset(7)),
+        3 | PIF_CHANNEL_NO_RESPONSE
     );
+    assert!((9..12).all(|offset| view.read_u8(RdramAddr::from_offset(offset)) == 0));
+}
+
+#[test]
+fn raw_status_marks_absent_ports_and_tracks_reattachment_on_repeat_reads() {
+    use fn64_runtime::PortState::{Absent, StandardControllerNoPak};
+
+    const PRESENT: (u8, [u8; 3]) = (3, [0x05, 0x00, 0x00]);
+    let sentinel = |port: usize| std::array::from_fn(|i| 0xA1 + (port * 0x10 + i) as u8);
+    let no_response = |payload: [u8; 3]| (3 | PIF_CHANNEL_NO_RESPONSE, payload);
+    let channels = |rdram: &[u8]| -> [(u8, [u8; 3]); 4] {
+        std::array::from_fn(|port| {
+            let bytes = read_logical_bytes(rdram, port as u32 * 6, 6);
+            (bytes[1], bytes[3..].try_into().unwrap())
+        })
+    };
+
+    for command in [0x00, 0xFF] {
+        // The PIF drops both flag bits a guest leaves in the RX length.
+        for guest_flags in [0x00, 0x40, 0x80, 0xC0] {
+            reset_controller_manager();
+            load_rom(vec![0; 0x100]);
+            let mut packet = [0u8; 64];
+            for port in 0..4 {
+                let channel = &mut packet[port * 6..][..6];
+                channel[..3].copy_from_slice(&[1, 3 | guest_flags, command]);
+                channel[3..].copy_from_slice(&sentinel(port));
+            }
+            packet[24] = 0xFE;
+            let mut rdram = vec![0; 64];
+            write_logical_bytes(&mut rdram, 0, &packet);
+
+            raw_si_round_trip(&mut rdram);
+            let first = [
+                PRESENT,
+                no_response(sentinel(1)),
+                no_response(sentinel(2)),
+                no_response(sentinel(3)),
+            ];
+            assert_eq!(channels(&rdram), first, "command {command:#04x}");
+            raw_si_read(&mut rdram);
+            assert_eq!(channels(&rdram), first, "repeat read of {command:#04x}");
+
+            set_controller_port_state(2, StandardControllerNoPak);
+            raw_si_read(&mut rdram);
+            let attached = [first[0], first[1], PRESENT, first[3]];
+            assert_eq!(channels(&rdram), attached, "attach under {command:#04x}");
+
+            set_controller_port_state(0, Absent);
+            set_controller_port_state(2, Absent);
+            raw_si_read(&mut rdram);
+            let detached = [
+                no_response(PRESENT.1),
+                first[1],
+                no_response(PRESENT.1),
+                first[3],
+            ];
+            assert_eq!(channels(&rdram), detached, "detach under {command:#04x}");
+
+            set_controller_port_state(0, StandardControllerNoPak);
+            raw_si_read(&mut rdram);
+            let reattached = [PRESENT, detached[1], detached[2], detached[3]];
+            assert_eq!(channels(&rdram), reattached, "reattach under {command:#04x}");
+        }
+    }
 }
 
 #[test]

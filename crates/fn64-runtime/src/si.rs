@@ -203,8 +203,9 @@ impl PifModel {
     /// `osContStartQuery`/`__osSiRawStartDma`'s status-query response for
     /// `port`: the 3-byte PIF-format `[type_hi, type_lo, status]` a real
     /// 0xFF PIF command produces (public libultra manual). `Absent` reports
-    /// `CONT_ABSENT` set and a zeroed type, matching the documented
-    /// empty-port response rather than a fabricated controller identity.
+    /// `CONT_ABSENT` set and a zeroed type for host-side callers. These are
+    /// not wire bytes: an empty port sends none, so the PIF walk sets the
+    /// no-response bit in the RX length instead.
     pub fn query_response(&self, port: usize) -> [u8; 3] {
         match self.port_state(port) {
             PortState::StandardControllerNoPak => {

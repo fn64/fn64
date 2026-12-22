@@ -138,6 +138,29 @@ mod tests {
     }
 
     #[test]
+    fn boot_pif_status_marks_absent_ports_without_touching_their_payload() {
+        for command in [0x00, 0xff] {
+            let mut pif = BootCapturePif::new(BootDeviceProfile::neutral_v1(true)).unwrap();
+            let mut frame = [0; 64];
+            for port in 0..4u8 {
+                let marker = 0xa1 + port * 0x10;
+                frame[usize::from(port) * 6..][..6]
+                    .copy_from_slice(&[1, 3, command, marker, marker + 1, marker + 2]);
+            }
+            frame[24] = 0xfe;
+            let mut expected = frame;
+            expected[3..6].copy_from_slice(&[0x05, 0x00, 0x00]);
+            for port in 1..4 {
+                expected[port * 6 + 1] = 0x83;
+            }
+            for _ in 0..2 {
+                pif.execute(Cycles::new(0), &mut frame).unwrap();
+                assert_eq!(frame, expected, "command {command:#04x}");
+            }
+        }
+    }
+
+    #[test]
     fn boot_pif_refuses_missing_storage_and_invalid_packets() {
         for save_type in [
             SaveType::Eeprom4k,
