@@ -9,6 +9,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
+import impact
 import ledger
 import nightly
 from nightly_stage_a import STAGE_A_POLICY, stage_a_identity
@@ -189,6 +190,23 @@ class UniqueIndexTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("stage_b_live_vi 2 -> 1", result.stderr)
             self.assertEqual(json.loads(summary.read_text()), {"stage_b_live_vi": 2})
+
+    def test_cohort_impact_uses_normalized_reach_and_preserves_writeback_key(self):
+        state = views.State([], {}, {}, aliases={RAW: NORMALIZED})
+        def queue(ref):
+            member = {"rom": ref, "checks": {"full_speed": False}}
+            return impact.build(state, [NORMALIZED], lambda sig: None, [{"name": "fixture", "roms": [member]}])
+
+        reference = queue(NORMALIZED)
+        for ref in (RAW, RAW[:12]):
+            doc = queue(ref)
+            self.assertEqual(doc["queue"], reference["queue"])
+            self.assertEqual(impact.cohort_signatures(doc), {("fixture", RAW[:12]): [impact.SLOW]})
+        self.assertEqual(queue(RAW[:12] + "f" * 52)["cohort"], [])
+        state.aliases[RAW[:12] + "f" * 52] = SINGLE
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            impact.build(state, [NORMALIZED, SINGLE], lambda sig: None,
+                         [{"name": "fixture", "roms": [{"rom": RAW[:12]}]}])
 
     def test_nightly_schedules_only_active_entries(self):
         active, _ = project_index(self.index, self.measurements)

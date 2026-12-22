@@ -156,13 +156,18 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
         for block, sig, run in triples:
             add(sig, block, rom, "corpus", run)
     cohort_out = []
-    keys = {r[:12]: r for r in roms}
+    active = set(roms)
+    keys = {r: r for r in active}
+    keys.update((raw, key) for raw, key in state.aliases.items() if key in active)
     slow = None
     for doc in cohorts:
         for c in doc.get("roms", []):
-            rom = keys.get(c["rom"][:12])
-            if rom is None:
+            matches = {key for raw, key in keys.items() if raw.startswith(c["rom"])}
+            if not matches:
                 continue
+            if len(matches) != 1:
+                raise ValueError(f"cohort {doc['name']} has an ambiguous ROM prefix")
+            rom, = matches
             sigs = [sig for _, sig, _ in by_rom.get(rom, [])]
             measured = (c.get("measured") or {}).get("fn64_sha")
             for check, sig in failed_checks(c).items():
@@ -179,7 +184,7 @@ def build(state: views.State, roms: list[str], owner_of, cohorts: list[dict] = (
             watched = c.get("watch_signatures") or {}
             for sig in watched.values():
                 add(sig, "watch", rom, "cohort", sha=measured)
-            cohort_out.append({"cohort": doc["name"], "rom_sha12": rom[:12], "blocking_signatures": sigs,
+            cohort_out.append({"cohort": doc["name"], "rom_sha12": c["rom"][:12], "blocking_signatures": sigs,
                                "watch_signatures": sorted(set(watched.values())),
                                "unmeasured_checks": sorted(k for k, v in c.get("checks", {}).items()
                                                            if v is None and not (k == "full_speed" and full_speed(c) is not None))})

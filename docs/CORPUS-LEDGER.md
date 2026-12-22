@@ -1013,7 +1013,9 @@ Cohorts (`~/.local/state/pm/fn64-corpus-audit/cohort/cohort-*.json`,
 `fn64.corpus-cohort.v1`, private) are a discovery source, not a work unit:
 
 - The queue's `cohort` list records each cohort ROM's blocking signatures
-  and its unmeasured checks. The report step writes those signatures into
+  and its unmeasured checks. Reach uses the normalized key. The cohort list
+  keeps the supplied prefix for writeback even when it names a byte-order
+  alias. An ambiguous prefix stops the report. The report writes signatures into
   the cohort files' `signatures`. The report's cohort table shows a ROM
   with any blocking signature as BLOCKED by the first, whatever its checks
   say; a ROM with none is `clear`.
