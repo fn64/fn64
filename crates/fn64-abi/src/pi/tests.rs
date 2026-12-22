@@ -3338,6 +3338,69 @@ fn guest_kernel_raw_pi_completion_raises_mi_without_host_event_delivery() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
 }
 
+/// `osPiGetStatus` is a guest PI_STATUS read: it reports the pending level at
+/// bit 3 whatever the MI mask, and only a PI_STATUS bit 1 write retires it.
+#[test]
+fn os_pi_get_status_matches_raw_pi_status_without_consuming_the_interrupt() {
+    use fn64_runtime::{InterruptSource::Pi, PI_STATUS_DMA_BUSY, PI_STATUS_INTERRUPT};
+    const PI_STATUS: u64 = 0xffff_ffff_a460_0010;
+
+    fn assert_status(expected: u32, phase: &str) {
+        let interrupt_state = || {
+            with_host(|host| {
+                let fabric = &host.device_fabric;
+                (
+                    fabric.snapshot().mi_pending,
+                    fabric.pending_interrupt_occurrence(Pi),
+                    fabric.trace().len(),
+                )
+            })
+        };
+        let before = (interrupt_state(), cpu_interrupt_pending());
+        for _ in 0..2 {
+            let mut ctx = ctx_zeroed();
+            ctx.r2 = 0xDEAD_BEEF;
+            unsafe { osPiGetStatus_recomp(std::ptr::null_mut(), &mut ctx) };
+            assert_eq!(ctx.r2, u64::from(expected), "{phase}: osPiGetStatus");
+            assert_eq!(read_raw_mmio_word(PI_STATUS), Some(expected), "{phase}: raw");
+        }
+        let after = (interrupt_state(), cpu_interrupt_pending());
+        assert_eq!(after, before, "{phase}: a status read changed interrupt state");
+    }
+
+    for mask in [0, Pi.bit()] {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+        with_host(|host| *host = HostState::default());
+        load_rom(vec![0u8; 0x1000]);
+        let mut rdram = vec![0u8; 0x2000];
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+        set_mi_interrupt_mask(mask);
+        let start_dma = || {
+            assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x0000_0400)); // PI_DRAM_ADDR
+            assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000)); // PI_CART_ADDR
+            assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7)); // PI_WR_LEN
+        };
+
+        assert_status(0, "idle");
+        start_dma();
+        assert_status(PI_STATUS_DMA_BUSY, "busy");
+        advance_virtual_time(sim_time() + 100_000);
+        assert_eq!(cpu_interrupt_pending(), mask != 0);
+        assert_status(PI_STATUS_INTERRUPT, "completed");
+        start_dma();
+        assert_status(PI_STATUS_DMA_BUSY | PI_STATUS_INTERRUPT, "second transfer");
+        assert!(write_raw_mmio_word(PI_STATUS, 0b10));
+        assert_status(PI_STATUS_DMA_BUSY, "acknowledged while busy");
+        advance_virtual_time(sim_time() + 100_000);
+        assert_status(PI_STATUS_INTERRUPT, "second completion");
+        assert!(write_raw_mmio_word(PI_STATUS, 0b10));
+        assert_status(0, "acknowledged");
+        assert!(!cpu_interrupt_pending());
+    }
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}
+
 const COUNTER_CHILD: &str = "FN64_COUNTER_READ_CENSUS_CHILD";
 
 /// Child half of `counter_read_census_sees_dpc_clock_advance_and_unconfigured_vi_current_hold`

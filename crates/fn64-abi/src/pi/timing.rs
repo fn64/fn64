@@ -1739,15 +1739,15 @@ pub unsafe extern "C" fn osPiStartDma_recomp(rdram: *mut u8, ctx: *mut RecompCon
     })
 }
 
-/// `osPiGetStatus(void) -> u32`. Reads the same authoritative PI status used
-/// by raw MMIO and timed managed transfers.
+/// `osPiGetStatus(void) -> u32`. A raw guest `PI_STATUS` read, so it includes
+/// the pending interrupt that `DeviceSnapshot::pi_status` leaves out.
 ///
 /// # Safety
 /// Same contract as every other shim in this file.
 #[no_mangle]
 pub unsafe extern "C" fn osPiGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osPiGetStatus_recomp", || {
-        let status = with_host(|host| host.device_fabric.snapshot().pi_status);
+        let status = read_raw_mmio_word(0xFFFF_FFFF_A460_0010).expect("PI_STATUS is not mapped");
         unsafe { &mut *ctx }.r2 = status as u64;
     })
 }
