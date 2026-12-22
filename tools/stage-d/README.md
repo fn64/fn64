@@ -125,6 +125,15 @@ that every file matches its digest and both policies carry the manifest's seed.
 It copies the binaries and policies into the run directory and uses the copies,
 so a rebuild during the run changes nothing.
 
+Then, still before the first capture, `run` writes `panel.json` to the run
+directory: each cohort, its ROM IDs and their normalized digests. From then on
+that `run_id` belongs to that panel. `run` and `analyze` reject with
+`panel_mismatch` if a ROM or cohort was added, removed, moved, renamed or given
+another digest, or if captures exist without a valid `panel.json`. Use a new
+`run_id` for a new panel. Listing order and file paths may change. A `run`
+rejected before the first capture binds nothing, so the manifest can still be
+corrected.
+
 **Reading the summary.** `overall` and each entry of `cohorts` have the same
 shape. Each arm carries its `identity` (`binary_sha`, `policy_id`,
 `criteria_id`, `scorer_id`), `seed`, `coverage`, tier counts and blockers.
@@ -136,7 +145,7 @@ shape. Each arm carries its `identity` (`binary_sha`, `policy_id`,
 | `timeout` | A capture hit its cap. It stays recorded; use a new `run_id` to try again. |
 | `aborted` | The probe exited without a record. A real abort and a killed wrapper look the same. The next `run` retries it. |
 | `missing` | A capture the verdict needs was never made, for example because the pool stayed busy. The next `run` retries it. |
-| `unstable` | Two replays differed before any input could explain it. |
+| `unstable` | A muted replay differed from its driven replay before the first press delivered after the mute, or anywhere if none was. Every muted replay with a trace is checked, even when a crash already decided the verdict. |
 
 `zero_loss_confirmed` is true only if every planned pair is matched and none
 lost D0, D1 or D2. `delta` gives `gained` and `lost` beside `net`, so a gain
@@ -144,7 +153,7 @@ cannot hide a loss. Exit codes: 0 confirmed, 3 summary written but not
 confirmed, 1 rejected, 2 usage, 130 interrupted.
 
 A rejection prints one fixed code and writes no summary. `stage-d-paired/<run_id>/`
-under the private root holds the captures, `summary.json`, `rows.json` (per-ROM
+under the private root holds `panel.json`, the captures, `summary.json`, `rows.json` (per-ROM
 verdicts) and, after most rejections, `rejected.json` with the detail. Only the
 summary, which is what stdout shows, is fit to quote elsewhere.
 
@@ -156,8 +165,15 @@ Limits:
   say whether the runtime or the probe changed, so build both arms from the
   same `tools/stage-d` and `tools/corpus-reel` sources.
 - A ROM that always aborts keeps `zero_loss_confirmed` false.
+- `unstable` compares frames only over the fields both replays reached. A muted
+  replay that crashes before its first press, with identical frames up to
+  there, is `scored` with its crash as the blocker.
+- The bindings catch a changed manifest or allowlist. They do not protect
+  against someone editing the private run directory by hand.
 - Editing `stage_d.py` or `paired.py` changes `scorer_id`. Pin the new one and
-  run `analyze` again; the captures stay valid.
+  run `analyze` again; the captures and the panel stay valid. A change to
+  `criteria.toml` works the same way if it leaves the capture lengths and the
+  mute point alone.
 - After Ctrl-C the captures already running finish first.
 - POSIX only.
 

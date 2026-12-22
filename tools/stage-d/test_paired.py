@@ -29,6 +29,7 @@ script = json.loads(rom[4:])
 act = script.get(BUILD) or script[tomllib.loads(policy.decode())["name"]]
 if act.startswith("probe-"):
     act = act[6:] if "--mute-from-s" in a and a["--mute-from-s"] != "0" else "d2"
+act, _, noise = act.partition("@")  # "act@N": the late probe's frame N differs for no reason
 out = Path(a["--out-dir"])
 if act == "abort":
     sys.exit(9)
@@ -38,12 +39,18 @@ if act == "junk":
 n = int(a["--seconds"]) * 60
 mute = int(a["--mute-from-s"]) * 60 if "--mute-from-s" in a else None
 holds = [dict(zip(("from", "to", "buttons", "stick", "reads"), (f, f + 6, 4096, [0, 0], 3)))
-         for f in range(300, n, 120)]
+         for f in range(300, min(n, 6000) if act == "quiet" else n, 120)]
 react = next((h["from"] for h in holds if mute is not None and h["from"] >= mute), n)
 frame = [f"{f:%(hex)s}" if f < react else "frozen" for f in range(n)]
 if act == "unstable" and mute is not None:
     frame[10] = "noise"
+if noise and mute:
+    frame[int(noise)] = "noise"
 crash = timed_out = None
+if act == "late-crash" and mute is None:
+    frame, crash = frame[:7800], {"location": "crates/x/src/y.rs:7:1", "message": "title", "field": 7800}
+if act == "late-probe-crash" and mute:
+    frame, crash = frame[:6600], {"location": "crates/x/src/y.rs:7:1", "message": "title", "field": 6600}
 if act == "crash":
     frame, crash = frame[:600], {"location": "/Users/someone/private/title.rs:7:1", "message": "title", "field": 600}
 if act == "timeout":
@@ -224,6 +231,32 @@ class Replays(Fixture):
                     self.assertEqual((s["pairs_unresolved"], s["pairs_with_loss"], s["pairs_with_gain"]), (1, 0, 0))
                     self.assertEqual(s["delta"]["d2"], {"net": 0, "gained": 0, "lost": 0})
 
+    def test_divergence_no_input_explains_is_unstable_whatever_the_verdict_stopped_at(self):
+        # The probe is muted from field 6000; its driven run next reads a press at 6060.
+        for act, noise, blocker in (("late-crash", (10, 5999, 6059), "late_crash"),
+                                    ("quiet", (10, 6500, 7199), "late_input_ignored"),
+                                    ("late-probe-crash", (10, 6059), "probe_crash")):
+            for script in (act, *(f"{act}@{field}" for field in noise)):
+                with self.subTest(script=script):
+                    self.manifest["cohorts"] = {}
+                    self.manifest["run_id"] = f"run-{len(self.allow['roms']):04}"
+                    self.add_rom("cohort-01", script, script)
+                    stable = script == act
+                    s = self.summary(rc=paired.EXIT_CONFIRMED if stable else paired.EXIT_NOT_CONFIRMED)["overall"]
+                    self.assertEqual(s["zero_loss_confirmed"], stable)
+                    for arm in paired.ARMS:
+                        self.assertEqual(s[arm]["coverage"]["scored" if stable else "unstable"], 1)
+                        self.assertEqual(s[arm]["blockers"], {blocker: 1} if stable else {})
+
+    def test_muted_crash_without_a_trace_has_nothing_to_compare(self):
+        rom = self.add_rom("cohort-01", "d2", "d2")
+        self.summary()
+        for role, blocker in (("probe", "probe_crash"), ("control", "crash")):
+            self.record("candidate", rom, role).write_text(json.dumps({
+                "schema": stage_d.RUN_SCHEMA, "crash": {"location": "crates/x/src/y.rs:7:1", "message": "title"}}))
+            s = self.summary("analyze", rc=paired.EXIT_NOT_CONFIRMED)["overall"]
+            self.assertEqual((s["pairs_with_loss"], s["candidate"]["blockers"]), (1, {blocker: 1}))
+
     def test_pool_that_never_admits_leaves_missing_then_resumes(self):
         self.add_rom("cohort-01", "d2", "d2")
         with mock.patch.object(stage_d, "run_slot_prefix", return_value=["sh", "-c", "exit 75"]):
@@ -251,8 +284,8 @@ class Replays(Fixture):
 
     def test_sources_changed_after_the_run_started_do_not_reach_it(self):
         self.add_rom("cohort-01", "d2", "d2")
-        self.summary()
-        self.add_rom("cohort-01", "d2", "d2")
+        with mock.patch.object(stage_d, "run_slot_prefix", return_value=["sh", "-c", "exit 75"]):
+            self.summary(rc=paired.EXIT_NOT_CONFIRMED)
         for path in (*self.allow["binaries"].values(), *self.allow["policies"].values()):
             Path(path).write_text("rebuilt")
         self.assertTrue(self.summary()["overall"]["zero_loss_confirmed"])
@@ -356,6 +389,103 @@ class CaptureRejections(Fixture):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assert_rejected(paired.Code.RUN_BUSY, "analyze")
         self.assertTrue((self.run_dir / "summary.json").exists())
+
+
+class PanelBinding(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.kept = self.add_rom("cohort-01", "d2", "d2")
+        self.loser = self.add_rom("cohort-01", "d2", "silent")
+        self.other = self.add_rom("cohort-02", "silent", "d2")
+
+    @property
+    def panel(self) -> Path:
+        return self.run_dir / "panel.json"
+
+    def assert_panel_rejected(self) -> None:
+        bound = self.panel.read_bytes() if self.panel.exists() else None
+        for cmd in ("run", "analyze"):
+            with mock.patch.object(stage_d, "capture", side_effect=AssertionError("dispatched")):
+                self.assert_rejected(paired.Code.PANEL_MISMATCH, cmd)
+            self.assertFalse((self.run_dir / "summary.json").exists())
+            self.assertEqual(self.panel.read_bytes() if self.panel.exists() else None, bound)
+
+    def test_a_captured_panel_cannot_change_under_its_run_id(self):
+        self.summary(rc=paired.EXIT_NOT_CONFIRMED)
+        kept, loser, other = self.kept, self.loser, self.other
+        before = self.manifest["cohorts"]
+        extra = self.add_rom("cohort-02", "d2", "d2")
+        before["cohort-02"].remove(extra)
+        for name, cohorts in (
+            ("loser removed", {"cohort-01": [kept], "cohort-02": [other]}),
+            ("cohorts swapped", {"cohort-01": [other], "cohort-02": [kept, loser]}),
+            ("one moved", {"cohort-01": [kept], "cohort-02": [loser, other]}),
+            ("cohort removed", {"cohort-02": [other]}),
+            ("cohort renamed", {"cohort-01": [kept, loser], "cohort-03": [other]}),
+            ("one added", {"cohort-01": [kept, loser], "cohort-02": [extra, other]}),
+            ("loser replaced", {"cohort-01": [kept, extra], "cohort-02": [other]}),
+        ):
+            with self.subTest(name):
+                self.manifest["cohorts"] = cohorts
+                self.assert_panel_rejected()
+        self.manifest["cohorts"] = before
+        roms = self.allow["roms"]
+        roms[kept], roms[loser] = roms[loser], roms[kept]
+        with self.subTest("identities exchanged"):
+            self.assert_panel_rejected()
+        roms[kept], roms[loser] = roms[loser], roms[kept]
+        self.summary("analyze", rc=paired.EXIT_NOT_CONFIRMED)
+        self.manifest["cohorts"], self.manifest["run_id"] = {"cohort-01": [kept], "cohort-02": [other]}, "run-0002"
+        self.assertTrue(self.summary()["overall"]["zero_loss_confirmed"])
+
+    def test_captures_without_a_readable_panel(self):
+        self.summary(rc=paired.EXIT_NOT_CONFIRMED)
+        for text in (None, "{", "null", "{}"):
+            with self.subTest(text=text):
+                self.panel.unlink(missing_ok=True)
+                if text is not None:
+                    self.write_private(str(self.panel.relative_to(self.root)), text)
+                self.assert_panel_rejected()
+
+    def test_listing_order_and_source_paths_are_not_part_of_the_panel(self):
+        self.summary(rc=paired.EXIT_NOT_CONFIRMED)
+        first = self.out
+        self.manifest["cohorts"] = {c: roms[::-1] for c, roms in reversed(self.manifest["cohorts"].items())}
+        entry = self.allow["roms"][self.kept]
+        entry["path"] = str(Path(entry["path"]).rename(self.src / "title-moved.z64"))
+        for cmd in ("run", "analyze"):
+            self.summary(cmd, rc=paired.EXIT_NOT_CONFIRMED)
+            self.assertEqual(self.out, first)
+
+    def test_bound_after_preflight_and_before_the_first_dispatch(self):
+        rom = Path(self.allow["roms"][self.loser]["path"])
+        data = rom.read_bytes()
+        rom.write_bytes(data + b"    ")
+        self.assert_rejected(paired.Code.CONTENT_MISMATCH, "run")
+        self.assertFalse(self.panel.exists())
+        self.assert_rejected(paired.Code.NO_CAPTURES, "analyze")
+        rom.write_bytes(data)
+        self.manifest["cohorts"]["cohort-01"].remove(self.loser)  # nothing was captured, so this is still allowed
+        with mock.patch.object(stage_d, "capture", side_effect=lambda *a, **k: self.assertTrue(self.panel.exists())):
+            self.summary(rc=paired.EXIT_NOT_CONFIRMED)
+        self.assertEqual(json.loads(self.panel.read_text()), {
+            "schema": paired.PANEL_SCHEMA,
+            "cohorts": {c: {r: self.allow["roms"][r]["sha256"] for r in roms}
+                        for c, roms in self.manifest["cohorts"].items()}})
+        self.assertTrue(self.summary()["overall"]["zero_loss_confirmed"])
+
+    def test_frozen_captures_can_be_rescored(self):
+        self.summary(rc=paired.EXIT_NOT_CONFIRMED)
+        criteria = self.src / "title-criteria.toml"
+        criteria.write_text(paired.CRITERIA_PATH.read_text().replace("audio_fraction = 0.5", "audio_fraction = 0.0"))
+        self.manifest |= {"criteria_id": sha(criteria.read_bytes()), "scorer_id": "c" * 64}
+        with mock.patch.object(paired, "CRITERIA_PATH", criteria), \
+                mock.patch.object(paired, "scorer_id", return_value="c" * 64), \
+                mock.patch.object(stage_d, "capture", side_effect=AssertionError("dispatched")):
+            for cmd in ("analyze", "run"):
+                s = self.summary(cmd)["overall"]
+                self.assertEqual(s["candidate"]["tiers"]["d2"], 3)
+                self.assertEqual(s["candidate"]["identity"]["scorer_id"], "c" * 64)
 
 
 class PlanRejections(Fixture):

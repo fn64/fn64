@@ -37,6 +37,7 @@ RUNS_DIR = "stage-d-paired"
 MANIFEST_SCHEMA = "fn64.stage-d.paired-manifest.v1"
 ALLOWLIST_SCHEMA = "fn64.stage-d.paired-allowlist.v1"
 BINDING_SCHEMA = "fn64.stage-d.paired-binding.v1"
+PANEL_SCHEMA = "fn64.stage-d.paired-panel.v1"
 SUMMARY_SCHEMA = "fn64.stage-d.paired-summary.v1"
 POLICY_SCHEMA = "fn64.stage-d.policy.v1"
 CRITERIA_PATH = stage_d.HERE / "criteria.toml"
@@ -85,6 +86,7 @@ class Code(enum.StrEnum):
     RUN_BUSY = "run_busy"
     NO_CAPTURES = "no_captures"
     DISPATCH_FAILED = "dispatch_failed"
+    PANEL_MISMATCH = "panel_mismatch"
     CAPTURE_STALE = "capture_stale"
     CAPTURE_MALFORMED = "capture_malformed"
     INTERNAL_ERROR = "internal_error"
@@ -382,12 +384,44 @@ def well_formed(run, *, target: int, may_stop_early: bool) -> bool:
     return crash is not None or run["timed_out"] or stopped is not None or fields == target
 
 
+def unexplained_divergence(driven: dict, muted: dict) -> bool:
+    """Do the two replays differ before the first press only one of them got?
+
+    `stage_d.verdict` cannot answer this: it skips the comparison when the
+    driven run ended early, and `responds` when the muted run did or when no
+    press followed the mute."""
+    presses = stage_d.delivered_presses(driven, muted["mute_from"])
+    end = presses[0].field if presses else None
+    return stage_d.first_divergence(driven["trace"]["frame"], muted["trace"]["frame"], 0, end) is not None
+
+
 class Captures:
-    """The records of one plan. Each capture directory carries a binding,
-    written before dispatch, that says exactly what was launched into it."""
+    """The records of one plan. The run directory carries a panel binding, and
+    each capture directory a binding of what was launched into it. Both are
+    written before dispatch."""
 
     def __init__(self, plan: Plan, allow: Allowlist, crit: dict, run_dir: Path):
         self.plan, self.allow, self.crit, self.run_dir = plan, allow, crit, run_dir
+
+    def panel(self) -> dict:
+        return {"schema": PANEL_SCHEMA, "cohorts": {c: {rom: self.allow.roms[rom][1] for rom in roms}
+                                                    for c, roms in self.plan.cohorts.items()}}
+
+    def check_panel(self, *, must_exist: bool) -> None:
+        """Dropping or regrouping ROMs after seeing their results would choose
+        the answer, so a run ID keeps the panel it first dispatched."""
+        try:
+            bound = stage_d.load_run(self.run_dir / "panel.json")
+        except ValueError as e:
+            raise Reject(Code.PANEL_MISMATCH, str(e)) from None
+        if bound is None:
+            require(not (self.run_dir / "captures").exists(), Code.PANEL_MISMATCH, "captures without a panel")
+            require(not must_exist, Code.NO_CAPTURES)
+            return
+        require(bound == self.panel(), Code.PANEL_MISMATCH, "bound to another panel; use a new run_id")
+
+    def bind_panel(self) -> None:
+        stage_d.write_json(self.run_dir / "panel.json", self.panel())
 
     def pin(self, sha: str) -> Path:
         return self.run_dir / "pins" / sha
@@ -480,14 +514,14 @@ class Captures:
         records = stage_d.replay(self.crit, lambda *role: self.load(arm, rom, *role))
         verdict = stage_d.verdict(*records, self.crit)
         present = [r for r in records if r is not None]
-        checks = [verdict.get(k, {}).get("verdict") for k in ("d1_detail", "probe_detail")]
+        driven, *muted = records
         if any(r.get("timed_out") for r in present):
             state = State.TIMEOUT
         elif any(is_abort(r) for r in present):
             state = State.ABORTED
         elif verdict.get("blocker") in ("no_record", "control_missing", "probe_missing"):
             state = State.MISSING
-        elif "nondeterministic" in checks:
+        elif any(unexplained_divergence(driven, r) for r in muted if r and "trace" in r):
             state = State.UNSTABLE
         else:
             state = State.SCORED
@@ -559,6 +593,7 @@ def cmd_run(args, captures: Captures) -> None:
     captures.pin_inputs()
     captures.check_pins()
     captures.check_roms()
+    captures.bind_panel()
 
     capture_args = argparse.Namespace(cap_secs=CAP_SECS, nice=NICE, ffmpeg=None, diag_census=False, quiet=True,
                                       run_slot=slot)
@@ -603,6 +638,7 @@ def in_run_dir(args, plan: Plan, allow: Allowlist, crit: dict, root: Path) -> in
             (run_dir / old).unlink(missing_ok=True)
         captures = Captures(plan, allow, crit, run_dir)
         try:
+            captures.check_panel(must_exist=args.cmd == "analyze")
             if args.cmd == "run":
                 cmd_run(args, captures)
             return cmd_analyze(captures)
