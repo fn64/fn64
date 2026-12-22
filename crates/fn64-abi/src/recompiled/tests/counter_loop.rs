@@ -1,0 +1,509 @@
+//! Counting idle loops through the dynamic catalog runner.
+//!
+//! The per-iteration oracle is the same guest under a two-instruction slice
+//! budget, which leaves a batch no room. Every checkpoint of a batched run
+//! must be one of the oracle's: same instant, same CPU state.
+
+use super::*;
+use fn64_cpu_runtime::cpi::UNCACHED_FETCH_EXTRA_CYCLES;
+use fn64_cpu_runtime::DynamicMappedUnitCatalogV1;
+use std::num::NonZeroUsize;
+
+const STUB_BANK: BankId = BankId::new(0xC047);
+const STUB_PC: GuestPc = GuestPc::new(0x8000_6000);
+const THREAD: ThreadId = 0xC048;
+/// Starts a cache line mid-page, so a block entered at the word before runs
+/// into the loop.
+const LOOP_PC: u32 = 0x8000_2040;
+const UNCACHED: u32 = 0x2000_0000;
+const B_SELF: u32 = 0x1000_FFFF;
+const ADDIU_T0: u32 = 0x2508_0001;
+const DADDIU_T0: u32 = 0x6508_0001;
+const T0: usize = 8;
+const T3: usize = 11;
+const SINGLY: u32 = 2;
+const RDRAM_LEN: usize = 0x10000;
+
+thread_local! {
+    static GUEST_ENTRY: Cell<u32> = const { Cell::new(LOOP_PC) };
+}
+
+fn stub_runner(
+    entry: ExecutionKey,
+    _budget: InstructionBudget,
+    _ctx: &mut RsContext,
+    _mem: &mut Rdram<'_>,
+) -> BlockRun {
+    BlockRun::new(
+        BlockExit::ResolveTransfer {
+            source_bank: entry.bank,
+            target_pc: GuestPc::new(GUEST_ENTRY.with(Cell::get)),
+        },
+        1,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Checkpoint {
+    at: u64,
+    count: u32,
+    cpu: fn64_cpu_runtime::RecompContextEvidenceSnapshotV1,
+}
+
+struct Guest {
+    // Accessed only through the pointer the booted thread also holds.
+    rdram: *mut [u8],
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
+        // SAFETY: `boot` leaked this box, and the thread that shared it is gone.
+        drop(unsafe { Box::from_raw(self.rdram) });
+    }
+}
+
+impl Guest {
+    fn boot(code: &[(u32, u32)], entry: u32, t0: u64, budget: u32) -> Self {
+        Self::boot_with_static(code, entry, t0, budget, None)
+    }
+
+    fn boot_with_static(
+        code: &[(u32, u32)],
+        entry: u32,
+        t0: u64,
+        budget: u32,
+        extra_bank: Option<BankId>,
+    ) -> Self {
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
+        fn64_cpu_runtime::cpi::reset_icache();
+        fn64_cpu_runtime::take_mmio_stall_cycles();
+        GUEST_ENTRY.with(|slot| slot.set(entry));
+        let guest = Self {
+            rdram: Box::into_raw(vec![0u8; RDRAM_LEN].into_boxed_slice()),
+        };
+        for &(pc, word) in code {
+            guest.put(pc, word);
+        }
+        let mut program = BlockProgram::new();
+        for (bank, pc) in std::iter::once((STUB_BANK, STUB_PC))
+            .chain(extra_bank.map(|b| (b, GuestPc::new(0x8000_7000))))
+        {
+            program
+                .register(
+                    CodeBank::new(bank, pc, vec![0]).unwrap(),
+                    GeneratedBankRunner::new_with_artifact_identity(
+                        bank,
+                        stub_runner,
+                        ProgramArtifactIdentity::new([0x33; 32]),
+                    ),
+                )
+                .unwrap();
+        }
+        let install = CatalogResolverInstallV1::new(
+            CatalogBlockProgramV1::new(
+                program,
+                ExecutionKey::new(STUB_BANK, STUB_PC),
+                InstructionBudget::new(budget).unwrap(),
+            )
+            .unwrap(),
+            HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+            ProgramArtifactIdentity::new([0x44; 32]),
+        );
+        let mut context = test_boot_context(STUB_PC);
+        context.gprs[T0] = t0;
+        // SAFETY: the allocation outlives the thread; see `Drop`.
+        unsafe {
+            boot_thread0_catalog_program_with_dynamic_mapped_v1(
+                guest.rdram.cast(),
+                RDRAM_LEN,
+                install,
+                context,
+                THREAD,
+                10,
+            );
+        }
+        guest
+    }
+
+    /// Store a guest word between steps, while no coroutine is running.
+    fn put(&self, pc: u32, word: u32) {
+        let offset = (pc & 0x1fff_ffff) as usize;
+        // SAFETY: in bounds, and nothing else holds a reference between steps.
+        unsafe {
+            self.rdram
+                .cast::<u8>()
+                .add(offset)
+                .cast::<u32>()
+                .write(word.to_le())
+        };
+    }
+
+    fn live(&self) -> CanonicalLiveBlockProgramV1 {
+        with_host(|host| host.canonical_recompiled_program.clone()).unwrap()
+    }
+
+    fn limit_catalog(&self, capacity: usize) {
+        *self.live().dynamic_units.borrow_mut() = Some(
+            DynamicMappedUnitCatalogV1::new_with_capacity(
+                fn64_cpu_runtime::dynamic_mapped_execution_build_receipt_v1().source_sha256(),
+                NonZeroUsize::new(capacity).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        let publications = copy_canonical_thread_publications_v1();
+        let [CanonicalThreadPublicationV1::Exact(evidence)] = publications.as_slice() else {
+            panic!("expected one published checkpoint, got {publications:?}");
+        };
+        let mut cpu = evidence.cpu.clone();
+        // The context's Count is the slice-start latch; the executor's is live.
+        cpu.cop0_count = 0;
+        Checkpoint {
+            at: crate::sim_time(),
+            count: with_executor(|executor| executor.cp0_count()),
+            cpu,
+        }
+    }
+
+    fn step(&self) -> Checkpoint {
+        assert!(crate::run_one_step(), "the counting thread stays runnable");
+        self.checkpoint()
+    }
+
+    fn t0(&self) -> u64 {
+        self.checkpoint().cpu.gprs[T0]
+    }
+
+    fn arm_timer(&self, countdown: u64, interval: u64) {
+        with_executor(|executor| {
+            executor.set_timer(
+                countdown,
+                interval,
+                fn64_runtime::RdramAddr::from_offset(0x800),
+                1,
+                THREAD,
+            )
+        });
+    }
+
+    fn trace_until(&self, end: u64) -> Vec<Checkpoint> {
+        let mut trace = Vec::new();
+        while crate::sim_time() < end {
+            trace.push(self.step());
+            assert!(trace.len() < 1_000_000);
+        }
+        trace
+    }
+
+    /// Step until a batch lands: more than one increment in one checkpoint.
+    fn step_until_batched(&self) {
+        self.step();
+        for _ in 0..4 {
+            let before = self.t0();
+            if self.step().cpu.gprs[T0].wrapping_sub(before) > 1 {
+                return;
+            }
+        }
+        panic!("the loop never batched");
+    }
+}
+
+fn pair(pc: u32, delay: u32) -> [(u32, u32); 2] {
+    [(pc, B_SELF), (pc + 4, delay)]
+}
+
+/// Every batched checkpoint must be an oracle checkpoint, in order, and the
+/// two runs must end on the same one.
+fn assert_subsequence(batched: &[Checkpoint], oracle: &[Checkpoint]) {
+    let mut remaining = oracle.iter();
+    for checkpoint in batched {
+        assert!(
+            remaining.any(|step| step == checkpoint),
+            "no single-step checkpoint equals {checkpoint:?}; nearest {:?}",
+            oracle.iter().find(|step| step.at >= checkpoint.at)
+        );
+    }
+    assert_eq!(batched.last(), oracle.last());
+}
+
+/// Run `code` batched past `until`, then singly to the same instant. Returns
+/// `(batched checkpoints, oracle checkpoints)`, already compared.
+fn compare_with_oracle(
+    code: &[(u32, u32)],
+    entry: u32,
+    t0: u64,
+    budget: u32,
+    until: u64,
+    arm: impl Fn(&Guest),
+) -> (Vec<Checkpoint>, Vec<Checkpoint>) {
+    let run = |budget, until| {
+        let guest = Guest::boot(code, entry, t0, budget);
+        arm(&guest);
+        let trace = guest.trace_until(until);
+        (trace, copy_dynamic_mapped_execution_telemetry_v1())
+    };
+    let (batched, batched_evidence) = run(budget, until);
+    let (oracle, mut oracle_evidence) = run(SINGLY, batched.last().unwrap().at);
+    assert_subsequence(&batched, &oracle);
+    if entry & !UNCACHED == LOOP_PC {
+        // The install identity covers the slice budget, the runs' one input
+        // difference.
+        oracle_evidence.resolver_install_sha256 = batched_evidence.resolver_install_sha256;
+        assert_eq!(batched_evidence, oracle_evidence);
+    }
+    (batched, oracle)
+}
+
+#[test]
+fn a_word_counter_batches_to_each_deadline_across_the_sign_boundary() {
+    let (batched, single) = compare_with_oracle(
+        &pair(LOOP_PC, ADDIU_T0),
+        LOOP_PC,
+        0x7FFF_FF00,
+        4096,
+        20_001,
+        |guest| guest.arm_timer(1001, 777),
+    );
+    assert!(single.len() > 9_000, "{}", single.len());
+    assert!(batched.len() < 60, "{}", batched.len());
+}
+
+#[test]
+fn a_doubleword_counter_batches_to_each_deadline_across_the_wrap_boundary() {
+    let (batched, single) = compare_with_oracle(
+        &pair(LOOP_PC, DADDIU_T0),
+        LOOP_PC,
+        u64::MAX - 0x100,
+        4096,
+        20_001,
+        |guest| guest.arm_timer(1001, 777),
+    );
+    assert!(single.len() > 9_000, "{}", single.len());
+    assert!(batched.len() < 60, "{}", batched.len());
+}
+
+#[test]
+fn a_counter_batch_stops_at_the_slice_budget() {
+    for budget in [4, 5, 64, 1023] {
+        let (batched, _) =
+            compare_with_oracle(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, budget, 10_000, |_| {});
+        for pair in batched.windows(2) {
+            assert!(pair[1].at - pair[0].at <= u64::from(budget));
+        }
+    }
+    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 65);
+    guest.step();
+    let before = guest.step().at;
+    assert_eq!(
+        guest.step().at - before,
+        64,
+        "32 whole iterations fit 65 cycles"
+    );
+}
+
+#[test]
+fn an_uncached_counter_charges_every_fetch() {
+    let iteration = u64::from(2 + 2 * UNCACHED_FETCH_EXTRA_CYCLES);
+    for (delay, t0) in [(ADDIU_T0, 0x7FFF_FFF0), (DADDIU_T0, u64::MAX - 0x10)] {
+        let (batched, single) = compare_with_oracle(
+            &pair(LOOP_PC, delay),
+            LOOP_PC | UNCACHED,
+            t0,
+            4096,
+            100_001,
+            |guest| guest.arm_timer(5_001, 7_001),
+        );
+        assert!(
+            batched.len() * 10 < single.len(),
+            "{} of {}",
+            batched.len(),
+            single.len()
+        );
+    }
+    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC | UNCACHED, 0, 4096);
+    guest.step();
+    let before = guest.step();
+    let after = guest.step();
+    let iterations = after.cpu.gprs[T0] - before.cpu.gprs[T0];
+    assert_eq!(
+        iterations,
+        4096 / iteration,
+        "stalls spend the slice budget"
+    );
+    assert_eq!(after.at - before.at, iterations * iteration);
+}
+
+/// Compare interrupts land in the loop through a longer block, the vector and
+/// ERET; the handler samples Random, then re-arms.
+#[test]
+fn compare_interrupts_leave_the_counter_at_the_same_iteration() {
+    let handler = 0x8000_0180;
+    let code: Vec<(u32, u32)> = [
+        (LOOP_PC - 20, 0x2409_03E9), // addiu $t1,$zero,1001
+        (LOOP_PC - 16, 0x4089_5800), // mtc0 $t1,Compare
+        (LOOP_PC - 12, 0x3C0A_3400), // lui $t2,0x3400
+        (LOOP_PC - 8, 0x354A_8001),  // ori $t2,$t2,IM7|IE
+        (LOOP_PC - 4, 0x408A_6000),  // mtc0 $t2,Status
+        (LOOP_PC, B_SELF),
+        (LOOP_PC + 4, ADDIU_T0),
+        (handler, 0x256B_0001),      // addiu $t3,$t3,1
+        (handler + 4, 0x400C_0800),  // mfc0 $t4,Random
+        (handler + 8, 0x4009_5800),  // mfc0 $t1,Compare
+        (handler + 12, 0x2529_0345), // addiu $t1,$t1,837
+        (handler + 16, 0x4089_5800), // mtc0 $t1,Compare
+        (handler + 20, 0x0000_0000), // nop
+        (handler + 24, 0x4200_0018), // eret
+    ]
+    .into();
+    let (batched, oracle) =
+        compare_with_oracle(&code, LOOP_PC - 20, 0x7FFF_F800, 4096, 40_000, |_| {});
+    let interrupts = batched.last().unwrap().cpu.gprs[T3];
+    assert!(interrupts > 15, "{interrupts}");
+    assert!(
+        batched.len() * 50 < oracle.len(),
+        "{} of {}",
+        batched.len(),
+        oracle.len()
+    );
+}
+
+fn panic_message(result: std::thread::Result<()>) -> String {
+    let payload = result.expect_err("the standalone pair must be refused");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+        })
+        .expect("text panic")
+}
+
+/// Run until the guest traps; returns the last checkpoint and the trap text.
+fn run_to_trap(guest: &Guest) -> (Checkpoint, String) {
+    let mut last = guest.step();
+    loop {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            last = guest.step();
+        }));
+        if result.is_err() {
+            return (last, panic_message(result));
+        }
+        assert!(last.at < 10_000, "the guest never trapped");
+    }
+}
+
+fn longer_block(delay: u32) -> [(u32, u32); 3] {
+    [
+        (LOOP_PC - 4, 0x3529_0001),
+        (LOOP_PC, B_SELF),
+        (LOOP_PC + 4, delay),
+    ]
+}
+
+#[test]
+fn a_full_catalog_invents_no_increment() {
+    for delay in [ADDIU_T0, DADDIU_T0] {
+        let guest = Guest::boot(&longer_block(delay), LOOP_PC - 4, 0, 4096);
+        guest.limit_catalog(1);
+        let (last, message) = run_to_trap(&guest);
+        assert!(message.contains("bounded capacity of 1 units"), "{message}");
+        assert_eq!(last.cpu.gprs[T0], 1, "the longer block's own delay slot");
+        assert_eq!(
+            last.at,
+            1 + 3 + u64::from(2 * fn64_cpu_runtime::cpi::ICACHE_MISS_CYCLES)
+        );
+        let evidence = copy_dynamic_mapped_execution_telemetry_v1();
+        assert_eq!(evidence.aggregates.len(), 1);
+        assert_eq!(evidence.aggregates[0].charged_instructions, 3);
+    }
+}
+
+#[test]
+fn a_reserved_bank_invents_no_increment() {
+    let probe = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
+    probe.step();
+    let evidence = copy_dynamic_mapped_execution_telemetry_v1();
+    let [unit] = evidence.aggregates.as_slice() else {
+        panic!("one pair");
+    };
+    let pair_bank = unit.admitted_entry.bank;
+    drop(probe);
+
+    let guest = Guest::boot_with_static(
+        &longer_block(ADDIU_T0),
+        LOOP_PC - 4,
+        0,
+        4096,
+        Some(pair_bank),
+    );
+    let (last, message) = run_to_trap(&guest);
+    assert!(message.contains("reserved_static=true"), "{message}");
+    assert_eq!(last.cpu.gprs[T0], 1, "the longer block's own delay slot");
+}
+
+#[test]
+fn a_longer_block_batches_only_after_the_pair_has_run_on_its_own() {
+    let guest = Guest::boot(&longer_block(ADDIU_T0), LOOP_PC - 4, 0, 4096);
+    assert_eq!(guest.step().cpu.gprs[T0], 1, "the longer block");
+    assert_eq!(guest.step().cpu.gprs[T0], 2, "the pair is admitted");
+    assert!(
+        guest.step().cpu.gprs[T0] > 1_000,
+        "its own round trip batches"
+    );
+}
+
+#[test]
+fn a_changed_pair_does_not_batch_until_it_is_admitted_again() {
+    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
+    guest.step_until_batched();
+    for delay in [DADDIU_T0, ADDIU_T0] {
+        guest.put(LOOP_PC + 4, delay);
+        let before = guest.t0();
+        assert_eq!(
+            guest.step().cpu.gprs[T0],
+            before + 1,
+            "{delay:#010x} is new here"
+        );
+        guest.step_until_batched();
+    }
+    guest.put(LOOP_PC + 4, 0x2508_0002); // addiu $t0,$t0,2
+    for _ in 0..5 {
+        let before = guest.t0();
+        assert_eq!(guest.step().cpu.gprs[T0], before + 2);
+    }
+}
+
+#[test]
+fn a_changed_pair_refused_by_a_full_catalog_invents_no_increment() {
+    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
+    guest.limit_catalog(1);
+    guest.step_until_batched();
+    let before = guest.checkpoint();
+    guest.put(LOOP_PC + 4, DADDIU_T0);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guest.step();
+    }));
+    let message = panic_message(result);
+    assert!(message.contains("bounded capacity of 1 units"), "{message}");
+    assert_eq!(guest.t0(), before.cpu.gprs[T0]);
+}
+
+#[test]
+fn a_loop_without_an_idle_horizon_stays_single_stepped() {
+    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
+    guest.step_until_batched();
+    with_executor(|executor| executor.set_thread_pri(THREAD, 0));
+    let before = guest.t0();
+    assert_eq!(
+        guest.step().cpu.gprs[T0],
+        before + 1,
+        "an idle-drain priority has no horizon"
+    );
+}

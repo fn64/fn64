@@ -103,6 +103,17 @@ pub fn fetch_lines(lines: &[ICacheLine]) -> u32 {
     ICACHE.with(|tags| lines.iter().map(|&line| fetch_line(tags, line)).sum())
 }
 
+/// Whether every one of `lines` would hit, so that [`fetch_lines`] would
+/// charge nothing and change no tag.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) fn lines_resident(lines: &[ICacheLine]) -> bool {
+    ICACHE.with(|tags| {
+        lines
+            .iter()
+            .all(|line| tags[usize::from(line.index)].get() == line.tag)
+    })
+}
+
 /// Book one AOT runner turn: the static `stall` its arms added, plus the
 /// fetch cost of the `fetched` instructions it ran in order from `entry_pc`.
 /// AOT banks are KSEG0 or KSEG1 code, whose physical address is
