@@ -4189,7 +4189,7 @@ batch counting loops.
   IS-Viewer `0x1FF0_0000`, ISC ares AD16 repeated-halfword open-bus reads and
   discarded writes on both direct CPU accesses and `osEPiReadIo`/`osEPiWriteIo`;
   device-to-RDRAM PI DMA (raw `PI_WR_LEN` over the full PI window
-  `0x1FD0_0000..0x8000_0000`, or `osEPiStartDma` over its KSEG1-addressable
+  `0x1FD0_0000..=0xFFFF_FFFF`, or `osEPiStartDma` over its KSEG1-addressable
   `0x1FD0_0000..=0x1FFF_FFFF` part) reads each aligned halfword as its own low
   16 bus-address bits, and RDRAM-to-device DMA (`PI_RD_LEN`) is discarded, per
   ISC ares `pi/bus.hpp` `busRead`/`busWrite`), completely beyond-ROM 4-byte-aligned programmed I/O reads
