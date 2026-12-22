@@ -5187,7 +5187,7 @@ fn fill_covering_every_resident_key_row_plans_no_seed() {
 }
 
 #[test]
-fn depth_tested_triangle_accepts_short_color_but_requires_backed_z() {
+fn depth_tested_triangle_requires_only_its_covered_rows_backed() {
     let mut state = RdpState::default();
     state.set_color_target_height(8);
     let triangle = crate::wire_words::EdgeWords {
@@ -5202,24 +5202,30 @@ fn depth_tested_triangle_accepts_short_color_but_requires_backed_z() {
     }
     .words(0, 0x08)
     .to_vec();
-    // Z_CMP is OtherMode lo bit 4.
-    let plan_with_z = |fb: u32, z: u32| {
-        let mut words = vec![word(0, SET_OTHER_MODE, 0), 1 << 4];
+    // Z_CMP is OtherMode lo bit 4, Z_UPD bit 5.
+    let plan_with_z = |fb: u32, z: u32, mode: u32| {
+        let mut words = vec![word(0, SET_OTHER_MODE, 0), mode];
         words.extend([word(0, SET_Z_IMAGE, 0), z]);
         words.extend([word(0, SET_COLOR_IMAGE, (2 << 19) | 7), fb]);
         words.extend(triangle.clone());
         decode_raw_dpc_for_planning(submit(packet(7, words, &[])), &state)
     };
-    let plan = |fb: u32| plan_with_z(fb, 0x2000);
-    // A Z image running past the end of RDRAM (#380) may hold a clear made
-    // through a short colour key: refused even with a full-height colour key.
-    let result = plan_with_z(0x1000, LAYOUT_BYTES - 0x40);
-    assert!(
-        matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason == "raw depth-tested triangle whose Z image runs past the end of RDRAM is not executed yet"),
-        "got {:?}",
-        result.as_ref().err()
-    );
+    let plan = |fb: u32| plan_with_z(fb, 0x2000, 1 << 4);
+    // The triangle covers rows 0 and 1 of an eight-row view, 16 bytes of Z a
+    // row. Only those two rows must be whole inside RDRAM (#380).
+    let cut_row = "raw depth-tested triangle covers a Z image row past the last row resident in RDRAM";
+    for mode in [1 << 4, 1 << 5, (1 << 4) | (1 << 5)] {
+        for (z, fits) in [(0x40, true), (0x20, true), (0x1e, false), (0x10, false), (0x8, false)] {
+            let result = plan_with_z(0x1000, LAYOUT_BYTES - z, mode);
+            match &result {
+                Ok(_) => assert!(fits, "Z {z:#x} below the end planned"),
+                Err(RawDpcDecodeError::InvalidCommand { reason, .. }) => {
+                    assert!(!fits && *reason == cut_row, "Z {z:#x}: {reason}")
+                }
+                Err(error) => panic!("Z {z:#x}: {error}"),
+            }
+        }
+    }
     plan(LAYOUT_BYTES - 0x40).expect("the first two rows fit the four-row colour key");
     plan(0x1000).expect("the same triangle fits a full-height colour key");
 }

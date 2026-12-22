@@ -1033,7 +1033,7 @@ fn linear_depth_clear_in_a_different_color_view_preserves_unwritten_cells() {
     let narrow = key_at(FIXTURE_START, 2, 2, ColorTargetFormat::Rgba16);
     let wide = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     let mut buffers = RdramDepthBuffers::default();
-    let drawn = (123, 5);
+    let drawn = DepthCell::image(123, 5);
     buffers.surfaces.insert(
         FIXTURE_START,
         DepthSurface {
@@ -1065,7 +1065,7 @@ fn linear_depth_clear_past_a_short_prefix_extends_the_surface() {
     let short = key_at(FIXTURE_START, 4, 1, ColorTargetFormat::Rgba16);
     let wide = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     let mut buffers = RdramDepthBuffers::default();
-    let drawn = (123, 5);
+    let drawn = DepthCell::image(123, 5);
     buffers.surfaces.insert(
         FIXTURE_START,
         DepthSurface {

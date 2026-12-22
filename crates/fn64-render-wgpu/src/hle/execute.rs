@@ -962,10 +962,8 @@ pub(crate) fn execute_lowered_display_list_inner(
 
         let pack_depth_cells = |cells: &[DepthCell]| -> Vec<u8> {
             let mut out = Vec::with_capacity(cells.len() * 2);
-            for &(z, dz) in cells {
-                let encoded_z = crate::depth_mode::encode_z(z);
-                let visible = (encoded_z << 2) | (u16::from(dz >> 2) & 0x3);
-                out.extend_from_slice(&visible.to_be_bytes());
+            for cell in cells {
+                out.extend_from_slice(&cell.visible_bytes());
             }
             out
         };

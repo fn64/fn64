@@ -144,7 +144,97 @@ pub(crate) use prepared::{
 /// [`crate::targets::RdramDepthBuffers`] or resident/in-packet color fills
 /// targeting the bound `SetZImage` address (defaulting to `(0, 0)` only when
 /// no RDP target has written that address yet).
-pub type DepthCell = (u32, u8);
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DepthCell {
+    pub z: u32,
+    pub dz: u8,
+    pub source: DepthCellSource,
+}
+
+/// The write that produced a [`DepthCell`], which decides whether guest RDRAM
+/// may take the cell's value. Only a `Z_UPD` fragment yields a drawn cell.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DepthCellSource {
+    /// Unpacked from colour-image bytes, or the zero stand-in for memory no RDP
+    /// write has touched. The colour path owns the guest bytes.
+    Image = 0,
+    /// Drawn, and newer than guest RDRAM.
+    DrawnPending = 1,
+    /// Drawn and copied to guest RDRAM. Still newer than any colour resident
+    /// holding the same halfword.
+    DrawnSynced = 2,
+    /// Overwritten by a colour write whose bytes are still on the GPU. Its
+    /// readback supplies the value; every depth seed materializes that first.
+    AwaitsColor = 3,
+}
+
+impl DepthCell {
+    pub(crate) const ZERO: Self = Self::image(0, 0);
+
+    pub const fn image(z: u32, dz: u8) -> Self {
+        Self {
+            z,
+            dz,
+            source: DepthCellSource::Image,
+        }
+    }
+
+    /// The cell a passing `Z_UPD` fragment stores, quantized as the RDP does.
+    pub(crate) fn drawn(fragment_z: u32, fragment_dz: u16) -> Self {
+        Self {
+            z: crate::depth_mode::decode_z(crate::depth_mode::encode_z(fragment_z)),
+            dz: crate::depth_mode::encode_delta_z(fragment_dz),
+            source: DepthCellSource::DrawnPending,
+        }
+    }
+
+    pub(crate) const fn is_drawn(self) -> bool {
+        matches!(
+            self.source,
+            DepthCellSource::DrawnPending | DepthCellSource::DrawnSynced
+        )
+    }
+
+    pub(crate) const fn is_pending(self) -> bool {
+        matches!(self.source, DepthCellSource::DrawnPending)
+    }
+
+    pub(crate) const fn synced(self) -> Self {
+        match self.source {
+            DepthCellSource::DrawnPending => Self {
+                source: DepthCellSource::DrawnSynced,
+                ..self
+            },
+            DepthCellSource::Image
+            | DepthCellSource::DrawnSynced
+            | DepthCellSource::AwaitsColor => self,
+        }
+    }
+
+    /// The CPU-visible halfword; the low two delta-Z bits live in hidden RDRAM.
+    pub(crate) fn visible_bytes(self) -> [u8; 2] {
+        ((crate::depth_mode::encode_z(self.z) << 2) | (u16::from(self.dz >> 2) & 0x3)).to_be_bytes()
+    }
+}
+
+/// The depth memory one draw may reach. A draw without `Z_UPD` holds a shared
+/// borrow, so it cannot change a cell.
+pub enum DepthCells<'a> {
+    ReadOnly(&'a [DepthCell]),
+    ReadWrite(&'a mut [DepthCell]),
+}
+
+impl core::ops::Deref for DepthCells<'_> {
+    type Target = [DepthCell];
+
+    fn deref(&self) -> &[DepthCell] {
+        match self {
+            Self::ReadOnly(cells) => cells,
+            Self::ReadWrite(cells) => cells,
+        }
+    }
+}
 
 /// Counts one wrapping `ZMODE_INTER` fragment written without the hardware's
 /// interpenetration coverage adjustment, which no public source specifies
@@ -170,14 +260,13 @@ pub(crate) fn count_unadjusted_interpenetration() {
 /// ([`count_unadjusted_interpenetration`]; `docs/HARDWARE-AMBIGUITY.md`
 /// entry 9).
 pub struct RawTriangleDepth<'a> {
-    /// The per-pixel depth accumulator, `target.extent().pixels()` long and
-    /// indexed by `row.y * width + x` -- the same index the colour write
-    /// uses.
-    pub cells: &'a mut [DepthCell],
+    /// The per-pixel depth accumulator, indexed by `row.y * width + x` -- the
+    /// same index the colour write uses. It holds every row resident in RDRAM,
+    /// which can be fewer than the colour target's. `ReadWrite` is
+    /// `OtherMode`'s `Z_UPD`: commit the passing fragment's Z to the cell.
+    pub cells: DepthCells<'a>,
     /// `OtherMode`'s `Z_CMP`: gate the colour write on the depth compare.
     pub compare: bool,
-    /// `OtherMode`'s `Z_UPD`: commit the passing fragment's Z to the cell.
-    pub update: bool,
     /// `OtherMode`'s `ZMODE_*` (bits 10:11): selects the compare relation.
     pub mode: DepthMode,
     /// `OtherMode`'s `G_MDSFT_ZSRCSEL`: `true` = `G_ZS_PRIM` (fragment Z is
@@ -2286,7 +2375,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             };
             let passes_depth = match (depth.as_ref(), fragment_depth) {
                 (Some(d), Some((frag_z, frag_dz))) if d.compare => {
-                    let (mem_z, mem_delta) = d.cells[pixel];
+                    let DepthCell { z: mem_z, dz: mem_delta, .. } = d.cells[pixel];
                     let relations = crate::depth_mode::relations(
                         frag_z.min(0x3ffff),
                         frag_dz,
@@ -2566,11 +2655,8 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             // a fragment Z.
             if wrote_color {
                 if let (Some(d), Some((frag_z, frag_dz))) = (depth.as_mut(), fragment_depth) {
-                    if d.update {
-                        let quantized = crate::depth_mode::decode_z(crate::depth_mode::encode_z(
-                            frag_z.min(0x3ffff),
-                        ));
-                        d.cells[pixel] = (quantized, crate::depth_mode::encode_delta_z(frag_dz));
+                    if let DepthCells::ReadWrite(cells) = &mut d.cells {
+                        cells[pixel] = DepthCell::drawn(frag_z, frag_dz);
                     }
                 }
             }

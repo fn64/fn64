@@ -946,6 +946,8 @@ fn publish_packet(
 mod task_replay;
 
 #[cfg(test)]
+mod depth_boundary_tests;
+#[cfg(test)]
 mod eviction_tests;
 #[cfg(test)]
 mod tests;

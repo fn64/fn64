@@ -67,7 +67,7 @@ pub(crate) use raw_triangle::{
     execute_raw_triangle_with_tile_table, triangle_runs_lod_stage, RawTriangleTexels,
     TriangleTileTable,
 };
-pub use raw_triangle::{DepthCell, RawTriangleDepth};
+pub use raw_triangle::{DepthCell, DepthCellSource, DepthCells, RawTriangleDepth};
 pub(crate) use texrect::{
     clip_texrect_pixel_bounds_for_cycle, execute_texture_rectangle_owned,
 };
@@ -935,7 +935,7 @@ pub(crate) struct DeferredGpuResidentPublication<'registry> {
 }
 
 impl<'registry> DeferredGpuResidentPublication<'registry> {
-    pub(crate) fn publish(self) -> &'registry ResidentColorTarget {
+    pub(crate) fn publish(self, writes: &[CompletedWrite]) -> &'registry ResidentColorTarget {
         let key = self.deferred.candidate.key;
         let generation = self.deferred.candidate.generation;
         let rect = self.deferred.rectangle;
@@ -950,11 +950,11 @@ impl<'registry> DeferredGpuResidentPublication<'registry> {
             },
             storage: ResidentColorStorage::GpuResidentDeferred {
                 surface_generation: self.deferred.surface_generation,
-                claimed_rectangle: rect,
             },
             rdram: ResidentRdram::AheadOfRdram,
         };
         let index = self.registry.install_resident_index(next);
+        self.registry.supersede_depth_with_deferred_color(key, writes);
         &self.registry.residents[index]
     }
 }
@@ -1286,7 +1286,6 @@ pub(crate) enum ResidentColorStorage {
     },
     GpuResidentDeferred {
         surface_generation: crate::targets::rdp_raster::SurfaceGeneration,
-        claimed_rectangle: TargetRectangle,
     },
 }
 
@@ -1420,14 +1419,13 @@ impl ResidentColorTarget {
 }
 
 /// Unpacks one 16-bit big-endian fill halfword into a [`DepthCell`]
-/// (`(working_18bit_z, encoded_4bit_delta_z)`), matching
-/// `fn64-render-reference/src/depth.rs`'s `EncodedDepth::from_fill_halfword`
-/// and `unpack` (Programming Manual Ch. 12.8 Fig. 12.8.2 & Ch. 16).
+/// owned by the colour path, matching `fn64-render-reference/src/depth.rs`'s
+/// `EncodedDepth::from_fill_halfword` and `unpack` (Programming Manual Ch. 12.8 Fig. 12.8.2 & Ch. 16).
 pub(crate) fn unpack_fill_depth_halfword(visible: u16) -> DepthCell {
     let encoded_z = visible >> 2;
     let hidden = if visible & 1 == 0 { 0u8 } else { 3u8 };
     let encoded_delta = (((visible & 3) as u8) << 2) | hidden;
-    (crate::depth_mode::decode_z(encoded_z), encoded_delta)
+    DepthCell::image(crate::depth_mode::decode_z(encoded_z), encoded_delta)
 }
 
 /// Unpacks an entire 16-bit target byte buffer as depth cells using
@@ -1457,6 +1455,23 @@ pub(crate) fn overlay_fill_depth_bytes(cells: &mut [DepthCell], byte_offset: usi
             *cell = unpack_fill_depth_halfword(u16::from_be_bytes([chunk[0], chunk[1]]));
         }
     }
+}
+
+/// The rows of a `SetZImage` at `z_address` that a `color`-shaped view can
+/// reach inside installed RDRAM, or `None` when not one whole row fits.
+///
+/// `SetZImage` carries only an address, so the depth image takes the colour
+/// image's width and has no extent of its own. The planner, the CPU workspace
+/// and the GPU lowering all bound it here (#380). The row the end of RDRAM
+/// cuts is not resident.
+pub(crate) fn resident_depth_extent(
+    z_address: u32,
+    color: ColorTargetExtent,
+    layout: PhysicalMemoryLayout,
+) -> Option<ColorTargetExtent> {
+    let row_bytes = color.width().checked_mul(2)?;
+    let rows = layout.bytes().checked_sub(z_address)? / row_bytes;
+    ColorTargetExtent::try_new(color.width(), color.height().min(rows)).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -1560,6 +1575,49 @@ impl RdramDepthBuffers {
                 }
             } else {
                 self.surfaces.remove(&addr);
+            }
+        }
+    }
+
+    /// Marks the cells a deferred colour write replaced. Marking each write as
+    /// it publishes keeps every one of them when a later deferred write
+    /// supersedes the resident before any readback.
+    fn await_deferred_color(
+        &mut self,
+        key: ColorTargetKey,
+        ranges: impl Iterator<Item = PhysicalRange> + Clone,
+    ) {
+        let base = key.address.get();
+        self.surfaces.retain(|&addr, surface| {
+            if !ranges.clone().any(|range| Self::surface_overlaps(addr, surface.extent, range)) {
+                return true;
+            }
+            if addr != base || key.format != ColorTargetFormat::Rgba16 {
+                return false;
+            }
+            let cells = Arc::make_mut(&mut surface.cells);
+            for range in ranges.clone() {
+                let first = ((range.start().get() - base) / 2) as usize;
+                let last = ((range.end() - base) / 2) as usize;
+                for cell in cells.iter_mut().take(last).skip(first) {
+                    cell.source = DepthCellSource::AwaitsColor;
+                }
+            }
+            true
+        });
+    }
+
+    fn resolve_deferred_color(&mut self, key: ColorTargetKey, bytes: &[u8]) {
+        if key.format != ColorTargetFormat::Rgba16 {
+            return;
+        }
+        let Some(surface) = self.surfaces.get_mut(&key.address.get()) else {
+            return;
+        };
+        let cells = surface.cells_for_write(key.extent, bytes);
+        for (cell, bytes) in cells.iter_mut().zip(bytes.chunks_exact(2)) {
+            if cell.source == DepthCellSource::AwaitsColor {
+                *cell = unpack_fill_depth_halfword(u16::from_be_bytes([bytes[0], bytes[1]]));
             }
         }
     }
@@ -2305,6 +2363,71 @@ impl ColorTargetRegistry {
         self.depth_at(address)?.1.get(..extent.pixels() as usize)
     }
 
+    /// Replaces the halfwords of a colour writeback that a triangle has since
+    /// redrawn as Z. A colour resident keeps its clear bytes under newer
+    /// triangle depth, and guest RDRAM holds only the newest write.
+    pub(crate) fn overlay_drawn_depth(&self, range: PhysicalRange, bytes: &mut [u8]) {
+        let (start, end) = (range.start().get(), range.end());
+        for (&addr, surface) in &self.depth_buffers.surfaces {
+            let first = start.saturating_sub(addr).div_ceil(2) as usize;
+            for (index, cell) in surface.cells.iter().enumerate().skip(first) {
+                let at = addr + index as u32 * 2;
+                if at + 2 > end {
+                    break;
+                }
+                if cell.is_drawn() {
+                    let offset = (at - start) as usize;
+                    bytes[offset..offset + 2].copy_from_slice(&cell.visible_bytes());
+                }
+            }
+        }
+    }
+
+    fn supersede_depth_with_deferred_color(
+        &mut self,
+        key: ColorTargetKey,
+        writes: &[CompletedWrite],
+    ) {
+        if !self.depth_buffers.surfaces.is_empty() {
+            Arc::make_mut(&mut self.depth_buffers)
+                .await_deferred_color(key, writes.iter().map(color_range));
+        }
+    }
+
+    /// Takes every drawn cell of the surface at `address` that guest RDRAM
+    /// lacks, as `(guest address, bytes)` runs, and marks it synced. No other
+    /// cell yields bytes, so a depth writeback cannot reach memory the RDP did
+    /// not draw.
+    pub(crate) fn take_pending_depth(&mut self, address: u32) -> Vec<(u32, Vec<u8>)> {
+        let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let Some(surface) = self
+            .depth_buffers
+            .surfaces
+            .get(&address)
+            .filter(|surface| surface.cells.iter().any(|cell| cell.is_pending()))
+        else {
+            return runs;
+        };
+        for (index, cell) in surface.cells.iter().enumerate() {
+            if !cell.is_pending() {
+                continue;
+            }
+            let at = address + index as u32 * 2;
+            match runs.last_mut() {
+                Some((start, bytes)) if *start + bytes.len() as u32 == at => {
+                    bytes.extend_from_slice(&cell.visible_bytes());
+                }
+                _ => runs.push((at, cell.visible_bytes().to_vec())),
+            }
+        }
+        let surfaces = &mut Arc::make_mut(&mut self.depth_buffers).surfaces;
+        let surface = surfaces.get_mut(&address).expect("surface found above");
+        for cell in Arc::make_mut(&mut surface.cells) {
+            *cell = cell.synced();
+        }
+        runs
+    }
+
     pub(crate) fn publish_depth_surface(&mut self, staged: &StagedDepthSurface) {
         let buffers = Arc::make_mut(&mut self.depth_buffers);
         let new_start = staged.address;
@@ -2399,7 +2522,8 @@ impl ColorTargetRegistry {
             z_key.address().get(),
             DepthSurface {
                 extent: z_key.extent(),
-                cells: Arc::new(cells.to_vec()),
+                // The HLE commit writes this image to guest RDRAM itself.
+                cells: Arc::new(cells.iter().map(|cell| cell.synced()).collect()),
             },
         );
     }
@@ -2478,6 +2602,7 @@ impl ColorTargetRegistry {
     pub(crate) fn commit_task_shadow_deferred(
         &mut self,
         deferred: &DeferredGpuTargetPublication,
+        writes: &[CompletedWrite],
     ) -> Result<&ResidentColorTarget, TargetError> {
         let key = deferred.candidate.key;
         let generation = deferred.candidate.generation;
@@ -2494,11 +2619,11 @@ impl ColorTargetRegistry {
             },
             storage: ResidentColorStorage::GpuResidentDeferred {
                 surface_generation: deferred.surface_generation,
-                claimed_rectangle: rect,
             },
             rdram: ResidentRdram::AheadOfRdram,
         };
         let index = self.install_resident_index(next);
+        self.supersede_depth_with_deferred_color(key, writes);
         Ok(&self.residents[index])
     }
 
@@ -2711,10 +2836,8 @@ impl ColorTargetRegistry {
         else {
             return Ok(DeferredMaterializeOutcome::NotResident);
         };
-        let ResidentColorStorage::GpuResidentDeferred {
-            surface_generation,
-            claimed_rectangle,
-        } = self.residents[index].storage
+        let ResidentColorStorage::GpuResidentDeferred { surface_generation } =
+            self.residents[index].storage
         else {
             return Ok(DeferredMaterializeOutcome::AlreadyHostMaterialized);
         };
@@ -2731,11 +2854,8 @@ impl ColorTargetRegistry {
             HiddenCoveragePublication::try_new(key, device_bytes.device_bytes(), &coverage)?;
         hidden.apply(Arc::make_mut(&mut self.hidden_coverage));
         if !self.depth_buffers.surfaces.is_empty() {
-            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(
-                key,
-                device_bytes.device_bytes(),
-                claimed_rectangle,
-            );
+            Arc::make_mut(&mut self.depth_buffers)
+                .resolve_deferred_color(key, device_bytes.device_bytes());
         }
         self.residents[index].storage = ResidentColorStorage::HostMaterialized {
             device_bytes,
@@ -2750,7 +2870,30 @@ impl ColorTargetRegistry {
         let before = self.residents.len();
         self.residents
             .retain(|resident| !ranges_overlap(resident.key.range(), range));
+        self.release_drawn_depth(range);
         before - self.residents.len()
+    }
+
+    /// An external write owns `range` now. Later writebacks must not replace
+    /// it with the triangle depth it overwrote.
+    fn release_drawn_depth(&mut self, range: PhysicalRange) {
+        let overlaps = |addr: u32, surface: &DepthSurface| {
+            RdramDepthBuffers::surface_overlaps(addr, surface.extent, range)
+        };
+        if !self.depth_buffers.surfaces.iter().any(|(&addr, surface)| overlaps(addr, surface)) {
+            return;
+        }
+        for (&addr, surface) in &mut Arc::make_mut(&mut self.depth_buffers).surfaces {
+            if !overlaps(addr, surface) {
+                continue;
+            }
+            for (index, cell) in Arc::make_mut(&mut surface.cells).iter_mut().enumerate() {
+                let at = addr + index as u32 * 2;
+                if at < range.end() && range.start().get() < at + 2 {
+                    cell.source = DepthCellSource::Image;
+                }
+            }
+        }
     }
 }
 

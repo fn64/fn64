@@ -516,6 +516,11 @@ pub enum WgpuRawDpcExecutionError {
     DepthDrawWithoutZImage {
         triangle_index: usize,
     },
+    /// A depth draw's `SetZImage` has no whole row inside installed RDRAM. The
+    /// planner refuses every row such a draw could touch.
+    DepthDrawOutsideRdram {
+        triangle_index: usize,
+    },
     /// An admitted `FillRectangle` reached execution with no prior
     /// `RenderBackend::create` call, so this backend has no color-image
     /// height at all. The RDP's `SetColorImage` carries no height field, and
@@ -847,6 +852,10 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
             Self::DepthDrawWithoutZImage { triangle_index } => write!(
                 formatter,
                 "raw triangle #{triangle_index} enables Z compare/update without a bound SetZImage target"
+            ),
+            Self::DepthDrawOutsideRdram { triangle_index } => write!(
+                formatter,
+                "raw triangle #{triangle_index} enables Z compare/update on a SetZImage with no whole row inside installed RDRAM"
             ),
             Self::NoColorTargetHeight => formatter.write_str(
                 "an admitted FillRectangle reached execution before any RenderBackend::create \

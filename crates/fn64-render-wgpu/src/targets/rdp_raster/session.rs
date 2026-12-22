@@ -92,6 +92,12 @@ struct GpuCachedZBuffer {
     cached_host: Option<ZBufferReadback>,
 }
 
+impl GpuCachedZBuffer {
+    fn is_undrawn_seed(&self) -> bool {
+        matches!(self.sync_state, GpuZHostSyncState::Clean) && self.cached_host.is_none()
+    }
+}
+
 /// Strongly-typed production session routing eligible RDP batches onto
 /// [`GpuRdpRasterBackend`] with shared [`ZBufferKey`] depth residency and lazy
 /// fence-guarded host readback.
@@ -240,16 +246,6 @@ impl GpuRdpRasterSession {
         })
     }
 
-    /// Returns `true` iff `z_key` is currently dirty AND committed at its latest generation.
-    pub(crate) fn is_z_dirty_committed(&self, z_key: ZBufferKey) -> bool {
-        self.z_buffers.get(&z_key).is_some_and(|entry| {
-            entry
-                .committed_surface_gen
-                .is_some_and(|sg| sg == entry.handle.generation())
-                && matches!(entry.sync_state, GpuZHostSyncState::DirtyOnGpu(_))
-        })
-    }
-
     /// Clones the GPU-resident `color_cov_buf` handle and its committed
     /// [`SurfaceGeneration`] for zero-readback consumption by `CommittedViState`.
     pub(crate) fn committed_color_buffer_clone(
@@ -295,10 +291,31 @@ impl GpuRdpRasterSession {
         })
     }
 
-    pub(crate) fn has_other_z_extent(&self, key: ZBufferKey) -> bool {
-        self.z_buffers.keys().any(|resident| {
-            resident.address() == key.address() && resident.extent() != key.extent()
+    /// Whether an attachment at `key`'s address but of another extent has been
+    /// drawn. An attachment that was only compared against still equals its
+    /// host seed, so it says nothing about the extent of guest Z.
+    pub(crate) fn has_other_drawn_z_extent(&self, key: ZBufferKey) -> bool {
+        self.z_buffers.iter().any(|(resident, entry)| {
+            resident.address() == key.address()
+                && resident.extent() != key.extent()
+                && !entry.is_undrawn_seed()
         })
+    }
+
+    /// Evicts undrawn attachments other than `keep` that a draw into `keep`
+    /// makes stale.
+    fn evict_undrawn_z_overlapping(&mut self, keep: ZBufferKey) {
+        let doomed: Vec<ZBufferKey> = self
+            .z_buffers
+            .iter()
+            .filter(|(key, entry)| {
+                **key != keep && entry.is_undrawn_seed() && key.overlaps_range(keep.range())
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in doomed {
+            self.invalidate_z(key);
+        }
     }
 
     /// Returns whether the cached GPU depth surface for `z_key` holds a
@@ -360,17 +377,25 @@ impl GpuRdpRasterSession {
         true
     }
 
-    /// Evicts every cached GPU-resident color surface of a key other than
-    /// `keep` whose RDRAM footprint overlaps `keep`'s, mirroring
-    /// `ColorTargetRegistry` supersession at publication.
-    pub(crate) fn invalidate_color_overlapping_except(&mut self, keep: ColorTargetKey) -> usize {
+    /// Evicts every committed GPU-resident color surface of a key other than
+    /// `keep` whose RDRAM footprint overlaps `range`, mirroring
+    /// `ColorTargetRegistry` supersession at publication. A task batch executes
+    /// every member before the first publishes, so an uncommitted surface
+    /// belongs to a member that publishes later and reseeds from this write.
+    pub(crate) fn evict_committed_color_overlapping(
+        &mut self,
+        range: PhysicalRange,
+        keep: Option<ColorTargetKey>,
+    ) -> usize {
         let doomed: Vec<ColorTargetKey> = self
             .color_targets
-            .keys()
-            .copied()
-            .filter(|key| {
-                *key != keep && crate::targets::physical_ranges_overlap(key.range(), keep.range())
+            .iter()
+            .filter(|(key, entry)| {
+                Some(**key) != keep
+                    && entry.committed.is_some()
+                    && crate::targets::physical_ranges_overlap(key.range(), range)
             })
+            .map(|(key, _)| *key)
             .collect();
         let count = doomed.len();
         for key in doomed {
@@ -513,6 +538,7 @@ impl GpuRdpRasterSession {
                             z_entry.committed_surface_gen = None;
                             z_entry.cached_host = None;
                         }
+                        self.evict_undrawn_z_overlapping(z_key);
                     }
                 }
                 Ok(fences)

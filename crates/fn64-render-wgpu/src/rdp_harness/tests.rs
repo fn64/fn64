@@ -3606,6 +3606,7 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         backend: &mut WgpuBackend,
         session: &mut RawDpcAbiSession,
         packets: &[Vec<u32>],
+        rdram: &mut [u8],
     ) {
         let requests = packets
             .iter()
@@ -3631,6 +3632,17 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
             .collect();
         for member in backend.execute_raw_dpc_task_batch(bounds).unwrap() {
             let writes = backend.staged_guest_render_target_writes(member.submission());
+            let payloads = backend.committed_guest_render_target_bytes(member.submission());
+            for (write, bytes) in writes.iter().zip(&payloads) {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("expected RDRAM write");
+                };
+                fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(range.start().get()),
+                    bytes,
+                );
+            }
             let committed = session
                 .commit_guest_render_target_writes(member, writes)
                 .unwrap();
@@ -3688,31 +3700,31 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
                 extent,
             )
             .unwrap();
-            let sync = |backend: &mut WgpuBackend, addr| {
-                let mut rdram = vec![0; LAYOUT_BYTES as usize];
+            let sync = |backend: &mut WgpuBackend, rdram: &mut Vec<u8>, addr| {
                 let range =
                     fn64_render_ir::PhysicalRange::try_new(addr, addr + TARGET_BYTES as u32)
                         .unwrap();
                 backend
-                    .sync_gpu_resident_rdram_range(range, &mut rdram)
+                    .sync_gpu_resident_rdram_range(range, rdram)
                     .unwrap();
                 let mut bytes = [0; TARGET_BYTES];
-                fn64_runtime::RdramView::from_storage(&rdram)
+                fn64_runtime::RdramView::from_storage(rdram)
                     .copy_logical_bytes(fn64_runtime::RdramAddr::from_offset(addr), &mut bytes);
                 bytes
             };
             let depth = |backend: &WgpuBackend| {
                 let registry = backend.color_targets().unwrap();
                 let cells = registry.depth_surface(ZBUF_ADDR, extent).unwrap();
-                (cells[0].0, cells[cells.len() - 1].0)
+                (cells[0].z, cells[cells.len() - 1].z)
             };
 
             // A deferred clear consumed by the short draw must not replay
             // over the resulting Z surface when RDRAM catches up.
             let (mut backend, mut session) = deferred_backend();
-            publish_batch(&mut backend, &mut session, &split[..2]);
+            let mut rdram = vec![0; LAYOUT_BYTES as usize];
+            publish_batch(&mut backend, &mut session, &split[..2], &mut rdram);
             let before = depth(&backend);
-            let clear_bytes = sync(&mut backend, ZBUF_ADDR);
+            let clear_bytes = sync(&mut backend, &mut rdram, ZBUF_ADDR);
             assert!(before.0 < before.1);
             assert_eq!(depth(&backend), before);
             assert!(clear_bytes[..2] < clear_bytes[TARGET_BYTES - 2..]);
@@ -3725,20 +3737,23 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
             ]
             .concat();
             let (mut backend, mut session) = deferred_backend();
+            let mut rdram = vec![0; LAYOUT_BYTES as usize];
             publish_batch(
                 &mut backend,
                 &mut session,
                 &[wide.clone(), split[1].clone()],
+                &mut rdram,
             );
-            let bytes = sync(&mut backend, ZBUF_ADDR);
+            let bytes = sync(&mut backend, &mut rdram, ZBUF_ADDR);
             assert!(bytes[..2] < bytes[TARGET_BYTES - 2..]);
 
             // A partial clear consumes GPU Z too, but stages no depth draw.
             let mut tail = split[0].clone();
             *tail.last_mut().unwrap() = H / 2 * 4;
             let (mut backend, mut session) = deferred_backend();
-            publish_batch(&mut backend, &mut session, &[wide, tail]);
-            let tail_bytes = sync(&mut backend, ZBUF_ADDR);
+            let mut rdram = vec![0; LAYOUT_BYTES as usize];
+            publish_batch(&mut backend, &mut session, &[wide, tail], &mut rdram);
+            let tail_bytes = sync(&mut backend, &mut rdram, ZBUF_ADDR);
             let (front, back) = depth(&backend);
             assert!(front < back, "partial clear discarded earlier GPU depth");
             assert!(tail_bytes[..2] < tail_bytes[TARGET_BYTES - 2..]);
@@ -3759,12 +3774,14 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
             )
             .unwrap();
             assert!(backend.gpu_rdp_z_host_sync_state(zk).is_some());
+            let mut rdram = vec![0; LAYOUT_BYTES as usize];
             publish_batch(
                 &mut backend,
                 &mut session,
                 &[split[0].clone(), split[2].clone()],
+                &mut rdram,
             );
-            let color = sync(&mut backend, CBUF_ADDR);
+            let color = sync(&mut backend, &mut rdram, CBUF_ADDR);
             assert_eq!(&color[..2], &[0xf8, 1]);
         }
     }
@@ -3858,7 +3875,8 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
 
             // Both members execute before either publishes. The final wide
             // draw must see the narrow update, not the committed GPU image.
-            publish_batch(&mut backend, &mut session, &split[1..]);
+            let mut rdram = vec![0; LAYOUT_BYTES as usize];
+            publish_batch(&mut backend, &mut session, &split[1..], &mut rdram);
             let registry = backend.color_targets().unwrap();
             let color = registry
                 .residents()
@@ -3867,9 +3885,8 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
                 .unwrap();
             assert_eq!(color.device_bytes().device_bytes(), &frames[2]);
             let cells = registry.depth_surface(ZBUF_ADDR, zk.extent()).unwrap();
-            assert!(cells[31].0 < cells[32].0);
+            assert!(cells[31].z < cells[32].z);
             assert_eq!(cells[32], cells[127]);
-            let mut rdram = vec![0; LAYOUT_BYTES as usize];
             backend
                 .sync_gpu_resident_rdram_range(zk.range(), &mut rdram)
                 .unwrap();
@@ -3892,7 +3909,7 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
             .unwrap();
             let registry = backend.color_targets().unwrap();
             let cells = registry.depth_surface(ZBUF_ADDR, zk.extent()).unwrap();
-            assert!(cells[31].0 < cells[32].0);
+            assert!(cells[31].z < cells[32].z);
             assert_eq!(cells[32], cells[127]);
         }
     }
