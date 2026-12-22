@@ -79,7 +79,12 @@ impl SurfaceId {
 pub(crate) struct SurfaceGeneration(u64);
 
 impl SurfaceGeneration {
-    pub(super) const INITIAL: Self = Self(0);
+    /// The first generation of the surface numbered `surface`. A recreated
+    /// surface for the same key must not repeat its predecessor's generations:
+    /// a task batch publishes tokens for surfaces it has since replaced.
+    pub(super) const fn first_of(surface: u64) -> Self {
+        Self(surface << 32)
+    }
 
     pub(super) const fn next(self) -> Self {
         Self(self.0 + 1)
@@ -123,7 +128,7 @@ impl ColorDepthSurfaceHandle {
             id,
             key,
             residency,
-            generation: SurfaceGeneration::INITIAL,
+            generation: SurfaceGeneration::first_of(id.0),
         }
     }
 
@@ -295,7 +300,7 @@ impl ZBufferHandle {
             id,
             key,
             residency,
-            generation: SurfaceGeneration::INITIAL,
+            generation: SurfaceGeneration::first_of(id.0),
         }
     }
 
@@ -1243,8 +1248,8 @@ pub(super) fn materialize_depth_seed(
 ) -> Result<Vec<DepthCell>, RdpRasterError> {
     let expected_pixels = extent.pixels() as usize;
     match depth {
-        DepthSeed::Zeroed => Ok(vec![(0u32, 0u8); expected_pixels]),
-        DepthSeed::MaxDepth => Ok(vec![(0x3fffcu32, 0u8); expected_pixels]),
+        DepthSeed::Zeroed => Ok(vec![DepthCell::ZERO; expected_pixels]),
+        DepthSeed::MaxDepth => Ok(vec![DepthCell::image(0x3fffc, 0); expected_pixels]),
         DepthSeed::ExistingCells(cells) => {
             if cells.len() != expected_pixels {
                 return Err(RdpRasterError::SeedDepthLengthMismatch {
@@ -1252,7 +1257,7 @@ pub(super) fn materialize_depth_seed(
                     actual: cells.len(),
                 });
             }
-            for (i, &(z, dz)) in cells.iter().enumerate() {
+            for (i, &DepthCell { z, dz, .. }) in cells.iter().enumerate() {
                 if z > 0x3ffff || dz > 15 {
                     return Err(RdpRasterError::InvalidSeedDepthCell { pixel: i, z, dz });
                 }

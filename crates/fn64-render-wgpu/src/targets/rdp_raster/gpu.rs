@@ -8,7 +8,8 @@
 //! - `Rgba32` (`2 * pixels` words): `[0..pixels)` = big-endian 32-bit
 //!   `R<<24 | G<<16 | B<<8 | A`, `[pixels..2*pixels)` = exact coverage (`1..=8`).
 //! - `depth_buf` (`pixels` words): bits `[0..18)` = 18-bit working Z,
-//!   bits `[18..22)` = 4-bit encoded DeltaZ exponent.
+//!   bits `[18..22)` = 4-bit encoded DeltaZ exponent,
+//!   bits `[22..24)` = `DepthCellSource`.
 //!
 //! `submit_batch` encodes all `FillRectangle`, `TextureRectangle`, and
 //! `RawTriangle` ops in one `CommandEncoder` and one `ComputePass` using
@@ -29,7 +30,7 @@ use crate::coverage::Coverage;
 use crate::raw_dpc::triangle_span;
 use crate::shader_manifest::rdp_tile_raster_wgsl;
 use crate::state::{AlphaCompare, AlphaDither, CycleType, DepthMode as StateDepthMode};
-use crate::targets::raw_triangle::DepthCell;
+use crate::targets::raw_triangle::{DepthCell, DepthCellSource};
 use crate::targets::texrect::clip_texrect_extent_for_cycle;
 use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
 use crate::tmem::{
@@ -1052,7 +1053,11 @@ impl GpuRdpRasterBackend {
         let cells = materialize_depth_seed(key.extent(), seed)?;
         Ok(cells
             .into_iter()
-            .map(|(z, dz)| (z & 0x3ffff) | ((u32::from(dz) & 0xf) << 18))
+            .map(|cell| {
+                (cell.z & 0x3ffff)
+                    | ((u32::from(cell.dz) & 0xf) << 18)
+                    | ((cell.source as u32) << 22)
+            })
             .collect())
     }
 
@@ -1105,14 +1110,27 @@ impl GpuRdpRasterBackend {
         Ok((bytes, cov))
     }
 
-    fn unpack_depth_u32_to_host(key: ZBufferKey, raw_depth: &[u8]) -> Vec<DepthCell> {
+    fn unpack_depth_u32_to_host(key: ZBufferKey, raw_depth: &[u8]) -> Result<Vec<DepthCell>, RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
         let mut depth = Vec::with_capacity(pixels);
         for chunk in raw_depth.chunks_exact(4).take(pixels) {
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            depth.push((word & 0x3ffff, ((word >> 18) & 0xf) as u8));
+            depth.push(DepthCell {
+                z: word & 0x3ffff,
+                dz: ((word >> 18) & 0xf) as u8,
+                source: match (word >> 22) & 3 {
+                    0 => DepthCellSource::Image,
+                    1 => DepthCellSource::DrawnPending,
+                    2 => DepthCellSource::DrawnSynced,
+                    _ => {
+                        return Err(RdpRasterError::GpuReadback(format!(
+                            "corrupt GPU depth cell {word:#010x}"
+                        )))
+                    }
+                },
+            });
         }
-        depth
+        Ok(depth)
     }
 }
 
@@ -1784,7 +1802,7 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 .slice(0..copy_depth_bytes)
                 .get_mapped_range()
                 .map_err(|e| RdpRasterError::GpuReadback(format!("depth map range: {e:?}")))?;
-            let cells = Self::unpack_depth_u32_to_host(resident.key, &depth_view);
+            let cells = Self::unpack_depth_u32_to_host(resident.key, &depth_view)?;
             drop(depth_view);
             Ok(cells)
         })();

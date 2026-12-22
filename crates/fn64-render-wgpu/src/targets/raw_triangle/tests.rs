@@ -1018,9 +1018,12 @@ fn run_z(
         &declared,
         NO_TEXTURE,
         Some(RawTriangleDepth {
-            cells,
+            cells: if other_mode.depth_update_enabled() {
+                DepthCells::ReadWrite(cells)
+            } else {
+                DepthCells::ReadOnly(cells)
+            },
             compare: other_mode.depth_compare_enabled(),
-            update: other_mode.depth_update_enabled(),
             mode: other_mode.depth_mode(),
             source_is_primitive: other_mode.primitive_depth_source(),
             prim_depth: Some(crate::state::PrimDepth::from_wire(u32::from(prim_z) << 16)),
@@ -1040,7 +1043,7 @@ fn pixel_at(bytes: &[u8], x: u32, y: u32) -> [u8; 2] {
 fn z_compare_nearer_wins_and_farther_loses_over_a_committed_depth() {
     // 8x4 RGBA16; the box triangle covers x 2..6 on rows 0..3.
     let key = key_at(8, 4);
-    let mut cells = vec![(0u32, 0u8); key.extent().pixels() as usize];
+    let mut cells = vec![DepthCell::ZERO; key.extent().pixels() as usize];
 
     // Seed the covered pixels' depth to a FAR value with Z_CMP OFF on the
     // first draw so it unconditionally paints and, with Z_UPD ON, commits
@@ -1103,7 +1106,7 @@ fn z_compare_against_a_zeroed_z_image_rejects_every_fragment() {
     //   ZMODE_OPA (`IM_RD=1` on a full-coverage pixel) tightens to strict
     //   `relations.in_front` (`0 < 0` is false) and rejects even `prim_z = 0`.
     let key = key_at(8, 4);
-    let mut cells = vec![(0u32, 0u8); key.extent().pixels() as usize];
+    let mut cells = vec![DepthCell::ZERO; key.extent().pixels() as usize];
     let resident = sentinel_resident(key);
     let positive_z = run_z(key, &resident, true, true, 0x0001, &mut cells);
     assert_eq!(
@@ -1128,9 +1131,12 @@ fn z_compare_against_a_zeroed_z_image_rejects_every_fragment() {
         &declared,
         NO_TEXTURE,
         Some(RawTriangleDepth {
-            cells: &mut cells,
+            cells: if im_rd_mode.depth_update_enabled() {
+                DepthCells::ReadWrite(&mut cells)
+            } else {
+                DepthCells::ReadOnly(&cells)
+            },
             compare: im_rd_mode.depth_compare_enabled(),
-            update: im_rd_mode.depth_update_enabled(),
             mode: im_rd_mode.depth_mode(),
             source_is_primitive: im_rd_mode.primitive_depth_source(),
             prim_depth: Some(crate::state::PrimDepth::from_wire(0)),
@@ -1162,7 +1168,7 @@ fn zmode_box_draw(
     let declared = declared_accesses(key, &triangle, Some(3));
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
-    let mut cells = vec![(0x10000u32, 0u8); key.extent().pixels() as usize];
+    let mut cells = vec![DepthCell::image(0x10000, 0); key.extent().pixels() as usize];
     let resident = sentinel_resident(key);
     let mode = OtherMode::from_wire(0, (z_mode << 10) | (1 << 2) | (1 << 4) | (1 << 5) | extra);
     execute_raw_triangle(
@@ -1179,9 +1185,8 @@ fn zmode_box_draw(
         &declared,
         NO_TEXTURE,
         Some(RawTriangleDepth {
-            cells: &mut cells,
+            cells: DepthCells::ReadWrite(&mut cells),
             compare: true,
-            update: true,
             mode: mode.depth_mode(),
             source_is_primitive: true,
             prim_depth: Some(crate::state::PrimDepth::from_wire(prim_depth)),
@@ -1215,7 +1220,7 @@ fn coverage_alpha_before_depth_changes_the_opaque_tie_and_survives_dither() {
     let draw = |extra| {
         let mode = OtherMode::from_wire(0xf0, IM_RD | (1 << 2) | (1 << 4) | extra);
         let mut coverage = ColorCoverageState::unknown(key.extent());
-        let mut cells = vec![(0x10000, 0); 32];
+        let cells = vec![DepthCell::image(0x10000, 0); 32];
         for i in 0..32 {
             coverage.set_exact(i, crate::Coverage::new(4));
         }
@@ -1229,9 +1234,8 @@ fn coverage_alpha_before_depth_changes_the_opaque_tie_and_survives_dither() {
             &declared_accesses(key, &triangle, Some(3)),
             NO_TEXTURE,
             Some(RawTriangleDepth {
-                cells: &mut cells,
+                cells: DepthCells::ReadOnly(&cells),
                 compare: true,
-                update: false,
                 mode: mode.depth_mode(),
                 source_is_primitive: true,
                 prim_depth: Some(crate::state::PrimDepth::from_wire(0x2000 << 16)),
@@ -1266,7 +1270,7 @@ fn alpha_compare_dither_rejection_preserves_depth_without_a_sidecar() {
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
     let mode = OtherMode::from_wire(0xf0, (1 << 2) | (1 << 5) | 3);
-    let mut cells = vec![(0x10000, 0); 32];
+    let mut cells = vec![DepthCell::image(0x10000, 0); 32];
     let draw = execute_raw_triangle(
         &candidate,
         mode,
@@ -1277,9 +1281,8 @@ fn alpha_compare_dither_rejection_preserves_depth_without_a_sidecar() {
         &declared_accesses(key, &triangle, Some(3)),
         NO_TEXTURE,
         Some(RawTriangleDepth {
-            cells: &mut cells,
+            cells: DepthCells::ReadWrite(&mut cells),
             compare: false,
-            update: true,
             mode: mode.depth_mode(),
             source_is_primitive: true,
             prim_depth: Some(crate::state::PrimDepth::from_wire(CLEARLY_FRONT)),
@@ -1291,7 +1294,7 @@ fn alpha_compare_dither_rejection_preserves_depth_without_a_sidecar() {
         for x in 2..6 {
             let written = pixel_at(draw.device_bytes().device_bytes(), x, y) != [0x5a; 2];
             writes += usize::from(written);
-            assert_eq!(cells[(8 * y + x) as usize].0, if written { 0x8000 } else { 0x10000 });
+            assert_eq!(cells[(8 * y + x) as usize].z, if written { 0x8000 } else { 0x10000 });
         }
     }
     assert!((1..12).contains(&writes));
@@ -3888,10 +3891,9 @@ fn depth_free_and_depth_present_paths_agree_on_a_depth_disabled_draw() {
     };
 
     // Depth-PRESENT path: a `Some(depth)` with compare AND update both off.
-    // The cells are seeded non-zero to prove the disabled path neither reads
-    // nor writes them (identical bytes AND untouched cells).
-    let mut cells = vec![(0x1234u32, 0x5u8); key.extent().pixels() as usize];
-    let cells_before = cells.clone();
+    // The cells are seeded non-zero to prove the disabled path does not read
+    // them; `ReadOnly` rules out a write.
+    let cells = vec![DepthCell::image(0x1234, 0x5); key.extent().pixels() as usize];
     let present = {
         let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
         let candidate = registry.begin_candidate(key).unwrap();
@@ -3905,9 +3907,8 @@ fn depth_free_and_depth_present_paths_agree_on_a_depth_disabled_draw() {
             &declared,
             Some(make_texture()),
             Some(RawTriangleDepth {
-                cells: &mut cells,
+                cells: DepthCells::ReadOnly(&cells),
                 compare: false,
-                update: false,
                 mode: crate::state::DepthMode::Opaque,
                 source_is_primitive: true,
                 prim_depth: Some(crate::state::PrimDepth::from_wire(0x0001_0000)),
@@ -3923,10 +3924,6 @@ fn depth_free_and_depth_present_paths_agree_on_a_depth_disabled_draw() {
         free, present,
         "depth-free and depth-present (Z_CMP=Z_UPD=0) paths must produce \
          byte-identical framebuffers for a depth-disabled draw"
-    );
-    assert_eq!(
-        cells, cells_before,
-        "a depth-disabled draw (Z_UPD off) must not touch the depth cells"
     );
 
     // ------------------------------------------------------------------

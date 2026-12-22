@@ -501,7 +501,7 @@ impl CpuRdpRasterBackend {
                     let cells_ref = depth_cells
                         .as_deref()
                         .ok_or(RdpRasterError::MissingDepthAttachment)?;
-                    let (mem_z, mem_dz) = cells_ref[pixel_index];
+                    let DepthCell { z: mem_z, dz: mem_dz, .. } = cells_ref[pixel_index];
                     let rel = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_dz);
                     let mem_cov = Coverage::new(surface.coverage.cells()[pixel_index]);
                     let im_rd_wraps = if im_rd {
@@ -539,12 +539,10 @@ impl CpuRdpRasterBackend {
 
                 if outcome.wrote_color && depth_mode.update() == DepthToggle::Enabled {
                     let (frag_z, frag_dz) = frag_depth.expect("depth active implies frag_depth");
-                    let quantized_z = crate::depth_mode::decode_z(crate::depth_mode::encode_z(frag_z));
-                    let encoded_dz = crate::depth_mode::encode_delta_z(frag_dz);
                     let cells_mut = depth_cells
                         .as_deref_mut()
                         .ok_or(RdpRasterError::MissingDepthAttachment)?;
-                    cells_mut[pixel_index] = (quantized_z, encoded_dz);
+                    cells_mut[pixel_index] = DepthCell::drawn(frag_z, frag_dz);
                 }
             }
         }

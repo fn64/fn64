@@ -2617,24 +2617,28 @@ fn plan_raw_triangle(
     let key_rows = key.extent().height();
     // SetZImage is linear. A shorter colour target indexes the prefix
     // of the same depth surface, preserving any remaining rows (#403).
-    // A Z image itself crossing the RDRAM boundary still needs bounded
-    // depth attachments and writeback (#380, temporary lane gap).
-    let wants_depth = other_mode.depth_compare_enabled() || other_mode.depth_update_enabled();
-    let z_overhangs = state.z_image().is_some_and(|z| {
-        u64::from(z.address().get()) + u64::from(image.width()) * u64::from(height) * 2
-            > u64::from(layout.bytes())
-    });
-    if wants_depth && z_overhangs {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "raw depth-tested triangle whose Z image runs past the end of RDRAM is not executed yet",
-        });
-    }
     if rows.iter().any(|row| row.y >= key_rows) {
         return Err(RawDpcDecodeError::InvalidCommand {
             location,
             reason: "raw triangle covers a row past the last row resident in RDRAM",
         });
+    }
+    // Only the rows this draw covers must be backed (#380); the configured
+    // height says nothing about the depth memory it touches. Hardware drops
+    // writes past the end of RDRAM (N64brew, RDRAM Interface) and
+    // `fn64-render-reference` commits only resident cells, so refusing the cut
+    // row and every row past it is a temporary lane gap.
+    if other_mode.depth_compare_enabled() || other_mode.depth_update_enabled() {
+        if let Some(z) = state.z_image() {
+            let z_rows = crate::targets::resident_depth_extent(z.address().get(), key.extent(), layout)
+                .map_or(0, |extent| extent.height());
+            if rows.iter().any(|row| row.y >= z_rows) {
+                return Err(RawDpcDecodeError::InvalidCommand {
+                    location,
+                    reason: "raw depth-tested triangle covers a Z image row past the last row resident in RDRAM",
+                });
+            }
+        }
     }
     let mut ranges = Vec::with_capacity(rows.len());
     for row in &rows {

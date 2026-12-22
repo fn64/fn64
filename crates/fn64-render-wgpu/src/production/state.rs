@@ -1259,6 +1259,57 @@ impl WgpuBackend {
         Ok(())
     }
 
+    /// The color and depth keys whose guest bytes are stale in `range`, closed
+    /// over aliasing: a color writeback needs the depth drawn over it, and a
+    /// depth writeback must land after the color it was drawn over.
+    fn guest_stale_keys_reached_from(
+        &self,
+        range: fn64_render_ir::PhysicalRange,
+    ) -> (
+        Vec<ColorTargetKey>,
+        Vec<crate::targets::rdp_raster::ZBufferKey>,
+    ) {
+        let mut color_keys: Vec<ColorTargetKey> = Vec::new();
+        let mut z_keys: Vec<crate::targets::rdp_raster::ZBufferKey> = Vec::new();
+        let mut frontier = vec![range];
+        while let Some(reach) = frontier.pop() {
+            let session = self.rdp_raster_session.as_ref();
+            let colors = self
+                .rdram_stale_color_targets
+                .iter()
+                .copied()
+                .filter(|key| crate::targets::physical_ranges_overlap(key.range(), reach))
+                .chain(
+                    session
+                        .into_iter()
+                        .flat_map(|s| s.dirty_committed_color_keys_overlapping(reach)),
+                );
+            for key in colors {
+                if !color_keys.contains(&key) {
+                    color_keys.push(key);
+                    frontier.push(key.range());
+                }
+            }
+            let depths = self
+                .rdram_stale_z_buffers
+                .iter()
+                .copied()
+                .filter(|z_key| z_key.overlaps_range(reach))
+                .chain(
+                    session
+                        .into_iter()
+                        .flat_map(|s| s.dirty_committed_z_keys_overlapping(reach)),
+                );
+            for z_key in depths {
+                if !z_keys.contains(&z_key) {
+                    z_keys.push(z_key);
+                    frontier.push(z_key.range());
+                }
+            }
+        }
+        (color_keys, z_keys)
+    }
+
     fn sync_all_gpu_resident_to_rdram(&mut self, rdram: &mut [u8]) -> Result<(), RenderError> {
         if self.rdram_stale_color_targets.is_empty()
             && self.rdram_stale_z_buffers.is_empty()
@@ -3761,7 +3812,7 @@ impl RawDpcBackend for WgpuBackend {
                                 }
                                 PendingColorPublication::DeferredGpuResident(deferred) => {
                                     shadow_registry
-                                        .commit_task_shadow_deferred(deferred)
+                                        .commit_task_shadow_deferred(deferred, writes)
                                         .map_err(WgpuRawDpcExecutionError::Target)
                                         .map_err(RenderError::from)?;
                                 }
@@ -4025,37 +4076,13 @@ impl RawDpcBackend for WgpuBackend {
         range: fn64_render_ir::PhysicalRange,
         rdram: &mut [u8],
     ) -> Result<fn64_render::GpuRangeSyncOutcome, RenderError> {
-        let mut color_keys: Vec<ColorTargetKey> = self
-            .rdram_stale_color_targets
-            .iter()
-            .copied()
-            .filter(|key| crate::targets::physical_ranges_overlap(key.range(), range))
-            .collect();
-        if let Some(session) = self.rdp_raster_session.as_ref() {
-            for key in session.dirty_committed_color_keys_overlapping(range) {
-                if !color_keys.contains(&key) {
-                    color_keys.push(key);
-                }
-            }
-        }
-        let mut z_keys: Vec<crate::targets::rdp_raster::ZBufferKey> = self
-            .rdram_stale_z_buffers
-            .iter()
-            .copied()
-            .filter(|z_key| z_key.overlaps_range(range))
-            .collect();
-        if let Some(session) = self.rdp_raster_session.as_ref() {
-            for z_key in session.dirty_committed_z_keys_overlapping(range) {
-                if !z_keys.contains(&z_key) {
-                    z_keys.push(z_key);
-                }
-            }
-        }
+        let (color_keys, z_keys) = self.guest_stale_keys_reached_from(range);
         if color_keys.is_empty() && z_keys.is_empty() {
             return Ok(fn64_render::GpuRangeSyncOutcome::AlreadyCoherent);
         }
         let mut color_targets_synced = 0u32;
         let mut z_buffers_synced = 0u32;
+        let mut color_writebacks = Vec::with_capacity(color_keys.len());
         for key in color_keys {
             if (key.range().end() as usize) > rdram.len() {
                 return Err(RenderError::Backend {
@@ -4143,21 +4170,12 @@ impl RawDpcBackend for WgpuBackend {
                 None
             };
             if let Some(bytes) = synced_bytes {
-                fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
-                    fn64_runtime::RdramAddr::from_offset(key.address().get()),
-                    &bytes,
-                );
-                self.rdram_stale_color_targets.remove(&key);
-                if let Some(registry) = self.color_targets.as_mut() {
-                    registry.mark_resident_rdram_committed(key);
-                }
-                self.committed_vi
-                    .lock()
-                    .invalidate_gpu_color_overlapping(key.range());
-                color_targets_synced = color_targets_synced.saturating_add(1);
+                color_writebacks.push((key, bytes));
             }
         }
-        for z_key in z_keys {
+        // Every aliased color readback has reset the depth cells it overwrote.
+        // Attachments still dirty here were drawn after those color writes.
+        for &z_key in &z_keys {
             if (z_key.range().end() as usize) > rdram.len() {
                 return Err(RenderError::Backend {
                     backend: "render-wgpu/gpu-rdp-sync",
@@ -4169,62 +4187,59 @@ impl RawDpcBackend for WgpuBackend {
                     ),
                 });
             }
-            let z_dirty = self
-                .rdp_raster_session
-                .as_ref()
-                .is_some_and(|session| session.is_z_dirty_committed(z_key));
-            let cells: Option<Vec<crate::targets::DepthCell>> = if z_dirty {
-                let session = self
-                    .rdp_raster_session
-                    .as_mut()
-                    .expect("session checked above");
-                session
-                    .materialize_z_or_cached_committed(z_key)
-                    .map_err(|err| RenderError::Backend {
-                        backend: "render-wgpu/gpu-rdp-sync",
-                        reason: err.to_string(),
-                    })?
-                    .map(|z_rb| {
-                        if let Some(registry) = self.color_targets.as_mut() {
-                            registry.publish_depth_surface(&crate::targets::StagedDepthSurface {
-                                address: z_key.address().get(),
-                                extent: z_key.extent(),
-                                cells: std::sync::Arc::new(z_rb.cells.clone()),
-                            });
-                        }
-                        z_rb.cells
-                    })
-            } else if let Some(durable) = self
-                .color_targets
-                .as_ref()
-                .and_then(|registry| registry.depth_surface(z_key.address().get(), z_key.extent()))
-            {
-                Some(durable.to_vec())
-            } else if let Some(session) = self.rdp_raster_session.as_mut() {
-                session
-                    .materialize_z_or_cached_committed(z_key)
-                    .map_err(|err| RenderError::Backend {
-                        backend: "render-wgpu/gpu-rdp-sync",
-                        reason: err.to_string(),
-                    })?
-                    .map(|z_rb| z_rb.cells)
-            } else {
-                None
+            let Some(session) = self.rdp_raster_session.as_mut() else {
+                continue;
             };
-            if let Some(cells) = cells {
-                let mut z_bytes = Vec::with_capacity(cells.len() * 2);
-                for &(z, dz) in &cells {
-                    let encoded_z = crate::depth_mode::encode_z(z);
-                    let visible = (encoded_z << 2) | (u16::from(dz >> 2) & 0x3);
-                    z_bytes.extend_from_slice(&visible.to_be_bytes());
-                }
-                fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
-                    fn64_runtime::RdramAddr::from_offset(z_key.address().get()),
-                    &z_bytes,
-                );
-                self.rdram_stale_z_buffers.remove(&z_key);
-                z_buffers_synced = z_buffers_synced.saturating_add(1);
+            let readback = session
+                .materialize_z_or_cached_committed(z_key)
+                .map_err(|err| RenderError::Backend {
+                    backend: "render-wgpu/gpu-rdp-sync",
+                    reason: err.to_string(),
+                })?;
+            if let (Some(z_rb), Some(registry)) = (readback, self.color_targets.as_mut()) {
+                registry.publish_depth_surface(&crate::targets::StagedDepthSurface {
+                    address: z_key.address().get(),
+                    extent: z_key.extent(),
+                    cells: std::sync::Arc::new(z_rb.cells),
+                });
             }
+        }
+        for (key, mut bytes) in color_writebacks {
+            if let Some(registry) = self.color_targets.as_ref() {
+                registry.overlay_drawn_depth(key.range(), &mut bytes);
+            }
+            fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
+                fn64_runtime::RdramAddr::from_offset(key.address().get()),
+                &bytes,
+            );
+            self.rdram_stale_color_targets.remove(&key);
+            if let Some(registry) = self.color_targets.as_mut() {
+                registry.mark_resident_rdram_committed(key);
+            }
+            self.committed_vi
+                .lock()
+                .invalidate_gpu_color_overlapping(key.range());
+            color_targets_synced = color_targets_synced.saturating_add(1);
+        }
+        for z_key in z_keys {
+            let pending = self
+                .color_targets
+                .as_mut()
+                .map(|registry| registry.take_pending_depth(z_key.address().get()))
+                .unwrap_or_default();
+            for (start, bytes) in &pending {
+                fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(*start),
+                    bytes,
+                );
+            }
+            // The attachment still marks these cells pending. The next draw
+            // reseeds from the registry, so a later sync writes only new Z.
+            if let Some(session) = self.rdp_raster_session.as_mut() {
+                session.invalidate_z(z_key);
+            }
+            self.rdram_stale_z_buffers.remove(&z_key);
+            z_buffers_synced = z_buffers_synced.saturating_add(1);
         }
         if let Some(registry) = self.color_targets.as_ref() {
             self.committed_vi
@@ -4358,7 +4373,7 @@ impl RawDpcBackend for WgpuBackend {
                         .unwrap_or_else(|error| {
                             panic!("deferred GPU color-target publication rejected after guest commit: {error}")
                         })
-                        .publish();
+                        .publish(writes);
                     Some(gen)
                 }
                 PendingColorPublication::Sparse(checkpoint) => {
@@ -4389,13 +4404,15 @@ impl RawDpcBackend for WgpuBackend {
                 wgpu::Queue,
             )> = None;
             if let Some(session) = self.rdp_raster_session.as_mut() {
-                for &prior_key in &prior_keys {
-                    session.invalidate(prior_key);
-                    session.invalidate_color_overlapping_except(prior_key);
+                // A packet can return to a target it left. The final run's
+                // surface already holds the earlier runs, and may be the only
+                // copy of them.
+                for prior_key in &prior_keys {
+                    session.evict_committed_color_overlapping(prior_key.range(), Some(target_key));
                 }
                 // The registry just superseded every overlapping resident of
                 // another key; their GPU copies are equally stale.
-                session.invalidate_color_overlapping_except(target_key);
+                session.evict_committed_color_overlapping(target_key.range(), Some(target_key));
                 let committed_z_key = match execution_backend {
                     ColorExecutionBackend::GpuRdpRaster(token) => {
                         if let Some(gen) = committed_full_gen {
@@ -4427,7 +4444,7 @@ impl RawDpcBackend for WgpuBackend {
                         }
                     }
                     ColorExecutionBackend::Cpu => {
-                        session.invalidate(target_key);
+                        session.evict_committed_color_overlapping(target_key.range(), None);
                         None
                     }
                 };
@@ -4448,8 +4465,6 @@ impl RawDpcBackend for WgpuBackend {
                         )
                     });
                     self.rdram_stale_color_targets.insert(target_key);
-                    self.rdram_stale_z_buffers
-                        .retain(|zk| !zk.overlaps_range(target_key.range()));
                     if let ColorExecutionBackend::GpuRdpRaster(token) = execution_backend {
                         // A later member can already have read the attachment
                         // into the task shadow. Guest memory still needs it.
@@ -4515,21 +4530,22 @@ impl RawDpcBackend for WgpuBackend {
                         zk.address() == addr && zk.extent() == depth.extent
                     });
                     session.invalidate_z_overlapping_range_except(range, keep);
-                    // Syncing a deferred color clear writes its old bytes first.
-                    // The CPU draw that consumed it owns the merged Z image.
-                    if keep.is_none()
-                        && self.rdram_stale_color_targets.iter().any(|key| {
-                            key.address().get() == depth.address
-                                && key.format() == ColorTargetFormat::Rgba16
-                        })
-                    {
-                        let z_key =
-                            crate::targets::rdp_raster::ZBufferKey::try_new(addr, depth.extent)
-                                .expect("a staged depth surface has a validated range");
-                        self.rdram_stale_z_buffers
-                            .retain(|old| !old.overlaps_range(range));
-                        self.rdram_stale_z_buffers.insert(z_key);
+                }
+            }
+            // The journal carries no depth writes. In the lazy mode a CPU draw's
+            // Z reaches guest RDRAM through the same range sync as a GPU draw's.
+            if self.probes.dpc_readback_mode == crate::DpcReadbackMode::DeferredGpuResident {
+                for depth in &pending.staged_depths {
+                    if !depth.cells.iter().any(|cell| cell.is_pending()) {
+                        continue;
                     }
+                    let addr = fn64_render_ir::PhysicalAddress::try_new(depth.address)
+                        .expect("staged depth surface carries a validated RDRAM address");
+                    let z_key = crate::targets::rdp_raster::ZBufferKey::try_new(addr, depth.extent)
+                        .expect("a staged depth surface has a validated range");
+                    self.rdram_stale_z_buffers
+                        .retain(|old| !old.overlaps_range(z_key.range()));
+                    self.rdram_stale_z_buffers.insert(z_key);
                 }
             }
             // A published target overlapping any RDRAM-stale key may hold

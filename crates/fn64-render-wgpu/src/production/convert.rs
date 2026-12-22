@@ -322,7 +322,7 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     resident_bytes: Cow<'_, [u8]>,
     tmem: &S,
     expect_proposed: bool,
-    depth_cells: Option<&mut [crate::targets::DepthCell]>,
+    depth_cells: Option<crate::targets::DepthCells<'_>>,
     coverage: Option<ColorCoverageState>,
 ) -> Result<(CompletedColorTargetWrite, Vec<ResourceAccess>), WgpuRawDpcExecutionError> {
     let scheduled = &collector.plan.raw_triangle_commands[index];
@@ -432,7 +432,6 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     let depth = depth_cells.map(|cells| crate::targets::RawTriangleDepth {
         cells,
         compare: draw_state.other_mode.depth_compare_enabled(),
-        update: draw_state.other_mode.depth_update_enabled(),
         mode: draw_state.other_mode.depth_mode(),
         source_is_primitive: draw_state.other_mode.primitive_depth_source(),
         prim_depth: draw_state.prim_depth,

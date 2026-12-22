@@ -1831,7 +1831,7 @@ fn wgpu_backend_hle_z_buffer_coherent_across_hle_and_raw_dpc_both_directions() {
         .depth_surface(z_addr, extent)
         .expect("HLE Z write must publish DepthSurface into ColorTargetRegistry");
     assert_eq!(
-        reg_depth[8 * 16 + 8].0,
+        reg_depth[8 * 16 + 8].z,
         16352 * 8,
         "ColorTargetRegistry must hold exact 18-bit Z written by HLE"
     );

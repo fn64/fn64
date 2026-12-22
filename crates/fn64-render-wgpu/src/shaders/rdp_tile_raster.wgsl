@@ -936,6 +936,7 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     if wrote_color && z_upd {
         let qz = rdp_quantize_z_working(frag_z);
         let edz = rdp_encode_delta_z(frag_dz);
-        rdp_depth[idx] = (qz & 0x3ffffu) | ((edz & 0xfu) << 18u);
+        // Bit 22 is DepthCellSource::DrawnPending.
+        rdp_depth[idx] = (qz & 0x3ffffu) | ((edz & 0xfu) << 18u) | (1u << 22u);
     }
 }
