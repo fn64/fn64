@@ -418,7 +418,8 @@ PANIC_HOOK_NOTE = "stage_b_panic_hook_note"
 def distinct_note(board: dict) -> str:
     """Only numbers the ledger computes: a hand-kept split in this note went stale."""
     d, r = board["distinct"], board["rows"]
-    return (f"{r['total']} index rows dedupe to {d['total']} distinct ROMs by normalized-byte-order sha256 "
+    prefix = f"{r['total']} index rows dedupe to " if r["total"] != d["total"] else ""
+    return (f"{prefix}{d['total']} distinct ROMs by normalized-byte-order sha256 "
             "(written by ledger scoreboard)")
 
 
@@ -521,10 +522,14 @@ def update_summary(path: Path, board: dict, ldir: Path, generated_at: str, allow
             data[k] = v
     crashed = (f", {r['stage_b_crashed_after_boot']} of them booted and later crashed"
                if r["stage_b_crashed_after_boot"] else "")
-    headline = ((f"Cold Stage A {r['stage_a_passed']}/{r['total']} rows, {d['stage_a_passed']}/{d['total']} distinct; "
-                 if complete else "Cold Stage A coverage incomplete; ") +
-
-                f"Stage B {r['stage_b_live_vi']}/{r['total']} rows vi_irqs>0{crashed} (latest main 60f). "
+    split = r["total"] != d["total"]
+    cold = f"Cold Stage A {r['stage_a_passed']}/{r['total']}"
+    if split:
+        cold += f" rows, {d['stage_a_passed']}/{d['total']} distinct"
+    if not complete:
+        cold = "Cold Stage A coverage incomplete"
+    unit = " rows" if split else ""
+    headline = (f"{cold}. Stage B {r['stage_b_live_vi']}/{r['total']}{unit} vi_irqs>0{crashed} (latest main 60f). "
                 f"Corpus ledger {generated_at}.")
     if r["stage_b_crashed_after_boot"] and PANIC_HOOK_NOTE not in ledger_block:
         # Written once, by the first scoreboard that counts panic-hook rows, so
@@ -828,12 +833,17 @@ def cmd_funnel(args) -> None:
     state = state_of(conn, index)
     funnel = views.funnel_both(state, index)
     total = len(views.index_keys(state, index))
-    print(f"distinct ROMs (of {total}), then [index rows (of {len(index)})] while the index lists byte-order twins")
-    print(f"{'fn64 sha':10s} {'A':>4s} {'B':>4s} {'C':>4s} {'NU':>4s} {'D1+':>4s} {'D2':>3s}   [rows: A    B    C   NU D1+ D2]  last run")
+    split = total != len(index)
+    suffix = f", then [index rows (of {len(index)})]" if split else ""
+    print(f"distinct ROMs (of {total}){suffix}")
+    columns = "   [rows: A    B    C   NU D1+ D2]" if split else ""
+    print(f"{'fn64 sha':10s} {'A':>4s} {'B':>4s} {'C':>4s} {'NU':>4s} {'D1+':>4s} {'D2':>3s}{columns}  last run")
     for f in funnel:
         r = f["rows"]
-        print(f"{(f['sha'] or '?')[:8]:10s} {f['A']:4d} {f['B']:4d} {f['C']:4d} {f['NU']:4d} {f['D1']:4d} {f['D2']:3d}   "
-              f"[      {r['A']:3d} {r['B']:4d} {r['C']:4d} {r['NU']:4d} {r['D1']:3d} {r['D2']:2d}]  #{f['run_id']} {f['kind']} {f['label']}")
+        counts = (f"   [      {r['A']:3d} {r['B']:4d} {r['C']:4d} {r['NU']:4d} {r['D1']:3d} {r['D2']:2d}]"
+                  if split else "")
+        print(f"{(f['sha'] or '?')[:8]:10s} {f['A']:4d} {f['B']:4d} {f['C']:4d} {f['NU']:4d} {f['D1']:4d} {f['D2']:3d}"
+              f"{counts}  #{f['run_id']} {f['kind']} {f['label']}")
     warn_unaliased(conn, index)
 
 

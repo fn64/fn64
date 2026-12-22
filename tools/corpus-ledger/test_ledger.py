@@ -1768,7 +1768,9 @@ class RecordTests(unittest.TestCase):
         data = json.loads(summary.read_text())
         self.assertEqual((data["stage_a_passed"], data["stage_a_total"], data["stage_b_live_vi"]), (2, 5, 4))
         # The note is regenerated: a hand-kept split in it went stale.
-        self.assertEqual(data["stage_a_distinct"], {"passed": 2, "total": 5, "note": "5 index rows dedupe to 5 distinct ROMs by "
+        self.assertNotIn("rows", data["ledger"]["headline"])
+        self.assertEqual(data["ledger"]["headline"].count("2/5"), 1)
+        self.assertEqual(data["stage_a_distinct"], {"passed": 2, "total": 5, "note": "5 distinct ROMs by "
                                                     "normalized-byte-order sha256 (written by ledger scoreboard)"})
         for k in ("stage_a_provenance", "stage_d_playable", "status_summary"):
             self.assertEqual(data[k], hand[k], k)

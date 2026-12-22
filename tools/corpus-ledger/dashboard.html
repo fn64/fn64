@@ -146,11 +146,12 @@ function drawHistory(){const q=$('h-q').value.toLowerCase().trim();if(!q){$('h-h
   el('td',{class:'sig mono',text:sigText(x[8])})))}
 $('h-q').addEventListener('input',drawHistory);
 // (e) funnel
-function drawFunnel(){const t=$('f-t');const head=el('tr',{},...['fn64 sha','last run','ROMs [rows]','A','B','C','NU','D1+','D2'].map(x=>el('th',{text:x})));
- const bar=(n,total,measured,rows)=>el('td',{title:`${n} of ${total} ROMs (${measured} measured); ${rows} index rows`},el('div',{class:'bar'},
-  el('i',{style:`width:${Math.round(160*n/total)}px`}),el('span',{class:'mono',text:n}),el('span',{class:'mono dim',text:`[${rows}]`})));
+function drawFunnel(){const t=$('f-t'),split=D.funnel.some(f=>f.total!==f.rows.total);
+ const head=el('tr',{},...['fn64 sha','last run',split?'ROMs [rows]':'ROMs','A','B','C','NU','D1+','D2'].map(x=>el('th',{text:x})));
+ const bar=(n,total,measured,rows)=>el('td',{title:`${n} of ${total} ROMs (${measured} measured)`+(split?`, ${rows} index rows`:'')},el('div',{class:'bar'},
+  el('i',{style:`width:${Math.round(160*n/total)}px`}),el('span',{class:'mono',text:n}),el('span',{class:'mono dim',text:split?`[${rows}]`:''})));
  t.replaceChildren(el('thead',{},head),el('tbody',{},...D.funnel.map(f=>el('tr',{},el('td',{},el('code',{text:short(f.sha)})),el('td',{class:'dim',text:`#${f.run_id} ${f.kind} ${f.label}`}),
-  el('td',{class:'num',text:`${f.total} [${f.rows.total}]`}),bar(f.A,f.total,f.measured.A,f.rows.A),bar(f.B,f.total,f.measured.B,f.rows.B),bar(f.C,f.total,f.measured.C,f.rows.C),
+  el('td',{class:'num',text:split?`${f.total} [${f.rows.total}]`:f.total}),bar(f.A,f.total,f.measured.A,f.rows.A),bar(f.B,f.total,f.measured.B,f.rows.B),bar(f.C,f.total,f.measured.C,f.rows.C),
   bar(f.NU,f.total,f.measured.NU,f.rows.NU),bar(f.D1,f.total,f.measured.D,f.rows.D1),bar(f.D2,f.total,f.measured.D,f.rows.D2)))))
  $('f-ev').textContent=D.evidence_only.length?`Evidence only, not counted: ${D.evidence_only.map(e=>`#${e.run_id} ${e.kind} (${e.reason})`).join('; ')}`:''}
 // perf

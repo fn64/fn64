@@ -436,8 +436,8 @@ adds each ROM's links.
 beside the ledger with Stage A, B, C, NU and D counts over distinct ROMs
 (normalized sha256) and the index-row projection. With a unique index, both
 JSON projections use the normalized results, including measurements stored
-only under a retired twin's key. The CLI prints one count per metric for
-that index. B, C and NU come from the latest main-scope result of their run
+only under a retired twin's key. The CLI, ledger headline and dashboard funnel each show one count per
+metric for that index. B, C and NU come from the latest main-scope result of their run
 kind, and D from the latest measured Stage D tier. The scoreboard's Stage A
 reference is cold discovery. The matrix and funnel retain the original run
 history. For a unique index, the funnel also uses normalized results for

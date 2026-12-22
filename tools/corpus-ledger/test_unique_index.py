@@ -175,6 +175,10 @@ class UniqueIndexTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 row = next(line for line in result.stdout.splitlines() if "stage_d_playable" in line)
                 self.assertEqual(row.split("stage_d_playable")[1].strip(), expected)
+                result = cli("funnel")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("[rows:" in result.stdout, index is self.index)
+                self.assertEqual("[index rows" in result.stdout, index is self.index)
 
             result = cli("rom", SWAPPED[:12])
             self.assertEqual(result.returncode, 0, result.stderr)
