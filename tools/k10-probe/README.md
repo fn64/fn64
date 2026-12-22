@@ -61,7 +61,7 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --only-guest-kernel   exit without running when the boot is HostKernel (only with --host-kernel)
     --diag-entry-count TICKS  diagnostic: CP0 Count at game entry (default 0;
                           docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry)
-    --diag-ipl3-stage2    diagnostic: also leave the IPL3 build's stage 2 in low RDRAM, the osCicId
+    --diag-ipl3-stage2    diagnostic: report the installed IPL3 build's stage 2 in low RDRAM, the osCicId
                           it stores and its SP DMEM/IMEM exit state
                           (docs/HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3)
     --host-kernel         diagnostic: HostKernel when discovery binds a whole kernel core. The

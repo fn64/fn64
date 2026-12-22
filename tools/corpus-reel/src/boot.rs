@@ -175,7 +175,7 @@ pub struct BootOptions {
     /// Diagnostic: CP0 Count at game entry, in Count ticks (46.875 MHz).
     /// `None` keeps 0 (docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry).
     pub diag_entry_count: Option<u32>,
-    /// Diagnostic: also leave the IPL3 build's stage 2 in low RDRAM, the
+    /// Diagnostic: report the IPL3 build's stage 2 in low RDRAM, the
     /// `osCicId` it stores and its SP DMEM/IMEM exit state
     /// (docs/HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3).
     pub diag_ipl3_stage2: bool,
@@ -384,8 +384,8 @@ pub fn boot_with_program(
     eprintln!("[{log_tag}] tv_type={tv_type:?}");
     fn64_abi::configure_tv_type(tv_type);
     fn64_abi::load_rom(rom.bytes.clone());
+    let sp = fn64_abi::install_ipl3_sp_exit(&rom.bytes);
     if diag_ipl3_stage2 {
-        let sp = fn64_abi::diag_install_ipl3_sp_exit(&rom.bytes);
         eprintln!("[{log_tag}] diag_ipl3_stage2 sp_exit={sp}");
     }
     if let Some(vram) = running_thread_global {
@@ -465,8 +465,9 @@ pub fn boot_with_program(
     let mut bootstrap = install
         .begin_bootstrap_import_v1(&rom.bytes, fn64_cpu_runtime::RDRAM_LEN, tv_type)
         .expect("begin bootstrap");
+    let stage2 = bootstrap.install_ipl3_stage2();
     if diag_ipl3_stage2 {
-        match bootstrap.diag_install_ipl3_stage2() {
+        match stage2 {
             Some(written) => eprintln!(
                 "[{log_tag}] diag_ipl3_stage2 bytes={written} (re-applied boot globals; 6106 osCicId=6104 if applicable)"
             ),

@@ -710,14 +710,13 @@ that path.
 
 ## 14. Low RDRAM left by IPL3
 
-- **Decision:** by default fn64 writes only the IPL globals at `0x300`
-  (`IplBootGlobals`, `crates/fn64-runtime/src/boot_globals.rs`), and leaves
-  `osCicId` unwritten for the 6106/7106 build; `198edbda5` already retains
-  the 6103/7103 SP exit banks by default (`crates/fn64-abi/src/pi/ipl3_rsp.rs`).
-  `k10-probe --diag-ipl3-stage2` also writes each build's IPL3 stage 2 where
-  its copy loop puts it, `osCicId` 6104 for the 6106/7106 build, and SP DMEM
-  and IMEM as stage 2 leaves them (`Ipl3Build::stage2`, `Ipl3Build::sp_exit`,
-  `diag_install_ipl3_stage2`, `diag_install_ipl3_sp_exit`).
+- **Decision:** the shared corpus cold boot installs measured IPL3 stage 2
+  in low RDRAM before ROM publication, then restores the boot globals.
+  The 6106/7106 build writes 6104 to `osCicId`. After ROM load, install
+  measured SP exit banks, retaining the separate 6105/7105 RSP handoff.
+  Unmeasured images retain their existing boot state. The k10 probe flag
+  `--diag-ipl3-stage2` now reports the default installation.
+  See `Ipl3Build::stage2`, `Ipl3Build::sp_exit` and `tools/corpus-reel/src/boot.rs`.
 - **Sources:** local observations of each build's IPL3 bytes in the corpus
   (docs/CLEAN-ROOM.md, measured ROM observations). Each build copies ROM
   `[start, end)` from SP DMEM to KSEG1 RDRAM and jumps there: 6101
@@ -743,9 +742,8 @@ that path.
 - **Not modeled:** anything else IPL3 leaves outside low RDRAM and SP
   memory. Stage 2's other stores to the `0x300` globals stay with
   `IplBootGlobals`.
-- **Settle:** an A/B of the diagnostic arm on the corpus. If nothing
-  regresses, install stage 2 and the SP exit state by default and record
-  6104 as the 6106/7106 build's `osCicId`.
+- **Evidence:** the diagnostic A/B restored graphics on three targets and
+  retained ten protected passes. This panel does not establish corpus parity.
 
 ## 15. Direct cartridge write readback and expiry
 

@@ -849,17 +849,17 @@ impl<'a> BootstrapImportTransactionV1<'a> {
         })
     }
 
-    /// Diagnostic: also leave IPL3's stage 2 and its stores in low RDRAM
-    /// ([`fn64_runtime::diag_install_ipl3_stage2`]). Must run before any ROM
-    /// publication so diagnostic low-RDRAM writes cannot silently overwrite a
+    /// Leave IPL3's stage 2 and its stores in low RDRAM
+    /// ([`fn64_runtime::install_ipl3_stage2`]). Must run before any ROM
+    /// publication so low-RDRAM writes cannot silently overwrite a
     /// published image. Returns the stage 2 bytes written, or `None` for an
     /// IPL3 build whose stage 2 is unmeasured.
-    pub fn diag_install_ipl3_stage2(&mut self) -> Option<usize> {
+    pub fn install_ipl3_stage2(&mut self) -> Option<usize> {
         assert!(
             self.publications.is_empty(),
-            "diag_install_ipl3_stage2 must run before any ROM publication"
+            "install_ipl3_stage2 must run before any ROM publication"
         );
-        fn64_runtime::diag_install_ipl3_stage2(self.rom, self.tv_type, &mut self.storage)
+        fn64_runtime::install_ipl3_stage2(self.rom, self.tv_type, &mut self.storage)
     }
 
     pub fn publish_ipl3_cartridge_dma(&mut self) -> Result<(), BootstrapImportErrorV1> {

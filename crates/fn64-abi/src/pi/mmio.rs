@@ -111,10 +111,10 @@ fn publish_normalized_rom_image_for_shards(bytes: &[u8]) {
     let _ = bytes;
 }
 
-/// Diagnostic: leave SP DMEM and IMEM as the ROM's IPL3 build leaves them
+/// Leave SP DMEM and IMEM as the ROM's IPL3 build leaves them
 /// ([`fn64_runtime::Ipl3Build::sp_exit`]). Call after [`load_rom`]. Returns
 /// whether the build's SP exit state is measured.
-pub fn diag_install_ipl3_sp_exit(rom: &[u8]) -> bool {
+pub fn install_ipl3_sp_exit(rom: &[u8]) -> bool {
     let Some(exit) = fn64_runtime::Ipl3Build::identify(rom).sp_exit() else {
         return false;
     };

@@ -84,7 +84,7 @@ pub enum Ipl3Build {
     Cic6102Or7101,
     Cic6103Or7103,
     Cic6105Or7105,
-    /// Its second stage is encrypted in ROM, so its stores are unmeasured.
+    /// Its encrypted second stage stores 6104 as osCicId.
     Cic6106Or7106,
     /// Absent from the measured corpus.
     Cic7102,
@@ -138,9 +138,8 @@ impl Ipl3Build {
             Self::Cic6103Or7103 => CicIdStore::Writes(6103),
             Self::Cic6105Or7105 => CicIdStore::Writes(6105),
             Self::Cic6102Or7101 => CicIdStore::NotWritten,
-            Self::Cic6106Or7106 | Self::Cic7102 | Self::Cic6101 | Self::Unrecognized => {
-                CicIdStore::Unmeasured
-            }
+            Self::Cic6106Or7106 => CicIdStore::Writes(CIC_6106_STAGE2_OS_CIC_ID),
+            Self::Cic7102 | Self::Cic6101 | Self::Unrecognized => CicIdStore::Unmeasured,
         }
     }
 
@@ -227,18 +226,17 @@ const CIC_6106_SEED: u32 = 0x85;
 const IPL3_STAGE2_KEY_MULTIPLIER: u32 = 0x0260_bcd5;
 
 /// `osCicId` the decrypted CIC-6106 stage 2 stores (an `addiu` of 6104 and a
-/// `sw` to `0xa000_0310`). [`Ipl3Build::os_cic_id`] still reports the build
-/// unmeasured until the diagnostic arm's A/B decides the default.
+/// `sw` to `0xa000_0310`).
 pub const CIC_6106_STAGE2_OS_CIC_ID: u32 = 6104;
 
-/// Diagnostic: what IPL3 leaves in low RDRAM beyond [`IplBootGlobals`]: its
+/// What IPL3 leaves in low RDRAM beyond [`IplBootGlobals`]: its
 /// stage 2 and, for the CIC-6106 build, the `osCicId` that stage 2 stores.
 /// Re-applies `IplBootGlobals::cold(tv_type, build)` afterwards so a stage-2
 /// image spanning past `0x300` (CIC-6105/7105 covers `0x4..0x338`) does not
 /// clobber `osTvType`..`osMemSize`, matching hardware where stage 2 stores
 /// those globals after copying itself. Returns the bytes of stage 2 written,
 /// or `None` when the build's stage 2 is unmeasured.
-pub fn diag_install_ipl3_stage2(rom: &[u8], tv_type: TvType, storage: &mut [u8]) -> Option<usize> {
+pub fn install_ipl3_stage2(rom: &[u8], tv_type: TvType, storage: &mut [u8]) -> Option<usize> {
     install_stage2_for_build(Ipl3Build::identify(rom), rom, tv_type, storage)
 }
 
@@ -257,7 +255,7 @@ fn install_stage2_for_build(
     let required = stage2_end.max(IPL_BOOT_GLOBAL_STORAGE_END);
     assert!(
         storage.len() >= required,
-        "diag_install_ipl3_stage2 requires RDRAM storage through 0x{required:x}, got 0x{:x} bytes",
+        "install_ipl3_stage2 requires RDRAM storage through 0x{required:x}, got 0x{:x} bytes",
         storage.len()
     );
     let mut view = RdramViewMut::from_storage(storage);
@@ -273,9 +271,6 @@ fn install_stage2_for_build(
     // which fn64 leaves zero; clear it after stage 2 so CIC-6105/7105's
     // 0x4..0x338 copy does not leave stage-2 code in `osVersion`.
     view.write_u32(OS_VERSION_ADDR, 0);
-    if build == Ipl3Build::Cic6106Or7106 {
-        view.write_u32(OS_CIC_ID_ADDR, CIC_6106_STAGE2_OS_CIC_ID);
-    }
     Some(image.len())
 }
 
@@ -542,8 +537,8 @@ mod tests {
         assert_eq!(Ipl3Build::Cic6102Or7101.os_cic_id(), CicIdStore::NotWritten);
         assert_eq!(Ipl3Build::Cic6103Or7103.os_cic_id(), CicIdStore::Writes(6103));
         assert_eq!(Ipl3Build::Cic6105Or7105.os_cic_id(), CicIdStore::Writes(6105));
+        assert_eq!(Ipl3Build::Cic6106Or7106.os_cic_id(), CicIdStore::Writes(6104));
         for unmeasured in [
-            Ipl3Build::Cic6106Or7106,
             Ipl3Build::Cic7102,
             Ipl3Build::Cic6101,
             Ipl3Build::Unrecognized,

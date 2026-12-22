@@ -926,9 +926,11 @@ from the unencrypted IPL3 code of three builds in the permitted corpus: the
 6103/7103 build stores `osCicId = 6103` at `0x8000_0310`; the 6105/7105 build
 stores `osCicId = 6105` and also writes the RDRAM size to `0x8000_03F0` before
 copying it to `osMemSize`; the 6102/7101 build never writes `osCicId`. The
-6106/7106 second stage is encrypted in ROM. The 6101 and 7102 low-memory
-stores remain unmeasured. Those builds (and any unrecognized IPL3) receive only the common words and
-installation reports the unmeasured build on stderr (`CicIdStore::Unmeasured`). Every measured build also stores the
+6106/7106 second stage, decrypted as described in [the IPL3 notes](HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3),
+stores `osCicId = 6104`. The shared corpus boot retains measured stage 2
+bytes and SP exit banks. For 6101, 7102 and unrecognized IPL3 builds,
+CIC-specific global stores remain unmeasured. Installation reports this
+on stderr (`CicIdStore::Unmeasured`). Every measured build also stores the
 PIF hand-off `s7` as `osVersion` at `0x8000_0314`; fn64 does not seed that word
 yet, so it stays zero until a public source fixes the retail `s7` value. Titles read `osCicId` directly:
 one 6105 title starts its main thread only when `osCicId == 6105`.

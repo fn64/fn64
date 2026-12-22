@@ -59,7 +59,7 @@ fn bootstrap_import_installs_complete_cold_ipl_globals() {
 
 #[test]
 #[should_panic(expected = "before any ROM publication")]
-fn diag_install_ipl3_stage2_rejects_calls_after_rom_publication() {
+fn install_ipl3_stage2_rejects_calls_after_rom_publication() {
     let expected_word = 0x2402_0001;
     let install = bootstrap_test_install(expected_word);
     let mut rom = vec![0; 0x40];
@@ -67,11 +67,11 @@ fn diag_install_ipl3_stage2_rejects_calls_after_rom_publication() {
     let mut transaction = install
         .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
         .unwrap();
-    assert_eq!(transaction.diag_install_ipl3_stage2(), None);
+    assert_eq!(transaction.install_ipl3_stage2(), None);
     transaction
         .publish_resident_rom_image(0x20, 0x8000_7000, 4)
         .unwrap();
-    let _ = transaction.diag_install_ipl3_stage2();
+    let _ = transaction.install_ipl3_stage2();
 }
 
 #[test]
