@@ -196,6 +196,10 @@ pub(crate) unsafe fn deliver_ai_buffer(
         )
     }));
 
+    if let Some(id) = dma_id {
+        crate::ai_stages::note_ai_admitted(rdram_guard.storage(), id, start, byte_len);
+    }
+
     AUDIO_DIGEST_CAPTURE.with(|cell| {
         let mut capture = cell.borrow_mut();
         if let Some(bytes) = capture.as_mut() {

@@ -2831,6 +2831,7 @@ unsafe fn read_offset_word(rdram: *mut u8, base_offset: u32, extra_offset: u32) 
 }
 
 mod ai;
+mod ai_stages;
 mod cache;
 /// The counter tree declared as DATA -- every counter names its parent, and
 /// children summing above their parent is a hard error that refuses to print
@@ -2881,6 +2882,7 @@ mod voice;
 pub mod write_barrier;
 
 pub use ai::*;
+pub use ai_stages::{audio_stage_counts, set_audio_stage_census_enabled, AudioStageCounts};
 pub use cache::*;
 pub use debug::*;
 pub use dispatch::*;

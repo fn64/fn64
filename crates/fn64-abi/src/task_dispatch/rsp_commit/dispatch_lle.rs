@@ -172,6 +172,10 @@ unsafe fn run_segment(
         },
     };
     let pollable = !matches!(segment, Segment::Atomic);
+    // Read before the run, as `dispatch_raw_rsp_start` does: the program may
+    // overwrite its own task header.
+    let audio_task_header = crate::ai_stages::armed()
+        && fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK;
     let first_slice = matches!(segment, Segment::Start);
     let mut initial_imem = imem;
     let mut initial_generation = imem_generation;
@@ -396,6 +400,11 @@ unsafe fn run_segment(
     census_unpopulated_sp_dma(&mut machine);
     drop(machine);
 
+    if crate::ai_stages::armed() {
+        // SAFETY: the allocation the machine just ran against; its borrow ended above.
+        let rdram_guard = unsafe { crate::rdram_view::ProcessRdram::new(rdram, rdram_len) };
+        crate::ai_stages::note_rsp_writes(rdram_guard.storage(), &rdram_writes, audio_task_header);
+    }
     commit_rsp_rdram_writes(
         RspWriterCommitSourceV1::Interpreter { owner },
         &rdram_writes,

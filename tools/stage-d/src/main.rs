@@ -84,6 +84,7 @@ struct Args {
     stop_on_divergence_from: Option<Vec<String>>,
     device_trace: bool,
     diag_census: bool,
+    audio_stages: bool,
     /// The shell's save directory layout; `None` keeps the cartridge save in memory.
     save_dir: Option<PathBuf>,
     controller_pak: bool,
@@ -91,7 +92,7 @@ struct Args {
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash] \
-[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census] \
+[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census] [--audio-stages] \
 [--save-dir <dir> [--controller-pak]]";
 
 fn parse_args() -> Args {
@@ -107,6 +108,7 @@ fn parse_args() -> Args {
     let mut stop_on_divergence_from = None;
     let mut device_trace = false;
     let mut diag_census = false;
+    let mut audio_stages = false;
     let mut save_dir = None;
     let mut controller_pak = false;
     let mut it = std::env::args().skip(1);
@@ -123,6 +125,7 @@ fn parse_args() -> Args {
             "--ffmpeg" => ffmpeg = Some(PathBuf::from(value("--ffmpeg"))),
             "--device-trace" => device_trace = true,
             "--diag-census" => diag_census = true,
+            "--audio-stages" => audio_stages = true,
             "--save-dir" => save_dir = Some(PathBuf::from(value("--save-dir"))),
             "--controller-pak" => controller_pak = true,
             "--stop-on-divergence-from" => {
@@ -172,6 +175,7 @@ fn parse_args() -> Args {
         stop_on_divergence_from,
         device_trace,
         diag_census,
+        audio_stages,
         save_dir,
         controller_pak,
     }
@@ -294,6 +298,8 @@ struct Run {
     cap_kind: &'static str,
     emulation_secs: f64,
     save: Option<SaveState>,
+    /// `--audio-stages`: one cumulative row per completed 60-field bucket.
+    audio_stages: Option<Vec<Vec<u64>>>,
 }
 
 #[derive(Serialize)]
@@ -350,7 +356,51 @@ fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Re
     };
     let tmp = args.out_dir.join("run.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(&record).map_err(std::io::Error::other)?)?;
-    std::fs::rename(tmp, args.out_dir.join("run.json"))
+    std::fs::rename(tmp, args.out_dir.join("run.json"))?;
+    // Secondary evidence, like the census: a failed write never costs run.json.
+    if let Some(rows) = &run.audio_stages {
+        let tmp = args.out_dir.join("audio-stages.json.tmp");
+        let wrote = std::fs::write(&tmp, audio_stages_json(rows).to_string())
+            .and_then(|()| std::fs::rename(tmp, args.out_dir.join("audio-stages.json")));
+        if let Err(e) = wrote {
+            let _ = writeln!(std::io::stderr(), "[stage-d] audio-stages.json write failed: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Output-side counts that lead each `--audio-stages` row, before
+/// [`fn64_abi::AudioStageCounts::COLUMNS`].
+const AUDIO_OUTPUT_COLUMNS: [&str; 6] =
+    ["ai_buffers", "backend_buffers", "samples", "nonzero_samples", "audio_tasks", "other_tasks"];
+
+fn audio_stage_row(
+    output: fn64_abi::AudioOutputStats,
+    tasks: fn64_abi::RspTaskStarts,
+    stages: fn64_abi::AudioStageCounts,
+) -> Vec<u64> {
+    let mut row = vec![
+        output.ai_buffers,
+        output.backend_buffers,
+        output.samples,
+        output.nonzero_samples,
+        tasks.audio(),
+        tasks.shim.other + tasks.raw_kick.other,
+    ];
+    row.extend(stages.row());
+    row
+}
+
+/// Counts only: nothing here names the ROM, a path or an address.
+fn audio_stages_json(rows: &[Vec<u64>]) -> serde_json::Value {
+    let columns: Vec<_> =
+        AUDIO_OUTPUT_COLUMNS.iter().chain(fn64_abi::AudioStageCounts::COLUMNS).collect();
+    serde_json::json!({
+        "schema": "fn64.stage-d.audio-stages.v1",
+        "fields_per_row": driver::FIELDS_PER_SECOND,
+        "columns": columns,
+        "cumulative": rows,
+    })
 }
 
 /// Same contract as corpus-reel's hook: finalize before unwinding (a second
@@ -550,6 +600,7 @@ fn main() {
         cap_kind: "thread_cpu",
         emulation_secs: 0.0,
         save: None,
+        audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
     install_panic_hook();
@@ -638,6 +689,9 @@ fn main() {
 
     if args.device_trace {
         fn64_abi::set_device_trace_enabled(true);
+    }
+    if args.audio_stages {
+        fn64_abi::set_audio_stage_census_enabled(true);
     }
     let mut census: Vec<serde_json::Value> = Vec::new();
 
@@ -733,12 +787,15 @@ fn main() {
         let changed = latest.drain();
         let (gfx_tasks, _) = fn64_abi::task_counts();
         let audio_stats = fn64_abi::audio_output_stats();
+        let audio_stage_row = fn64_abi::audio_stage_counts()
+            .map(|stages| audio_stage_row(audio_stats, fn64_abi::rsp_task_starts(), stages));
         let ai_rate_hz = fn64_abi::ai_rate_hz().unwrap_or(0);
         let si_dma = fn64_abi::device_trace_summary().si_dma_started;
         let snap = args.snap_every_fields > 0
             && (field / args.snap_every_fields) != ((field + delta) / args.snap_every_fields);
         with_run(|run| {
             run.emulation_secs = budget.used_secs();
+            let audio_stages = &mut run.audio_stages;
             let t = &mut run.trace;
             t.gfx_tasks = gfx_tasks;
             if t.ai_rate_changes.last().map_or(0, |&(_, hz)| hz) != ai_rate_hz {
@@ -759,6 +816,9 @@ fn main() {
                     t.ai_buffers.push(audio_stats.ai_buffers);
                     t.audio_nonzero.push(audio_stats.nonzero_samples);
                     t.si_dma.push(si_dma);
+                    if let (Some(rows), Some(row)) = (audio_stages.as_mut(), &audio_stage_row) {
+                        rows.push(row.clone());
+                    }
                 }
             }
         });
@@ -849,5 +909,39 @@ fn main() {
 fn write_census(census: &fn64_diag::CensusFile) {
     if let Err(e) = census.write_snapshot() {
         let _ = writeln!(std::io::stderr(), "[stage-d] diag-census.json write failed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_stage_rows_line_up_with_their_columns_and_carry_only_counts() {
+        let output = fn64_abi::AudioOutputStats {
+            ai_buffers: 1,
+            backend_buffers: 2,
+            samples: 3,
+            nonzero_samples: 4,
+            min: Some(-5),
+            max: Some(5),
+        };
+        let mut tasks = fn64_abi::RspTaskStarts::default();
+        (tasks.shim.audio, tasks.raw_kick.audio) = (2, 3);
+        (tasks.shim.other, tasks.raw_kick.other, tasks.raw_kick.gfx) = (4, 5, 99);
+        let stages = fn64_abi::AudioStageCounts { silent_rsp_zero: 7, ..Default::default() };
+
+        let json = audio_stages_json(&[audio_stage_row(output, tasks, stages)]);
+        let columns = json["columns"].as_array().unwrap();
+        let row = json["cumulative"][0].as_array().unwrap();
+        assert_eq!(columns.len(), row.len());
+        let value = |name: &str| row[columns.iter().position(|c| c == name).unwrap()].as_u64().unwrap();
+        assert_eq!(value("ai_buffers"), 1);
+        assert_eq!(value("nonzero_samples"), 4);
+        assert_eq!(value("audio_tasks"), 5);
+        assert_eq!(value("other_tasks"), 9);
+        assert_eq!(value("silent_rsp_zero"), 7);
+        assert_eq!(value("dropped_dmas"), 0);
+        assert_eq!(json.as_object().unwrap().len(), 4, "schema, bucket size, columns, counts");
     }
 }

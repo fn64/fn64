@@ -1159,6 +1159,7 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     //    `fn64-abi` and `fn64-runtime`.
     crate::si::reset_for_session();
     crate::ai::reset_for_session();
+    crate::ai_stages::reset_for_session();
     crate::vi::reset_for_session();
     crate::system::reset_for_session();
     crate::pi::reset_device_advance_census_for_session();

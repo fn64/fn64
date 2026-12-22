@@ -727,6 +727,7 @@ mod tests {
             host.runtime_rdram_len = rdram.len();
         });
 
+        crate::set_audio_stage_census_enabled(true);
         let mut task = ctx_zeroed();
         task.r4 = 0x8000_0000 + HEADER as u64;
         unsafe {
@@ -749,6 +750,16 @@ mod tests {
             *captured.lock().unwrap_or_else(|error| error.into_inner()),
             [0x1234, -292, 0, 0],
             "host PCM must be the exact samples written by the live RSP image"
+        );
+        assert_eq!(
+            crate::audio_stage_counts(),
+            Some(crate::AudioStageCounts {
+                rsp_audio_halfwords: 4,
+                rsp_audio_nonzero_halfwords: 2,
+                loud_rsp: 1,
+                ..Default::default()
+            }),
+            "the stage census sees the shim path as an audio task feeding AI"
         );
     }
 
