@@ -14,6 +14,7 @@ import tempfile
 import types
 import threading
 import time
+import tomllib
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2039,8 +2040,9 @@ class StageDCoverageTests(NightlyCase):
             night.job_state("census-default")["status"] = status
             self.assertIn("has not finished", self.refused(night))
         night.job_state("census-default")["status"] = "done"
-        night.roms_limit = 4
-        self.assertIn("--roms", self.refused(night))
+        for limit in (4, 0):
+            night.roms_limit = limit
+            self.assertIn("--roms", self.refused(night))
         night.roms_limit = None
         (first, *rest), over = self.entries, {}
         for entries, over, want in (
@@ -2069,7 +2071,9 @@ class StageDCoverageTests(NightlyCase):
             ([census, {**cov, "coverage": "most"}], "coverage must be"),
             ([census, {**cov, "coverage": None}], "coverage must be"),
             ([{**census, "coverage": "all"}], "coverage must be"),
-            ([census, {**cov, "id": "stage-d"}], "its own id"),
+            *(([census, {**cov, "id": jid}], "its own id") for jid in
+              ("stage-d", "stage-a", "aot-parity", "src", "reel-src", "pin-tickets", "no-census", "failed")),
+            *(([census, {**cov, "id": jid}], "not \\[a-z0-9-\\]") for jid in ("Stage-D", "SRC", "Reel-Src", "FAILED")),
             ([census, {**cov, "record": {"kind": "stage-d", "scope": "main"}}], "takes no record"),
             ([census, {**cov, "reuse": False}], "takes no reuse"),
             ([census, {**cov, "skip_if_sha_unchanged": True}], "takes no skip_if_sha_unchanged"),
@@ -2080,13 +2084,71 @@ class StageDCoverageTests(NightlyCase):
             ([census, {**cov, "id": "other"}, {**cov, "select_from": "other"}], "whole-index census"),
         ]
         for jobs, msg in bad:
-            with self.subTest(msg):
+            with self.subTest(msg, id=jobs[-1]["id"]):
                 self.queue(jobs)
                 with self.assertRaisesRegex(nightly.NightlyError, msg):
                     nightly.load_queue()
         self.queue([census, cov])
         self.assertEqual(nightly.load_queue()["jobs"], [census, cov])
         self.assertFalse(any("coverage" in j for j in nightly.DEFAULT_QUEUE["jobs"]))
+
+    def epoch_night(self, date):
+        """A censused night whose Stage D driver is a stub leaving one capture, and its Stage D directory."""
+        night = self.censused(date)
+        binary = Path(self.tmp.name) / "stage-d-bin"
+        binary.write_text("build 1")
+        night.state["binaries"]["stage-d"] = str(binary)
+        self.captured = mock.Mock(side_effect=lambda *_a, **_k: nightly.private_dir(night.dir / "stage-d-all" / "runs" / "x"))
+        patcher = mock.patch.object(night, "run_command", self.captured)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return night, night.src() / "tools/stage-d", binary
+
+    def test_a_coverage_job_resumes_only_on_its_frozen_epoch(self):
+        night, sd, binary = self.epoch_night("p1")
+        jdir, job = night.dir / "stage-d-all", night.jobs()[-1]
+        files = {"binary_sha": binary, "policy_id": sd / "policy/explore.toml", "criteria_id": sd / "criteria.toml",
+                 "scorer_id": sd / "stage_d.py"}
+        epoch = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
+        seed = str(tomllib.loads(files["policy_id"].read_text())["seed"])
+        for name, path in files.items():
+            with self.subTest(name):
+                shutil.rmtree(jdir, ignore_errors=True)
+                self.captured.reset_mock()
+                night.run_stage_d(job)
+                night.run_stage_d(job)
+                self.assertEqual(self.captured.call_count, 2)
+                receipt = json.loads((jdir / "coverage.json").read_text())
+                self.assertEqual((receipt["epoch"], receipt["seed"]), (epoch, seed))
+                good = path.read_bytes()
+                path.write_bytes(good + b"\n# changed\n")
+                refusal = f"coverage refused: {name} changed since this job started"
+                with self.assertRaisesRegex(nightly.NightlyError, refusal):
+                    night.run_stage_d(job)
+                # The old file back does not vouch for the captures.
+                path.write_bytes(good)
+                with self.assertRaisesRegex(nightly.NightlyError, refusal):
+                    night.run_stage_d(job)
+                self.assertEqual(self.captured.call_count, 2)
+        shutil.rmtree(jdir)
+        night.run_stage_d(job)
+        policy = files["policy_id"]
+        policy.write_text(re.sub(r"(?m)^seed = .*$", "seed = 987654", policy.read_text()))
+        with self.assertRaisesRegex(nightly.NightlyError, "coverage refused: policy_id, seed changed"):
+            night.run_stage_d(job)
+
+    def test_a_coverage_job_refuses_a_version_changed_under_it_and_captures_of_no_known_epoch(self):
+        night, sd, _ = self.epoch_night("p2")
+        jdir, job = night.dir / "stage-d-all", night.jobs()[-1]
+        nightly.private_dir(jdir / "runs" / "x")
+        with self.assertRaisesRegex(nightly.NightlyError, "captures of an unrecorded epoch"):
+            night.run_stage_d(job)
+        self.captured.assert_not_called()
+        shutil.rmtree(jdir)
+        self.captured.side_effect = lambda *_a, **_k: (sd / "criteria.toml").write_text("changed = 1\n")
+        with self.assertRaisesRegex(nightly.NightlyError, "coverage refused: criteria_id changed"):
+            night.run_stage_d(job)
+        self.captured.assert_called_once()
 
     def test_a_coverage_run_stays_beside_the_normal_stage_d_run_and_out_of_the_ledger(self):
         import sqlite3
@@ -2125,8 +2187,18 @@ class StageDCoverageTests(NightlyCase):
         section = report.split("## Stage D coverage: stage-d-all (explicit; not in the counts above or the ledger)\n", 1)[1].split("\n## ")[0]
         self.assertIn("Scope: all 4 inputs of the overridden index, from the complete census-default census", section)
         self.assertIn("D0 4, D1 4, D2 4 of 4; no record: 0.", section)
+        receipt = json.loads((night.dir / "stage-d-all" / "coverage.json").read_text())
+        self.assertEqual(receipt["epoch"]["binary_sha"], hashlib.sha256(fake.read_bytes()).hexdigest())
+        self.assertEqual(set(receipt["epoch"]), {"binary_sha", "policy_id", "criteria_id", "scorer_id"})
+        for name, digest in receipt["epoch"].items():
+            self.assertIn(f"{name} `{digest}`", section)
+        self.assertIn(f"; seed {receipt['seed']}.", section)
         for private in (*(rom[:12] for rom in self.MATRIX), "rom1", self.tmp.name):
             self.assertNotIn(private, section)
+        # Every name the night itself makes that a job id could spell is refused as a coverage id.
+        made = {p.name.casefold() for p in night.dir.iterdir()} - {j["id"] for j in night.jobs()}
+        self.assertLessEqual({"src", "reel-src"}, made)
+        self.assertEqual({n for n in made if re.fullmatch(r"[a-z0-9-]+", n)} - nightly.NIGHT_NAMES, set())
 
 
 if __name__ == "__main__":

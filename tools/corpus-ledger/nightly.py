@@ -70,6 +70,9 @@ JOB_KINDS = ("census", "stage-d", "command", "perf", "stage-a", "cohort", "aot-p
 COVERAGE_ALL = "all"
 COVERAGE_SCHEMA = "fn64.nightly-stage-d-coverage.v1"
 COVERAGE_RECEIPT = "coverage.json"
+# Names a night uses in its own directory that a job id can spell, casefolded: macOS volumes ignore
+# case, so a job called `failed` has the FAILED marker's path. Every report deletes reel-src.
+NIGHT_NAMES = frozenset({"src", "reel-src", "pin-tickets", "no-census", "failed"})
 POLL_S = 15
 PAUSE_GRACE_S = 900
 # A `fn64-discover build-aot-probe --profile` value (build_profile.rs).
@@ -297,9 +300,9 @@ def check_coverage_job(path: Path, job: dict) -> None:
     jid = job["id"]
     if job["kind"] != "stage-d" or job["coverage"] != COVERAGE_ALL:
         raise NightlyError(f"{path}: job {jid}: coverage must be {COVERAGE_ALL!r}, on a stage-d job")
-    if jid == "stage-d":
-        raise NightlyError(f"{path}: job {jid}: a coverage job needs its own id; the corpus reel and AOT parity read "
-                           "the night's stage-d directory as the normal Stage D run")
+    if jid.casefold() in NIGHT_NAMES | {j["id"] for j in DEFAULT_QUEUE["jobs"]}:
+        raise NightlyError(f"{path}: job {jid}: a coverage job needs its own id; the night, the corpus reel or AOT "
+                           "parity uses that directory for something else")
     if extra := [k for k in ("record", "reuse", "skip_if_sha_unchanged") if k in job]:
         raise NightlyError(f"{path}: job {jid}: a coverage job takes no {', '.join(extra)}: it measures every input "
                            "afresh and stays out of the ledger")
@@ -548,6 +551,8 @@ class Night:
         bin_dir = private_dir(sd / "target/release")
         shutil.copy2(stage_d_bin, bin_dir / "fn64-stage-d")
         out = private_dir(self.dir / job["id"])
+        if coverage:
+            self.hold_coverage_epoch(job, sd)
         crit_path = sd / "criteria.toml"
         policy_path = sd / "policy/explore.toml"
         crit = tomllib.loads(crit_path.read_text())
@@ -633,6 +638,8 @@ class Night:
             cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
                    "--max-parallel", str(self.slots), "--load-ceiling", str(self.q["load_ceiling"])]
             self.run_command(job, cmd, cwd=src)
+        if coverage:
+            self.hold_coverage_epoch(job, sd)
         self.record(job, out, flags="", binary=bin_dir / "fn64-stage-d",
                     knobs=f"nightly {self.dir.name}, stage_d.py run", described=keyed)
         return [out]
@@ -764,7 +771,7 @@ class Night:
 
         if job.get("coverage") != COVERAGE_ALL:
             refuse("unknown scope")
-        if self.roms_limit:
+        if self.roms_limit is not None:
             refuse("--roms cuts the index, so the night cannot cover all of it")
         src_job = job.get("select_from")
         if not src_job or self.state["jobs"].get(src_job, {}).get("status") != "done":
@@ -811,10 +818,33 @@ class Night:
             "census_classes": dict(collections.Counter(map(_census_class, rows))),
         }
         path = private_dir(self.dir / job["id"]) / COVERAGE_RECEIPT
-        if path.exists() and json.loads(path.read_text()) != receipt:
+        prior = json.loads(path.read_text()) if path.exists() else {}
+        if changed := prior.get("changed"):
+            refuse(f"{', '.join(changed)} changed since this job started; use a new night")
+        frozen = {k: prior.pop(k) for k in ("epoch", "seed") if k in prior}
+        if prior and prior != receipt:
             refuse("the index or the census changed since this job started; use a new night")
-        write_json(path, receipt)
+        if not frozen and (path.parent / "runs").exists():
+            refuse("its directory has captures of an unrecorded epoch; use a new night")
+        write_json(path, receipt | frozen)
         return [{"sha256": sha, "path": index[sha]["path"], "cart_id": index[sha].get("cart_id")} for sha in sorted(index)]
+
+    def hold_coverage_epoch(self, job: dict, sd: Path) -> None:
+        """Freeze the job's epoch in its receipt, or stop when it is not the frozen one. stage_d.py keeps
+        any capture it finds, whatever made it, so once a version changed the job never resumes, even
+        with the old file back: captures of both may be there."""
+        path = self.dir / job["id"] / COVERAGE_RECEIPT
+        receipt, now = json.loads(path.read_text()), stage_d_epoch(sd)
+        if "epoch" not in receipt:
+            write_json(path, receipt | now)
+            return
+        changed = [k for k, v in now["epoch"].items() if v != receipt["epoch"][k]]
+        if now["seed"] != receipt["seed"]:
+            changed.append("seed")
+        if changed:
+            write_json(path, receipt | {"changed": changed})
+            raise NightlyError(f"{job['id']}: coverage refused: {', '.join(changed)} changed since this job started; "
+                               "use a new night")
 
     def run_perf(self, job: dict) -> list[Path]:
         return self.night_module("nightly_perf").PerfJob(self, job).run()
@@ -1188,6 +1218,15 @@ def stage_d_identity(sha: str, crit: dict, policy_path: Path, crit_path: Path | 
     }
 
 
+def stage_d_epoch(sd: Path) -> dict:
+    """What a coverage aggregate was measured with: the sha256 of each file stage_d.py runs, reads or
+    is, in its own directory `sd`, and the policy's seed."""
+    policy_path = sd / "policy/explore.toml"
+    return {"epoch": {"binary_sha": file_sha256(sd / "target/release/fn64-stage-d"), "policy_id": file_sha256(policy_path),
+                      "criteria_id": file_sha256(sd / "criteria.toml"), "scorer_id": file_sha256(sd / "stage_d.py")},
+            "seed": str(tomllib.loads(policy_path.read_text()).get("seed", "1"))}
+
+
 STAGE_D_BAD_BLOCKERS = frozenset({
     "timeout",
     "probe_timeout",
@@ -1526,12 +1565,15 @@ def coverage_section(night: Night, job: dict) -> list[str]:
     if night.job_state(job["id"])["status"] != "done" or not (jdir / COVERAGE_RECEIPT).is_file():
         return ["Not finished: no coverage result."]
     receipt, summary = (json.loads((jdir / name).read_text()) for name in (COVERAGE_RECEIPT, "summary.json"))
+    if "epoch" not in receipt:
+        return ["Totals withheld: the result names no epoch."]
     unmeasured = summary["blockers"].get("no_record", 0)
     classes = "; ".join(f"{name}: {n}" for name, n in sorted(receipt["census_classes"].items()))
     return [f"Scope: all {receipt['selected']} inputs of the {'authorized' if receipt['index_is_default'] else 'overridden'} "
             f"index, from the complete {receipt['census_job']} census at this sha ({classes}).",
             f"D0 {summary['d0_survived']}, D1 {summary['d1_input_responsive']}, D2 {summary['d2_sustained_play']} "
             f"of {summary['roms']}; no record: {unmeasured}.",
+            "Epoch: " + ", ".join(f"{k} `{v}`" for k, v in receipt["epoch"].items()) + f"; seed {receipt['seed']}.",
             "The normal Stage D job runs only the ROMs that rendered gfx, so do not compare these totals with its own."]
 
 

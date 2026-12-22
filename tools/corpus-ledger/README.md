@@ -63,19 +63,33 @@ The job starts only when its census is complete:
   `census-default`'s settings, no `roms_file` and no `diff_against`.
 - The census has exactly one well-formed row, at the night's sha, for each
   index entry. A malformed, missing, duplicate or foreign row stops the job, as
-  does a malformed or duplicate index entry, or `--roms`. A row with no
-  counters (the probe timed out) is well-formed, and its ROM runs.
-- Any `coverage` value but `"all"` is refused. So is the id `stage-d`, whose
-  directory the reel and AOT parity read, and any `record`, `reuse` or
-  `skip_if_sha_unchanged` key.
+  does a malformed or duplicate index entry, or any `--roms`, 0 included. A row
+  with no counters (the probe timed out) is well-formed, and its ROM runs.
+- Any `coverage` value but `"all"` is refused, and so is any `record`, `reuse`
+  or `skip_if_sha_unchanged` key.
+- The job id must be its own. Every id in the default queue is refused: the
+  reel and AOT parity read `stage-d` and `stage-a`. So are the night's own names
+  `src`, `reel-src` (each report deletes it), `pin-tickets`, `no-census` and
+  `failed` (the `FAILED` marker, where the volume ignores case).
 
-Refusals carry counts, never a ROM hash or path. Results stay in
-`<night>/<job id>/`. `coverage.json` there records the scope, the sha, digests
-of the census and the index, and how many inputs fell in each gfx and
-non-uniform class. `selection.json` has the pool `nightly-coverage-all`. The
-report gives the totals in a section of their own. Do not pass this directory
-to `ledger.py record` or `stage_d.py scoreboard`: neither knows its scope, and
-its totals are not comparable with a Stage C selection.
+`coverage.json` freezes the epoch before the first capture: `binary_sha`,
+`policy_id`, `criteria_id` and `scorer_id`, plus `seed`. Each is the sha256 of
+the file the job uses: the `fn64-stage-d` binary it runs, `policy/explore.toml`,
+`criteria.toml` and `stage_d.py`. The job checks them again when it resumes and
+when its captures end. `stage_d.py` keeps any capture it finds, so a changed
+version stops the job for good, even if the old file comes back: use a new
+`--date`. Captures with no recorded epoch are refused too. This `scorer_id` is
+not `tools/stage-d/paired.py`'s, which also covers `paired.py`; do not compare
+the two.
+
+Refusals carry counts and version names, never a ROM hash or path. Results
+stay in `<night>/<job id>/`. `coverage.json` there records the scope, the sha,
+digests of the census and the index, the epoch and seed, and how many inputs
+fell in each gfx and non-uniform class. `selection.json` has the pool
+`nightly-coverage-all`. The report gives the totals, with their epoch and seed,
+in a section of their own. Do not pass this directory to `ledger.py record` or
+`stage_d.py scoreboard`: neither knows its scope, and its totals are not
+comparable with a Stage C selection.
 
 The job can also sit in the live queue. It still records nothing, but there a
 refusal, or a window that closes on it, marks that night FAILED.
