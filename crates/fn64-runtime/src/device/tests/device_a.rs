@@ -1827,6 +1827,9 @@ use super::*;
             (0x1fd0_0000, PiDeviceAddress::Dom1Addr3Offset(0)),
             (0x4f04_cc30, PiDeviceAddress::Dom1Addr3Offset(0x2f34_cc30)),
             (0x7fff_fffe, PiDeviceAddress::Dom1Addr3Offset(0x602f_fffe)),
+            (0x8000_0000, PiDeviceAddress::Dom1Addr3Offset(0x6030_0000)),
+            (0xcf04_dc30, PiDeviceAddress::Dom1Addr3Offset(0xaf34_dc30)),
+            (0xffff_fffe, PiDeviceAddress::Dom1Addr3Offset(0xe02f_fffe)),
         ] {
             let mut fabric = fabric();
             fabric.write_mmio(PI_CART_ADDR_REG, physical).unwrap();
@@ -1835,7 +1838,7 @@ use super::*;
             assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), physical);
         }
 
-        for physical in [0x07ff_ffff, 0x1fc0_0000, 0x1fcf_fffe, 0x8000_0000] {
+        for physical in [0x07ff_ffff, 0x1fc0_0000, 0x1fcf_fffe] {
             let mut fabric = fabric();
             fabric.write_mmio(PI_CART_ADDR_REG, physical).unwrap();
             assert_eq!(
@@ -1849,7 +1852,7 @@ use super::*;
         for (physical, device) in [
             (0x0fff_ffff, PiDeviceAddress::SramOffset(0x07ff_ffff)),
             (0x1fbf_ffff, PiDeviceAddress::RomOffset(0x0fbf_ffff)),
-            (0x7fff_ffff, PiDeviceAddress::Dom1Addr3Offset(0x602f_ffff)),
+            (0xffff_ffff, PiDeviceAddress::Dom1Addr3Offset(0xe02f_ffff)),
         ] {
             let mut fabric = fabric();
             fabric.write_mmio(PI_CART_ADDR_REG, physical).unwrap();
@@ -1944,8 +1947,8 @@ use super::*;
             (PiDeviceAddress::RomOffset(0x0fbf_ffff), 2),
             (PiDeviceAddress::SramOffset(0x07ff_ffff), 2),
             (PiDeviceAddress::RomOffset(0x0fbf_ffff), u32::MAX),
-            (PiDeviceAddress::Dom1Addr3Offset(0x6030_0000), 1),
-            (PiDeviceAddress::Dom1Addr3Offset(0x602f_ffff), 2),
+            (PiDeviceAddress::Dom1Addr3Offset(0xe030_0000), 1),
+            (PiDeviceAddress::Dom1Addr3Offset(0xe02f_ffff), 2),
         ] {
             let mut fabric = fabric();
             assert_eq!(

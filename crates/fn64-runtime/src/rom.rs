@@ -187,7 +187,7 @@ impl DmaMemory for ProcessDmaMemory<'_> {
 pub enum PiDeviceAddress {
     RomOffset(u32),
     SramOffset(u32),
-    /// Offset into Domain-1 Address-3 (`0x1FD0_0000..0x8000_0000`), where a
+    /// Offset into Domain-1 Address-3 (`0x1FD0_0000..=0xFFFF_FFFF`), where a
     /// retail cartridge decodes nothing: reads return open bus and writes
     /// are discarded (ISC ares `n64/pi/bus.hpp` `busRead`/`busWrite`).
     Dom1Addr3Offset(u32),
@@ -989,6 +989,32 @@ mod tests {
         );
         assert_eq!(completion.len, 8);
         assert!((0..8).all(|k| rdram.read_bu(RdramAddr::from_offset(0x20 + k)) == 0x5A));
+    }
+
+    #[test]
+    fn dom1_addr3_dma_above_2gib_reads_open_bus_and_discards_writes() {
+        let mut dma = PiDma::new(InMemoryRom::new(vec![0xAAu8; 0x100]));
+        let mut rdram = Rdram::new(64);
+        for (bus, expected) in [
+            (0x8000_0000u32, [0x00, 0x00, 0x00, 0x02]),
+            (0xcf04_dc30, [0xdc, 0x30, 0xdc, 0x32]),
+            (0xffff_fffe, [0xff, 0xfe, 0x00, 0x00]),
+        ] {
+            let device = PiDeviceAddress::Dom1Addr3Offset(bus - PI_DOM1_ADDR3_BASE);
+            let ram = RdramAddr::from_offset(0x10);
+            dma.start_dma(&mut rdram, DmaDirection::ToRdram, ram, device, 4);
+            let read: Vec<u8> = (0..4)
+                .map(|k| rdram.read_bu(RdramAddr::from_offset(0x10 + k)))
+                .collect();
+            assert_eq!(read, expected, "bus {bus:#010x}");
+
+            let completion = dma.start_dma(&mut rdram, DmaDirection::FromRdram, ram, device, 4);
+            assert_eq!(completion.len, 4);
+            let kept: Vec<u8> = (0..4)
+                .map(|k| rdram.read_bu(RdramAddr::from_offset(0x10 + k)))
+                .collect();
+            assert_eq!(kept, expected, "a discarded write leaves RDRAM alone");
+        }
     }
 
     #[test]
