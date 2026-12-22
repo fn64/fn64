@@ -394,7 +394,25 @@ def parse_test_args(args: list[str]) -> tuple[set[str], set[str], bool, bool]:
     return packages, features, all_features, workspace
 
 
-def lint_command_gates(lane: dict) -> list[str]:
+def turns_on_kept(members: dict, package: str, feature: str, seen: set | None = None) -> bool:
+    """True when enabling package/feature enables KEPT_FEATURE, following feature edges into
+    other workspace crates."""
+    seen = set() if seen is None else seen
+    if feature == KEPT_FEATURE:
+        return True
+    if (package, feature) in seen or package not in members:
+        return False
+    seen.add((package, feature))
+    for edge in members[package]["features"].get(feature, []):
+        if edge.startswith("dep:"):
+            continue
+        other, _, name = edge.rpartition("/")
+        if turns_on_kept(members, other.removesuffix("?") or package, name, seen):
+            return True
+    return False
+
+
+def lint_command_gates(lane: dict, members: dict) -> list[str]:
     """An affected-scope gate may leave out a feature combination, never a crate's default
     configuration or the dynamic-mapped-runtime one."""
     problems: list[str] = []
@@ -410,12 +428,15 @@ def lint_command_gates(lane: dict) -> list[str]:
             problems.append(f"{where}: command affected_gate {gate!r} is not one of {', '.join(COMMAND_GATE)}")
         if gate != "skip":
             continue
-        packages, features, _, _ = parse_test_args(args)
+        packages, features, all_features, _ = parse_test_args(args)
+        enabled = {(p, f.split("/")[-1]) for p in packages for f in features if "/" not in f or f.split("/")[0] == p}
+        if all_features:
+            enabled |= {(p, f) for p in packages & set(members) for f in members[p]["features"]}
         if lane.get("local", "full") == "fast":
             problems.append(f"{where}: a fast lane's command cannot skip: the train's --fast gate would land without it")
         if tuple(args[:2]) != TEST_VERB or not set(args) & set(FEATURE_FLAGS):
             problems.append(f"{where}: only a feature combination's test command can skip")
-        if any(f.split("/")[-1] == KEPT_FEATURE for f in features):
+        if any(turns_on_kept(members, p, f) for p, f in sorted(enabled)):
             problems.append(f"{where}: {KEPT_FEATURE} stays on the affected gate")
         for package in sorted(packages - default_kept):
             problems.append(f"{where}: {package} has no default configuration left on the affected gate in this lane")
@@ -489,7 +510,7 @@ def lint(data: dict, metadata: dict) -> list[str]:
                 tested_features |= {(p, f) for f in feature_closure(members[p], on)}
 
     for lane in data["lanes"]:
-        problems += lint_command_gates(lane)
+        problems += lint_command_gates(lane, members)
     for lane in data["lanes"]:
         for command in lane["commands"]:
             for os_name in all_oses(data):
@@ -596,16 +617,20 @@ def self_test() -> int:
     assert any("used twice" in p for p in lint(dict(data2, lanes=data2["lanes"] * 2), meta))
     default = {"args": ["nextest", "run", "-p", "p"]}
     combo = {"args": ["nextest", "run", "-p", "p", "--features", "f"], "affected_gate": "skip"}
-    assert lint_command_gates({"name": "l", "commands": [default, combo]}) == []
+    assert lint_command_gates({"name": "l", "commands": [default, combo]}, {}) == []
     for commands, want in (
         ([combo], "no default configuration"),
         ([dict(default, affected_gate="skip")], "only a feature combination"),
         ([default, dict(combo, args=[*default["args"], "--features", KEPT_FEATURE])], "stays on the affected gate"),
         ([default, dict(combo, affected_gate="shadow")], "command affected_gate 'shadow'"),
     ):
-        got = lint_command_gates({"name": "l", "commands": commands})
+        got = lint_command_gates({"name": "l", "commands": commands}, {})
         assert any(want in p for p in got), (want, got)
-    assert any("fast lane" in p for p in lint_command_gates({"name": "l", "local": "fast", "commands": [default, combo]}))
+    assert any("fast lane" in p for p in lint_command_gates({"name": "l", "local": "fast", "commands": [default, combo]}, {}))
+    forwards = {"p": {"features": {"f": ["q/g"]}}, "q": {"features": {"g": [f"r/{KEPT_FEATURE}"]}}}
+    every = dict(combo, args=[*default["args"], "--all-features"])
+    got = lint_command_gates({"name": "l", "commands": [default, every]}, forwards)
+    assert any("stays on the affected gate" in p for p in got), ("--all-features reaching it through other crates", got)
     plan_a = {"mode": "affected", "crates": ["a"]}
     assert affected_policy({"name": "s", "affected_gate": "skip"}, plan_a, {}) == "skip"
     assert affected_policy({"name": "s", "affected_gate": "skip"}, plan_a, {"FN64_GATE_PLAN": "/p"}) == "run", "a replay skipped a lane"

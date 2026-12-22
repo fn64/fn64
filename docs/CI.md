@@ -116,7 +116,8 @@ workspace test run also leaves out a skipped lane's crates, unless the branch ch
 
 A command takes `affected_gate: skip` too, for a feature combination that only full-scope gates
 run. The receipt lists it as `<lane>:feature-combos`. The lint allows it only on a test command
-with a feature flag, never on `dynamic-mapped-runtime`, and only when the same lane keeps that
+with a feature flag, never on one that turns on `dynamic-mapped-runtime` (by name, through
+`--all-features`, or through another crate's feature), and only when the same lane keeps that
 crate's default configuration. GitHub CI and the nightly ignore `affected_gate`. Its receipt lists it under `skipped_lanes`
 with `watcher_owed: true`: main-watch's `--full` gate owes that lane on the landed `main`. Only an
 affected-scope receipt may carry `skipped_lanes`. Such a receipt counts only while main-watch is
