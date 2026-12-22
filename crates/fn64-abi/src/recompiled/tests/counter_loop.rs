@@ -507,3 +507,50 @@ fn a_loop_without_an_idle_horizon_stays_single_stepped() {
         "an idle-drain priority has no horizon"
     );
 }
+
+/// Warm a non-idle loop, then arm Compare between dispatches. The loop has
+/// three straight instructions and a branch pair, so both a straight exit
+/// and a match inside the pair are reachable without a cache miss.
+#[test]
+fn dynamic_compare_deadline_bounds_ip7_delivery() {
+    let handler = 0x8000_0180;
+    let code = [
+        (LOOP_PC - 12, 0x3C0A_3400), // lui t2,0x3400
+        (LOOP_PC - 8, 0x354A_8001),  // ori t2,t2,IM7|IE
+        (LOOP_PC - 4, 0x408A_6000),  // mtc0 t2,Status
+        (LOOP_PC, ADDIU_T0),
+        (LOOP_PC + 4, ADDIU_T0),
+        (LOOP_PC + 8, ADDIU_T0),
+        (LOOP_PC + 12, 0x1000_FFFC), // b LOOP_PC
+        (LOOP_PC + 16, ADDIU_T0),
+        (handler, 0x256B_0001), // addiu t3,t3,1
+        (handler + 4, B_SELF),
+        (handler + 8, 0),
+    ];
+    for ticks in 1..=10 {
+        let guest = Guest::boot(&code, LOOP_PC - 12, 0, 4096);
+        for _ in 0..4 {
+            guest.step();
+        }
+        let deadline = with_executor(|e| {
+            e.write_cp0_compare(e.cp0_count().wrapping_add(ticks));
+            e.cp0_compare_match_instant().get()
+        });
+        let mut checkpoint = guest.step();
+        while checkpoint.at < deadline {
+            let next = guest.step();
+            assert!(next.at > checkpoint.at);
+            checkpoint = next;
+        }
+        assert!(with_executor(|e| e.cp0_timer_pending()));
+        assert!(
+            checkpoint.at <= deadline + 1,
+            "IP7 at {}, due {deadline}",
+            checkpoint.at
+        );
+        let delivered = guest.step();
+        assert_eq!(delivered.cpu.gprs[T3], 1);
+        assert_eq!(delivered.cpu.gprs[T0], checkpoint.cpu.gprs[T0]);
+        assert_ne!(delivered.cpu.cop0_cause & 0x8000, 0);
+    }
+}

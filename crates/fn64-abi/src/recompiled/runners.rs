@@ -1471,7 +1471,17 @@ fn run_catalog_block_program_dynamic(
         clean_handoff::clear_proven_clean_for_next_reconcile();
         // After interrupt sampling, which can suspend this coroutine.
         let tlb_at_start = load_shared_tlb(ctx);
+        // IP7 is sampled between slices. Leave room for an indivisible
+        // branch and delay slot without widening the canonical work limit.
         let budget = live.next_dispatch_budget();
+        let until_compare = with_executor(|executor| {
+            executor.cp0_compare_match_instant().get() - executor.sim_time()
+        });
+        let horizon = u32::try_from(until_compare)
+            .unwrap_or(u32::MAX)
+            .max(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS);
+        let budget = InstructionBudget::new(budget.get().min(horizon))
+            .expect("both dispatch limits are positive");
         let mut dispatched = dispatch_unified_catalog_slice(live, target, budget, ctx, mem)
                 .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
         // Every slice, not only one whose final TLB differs: a slice can map
