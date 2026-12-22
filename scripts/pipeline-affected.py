@@ -21,6 +21,10 @@ mode `--workspace` becomes `-p <each affected crate>` (dropping `--exclude NAME`
 it names), a command naming `-p` crates runs only if one of them is affected, and anything not
 cargo (python lints, `cargo deny`) is unchanged, except a full-only family step with no cargo in
 it, which is skipped. It prints the command, or nothing to skip it.
+
+`test_skip` in an affected plan names crates whose tests only full-scope gates run: those a
+feature lane with `affected_gate: skip` (.github/ci/feature-lanes.json) tests, unless the branch
+changed the crate itself. `--workspace` test commands leave them out; clippy, check and build do not.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES = ROOT / ".github" / "ci" / "affected-rules.json"
+LANES = ROOT / ".github" / "ci" / "feature-lanes.json"
 
 
 def glob_match(path: str, pattern: str) -> bool:
@@ -112,8 +117,21 @@ def referenced_by(path: str, crate_dirs: dict[str, str]) -> set[str]:
     return found
 
 
+def full_only_test_crates(lanes: dict) -> set[str]:
+    """Crates tested by a lane that an affected-scope gate skips."""
+    out: set[str] = set()
+    for lane in lanes["lanes"]:
+        if lane.get("affected_gate") != "skip":
+            continue
+        for command in lane["commands"]:
+            args = command["args"]
+            if args[:2] == ["nextest", "run"]:
+                out.update(args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-p", "--package"))
+    return out
+
+
 def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: dict[str, set[str]],
-              refs=referenced_by) -> dict:
+              refs=referenced_by, full_only: frozenset[str] | set[str] = frozenset()) -> dict:
     seeds: set[str] = set()
     for path in files:
         kind, detail = classify(path, rules, crate_dirs)
@@ -124,7 +142,8 @@ def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: d
         elif kind == "inert" and not path.endswith(".md"):
             seeds.update(refs(path, crate_dirs))
     crates = sorted(reverse_closure(deps, seeds))
-    return {"mode": "affected", "reason": "", "crates": crates, "changed": len(files), "seeds": sorted(seeds)}
+    return {"mode": "affected", "reason": "", "crates": crates, "changed": len(files), "seeds": sorted(seeds),
+            "test_skip": sorted((set(crates) & full_only) - seeds)}
 
 
 def plan(base: str | None, force_full: bool, head: str | None = None) -> dict:
@@ -138,7 +157,8 @@ def plan(base: str | None, force_full: bool, head: str | None = None) -> dict:
     meta = json.loads(subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, capture_output=True, text=True, check=True).stdout)
     crate_dirs, deps = workspace_graph(meta)
-    result = make_plan(changed_files(base, head), json.loads(RULES.read_text()), crate_dirs, deps)
+    result = make_plan(changed_files(base, head), json.loads(RULES.read_text()), crate_dirs, deps,
+                       full_only=full_only_test_crates(json.loads(LANES.read_text())))
     result["base"] = base
     return result
 
@@ -151,7 +171,7 @@ def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] |
         return None if family == "full" else tokens
     crates = set(pl["crates"])
     if "--workspace" in tokens:
-        excluded: set[str] = set()
+        excluded: set[str] = set(pl.get("test_skip", [])) if tokens[1:2] in (["nextest"], ["test"]) else set()
         rest: list[str] = []
         i = 0
         while i < len(tokens):
@@ -228,6 +248,20 @@ def self_test() -> int:
     assert rewrite("cargo deny check", pl) == "cargo deny check"
     assert rewrite("scripts/check-tool-workspaces.sh", pl, "clippy") == "scripts/check-tool-workspaces.sh"
     assert rewrite("cargo check --workspace --target x86_64-pc-windows-msvc -q", {"mode": "affected", "crates": []}) is None
+    skipping = {"lanes": [{"affected_gate": "skip", "commands": [{"args": ["nextest", "run", "-p", "c"]}]},
+                          {"affected_gate": "shadow", "commands": [{"args": ["nextest", "run", "-p", "b"]}]}]}
+    assert full_only_test_crates(skipping) == {"c"}
+    def skip_plan(*files):
+        return make_plan(list(files), rules, dirs, deps, lambda path, _dirs: set(), {"c"})
+    reached = skip_plan("crates/a/src/lib.rs")
+    assert (reached["crates"], reached["test_skip"]) == (["a", "b", "c"], ["c"])
+    assert skip_plan("crates/a/src/lib.rs", "crates/c/src/x.rs")["test_skip"] == [], "a changed crate runs its own tests"
+    assert rewrite("cargo nextest run --workspace", reached) == "cargo nextest run -p a -p b"
+    assert rewrite("cargo test --workspace --no-run", reached) == "cargo test -p a -p b --no-run"
+    assert rewrite("cargo clippy --workspace --all-targets", reached) == "cargo clippy -p a -p b -p c --all-targets"
+    assert rewrite("cargo nextest run --workspace", full) == "cargo nextest run --workspace"
+    real_lanes = full_only_test_crates(json.loads(LANES.read_text()))
+    assert "fn64-rt64-characterization" in real_lanes, real_lanes
     real_plan = {"mode": "affected", "reason": "", "crates": ["fn64-abi", "fn64-diag"], "changed": 1}
     steps = subprocess.run([sys.executable, str(ROOT / "scripts" / "pipeline-ci-steps.py"), "--with-family"],
                            capture_output=True, text=True, check=True).stdout.splitlines()
@@ -275,7 +309,8 @@ def main(argv: list[str]) -> int:
         elif pl["mode"] == "full":
             print(f"full: {pl['reason'] or 'whole workspace'}")
         else:
-            print(f"affected: {len(pl['crates'])} crates from {pl['changed']} changed files ({', '.join(pl.get('seeds', []))})")
+            owed = f"; tests left to the full gate: {', '.join(pl['test_skip'])}" if pl.get("test_skip") else ""
+            print(f"affected: {len(pl['crates'])} crates from {pl['changed']} changed files ({', '.join(pl.get('seeds', []))}){owed}")
         return 0
     out = rewrite(shlex.join(ns.command) if len(ns.command) > 1 else ns.command[0], json.loads(Path(ns.plan).read_text()), ns.family)
     if out:
