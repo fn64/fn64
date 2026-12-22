@@ -178,7 +178,7 @@ def _speed(job, night, sha: str, env: dict, tools):
         return job.speed(entry, Path(entry["path"]), play, 60, tools, night.src())
 
 
-class NightlyTests(unittest.TestCase):
+class NightlyCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -228,6 +228,8 @@ class NightlyTests(unittest.TestCase):
         night.save()
         return night
 
+
+class NightlyTests(NightlyCase):
     def test_the_default_perf_preset_is_one_build_aot_probe_accepts(self):
         src = (REPO / "crates/fn64-discover/src/commands/gate_rom_recompile/build_profile.rs").read_text()
         body = re.search(r"enum BuildProfile \{(.*?)\}", src, re.S).group(1)
@@ -1934,6 +1936,197 @@ class NightlyTests(unittest.TestCase):
             {"dynamic_complete": False},
         ):
             self.assertFalse(nightly_aot_parity._is_verified_parity_raw({**good, **bad_mut}), bad_mut)
+
+
+class StageDCoverageTests(NightlyCase):
+    """`coverage`: "all" on a Stage D job, over four synthetic inputs: gfx x nonuniform."""
+
+    MATRIX = {"1" * 64: (9, 5), "2" * 64: (9, -1), "3" * 64: (0, 5), "4" * 64: (0, -1)}
+    CENSUS = {"id": "census-default", "kind": "census", "priority": 10, "enabled": True, "args": [], "diag_census": True,
+              "record": {"kind": "census-600f", "scope": "main"}}
+    COVERAGE = {"id": "stage-d-all", "kind": "stage-d", "priority": 90, "enabled": True, "select_from": "census-default",
+                "coverage": "all"}
+
+    def setUp(self):
+        super().setUp()
+        self.index = Path(self.tmp.name) / "index.json"
+        self.entries = [{"sha256": rom, "path": f"{self.tmp.name}/roms/rom{rom[0]}.z64", "cart_id": f"C{rom[0]}"}
+                        for rom in self.MATRIX]
+        self.write_index(self.entries)
+
+    def write_index(self, entries, **over):
+        self.index.write_text(json.dumps({"entries": entries, "total": len(entries), **over}))
+
+    def row(self, rom, **over):
+        gfx, first = self.MATRIX.get(rom, (1, 1))
+        return {"sha256": rom, "fn64_sha": self.sha, "rc": 0, "vi_fields": 600, "vi_irqs": 600, "blank": first < 0,
+                "unique_presents": 9, "gfx_tasks": gfx, "audio_tasks": 1, "first_gfx_field": 3 if gfx else -1,
+                "first_nonuniform_field": first, "elapsed": 1.0, "counters_from": "done", **over}
+
+    def censused(self, date, rows=None, text=None, jobs=None):
+        self.queue(jobs or [self.CENSUS, self.COVERAGE])
+        night = self.night(date)
+        rows = [self.row(rom) for rom in self.MATRIX] if rows is None else rows
+        path = nightly.private_dir(night.dir / "census-default") / "census-600f.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows) if text is None else text)
+        night.job_state("census-default")["status"] = "done"
+        night.save()
+        return night
+
+    def refused(self, night):
+        with self.assertRaisesRegex(nightly.NightlyError, "^stage-d-all: coverage refused: ") as caught, \
+                mock.patch.object(night, "binary", side_effect=AssertionError("built before the inputs were checked")):
+            night.run_stage_d(night.jobs()[-1])
+        text = str(caught.exception)
+        for private in (*(rom[:12] for rom in self.MATRIX), "f" * 12, "rom1", self.tmp.name):
+            self.assertNotIn(private, text)
+        self.assertFalse((night.dir / "stage-d-all" / "selection.json").exists())
+        return text.removeprefix("stage-d-all: coverage refused: ")
+
+    def test_coverage_all_selects_the_whole_matrix_and_the_default_stays_stage_c(self):
+        night = self.censused("m1")
+        legacy = {k: v for k, v in self.COVERAGE.items() if k != "coverage"}
+        self.assertEqual([r["sha256"][0] for r in night.stage_c_roms(legacy)], ["1", "2"])
+        chosen = night.coverage_roms(self.COVERAGE)
+        self.assertEqual(chosen, self.entries)
+        receipt_path = night.dir / "stage-d-all" / "coverage.json"
+        receipt = json.loads(receipt_path.read_text())
+        self.assertEqual(receipt_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((receipt["coverage"], receipt["selected"], receipt["ledger"], receipt["index_is_default"]),
+                         ("all", 4, False, False))
+        self.assertEqual(receipt["census_classes"], {"gfx, nonuniform": 1, "gfx, uniform": 1, "no gfx, nonuniform": 1,
+                                                     "no gfx, uniform": 1})
+        for private in (*self.MATRIX, "rom1", self.tmp.name):
+            self.assertNotIn(private, receipt_path.read_text())
+        # A resumed job accepts the same inputs and refuses changed ones.
+        self.assertEqual(night.coverage_roms(self.COVERAGE), chosen)
+        self.write_index([{**e, "cart_id": "other"} for e in self.entries])
+        with self.assertRaisesRegex(nightly.NightlyError, "changed since this job started"):
+            night.coverage_roms(self.COVERAGE)
+
+    def test_coverage_keeps_a_censused_input_whose_probe_reported_no_counters(self):
+        rows = [self.row(rom) for rom in self.MATRIX]
+        rows[3] = {"sha256": "4" * 64, "fn64_sha": self.sha, "rc": -999, "diag": [], "census": []}
+        night = self.censused("m2", rows)
+        self.assertEqual(len(night.coverage_roms(self.COVERAGE)), 4)
+        self.assertEqual(json.loads((night.dir / "stage-d-all" / "coverage.json").read_text())["census_classes"]["no counters"], 1)
+
+    def test_coverage_refuses_census_rows_that_are_not_exactly_the_index(self):
+        good = [self.row(rom) for rom in self.MATRIX]
+        lines = [json.dumps(r) + "\n" for r in good]
+        cases = {
+            "missing: 1": dict(rows=good[:3]),
+            "missing: 4": dict(rows=[]),
+            "duplicate: 1": dict(rows=[*good, good[0]]),
+            "outside the index: 1": dict(rows=[*good, self.row("f" * 64)]),
+            "at another sha: 1": dict(rows=[*good[:3], {**good[3], "fn64_sha": "0" * 40}]),
+            "malformed: 1, missing: 1": dict(text="".join(lines)[:-20]),
+            "malformed: 2, missing: 2": dict(rows=[*good[:2], ["x"], {**good[3], "sha256": "4" * 12}]),
+        }
+        for bad in ({"gfx_tasks": None}, {"gfx_tasks": True}, {"gfx_tasks": -1}, {"gfx_tasks": "9"}, {"blank": 0},
+                    {"first_nonuniform_field": -2}, {"rc": None}, {"counters_from": "guess"}, {"fn64_sha": None}):
+            cases[f"malformed: 1, missing: 1 {bad}"] = dict(rows=[*good[:3], {**good[3], **bad}])
+        partial = {k: v for k, v in good[3].items() if k != "counters_from"}
+        cases["malformed: 1, missing: 1 (partial)"] = dict(rows=[*good[:3], partial])
+        for i, (want, given) in enumerate(cases.items()):
+            with self.subTest(want):
+                got = self.refused(self.censused(f"r{i}", **given))
+                self.assertEqual(got, "census rows " + re.sub(r" [({].*", "", want))
+
+    def test_coverage_refuses_an_incomplete_census_a_cut_index_and_an_unknown_scope(self):
+        night = self.censused("i1")
+        for status in ("pending", "running", "incomplete", "failed"):
+            night.job_state("census-default")["status"] = status
+            self.assertIn("has not finished", self.refused(night))
+        night.job_state("census-default")["status"] = "done"
+        night.roms_limit = 4
+        self.assertIn("--roms", self.refused(night))
+        night.roms_limit = None
+        (first, *rest), over = self.entries, {}
+        for entries, over, want in (
+                ([first, *self.entries], {}, "1 duplicate index entries"),
+                ([{**first, "path": "rom1.z64"}, *rest], {}, "1 malformed index entries"),
+                ([{**first, "sha256": "1" * 12}, *rest], {}, "1 malformed index entries"),
+                (self.entries, {"total": 5}, "total does not match"),
+                ([], {}, "no entries"),
+                (rest, {}, "outside the index: 1")):
+            self.write_index(entries, **over)
+            self.assertIn(want, self.refused(night))
+        self.index.write_text("{")
+        self.assertIn("not JSON", self.refused(night))
+        self.index.unlink()
+        self.assertIn("cannot read", self.refused(night))
+        self.write_index(self.entries)
+        (night.dir / "census-default" / "census-600f.jsonl").unlink()
+        self.assertIn("cannot read", self.refused(night))
+        for scope in ("everything", None, True, ["all"]):
+            with self.assertRaisesRegex(nightly.NightlyError, "unknown scope"):
+                night.run_stage_d({**self.COVERAGE, "coverage": scope})
+
+    def test_the_queue_refuses_a_coverage_job_that_could_pass_for_the_normal_one(self):
+        cov, census = self.COVERAGE, self.CENSUS
+        bad = [
+            ([census, {**cov, "coverage": "most"}], "coverage must be"),
+            ([census, {**cov, "coverage": None}], "coverage must be"),
+            ([{**census, "coverage": "all"}], "coverage must be"),
+            ([census, {**cov, "id": "stage-d"}], "its own id"),
+            ([census, {**cov, "record": {"kind": "stage-d", "scope": "main"}}], "takes no record"),
+            ([census, {**cov, "reuse": False}], "takes no reuse"),
+            ([census, {**cov, "skip_if_sha_unchanged": True}], "takes no skip_if_sha_unchanged"),
+            ([census, {k: v for k, v in cov.items() if k != "select_from"}], "whole-index census"),
+            ([{**census, "roms_file": "/x/subset.json"}, cov], "whole-index census"),
+            ([{**census, "args": ["--host-kernel"]}, cov], "whole-index census"),
+            ([census, {**census, "id": "arm", "diff_against": "census-default"}, {**cov, "select_from": "arm"}], "whole-index census"),
+            ([census, {**cov, "id": "other"}, {**cov, "select_from": "other"}], "whole-index census"),
+        ]
+        for jobs, msg in bad:
+            with self.subTest(msg):
+                self.queue(jobs)
+                with self.assertRaisesRegex(nightly.NightlyError, msg):
+                    nightly.load_queue()
+        self.queue([census, cov])
+        self.assertEqual(nightly.load_queue()["jobs"], [census, cov])
+        self.assertFalse(any("coverage" in j for j in nightly.DEFAULT_QUEUE["jobs"]))
+
+    def test_a_coverage_run_stays_beside_the_normal_stage_d_run_and_out_of_the_ledger(self):
+        import sqlite3
+        root = Path(self.tmp.name)
+        fake, calls = root / "fake-stage-d", root / "calls.txt"
+        NightlyTests._write_fake_stage_d_script(fake)
+        normal = {"id": "stage-d", "kind": "stage-d", "priority": 30, "enabled": True, "select_from": "census-default",
+                  "record": {"kind": "stage-d", "scope": "main"}}
+        night = self.censused("e1", jobs=[self.CENSUS, normal, self.COVERAGE])
+        night.state["binaries"]["stage-d"] = str(fake)
+        crit = night.src() / "tools/stage-d/criteria.toml"
+        text = crit.read_text()
+        for key, short in (("driven_s = 180", 10), ("d1_horizon_s = 90", 5), ("probe_at_s = 100", 6), ("probe_len_s = 20", 4),
+                           ("late_window_s = 60", 4), ("stall_s = 30", 3)):
+            self.assertIn(key, text)
+            text = text.replace(key, f"{key.split(' = ')[0]} = {short}")
+        crit.write_text(text)
+        with mock.patch.dict(os.environ, {"SD_CALLS": str(calls)}), mock.patch.object(nightly, "POLL_S", 0.05):
+            self.assertTrue(night.run())
+        picked = {jid: json.loads((night.dir / jid / "selection.json").read_text()) for jid in ("stage-d", "stage-d-all")}
+        self.assertEqual({jid: (s["pool"], [r["sha256"][0] for r in s["roms"]]) for jid, s in picked.items()},
+                         {"stage-d": ("nightly", ["1", "2"]), "stage-d-all": ("nightly-coverage-all", ["1", "2", "3", "4"])})
+        self.assertEqual(sorted(json.loads((night.dir / "stage-d-all" / "verdicts.json").read_text())), sorted(self.MATRIX))
+        self.assertFalse((night.dir / "stage-d" / "coverage.json").exists())
+        # Every input ran afresh, though the ledger already held the normal job's two.
+        self.assertEqual({r: calls.read_text().count(f"rom{r}.z64") for r in "1234"}, {"1": 6, "2": 6, "3": 3, "4": 3})
+        self.assertEqual({k: night.state["jobs"]["stage-d-all"].get(k) for k in ("status", "run_id", "reused")},
+                         {"status": "done", "run_id": None, "reused": None})
+        db = sqlite3.connect(self.ldir / "ledger.sqlite")
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT r.label, COUNT(x.rom_sha256) FROM runs r JOIN results x USING (run_id) "
+                                    "GROUP BY r.run_id").fetchall(), [("nightly-e1-stage-d", 2)])
+        self.assertEqual(night.state["board_after"]["distinct"]["stage_d_playable"], 2)
+        report = (night.dir / "report.md").read_text()
+        self.assertIn("| D2 | 0/4 | 2/4 | +2 |", report)
+        section = report.split("## Stage D coverage: stage-d-all (explicit; not in the counts above or the ledger)\n", 1)[1].split("\n## ")[0]
+        self.assertIn("Scope: all 4 inputs of the overridden index, from the complete census-default census", section)
+        self.assertIn("D0 4, D1 4, D2 4 of 4; no record: 0.", section)
+        for private in (*(rom[:12] for rom in self.MATRIX), "rom1", self.tmp.name):
+            self.assertNotIn(private, section)
 
 
 if __name__ == "__main__":

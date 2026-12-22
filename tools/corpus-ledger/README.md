@@ -26,4 +26,61 @@ the store, `ledger.html` and `regressions.jsonl` live under
 - `legacy-sources.json`: outputs from before the ledger, with how each fn64 sha is known
 - `reconcile.py`: ledger counts against the numbers lanes reported
 
-Tests: `python3 tools/corpus-ledger/test_ledger.py`
+Tests: `python3 tools/corpus-ledger/test_ledger.py` and
+`python3 tools/corpus-ledger/test_nightly.py`
+
+## Full Stage D coverage
+
+The nightly's Stage D job runs only the ROMs with `gfx_tasks > 0` in the
+night's census. A ROM that draws without a counted graphics task is never
+measured. A second Stage D job with `"coverage": "all"` runs every input in the
+authorized index instead. It is off unless a queue names it, and the normal
+job, the Stage C definition, the criteria and the policy stay as they are.
+
+Run it in its own nightly home, so no live queue, alert, impact queue, cohort
+file, ledger or summary is touched. Put this `queue.json` in that home:
+
+    {"window": {"start_utc": "06:00", "end_utc": "14:00"}, "load_ceiling": 24, "jobs": [
+      {"id": "census-default", "kind": "census", "priority": 10, "enabled": true, "args": [],
+       "diag_census": true, "record": {"kind": "census-600f", "scope": "main"}},
+      {"id": "stage-d-all", "kind": "stage-d", "priority": 90, "enabled": true,
+       "select_from": "census-default", "coverage": "all"}]}
+
+Then, with `D` an absolute private directory:
+
+    echo '{}' > $D/summary.json
+    FN64_NIGHTLY_HOME=$D/nightly FN64_COHORT_DIR=$D/cohort \
+      python3 tools/corpus-ledger/nightly.py run --date coverage-1 --sha <fn64 sha> \
+      --ignore-window --ledger-dir $D/ledger --summary $D/summary.json
+
+Run the last command again to resume; a new `--date` starts over. The scratch ledger has
+nothing to reuse, so this costs a full census plus up to three Stage D captures
+per input.
+
+The job starts only when its census is complete:
+
+- `select_from` names a census of this night that finished, with
+  `census-default`'s settings, no `roms_file` and no `diff_against`.
+- The census has exactly one well-formed row, at the night's sha, for each
+  index entry. A malformed, missing, duplicate or foreign row stops the job, as
+  does a malformed or duplicate index entry, or `--roms`. A row with no
+  counters (the probe timed out) is well-formed, and its ROM runs.
+- Any `coverage` value but `"all"` is refused. So is the id `stage-d`, whose
+  directory the reel and AOT parity read, and any `record`, `reuse` or
+  `skip_if_sha_unchanged` key.
+
+Refusals carry counts, never a ROM hash or path. Results stay in
+`<night>/<job id>/`. `coverage.json` there records the scope, the sha, digests
+of the census and the index, and how many inputs fell in each gfx and
+non-uniform class. `selection.json` has the pool `nightly-coverage-all`. The
+report gives the totals in a section of their own. Do not pass this directory
+to `ledger.py record` or `stage_d.py scoreboard`: neither knows its scope, and
+its totals are not comparable with a Stage C selection.
+
+The job can also sit in the live queue. It still records nothing, but there a
+refusal, or a window that closes on it, marks that night FAILED.
+
+To roll back, delete the job from its queue, then revert the code. In that
+order, because an older `nightly.py` ignores `coverage` and would select only
+Stage C ROMs. The missing `record` makes that version stop with an error
+instead. Nothing in the ledger needs undoing.

@@ -44,6 +44,7 @@ import tomllib
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NoReturn
 from xml.sax.saxutils import escape
 
 # Job modules load from the night's export and `import nightly`; run as a
@@ -65,6 +66,10 @@ PROBE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1", "FN64_NO_AU
 CENSUS_FIELDS, CENSUS_TIMEOUT_S = 600, 120
 CENSUS_FLAGS = ["--fields", str(CENSUS_FIELDS), "--timeout-secs", str(CENSUS_TIMEOUT_S), "--pace-60hz", "--press-a-at", "60"]
 JOB_KINDS = ("census", "stage-d", "command", "perf", "stage-a", "cohort", "aot-parity")
+# A Stage D job's explicit `coverage` (tools/corpus-ledger/README.md#full-stage-d-coverage).
+COVERAGE_ALL = "all"
+COVERAGE_SCHEMA = "fn64.nightly-stage-d-coverage.v1"
+COVERAGE_RECEIPT = "coverage.json"
 POLL_S = 15
 PAUSE_GRACE_S = 900
 # A `fn64-discover build-aot-probe --profile` value (build_profile.rs).
@@ -260,6 +265,8 @@ def load_queue(path: Path | None = None) -> dict:
         if job.get("roms_file") is not None and not (job["kind"] == "census" and isinstance(job["roms_file"], str)
                                                      and os.path.isabs(job["roms_file"])):
             raise NightlyError(f"{path}: job {jid}: roms_file (an absolute path) is for census jobs")
+        if "coverage" in job:
+            check_coverage_job(path, job)
     for w in q.get("watch", []):
         if not (isinstance(w, dict) and isinstance(w.get("rom"), str) and re.fullmatch(r"[0-9a-f]{12,64}", w["rom"])
                 and isinstance(w.get("good_run"), int) and w["good_run"] > 0 and isinstance(w.get("note", ""), str)
@@ -277,7 +284,25 @@ def load_queue(path: Path | None = None) -> dict:
         if base and bool(base.get("diag_census")) != bool(job.get("diag_census")):
             raise NightlyError(f"{path}: job {job['id']}: diag_census must match {base['id']}'s, so the arms "
                                "differ only by their args")
+        if "coverage" in job:
+            census = by_id.get(job.get("select_from")) or {}
+            if census.get("kind") != "census" or census.get("roms_file") or census.get("diff_against") \
+                    or census_identity("", census) != census_identity("", default_census_job()):
+                raise NightlyError(f"{path}: job {job['id']}: coverage needs select_from to name a whole-index census "
+                                   "job with census-default's settings")
     return q
+
+
+def check_coverage_job(path: Path, job: dict) -> None:
+    jid = job["id"]
+    if job["kind"] != "stage-d" or job["coverage"] != COVERAGE_ALL:
+        raise NightlyError(f"{path}: job {jid}: coverage must be {COVERAGE_ALL!r}, on a stage-d job")
+    if jid == "stage-d":
+        raise NightlyError(f"{path}: job {jid}: a coverage job needs its own id; the corpus reel and AOT parity read "
+                           "the night's stage-d directory as the normal Stage D run")
+    if extra := [k for k in ("record", "reuse", "skip_if_sha_unchanged") if k in job]:
+        raise NightlyError(f"{path}: job {jid}: a coverage job takes no {', '.join(extra)}: it measures every input "
+                           "afresh and stays out of the ledger")
 
 
 def window(q: dict, day: datetime) -> tuple[datetime, datetime]:
@@ -514,6 +539,9 @@ class Night:
         return [e for e in todo if e["sha256"] not in taken]
 
     def run_stage_d(self, job: dict) -> list[Path]:
+        coverage = "coverage" in job
+        # Refused inputs stop the job before anything is built.
+        roms = self.coverage_roms(job) if coverage else None
         src = self.src()
         sd = src / "tools/stage-d"
         stage_d_bin = self.binary("stage-d")
@@ -529,10 +557,11 @@ class Night:
         ident = stage_d_identity(self.sha, crit, policy_path, crit_path)
         keyed = ["--policy", policy_sha, "--seed", seed, f"--identity={json.dumps(ident)}"]
         described = ["--mode", "dynamic", "--binary", file_sha256(stage_d_bin), "--flags=", *keyed]
-        roms = self.stage_c_roms(job)
+        if roms is None:
+            roms = self.stage_c_roms(job)
         reused_verdicts: dict[str, dict] = {}
         reused_timing_by_rom: dict[str, list[dict]] = {}
-        if roms and job.get("reuse", True):
+        if roms and not coverage and job.get("reuse", True):
             found = self.reuse_query(job, described, [r["sha256"] for r in roms])
             reused_verdicts, reused_timing_by_rom = self._restore_reused_stage_d(found, out)
             js = self.job_state(job["id"])
@@ -548,7 +577,8 @@ class Night:
             if isinstance(v.get("reused_from"), dict) and v["reused_from"].get("run_id") is not None
         })
         if missing:
-            write_json(out / "selection.json", {"seed": None, "pool": "nightly", "roms": missing})
+            write_json(out / "selection.json", {"seed": None, "pool": "nightly-coverage-all" if coverage else "nightly",
+                                                "roms": missing})
             cmd = [sys.executable, str(sd / "stage_d.py"), "--out", str(out), "run",
                    "--max-parallel", str(self.slots), "--load-ceiling", str(self.q["load_ceiling"])]
             self.run_command(job, cmd, cwd=src)
@@ -724,6 +754,67 @@ class Night:
         index = {e["sha256"]: e for e in self.index()}
         return [{"sha256": r["sha256"], "path": index[r["sha256"]]["path"], "cart_id": index[r["sha256"]].get("cart_id")}
                 for r in sorted(rows, key=lambda r: r["sha256"]) if (r.get("gfx_tasks") or 0) > 0]
+
+    def coverage_roms(self, job: dict) -> list[dict]:
+        """Every input of the authorized index, for a Stage D job with `coverage`: "all". Tonight's
+        census must have exactly one well-formed row at this sha per index entry. Refusals give
+        counts only: they reach alerts and notifications, which must not identify an input."""
+        def refuse(why: str) -> NoReturn:
+            raise NightlyError(f"{job['id']}: coverage refused: {why}")
+
+        if job.get("coverage") != COVERAGE_ALL:
+            refuse("unknown scope")
+        if self.roms_limit:
+            refuse("--roms cuts the index, so the night cannot cover all of it")
+        src_job = job.get("select_from")
+        if not src_job or self.state["jobs"].get(src_job, {}).get("status") != "done":
+            refuse("its select_from census has not finished tonight")
+        try:
+            index_bytes = self.index_path().read_bytes()
+            census_bytes = (self.dir / src_job / "census-600f.jsonl").read_bytes()
+        except OSError as err:
+            refuse(f"cannot read the index or the census rows ({type(err).__name__})")
+        try:
+            doc = json.loads(index_bytes)
+        except ValueError:
+            refuse("the index is not JSON")
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if not isinstance(entries, list) or not entries:
+            refuse("the index has no entries")
+        if "total" in doc and not (_is_int(doc["total"]) and doc["total"] == len(entries)):
+            refuse("the index total does not match its entries")
+        if bad := sum(not (_has_rom_sha(e) and isinstance(e.get("path"), str) and os.path.isabs(e["path"])) for e in entries):
+            refuse(f"{bad} malformed index entries")
+        index = {e["sha256"]: e for e in entries}
+        if len(index) != len(entries):
+            refuse(f"{len(entries) - len(index)} duplicate index entries")
+        rows, bad = [], 0
+        for line in census_bytes.splitlines():
+            if line.strip():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    row = None
+                if _is_valid_census_row(row):
+                    rows.append(row)
+                else:
+                    bad += 1
+        by_rom = {r["sha256"]: r for r in rows}
+        faults = {"malformed": bad, "duplicate": len(rows) - len(by_rom), "outside the index": len(by_rom.keys() - index.keys()),
+                  "at another sha": sum(r["fn64_sha"] != self.sha for r in rows), "missing": len(index.keys() - by_rom.keys())}
+        if any(faults.values()):
+            refuse("census rows " + ", ".join(f"{what}: {n}" for what, n in faults.items() if n))
+        receipt = {
+            "schema": COVERAGE_SCHEMA, "coverage": COVERAGE_ALL, "ledger": False, "fn64_sha": self.sha, "census_job": src_job,
+            "census_sha256": hashlib.sha256(census_bytes).hexdigest(), "index_sha256": hashlib.sha256(index_bytes).hexdigest(),
+            "index_is_default": self.index_path().resolve() == DEFAULT_INDEX.resolve(), "selected": len(index),
+            "census_classes": dict(collections.Counter(map(_census_class, rows))),
+        }
+        path = private_dir(self.dir / job["id"]) / COVERAGE_RECEIPT
+        if path.exists() and json.loads(path.read_text()) != receipt:
+            refuse("the index or the census changed since this job started; use a new night")
+        write_json(path, receipt)
+        return [{"sha256": sha, "path": index[sha]["path"], "cart_id": index[sha].get("cart_id")} for sha in sorted(index)]
 
     def run_perf(self, job: dict) -> list[Path]:
         return self.night_module("nightly_perf").PerfJob(self, job).run()
@@ -1040,11 +1131,37 @@ def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | 
     return row
 
 
+def _has_rom_sha(value: object) -> bool:
+    return isinstance(value, dict) and isinstance(value.get("sha256"), str) \
+        and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]) is not None
+
+
+def _is_valid_census_row(row: object) -> bool:
+    """The shape census_row writes: all of COUNTERS when the probe reported them, else none (a
+    timeout, or a death before the first report)."""
+    if not _has_rom_sha(row) or not isinstance(row.get("fn64_sha"), str) or not _is_int(row.get("rc")):
+        return False
+    if "counters_from" not in row:
+        return not any(k in row for k in COUNTERS)
+    return row["counters_from"] in ("done", "panic_hook") and all(
+        isinstance(row.get(k), bool) if k == "blank" else _is_int(row.get(k)) and row[k] >= (-1 if k.startswith("first_") else 0)
+        for k in COUNTERS)
+
+
+def _census_class(row: dict) -> str:
+    if "counters_from" not in row:
+        return "no counters"
+    return ("gfx" if row["gfx_tasks"] > 0 else "no gfx") + (", nonuniform" if row["first_nonuniform_field"] >= 0 else ", uniform")
+
+
+def default_census_job() -> dict:
+    return next(j for j in DEFAULT_QUEUE["jobs"] if j["id"] == "census-default")
+
+
 def canonical_census() -> tuple[str, dict]:
     """The headline's census (views.evidence_only): the default queue's census-default job, as its
     policy and its identity without the base. A main census run recording other settings is evidence only."""
-    job = next(j for j in DEFAULT_QUEUE["jobs"] if j["id"] == "census-default")
-    ident = census_identity("", job)
+    ident = census_identity("", default_census_job())
     del ident["base"]
     return CENSUS_POLICY, {**ident, "instrumentation": sorted(set(ident["instrumentation"]))}
 
@@ -1352,6 +1469,10 @@ def write_report(night: Night, dest: Path | None = None) -> None:
             reasons.setdefault(e["reason"], []).append(f"#{e['run_id']}")
         out += ["", f"Evidence only, not in these counts: {len(ev)} main run(s)."]
         out += [f"- {why}: {', '.join(ids)}" for why, ids in reasons.items()]
+    for job in night.jobs():
+        if "coverage" in job:
+            out += ["", f"## Stage D coverage: {job['id']} (explicit; not in the counts above or the ledger)", ""]
+            out += coverage_section(night, job)
     out += ["", "## Impact queue (top 15)", ""] + impact_section(night, L, conn)
     out += ["", "## Playable cohort", ""] + cohort_section()
     # An A/B arm's drops against its own base are the A/B section, not regressions.
@@ -1397,6 +1518,21 @@ def write_report(night: Night, dest: Path | None = None) -> None:
     report = dest or night.dir / "report.md"
     report.write_text("\n".join(out) + "\n")
     os.chmod(report, 0o600)
+
+
+def coverage_section(night: Night, job: dict) -> list[str]:
+    """Aggregate counts only: which inputs they were stays in the job's own directory."""
+    jdir = night.dir / job["id"]
+    if night.job_state(job["id"])["status"] != "done" or not (jdir / COVERAGE_RECEIPT).is_file():
+        return ["Not finished: no coverage result."]
+    receipt, summary = (json.loads((jdir / name).read_text()) for name in (COVERAGE_RECEIPT, "summary.json"))
+    unmeasured = summary["blockers"].get("no_record", 0)
+    classes = "; ".join(f"{name}: {n}" for name, n in sorted(receipt["census_classes"].items()))
+    return [f"Scope: all {receipt['selected']} inputs of the {'authorized' if receipt['index_is_default'] else 'overridden'} "
+            f"index, from the complete {receipt['census_job']} census at this sha ({classes}).",
+            f"D0 {summary['d0_survived']}, D1 {summary['d1_input_responsive']}, D2 {summary['d2_sustained_play']} "
+            f"of {summary['roms']}; no record: {unmeasured}.",
+            "The normal Stage D job runs only the ROMs that rendered gfx, so do not compare these totals with its own."]
 
 
 def impact_section(night: Night, L, conn) -> list[str]:
