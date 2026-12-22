@@ -875,7 +875,7 @@ impl DynamicMappedUnitCatalogV1 {
                 entry: attempted_entry,
                 revision,
             }),
-            words: crate::runtime::code_page_stamp(pa0.get()),
+            words: mem.code_page_stamp(pa0.get()),
         };
 
         // Fast L1 probe: verify same-page geometry, `stop_before_pc` boundaries,
@@ -3026,6 +3026,29 @@ mod dynamic_mapped_tests {
         assert_eq!(run(&mut ctx, &mut mem), 99);
         put_word(mem.as_mut_slice(), 0x2004, ADDIU_V0_1);
         assert_eq!(run(&mut ctx, &mut mem), 1);
+    }
+
+    /// Both views exist before the first run, so no write or new view separates
+    /// A's verification from B's lookup. Their first words match; the rest do not.
+    #[test]
+    fn verified_block_is_rechecked_in_another_backing_view() {
+        let (mut bytes_a, mut bytes_b) = (vec![0; 0x4000], vec![0; 0x4000]);
+        put_straight_block(&mut bytes_a, 0x2000, 0);
+        put_straight_block(&mut bytes_b, 0x2000, 0);
+        put_word(&mut bytes_b, 0x2004, ADDIU_V0_99);
+        let mut a = Rdram::new(&mut bytes_a);
+        let mut b = Rdram::new(&mut bytes_b);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut run = |mem: &mut Rdram<'_>| {
+            run_at_revision(&mut catalog, 0x8000_2000, 0, None, &mut ctx, mem);
+            ctx.r_u32(2)
+        };
+        assert_eq!(run(&mut a), 1);
+        assert_eq!(run(&mut a), 1);
+        assert_eq!(run(&mut b), 99);
+        assert_eq!(run(&mut b), 99);
+        assert_eq!(run(&mut a), 1);
     }
 
     #[test]

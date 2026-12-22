@@ -84,6 +84,25 @@ pub(super) fn watch_guest_store(physical: u32, len: u32, value: u64, kind: &str)
 
 pub struct Rdram<'a> {
     mem: &'a mut [u8],
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    id: RdramViewId,
+    /// Write epochs are per thread, so a view must stay on the thread that
+    /// records its writes.
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+/// Process-unique identity of one [`Rdram`] view. Write epochs index pages by
+/// physical address, which two views over different buffers share.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RdramViewId(u64);
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl RdramViewId {
+    fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// The common signature of every typed-Rust recompiled function.
@@ -645,8 +664,8 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
     })
 }
 
-/// Everything that can have changed the bytes of one RDRAM code page: the
-/// page's declared writes, and every point where an undeclared writer could
+/// Everything that can have changed the bytes of one RDRAM code page: the view
+/// it was read through, the page's declared writes, and every point where an undeclared writer could
 /// have run. Equal stamps mean the page is unchanged.
 ///
 /// [`guest_write_token`] alone is not enough. It moves only for declared
@@ -655,23 +674,10 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CodePageStamp {
+    view: RdramViewId,
     session: u32,
     page_epoch: u32,
     external_writers: u64,
-}
-
-/// `None` for a page outside RDRAM, whose bytes no epoch tracks.
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-#[inline]
-pub(crate) fn code_page_stamp(physical: u32) -> Option<CodePageStamp> {
-    GUEST_WRITE_STATE.with(|state| {
-        let state = state.borrow();
-        Some(CodePageStamp {
-            session: state.session,
-            page_epoch: *state.page_epochs.get(physical as usize >> 12)?,
-            external_writers: state.external_writers,
-        })
-    })
 }
 
 /// Record that code outside the attributed [`Rdram`] stores may have written
@@ -1065,7 +1071,27 @@ impl<'a> Rdram<'a> {
     /// panic on access) rather than corrupting host memory.
     pub fn new(mem: &'a mut [u8]) -> Self {
         note_external_rdram_writer();
-        Rdram { mem }
+        Rdram {
+            mem,
+            #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+            id: RdramViewId::next(),
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// `None` for a page outside RDRAM, whose bytes no epoch tracks.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline]
+    pub(crate) fn code_page_stamp(&self, physical: u32) -> Option<CodePageStamp> {
+        GUEST_WRITE_STATE.with(|state| {
+            let state = state.borrow();
+            Some(CodePageStamp {
+                view: self.id,
+                session: state.session,
+                page_epoch: *state.page_epochs.get(physical as usize >> 12)?,
+                external_writers: state.external_writers,
+            })
+        })
     }
 
     /// Borrow the shared backing allocation at the runtime ABI seam. Normal

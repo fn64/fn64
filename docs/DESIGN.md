@@ -1819,8 +1819,9 @@ A block that was verified once runs again without repeating its per-instruction
 checks while two things hold. Its static answers (no static entry inside the
 block, no reserved bank) hold for one source bank, entry address and
 `StaticCatalogRevision`, which moves when the active generations change. Its
-words hold for one `CodePageStamp`: the page's declared-write epoch plus a
-count of points where an undeclared writer could have run. The count matters
+words hold for one `CodePageStamp`: the `Rdram` view they were read through, the
+page's declared-write epoch, and a count of points where an undeclared writer
+could have run. Epochs are per thread, so `Rdram` is not `Send`. The count matters
 because `guest_write_token` sees only declarations, and renderer, HLE and
 C-shim writers declare only watched ranges. `note_external_rdram_writer` moves
 it at every MMIO hook call, new `Rdram` view, mutable backing borrow, renderer
