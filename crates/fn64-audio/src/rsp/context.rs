@@ -68,13 +68,18 @@ pub struct RspContext {
     /// the generated function saves/restores (`rsp_recomp.cpp` lines
     /// 1017-1020, 598-601).
     pub r: [u32; 32],
-    /// DMA source (DRAM/rdram) address, set by `SET_DMA_DRAM`
-    /// (`SP_DRAM_ADDR` write, line 149) and read on an overlay swap.
+    /// The pending DRAM address: the last value written by `SET_DMA_DRAM`
+    /// (`SP_DRAM_ADDR` write, line 149). Every length write starts here; a
+    /// transfer never changes it.
     pub dma_dram_address: u32,
-    /// DMA destination (RSP MEM) address, set by `SET_DMA_MEM`
+    /// The pending RSP MEM address: the last value written by `SET_DMA_MEM`
     /// (`SP_MEM_ADDR` write, line 152). Its `& 0x1000` bit distinguishes an
     /// IMEM (overlay) load from a DMEM data load (lines 542-543).
     pub dma_mem_address: u32,
+    /// What `SP_DRAM_ADDR` reads return: the end of the last transfer.
+    pub dma_current_dram_address: u32,
+    /// What `SP_MEM_ADDR` reads return: the end of the last transfer.
+    pub dma_current_mem_address: u32,
     /// The pending indirect-jump target (`jr`/`jalr` store into it before
     /// `goto do_indirect_jump`, lines 492, 497), saved across an overlay swap.
     pub jump_target: u32,
@@ -99,6 +104,8 @@ impl Default for RspContext {
             r: [0u32; 32],
             dma_dram_address: 0,
             dma_mem_address: 0,
+            dma_current_dram_address: 0,
+            dma_current_mem_address: 0,
             jump_target: 0,
             resume_address: 0,
             resume_delay: false,

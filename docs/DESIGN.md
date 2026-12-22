@@ -3524,7 +3524,14 @@ batch counting loops.
   double-buffered SP DMA. DMA forces public 64-bit alignment, decodes
   length/count/skip rows, commits at an eight-setup-cycle plus one-cycle-per-
   64-bit-beat deterministic deadline, and increments an IMEM generation only
-  after commit. RSP execution admits the installed physical RDRAM (8 MiB in
+  after commit. In the RSP interpreter, `MTC0` to `SP_MEM_ADDR` or
+  `SP_DRAM_ADDR` changes only a pending latch. Every length write starts from
+  that latch, and `MFC0` returns the end of the last transfer, with no skip after
+  the final row. The fabric keeps one value per address, so an RSP phase commits
+  its pending latches there. CPU readback of the two registers therefore returns
+  the last written value, not the end of the transfer. Provenance: n64brew RSP
+  interface, "Double buffering", and ISC ares `n64/rsp`.
+  RSP execution admits the installed physical RDRAM (8 MiB in
   the current console profile) plus only the static-storage ranges of overlays
   the registry proves are loaded. The latter are a static-recompiler seam:
   generated overlay code retains absolute link-time data pointers (for example

@@ -240,8 +240,8 @@ impl ReferenceVu {
                     if op != VuOp::Vmrg {
                         set_flag(&mut self.flags.vcc, lane, select_vs);
                         set_flag(&mut self.flags.vcc, lane + 8, false);
-                        clear_vco_lane(&mut self.flags, lane);
                     }
+                    clear_vco_lane(&mut self.flags, lane);
                     let result = if select_vs { vs[lane] } else { vt[lane] };
                     self.write_lo(lane, result as u16);
                     self.regs[inv.vd][lane] = result;

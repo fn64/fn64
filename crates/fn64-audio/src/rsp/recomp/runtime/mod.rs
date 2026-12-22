@@ -436,6 +436,8 @@ pub struct RspArchitecturalState {
     gprs: [u32; 32],
     dma_dram_address: u32,
     dma_mem_address: u32,
+    dma_current_dram_address: u32,
+    dma_current_mem_address: u32,
     jump_target: u32,
     resume_address: u32,
     resume_delay: bool,
@@ -464,12 +466,24 @@ impl RspArchitecturalState {
         &self.gprs
     }
 
+    /// The pending `SP_DRAM_ADDR` latch, which the next length write uses.
     pub const fn dma_dram_address(&self) -> u32 {
         self.dma_dram_address
     }
 
+    /// The pending `SP_MEM_ADDR` latch, which the next length write uses.
     pub const fn dma_mem_address(&self) -> u32 {
         self.dma_mem_address
+    }
+
+    /// The `SP_DRAM_ADDR` readback value.
+    pub const fn dma_current_dram_address(&self) -> u32 {
+        self.dma_current_dram_address
+    }
+
+    /// The `SP_MEM_ADDR` readback value.
+    pub const fn dma_current_mem_address(&self) -> u32 {
+        self.dma_current_mem_address
     }
 
     pub const fn jump_target(&self) -> u32 {
@@ -570,6 +584,12 @@ pub(crate) struct RspMachineCaptureV1 {
     pub(crate) gprs: Vec<u32>,
     pub(crate) dma_dram_address: u32,
     pub(crate) dma_mem_address: u32,
+    /// Present only when it differs from the latch. Captures written before
+    /// the pending/current split have no field and mean "equal".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dma_current_dram_address: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dma_current_mem_address: Option<u32>,
     pub(crate) jump_target: u32,
     pub(crate) resume_address: u32,
     pub(crate) resume_delay: bool,
@@ -619,6 +639,10 @@ impl RspMachineState {
             gprs: state.gprs.to_vec(),
             dma_dram_address: state.dma_dram_address,
             dma_mem_address: state.dma_mem_address,
+            dma_current_dram_address: (state.dma_current_dram_address != state.dma_dram_address)
+                .then_some(state.dma_current_dram_address),
+            dma_current_mem_address: (state.dma_current_mem_address != state.dma_mem_address)
+                .then_some(state.dma_current_mem_address),
             jump_target: state.jump_target,
             resume_address: state.resume_address,
             resume_delay: state.resume_delay,
@@ -693,6 +717,12 @@ impl RspMachineState {
                 gprs: wire.gprs.try_into().expect("validated 32-word GPR bank"),
                 dma_dram_address: wire.dma_dram_address,
                 dma_mem_address: wire.dma_mem_address,
+                dma_current_dram_address: wire
+                    .dma_current_dram_address
+                    .unwrap_or(wire.dma_dram_address),
+                dma_current_mem_address: wire
+                    .dma_current_mem_address
+                    .unwrap_or(wire.dma_mem_address),
                 jump_target: wire.jump_target,
                 resume_address: wire.resume_address,
                 resume_delay: wire.resume_delay,
@@ -936,6 +966,8 @@ impl<'a> RspMachine<'a> {
             gprs: self.ctx.r,
             dma_dram_address: self.ctx.dma_dram_address,
             dma_mem_address: self.ctx.dma_mem_address,
+            dma_current_dram_address: self.ctx.dma_current_dram_address,
+            dma_current_mem_address: self.ctx.dma_current_mem_address,
             jump_target: self.ctx.jump_target,
             resume_address: self.ctx.resume_address,
             resume_delay: self.ctx.resume_delay,
@@ -977,6 +1009,8 @@ impl<'a> RspMachine<'a> {
         self.ctx.r = state.gprs;
         self.ctx.dma_dram_address = state.dma_dram_address;
         self.ctx.dma_mem_address = state.dma_mem_address;
+        self.ctx.dma_current_dram_address = state.dma_current_dram_address;
+        self.ctx.dma_current_mem_address = state.dma_current_mem_address;
         self.ctx.jump_target = state.jump_target;
         self.ctx.resume_address = state.resume_address;
         self.ctx.resume_delay = state.resume_delay;
@@ -1087,8 +1121,16 @@ impl<'a> RspMachine<'a> {
             self.dp_submissions.is_empty(),
             "cannot overlay device-owned RSP registers with queued interpreter DPC submissions"
         );
-        self.ctx.dma_mem_address = u32::from(state.sp_dma_mem_addr.get());
-        self.ctx.dma_dram_address = state.sp_dma_dram_addr.offset();
+        // The fabric holds one latch per address: the pending value. Current
+        // addresses survive unless the CPU replaced the matching latch.
+        let mem = u32::from(state.sp_dma_mem_addr.get());
+        if self.ctx.dma_mem_address != mem {
+            self.set_dma_mem(mem);
+        }
+        let dram = state.sp_dma_dram_addr.offset();
+        if self.ctx.dma_dram_address != dram {
+            self.set_dma_dram(dram);
+        }
         self.sp_status = state.sp_status;
         self.sp_semaphore = state.sp_semaphore;
         self.dma_read_length = state.sp_dma_read_length;
@@ -1243,8 +1285,8 @@ impl<'a> RspMachine<'a> {
     /// returns its previous value and atomically sets it, as on hardware.
     pub fn read_cp0(&mut self, reg: u8) -> u32 {
         match reg {
-            0 => self.ctx.dma_mem_address,
-            1 => self.ctx.dma_dram_address,
+            0 => self.ctx.dma_current_mem_address,
+            1 => self.ctx.dma_current_dram_address,
             2 => self.dma_read_length,
             3 => self.dma_write_length,
             4 => self.sp_status,
@@ -1285,8 +1327,8 @@ impl<'a> RspMachine<'a> {
             eprintln!("[fn64-rsp-cp0] write c{reg}={value:#010x}");
         }
         match reg {
-            0 => self.set_dma_mem(value),
-            1 => self.set_dma_dram(value),
+            0 => self.ctx.dma_mem_address = value & 0x1FF8,
+            1 => self.ctx.dma_dram_address = value & 0x00FF_FFF8,
             2 => {
                 self.dma_read_length = value;
                 return self.dma_read(value);
@@ -1534,13 +1576,9 @@ impl<'a> RspMachine<'a> {
                 // Load up to the end of the current 16-byte DMEM row into the
                 // register starting at element e.
                 let addr = base_val.wrapping_add((off as i32 * 16) as u32);
-                let end = (addr & !0xF).wrapping_add(16);
-                let mut a = addr;
-                let mut idx = e;
-                while a < end && idx < 16 {
-                    bytes[idx] = self.dmem.read_bu(a);
-                    a = a.wrapping_add(1);
-                    idx += 1;
+                let row_bytes = 16 - (addr & 0xF) as usize;
+                for (i, byte) in bytes[e..].iter_mut().take(row_bytes).enumerate() {
+                    *byte = self.dmem.read_bu(addr.wrapping_add(i as u32));
                 }
             }
             VLoadOp::Lrv => {
@@ -1649,13 +1687,9 @@ impl<'a> RspMachine<'a> {
             VStoreOp::Sdv => self.store_bytes(&bytes, e, 8, base_val, off, 8),
             VStoreOp::Sqv => {
                 let addr = base_val.wrapping_add((off as i32 * 16) as u32);
-                let end = (addr & !0xF).wrapping_add(16);
-                let mut a = addr;
-                let mut idx = e;
-                while a < end {
-                    self.dmem.write_bu(a, bytes[idx & 0xF]);
-                    a = a.wrapping_add(1);
-                    idx += 1;
+                for i in 0..16 - (addr & 0xF) as usize {
+                    self.dmem
+                        .write_bu(addr.wrapping_add(i as u32), bytes[(e + i) & 0xF]);
                 }
             }
             VStoreOp::Srv => {
@@ -1750,15 +1784,31 @@ impl<'a> RspMachine<'a> {
 
     // -- DMA engine (SET_DMA_* / DO_DMA_*) --
 
-    /// `SET_DMA_DRAM` — set the DRAM (rdram) DMA address.
+    /// Install the DRAM (rdram) DMA address as host-supplied machine state:
+    /// both the pending latch and its readback. A guest `SP_DRAM_ADDR` write
+    /// goes through [`Self::write_cp0`] and changes only the latch.
     #[inline]
     pub fn set_dma_dram(&mut self, addr: u32) {
         self.ctx.dma_dram_address = addr;
+        self.ctx.dma_current_dram_address = addr;
     }
-    /// `SET_DMA_MEM` — set the RSP MEM (DMEM/IMEM) DMA address.
+    /// Install the RSP MEM (DMEM/IMEM) DMA address; see
+    /// [`Self::set_dma_dram`].
     #[inline]
     pub fn set_dma_mem(&mut self, addr: u32) {
         self.ctx.dma_mem_address = addr;
+        self.ctx.dma_current_mem_address = addr;
+    }
+
+    /// Publish the addresses a finished transfer leaves readable. `dram` is
+    /// where a further row would start, one `skip` past the last byte moved.
+    ///
+    /// The pending latches keep the last written values, so a length write
+    /// that rewrites neither address repeats from there (n64brew RSP
+    /// interface, "Double buffering"; ISC ares `n64/rsp/dma.cpp`).
+    fn retire_dma(&mut self, dram: usize, skip: usize, mem: usize) {
+        self.ctx.dma_current_dram_address = dram.wrapping_sub(skip) as u32 & 0x00FF_FFF8;
+        self.ctx.dma_current_mem_address = self.ctx.dma_mem_address & 0x1000 | mem as u32;
     }
 
     /// `DO_DMA_READ` (`SP_RD_LEN` write): copy `len+1` bytes from rdram at
@@ -1828,8 +1878,7 @@ impl<'a> RspMachine<'a> {
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
         }
-        self.ctx.dma_dram_address = dram as u32;
-        self.ctx.dma_mem_address = mem as u32;
+        self.retire_dma(dram, skip, mem);
         None
     }
 
@@ -1901,8 +1950,7 @@ impl<'a> RspMachine<'a> {
         for logical in 0..DMEM_SIZE {
             imem[logical] = backing[logical ^ 3];
         }
-        self.ctx.dma_dram_address = dram as u32;
-        self.ctx.dma_mem_address = 0x1000 | mem as u32;
+        self.retire_dma(dram, skip, mem);
     }
 
     /// `DO_DMA_WRITE` (`SP_WR_LEN` write): copy `len+1` bytes from DMEM at
@@ -1922,7 +1970,7 @@ impl<'a> RspMachine<'a> {
 
     /// Complete the IMEM-sourced write-DMA which caused
     /// [`RspExitReason::ImemDmaWrite`], reading the caller's logical
-    /// (big-endian) IMEM image. SP_MEM_ADDR keeps its IMEM select.
+    /// (big-endian) IMEM image. `SP_MEM_ADDR` reads keep the IMEM select.
     pub fn complete_imem_dma_write(&mut self, imem: &[u8; DMEM_SIZE]) {
         assert!(
             self.ctx.dma_mem_address & 0x1000 != 0,
@@ -1933,7 +1981,6 @@ impl<'a> RspMachine<'a> {
             backing[logical ^ 3] = imem[logical];
         }
         self.write_rsp_memory_to_rdram(self.dma_write_length, Some(&backing));
-        self.ctx.dma_mem_address |= 0x1000;
     }
 
     /// The shared write-DMA body. `imem_backing` is the IMEM source in the
@@ -2031,8 +2078,7 @@ impl<'a> RspMachine<'a> {
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
         }
-        self.ctx.dma_dram_address = dram as u32;
-        self.ctx.dma_mem_address = mem as u32;
+        self.retire_dma(dram, skip, mem);
     }
 
     fn note_unpopulated(&mut self, direction: RspDmaDirection, span: Option<UnpopulatedSpan>) {
@@ -2110,7 +2156,7 @@ fn set_clear_pair(state: &mut u32, command: u32, clear_cmd: u32, set_cmd: u32, b
 fn decode_dma_length(value: u32) -> (usize, usize, usize) {
     let line_len = (((value & 0x0FFF) | 7) + 1) as usize;
     let lines = (((value >> 12) & 0xFF) + 1) as usize;
-    let skip = ((value >> 20) & 0x0FFF) as usize;
+    let skip = ((value >> 20) & 0x0FF8) as usize;
     (line_len, lines, skip)
 }
 

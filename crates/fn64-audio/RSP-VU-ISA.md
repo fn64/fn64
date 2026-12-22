@@ -127,7 +127,7 @@ low byte(s). They are read/written by `MFC2`/`CFC2`/`CTC2` from the scalar side
 
 - **Low 8 bits = carry / borrow** (one per lane). Written by `VADDC` (carry-out
   of the unsigned add) and `VSUBC` (borrow-out). Read by `VADD`/`VSUB` as the
-  carry-in and by `VMRG`/`VCH`/`VCL` as documented.
+  carry-in and by `VCL` as documented. `VMRG` clears it without reading it.
 - **High 8 bits = "not-equal" (`ne`)** (one per lane). Written by `VSUBC` (set
   when the two operands were not equal) and by the compare ops that produce a
   not-equal condition (`VNE`, and `VCH`/`VCL`/`VCR` use it internally). Read by
@@ -441,7 +441,10 @@ For each lane, let `eq = (vs[i] == vt_e[i])`, and let `ne_flag = VCO.ne[i]`,
 
 **`VMRG` — merge/select by VCC.low.**
 - `vd[i] = acc_lo[i] = VCC.low[i] ? vs[i] : vt_e[i]`.
-- Flags: none changed. This is the "select" used after a compare.
+- Clears VCO (both bytes); VCC and VCE are unchanged. This is the "select" used
+  after a compare. The clear comes from the hardware-verified `RSP VMRG` case in
+  [n64-systemtest](https://github.com/lemmy-64/n64-systemtest) (MIT), which
+  checks it from every flag state, and ares (ISC) agrees.
 
 ### 6.7 Clip ops (`VCH`, `VCL`, `VCR`)
 

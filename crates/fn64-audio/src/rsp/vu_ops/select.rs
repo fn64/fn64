@@ -13,7 +13,8 @@
 //! Each compare sets `VCC.low[i]` per lane, writes the selected source into
 //! both `vd[i]` and `acc_lo[i]`, and — for `VLT/VEQ/VNE/VGE` — clears both VCO
 //! bytes for the lane afterward. `VCC.high[i]` is forced to 0 by the compares.
-//! `VMRG` selects by the existing `VCC.low` and touches no flags.
+//! `VMRG` selects by the existing `VCC.low`, leaves VCC and VCE alone, and
+//! clears both VCO bytes.
 //!
 //! ## Clip skeleton (§6.7)
 //!
@@ -154,7 +155,7 @@ pub fn vge(state: &mut VuState, inv: &OpInvocation) {
 }
 
 /// `VMRG` — merge/select by `VCC.low`. §6.6.
-/// `vd[i] = acc_lo[i] = VCC.low[i] ? vs[i] : vt_e[i]`. Touches no flags.
+/// `vd[i] = acc_lo[i] = VCC.low[i] ? vs[i] : vt_e[i]`. Clears VCO.
 pub fn vmrg(state: &mut VuState, inv: &OpInvocation) {
     let vs = state.regs.r[inv.vs];
     let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
@@ -167,6 +168,7 @@ pub fn vmrg(state: &mut VuState, inv: &OpInvocation) {
         };
         vd[i] = result;
         state.acc.write_lo(i, result as u16);
+        state.flags.clear_vco_lane(i);
     }
     state.regs.r[inv.vd] = vd;
 }
@@ -480,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn vmrg_selects_by_vcc_low_without_touching_flags() {
+    fn vmrg_selects_by_vcc_low_and_clears_only_vco() {
         let mut st = VuState::new();
         st.regs.r[1] = [10, 11, 12, 13, 14, 15, 16, 17]; // vs
         st.regs.r[2] = [20, 21, 22, 23, 24, 25, 26, 27]; // vt
@@ -488,14 +490,30 @@ mod tests {
         for i in 0..8 {
             st.flags.set_vcc_low(i, i % 2 == 0);
         }
+        st.flags.vco = 0xA55A;
+        st.flags.vce = 0x3C;
         let vcc_before = st.flags.vcc;
-        let vco_before = st.flags.vco;
         vmrg(&mut st, &inv(3, 1, 2));
         assert_eq!(st.regs.r[3], [10, 21, 12, 23, 14, 25, 16, 27]);
         assert_eq!(st.acc.read_lo(0), 10);
         assert_eq!(st.acc.read_lo(1), 21);
         assert_eq!(st.flags.vcc, vcc_before, "VMRG must not change VCC");
-        assert_eq!(st.flags.vco, vco_before, "VMRG must not change VCO");
+        assert_eq!(st.flags.vce, 0x3C, "VMRG must not change VCE");
+        assert_eq!(st.flags.vco, 0, "VMRG clears carry and not-equal");
+    }
+
+    #[test]
+    fn vmrg_stops_a_stale_carry_from_reaching_vadd() {
+        let mut st = VuState::new();
+        st.regs.r[1] = [10; 8];
+        st.regs.r[2] = [20; 8];
+        st.flags.vco = 0x00FF;
+        vmrg(&mut st, &inv(3, 1, 2));
+        assert_eq!(
+            crate::rsp::ops::dispatch(&mut st, VuOp::Vadd, inv(4, 1, 2)),
+            OpStatus::Executed
+        );
+        assert_eq!(st.regs.r[4], [30; 8], "carry-in must be clear after VMRG");
     }
 
     #[test]
