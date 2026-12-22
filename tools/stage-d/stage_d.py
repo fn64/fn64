@@ -392,7 +392,7 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     if record.exists():
         return load_run(record)
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    cmd = [str(BIN), "--rom", str(rom), "--out-dir", str(out_dir), "--policy", str(args.policy),
+    cmd = [str(getattr(args, "binary", BIN)), "--rom", str(rom), "--out-dir", str(out_dir), "--policy", str(args.policy),
            "--seconds", str(seconds), "--timeout-secs", str(args.cap_secs)]
     if mute_from_s is not None:
         cmd += ["--mute-from-s", str(mute_from_s)]
@@ -422,7 +422,8 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         gate.release()
     if slot and rc == RUN_SLOT_BUSY_EXIT and not record.exists():
         # The pool never admitted the capture: no record, so resume retries it.
-        print(f"run pool busy; {out_dir} left for resume", file=sys.stderr, flush=True)
+        if not getattr(args, "quiet", False):
+            print(f"run pool busy; {out_dir} left for resume", file=sys.stderr, flush=True)
         return None
     run = load_run(record)
     if run is None and rc == "wall_timeout":
@@ -458,19 +459,32 @@ def stop_capture(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
-def rom_pipeline(args, gate: Gate, crit: dict, entry: dict) -> None:
-    root = args.out / "runs" / entry["sha256"][:12]
-    rom = Path(entry["path"])
-    driven = capture(args, gate, rom, root / "driven", crit["driven_s"], None, True)
+def replay(crit: dict, run_role) -> tuple[dict | None, dict | None, dict | None]:
+    """The driven, control and probe records of one ROM. `run_role(role,
+    seconds, mute_from_s)` captures or loads one; a role that could not decide
+    anything is never asked for and comes back as None."""
+    driven = run_role("driven", crit["driven_s"], None)
     if not driven or "trace" not in driven or not delivered_presses(driven):
-        return
+        return driven, None, None
     horizon = min(crit["d1_horizon_s"], -(-len(driven["trace"]["frame"]) // FPS))
-    # D1 needs only the control's first divergence, so it stops there.
-    control = capture(args, gate, rom, root / "control", horizon, 0, False, root / "driven" / "run.json")
+    control = run_role("control", horizon, 0)
     d1 = responds(driven, control, 0, crit) if control and "trace" in control else {"verdict": "missing"}
     probe_end = crit["probe_at_s"] + crit["probe_len_s"]
-    if d1["verdict"] == "responds" and len(driven["trace"]["frame"]) >= probe_end * FPS:
-        capture(args, gate, rom, root / "probe", probe_end, crit["probe_at_s"], False)
+    if d1["verdict"] != "responds" or len(driven["trace"]["frame"]) < probe_end * FPS:
+        return driven, control, None
+    return driven, control, run_role("probe", probe_end, crit["probe_at_s"])
+
+
+def capture_role(args, gate: Gate, rom: Path, root: Path, role: str, seconds: float,
+                 mute_from_s: float | None) -> dict | None:
+    # D1 needs only the control's first divergence, so it stops there.
+    stop_from = root / "driven" / "run.json" if role == "control" else None
+    return capture(args, gate, rom, root / role, seconds, mute_from_s, role == "driven", stop_from)
+
+
+def rom_pipeline(args, gate: Gate, crit: dict, entry: dict) -> None:
+    root = args.out / "runs" / entry["sha256"][:12]
+    replay(crit, lambda *role: capture_role(args, gate, Path(entry["path"]), root, *role))
 
 
 def cmd_build(_args) -> None:

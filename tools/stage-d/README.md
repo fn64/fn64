@@ -22,6 +22,8 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
 - `stage_d.py` selects ROMs and runs three captures per ROM (driven, no-input
   control, late probe). It writes `verdicts.json` and `summary.json`, and can
   write the Stage D fields of the shared scoreboard.
+- `paired.py` replays the same ROMs under a control and a candidate that differ
+  in one thing, and reports the difference per cohort (see "Paired replays").
 
 ## Run
 
@@ -70,6 +72,97 @@ One capture by hand:
 
     tools/stage-d/target/release/fn64-stage-d --rom ROM --out-dir DIR \
         --policy tools/stage-d/policy/explore.toml --seconds 180 [--mute-from-s 0]
+
+## Paired replays (`paired.py`)
+
+Answers "does this policy, or this binary, gain anything, and does it lose
+anything?" Both arms go through `stage_d.py`'s capture, gate, run slot and
+verdict.
+
+Two JSON files, both 0600 and both under the private root
+(`~/.local/state/pm/fn64-corpus-audit`, 0700), describe a run. The manifest
+holds opaque IDs only (`run-NNNN`, `cohort-NN`, `rom-NNNN`):
+
+    {
+      "schema": "fn64.stage-d.paired-manifest.v1",
+      "run_id": "run-0001",
+      "axis": "policy",
+      "seed": 1,
+      "criteria_id": "<from paired.py ids>",
+      "scorer_id": "<from paired.py ids>",
+      "arms": {
+        "control":   {"binary_sha": "<sha256 B>", "policy_id": "<sha256 P1>"},
+        "candidate": {"binary_sha": "<sha256 B>", "policy_id": "<sha256 P2>"}
+      },
+      "cohorts": {"cohort-01": ["rom-0001", "rom-0002"], "cohort-02": ["rom-0003"]}
+    }
+
+The allowlist is vetted separately and is the only place a path appears. Paths
+are absolute and contain no symlink. A ROM's `sha256` is its normalized digest,
+the one `run.json` records:
+
+    {
+      "schema": "fn64.stage-d.paired-allowlist.v1",
+      "roms": {"rom-0001": {"path": "/abs/path", "sha256": "<sha256>"}},
+      "binaries": {"<sha256 B>": "/abs/path"},
+      "policies": {"<sha256 P1>": "/abs/path", "<sha256 P2>": "/abs/path"}
+    }
+
+`--manifest` and `--allowlist` are relative to the private root:
+
+    python3 tools/stage-d/paired.py ids
+    python3 tools/stage-d/paired.py check --manifest m.json --allowlist a.json
+    python3 tools/stage-d/paired.py run --manifest m.json --allowlist a.json --load-ceiling 24
+    python3 tools/stage-d/paired.py analyze --manifest m.json --allowlist a.json
+
+`check` opens those two files and nothing else. `run` takes `--max-parallel`
+(1 or 2) and `--load-ceiling` (14, at most 24). The CPU cap is fixed at 900 s.
+The run slot is required, and `run` refuses any `FN64_*` or `RECOMP_*` variable
+except `FN64_RUN_SLOT_CLI`, since no identity would show its effect.
+
+Before the first capture, `run` checks that every ID is on the allowlist, then
+that every file matches its digest and both policies carry the manifest's seed.
+It copies the binaries and policies into the run directory and uses the copies,
+so a rebuild during the run changes nothing.
+
+**Reading the summary.** `overall` and each entry of `cohorts` have the same
+shape. Each arm carries its `identity` (`binary_sha`, `policy_id`,
+`criteria_id`, `scorer_id`), `seed`, `coverage`, tier counts and blockers.
+`matched` pairs are those where both arms are `scored`; tiers, blockers and
+`delta` count only those. The other states are kept apart:
+
+| State | Meaning |
+|---|---|
+| `timeout` | A capture hit its cap. It stays recorded; use a new `run_id` to try again. |
+| `aborted` | The probe exited without a record. A real abort and a killed wrapper look the same. The next `run` retries it. |
+| `missing` | A capture the verdict needs was never made, for example because the pool stayed busy. The next `run` retries it. |
+| `unstable` | Two replays differed before any input could explain it. |
+
+`zero_loss_confirmed` is true only if every planned pair is matched and none
+lost D0, D1 or D2. `delta` gives `gained` and `lost` beside `net`, so a gain
+cannot hide a loss. Exit codes: 0 confirmed, 3 summary written but not
+confirmed, 1 rejected, 2 usage, 130 interrupted.
+
+A rejection prints one fixed code and writes no summary. `stage-d-paired/<run_id>/`
+under the private root holds the captures, `summary.json`, `rows.json` (per-ROM
+verdicts) and, after most rejections, `rejected.json` with the detail. Only the
+summary, which is what stdout shows, is fit to quote elsewhere.
+
+Limits:
+
+- Only tiers count as losses. A pair at D1 in both arms can still have moved
+  from one blocker to another; compare `blockers`.
+- The probe is compiled into the binary. On the `binary` axis, a digest cannot
+  say whether the runtime or the probe changed, so build both arms from the
+  same `tools/stage-d` and `tools/corpus-reel` sources.
+- A ROM that always aborts keeps `zero_loss_confirmed` false.
+- Editing `stage_d.py` or `paired.py` changes `scorer_id`. Pin the new one and
+  run `analyze` again; the captures stay valid.
+- After Ctrl-C the captures already running finish first.
+- POSIX only.
+
+To undo a run, delete its `stage-d-paired/<run_id>/` directory. Nothing else is
+written, and the scoreboard and ledger are never touched.
 
 ## Silent audio (`--audio-stages`)
 
@@ -148,6 +241,7 @@ a lead:
 
     cargo test --release --manifest-path tools/stage-d/Cargo.toml
     python3 tools/stage-d/test_stage_d.py
+    python3 tools/stage-d/test_paired.py
 
 ## Portability
 
