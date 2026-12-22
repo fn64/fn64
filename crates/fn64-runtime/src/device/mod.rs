@@ -106,7 +106,7 @@ const PI_DOM1_ADDR2_START: u32 = 0x1000_0000;
 const PI_DOM1_ADDR2_END: u32 = 0x1FC0_0000;
 const PI_DOM2_ADDR2_START: u32 = 0x0800_0000;
 const PI_DOM2_ADDR2_END: u32 = 0x1000_0000;
-const PI_DOM1_ADDR3_END: u32 = 0x8000_0000;
+const PI_DOM1_ADDR3_LAST: u32 = u32::MAX;
 const SP_DMEM_START: u32 = 0xA400_0000;
 const SP_IMEM_END: u32 = 0xA400_2000;
 const SP_MEM_ADDR_REG: MmioAddr = MmioAddr::new(0xA404_0000);
@@ -630,7 +630,7 @@ fn decode_raw_pi_device_address(physical: u32) -> Result<PiDeviceAddress, Device
         Ok(PiDeviceAddress::RomOffset(physical - PI_DOM1_ADDR2_START))
     } else if (PI_DOM2_ADDR2_START..PI_DOM2_ADDR2_END).contains(&physical) {
         Ok(PiDeviceAddress::SramOffset(physical - PI_DOM2_ADDR2_START))
-    } else if (crate::rom::PI_DOM1_ADDR3_BASE..PI_DOM1_ADDR3_END).contains(&physical) {
+    } else if (crate::rom::PI_DOM1_ADDR3_BASE..=PI_DOM1_ADDR3_LAST).contains(&physical) {
         Ok(PiDeviceAddress::Dom1Addr3Offset(
             physical - crate::rom::PI_DOM1_ADDR3_BASE,
         ))
@@ -653,7 +653,7 @@ fn physical_pi_device_range(device: PiDeviceAddress, len: u32) -> Result<u32, De
         ),
         PiDeviceAddress::Dom1Addr3Offset(offset) => (
             crate::rom::PI_DOM1_ADDR3_BASE,
-            PI_DOM1_ADDR3_END - crate::rom::PI_DOM1_ADDR3_BASE,
+            PI_DOM1_ADDR3_LAST - crate::rom::PI_DOM1_ADDR3_BASE + 1,
             offset,
         ),
     };
