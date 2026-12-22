@@ -31,6 +31,10 @@ and each of its commands also appends one line to the shadow ledger, affected-sh
 $FN64_GATE_TIMINGS, so `shadow-report` can show what skipping it would save and what it caught.
 A skipped lane does not run; its name goes to --skipped-out, and local-gate.sh records it in the
 receipt (land-train.py `skipped_lanes`), which main-watch's full gate then owes.
+A lane with `affected_gate: skip` also leaves its crates out of the workspace test run
+(scripts/pipeline-affected.py), unless the branch changed them.
+A command may carry `affected_gate: skip` too: a feature combination that only full-scope gates
+run. It is recorded as LANE:feature-combos.
 A full-scope gate (--full, a full trigger, or a dead main-watch) runs every lane as before.
 """
 from __future__ import annotations
@@ -57,6 +61,9 @@ SUMMARY_RE = re.compile(r"^\s*Summary \[.*\]\s+(.*)$")
 AFFECTED_GATE = ("run", "shadow", "skip")
 SHADOW_LEDGER = "affected-shadow.jsonl"
 LANE_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+COMMAND_GATE = ("run", "skip")
+FEATURE_FLAGS = ("--features", "-F", "--no-default-features", "--all-features")
+KEPT_FEATURE = "dynamic-mapped-runtime"
 
 
 def load(path: Path = DATA) -> dict:
@@ -213,7 +220,8 @@ def record_timing(step: str, wall_s: float, code: int, argv: list[str], cpu_s: f
 
 
 def affected_policy(lane: dict, plan: dict | None, env=os.environ) -> str:
-    """What this gate does with LANE: "run", or the lane's shadow/skip in an affected-scope gate.
+    """What this gate does with LANE (or one command of it): "run", or its shadow/skip in an
+    affected-scope gate.
     A replay of a saved plan (FN64_GATE_PLAN) times a past scope and records no receipt, so it
     runs every lane rather than skip one nothing would owe."""
     if plan is None or plan.get("mode") != "affected":
@@ -296,6 +304,18 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out:
             skipped.append(lane["name"])
             continue
         for command in lane["commands"]:
+            if affected_policy(command, plan) == "skip":
+                # Recorded only when this gate would otherwise have run it.
+                for argv in plan_command(command, "local", False, "1/1"):
+                    cmd = ["cargo", *argv]
+                    if pa.rewrite_tokens(cmd, plan) is None:
+                        print(f"\n== skipped (no affected crate): {' '.join(cmd)}", flush=True)
+                        continue
+                    print(f"\n== skipped (affected_gate skip; main-watch's full gate owes it): {' '.join(cmd)}", flush=True)
+                    label = f"{lane['name']}:feature-combos"
+                    if label not in skipped:
+                        skipped.append(label)
+                continue
             if command["args"][0] == "hack" and shutil.which("cargo-hack") is None:
                 failed.append(f"{lane['name']}: cargo-hack is not installed (cargo install cargo-hack --locked): cargo {' '.join(command['args'])}")
                 continue
@@ -374,6 +394,34 @@ def parse_test_args(args: list[str]) -> tuple[set[str], set[str], bool, bool]:
     return packages, features, all_features, workspace
 
 
+def lint_command_gates(lane: dict) -> list[str]:
+    """An affected-scope gate may leave out a feature combination, never a crate's default
+    configuration or the dynamic-mapped-runtime one."""
+    problems: list[str] = []
+    default_kept: set[str] = set()
+    for command in lane["commands"]:
+        if command.get("affected_gate", "run") == "run" and not set(command["args"]) & set(FEATURE_FLAGS):
+            default_kept |= parse_test_args(command["args"])[0]
+    for command in lane["commands"]:
+        gate = command.get("affected_gate", "run")
+        args = command["args"]
+        where = f"{lane['name']}: cargo {' '.join(args)}"
+        if gate not in COMMAND_GATE:
+            problems.append(f"{where}: command affected_gate {gate!r} is not one of {', '.join(COMMAND_GATE)}")
+        if gate != "skip":
+            continue
+        packages, features, _, _ = parse_test_args(args)
+        if lane.get("local", "full") == "fast":
+            problems.append(f"{where}: a fast lane's command cannot skip: the train's --fast gate would land without it")
+        if tuple(args[:2]) != TEST_VERB or not set(args) & set(FEATURE_FLAGS):
+            problems.append(f"{where}: only a feature combination's test command can skip")
+        if any(f.split("/")[-1] == KEPT_FEATURE for f in features):
+            problems.append(f"{where}: {KEPT_FEATURE} stays on the affected gate")
+        for package in sorted(packages - default_kept):
+            problems.append(f"{where}: {package} has no default configuration left on the affected gate in this lane")
+    return problems
+
+
 def lint(data: dict, metadata: dict) -> list[str]:
     problems: list[str] = []
     members = {p["name"]: p for p in metadata["packages"]}
@@ -440,6 +488,8 @@ def lint(data: dict, metadata: dict) -> list[str]:
             for p, on in enabled.items():
                 tested_features |= {(p, f) for f in feature_closure(members[p], on)}
 
+    for lane in data["lanes"]:
+        problems += lint_command_gates(lane)
     for lane in data["lanes"]:
         for command in lane["commands"]:
             for os_name in all_oses(data):
@@ -544,6 +594,18 @@ def self_test() -> int:
     for bad in ("a,b", "", "--x", "Up"):
         assert any("lane name" in p for p in lint(dict(data2, lanes=[dict(data2["lanes"][0], name=bad)]), meta)), bad
     assert any("used twice" in p for p in lint(dict(data2, lanes=data2["lanes"] * 2), meta))
+    default = {"args": ["nextest", "run", "-p", "p"]}
+    combo = {"args": ["nextest", "run", "-p", "p", "--features", "f"], "affected_gate": "skip"}
+    assert lint_command_gates({"name": "l", "commands": [default, combo]}) == []
+    for commands, want in (
+        ([combo], "no default configuration"),
+        ([dict(default, affected_gate="skip")], "only a feature combination"),
+        ([default, dict(combo, args=[*default["args"], "--features", KEPT_FEATURE])], "stays on the affected gate"),
+        ([default, dict(combo, affected_gate="shadow")], "command affected_gate 'shadow'"),
+    ):
+        got = lint_command_gates({"name": "l", "commands": commands})
+        assert any(want in p for p in got), (want, got)
+    assert any("fast lane" in p for p in lint_command_gates({"name": "l", "local": "fast", "commands": [default, combo]}))
     plan_a = {"mode": "affected", "crates": ["a"]}
     assert affected_policy({"name": "s", "affected_gate": "skip"}, plan_a, {}) == "skip"
     assert affected_policy({"name": "s", "affected_gate": "skip"}, plan_a, {"FN64_GATE_PLAN": "/p"}) == "run", "a replay skipped a lane"
@@ -621,6 +683,19 @@ def self_test() -> int:
             except SystemExit as e:
                 assert "no --skipped-out" in str(e)
         assert len(ledger.read_text().splitlines()) == 2, "a skipped lane wrote shadow records"
+        combos = {"lanes": [{"name": "abi", "commands": [
+            {"args": ["nextest", "run", "-p", "fn64-abi"]},
+            {"args": ["nextest", "run", "-p", "fn64-abi", "--features", "recomp-rs"], "affected_gate": "skip"},
+        ]}]}
+        for mode, crates, ran, want in (("affected", ["fn64-abi"], False, "abi:feature-combos"),
+                                        ("affected", ["fn64-diag"], False, ""), ("full", [], True, "")):
+            plan = Path(td) / f"{mode}.json"
+            plan.write_text(json.dumps({"mode": mode, "crates": crates}))
+            calls.write_text("")
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+                assert run_local(combos, False, str(plan), str(out)) == 0
+            assert ("recomp-rs" in calls.read_text()) == ran, (mode, crates, calls.read_text())
+            assert out.read_text() == want, (mode, crates, out.read_text())
         if replay is not None:
             os.environ["FN64_GATE_PLAN"] = replay
     print("self-test ok")

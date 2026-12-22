@@ -177,6 +177,23 @@ affected crate, a command that names crates runs only if one of them is affected
 (`ci-feature-lanes.py local --plan`) are filtered the same way. A step with nothing to run prints
 `skipped (no affected crate)`. The python lints, `cargo deny` and the tool-workspace check always run.
 
+An affected-scope gate also leaves some tests to the full gate (`affected_gate: skip` in
+`.github/ci/feature-lanes.json`, docs/CI.md):
+
+* **`fn64-rt64-characterization`** (the inert RT64 port portfolio, about 3,500 tests). Every renderer
+  change reaches it through the reverse dependencies, so its lane is skipped and the workspace
+  `cargo nextest run` and the no-op rebuild check leave it out. A branch that changes the crate
+  still runs its tests. Clippy, the Windows type-check and the `build` lane still cover it.
+* **Feature combinations** beyond each crate's default: `fn64-cpu-runtime`'s opt-in and
+  `--no-default-features` sets, `fn64-abi --features recomp-rs`, the C-lane-off and typed-Rust lane
+  sets of `fn64-boot-harness` and `fn64-release-harness`, and `fn64-ui`'s renderer and window sets.
+  `dynamic-mapped-runtime` and `fn64-discover`'s `--all-features` (which turns it on) stay.
+  The clippy steps in `ci.yml` still type-check `recomp-rs` and `production-aot`.
+
+The gate prints each skip and the receipt lists it under `skipped_lanes`. The full gate
+(`local-gate.sh --full`), main-watch, GitHub CI and the nightly run all of it, so a break that only
+these tests catch is found after landing, and main-watch reverts it.
+
 The whole workspace is gated (`== gate scope: full: <reason>`) when a changed path matches `full` in
 `.github/ci/affected-rules.json` (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `.github/workflows/`,
 the gate and landing scripts, `docs/rt64/`, `docs/compat.toml`, `examples/`) or is unclassified, and on

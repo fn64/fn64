@@ -1,5 +1,5 @@
 {
-  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses` on each push; `paused_oses` (Windows, paused 2026-12-14) run nowhere on GitHub. Each command is the argument vector after `cargo`. `affected_gate` (`run` or `shadow`) is what an affected-scope local gate does with a lane. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
+  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses` on each push; `paused_oses` (Windows, paused 2026-12-14) run nowhere on GitHub. Each command is the argument vector after `cargo`. `affected_gate` is what an affected-scope local gate does with a lane (`run`, `shadow` or `skip`) or with one command (`run` or `skip`); full gates, GitHub CI and the nightly run everything. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
   "oses": [
     "ubuntu-latest"
   ],
@@ -107,6 +107,7 @@
     },
     {
       "name": "rt64-characterization",
+      "affected_gate": "skip",
       "commands": [
         {
           "args": [
@@ -131,6 +132,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -150,6 +152,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -171,6 +174,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -213,6 +217,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -223,6 +228,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -233,6 +239,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -294,6 +301,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -407,6 +415,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -441,6 +450,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -495,6 +505,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -634,6 +645,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -643,6 +655,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -654,6 +667,7 @@
           ]
         },
         {
+          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",

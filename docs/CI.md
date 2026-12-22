@@ -97,9 +97,9 @@ tested or listed under `excluded` with a reason. Adding a feature to a crate wit
 where: `full` runs in the full gate only, `fast` also in `--fast`, and `never` only on GitHub.
 No lane is `fast` today. The four feature-configuration lanes (`cpu-runtime`, `abi`, `harness`,
 `discover`) were, and across the 13 train gates from 09:30 to 12:40 on 2026-12-15 they took a
-mean of 135 s and up to 323 s of a 98-707 s `--fast` gate. Every lane still runs in each lane's
-own full gate before it lands, and in main-watch's `--full` gate on every new `main`, which
-bisects and reverts. A feature configuration broken only by two lanes together reaches
+mean of 135 s and up to 323 s of a 98-707 s `--fast` gate. A branch's own gate before landing
+runs them, except what `affected_gate` leaves out of an affected-scope gate (below), and
+main-watch's `--full` gate runs every lane on every new `main`, then bisects and reverts. A feature configuration broken only by two lanes together reaches
 `main` and stays there until that pass, as a workspace test failure already does.
 
 A lane's `affected_gate` field says what an affected-scope gate (one that gates only the changed
@@ -110,7 +110,14 @@ command, seconds, exit status) to `affected-shadow.jsonl` in `<git-common-dir>/f
 lane took (total, p50, p90) and each gate where it failed: what skipping the lane would save, and
 what main-watch would then have caught only after landing. `feature-build` is the one shadow lane.
 A full-scope gate runs every lane as an ordinary step and records nothing in the ledger. A
-`skip` lane does not run in an affected-scope gate. Its receipt lists it under `skipped_lanes`
+`skip` lane does not run in an affected-scope gate, and `rt64-characterization` is the one. The
+workspace test run also leaves out a skipped lane's crates, unless the branch changed them
+(docs/PIPELINE.md, "Affected-crates scope").
+
+A command takes `affected_gate: skip` too, for a feature combination that only full-scope gates
+run. The receipt lists it as `<lane>:feature-combos`. The lint allows it only on a test command
+with a feature flag, never on `dynamic-mapped-runtime`, and only when the same lane keeps that
+crate's default configuration. GitHub CI and the nightly ignore `affected_gate`. Its receipt lists it under `skipped_lanes`
 with `watcher_owed: true`: main-watch's `--full` gate owes that lane on the landed `main`. Only an
 affected-scope receipt may carry `skipped_lanes`. Such a receipt counts only while main-watch is
 alive, never for `has-receipt --full`. `land-train.py` refuses to write or accept a full-scope
