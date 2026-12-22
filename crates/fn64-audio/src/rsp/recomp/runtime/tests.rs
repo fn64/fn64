@@ -40,6 +40,8 @@ fn populate_distinct_architectural_state(machine: &mut RspMachine<'_>) {
     machine.ctx.r = core::array::from_fn(|index| 0x1000_0000 | index as u32);
     machine.ctx.dma_dram_address = 0x0102_0304;
     machine.ctx.dma_mem_address = 0x1112_1314;
+    machine.ctx.dma_current_dram_address = 0x0506_0708;
+    machine.ctx.dma_current_mem_address = 0x1516_1718;
     machine.ctx.jump_target = 0x2122_2324;
     machine.ctx.resume_address = 0x3132_3334;
     machine.ctx.resume_delay = true;
@@ -84,6 +86,8 @@ fn architectural_snapshot_round_trips_every_future_visible_field() {
     assert_eq!(state.gprs(), &source.ctx.r);
     assert_eq!(state.dma_dram_address(), 0x0102_0304);
     assert_eq!(state.dma_mem_address(), 0x1112_1314);
+    assert_eq!(state.dma_current_dram_address(), 0x0506_0708);
+    assert_eq!(state.dma_current_mem_address(), 0x1516_1718);
     assert_eq!(state.jump_target(), 0x2122_2324);
     assert_eq!(state.resume_address(), 0x3132_3334);
     assert!(state.resume_delay());
@@ -293,6 +297,8 @@ fn architectural_equality_distinguishes_each_owned_field() {
     assert_distinct!(|state: &mut RspArchitecturalState| state.gprs[7] ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.dma_dram_address ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.dma_mem_address ^= 1);
+    assert_distinct!(|state: &mut RspArchitecturalState| state.dma_current_dram_address ^= 1);
+    assert_distinct!(|state: &mut RspArchitecturalState| state.dma_current_mem_address ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.jump_target ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.resume_address ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.resume_delay = false);
@@ -466,8 +472,8 @@ fn imem_overlay_completion_replaces_logical_words_and_advances_dma() {
         &imem[0x20..0x28],
         &[0x3C, 0x01, 0x12, 0x34, 0x34, 0x21, 0x56, 0x78]
     );
-    assert_eq!(m.ctx.dma_mem_address, 0x1028);
-    assert_eq!(m.ctx.dma_dram_address, 0x208);
+    assert_eq!(m.read_cp0(0), 0x1028);
+    assert_eq!(m.read_cp0(1), 0x208);
 }
 
 #[test]
@@ -500,8 +506,8 @@ fn imem_write_completion_copies_logical_imem_words_and_keeps_the_imem_select() {
     assert_eq!(read_rdram_word(m.rdram, 0x200), 0x3C01_1234);
     assert_eq!(read_rdram_word(m.rdram, 0x204), 0x3421_5678);
     assert_eq!(m.take_rdram_writes(), vec![(0x200, 0x208)]);
-    assert_eq!(m.ctx.dma_mem_address, 0x1028);
-    assert_eq!(m.ctx.dma_dram_address, 0x208);
+    assert_eq!(m.read_cp0(0), 0x1028);
+    assert_eq!(m.read_cp0(1), 0x208);
 }
 
 #[test]
@@ -555,8 +561,9 @@ fn dma_applies_eight_byte_alignment_count_and_skip() {
         &m.dmem.as_bytes()[0x28..0x30],
         &(0x20u8..0x28).collect::<Vec<_>>()
     );
-    assert_eq!(m.ctx.dma_mem_address, 0x30);
-    assert_eq!(m.ctx.dma_dram_address, 0x120);
+    assert_eq!(m.read_cp0(0), 0x30);
+    // Skip separates rows; it does not follow the last one.
+    assert_eq!(m.read_cp0(1), 0x118);
 }
 
 #[test]
@@ -1268,6 +1275,208 @@ fn mtc0_sp_status_conflicting_halt_and_intr_pairs_are_noops_and_sequence_tracks_
     // Non-interrupt status writes leave the effect untouched.
     m.write_cp0(4, 1 << 16); // SP_SET_SIG3 only
     assert_eq!(m.take_sp_interrupt_effect(), None);
+}
+
+#[test]
+fn dma_kick_without_address_writes_reuses_the_latched_addresses() {
+    let mut rdram = vec![0u8; 0x1000];
+    write_rdram_word(&mut rdram, 0x200, 0x1111_1111);
+    write_rdram_word(&mut rdram, 0x208, 0x2222_2222);
+    let mut m = RspMachine::new(&mut rdram);
+    assert_eq!(m.write_cp0(0, 0x080), None);
+    assert_eq!(m.write_cp0(1, 0x200), None);
+    assert_eq!(m.write_cp0(2, 7), None);
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x208));
+
+    m.store_w(0x080, 0x3333_3333);
+    assert_eq!(m.write_cp0(2, 7), None);
+    assert_eq!(m.load_w(0x080), 0x1111_1111);
+    assert_eq!(m.load_w(0x088), 0);
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x208));
+
+    m.store_w(0x080, 0x4444_4444);
+    assert_eq!(m.write_cp0(3, 7), None);
+    assert_eq!(m.write_cp0(3, 7), None);
+    assert_eq!(read_rdram_word(m.rdram, 0x200), 0x4444_4444);
+    assert_eq!(read_rdram_word(m.rdram, 0x208), 0x2222_2222);
+
+    // Rewriting one address leaves the other latch as last written.
+    assert_eq!(m.write_cp0(0, 0x0c0), None);
+    assert_eq!(m.write_cp0(2, 7), None);
+    assert_eq!(m.load_w(0x0c0), 0x4444_4444);
+}
+
+#[test]
+fn imem_dma_kick_without_address_writes_reuses_the_latched_addresses() {
+    let mut rdram = vec![0u8; 0x1000];
+    write_rdram_word(&mut rdram, 0x200, 0x3C01_1234);
+    write_rdram_word(&mut rdram, 0x208, 0x2222_2222);
+    let mut m = RspMachine::new(&mut rdram);
+    let mut imem = [0u8; DMEM_SIZE];
+    m.write_cp0(0, 0x1020);
+    m.write_cp0(1, 0x200);
+    for _ in 0..2 {
+        imem[0x20..0x30].fill(0xAA);
+        assert_eq!(m.write_cp0(2, 7), Some(RspExitReason::SwapOverlay));
+        assert!(m.pending_imem_dma_span().contains_pc(0x1020));
+        m.complete_imem_dma(&mut imem);
+        assert_eq!(&imem[0x20..0x24], &[0x3C, 0x01, 0x12, 0x34]);
+        assert_eq!(&imem[0x28..0x30], &[0xAA; 8]);
+        assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x1028, 0x208));
+    }
+    for _ in 0..2 {
+        assert_eq!(m.write_cp0(3, 7), Some(RspExitReason::ImemDmaWrite));
+        m.complete_imem_dma_write(&imem);
+        assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x1028, 0x208));
+    }
+    assert_eq!(read_rdram_word(m.rdram, 0x208), 0x2222_2222);
+}
+
+#[test]
+fn dma_address_writes_stay_hidden_from_readback_until_the_kick() {
+    let mut rdram = vec![0u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    m.write_cp0(0, 0x080);
+    m.write_cp0(1, 0x200);
+    m.write_cp0(2, 7);
+    m.write_cp0(0, 0x103);
+    m.write_cp0(1, 0xFF00_0405);
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x208));
+    m.write_cp0(2, 7);
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x108, 0x408));
+}
+
+#[test]
+fn dma_ignores_the_low_three_skip_bits() {
+    // Two 8-byte rows, skip field 0xF: the hardware stride is 8 + 8.
+    let descriptor = 7 | (1 << 12) | (0xF << 20);
+    let mut rdram = vec![0u8; 0x1000];
+    write_rdram_word(&mut rdram, 0x100, 0x1111_1111);
+    write_rdram_word(&mut rdram, 0x110, 0x2222_2222);
+    let mut m = RspMachine::new(&mut rdram);
+    m.write_cp0(0, 0x020);
+    m.write_cp0(1, 0x100);
+    assert_eq!(m.write_cp0(2, descriptor), None);
+    assert_eq!(m.load_w(0x020), 0x1111_1111);
+    assert_eq!(m.load_w(0x028), 0x2222_2222);
+
+    m.write_cp0(0, 0x020);
+    m.write_cp0(1, 0x200);
+    assert_eq!(m.write_cp0(3, descriptor), None);
+    assert_eq!(read_rdram_word(m.rdram, 0x200), 0x1111_1111);
+    assert_eq!(read_rdram_word(m.rdram, 0x210), 0x2222_2222);
+    assert_eq!(m.take_rdram_writes(), vec![(0x200, 0x208), (0x210, 0x218)]);
+}
+
+fn state_with_retired_and_pending_dma() -> RspMachineState {
+    let mut rdram = vec![0u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    m.write_cp0(0, 0x080);
+    m.write_cp0(1, 0x200);
+    m.write_cp0(2, 7);
+    m.write_cp0(1, 0x300);
+    m.snapshot_state()
+}
+
+#[test]
+fn capture_round_trips_pending_and_current_dma_addresses() {
+    let state = state_with_retired_and_pending_dma();
+    let wire = serde_json::to_string(&state.to_capture_v1().unwrap()).unwrap();
+    let decoded = serde_json::from_str(&wire).unwrap();
+    assert_eq!(RspMachineState::from_capture_v1(decoded).unwrap(), state);
+}
+
+#[test]
+fn capture_without_current_dma_addresses_reads_back_the_latched_ones() {
+    let mut rdram = vec![0u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    m.set_dma_mem(0x080);
+    m.set_dma_dram(0x200);
+    let state = m.snapshot_state();
+    let wire = serde_json::to_string(&state.to_capture_v1().unwrap()).unwrap();
+    assert!(!wire.contains("dma_current"), "existing V1 bytes are unchanged");
+    let decoded = serde_json::from_str(&wire).unwrap();
+    assert_eq!(RspMachineState::from_capture_v1(decoded).unwrap(), state);
+}
+
+#[test]
+fn device_overlay_keeps_current_addresses_unless_the_latch_was_rewritten() {
+    let mut rdram = vec![0u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    m.restore_state(state_with_retired_and_pending_dma());
+    let mut fabric = fn64_runtime::RspExecutionState {
+        pc: 0,
+        sp_status: 0,
+        sp_semaphore: false,
+        sp_dma_mem_addr: fn64_runtime::RspMemAddr::from_register(0x080),
+        sp_dma_dram_addr: fn64_runtime::RdramAddr::from_offset(0x300),
+        sp_dma_read_length: 7,
+        sp_dma_write_length: 0,
+        dpc_start: 0,
+        dpc_end: 0,
+        dpc_current: 0,
+        dpc_status: 0,
+        dpc_clock: 0,
+        dpc_busy: 0,
+        dpc_pipe_busy: 0,
+        dpc_tmem_busy: 0,
+    };
+    m.overlay_device_execution_state(fabric);
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x208));
+
+    fabric.sp_dma_dram_addr = fn64_runtime::RdramAddr::from_offset(0x400);
+    m.overlay_device_execution_state(fabric);
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x400));
+}
+
+/// `(base, offset)` pairs whose effective addresses are -16, -8, -8 and -1.
+const NEGATIVE_QUAD_ADDRESSES: [(u32, i16); 4] =
+    [(0, -1), (8, -1), (0xFFFF_FFF8, 0), (0xFFFF_FFFF, 0)];
+
+#[test]
+fn lqv_at_negative_addresses_reads_the_last_dmem_row() {
+    for (base, off) in NEGATIVE_QUAD_ADDRESSES {
+        let row = (base & 0xF) as usize;
+        for e in [0usize, 3, 8, 15] {
+            let mut rdram = vec![0u8; 16];
+            let mut m = RspMachine::new(&mut rdram);
+            for i in 0..16u32 {
+                m.dmem.write_bu(0xFF0 + i, 0x40 + i as u8);
+            }
+            m.vload(VLoadOp::Lqv, 3, e as u8, base, off);
+            let mut expected = [0u8; 16];
+            for i in 0..(16 - row).min(16 - e) {
+                expected[e + i] = 0x40 + (row + i) as u8;
+            }
+            assert_eq!(
+                vec_to_bytes(&m.ctx.rsp.regs.r[3]),
+                expected,
+                "base {base:#x} offset {off} e={e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sqv_at_negative_addresses_writes_the_last_dmem_row() {
+    for (base, off) in NEGATIVE_QUAD_ADDRESSES {
+        let row = (base & 0xF) as usize;
+        for e in [0usize, 3, 8, 15] {
+            let mut rdram = vec![0u8; 16];
+            let mut m = RspMachine::new(&mut rdram);
+            let source: [u8; 16] = core::array::from_fn(|i| 0x80 + i as u8);
+            m.ctx.rsp.regs.r[4] = bytes_to_vec(&source);
+            m.vstore(VStoreOp::Sqv, 4, e as u8, base, off);
+            let mut expected = [0u8; DMEM_SIZE];
+            for i in row..16 {
+                expected[0xFF0 + i] = source[(e + i - row) & 0xF];
+            }
+            assert!(
+                m.dmem_logical() == expected,
+                "base {base:#x} offset {off} e={e}"
+            );
+        }
+    }
 }
 
 impl RspMachine<'_> {
