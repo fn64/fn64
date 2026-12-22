@@ -35,6 +35,7 @@ use fn64_runtime::rdram::Rdram as DeviceRdram;
 use fn64_runtime::{
     EmulatedInstant,
     is_mmio_offset, DmaDirection, InMemoryRom, MmioAddr, PiDma, RdramAddr, PI_STATUS_DMA_BUSY,
+    PI_STATUS_INTERRUPT,
 };
 
 const BANK: BankId = BankId::new(0xD0);
@@ -170,16 +171,17 @@ fn interpreted_lw_of_pi_status_observes_the_modeled_device_transition() {
     );
 
     // Advance device time past the DMA's completion deadline: the SAME fabric
-    // clears busy. A second interpreted read now observes idle — a real device
-    // state transition seen entirely through the interpreter seam.
+    // clears busy and raises the PI level. A second interpreted read now sees
+    // only the pending interrupt — a real device state transition seen entirely
+    // through the interpreter seam.
     let mut device_rdram = DeviceRdram::new(0x100);
     fabric
         .advance_to(EmulatedInstant::new(100), &mut device_rdram)
         .unwrap();
     assert_eq!(
         read_status(&mut fabric),
-        0,
-        "after the fabric advanced time, the interpreted lw observes idle"
+        u64::from(PI_STATUS_INTERRUPT),
+        "after the fabric advanced time, the interpreted lw observes the pending interrupt"
     );
 }
 

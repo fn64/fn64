@@ -243,8 +243,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.cart_write.take().map(|pending| pending.word)
     }
 
+    /// PI busy bits as recorded in [`DeviceSnapshot::pi_status`].
     pub(crate) fn pi_status_word(&self) -> u32 {
         self.pi_status | if self.cart_write.is_some() { PI_STATUS_IO_BUSY } else { 0 }
+    }
+
+    /// `PI_STATUS` as a guest read sees it. Bit 3 is the PI interrupt level
+    /// before the MI mask (ISC ares, `n64/pi/io.cpp`, `PI::ioRead`).
+    pub(crate) fn guest_pi_status_word(&self) -> u32 {
+        let interrupt = if self.interrupt_pending(InterruptSource::Pi) {
+            PI_STATUS_INTERRUPT
+        } else {
+            0
+        };
+        self.pi_status_word() | interrupt
     }
 
     /// Mutable access to the one PI storage engine for synchronous save-chip

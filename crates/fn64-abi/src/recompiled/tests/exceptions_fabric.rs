@@ -861,7 +861,10 @@ fn typed_raw_pi_registers_drive_the_live_timed_device_fabric() {
 
     let mem = Rdram::new(&mut bytes);
     assert_eq!(mem.load_w(0xFFFF_FFFF_8000_0400) as u32, 0x1234_5678);
-    assert_eq!(mem.load_w(0xFFFF_FFFF_A460_0010), 0);
+    assert_eq!(
+        mem.load_w(0xFFFF_FFFF_A460_0010) as u32,
+        fn64_runtime::PI_STATUS_INTERRUPT
+    );
     assert_ne!(
         mem.load_w(0xFFFF_FFFF_A430_0008) as u32 & fn64_runtime::InterruptSource::Pi.bit(),
         0

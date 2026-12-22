@@ -1491,7 +1491,7 @@ use super::*;
             raw_rdram.read_w(RdramAddr::from_offset(0x20)),
             shim_rdram.read_w(RdramAddr::from_offset(0x20))
         );
-        assert_eq!(raw.read_mmio(PI_STATUS_REG).unwrap(), 0);
+        assert_eq!(raw.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_INTERRUPT);
         assert_eq!(
             raw.read_mmio(MI_INTR_REG).unwrap(),
             InterruptSource::Pi.bit()
@@ -1532,6 +1532,140 @@ use super::*;
         assert!(!raw.cpu_interrupt_pending());
     }
 
+
+    fn start_raw_pi_read(fabric: &mut DeviceFabric<InMemoryRom, TestTiming>) {
+        fabric.write_mmio(PI_DRAM_ADDR_REG, 0x20).unwrap();
+        fabric.write_mmio(PI_CART_ADDR_REG, 0x1000_0010).unwrap();
+        fabric.write_mmio(PI_WR_LEN_REG, 3).unwrap();
+    }
+
+    #[test]
+    fn pi_status_read_reports_the_pending_level_at_any_mi_mask() {
+        for masked_in in [false, true] {
+            let mut fabric = fabric();
+            let mut rdram = Rdram::new(0x100);
+            fabric.set_interrupt_mask(InterruptSource::Pi, masked_in);
+            assert_eq!(fabric.read_mmio(PI_STATUS_REG).unwrap(), 0);
+
+            start_raw_pi_read(&mut fabric);
+            fabric.advance_to(at(11), &mut rdram).unwrap();
+            assert_eq!(fabric.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_DMA_BUSY);
+
+            fabric.advance_to(at(12), &mut rdram).unwrap();
+            assert_eq!(fabric.cpu_interrupt_pending(), masked_in);
+            for _ in 0..2 {
+                assert_eq!(
+                    fabric.read_mmio(PI_STATUS_REG).unwrap(),
+                    PI_STATUS_INTERRUPT,
+                    "reading must not acknowledge the level"
+                );
+            }
+
+            fabric.write_mmio(PI_STATUS_REG, 0b10).unwrap();
+            assert_eq!(fabric.read_mmio(PI_STATUS_REG).unwrap(), 0);
+            assert_eq!(fabric.read_mmio(MI_INTR_REG).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn pi_status_read_ignores_every_other_pending_source() {
+        let mut fabric = fabric();
+        for source in [
+            InterruptSource::Sp,
+            InterruptSource::Si,
+            InterruptSource::Ai,
+            InterruptSource::Vi,
+            InterruptSource::Dp,
+        ] {
+            fabric.raise_interrupt(source);
+        }
+        assert_eq!(fabric.read_mmio(PI_STATUS_REG).unwrap(), 0);
+        fabric.write_mmio(PI_STATUS_REG, 0b10).unwrap();
+        assert!(fabric.interrupt_pending(InterruptSource::Si));
+    }
+
+    #[test]
+    fn pi_status_level_coalesces_across_a_second_transfer() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        start_raw_pi_read(&mut fabric);
+        fabric.advance_to(at(12), &mut rdram).unwrap();
+
+        start_raw_pi_read(&mut fabric);
+        assert_eq!(
+            fabric.read_mmio(PI_STATUS_REG).unwrap(),
+            PI_STATUS_DMA_BUSY | PI_STATUS_INTERRUPT
+        );
+        fabric.advance_to(at(24), &mut rdram).unwrap();
+        assert_eq!(
+            fabric.read_mmio(PI_STATUS_REG).unwrap(),
+            PI_STATUS_INTERRUPT
+        );
+        let raised = DeviceTraceKind::MiInterruptRaised(InterruptSource::Pi);
+        assert_eq!(
+            fabric.trace().iter().filter(|event| event.kind == raised).count(),
+            1
+        );
+
+        fabric.write_mmio(PI_STATUS_REG, 0b10).unwrap();
+        assert_eq!(
+            fabric.read_mmio(PI_STATUS_REG).unwrap(),
+            0,
+            "one acknowledgement clears both completions"
+        );
+    }
+
+    #[test]
+    fn pi_status_acknowledge_and_reset_are_independent_while_busy() {
+        for (command, expected) in [
+            (0b00, PI_STATUS_DMA_BUSY | PI_STATUS_INTERRUPT),
+            (0b01, PI_STATUS_INTERRUPT),
+            (0b10, PI_STATUS_DMA_BUSY),
+            (0b11, 0),
+        ] {
+            let mut fabric = fabric();
+            let mut rdram = Rdram::new(0x100);
+            start_raw_pi_read(&mut fabric);
+            fabric.advance_to(at(12), &mut rdram).unwrap();
+            start_raw_pi_read(&mut fabric);
+
+            fabric.write_mmio(PI_STATUS_REG, command).unwrap();
+            assert_eq!(
+                fabric.read_mmio(PI_STATUS_REG).unwrap(),
+                expected,
+                "command {command:#04b}"
+            );
+
+            let completes = command & 0b01 == 0;
+            let delivered = fabric.advance_to(at(24), &mut rdram).unwrap();
+            assert_eq!(delivered.len(), usize::from(completes));
+            assert_eq!(
+                fabric.read_mmio(PI_STATUS_REG).unwrap() == PI_STATUS_INTERRUPT,
+                completes || command & 0b10 == 0,
+                "command {command:#04b}"
+            );
+        }
+    }
+
+    /// The release gate hashes `DeviceSnapshot::pi_status` under a fixed wire
+    /// schema that already carries the level in `mi_pending`.
+    #[test]
+    fn device_snapshot_keeps_the_pi_level_in_mi_pending_only() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        start_raw_pi_read(&mut fabric);
+        fabric.advance_to(at(12), &mut rdram).unwrap();
+        start_raw_pi_read(&mut fabric);
+        fabric.post_cart_write(7, Cycles::ZERO);
+
+        let snapshot = fabric.snapshot();
+        assert_eq!(snapshot.pi_status, PI_STATUS_DMA_BUSY | PI_STATUS_IO_BUSY);
+        assert_eq!(snapshot.mi_pending, InterruptSource::Pi.bit());
+        assert_eq!(
+            fabric.read_mmio(PI_STATUS_REG).unwrap(),
+            PI_STATUS_DMA_BUSY | PI_STATUS_IO_BUSY | PI_STATUS_INTERRUPT
+        );
+    }
 
     #[test]
     fn raw_pi_odd_rom_reads_mask_only_the_first_partial_buffer() {

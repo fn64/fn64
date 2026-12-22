@@ -41,6 +41,11 @@ signal command is pending.
 DeviceState v23 retains v22's pending direct PI cartridge store. A presence byte follows the PI timing policy.
 When present it precedes a 32-bit bus word and 64-bit absolute expiry cycle.
 The encoder rejects a stale expiry or a mismatch with `PI_STATUS_IO_BUSY`.
+The recorded `pi_status` word holds the busy bits only. A guest read of
+`PI_STATUS` also reports the pending PI interrupt at bit 3, before the MI mask
+(ISC ares, `ares/n64/pi/io.cpp`, `PI::ioRead`). The snapshot leaves that bit
+out on purpose: the same level is already recorded in `mi_pending`, so the v19
+and v23 device wires and their digests keep their meaning.
 This retains v35's binding of Flash
 initialization and the kind, target range, and guest-cycle deadline of an
 in-flight erase or program command. It retains schema v34's exact MI

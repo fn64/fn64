@@ -34,6 +34,7 @@ use crate::tv::{TvType, CPU_CLOCK_HZ};
 pub const PI_STATUS_DMA_BUSY: u32 = 1;
 pub const PI_STATUS_IO_BUSY: u32 = 1 << 1;
 pub const PI_STATUS_ERROR: u32 = 1 << 2;
+pub const PI_STATUS_INTERRUPT: u32 = 1 << 3;
 
 pub const DPC_STATUS_XBUS_DMEM_DMA: u32 = 1;
 pub const DPC_STATUS_FREEZE: u32 = 1 << 1;
@@ -1416,6 +1417,8 @@ pub struct DeviceSnapshot {
     pub now: crate::EmulatedInstant,
     pub pi_dram_addr: RdramAddr,
     pub pi_cart_addr: u32,
+    /// Busy bits only. A guest `PI_STATUS` read also carries
+    /// [`PI_STATUS_INTERRUPT`], which this projection leaves to `mi_pending`.
     pub pi_status: u32,
     pub ai_status: u32,
     pub ai_length: u32,

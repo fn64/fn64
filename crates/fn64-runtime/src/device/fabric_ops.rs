@@ -452,7 +452,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             AI_BITRATE_REG => Ok(self.ai_bitrate),
             PI_DRAM_ADDR_REG => Ok(self.pi_dram_addr.offset()),
             PI_CART_ADDR_REG => Ok(self.pi_cart_addr),
-            PI_STATUS_REG => Ok(self.pi_status_word()),
+            PI_STATUS_REG => Ok(self.guest_pi_status_word()),
             PI_DOM1_LAT_REG => Ok(self.pi_domain1.latency as u32),
             PI_DOM1_PWD_REG => Ok(self.pi_domain1.pulse_width as u32),
             PI_DOM1_PGS_REG => Ok(self.pi_domain1.page_size as u32),
