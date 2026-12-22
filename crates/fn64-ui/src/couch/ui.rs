@@ -1,0 +1,531 @@
+//! [`CouchUi`]: input, frame, and paint state for both Couch views.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use egui::{Pos2, Rect, Vec2};
+
+use super::drawer::{draw_drawer, DrawerState};
+use super::home::{draw_home, HomeState};
+use super::layout::{compute_drawer_rect, ViewportRect};
+use super::model::{CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab};
+use super::theme::apply_couch_theme;
+use crate::model::GamepadNavEvent;
+use crate::overlay::Overlay;
+
+#[cfg(feature = "wgpu-renderer")]
+use crate::overlay::PreparedOverlayPaint;
+
+/// ROM filename extensions accepted by drag-and-drop, case-insensitively.
+pub const ROM_EXTENSIONS: [&str; 3] = ["z64", "n64", "v64"];
+
+/// Output of one Couch frame.
+pub struct CouchFrame {
+    pub full_output: egui::FullOutput,
+    pub commands: Vec<CouchCommand>,
+    pub needs_immediate_repaint: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Home,
+    Game,
+}
+
+/// Host-neutral state for the Couch Console home view and Couch Drawer.
+pub struct CouchUi {
+    /// A private [`Overlay`] supplies the egui context and GPU pipeline,
+    /// including font-texture replay across surface format changes.
+    painter: Overlay,
+    view: View,
+    home: HomeState,
+    drawer: DrawerState,
+    drawer_open: bool,
+    ptt_held: bool,
+    /// Game ids from the last home frame, for gamepad navigation.
+    game_ids: Vec<String>,
+    events: Vec<egui::Event>,
+    pending: Vec<CouchCommand>,
+    hovering_file: bool,
+    notice: Option<String>,
+    started: Instant,
+    #[cfg(feature = "winit")]
+    winit_input: crate::winit_input::WinitInputTranslator,
+    #[cfg(feature = "winit")]
+    cursor: Option<Pos2>,
+}
+
+impl Default for CouchUi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CouchUi {
+    pub fn new() -> Self {
+        let painter = Overlay::new();
+        apply_couch_theme(painter.context());
+        Self {
+            painter,
+            view: View::Home,
+            home: HomeState::default(),
+            drawer: DrawerState::default(),
+            drawer_open: true,
+            ptt_held: false,
+            game_ids: Vec::new(),
+            events: Vec::new(),
+            pending: Vec::new(),
+            hovering_file: false,
+            notice: None,
+            started: Instant::now(),
+            #[cfg(feature = "winit")]
+            winit_input: crate::winit_input::WinitInputTranslator::new(),
+            #[cfg(feature = "winit")]
+            cursor: None,
+        }
+    }
+
+    pub fn context(&self) -> &egui::Context {
+        self.painter.context()
+    }
+
+    pub fn home_tab(&self) -> HomeTab {
+        self.home.tab
+    }
+
+    pub fn select_home_tab(&mut self, tab: HomeTab) {
+        self.home.tab = tab;
+    }
+
+    pub fn drawer_tab(&self) -> DrawerTab {
+        self.drawer.tab
+    }
+
+    pub fn select_drawer_tab(&mut self, tab: DrawerTab) {
+        self.drawer.tab = tab;
+    }
+
+    pub fn drawer_open(&self) -> bool {
+        self.drawer_open
+    }
+
+    /// Focus the shelf on the game with this id; `false` if it is not listed.
+    pub fn select_game(&mut self, id: &str) -> bool {
+        let Some(index) = self.game_ids.iter().position(|known| known == id) else {
+            return false;
+        };
+        self.home.selected = index;
+        self.home.reveal_selected = true;
+        true
+    }
+
+    /// Open or collapse the drawer, queuing [`CouchCommand::SetDrawerOpen`].
+    pub fn set_drawer_open(&mut self, open: bool) {
+        if self.drawer_open == open {
+            return;
+        }
+        self.drawer_open = open;
+        if !open {
+            self.release_focus();
+            self.release_push_to_talk();
+        }
+        self.pending.push(CouchCommand::SetDrawerOpen(open));
+    }
+
+    pub fn toggle_drawer(&mut self) {
+        self.set_drawer_open(!self.drawer_open);
+    }
+
+    /// True while a text field has focus; keystrokes must not reach the game.
+    pub fn wants_keyboard_input(&self) -> bool {
+        self.context().text_edit_focused()
+    }
+
+    /// Queue a raw `egui::Event` (non-winit hosts, paste support, tests).
+    pub fn push_event(&mut self, event: egui::Event) {
+        self.events.push(event);
+    }
+
+    fn release_focus(&self) {
+        self.context().memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+    }
+
+    fn release_push_to_talk(&mut self) {
+        if std::mem::take(&mut self.ptt_held) {
+            self.pending.push(CouchCommand::SetPushToTalk(false));
+        }
+    }
+
+    fn push_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [true, false] {
+            self.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+        }
+    }
+
+    /// A file is being dragged over the window.
+    pub fn file_hovered(&mut self) {
+        self.hovering_file = true;
+    }
+
+    pub fn file_hover_cancelled(&mut self) {
+        self.hovering_file = false;
+    }
+
+    /// A file was dropped. Returns whether it was turned into a command.
+    pub fn file_dropped(&mut self, path: PathBuf) -> bool {
+        self.hovering_file = false;
+        let texture_tab = self.view == View::Game
+            && self.drawer_open
+            && self.drawer.tab == DrawerTab::VisualsAndMods;
+        if is_rom_path(&path) {
+            self.notice = None;
+            self.pending.push(CouchCommand::RomDropped(path));
+        } else if texture_tab {
+            self.pending.push(CouchCommand::TexturePackDropped(path));
+        } else {
+            self.notice = Some("Not a ROM: use a .z64, .n64, or .v64 file.".to_owned());
+            return false;
+        }
+        true
+    }
+
+    /// Gamepad navigation. Returns whether the event was consumed.
+    ///
+    /// The drawer stays docked during play, so in game the host must call this
+    /// only after the player has directed the pad at the drawer; otherwise the
+    /// pad keeps driving the game.
+    ///
+    /// Home: left/right move the shelf, up/down walk the buttons, `Activate`
+    /// presses the focused button or else plays the selected game. Game: only
+    /// an open drawer consumes events; `ToggleOverlay` stays with the host's
+    /// settings overlay.
+    pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
+        if self.view == View::Game && !self.drawer_open {
+            return false;
+        }
+        let focused = self.context().memory(|memory| memory.focused()).is_some();
+        match event {
+            GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
+                let step = if event == GamepadNavEvent::NextTab {
+                    1
+                } else {
+                    2
+                };
+                self.release_focus();
+                match self.view {
+                    View::Home => {
+                        const TABS: [HomeTab; 3] =
+                            [HomeTab::Library, HomeTab::Multiplayer, HomeTab::AddRom];
+                        let at = TABS.iter().position(|&t| t == self.home.tab).unwrap_or(0);
+                        self.home.tab = TABS[(at + step) % TABS.len()];
+                    }
+                    View::Game => {
+                        const TABS: [DrawerTab; 3] = [
+                            DrawerTab::Couch,
+                            DrawerTab::VisualsAndMods,
+                            DrawerTab::Export,
+                        ];
+                        let at = TABS.iter().position(|&t| t == self.drawer.tab).unwrap_or(0);
+                        self.drawer.tab = TABS[(at + step) % TABS.len()];
+                    }
+                }
+            }
+            GamepadNavEvent::Up => self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT),
+            GamepadNavEvent::Down => self.push_key(egui::Key::Tab, egui::Modifiers::NONE),
+            GamepadNavEvent::Left | GamepadNavEvent::Right => {
+                let right = event == GamepadNavEvent::Right;
+                let count = self.game_ids.len();
+                if self.view == View::Home && self.home.tab == HomeTab::Library && count > 0 {
+                    self.release_focus();
+                    let step = if right { 1 } else { count - 1 };
+                    self.home.selected = (self.home.selected + step) % count;
+                    self.home.reveal_selected = true;
+                } else {
+                    let key = if right {
+                        egui::Key::ArrowRight
+                    } else {
+                        egui::Key::ArrowLeft
+                    };
+                    self.push_key(key, egui::Modifiers::NONE);
+                }
+            }
+            GamepadNavEvent::Activate => {
+                let on_shelf =
+                    self.view == View::Home && self.home.tab == HomeTab::Library && !focused;
+                if on_shelf {
+                    if let Some(id) = self.game_ids.get(self.home.selected) {
+                        self.pending.push(CouchCommand::Play { id: id.clone() });
+                    }
+                } else {
+                    self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                }
+            }
+            GamepadNavEvent::Back => {
+                if focused {
+                    self.release_focus();
+                } else if self.view == View::Game {
+                    self.set_drawer_open(false);
+                } else if self.home.tab != HomeTab::Library {
+                    self.home.tab = HomeTab::Library;
+                } else {
+                    return false;
+                }
+            }
+            GamepadNavEvent::ToggleOverlay => return false,
+        }
+        true
+    }
+
+    /// Route one winit event. Returns `true` when the game must not see it.
+    ///
+    /// In game, `Tab` toggles the drawer. Key releases are never consumed, so a
+    /// key held when chat gains focus cannot stick down in the game.
+    #[cfg(feature = "winit")]
+    pub fn on_window_event(
+        &mut self,
+        event: &winit::event::WindowEvent,
+        scale_factor: f32,
+    ) -> bool {
+        use winit::event::{ElementState, WindowEvent};
+        use winit::keyboard::{Key, NamedKey};
+
+        match event {
+            WindowEvent::HoveredFile(_) => self.file_hovered(),
+            WindowEvent::HoveredFileCancelled => self.file_hover_cancelled(),
+            WindowEvent::DroppedFile(path) => {
+                self.file_dropped(path.clone());
+            }
+            WindowEvent::Focused(false) => {
+                // Lift the pointer too, or a held PTT button re-presses next frame.
+                if let Some(pos) = self.cursor {
+                    self.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                self.release_push_to_talk();
+            }
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                let pressed = key.state == ElementState::Pressed;
+                let typing = self.wants_keyboard_input();
+                if self.view == View::Game && key.logical_key == Key::Named(NamedKey::Tab) {
+                    if pressed && !key.repeat {
+                        self.toggle_drawer();
+                    }
+                    return pressed;
+                }
+                if self.view == View::Game && !typing {
+                    return false;
+                }
+                if pressed && key.logical_key == Key::Named(NamedKey::Escape) && typing {
+                    self.release_focus();
+                    return true;
+                }
+                if self.view == View::Home && !typing && pressed {
+                    let nav = match key.logical_key {
+                        Key::Named(NamedKey::ArrowLeft) => Some(GamepadNavEvent::Left),
+                        Key::Named(NamedKey::ArrowRight) => Some(GamepadNavEvent::Right),
+                        Key::Named(NamedKey::Enter) => Some(GamepadNavEvent::Activate),
+                        _ => None,
+                    };
+                    if let Some(nav) = nav {
+                        return self.handle_gamepad_nav(nav);
+                    }
+                }
+                self.winit_input
+                    .translate(event, scale_factor, true, &mut self.events);
+                return pressed;
+            }
+            _ => {
+                self.winit_input
+                    .translate(event, scale_factor, false, &mut self.events);
+                if let Some(egui::Event::PointerMoved(pos)) = self.events.last() {
+                    self.cursor = Some(*pos);
+                }
+                let over_drawer = self.view == View::Game
+                    && self.drawer_open
+                    && self.cursor.is_some_and(|cursor| {
+                        let width = self.context().content_rect().width();
+                        cursor.x >= width * 0.75
+                    });
+                return over_drawer
+                    && matches!(
+                        event,
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            ..
+                        } | WindowEvent::MouseWheel { .. }
+                    );
+            }
+        }
+        false
+    }
+
+    /// Run one home-view frame.
+    pub fn run_home(
+        &mut self,
+        viewport_px: (u32, u32),
+        scale_factor: f32,
+        snapshot: &CouchHomeSnapshot<'_>,
+    ) -> CouchFrame {
+        if self.view == View::Game {
+            self.release_push_to_talk();
+            self.release_focus();
+            self.view = View::Home;
+        }
+        // Follow the selected game by id when the host reorders the list.
+        let selected_id = self.game_ids.get(self.home.selected).cloned();
+        self.game_ids = snapshot.games.iter().map(|g| g.id.to_owned()).collect();
+        self.home.selected = selected_id
+            .and_then(|id| self.game_ids.iter().position(|known| *known == id))
+            .unwrap_or_else(|| {
+                self.home
+                    .selected
+                    .min(snapshot.games.len().saturating_sub(1))
+            });
+
+        let (raw, _) = self.raw_input(viewport_px, scale_factor);
+        let mut commands = std::mem::take(&mut self.pending);
+        let ctx = self.context().clone();
+        let (home, hovering, notice) = (&mut self.home, self.hovering_file, &self.notice);
+        let full_output = ctx.run_ui(raw, |ui| {
+            draw_home(
+                ui,
+                snapshot,
+                home,
+                hovering,
+                notice.as_deref(),
+                &mut commands,
+            );
+        });
+        finish(full_output, commands)
+    }
+
+    /// Run one in-game frame. Paints only the drawer, so the host's game image
+    /// stays visible; a collapsed drawer paints nothing.
+    pub fn run_game(
+        &mut self,
+        viewport_px: (u32, u32),
+        scale_factor: f32,
+        snapshot: &GameSnapshot<'_>,
+    ) -> CouchFrame {
+        if self.view == View::Home {
+            self.release_focus();
+            self.view = View::Game;
+        }
+        let (raw, scale) = self.raw_input(viewport_px, scale_factor);
+        let drawer_rect = points(compute_drawer_rect(viewport_px), scale);
+        let mut commands = std::mem::take(&mut self.pending);
+        let ctx = self.context().clone();
+        let open = self.drawer_open;
+        let (drawer, hovering) = (&mut self.drawer, self.hovering_file);
+        let mut ptt = false;
+        let full_output = ctx.run_ui(raw, |ui| {
+            if open {
+                ptt = draw_drawer(ui, drawer_rect, snapshot, drawer, hovering, &mut commands);
+            }
+        });
+        if ptt != self.ptt_held {
+            self.ptt_held = ptt;
+            commands.push(CouchCommand::SetPushToTalk(ptt));
+        }
+        finish(full_output, commands)
+    }
+
+    fn raw_input(&mut self, viewport_px: (u32, u32), scale_factor: f32) -> (egui::RawInput, f32) {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let size = Vec2::new(viewport_px.0.max(1) as f32, viewport_px.1.max(1) as f32) / scale;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(self.started.elapsed().as_secs_f64()),
+            events: std::mem::take(&mut self.events),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(scale);
+        (raw, scale)
+    }
+
+    /// See [`Overlay::prepare_gpu_frame`].
+    #[cfg(feature = "wgpu-renderer")]
+    pub fn prepare_gpu_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        full_output: egui::FullOutput,
+        screen_size_px: (u32, u32),
+    ) -> PreparedOverlayPaint {
+        self.painter
+            .prepare_gpu_frame(device, queue, surface_format, full_output, screen_size_px)
+    }
+
+    /// Draw over the existing target contents (`LoadOp::Load`). The home view
+    /// covers the whole window, so it needs no prior clear.
+    #[cfg(feature = "wgpu-renderer")]
+    pub fn encode_gpu_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        prepared: &PreparedOverlayPaint,
+    ) {
+        self.painter
+            .encode_gpu_frame(device, queue, encoder, target, prepared);
+    }
+
+    #[cfg(feature = "wgpu-renderer")]
+    pub fn finish_gpu_frame(&mut self, prepared: PreparedOverlayPaint) {
+        self.painter.finish_gpu_frame(prepared);
+    }
+}
+
+fn finish(full_output: egui::FullOutput, commands: Vec<CouchCommand>) -> CouchFrame {
+    let needs_immediate_repaint = full_output.viewport_output[&egui::ViewportId::ROOT]
+        .repaint_delay
+        .is_zero();
+    CouchFrame {
+        full_output,
+        commands,
+        needs_immediate_repaint,
+    }
+}
+
+fn points(rect: ViewportRect, scale: f32) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(rect.x as f32, rect.y as f32) / scale,
+        Vec2::new(rect.width as f32, rect.height as f32) / scale,
+    )
+}
+
+fn is_rom_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ROM_EXTENSIONS
+                .iter()
+                .any(|rom| ext.eq_ignore_ascii_case(rom))
+        })
+}
+
+#[cfg(test)]
+mod tests;

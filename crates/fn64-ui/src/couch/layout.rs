@@ -1,0 +1,133 @@
+//! Pure window partitioning for the in-game view, in physical pixels.
+
+/// Integer pixel rectangle, directly usable as a wgpu viewport/scissor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ViewportRect {
+    pub const fn right(self) -> u32 {
+        self.x + self.width
+    }
+
+    pub const fn bottom(self) -> u32 {
+        self.y + self.height
+    }
+}
+
+/// The docked drawer: the right 25% of the window, full height.
+pub fn compute_drawer_rect(window_size: (u32, u32)) -> ViewportRect {
+    let width = window_size.0 / 4;
+    ViewportRect {
+        x: window_size.0 - width,
+        y: 0,
+        width,
+        height: window_size.1,
+    }
+}
+
+/// Where the game frame goes: the largest 4:3 (or 16:9) rectangle centred in
+/// the window, or in the 75% left of the drawer when it is open.
+///
+/// A 16:9 window with the drawer open and 4:3 selected is filled exactly. Other
+/// window shapes cannot keep the aspect ratio without bars.
+pub fn compute_game_viewport_rect(
+    window_size: (u32, u32),
+    drawer_open: bool,
+    aspect_4_3: bool,
+) -> ViewportRect {
+    let (window_width, window_height) = window_size;
+    let area_width = if drawer_open {
+        compute_drawer_rect(window_size).x
+    } else {
+        window_width
+    };
+    let (num, den): (u64, u64) = if aspect_4_3 { (4, 3) } else { (16, 9) };
+    let (area_w, area_h) = (u64::from(area_width), u64::from(window_height));
+    let (width, height) = if area_w * den > area_h * num {
+        ((area_h * num / den) as u32, window_height)
+    } else {
+        (area_width, (area_w * den / num) as u32)
+    };
+    let spare = area_width - width;
+    ViewportRect {
+        // The odd pixel goes to the left so the frame stays flush with the drawer.
+        x: spare - spare / 2,
+        y: (window_height - height) / 2,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> ViewportRect {
+        ViewportRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn open_drawer_on_16_9_fills_the_window_with_no_bars_or_overlap() {
+        for window in [
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
+            let game = compute_game_viewport_rect(window, true, true);
+            let drawer = compute_drawer_rect(window);
+            assert_eq!(game, rect(0, 0, window.0 / 4 * 3, window.1));
+            assert_eq!(game.right(), drawer.x);
+            assert_eq!(drawer.width, window.0 / 4);
+            assert_eq!(drawer.right(), window.0);
+        }
+    }
+
+    #[test]
+    fn closed_drawer_centres_the_game() {
+        assert_eq!(
+            compute_game_viewport_rect((1920, 1080), false, true),
+            rect(240, 0, 1440, 1080)
+        );
+        assert_eq!(
+            compute_game_viewport_rect((1920, 1080), false, false),
+            rect(0, 0, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn other_shapes_keep_aspect_inside_the_game_area() {
+        assert_eq!(
+            compute_game_viewport_rect((1600, 1000), true, true),
+            rect(0, 50, 1200, 900)
+        );
+        assert_eq!(
+            compute_game_viewport_rect((1920, 1080), true, false),
+            rect(0, 135, 1440, 810)
+        );
+        for window in [(0, 0), (1, 1), (333, 2000), (5120, 1440), (1366, 768)] {
+            for open in [false, true] {
+                for four_three in [false, true] {
+                    let game = compute_game_viewport_rect(window, open, four_three);
+                    let limit = if open {
+                        compute_drawer_rect(window).x
+                    } else {
+                        window.0
+                    };
+                    assert!(game.right() <= limit && game.bottom() <= window.1);
+                }
+            }
+        }
+    }
+}
