@@ -291,14 +291,12 @@ impl GpuRdpRasterSession {
         })
     }
 
-    /// Whether an attachment at `key`'s address but of another extent has been
-    /// drawn. An attachment that was only compared against still equals its
-    /// host seed, so it says nothing about the extent of guest Z.
-    pub(crate) fn has_other_drawn_z_extent(&self, key: ZBufferKey) -> bool {
+    /// Whether a drawn attachment of another address or extent shares `key`'s
+    /// memory. An attachment that was only compared against still equals its
+    /// host seed, so it holds nothing `key` lacks.
+    pub(crate) fn has_other_drawn_z_overlapping(&self, key: ZBufferKey) -> bool {
         self.z_buffers.iter().any(|(resident, entry)| {
-            resident.address() == key.address()
-                && resident.extent() != key.extent()
-                && !entry.is_undrawn_seed()
+            *resident != key && resident.overlaps_range(key.range()) && !entry.is_undrawn_seed()
         })
     }
 

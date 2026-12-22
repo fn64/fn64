@@ -1446,15 +1446,60 @@ pub(crate) fn extend_depth_from_color(cells: &mut Vec<DepthCell>, bytes: &[u8]) 
     );
 }
 
-/// Overlays big-endian 16-bit halfwords at `byte_offset` into `cells` via
-/// [`unpack_fill_depth_halfword`].
-pub(crate) fn overlay_fill_depth_bytes(cells: &mut [DepthCell], byte_offset: usize, bytes: &[u8]) {
-    let first_pixel = byte_offset / 2;
-    for (index, chunk) in bytes.chunks_exact(2).enumerate() {
-        if let Some(cell) = cells.get_mut(first_pixel + index) {
-            *cell = unpack_fill_depth_halfword(u16::from_be_bytes([chunk[0], chunk[1]]));
-        }
+/// Replaces the cells of a depth image at `address` whose memory a colour write
+/// of `bytes` at `start` covers. Depth memory is RDRAM, so the colour image's
+/// base, width and format do not matter. A cell half covered keeps its other
+/// visible byte.
+pub(crate) fn overlay_color_on_depth(
+    cells: &mut [DepthCell],
+    address: u32,
+    start: u32,
+    bytes: &[u8],
+) {
+    let end = start + bytes.len() as u32;
+    let span = depth_cell_span(address, cells.len(), start, end);
+    for (index, cell) in cells[span.clone()].iter_mut().enumerate() {
+        let at = address + (span.start + index) as u32 * 2;
+        let halfword = if start <= at && at + 2 <= end {
+            let offset = (at - start) as usize;
+            [bytes[offset], bytes[offset + 1]]
+        } else if at < start {
+            [cell.visible_bytes()[0], bytes[0]]
+        } else {
+            [bytes[(at - start) as usize], cell.visible_bytes()[1]]
+        };
+        *cell = unpack_fill_depth_halfword(u16::from_be_bytes(halfword));
     }
+}
+
+/// The cells of a `len`-cell depth image at `address` that touch `start..end`.
+fn depth_cell_span(address: u32, len: usize, start: u32, end: u32) -> std::ops::Range<usize> {
+    let last = (end.saturating_sub(address).div_ceil(2) as usize).min(len);
+    let first = (start.saturating_sub(address) / 2) as usize;
+    first.min(last)..last
+}
+
+/// Copies the memory two depth images share from `source` to `target`.
+/// Returns `false` when they overlap at odd distance, so no cell of one is a
+/// cell of the other.
+pub(crate) fn copy_shared_depth(
+    (target_address, target): (u32, &mut [DepthCell]),
+    (source_address, source): (u32, &[DepthCell]),
+) -> bool {
+    let end = |address: u32, len: usize| address + len as u32 * 2;
+    let start = target_address.max(source_address);
+    let end = end(target_address, target.len()).min(end(source_address, source.len()));
+    if start >= end {
+        return true;
+    }
+    if (target_address ^ source_address) & 1 != 0 {
+        return false;
+    }
+    let cells = ((end - start) / 2) as usize;
+    let to = ((start - target_address) / 2) as usize;
+    let from = ((start - source_address) / 2) as usize;
+    target[to..to + cells].copy_from_slice(&source[from..from + cells]);
+    true
 }
 
 /// The rows of a `SetZImage` at `z_address` that a `color`-shaped view can
@@ -1480,12 +1525,20 @@ struct DepthSurface {
     cells: Arc<Vec<DepthCell>>,
 }
 
+/// Depth images by `SetZImage` address. Several can name the same memory: the
+/// extent comes from the host's target height, so images close together overlap
+/// even when their draws do not. Cells two surfaces share are always equal. A
+/// surface the others cover is dropped, so no memory is held more than twice.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RdramDepthBuffers {
     surfaces: std::collections::BTreeMap<u32, DepthSurface>,
 }
 
 impl DepthSurface {
+    fn end(&self, addr: u32) -> u32 {
+        addr.saturating_add(self.extent.pixels().saturating_mul(2))
+    }
+
     // A clear entirely beyond a shorter view still adds a durable tail.
     fn extends_at(&self, addr: u32, key: ColorTargetKey) -> bool {
         key.address.get() == addr
@@ -1512,71 +1565,19 @@ impl RdramDepthBuffers {
         z_addr < r_end && r_start < z_end
     }
 
-    fn surface_overlaps_rect(
-        z_addr: u32,
-        z_extent: ColorTargetExtent,
-        key: ColorTargetKey,
-        rect: TargetRectangle,
-    ) -> bool {
-        if rect.width() == 0 || rect.height() == 0 {
-            return false;
-        }
-        let z_end = z_addr.saturating_add(z_extent.pixels().saturating_mul(2));
-        let base = key.address.get();
-        let bpp = u32::from(key.format.bytes_per_pixel());
-        let row_stride = key.extent.width().saturating_mul(bpp);
-        let col_start = rect.x().saturating_mul(bpp);
-        let col_len = rect.width().saturating_mul(bpp);
-        (rect.y()..(rect.y() + rect.height())).any(|row| {
-            let row_start = base
-                .saturating_add(row.saturating_mul(row_stride))
-                .saturating_add(col_start);
-            let row_end = row_start.saturating_add(col_len);
-            z_addr < row_end && row_start < z_end
-        })
-    }
-
     fn sync_on_color_write_rect(
         &mut self,
         key: ColorTargetKey,
         bytes: &[u8],
         rect: TargetRectangle,
     ) {
-        let overlapping: Vec<u32> = self
-            .surfaces
-            .iter()
-            .filter_map(|(&addr, surface)| {
-                (surface.extends_at(addr, key)
-                    || Self::surface_overlaps_rect(addr, surface.extent, key, rect))
-                .then_some(addr)
-            })
-            .collect();
-        for addr in overlapping {
-            if addr == key.address.get() && key.format == ColorTargetFormat::Rgba16 {
-                if let Some(surface) = self.surfaces.get_mut(&addr) {
-                    if rect.x() == 0
-                        && key.extent.pixels() >= surface.extent.pixels()
-                        && rect.y() == 0
-                        && rect.width() == key.extent.width()
-                        && rect.height() == key.extent.height()
-                    {
-                        surface.extent = key.extent;
-                        surface.cells = Arc::new(unpack_fill_depth_bytes(bytes));
-                    } else {
-                        let cells = surface.cells_for_write(key.extent, bytes);
-                        let row_stride = key.extent.width() as usize * 2;
-                        let col_start = rect.x() as usize * 2;
-                        let col_len = rect.width() as usize * 2;
-                        for row in rect.y()..(rect.y() + rect.height()) {
-                            let offset = row as usize * row_stride + col_start;
-                            overlay_fill_depth_bytes(cells, offset, &bytes[offset..offset + col_len]);
-                        }
-                    }
-                }
-            } else {
-                self.surfaces.remove(&addr);
-            }
-        }
+        let bpp = key.format.bytes_per_pixel();
+        let rows = (rect.y()..rect.y() + rect.height()).map(|row| {
+            let start = key.address.get() + (row * key.extent.width() + rect.x()) * bpp;
+            PhysicalRange::try_new(start, start + rect.width() * bpp)
+                .expect("a claimed rectangle lies inside its target")
+        });
+        self.sync_on_color_ranges(key, bytes, rows);
     }
 
     /// Marks the cells a deferred colour write replaced. Marking each write as
@@ -1587,37 +1588,42 @@ impl RdramDepthBuffers {
         key: ColorTargetKey,
         ranges: impl Iterator<Item = PhysicalRange> + Clone,
     ) {
-        let base = key.address.get();
-        self.surfaces.retain(|&addr, surface| {
+        for (&addr, surface) in &mut self.surfaces {
             if !ranges.clone().any(|range| Self::surface_overlaps(addr, surface.extent, range)) {
-                return true;
+                continue;
             }
-            if addr != base || key.format != ColorTargetFormat::Rgba16 {
-                return false;
-            }
+            debug_assert_eq!((key.address.get() ^ addr) & 1, 0, "the GPU draws whole halfwords");
             let cells = Arc::make_mut(&mut surface.cells);
             for range in ranges.clone() {
-                let first = ((range.start().get() - base) / 2) as usize;
-                let last = ((range.end() - base) / 2) as usize;
-                for cell in cells.iter_mut().take(last).skip(first) {
+                let span = depth_cell_span(addr, cells.len(), range.start().get(), range.end());
+                for cell in &mut cells[span] {
                     cell.source = DepthCellSource::AwaitsColor;
                 }
             }
-            true
-        });
+        }
     }
 
     fn resolve_deferred_color(&mut self, key: ColorTargetKey, bytes: &[u8]) {
-        if key.format != ColorTargetFormat::Rgba16 {
-            return;
-        }
-        let Some(surface) = self.surfaces.get_mut(&key.address.get()) else {
-            return;
-        };
-        let cells = surface.cells_for_write(key.extent, bytes);
-        for (cell, bytes) in cells.iter_mut().zip(bytes.chunks_exact(2)) {
-            if cell.source == DepthCellSource::AwaitsColor {
-                *cell = unpack_fill_depth_halfword(u16::from_be_bytes([bytes[0], bytes[1]]));
+        let base = key.address.get();
+        for (&addr, surface) in &mut self.surfaces {
+            if surface.extends_at(addr, key) {
+                surface.cells_for_write(key.extent, bytes);
+            }
+            if !Self::surface_overlaps(addr, surface.extent, key.range) {
+                continue;
+            }
+            let cells = Arc::make_mut(&mut surface.cells);
+            for index in depth_cell_span(addr, cells.len(), base, key.range.end()) {
+                if cells[index].source == DepthCellSource::AwaitsColor {
+                    let at = addr + index as u32 * 2;
+                    let offset = (at - base) as usize;
+                    overlay_color_on_depth(
+                        &mut cells[index..=index],
+                        at,
+                        at,
+                        &bytes[offset..offset + 2],
+                    );
+                }
             }
         }
     }
@@ -1632,22 +1638,62 @@ impl RdramDepthBuffers {
         ranges: impl Iterator<Item = PhysicalRange> + Clone,
     ) {
         let base = key.address.get();
-        self.surfaces.retain(|&addr, surface| {
-            if !surface.extends_at(addr, key)
+        for (&addr, surface) in &mut self.surfaces {
+            let extends = surface.extends_at(addr, key);
+            if !extends
                 && !ranges.clone().any(|range| Self::surface_overlaps(addr, surface.extent, range))
             {
+                continue;
+            }
+            let cells = if extends {
+                surface.cells_for_write(key.extent, bytes)
+            } else {
+                Arc::make_mut(&mut surface.cells)
+            };
+            for range in ranges.clone() {
+                let start = range.start().get();
+                let offset = (start - base) as usize;
+                let written = &bytes[offset..offset + range.len() as usize];
+                overlay_color_on_depth(cells, addr, start, written);
+            }
+        }
+    }
+
+    /// Installs `next` as the newest image at `address` and carries it into
+    /// every surface that shares its memory.
+    fn publish(&mut self, address: u32, next: DepthSurface) {
+        let end = next.end(address);
+        let mut shared = Vec::new();
+        self.surfaces.retain(|&addr, existing| {
+            if addr == address || !(addr < end && address < existing.end(addr)) {
                 return true;
             }
-            if addr != base || key.format != ColorTargetFormat::Rgba16 {
-                return false;
-            }
-            let cells = surface.cells_for_write(key.extent, bytes);
-            for range in ranges.clone() {
-                let start = (range.start().get() - base) as usize;
-                overlay_fill_depth_bytes(cells, start, &bytes[start..start + range.len() as usize]);
-            }
-            true
+            shared.push(addr);
+            copy_shared_depth(
+                (addr, Arc::make_mut(&mut existing.cells).as_mut_slice()),
+                (address, &next.cells),
+            )
         });
+        self.surfaces.insert(address, next);
+        for addr in shared {
+            if self.is_covered_by_others(addr) {
+                self.surfaces.remove(&addr);
+            }
+        }
+    }
+
+    fn is_covered_by_others(&self, address: u32) -> bool {
+        let Some(surface) = self.surfaces.get(&address) else {
+            return false;
+        };
+        let end = surface.end(address);
+        let mut covered = address;
+        for (&addr, other) in &self.surfaces {
+            if addr != address && addr <= covered && (addr ^ address) & 1 == 0 {
+                covered = covered.max(other.end(addr));
+            }
+        }
+        covered >= end
     }
 }
 
@@ -2285,9 +2331,9 @@ impl ColorTargetRegistry {
 
     /// Drops one resident whose bytes guest RDRAM already holds, raising the
     /// retired watermark past it. An RGBA16 resident leaves its bytes as the
-    /// depth source for its footprint when no depth surface already covers
-    /// it. Hidden coverage lives in `hidden_coverage`, keyed by RDRAM
-    /// address, so it outlives the resident.
+    /// depth source for whatever part of its footprint no depth surface holds.
+    /// Hidden coverage lives in `hidden_coverage`, keyed by RDRAM address, so
+    /// it outlives the resident.
     fn retire_resident(&mut self, index: usize) {
         let evicted = self.residents.remove(index);
         self.retired_watermark = self.retired_watermark.max(evicted.generation.get());
@@ -2295,21 +2341,27 @@ impl ColorTargetRegistry {
     }
 
     fn retain_depth_source(&mut self, evicted: &ResidentColorTarget) {
-        if evicted.key.format != ColorTargetFormat::Rgba16
-            || self.depth_buffers.surfaces.iter().any(|(&addr, surface)| {
-                RdramDepthBuffers::surface_overlaps(addr, surface.extent, evicted.key.range)
-            })
-        {
+        let key = evicted.key;
+        if key.format != ColorTargetFormat::Rgba16 {
             return;
         }
         let Some(device_bytes) = evicted.try_device_bytes() else {
             return;
         };
-        Arc::make_mut(&mut self.depth_buffers).surfaces.insert(
-            evicted.key.address.get(),
+        let address = key.address.get();
+        let mut cells = unpack_fill_depth_bytes(device_bytes.device_bytes());
+        for (&addr, surface) in &self.depth_buffers.surfaces {
+            copy_shared_depth((address, &mut cells), (addr, &surface.cells));
+        }
+        // A longer image at the same address already holds these cells.
+        if self.depth_at(address).is_some_and(|(held, _)| held.pixels() >= key.extent.pixels()) {
+            return;
+        }
+        Arc::make_mut(&mut self.depth_buffers).publish(
+            address,
             DepthSurface {
-                extent: evicted.key.extent,
-                cells: Arc::new(unpack_fill_depth_bytes(device_bytes.device_bytes())),
+                extent: key.extent,
+                cells: Arc::new(cells),
             },
         );
     }
@@ -2394,58 +2446,59 @@ impl ColorTargetRegistry {
         }
     }
 
-    /// Takes every drawn cell of the surface at `address` that guest RDRAM
-    /// lacks, as `(guest address, bytes)` runs, and marks it synced. No other
-    /// cell yields bytes, so a depth writeback cannot reach memory the RDP did
-    /// not draw.
-    pub(crate) fn take_pending_depth(&mut self, address: u32) -> Vec<(u32, Vec<u8>)> {
+    /// Takes every drawn cell in `range` that guest RDRAM lacks, as
+    /// `(guest address, bytes)` runs, and marks it synced. No other cell yields
+    /// bytes, so a depth writeback cannot reach memory the RDP did not draw.
+    pub(crate) fn take_pending_depth(&mut self, range: PhysicalRange) -> Vec<(u32, Vec<u8>)> {
+        let (start, end) = (range.start().get(), range.end());
         let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
-        let Some(surface) = self
-            .depth_buffers
-            .surfaces
-            .get(&address)
-            .filter(|surface| surface.cells.iter().any(|cell| cell.is_pending()))
-        else {
-            return runs;
-        };
-        for (index, cell) in surface.cells.iter().enumerate() {
-            if !cell.is_pending() {
+        for (&addr, surface) in &mut Arc::make_mut(&mut self.depth_buffers).surfaces {
+            let span = depth_cell_span(addr, surface.cells.len(), start, end);
+            if !surface.cells[span.clone()].iter().any(|cell| cell.is_pending()) {
                 continue;
             }
-            let at = address + index as u32 * 2;
-            match runs.last_mut() {
-                Some((start, bytes)) if *start + bytes.len() as u32 == at => {
-                    bytes.extend_from_slice(&cell.visible_bytes());
+            let first = span.start;
+            for (index, cell) in Arc::make_mut(&mut surface.cells)[span].iter_mut().enumerate() {
+                if !cell.is_pending() {
+                    continue;
                 }
-                _ => runs.push((at, cell.visible_bytes().to_vec())),
+                let at = addr + (first + index) as u32 * 2;
+                match runs.last_mut() {
+                    Some((start, bytes)) if *start + bytes.len() as u32 == at => {
+                        bytes.extend_from_slice(&cell.visible_bytes());
+                    }
+                    _ => runs.push((at, cell.visible_bytes().to_vec())),
+                }
+                *cell = cell.synced();
             }
-        }
-        let surfaces = &mut Arc::make_mut(&mut self.depth_buffers).surfaces;
-        let surface = surfaces.get_mut(&address).expect("surface found above");
-        for cell in Arc::make_mut(&mut surface.cells) {
-            *cell = cell.synced();
         }
         runs
     }
 
     pub(crate) fn publish_depth_surface(&mut self, staged: &StagedDepthSurface) {
-        let buffers = Arc::make_mut(&mut self.depth_buffers);
-        let new_start = staged.address;
-        let new_end = new_start.saturating_add(staged.extent.pixels().saturating_mul(2));
-        buffers.surfaces.retain(|&addr, existing| {
-            if addr == new_start {
-                return false;
-            }
-            let existing_end = addr.saturating_add(existing.extent.pixels().saturating_mul(2));
-            !(addr < new_end && new_start < existing_end)
-        });
-        buffers.surfaces.insert(
+        Arc::make_mut(&mut self.depth_buffers).publish(
             staged.address,
             DepthSurface {
                 extent: staged.extent,
                 cells: Arc::clone(&staged.cells),
             },
         );
+    }
+
+    /// Fills `cells`, a depth image at `address`, from every colour resident
+    /// and depth surface that shares its memory.
+    pub(crate) fn seed_shared_depth(&self, address: u32, cells: &mut [DepthCell]) {
+        // Residents never overlap one another, and depth surfaces already hold
+        // every colour write made over them.
+        for resident in &self.residents {
+            if let Some(bytes) = resident.try_device_bytes() {
+                let start = resident.key.address.get();
+                overlay_color_on_depth(cells, address, start, bytes.device_bytes());
+            }
+        }
+        for (&addr, surface) in &self.depth_buffers.surfaces {
+            copy_shared_depth((address, cells), (addr, &surface.cells));
+        }
     }
 
     pub const fn layout(&self) -> PhysicalMemoryLayout {

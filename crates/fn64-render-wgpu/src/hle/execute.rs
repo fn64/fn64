@@ -40,7 +40,7 @@ use crate::targets::rdp_raster::{
 };
 use crate::targets::texrect::{clip_texrect_extent_for_cycle, TexrectDraw};
 use crate::targets::{
-    overlay_fill_depth_bytes, unpack_fill_depth_bytes, ColorCoverageState, ColorTargetExtent,
+    overlay_color_on_depth, unpack_fill_depth_bytes, ColorCoverageState, ColorTargetExtent,
     ColorTargetFormat, ColorTargetKey, ColorTargetRegistry, CombinerProgramCycles,
     HiddenCoveragePublication, PrimitiveClip, RdpScissorRect, RdramHiddenCoverage,
     TexrectBlendRegisters, TexrectShading, TexrectTileBinding, TriangleTargetExtent,
@@ -850,7 +850,7 @@ fn seed_hle_depth_cells(
                 let ov_end = dst_end.min(src_end);
                 if ov_start < ov_end {
                     let slice = &other.bytes()[ov_start - src_start..ov_end - src_start];
-                    overlay_fill_depth_bytes(&mut cells, ov_start - dst_start, slice);
+                    overlay_color_on_depth(&mut cells, addr, ov_start as u32, slice);
                 }
             }
         }

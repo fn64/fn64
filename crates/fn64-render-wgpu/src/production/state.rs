@@ -4225,7 +4225,7 @@ impl RawDpcBackend for WgpuBackend {
             let pending = self
                 .color_targets
                 .as_mut()
-                .map(|registry| registry.take_pending_depth(z_key.address().get()))
+                .map(|registry| registry.take_pending_depth(z_key.range()))
                 .unwrap_or_default();
             for (start, bytes) in &pending {
                 fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
@@ -4470,7 +4470,7 @@ impl RawDpcBackend for WgpuBackend {
                         // into the task shadow. Guest memory still needs it.
                         if let Some(z_key) = committed_z_key.filter(|_| token.updates_depth) {
                             self.rdram_stale_z_buffers
-                                .retain(|existing| !existing.overlaps_range(z_key.range()));
+                                .retain(|existing| !z_key.contains(*existing));
                             self.rdram_stale_z_buffers.insert(z_key);
                         }
                     }
@@ -4543,8 +4543,10 @@ impl RawDpcBackend for WgpuBackend {
                         .expect("staged depth surface carries a validated RDRAM address");
                     let z_key = crate::targets::rdp_raster::ZBufferKey::try_new(addr, depth.extent)
                         .expect("a staged depth surface has a validated range");
+                    // Another image sharing this memory can hold pending cells
+                    // outside it, so its key stays.
                     self.rdram_stale_z_buffers
-                        .retain(|old| !old.overlaps_range(z_key.range()));
+                        .retain(|old| !z_key.contains(*old));
                     self.rdram_stale_z_buffers.insert(z_key);
                 }
             }
