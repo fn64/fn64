@@ -16,6 +16,7 @@ mod boot;
 #[path = "../../corpus-reel/src/capture.rs"]
 mod capture;
 mod driver;
+mod save_manifest;
 mod saves;
 
 use fn64_boot_harness::save_file;
@@ -77,6 +78,8 @@ struct Args {
     policy: PathBuf,
     mute_from: Option<u64>,
     save_type: Option<fn64_runtime::SaveType>,
+    /// Declared cartridge hardware; excludes `save_type`.
+    save_manifest: Option<PathBuf>,
     timeout_secs: u64,
     snap_every_fields: u64,
     ffmpeg: Option<PathBuf>,
@@ -91,17 +94,18 @@ struct Args {
 }
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
-[--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash] \
+[--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census] [--audio-stages] \
 [--save-dir <dir> [--controller-pak]]";
 
-fn parse_args() -> Args {
+fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut rom = None;
     let mut out_dir = None;
     let mut policy = None;
     let mut seconds = 180.0f64;
     let mut mute_from_s: Option<f64> = None;
     let mut save_type = None;
+    let mut save_manifest = None;
     let mut timeout_secs = 900u64;
     let mut snap_every_s = 0.0f64;
     let mut ffmpeg = None;
@@ -111,7 +115,7 @@ fn parse_args() -> Args {
     let mut audio_stages = false;
     let mut save_dir = None;
     let mut controller_pak = false;
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
         match arg.as_str() {
@@ -140,6 +144,10 @@ fn parse_args() -> Args {
                     .collect();
                 stop_on_divergence_from = Some(frames);
             }
+            "--save-manifest" => {
+                let path = PathBuf::from(value("--save-manifest"));
+                assert!(save_manifest.replace(path).is_none(), "--save-manifest given twice");
+            }
             "--save-type" => {
                 save_type = Some(match value("--save-type").as_str() {
                     "sram" => fn64_runtime::SaveType::SramBanked,
@@ -152,6 +160,10 @@ fn parse_args() -> Args {
             other => panic!("unknown argument {other}\n{USAGE}"),
         }
     }
+    assert!(
+        save_manifest.is_none() || save_type.is_none(),
+        "--save-manifest and --save-type both choose the cartridge save; give one"
+    );
     let to_fields = |s: f64| {
         assert!(s.is_finite() && s >= 0.0, "time {s} must be finite and not negative");
         (s * driver::FIELDS_PER_SECOND as f64).round() as u64
@@ -169,6 +181,7 @@ fn parse_args() -> Args {
         fields: to_fields(seconds),
         mute_from: mute_from_s.map(to_fields),
         save_type,
+        save_manifest,
         timeout_secs,
         snap_every_fields,
         ffmpeg,
@@ -298,6 +311,7 @@ struct Run {
     cap_kind: &'static str,
     emulation_secs: f64,
     save: Option<SaveState>,
+    save_binding: Option<save_manifest::SaveBinding>,
     /// `--audio-stages`: one cumulative row per completed 60-field bucket.
     audio_stages: Option<Vec<Vec<u64>>>,
 }
@@ -323,6 +337,9 @@ struct Record<'a> {
     ai_rate_hz: Option<u32>,
     /// Present with `--save-dir`.
     save: Option<SaveRecord>,
+    /// With `--save-manifest` only; without it the record has no such key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save_binding: &'a Option<save_manifest::SaveBinding>,
     trace: &'a Trace,
 }
 
@@ -332,9 +349,9 @@ static POLICY_ID: OnceLock<(String, String)> = OnceLock::new();
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
 static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
 
-fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Result<()> {
-    let (policy, policy_sha256) = POLICY_ID.get().expect("policy id set before boot");
-    let record = Record {
+fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash: Option<CrashInfo>) -> Record<'a> {
+    let (policy, policy_sha256) = policy_id;
+    Record {
         schema: SCHEMA,
         cart_id: &run.cart_id,
         rom_sha256: &run.rom_sha256,
@@ -350,10 +367,15 @@ fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Re
         emulation_secs: run.emulation_secs,
         wall_secs: run.started.elapsed().as_secs_f64(),
         save: run.save.as_ref().map(|s| s.record(crash.is_some())),
+        save_binding: &run.save_binding,
         crash,
         ai_rate_hz: run.trace.ai_rate_changes.last().map(|&(_, hz)| hz).filter(|&hz| hz != 0),
         trace: &run.trace,
-    };
+    }
+}
+
+fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Result<()> {
+    let record = record(run, args, POLICY_ID.get().expect("policy id set before boot"), crash);
     let tmp = args.out_dir.join("run.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(&record).map_err(std::io::Error::other)?)?;
     std::fs::rename(tmp, args.out_dir.join("run.json"))?;
@@ -585,7 +607,17 @@ fn census_sample() -> Option<serde_json::Value> {
 }
 
 fn main() {
-    let args = parse_args();
+    let args = parse_args(std::env::args().skip(1));
+    let bound = args.save_manifest.as_deref().map(|manifest| {
+        save_manifest::bind(manifest, &args.rom, args.save_dir.as_deref()).unwrap_or_else(|rejection| {
+            eprintln!("[stage-d] save-manifest rejected: {rejection}");
+            std::process::exit(rejection.exit_code())
+        })
+    });
+    let (save_binding, save_type) = match bound {
+        Some((binding, declared)) => (Some(binding), declared),
+        None => (None, args.save_type),
+    };
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
     let policy_text = std::fs::read_to_string(&args.policy).expect("read policy");
     let policy = Policy::parse(&policy_text).unwrap_or_else(|e| panic!("{e}"));
@@ -600,6 +632,7 @@ fn main() {
         cap_kind: "thread_cpu",
         emulation_secs: 0.0,
         save: None,
+        save_binding: save_binding.clone(),
         audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
@@ -630,7 +663,7 @@ fn main() {
     let info = boot::boot_with(
         &args.rom,
         boot::BootOptions {
-            save_type: args.save_type,
+            save_type,
             audio: Some(audio.backend()),
             log_tag: "corpus-reel",
             wait_pc_telemetry: false,
@@ -640,6 +673,9 @@ fn main() {
             diag_ipl3_stage2: false,
         },
     );
+    if let Some(binding) = &save_binding {
+        binding.assert_booted(&info.rom_sha256_hex, &info.save_type);
+    }
     let pak_file = args.controller_pak.then(|| {
         let dir = args.save_dir.as_ref().expect("checked in parse_args");
         let (file, pak) = save_file::ControllerPakFile::open(dir, &info.rom_sha256_hex)
@@ -915,6 +951,68 @@ fn write_census(census: &fn64_diag::CensusFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REQUIRED: [&str; 6] = ["--rom", "r", "--out-dir", "o", "--policy", "p"];
+
+    fn parsed(extra: &[&str]) -> Result<Args, String> {
+        let args: Vec<String> = REQUIRED.iter().chain(extra).map(|s| s.to_string()).collect();
+        std::panic::catch_unwind(|| parse_args(args)).map_err(|e| match e.downcast::<String>() {
+            Ok(message) => *message,
+            Err(e) => e.downcast_ref::<&str>().expect("string panic").to_string(),
+        })
+    }
+
+    #[test]
+    fn save_manifest_is_off_by_default_and_given_at_most_once() {
+        assert!(parsed(&[]).unwrap().save_manifest.is_none());
+        assert_eq!(parsed(&["--save-manifest", "m"]).unwrap().save_manifest, Some(PathBuf::from("m")));
+        for second in ["m", "n"] {
+            let why = parsed(&["--save-manifest", "m", "--save-manifest", second]).err().unwrap();
+            assert!(why.contains("given twice"), "{why}");
+        }
+        assert!(parsed(&["--save-manifest"]).err().unwrap().contains("needs a value"));
+    }
+
+    #[test]
+    fn save_manifest_excludes_save_type_in_either_order() {
+        for extra in [
+            ["--save-manifest", "m", "--save-type", "sram"],
+            ["--save-type", "eeprom4k", "--save-manifest", "m"],
+        ] {
+            let why = parsed(&extra).err().unwrap();
+            assert!(why.contains("--save-manifest and --save-type"), "{why}");
+        }
+        assert_eq!(parsed(&["--save-type", "flash"]).unwrap().save_type, Some(fn64_runtime::SaveType::FlashRam));
+    }
+
+    #[test]
+    fn run_record_without_a_manifest_is_byte_for_byte_the_v1_record() {
+        let args = parsed(&[]).unwrap();
+        let run = Run {
+            started: Instant::now(),
+            cart_id: None,
+            rom_sha256: None,
+            trace: Trace::default(),
+            timed_out: false,
+            stopped_at_divergence: None,
+            cap_kind: "thread_cpu",
+            emulation_secs: 0.5,
+            save: None,
+            save_binding: None,
+            audio_stages: None,
+        };
+        let id = ("policy".to_string(), "sha".to_string());
+        let mut record = record(&run, &args, &id, None);
+        record.wall_secs = 1.5;
+        // Captured from the record as written before `--save-manifest` existed.
+        assert_eq!(serde_json::to_string(&record).unwrap(), concat!(
+            r#"{"schema":"fn64.stage-d.run.v1","cart_id":null,"rom_sha256":null,"policy":"policy","policy_sha256":"sha","#,
+            r#""target_fields":10800,"vi_fields":0,"mute_from":null,"timed_out":false,"stopped_at_divergence":null,"#,
+            r#""cap_kind":"thread_cpu","cap_secs":900,"emulation_secs":0.5,"wall_secs":1.5,"crash":null,"#,
+            r#""ai_rate_hz":null,"save":null,"trace":{"frame":[],"flags":[],"polls":[],"holds":[],"ai_buffers":[],"#,
+            r#""audio_nonzero":[],"ai_rate_changes":[],"si_dma":[],"gfx_tasks":0,"snaps":[]}}"#,
+        ));
+    }
 
     #[test]
     fn audio_stage_rows_line_up_with_their_columns_and_carry_only_counts() {
