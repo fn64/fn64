@@ -3220,6 +3220,8 @@ without making a renderer or audio callback another source of emulated time.
 The dynamic catalog runner caps each dispatch at the executor's next CP0
 Compare match, using the half-rate Count phase (VR4300 User’s Manual,
 Count and Compare registers). It samples IP7 before the next dispatch.
+Only deadlines armed at dispatch are covered. Mid-slice guest MTC0 writes
+to Count or Compare affect the next dispatch budget (#979).
 The cap leaves room for a branch and its delay slot within the existing
 instruction limit. With one cycle per instruction this puts the checkpoint
 at most one cycle past the match. Fetch, execution and device stalls charged
