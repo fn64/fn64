@@ -404,6 +404,11 @@ impl RetraceDrain {
         self.steps
     }
 
+    /// The clock moved to a device event: the idle thread gets another turn.
+    pub fn rearm_idle(&mut self) {
+        self.ran_idle_thread = false;
+    }
+
     pub fn finish(self, current_swaps: u64) -> RetraceOutcome {
         RetraceOutcome {
             swapped: current_swaps > self.start_swaps,

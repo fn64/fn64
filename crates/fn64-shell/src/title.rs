@@ -366,6 +366,60 @@ impl TitlePlugin for LinkedTitlePlugin {
     }
 }
 
+/// Manifest for a ROM supplied at runtime. A process boots at most one ROM
+/// (another ROM is a relaunch), so the leak is bounded.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn runtime_title_manifest(
+    identity: &crate::game_identity::GameIdentity,
+    tv_standard: fn64_boot_harness::TvType,
+    save_chip: CartridgeSaveChip,
+) -> &'static TitleManifest {
+    let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
+    let sha256 = leak(identity.id());
+    Box::leak(Box::new(TitleManifest {
+        title: leak(identity.display_title()),
+        normalized_rom_sha256: sha256,
+        boot_context_sha256: None,
+        video_profile_id: None,
+        save_chip,
+        cart_handle_vram: None,
+        resident_sections: None,
+        tv_standard,
+        port_count: 4,
+        accepted_inputs: Box::leak(Box::new([fn64_boot_harness::AcceptedRomInput {
+            normalized_sha256: sha256,
+            transform: fn64_boot_harness::RomTransform::Identity,
+        }])),
+    }))
+}
+
+/// The save chip discovery assumes when `fn64.toml` names none.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn inferred_save_chip(rom: &fn64_session::PreparedRom) -> CartridgeSaveChip {
+    match rom.inferred_save_type() {
+        fn64_runtime::SaveType::SramBanked => CartridgeSaveChip::SramBanked,
+        fn64_runtime::SaveType::FlashRam => CartridgeSaveChip::FlashRam,
+        other => unreachable!("discovery only infers PI-domain save devices, got {other:?}"),
+    }
+}
+
+/// Optional `save-type` in `[game."<sha256>".settings]` for a ROM supplied at
+/// runtime, whose cartridge image does not declare its save chip.
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
+pub fn take_save_type(settings: &mut BTreeMap<String, toml::Value>) -> Option<CartridgeSaveChip> {
+    settings.remove("save-type").map(|value| {
+        value
+            .as_str()
+            .and_then(fn64_boot_harness::parse_save_chip)
+            .unwrap_or_else(|| {
+                panic!(
+                    "fn64: save-type must be \"none\", \"eeprom4k\", \"eeprom16k\", \"sram\" or \
+                     \"flash\", got {value}"
+                )
+            })
+    })
+}
+
 /// Optional aligned guest BSS address in `[game."<sha256>".settings]`.
 /// Flash titles only need it when their guest calls `osFlashInit`.
 #[derive(Debug, PartialEq, Eq)]
@@ -907,6 +961,17 @@ mod tests {
             )
             .expect("valid presentation hud-anchor");
         assert_eq!(simulation_digest(&plugin, &store), d_default);
+    }
+
+    #[test]
+    fn save_type_setting_is_consumed_before_title_settings_are_validated() {
+        let mut raw = BTreeMap::new();
+        assert_eq!(take_save_type(&mut raw), None);
+        raw.insert("save-type".to_owned(), toml::Value::String("eeprom4k".into()));
+        assert_eq!(take_save_type(&mut raw), Some(CartridgeSaveChip::Eeprom4k));
+        assert!(raw.is_empty());
+        raw.insert("save-type".to_owned(), toml::Value::String("cpak".into()));
+        assert!(std::panic::catch_unwind(move || take_save_type(&mut raw)).is_err());
     }
 
     #[test]

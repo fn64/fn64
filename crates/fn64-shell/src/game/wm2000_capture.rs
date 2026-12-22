@@ -127,7 +127,7 @@ pub(super) fn run(shell: &mut Shell, directory: &Path) -> io::Result<()> {
             ));
         }
         let tag = format!("{read}-{swaps}-{pump}");
-        let ram = &shell.rdram;
+        let ram = shell.rdram.bytes();
         let physical = ram
             .get(origin as usize..origin as usize + 480 * 237 * 2)
             .ok_or_else(|| io::Error::other("VI framebuffer outside RDRAM"))?;

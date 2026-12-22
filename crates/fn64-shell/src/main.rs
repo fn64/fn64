@@ -57,11 +57,12 @@
 //!
 //! ## Game intake (same contract as oot-boot)
 //!
-//! The recompiled game is linked at BUILD time from `RECOMPILED_DIR`/
+//! A recompiled game is linked at BUILD time from `RECOMPILED_DIR`/
 //! `RECOMP_H_DIR`/`ROM` (see `build.rs`). When those are unset the shell
-//! still builds and runs -- it just prints the intake instructions and
-//! exits (no window), because there's no game to boot. That keeps
-//! `cargo build --workspace` green with zero game content.
+//! boots any `.z64`/`.n64`/`.v64` ROM at runtime through `fn64-session`:
+//! `fn64 --rom <path>`, or a file dropped on the window that opens when no
+//! ROM is given (`rom_drop.rs`). `cargo build --workspace` stays green with
+//! zero game content either way.
 //!
 //! Run it (OoT):
 //! ```text
@@ -83,7 +84,7 @@ mod app_identity;
 #[allow(dead_code)]
 mod audio_config;
 #[allow(dead_code)]
-#[cfg(any(fn64_game_linked, test))]
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod audio_underrun_seq;
 /// Audio/video sync arithmetic: an audio cue's place on the emulated cycle
 /// timeline, and the signed millisecond phase between two wall instants.
@@ -94,7 +95,12 @@ mod av_sync;
 /// this crate that reads the process environment.
 #[allow(dead_code)]
 mod cli;
-#[cfg(any(fn64_game_linked, test))]
+
+fn linked_capture_dir(knobs: &cli::Knobs) -> Option<&std::path::Path> {
+    knobs.diagnostics.wm2000_capture_dir.as_deref()
+}
+
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod controller_replay;
 /// Content-free UI demo: the real presentation path driven by a synthetic
 /// RDRAM field, so a checkout with no game content can still open the window.
@@ -105,7 +111,7 @@ mod device_timing_trace;
 /// The dedicated `fn64-emu` thread: boot, pacing and ABI teardown off the
 /// AppKit main thread, behind an explicit session value.
 #[allow(dead_code)]
-#[cfg(any(fn64_game_linked, test))]
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod emulation_session;
 #[allow(dead_code)]
 mod flight_recorder;
@@ -114,7 +120,7 @@ mod frame_trip;
 #[allow(dead_code)]
 mod framebuffer;
 mod game_identity;
-#[cfg(any(fn64_game_linked, test))]
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod geometry_playback;
 #[allow(dead_code)]
 mod hud_anchor;
@@ -138,9 +144,9 @@ mod intake;
 /// Stage 8b multi-title library orchestration: the compiled-in `TitlePlugin`
 /// registry, the standalone-vs-library launch policy, and the in-process
 /// Title A -> Library -> Title B switch proof.
-#[cfg_attr(not(fn64_game_linked), allow(dead_code))]
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod library;
-#[cfg_attr(not(fn64_game_linked), allow(dead_code))]
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod netplay;
 #[allow(dead_code)]
 mod overlay;
@@ -168,6 +174,10 @@ mod relaunch;
 /// and achievements hooks.
 #[allow(dead_code)]
 mod rich_presence;
+/// The no-ROM window of an unlinked build: vets a dropped ROM, then relaunches
+/// into it.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod rom_drop;
 #[allow(dead_code)]
 mod rom_linker;
 /// Where a ROM's save file lives: pure path derivation, split from the I/O
@@ -255,12 +265,11 @@ fn launch_knobs() -> Option<cli::Knobs> {
 
 #[cfg(not(fn64_game_linked))]
 fn main() {
-    // Content-free build: no game symbols were linked (RECOMPILED_DIR was
-    // unset at build time -- see build.rs). `--demo` drives the real window,
+    // Unlinked build: no game symbols were linked (RECOMPILED_DIR was unset
+    // at build time -- see build.rs). `--demo` drives the real window,
     // framebuffer conversion, and overlay from a synthetic RDRAM field so the
-    // UI stack stays verifiable in a checkout with no game content; without
-    // it, report the intake contract honestly rather than opening a window
-    // with nothing to boot.
+    // UI stack stays verifiable in a checkout with no game content. Otherwise
+    // the `runtime-rom` lane boots `--rom`, or opens the drop-a-ROM window.
     //
     // The configuration resolves FIRST, before the banner: `--print-config`
     // and `--help` must answer without a stack line in front of them, and the
@@ -297,12 +306,28 @@ fn main() {
         );
         std::process::exit(2);
     }
-    if knobs.demo || knobs.settings {
+    if linked_capture_dir(&knobs).is_some() {
+        eprintln!("[fn64-shell] field capture requires a linked game");
+        std::process::exit(2);
+    }
+    if knobs.demo || (knobs.settings && knobs.rom.is_none()) {
         demo::run(&knobs);
         return;
     }
-    eprintln!("{}", intake::contract_notice());
-    std::process::exit(2);
+    #[cfg(fn64_runtime_rom)]
+    {
+        if knobs.rom.is_some() || knobs.diagnostics.input_probe.is_some() {
+            fn64_abi::install_crash_panic_hook();
+            game::run(&knobs);
+        } else {
+            rom_drop::run();
+        }
+    }
+    #[cfg(not(fn64_runtime_rom))]
+    {
+        eprintln!("{}", intake::contract_notice());
+        std::process::exit(2);
+    }
 }
 
 #[cfg(fn64_game_linked)]
@@ -435,7 +460,7 @@ mod c_bridge {
 
 /// Presentation heartbeats, decoupled from when their frames are presented.
 /// Pure so that both build lanes test it; only the linked `game` uses it.
-#[cfg_attr(not(fn64_game_linked), allow(dead_code))]
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod heartbeat {
     /// Guest state sampled when a heartbeat-carrying frame is prepared. The
     /// heartbeat prints when that frame's present is reported, possibly after
@@ -601,15 +626,20 @@ mod heartbeat {
 #[cfg_attr(not(any(fn64_game_linked, test)), allow(dead_code))]
 const SHELL_BOOT_THREAD_PRIORITY: fn64_runtime::Priority = fn64_runtime::BOOTSTRAP_THREAD_PRIORITY;
 
-/// Everything that requires the linked game symbols lives here, gated on the
-/// `fn64_game_linked` cfg `build.rs` sets only when it compiled the
-/// RecompiledFuncs. Keeping it in one `cfg`'d module means the content-free
-/// build never references an unresolved `recomp_entrypoint`.
-#[cfg(fn64_game_linked)]
+/// Everything that boots and presents a game lives here. The game is either
+/// linked (`fn64_game_linked`, set by `build.rs` only when it compiled the
+/// RecompiledFuncs) or supplied at runtime (`fn64_runtime_rom`, booted through
+/// `fn64-session`). Only the boot lane differs; a linked build wins when both
+/// are set. Inner `cfg`s keep the unlinked build from referencing an
+/// unresolved `recomp_entrypoint`.
+#[cfg(any(fn64_game_linked, fn64_runtime_rom))]
 mod game {
+    #[cfg(fn64_game_linked)]
     mod field_replay;
+    mod guest_rdram;
     mod protocol;
     mod window;
+    #[cfg(fn64_game_linked)]
     mod wm2000_capture;
     use crate::emulation_session::{
         run_paced, sync_pif_ports, ControllerPortMask, EmulationEndpoint, Flow, PacedEmulator,
@@ -623,11 +653,14 @@ mod game {
     use crate::input_map::{InputConfig, PadState};
     use crate::netplay::{AdvanceDisposition, NetplayError, NetplaySession, NetplayStatus};
     use crate::pump_census::CallbackPhase;
+    #[cfg(fn64_game_linked)]
+    use crate::timing::subfield_device_deadline;
     use crate::timing::{
-        subfield_device_deadline, vi_field_wall_duration, DrainDecision, RetraceDrain,
+        vi_field_wall_duration, DrainDecision, RetraceDrain,
         RetraceOutcome, TimingWindow, VideoSyncLandmark, VideoSyncProbe,
     };
     use fn64_runtime::multiplayer::wire::DisconnectReason;
+    use guest_rdram::GuestRdram;
     use protocol::{
         EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo, Stage,
         UiState,
@@ -646,10 +679,42 @@ mod game {
     // config file, and the variable, and whose failure message names all
     // three.
 
+    /// Cartridge save for a ROM supplied at runtime. Its device is a guess
+    /// unless `fn64.toml` names one, so see [`DeferredSaveStorage`].
+    ///
+    /// [`DeferredSaveStorage`]: crate::save_file::DeferredSaveStorage
+    #[cfg(not(fn64_game_linked))]
+    fn save_storage_for_rom(
+        saves_dir: &std::path::Path,
+        rom_sha256: &str,
+        _rom_path: &std::path::Path,
+        save_chip: fn64_boot_harness::CartridgeSaveChip,
+    ) -> Box<dyn fn64_runtime::SaveStorage> {
+        let save_type = save_chip
+            .save_type()
+            .expect("save_storage_for_rom requires a chip with backing storage");
+        let path = crate::save_file::save_path_for_sha(saves_dir, rom_sha256);
+        match crate::save_file::DeferredSaveStorage::open(path.clone(), save_type) {
+            Ok(storage) => {
+                println!("[fn64-shell] save file ({save_type:?}): {}", path.display());
+                Box::new(storage)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[fn64-shell] WARNING: could not open save file {} ({error}) -- falling back \
+                     to an IN-MEMORY save store (progress will NOT persist across exit)",
+                    path.display()
+                );
+                Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type))
+            }
+        }
+    }
+
     /// Open the real, file-backed SHA-keyed save store (`<saves_dir>/<sha256>.sav`),
     /// running one-time auto-migration from legacy `<saves_dir>/<stem>.sav` when
     /// the title declares 32 KiB banked SRAM, and falling back to an ephemeral
     /// in-memory store on I/O error.
+    #[cfg(fn64_game_linked)]
     fn save_storage_for_rom(
         saves_dir: &std::path::Path,
         rom_sha256: &str,
@@ -708,6 +773,7 @@ mod game {
         }
     }
 
+    #[cfg_attr(not(fn64_game_linked), allow(dead_code))]
     struct InFlightFieldPump {
         drain: RetraceDrain,
         retrace: Option<u64>,
@@ -735,7 +801,7 @@ mod game {
         in_flight_field: Option<InFlightFieldPump>,
         boot_held_advance: Option<u64>,
         netplay_was_stalled: bool,
-        rdram: Vec<u8>,
+        rdram: GuestRdram,
         /// The controller level the window last published.
         pad_latch: PadLatch,
         /// 4-bit controller port presence mask published by the window thread.
@@ -986,6 +1052,7 @@ mod game {
             (shell, abi)
         }
 
+        #[cfg(fn64_game_linked)]
         fn boot_with_offline_flight(
             knobs: &crate::cli::Knobs,
             bundle: &crate::flight_recorder::FlightRecorderBundle,
@@ -1060,6 +1127,10 @@ mod game {
             });
             println!("[fn64-shell] loading ROM from {}", rom_path.display());
             let ingested = fn64_rom_intake::ingest_rom_file(&rom_path).unwrap_or_else(|e| {
+                if crate::stack::RUNTIME_ROM {
+                    eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
+                    std::process::exit(1);
+                }
                 panic!(
                     "fn64-shell: failed to ingest ROM {}: {e}",
                     rom_path.display()
@@ -1077,7 +1148,33 @@ mod game {
                     rom_path.display()
                 )
             });
+            let mut raw_title_settings = knobs
+                .game_settings(identity.id())
+                .cloned()
+                .unwrap_or_default();
+            #[cfg(fn64_game_linked)]
             let manifest = crate::title::LINKED_TITLE_MANIFEST.as_ref();
+            #[cfg(not(fn64_game_linked))]
+            let (prepared_rom, manifest) = {
+                let prepared = fn64_session::PreparedRom::discover(
+                    &rom_bytes,
+                    fn64_session::DiscoverOptions {
+                        log_tag: Some("fn64-shell"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("[fn64-shell] cannot boot {}: {error}", rom_path.display());
+                    std::process::exit(1)
+                });
+                let manifest = crate::title::runtime_title_manifest(
+                    &identity,
+                    prepared.tv_type(),
+                    crate::title::take_save_type(&mut raw_title_settings)
+                        .unwrap_or_else(|| crate::title::inferred_save_chip(&prepared)),
+                );
+                (prepared, Some(manifest))
+            };
             if let Some(manifest) = manifest {
                 manifest
                     .validate_runtime_boot(identity.id(), None, None, None)
@@ -1107,15 +1204,12 @@ mod game {
             video.hdr_override = session_video.hdr;
             video.frame_rate_override = session_video.frame_rate;
             crate::widescreen::initialize(identity.id());
-            let mut raw_title_settings = knobs
-                .game_settings(identity.id())
-                .cloned()
-                .unwrap_or_default();
             let flash_handle_setting = raw_title_settings
                 .get("flash-handle-vram")
                 .and_then(toml::Value::as_integer);
             let flash_handle = crate::title::FlashHandleVram::take_from(&mut raw_title_settings);
-            let plugin = crate::title::LinkedTitlePlugin::linked()
+            let plugin = manifest
+                .map(crate::title::LinkedTitlePlugin::new)
                 .expect("fn64-shell: linked build must declare a title manifest");
             let mut title_settings = crate::title::TitleSettingsState::new(
                 Box::new(plugin),
@@ -1200,17 +1294,38 @@ mod game {
                 );
                 netplay_boot_policy.extend(effective_flash_handle_policy.to_le_bytes());
             }
-            let mut rdram = fn64_boot_harness::new_rdram(tv_type, &rom_bytes);
-            fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
-            fn64_abi::load_rom(rom_bytes.clone());
+            #[cfg(fn64_game_linked)]
+            let mut rdram = {
+                let mut rdram = fn64_boot_harness::new_rdram(tv_type, &rom_bytes);
+                fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
+                fn64_abi::load_rom(rom_bytes.clone());
+                rdram
+            };
+            #[cfg(not(fn64_game_linked))]
+            let installed_rom = {
+                let installed = prepared_rom.install();
+                fn64_session::configure_interactive_observation();
+                fn64_abi::set_device_trace_enabled(device_timing_trace.is_enabled());
+                installed
+            };
+            #[cfg(fn64_game_linked)]
+            let rdram_len = rdram.len();
+            #[cfg(not(fn64_game_linked))]
+            let rdram_len = fn64_session::GUEST_RDRAM_LEN;
             if let Some(handle) = flash_handle {
                 handle.register(save_chip);
             } else if let Some(vram) = discovered_flash_handle_vram_for_save {
                 fn64_abi::set_flash_handle_vram(vram);
+            } else {
+                #[cfg(not(fn64_game_linked))]
+                if save_chip == fn64_boot_harness::CartridgeSaveChip::FlashRam {
+                    installed_rom.bind_flash_handle();
+                }
             }
 
             // The game's aligned __CartRomHandle BSS address: declared manifest
             // (trapping on conflicting explicit override) > explicit override > default.
+            #[cfg(fn64_game_linked)]
             fn64_abi::set_cart_rom_handle_vram(knobs.boot.effective_cart_handle_vram(manifest));
 
             // Save-backing store sized and typed from the compiled TitleManifest
@@ -1245,7 +1360,7 @@ mod game {
                 }
             }
 
-            #[cfg(not(fn64_cpu_runtime))]
+            #[cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))]
             {
                 let registration = crate::c_bridge::register_linked_sections();
                 println!(
@@ -1372,6 +1487,7 @@ mod game {
                 crate::title::install_save_for_chip(save_chip, storage);
             }
 
+            #[cfg(fn64_game_linked)]
             let rdram_ptr = rdram.as_mut_ptr();
 
             // Render backend selection (same contract as oot-boot):
@@ -1557,10 +1673,10 @@ mod game {
             }
             match render_backend {
                 RenderBackendRegistration::Local(backend) => {
-                    fn64_abi::set_render_backend(backend, rdram.len())
+                    fn64_abi::set_render_backend(backend, rdram_len)
                 }
                 RenderBackendRegistration::Threaded(backend) => {
-                    fn64_abi::set_threaded_render_backend(backend, rdram.len())
+                    fn64_abi::set_threaded_render_backend(backend, rdram_len)
                 }
             }
             if let Some(session) = raw_dpc_session {
@@ -1602,12 +1718,12 @@ mod game {
                             err.to_string(),
                         )
                     })?;
-                fn64_abi::set_audio_backend(Box::new(offline_audio), rdram.len());
+                fn64_abi::set_audio_backend(Box::new(offline_audio), rdram_len);
                 None
             } else {
                 wire_audio(
                     knobs.audio.enabled,
-                    rdram.len(),
+                    rdram_len,
                     presentation_trace.is_enabled(),
                     audio_underrun_seq.is_enabled(),
                     &audio,
@@ -1728,7 +1844,7 @@ mod game {
             unsafe {
                 boot_rs_session(rdram_ptr, rdram.len(), boot_context);
             }
-            #[cfg(not(fn64_cpu_runtime))]
+            #[cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))]
             unsafe {
                 fn64_abi::boot_thread0(
                     rdram_ptr,
@@ -1738,6 +1854,12 @@ mod game {
                     crate::SHELL_BOOT_THREAD_PRIORITY,
                 );
             }
+            #[cfg(not(fn64_game_linked))]
+            installed_rom
+                .start(fn64_session::StartOptions::default())
+                .unwrap_or_else(|error| {
+                    panic!("fn64-shell: cannot start {}: {error}", rom_path.display())
+                });
 
             let present_cache_mode = framebuffer::PresentCacheMode::from_env_value(
                 knobs.diagnostics.present_cache.as_deref(),
@@ -1889,7 +2011,10 @@ mod game {
                     .map(std::rc::Rc::downgrade)
                     .unwrap_or_default(),
                 controller_pak_flush_failed: false,
-                rdram,
+                #[cfg(fn64_game_linked)]
+                rdram: GuestRdram::shell_owned(rdram),
+                #[cfg(not(fn64_game_linked))]
+                rdram: GuestRdram::abi_owned(),
                 pad_latch,
                 port_mask,
                 port_count,
@@ -1973,6 +2098,9 @@ mod game {
         }
 
         fn pump_one_frame(&mut self) -> RetraceOutcome {
+            #[cfg(not(fn64_game_linked))]
+            return self.pump_guest_kernel_field();
+            #[cfg(fn64_game_linked)]
             self.pump_field()
                 .expect("headless field pump has no netplay session")
                 .expect("headless field pump cannot stall on netplay")
@@ -2032,8 +2160,78 @@ mod game {
             self.after_advance()
         }
 
+        /// One field of a cartridge running its own kernel: step the guest
+        /// until its execution carries the clock across a VI interrupt.
+        ///
+        /// [`Self::pump_field`] jumps to the VI edge and then drains the work
+        /// it woke, which relies on host-scheduled guest threads going idle.
+        /// Here thread 0 is the whole guest, its idle loop included, so it
+        /// never quiesces and jumping the clock would drop its CPU time.
+        #[cfg(not(fn64_game_linked))]
+        fn pump_guest_kernel_field(&mut self) -> RetraceOutcome {
+            self.applied_port_mask = sync_pif_ports(
+                self.applied_port_mask,
+                self.port_mask.load_mask(),
+                self.port_count,
+                fn64_abi::set_controller_port_state,
+            );
+            let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
+            let start = vi_interrupts();
+            let mut drain = RetraceDrain::new(fn64_abi::vi_swap_count());
+            while vi_interrupts() == start {
+                self.push_live_pads();
+                let next_priority = fn64_abi::next_runnable_priority();
+                let guest_thread_started = fn64_abi::has_started_guest_thread();
+                let stepped = drain.before_step(next_priority, guest_thread_started)
+                    == DrainDecision::Step
+                    && {
+                        let _phase = fn64_abi::host_execution_phase(
+                            fn64_audio::HostExecutionPhase::GuestStep,
+                        );
+                        fn64_abi::run_one_step()
+                    };
+                if stepped {
+                    let priority = next_priority.expect("drain authorized a step without work");
+                    drain.record_step(priority, guest_thread_started);
+                    assert!(
+                        drain.steps() < STEPS_PER_PUMP,
+                        "fn64-shell: guest reached {STEPS_PER_PUMP} scheduling steps without a VI interrupt"
+                    );
+                } else {
+                    let _phase = fn64_abi::host_execution_phase(
+                        fn64_audio::HostExecutionPhase::DeviceAdvance,
+                    );
+                    let deadline = fn64_abi::next_device_deadline()
+                        .expect("typed television standard must keep VI armed");
+                    fn64_abi::advance_virtual_time(deadline.max(fn64_abi::sim_time()));
+                    drain.rearm_idle();
+                }
+            }
+            self.publish_rumble();
+            drain.finish(fn64_abi::vi_swap_count())
+        }
+
+        /// Push controller levels the window changed since the last step.
+        fn push_live_pads(&mut self) {
+            for port in 0..4 {
+                let state = self.pad_latch.load_port(port);
+                if state != self.last_pushed_pads[port] {
+                    self.last_pushed_pads[port] = state;
+                    fn64_abi::set_controller_state(port, state.0, state.1, state.2);
+                }
+            }
+        }
+
+        fn publish_rumble(&self) {
+            let rumble_mask = (0..4).fold(0u8, |mask, port| {
+                mask | (u8::from(fn64_abi::rumble_active(port)) << port)
+            });
+            self.rumble_latch.store_mask(rumble_mask);
+        }
+
         /// At most one VI edge per field. A wait may interrupt either the
         /// advance to that edge or the sub-field work it wakes.
+        #[cfg(fn64_game_linked)]
         fn pump_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
             let mut field = self.in_flight_field.take().unwrap_or_else(|| {
                 if self.controller_replay.is_none() && self.netplay.is_none() {
@@ -2118,13 +2316,7 @@ mod game {
                     "fn64-shell: non-idle guest work exceeded {STEPS_PER_PUMP} scheduling steps in one retrace pump"
                 );
                 if self.netplay.is_none() {
-                    for port in 0..4 {
-                        let state = self.pad_latch.load_port(port);
-                        if state != self.last_pushed_pads[port] {
-                            self.last_pushed_pads[port] = state;
-                            fn64_abi::set_controller_state(port, state.0, state.1, state.2);
-                        }
-                    }
+                    self.push_live_pads();
                 }
 
                 let stepped = {
@@ -2155,10 +2347,7 @@ mod game {
                     break;
                 }
             }
-            let rumble_mask = (0..4).fold(0u8, |mask, port| {
-                mask | (u8::from(fn64_abi::rumble_active(port)) << port)
-            });
-            self.rumble_latch.store_mask(rumble_mask);
+            self.publish_rumble();
             // NOTE: the clock advance happens at the TOP of this fn, not here.
             // The old rule derived virtual time from WORK -- `tick += 100` per
             // idle iteration and again every 100 scheduling steps -- so its
@@ -2173,6 +2362,7 @@ mod game {
             Ok(Some(field.drain.finish(fn64_abi::vi_swap_count())))
         }
 
+        #[cfg(fn64_game_linked)]
         fn advance_field_target(
             &mut self,
             field: &mut InFlightFieldPump,
@@ -2286,7 +2476,7 @@ mod game {
                     crate::present_policy::framebuffer_reason(
                         crate::present_policy::FramebufferFacts {
                             framebuffer_offset: fb_offset,
-                            rdram_len: self.rdram.len(),
+                            rdram_len: self.rdram.bytes().len(),
                         },
                     )
                 });
@@ -2311,7 +2501,7 @@ mod game {
                 self.present_cache.probe(
                     self.present_cache_mode,
                     policy,
-                    &self.rdram,
+                    self.rdram.bytes(),
                     fb_offset,
                     src_stride,
                     target_width,
@@ -2670,10 +2860,11 @@ mod game {
                     crate::present_policy::presented_height(h as usize)
                 });
                 let end = fb_offset + FB_BYTES;
-                let region: &[u8] = if end <= self.rdram.len() {
-                    &self.rdram[fb_offset..end]
-                } else if fb_offset < self.rdram.len() {
-                    &self.rdram[fb_offset..]
+                let rdram = self.rdram.bytes();
+                let region: &[u8] = if end <= rdram.len() {
+                    &rdram[fb_offset..end]
+                } else if fb_offset < rdram.len() {
+                    &rdram[fb_offset..]
                 } else {
                     return None;
                 };
@@ -2699,7 +2890,7 @@ mod game {
                 }
                 dependency = self.present_cache_mode.samples_dependencies().then(|| {
                     framebuffer::PresentDependency::capture(
-                        &self.rdram,
+                        self.rdram.bytes(),
                         fb_offset,
                         src_stride,
                         self.fb_width,
@@ -2711,7 +2902,7 @@ mod game {
                     framebuffer::fill_opaque_black(&mut self.rgba);
                 } else {
                     framebuffer::rgba5551_to_rgba8888(
-                        fn64_runtime::RdramView::from_storage(&self.rdram),
+                        fn64_runtime::RdramView::from_storage(self.rdram.bytes()),
                         fn64_runtime::RdramAddr::from_offset(fb_offset as u32),
                         src_stride,
                         self.fb_width,
@@ -3433,7 +3624,11 @@ mod game {
             if self.in_flight_field.is_none() {
                 self.pump_census.before_pump(now_t, scheduled_deadline);
             }
-            let outcome = match self.pump_field() {
+            #[cfg(fn64_game_linked)]
+            let field = self.pump_field();
+            #[cfg(not(fn64_game_linked))]
+            let field = Ok(Some(self.pump_guest_kernel_field()));
+            let outcome = match field {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => {
                     self.netplay_was_stalled = true;
@@ -3728,7 +3923,7 @@ mod game {
         fn pump(&mut self, endpoint: &Endpoint) -> Flow {
             let flow = self.emu_pump(endpoint);
             if let Some(driver) = self.audio_pack_driver.as_mut() {
-                driver.poll(&self.rdram);
+                driver.poll(self.rdram.bytes());
             }
             if let Some(driver) = self.rdram_watcher_driver.as_mut() {
                 let swap_count = fn64_abi::vi_swap_count();
@@ -3738,7 +3933,7 @@ mod game {
                 }
                 if swap_count > self.last_watcher_swap_count {
                     self.last_watcher_swap_count = swap_count;
-                    driver.poll(&self.rdram, swap_count);
+                    driver.poll(self.rdram.bytes(), swap_count);
                 }
             }
             if let Some(ctrl) = &self.wgpu_control {
@@ -3750,7 +3945,7 @@ mod game {
                     }
                     if swap_count > self.last_interp_swap_count {
                         self.last_interp_swap_count = swap_count;
-                        match ctrl.capture_guest_tick_transforms(&self.rdram, swap_count) {
+                        match ctrl.capture_guest_tick_transforms(self.rdram.bytes(), swap_count) {
                             Ok(_) => self.interp_capture_error_logged = false,
                             Err(err) if !self.interp_capture_error_logged => {
                                 self.interp_capture_error_logged = true;
@@ -4047,6 +4242,7 @@ mod game {
         }
     }
 
+    #[cfg(fn64_game_linked)]
     fn run_offline_video_export(
         knobs: &crate::cli::Knobs,
         bundle_path: &std::path::Path,
@@ -4073,7 +4269,7 @@ mod game {
         config.overscan = shell.video.overscan;
         let timeline_result = {
             let shell_ref: &mut Shell = &mut shell;
-            let rdram = &shell_ref.rdram;
+            let rdram = shell_ref.rdram.bytes();
             let title_settings_slot = &mut shell_ref.title_settings;
             let video = &mut shell_ref.video;
             crate::flight_recorder::video::drive_offline_flight_replay(
@@ -4119,6 +4315,7 @@ mod game {
     }
 
     pub fn run(knobs: &crate::cli::Knobs) {
+        #[cfg(fn64_game_linked)]
         if let Some(paths) = &knobs.field_replay {
             if let Err(error) = field_replay::run(knobs, paths) {
                 eprintln!("[fn64-shell] field replay failed: {error}");
@@ -4128,6 +4325,7 @@ mod game {
         }
         // Headless entrypoints stay single-threaded on the calling thread and
         // never build an event loop: there is no window to keep responsive.
+        #[cfg(fn64_game_linked)]
         if let (Some(bundle_path), Some(output_path)) = (
             knobs.debug.replay_flight.as_deref(),
             knobs.debug.export_video.as_deref(),
@@ -4161,7 +4359,8 @@ mod game {
                 }
             }
         }
-        if let Some(directory) = knobs.diagnostics.wm2000_capture_dir.clone() {
+        #[cfg(fn64_game_linked)]
+        if let Some(directory) = crate::linked_capture_dir(knobs) {
             let (mut shell, mut abi) = Shell::boot(
                 knobs,
                 true,
@@ -4169,7 +4368,7 @@ mod game {
                 ControllerPortMask::default(),
                 RumbleLatch::default(),
             );
-            let result = wm2000_capture::run(&mut shell, &directory);
+            let result = wm2000_capture::run(&mut shell, directory);
             prepare_clean_exit(&mut shell, "wm2000-field-capture", &mut abi);
             if let Err(error) = result {
                 eprintln!("[fn64-shell] WM2000 field capture failed: {error}");
@@ -4275,7 +4474,8 @@ mod game {
             .or(emulation_code)
             .unwrap_or(0);
         if app.restart_requested() && exit_code == 0 && effective_knobs.netplay.is_none() {
-            let err = crate::relaunch::relaunch_process(effective_knobs.rom.as_deref());
+            let next_rom = app.next_rom().or(effective_knobs.rom.as_deref());
+            let err = crate::relaunch::relaunch_process(next_rom);
             eprintln!("[fn64-shell] FATAL: clean restart failed: {err}");
             std::process::exit(1);
         }

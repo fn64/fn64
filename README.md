@@ -109,6 +109,7 @@ One workspace, separate crates, each publishable alone:
 | `fn64-rom-intake` | Clean-room ROM normalization (`.z64`/`.v64`/`.n64`), bounded archive extraction (`.zip`/`.gz`), Shift-JIS + NFKC header decoding, and canonical ROM cache |
 | `fn64-app` | Platform-agnostic multi-title app core: title registry, standalone-vs-library launch policy, and the gamepad-navigable AppFlow switch state machine |
 | `fn64-ui` | Host-neutral in-game settings overlay, HUD, and typed `UiSnapshot`/`UiCommand` UI state machine (`egui` 0.36) |
+| `fn64-session` | Boots any recognized ROM at runtime, with no linked title, through the dynamic-mapped lane |
 | `fn64-shell` | The executable: window, input, audio out, ROM intake, and guest emulation on a dedicated `fn64-emu` thread |
 | `fn64-render-ir` | GPU/runtime-independent render semantics: bounded command streams, resource effects, replay records, and move-only completion ownership |
 | `fn64-render-conformance` | Rust-decoded replay fixtures, verifier-private authority evaluation, and the fail-closed RT64/Rust parity denominator |
@@ -341,6 +342,26 @@ at startup and exit naming the lane and the *resolved* renderer. If it says
 above. Paste that block into any symptom report.
 
 ## Running
+
+A build with no linked game plays the ROM you give it:
+
+```sh
+cargo build --release -p fn64-shell
+./target/release/fn64 --rom game.z64   # or .n64 / .v64
+./target/release/fn64                  # opens a window; drop a ROM on it
+```
+
+Dropping another ROM on a running game saves, exits and starts the new one.
+This lane executes the cartridge's own code dynamically, so it is slower than a
+linked build, and it refuses a ROM whose IPL3 boot code fn64 does not
+recognize. A cartridge does not declare its save chip: fn64 assumes FlashRAM
+when the game links the Flash library and SRAM otherwise. For an EEPROM game,
+name the chip in `fn64.toml`, keyed by the ROM's normalized SHA-256:
+
+```toml
+[game."<sha256>".settings]
+save-type = "eeprom4k"   # none, eeprom4k, eeprom16k, sram, flash
+```
 
 `fn64 --help` lists every setting. There is one configuration surface, and it
 resolves in this order — highest first:

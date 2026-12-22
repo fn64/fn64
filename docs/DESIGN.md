@@ -20,6 +20,7 @@ fn64-boot-harness shared generated-section bridge/registration and ABI-sized rdr
 fn64-release-harness release-gate, certification, private-series, and generated-runner build machinery over fn64-boot-harness
 fn64-title     per-title manifests, ROM identities, and controller-input schedules
 fn64-rom-intake ROM normalization, bounded archive extraction, header decoding, and canonical cache
+fn64-session   boots any recognized ROM at runtime with no linked title: discovery, bootstrap import, thread 0
 fn64-app     platform-agnostic multi-title app core: title registry, launch policy, AppFlow switch state machine
 fn64-ui        host-neutral settings overlay, HUD, and typed UiSnapshot/UiCommand state machine
 fn64-shell     window, input, audio out, ROM intake, and dedicated guest emulation
@@ -53,7 +54,9 @@ dependencies.
 ```
 fn64-shell ──> fn64-abi, fn64-app, fn64-audio, fn64-boot-harness, fn64-render,
                fn64-render-reference, fn64-render-rt64, fn64-render-wgpu,
-               fn64-rom-intake, fn64-runtime, fn64-timing-trace, fn64-ui
+               fn64-rom-intake, fn64-runtime, fn64-session*, fn64-timing-trace, fn64-ui
+fn64-session ──> fn64-abi, fn64-audio, fn64-cpu-runtime, fn64-discover-core, fn64-render,
+                 fn64-render-wgpu, fn64-runtime
 fn64-boot-harness ──> fn64-abi, fn64-audio, fn64-cpu-runtime*, fn64-runtime, fn64-title
 fn64-release-harness ──> fn64-abi, fn64-audio, fn64-boot-harness, fn64-cpu-runtime*, fn64-runtime
 fn64-title ──> fn64-runtime
@@ -385,7 +388,7 @@ A request for a full scan still checks every watched range.
 **Multi-title library orchestration (Stage 8b).** Following the
 [Stage 8 plan](plans/FN64-PLATFORM-UI-EXTENSIONS-PLAN.md), `fn64-app` pairs
 each title with its launch handle in `TitleRegistry`. `LaunchPlan` selects
-intake for zero titles, direct launch for one, or the library for two or
+the runtime-ROM lane for zero titles, direct launch for one, or the library for two or
 more. The desktop shell currently builds the registry from zero or one
 linked manifest. It rejects a library launch until #439 adds the multi-title
 build, desktop window, in-game trigger and production switching loop.
@@ -987,6 +990,22 @@ ABI surface itself: windowing, input device polling, audio output backend,
 loading a user's own locally-recompiled ROM output (per `README.md`'s "no
 game content in this repo" rule -- the shell is where a user's own build
 artifacts get linked/loaded, never anything checked into fn64).
+
+**Runtime ROM lane.** With no linked title, the default `runtime-rom` feature
+boots `--rom` through `fn64-session` (`cfg(fn64_runtime_rom)`; a linked build
+never takes this lane). `PreparedRom::discover` is pure and refuses an image it
+cannot prove, `install` configures the thread's ABI owners, the shell registers
+its renderer, audio and save store, and `start` hands guest RDRAM to the ABI.
+The rest of the shell is the linked path, with one difference. The cartridge's
+own kernel is a single host thread whose idle loop never yields, so a field
+steps the guest until its clock crosses a VI interrupt
+(`pump_guest_kernel_field`) instead of jumping to the edge and draining. With
+no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
+view and accepts a dropped file. ABI state and the event loop are
+once-per-process, so a drop, there or on a running game, is vetted and then
+relaunches the process with `--rom`. The save chip is a guess unless
+`fn64.toml` names one, so the save file is created on the guest's first write
+and a file of another device's size is refused.
 
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread
@@ -2453,8 +2472,8 @@ SP/DP completions raise their MI interrupt bits without injecting host
 scheduler migration is incomplete. Report schema `fn64.release-gate.v37` binds
 this authority as part of executor control state.
 
-Discovery-driven boots (`tools/corpus-reel/src/boot.rs`, shared by the reel,
-`k10-probe` and Stage D) boot GuestKernel and drop every boot binding and the
+Discovery-driven boots (`crates/fn64-session`, shared by an unlinked
+`fn64-shell`, the reel, `k10-probe` and Stage D) boot GuestKernel and drop every boot binding and the
 dynamic recognizer. The nightly A/B of 341 ROMs at one sha (#767 HostKernel
 default, #768 GuestKernel) moved Stage B 332 to 334, C 285 to 309 and
 non-uniform 260 to 302; GuestKernel loses three titles whose `osContInit`
@@ -2582,7 +2601,7 @@ for the reason stated here. The historical run they produced is preserved in
 #### IPL3 elapsed Count
 
 The shared derived cold boot estimates CP0 Count at cartridge entry in
-`tools/corpus-reel/src/boot_clock.rs`. It changes the initial register only.
+`crates/fn64-session/src/boot_clock.rs`. It changes the initial register only.
 An explicit diagnostic value, including zero, takes precedence. Unrecognized
 images and 7102 retain zero. The model has no title key or controller timer
 input. For LAT 64, PWD 18, PGS 7 and RLS 3 the frozen estimates are

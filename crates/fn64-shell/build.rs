@@ -4,7 +4,9 @@
 //! --workspace` (with ZERO game content, per `fn64/README.md`'s "no game
 //! content ships in this repo" rule) MUST succeed. Therefore this script is
 //! a **no-op unless `RECOMPILED_DIR` is set**: with no game env, the shell
-//! compiles to a runnable binary that prints intake instructions and exits.
+//! compiles to a binary that boots a ROM supplied at runtime
+//! (`cfg(fn64_runtime_rom)`, from the default `runtime-rom` feature). Without
+//! that feature it prints intake instructions and exits.
 //!
 //! When `RECOMPILED_DIR`/`RECOMP_H_DIR`/`ROM` ARE set (the exact same
 //! contract as `examples/oot-boot/build.rs` -- see that file's module doc
@@ -81,6 +83,7 @@ pub fn build(cold: Option<ColdLookup>) {
     // Declared so a clean `#[cfg(fn64_game_linked)]` doesn't warn as an
     // unexpected cfg under `-Wunexpected_cfgs` (Rust 1.80+ lint).
     println!("cargo:rustc-check-cfg=cfg(fn64_game_linked)");
+    println!("cargo:rustc-check-cfg=cfg(fn64_runtime_rom)");
     println!("cargo:rustc-check-cfg=cfg(fn64_cpu_runtime)");
     println!("cargo:rustc-check-cfg=cfg(fn64_cold_host_lookup)");
 
@@ -160,15 +163,19 @@ pub fn build(cold: Option<ColdLookup>) {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("Cargo must provide OUT_DIR"));
     let Some(recompiled_dir) = env::var_os("RECOMPILED_DIR").map(PathBuf::from) else {
-        // No game env: the content-free path. The shell still builds and
-        // runs (prints intake instructions). This is the state every
-        // `cargo build --workspace` in a content-free checkout sees.
+        // No game env: the content-free path, and the state every
+        // `cargo build --workspace` in a content-free checkout sees. The
+        // `runtime-rom` feature boots a user's ROM through `fn64-session`.
         emit_unlinked_title_manifest(&out_dir);
-        println!(
-            "cargo:warning=fn64-shell: RECOMPILED_DIR unset -- building the shell WITHOUT a linked \
-             game (it will print intake instructions and exit). Set RECOMPILED_DIR/RECOMP_H_DIR/ROM \
-             to link a game and get a live window."
-        );
+        if env::var_os("CARGO_FEATURE_RUNTIME_ROM").is_some() {
+            println!("cargo:rustc-cfg=fn64_runtime_rom");
+        } else {
+            println!(
+                "cargo:warning=fn64-shell: RECOMPILED_DIR unset and feature `runtime-rom` off -- \
+                 building the shell WITHOUT a way to run a game (it will print intake \
+                 instructions and exit)."
+            );
+        }
         return;
     };
 

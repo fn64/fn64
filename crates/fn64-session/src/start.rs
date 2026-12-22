@@ -1,0 +1,392 @@
+//! The ABI-touching half of a boot. Every `fn64-abi` owner is thread-local,
+//! so install and start must happen on the thread that will pump the guest.
+
+use crate::bindings::KernelPlan;
+use crate::context::derive_cic_boot_context;
+use crate::discover::{PreparedRom, SessionError};
+use fn64_abi::recompiled::{CatalogGenerationInstallV1, CatalogResolverInstallV1};
+use fn64_cpu_runtime::{
+    BackedPrecompiledGenerationCatalogV1, BankId, BlockExit, BlockProgram, BlockRun,
+    CatalogBlockProgramV1, CodeBank, ExecutionKey, GeneratedBankRunner, GuestPc, InstructionBudget,
+    PrecompiledGenerationCatalog, ProgramArtifactIdentity, Rdram, RecompContext,
+};
+use std::marker::PhantomData;
+
+const IPL3_COPY_ROM_START: u32 = 0x1000;
+const IPL3_COPY_VA_START: u32 = 0x8000_0400;
+const IPL3_COPY_LEN: u32 = 0x10_0000;
+
+/// A resident image bound to its normalized ROM by the field driver.
+pub struct GeneratedProgram {
+    pub rom_digest: [u8; 32],
+    pub code: CodeBank,
+    pub runner: fn64_cpu_runtime::GeneratedBankFn,
+    pub artifact: ProgramArtifactIdentity,
+}
+
+#[derive(Default)]
+pub struct StartOptions {
+    /// An AOT resident bank. `None` runs every block through the
+    /// dynamic-mapped runtime.
+    pub generated: Option<GeneratedProgram>,
+    /// Execution-destination history plus spin telemetry, for wait-PC sampling.
+    pub wait_pc_telemetry: bool,
+    /// Diagnostic: CP0 Count at game entry, in Count ticks (46.875 MHz).
+    /// `None` uses the IPL3 estimate, or 0 for unmeasured builds
+    /// (docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry).
+    pub diag_entry_count: Option<u32>,
+    /// Diagnostic: report the IPL3 build's stage 2 in low RDRAM, the
+    /// `osCicId` it stores and its SP DMEM/IMEM exit state
+    /// (docs/HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3).
+    pub diag_ipl3_stage2: bool,
+}
+
+/// A cartridge installed in this thread's ABI owners, awaiting its host
+/// backends and [`Self::start`]. Not `Send`: the owners are thread-local.
+pub struct InstalledRom {
+    rom: PreparedRom,
+    _thread_bound: PhantomData<*const ()>,
+}
+
+/// Bounded observation for a session that runs indefinitely without exporting
+/// release evidence.
+pub fn configure_interactive_observation() {
+    fn64_abi::set_rsp_rdp_observation_retention(
+        fn64_abi::RspRdpObservationRetention::InteractiveConstantSpace,
+    );
+    fn64_abi::set_trace_enabled(false);
+    fn64_abi::set_device_trace_enabled(false);
+}
+
+fn withheld_entry_runner(
+    entry: ExecutionKey,
+    _budget: InstructionBudget,
+    _ctx: &mut RecompContext,
+    _rdram: &mut Rdram<'_>,
+) -> BlockRun {
+    // The initial redirect is one-shot. On re-entry this bank still has
+    // no compiled code, so let unified dispatch fetch the live instruction.
+    BlockRun::new(
+        BlockExit::Fault(fn64_cpu_runtime::CpuFault {
+            at: entry,
+            kind: fn64_cpu_runtime::CpuFaultKind::MissingAotEntry,
+        }),
+        0,
+    )
+}
+
+impl PreparedRom {
+    /// Install the cartridge, its television standard and its kernel
+    /// authority in this thread's ABI owners.
+    pub fn install(self) -> InstalledRom {
+        if let KernelPlan::Guest { .. } = self.kernel {
+            fn64_abi::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+        }
+        fn64_abi::configure_tv_type(self.tv_type);
+        fn64_abi::load_rom(self.rom.clone());
+        if let Some(vram) = self.running_thread_global {
+            fn64_abi::set_guest_running_thread_global(vram);
+        }
+        InstalledRom {
+            rom: self,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+
+impl InstalledRom {
+    pub fn rom(&self) -> &PreparedRom {
+        &self.rom
+    }
+
+    /// Bind the discovered guest address of the `osFlashInit` handle.
+    pub fn bind_flash_handle(&self) {
+        if let Some(vram) = self.rom.flash_handle_vram {
+            fn64_abi::set_flash_handle_vram(vram);
+        }
+    }
+
+    /// Import the bootstrap image and create thread 0 at the cartridge entry.
+    /// The ABI owns guest RDRAM from here until its teardown.
+    pub fn start(self, options: StartOptions) -> Result<(), SessionError> {
+        let StartOptions {
+            generated,
+            wait_pc_telemetry,
+            diag_entry_count,
+            diag_ipl3_stage2,
+        } = options;
+        let PreparedRom {
+            rom,
+            sha256,
+            bank,
+            entry_word,
+            tv_type,
+            kernel,
+            log_tag,
+            ..
+        } = self.rom;
+        let log = |line: std::fmt::Arguments<'_>| {
+            if let Some(tag) = log_tag {
+                eprintln!("[{tag}] {line}");
+            }
+        };
+        if generated
+            .as_ref()
+            .is_some_and(|image| image.rom_digest != sha256)
+        {
+            return Err(SessionError::GeneratedProgramMismatch);
+        }
+        let sp = fn64_abi::install_ipl3_sp_exit(&rom);
+        if diag_ipl3_stage2 {
+            log(format_args!("diag_ipl3_stage2 sp_exit={sp}"));
+        }
+        let entry_pc = bank.va_start;
+        let boot_context = derive_cic_boot_context(&rom, entry_pc, diag_entry_count, tv_type);
+
+        let with_static_entry = generated.is_some();
+        let (code, runner, artifact): (_, fn64_cpu_runtime::GeneratedBankFn, _) = match generated {
+            Some(image) => (image.code, image.runner, image.artifact),
+            None => (
+                CodeBank::new(
+                    BankId::new(0x0000_0000_0000_b007),
+                    GuestPc::new(entry_pc),
+                    vec![entry_word],
+                )
+                .expect("a one-word entry bank is well formed"),
+                withheld_entry_runner,
+                ProgramArtifactIdentity::new([0x11; 32]),
+            ),
+        };
+        let entry_bank = code.id();
+        let mut program = BlockProgram::new();
+        program.set_execution_destination_history_enabled(wait_pc_telemetry);
+        program
+            .register(
+                code,
+                GeneratedBankRunner::new_with_artifact_identity(entry_bank, runner, artifact),
+            )
+            .expect("register entry bank");
+        let canonical_entry = ExecutionKey::new(entry_bank, GuestPc::new(entry_pc));
+        let catalog_program = CatalogBlockProgramV1::new(
+            program,
+            canonical_entry,
+            InstructionBudget::new(4096).expect("nonzero budget"),
+        )
+        .expect("catalog program");
+        let (bindings, host_kernel) = match kernel {
+            KernelPlan::Guest { .. } => (Vec::new(), false),
+            KernelPlan::Host { bindings } => (bindings, true),
+        };
+        let host_catalog = fn64_abi::recompiled::issue_abi_host_function_catalog_v1(bindings)
+            .expect("issue host catalog");
+        let resolver = CatalogResolverInstallV1::new_with_abi_host_catalog(
+            catalog_program,
+            host_catalog,
+            ProgramArtifactIdentity::new([0x22; 32]),
+        );
+        let generations = BackedPrecompiledGenerationCatalogV1::new(
+            PrecompiledGenerationCatalog::new(),
+            Vec::new(),
+        )
+        .expect("empty precompiled generation catalog");
+        let install =
+            CatalogGenerationInstallV1::new(resolver, generations).expect("catalog install");
+
+        let at = |stage| move |source| SessionError::Bootstrap { stage, source };
+        let mut bootstrap = install
+            .begin_bootstrap_import_v1(&rom, crate::GUEST_RDRAM_LEN, tv_type)
+            .map_err(at("begin bootstrap"))?;
+        let stage2 = bootstrap.install_ipl3_stage2();
+        if diag_ipl3_stage2 {
+            match stage2 {
+                Some(written) => log(format_args!(
+                    "diag_ipl3_stage2 bytes={written} (re-applied boot globals; 6106 osCicId=6104 if applicable)"
+                )),
+                None => log(format_args!(
+                    "diag_ipl3_stage2 bytes=None (unmeasured IPL3 build)"
+                )),
+            }
+        }
+        let bank_len = bank.rom_end - bank.rom_start;
+        if (bank.va_start, bank.rom_start, bank_len)
+            == (IPL3_COPY_VA_START, IPL3_COPY_ROM_START, IPL3_COPY_LEN)
+        {
+            bootstrap
+                .publish_ipl3_cartridge_dma()
+                .map_err(at("publish IPL3 1 MiB DMA"))?;
+        } else {
+            bootstrap
+                .publish_resident_rom_image(bank.rom_start, bank.va_start, bank_len)
+                .map_err(at("publish relocated boot-bank DMA"))?;
+        }
+        let validated = bootstrap.commit().map_err(at("commit bootstrap"))?;
+        if let Some(count) = diag_entry_count {
+            log(format_args!("diag_entry_count={count}"));
+        }
+
+        if with_static_entry {
+            fn64_abi::recompiled::boot_thread0_validated_catalog_generation_program_with_dynamic_mapped_v1(
+                validated,
+                install,
+                boot_context,
+                0,
+                fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+            )
+        } else {
+            fn64_abi::recompiled::boot_thread0_validated_catalog_generation_program_with_exact_static_key_withheld_v1(
+                validated,
+                install,
+                canonical_entry,
+                boot_context,
+                0,
+                fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+            )
+        }
+        .map_err(at("boot thread 0"))?;
+        if host_kernel {
+            fn64_discover_core::host_bindings::install_discover_dynamic_host_binding_recognizer();
+        }
+        fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
+        fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
+        fn64_abi::recompiled::set_spin_telemetry_enabled(wait_pc_telemetry);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discover::{BootBank, DiscoverOptions};
+
+    #[test]
+    fn withheld_entry_revisit_reports_missing_aot_without_retiring_instructions() {
+        use fn64_cpu_runtime::{CpuFault, CpuFaultKind, HostFunctionCatalogV1};
+
+        let entry = ExecutionKey::new(BankId::new(7), GuestPc::new(0x8000_1000));
+        let mut program = BlockProgram::new();
+        program
+            .register(
+                CodeBank::new(entry.bank, entry.pc, vec![0]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    entry.bank,
+                    withheld_entry_runner,
+                    ProgramArtifactIdentity::new([1; 32]),
+                ),
+            )
+            .unwrap();
+        let catalog =
+            CatalogBlockProgramV1::new(program, entry, InstructionBudget::new(2).unwrap()).unwrap();
+        let generations = BackedPrecompiledGenerationCatalogV1::new(
+            PrecompiledGenerationCatalog::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let hosts = HostFunctionCatalogV1::new(Vec::new()).unwrap();
+        let run = catalog
+            .dispatch_exposing_exceptions_with_generations_at(
+                entry,
+                &hosts,
+                &generations,
+                &mut RecompContext::new(),
+                &mut Rdram::new(&mut []),
+            )
+            .expect("static dispatch must return the missing entry fault");
+        assert_eq!(run.instructions, 0);
+        assert_eq!(run.blocks, 1);
+        assert_eq!(
+            run.exit,
+            BlockExit::Fault(CpuFault {
+                at: entry,
+                kind: CpuFaultKind::MissingAotEntry,
+            })
+        );
+    }
+
+    /// `lui t0,0x8010; addiu t1,zero,0x64; sw t1,0(t0); b .; nop`
+    const STORE_AND_SPIN: [u32; 5] = [0x3c08_8010, 0x2409_0064, 0xad09_0000, 0x1000_ffff, 0];
+
+    fn synthetic_rom() -> PreparedRom {
+        let mut rom = vec![0; (IPL3_COPY_ROM_START + IPL3_COPY_LEN) as usize];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&IPL3_COPY_VA_START.to_be_bytes());
+        rom[0x3b..0x3f].copy_from_slice(b"NTSE");
+        for (index, word) in STORE_AND_SPIN.iter().enumerate() {
+            let at = IPL3_COPY_ROM_START as usize + index * 4;
+            rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let bank = BootBank {
+            rom_start: IPL3_COPY_ROM_START,
+            rom_end: IPL3_COPY_ROM_START + IPL3_COPY_LEN,
+            va_start: IPL3_COPY_VA_START,
+        };
+        PreparedRom::from_boot_bank(rom, bank, DiscoverOptions::default())
+    }
+
+    #[test]
+    fn a_runtime_image_executes_its_own_code_with_no_linked_title() {
+        std::thread::spawn(|| {
+            let prepared = synthetic_rom();
+            assert_eq!(prepared.cart_id(), "NTSE");
+            assert_eq!(prepared.tv_type(), fn64_runtime::TvType::Ntsc);
+            assert_eq!(
+                prepared.inferred_save_type(),
+                fn64_runtime::SaveType::SramBanked
+            );
+            assert!(!prepared.uses_host_kernel());
+            let installed = prepared.install();
+            configure_interactive_observation();
+            installed.start(StartOptions::default()).expect("start");
+            let stored = || {
+                fn64_abi::with_registered_physical_rdram_read(|rdram| {
+                    rdram.read_u32(fn64_runtime::RdramAddr::from_offset(0x10_0000))
+                })
+                .expect("the ABI owns guest RDRAM after start")
+            };
+            assert_eq!(stored(), 0);
+            for _ in 0..8 {
+                assert!(fn64_abi::run_one_step());
+            }
+            assert_eq!(stored(), 0x64);
+            let _ = fn64_abi::teardown_and_reset_session();
+        })
+        .join()
+        .expect("session thread");
+    }
+
+    #[test]
+    fn a_generated_image_for_another_rom_is_refused() {
+        std::thread::spawn(|| {
+            let code =
+                CodeBank::new(BankId::new(1), GuestPc::new(IPL3_COPY_VA_START), vec![0]).unwrap();
+            let error = synthetic_rom()
+                .install()
+                .start(StartOptions {
+                    generated: Some(GeneratedProgram {
+                        rom_digest: [0; 32],
+                        code,
+                        runner: withheld_entry_runner,
+                        artifact: ProgramArtifactIdentity::new([1; 32]),
+                    }),
+                    ..StartOptions::default()
+                })
+                .unwrap_err();
+            assert!(matches!(error, SessionError::GeneratedProgramMismatch));
+            let _ = fn64_abi::teardown_and_reset_session();
+        })
+        .join()
+        .expect("session thread");
+    }
+
+    #[test]
+    fn images_discovery_cannot_prove_are_refused_not_guessed() {
+        let discover = |raw: &[u8]| PreparedRom::discover(raw, DiscoverOptions::default()).err();
+        assert!(matches!(discover(&[0; 8]), Some(SessionError::Rom(_))));
+        assert!(matches!(discover(&[0; 0x2000]), Some(SessionError::Rom(_))));
+        let mut unknown_ipl3 = vec![0; 0x10_1000];
+        unknown_ipl3[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        assert!(matches!(
+            discover(&unknown_ipl3),
+            Some(SessionError::BootBankOpen(_))
+        ));
+    }
+}

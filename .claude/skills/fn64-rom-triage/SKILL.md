@@ -156,7 +156,7 @@ wrong value comes from, not by where the run crashed.
 | render/RDP | `crates/fn64-render-wgpu` admission and planners | refused `render_mode` id or raw-DPC detail; does `fn64-render-reference` also reject it? |
 | devices/timing | `crates/fn64-runtime/src/device` (fabric, PI, SI, DPC), `crates/fn64-audio` (RSP), CPI in `crates/fn64-cpu-runtime` | PI raw trace, timing invariants, a counter or clock read |
 | kernel/OS | HostKernel shims (`crates/fn64-abi`), executor scheduling (`crates/fn64-runtime`) | kernel A/B, thread PCs, message census |
-| harness/input | `tools/k10-probe`, `tools/corpus-reel`, `tools/stage-d`, boot context in `tools/corpus-reel/src/boot.rs` | reproduces in only one harness |
+| harness/input | `tools/k10-probe`, `tools/corpus-reel`, `tools/stage-d`, boot context in `crates/fn64-session/src/context.rs` | reproduces in only one harness |
 | codegen | `crates/fn64-cpu-runtime-codegen`, `crates/fn64-recomp` | dynamic vs AOT fields (docs/FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields), oracle tests |
 
 ## 5. Hand back

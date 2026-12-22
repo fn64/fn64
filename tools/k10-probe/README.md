@@ -2,8 +2,8 @@
 
 Headless boot of one ROM, stepped in virtual time, for corpus
 measurement: speed, per-field differential traces, and stall diagnostics. It
-boots through the same `tools/corpus-reel/src/boot.rs` as the corpus reel and
-the Stage D probe. The CLI withholds the static entry for the dynamic control.
+boots through the same `fn64-session` headless boot as the corpus reel and the
+Stage D probe. The CLI withholds the static entry for the dynamic control.
 The generated resident driver uses `fn64_k10_probe::run_generated` with the
 same pump and a ROM-bound bank. See [FAST-LOOP](../../docs/FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields)
 for the build and comparison commands.

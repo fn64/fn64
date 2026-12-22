@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fn64_boot_harness::CartridgeSaveChip;
-#[cfg_attr(not(any(fn64_game_linked, test)), allow(unused_imports))]
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
 pub use fn64_boot_harness::save_file::{save_path_for_sha, ControllerPakFile};
-#[cfg_attr(not(any(fn64_game_linked, test)), allow(unused_imports))]
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
 pub(crate) use fn64_boot_harness::save_file::{flush_save_storage_at_exit, sync_dir, write_atomic};
 
 /// Size of the legacy hard-coded 256 Kbit banked SRAM save file (32 KiB).
@@ -42,6 +42,92 @@ pub fn legacy_save_path_for_rom(saves_dir: &Path, rom_path: &Path) -> PathBuf {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "rom".to_string());
     saves_dir.join(format!("{stem}.sav"))
+}
+
+/// A cartridge save whose device type is only a guess, for a ROM supplied at
+/// runtime. The file appears on the first guest write, so a wrong guess the
+/// game never writes through leaves nothing behind to conflict with the right
+/// device later. An existing file of another device's size is refused.
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
+pub struct DeferredSaveStorage {
+    path: PathBuf,
+    save_type: fn64_runtime::SaveType,
+    file: Option<fn64_runtime::FileSaveStorage>,
+}
+
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
+impl DeferredSaveStorage {
+    pub fn open(path: PathBuf, save_type: fn64_runtime::SaveType) -> io::Result<Self> {
+        let file = match fs::metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+            Ok(metadata) if metadata.len() == save_type.byte_len() as u64 => Some(
+                fn64_runtime::FileSaveStorage::open_for_device(&path, save_type)?,
+            ),
+            Ok(metadata) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "it holds {} bytes, but {save_type:?} has {}; set `save-type` for this \
+                         ROM in fn64.toml",
+                        metadata.len(),
+                        save_type.byte_len()
+                    ),
+                ))
+            }
+        };
+        Ok(Self {
+            path,
+            save_type,
+            file,
+        })
+    }
+}
+
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
+impl fn64_runtime::SaveStorage for DeferredSaveStorage {
+    fn len(&self) -> usize {
+        self.save_type.byte_len()
+    }
+
+    fn read_into(&mut self, offset: usize, buf: &mut [u8]) {
+        match &mut self.file {
+            Some(file) => file.read_into(offset, buf),
+            None => {
+                assert!(
+                    offset + buf.len() <= self.len(),
+                    "DeferredSaveStorage::read_into: range {offset:#x}..{:#x} exceeds {:?}",
+                    offset + buf.len(),
+                    self.save_type
+                );
+                buf.fill(0xFF);
+            }
+        }
+    }
+
+    fn write_from(&mut self, offset: usize, data: &[u8]) {
+        if self.file.is_none() {
+            let created = self
+                .path
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| {
+                    fn64_runtime::FileSaveStorage::open_for_device(&self.path, self.save_type)
+                })
+                .unwrap_or_else(|error| {
+                    panic!("cannot create save file {}: {error}", self.path.display())
+                });
+            self.file = Some(created);
+        }
+        self.file
+            .as_mut()
+            .expect("created above")
+            .write_from(offset, data);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), |file| file.flush())
+    }
 }
 
 /// Result of resolving and migrating a save file path before opening it.
@@ -264,6 +350,32 @@ mod tests {
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn a_guessed_save_device_creates_its_file_only_when_the_guest_writes() {
+        use fn64_runtime::{SaveStorage as _, SaveType};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saves").join("game.sav");
+        let open = |ty| DeferredSaveStorage::open(path.clone(), ty);
+
+        let mut sram = open(SaveType::SramBanked).unwrap();
+        let mut bytes = [0; 4];
+        sram.read_into(0, &mut bytes);
+        assert_eq!(bytes, [0xFF; 4]);
+        sram.flush().unwrap();
+        assert!(!path.exists());
+
+        let mut eeprom = open(SaveType::Eeprom4k).unwrap();
+        eeprom.write_from(8, &[1, 2, 3, 4]);
+        eeprom.flush().unwrap();
+        let mut reopened = open(SaveType::Eeprom4k).unwrap();
+        reopened.read_into(8, &mut bytes);
+        assert_eq!(bytes, [1, 2, 3, 4]);
+
+        let before = fs::read(&path).unwrap();
+        assert!(open(SaveType::SramBanked).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before, "a refused open must not resize");
+    }
 
     #[test]
     fn controller_pak_round_trips_across_profiles_and_releases_writer() {

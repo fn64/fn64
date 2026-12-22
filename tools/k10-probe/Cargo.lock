@@ -504,6 +504,7 @@ dependencies = [
  "fn64-render",
  "fn64-render-wgpu",
  "fn64-runtime",
+ "fn64-session",
  "libc",
  "same-file",
  "serde_json",
@@ -563,6 +564,21 @@ version = "0.0.0"
 dependencies = [
  "corosensei",
  "fn64-diag",
+ "sha2",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "fn64-session"
+version = "0.0.0"
+dependencies = [
+ "fn64-abi",
+ "fn64-audio",
+ "fn64-cpu-runtime",
+ "fn64-discover-core",
+ "fn64-render",
+ "fn64-render-wgpu",
+ "fn64-runtime",
  "sha2",
  "thiserror 2.0.18",
 ]

@@ -49,11 +49,11 @@ impl Drop for Replay {
 
 pub struct InstalledReplay {
     _guard: fn64_abi::ControllerReadOverride,
-    #[cfg(fn64_game_linked)]
+    #[cfg(any(fn64_game_linked, fn64_runtime_rom))]
     replay: Rc<RefCell<Replay>>,
 }
 
-#[cfg(fn64_game_linked)]
+#[cfg(any(fn64_game_linked, fn64_runtime_rom))]
 impl InstalledReplay {
     pub fn reads(&self, port: ControllerPort) -> u64 {
         self.replay.borrow().reads[port.index()]
@@ -75,14 +75,14 @@ pub fn install(path: &Path) -> io::Result<InstalledReplay> {
         schedule.phases().len()
     );
     let source = Rc::new(RefCell::new(Replay::new(schedule)));
-    #[cfg(fn64_game_linked)]
+    #[cfg(any(fn64_game_linked, fn64_runtime_rom))]
     let replay = Rc::clone(&source);
     let guard = fn64_abi::ControllerReadOverride::install(driven, move |port| {
         source.borrow_mut().read(port)
     });
     Ok(InstalledReplay {
         _guard: guard,
-        #[cfg(fn64_game_linked)]
+        #[cfg(any(fn64_game_linked, fn64_runtime_rom))]
         replay,
     })
 }

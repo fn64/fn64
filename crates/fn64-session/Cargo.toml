@@ -1,0 +1,18 @@
+[package]
+name = "fn64-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Boots any normalized N64 ROM at runtime through the dynamic-mapped lane: discovery, device profile, bootstrap import, thread 0."
+
+[dependencies]
+fn64-abi = { path = "../fn64-abi", features = ["recomp-rs", "dynamic-mapped-runtime"] }
+fn64-audio = { path = "../fn64-audio" }
+fn64-cpu-runtime = { path = "../fn64-cpu-runtime", default-features = false, features = ["dynamic-mapped-runtime"] }
+fn64-discover-core = { path = "../fn64-discover-core", features = ["dynamic-host-binding-adapter"] }
+fn64-render = { path = "../fn64-render" }
+fn64-render-wgpu = { path = "../fn64-render-wgpu" }
+fn64-runtime = { path = "../fn64-runtime" }
+sha2 = "0.10"
+thiserror.workspace = true

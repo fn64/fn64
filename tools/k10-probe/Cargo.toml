@@ -20,6 +20,7 @@ fn64-discover-core = { path = "../../crates/fn64-discover-core", features = ["dy
 fn64-render = { path = "../../crates/fn64-render" }
 fn64-render-wgpu = { path = "../../crates/fn64-render-wgpu" }
 fn64-runtime = { path = "../../crates/fn64-runtime" }
+fn64-session = { path = "../../crates/fn64-session" }
 libc = "0.2"
 same-file = "1.0.6"
 serde_json = "1"

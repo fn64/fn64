@@ -1213,6 +1213,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-session"
+version = "0.0.0"
+dependencies = [
+ "fn64-abi",
+ "fn64-audio",
+ "fn64-cpu-runtime",
+ "fn64-discover-core",
+ "fn64-render",
+ "fn64-render-wgpu",
+ "fn64-runtime",
+ "sha2",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "fn64-shell"
 version = "0.0.0"
 dependencies = [
@@ -1230,6 +1245,7 @@ dependencies = [
  "fn64-render-wgpu",
  "fn64-rom-intake",
  "fn64-runtime",
+ "fn64-session",
  "fn64-timing-trace",
  "fn64-ui",
  "gilrs",

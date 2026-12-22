@@ -73,6 +73,8 @@ pub(super) struct WindowApp {
     exit_code: Option<i32>,
     shutdown_sent: bool,
     restart_requested: bool,
+    /// A vetted ROM dropped on the running game; the restart boots it.
+    next_rom: Option<std::path::PathBuf>,
 }
 
 impl WindowApp {
@@ -133,6 +135,7 @@ impl WindowApp {
             exit_code: None,
             shutdown_sent: false,
             restart_requested: false,
+            next_rom: None,
         }
     }
 
@@ -208,6 +211,35 @@ impl WindowApp {
 
     pub(super) fn restart_requested(&self) -> bool {
         self.restart_requested
+    }
+
+    pub(super) fn next_rom(&self) -> Option<&std::path::Path> {
+        self.next_rom.as_deref()
+    }
+
+    /// Switch to a dropped ROM through the ordinary restart path, so the
+    /// running game's saves are flushed first. A file that cannot boot leaves
+    /// the running game alone.
+    #[cfg(not(fn64_game_linked))]
+    fn switch_rom(&mut self, event_loop: &ActiveEventLoop, path: std::path::PathBuf) {
+        if self.census_armed {
+            println!(
+                "[fn64-shell] dropped ROM IGNORED: FN64_PUMP_CENSUS is armed and this run ends \
+                 at its pump budget"
+            );
+            return;
+        }
+        match crate::rom_drop::vet_rom(&path) {
+            Ok(path) => {
+                println!("[fn64-shell] switching to dropped ROM {}", path.display());
+                self.next_rom = Some(path);
+                self.restart_requested = true;
+                self.shutdown(event_loop, "dropped-rom", Some(0));
+            }
+            Err(error) => {
+                eprintln!("[fn64-shell] dropped file rejected, game continues: {error}");
+            }
+        }
     }
 
     fn merged_input(&self) -> (u16, i8, i8) {
@@ -741,6 +773,8 @@ impl WindowApp {
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.invalidate_present_cache();
             }
+            #[cfg(not(fn64_game_linked))]
+            WindowEvent::DroppedFile(path) => self.switch_rom(event_loop, path),
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if let Some(controls) = self.audio_controls.as_ref() {

@@ -322,7 +322,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-shell | `FN64_PRESENTATION_TRACE` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 3 | unknown | diagnostic | Enables presentation-timing trace output. |
 | fn64-shell | `FN64_PRESENTATION_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the presentation trace to one identifier. |
 | fn64-shell | `FN64_PRESENT_CACHE` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | A/B control for the present-frame cache. |
-| fn64-shell | `FN64_PUMP_CENSUS` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 9 | unknown | diagnostic | Census of the shell's frame-pump loop. |
+| fn64-shell | `FN64_PUMP_CENSUS` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 10 | unknown | diagnostic | Census of the shell's frame-pump loop. |
 | fn64-shell | `FN64_PUMP_CENSUS_PUMPS` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Pump-count breakdown for the pump census. |
 | fn64-shell | `FN64_PUMP_CENSUS_SEQUENCE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Per-sequence breakdown for the pump census. |
 | fn64-shell | `FN64_PUMP_CENSUS_WARMUP` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Warmup pump count before the pump census starts counting. |

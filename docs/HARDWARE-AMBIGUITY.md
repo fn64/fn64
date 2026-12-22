@@ -306,7 +306,7 @@ that path.
 
 ## 3. CP0 Count at game entry
 
-- **Decision (#959):** `tools/corpus-reel/src/boot_clock.rs` applies the estimate in
+- **Decision (#959):** `crates/fn64-session/src/boot_clock.rs` applies the estimate in
   [IPL3 elapsed Count](DESIGN.md#ipl3-elapsed-count) for the five observed
   builds. Keep zero for unmeasured builds and honor explicit diagnostic
   overrides. Every replayed build resets Count before RDRAM setup, so
@@ -822,7 +822,7 @@ that path.
 - **Decision.** At the IPL3-to-header-entry handoff, fn64 models CP0 `PageMask`
   (`$5`) as `0` (4 KiB pages): `RecompContext::new()`
   (`crates/fn64-cpu-runtime/src/runtime/mod.rs`), `derive_cic_boot_context`
-  (`tools/corpus-reel/src/boot.rs`), and `BootPrefixEvaluator::new`
+  (`crates/fn64-session/src/context.rs`), and `BootPrefixEvaluator::new`
   (`crates/fn64-discover-core/src/banks/boot_tlb_alias/mod.rs`) all initialize
   `cop0_page_mask` to `0`. `BootTlbAlias` still requires every TLB entry —
   both parked KSEG0/KSEG1 invalid entries and active entries — to hold a

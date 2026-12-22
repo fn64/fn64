@@ -64,7 +64,15 @@ pub const fn lane_label(cpu_runtime: bool) -> &'static str {
 /// this constant cannot drift from them. Reading `FN64_RECOMP` at runtime
 /// would report what the LAST build was asked for, which the environment can
 /// change without changing the binary.
-pub const RECOMPILER_LANE: &str = lane_label(cfg!(fn64_cpu_runtime));
+pub const RECOMPILER_LANE: &str = if RUNTIME_ROM {
+    "dynamic (fn64-session, runtime ROM)"
+} else {
+    lane_label(cfg!(fn64_cpu_runtime))
+};
+
+/// This binary boots ROMs supplied at runtime: `build.rs` linked no game and
+/// the `runtime-rom` feature is on.
+pub const RUNTIME_ROM: bool = cfg!(all(fn64_runtime_rom, not(fn64_game_linked)));
 
 /// The game-link string for a given compile-time selection. Same
 /// always-compiled shape as `lane_label`, and for the same reason.
@@ -354,6 +362,13 @@ mod tests {
 
     #[test]
     fn recompiler_lane_tracks_the_compiled_cfg_not_a_literal() {
+        if RUNTIME_ROM {
+            assert!(RECOMPILER_LANE.starts_with("dynamic"));
+            assert!([lane_label(true), lane_label(false)]
+                .iter()
+                .all(|linked| *linked != RECOMPILER_LANE));
+            return;
+        }
         let compiled_lane_is_rs = cfg!(fn64_cpu_runtime);
         let reported_lane_is_rs = RECOMPILER_LANE.starts_with("rs");
         assert_eq!(

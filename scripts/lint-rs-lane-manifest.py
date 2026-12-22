@@ -32,6 +32,9 @@ THE MIRROR RULE (docs/DESIGN.md, "standalone manifests carrying their own
      manifest entry written `foo.workspace = true` is resolved through the
      root `[workspace.dependencies]` first, because the rs manifest has no
      `[workspace.dependencies]` to inherit from and must spell the pin out.
+     An `optional = true` workspace entry is exempt: sources can only name it
+     behind a `cfg`, and the rs lane never enables the feature that turns it
+     on (`fn64-session`, which boots ROMs only when no game is linked).
   3. `path` dependencies are compared by their basename only: the two
      manifests sit at different depths, so `../fn64-abi` and `../../fn64-abi`
      are the SAME crate. Differing `features`/`default-features` on a shared
@@ -131,6 +134,9 @@ def check(workspace_manifest: Path, rs_manifest: Path, root_manifest: Path):
     for table, ws_deps, rs_deps in tables:
         for name in sorted(ws_deps):
             if name not in rs_deps:
+                spec = ws_deps[name]
+                if isinstance(spec, dict) and spec.get("optional") is True:
+                    continue
                 problems.append(
                     f"{show(rs_manifest)}: missing [{table}] entry "
                     f"`{name}`, which {show(workspace_manifest)} has. The rs "
@@ -173,6 +179,12 @@ def self_test() -> int:
             '[dependencies]\nserde = "1"\nserde_json = "1"\n',
             '[dependencies]\nserde = "1"\n',
             1,
+        ),
+        (
+            "optional workspace dep absent from rs -> clean",
+            '[dependencies]\nserde = "1"\nextra = { path = "../extra", optional = true }\n',
+            '[dependencies]\nserde = "1"\n',
+            0,
         ),
         (
             "rs missing the real-world pair -> 2 problems",

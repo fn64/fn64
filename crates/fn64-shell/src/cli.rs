@@ -157,7 +157,8 @@ impl RecompLane {
 pub enum RenderBackendKind {
     /// The pure-Rust wgpu backend (the all-Rust stack's GPU half).
     Wgpu,
-    /// The software `ReferenceBackend` -- fn64's CI oracle, and the default.
+    /// The software `ReferenceBackend` -- fn64's CI oracle, and the default
+    /// for a linked build (see [`DEFAULT_RENDER_BACKEND`]).
     #[default]
     Reference,
     /// The RT64 static backend. Requires the `rt64` Cargo feature.
@@ -216,7 +217,8 @@ pub struct Cli {
     #[arg(long, value_name = "LANE")]
     pub recomp: Option<RecompLane>,
 
-    /// Render backend. `reference` is the software oracle and the default;
+    /// Render backend. `reference` is the software oracle. The default is
+    /// `wgpu` when the ROM is supplied at runtime, `reference` for a linked game.
     /// `rt64` needs the `rt64` Cargo feature. (`FN64_RENDER`)
     #[arg(long, value_name = "BACKEND")]
     pub render: Option<RenderBackendKind>,
@@ -1007,6 +1009,14 @@ pub const COMPILED_RECOMP_LANE: RecompLane = if cfg!(fn64_cpu_runtime) {
     RecompLane::C
 };
 
+/// Runtime ROMs boot the cartridge's own kernel and drive the RDP through raw
+/// DPC, the lane `wgpu` is proven on; linked builds keep the oracle default.
+pub const DEFAULT_RENDER_BACKEND: RenderBackendKind = if crate::stack::RUNTIME_ROM {
+    RenderBackendKind::Wgpu
+} else {
+    RenderBackendKind::Reference
+};
+
 impl Default for Knobs {
     fn default() -> Self {
         Knobs {
@@ -1018,7 +1028,7 @@ impl Default for Knobs {
             // that differs from it.
             recomp: COMPILED_RECOMP_LANE,
             render: RenderKnobs {
-                backend: RenderBackendKind::default(),
+                backend: DEFAULT_RENDER_BACKEND,
                 wgpu: fn64_render_wgpu::WgpuKnobs::default(),
             },
             audio: AudioKnobs {
@@ -2659,7 +2669,11 @@ mod tests {
     fn nothing_set_anywhere_resolves_to_the_documented_defaults() {
         let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), None, |_| None);
         assert_eq!(knobs, Knobs::default());
-        assert_eq!(knobs.render.backend, RenderBackendKind::Reference);
+        assert_eq!(
+            knobs.render.backend == RenderBackendKind::Wgpu,
+            crate::stack::RUNTIME_ROM,
+            "only the runtime-ROM lane defaults to wgpu"
+        );
         assert_eq!(knobs.recomp, COMPILED_RECOMP_LANE);
         assert!(knobs.audio.enabled);
         assert!(knobs.audio.priority);

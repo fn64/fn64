@@ -1,0 +1,150 @@
+//! Whole cold boot with a stock wgpu backend, for the corpus reel, Stage D
+//! and the K10 probe (through `tools/corpus-reel/src/boot.rs`). Capture tools
+//! pass their own audio backend so output is silent on the host and
+//! independent of the audio device. A refused boot panics: the tools' panic
+//! hooks turn that into their failure record.
+
+use crate::{
+    configure_interactive_observation, DiscoverOptions, GeneratedProgram, PreparedRom,
+    StartOptions, GUEST_RDRAM_LEN,
+};
+use fn64_render::RenderBackend as _;
+use fn64_runtime::TvType;
+use std::path::Path;
+
+pub struct BootInfo {
+    /// Nominal field rate for the reel. Stage D uses fixed 60-field buckets.
+    pub tv_type: TvType,
+    pub cart_id: String,
+    pub rom_sha256_hex: String,
+    pub save_type: String,
+    /// The boot kept host shims for the libultra thread/message calls
+    /// (`BootOptions::host_kernel` and a whole discovered core).
+    pub host_kernel: bool,
+}
+
+/// Opens the cartridge save store for the boot's device type and normalized ROM SHA-256 (hex).
+pub type SaveOpener =
+    Box<dyn FnOnce(fn64_runtime::SaveType, &str) -> Box<dyn fn64_runtime::SaveStorage>>;
+
+pub struct BootOptions {
+    /// `None` keeps the flash-binding inference (FlashRam when osFlash* is
+    /// bound, else SramBanked).
+    pub save_type: Option<fn64_runtime::SaveType>,
+    /// `None` installs no audio backend; AI DMA still runs.
+    pub audio: Option<Box<dyn fn64_audio::AudioBackend>>,
+    /// Prefix of the boot's stderr lines, e.g. `corpus-reel`.
+    pub log_tag: &'static str,
+    /// See [`StartOptions::wait_pc_telemetry`].
+    pub wait_pc_telemetry: bool,
+    /// Diagnostic: the HostKernel arm. Boots default to GuestKernel and drop
+    /// every boot binding and the dynamic recognizer (#768 A/B against #767);
+    /// this keeps the host shims when discovery binds a whole kernel core.
+    pub host_kernel: bool,
+    /// `None` keeps the cartridge save in memory, gone when the process exits.
+    pub save_storage: Option<SaveOpener>,
+    /// See [`StartOptions::diag_entry_count`].
+    pub diag_entry_count: Option<u32>,
+    /// See [`StartOptions::diag_ipl3_stage2`].
+    pub diag_ipl3_stage2: bool,
+}
+
+pub fn boot(
+    rom_path: &Path,
+    save_type: Option<fn64_runtime::SaveType>,
+    audio: Box<dyn fn64_audio::AudioBackend>,
+) -> BootInfo {
+    boot_with(
+        rom_path,
+        BootOptions {
+            save_type,
+            audio: Some(audio),
+            log_tag: "corpus-reel",
+            wait_pc_telemetry: false,
+            host_kernel: false,
+            save_storage: None,
+            diag_entry_count: None,
+            diag_ipl3_stage2: false,
+        },
+    )
+}
+
+pub fn boot_with(rom_path: &Path, options: BootOptions) -> BootInfo {
+    boot_with_program(rom_path, options, None)
+}
+
+pub fn boot_with_program(
+    rom_path: &Path,
+    options: BootOptions,
+    generated: Option<GeneratedProgram>,
+) -> BootInfo {
+    let raw = std::fs::read(rom_path).expect("read rom");
+    let prepared = PreparedRom::discover(
+        &raw,
+        DiscoverOptions {
+            log_tag: Some(options.log_tag),
+            host_kernel: options.host_kernel,
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    drop(raw);
+    let tv_type = prepared.tv_type();
+    let save_type = options
+        .save_type
+        .unwrap_or_else(|| prepared.inferred_save_type());
+    let info = BootInfo {
+        tv_type,
+        cart_id: prepared.cart_id(),
+        rom_sha256_hex: prepared.sha256_hex(),
+        save_type: format!("{save_type:?}"),
+        host_kernel: prepared.uses_host_kernel(),
+    };
+
+    let installed = prepared.install();
+    configure_interactive_observation();
+    fn64_abi::set_audio_task_lle_accuracy();
+    if let Some(audio) = options.audio {
+        fn64_abi::set_audio_backend(audio, GUEST_RDRAM_LEN);
+    }
+    fn64_abi::set_save(match options.save_storage {
+        Some(open) => open(save_type, &info.rom_sha256_hex),
+        None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type)),
+    });
+    installed.bind_flash_handle();
+    for (port, driven) in installed
+        .rom()
+        .profile
+        .driven_ports()
+        .into_iter()
+        .enumerate()
+        .skip(1)
+    {
+        if driven {
+            fn64_abi::set_controller_port_state(
+                port,
+                fn64_runtime::PortState::StandardControllerNoPak,
+            );
+        }
+    }
+
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    backend
+        .enable_presented_post_vi_field_delivery()
+        .expect("enable post-VI delivery");
+    backend
+        .create(&fn64_render::RenderConfig::for_tv(320, 240, tv_type))
+        .expect("WgpuBackend::create");
+    fn64_abi::set_threaded_render_backend(Box::new(backend), GUEST_RDRAM_LEN);
+    fn64_abi::set_raw_dpc_session(session);
+
+    installed
+        .start(StartOptions {
+            generated,
+            wait_pc_telemetry: options.wait_pc_telemetry,
+            diag_entry_count: options.diag_entry_count,
+            diag_ipl3_stage2: options.diag_ipl3_stage2,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    info
+}
