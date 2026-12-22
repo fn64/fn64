@@ -859,9 +859,7 @@ impl CatalogNestedWriterTransactionV1 {
                 (state.borrow().current_changed_ranges(&snapshot), None)
             }
         };
-        for (physical_start, physical_end) in changed {
-            notify(physical_start, physical_end - physical_start);
-        }
+        super::exception_forensics::publish_batch(changed.iter().copied(), notify);
         // Hand `reusable_changed` down instead of calling `self.commit(rdram)`:
         // `changed_ranges_from_view` above already consumed the continuing
         // mprotect barrier window and re-protected faulted pages, so a second

@@ -69,9 +69,12 @@ pub(crate) fn commit_rsp_rdram_writes(source: RspWriterCommitSourceV1, written: 
         return;
     }
     record_rsp_writer_commits_v1(source, written);
-    for &(start, end) in written {
-        fn64_cpu_runtime::notify_rsp_execution_or_hle_writeback(start as u32, (end - start) as u32);
-    }
+    crate::recompiled::exception_forensics::publish_batch(
+        written
+            .iter()
+            .map(|&(start, end)| (start as u32, end as u32)),
+        fn64_cpu_runtime::notify_rsp_execution_or_hle_writeback,
+    );
     // Raw SP_STATUS and host-call task starts execute inside
     // BlockProgram::dispatch, which still owns the program borrow. The write
     // observer makes the generated runner leave through ExecutableWrite as

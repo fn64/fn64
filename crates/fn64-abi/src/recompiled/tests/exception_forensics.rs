@@ -280,6 +280,142 @@ fn vector_watch_keeps_the_last_writer_past_the_cap() {
     );
 }
 
+fn poke_words(bytes: &mut [u8], words: &[(u32, u32)]) {
+    let mut view = fn64_runtime::RdramViewMut::from_storage(bytes);
+    for &(at, word) in words {
+        view.write_u32(RdramAddr::from_offset(at), word);
+    }
+}
+
+/// A canonical program whose bank covers, and so watches, the vector region.
+fn install_vector_bank() -> CanonicalLiveBlockProgramV1 {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let entry = GuestPc::new(0x8000_0000);
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(INSTALL_BANK, entry, vec![0; 0x80]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                INSTALL_BANK,
+                install_test_runner,
+                ProgramArtifactIdentity::new([0xe1; 32]),
+            ),
+        )
+        .unwrap();
+    let install = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(INSTALL_BANK, entry),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xe2; 32]),
+    );
+    set_catalog_block_program(install, RDRAM_BYTES)
+}
+
+/// Each writer commits several disjoint vector ranges, then notifies them.
+#[test]
+fn batched_vector_writes_child() {
+    if !crate::diag_env::diag_env_present(CHILD) {
+        return;
+    }
+    let live = install_vector_bank();
+    let mut bytes = vec![0u8; RDRAM_BYTES];
+    let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
+    unsafe { super::super::exception_forensics::arm_vector_watch(pointer, length, 16) };
+
+    crate::ACTIVE_THREAD_ID.with(|id| id.set(Some(9)));
+    let (transaction, _) = live.begin_host_abi_transaction(
+        GuestPc::new(0x8000_0000),
+        ExecutionKey::new(INSTALL_BANK, GuestPc::new(0x8000_0000)),
+        &Rdram::new(&mut bytes),
+    );
+    poke_words(
+        &mut bytes,
+        &[
+            (0x000, 0x1111_1111),
+            (0x080, 0x2222_2222),
+            (0x180, 0x3333_3333),
+            (0x184, 0x4444_4444),
+        ],
+    );
+    live.finish_host_abi_transaction(transaction, &Rdram::new(&mut bytes));
+    crate::ACTIVE_THREAD_ID.with(|id| id.set(None));
+
+    super::super::track_rdp_renderer_mutation(&mut bytes, |bytes| {
+        poke_words(bytes, &[(0x100, 0x5555_5555), (0x188, 0x6666_6666)]);
+    });
+
+    // 0x10c is in no declared range, so it must still be reported.
+    poke_words(
+        &mut bytes,
+        &[(0x084, 0x7777_7777), (0x10c, 0x8888_8888), (0x18c, 0x9999_9999)],
+    );
+    crate::task_dispatch::commit_rsp_rdram_writes(
+        crate::task_dispatch::RspWriterCommitSourceV1::Interpreter {
+            owner: crate::task_dispatch::RspInterpreterOwner::RawKick {
+                admission_generation: crate::task_dispatch::RspTaskAdmissionGeneration::first(),
+            },
+        },
+        &[(0x84, 0x88), (0x18c, 0x190)],
+    );
+
+    // The batch is over: a change to a range it declared is undeclared again.
+    poke_words(&mut bytes, &[(0x18c, 0xaaaa_aaaa)]);
+    fn64_cpu_runtime::notify_pi_dma_write(0x40, 4);
+    println!("\nRECORD {}", fn64_diag::snapshot_json());
+}
+
+#[test]
+fn a_batch_of_vector_writes_is_reconciled_as_a_whole() {
+    let (stdout, _) = child_output("exception_forensics::batched_vector_writes_child", &[]);
+    let record = marked(&stdout, "RECORD ");
+    let row = |seq: u32, writer: &str, at: u32, len: u32, first: &str, thread: &str| {
+        format!(
+            r#""seq":{seq},"guest_exceptions_before":0,"writer":"{writer}","physical":"{at:08x}","len":{len},"first_bytes":"{first}","thread":{thread}}}"#
+        )
+    };
+    let rows = [
+        row(1, "host_abi", 0x000, 4, "11111111", "9"),
+        row(2, "host_abi", 0x080, 4, "22222222", "9"),
+        row(3, "host_abi", 0x180, 8, "33333333", "9"),
+        row(4, "rdp_write", 0x100, 4, "55555555", "null"),
+        row(5, "rdp_write", 0x188, 4, "66666666", "null"),
+        row(6, "undeclared", 0x10c, 4, "88888888", "null"),
+        row(7, "rsp_writeback", 0x084, 4, "77777777", "null"),
+        row(8, "rsp_writeback", 0x18c, 4, "99999999", "null"),
+        row(9, "undeclared", 0x18c, 4, "aaaaaaaa", "null"),
+        row(10, "pi_dma", 0x040, 4, "00000000", "null"),
+    ];
+    let last = [
+        ("00000000", "11111111", 0),
+        ("00000080", "22222222", 1),
+        ("00000084", "77777777", 6),
+        ("00000100", "55555555", 3),
+        ("0000010c", "88888888", 5),
+        ("00000180", "33333333", 2),
+        ("00000184", "44444444", 2),
+        ("00000188", "66666666", 4),
+        ("0000018c", "aaaaaaaa", 8),
+    ]
+    .map(|(at, word, index): (_, _, usize)| {
+        format!(r#"{{"at":"{at}","word":"{word}",{}"#, rows[index])
+    });
+    let first = rows.map(|row| format!("{{{row}"));
+    let (_, section) = record.split_once("\"vector_writes\":").expect("armed section");
+    assert_eq!(
+        section,
+        format!(
+            r#"{{"cap":16,"total":10,"first":[{}],"last_by_word":[{}]}}}}}}"#,
+            first.join(","),
+            last.join(",")
+        )
+    );
+}
+
 fn at(exception: CpuException, pc: u32) -> CpuFault {
     CpuFault {
         at: ExecutionKey::new(INSTALL_BANK, GuestPc::new(pc)),

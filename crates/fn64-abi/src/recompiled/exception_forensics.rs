@@ -95,7 +95,13 @@ pub(super) unsafe fn arm_vector_watch(rdram: *mut u8, rdram_len: usize, cap: usi
         let rdram = RdramPtr::from_storage_ptr(rdram);
         (rdram, read_region(rdram))
     };
-    VECTORS.with(|vectors| *vectors.borrow_mut() = Some(VectorState { rdram, known }));
+    VECTORS.with(|vectors| {
+        *vectors.borrow_mut() = Some(VectorState {
+            rdram,
+            known,
+            declared: Vec::new(),
+        });
+    });
     fn64_diag::exception::watch_vectors(cap);
     fn64_cpu_runtime::set_vector_watch(Some(VectorWatchHooks {
         in_translated_code: super::execution::in_translated_dispatch,
@@ -144,6 +150,9 @@ struct VectorState {
     rdram: RdramPtr,
     /// The region as of the last declared write or undeclared-change check.
     known: [u8; REGION],
+    /// Ranges of the batch [`publish_batch`] is notifying: committed already,
+    /// though some of their notifications are still to come.
+    declared: Vec<(u32, u32)>,
 }
 
 fn word_at(bytes: &[u8; REGION], at: usize) -> u32 {
@@ -171,9 +180,40 @@ fn record(
     );
 }
 
-/// Report bytes that changed since they were last known, outside `declared`.
-fn record_undeclared(known: &[u8; REGION], now: &[u8; REGION], declared: std::ops::Range<usize>) {
-    let changed = |at: usize| known[at] != now[at] && !declared.contains(&at);
+/// Notify each `(start, end)` physical range of one commit, in order. A writer
+/// that commits several ranges before notifying any must publish them here:
+/// the first notification already sees the bytes of every later one.
+pub(crate) fn publish_batch(
+    ranges: impl Iterator<Item = (u32, u32)> + Clone,
+    notify: impl Fn(u32, u32),
+) {
+    VECTORS.with(|vectors| {
+        if let Some(state) = vectors.borrow_mut().as_mut() {
+            state.declared = ranges
+                .clone()
+                .filter(|&(start, _)| start < EXCEPTION_VECTOR_REGION_BYTES)
+                .collect();
+        }
+    });
+    for (start, end) in ranges {
+        notify(start, end - start);
+    }
+    VECTORS.with(|vectors| {
+        if let Some(state) = vectors.borrow_mut().as_mut() {
+            state.declared.clear();
+        }
+    });
+}
+
+/// Report bytes that changed since they were last known, outside every
+/// `declared` `(start, end)` range.
+fn record_undeclared(known: &[u8; REGION], now: &[u8; REGION], declared: &[(u32, u32)]) {
+    let changed = |at: usize| {
+        known[at] != now[at]
+            && !declared
+                .iter()
+                .any(|&(start, end)| (start..end).contains(&(at as u32)))
+    };
     let mut at = 0;
     while at < REGION {
         if !changed(at) {
@@ -202,8 +242,10 @@ fn observe_vector_write(write: VectorRegionWrite) {
         };
         // SAFETY: `VectorState::rdram`'s invariant.
         let now = unsafe { read_region(state.rdram) };
-        let start = write.physical_offset as usize;
-        record_undeclared(&state.known, &now, start..start + write.len as usize);
+        let start = write.physical_offset;
+        state.declared.push((start, start.saturating_add(write.len)));
+        record_undeclared(&state.known, &now, &state.declared);
+        state.declared.pop();
         let writer = match write.channel {
             WriterChannel::CpuInstructionStore => VectorWriter::CpuStore,
             WriterChannel::PiDma => VectorWriter::PiDma,
@@ -230,7 +272,7 @@ fn check_undeclared_vector_writes() {
         if let Some(state) = vectors.borrow_mut().as_mut() {
             // SAFETY: `VectorState::rdram`'s invariant.
             let now = unsafe { read_region(state.rdram) };
-            record_undeclared(&state.known, &now, 0..0);
+            record_undeclared(&state.known, &now, &[]);
             state.known = now;
         }
     });

@@ -1499,6 +1499,7 @@ fn track_catalog_nested_mutation<R>(
     };
     let result = operation(rdram);
     let view = fn64_runtime::RdramView::from_storage(rdram);
+    let mut changed = Vec::new();
     for (&(physical_start, physical_end), before) in ranges.iter().zip(before) {
         let mut physical = physical_start;
         while physical < physical_end {
@@ -1516,9 +1517,10 @@ fn track_catalog_nested_mutation<R>(
             {
                 physical += 1;
             }
-            notify(changed_start, physical - changed_start);
+            changed.push((changed_start, physical));
         }
     }
+    super::exception_forensics::publish_batch(changed.iter().copied(), notify);
     transaction.commit(rdram);
     result
 }
