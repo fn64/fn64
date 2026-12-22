@@ -341,7 +341,7 @@ gated. Linux and Windows columns say what the other platforms need.
 | `fn64-abi` `profile.rs` ctor section | bound to object format | `.init_array` (already) | `.CRT$XCU` |
 | `fn64-abi` `slow_batch_probe.rs` raw clock and thread id | gated diagnostic | `clock_gettime(CLOCK_MONOTONIC_RAW)`, `gettid` | `QueryPerformanceCounter`, `GetCurrentThreadId` |
 | `fn64-abi` `lifecycle.rs`, `fn64-shell` `emulation_session.rs`, `fn64-render-wgpu` `band_pool.rs`: QoS class | bound (scheduler) | `sched`/nice or nothing | `SetThreadPriority`/MMCSS; nothing today is a valid no-op |
-| `fn64-abi` `tests/session_teardown.rs`, `fn64-shell` `library.rs`: thread census, virtual size | gated test helper | `/proc/self/status` | `GetProcessMemoryInfo`, Toolhelp (issue 283) |
+| `fn64-abi` `tests/session_teardown.rs`, `fn64-shell` `library.rs`: thread census, virtual size | gated test helper | `/proc/self/status` | `GetProcessMemoryInfo`, Toolhelp (issue 283); until then the `session_teardown` binary is empty |
 | `fn64-abi` `tests/c_smoke.rs` link-line fallback | gated test helper | present | MSVC library list |
 | `crates/fn64-abi/examples/raw_worker_state.rs` | bound dev tool (Mach thread info) | none | none |
 | `fn64-shell` `app_identity.rs` Dock icon (objc2) | bound (AppKit) | none: winit window icon | none: winit window icon |

@@ -218,7 +218,7 @@ pub(crate) fn run_to_idle_with_yielder_plumbing() {
 //      trap did not fire" rather than "the harness pointed at nothing".
 //      Verified: `--exact <nonexistent> --ignored` exits 0.
 // So: require the child to have RUN exactly one test, and to have died by
-// SIGABRT. A trap reached from the host thread has no guest coroutine to park,
+// abort (`died_by_abort`). A trap reached from the host thread has no guest coroutine to park,
 // so the export's panic boundary writes its crash report and aborts; the
 // report naming `export` proves the trap, not some earlier fault, fired.
 pub(crate) fn assert_subprocess_aborts(test_name: &str, export: &str) {
@@ -236,8 +236,6 @@ pub(crate) fn assert_subprocess_aborts_with(test_name: &str, export: &str, reaso
 }
 
 fn subprocess_abort_stderr(test_name: &str, export: &str) -> String {
-    use std::os::unix::process::ExitStatusExt;
-
     let exe = std::env::current_exe().expect("current_exe");
     let out = std::process::Command::new(exe)
         .arg("--exact")
@@ -255,12 +253,10 @@ fn subprocess_abort_stderr(test_name: &str, export: &str) -> String {
          un-`#[ignore]`d entry?), so its exit status proves nothing about the trap.\n\
          stdout:\n{stdout}"
     );
-    const SIGABRT: i32 = 6;
-    assert_eq!(
-        out.status.signal(),
-        Some(SIGABRT),
-        "{test_name} must abort via its loud trap (SIGABRT from the export's panic boundary). \
-         Got status {:?}. A SIGSEGV/SIGBUS here means the child hit \
+    assert!(
+        died_by_abort(out.status),
+        "{test_name} must abort via its loud trap (the export's panic boundary). \
+         Got status {:?}. A segfault or bus error here means the child hit \
          undefined behavior BEFORE reaching the trap -- the test would still be green while \
          proving nothing.\nstderr:\n{}",
         out.status,
@@ -273,6 +269,21 @@ fn subprocess_abort_stderr(test_name: &str, export: &str) -> String {
         "{test_name} aborted without the `{report}` crash report.\nstderr:\n{stderr}"
     );
     stderr.into_owned()
+}
+
+#[cfg(unix)]
+fn died_by_abort(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGABRT: i32 = 6;
+    status.signal() == Some(SIGABRT)
+}
+
+/// `std::process::abort` fail-fasts on Windows, which the parent sees as
+/// `STATUS_STACK_BUFFER_OVERRUN`; an access violation is a different code.
+#[cfg(windows)]
+fn died_by_abort(status: std::process::ExitStatus) -> bool {
+    const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+    status.code() == Some(STATUS_STACK_BUFFER_OVERRUN as i32)
 }
 
 /// One readable register per device region and the CPU cycles a word read

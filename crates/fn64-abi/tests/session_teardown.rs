@@ -11,6 +11,11 @@
 //! - fully reset TLS slots, backends, audio streams, and runtime/host state; and
 //! - byte-identical second-boot `SimulationStateDigest` values matching both
 //!   prior in-process boots and a cold single-title OS process.
+//!
+//! Every session run here checks the process thread count, which has a probe
+//! only for macOS and Linux. Other hosts build an empty test binary.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::cell::Cell;
 use std::num::NonZeroUsize;
