@@ -1809,7 +1809,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual([matrix[r]["stages"].get("B", (None,))[0] for r in ROMS], [True, True, False, False, None])
         rc, out = self.cli("--summary", str(summary), "scoreboard")
         self.assertEqual(rc, 0, out)
-        self.assertIn("= clean 1 [1] + crashed after boot 1 [1]", out)
+        self.assertIn("= clean 1 + crashed after boot 1", out)
         data = json.loads(summary.read_text())
         self.assertEqual(data["stage_b_live_vi"], 2)
         self.assertEqual([data["ledger"]["rows"][k] for k in ("stage_b_clean", "stage_b_crashed_after_boot", "stage_b_other")], [1, 1, 0])

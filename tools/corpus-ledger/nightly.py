@@ -1275,6 +1275,42 @@ REPORT_COUNTS = (("A", "stage_a_passed"), ("B", "stage_b_live_vi"), ("C", "stage
                  ("NU", "stage_c_nonuniform"), ("D1", "stage_d1_input_responsive"), ("D2", "stage_d_playable"))
 
 
+def stage_count_lines(before: dict, after: dict) -> list[str]:
+    def show_rows(board: dict) -> bool:
+        return board.get("distinct", {}).get("total") != board.get("rows", {}).get("total")
+
+    def count(board: dict, basis: str, key: str) -> int | None:
+        return board.get(basis, {}).get(key)
+
+    def display(board: dict, key: str) -> str:
+        if key == "stage_a_passed" and not board.get("stage_a_reference", {}).get("complete"):
+            return "incomplete cold coverage"
+        values = []
+        for basis in ("distinct", "rows") if show_rows(board) else ("distinct",):
+            value = count(board, basis, key)
+            total = count(board, basis, "total")
+            values.append(f"{value}/{total}" if key == "stage_d_playable" and total is not None else str(value))
+        return " [".join(values) + ("]" if len(values) == 2 else "")
+
+    split = show_rows(before) or show_rows(after)
+    heading = "before (distinct [rows])" if split else "before"
+    lines = ["", "## Stage counts (cold A, latest main per ROM for later stages)", "",
+             f"| stage | {heading} | after | delta |", "|---|---|---|---|"]
+    for name, key in REPORT_COUNTS:
+        b, a = count(before, "distinct", key), count(after, "distinct", key)
+        cold_pending = key == "stage_a_passed" and any(
+            not board.get("stage_a_reference", {}).get("complete") for board in (before, after))
+        delta = ""
+        if a is not None and b is not None and not cold_pending:
+            delta = f"{a - b:+d}"
+            if split:
+                rb, ra = count(before, "rows", key), count(after, "rows", key)
+                if rb is not None and ra is not None:
+                    delta += f" [{ra - rb:+d}]"
+        lines.append(f"| {name} | {display(before, key)} | {display(after, key)} | {delta} |")
+    return lines
+
+
 def write_report(night: Night, dest: Path | None = None) -> None:
     os.environ["FN64_LEDGER_REPO"] = str(night.repo)
     tools = night.src() / "tools/corpus-ledger"
@@ -1305,21 +1341,7 @@ def write_report(night: Night, dest: Path | None = None) -> None:
         status = "not reached" if js["status"] == "pending" else js["status"]
         out.append(f"| {job['id']} | {job['kind']} | {status} | {('#' + str(js['run_id'])) if js.get('run_id') else '-'} | "
                    f"{js.get('reused', '-')} |")
-    out += ["", "## Stage counts (cold A, latest main per ROM for later stages)", "",
-            "| stage | before (distinct [rows]) | after | delta |", "|---|---|---|---|"]
-
-    def counts(board, key):
-        if key == "stage_a_passed" and not board.get("stage_a_reference", {}).get("complete"):
-            return None
-        return board.get("distinct", {}).get(key), board.get("rows", {}).get(key)
-
-    def display(pair):
-        return f"{pair[0]} [{pair[1]}]" if pair else "incomplete cold coverage"
-
-    for name, key in REPORT_COUNTS:
-        b, a = counts(before, key), counts(after, key)
-        delta = "" if not a or not b or None in (*a, *b) else f"{a[0] - b[0]:+d} [{a[1] - b[1]:+d}]"
-        out.append(f"| {name} | {display(b)} | {display(a)} | {delta} |")
+    out += stage_count_lines(before, after)
     if reason := after.get("summary_pending"):
         out += ["", f"**Summary withheld.** {reason}"]
     if ev := after.get("evidence_only"):

@@ -167,10 +167,9 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
     """`index_rows` are the ROM index's sha256 entries. The raw view counts
     each result under the index row `record` fixed for it (results.index_row),
     so adding aliases later never moves it. A result written under a key that
-    is not an index row and recorded before index_row existed has no fixed
-    row: it counts as the lowest index row aliased to it now (the rule the
-    ledger used before), and `unattributed` lists it as (run_id, key) so
-    reconcile reports the gap."""
+    was never indexed and recorded before index_row existed has no fixed
+    row: it counts as the lowest active index row aliased to it now (the
+    rule the ledger used before), and `unattributed` lists the gap."""
     # One read transaction: a concurrent `record` commits between these SELECTs otherwise,
     # and results would name a run this snapshot never loaded.
     conn.execute("BEGIN")
@@ -213,18 +212,20 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
         raw[run_id][rom] = {**dict(raw[run_id][rom]), "signature": signature, "signature_class": sig.signature_class(signature)}
     order = {r["run_id"]: run_order(r) for r in runs}
     rows = set(index_rows)
+    # Alias keys were admitted as index rows and can outlive the active index.
+    known_rows = rows | aliases.keys()
     inferred: dict[str, str] = {}
     for raw_key in sorted(rows):
         if raw_key in aliases:
             inferred.setdefault(aliases[raw_key], raw_key)
     unattributed = sorted((row["run_id"], row["rom_sha256"]) for res in raw.values() for row in res.values()
-                          if not row["index_row"] and row["rom_sha256"] not in rows)
+                          if not row["index_row"] and row["rom_sha256"] not in known_rows)
 
     def row_of(row) -> str:
         if row["index_row"]:
             return row["index_row"]
         key = row["rom_sha256"]
-        return key if key in rows else inferred.get(key, key)
+        return key if key in known_rows else inferred.get(key, key)
     raw_rows, _ = _collapse(runs, raw, row_of)
     home = home_hosts()
     raw_state = State(runs, order, raw_rows, meta, home=home)
@@ -923,7 +924,9 @@ def counters_from(row) -> str | None:
 
 def scoreboard(state: State, index: list[dict]) -> dict:
     """Headline numbers over distinct ROMs (normalized sha256), with the same
-    counts over index rows beside them, each naming the runs it reads."""
+    counts over index rows beside them, each naming the runs it reads.
+    A unique index uses the normalized projection for both counts so results
+    attributed to retired twin rows still contribute."""
     keys = index_keys(state, index)
     rows = [e["sha256"] for e in index]
 
@@ -963,7 +966,8 @@ def scoreboard(state: State, index: list[dict]) -> dict:
                 "runs": sorted(cold.runs | assisted.runs |
                                {v[1] for c in cells for name, v in c["stages"].items() if name != "A"})}
 
-    distinct, by_rows = tally(state, keys), tally(state.raw or state, rows)
+    distinct = tally(state, keys)
+    by_rows = dict(distinct) if len(keys) == len(rows) else tally(state.raw or state, rows)
     return {"distinct": distinct, "rows": by_rows, "definitions": SCOREBOARD_DEFINITIONS,
             "evidence_only": state.evidence_only(),
             "stage_a_reference": {"revision": revision, "complete": bool(keys) and cold.tested == set(keys),
@@ -1006,8 +1010,10 @@ def signature_table(state: State, matrix: dict[str, dict]) -> list[dict]:
 # --- HTML ------------------------------------------------------------------------
 
 def funnel_both(state: State, index: list[dict]) -> list[dict]:
-    """Funnel over ROM keys, each entry carrying the same counts over raw index rows."""
-    keyed, rows = funnel(state, len(index_keys(state, index))), funnel(state.raw or state, len(index))
+    """Funnel over ROM keys, with a raw index-row projection for older indexes."""
+    total = len(index_keys(state, index))
+    keyed = funnel(state, total)
+    rows = keyed if total == len(index) else funnel(state.raw or state, len(index))
     assert [f["run_id"] for f in keyed] == [f["run_id"] for f in rows]
     return [{**k, "rows": {m: r[m] for m in ("total", "A", "B", "C", "NU", "D1", "D2")}} for k, r in zip(keyed, rows)]
 

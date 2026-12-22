@@ -782,7 +782,8 @@ def cmd_rom(args) -> None:
     titles = views.key_titles(state, index)
     q = args.query.lower()
     hits = sorted({state.key_of(e["sha256"]) for e in index
-                   if e["sha256"].startswith(q) or state.key_of(e["sha256"]).startswith(q) or q in Path(e.get("path") or "").stem.lower()})
+                   if e["sha256"].startswith(q) or state.key_of(e["sha256"]).startswith(q) or q in Path(e.get("path") or "").stem.lower()}
+                  | {key for raw, key in state.aliases.items() if raw.startswith(q) and key in titles})
     if len(hits) != 1:
         raise LedgerError(f"{len(hits)} ROMs match {args.query!r}" + (": " + " ".join(h[:12] for h in hits[:20]) if hits else ""))
     rom = hits[0]
@@ -1215,24 +1216,27 @@ def cmd_scoreboard(args) -> None:
     render(conn, ldir, index, target, args.allow_drop, strict=True, migration=migration)
     board = json.loads((ldir / "scoreboard.json").read_text(encoding="utf-8"))
     d, r = board["distinct"], board["rows"]
+    show_rows = d["total"] != r["total"]
+
+    def count(key: str) -> str:
+        return f"{d[key]}" + (f" [{r[key]}]" if show_rows else "")
+
     for k in ("stage_a_passed", "stage_b_live_vi", "stage_c_rendered_gfx", "stage_c_nonuniform", "stage_d_measured",
               "stage_d1_input_responsive", "stage_d_playable"):
-        print(f"  {k:28s} {d[k]:4d} of {d['total']}   [{r[k]} of {r['total']} rows]")
+        row_count = f"   [{r[k]} of {r['total']} rows]" if show_rows else ""
+        print(f"  {k:28s} {d[k]:4d} of {d['total']}{row_count}")
         if k == "stage_a_passed":
             print(f"    cold tested {d['stage_a_cold_tested']}/{d['total']}; "
                   f"assisted {d['stage_a_assisted_passed']}/{d['stage_a_assisted_tested']} tested "
                   f"({d['stage_a_assisted_modeled']} modeled, {d['stage_a_assisted_unmodeled']} zero modeled tasks); "
                   f"same-revision union {d['stage_a_union_passed']}/{d['total']}")
         if k == "stage_c_nonuniform":
-            print(f"    early warning, sweep-60f: gfx {d['stage_c_rendered_gfx_60f']} [{r['stage_c_rendered_gfx_60f']}], "
-                  f"NU {d['stage_c_nonuniform_60f']} [{r['stage_c_nonuniform_60f']}]")
+            print(f"    early warning, sweep-60f: gfx {count('stage_c_rendered_gfx_60f')}, NU {count('stage_c_nonuniform_60f')}")
         if k == "stage_c_nonuniform" and (d["stage_c_nonuniform_fallback"] or r["stage_c_nonuniform_fallback"]):
-            print(f"    of which read without first_nonuniform_field: "
-                  f"{d['stage_c_nonuniform_fallback']} [{r['stage_c_nonuniform_fallback']}]")
+            print(f"    of which read without first_nonuniform_field: {count('stage_c_nonuniform_fallback')}")
         if k == "stage_b_live_vi":
-            other = f" + other {d['stage_b_other']} [{r['stage_b_other']}]" if d["stage_b_other"] or r["stage_b_other"] else ""
-            print(f"    = clean {d['stage_b_clean']} [{r['stage_b_clean']}] + crashed after boot "
-                  f"{d['stage_b_crashed_after_boot']} [{r['stage_b_crashed_after_boot']}]{other}")
+            other = f" + other {count('stage_b_other')}" if d["stage_b_other"] or r["stage_b_other"] else ""
+            print(f"    = clean {count('stage_b_clean')} + crashed after boot {count('stage_b_crashed_after_boot')}{other}")
     if ev := board["evidence_only"]:
         print(f"  evidence only, not counted: {len(ev)} main run(s); " + "; ".join(
             f"#{e['run_id']} {e['kind']} ({e['reason']})" for e in ev))

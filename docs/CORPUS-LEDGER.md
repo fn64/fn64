@@ -285,10 +285,10 @@ The repo's `.gitignore` also lists the ledger's file names as a backstop.
 ## ROM keys
 
 The ledger keys a ROM by the sha256 of its image in big-endian (`.z64`) byte
-order, the way `crates/fn64-discover-core/src/rom.rs` normalizes it. The index
-lists 350 rows but 341 distinct ROMs: nine games appear twice, as a `.z64` and
-a byte-swapped dump. Eight more byte-swapped files have no twin and are listed
-under their on-disk hash.
+order, the way `crates/fn64-discover-core/src/rom.rs` normalizes it. The active
+index is meant to list one entry per normalized key. Historical indexes can
+list more than one byte order or list the same file under both its on-disk
+and normalized hashes.
 
 - `ledger.py alias --compute` hashes each index ROM's file the way rom.rs
   does and records raw key -> ROM key in `rom_alias` (append-only). It only
@@ -304,11 +304,41 @@ under their on-disk hash.
   raw key. A swapped file without a twin counts as its one index row whichever
   key a lane wrote. `ledger reconcile` checks that twins never disagree within
   a run (any metric, the Stage D tier, or the signature).
-- Until the index is fixed, the funnel shows both counts: distinct ROMs, then
-  [index rows]. `diff` adds `[rows: ...]` when the row counts differ.
-  `reconcile` compares lanes' claims (counted over rows) against rows.
+- A retired index key remains in `rom_alias`. `ledger rom` accepts its hash
+  prefix when the normalized ROM is still indexed. The historical row view
+  keeps stored row attributions and recognizes former index keys from the
+  alias table. `diff` adds `[rows: ...]` when the row counts differ, and
+  `reconcile` compares lanes' historical claims against rows.
 - `record` and `funnel` warn when index rows have no alias yet, and the
   dashboard shows the same warning.
+
+### Projecting a private index
+
+`unique_index.project_index(index, measurements)` takes the private index
+object and a complete map from its `sha256` entries to
+`(normalized_sha256, measured_order)` pairs. The caller verifies the files
+and the append-only aliases before projection. The helper checks the input
+shape, duplicate keys and cohort counts. It chooses measured big endian
+first, then a `.z64` suffix, then an on-disk key ahead of the normalized key
+for swapped copies, and then the lowest index key. Each selected file keeps
+its original `sha256`, path and other metadata. Its `is_new` flag is true
+only when all members are new. If any member has `in_compat_33`, the selected
+entry carries the union of that membership.
+
+The return is the projected index and a map from normalized keys to groups.
+Each group records the selected index key and the original members, including
+their entry dictionaries, input positions and measured orders. Keep those
+groups private alongside the original index backup. The selected entries
+stay in their original relative order. `total` counts selected entries,
+`newly_added` counts the selected entries with `is_new` true, and the legacy
+`prev_222` field counts the selected older cohort even if its size differs
+from 222.
+
+The caller owns the cutover. Compare the normalized scoreboard before and
+after and verify that it preserves the previous distinct counts and that all
+aliases still resolve. Back up the index and summary before expressing any
+saved historical row guards on the prior distinct basis. The ordinary
+scoreboard still enforces its no-drop checks against the saved summary.
 
 ## Where things live
 
@@ -403,11 +433,15 @@ adds each ROM's links.
 ## Scoreboard
 
 `record` (unless `--no-html`), `render` and `scoreboard` write `scoreboard.json`
-beside the ledger: Stage A, B, C, NU and D counts over distinct ROMs
-(normalized sha256) with index-row counts beside them. B, C and NU come
-from the latest main-scope result of their run kind, and D from the latest
-measured Stage D tier. The scoreboard's Stage A reference is cold discovery.
-The matrix and funnel retain the original run history.
+beside the ledger with Stage A, B, C, NU and D counts over distinct ROMs
+(normalized sha256) and the index-row projection. With a unique index, both
+JSON projections use the normalized results, including measurements stored
+only under a retired twin's key. The CLI prints one count per metric for
+that index. B, C and NU come from the latest main-scope result of their run
+kind, and D from the latest measured Stage D tier. The scoreboard's Stage A
+reference is cold discovery. The matrix and funnel retain the original run
+history. For a unique index, the funnel also uses normalized results for
+both counts.
 
 The headline (scoreboard, matrix and funnel) reads only headline runs: main
 scope, recorded on the census host class, and for `census-600f`, carrying the
@@ -858,7 +892,9 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
   repeated.
 - **Output:** `nightly/<date>/report.md` holds:
   - job status;
-  - A, B, C, NU, D1 and D2 before and after, with deltas;
+  - A, B, C, NU, D1 and D2 before and after, with deltas. D2 uses the full
+    index as its denominator. A unique index shows one count per stage.
+    Historical indexes with twins also show their row counts in brackets;
   - regressions logged for the night's main runs, with the main commits
     since each baseline and any Behavior changes row among them, and the
     approved reel frames whose ROM's Stage D tier dropped since approval
