@@ -1744,6 +1744,40 @@ mod lockstep {
         reset();
     }
 
+    /// Same pending latches and length, different completed transfer.
+    fn rsp_state_after_dma_at(mem: u32, dram: u32) -> fn64_audio::rsp::runtime::RspArchitecturalState {
+        let mut rdram = vec![0; 0x1000];
+        let mut machine = fn64_audio::rsp::runtime::RspMachine::new(&mut rdram);
+        for (reg, value) in [(0, mem), (1, dram), (2, 7), (0, 0x40), (1, 0x400)] {
+            assert_eq!(machine.write_cp0(reg, value), None);
+        }
+        machine.snapshot_architectural_state()
+    }
+
+    #[test]
+    fn simulation_state_digest_binds_completed_rsp_dma_addresses() {
+        let mut rdram = physical_rdram();
+        reset();
+        register_rdram(&mut rdram);
+        crate::load_rom(vec![0; 64]);
+        let (_ingress, gate) = install_digest_gate(0);
+        let digest = |mem, dram| {
+            let state = rsp_state_after_dma_at(mem, dram);
+            assert_eq!((state.dma_mem_address(), state.dma_dram_address()), (0x40, 0x400));
+            with_host(|host| {
+                host.rsp_interpreter_state =
+                    crate::RspInterpreterStateEvidenceSnapshot::Exact(state);
+            });
+            simulation_state_digest().unwrap()
+        };
+        let base = digest(0x100, 0x200);
+        assert_eq!(base, digest(0x100, 0x200));
+        assert_ne!(base, digest(0x108, 0x200), "SP_MEM_ADDR readback");
+        assert_ne!(base, digest(0x100, 0x208), "SP_DRAM_ADDR readback");
+        drop(gate);
+        reset();
+    }
+
     #[test]
     fn simulation_state_digest_isolates_ai_dma_address_carry() {
         let mut rdram = physical_rdram();

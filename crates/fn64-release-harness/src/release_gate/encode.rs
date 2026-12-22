@@ -999,6 +999,29 @@ macro_rules! encode_rsp_architectural_state {
     }};
 }
 
+/// Tags 1 and 2 predate the split between pending and current SP DMA addresses,
+/// so they mean "readback equals the pending latch". A split state uses its own
+/// tag and appends the readback values, which leaves the older layouts intact.
+fn encode_rsp_registers(
+    out: &mut Vec<u8>,
+    equal_tag: u8,
+    split_tag: u8,
+    state: &fn64_audio::rsp::runtime::RspArchitecturalState,
+) {
+    let current = [
+        state.dma_current_dram_address(),
+        state.dma_current_mem_address(),
+    ];
+    let split = current != [state.dma_dram_address(), state.dma_mem_address()];
+    out.push(if split { split_tag } else { equal_tag });
+    encode_rsp_architectural_state!(&mut *out, state);
+    if split {
+        for address in current {
+            push_u32(out, address);
+        }
+    }
+}
+
 pub(super) fn encode_rsp_interpreter_state(
     out: &mut Vec<u8>,
     state: fn64_abi::RspInterpreterStateEvidenceSnapshot,
@@ -1006,12 +1029,10 @@ pub(super) fn encode_rsp_interpreter_state(
     match state {
         fn64_abi::RspInterpreterStateEvidenceSnapshot::Reset => out.push(0),
         fn64_abi::RspInterpreterStateEvidenceSnapshot::Exact(state) => {
-            out.push(1);
-            encode_rsp_architectural_state!(out, &state);
+            encode_rsp_registers(out, 1, 7, &state);
         }
         fn64_abi::RspInterpreterStateEvidenceSnapshot::HleCompatibility(state) => {
-            out.push(2);
-            encode_rsp_architectural_state!(out, &state);
+            encode_rsp_registers(out, 2, 8, &state);
         }
         // Tags 3 and 4 are the task-owned encodings and must stay byte-for-byte
         // what they were before ownership became a typed enum: every retained
