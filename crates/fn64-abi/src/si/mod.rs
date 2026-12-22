@@ -9,7 +9,11 @@ const PIF_TX_FLAG_SKIP: u8 = 0x80;
 const PIF_TX_FLAG_RESET: u8 = 0x40;
 const PIF_TX_LEN_MASK: u8 = 0x3F;
 const EEPROM_BLOCK_BYTES: usize = 8;
+/// RX-byte handshake error flags (n64brew PIF-NUS, "RX byte: special flags"):
+/// `0x80` means no device on the channel, `0x40` means the device did not send
+/// the requested bytes or did not understand the command.
 const PIF_CHANNEL_NO_RESPONSE: u8 = 0x80;
+const PIF_CHANNEL_TIMEOUT: u8 = 0x40;
 const ACCESSORY_BLOCK_BYTES: usize = 32;
 const ACCESSORY_ADDR_MASK: u16 = 0xFFE0;
 const ACCESSORY_ADDR_RUMBLE_PROBE: u16 = 0x8000;
@@ -73,18 +77,22 @@ fn trap_raw_voice(command: u8, port: usize, now: Cycles, detail: impl AsRef<str>
     panic!("{context}")
 }
 
-fn trap_raw_pif(command: u8, port: usize, tx_size: u8, rx_size: u8, now: Cycles) -> ! {
-    let context = format!(
-        "SI PIF command {command:#04x} on channel {port} with tx={tx_size} rx={rx_size} is not implemented"
-    );
+fn record_rejected_pif_command(header: &PifCommandHeader, port: usize, now: Cycles) {
+    let PifCommandHeader {
+        tx_size,
+        rx_size,
+        command,
+        ..
+    } = *header;
     fn64_runtime::record_unsupported_event(
         fn64_runtime::UnsupportedSubsystem::Abi,
         format!("abi.si.pif-command-{command:02x}"),
-        &context,
+        format!(
+            "SI PIF command {command:#04x} on channel {port} with tx={tx_size} rx={rx_size} is not implemented; reported RX timeout flag {PIF_CHANNEL_TIMEOUT:#04x}"
+        ),
         Some(now),
-        fn64_runtime::UnsupportedDisposition::LoudTrap,
+        fn64_runtime::UnsupportedDisposition::ReturnedError,
     );
-    panic!("{context}")
 }
 
 fn accessory_address(pif_ram: &[u8; 64], cursor: usize, command: u8, port: usize) -> u16 {
@@ -154,22 +162,12 @@ fn eeprom_query_response<R: fn64_runtime::RomStorage>(
     Some([identifier[0], identifier[1], u8::from(status.busy) * 0x80])
 }
 
-fn require_pif_shape(
-    command: u8,
-    port: usize,
-    tx_size: u8,
-    rx_size: u8,
-    expected_tx: u8,
-    expected_rx: u8,
-) {
-    assert!(
-        tx_size == expected_tx && rx_size == expected_rx,
-        "SI PIF command {command:#04x} on channel {port} has tx={tx_size} rx={rx_size}; expected tx={expected_tx} rx={expected_rx}"
-    );
-}
-
 fn mark_no_response(pif_ram: &mut [u8; 64], cursor: usize) {
     pif_ram[cursor + 1] |= PIF_CHANNEL_NO_RESPONSE;
+}
+
+fn mark_timeout(pif_ram: &mut [u8; 64], cursor: usize) {
+    pif_ram[cursor + 1] |= PIF_CHANNEL_TIMEOUT;
 }
 
 #[derive(Default)]
@@ -224,6 +222,15 @@ struct PifCommandHeader {
     next: usize,
 }
 
+impl PifCommandHeader {
+    fn has_modeled_shape(&self, port: usize, port_state: fn64_runtime::PortState) -> bool {
+        modeled_pif_shape(self.command, port, port_state) == Some((self.tx_size, self.rx_size))
+    }
+}
+
+/// A handshake that does not fit the command block. The PIF aborts parsing
+/// there and ignores it without writing an error flag (n64brew PIF-NUS,
+/// "Joybus frame"; ISC `ares` `PIF::joyParse`).
 enum PifWalkError {
     TruncatedHeader,
     Overrun { tx_size: u8, rx_size: u8 },
@@ -304,33 +311,51 @@ fn is_standard_controller(state: fn64_runtime::PortState) -> bool {
     )
 }
 
-/// Pure shape check matching [`execute_pif_commands`]. Returning `false` means
-/// execution will trap on this channel before reaching any subsequent channel,
-/// so preflight must stop without consulting the authoritative input source.
-fn preflight_command_shape_valid(
+/// `(tx, rx)` lengths of each packet the channel's device models, or `None`
+/// for a command it does not.
+fn modeled_pif_shape(
+    command: u8,
+    port: usize,
+    port_state: fn64_runtime::PortState,
+) -> Option<(u8, u8)> {
+    let controller_port = port < EEPROM_CHANNEL;
+    let is_vru =
+        controller_port && matches!(port_state, fn64_runtime::PortState::VoiceRecognitionUnit);
+    match command {
+        0x00 | 0xFF => Some((1, 3)),
+        0x01 if controller_port => Some((1, 4)),
+        0x02 if controller_port => Some((3, 33)),
+        0x03 if controller_port => Some((35, 1)),
+        0x04 if port == EEPROM_CHANNEL => Some((2, 8)),
+        0x05 if port == EEPROM_CHANNEL => Some((10, 1)),
+        0x09 if is_vru => Some((3, 37)),
+        0x0B if is_vru => Some((3, 3)),
+        0x0C if is_vru => Some((7, 1)),
+        0x0D if is_vru => Some((3, 1)),
+        _ => None,
+    }
+}
+
+/// Voice packets a real VRU answers but whose reply fn64 cannot establish. A
+/// PIF error flag would misreport them as unknown to the device, so they trap.
+fn is_unestablished_voice_packet(
     pif_ram: &[u8; 64],
     cursor: usize,
     port: usize,
     header: &PifCommandHeader,
     port_state: fn64_runtime::PortState,
 ) -> bool {
-    let is_vru = matches!(port_state, fn64_runtime::PortState::VoiceRecognitionUnit);
+    if port >= EEPROM_CHANNEL
+        || !matches!(port_state, fn64_runtime::PortState::VoiceRecognitionUnit)
+    {
+        return false;
+    }
     match header.command {
-        0x00 | 0xFF if port <= EEPROM_CHANNEL => header.tx_size == 1 && header.rx_size == 3,
-        0x01 if port < EEPROM_CHANNEL => header.tx_size == 1 && header.rx_size == 4,
-        0x02 if port < EEPROM_CHANNEL && !is_vru => header.tx_size == 3 && header.rx_size == 33,
-        0x03 if port < EEPROM_CHANNEL && !is_vru => header.tx_size == 35 && header.rx_size == 1,
-        0x04 if port == EEPROM_CHANNEL => header.tx_size == 2 && header.rx_size == 8,
-        0x05 if port == EEPROM_CHANNEL => header.tx_size == 10 && header.rx_size == 1,
-        0x0B if port < EEPROM_CHANNEL && is_vru => {
-            header.tx_size == 3
-                && header.rx_size == 3
-                && pif_ram[cursor + 3] == 0
-                && pif_ram[cursor + 4] == 0
+        0x0A => true,
+        0x02 | 0x03 => header.has_modeled_shape(port, port_state),
+        0x0B => {
+            header.has_modeled_shape(port, port_state) && pif_ram[cursor + 3..cursor + 5] != [0, 0]
         }
-        0x09 if port < EEPROM_CHANNEL && is_vru => header.tx_size == 3 && header.rx_size == 37,
-        0x0C if port < EEPROM_CHANNEL && is_vru => header.tx_size == 7 && header.rx_size == 1,
-        0x0D if port < EEPROM_CHANNEL && is_vru => header.tx_size == 3 && header.rx_size == 1,
         _ => false,
     }
 }
@@ -382,8 +407,9 @@ fn cic_nus_6105_challenge_response(challenge: &[u8; 15]) -> [u8; 15] {
 
 /// Physical ports whose standard-controller read command (`0x01`) the PIF
 /// block will answer with live input. Mirrors [`execute_pif_commands`] over
-/// the same decoder. A malformed channel returns an empty set so execution
-/// traps without consulting or stalling on the authoritative input source.
+/// the same decoder, so a rejected channel is not a read and does not hide a
+/// later one. A frame that execution will trap on returns an empty set, so it
+/// neither consults nor stalls on the authoritative input source.
 fn standard_controller_read_ports(
     pif_ram: &[u8; 64],
     port_state: impl Fn(usize) -> fn64_runtime::PortState,
@@ -422,6 +448,7 @@ fn preflight_frame(
             }
             Ok(PifWalkStep::End) => break,
             Ok(PifWalkStep::Command(header)) => header,
+            Err(_) if input == PifInput::Live => break,
             Err(_) => return Err(BootPifError::MalformedFrame { cursor }),
         };
         let state = if port < EEPROM_CHANNEL {
@@ -429,11 +456,16 @@ fn preflight_frame(
         } else {
             fn64_runtime::PortState::Absent
         };
-        if !preflight_command_shape_valid(pif_ram, cursor, port, &header, state) {
+        if is_unestablished_voice_packet(pif_ram, cursor, port, &header, state) {
+            return Err(BootPifError::MalformedFrame { cursor });
+        }
+        if !header.has_modeled_shape(port, state) {
             // Live preflight only decides whether to poll. The live command
-            // executor records its own trap at the actual execution deadline.
+            // executor records the rejection at the actual execution deadline.
             if input == PifInput::Live {
-                return Err(BootPifError::MalformedFrame { cursor });
+                cursor = header.next;
+                port += 1;
+                continue;
             }
             let error = BootPifError::UnsupportedCommand {
                 port,
@@ -498,31 +530,52 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     let mut port = 0usize;
     let mut cursor = 0usize;
     while cursor < PIF_CONTROLLER_CONTROL && port < PIF_JOYBUS_CHANNELS {
+        let header = match decode_pif_step(pif_ram, cursor) {
+            Ok(PifWalkStep::SkipChannel { next } | PifWalkStep::ResetChannel { next }) => {
+                port += 1;
+                cursor = next;
+                continue;
+            }
+            Ok(PifWalkStep::Dummy) => {
+                cursor += 1;
+                continue;
+            }
+            Ok(PifWalkStep::End) | Err(_) => break,
+            Ok(PifWalkStep::Command(header)) => header,
+        };
         let PifCommandHeader {
-            tx_size,
             rx_size,
             command,
             rx_off,
             next,
             ..
-        } = match decode_pif_step(pif_ram, cursor).unwrap_or_else(|err| err.trap(pif_ram, cursor)) {
-            PifWalkStep::SkipChannel { next } | PifWalkStep::ResetChannel { next } => {
-                port += 1;
-                cursor = next;
-                continue;
-            }
-            PifWalkStep::Dummy => {
-                cursor += 1;
-                continue;
-            }
-            PifWalkStep::End => break,
-            PifWalkStep::Command(header) => header,
-        };
+        } = header;
         pif_ram[cursor + 1] = rx_size;
+        let state = if port < EEPROM_CHANNEL {
+            executor.pif().port_state(port)
+        } else {
+            fn64_runtime::PortState::Absent
+        };
+        if !header.has_modeled_shape(port, state)
+            && !is_unestablished_voice_packet(pif_ram, cursor, port, &header, state)
+        {
+            let device_present = if port < EEPROM_CHANNEL {
+                state != fn64_runtime::PortState::Absent
+            } else {
+                pi_dma.eeprom_status(now).is_some()
+            };
+            if device_present {
+                record_rejected_pif_command(&header, port, now);
+                mark_timeout(pif_ram, cursor);
+            } else {
+                mark_no_response(pif_ram, cursor);
+            }
+            cursor = next;
+            port += 1;
+            continue;
+        }
         match command {
             0x00 | 0xFF if port < EEPROM_CHANNEL => {
-                require_pif_shape(command, port, tx_size, rx_size, 1, 3);
-                let state = executor.pif().port_state(port);
                 if state == fn64_runtime::PortState::Absent {
                     mark_no_response(pif_ram, cursor);
                 } else {
@@ -539,7 +592,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 }
             }
             0x00 | 0xFF if port == EEPROM_CHANNEL => {
-                require_pif_shape(command, port, tx_size, rx_size, 1, 3);
                 if let Some(response) = eeprom_query_response(pi_dma, now) {
                     pif_ram[rx_off..next].copy_from_slice(&response);
                 } else {
@@ -547,7 +599,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 }
             }
             0x01 if port < EEPROM_CHANNEL => {
-                require_pif_shape(command, port, tx_size, rx_size, 1, 4);
                 match executor.pif().port_state(port) {
                     state if is_standard_controller(state) => {
                         let physical = fn64_runtime::ControllerPort::try_from(port)
@@ -577,7 +628,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 }
             }
             0x02 if port < EEPROM_CHANNEL => {
-                require_pif_shape(command, port, tx_size, rx_size, 3, 33);
                 let address = accessory_address(pif_ram, cursor, command, port);
                 let mut data = [0u8; ACCESSORY_BLOCK_BYTES];
                 match executor.pif().port_state(port) {
@@ -644,7 +694,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 pif_ram[next - 1] = joybus_data_crc(&data);
             }
             0x03 if port < EEPROM_CHANNEL => {
-                require_pif_shape(command, port, tx_size, rx_size, 35, 1);
                 let address = accessory_address(pif_ram, cursor, command, port);
                 let data: [u8; ACCESSORY_BLOCK_BYTES] = pif_ram
                     [cursor + 5..cursor + 5 + ACCESSORY_BLOCK_BYTES]
@@ -715,7 +764,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 }
             }
             0x04 if port == EEPROM_CHANNEL => {
-                require_pif_shape(command, port, tx_size, rx_size, 2, 8);
                 let block = pif_ram[cursor + 3];
                 match pi_dma.eeprom_read_block(now, block) {
                     Ok(data) => pif_ram[rx_off..next].copy_from_slice(&data),
@@ -727,7 +775,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 }
             }
             0x05 if port == EEPROM_CHANNEL => {
-                require_pif_shape(command, port, tx_size, rx_size, 10, 1);
                 let block = pif_ram[cursor + 3];
                 let data: [u8; EEPROM_BLOCK_BYTES] = pif_ram
                     [cursor + 4..cursor + 4 + EEPROM_BLOCK_BYTES]
@@ -746,7 +793,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                require_pif_shape(command, port, tx_size, rx_size, 3, 3);
                 let arguments = [pif_ram[cursor + 3], pif_ram[cursor + 4]];
                 if arguments != [0, 0] {
                     trap_raw_voice(
@@ -774,7 +820,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                require_pif_shape(command, port, tx_size, rx_size, 3, 37);
                 voice_zero_address(pif_ram, cursor, command, port, now);
                 let result = executor
                     .voice_unit_mut(port)
@@ -807,7 +852,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                require_pif_shape(command, port, tx_size, rx_size, 7, 1);
                 voice_zero_address(pif_ram, cursor, command, port, now);
                 let data: [u8; 4] = pif_ram[cursor + 5..cursor + 9]
                     .try_into()
@@ -857,7 +901,6 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                require_pif_shape(command, port, tx_size, rx_size, 3, 1);
                 let address = accessory_address(pif_ram, cursor, command, port);
                 executor
                     .voice_unit_mut(port)
@@ -895,7 +938,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                     "public captures do not establish the complete packet, sequencing, and error semantics",
                 )
             }
-            _ => trap_raw_pif(command, port, tx_size, rx_size, now),
+            _ => unreachable!("PIF command {command:#04x} on channel {port} has a modeled shape but no handler"),
         }
         cursor = next;
         port += 1;
@@ -964,7 +1007,10 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// masking the lengths or reading the command. This lets a frame end when a
 /// padding byte immediately precedes `0xFE`. A TX skip, reset, or dummy byte
 /// consumes only itself. Controller query and read responses come from
-/// `PifModel`. Unsupported commands trap with channel context.
+/// `PifModel`. A command the channel's device does not model, or one with
+/// unexpected TX/RX lengths, sets RX flag `0x40` (`0x80` when no device is
+/// connected), leaves the receive bytes alone, and the walk continues. A
+/// handshake that does not fit in the 63-byte block ends the walk unflagged.
 ///
 /// Each direction is a separate scheduled 64-byte transfer. SI BUSY stays set
 /// until the fabric deadline; only then are bytes committed, MI SI raised,
@@ -985,8 +1031,8 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// probe/read/write uses the same typed port identity and motor latch as the
 /// high-level motor shims, including the public address and data CRCs. A
 /// non-EEPROM save device or an empty controller port reports the PIF
-/// no-response bit and leaves the receive bytes alone; malformed packet
-/// shapes and address checksums trap with command/channel context, while a
+/// no-response bit and leaves the receive bytes alone; bad accessory
+/// address checksums trap with command/channel context, while a
 /// physical 4-Kbit EEPROM ignores its upper two block-address bits. Controller
 /// Pak block I/O uses the same physical image as the high-level PFS model;
 /// raw FAT and directory writes therefore determine later high-level note
@@ -1003,8 +1049,8 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// channel, region-dependent `0x0A` dictionary staging, `0x0D` power/gain
 /// writes, result reads without a host result, and unestablished `0x0C` forms
 /// record a command-specific unsupported event before trapping. Every other
-/// unimplemented raw PIF command records its command byte and packet shape at
-/// the same loud boundary. High-level shims do not silently authorize
+/// rejected raw PIF command to a connected device records its command byte and
+/// packet shape as a returned error. High-level shims do not silently authorize
 /// fabricated raw-protocol success.
 ///
 /// # Safety

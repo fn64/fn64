@@ -1082,24 +1082,34 @@ fn voice_accessory_read_and_write_record_typed_loud_traps() {
     }
 }
 
+fn run_joybus_frame(now: Cycles, packet: &mut [u8; 64]) {
+    crate::pi::with_pi_dma("raw Joybus frame test", |pi_dma| {
+        execute_controller_pif(now, packet, pi_dma)
+    });
+}
+
+/// Provenance: n64brew PIF-NUS "RX byte: special flags" -- a command the
+/// device does not understand is a timeout, 0x40.
 #[test]
-fn unknown_raw_pif_command_records_packet_shape_before_loud_trap() {
+fn unmodeled_raw_pif_command_flags_its_channel_and_later_channels_still_run() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
     load_rom(vec![0; 0x100]);
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
+    set_controller_port_state(1, fn64_runtime::PortState::StandardControllerNoPak);
+    set_controller_state(1, 0x9000, 12, -34);
     fn64_runtime::arm_unsupported_events(None).unwrap();
 
     let mut packet = [0u8; 64];
-    packet[0] = 1;
-    packet[1] = 2;
-    packet[2] = 0x7E;
-    packet[5] = 0xFE;
+    packet[..5].copy_from_slice(&[1, 2, 0x7E, 0xA5, 0x5A]);
+    packet[5..8].copy_from_slice(&[1, 4, 0x01]);
+    packet[12] = 0xFE;
+    packet[PIF_CONTROLLER_CONTROL] = 0x01;
     let cycle = Cycles::new(73);
-    let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::pi::with_pi_dma("unsupported generic PIF packet", |pi_dma| {
-            execute_controller_pif(cycle, &mut packet, pi_dma)
-        });
-    }));
-    assert!(trapped.is_err());
+    run_joybus_frame(cycle, &mut packet);
+
+    assert_eq!(packet[..5], [1, 0x42, 0x7E, 0xA5, 0x5A]);
+    assert_eq!(packet[5..12], [1, 4, 0x01, 0x90, 0x00, 12, (-34i8) as u8]);
+    assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0);
 
     let events = fn64_runtime::copy_unsupported_events();
     assert_eq!(events.len(), 1);
@@ -1108,13 +1118,80 @@ fn unknown_raw_pif_command_records_packet_shape_before_loud_trap() {
     assert_eq!(events[0].guest_cycle, Some(cycle));
     assert_eq!(
         events[0].disposition,
-        fn64_runtime::UnsupportedDisposition::LoudTrap
+        fn64_runtime::UnsupportedDisposition::ReturnedError
     );
-    assert_eq!(
-        events[0].context,
-        "SI PIF command 0x7e on channel 0 with tx=1 rx=2 is not implemented"
-    );
-    fn64_runtime::complete_unsupported_observation(cycle, &"2".repeat(64));
+    assert!(events[0]
+        .context
+        .contains("SI PIF command 0x7e on channel 0 with tx=1 rx=2"));
+    fn64_runtime::reset_unsupported_events();
+}
+
+#[test]
+fn rejected_raw_pif_command_without_a_device_reports_no_response() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x100]);
+    fn64_runtime::arm_unsupported_events(None).unwrap();
+    for port in 0..MAXCONTROLLERS {
+        set_controller_port_state(port, fn64_runtime::PortState::Absent);
+    }
+    // Ports 0 and 1, then the cartridge channel with no EEPROM.
+    let mut packet = [0u8; 64];
+    packet[..4].copy_from_slice(&[1, 1, 0x7E, 0xA5]);
+    packet[4..10].copy_from_slice(&[1, 3, 0x01, 0xA5, 0xA5, 0xA5]);
+    packet[12..16].copy_from_slice(&[1, 1, 0x06, 0xA5]);
+    packet[16] = 0xFE;
+    let mut expected = packet;
+    for rx in [1, 5, 13] {
+        expected[rx] |= 0x80;
+    }
+    run_joybus_frame(Cycles::ZERO, &mut packet);
+    assert_eq!(packet, expected);
+    assert!(fn64_runtime::copy_unsupported_events().is_empty());
+    fn64_runtime::reset_unsupported_events();
+}
+
+/// Every modeled command, with TX and RX each one short and one long, on a
+/// device that answers its correct shape.
+#[test]
+fn unexpected_raw_pif_lengths_set_the_timeout_flag_and_leave_the_reply_alone() {
+    use fn64_runtime::PortState::{StandardControllerRumblePak, VoiceRecognitionUnit};
+    let cases = [
+        (0x00, 1, 3, StandardControllerRumblePak),
+        (0xFF, 1, 3, StandardControllerRumblePak),
+        (0x01, 1, 4, StandardControllerRumblePak),
+        (0x02, 3, 33, StandardControllerRumblePak),
+        (0x03, 35, 1, StandardControllerRumblePak),
+        (0x02, 3, 33, VoiceRecognitionUnit),
+        (0x03, 35, 1, VoiceRecognitionUnit),
+        (0x09, 3, 37, VoiceRecognitionUnit),
+        (0x0B, 3, 3, VoiceRecognitionUnit),
+        (0x0C, 7, 1, VoiceRecognitionUnit),
+        (0x0D, 3, 1, VoiceRecognitionUnit),
+    ];
+    for (command, tx, rx, state) in cases {
+        for (tx, rx) in [(tx - 1, rx), (tx + 1, rx), (tx, rx - 1), (tx, rx + 1)] {
+            if tx == 0 {
+                continue;
+            }
+            with_executor(|exec| *exec = fn64_runtime::Executor::new());
+            load_rom(vec![0; 0x100]);
+            set_controller_port_state(0, state);
+            set_controller_port_state(1, fn64_runtime::PortState::StandardControllerNoPak);
+            set_controller_state(1, 0x8000, 1, 2);
+
+            let next = 2 + usize::from(tx) + usize::from(rx);
+            let mut packet = [0xA5u8; 64];
+            packet[..3].copy_from_slice(&[tx, rx, command]);
+            packet[next..next + 3].copy_from_slice(&[1, 4, 0x01]);
+            packet[next + 7] = 0xFE;
+            packet[PIF_CONTROLLER_CONTROL] = 0;
+            let mut expected = packet;
+            expected[1] |= 0x40;
+            expected[next + 3..next + 7].copy_from_slice(&[0x80, 0x00, 1, 2]);
+            run_joybus_frame(Cycles::ZERO, &mut packet);
+            assert_eq!(packet, expected, "command {command:#04x} tx={tx} rx={rx}");
+        }
+    }
 }
 
 #[test]
@@ -1329,26 +1406,36 @@ fn raw_eeprom_busy_status_rejects_overlap_and_clears_at_deadline() {
 }
 
 #[test]
-fn malformed_raw_eeprom_packet_traps_with_protocol_context() {
-    install_eeprom(fn64_runtime::SaveType::Eeprom4k);
-    let mut packet = [0u8; 64];
-    packet[4] = 1;
-    packet[5] = 8;
-    packet[6] = 0x04;
-    packet[15] = 0xFE;
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+fn malformed_raw_eeprom_packet_sets_the_timeout_flag_without_touching_the_save() {
+    // TX lengths for read and write, RX lengths, and an RTC command to a
+    // cartridge whose only Joybus device is an EEPROM.
+    for (command, tx, rx) in [
+        (0x00, 1, 2),
+        (0x04, 1, 8),
+        (0x04, 2, 9),
+        (0x05, 9, 1),
+        (0x05, 11, 1),
+        (0x05, 10, 2),
+        (0x06, 1, 3),
+    ] {
+        install_eeprom(fn64_runtime::SaveType::Eeprom4k);
+        let mut packet = [0xA5u8; 64];
+        packet[..4].fill(0);
+        packet[4..7].copy_from_slice(&[tx, rx, command]);
+        packet[7] = 0;
+        packet[6 + usize::from(tx) + usize::from(rx)] = 0xFE;
+        packet[PIF_CONTROLLER_CONTROL] = 0;
+        let mut expected = packet;
+        expected[5] |= 0x40;
+        run_joybus_frame(Cycles::ZERO, &mut packet);
+        assert_eq!(packet, expected, "command {command:#04x} tx={tx} rx={rx}");
         crate::pi::with_pi_dma("malformed raw EEPROM test", |pi_dma| {
-            execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+            assert!(!pi_dma.eeprom_status(Cycles::ZERO).unwrap().busy);
+            let mut stored = [0; EEPROM_BLOCK_BYTES];
+            pi_dma.save_read_into(0, &mut stored);
+            assert_ne!(stored, [0xA5; EEPROM_BLOCK_BYTES]);
         });
-    }))
-    .expect_err("wrong EEPROM packet shape must trap");
-    let message = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .expect("panic must carry protocol context");
-    assert!(message.contains("command 0x04 on channel 4"), "{message}");
-    assert!(message.contains("expected tx=2 rx=8"), "{message}");
+    }
 }
 
 #[test]
@@ -1523,20 +1610,10 @@ fn raw_pif_header_cannot_use_control_byte() {
             panic!("preflight consulted a port for a truncated header")
         })
         .is_empty());
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::pi::with_pi_dma("truncated PIF header test", |pi_dma| {
-                execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-            });
-        }))
-        .expect_err("the PIF control byte cannot supply a missing header byte");
-        let message = panic.downcast_ref::<String>().unwrap();
-        assert!(
-            message.contains(&format!(
-                "SI PIF command header at {cursor:#x} exceeds the 63-byte Joybus command block"
-            )),
-            "{message}"
-        );
-        assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0x01);
+        let mut expected = packet;
+        expected[PIF_CONTROLLER_CONTROL] = 0;
+        run_joybus_frame(Cycles::ZERO, &mut packet);
+        assert_eq!(packet, expected, "header at {cursor}");
     }
 }
 
@@ -1553,40 +1630,60 @@ fn raw_pif_response_cannot_use_control_byte() {
         fn64_runtime::PortState::StandardControllerNoPak
     })
     .is_empty());
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::pi::with_pi_dma("overrunning PIF response test", |pi_dma| {
-            execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-        });
-    }))
-    .expect_err("the four-byte response would overwrite the PIF control byte");
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(
-        message.contains("SI PIF command at 0x39 overruns the 63-byte Joybus command block"),
-        "{message}"
-    );
-    assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0x01);
+    let mut expected = packet;
+    expected[PIF_CONTROLLER_CONTROL] = 0;
+    run_joybus_frame(Cycles::ZERO, &mut packet);
+    assert_eq!(packet, expected);
 }
 
+/// Provenance: n64brew PIF-NUS "Joybus frame" -- a handshake that does not
+/// fully fit is ignored, so neither its RX byte nor its flags are written.
 #[test]
-fn raw_pif_rx_format_end_does_not_mask_receive_overrun() {
+fn raw_pif_overrun_is_ignored_after_earlier_channels_run() {
     reset_controller_manager();
     load_rom(vec![0; 0x100]);
-    for rx in [0x3E, 0x7E] {
-        let mut packet = [0; 64];
-        packet[..3].copy_from_slice(&[0x01, rx, 0x01]);
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::pi::with_pi_dma("overrunning PIF frame test", |pi_dma| {
-                execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-            });
-        }))
-        .expect_err("an RX length of 62 with a one-byte TX must overrun PIF RAM");
-        let message = panic.downcast_ref::<String>().unwrap();
-        assert!(
-            message.contains(
-                "command at 0x0 overruns the 63-byte Joybus command block: raw_tx=0x01 tx=1 rx=62"
-            ),
-            "{message}"
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
+    set_controller_port_state(1, fn64_runtime::PortState::StandardControllerNoPak);
+    set_controller_state(0, 0x4000, 3, 4);
+    // The first footprint that no longer fits, the longest one, and RX lengths
+    // whose masked value resembles a 0xFE format end.
+    for (tx, rx) in [(1, 54), (0x3F, 0x3F), (1, 0x3E), (1, 0x7E)] {
+        let mut packet = [0u8; 64];
+        packet[..3].copy_from_slice(&[1, 4, 0x01]);
+        packet[7..10].copy_from_slice(&[tx, rx, 0x01]);
+        packet[PIF_CONTROLLER_CONTROL] = 0x01;
+        let mut expected = packet;
+        expected[3..7].copy_from_slice(&[0x40, 0x00, 3, 4]);
+        expected[PIF_CONTROLLER_CONTROL] = 0;
+        assert_eq!(
+            standard_controller_read_ports(&packet, |_| {
+                fn64_runtime::PortState::StandardControllerNoPak
+            }),
+            fn64_runtime::ControllerPortSet::from_ports([fn64_runtime::ControllerPort::PORT_1])
         );
+        run_joybus_frame(Cycles::ZERO, &mut packet);
+        assert_eq!(packet, expected, "tx={tx:#x} rx={rx:#x}");
+    }
+}
+
+/// Any command bytes at all leave the walker in bounds and terminating.
+#[test]
+fn arbitrary_joybus_headers_at_every_offset_complete() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
+    for cursor in 0..PIF_CONTROLLER_CONTROL {
+        for tx in 0..=0xFFu8 {
+            for rx in [0, 1, 4, 33, 0x3F, 0x7F, 0xFE, 0xFF] {
+                let mut packet = [0xFFu8; 64];
+                packet[cursor] = tx;
+                packet[(cursor + 1).min(62)] = rx;
+                packet[(cursor + 2).min(62)] = 0x7E;
+                packet[PIF_CONTROLLER_CONTROL] = 0x01;
+                run_joybus_frame(Cycles::ZERO, &mut packet);
+                assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0);
+            }
+        }
     }
 }
 
@@ -2353,17 +2450,17 @@ fn pif_control_0x03_with_cic6105_bit_traps_loudly() {
 }
 
 #[test]
-#[should_panic(expected = "overruns the 63-byte Joybus command block")]
-fn pif_control_0x01_with_cic6105_like_payload_still_traps_as_joybus_overrun() {
+fn pif_control_0x01_with_cic6105_like_payload_is_an_ignored_joybus_overrun() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     load_rom(vec![0; 0x100]);
     let mut packet = [0xFFu8; 64];
     packet[0x2e] = 0x0F;
     packet[0x2f] = 0x0F;
     packet[PIF_CONTROLLER_CONTROL] = 0x01;
-    crate::pi::with_pi_dma("pif joybus overrun negative control", |pi_dma| {
-        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-    });
+    let mut expected = packet;
+    expected[PIF_CONTROLLER_CONTROL] = 0;
+    run_joybus_frame(Cycles::ZERO, &mut packet);
+    assert_eq!(packet, expected);
 }
 
 #[test]

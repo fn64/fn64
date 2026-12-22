@@ -48,7 +48,7 @@
       "operation_prefix": "abi.si.pif-command-",
       "subsystem": "abi",
       "dispositions": [
-        "loud_trap"
+        "returned_error"
       ],
       "recorder_path": "crates/fn64-abi/src/si/mod.rs",
       "recorder_trigger": "format!(\"abi.si.pif-command-{command:02x}\")",

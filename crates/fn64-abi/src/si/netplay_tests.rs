@@ -1518,9 +1518,9 @@ fn netplay_pif_preflight_continues_after_tx_channel_reset() {
 
 /// A malformed `0x01` command (here `tx=1 rx=3`) is not a controller read: the
 /// preflight neither consumes a bundle nor reports `Missing`, and execution
-/// traps loudly on the shape without ever touching the source.
+/// flags the channel without ever touching the source.
 #[test]
-fn netplay_malformed_controller_read_shape_traps_without_consulting_the_source() {
+fn netplay_malformed_controller_read_shape_completes_without_consulting_the_source() {
     struct CountingSource(Rc<Cell<u32>>);
     impl ControllerInputSource for CountingSource {
         fn take_for_poll(&mut self, _: InputPollRequest) -> Result<InputBundle, InputSourceError> {
@@ -1550,42 +1550,26 @@ fn netplay_malformed_controller_read_shape_traps_without_consulting_the_source()
     write_logical_bytes(&mut rdram, 0, &block);
     let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
 
-    let message = panic_message(
-        catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))
-            .expect_err("a malformed controller read must trap"),
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
     );
-    assert!(message.contains("tx=1 rx=3"), "{message}");
-    assert!(message.contains("expected tx=1 rx=4"), "{message}");
+    let pif = with_host(|host| *host.device_fabric.pif_ram());
+    assert_eq!(&pif[..7], &[1, 0x43, 0x01, 0, 0, 0, 0xFE]);
     assert_eq!(consulted.get(), 0, "the source must not be consulted");
     assert_eq!(controller_input_wait(), None);
     assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
 }
 
-/// A malformed channel *preceding* a valid `1/4` read must also trap without
-/// consulting the authoritative source: preflight stops on the malformed
-/// channel instead of skipping ahead to the later valid read.
+/// A malformed channel preceding a valid `1/4` read is flagged without being
+/// admitted as a read, and does not hide the later one: preflight and
+/// execution must agree on the exact port set the poll consumes.
 #[test]
-fn netplay_malformed_channel_before_valid_read_traps_without_consulting_the_source() {
-    struct CountingSource(Rc<Cell<u32>>);
-    impl ControllerInputSource for CountingSource {
-        fn take_for_poll(&mut self, _: InputPollRequest) -> Result<InputBundle, InputSourceError> {
-            self.0.set(self.0.get() + 1);
-            Err(InputSourceError::Missing {
-                ordinal: ordinal(0),
-            })
-        }
-    }
+fn netplay_malformed_channel_before_valid_read_admits_only_the_valid_read() {
     reset();
-    let consulted = Rc::new(Cell::new(0));
-    let ports =
-        ControllerPortSet::from_ports([ControllerPort::PORT_1, ControllerPort::PORT_2]);
-    let _guard = AuthoritativeControllerInput::install(
-        Box::new(CountingSource(Rc::clone(&consulted))),
-        SESSION,
-        ports,
-        ordinal(0),
-    )
-    .unwrap();
+    let (ports, ingress, _guard) = two_port_session();
+    ingress.try_submit(session_bundle(ports, 0)).unwrap();
+
     let mut block = [0u8; 64];
     // Port 0: malformed `0x01` (tx=1, rx=3 -> 6 bytes).
     block[0..3].copy_from_slice(&[1, 3, 0x01]);
@@ -1594,23 +1578,26 @@ fn netplay_malformed_channel_before_valid_read_traps_without_consulting_the_sour
     block[13] = 0xFE;
     block[63] = 1;
     let mut rdram = vec![0u8; 0x100];
-    let base = rdram.as_mut_ptr();
-    unsafe { crate::register_process_rdram(base, rdram.len()) };
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &block);
     let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
 
-    let message = panic_message(
-        catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))
-            .expect_err("a malformed leading channel must trap"),
-    );
-    assert!(message.contains("tx=1 rx=3"), "{message}");
     assert_eq!(
-        consulted.get(),
-        0,
-        "preflight must stop on the malformed leading channel without consulting the source"
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
     );
-    assert_eq!(controller_input_wait(), None);
-    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+    let committed = last_committed_controller_poll().expect("the poll committed");
+    assert_eq!(
+        committed.ports_read,
+        ControllerPortSet::from_ports([ControllerPort::PORT_2])
+    );
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
+    let pif = with_host(|host| *host.device_fabric.pif_ram());
+    assert_eq!(&pif[..6], &[1, 0x43, 0x01, 0, 0, 0]);
+    assert_eq!(
+        &pif[9..13],
+        &scripted_input(0, ControllerPort::PORT_2).read_data_response()
+    );
 }
 
 mod lockstep {
