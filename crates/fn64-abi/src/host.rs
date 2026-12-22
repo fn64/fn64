@@ -391,6 +391,12 @@ pub unsafe fn register_process_rdram(rdram: *mut u8, rdram_len: usize) {
             crate::recompiled::write_guest_physical_from_executor_queue_mirror,
         );
     });
+    // SAFETY: this function's contract keeps the allocation live for the
+    // session, and teardown disarms the reader before dropping an owned one.
+    #[cfg(feature = "recomp-rs")]
+    unsafe {
+        crate::recompiled::exception_forensics::arm_from_env(rdram, rdram_len);
+    }
 }
 
 /// Move the validated bootstrap allocation into `HostState` and register it.
@@ -1153,6 +1159,8 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     // 4. Reset `HostState` completely (including dropping `owned_runtime_rdram`,
     //    `DeviceFabric`, ROM/save/overlay/thread/timer state, and `recomp-rs`
     //    program handles).
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::exception_forensics::reset_for_session();
     with_host(|host| *host = HostState::default());
 
     // 5. Reset every remaining session-scoped thread-local slot across

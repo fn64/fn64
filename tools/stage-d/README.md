@@ -65,6 +65,12 @@ More flags on the bin:
   driven runs, and `analyze` scores it with
   `scripts/check-timing-invariants.py` (see `docs/TIMING-FIDELITY.md`).
 
+  With `FN64_EXC_VECTOR_WATCH=1` and `FN64_EXC_STORM_CUTOFF=1` it also records
+  who wrote the exception vectors and ends a run stuck in one exception
+  (`docs/UNMODELED-CENSUS.md#exception-forensics`). `run.json` then has
+  `stopped_by: "exception_storm"`. Diagnostic runs only: a stopped run is
+  short, so scoring reads it as not surviving.
+
 - `--audio-stages` writes `audio-stages.json`, counts that suggest where to
   look when guest PCM is silent (next section).
 

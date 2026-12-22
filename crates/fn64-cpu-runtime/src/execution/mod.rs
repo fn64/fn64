@@ -880,7 +880,22 @@ pub enum BlockExit {
 /// exit after the indivisible branch/delay pair; this conversion makes direct
 /// runner invocation just as leak-free as dispatcher-driven invocation.
 pub fn finalize_executable_write_exit(source_bank: BankId, exit: BlockExit) -> BlockExit {
-    let pending = crate::runtime::take_post_instruction_boundaries();
+    finalize_executable_write_exit_after(source_bank, exit, || match exit {
+        BlockExit::Transfer(next) => crate::StoreSite::DelaySlotBefore(next.pc),
+        BlockExit::ResolveTransfer { target_pc, .. } | BlockExit::ResolveCall { target_pc, .. } => {
+            crate::StoreSite::DelaySlotBefore(target_pc)
+        }
+        _ => crate::StoreSite::Unattributed,
+    })
+}
+
+/// [`finalize_executable_write_exit`] for a runner that knows its delay slot.
+pub(crate) fn finalize_executable_write_exit_after(
+    source_bank: BankId,
+    exit: BlockExit,
+    site: impl FnOnce() -> crate::StoreSite,
+) -> BlockExit {
+    let pending = crate::runtime::take_post_instruction_boundaries_after(site);
     if !pending.executable_write() {
         // A dispatcher serves an interrupt-window request at its next loop
         // turn, where it can pin the continuation's provenance.
@@ -990,6 +1005,12 @@ fn record_diagnostic_straight_instruction_checkpoint(resume: ExecutionKey) -> Op
     Some(BlockExit::Checkpoint(resume))
 }
 
+/// The ordinary instruction that fell through to `next_pc`.
+#[inline]
+pub(crate) const fn retired_before(next_pc: GuestPc) -> crate::StoreSite {
+    crate::StoreSite::Exact(GuestPc::new(next_pc.get().wrapping_sub(4)))
+}
+
 /// Select the host boundary, if any, after one ordinary instruction retires.
 ///
 /// Generated arbitrary-PC runners call this shared post-step instead of
@@ -1009,7 +1030,7 @@ pub fn post_straight_instruction_exit(
 ) -> Option<BlockExit> {
     crate::runtime::set_mmio_turn_retired(executed);
     let resume = ExecutionKey::new(source_bank, next_pc);
-    let pending = crate::runtime::take_post_instruction_boundaries();
+    let pending = crate::runtime::take_post_instruction_boundaries_after(|| retired_before(next_pc));
     if pending.executable_write() {
         pending.interrupt_window_only().restore();
         return Some(BlockExit::ExecutableWrite {

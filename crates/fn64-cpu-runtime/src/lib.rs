@@ -145,6 +145,10 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/runtime/host.rs", include_bytes!("runtime/host.rs")),
     ("src/runtime/mod.rs", include_bytes!("runtime/mod.rs")),
     ("src/runtime/tests.rs", include_bytes!("runtime/tests.rs")),
+    (
+        "src/runtime/vector_watch.rs",
+        include_bytes!("runtime/vector_watch.rs"),
+    ),
     ("src/semantic/mod.rs", include_bytes!("semantic/mod.rs")),
     ("src/semantic/tests.rs", include_bytes!("semantic/tests.rs")),
     (
@@ -449,7 +453,8 @@ pub use runtime::{
     RecompContextEvidenceSnapshotV1, RecompFunc, TlbEntryRaw, TlbFault, TlbFaultKind,
     TranslatedDataAddress, TranslatedFunctionIdentity, TranslatedInstructionAddress,
     UnsupportedObserver, WriteObserver, WriterChannel, FUNCTION_ENTRY_OBSERVATION_SCHEMA,
-    RDRAM_LEN, RDRAM_VBASE,
+    set_vector_watch, StoreSite, VectorRegionWrite, VectorWatchHooks,
+    EXCEPTION_VECTOR_REGION_BYTES, RDRAM_LEN, RDRAM_VBASE,
 };
 #[cfg(all(not(feature = "dev-interpreter"), feature = "dynamic-mapped-runtime"))]
 pub use semantic::{

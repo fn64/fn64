@@ -504,7 +504,7 @@ impl Drop for TranslatedDispatchGuard {
     }
 }
 
-fn in_translated_dispatch() -> bool {
+pub(super) fn in_translated_dispatch() -> bool {
     TRANSLATED_DISPATCH_DEPTH.with(|depth| depth.get() > 0)
 }
 
@@ -2011,6 +2011,7 @@ pub(super) fn park_host_scheduled_exception(
     canonical_live: Option<&CanonicalLiveBlockProgramV1>,
     fault: CpuFault,
     ctx: &mut RsContext,
+    mem: &Rdram<'_>,
 ) -> bool {
     let CpuFaultKind::Exception { exception, .. } = fault.kind else {
         return false;
@@ -2031,7 +2032,7 @@ pub(super) fn park_host_scheduled_exception(
         return false;
     }
 
-    super::enter_guest_exception(fault, ctx).unwrap_or_else(|| {
+    super::enter_guest_exception(fault, ctx, mem).unwrap_or_else(|| {
         unreachable!("typed Exception fault must enter architectural exception state")
     });
     // Public libultra event numbering: BREAK is 10 and FAULT is 12. Missing

@@ -1581,6 +1581,7 @@ mod canonical_install;
 #[cfg(feature = "dynamic-mapped-runtime")]
 mod dynamic_execution;
 mod evidence_live_a;
+mod exception_forensics;
 mod exceptions_fabric;
 mod guest_exception;
 mod idle_spin;

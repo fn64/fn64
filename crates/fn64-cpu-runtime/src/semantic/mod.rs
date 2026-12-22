@@ -562,7 +562,11 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
             0,
         ) {
             Ok(Step::Exit { exit, retired }) => Ok(BlockRun::new(
-                crate::execution::finalize_executable_write_exit(bank, exit),
+                crate::execution::finalize_executable_write_exit_after(
+                    bank,
+                    exit,
+                    || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                ),
                 retired,
             )),
             Ok(Step::Fallthrough { .. }) => {
@@ -596,7 +600,9 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
         0,
     ) {
         Ok(Step::Fallthrough { next, retired }) => {
-            let pending = crate::runtime::take_post_instruction_boundaries();
+            let pending = crate::runtime::take_post_instruction_boundaries_after(
+                || crate::execution::retired_before(GuestPc::new(next)),
+            );
             if pending.executable_write() {
                 pending.interrupt_window_only().restore();
                 return Ok(BlockRun::new(
@@ -714,7 +720,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             }) => {
                 retired = retired.saturating_add(step_retired);
                 pc = next;
-                let pending = crate::runtime::take_post_instruction_boundaries();
+                let pending = crate::runtime::take_post_instruction_boundaries_after(
+                    || crate::execution::retired_before(GuestPc::new(pc)),
+                );
                 if pending.executable_write() {
                     pending.interrupt_window_only().restore();
                     return Ok(BlockRun::new(
@@ -808,7 +816,11 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 exit,
                 retired: step_retired,
             }) => Ok(BlockRun::new(
-                crate::execution::finalize_executable_write_exit(bank, exit),
+                crate::execution::finalize_executable_write_exit_after(
+                    bank,
+                    exit,
+                    || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                ),
                 retired.saturating_add(step_retired),
             )),
             Ok(Step::Fallthrough { .. }) => {
@@ -989,7 +1001,11 @@ impl Interp<'_> {
                     Ok(Step::Exit { exit, retired }) => {
                         let executed = executed + retired;
                         return Ok(BlockRun::new(
-                            crate::execution::finalize_executable_write_exit(self.bank, exit),
+                            crate::execution::finalize_executable_write_exit_after(
+                                self.bank,
+                                exit,
+                                || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                            ),
                             executed,
                         ));
                     }
@@ -1029,7 +1045,9 @@ impl Interp<'_> {
             ) {
                 Ok(Step::Fallthrough { next, retired }) => {
                     executed += retired;
-                    let pending = crate::runtime::take_post_instruction_boundaries();
+                    let pending = crate::runtime::take_post_instruction_boundaries_after(
+                        || crate::execution::retired_before(GuestPc::new(next)),
+                    );
                     if pending.executable_write() {
                         pending.interrupt_window_only().restore();
                         return Ok(BlockRun::new(

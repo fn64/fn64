@@ -1833,8 +1833,13 @@ impl RecompContext {
 
 mod fpu_ops;
 mod host;
+mod vector_watch;
 pub use fpu_ops::{round_ties_even_f32, round_ties_even_f64};
 pub use host::*;
+pub use vector_watch::{
+    set_vector_watch, StoreSite, VectorRegionWrite, VectorWatchHooks,
+    EXCEPTION_VECTOR_REGION_BYTES,
+};
 
 #[cfg(test)]
 mod tests;

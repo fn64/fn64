@@ -16,7 +16,9 @@ normalized message), and a `Tag`. Disarmed, every call site costs one relaxed
 atomic load; nothing is formatted and nothing is locked. A probe arms the
 census with `fn64_diag::arm()` and writes `fn64_diag::snapshot_json()`
 (`fn64.diag-census.v1`) into its run record. There is no environment variable:
-the probe that owns the process decides.
+the probe that owns the process decides. The two exception switches under
+[Exception forensics](#exception-forensics) add to that record and have their own
+variables.
 
 Recording never changes a call site's control flow or values. A trap still
 traps, an error is still returned, and a default is still substituted; the
@@ -34,7 +36,7 @@ counter only notes that it happened.
 | `never_written` | `fn64-render-wgpu` CPU-side TMEM byte reads that find no defined value | `tmem.texel_byte`, `tmem.rank_one_*` |
 | `render_mode` | `fn64-render-wgpu` raw-DPC plan of each fill, texrect and triangle | `rdp.draw:<op<<32 \| othermode_hi>:<othermode_lo>:<combine_lo>:<combine_hi>` |
 | `os_call` | `fn64-abi` `call_c`, the one host-shim adapter | the C shim name, e.g. `osRecvMesg_recomp` |
-| `guest_exception` | `fn64-abi` `recompiled::enter_guest_exception`, the one wrapper around every recompiled-path `CpuFault::enter_exception` | `exc:<ExcCode>`, `exc.epc:<ExcCode>:<EPC>` for the first 8 distinct EPCs of a code, then `exc.epc_other:<ExcCode>`; one `exc.first:<ExcCode>:<EPC>:<thread>[:<BadVAddr>]` sample when each EPC is first counted (`exc.first.host` without the thread word when no guest thread is active) |
+| `guest_exception` | `fn64-abi` `recompiled::enter_guest_exception`, the one wrapper around every recompiled-path `CpuFault::enter_exception` | `exc:<ExcCode>`, `exc.epc:<ExcCode>:<EPC>` for the first 8 distinct EPCs of a code, then `exc.epc_other:<ExcCode>`; one `exc.first:<ExcCode>:<EPC>:<thread>[:<BadVAddr>]` sample when each EPC is first counted (`exc.first.host` without the thread word when no guest thread is active), and beside it one `exc.sample:<fields>` operand sample unless the exception is coprocessor-unusable |
 | `message` | `fn64_runtime::Executor` delivery seam and registrations | `deliver.<os_event\|direct\|vi_manager\|timer>.<woke\|enqueued\|full>:<queue>[:<event>]`, `register.os_event:<event>:<queue>`, `register.vi_manager:<queue>:<retrace count>` |
 | `counter_read` | `fn64-abi` `pi::read_raw_mmio_word`, the guest raw MMIO read seam, for the registers in `FREE_RUNNING_COUNTERS` (`pi/timing.rs`): DPC_CLOCK and VI_CURRENT | `counter.read:<phys>`, tagged `advanced`, `stale` or `hit` |
 
@@ -95,6 +97,54 @@ while the guest parks its own faulting thread; for those games read a nonzero
 count on a blank run as the signal, not the thread state. BadVAddr is the
 64-bit value the CPU latched, so a sign-extended KSEG address prints all 16
 digits.
+
+### Exception forensics
+
+`exc.sample` shows what the faulting instruction was working on, once per
+sampled EPC (the same eight per code as `exc.first`). Coprocessor-unusable
+faults are counted but not sampled, because games take them routinely to
+enable the FPU lazily. The fields are:
+
+- `code`, `exc`: Cause.ExcCode and its name.
+- `epc`, `bd`: the reported EPC, and 1 when the fault is in its delay slot.
+- `exl`, `cp0_epc`: 1 when the fault hit inside a handler, and the EPC that
+  handler reads. When `exl=1` that is the outer exception's.
+- `status`, `fr`: CP0 Status before exception entry, and its FR bit.
+- `fcsr`: CP1 FCSR, whose Cause bits name the condition of an `FPE`.
+- `badvaddr`: 64 bits, or `none`.
+- `word`: the RDRAM word at `epc` (`epc + 4` when `bd=1`), or `unavailable`
+  when the fetch does not translate or is outside RDRAM.
+- `rs`, `rt`, `fs`, `ft`: the source registers that `word` reads, and no
+  others. A GPR prints 64 bits. An FPR prints `slot` (the physical 64-bit
+  register), `s` (its low word) and `d` (the double the current FR selects:
+  with FR=0, the even/odd pair).
+
+`word` is read from memory when the exception is entered. If something rewrote
+it after it was fetched, it is not the word that ran.
+
+Two more switches write an `exception_forensics` section in the same JSON.
+Both are off unless set, and the section is then absent:
+
+- `FN64_EXC_VECTOR_WATCH=1` records writes that start in physical
+  `0..0x200`, where the exception vectors are. `first` holds the first 16
+  (a value above 1 sets the count), with writer, address, length, first four
+  bytes, thread, and `guest_exceptions_before`, the number of synchronous
+  exceptions entered by then. libultra's own install is 16 word stores and can fill `first`, so
+  `last_by_word` also names the last writer of each of the 16 vector words,
+  including `00000184`, at any point in the run. A CPU store has its `pc`; in
+  the AOT lane a store in a delay slot has `delay_slot_before`, the PC the
+  branch continued at, instead. `undeclared` is a change that no declared
+  writer covered, found at the next exception or declared write.
+- `FN64_EXC_STORM_CUTOFF=1` flags a storm once the same exception (code, EPC
+  and vector) repeats more than 100,000 times in a row without progress; a
+  value above 1 sets the count. No progress means either that both faults hit
+  inside a handler within 1 ms of guest time, or that the general registers
+  match apart from `$k0` and `$k1`. Outside a handler, system calls, breaks,
+  traps and coprocessor-unusable faults never count. `fn64-stage-d` and
+  `fn64-k10-probe` then end the run and write their records:
+  `stopped_by: "exception_storm"` in `run.json`, `outcome: "exception_storm"`
+  in the K10 record, and `storm.tag` in the census. `fn64-corpus-reel` does
+  not stop. A storm that alternates between two sites is not caught.
 
 `counter_read` counts guest reads of registers hardware advances on its own,
 listed in `FREE_RUNNING_COUNTERS` with their sources: DPC_CLOCK (SGI RSP

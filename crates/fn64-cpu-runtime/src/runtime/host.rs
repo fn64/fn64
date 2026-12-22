@@ -41,6 +41,7 @@ fn watch_guest_store_hit(physical: u32, len: u32, value: u64, kind: &str, watch:
 const WATCH_UNINIT: u64 = 0;
 const WATCH_DISABLED: u64 = 1;
 const WATCH_ACTIVE_BIT: u64 = 1 << 32;
+const WATCH_VECTOR_BIT: u64 = 1 << 33;
 
 static WATCH_FAST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(WATCH_UNINIT);
@@ -61,11 +62,22 @@ fn watch_guest_store_slow(state: u64, physical: u32, len: u32, value: u64, kind:
             Some(addr) => WATCH_ACTIVE_BIT | u64::from(addr),
             None => WATCH_DISABLED,
         };
-        WATCH_FAST.store(encoded, std::sync::atomic::Ordering::Relaxed);
+        // Closes `thread A reads UNINIT -> thread B arms the vector watch ->
+        // A publishes its resolution and erases B's bit`: only the first
+        // resolution lands.
+        let _ = WATCH_FAST.compare_exchange(
+            WATCH_UNINIT,
+            encoded,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         encoded
     } else {
         state
     };
+    if (resolved & WATCH_VECTOR_BIT) != 0 {
+        super::vector_watch::cpu_store(physical, len);
+    }
     if (resolved & WATCH_ACTIVE_BIT) != 0 {
         let watch = resolved as u32;
         if physical <= watch && watch < physical.saturating_add(len) {
@@ -80,6 +92,19 @@ pub(super) fn watch_guest_store(physical: u32, len: u32, value: u64, kind: &str)
     if state != WATCH_DISABLED {
         watch_guest_store_slow(state, physical, len, value, kind);
     }
+}
+
+/// Route every guest store through the slow path from now on. The bit is
+/// process-wide and stays set; the installed hooks are per thread.
+pub(super) fn arm_vector_watch_fast_path() {
+    // Resolves `FN64_WATCH_WRITE` first. A zero-length store covers nothing.
+    watch_guest_store(0, 0, 0, "arm");
+    WATCH_FAST.fetch_or(WATCH_VECTOR_BIT, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn vector_watch_armed() -> bool {
+    WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed) & WATCH_VECTOR_BIT != 0
 }
 
 pub struct Rdram<'a> {
@@ -757,6 +782,8 @@ pub struct PostInstructionBoundaries(u8);
 impl PostInstructionBoundaries {
     const EXECUTABLE_WRITE: u8 = 1;
     const INTERRUPT_WINDOW: u8 = 2;
+    /// Diagnostic only; never part of a drained value.
+    const VECTOR_STORE: u8 = 4;
 
     pub const fn executable_write(self) -> bool {
         self.0 & Self::EXECUTABLE_WRITE != 0
@@ -784,13 +811,35 @@ impl PostInstructionBoundaries {
 /// Drain every pending boundary request with one thread-local read.
 #[inline]
 pub fn take_post_instruction_boundaries() -> PostInstructionBoundaries {
-    POST_INSTRUCTION_BOUNDARIES.with(|pending| {
+    take_post_instruction_boundaries_after(|| StoreSite::Unattributed)
+}
+
+/// [`take_post_instruction_boundaries`] at a boundary that knows which
+/// instruction just retired. `site` runs only for a store the vector watch
+/// is holding.
+#[inline]
+pub(crate) fn take_post_instruction_boundaries_after(
+    site: impl FnOnce() -> StoreSite,
+) -> PostInstructionBoundaries {
+    let bits = POST_INSTRUCTION_BOUNDARIES.with(|pending| {
         let bits = pending.get();
         if bits != 0 {
             pending.set(0);
         }
-        PostInstructionBoundaries(bits)
-    })
+        bits
+    });
+    if bits & PostInstructionBoundaries::VECTOR_STORE != 0 {
+        super::vector_watch::release_held_store(site());
+    }
+    PostInstructionBoundaries(bits & !PostInstructionBoundaries::VECTOR_STORE)
+}
+
+pub(super) fn request_vector_store_boundary() {
+    request_boundary(PostInstructionBoundaries::VECTOR_STORE);
+}
+
+pub(super) fn clear_vector_store_boundary() {
+    clear_boundary(PostInstructionBoundaries::VECTOR_STORE);
 }
 
 #[inline]
@@ -915,6 +964,9 @@ fn notify_attributed_guest_write(channel: WriterChannel, offset: u32, len: u32) 
             WriterChannel::PiDma | WriterChannel::SiDma | WriterChannel::SpDma
         ) {
             crate::run_evidence::dma_write(offset, len);
+        }
+        if channel != WriterChannel::CpuInstructionStore && vector_watch_armed() {
+            super::vector_watch::external_write(channel, offset, len);
         }
         if write_observer.is_some() || boundary_observer.is_some() {
             dispatch_write_observers(
