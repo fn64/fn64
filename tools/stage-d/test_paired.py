@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import paired  # noqa: E402
+import save_manifest  # noqa: E402
 import stage_d  # noqa: E402
 
 FAKE_PROBE = r'''#!%(python)s -IS
@@ -26,7 +27,11 @@ a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 assert not any("title" in v for k, v in a.items() if k != "--rom")
 rom, policy = Path(a["--rom"]).read_bytes(), Path(a["--policy"]).read_bytes()
 script = json.loads(rom[4:])
-act = script.get(BUILD) or script[tomllib.loads(policy.decode())["name"]]
+save = script.get("save", "unresolved") if "--save-manifest" in a else None
+if save == "none":
+    print("declared none: title", file=sys.stderr)
+    sys.exit(6)
+act = (script.get("declared") if save == "declared" else None) or script.get(BUILD) or script[tomllib.loads(policy.decode())["name"]]
 if act.startswith("probe-"):
     act = act[6:] if "--mute-from-s" in a and a["--mute-from-s"] != "0" else "d2"
 act, _, noise = act.partition("@")  # "act@N": the late probe's frame N differs for no reason
@@ -74,6 +79,12 @@ run = {"schema": "fn64.stage-d.run.v1", "cart_id": "title", "rom_sha256": hashli
                  "audio_nonzero": [0 if act == "silent" else s for s in range(n // 60)]}}
 if act == "wrong-policy":
     run["policy_sha256"] = "0" * 64
+if save:
+    run["save_binding"] = {
+        "manifest_digest": hashlib.sha256(Path(a["--save-manifest"]).read_bytes()).hexdigest(),
+        "input_digest": run["rom_sha256"], "matched_tuple": [[90, 81, 49], 69, 0] if save == "declared" else None,
+        "neutral_profile": "SramBanked", "resolution_state": save,
+        "effective_profile": "Eeprom4k" if save == "declared" else "SramBanked"}
 (out / "run.json").write_text(json.dumps(run))
 '''
 RUN_SLOT = ["sh", "-c", 'exec "$@"', "slot"]
@@ -315,6 +326,138 @@ class Replays(Fixture):
             with self.subTest(extra=extra), mock.patch.object(stage_d, "Gate", wraps=stage_d.Gate) as gate:
                 self.assertEqual(self.command("run", *extra), 0)
                 gate.assert_called_once_with(*expected)
+
+
+class HardwareAxis(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.neutral_manifest = json.loads(json.dumps(self.manifest))
+        self.allow["save_manifests"] = {}
+        self.manifest["axis"] = "hardware"
+        arm = {"binary_sha": self.probe, "policy_id": self.policy["old"]}
+        self.manifest["arms"] = {"control": arm | {"save_manifest_id": None},
+                                 "candidate": arm | {"save_manifest_id": self.add_save_manifest("a")}}
+
+    def add_save_manifest(self, digit: str) -> str:
+        data = json.dumps({"schema": save_manifest.SCHEMA, "source_digest": digit * 64, "rows": []}).encode()
+        self.allow["save_manifests"][sha(data)] = self.add_source(f"title-saves-{digit}.json", data)
+        return sha(data)
+
+    def test_declared_arm_is_compared_with_the_neutral_one(self):
+        self.add_rom("cohort-01", "silent", "x", save="declared", declared="d2")
+        self.add_rom("cohort-01", "d2", "x", save="unresolved", declared="crash")
+        s = self.summary()
+        self.assertEqual(s["schema"], paired.HARDWARE_SUMMARY_SCHEMA)
+        self.assertEqual(s["overall"]["delta"]["d2"], {"net": 1, "gained": 1, "lost": 0})
+        self.assertEqual(s["overall"]["candidate"]["save_resolution"], {"declared": 1, "unresolved": 1, "rejected": 0})
+        self.assertNotIn("save_resolution", s["overall"]["control"])
+        self.assertEqual([s["overall"][arm]["identity"]["save_manifest_id"] for arm in paired.ARMS],
+                         [None, self.manifest["arms"]["candidate"]["save_manifest_id"]])
+
+    def test_unmodeled_declaration_is_kept_apart_and_not_retried(self):
+        self.add_rom("cohort-01", "d2", "x", save="none")
+        for _ in range(2):
+            s = self.summary(rc=paired.EXIT_NOT_CONFIRMED)["overall"]
+            self.assertEqual((s["candidate"]["coverage"]["rejected"], s["pairs_unresolved"], s["pairs_with_loss"]),
+                             (1, 1, 0))
+        with mock.patch.object(stage_d, "capture", side_effect=AssertionError("dispatched")):
+            self.summary(rc=paired.EXIT_NOT_CONFIRMED)
+
+    def test_every_role_gets_its_own_directory_and_no_shared_saves(self):
+        rom = self.add_rom("cohort-01", "d2", "x", save="declared")
+        with mock.patch.object(stage_d.subprocess, "Popen", wraps=stage_d.subprocess.Popen) as popen:
+            self.summary()
+        commands = [c.args[0] for c in popen.call_args_list]
+        self.assertFalse(any("--save-dir" in c or "--save-type" in c for c in commands))
+        self.assertEqual(len({c[c.index("--out-dir") + 1] for c in commands}), 6)
+        for c in commands:
+            self.assertEqual("--save-manifest" in c, "candidate" in Path(c[c.index("--out-dir") + 1]).parts)
+        binding = json.loads((self.record("candidate", rom).parent / "binding.json").read_text())
+        self.assertEqual(binding["save_manifest_id"], self.manifest["arms"]["candidate"]["save_manifest_id"])
+
+    def test_resume_under_another_manifest_is_refused(self):
+        self.add_rom("cohort-01", "d2", "x", save="declared")
+        self.summary()
+        self.manifest["arms"]["candidate"]["save_manifest_id"] = self.add_save_manifest("b")
+        with mock.patch.object(stage_d, "capture", side_effect=AssertionError("dispatched")):
+            self.assert_rejected(paired.Code.CAPTURE_STALE, "run")
+
+    def test_neutral_and_hardware_runs_cannot_share_captures(self):
+        self.add_rom("cohort-01", "d2", "d2")
+        hardware, neutral = self.manifest, self.neutral_manifest | {"cohorts": self.manifest["cohorts"]}
+        for first, second in ((hardware, neutral), (neutral, hardware)):
+            self.manifest = first
+            self.summary()
+            self.manifest = second
+            with mock.patch.object(stage_d, "capture", side_effect=AssertionError("dispatched")):
+                self.assert_rejected(paired.Code.CAPTURE_STALE, "run")
+            hardware["run_id"] = neutral["run_id"] = "run-0002"
+
+    def test_records_with_another_save_binding_are_stale(self):
+        rom = self.add_rom("cohort-01", "d2", "x", save="declared")
+        self.summary()
+        candidate, control = self.record("candidate", rom), self.record("control", rom)
+        declared, neutral = candidate.read_text(), control.read_text()
+        binding = json.loads(declared)["save_binding"]
+        for path, value in ((candidate, None), (candidate, binding | {"manifest_digest": "0" * 64}),
+                            (candidate, binding | {"input_digest": "0" * 64}),
+                            (candidate, binding | {"resolution_state": "unresolved"}), (control, binding)):
+            run = json.loads(path.read_text())
+            run.pop("save_binding", None)
+            path.write_text(json.dumps(run | ({} if value is None else {"save_binding": value})))
+            self.assert_rejected(paired.Code.CAPTURE_STALE, "analyze")
+            candidate.write_text(declared)
+            control.write_text(neutral)
+        self.summary("analyze")
+
+    def test_plan_rejections(self):
+        self.add_rom("cohort-01", "d2", "d2")
+        control, candidate = self.manifest["arms"]["control"], self.manifest["arms"]["candidate"]
+        good = candidate["save_manifest_id"]
+        other_binary = self.add_binary("build-2")
+        for arm, change, code in (
+            (candidate, {"save_manifest_id": None}, paired.Code.AXIS_UNCHANGED),
+            (candidate, {"binary_sha": other_binary}, paired.Code.AXES_MIXED),
+            (candidate, {"policy_id": self.policy["new"]}, paired.Code.AXES_MIXED),
+            (candidate, {"save_manifest_id": "f" * 64}, paired.Code.SAVE_MANIFEST_NOT_ALLOWED),
+            (candidate, {"save_manifest_id": "title"}, paired.Code.MANIFEST_INVALID),
+            (control, {"save_manifest_id": self.add_save_manifest("b")}, paired.Code.MANIFEST_INVALID),
+        ):
+            with self.subTest(change=change):
+                before = dict(arm)
+                arm.update(change)
+                self.assert_rejected(code)
+                arm.clear()
+                arm.update(before)
+        del control["save_manifest_id"]
+        self.assert_rejected(paired.Code.MANIFEST_INVALID)
+        for axis in ("binary", "policy"):
+            control["save_manifest_id"] = good
+            self.manifest["axis"] = axis
+            self.assert_rejected(paired.Code.MANIFEST_INVALID)
+
+    def test_bad_manifest_content_stops_the_run_before_any_capture(self):
+        self.add_rom("cohort-01", "d2", "d2")
+        data = b'{"schema": "v2"}'
+        self.allow["save_manifests"][sha(data)] = self.add_source("title-bad.json", data)
+        self.manifest["arms"]["candidate"]["save_manifest_id"] = sha(data)
+        self.assert_rejected(paired.Code.SAVE_MANIFEST_INVALID, "run")
+        self.assertFalse((self.run_dir / "captures").exists())
+
+    def test_other_axes_keep_their_summary_and_binding_shape(self):
+        self.manifest = self.neutral_manifest
+        rom = self.add_rom("cohort-01", "d2", "d2")
+        s = self.summary()
+        self.assertEqual(s["schema"], paired.SUMMARY_SCHEMA)
+        self.assertEqual(set(s["overall"]["control"]["coverage"]),
+                         {"planned", "matched", "scored", "timeout", "aborted", "missing", "unstable"})
+        self.assertEqual(set(s["overall"]["control"]), {"identity", "seed", "coverage", "tiers", "blockers"})
+        self.assertEqual(set(s["overall"]["control"]["identity"]),
+                         {"binary_sha", "policy_id", "criteria_id", "scorer_id"})
+        self.assertEqual(set(json.loads((self.record("control", rom).parent / "binding.json").read_text())),
+                         {"schema", "arm", "role", "rom_sha256", "seconds", "mute_from_s", "cap_secs", "binary_sha",
+                          "policy_id"})
+        self.assertEqual(set(json.loads((self.run_dir / "rows.json").read_text())[0]["control"]), {"state", "verdict"})
 
 
 class CaptureRejections(Fixture):

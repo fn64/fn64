@@ -9,12 +9,15 @@
 
 Definitions live in docs/STAGE-D.md; thresholds in criteria.toml. Outputs go
 under --out (default ~/.local/state/pm/fn64-stage-d/<label>), never into git.
+`run --save-manifest` measures declared cartridge hardware in an --out of its
+own and writes hardware-*.json instead (README.md, "Declared save hardware").
 """
 
 from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 import random
@@ -29,6 +32,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+import save_manifest
+
 HERE = Path(__file__).resolve().parent
 FPS = 60
 CRITERIA_SCHEMA = "fn64.stage-d.criteria.v1"
@@ -42,6 +47,11 @@ RUN_SLOT_WAIT_SECS = 7200
 # build-slot.mjs exits 75 when it gave up waiting (load admission or a slot)
 # without starting the capture.
 RUN_SLOT_BUSY_EXIT = 75
+# fn64-stage-d's exit for a cartridge whose declared save hardware it cannot model.
+SAVE_REJECTED_EXIT = 6
+SAVE_REJECTED = "save_manifest_rejected"
+# An --out holding this file is a declared-hardware run and never a neutral one.
+SAVE_MANIFEST_PIN = "save-manifest.json"
 RUN_SLOT_CLI_DEFAULTS = (
     str(Path.home() / ".config" / "pm" / "bin" / "build-slot.mjs"),
     "/Volumes/External/Code/pm/scripts/build-slot.mjs",
@@ -241,10 +251,37 @@ def responds(
     }
 
 
+def save_binding_matches(run: dict, manifest_id: str | None, rom_sha256: str | None) -> bool:
+    """Does this record carry the save binding its launch asked for? A neutral one carries none.
+    `rom_sha256` is the normalized digest, or None for a crash before the boot reported one."""
+    if manifest_id is None:
+        return "save_binding" not in run and SAVE_REJECTED not in run
+    if SAVE_REJECTED in run:
+        return "trace" not in run
+    b = run.get("save_binding")
+    if not isinstance(b, dict) or b.get("manifest_digest") != manifest_id:
+        return False
+    if rom_sha256 is not None and b.get("input_digest") != rom_sha256:
+        return False
+    if b.get("resolution_state") == "unresolved":
+        return b.get("matched_tuple") is None and b.get("effective_profile") == b.get("neutral_profile")
+    return b.get("resolution_state") == "declared" and b.get("matched_tuple") is not None
+
+
+def save_resolution(driven: dict | None) -> str | None:
+    """`declared`, `unresolved` or `rejected`; None without a record that says."""
+    if driven and SAVE_REJECTED in driven:
+        return "rejected"
+    return ((driven or {}).get("save_binding") or {}).get("resolution_state")
+
+
 def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit: dict) -> dict:
     """D0/D1/D2 plus the first blocking reason, per docs/STAGE-D.md."""
     out: dict = {"d0": False, "d1": False, "d2": False}
     if driven is None or "trace" not in driven:
+        if driven and SAVE_REJECTED in driven:
+            out["blocker"] = SAVE_REJECTED
+            return out
         c = crash_of(driven)
         timed_out = bool(driven and driven.get("timed_out"))
         out["blocker"] = f"crash:{c['site']}" if c else ("timeout" if timed_out else "no_record")
@@ -402,6 +439,9 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         cmd += ["--snap-every-s", "30", "--ffmpeg", args.ffmpeg]
     if snaps and getattr(args, "diag_census", True):
         cmd += ["--diag-census"]
+    save_manifest_path = getattr(args, "save_manifest", None)
+    if save_manifest_path is not None:
+        cmd += ["--save-manifest", str(save_manifest_path)]
     if os.name == "posix" and shutil.which("nice"):
         cmd = ["nice", "-n", str(args.nice)] + cmd
     slot = args.run_slot
@@ -428,6 +468,10 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     run = load_run(record)
     if run is None and rc == "wall_timeout":
         run = {"schema": RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True}
+        write_json(record, run)
+    elif run is None and save_manifest_path is not None and rc == SAVE_REJECTED_EXIT:
+        tail = (out_dir / "stderr.log").read_text(errors="replace").strip().splitlines()[-1:]
+        run = {"schema": RUN_SCHEMA, "crash": None, SAVE_REJECTED: "".join(tail)}
         write_json(record, run)
     elif run is None:
         # Aborted before the hook could write (e.g. SIGBUS/abort): keep the
@@ -502,9 +546,36 @@ def cmd_select(args) -> None:
     print(f"selected {len(sel)} of {len(stage_c)} Stage C ROMs -> {args.out / 'selection.json'}")
 
 
+def bind_out(out: Path, manifest: Path | None) -> Path | None:
+    """Tie `out` to one save manifest, or to none, before anything is captured there. Captures use
+    the copy, so editing the source later changes nothing."""
+    pin = out / SAVE_MANIFEST_PIN
+    pinned = pin.read_bytes() if pin.exists() else None
+    if manifest is None:
+        if pinned is not None:
+            raise SystemExit(f"stage_d: {out} holds a --save-manifest run; use another --out")
+        return None
+    try:
+        data = manifest.read_bytes()
+        save_manifest.validate(data)
+    except (OSError, save_manifest.SourceError) as e:
+        raise SystemExit(f"stage_d: --save-manifest: {e}") from None
+    if pinned is None:
+        if (out / "runs").exists():
+            raise SystemExit(f"stage_d: {out} holds neutral runs; use another --out for --save-manifest")
+        tmp = pin.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        os.chmod(tmp, 0o600)
+        tmp.replace(pin)
+    elif pinned != data:
+        raise SystemExit(f"stage_d: {out} is bound to another save manifest; use another --out")
+    return pin
+
+
 def cmd_run(args) -> None:
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
+    args.save_manifest = bind_out(args.out, args.save_manifest)
     gate = Gate(args.max_parallel, args.load_ceiling)
     args.run_slot = run_slot_prefix()
     threads = []
@@ -557,24 +628,34 @@ def timing_check(run_dirs: list[Path], out: Path) -> dict:
 def cmd_analyze(args) -> None:
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
+    pin = args.out / SAVE_MANIFEST_PIN
+    manifest_id = hashlib.sha256(pin.read_bytes()).hexdigest() if pin.exists() else None
+    # The ledger and the scoreboard read the unprefixed names, so they never see declared hardware.
+    prefix = "" if manifest_id is None else "hardware-"
     verdicts = {}
+    resolutions: collections.Counter = collections.Counter()
     for e in sel:
         root = args.out / "runs" / e["sha256"][:12]
-        verdicts[e["sha256"]] = verdict(
-            load_run(root / "driven" / "run.json"),
-            load_run(root / "control" / "run.json"),
-            load_run(root / "probe" / "run.json"),
-            crit,
-        )
-    write_json(args.out / "verdicts.json", verdicts)
+        records = [load_run(root / role / "run.json") for role in ("driven", "control", "probe")]
+        for r in records:
+            bound = r is not None and ("trace" in r or SAVE_REJECTED in r)
+            if bound and not save_binding_matches(r, manifest_id, r.get("rom_sha256")):
+                raise SystemExit(f"stage_d: {root}: a record was made under another save binding")
+        verdicts[e["sha256"]] = verdict(*records, crit)
+        resolutions[save_resolution(records[0]) or "unknown"] += 1
+    write_json(args.out / f"{prefix}verdicts.json", verdicts)
     timing = timing_check([args.out / "runs" / e["sha256"][:12] / "driven" for e in sel], args.out)
     summary = summarize(verdicts) | {"criteria": crit, "policy": str(args.policy.name), "timing": timing}
-    write_json(args.out / "summary.json", summary)
+    if manifest_id is not None:
+        summary["save_manifest"] = {"manifest_digest": manifest_id, "resolution": dict(sorted(resolutions.items()))}
+    write_json(args.out / f"{prefix}summary.json", summary)
     print(json.dumps({k: v for k, v in summary.items() if k != "criteria"}, indent=1))
 
 
 def cmd_scoreboard(args) -> None:
     """Read-modify-write only the Stage D fields of the shared scoreboard."""
+    if (args.out / SAVE_MANIFEST_PIN).exists():
+        raise SystemExit("stage_d: the scoreboard takes neutral runs only, not a --save-manifest run")
     summary = json.loads((args.out / "summary.json").read_text())
     path = Path(args.summary_json)
     board = json.loads(path.read_text())
@@ -590,6 +671,15 @@ def cmd_scoreboard(args) -> None:
     tmp.write_text(json.dumps(board, indent=1))
     tmp.replace(path)
     print(f"wrote Stage D fields to {path}")
+
+
+class Once(argparse.Action):
+    """Refuse a repeated option instead of keeping the last value."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{option_string} given twice")
+        setattr(namespace, self.dest, values)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -611,6 +701,8 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--ffmpeg", default=os.environ.get("FN64_STAGE_D_FFMPEG") or shutil.which("ffmpeg"))
     r.add_argument("--no-diag-census", dest="diag_census", action="store_false",
                    help="skip the per-second timing census on driven runs (docs/TIMING-FIDELITY.md)")
+    r.add_argument("--save-manifest", type=Path, action=Once,
+                   help="bind declared cartridge save hardware (save_manifest.py); needs its own --out")
     a = sub.add_parser("analyze")
     a.add_argument("--policy", type=Path, default=HERE / "policy" / "explore.toml")
     b = sub.add_parser("scoreboard")

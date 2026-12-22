@@ -24,6 +24,8 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
   write the Stage D fields of the shared scoreboard.
 - `paired.py` replays the same ROMs under a control and a candidate that differ
   in one thing, and reports the difference per cohort (see "Paired replays").
+- `save_manifest.py` writes and checks the `--save-manifest` document (see
+  "Declared save hardware").
 
 ## Run
 
@@ -73,6 +75,60 @@ One capture by hand:
     tools/stage-d/target/release/fn64-stage-d --rom ROM --out-dir DIR \
         --policy tools/stage-d/policy/explore.toml --seconds 180 [--mute-from-s 0]
 
+## Declared save hardware (`--save-manifest`)
+
+By default the boot picks the cartridge save device from its neutral profile:
+SRAM, or FlashRAM when it binds the guest's flash routines. `--save-manifest
+PATH` declares the real device instead. It is off by default, and without it
+`run.json` and every other output are unchanged. It is refused when repeated or
+combined with `--save-type`, before any manifest, ROM or save is opened.
+
+    python3 tools/stage-d/save_manifest.py generate --source nintendo-64.cpp --out PRIVATE/save-manifest.json
+    python3 tools/stage-d/save_manifest.py check PRIVATE/save-manifest.json
+
+The source is ares's `mia/medium/nintendo-64.cpp` (ISC) at the commit pinned in
+the script; `generate` checks its SHA-256. The manifest lists cartridge IDs, so
+keep it out of git (`docs/CLEAN-ROOM.md`). It is JSON:
+
+    {"schema": "fn64.stage-d.save-manifest.v1", "source_digest": "<sha256 of the source>", "rows": [
+    {"code": "ZQ1", "region": 74, "revision": 2, "saves": [{"device": "eeprom", "bytes": 2048}]}
+    ]}
+
+Rows are keyed by the normalized header's exact bytes `0x3b..0x3e`, `0x3e` and
+`0x3f` (unsigned). There is no lookup by code alone. Each row declares one save:
+`eeprom` (512 or 2048), `sram` (32768 or 98304), `flash` (131072) or `none` (0).
+Unknown versions or fields, values that are not bytes, repeated tuples, more or
+fewer than one save, and other capacities refuse the whole manifest.
+
+| Header | Result |
+|---|---|
+| Listed with a device | That device is bound; `resolution_state` is `declared`. |
+| Not listed | The neutral profile stays; `resolution_state` is `unresolved`. |
+| Listed as `none` | Refused, exit 6. The save bus cannot express an absent chip, and nothing is substituted. |
+| Listed as 98304-byte SRAM | Refused, exit 6. The runtime's SRAM store is 32768 bytes. |
+
+Exit 7 means the manifest, ROM or `--save-dir` was refused. No refusal creates
+the output directory. Only the cartridge save changes; controllers and paks do not.
+The save is in memory and fresh for each capture. A `--save-dir` must be new or
+empty.
+
+`run.json` gains `save_binding`: `source_digest`, `manifest_digest`,
+`input_digest` (normalized ROM), `matched_tuple`, `neutral_profile`,
+`resolution_state` and `effective_profile`.
+
+`generate` lists every code the source names, for each region in its region
+switch and for revisions 0 to `--max-revision` (7). A cartridge the source
+describes without a save device is `none`. One that no statement covers is left
+out, and so are homebrew headers, which keep a device config in the revision
+byte. Any C++ outside the small subset the script knows is an error.
+
+`stage_d.py run --save-manifest PATH` needs an `--out` of its own. It copies the
+manifest there as `save-manifest.json`, and from then on that directory accepts
+only that manifest. Results go to `hardware-verdicts.json` and
+`hardware-summary.json`, and `scoreboard` refuses the directory, so declared
+hardware never enters the neutral score. A refused cartridge has the blocker
+`save_manifest_rejected`.
+
 ## Paired replays (`paired.py`)
 
 Answers "does this policy, or this binary, gain anything, and does it lose
@@ -107,6 +163,18 @@ the one `run.json` records:
       "binaries": {"<sha256 B>": "/abs/path"},
       "policies": {"<sha256 P1>": "/abs/path", "<sha256 P2>": "/abs/path"}
     }
+
+**The `hardware` axis** compares the neutral profile with a save manifest under
+one binary and one policy. Both arms then also carry `save_manifest_id`: `null`
+in `control`, the manifest's SHA-256 in `candidate`. The allowlist gains
+`"save_manifests": {"<sha256>": "/abs/path"}`. The other axes refuse the field,
+so they always score the neutral profile. The manifest is part of each capture's
+binding: a resume with another one, or a `run_id` moved to or from another axis,
+is `capture_stale`. The summary has its own schema,
+`fn64.stage-d.paired-hardware-summary.v1`. Its `candidate` counts
+`save_resolution` (`declared`, `unresolved`, `rejected`), and both arms count a
+`rejected` state for cartridges the probe refused. A gain on this axis comes from
+the setup, not from a runtime change.
 
 `--manifest` and `--allowlist` are relative to the private root:
 
@@ -256,8 +324,7 @@ a lead:
 ## Tests
 
     cargo test --release --manifest-path tools/stage-d/Cargo.toml
-    python3 tools/stage-d/test_stage_d.py
-    python3 tools/stage-d/test_paired.py
+    python3 -m unittest discover -s tools/stage-d -p 'test_*.py'
 
 ## Portability
 

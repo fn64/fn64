@@ -30,6 +30,7 @@ import traceback
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 
+import save_manifest
 import stage_d
 
 PRIVATE_ROOT = Path.home() / ".local" / "state" / "pm" / "fn64-corpus-audit"
@@ -39,6 +40,8 @@ ALLOWLIST_SCHEMA = "fn64.stage-d.paired-allowlist.v1"
 BINDING_SCHEMA = "fn64.stage-d.paired-binding.v1"
 PANEL_SCHEMA = "fn64.stage-d.paired-panel.v1"
 SUMMARY_SCHEMA = "fn64.stage-d.paired-summary.v1"
+# The hardware axis changes the setup, not the runtime, so its result is never read as the other one.
+HARDWARE_SUMMARY_SCHEMA = "fn64.stage-d.paired-hardware-summary.v1"
 POLICY_SCHEMA = "fn64.stage-d.policy.v1"
 CRITERIA_PATH = stage_d.HERE / "criteria.toml"
 SCORER_PATHS = (Path(__file__).resolve(), stage_d.HERE / "stage_d.py")
@@ -47,6 +50,7 @@ NICE = 10
 MAX_PARALLEL = 6
 MAX_LOAD_CEILING = 24.0
 ARMS = ("control", "candidate")
+HARDWARE = "hardware"
 TIERS = ("d0", "d1", "d2")
 # These change the runtime or skip the run pool without changing any identity.
 SEALED_ENV = re.compile(r"(FN64|RECOMP)_")
@@ -75,11 +79,13 @@ class Code(enum.StrEnum):
     ROM_NOT_ALLOWED = "rom_not_allowed"
     BINARY_NOT_ALLOWED = "binary_not_allowed"
     POLICY_NOT_ALLOWED = "policy_not_allowed"
+    SAVE_MANIFEST_NOT_ALLOWED = "save_manifest_not_allowed"
     DUPLICATE_INPUT = "duplicate_input"
     PRIVATE_PATH_UNSAFE = "private_path_unsafe"
     INPUT_UNREADABLE = "input_unreadable"
     CONTENT_MISMATCH = "content_mismatch"
     POLICY_INVALID = "policy_invalid"
+    SAVE_MANIFEST_INVALID = "save_manifest_invalid"
     SEED_MISMATCH = "seed_mismatch"
     ENVIRONMENT_NOT_CLEAN = "environment_not_clean"
     RUN_SLOT_REQUIRED = "run_slot_required"
@@ -107,12 +113,14 @@ class State(enum.StrEnum):
     ABORTED = "aborted"
     MISSING = "missing"
     UNSTABLE = "unstable"
+    REJECTED = "rejected"  # hardware axis only: the declared save device cannot be modeled
 
 
 @dataclass(frozen=True)
 class Arm:
     binary_sha: str
     policy_id: str
+    save_manifest_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +133,17 @@ class Plan:
     arms: dict[str, Arm]
     cohorts: dict[str, list[str]]
 
+    def identity(self, arm: str) -> dict:
+        """What the arm ran. Only the hardware axis names a save manifest, null for its neutral
+        control, so its captures and those of the other axes never stand in for each other."""
+        out = asdict(self.arms[arm])
+        if self.axis != HARDWARE:
+            del out["save_manifest_id"]
+        return out
+
+    def states(self) -> list[State]:
+        return [s for s in State if s is not State.REJECTED or self.axis == HARDWARE]
+
     def pairs(self) -> list[tuple[str, str]]:
         return [(cohort, rom) for cohort, roms in self.cohorts.items() for rom in roms]
 
@@ -134,12 +153,20 @@ class Allowlist:
     roms: dict[str, tuple[str, str]]
     binaries: dict[str, str]
     policies: dict[str, str]
+    save_manifests: dict[str, str]
 
 
 @dataclass(frozen=True)
 class Observation:
     state: State
     verdict: dict
+    save_resolution: str | None = None
+
+    def row(self) -> dict:
+        out = asdict(self)
+        if self.save_resolution is None:
+            del out["save_resolution"]
+        return out
 
 
 # ---------------------------------------------------------------- private files
@@ -268,6 +295,13 @@ def check_policy(data: bytes, plan: Plan) -> None:
         raise Reject(Code.SEED_MISMATCH)
 
 
+def check_save_manifest(data: bytes) -> None:
+    try:
+        save_manifest.validate(data)
+    except save_manifest.SourceError as e:
+        raise Reject(Code.SAVE_MANIFEST_INVALID, str(e)) from None
+
+
 # ---------------------------------------------------------------- manifest and allowlist
 
 
@@ -288,11 +322,15 @@ def parse_manifest(doc) -> Plan:
     bad = Code.MANIFEST_INVALID
     require(has_keys(doc, {"schema", "run_id", "axis", "seed", "criteria_id", "scorer_id", "arms", "cohorts"}), bad)
     require(doc["schema"] == MANIFEST_SCHEMA and matches(RUN_ID, doc["run_id"]), bad)
-    require(doc["axis"] in ("binary", "policy") and type(doc["seed"]) is int and doc["seed"] >= 0, bad)
+    require(doc["axis"] in ("binary", "policy", HARDWARE) and type(doc["seed"]) is int and doc["seed"] >= 0, bad)
     require(matches(SHA256, doc["criteria_id"]) and matches(SHA256, doc["scorer_id"]), bad)
     require(has_keys(doc["arms"], set(ARMS)), bad)
+    hardware = doc["axis"] == HARDWARE
     for arm in doc["arms"].values():
-        require(has_keys(arm, {"binary_sha", "policy_id"}) and all(matches(SHA256, v) for v in arm.values()), bad)
+        require(has_keys(arm, {"binary_sha", "policy_id"} | ({"save_manifest_id"} if hardware else set())), bad)
+        require(all(matches(SHA256, v) for k, v in arm.items() if k != "save_manifest_id" or v is not None), bad)
+    # The hardware axis measures a manifest against the neutral profile, not against another manifest.
+    require(not hardware or doc["arms"]["control"]["save_manifest_id"] is None, bad)
     cohorts = doc["cohorts"]
     require(isinstance(cohorts, dict) and bool(cohorts), bad)
     for cohort, roms in cohorts.items():
@@ -304,7 +342,9 @@ def parse_manifest(doc) -> Plan:
     arms = {name: Arm(**doc["arms"][name]) for name in ARMS}
     control, candidate = arms["control"], arms["candidate"]
     changed = {axis for axis, same in (("binary", control.binary_sha == candidate.binary_sha),
-                                       ("policy", control.policy_id == candidate.policy_id)) if not same}
+                                       ("policy", control.policy_id == candidate.policy_id),
+                                       (HARDWARE, control.save_manifest_id == candidate.save_manifest_id))
+               if not same}
     require(doc["axis"] in changed, Code.AXIS_UNCHANGED)
     require(changed == {doc["axis"]}, Code.AXES_MIXED)
     return Plan(doc["run_id"], doc["axis"], doc["seed"], doc["criteria_id"], doc["scorer_id"], arms,
@@ -317,14 +357,18 @@ def parse_allowlist(doc) -> Allowlist:
     def vetted_path(p) -> bool:
         return isinstance(p, str) and p.startswith("/") and "\0" not in p and ".." not in PurePosixPath(p).parts
 
-    require(has_keys(doc, {"schema", "roms", "binaries", "policies"}) and doc["schema"] == ALLOWLIST_SCHEMA, bad)
+    keys = {"schema", "roms", "binaries", "policies"}
+    require(has_keys(doc, keys) or has_keys(doc, keys | {"save_manifests"}), bad)
+    save_manifests = doc.get("save_manifests", {})
+    require(doc["schema"] == ALLOWLIST_SCHEMA and isinstance(save_manifests, dict), bad)
     require(all(isinstance(doc[k], dict) for k in ("roms", "binaries", "policies")), bad)
     for rom, entry in doc["roms"].items():
         require(matches(ROM_ID, rom) and has_keys(entry, {"path", "sha256"}), bad)
         require(vetted_path(entry["path"]) and matches(SHA256, entry["sha256"]), bad)
-    for table in (doc["binaries"], doc["policies"]):
+    for table in (doc["binaries"], doc["policies"], save_manifests):
         require(all(matches(SHA256, k) and vetted_path(p) for k, p in table.items()), bad)
-    return Allowlist({r: (e["path"], e["sha256"]) for r, e in doc["roms"].items()}, doc["binaries"], doc["policies"])
+    return Allowlist({r: (e["path"], e["sha256"]) for r, e in doc["roms"].items()}, doc["binaries"], doc["policies"],
+                     save_manifests)
 
 
 def check_membership(plan: Plan, allow: Allowlist) -> None:
@@ -334,6 +378,8 @@ def check_membership(plan: Plan, allow: Allowlist) -> None:
     for arm in plan.arms.values():
         require(arm.binary_sha in allow.binaries, Code.BINARY_NOT_ALLOWED)
         require(arm.policy_id in allow.policies, Code.POLICY_NOT_ALLOWED)
+        require(arm.save_manifest_id is None or arm.save_manifest_id in allow.save_manifests,
+                Code.SAVE_MANIFEST_NOT_ALLOWED)
     # One image under two IDs would count twice and could sit in two cohorts.
     require(len({allow.roms[r][1] for r in roms}) == len(roms), Code.DUPLICATE_INPUT)
 
@@ -359,6 +405,8 @@ def well_formed(run, *, target: int, may_stop_early: bool) -> bool:
         isinstance(crash, dict) and isinstance(crash.get("location"), str) and isinstance(crash.get("message"), str)
     ):
         return False
+    if stage_d.SAVE_REJECTED in run:
+        return "trace" not in run and crash is None and isinstance(run[stage_d.SAVE_REJECTED], str)
     if "trace" not in run:
         return crash is not None or (run.get("timed_out") is True and run.get("wall_timeout") is True)
     t, stopped = run["trace"], run.get("stopped_at_divergence")
@@ -427,12 +475,13 @@ class Captures:
         return self.run_dir / "pins" / sha
 
     def pin_inputs(self) -> None:
-        """Copy both arms' binaries and policies here, so rebuilding or editing
+        """Copy both arms' binaries, policies and save manifests here, so rebuilding or editing
         a source during a long run cannot change what later captures use."""
         for arm in self.plan.arms.values():
             for sha, source, mode in ((arm.binary_sha, self.allow.binaries, 0o700),
-                                      (arm.policy_id, self.allow.policies, 0o600)):
-                if self.pin(sha).exists():
+                                      (arm.policy_id, self.allow.policies, 0o600),
+                                      (arm.save_manifest_id, self.allow.save_manifests, 0o600)):
+                if sha is None or self.pin(sha).exists():
                     continue
                 data = read_input(source[sha])
                 require(sha256(data) == sha, Code.CONTENT_MISMATCH, source[sha])
@@ -443,10 +492,12 @@ class Captures:
 
     def check_pins(self) -> None:
         for arm in self.plan.arms.values():
-            for sha in (arm.binary_sha, arm.policy_id):
+            for sha in filter(None, (arm.binary_sha, arm.policy_id, arm.save_manifest_id)):
                 require(self.pin(sha).is_file(), Code.NO_CAPTURES)
                 require(sha256(self.pin(sha).read_bytes()) == sha, Code.CONTENT_MISMATCH, str(self.pin(sha)))
             check_policy(self.pin(arm.policy_id).read_bytes(), self.plan)
+            if arm.save_manifest_id is not None:
+                check_save_manifest(self.pin(arm.save_manifest_id).read_bytes())
 
     def check_roms(self) -> None:
         for _, rom in self.plan.pairs():
@@ -457,7 +508,7 @@ class Captures:
         return self.run_dir / "captures" / arm / rom
 
     def binding(self, arm: str, rom: str, role: str, seconds: int, mute_from_s: int | None) -> dict:
-        return asdict(self.plan.arms[arm]) | {
+        return self.plan.identity(arm) | {
             "schema": BINDING_SCHEMA, "arm": arm, "role": role, "rom_sha256": self.allow.roms[rom][1],
             "seconds": seconds, "mute_from_s": mute_from_s, "cap_secs": CAP_SECS,
         }
@@ -485,12 +536,16 @@ class Captures:
                     or run.get("target_fields") != target or run.get("mute_from") != mute
                     or run.get("cap_secs") != CAP_SECS):
                 raise Reject(Code.CAPTURE_STALE, f"{where}: record names other inputs")
+        if "trace" in run or stage_d.SAVE_REJECTED in run:
+            if not stage_d.save_binding_matches(run, self.plan.arms[arm].save_manifest_id, expected["rom_sha256"]):
+                raise Reject(Code.CAPTURE_STALE, f"{where}: record has another save binding")
         return run
 
     def replay(self, args, gate: stage_d.Gate, arm: str, rom: str) -> None:
         """Capture what this arm of this ROM still lacks."""
         pins = self.plan.arms[arm]
-        args = argparse.Namespace(**vars(args), binary=self.pin(pins.binary_sha), policy=self.pin(pins.policy_id))
+        args = argparse.Namespace(**vars(args), binary=self.pin(pins.binary_sha), policy=self.pin(pins.policy_id),
+                                  save_manifest=pins.save_manifest_id and self.pin(pins.save_manifest_id))
         root = self.root(arm, rom)
 
         def run_role(role, seconds, mute_from_s):
@@ -515,7 +570,9 @@ class Captures:
         verdict = stage_d.verdict(*records, self.crit)
         present = [r for r in records if r is not None]
         driven, *muted = records
-        if any(r.get("timed_out") for r in present):
+        if any(stage_d.SAVE_REJECTED in r for r in present):
+            state = State.REJECTED
+        elif any(r.get("timed_out") for r in present):
             state = State.TIMEOUT
         elif any(is_abort(r) for r in present):
             state = State.ABORTED
@@ -525,7 +582,7 @@ class Captures:
             state = State.UNSTABLE
         else:
             state = State.SCORED
-        return Observation(state, verdict)
+        return Observation(state, verdict, stage_d.save_resolution(driven))
 
 
 # ---------------------------------------------------------------- summary
@@ -544,16 +601,19 @@ def compare(plan: Plan, rows: list[dict[str, Observation]]) -> dict:
     an arm cannot look better or worse because the other one timed out."""
     matched = [row for row in rows if all(row[arm].state is State.SCORED for arm in ARMS)]
     out: dict = {}
-    for arm, pins in plan.arms.items():
+    for arm in plan.arms:
         states = collections.Counter(row[arm].state for row in rows)
         verdicts = [row[arm].verdict for row in matched]
         out[arm] = {
-            "identity": asdict(pins) | {"criteria_id": plan.criteria_id, "scorer_id": plan.scorer_id},
+            "identity": plan.identity(arm) | {"criteria_id": plan.criteria_id, "scorer_id": plan.scorer_id},
             "seed": plan.seed,
-            "coverage": {"planned": len(rows), "matched": len(matched)} | {s.value: states[s] for s in State},
+            "coverage": {"planned": len(rows), "matched": len(matched)} | {s.value: states[s] for s in plan.states()},
             "tiers": {t: sum(v[t] for v in verdicts) for t in TIERS},
             "blockers": dict(collections.Counter(blocker_class(v) for v in verdicts if not v["d2"])),
         }
+        if plan.arms[arm].save_manifest_id is not None:
+            resolved = collections.Counter(row[arm].save_resolution for row in rows)
+            out[arm]["save_resolution"] = {r: resolved[r] for r in ("declared", "unresolved", "rejected")}
     moves = [{t: row["candidate"].verdict[t] - row["control"].verdict[t] for t in TIERS} for row in matched]
     lost = sum(any(d < 0 for d in m.values()) for m in moves)
     return out | {
@@ -568,7 +628,7 @@ def compare(plan: Plan, rows: list[dict[str, Observation]]) -> dict:
 
 def summarize(plan: Plan, observed: dict[tuple[str, str], dict[str, Observation]]) -> dict:
     return {
-        "schema": SUMMARY_SCHEMA,
+        "schema": HARDWARE_SUMMARY_SCHEMA if plan.axis == HARDWARE else SUMMARY_SCHEMA,
         "run_id": plan.run_id,
         "axis": plan.axis,
         "cap_secs": CAP_SECS,
@@ -615,7 +675,7 @@ def cmd_analyze(captures: Captures) -> int:
     observed = {(c, rom): {arm: captures.observe(arm, rom) for arm in ARMS} for c, rom in plan.pairs()}
     summary = summarize(plan, observed)
     stage_d.write_json(captures.run_dir / "rows.json", [
-        {"cohort": c, "rom": rom} | {arm: asdict(o) for arm, o in row.items()} for (c, rom), row in observed.items()
+        {"cohort": c, "rom": rom} | {arm: o.row() for arm, o in row.items()} for (c, rom), row in observed.items()
     ])
     stage_d.write_json(captures.run_dir / "summary.json", summary)
     print(json.dumps(summary, indent=1, sort_keys=True))

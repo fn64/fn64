@@ -1,10 +1,18 @@
 """Unit tests for the Stage D verdict: python3 -m unittest tools/stage-d/test_stage_d.py"""
 
+import argparse
+import contextlib
+import hashlib
+import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import save_manifest  # noqa: E402
 import stage_d  # noqa: E402
 
 CRIT = stage_d.load_criteria()
@@ -390,8 +398,6 @@ class RunSlotPrefix(unittest.TestCase):
         self.assertEqual(prefix[1], __file__)
 
     def test_pool_busy_leaves_no_record_for_resume(self):
-        import argparse
-        import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "driven"
             args = argparse.Namespace(policy=Path(tmp) / "p.toml", cap_secs=5, nice=10, ffmpeg=None,
@@ -399,6 +405,115 @@ class RunSlotPrefix(unittest.TestCase):
             got = stage_d.capture(args, stage_d.Gate(1, 1e9), Path(tmp) / "rom.z64", out_dir, 1.0, None, False)
             self.assertIsNone(got)
             self.assertFalse((out_dir / "run.json").exists())
+
+
+class SaveManifest(unittest.TestCase):
+    ROM = "c" * 64
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name) / "out"
+        self.out.mkdir()
+        self.manifest = self.write_manifest("m.json", "a")
+        self.manifest_id = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+
+    def write_manifest(self, name, digit):
+        path = self.out.parent / name
+        path.write_text(json.dumps({"schema": save_manifest.SCHEMA, "source_digest": digit * 64, "rows": []}))
+        return path
+
+    def capture(self, rc, manifest):
+        """The command `capture` launched and its record, from a probe that writes none and exits `rc`."""
+        args = argparse.Namespace(policy=Path("p.toml"), cap_secs=5, nice=10, ffmpeg=None, diag_census=False,
+                                  run_slot=["sh", "-c", f"echo why >&2; exit {rc}"], save_manifest=manifest)
+        with mock.patch.object(stage_d.subprocess, "Popen", wraps=stage_d.subprocess.Popen) as popen:
+            run = stage_d.capture(args, stage_d.Gate(1, 1e9), Path("rom.z64"), self.out / f"{rc}-{manifest}", 1.0, None,
+                                  False)
+        return popen.call_args.args[0], run
+
+    def test_flag_reaches_the_probe_only_when_given(self):
+        neutral, _ = self.capture(3, None)
+        declared, _ = self.capture(3, Path("m.json"))
+        self.assertNotIn("--save-manifest", neutral)
+        self.assertEqual(declared, neutral[:neutral.index("--out-dir") + 1] + [str(self.out / "3-m.json")]
+                         + neutral[neutral.index("--out-dir") + 2:] + ["--save-manifest", "m.json"])
+
+    def test_unmodeled_declaration_is_a_blocker_of_its_own(self):
+        _, run = self.capture(stage_d.SAVE_REJECTED_EXIT, Path("m.json"))
+        self.assertEqual(run[stage_d.SAVE_REJECTED], "why")
+        self.assertEqual(stage_d.verdict(run, None, None, CRIT),
+                         {"d0": False, "d1": False, "d2": False, "blocker": "save_manifest_rejected"})
+        _, neutral = self.capture(stage_d.SAVE_REJECTED_EXIT, None)
+        self.assertEqual(stage_d.verdict(neutral, None, None, CRIT)["blocker"], "crash:exit:6")
+
+    def test_out_is_bound_to_one_manifest_or_to_none(self):
+        self.assertIsNone(stage_d.bind_out(self.out, None))
+        self.assertEqual(list(self.out.iterdir()), [], "a neutral run writes no binding")
+        pin = stage_d.bind_out(self.out, self.manifest)
+        self.assertEqual(pin.read_bytes(), self.manifest.read_bytes())
+        self.assertEqual(stage_d.bind_out(self.out, self.manifest), pin)
+        for other in (None, self.write_manifest("other.json", "b"), self.out / "absent.json"):
+            with self.subTest(other=other), self.assertRaises(SystemExit):
+                stage_d.bind_out(self.out, other)
+
+    def test_a_neutral_out_or_a_bad_manifest_is_refused_before_anything_is_written(self):
+        self.manifest.write_text("{}")
+        with self.assertRaises(SystemExit):
+            stage_d.bind_out(self.out, self.manifest)
+        (self.out / "runs").mkdir()
+        with self.assertRaises(SystemExit):
+            stage_d.bind_out(self.out, self.write_manifest("m.json", "a"))
+        self.assertFalse((self.out / stage_d.SAVE_MANIFEST_PIN).exists())
+
+    def test_repeated_flag_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            stage_d.main(["--out", str(self.out), "run", "--save-manifest", "a", "--save-manifest", "b"])
+        self.assertIn("given twice", err.getvalue())
+
+    def analyze(self, record):
+        root = self.out / "runs" / self.ROM[:12] / "driven"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "run.json").write_text(json.dumps(record))
+        (self.out / "selection.json").write_text(json.dumps({"roms": [{"sha256": self.ROM, "path": "x"}]}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            stage_d.main(["--out", str(self.out), "analyze"])
+
+    def record(self, **binding):
+        return run(animated(FPS), polls=[0] * FPS) | {"rom_sha256": self.ROM, "save_binding": {
+            "manifest_digest": self.manifest_id, "input_digest": self.ROM, "matched_tuple": [[90, 81, 49], 69, 0],
+            "neutral_profile": "SramBanked", "resolution_state": "declared", "effective_profile": "Eeprom4k"} | binding}
+
+    def test_declared_results_never_use_the_neutral_file_names(self):
+        stage_d.bind_out(self.out, self.manifest)
+        self.analyze(self.record())
+        self.assertFalse({"verdicts.json", "summary.json"} & {p.name for p in self.out.iterdir()})
+        summary = json.loads((self.out / "hardware-summary.json").read_text())
+        self.assertEqual(summary["save_manifest"],
+                         {"manifest_digest": self.manifest_id, "resolution": {"declared": 1}})
+        with self.assertRaises(SystemExit):
+            stage_d.main(["--out", str(self.out), "scoreboard", "--summary-json", "board.json"])
+
+    def test_neutral_results_carry_no_trace_of_the_feature(self):
+        record = self.record()
+        del record["save_binding"]
+        self.analyze(record)
+        summary = json.loads((self.out / "summary.json").read_text())
+        self.assertEqual(set(summary), {"roms", "d0_survived", "d1_input_responsive", "d2_sustained_play",
+                                        "d2_except_audio", "blockers", "crash_sites", "criteria", "policy", "timing"})
+
+    def test_a_record_under_another_binding_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.analyze(self.record())
+        (self.out / stage_d.SAVE_MANIFEST_PIN).write_bytes(self.manifest.read_bytes())
+        neutral = self.record()
+        del neutral["save_binding"]
+        for bad in (neutral, self.record(manifest_digest="0" * 64), self.record(input_digest="0" * 64),
+                    self.record(resolution_state="unresolved"), self.record(resolution_state="guessed"),
+                    self.record(matched_tuple=None)):
+            with self.assertRaises(SystemExit):
+                self.analyze(bad)
+        self.analyze(self.record(resolution_state="unresolved", matched_tuple=None, effective_profile="SramBanked"))
 
 
 if __name__ == "__main__":
