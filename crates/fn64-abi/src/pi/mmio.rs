@@ -1025,8 +1025,7 @@ pub(crate) fn apply_live_ai_write_effect(
                 };
             }
             if let Some(start) = admission.start {
-                // SAFETY: the allocation whose PCM was just delivered.
-                unsafe { crate::ai_stages::note_ai_started(rdram, start.id) };
+                with_host(|host| crate::ai_stages::note_ai_started(host, start.id));
                 crate::task_dispatch::notify_audio_dma_started(start);
             }
         }
@@ -1035,8 +1034,7 @@ pub(crate) fn apply_live_ai_write_effect(
                 start.request.len, 0,
                 "zero-length AI FIFO slot must not emit a host PCM start effect"
             );
-            // SAFETY: an AI MMIO write carries the process allocation.
-            unsafe { crate::ai_stages::note_ai_started(rdram, start.id) };
+            with_host(|host| crate::ai_stages::note_ai_started(host, start.id));
             crate::task_dispatch::notify_audio_dma_started(start);
         }
         fn64_runtime::DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => {

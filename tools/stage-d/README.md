@@ -63,8 +63,8 @@ More flags on the bin:
   driven runs, and `analyze` scores it with
   `scripts/check-timing-invariants.py` (see `docs/TIMING-FIDELITY.md`).
 
-- `--audio-stages` writes `audio-stages.json`, which shows where guest PCM
-  becomes silent (next section).
+- `--audio-stages` writes `audio-stages.json`, counts that suggest where to
+  look when guest PCM is silent (next section).
 
 One capture by hand:
 
@@ -78,7 +78,8 @@ guest writes `AI_LEN`. The copy is counted before the host backend sees it, and
 this probe's backend only stores it, so host playback and host underruns cannot
 make a run `audio_silent`. A silent second means one of two things: the guest
 submitted no buffer, or every buffer it submitted was all zeros in RAM.
-`--audio-stages` separates the causes. It changes no guest state and no verdict
+`--audio-stages` tells those apart and gives leads on the second. It does not
+prove a cause. It changes no guest state and no verdict
 input: `run.json`'s `trace` must be identical with and without the flag. Check
 that first on each ROM.
 
@@ -90,37 +91,57 @@ first four columns repeat `fn64_abi::AudioOutputStats`, and `ai_buffers` and
 and `other_tasks` count RSP runs started by either path.
 `crates/fn64-abi/src/ai_stages.rs` defines the rest.
 
-Each buffer lands in exactly one of `loud_*` or `silent_*`, so their sum equals
-`ai_buffers`. Read the first line that matches the silent buckets:
+Each buffer adds one to exactly one of six counts, so their sum equals
+`ai_buffers`: `loud_rsp`, `loud_not_rsp`, `silent_rsp_zero`,
+`silent_rsp_overwritten`, `silent_rsp_partial` and `silent_not_rsp`. They
+describe the buffer at the `AI_LEN` write.
 
-| Growth in a silent bucket | PCM was lost | Look next at |
+The recheck columns are separate and are not part of that sum.
+`silent_rechecked_at_start` and `silent_rechecked_at_complete` count silent
+buffers read a second time, when fn64 reports that their DMA started or
+completed. `filled_by_start` and `filled_by_complete` count those that held a
+nonzero sample by then. A recheck lands in the bucket where the report arrives,
+which can be later than the bucket that counted the buffer.
+
+Each row below is a lead to follow, not a finding:
+
+| Growth in a silent bucket | Suggests | Look next at |
 |---|---|---|
-| `ai_buffers` flat | before submission | the audio thread's wait and `ai_*` events in `--diag-census` |
-| `filled_by_start` or `filled_by_complete` close to `silent_rechecked_*` | in fn64's copy: the PCM arrived after the `AI_LEN` write | when hardware reads each part of the buffer |
-| `silent_rsp_overwritten` | after the RSP, before the `AI_LEN` write | what wrote zeros over it (`FN64_TRACE_AI_BUFFERS` prints the address, `FN64_WATCH_WRITE` names the writer) |
-| `silent_rsp_zero`, `rsp_audio_nonzero_halfwords` growing | in the mix: the RSP wrote other nonzero data but zero PCM | gains, envelopes and the final mix in the command list, or the microcode |
-| `silent_rsp_zero`, `rsp_audio_nonzero_halfwords` flat | before the RSP | whether the guest started any voice |
-| `silent_not_rsp`, `audio_tasks` and `other_tasks` flat | before the RSP | what stopped the guest from starting audio tasks |
-| `silent_not_rsp` or `silent_rsp_partial`, tasks growing | between the RSP's output and the buffer AI was given | the submitted address, or a CPU copy or mixer |
+| `ai_buffers` flat | no PCM was submitted | the audio thread's wait and `ai_*` events in `--diag-census` |
+| `filled_by_start` or `filled_by_complete` close to `silent_rechecked_*` | PCM arrived after the `AI_LEN` write, or the guest reused the buffer | which PCM the later write belongs to (`FN64_WATCH_WRITE`), then when hardware reads each part of the buffer |
+| `silent_rsp_overwritten` | the RSP put nonzero bytes in that memory and something zeroed them before the `AI_LEN` write | whether those bytes were PCM, and what zeroed them (`FN64_TRACE_AI_BUFFERS` prints the address, `FN64_WATCH_WRITE` names the writer) |
+| `silent_rsp_zero` | the RSP wrote zeros over the whole buffer | gains, envelopes and the final mix in the command list, the microcode, or whether the guest started any voice |
+| `silent_not_rsp`, `audio_tasks` and `other_tasks` flat | no audio task ran | what stopped the guest from starting audio tasks |
+| `silent_not_rsp` or `silent_rsp_partial`, tasks growing | the RSP's output went somewhere else, or did not fill the buffer | the submitted address, or a CPU copy or mixer |
 
-Compare against the same ROM's loud buckets, or a passing run, before drawing a
-conclusion:
+Compare against the same ROM's loud counts, or a passing run, before following
+a lead:
 
 - `loud_not_rsp` growing means this guest normally builds PCM on the CPU or
   copies it, so `silent_not_rsp` says nothing new there.
 - A paused, faded or quiet game writes the same zeros as a bug does. No column
   tells them apart. Only a reference core driven to the same point can.
-- `silent_rsp_overwritten` also covers a guest that scales finished PCM to zero
-  on the CPU.
-- `rsp_audio_nonzero_halfwords` includes decoder and filter state. Growth shows
-  that the RSP did audio work, not that a voice was audible.
-- "Written by the RSP" means since AI last took that memory. It covers any RSP
-  task and only `SP_WR_LEN` DMAs the RSP core issued. Replaying a buffer counts
-  as `silent_not_rsp`.
-- `filled_by_complete` reads RAM when fn64 delivers the completion, which can be
-  one guest step late. The DAC may also have passed that part of the buffer
-  already. Treat it as a lead, and `filled_by_start` as the stronger sign.
-- `dropped_dmas` above 0 means the recheck columns missed buffers.
+- "Written by the RSP" means any byte any RSP task wrote with an `SP_WR_LEN`
+  DMA since AI last took that memory. The census does not know what the bytes
+  were for. If the guest used the memory for other RSP work first, that work can
+  make a buffer `loud_rsp`, `silent_rsp_overwritten` or `silent_rsp_partial`.
+  Replaying a buffer counts as `silent_not_rsp`.
+- `silent_rsp_overwritten` also covers a guest that clears old buffers, or
+  scales finished PCM to zero, on the CPU.
+- `rsp_audio_halfwords` and `rsp_audio_nonzero_halfwords` cover everything
+  written by runs that started with an audio `OSTask` in DMEM, including decoder
+  and filter state. Growth in the nonzero count shows that such a run wrote
+  nonzero data. It does not show that a voice was audible, or that the data was
+  headed for a silent buffer. Memory a run writes again after a poll counts
+  again.
+- fn64 can report a DMA's start or completion late, by which time the guest may
+  have refilled the buffer with its next PCM. So `filled_by_start` and
+  `filled_by_complete` can both grow with nothing lost. A DMA that starts at its
+  own `AI_LEN` write is reread at once and never counts as filled by start.
+- A silent buffer is not reread if the registered RDRAM allocation changed or
+  no longer covers it, or if its record was dropped (`dropped_dmas` above 0).
+  Buffers still queued have not been reread yet. In each case
+  `silent_rechecked_*` falls short of the four silent counts.
 - The table assumes the LLE audio path, which this probe always uses.
 
 ## Tests

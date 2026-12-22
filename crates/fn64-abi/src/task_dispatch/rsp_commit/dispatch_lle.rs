@@ -173,9 +173,11 @@ unsafe fn run_segment(
     };
     let pollable = !matches!(segment, Segment::Atomic);
     // Read before the run, as `dispatch_raw_rsp_start` does: the program may
-    // overwrite its own task header.
-    let audio_task_header = crate::ai_stages::armed()
-        && fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK;
+    // overwrite its own task header, also before it suspends in a poll.
+    let audio_task = match &segment {
+        Segment::Resume(pending) => pending.audio_task,
+        _ => fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK,
+    };
     let first_slice = matches!(segment, Segment::Start);
     let mut initial_imem = imem;
     let mut initial_generation = imem_generation;
@@ -400,11 +402,7 @@ unsafe fn run_segment(
     census_unpopulated_sp_dma(&mut machine);
     drop(machine);
 
-    if crate::ai_stages::armed() {
-        // SAFETY: the allocation the machine just ran against; its borrow ended above.
-        let rdram_guard = unsafe { crate::rdram_view::ProcessRdram::new(rdram, rdram_len) };
-        crate::ai_stages::note_rsp_writes(rdram_guard.storage(), &rdram_writes, audio_task_header);
-    }
+    crate::ai_stages::note_rsp_writes(rdram_slice, &rdram_writes, audio_task);
     commit_rsp_rdram_writes(
         RspWriterCommitSourceV1::Interpreter { owner },
         &rdram_writes,
@@ -504,6 +502,7 @@ unsafe fn run_segment(
         }
         polling::suspend(Box::new(PollingTask {
             owner,
+            audio_task,
             input,
             state,
             recognize_graphics_microcode,
@@ -989,6 +988,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         !rdram.is_null() && rdram_len != 0,
         "RSP HLE rspboot has no registered process RDRAM allocation"
     );
+    let audio_task = fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK;
     let (dma_ranges, _) = rsp_dma_storage_layout(rdram_len, static_aliases);
     #[cfg(feature = "recomp-rs")]
     let catalog_writer = crate::recompiled::begin_catalog_nested_writer(
@@ -1101,6 +1101,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
     census_unpopulated_sp_dma(&mut machine);
     drop(machine);
 
+    crate::ai_stages::note_rsp_writes(rdram_slice, &rdram_writes, audio_task);
     commit_rsp_rdram_writes(
         RspWriterCommitSourceV1::Interpreter {
             owner: task_interpreter_owner(task_addr),

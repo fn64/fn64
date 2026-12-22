@@ -196,10 +196,6 @@ pub(crate) unsafe fn deliver_ai_buffer(
         )
     }));
 
-    if let Some(id) = dma_id {
-        crate::ai_stages::note_ai_admitted(rdram_guard.storage(), id, start, byte_len);
-    }
-
     AUDIO_DIGEST_CAPTURE.with(|cell| {
         let mut capture = cell.borrow_mut();
         if let Some(bytes) = capture.as_mut() {
@@ -208,6 +204,9 @@ pub(crate) unsafe fn deliver_ai_buffer(
     });
 
     let nonzero = samples.iter().filter(|&&sample| sample != 0).count() as u64;
+    if let Some(id) = dma_id {
+        crate::ai_stages::note_ai_admitted(rdram, id, start..start + byte_len, nonzero == 0);
+    }
     let buffer_min = samples.iter().copied().min();
     let buffer_max = samples.iter().copied().max();
     let ai_index = AUDIO_OUTPUT_STATS.with(|cell| {

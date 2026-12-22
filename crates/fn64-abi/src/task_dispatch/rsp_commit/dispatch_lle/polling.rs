@@ -7,6 +7,8 @@ thread_local! {
 
 pub(super) struct PollingTask {
     pub owner: RspInterpreterOwner,
+    /// What DMEM named when the run started, for the audio stage census.
+    pub audio_task: bool,
     pub input: RspPoll,
     pub state: fn64_audio::rsp::runtime::RspMachineState,
     pub recognize_graphics_microcode: bool,

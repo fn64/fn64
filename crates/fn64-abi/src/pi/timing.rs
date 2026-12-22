@@ -1000,8 +1000,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     }
                 }
                 DeviceNotification::AiDmaComplete(request) => {
-                    // SAFETY: `runtime_rdram` is the registered process allocation.
-                    unsafe { crate::ai_stages::note_ai_completed(host.runtime_rdram, request) };
+                    crate::ai_stages::note_ai_completed(host, request);
                     if host_owns_interrupts {
                         const OS_EVENT_AI: u32 = 6;
                         events.push(ReadyNotification::External(ExternalEvent::OsEvent(
@@ -1010,8 +1009,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     }
                 }
                 DeviceNotification::AiDmaStarted(start) => {
-                    // SAFETY: `runtime_rdram` is the registered process allocation.
-                    unsafe { crate::ai_stages::note_ai_started(host.runtime_rdram, start.id) };
+                    crate::ai_stages::note_ai_started(host, start.id);
                     crate::task_dispatch::notify_audio_dma_started(start);
                 }
                 DeviceNotification::SiDmaComplete(request) => {
