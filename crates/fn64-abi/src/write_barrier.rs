@@ -73,6 +73,12 @@
 //! the barrier simply being off. There is no configuration in which a boundary
 //! is decided by neither the barrier nor the scan.
 //!
+//! # Hosts
+//!
+//! The `mmap` allocation, the `sigaction` handler and its struct layouts are
+//! Darwin's, so they exist only on macOS. Every other host resolves to
+//! [`BarrierMode::MemcmpScan`] with a heap [`ProcessRdram`].
+//!
 //! # Signal-handler discipline
 //!
 //! The handler runs on the guest store path, on a `corosensei` coroutine stack,
@@ -88,19 +94,30 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+/// Whether this host has an MMU barrier implementation.
+const MMU_BARRIER_SUPPORTED: bool = cfg!(target_os = "macos");
+
 // The `mprotect` and `mmap` surface, declared rather than pulled in as a
-// dependency. `fn64-abi` links no libc crate today and this is four symbols.
+// dependency.
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
+#[cfg(target_os = "macos")]
 const MAP_PRIVATE: i32 = 0x0002;
+#[cfg(target_os = "macos")]
 const MAP_ANON: i32 = 0x1000;
+#[cfg(target_os = "macos")]
 const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
 
+#[cfg(target_os = "macos")]
 const SIGSEGV: i32 = 11;
+#[cfg(target_os = "macos")]
 const SIGBUS: i32 = 10;
+#[cfg(target_os = "macos")]
 const SA_SIGINFO: i32 = 0x0040;
+#[cfg(target_os = "macos")]
 const SA_ONSTACK: i32 = 0x0001;
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
@@ -109,11 +126,23 @@ extern "C" {
     fn getpagesize() -> i32;
 }
 
+/// Never reached: without a mapping or a handler nothing is ever protected.
+/// Reports failure so that a path which did reach it would poison and scan.
+///
+/// # Safety
+///
+/// Touches no memory; `unsafe` only to match the macOS declaration.
+#[cfg(not(target_os = "macos"))]
+unsafe fn mprotect(_addr: *mut u8, _len: usize, _prot: i32) -> i32 {
+    -1
+}
+
 /// Darwin's `struct sigaction`, in the layout `sigaction(2)` expects.
 ///
 /// Declared here rather than taken from a libc crate because the barrier needs
 /// exactly this one structure. The field order is `__sigaction_u` (the handler
 /// union), `sa_mask`, `sa_flags` -- `/usr/include/sys/signal.h`.
+#[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SigAction {
@@ -134,6 +163,7 @@ pub struct PageAlignedRdram {
     /// Bytes the caller asked for.
     len: usize,
     /// Bytes actually mapped -- `len` rounded up to a page.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     mapped: usize,
 }
 
@@ -149,29 +179,37 @@ impl PageAlignedRdram {
     /// `mmap` of anonymous memory is guaranteed zero-filled, which is what the
     /// `vec![0; len]` this replaces relied on.
     ///
-    /// Returns `None` if the mapping fails. The caller must then fall back to a
+    /// Returns `None` if the mapping fails, and always on a host without an MMU
+    /// barrier. The caller must then fall back to a
     /// heap allocation and run without a barrier -- the guard's scan is
     /// unconditional, so that lane is exactly today's behaviour.
     pub fn new(len: usize) -> Option<Self> {
         assert!(len > 0, "process RDRAM allocation must be nonempty");
-        let page = page_size();
-        let mapped = len.div_ceil(page) * page;
-        // SAFETY: a fresh anonymous private mapping; no fixed address, no file.
-        let base = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                mapped,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if base.is_null() || base == MAP_FAILED {
-            return None;
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
-        debug_assert_eq!(base as usize % page, 0, "mmap returned an unaligned page");
-        Some(Self { base, len, mapped })
+        #[cfg(target_os = "macos")]
+        {
+            let page = page_size();
+            let mapped = len.div_ceil(page) * page;
+            // SAFETY: a fresh anonymous private mapping; no fixed address, no file.
+            let base = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    mapped,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if base.is_null() || base == MAP_FAILED {
+                return None;
+            }
+            debug_assert_eq!(base as usize % page, 0, "mmap returned an unaligned page");
+            Some(Self { base, len, mapped })
+        }
     }
 
     /// The base pointer, which is page-aligned.
@@ -210,6 +248,7 @@ impl Drop for PageAlignedRdram {
         // would be unmapped just the same, but leaving the barrier armed over
         // memory that is about to be recycled by the allocator is how a stray
         // fault ends up somewhere unexplainable.
+        #[cfg(target_os = "macos")]
         // SAFETY: our own mapping, whole length.
         unsafe {
             mprotect(self.base, self.mapped, PROT_READ | PROT_WRITE);
@@ -300,7 +339,15 @@ impl std::ops::DerefMut for ProcessRdram {
     }
 }
 
+/// Nominal granule on a host without an MMU barrier: nothing is protected
+/// there, so no caller depends on the real page size.
+#[cfg(not(target_os = "macos"))]
+pub fn page_size() -> usize {
+    4096
+}
+
 /// Host page size, read once.
+#[cfg(target_os = "macos")]
 pub fn page_size() -> usize {
     static SIZE: AtomicUsize = AtomicUsize::new(0);
     let cached = SIZE.load(Ordering::Relaxed);
@@ -448,8 +495,8 @@ pub enum BarrierMode {
     /// page tracking (default in play mode).
     Mprotect,
     /// Full-region `memcmp` baseline scan (explicit opt-out via
-    /// `FN64_MPROTECT_BARRIER=0|false|no|off|""`, or fallback when `mprotect`
-    /// is unavailable).
+    /// `FN64_MPROTECT_BARRIER=0|false|no|off|""`, and the only mode on hosts
+    /// other than macOS).
     MemcmpScan,
 }
 
@@ -472,6 +519,15 @@ impl BarrierMode {
                     Self::MemcmpScan
                 }
             }
+        }
+    }
+
+    /// Demote [`Self::Mprotect`] on a host that has no barrier to run.
+    fn on_host(self, mmu_barrier_supported: bool) -> Self {
+        if mmu_barrier_supported {
+            self
+        } else {
+            Self::MemcmpScan
         }
     }
 }
@@ -568,25 +624,33 @@ impl WriteTracker for ActiveWriteTracker {
 /// whole-region `memcmp` scans are eliminated by default; `fn64-abi`'s own
 /// parallel unit-test binary defaults to [`BarrierMode::MemcmpScan`] unless
 /// `FN64_MPROTECT_BARRIER=1` is explicitly set so parallel test threads do not
-/// race on the single process-wide `SIGSEGV` handler.
+/// race on the single process-wide `SIGSEGV` handler. Hosts other than macOS
+/// always default to [`BarrierMode::MemcmpScan`].
 pub const fn default_barrier_mode() -> BarrierMode {
-    #[cfg(not(test))]
+    #[cfg(all(not(test), target_os = "macos"))]
     {
         BarrierMode::Mprotect
     }
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "macos")))]
     {
         BarrierMode::MemcmpScan
     }
 }
 
 /// Active [`BarrierMode`] resolved once per process from
-/// `FN64_MPROTECT_BARRIER` and [`default_barrier_mode`].
+/// `FN64_MPROTECT_BARRIER` and [`default_barrier_mode`]. A host without an MMU
+/// barrier says so once when the variable asks for one, so an A/B cannot read
+/// two scan lanes as a comparison.
 pub fn active_barrier_mode() -> BarrierMode {
     static MODE: std::sync::OnceLock<BarrierMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let raw = crate::diag_env::diag_env("FN64_MPROTECT_BARRIER");
-        BarrierMode::resolve(raw.as_deref(), default_barrier_mode())
+        let resolved = BarrierMode::resolve(raw.as_deref(), default_barrier_mode());
+        let mode = resolved.on_host(MMU_BARRIER_SUPPORTED);
+        if mode != resolved {
+            eprintln!("[mprotect-barrier] unsupported on this host; using the memcmp scan");
+        }
+        mode
     })
 }
 
@@ -601,7 +665,7 @@ pub fn active_write_tracker() -> ActiveWriteTracker {
 
 /// Whether the hardware `mprotect` barrier is active for this process.
 ///
-/// Defaults to **on** in play mode (`#[cfg(not(test))]`), and can be explicitly
+/// Defaults to **on** in macOS play mode (`#[cfg(not(test))]`), and can be explicitly
 /// disabled for A/B comparison with `FN64_MPROTECT_BARRIER=0` (or `""`/`false`/`no`/`off`).
 pub fn requested() -> bool {
     active_barrier_mode() == BarrierMode::Mprotect
@@ -813,7 +877,9 @@ static STATE: BarrierState = BarrierState {
 /// whatever would have received it -- ordinarily the Rust runtime's, which
 /// prints a segfault diagnosis. Swallowing an unrelated SIGSEGV would turn a
 /// crash with a message into a silent infinite loop.
+#[cfg(target_os = "macos")]
 static PREVIOUS_SEGV: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "macos")]
 static PREVIOUS_BUS: AtomicUsize = AtomicUsize::new(0);
 
 /// `siginfo_t` prefix, far enough to reach `si_addr`.
@@ -821,6 +887,7 @@ static PREVIOUS_BUS: AtomicUsize = AtomicUsize::new(0);
 /// Darwin's layout is `si_signo, si_errno, si_code, si_pid, si_uid, si_status,
 /// si_addr, ...` -- six `int`/`id` words then the faulting address
 /// (`/usr/include/sys/signal.h`). Only `si_addr` is read.
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct SigInfo {
     signo: i32,
@@ -839,6 +906,7 @@ struct SigInfo {
 /// beyond the one syscall. Do not add anything here that could allocate or
 /// take a lock: it runs on the guest store path with the runtime's state
 /// arbitrarily borrowed.
+#[cfg(target_os = "macos")]
 extern "C" fn fault_handler(signal: i32, info: *mut SigInfo, context: *mut u8) {
     let handled = handle_fault(info);
     if handled {
@@ -854,6 +922,7 @@ extern "C" fn fault_handler(signal: i32, info: *mut SigInfo, context: *mut u8) {
 ///
 /// Split out so the "is it ours" decision reads as one expression and the
 /// forwarding path stays out of the fast path.
+#[cfg(target_os = "macos")]
 fn handle_fault(info: *mut SigInfo) -> bool {
     if !STATE.armed.load(Ordering::Relaxed) {
         return false;
@@ -935,6 +1004,7 @@ fn handle_fault(info: *mut SigInfo) -> bool {
 /// `SIG_DFL`, which is not a callable address. Returning after reinstalling
 /// re-executes the faulting instruction, which faults again and is then
 /// delivered to the restored handler.
+#[cfg(target_os = "macos")]
 fn forward(signal: i32, _info: *mut SigInfo, _context: *mut u8) {
     let slot = match signal {
         SIGBUS => &PREVIOUS_BUS,
@@ -953,6 +1023,7 @@ fn forward(signal: i32, _info: *mut SigInfo, _context: *mut u8) {
 /// Install the fault handler exactly once for the process.
 ///
 /// Returns whether the barrier can be used at all.
+#[cfg(target_os = "macos")]
 fn install_handler() -> bool {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INSTALLED.get_or_init(|| {
@@ -979,6 +1050,12 @@ fn install_handler() -> bool {
         }
         true
     })
+}
+
+/// No handler exists for this host, so no barrier is ever usable.
+#[cfg(not(target_os = "macos"))]
+fn install_handler() -> bool {
+    false
 }
 
 /// Boundaries over which per-page fault counts are accumulated before a page
@@ -2512,6 +2589,27 @@ mod tests {
     }
 
     #[test]
+    fn a_host_without_an_mmu_barrier_demotes_mprotect_to_the_scan() {
+        assert_eq!(
+            BarrierMode::Mprotect.on_host(false),
+            BarrierMode::MemcmpScan
+        );
+        assert_eq!(
+            BarrierMode::MemcmpScan.on_host(false),
+            BarrierMode::MemcmpScan
+        );
+        assert_eq!(BarrierMode::Mprotect.on_host(true), BarrierMode::Mprotect);
+        assert_eq!(
+            BarrierMode::MemcmpScan.on_host(true),
+            BarrierMode::MemcmpScan
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs the macOS mmap/sigaction barrier"
+    )]
     fn page_aligned_rdram_starts_on_a_page_and_reads_back_zero() {
         let rdram = PageAlignedRdram::new(8 * 1024 * 1024).expect("mmap");
         assert_eq!(rdram.as_ptr() as usize % page_size(), 0);
@@ -2520,6 +2618,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs the macOS mmap/sigaction barrier"
+    )]
     fn page_aligned_rdram_round_trips_bytes_like_a_boxed_slice() {
         let mut rdram = PageAlignedRdram::new(64 * 1024).expect("mmap");
         for (index, byte) in rdram.iter_mut().enumerate() {

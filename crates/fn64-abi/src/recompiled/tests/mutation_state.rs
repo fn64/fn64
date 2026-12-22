@@ -2672,6 +2672,10 @@ fn assert_barrier_recorded_the_write() {
 /// and the barrier stayed armed, so without poisoning a second read sees an
 /// empty window and accepts the unabsorbed byte.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "needs the macOS mmap/sigaction barrier"
+)]
 fn a_caught_reconcile_mismatch_still_traps_at_the_next_reconcile() {
     let page = crate::write_barrier::page_size();
     let mut rdram = crate::write_barrier::PageAlignedRdram::new(page * 4).expect("mmap");
@@ -2699,6 +2703,10 @@ fn a_caught_reconcile_mismatch_still_traps_at_the_next_reconcile() {
 /// empty change set (#355). `changed_ranges_from_view` consumed the window
 /// and `commit_changed` panicked before adopting it.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "needs the macOS mmap/sigaction barrier"
+)]
 fn a_caught_undeclared_commit_still_reports_the_byte_at_the_next_boundary() {
     let page = crate::write_barrier::page_size();
     let mut rdram = crate::write_barrier::PageAlignedRdram::new(page * 4).expect("mmap");
