@@ -270,18 +270,16 @@ def frozen_criteria(plan: Plan) -> dict:
     return tomllib.loads(data.decode())
 
 
+def normalized_rom(data: bytes) -> bytes:
+    try:
+        return save_manifest.normalize_rom(data)
+    except save_manifest.SourceError as e:
+        raise Reject(Code.CONTENT_MISMATCH, str(e)) from None
+
+
 def normalized_rom_sha256(data: bytes) -> str:
-    """The digest run.json carries: big-endian bytes, as fn64_discover_core::rom::normalize."""
-    swap = {b"\x80\x37\x12\x40": None, b"\x37\x80\x40\x12": 2, b"\x40\x12\x37\x80": 4}
-    if data[:4] not in swap or len(data) % 4:
-        raise Reject(Code.CONTENT_MISMATCH, "not a ROM image")
-    width = swap[data[:4]]
-    if width:
-        out = bytearray(len(data))
-        for i in range(width):
-            out[i::width] = data[width - 1 - i::width]
-        data = bytes(out)
-    return sha256(data)
+    """The digest run.json carries."""
+    return sha256(normalized_rom(data))
 
 
 def check_policy(data: bytes, plan: Plan) -> None:
@@ -295,9 +293,9 @@ def check_policy(data: bytes, plan: Plan) -> None:
         raise Reject(Code.SEED_MISMATCH)
 
 
-def check_save_manifest(data: bytes) -> None:
+def parse_save_manifest(data: bytes) -> save_manifest.Manifest:
     try:
-        save_manifest.validate(data)
+        return save_manifest.Manifest(data)
     except save_manifest.SourceError as e:
         raise Reject(Code.SAVE_MANIFEST_INVALID, str(e)) from None
 
@@ -450,6 +448,8 @@ class Captures:
 
     def __init__(self, plan: Plan, allow: Allowlist, crit: dict, run_dir: Path):
         self.plan, self.allow, self.crit, self.run_dir = plan, allow, crit, run_dir
+        self.save_manifests: dict[str, save_manifest.Manifest] = {}
+        self.expected_saves: dict[tuple[str, str], save_manifest.Expected] = {}
 
     def panel(self) -> dict:
         return {"schema": PANEL_SCHEMA, "cohorts": {c: {rom: self.allow.roms[rom][1] for rom in roms}
@@ -497,12 +497,19 @@ class Captures:
                 require(sha256(self.pin(sha).read_bytes()) == sha, Code.CONTENT_MISMATCH, str(self.pin(sha)))
             check_policy(self.pin(arm.policy_id).read_bytes(), self.plan)
             if arm.save_manifest_id is not None:
-                check_save_manifest(self.pin(arm.save_manifest_id).read_bytes())
+                self.save_manifests[arm.save_manifest_id] = parse_save_manifest(
+                    self.pin(arm.save_manifest_id).read_bytes())
 
     def check_roms(self) -> None:
         for _, rom in self.plan.pairs():
             path, sha = self.allow.roms[rom]
-            require(normalized_rom_sha256(read_input(path)) == sha, Code.CONTENT_MISMATCH, rom)
+            data = normalized_rom(read_input(path))
+            require(sha256(data) == sha, Code.CONTENT_MISMATCH, rom)
+            for manifest_id, manifest in self.save_manifests.items():
+                try:
+                    self.expected_saves[manifest_id, rom] = manifest.expect(data)
+                except save_manifest.SourceError as e:
+                    raise Reject(Code.CONTENT_MISMATCH, f"{rom}: {e}") from None
 
     def root(self, arm: str, rom: str) -> Path:
         return self.run_dir / "captures" / arm / rom
@@ -536,9 +543,9 @@ class Captures:
                     or run.get("target_fields") != target or run.get("mute_from") != mute
                     or run.get("cap_secs") != CAP_SECS):
                 raise Reject(Code.CAPTURE_STALE, f"{where}: record names other inputs")
-        if "trace" in run or stage_d.SAVE_REJECTED in run:
-            if not stage_d.save_binding_matches(run, self.plan.arms[arm].save_manifest_id, expected["rom_sha256"]):
-                raise Reject(Code.CAPTURE_STALE, f"{where}: record has another save binding")
+        manifest_id = self.plan.arms[arm].save_manifest_id
+        if not stage_d.save_binding_matches(run, manifest_id and self.expected_saves[manifest_id, rom]):
+            raise Reject(Code.CAPTURE_STALE, f"{where}: record has another save binding")
         return run
 
     def replay(self, args, gate: stage_d.Gate, arm: str, rom: str) -> None:
@@ -567,6 +574,7 @@ class Captures:
 
     def observe(self, arm: str, rom: str) -> Observation:
         records = stage_d.replay(self.crit, lambda *role: self.load(arm, rom, *role))
+        require(stage_d.same_save_binding(records), Code.CAPTURE_STALE, f"{self.root(arm, rom)}: roles disagree")
         verdict = stage_d.verdict(*records, self.crit)
         present = [r for r in records if r is not None]
         driven, *muted = records
@@ -672,6 +680,8 @@ def cmd_run(args, captures: Captures) -> None:
 def cmd_analyze(captures: Captures) -> int:
     captures.check_pins()
     plan = captures.plan
+    if plan.axis == HARDWARE and not captures.expected_saves:
+        captures.check_roms()  # the expected bindings come from the ROM headers
     observed = {(c, rom): {arm: captures.observe(arm, rom) for arm in ARMS} for c, rom in plan.pairs()}
     summary = summarize(plan, observed)
     stage_d.write_json(captures.run_dir / "rows.json", [

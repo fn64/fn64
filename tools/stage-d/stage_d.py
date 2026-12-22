@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import hashlib
 import json
 import os
 import random
@@ -251,21 +250,20 @@ def responds(
     }
 
 
-def save_binding_matches(run: dict, manifest_id: str | None, rom_sha256: str | None) -> bool:
-    """Does this record carry the save binding its launch asked for? A neutral one carries none.
-    `rom_sha256` is the normalized digest, or None for a crash before the boot reported one."""
-    if manifest_id is None:
-        return "save_binding" not in run and SAVE_REJECTED not in run
+def save_binding_matches(run: dict, expected: save_manifest.Expected | None) -> bool:
+    """Does this record carry the save binding its launch asked for? `expected` is None for a neutral
+    launch, whose records carry none. Neither does one written before or without the probe's state."""
     if SAVE_REJECTED in run:
-        return "trace" not in run
-    b = run.get("save_binding")
-    if not isinstance(b, dict) or b.get("manifest_digest") != manifest_id:
-        return False
-    if rom_sha256 is not None and b.get("input_digest") != rom_sha256:
-        return False
-    if b.get("resolution_state") == "unresolved":
-        return b.get("matched_tuple") is None and b.get("effective_profile") == b.get("neutral_profile")
-    return b.get("resolution_state") == "declared" and b.get("matched_tuple") is not None
+        return (expected is not None and expected.fields is None and "trace" not in run
+                and "save_binding" not in run and run.get("crash") is None and isinstance(run[SAVE_REJECTED], str))
+    if expected is None or "trace" not in run:
+        return "save_binding" not in run
+    return expected.accepts(run.get("save_binding"), crashed=bool(run.get("crash")))
+
+
+def same_save_binding(records) -> bool:
+    """One ROM resolves alike in every role, including the neutral profile only the boot can tell."""
+    return len({json.dumps(r.get("save_binding"), sort_keys=True) for r in records if r and "trace" in r}) <= 1
 
 
 def save_resolution(driven: dict | None) -> str | None:
@@ -572,10 +570,33 @@ def bind_out(out: Path, manifest: Path | None) -> Path | None:
     return pin
 
 
+def check_save_bindings(out: Path, sel: list[dict]) -> str | None:
+    """Refuse `out` if a record there is not what its save manifest, or none, binds for its ROM.
+    Returns the manifest digest of a declared-hardware directory."""
+    pin = out / SAVE_MANIFEST_PIN
+    try:
+        manifest = save_manifest.Manifest(pin.read_bytes()) if pin.exists() else None
+        for e in sel:
+            root = out / "runs" / e["sha256"][:12]
+            records = [r for role in ("driven", "control", "probe") if (r := load_run(root / role / "run.json"))]
+            if not records:
+                continue
+            expected = None
+            if manifest is not None:
+                expected = manifest.expect(save_manifest.normalize_rom(Path(e["path"]).read_bytes()))
+            if not all(save_binding_matches(r, expected) for r in records) or not same_save_binding(records):
+                raise SystemExit(f"stage_d: {root}: a record was made under another save binding")
+    except (OSError, save_manifest.SourceError) as e:
+        raise SystemExit(f"stage_d: cannot check save bindings: {e}") from None
+    return manifest.digest if manifest else None
+
+
 def cmd_run(args) -> None:
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
     args.save_manifest = bind_out(args.out, args.save_manifest)
+    if args.save_manifest is not None:
+        check_save_bindings(args.out, sel)
     gate = Gate(args.max_parallel, args.load_ceiling)
     args.run_slot = run_slot_prefix()
     threads = []
@@ -628,8 +649,7 @@ def timing_check(run_dirs: list[Path], out: Path) -> dict:
 def cmd_analyze(args) -> None:
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
-    pin = args.out / SAVE_MANIFEST_PIN
-    manifest_id = hashlib.sha256(pin.read_bytes()).hexdigest() if pin.exists() else None
+    manifest_id = check_save_bindings(args.out, sel)
     # The ledger and the scoreboard read the unprefixed names, so they never see declared hardware.
     prefix = "" if manifest_id is None else "hardware-"
     verdicts = {}
@@ -637,10 +657,6 @@ def cmd_analyze(args) -> None:
     for e in sel:
         root = args.out / "runs" / e["sha256"][:12]
         records = [load_run(root / role / "run.json") for role in ("driven", "control", "probe")]
-        for r in records:
-            bound = r is not None and ("trace" in r or SAVE_REJECTED in r)
-            if bound and not save_binding_matches(r, manifest_id, r.get("rom_sha256")):
-                raise SystemExit(f"stage_d: {root}: a record was made under another save binding")
         verdicts[e["sha256"]] = verdict(*records, crit)
         resolutions[save_resolution(records[0]) or "unknown"] += 1
     write_json(args.out / f"{prefix}verdicts.json", verdicts)

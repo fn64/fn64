@@ -88,7 +88,8 @@ combined with `--save-type`, before any manifest, ROM or save is opened.
 
 The source is ares's `mia/medium/nintendo-64.cpp` (ISC) at the commit pinned in
 the script; `generate` checks its SHA-256. The manifest lists cartridge IDs, so
-keep it out of git (`docs/CLEAN-ROOM.md`). It is JSON:
+keep it out of git (`docs/CLEAN-ROOM.md`). It is JSON in
+UTF-8 without a BOM:
 
     {"schema": "fn64.stage-d.save-manifest.v1", "source_digest": "<sha256 of the source>", "rows": [
     {"code": "ZQ1", "region": 74, "revision": 2, "saves": [{"device": "eeprom", "bytes": 2048}]}
@@ -114,7 +115,12 @@ empty.
 
 `run.json` gains `save_binding`: `source_digest`, `manifest_digest`,
 `input_digest` (normalized ROM), `matched_tuple`, `neutral_profile`,
-`resolution_state` and `effective_profile`.
+`resolution_state` and `effective_profile`. On resume and on analysis,
+`stage_d.py` and `paired.py` work out what each ROM must bind from the pinned
+manifest and the ROM's header, and refuse a record that differs in any field.
+Only the boot knows the neutral profile, so that field must be `SramBanked` or
+`FlashRam` and the same in every role. Analyzing declared hardware therefore
+needs the ROM files.
 
 `generate` lists every code the source names, for each region in its region
 switch and for revisions 0 to `--max-revision` (7). A cartridge the source

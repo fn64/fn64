@@ -309,9 +309,14 @@ def validate(data: bytes) -> dict:
     def byte(value) -> bool:
         return type(value) is int and 0 <= value <= 255
 
+    def integer(text: str) -> int:
+        need(not text.startswith("-"), "negative number")  # serde_json refuses -0 as an integer too
+        return int(text)
+
     try:
-        doc = json.loads(data, object_pairs_hook=unique)
-    except ValueError as e:
+        # json.loads would guess UTF-16 and UTF-32 and skip a BOM if given bytes; the probe does not.
+        doc = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_int=integer)
+    except (ValueError, RecursionError) as e:
         raise SourceError(str(e)) from None
     need(isinstance(doc, dict) and doc.get("schema") == SCHEMA, f"schema is not {SCHEMA}")
     need(set(doc) == {"schema", "source_digest", "rows"} and isinstance(doc["rows"], list), "unknown or missing field")
@@ -332,6 +337,70 @@ def validate(data: bytes) -> dict:
         need(key not in seen, f"row {i}: tuple already declared")
         seen.add(key)
     return doc
+
+
+# ---------------------------------------------------------------- what a run must bind
+
+# `fn64_runtime::SaveType` names. A declaration not listed here has none, so the probe refuses it.
+PROFILES = {("eeprom", 512): "Eeprom4k", ("eeprom", 2048): "Eeprom16k", ("sram", 32 << 10): "SramBanked",
+            ("flash", 128 << 10): "FlashRam"}
+NEUTRAL_PROFILES = ("SramBanked", "FlashRam")
+
+
+def normalize_rom(data: bytes) -> bytes:
+    """Big-endian bytes, as fn64_discover_core::rom::normalize."""
+    swap = {b"\x80\x37\x12\x40": None, b"\x37\x80\x40\x12": 2, b"\x40\x12\x37\x80": 4}
+    if data[:4] not in swap or len(data) % 4:
+        raise SourceError("not a ROM image")
+    width = swap[data[:4]]
+    if not width:
+        return data
+    out = bytearray(len(data))
+    for i in range(width):
+        out[i::width] = data[width - 1 - i::width]
+    return bytes(out)
+
+
+@dataclass(frozen=True)
+class Expected:
+    """The `save_binding` one ROM's records must carry under one manifest. `fields` is None when the
+    probe must refuse the ROM instead."""
+    fields: dict | None
+
+    def accepts(self, binding, crashed: bool) -> bool:
+        """Every field, by value and JSON type. Only the boot knows the neutral profile, so that one
+        is checked for being a neutral profile; it is null only when the boot itself then fails."""
+        if self.fields is None or not isinstance(binding, dict):
+            return False
+        neutral = binding.get("neutral_profile")
+        if not (neutral is None and crashed) and not (isinstance(neutral, str) and neutral in NEUTRAL_PROFILES):
+            return False
+        want = {"effective_profile": neutral} | self.fields | {"neutral_profile": neutral}
+        # As text, because in Python True == 1 == 1.0.
+        return json.dumps(binding, sort_keys=True) == json.dumps(want, sort_keys=True)
+
+
+class Manifest:
+    def __init__(self, data: bytes):
+        doc = validate(data)
+        self.digest, self.source_digest = hashlib.sha256(data).hexdigest(), doc["source_digest"]
+        self.rows = {(r["code"].encode(), r["region"], r["revision"]): r["saves"][0] for r in doc["rows"]}
+
+    def expect(self, rom: bytes) -> Expected:
+        """`rom` is normalized."""
+        if len(rom) < 0x40:
+            raise SourceError("shorter than a ROM header")
+        code, region, revision = rom[0x3b:0x3e], rom[0x3e], rom[0x3f]
+        fields = {"source_digest": self.source_digest, "manifest_digest": self.digest,
+                  "input_digest": hashlib.sha256(rom).hexdigest()}
+        save = self.rows.get((code, region, revision))
+        if save is None:
+            return Expected(fields | {"matched_tuple": None, "resolution_state": "unresolved"})
+        profile = PROFILES.get((save["device"], save["bytes"]))
+        if profile is None:
+            return Expected(None)
+        return Expected(fields | {"matched_tuple": [list(code), region, revision], "resolution_state": "declared",
+                                  "effective_profile": profile})
 
 
 def main(argv: list[str] | None = None) -> int:
