@@ -309,6 +309,13 @@ class Replays(Fixture):
         self.assertEqual({(c.args[0].cap_secs, tuple(c.args[0].run_slot)) for c in capture.call_args_list},
                          {(900, tuple(RUN_SLOT))})
 
+    def test_parallel_and_load_defaults_and_upper_bound(self):
+        self.add_rom("cohort-01", "unread", "unread")
+        for extra, expected in (([], (6, 20.0)), (["--max-parallel", "6", "--load-ceiling", "24"], (6, 24.0))):
+            with self.subTest(extra=extra), mock.patch.object(stage_d, "Gate", wraps=stage_d.Gate) as gate:
+                self.assertEqual(self.command("run", *extra), 0)
+                gate.assert_called_once_with(*expected)
+
 
 class CaptureRejections(Fixture):
     def setUp(self):
@@ -613,7 +620,7 @@ class PlanRejections(Fixture):
 
     def test_usage_errors_do_not_echo_arguments(self):
         for extra in (["--rom", str(self.src / "title-1.z64")], ["--load-ceiling", "24.5"], ["--load-ceiling", "nan"],
-                      ["--load-ceiling", "0"], ["--max-parallel", "3"]):
+                      ["--load-ceiling", "0"], ["--max-parallel", "0"], ["--max-parallel", "7"]):
             self.assertEqual(self.command("run", *extra), paired.EXIT_USAGE)
 
     def test_unexpected_failure_keeps_its_traceback_private(self):

@@ -33,9 +33,9 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
     python3 tools/stage-d/stage_d.py analyze
     python3 tools/stage-d/stage_d.py scoreboard --summary-json LATEST-SUMMARY.json
 
-`run` keeps at most `--max-parallel` (2) captures going under `nice -n 10`.
+`run` keeps at most `--max-parallel` (6) captures going under `nice -n 10`.
 It starts a new one only while the 1-minute load average is under
-`--load-ceiling` (14). Each capture also holds one Studio `run` slot
+`--load-ceiling` (20). Each capture also holds one Studio `run` slot
 (`build-slot.mjs exec --pool run`) for its whole life, so the pool's FIFO
 and shared cap apply. The wall backstop adds twice the slot wait, because the
 pool may wait that long for load admission and again for a slot; a capture
@@ -116,7 +116,7 @@ the one `run.json` records:
     python3 tools/stage-d/paired.py analyze --manifest m.json --allowlist a.json
 
 `check` opens those two files and nothing else. `run` takes `--max-parallel`
-(1 or 2) and `--load-ceiling` (14, at most 24). The CPU cap is fixed at 900 s.
+(1 to 6, default 6) and `--load-ceiling` (20, at most 24). The CPU cap is fixed at 900 s.
 The run slot is required, and `run` refuses any `FN64_*` or `RECOMP_*` variable
 except `FN64_RUN_SLOT_CLI`, since no identity would show its effect.
 

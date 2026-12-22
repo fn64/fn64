@@ -44,7 +44,7 @@ CRITERIA_PATH = stage_d.HERE / "criteria.toml"
 SCORER_PATHS = (Path(__file__).resolve(), stage_d.HERE / "stage_d.py")
 CAP_SECS = 900
 NICE = 10
-MAX_PARALLEL = 2
+MAX_PARALLEL = 6
 MAX_LOAD_CEILING = 24.0
 ARMS = ("control", "candidate")
 TIERS = ("d0", "d1", "d2")
@@ -685,7 +685,7 @@ def main(argv: list[str] | None = None, root: Path = PRIVATE_ROOT) -> int:
         p.add_argument("--allowlist", required=True)
         if name == "run":
             p.add_argument("--max-parallel", type=int, default=MAX_PARALLEL, choices=range(1, MAX_PARALLEL + 1))
-            p.add_argument("--load-ceiling", type=load_ceiling, default=14.0, help=f"at most {MAX_LOAD_CEILING:g}")
+            p.add_argument("--load-ceiling", type=load_ceiling, default=20.0, help=f"at most {MAX_LOAD_CEILING:g}")
     args = ap.parse_args(argv)
     # The probe inherits this, so everything it writes is private from the start.
     umask = os.umask(0o077)
