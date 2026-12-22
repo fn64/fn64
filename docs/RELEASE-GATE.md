@@ -878,6 +878,11 @@ native archives, `framebuffer`, `audio`, `memory`, `unsupported_instrumentation`
 all 13 `closure` counts, `execution_destinations`, and all RSP/RDP payload
 digests remained byte-for-byte identical.
 
+On 2026-12-22 the Studio SDK 27.3 v37 comparison after the PIF rejection
+change differed only in `unsupported_instrumentation.sha256` and the derived
+`report_sha256`. The new registry digest matches the generated runtime table
+for returned Joybus errors. Archive identities and all artifact digests matched.
+
 On 2026-12-16 the synthetic device image grew from 10,192 to 10,193 bytes
 for the absent PI write tag. Only the schema, DeviceState size and digest,
 artifact root and report hash changed. The cycle, four remaining channels,

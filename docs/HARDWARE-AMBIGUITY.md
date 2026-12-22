@@ -913,3 +913,30 @@ that path.
   surveyed for #941 are not listed here.
 - **Capture.** On hardware, fill each channel's receive bytes with a distinct
   value, run `0x00` and `0xFF` with one pad attached, and dump PIF RAM.
+
+## 20. PIF error flag for unknown commands and unexpected lengths
+
+- **Decision.** In `crates/fn64-abi/src/si/mod.rs`, a Joybus handshake whose
+  command or `(TX, RX)` lengths the connected device does not model sets RX flag
+  `0x40`, leaves the receive bytes and device state unchanged, records
+  `abi.si.pif-command-XX` as a returned error, and continues with the next
+  channel. The same handshake with no device connected sets `0x80`. A handshake
+  that does not fit in `pif_ram[..63]` ends the walk with no flag.
+- **Evidence.** Public `n64brew.dev` `PIF-NUS` ("RX byte: special flags") gives
+  `0x80` as no device and `0x40` as a timeout, including an RX length longer
+  than the reply and a command the device does not understand. Its "Joybus
+  frame" section says an incomplete handshake is ignored and aborts parsing;
+  ISC `ares` (`n64/pif/hle.cpp`, `joyParse`) also drops it unflagged.
+- **Alternatives and capture.** The sources disagree or stop short on three
+  points:
+  1. `ares` `joyRun` sets `0x80`, not `0x40`, when a connected device rejects a
+     command.
+  2. `ares` accepts some unexpected lengths. A controller read or status with a
+     short RX returns a truncated reply without a flag, extra TX bytes are
+     ignored, and a controller read with RX above 4 returns data plus `0x40`.
+     fn64 flags all of these and returns no data, so a malformed read never
+     consumes authoritative input.
+  3. Neither source states whether RX length 0 can time out. fn64 flags it.
+
+  Settle by capturing PIF RAM on real N64 hardware for an unknown command,
+  RX lengths 0, 1, 3, 5 and TX length 2 on a controller and an EEPROM.

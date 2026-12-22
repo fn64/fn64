@@ -39,7 +39,7 @@
   "artifact_root_sha256": "a70bd7692022a71e7835618df3f1418acd8a83e76c6500c9bedb235143bedb1b",
   "unsupported_instrumentation": {
     "schema": "fn64.unsupported-instrumentation.v1",
-    "sha256": "3914d8875574ec7f6c8a051fb22c464f5710f756910cfa4e0a15ec0a8b19c5e6"
+    "sha256": "25cb560043dcc5857e41ce12607cea8f5bbb923546569cb4e0002a4f4359822c"
   },
   "closure": [
     {
@@ -190,5 +190,5 @@
       }
     ]
   },
-  "report_sha256": "3cd4415a37cf2fceb4db8a5ff1b4c90a70244ae0261acc5290de3078072624b3"
+  "report_sha256": "bd17c2609d122851b9704a64676813d22781c3dc6f29168ead2cc9a4adc482a9"
 }

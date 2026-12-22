@@ -3511,8 +3511,10 @@ batch counting loops.
   explicit channel addressing and both paths observe the same `PifModel` port
   identities and input. Provenance: public libultra Programming Manual Chapter
   26, “Controller Manager,” plus the public `osContSetCh` function page. Raw
-  controller query/read commands are implemented; other raw PIF device commands
-  remain loud gaps. The manual also describes approximate polling-time savings
+  controller query/read commands are implemented; a raw PIF command the
+  connected device does not model sets the channel's RX error flag and records
+  an unsupported event (see [`HARDWARE-AMBIGUITY.md`](HARDWARE-AMBIGUITY.md)
+  #20). The manual also describes approximate polling-time savings
   as channels are removed, but does not provide an exact transfer-cycle
   formula; the fabric's hardware Joybus wire-timing model now varies with the
   active `osContSetCh` channel prefix, while exact PIF MCU dispatch overhead

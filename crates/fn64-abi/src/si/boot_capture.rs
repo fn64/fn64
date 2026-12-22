@@ -83,7 +83,7 @@ impl BootCapturePif {
     }
 
     /// Run the same command walker as a timed SI read. Reject guest packet
-    /// errors before the live executor's loud traps or any response mutation.
+    /// errors the live executor would flag or drop, before any response mutation.
     pub fn execute(&mut self, now: Cycles, ram: &mut [u8; 64]) -> Result<(), BootPifError> {
         let control = ram[PIF_CONTROLLER_CONTROL];
         if control & PIF_CONTROL_CIC6105_CHALLENGE != 0 && control != PIF_CONTROL_CIC6105_CHALLENGE

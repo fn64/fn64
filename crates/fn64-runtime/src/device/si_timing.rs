@@ -140,8 +140,8 @@ pub(crate) fn joybus_frame_wire_us(pif_ram: &[u8; 64]) -> u64 {
         let rx_size = usize::from(raw_rx & PIF_TX_LEN_MASK);
         let next = cursor + 2 + tx_size + rx_size;
         if next > PIF_COMMAND_BLOCK_LEN {
-            // Malformed/overrunning command block; execution traps at
-            // the scheduled deadline.
+            // The PIF aborts parsing at a handshake that does not fit and
+            // never performs it.
             break;
         }
         if skip {
