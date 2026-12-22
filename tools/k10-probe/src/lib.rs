@@ -344,6 +344,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut record_path: Option<PathBuf> = None;
     let mut diag_census_path: Option<PathBuf> = None;
     let mut thread_pcs = false;
+    let mut dynamic_telemetry = true;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -360,6 +361,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             }
             "--device-trace" => device_trace = true,
             "--thread-pcs" => thread_pcs = true,
+            "--no-dynamic-telemetry" => dynamic_telemetry = false,
             "--diag-census" => {
                 diag_census_path = Some(PathBuf::from(args.next().expect("--diag-census path")))
             }
@@ -480,6 +482,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     if device_trace {
         fn64_abi::set_device_trace_enabled(true);
     }
+    fn64_abi::recompiled::set_dynamic_mapped_execution_telemetry_enabled(dynamic_telemetry);
     if thread_pcs {
         fn64_abi::recompiled::set_spin_telemetry_enabled(true);
     }
@@ -695,14 +698,17 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let observed_vi = dts.vi_interrupts.saturating_sub(initial_vi);
     let ds = fn64_abi::device_snapshot();
     let ec = fn64_abi::executor_control_evidence_snapshot();
-    let dyn_telem = fn64_abi::recompiled::copy_dynamic_mapped_execution_telemetry_v1();
-    let dyn_units = dyn_telem.aggregates.len();
-    let dyn_activations: u64 = dyn_telem
-        .aggregates
-        .iter()
-        .map(|a| a.activations)
-        .sum::<u64>()
-        .saturating_add(dyn_telem.dropped_identity_activations);
+    let dyn_telem = dynamic_telemetry
+        .then(fn64_abi::recompiled::copy_dynamic_mapped_execution_telemetry_v1);
+    let dyn_units = dyn_telem.as_ref().map(|telem| telem.aggregates.len());
+    let dyn_activations = dyn_telem.as_ref().map(|telem| {
+        telem
+            .aggregates
+            .iter()
+            .map(|a| a.activations)
+            .sum::<u64>()
+            .saturating_add(telem.dropped_identity_activations)
+    });
     let spin =
         (sample_wait_pc || thread_pcs).then(fn64_abi::recompiled::copy_spin_telemetry_snapshot);
     if vi_fields_pumped < 60 || dts.vi_interrupts == 0 || last_blank || diag_census_path.is_some() {
@@ -867,8 +873,10 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         );
     }
     println!(
-        "[fn64-k10-probe] done: cart={cart_id} vi_fields={vi_fields_pumped} vi_irqs={} blank={last_blank} unique_presents={presented_frames} gfx_tasks={gfx} audio_tasks={aud} dyn_units={dyn_units} dyn_activations={dyn_activations} first_gfx_field={first_gfx} first_nonuniform_field={first_nonuniform} elapsed={elapsed:.2}s fn64_sha={FN64_SHA} dirty={FN64_DIRTY} unsupported_presents={unsupported_presents} outcome={} kernel_authority={kernel_authority} pump_thread_cpu_ms_per_field={}",
+        "[fn64-k10-probe] done: cart={cart_id} vi_fields={vi_fields_pumped} vi_irqs={} blank={last_blank} unique_presents={presented_frames} gfx_tasks={gfx} audio_tasks={aud} dyn_units={} dyn_activations={} first_gfx_field={first_gfx} first_nonuniform_field={first_nonuniform} elapsed={elapsed:.2}s fn64_sha={FN64_SHA} dirty={FN64_DIRTY} unsupported_presents={unsupported_presents} outcome={} kernel_authority={kernel_authority} pump_thread_cpu_ms_per_field={}",
         dts.vi_interrupts,
+        dyn_units.map_or_else(|| "none".to_owned(), |units| units.to_string()),
+        dyn_activations.map_or_else(|| "none".to_owned(), |count| count.to_string()),
         outcome.as_str(),
         pump_thread_cpu_ms_per_field.map_or_else(|| "none".to_owned(), |ms| format!("{ms:.3}")),
     );

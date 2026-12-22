@@ -326,6 +326,13 @@ impl ViFilterConfig {
         )
     }
 
+    pub(crate) const fn without_gamma_dither(self) -> Self {
+        Self {
+            gamma_dither: ViGammaDither::Disabled,
+            ..self
+        }
+    }
+
     pub(crate) const fn format(self) -> ViPixelFormat {
         self.format
     }

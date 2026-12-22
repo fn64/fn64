@@ -69,6 +69,8 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
                           dynamic recognizer
     --device-trace        retain device events for the stall census tail (memory grows with run length)
     --thread-pcs          spin telemetry only: census.thread_pc lines (last dispatch PC, last host call) on every run
+    --no-dynamic-telemetry  time the lane as a player runs it: skip per-block
+                          execution counts; dyn_units and dyn_activations print none
     --diag-census PATH    arm fn64-diag and write its census JSON (docs/UNMODELED-CENSUS.md)
     --field-trace PATH    one row per pump (below)
     --record PATH         JSON run record, schema fn64.k10-probe.run.v1

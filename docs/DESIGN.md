@@ -1815,6 +1815,24 @@ materialize the fixed array for callers that retain the result. Both paths
 share live-word checks, delay-slot translation and execution. Sources:
 `fn64-cpu-runtime/src/fetch.rs` and `fn64-abi/src/recompiled/{runners,live_program}.rs`.
 
+A block that was verified once runs again without repeating its per-instruction
+checks while two things hold. Its static answers (no static entry inside the
+block, no reserved bank) hold for one source bank, entry address and
+`StaticCatalogRevision`, which moves when the active generations change. Its
+words hold for one `CodePageStamp`: the page's declared-write epoch plus a
+count of points where an undeclared writer could have run. The count matters
+because `guest_write_token` sees only declarations, and renderer, HLE and
+C-shim writers declare only watched ranges. `note_external_rdram_writer` moves
+it at every MMIO hook call, new `Rdram` view, mutable backing borrow, renderer
+or HLE publication, dispatch-slice entry and static turn. The TLB needs no key:
+each entry translates the first word live, the other words share its page, and
+a delay slot on the next page is translated and compared every time. Debug
+builds repeat the full checks and assert that they agree.
+
+Per-block execution telemetry is off unless the session calls
+`set_dynamic_mapped_execution_telemetry_enabled`; reading it while it is off
+panics.
+
 #### Post-DMA / post-decompression dynamic host-binding recognition (`dynamic-mapped-runtime`)
 
 Compressed-code titles whose 1 MiB IPL3 boot bank contains only a loader and

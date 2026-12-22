@@ -532,10 +532,13 @@ impl SourceGeometry {
 }
 
 /// Exact single-entry cache for repeated identical VI fields (e.g. 20/30 Hz
-/// games scanned out at 60 Hz). Every input to non-gamma-dithered scanout --
-/// the VI register image, blank/fade/repeat flags, hidden-coverage snapshot
-/// identity, and exact backing-storage bytes -- is verified byte-for-byte
-/// before reusing the scanned RGBA8 output.
+/// games scanned out at 60 Hz). Every input to scanout before gamma dither --
+/// the VI register image, blank/fade/repeat flags, and the exact backing-storage
+/// bytes and hidden coverage of the source span -- is verified before reusing
+/// the scanned RGBA8 output. Coverage is compared by content: drawing the back
+/// buffer publishes a new snapshot while the front buffer's samples stay the
+/// same. Gamma dither draws fresh noise each field, so it is applied to a copy
+/// after the lookup.
 #[derive(Default)]
 pub(crate) struct ViScanoutCache {
     entry: Option<ViScanoutCacheEntry>,
@@ -552,6 +555,7 @@ struct ViScanoutCacheEntry {
     raw_storage: Vec<u8>,
     width: u32,
     height: u32,
+    /// The filtered field before gamma dither.
     rgba8: Vec<u8>,
 }
 
@@ -559,10 +563,13 @@ impl ViScanoutCache {
     fn same_hidden_coverage(
         cached: &Option<std::sync::Arc<RdramHiddenCoverage>>,
         current: Option<&std::sync::Arc<RdramHiddenCoverage>>,
+        source_span: std::ops::Range<usize>,
     ) -> bool {
         match (cached.as_ref(), current) {
             (None, None) => true,
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => {
+                std::sync::Arc::ptr_eq(a, b) || a.same_samples(b, source_span)
+            }
             _ => false,
         }
     }
@@ -710,16 +717,6 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
     };
     admitted_filters(vi).map_err(ViScanoutRefusal::into_error)?;
     let filters = vi.scanout.filters();
-    if filters.gamma_dither {
-        cache.entry = None;
-        return scan_out_guest_rdram_with_pass(
-            pass,
-            vi,
-            memory,
-            hidden_coverage.map(std::sync::Arc::as_ref),
-            deblur,
-        );
-    }
     let Some((geometry, output_width, output_height)) = SourceGeometry::derive(vi, registers)?
     else {
         return scan_out_guest_rdram_with_pass(
@@ -733,7 +730,7 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
     let geometry = geometry.bounded(memory.len(), filters)?;
     let (storage_start, storage_end) = geometry.storage_hull();
     let storage_len = storage_end - storage_start;
-    if let Some(entry) = cache.entry.as_ref() {
+    if let Some(entry) = cache.entry.as_mut() {
         if entry.blanked == vi.blanked
             && entry.fade == vi.fade
             && entry.repeat_line == vi.repeat_line
@@ -743,26 +740,36 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
             && entry.height == output_height
             && entry.storage_start == storage_start
             && entry.raw_storage.len() == storage_len
-            && ViScanoutCache::same_hidden_coverage(&entry.hidden_coverage, hidden_coverage)
+            && ViScanoutCache::same_hidden_coverage(
+                &entry.hidden_coverage,
+                hidden_coverage,
+                storage_start..storage_end,
+            )
             && memory.storage_range_equals(storage_start, &entry.raw_storage)
         {
-            let field = PresentedField {
+            // Release the older snapshot's pages; later lookups match by pointer.
+            entry.hidden_coverage = hidden_coverage.cloned();
+            let mut field = PresentedField {
                 width: entry.width,
                 height: entry.height,
                 rgba8: entry.rgba8.clone(),
                 presentation: vi,
             };
+            if filters.gamma_dither {
+                apply_gamma_dither(&mut field.rgba8, vi.noise_seed);
+            }
             report_field(&field, filters, deblur_flag);
             return Ok(field);
         }
     }
 
-    let field = scan_out_guest_rdram_with_pass(
+    let mut field = scan_out_with_gamma_dither(
         pass,
         vi,
         memory,
         hidden_coverage.map(std::sync::Arc::as_ref),
         deblur,
+        GammaDitherStage::Caller,
     )?;
     let mut raw_storage = cache
         .entry
@@ -783,6 +790,10 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
         height: field.height,
         rgba8: field.rgba8.clone(),
     });
+    if filters.gamma_dither {
+        apply_gamma_dither(&mut field.rgba8, vi.noise_seed);
+    }
+    report_field(&field, filters, deblur_flag);
     Ok(field)
 }
 
@@ -819,6 +830,34 @@ pub(crate) fn scan_out_guest_rdram_with_pass<P: ViScanoutPass>(
     hidden_coverage: Option<&RdramHiddenCoverage>,
     deblur: ViDeblurMode,
 ) -> Result<PresentedField, RenderError> {
+    let field = scan_out_with_gamma_dither(
+        pass,
+        vi,
+        memory,
+        hidden_coverage,
+        deblur,
+        GammaDitherStage::InPass,
+    )?;
+    report_field(&field, vi.scanout.filters(), deblur.is_crisp());
+    Ok(field)
+}
+
+/// Who applies a gamma dither the VI registers ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GammaDitherStage {
+    InPass,
+    /// The caller, which needs the field before the noise.
+    Caller,
+}
+
+fn scan_out_with_gamma_dither<P: ViScanoutPass>(
+    pass: &mut P,
+    vi: ViPresentation,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    hidden_coverage: Option<&RdramHiddenCoverage>,
+    deblur: ViDeblurMode,
+    gamma_dither: GammaDitherStage,
+) -> Result<PresentedField, RenderError> {
     let Some(registers) = vi.scanout.registers() else {
         return Err(RenderError::Backend {
             backend: "render-wgpu-vi-scanout",
@@ -848,12 +887,15 @@ pub(crate) fn scan_out_guest_rdram_with_pass<P: ViScanoutPass>(
             rgba8,
             presentation: vi,
         };
-        report_field(&field, vi.scanout.filters(), false);
         return Ok(field);
     };
 
     let filter_config =
         ViFilterConfig::from_presentation(vi, registers, cpu_source.format, deblur)?;
+    let filter_config = match gamma_dither {
+        GammaDitherStage::InPass => filter_config,
+        GammaDitherStage::Caller => filter_config.without_gamma_dither(),
+    };
     let mut rgba8 = Vec::new();
     let request = ViScanoutRequest {
         source: ViScanoutSource::Cpu(cpu_source),
@@ -868,7 +910,6 @@ pub(crate) fn scan_out_guest_rdram_with_pass<P: ViScanoutPass>(
         rgba8,
         presentation: vi,
     };
-    report_field(&field, vi.scanout.filters(), deblur.is_crisp());
     Ok(field)
 }
 

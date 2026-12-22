@@ -95,6 +95,9 @@ thread_local! {
         Cell::new(None)
     };
     static BLOCK_HOST_BOUNDARY_HISTORY_ENABLED: Cell<bool> = const { Cell::new(true) };
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    static DYNAMIC_EXECUTION_TELEMETRY_ENABLED: Cell<bool> =
+        const { Cell::new(DYNAMIC_EXECUTION_TELEMETRY_DEFAULT) };
     static EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED: Cell<bool> = const { Cell::new(true) };
     static CPU_INSTRUCTION_STORE_TRACE: RefCell<Option<CpuInstructionStoreTraceV1>> = const {
         RefCell::new(None)
@@ -103,6 +106,11 @@ thread_local! {
         RefCell::new(None)
     };
 }
+
+/// Recording costs time on every dynamic block, so a session asks for it. This
+/// crate's unit tests read the telemetry throughout and start with it on.
+#[cfg(feature = "dynamic-mapped-runtime")]
+const DYNAMIC_EXECUTION_TELEMETRY_DEFAULT: bool = cfg!(test);
 
 /// Clear every `recomp-rs` thread-local slot and `fn64-cpu-runtime` host hook
 /// on the calling thread during in-process session teardown.
@@ -121,6 +129,9 @@ pub(crate) fn reset_for_session() {
     BLOCK_HOST_BOUNDARIES.with(|boundaries| boundaries.borrow_mut().clear());
     BLOCK_HOST_BOUNDARY_HISTORY_LIMIT.with(|limit| limit.set(None));
     BLOCK_HOST_BOUNDARY_HISTORY_ENABLED.with(|enabled| enabled.set(true));
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    DYNAMIC_EXECUTION_TELEMETRY_ENABLED
+        .with(|enabled| enabled.set(DYNAMIC_EXECUTION_TELEMETRY_DEFAULT));
     EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED.with(|enabled| enabled.set(true));
     CPU_INSTRUCTION_STORE_TRACE.with(|trace| *trace.borrow_mut() = None);
     RDP_RENDERER_WRITER_TRACE.with(|trace| *trace.borrow_mut() = None);

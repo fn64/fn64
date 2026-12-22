@@ -1788,6 +1788,9 @@ impl CanonicalLiveBlockProgramV1 {
         block_run: fn64_cpu_runtime::BlockRun,
         activations: std::num::NonZeroU32,
     ) {
+        if !DYNAMIC_EXECUTION_TELEMETRY_ENABLED.with(Cell::get) {
+            return;
+        }
         let activations = u64::from(activations.get());
         let charged_instructions = activations * u64::from(block_run.instructions);
         let unsupported_exit = matches!(
@@ -2630,6 +2633,16 @@ impl CanonicalLiveBlockProgramV1 {
                 .resolve_entry_with_generations(target_pc, &generations.borrow());
         }
         self.install.resolve_entry(target_pc)
+    }
+
+    /// The program behind the install never changes; only its generations do.
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn static_catalog_revision(&self) -> fn64_cpu_runtime::StaticCatalogRevision {
+        fn64_cpu_runtime::StaticCatalogRevision::new(
+            self.generations
+                .as_ref()
+                .map_or(0, |generations| generations.borrow().revision()),
+        )
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]

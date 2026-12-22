@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 use crate::decoder::Instruction;
-use crate::execution::{BankId, GuestPc};
+use crate::execution::{BankId, ExecutionKey, GuestPc};
 use crate::fetch::DynamicMappedUnitIdentityV1;
+use crate::runtime::CodePageStamp;
 
 /// Maximum instructions packed into one dynamically-stepped basic block.
 pub const MAX_DYNAMIC_BLOCK_INSTRUCTIONS: usize = 64;
@@ -194,6 +195,33 @@ pub struct DynamicBasicBlockRef<'a> {
     pub lines_spanned: &'a [u8],
 }
 
+/// Identifies one state of the static program and its precompiled generations.
+/// While it is unchanged, `stop_before_pc` and `reserved_by_static_program`
+/// must answer the same for the same argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticCatalogRevision(u64);
+
+impl StaticCatalogRevision {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+/// The static catalog answers a block was admitted under. The entry address is
+/// part of it because KSEG0, KSEG1 and TLB aliases share one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaticAdmission {
+    pub(crate) entry: ExecutionKey,
+    pub(crate) revision: StaticCatalogRevision,
+}
+
+/// What was last proven about one block, and the state it was proven in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockValidation {
+    pub(crate) admission: Option<StaticAdmission>,
+    pub(crate) words: Option<CodePageStamp>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SlabBlockHeader {
     key: BlockKey64,
@@ -250,6 +278,7 @@ pub struct SlabDynamicUnitStore {
     span_slab: Vec<u8>,
     line_slab: Vec<crate::cpi::ICacheLine>,
     headers: Vec<SlabBlockHeader>,
+    validations: Vec<BlockValidation>,
     l1_by_pa0: Box<[Option<UnitIndex>; DYNAMIC_BLOCK_L1_SLOTS]>,
     l2_by_key: HashMap<BlockKey64, UnitIndex>,
     capacity: NonZeroUsize,
@@ -263,6 +292,7 @@ impl SlabDynamicUnitStore {
             span_slab: Vec::new(),
             line_slab: Vec::new(),
             headers: Vec::new(),
+            validations: Vec::new(),
             l1_by_pa0: vec![None; DYNAMIC_BLOCK_L1_SLOTS]
                 .into_boxed_slice()
                 .try_into()
@@ -270,6 +300,16 @@ impl SlabDynamicUnitStore {
             l2_by_key: HashMap::new(),
             capacity,
         }
+    }
+
+    #[inline]
+    pub(crate) fn validation(&self, index: UnitIndex) -> BlockValidation {
+        self.validations[index.as_usize()]
+    }
+
+    #[inline]
+    pub(crate) fn set_validation(&mut self, index: UnitIndex, validation: BlockValidation) {
+        self.validations[index.as_usize()] = validation;
     }
 
     /// Total pre-decoded instructions stored across all basic blocks in the slab.
@@ -345,6 +385,7 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
             line_offset,
             line_len,
         });
+        self.validations.push(BlockValidation::default());
         self.line_slab.extend(lines);
         self.span_slab.extend(spanned);
         self.l2_by_key.insert(key, index);

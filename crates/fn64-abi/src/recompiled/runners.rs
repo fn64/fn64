@@ -809,6 +809,9 @@ pub(super) fn dispatch_unified_catalog_slice(
     let mut blocks = 0u32;
     let mut zero_progress_image_changed_pending = false;
     let census = dispatch_census::enabled();
+    // While this thread was suspended or in a host call, writers holding a raw
+    // RDRAM pointer could run without declaring anything.
+    fn64_cpu_runtime::note_external_rdram_writer();
     macro_rules! finish_slice {
         ($run:expr) => {{
             let run = $run;
@@ -875,6 +878,8 @@ pub(super) fn dispatch_unified_catalog_slice(
                     dispatched.blocks,
                 )?;
                 spin_telemetry::record_pc_turn(entry.pc.get(), dispatched.instructions, false);
+                // Generated code can call host functions that write RDRAM raw.
+                fn64_cpu_runtime::note_external_rdram_writer();
                 fn64_cpu_runtime::BlockRun::new(dispatched.exit, dispatched.instructions)
             }
             UnifiedCatalogTargetV1::Dynamic {
@@ -891,11 +896,12 @@ pub(super) fn dispatch_unified_catalog_slice(
                     .expect("unified dynamic target exists without an installed dynamic catalog");
                 let result = fn64_cpu_runtime::with_mmio_turn(instructions, || {
                     let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
-                    catalog.activate_and_run_basic_block_view(
+                    catalog.activate_and_run_basic_block_view_at_revision(
                         attempted,
                         turn_budget,
                         ctx,
                         mem,
+                        live.static_catalog_revision(),
                         |va| !matches!(live.probe_transfer(source_bank, va.to_guest_pc()), Ok(None)),
                         |bank| live.reserves_bank(bank),
                     )

@@ -941,6 +941,7 @@ pub struct BackedPrecompiledGenerationCatalogV1 {
     catalog: PrecompiledGenerationCatalog,
     backings: Vec<PrecompiledGenerationBackingV1>,
     reserved_banks: Vec<BankId>,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -1074,7 +1075,14 @@ impl BackedPrecompiledGenerationCatalogV1 {
             catalog,
             backings,
             reserved_banks,
+            revision: 0,
         })
+    }
+
+    /// Changes whenever the set of active generations does, so an address
+    /// resolution made at one revision holds until the next.
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Zero-allocation check: whether `[physical_start, physical_end)`
@@ -1409,6 +1417,7 @@ impl BackedPrecompiledGenerationCatalogV1 {
         invalidated.sort_unstable();
         invalidated.dedup();
         if !invalidated.is_empty() {
+            self.revision += 1;
             let generations = &self.catalog.generations;
             self.catalog.active.retain(|active| {
                 invalidated
@@ -1528,6 +1537,7 @@ impl BackedPrecompiledGenerationCatalogV1 {
                     });
                 }
             })?;
+        self.revision += u64::from(resolution.newly_activated || !resolution.retired.is_empty());
         let selected = self
             .catalog
             .generations

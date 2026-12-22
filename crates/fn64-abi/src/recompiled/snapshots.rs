@@ -771,12 +771,27 @@ pub fn copy_canonical_thread_publications_v1() -> Vec<CanonicalThreadPublication
     })
 }
 
+/// Record per-block dynamic execution telemetry on this thread. Off by default
+/// because it costs time on every block; enable it before guest execution, since
+/// earlier activations are not counted.
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub fn set_dynamic_mapped_execution_telemetry_enabled(enabled: bool) {
+    DYNAMIC_EXECUTION_TELEMETRY_ENABLED.with(|installed| installed.set(enabled));
+}
+
 /// Copy bounded source-bound dynamic execution hotness in full-identity order.
 /// Saturation is retained explicitly in the dropped counters. This is
 /// operational promotion input only; it is never merged into static
 /// destination evidence or writer/release authority.
+///
+/// Panics unless [`set_dynamic_mapped_execution_telemetry_enabled`] turned
+/// recording on, rather than return counts that mean "not measured".
 #[cfg(feature = "dynamic-mapped-runtime")]
 pub fn copy_dynamic_mapped_execution_telemetry_v1() -> DynamicMappedExecutionTelemetryV1 {
+    assert!(
+        DYNAMIC_EXECUTION_TELEMETRY_ENABLED.with(Cell::get),
+        "dynamic execution telemetry was not enabled for this session"
+    );
     let live = with_host(|host| host.canonical_recompiled_program.clone())
         .expect("dynamic execution telemetry requires a canonical catalog install");
     assert!(
@@ -1450,6 +1465,13 @@ fn track_catalog_nested_mutation<R>(
     notify: impl Fn(u32, u32),
 ) -> R {
     let transaction = begin_catalog_nested_writer(rdram, "tracked renderer/RSP publication");
+    let operation = |rdram: &mut [u8]| {
+        let result = operation(rdram);
+        // `notify` hears only about watched ranges; dynamic code can be
+        // anywhere.
+        fn64_cpu_runtime::note_external_rdram_writer();
+        result
+    };
     if transaction.is_canonical() {
         let result = operation(rdram);
         transaction.commit_changed_bytes(rdram, notify);

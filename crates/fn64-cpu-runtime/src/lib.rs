@@ -399,7 +399,7 @@ pub use fetch::{run_mapped_bank, run_mapped_bank_with_memory_port};
 pub use dynamic_store::{
     AdmissionDisposition, BlockKey64, BlockTerminatorKind, DecodedDynamicInstr,
     DynamicBasicBlockRef, DynamicUnitStore, GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore,
-    UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+    StaticCatalogRevision, UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
 };
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub use fetch::{
@@ -431,7 +431,7 @@ pub use runtime::{
     discard_interrupt_window_boundary, guest_write_epoch, set_held_thread_switch,
     set_rcp_interrupt_line, take_interrupt_window_boundary, HeldThreadSwitch, RcpInterruptLine,
     take_post_instruction_boundaries, PostInstructionBoundaries,
-    guest_write_token,
+    guest_write_token, note_external_rdram_writer,
     host_section_resident, notify_bootstrap_or_import_write, notify_cpu_instruction_store,
     notify_function_entry, notify_host_abi_write, notify_pi_dma_write, notify_rdp_renderer_write,
     notify_rsp_execution_or_hle_writeback, notify_si_dma_write, notify_sp_dma_write, pause_self,

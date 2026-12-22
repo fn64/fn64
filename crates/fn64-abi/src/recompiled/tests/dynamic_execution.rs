@@ -245,3 +245,69 @@ fn fast_unit_id_path_enforces_capacity_and_handles_sparse_skipped_unit_ids() {
     assert_eq!(updated.activations, 2);
     assert_eq!(updated.charged_instructions, 2);
 }
+
+#[test]
+fn telemetry_records_only_when_enabled() {
+    let live = collector();
+    let runs = synthetic_runs(2);
+    set_dynamic_mapped_execution_telemetry_enabled(false);
+    live.record_dynamic_execution(runs[0].entry, &runs[0]);
+    assert!(std::panic::catch_unwind(copy_dynamic_mapped_execution_telemetry_v1).is_err());
+
+    set_dynamic_mapped_execution_telemetry_enabled(true);
+    live.record_dynamic_execution(runs[1].entry, &runs[1]);
+    let evidence = copy_dynamic_mapped_execution_telemetry_v1();
+    let [recorded] = evidence.aggregates.as_slice() else {
+        panic!("expected only the unit run while enabled");
+    };
+    assert_eq!(recorded.identity, runs[1].identity);
+    assert_eq!(recorded.activations, 1);
+}
+
+/// A renderer publication outside every watched range declares nothing, and
+/// dynamic code can live there.
+#[test]
+fn renderer_write_outside_watched_ranges_reverifies_dynamic_code() {
+    const ADDIU_V0_1: u32 = 0x2402_0001;
+    const ADDIU_V0_99: u32 = 0x2402_0063;
+    let live = collector();
+    let mut catalog = DynamicMappedUnitCatalogV1::new([1; 32]).unwrap();
+    let mut storage = vec![0u8; 0x8000];
+    let len = storage.len();
+    let base = storage.as_mut_ptr();
+    // SAFETY: both views below derive from `base`, `storage` outlives them, and
+    // their uses alternate without overlapping.
+    let mut mem = Rdram::new(unsafe { std::slice::from_raw_parts_mut(base, len) });
+    mem.store_w(0xffff_ffff_8000_5004, ADDIU_V0_1);
+    live.reconcile_before_dispatch(&mem);
+    let mut ctx = RsContext::new();
+    let mut run = |mem: &mut Rdram<'_>| {
+        catalog
+            .activate_and_run_basic_block_view_at_revision(
+                ExecutionKey::new(INSTALL_BANK, GuestPc::new(0x8000_5000)),
+                InstructionBudget::new(16).unwrap(),
+                &mut ctx,
+                mem,
+                fn64_cpu_runtime::StaticCatalogRevision::new(0),
+                |va| va.get() == 0x8000_5008,
+                |_| false,
+            )
+            .unwrap();
+        ctx.r_u32(2)
+    };
+    assert_eq!(run(&mut mem), 1);
+    assert_eq!(run(&mut mem), 1);
+
+    let token = fn64_cpu_runtime::guest_write_token(0x5000, 0x1000);
+    // SAFETY: as above.
+    let raw = unsafe { std::slice::from_raw_parts_mut(base, len) };
+    track_rdp_renderer_mutation(raw, |raw| {
+        raw[0x5004..0x5008].copy_from_slice(&ADDIU_V0_99.to_ne_bytes());
+    });
+    assert_eq!(
+        fn64_cpu_runtime::guest_write_token(0x5000, 0x1000),
+        token,
+        "the scenario needs a renderer write no token reports"
+    );
+    assert_eq!(run(&mut mem), 99);
+}

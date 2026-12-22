@@ -571,6 +571,29 @@ impl RdramHiddenCoverage {
         Self::decode(page[slot % Self::PAGE_SLOTS])
     }
 
+    /// Whether both snapshots hold the same samples for every halfword in
+    /// `bytes`. Snapshots share untouched pages, so this usually compares
+    /// pointers. An absent page and an all-empty one count as different.
+    pub(crate) fn same_samples(&self, other: &Self, bytes: std::ops::Range<usize>) -> bool {
+        if self.layout != other.layout {
+            return false;
+        }
+        let slots = bytes.start / 2..bytes.end.div_ceil(2);
+        (slots.start / Self::PAGE_SLOTS..slots.end.div_ceil(Self::PAGE_SLOTS)).all(|index| {
+            let page = |coverage: &Self| coverage.pages.get(index).and_then(Clone::clone);
+            match (page(self), page(other)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    let base = index * Self::PAGE_SLOTS;
+                    let within = slots.start.max(base) - base
+                        ..slots.end.min(base + Self::PAGE_SLOTS) - base;
+                    Arc::ptr_eq(&a, &b) || a[within.clone()] == b[within]
+                }
+                _ => false,
+            }
+        })
+    }
+
     #[cfg(test)]
     fn insert(&mut self, address: u32, sample: HiddenSample) {
         let slot = self.slot(address).unwrap_or_else(|| {

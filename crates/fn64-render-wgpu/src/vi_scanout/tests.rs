@@ -2779,6 +2779,149 @@ fn cached_vi_scanout_reuses_identical_field_and_invalidates_on_rdram_or_coverage
     }
 }
 
+/// Counts the scanouts a cache did not avoid.
+#[derive(Default)]
+struct CountingPass {
+    inner: CpuViScanoutPass,
+    runs: u32,
+}
+impl ViScanoutPass for CountingPass {
+    fn execute(
+        &mut self,
+        request: super::pass::ViScanoutRequest<'_>,
+        target: PresentTarget<'_>,
+    ) -> Result<super::pass::ViScanoutReceipt, RenderError> {
+        self.runs += 1;
+        self.inner.execute(request, target)
+    }
+}
+
+/// Double buffering: drawing the back buffer republishes hidden coverage while
+/// the front buffer, still on screen, keeps its samples.
+#[test]
+fn cached_vi_scanout_survives_coverage_published_outside_the_source_span() {
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
+    let extent = crate::targets::ColorTargetExtent::try_new(16, 8).unwrap();
+    let front = 0x1000u32;
+    let mut rdram = fresh_rdram();
+    for i in 0..16 * 8 {
+        // A clear low bit makes the stored coverage depend on hidden bits.
+        write_rgba16(&mut rdram, front + i * 2, (i * 0x0246) as u16 & !1);
+    }
+    let publish = |base: &crate::targets::RdramHiddenCoverage, origin: u32, count: u8| {
+        let key = crate::targets::ColorTargetKey::try_new(
+            layout.address(origin).unwrap(),
+            extent,
+            crate::targets::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        let mut visible = Vec::new();
+        let mut coverage = crate::targets::ColorCoverageState::unknown(extent);
+        for i in 0..16 * 8 {
+            let word = memory.read_u16(fn64_runtime::RdramAddr::from_offset(origin + i * 2));
+            visible.extend_from_slice(&word.to_be_bytes());
+            coverage.set_exact(i as usize, crate::Coverage::new(count));
+        }
+        let mut next = base.clone();
+        next.publish(key, &visible, &coverage).unwrap();
+        std::sync::Arc::new(next)
+    };
+    let shown = publish(
+        &crate::targets::RdramHiddenCoverage::new(layout),
+        front,
+        2,
+    );
+    // The same 8 KiB coverage page as the front buffer, then another page.
+    let near = publish(&shown, front + 0x400, 3);
+    let far = publish(&near, 0x10_0000, 3);
+    let front_changed = publish(&far, front, 4);
+
+    let registers = live_registers(
+        0x0001_0012,
+        front,
+        16,
+        0,
+        16,
+        0,
+        16,
+        u32::from(ViScaleAxis::ONE),
+        u32::from(ViScaleAxis::ONE),
+    );
+    let vi = presentation(registers);
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    let mut pass = CountingPass::default();
+    let mut cache = ViScanoutCache::default();
+    for (hidden, runs) in [(&shown, 1), (&near, 1), (&far, 1), (&front_changed, 2)] {
+        let cached = scan_out_guest_rdram_cached_with_pass(
+            &mut pass,
+            vi,
+            &memory,
+            Some(hidden),
+            &mut cache,
+            ViDeblurMode::Reference,
+        )
+        .unwrap();
+        let uncached = scan_out_guest_rdram_with_hidden_coverage(vi, &memory, Some(hidden)).unwrap();
+        assert_eq!(cached.rgba8, uncached.rgba8);
+        assert_eq!(pass.runs, runs);
+    }
+}
+
+/// Repeated fields must reuse the filtered image yet keep fresh dither noise,
+/// byte for byte what an uncached scanout presents.
+#[test]
+fn cached_vi_scanout_reuses_the_filtered_field_under_fresh_gamma_dither() {
+    let origin = 0x1000u32;
+    let (width, height) = (16u32, 8u32);
+    let mut rdram = fresh_rdram();
+    for i in 0..width * height {
+        write_rgba16(&mut rdram, origin + i * 2, (i * 0x0123 + 0x4567) as u16 | 1);
+    }
+    let mut pass = CountingPass::default();
+    let mut cache = ViScanoutCache::default();
+    let mut images = Vec::new();
+    // Gamma dither with and without gamma; dither restoration and divot on.
+    for (status, runs_before) in [(0x0001_0016u32, 0), (0x0001_001e, 2)] {
+        let registers = live_registers(
+            status,
+            origin,
+            width,
+            0,
+            width,
+            0,
+            height * 2,
+            u32::from(ViScaleAxis::ONE),
+            u32::from(ViScaleAxis::ONE),
+        );
+        assert!(registers.filters().gamma_dither);
+        for (field, runs) in [(1u64, 1), (2, 1), (3, 1), (4, 2)] {
+            if field == 4 {
+                write_rgba16(&mut rdram, origin + 8, !(status as u16));
+            }
+            let vi = ViPresentation {
+                noise_seed: field,
+                ..presentation(registers)
+            };
+            let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+            let cached = scan_out_guest_rdram_cached_with_pass(
+                &mut pass,
+                vi,
+                &memory,
+                None,
+                &mut cache,
+                ViDeblurMode::Reference,
+            )
+            .unwrap();
+            let uncached = scan_out_guest_rdram(vi, &memory).unwrap();
+            assert_eq!(cached.rgba8, uncached.rgba8, "status {status:#x} field {field}");
+            assert_eq!(pass.runs, runs_before + runs, "status {status:#x} field {field}");
+            images.push(cached.rgba8);
+        }
+    }
+    assert_ne!(images[0], images[1], "each field draws its own noise");
+}
+
 #[test]
 fn vi_deblur_bypasses_bilinear_blur_and_invalidates_scanout_cache() {
     let origin = 0x1000u32;

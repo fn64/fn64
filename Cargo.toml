@@ -93,5 +93,11 @@ debug = 1
 # binaries carrying its own copy and them referencing one.
 split-debuginfo = "unpacked"
 
+[profile.release]
+# The dynamic lane's per-block path crosses fn64-abi and fn64-cpu-runtime, so
+# use thin LTO to allow inlining across that boundary.
+lto = "thin"
+codegen-units = 1
+
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal-30.0.0" }

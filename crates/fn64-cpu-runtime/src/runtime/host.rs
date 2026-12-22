@@ -301,6 +301,7 @@ struct GuestWriteState {
     boundary_observer: Option<GuestWriteBoundaryObserver>,
     session: u32,
     epoch: u32,
+    external_writers: u64,
     page_epochs: Box<[u32; RDRAM_LEN / 4096]>,
 }
 
@@ -311,6 +312,7 @@ impl GuestWriteState {
             boundary_observer: None,
             session: 0,
             epoch: 0,
+            external_writers: 0,
             page_epochs: vec![0u32; RDRAM_LEN / 4096]
                 .into_boxed_slice()
                 .try_into()
@@ -617,8 +619,9 @@ pub fn set_guest_write_boundary_observer(
     })
 }
 
-/// Session-qualified last-write token for a physical RDRAM range. A caller
-/// may cache successful byte-image verification until this token changes.
+/// Session-qualified last-write token for a physical RDRAM range. It moves only
+/// for declared writes, so it cannot by itself prove the bytes unchanged; see
+/// [`note_external_rdram_writer`].
 pub fn guest_write_token(offset: u32, len: u32) -> u64 {
     assert!(len > 0, "guest-write token range must be nonempty");
     let start = offset as usize / 4096;
@@ -640,6 +643,47 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
             .unwrap_or(0);
         (u64::from(state.session) << 32) | u64::from(page_epoch)
     })
+}
+
+/// Everything that can have changed the bytes of one RDRAM code page: the
+/// page's declared writes, and every point where an undeclared writer could
+/// have run. Equal stamps mean the page is unchanged.
+///
+/// [`guest_write_token`] alone is not enough. It moves only for declared
+/// writes, and renderer, HLE and C-shim writers declare just the bytes they
+/// change inside the watched executable ranges.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodePageStamp {
+    session: u32,
+    page_epoch: u32,
+    external_writers: u64,
+}
+
+/// `None` for a page outside RDRAM, whose bytes no epoch tracks.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline]
+pub(crate) fn code_page_stamp(physical: u32) -> Option<CodePageStamp> {
+    GUEST_WRITE_STATE.with(|state| {
+        let state = state.borrow();
+        Some(CodePageStamp {
+            session: state.session,
+            page_epoch: *state.page_epochs.get(physical as usize >> 12)?,
+            external_writers: state.external_writers,
+        })
+    })
+}
+
+/// Record that code outside the attributed [`Rdram`] stores may have written
+/// RDRAM, so cached instruction verification must be redone.
+///
+/// Reached on every MMIO hook call (a device access can commit DMA, RSP or RDP
+/// work), on every mutable backing borrow and new [`Rdram`] view, and from the
+/// host at the boundaries where it holds a raw RDRAM pointer. It fires no
+/// observer and leaves [`guest_write_token`] and [`guest_write_epoch`] alone.
+#[inline]
+pub fn note_external_rdram_writer() {
+    GUEST_WRITE_STATE.with(|state| state.borrow_mut().external_writers += 1);
 }
 
 /// Session-qualified global guest-write epoch across all of RDRAM. Changes on
@@ -1020,6 +1064,7 @@ impl<'a> Rdram<'a> {
     /// shorter buffers simply make more addresses fall out of bounds (a loud
     /// panic on access) rather than corrupting host memory.
     pub fn new(mem: &'a mut [u8]) -> Self {
+        note_external_rdram_writer();
         Rdram { mem }
     }
 
@@ -1045,6 +1090,7 @@ impl<'a> Rdram<'a> {
     /// `fn64_abi` instead.
     #[doc(hidden)]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        note_external_rdram_writer();
         self.mem
     }
 
@@ -1159,7 +1205,10 @@ impl<'a> Rdram<'a> {
         if !Self::may_be_mmio(vaddr) {
             return None;
         }
-        MMIO_READ.with(|slot| slot.get().and_then(|read| read(vaddr)))
+        let read = MMIO_READ.with(std::cell::Cell::get)?;
+        let word = read(vaddr);
+        note_external_rdram_writer();
+        word
     }
 
     /// Cheap rejection for addresses no MMIO window can claim.
@@ -1203,7 +1252,9 @@ impl<'a> Rdram<'a> {
         let Some(write) = MMIO_WRITE.with(std::cell::Cell::get) else {
             return false;
         };
-        mmio_store_with_rcp_edge(vaddr, || write(vaddr, value))
+        let consumed = mmio_store_with_rcp_edge(vaddr, || write(vaddr, value));
+        note_external_rdram_writer();
+        consumed
     }
 
     #[inline]

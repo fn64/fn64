@@ -19,8 +19,9 @@ use crate::decode;
 use crate::decoder::Instruction;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::dynamic_store::{
-    AdmissionDisposition, BlockKey64, BlockTerminatorKind, DecodedDynamicInstr, DynamicUnitStore,
-    GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore, UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+    AdmissionDisposition, BlockKey64, BlockTerminatorKind, BlockValidation, DecodedDynamicInstr,
+    DynamicUnitStore, GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore, StaticAdmission,
+    StaticCatalogRevision, UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
 };
 use crate::execution::{
     BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
@@ -787,6 +788,36 @@ impl DynamicMappedUnitCatalogV1 {
             ctx,
             mem,
             &mut port,
+            None,
+            stop_before_pc,
+            reserved_by_static_program,
+        )
+    }
+
+    /// [`Self::activate_and_run_basic_block_view`] for a caller that can name
+    /// the static catalog's state. A block already verified at `revision`, with
+    /// its code page unwritten since, runs without repeating the per-instruction
+    /// checks; debug builds repeat them and assert the same answer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_and_run_basic_block_view_at_revision(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        revision: StaticCatalogRevision,
+        stop_before_pc: impl FnMut(GuestVAddr) -> bool,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
+        let mut no_mmio = NoMmio;
+        let mut port = MemoryPort::mmio_only(&mut no_mmio);
+        self.activate_and_run_basic_block_view_with_memory_port(
+            attempted_entry,
+            budget,
+            ctx,
+            mem,
+            &mut port,
+            Some(revision),
             stop_before_pc,
             reserved_by_static_program,
         )
@@ -810,6 +841,7 @@ impl DynamicMappedUnitCatalogV1 {
             ctx,
             mem,
             port,
+            None,
             stop_before_pc,
             reserved_by_static_program,
         )
@@ -824,6 +856,7 @@ impl DynamicMappedUnitCatalogV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
         port: &mut MemoryPort<'_>,
+        revision: Option<StaticCatalogRevision>,
         mut stop_before_pc: impl FnMut(GuestVAddr) -> bool,
         mut reserved_by_static_program: impl FnMut(BankId) -> bool,
     ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
@@ -837,11 +870,25 @@ impl DynamicMappedUnitCatalogV1 {
         let pa0 = PhysicalWordAddr::try_new(primary.physical_address)
             .expect("translated primary instruction PA is word-aligned");
 
+        let current = BlockValidation {
+            admission: revision.map(|revision| StaticAdmission {
+                entry: attempted_entry,
+                revision,
+            }),
+            words: crate::runtime::code_page_stamp(pa0.get()),
+        };
+
         // Fast L1 probe: verify same-page geometry, `stop_before_pc` boundaries,
         // live physical words, and (for cross-page delay slots at page offset
         // 0xffc) live TLB translation before reusing flat-slab decoded instructions.
         let mut l1_hit: Option<(UnitIndex, AdmissionDisposition)> = None;
         if let Some(cached_idx) = self.block_store.lookup_l1(pa0) {
+            // A block's non-delay words and its same-page delay slot share
+            // `pa0`'s page, so one page stamp covers every word checked below.
+            let proven = self.block_store.validation(cached_idx);
+            let admission_proven =
+                current.admission.is_some() && proven.admission == current.admission;
+            let words_proven = current.words.is_some() && proven.words == current.words;
             let candidate = self.block_store.get(cached_idx).and_then(|block| {
                 if block.instrs[0].pa != pa0 || block.instrs[0].word != primary.word {
                     return None;
@@ -855,16 +902,30 @@ impl DynamicMappedUnitCatalogV1 {
                     return None;
                 }
                 // Check static-entry boundaries on every interior instruction.
-                for k in 1..non_delay_len {
-                    if stop_before_pc(entry_va.wrapping_add_bytes((k * 4) as u32)) {
-                        return None;
+                if !admission_proven || cfg!(debug_assertions) {
+                    for k in 1..non_delay_len {
+                        if stop_before_pc(entry_va.wrapping_add_bytes((k * 4) as u32)) {
+                            assert!(
+                                !admission_proven,
+                                "static catalog changed under {attempted_entry} without a new revision"
+                            );
+                            return None;
+                        }
                     }
                 }
+                let word_changed = |item: &DecodedDynamicInstr| {
+                    let changed = mem.try_load_physical_w(item.pa.get()) != Some(item.word);
+                    assert!(
+                        !(changed && words_proven),
+                        "RDRAM code word {:#010x} changed without a write epoch",
+                        item.pa.get()
+                    );
+                    changed
+                };
+                let check_words = !words_proven || cfg!(debug_assertions);
                 // Verify all non-delay physical words in the same page.
-                for item in &block.instrs[1..non_delay_len] {
-                    if mem.try_load_physical_w(item.pa.get()) != Some(item.word) {
-                        return None;
-                    }
+                if check_words && block.instrs[1..non_delay_len].iter().any(word_changed) {
+                    return None;
                 }
                 let needs_tlb_delay_check =
                     if block.terminator == BlockTerminatorKind::BranchWithDelaySlot {
@@ -874,8 +935,7 @@ impl DynamicMappedUnitCatalogV1 {
                         if branch_va.page_offset() == 0xffc {
                             Some((branch_va, delay_item.pa, delay_item.word))
                         } else {
-                            if mem.try_load_physical_w(delay_item.pa.get()) != Some(delay_item.word)
-                            {
+                            if check_words && word_changed(&delay_item) {
                                 return None;
                             }
                             None
@@ -913,13 +973,18 @@ impl DynamicMappedUnitCatalogV1 {
                     true
                 };
                 if delay_ok {
-                    if reserved_by_static_program(bank) {
+                    if (!admission_proven || cfg!(debug_assertions))
+                        && reserved_by_static_program(bank)
+                    {
                         return Err(DynamicMappedErrorV1::BankCollision {
                             bank,
                             identity,
                             registered_identity: Some(identity),
                             reserved_by_static_program: true,
                         });
+                    }
+                    if !(admission_proven && words_proven) {
+                        self.block_store.set_validation(cached_idx, current);
                     }
                     l1_hit = Some((cached_idx, AdmissionDisposition::Reused));
                 }
@@ -2909,6 +2974,81 @@ mod dynamic_mapped_tests {
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]
+    fn run_at_revision(
+        catalog: &mut DynamicMappedUnitCatalogV1,
+        pc: u32,
+        revision: u64,
+        static_entry: Option<u32>,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+    ) -> u32 {
+        let view = catalog
+            .activate_and_run_basic_block_view_at_revision(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(pc)),
+                InstructionBudget::new(16).unwrap(),
+                ctx,
+                mem,
+                StaticCatalogRevision::new(revision),
+                |va| Some(va.get()) == static_entry,
+                |_| false,
+            )
+            .unwrap();
+        view.run.instructions
+    }
+
+    const ADDIU_V0_1: u32 = 0x2402_0001;
+    const ADDIU_V0_99: u32 = 0x2402_0063;
+
+    /// Two straight words, then a `jr ra` pair.
+    fn put_straight_block(bytes: &mut [u8], physical: u32, first: u32) {
+        put_word(bytes, physical, first);
+        put_word(bytes, physical + 4, ADDIU_V0_1);
+        put_word(bytes, physical + 8, 0x03e0_0008);
+        put_word(bytes, physical + 12, 0);
+    }
+
+    #[test]
+    fn verified_block_is_rechecked_after_a_declared_or_borrowed_write() {
+        let mut bytes = vec![0; 0x4000];
+        put_straight_block(&mut bytes, 0x2000, 0);
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut run = |ctx: &mut RecompContext, mem: &mut Rdram<'_>| {
+            run_at_revision(&mut catalog, 0x8000_2000, 0, None, ctx, mem);
+            ctx.r_u32(2)
+        };
+        for _ in 0..3 {
+            assert_eq!(run(&mut ctx, &mut mem), 1);
+        }
+        mem.store_w(0xffff_ffff_8000_2004, ADDIU_V0_99);
+        assert_eq!(run(&mut ctx, &mut mem), 99);
+        assert_eq!(run(&mut ctx, &mut mem), 99);
+        put_word(mem.as_mut_slice(), 0x2004, ADDIU_V0_1);
+        assert_eq!(run(&mut ctx, &mut mem), 1);
+    }
+
+    #[test]
+    fn verified_block_is_rechecked_at_a_new_revision_or_entry_alias() {
+        let mut bytes = vec![0; 0x4000];
+        put_straight_block(&mut bytes, 0x2000, 0);
+        put_straight_block(&mut bytes, 0x3000, 0);
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut run = |pc, revision, static_entry| {
+            run_at_revision(&mut catalog, pc, revision, static_entry, &mut ctx, &mut mem)
+        };
+        assert_eq!(run(0x8000_2000, 0, None), 4);
+        assert_eq!(run(0x8000_2000, 0, None), 4);
+        // A static entry now owns the second word, at the KSEG1 alias only.
+        assert_eq!(run(0xa000_2000, 0, Some(0xa000_2004)), 1);
+
+        assert_eq!(run(0x8000_3000, 0, None), 4);
+        assert_eq!(run(0x8000_3000, 0, None), 4);
+        assert_eq!(run(0x8000_3000, 1, Some(0x8000_3004)), 1);
+    }
+
     #[test]
     fn basic_block_stepping_detects_in_block_smc_and_respects_stop_before_pc() {
         // Self-modifying block at 0x8000_2000:
