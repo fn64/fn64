@@ -337,7 +337,7 @@ gated. Linux and Windows columns say what the other platforms need.
 
 | Site | Verdict | Linux needs | Windows needs |
 |---|---|---|---|
-| `fn64-abi` `write_barrier.rs` (no cfg, Darwin constants) | gated by accident: Darwin ABI assumed everywhere (issue 282) | `MAP_ANONYMOUS`, Linux `sigaction` | `VirtualAlloc`/`VirtualProtect` and a vectored exception handler |
+| `fn64-abi` `write_barrier.rs` `mmap`/`sigaction` barrier | gated: other hosts run the `memcmp` scan (issue 282) | a barrier: `MAP_ANONYMOUS`, Linux `sigaction` | a barrier: `VirtualAlloc`/`VirtualProtect` and a vectored exception handler |
 | `fn64-abi` `profile.rs` ctor section | bound to object format | `.init_array` (already) | `.CRT$XCU` |
 | `fn64-abi` `slow_batch_probe.rs` raw clock and thread id | gated diagnostic | `clock_gettime(CLOCK_MONOTONIC_RAW)`, `gettid` | `QueryPerformanceCounter`, `GetCurrentThreadId` |
 | `fn64-abi` `lifecycle.rs`, `fn64-shell` `emulation_session.rs`, `fn64-render-wgpu` `band_pool.rs`: QoS class | bound (scheduler) | `sched`/nice or nothing | `SetThreadPriority`/MMCSS; nothing today is a valid no-op |
