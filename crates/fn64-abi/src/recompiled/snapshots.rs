@@ -1499,6 +1499,8 @@ fn track_catalog_nested_mutation<R>(
     };
     let result = operation(rdram);
     let view = fn64_runtime::RdramView::from_storage(rdram);
+    // Only the vector watch needs the whole batch before its first notification.
+    let batched = super::exception_forensics::vector_watch_active();
     let mut changed = Vec::new();
     for (&(physical_start, physical_end), before) in ranges.iter().zip(before) {
         let mut physical = physical_start;
@@ -1517,10 +1519,14 @@ fn track_catalog_nested_mutation<R>(
             {
                 physical += 1;
             }
-            changed.push((changed_start, physical));
+            if batched {
+                changed.push((changed_start, physical));
+            } else {
+                notify(changed_start, physical - changed_start);
+            }
         }
     }
-    super::exception_forensics::publish_batch(changed.iter().copied(), notify);
+    super::exception_forensics::publish_batch(changed.into_iter(), notify);
     transaction.commit(rdram);
     result
 }

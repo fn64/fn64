@@ -66,7 +66,7 @@ pub(crate) unsafe fn arm_from_env(rdram: *mut u8, rdram_len: usize) {
     if vector_writes.is_none() && storm_limit.is_none() {
         return;
     }
-    let armed_already = VECTORS.with(|vectors| vectors.borrow().is_some())
+    let armed_already = vector_watch_active()
         || STORM.with(|storm| storm.borrow().is_some());
     if armed_already {
         return;
@@ -178,6 +178,10 @@ fn record(
         },
         &VECTOR_WORDS.map(|at| word_at(now, at as usize)),
     );
+}
+
+pub(super) fn vector_watch_active() -> bool {
+    VECTORS.with(|vectors| vectors.borrow().is_some())
 }
 
 /// Notify each `(start, end)` physical range of one commit, in order. A writer
@@ -406,7 +410,7 @@ pub(super) fn observe_entry(
             )
         });
     }
-    if VECTORS.with(|vectors| vectors.borrow().is_some()) {
+    if vector_watch_active() {
         check_undeclared_vector_writes();
         fn64_diag::exception::guest_exception_entered();
     }

@@ -369,6 +369,43 @@ fn batched_vector_writes_child() {
     println!("\nRECORD {}", fn64_diag::snapshot_json());
 }
 
+/// With no canonical program the tracker diffs the registered write ranges.
+/// It must notify the same ranges in the same order, watched or not.
+#[test]
+fn fallback_tracker_child() {
+    if !crate::diag_env::diag_env_present(CHILD) {
+        return;
+    }
+    thread_local! {
+        static NOTIFIED: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+    with_host(|host| *host = crate::HostState::default());
+    EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().extend([(0, 0x200)]));
+    fn64_cpu_runtime::set_write_observer(Some(|event| {
+        NOTIFIED.with(|notified| notified.borrow_mut().push(event.range()));
+    }));
+    let mut bytes = vec![0u8; RDRAM_BYTES];
+    let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
+    for (watched, word) in [(false, 0x1111_1111), (true, 0x2222_2222)] {
+        if watched {
+            unsafe { super::super::exception_forensics::arm_vector_watch(pointer, length, 16) };
+        }
+        super::super::track_rdp_renderer_mutation(&mut bytes, |bytes| {
+            poke_words(bytes, &[(0x100, word), (0x184, word)]);
+        });
+        assert_eq!(NOTIFIED.with(RefCell::take), [(0x100, 4), (0x184, 4)]);
+    }
+    println!("\nRECORD {}", fn64_diag::snapshot_json());
+}
+
+#[test]
+fn the_fallback_tracker_batches_only_for_the_watch() {
+    let (stdout, _) = child_output("exception_forensics::fallback_tracker_child", &[]);
+    let record = marked(&stdout, "RECORD ");
+    assert!(record.contains(r#""total":2,"first":[{"seq":1,"#), "{record}");
+    assert!(!record.contains("undeclared"), "{record}");
+}
+
 #[test]
 fn a_batch_of_vector_writes_is_reconciled_as_a_whole() {
     let (stdout, _) = child_output("exception_forensics::batched_vector_writes_child", &[]);
