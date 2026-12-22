@@ -3217,6 +3217,22 @@ exact event instead (`Executor::idle_spin_horizon`,
 `recompilation.cpp:489-496` for the idle boundary; the stopping rule is this
 scheduler's own contract.
 
+The dynamic catalog runner also batches a self-branch whose delay slot is
+`ADDIU r,r,1` or `DADDIU r,r,1` (`r` not `$zero`), under the same stopping
+rule. The count is guest-visible, so the bytes alone are not enough: a longer
+block can end in the loop and take the last catalog slot, and the standalone
+pair is then refused before it counts again. A batch needs a slice that both
+started and ended at the pair's own content-derived bank, which means one
+whole yield, resolve, dispatch round trip already ran singly. It also needs an
+`AdmittedCounterLoop`, which only
+`DynamicMappedUnitCatalogV1::admitted_counter_loop` issues: a read-only lookup
+of the live words, TLB mapping and bank reservation that cannot admit
+anything. A static entry or a pending host-binding scan at that PC declines
+the batch. Each batched iteration charges its two instructions plus its
+uncached (KSEG1) fetch stalls against both the horizon and the slice budget,
+and the execution telemetry counts it as an activation. The static lanes do not
+batch counting loops.
+
 - **`pause_self` / yield sites.** Each libultra call that can block or
   voluntarily yield (`pause_self` itself — 3 call sites in NWXE, 2 in NW4E
   per `ABI-SURFACE.md`'s dispatch-helper table; `osRecvMesg_recomp` when the

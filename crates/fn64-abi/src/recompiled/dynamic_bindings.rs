@@ -1126,6 +1126,35 @@ impl CanonicalLiveBlockProgramV1 {
         }
     }
 
+    /// Whether resolving `target_pc` again would leave host bindings alone:
+    /// [`Self::refresh_dynamic_host_bindings_at`] would neither scan nor
+    /// evict, and no running-thread handle is waiting to be published.
+    /// Reached only after a resolution of `target_pc`, which already trapped
+    /// if the target was ambiguous.
+    pub(super) fn dynamic_host_bindings_settled_at(
+        &self,
+        target_pc: GuestPc,
+        ctx: &RsContext,
+        mem: &Rdram<'_>,
+    ) -> bool {
+        if self.running_thread_publish_pending() {
+            return false;
+        }
+        if !DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.with(Cell::get) {
+            return true;
+        }
+        let Some(physical) = code_physical_for_rdram(target_pc.get(), ctx, mem.as_slice().len())
+        else {
+            return true;
+        };
+        !is_line_dirty(physical)
+            && self
+                .dynamic_host_bindings
+                .borrow()
+                .as_ref()
+                .is_none_or(|state| !state.target_or_dependency_mutated(physical, mem))
+    }
+
     /// Validate the dynamic host binding that owns `target_pc`'s physical
     /// entry against dirty lines and, if `target_pc` lies in a newly written
     /// code line or that binding's backing/dependency words were mutated, run
@@ -2277,6 +2306,37 @@ mod tests {
             first, second,
             "dynamic host-binding evidence must be deterministic"
         );
+    }
+
+    #[test]
+    fn a_written_code_line_is_unsettled_until_the_next_resolution_scans_it() {
+        let mut storage = vec![0u8; 0x10000];
+        install_dynamic_test_program(Vec::new(), &mut storage);
+        let live = with_host(|host| host.canonical_recompiled_program.clone()).unwrap();
+        let ctx = RsContext::new();
+        let mut bytes = vec![0u8; 0x10000];
+        let mem = Rdram::new(&mut bytes);
+        let at = GuestPc::new(DYNAMIC_SHIM_PC);
+        assert!(
+            live.dynamic_host_bindings_settled_at(at, &ctx, &mem),
+            "no recognizer, nothing to scan"
+        );
+
+        install_dynamic_host_binding_recognizer_v1(Box::new(SentinelRecognizer {
+            shim: AbiHostShimV1::OsSiDeviceBusy,
+            backing_bytes: 0x44,
+        }));
+        fn64_cpu_runtime::notify_pi_dma_write(DYNAMIC_SHIM_PA, 4);
+        assert!(!live.dynamic_host_bindings_settled_at(at, &ctx, &mem));
+        live.refresh_dynamic_host_bindings_at(at, &ctx, &mem);
+        assert!(live.dynamic_host_bindings_settled_at(at, &ctx, &mem));
+
+        RUNNING_THREAD_PUBLISH_PENDING.with(|pending| pending.set(true));
+        assert!(!live.dynamic_host_bindings_settled_at(at, &ctx, &mem));
+        RUNNING_THREAD_PUBLISH_PENDING.with(|pending| pending.set(false));
+
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
     }
 
     #[test]

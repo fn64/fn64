@@ -27,6 +27,8 @@ use crate::execution::{
     GeneratedBankRunner, GuestPc, InstructionBudget, InstructionWordIdentity,
     ProgramArtifactIdentity,
 };
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::idle_spin::{AdmittedCounterLoop, CounterIncrement};
 #[cfg(feature = "dev-interpreter")]
 use crate::interp::run_instruction_unit_with_memory_port;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
@@ -1269,6 +1271,68 @@ impl DynamicMappedUnitCatalogV1 {
         let newly_admitted = registered_identity.is_none();
         self.identities_by_bank.insert(bank, identity);
         Ok((bank, newly_admitted))
+    }
+
+    /// The standalone counter loop at `at`, if this catalog already holds that
+    /// exact two-instruction unit under `at.bank` for the live words.
+    ///
+    /// Read-only, so it cannot admit the pair it asks about: a pair reached
+    /// only through the tail of a longer block, refused for capacity or a bank
+    /// collision, or whose words or mapping have changed yields `None`, and
+    /// its next iteration takes the ordinary admission path.
+    pub fn admitted_counter_loop(
+        &self,
+        at: ExecutionKey,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+        reserved_by_static_program: impl FnOnce(BankId) -> bool,
+    ) -> Option<AdmittedCounterLoop> {
+        let live = |site| {
+            let fetched = snapshot_live_instruction(ctx, mem, at.bank, site).ok()?;
+            Some((
+                PhysicalWordAddr::try_new(fetched.physical_address)?,
+                fetched.word,
+            ))
+        };
+        let words = [
+            live(InstructionFetchSite::primary(at.pc))?,
+            live(InstructionFetchSite::delay_slot(at.pc))?,
+        ];
+        if !crate::idle_spin::is_self_pause(&decode(words[0].1), at.pc.get()) {
+            return None;
+        }
+        let increment = CounterIncrement::from_instruction(&decode(words[1].1))?;
+
+        let key = BlockKey64::from_words(&self.semantics_identity, &words);
+        let unit_index = self.block_store.lookup_by_key(key)?;
+        let block = self.block_store.get(unit_index)?;
+        let holds_pair = block.bank == at.bank
+            && block.terminator == BlockTerminatorKind::BranchWithDelaySlot
+            && block
+                .instrs
+                .iter()
+                .map(|item| (item.pa, item.word))
+                .eq(words);
+        if !holds_pair || reserved_by_static_program(block.bank) {
+            return None;
+        }
+
+        let fetch_stall = if crate::cpi::fetch_is_uncached(at.pc.get()) {
+            block.instrs.len() as u32 * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
+        } else if crate::cpi::lines_resident(block.icache_lines) {
+            0
+        } else {
+            // The next iteration pays a refill the ones after it do not.
+            return None;
+        };
+        Some(AdmittedCounterLoop {
+            unit_index,
+            entry: at,
+            identity: block.identity,
+            instructions: words.map(|(pa, _)| InstructionWordIdentity::new(at.bank, pa.get())),
+            increment,
+            iteration_stall_cycles: block.static_stalls[block.instrs.len() - 1] + fetch_stall,
+        })
     }
 
     pub fn identity_for_bank(&self, bank: BankId) -> Option<DynamicMappedUnitIdentityV1> {

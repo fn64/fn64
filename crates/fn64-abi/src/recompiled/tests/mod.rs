@@ -1579,6 +1579,8 @@ mod bootstrap_writers;
 mod c_adapter;
 mod canonical_install;
 #[cfg(feature = "dynamic-mapped-runtime")]
+mod counter_loop;
+#[cfg(feature = "dynamic-mapped-runtime")]
 mod dynamic_execution;
 mod evidence_live_a;
 mod exceptions_fabric;

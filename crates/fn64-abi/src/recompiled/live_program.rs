@@ -1700,6 +1700,7 @@ impl CanonicalLiveBlockProgramV1 {
             run.entry,
             run.instruction_slice().iter().copied(),
             run.run,
+            std::num::NonZeroU32::MIN,
         );
     }
 
@@ -1719,6 +1720,29 @@ impl CanonicalLiveBlockProgramV1 {
             run.entry,
             run.instruction_identities(),
             run.run,
+            std::num::NonZeroU32::MIN,
+        );
+    }
+
+    /// Record `iterations` activations a batch retired without dispatching,
+    /// so execution evidence counts what the guest ran.
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn record_admitted_counter_loop(
+        &self,
+        spin: &fn64_cpu_runtime::idle_spin::AdmittedCounterLoop,
+        iterations: std::num::NonZeroU32,
+    ) {
+        self.record_dynamic_execution_slot(
+            spin.unit_index().as_usize(),
+            spin.entry(),
+            spin.identity(),
+            spin.entry(),
+            spin.instruction_identities().iter().copied(),
+            fn64_cpu_runtime::BlockRun::new(
+                BlockExit::Yield(spin.entry()),
+                fn64_cpu_runtime::idle_spin::IDLE_SPIN_ITERATION_INSTRUCTIONS,
+            ),
+            iterations,
         );
     }
 
@@ -1749,6 +1773,7 @@ impl CanonicalLiveBlockProgramV1 {
             run.entry,
             run.instructions.iter().copied(),
             run.run,
+            std::num::NonZeroU32::MIN,
         );
     }
 
@@ -1761,8 +1786,10 @@ impl CanonicalLiveBlockProgramV1 {
         admitted_entry: ExecutionKey,
         instructions: impl Iterator<Item = fn64_cpu_runtime::InstructionWordIdentity> + Clone,
         block_run: fn64_cpu_runtime::BlockRun,
+        activations: std::num::NonZeroU32,
     ) {
-        let charged_instructions = u64::from(block_run.instructions);
+        let activations = u64::from(activations.get());
+        let charged_instructions = activations * u64::from(block_run.instructions);
         let unsupported_exit = matches!(
             block_run.exit,
             BlockExit::Fault(CpuFault {
@@ -1780,7 +1807,7 @@ impl CanonicalLiveBlockProgramV1 {
                 self.dynamic_dropped_identity_activations.set(
                     self.dynamic_dropped_identity_activations
                         .get()
-                        .checked_add(1)
+                        .checked_add(activations)
                         .expect("dropped dynamic identity activation count overflow"),
                 );
                 self.dynamic_dropped_identity_charged_instructions.set(
@@ -1793,7 +1820,7 @@ impl CanonicalLiveBlockProgramV1 {
                     self.dynamic_dropped_identity_unsupported_exits.set(
                         self.dynamic_dropped_identity_unsupported_exits
                             .get()
-                            .checked_add(1)
+                            .checked_add(activations)
                             .expect("dropped dynamic identity unsupported-exit count overflow"),
                     );
                 }
@@ -1843,7 +1870,7 @@ impl CanonicalLiveBlockProgramV1 {
             let entry = &mut aggregate.attempted_entries[0];
             entry.activations = entry
                 .activations
-                .checked_add(1)
+                .checked_add(activations)
                 .expect("dynamic attempted-entry activation count overflow");
             entry.charged_instructions = entry
                 .charged_instructions
@@ -1852,7 +1879,7 @@ impl CanonicalLiveBlockProgramV1 {
             if unsupported_exit {
                 entry.unsupported_exits = entry
                     .unsupported_exits
-                    .checked_add(1)
+                    .checked_add(activations)
                     .expect("dynamic attempted-entry unsupported-exit count overflow");
             }
         } else {
@@ -1864,7 +1891,7 @@ impl CanonicalLiveBlockProgramV1 {
                     let entry = &mut aggregate.attempted_entries[index];
                     entry.activations = entry
                         .activations
-                        .checked_add(1)
+                        .checked_add(activations)
                         .expect("dynamic attempted-entry activation count overflow");
                     entry.charged_instructions = entry
                         .charged_instructions
@@ -1873,7 +1900,7 @@ impl CanonicalLiveBlockProgramV1 {
                     if unsupported_exit {
                         entry.unsupported_exits = entry
                             .unsupported_exits
-                            .checked_add(1)
+                            .checked_add(activations)
                             .expect("dynamic attempted-entry unsupported-exit count overflow");
                     }
                 }
@@ -1885,9 +1912,9 @@ impl CanonicalLiveBlockProgramV1 {
                         index,
                         DynamicMappedEntryCountV1 {
                             attempted_entry,
-                            activations: 1,
+                            activations,
                             charged_instructions,
-                            unsupported_exits: u64::from(unsupported_exit),
+                            unsupported_exits: if unsupported_exit { activations } else { 0 },
                         },
                     )
                 }
@@ -1895,7 +1922,7 @@ impl CanonicalLiveBlockProgramV1 {
                     self.dynamic_dropped_attempted_entry_activations.set(
                         self.dynamic_dropped_attempted_entry_activations
                             .get()
-                            .checked_add(1)
+                            .checked_add(activations)
                             .expect("dropped dynamic attempted-entry activation count overflow"),
                     );
                     self.dynamic_dropped_attempted_entry_charged_instructions
@@ -1911,7 +1938,7 @@ impl CanonicalLiveBlockProgramV1 {
                         self.dynamic_dropped_attempted_entry_unsupported_exits.set(
                             self.dynamic_dropped_attempted_entry_unsupported_exits
                                 .get()
-                                .checked_add(1)
+                                .checked_add(activations)
                                 .expect(
                                     "dropped dynamic attempted-entry unsupported-exit count overflow",
                                 ),
@@ -1922,7 +1949,7 @@ impl CanonicalLiveBlockProgramV1 {
         }
         aggregate.activations = aggregate
             .activations
-            .checked_add(1)
+            .checked_add(activations)
             .expect("dynamic activation count overflow");
         aggregate.charged_instructions = aggregate
             .charged_instructions
@@ -1931,7 +1958,7 @@ impl CanonicalLiveBlockProgramV1 {
         if unsupported_exit {
             aggregate.unsupported_exits = aggregate
                 .unsupported_exits
-                .checked_add(1)
+                .checked_add(activations)
                 .expect("dynamic unsupported-exit count overflow");
         }
         aggregate.last_mutation_sequence = mutation_sequence.or(aggregate.last_mutation_sequence);

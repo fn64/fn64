@@ -1133,19 +1133,43 @@ fn retire_inert_idle_spin(
     let Some(spin) = InertIdleSpin::classify(dispatched.exit, ctx, mem) else {
         return;
     };
+    let Some(iterations) = further_spin_iterations(
+        dispatched,
+        budget,
+        ctx,
+        spin.at().pc,
+        IDLE_SPIN_ITERATION_INSTRUCTIONS,
+    ) else {
+        return;
+    };
+    let extra = iterations.get() * IDLE_SPIN_ITERATION_INSTRUCTIONS;
+    dispatched.instructions += extra;
+    ctx.advance_cop0_random(extra);
+}
+
+/// How many more `iteration_cycles`-cycle turns of the spin at `at` this
+/// checkpoint may charge: up to the first one that reaches the horizon, or
+/// the last whole one the slice budget fits.
+fn further_spin_iterations(
+    dispatched: &fn64_cpu_runtime::DispatchRun,
+    budget: InstructionBudget,
+    ctx: &RsContext,
+    at: GuestPc,
+    iteration_cycles: u32,
+) -> Option<std::num::NonZeroU32> {
     // Exact interleaving closed here: the slice that entered the spin also
     // unmasked an interrupt that is already latched (an MTC0 Status, an ERET,
     // a software Cause bit, a Compare already passed). One iteration later the
     // per-iteration run takes it at the top of the next turn; a batch would
     // take it a whole horizon late.
-    if authorized_interrupt_pending(ctx, spin.at().pc) {
+    if authorized_interrupt_pending(ctx, at) {
         dispatch_census::record_idle_spin(dispatch_census::IdleSpin::InterruptPending);
-        return;
+        return None;
     }
     let thread = crate::current_thread_id("inert idle spin");
     let Some(horizon) = crate::host::idle_spin_horizon(thread) else {
         dispatch_census::record_idle_spin(dispatch_census::IdleSpin::Declined);
-        return;
+        return None;
     };
     // The checkpoint after this call also charges the pending device stalls.
     let charged = dispatched
@@ -1154,17 +1178,74 @@ fn retire_inert_idle_spin(
     let reached = crate::host::sim_time() + u64::from(charged);
     let wanted = horizon
         .saturating_sub(reached)
-        .div_ceil(u64::from(IDLE_SPIN_ITERATION_INSTRUCTIONS));
-    let room = budget.get().saturating_sub(charged) / IDLE_SPIN_ITERATION_INSTRUCTIONS;
+        .div_ceil(u64::from(iteration_cycles));
+    let room = budget.get().saturating_sub(charged) / iteration_cycles;
     let iterations = u32::try_from(wanted).map_or(room, |wanted| wanted.min(room));
-    if iterations == 0 {
+    let Some(iterations) = std::num::NonZeroU32::new(iterations) else {
         dispatch_census::record_idle_spin(dispatch_census::IdleSpin::AtHorizon);
+        return None;
+    };
+    dispatch_census::record_idle_spin(dispatch_census::IdleSpin::Batched {
+        iterations: iterations.get(),
+    });
+    Some(iterations)
+}
+
+/// Retire further iterations of a counting idle loop in the checkpoint of an
+/// iteration that ran from the catalog. The stopping rule is
+/// [`retire_inert_idle_spin`]'s; this decides whether the next iteration is
+/// certain to repeat this one.
+///
+/// Exact interleaving closed: a longer block ends in the loop and takes the
+/// last catalog slot, so the standalone pair it yields to is refused (full
+/// catalog, or a reserved bank) and the run stops with one increment. A batch
+/// at that first yield would have counted iterations that never ran.
+///
+/// So the first two turns always run singly. The longer block's yield names
+/// its own bank; the pair's first turn starts from that bank, and only its
+/// second turn starts from the pair's own content-derived bank. A slice that
+/// both started and ended there has already made the whole round trip --
+/// yield, resolve, admission, execution -- that every further iteration
+/// repeats, and the checks below confirm nothing it depends on has moved.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn retire_admitted_counter_loop(
+    live: &CanonicalLiveBlockProgramV1,
+    started_at: UnifiedCatalogTargetV1,
+    dispatched: &mut fn64_cpu_runtime::DispatchRun,
+    budget: InstructionBudget,
+    ctx: &mut RsContext,
+    mem: &Rdram<'_>,
+) {
+    let BlockExit::Yield(at) = dispatched.exit else {
+        return;
+    };
+    let round_trip = UnifiedCatalogTargetV1::Dynamic {
+        source_bank: at.bank,
+        target_pc: at.pc,
+    };
+    if started_at != round_trip {
         return;
     }
-    let extra = iterations * IDLE_SPIN_ITERATION_INSTRUCTIONS;
-    dispatched.instructions += extra;
-    ctx.advance_cop0_random(extra);
-    dispatch_census::record_idle_spin(dispatch_census::IdleSpin::Batched { iterations });
+    let spin = live.dynamic_units.borrow().as_ref().and_then(|catalog| {
+        catalog.admitted_counter_loop(at, ctx, mem, |bank| live.reserves_bank(bank))
+    });
+    let Some(spin) = spin else {
+        return;
+    };
+    // A static entry or a host-binding scan at this PC would take the next
+    // turn somewhere else.
+    if !matches!(live.probe_transfer(at.bank, at.pc), Ok(None))
+        || !live.dynamic_host_bindings_settled_at(at.pc, ctx, mem)
+    {
+        return;
+    }
+    let Some(iterations) =
+        further_spin_iterations(dispatched, budget, ctx, at.pc, spin.iteration_cycles())
+    else {
+        return;
+    };
+    dispatched.instructions += spin.retire(iterations, ctx);
+    live.record_admitted_counter_loop(&spin, iterations);
 }
 
 /// Diagnostic-only census of catalog dispatch granularity. Gated on
@@ -1411,6 +1492,7 @@ fn run_catalog_block_program_dynamic(
             });
         }
         retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
+        retire_admitted_counter_loop(live, target, &mut dispatched, budget, ctx, mem);
         if dispatched.instructions > 0 {
             live.charge_canonical_instructions(dispatched.instructions);
             live.publish_checkpoint(dispatched.instructions, dispatched.exit, None, ctx);
