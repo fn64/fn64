@@ -1083,3 +1083,34 @@ fn linear_depth_clear_past_a_short_prefix_extends_the_surface() {
         &[unpack_fill_depth_halfword(0xfffc); 4]
     );
 }
+
+#[test]
+fn a_covered_depth_surface_is_dropped_without_its_pending_cells() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let extent = ColorTargetExtent::try_new(4, 1).unwrap();
+    let mut publish = |address: u32, drawn: Option<usize>| {
+        let mut cells = vec![DepthCell::ZERO; 4];
+        registry.seed_shared_depth(address, &mut cells);
+        if let Some(index) = drawn {
+            cells[index] = DepthCell::drawn(0x8000 * index as u32, 0);
+        }
+        registry.publish_depth_surface(&StagedDepthSurface {
+            address,
+            extent,
+            cells: Arc::new(cells),
+        });
+    };
+    publish(FIXTURE_START + 4, Some(1));
+    publish(FIXTURE_START, None);
+    publish(FIXTURE_START + 8, Some(3));
+    assert_eq!(
+        registry.depth_buffers.surfaces.keys().copied().collect::<Vec<_>>(),
+        [FIXTURE_START, FIXTURE_START + 8],
+        "its neighbours hold every cell of the middle image"
+    );
+    let all = PhysicalRange::try_new(FIXTURE_START, FIXTURE_START + 16).unwrap();
+    let pending = registry.take_pending_depth(all);
+    let at: Vec<_> = pending.iter().map(|(at, bytes)| (*at, bytes.len())).collect();
+    assert_eq!(at, [(FIXTURE_START + 6, 2), (FIXTURE_START + 14, 2)]);
+    assert!(registry.take_pending_depth(all).is_empty());
+}

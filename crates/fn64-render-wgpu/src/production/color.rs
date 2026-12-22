@@ -1934,10 +1934,48 @@ impl PacketDepthEntry {
 #[derive(Default)]
 struct PacketDepthWorkspace {
     entries: Vec<PacketDepthEntry>,
+    /// The entry updated since the entries last agreed on shared memory.
+    ahead: Option<u32>,
 }
 
 impl PacketDepthWorkspace {
-    /// Loads the linear run of `extent` cells at `z_addr` and returns its entry.
+    /// Carries the latest updates into every entry that names the same memory.
+    fn share_updates(&mut self) {
+        let Some(address) = self.ahead.take() else {
+            return;
+        };
+        let Some(index) = self.entries.iter().position(|entry| entry.address == address) else {
+            return;
+        };
+        let drawn = std::mem::take(&mut self.entries[index].cells);
+        let durable = self.entries[index].durable_pixels() as usize;
+        for entry in &mut self.entries {
+            crate::targets::copy_shared_depth(
+                (entry.address, &mut entry.cells),
+                (address, &drawn[..durable]),
+            );
+        }
+        self.entries[index].cells = drawn;
+    }
+
+    /// The image registered memory and this packet's earlier commands give a
+    /// `SetZImage` at `address`.
+    fn seed(
+        &self,
+        address: u32,
+        extent: crate::targets::ColorTargetExtent,
+        sources: DepthSources<'_>,
+    ) -> Vec<crate::targets::DepthCell> {
+        let mut cells = seed_depth_cells(address, extent, sources);
+        for entry in self.entries.iter().filter(|entry| entry.updated.is_some()) {
+            let drawn = &entry.cells[..entry.durable_pixels() as usize];
+            crate::targets::copy_shared_depth((address, &mut cells), (entry.address, drawn));
+        }
+        cells
+    }
+
+    /// Loads the linear run of `extent` cells at `z_addr` and returns its entry's
+    /// index.
     /// SetZImage carries only an address. As in the reference renderer's
     /// load_rdp_depth_image, each draw indexes linear Z with its color width.
     fn load(
@@ -1945,15 +1983,17 @@ impl PacketDepthWorkspace {
         z_addr: u32,
         extent: crate::targets::ColorTargetExtent,
         sources: DepthSources<'_>,
-    ) -> &mut PacketDepthEntry {
+    ) -> usize {
+        if self.ahead != Some(z_addr) {
+            self.share_updates();
+        }
         if let Some(pos) = self.entries.iter().position(|entry| entry.address == z_addr) {
-            let entry = &mut self.entries[pos];
-            let held = entry.cells.len();
+            let held = self.entries[pos].cells.len();
             if held < extent.pixels() as usize {
-                let tail = seed_depth_cells(z_addr, extent, sources);
-                entry.cells.extend_from_slice(&tail[held..]);
+                let tail = self.seed(z_addr, extent, sources);
+                self.entries[pos].cells.extend_from_slice(&tail[held..]);
             }
-            return entry;
+            return pos;
         }
         // Preserve cells beyond a narrower view when publishing this packet.
         let backing = sources
@@ -1975,13 +2015,14 @@ impl PacketDepthWorkspace {
             )
             .reduce(larger_extent);
         let loaded = backing.map_or(extent, |backing| larger_extent(extent, backing));
+        let cells = self.seed(z_addr, loaded, sources);
         self.entries.push(PacketDepthEntry {
             address: z_addr,
-            cells: seed_depth_cells(z_addr, loaded, sources),
+            cells,
             backing,
             updated: None,
         });
-        self.entries.last_mut().expect("just pushed depth entry")
+        self.entries.len() - 1
     }
 
     /// The cells a draw without `Z_UPD` compares against.
@@ -1991,7 +2032,8 @@ impl PacketDepthWorkspace {
         extent: crate::targets::ColorTargetExtent,
         sources: DepthSources<'_>,
     ) -> &[crate::targets::DepthCell] {
-        &self.load(z_addr, extent, sources).cells[..extent.pixels() as usize]
+        let index = self.load(z_addr, extent, sources);
+        &self.entries[index].cells[..extent.pixels() as usize]
     }
 
     /// The cells a `Z_UPD` draw writes. The packet publishes them.
@@ -2001,12 +2043,16 @@ impl PacketDepthWorkspace {
         extent: crate::targets::ColorTargetExtent,
         sources: DepthSources<'_>,
     ) -> &mut [crate::targets::DepthCell] {
-        let entry = self.load(z_addr, extent, sources);
+        let index = self.load(z_addr, extent, sources);
+        self.ahead = Some(z_addr);
+        let entry = &mut self.entries[index];
+        // An equal run of another shape takes this draw's shape: publication
+        // keeps a GPU attachment only when the staged extent matches it.
         entry.updated = Some(
             entry
                 .updated
                 .or(entry.backing)
-                .map_or(extent, |held| larger_extent(held, extent)),
+                .map_or(extent, |held| larger_extent(extent, held)),
         );
         &mut entry.cells[..extent.pixels() as usize]
     }
@@ -2057,51 +2103,28 @@ impl PacketDepthWorkspace {
         if write_ranges.is_empty() {
             return;
         }
-        self.entries.retain_mut(|entry| {
-            let overlaps = |pixels: u32| {
-                let entry_end = entry.address.saturating_add(pixels.saturating_mul(2));
-                write_ranges
-                    .iter()
-                    .any(|&(start, len)| entry.address < start.saturating_add(len) && start < entry_end)
-            };
-            let same_image = entry.address == base && key.format() == ColorTargetFormat::Rgba16;
-            // Each RGBA16 halfword at the same base maps to one linear Z cell.
-            if same_image {
-                let extends = key.extent().pixels() > entry.durable_pixels();
-                if !extends && !overlaps(entry.cells.len() as u32) {
-                    return true;
-                }
-                if extends {
-                    // Cells past the durable image were stand-ins for a compare.
-                    entry.cells.truncate(entry.durable_pixels() as usize);
-                    crate::targets::extend_depth_from_color(&mut entry.cells, bytes);
-                }
-                let grow = |held: crate::targets::ColorTargetExtent| larger_extent(held, key.extent());
-                entry.backing = Some(entry.backing.map_or(key.extent(), grow));
-                entry.updated = entry.updated.map(grow);
-                for &(start, len) in &write_ranges {
-                    let offset = (start - base) as usize;
-                    crate::targets::overlay_fill_depth_bytes(
-                        &mut entry.cells,
-                        offset,
-                        &bytes[offset..offset + len as usize],
-                    );
-                }
-                return true;
-            }
-            // Overlapping color write at a different base address or format
-            // invalidates the cached depth surface (matching
-            // `RdramDepthBuffers::sync_on_color_write_rect`).
-            if overlaps(entry.durable_pixels()) {
-                return false;
-            }
-            // Only cells loaded for a longer compare were overwritten. They
-            // reload; the updates in front of them stay.
-            if overlaps(entry.cells.len() as u32) {
+        self.share_updates();
+        for entry in &mut self.entries {
+            if entry.address == base
+                && key.format() == ColorTargetFormat::Rgba16
+                && key.extent().pixels() > entry.durable_pixels()
+            {
+                // Cells past the durable image were stand-ins for a compare.
                 entry.cells.truncate(entry.durable_pixels() as usize);
+                crate::targets::extend_depth_from_color(&mut entry.cells, bytes);
+                entry.backing = Some(key.extent());
+                entry.updated = entry.updated.map(|_| key.extent());
             }
-            !entry.cells.is_empty()
-        });
+            for &(start, len) in &write_ranges {
+                let offset = (start - base) as usize;
+                crate::targets::overlay_color_on_depth(
+                    &mut entry.cells,
+                    entry.address,
+                    start,
+                    &bytes[offset..offset + len as usize],
+                );
+            }
+        }
     }
 
     fn has_update_overlapping(&self, range: fn64_render_ir::PhysicalRange) -> bool {
@@ -2113,7 +2136,8 @@ impl PacketDepthWorkspace {
         })
     }
 
-    fn into_staged(self) -> Vec<crate::targets::StagedDepthSurface> {
+    fn into_staged(mut self) -> Vec<crate::targets::StagedDepthSurface> {
+        self.share_updates();
         self.entries
             .into_iter()
             .filter_map(|mut entry| {
@@ -2129,12 +2153,11 @@ impl PacketDepthWorkspace {
     }
 }
 
-/// Seeds a packet-local depth surface from durable `RdramDepthBuffers`,
-/// a matching resident RGBA16 target, and any in-packet `prior_targets`
-/// writes targeting `addr`. If no RDP write has ever touched `addr`, starts
-/// from `(0, 0)` (matching uninitialized/zeroed RDRAM and `fn64-render-reference`'s
-/// zero depth default; CPU/DMA-initialized non-zero Z buffers without an RDP
-/// fill remain an explicit nonclaim).
+/// Seeds a packet-local depth surface from the durable `RdramDepthBuffers`,
+/// colour residents and in-packet `prior` writes that share its memory. Cells
+/// no RDP write has touched start from zero (matching uninitialized/zeroed RDRAM
+/// and `fn64-render-reference`'s zero depth default; CPU/DMA-initialized
+/// non-zero Z buffers without an RDP fill remain an explicit nonclaim).
 fn seed_depth_cells(
     addr: u32,
     extent: crate::targets::ColorTargetExtent,
@@ -2142,58 +2165,17 @@ fn seed_depth_cells(
 ) -> Vec<crate::targets::DepthCell> {
     let DepthSources { registry, prior } = sources;
     let pixels = extent.pixels() as usize;
-    let mut cells = registry
-        .depth_at(addr)
-        .map(|(_, durable)| durable.to_vec())
-        .unwrap_or_default();
-    if cells.len() < pixels {
-        if let Some(bytes) = registry.residents().iter().find_map(|resident| {
-            let key = resident.key();
-            (key.address().get() == addr && key.format() == ColorTargetFormat::Rgba16)
-                .then(|| resident.try_device_bytes())
-                .flatten()
-        }) {
-            crate::targets::extend_depth_from_color(&mut cells, bytes.device_bytes());
+    let mut cells = match registry.depth_at(addr) {
+        Some((_, durable)) if durable.len() >= pixels => durable.to_vec(),
+        _ => {
+            let mut cells = vec![crate::targets::DepthCell::ZERO; pixels];
+            registry.seed_shared_depth(addr, &mut cells);
+            cells
         }
-    }
-    cells.resize(pixels, crate::targets::DepthCell::ZERO);
-    let mut write_cursor = 0usize;
-    for (prior_target, &write_count) in prior.targets.iter().zip(prior.write_counts.iter()) {
-        let prior_writes = &prior.writes[write_cursor..write_cursor + write_count];
-        write_cursor += write_count;
-        if prior_target.key().address().get() == addr
-            && prior_target.key().format() == ColorTargetFormat::Rgba16
-        {
-            let prior_bytes = prior_target.device_bytes().device_bytes();
-            for write in prior_writes {
-                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
-                else {
-                    continue;
-                };
-                let offset = (range.start().get() - addr) as usize;
-                let len = range.len() as usize;
-                crate::targets::overlay_fill_depth_bytes(
-                    &mut cells,
-                    offset,
-                    &prior_bytes[offset..offset + len],
-                );
-            }
-        } else {
-            let z_end = addr.saturating_add(extent.pixels().saturating_mul(2));
-            let overlaps = prior_writes.iter().any(|write| {
-                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
-                else {
-                    return false;
-                };
-                let r_start = range.start().get();
-                let r_end = r_start.saturating_add(range.len());
-                addr < r_end && r_start < z_end
-            });
-            if overlaps {
-                cells.fill(crate::targets::DepthCell::ZERO);
-            }
-        }
-    }
+    };
+    prior.for_each_guest_write_payload(|range, bytes| {
+        crate::targets::overlay_color_on_depth(&mut cells, addr, range.start().get(), bytes);
+    });
     cells
 }
 
@@ -3279,7 +3261,12 @@ fn try_execute_schedule_on_gpu_rdp_raster(
             .entries
             .iter()
             .any(|entry| {
-                entry.address == address && entry.updated.is_some_and(|size| size != extent)
+                entry.updated.is_some_and(|size| {
+                    let end = entry.address.saturating_add(size.pixels().saturating_mul(2));
+                    (entry.address, size) != (address, extent)
+                        && entry.address < zk.range().end()
+                        && address < end
+                })
             })
             || collector.color_targets.as_ref().is_some_and(|registry| {
                 registry
@@ -3295,7 +3282,7 @@ fn try_execute_schedule_on_gpu_rdp_raster(
             || collector
                 .rdp_raster_session
                 .as_deref()
-                .is_some_and(|session| session.has_other_drawn_z_extent(zk))
+                .is_some_and(|session| session.has_other_drawn_z_overlapping(zk))
             || prior_targets.iter().any(|prior| {
                 prior.key().address().get() == address && prior.key().extent() != extent
             });
@@ -3312,7 +3299,11 @@ fn try_execute_schedule_on_gpu_rdp_raster(
                         && member
                             .staged_depths
                             .iter()
-                            .any(|depth| depth.address == address))
+                            .any(|depth| {
+                                let len = depth.extent.pixels().saturating_mul(2);
+                                depth.address < zk.range().end()
+                                    && address < depth.address.saturating_add(len)
+                            }))
             })
         });
         if other_extent || shadow_changed {

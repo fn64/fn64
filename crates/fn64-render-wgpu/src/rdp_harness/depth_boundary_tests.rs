@@ -641,8 +641,12 @@ fn generated_depth_sequences_match_the_reference() {
                 steps.push(Step::Sync);
                 continue;
             }
-            let first = pick(RESIDENT_ROWS);
-            let rows = first..first + 1 + pick(RESIDENT_ROWS - first);
+            // A third of the draws reach the image through an overlapping base.
+            let down = if pick(3) == 0 { 1 + pick(3) } else { 0 };
+            let z = z + down * ROW_BYTES / 2;
+            let rows_here = RESIDENT_ROWS - down.div_ceil(2);
+            let first = pick(rows_here);
+            let rows = first..first + 1 + pick(rows_here - first);
             let words = if pick(4) == 0 {
                 clear_z(z, rows)
             } else {
@@ -673,5 +677,39 @@ fn generated_depth_sequences_match_the_reference() {
             }
         }
         assert_guest_matches_reference(&format!("generated batch {case}"), &batched);
+    }
+}
+
+/// Two Z images one row apart name overlapping memory. Binding the second must
+/// not lose what was drawn through the first, whichever of the two is read,
+/// redrawn or cleared next.
+#[test]
+fn z_images_at_overlapping_bases_share_memory() {
+    use DepthUse::{Compare, Replace, Update};
+    for z in [Z, BACKED_Z] {
+        let below = z + ROW_BYTES;
+        let first = draw(z, Replace, RED, (0, 1), MID).words();
+        let second = draw(below, Replace, GREEN, (0, 1), FAR).words();
+        assert_guest_matches_reference(
+            "two bases in one packet",
+            &[Step::Dpc([first.clone(), second.clone()].concat())],
+        );
+        let split = [first.clone(), second.clone()];
+        assert_guest_matches_reference("two bases", &split.clone().map(Step::Dpc));
+        assert_guest_matches_reference("two bases in one batch", &[Step::Batch(split.into())]);
+
+        let through_either = [
+            clear_z(z, 0..RESIDENT_ROWS),
+            draw(z, Update, RED, (0, 3), MID).words(),
+            // Rows 0 and 1 here are rows 1 and 2 above.
+            draw(below, Compare, GREEN, (0, 3), FAR).words(),
+            draw(below, Update, BLUE, (0, 1), NEAR).words(),
+            draw(z, Update, GREEN, (0, 3), 0x2000).words(),
+            clear_z(below, 1..2),
+            draw(z, Update, BLUE, (0, 3), FAR).words(),
+        ];
+        assert_guest_matches_reference("rebinding", &through_either.clone().map(Step::Dpc));
+        assert_guest_matches_reference("rebinding batch", &[Step::Batch(through_either.to_vec())]);
+        assert_guest_matches_reference("rebinding packet", &[Step::Dpc(through_either.concat())]);
     }
 }

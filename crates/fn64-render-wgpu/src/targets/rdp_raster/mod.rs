@@ -251,6 +251,13 @@ impl ZBufferKey {
             .expect("ZBufferKey validated range fits RDP address space")
     }
 
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        let start = self.address.get();
+        let other_start = other.address.get();
+        start <= other_start
+            && other_start.saturating_add(other.byte_len()) <= start.saturating_add(self.byte_len())
+    }
+
     pub(crate) const fn overlaps_range(self, range: fn64_render_ir::PhysicalRange) -> bool {
         let len = range.len();
         if len == 0 {
