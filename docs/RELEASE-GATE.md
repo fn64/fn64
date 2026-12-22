@@ -224,6 +224,9 @@ every report recorded before ownership became typed stays reproducible. A raw
 `SP_STATUS` clear-halt kick has no `OSTask` and binds only its generation,
 under appended tags 5 and 6; it is deliberately not given a placeholder task
 offset, which would be indistinguishable from a real task at that address.
+When an SP DMA readback address differs from its pending latch, `Exact` and
+`HleCompatibility` states use appended tags 7 and 8 and add both readback
+addresses after the original layout. Tags 1 and 2 mean the values are equal.
 Raw kicks emit no `fn64.rsp-rdp-observations.v2` records, because that wire
 types `task_address` as non-optional. DeviceState v15 additionally requires
 all four public DPC performance counters to be canonical 24-bit values before

@@ -3082,6 +3082,8 @@ mod simulation_digest {
             out.field(self.gprs());
             out.field(&self.dma_dram_address());
             out.field(&self.dma_mem_address());
+            out.field(&self.dma_current_dram_address());
+            out.field(&self.dma_current_mem_address());
             out.field(&self.jump_target());
             out.field(&self.resume_address());
             out.field(&self.resume_delay());

@@ -1330,6 +1330,43 @@ fn device_state_v16_wire_binds_complete_rsp_interpreter_state() {
 }
 
 #[test]
+fn rsp_interpreter_wire_binds_completed_dma_addresses() {
+    use fn64_abi::RspInterpreterStateEvidenceSnapshot::{Exact, HleCompatibility};
+    let encoded = |value| {
+        let mut out = Vec::new();
+        encode_rsp_interpreter_state(&mut out, value);
+        out
+    };
+    // Same pending latches and length, different completed transfer.
+    let after_dma_at = |mem, dram| {
+        rsp_architectural_state(|machine| {
+            for (reg, value) in [(0, mem), (1, dram), (2, 7), (0, 0x40), (1, 0x400)] {
+                assert_eq!(machine.write_cp0(reg, value), None);
+            }
+        })
+    };
+    for (wrap, equal_tag, split_tag) in [
+        (Exact as fn(_) -> _, 1, 7),
+        (HleCompatibility as fn(_) -> _, 2, 8),
+    ] {
+        let base = encoded(wrap(after_dma_at(0x100, 0x200)));
+        assert_ne!(base, encoded(wrap(after_dma_at(0x108, 0x200))));
+        assert_ne!(base, encoded(wrap(after_dma_at(0x100, 0x208))));
+
+        // Equal addresses keep the v13 layout byte for byte. A split state
+        // appends its two readback words under its own tag.
+        let equal = encoded(wrap(after_dma_at(0x38, 0x3f8)));
+        assert_eq!((equal[0], base[0]), (equal_tag, split_tag));
+        assert_eq!(base.len(), equal.len() + 8);
+        assert_eq!(base[1..equal.len()], equal[1..]);
+        assert_eq!(base[equal.len()..], [0, 0, 2, 8, 0, 0, 1, 8]);
+        let mem_only = encoded(wrap(after_dma_at(0x100, 0x3f8)));
+        let dram_only = encoded(wrap(after_dma_at(0x38, 0x200)));
+        assert_eq!((mem_only[0], dram_only[0]), (split_tag, split_tag));
+    }
+}
+
+#[test]
 fn device_state_v16_wire_distinguishes_rsp_interpreter_variants() {
     let state = rsp_architectural_state(|_| {});
     let encoded = |value| {

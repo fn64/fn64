@@ -672,3 +672,36 @@
         let parsed: Vec<ExperimentParameters> = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.len(), 7);
     }
+
+    /// Same pending latches and length, different completed transfer.
+    fn rsp_state_after_dma_at(mem: u32, dram: u32) -> RspMachineState {
+        let mut rdram = vec![0; 0x1000];
+        let mut machine = crate::rsp::runtime::RspMachine::new(&mut rdram);
+        for (reg, value) in [(0, mem), (1, dram), (2, 7), (0, 0x40), (1, 0x400)] {
+            assert_eq!(machine.write_cp0(reg, value), None);
+        }
+        machine.snapshot_state()
+    }
+
+    #[test]
+    fn completed_dma_addresses_reach_the_comparison_and_digest() {
+        let base = rsp_state_after_dma_at(0x100, 0x200);
+        for (mem, dram, domain) in [
+            (0x108, 0x200, "dma_current_mem_address"),
+            (0x100, 0x208, "dma_current_dram_address"),
+        ] {
+            let other = rsp_state_after_dma_at(mem, dram);
+            let (left, right) = (base.architectural_state(), other.architectural_state());
+            assert_eq!(left.dma_mem_address(), right.dma_mem_address());
+            assert_eq!(left.dma_dram_address(), right.dma_dram_address());
+            assert_eq!(
+                first_architecture_divergence(left, right).map(|value| value.domain),
+                Some(domain)
+            );
+            assert_ne!(architecture_digest(&base), architecture_digest(&other));
+        }
+        assert_eq!(
+            architecture_digest(&base),
+            architecture_digest(&rsp_state_after_dma_at(0x100, 0x200))
+        );
+    }
