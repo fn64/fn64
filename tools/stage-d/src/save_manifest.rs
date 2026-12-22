@@ -10,10 +10,13 @@ use fn64_discover_core::facts::{Fact, FactDb};
 use fn64_discover_core::host_bindings::{discover_flash_host_bindings, discover_programmed_io_host_bindings};
 use fn64_discover_core::rom::NormalizedRom;
 use fn64_runtime::{InMemorySaveStorage, SaveStorage as _, SaveType};
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use std::path::Path;
 
 pub const SCHEMA: &str = "fn64.stage-d.save-manifest.v1";
@@ -82,7 +85,7 @@ struct Document {
     #[serde(rename = "schema")]
     _schema: String,
     source_digest: String,
-    rows: Vec<Row>,
+    rows: Vec<Object<Row>>,
 }
 
 #[derive(Deserialize)]
@@ -91,7 +94,7 @@ struct Row {
     code: String,
     region: u8,
     revision: u8,
-    saves: Vec<SaveEntry>,
+    saves: Vec<Object<SaveEntry>>,
 }
 
 #[derive(Deserialize)]
@@ -102,12 +105,46 @@ struct SaveEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
 enum Device {
     None,
     Eeprom,
     Sram,
     Flash,
+}
+
+impl TryFrom<String> for Device {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        match name.as_str() {
+            "none" => Ok(Self::None),
+            "eeprom" => Ok(Self::Eeprom),
+            "sram" => Ok(Self::Sram),
+            "flash" => Ok(Self::Flash),
+            _ => Err(format!("unknown device {name:?}")),
+        }
+    }
+}
+
+/// `T` from a JSON object only. A derived struct also reads a bare array of its fields, which
+/// `save_manifest.py` refuses.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapOnly<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for MapOnly<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(MapOnly(PhantomData)).map(Self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,12 +194,12 @@ impl SaveManifest {
             return Err(Rejection::SourceDigest);
         }
         let mut rows = BTreeMap::new();
-        for (row, entry) in doc.rows.iter().enumerate() {
+        for (row, Object(entry)) in doc.rows.iter().enumerate() {
             let code: [u8; 3] = entry.code.as_bytes().try_into().map_err(|_| Rejection::Code { row })?;
             if !code.iter().all(u8::is_ascii_graphic) {
                 return Err(Rejection::Code { row });
             }
-            let [save] = entry.saves.as_slice() else { return Err(Rejection::ConflictingSaves { row }) };
+            let [Object(save)] = entry.saves.as_slice() else { return Err(Rejection::ConflictingSaves { row }) };
             let declared = Declaration::parse(save).ok_or(Rejection::UnsupportedCapacity { row })?;
             if rows.insert((code, entry.region, entry.revision), declared).is_some() {
                 return Err(Rejection::DuplicateTuple { row });
@@ -404,6 +441,35 @@ mod tests {
         let repeated = good.to_string().replacen("\"region\":69", "\"region\":69,\"region\":74", 1);
         assert!(matches!(SaveManifest::parse(repeated.as_bytes()), Err(Rejection::Malformed(_))));
         assert!(matches!(SaveManifest::parse(b"{"), Err(Rejection::Malformed(_))));
+        for (key, value) in [
+            ("region", "-0"),
+            ("saves", r#"[["eeprom",512]]"#),
+            ("saves", r#"[{"device":{"eeprom":null},"bytes":512}]"#),
+        ] {
+            let text = with(good.clone(), "/rows/0", key, json!("@")).to_string().replace("\"@\"", value);
+            assert!(matches!(SaveManifest::parse(text.as_bytes()), Err(Rejection::Malformed(_))), "{text}");
+        }
+        let array_row = with(good, "", "rows", json!([["ZQ1", 69, 0, [{"device": "eeprom", "bytes": 512}]]]));
+        assert!(matches!(rejected(&array_row), Rejection::Malformed(_)));
+    }
+
+    /// `test_save_manifest.py` holds the same cases, so neither side admits what the other refuses.
+    #[test]
+    fn only_utf8_without_a_bom_is_read() {
+        let text = doc(vec![row(b'E', 0, "eeprom", 512)]).to_string();
+        SaveManifest::parse(text.as_bytes()).unwrap();
+        let utf16 = |unit: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(unit).collect::<Vec<u8>>();
+        let utf32: Vec<u8> = text.chars().flat_map(|c| (c as u32).to_le_bytes()).collect();
+        for bytes in [
+            utf16(u16::to_le_bytes),
+            utf16(u16::to_be_bytes),
+            [&[0xFF, 0xFE][..], &utf16(u16::to_le_bytes)].concat(),
+            utf32,
+            [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
+            text.replace("ZQ1", "Z@1").bytes().map(|b| if b == b'@' { 0xE9 } else { b }).collect(),
+        ] {
+            assert!(matches!(SaveManifest::parse(&bytes), Err(Rejection::Malformed(_))), "{:?}", &bytes[..8]);
+        }
     }
 
     #[test]

@@ -172,7 +172,45 @@ class Validate(unittest.TestCase):
                 self.refused(self.doc | {"rows": [row | {key: value}]})
         self.refused(self.doc | {"rows": [row, row | {"saves": [save("sram", 32768)]}]})
         self.refused(b'{"schema": "x", "schema": "y"}')
-        self.refused(b"\xff")
+        self.refused(b"[" * 100_000)
+        text = json.dumps(self.doc)
+        self.refused(text.replace('"region": 69', '"region": -0').encode())
+        self.refused(self.doc | {"rows": [["ZQ1", 69, 0, [save("eeprom", 512)]]]})
+        self.refused(self.doc | {"rows": [row | {"saves": [["eeprom", 512]]}]})
+        self.refused(self.doc | {"rows": [row | {"saves": [{"device": {"eeprom": None}, "bytes": 512}]}]})
+
+    def test_only_utf8_without_a_bom_is_read(self):
+        """src/save_manifest.rs holds the same cases."""
+        text = json.dumps(self.doc)
+        for data in (*(text.encode(e) for e in ("utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-8-sig")),
+                     text.replace("ZQ1", "Z\u00e91").encode("latin-1")):
+            with self.subTest(data=data[:8]):
+                self.refused(data)
+
+
+class ExpectedBinding(unittest.TestCase):
+    def setUp(self):
+        def row(region, device, size):
+            return {"code": "ZQ1", "region": ord(region), "revision": 1, "saves": [save(device, size)]}
+        self.data = json.dumps({"schema": save_manifest.SCHEMA, "source_digest": "a" * 64, "rows": [
+            row("J", "eeprom", 2048), row("E", "none", 0), row("P", "sram", 98304)]}).encode()
+        self.manifest = save_manifest.Manifest(self.data)
+
+    def rom(self, tail):
+        return b"\x80\x37\x12\x40".ljust(0x3b, b"\0") + tail
+
+    def test_fields_come_from_the_manifest_and_the_header(self):
+        rom = self.rom(b"ZQ1J\x01")
+        common = {"source_digest": "a" * 64, "manifest_digest": hashlib.sha256(self.data).hexdigest()}
+        self.assertEqual(self.manifest.expect(rom).fields, common | {
+            "input_digest": hashlib.sha256(rom).hexdigest(), "matched_tuple": [[90, 81, 49], 74, 1],
+            "resolution_state": "declared", "effective_profile": "Eeprom16k"})
+        for tail in (b"ZQ1J\x02", b"ZQ1D\x01", b"ZQ2J\x01", b"\xff\xff\xffJ\x01"):
+            self.assertEqual(self.manifest.expect(self.rom(tail)).fields["resolution_state"], "unresolved")
+        for tail in (b"ZQ1E\x01", b"ZQ1P\x01"):
+            self.assertIsNone(self.manifest.expect(self.rom(tail)).fields)
+        with self.assertRaises(save_manifest.SourceError):
+            self.manifest.expect(rom[:0x3c])
 
 
 class Cli(unittest.TestCase):

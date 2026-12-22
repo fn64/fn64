@@ -408,19 +408,23 @@ class RunSlotPrefix(unittest.TestCase):
 
 
 class SaveManifest(unittest.TestCase):
-    ROM = "c" * 64
+    IMAGE = b"\x80\x37\x12\x40".ljust(0x3b, b"\0") + b"ZQ1E\x00"
+    ROM = hashlib.sha256(IMAGE).hexdigest()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name) / "out"
         self.out.mkdir()
-        self.manifest = self.write_manifest("m.json", "a")
+        self.rom = Path(tmp.name) / "rom.z64"
+        self.rom.write_bytes(self.IMAGE)
+        self.manifest = self.write_manifest("m.json", "a", [
+            {"code": "ZQ1", "region": 69, "revision": 0, "saves": [{"device": "eeprom", "bytes": 512}]}])
         self.manifest_id = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
 
-    def write_manifest(self, name, digit):
+    def write_manifest(self, name, digit, rows=()):
         path = self.out.parent / name
-        path.write_text(json.dumps({"schema": save_manifest.SCHEMA, "source_digest": digit * 64, "rows": []}))
+        path.write_text(json.dumps({"schema": save_manifest.SCHEMA, "source_digest": digit * 64, "rows": list(rows)}))
         return path
 
     def capture(self, rc, manifest):
@@ -464,6 +468,11 @@ class SaveManifest(unittest.TestCase):
         (self.out / "runs").mkdir()
         with self.assertRaises(SystemExit):
             stage_d.bind_out(self.out, self.write_manifest("m.json", "a"))
+        utf16 = self.manifest.read_text().encode("utf-16")
+        (self.out / "runs").rmdir()
+        self.manifest.write_bytes(utf16)
+        with self.assertRaises(SystemExit):
+            stage_d.bind_out(self.out, self.manifest)
         self.assertFalse((self.out / stage_d.SAVE_MANIFEST_PIN).exists())
 
     def test_repeated_flag_is_refused(self):
@@ -475,13 +484,13 @@ class SaveManifest(unittest.TestCase):
         root = self.out / "runs" / self.ROM[:12] / "driven"
         root.mkdir(parents=True, exist_ok=True)
         (root / "run.json").write_text(json.dumps(record))
-        (self.out / "selection.json").write_text(json.dumps({"roms": [{"sha256": self.ROM, "path": "x"}]}))
+        (self.out / "selection.json").write_text(json.dumps({"roms": [{"sha256": self.ROM, "path": str(self.rom)}]}))
         with contextlib.redirect_stdout(io.StringIO()):
             stage_d.main(["--out", str(self.out), "analyze"])
 
     def record(self, **binding):
         return run(animated(FPS), polls=[0] * FPS) | {"rom_sha256": self.ROM, "save_binding": {
-            "manifest_digest": self.manifest_id, "input_digest": self.ROM, "matched_tuple": [[90, 81, 49], 69, 0],
+            "source_digest": "a" * 64, "manifest_digest": self.manifest_id, "input_digest": self.ROM, "matched_tuple": [[90, 81, 49], 69, 0],
             "neutral_profile": "SramBanked", "resolution_state": "declared", "effective_profile": "Eeprom4k"} | binding}
 
     def test_declared_results_never_use_the_neutral_file_names(self):
@@ -506,14 +515,62 @@ class SaveManifest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.analyze(self.record())
         (self.out / stage_d.SAVE_MANIFEST_PIN).write_bytes(self.manifest.read_bytes())
+        good = self.record()
+        self.analyze(good)
         neutral = self.record()
         del neutral["save_binding"]
-        for bad in (neutral, self.record(manifest_digest="0" * 64), self.record(input_digest="0" * 64),
-                    self.record(resolution_state="unresolved"), self.record(resolution_state="guessed"),
-                    self.record(matched_tuple=None)):
+        bad = [neutral, neutral | {"save_binding": None}, neutral | {stage_d.SAVE_REJECTED: "why"},
+               {"schema": stage_d.RUN_SCHEMA, "crash": None, stage_d.SAVE_REJECTED: "why"},
+               # Well-formed, but this header is listed.
+               self.record(resolution_state="unresolved", matched_tuple=None, effective_profile="SramBanked"),
+               self.record(matched_tuple=[[90, 81, 49], 69, 1]), self.record(matched_tuple=[[90, 81, 49], 69, False]),
+               self.record(matched_tuple=[[90, 81, 49], 69.0, 0]), self.record(effective_profile="Eeprom16k"),
+               self.record(neutral_profile="Eeprom4k"), self.record(extra=1)]
+        for field in good["save_binding"]:
+            bad += [self.record(**{field: value}) for value in (None, False, 0, "", "0" * 64, [])]
+            missing = self.record()
+            del missing["save_binding"][field]
+            bad.append(missing)
+        for record in bad:
+            with self.subTest(binding=record.get("save_binding")), self.assertRaises(SystemExit):
+                self.analyze(record)
+        self.analyze(good)
+
+    def test_an_unlisted_header_expects_the_neutral_profile(self):
+        manifest = self.write_manifest("m.json", "a")
+        self.manifest_id = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        stage_d.bind_out(self.out, manifest)
+        unresolved = {"resolution_state": "unresolved", "matched_tuple": None}
+        for profile in ("SramBanked", "FlashRam"):
+            self.analyze(self.record(**unresolved, neutral_profile=profile, effective_profile=profile))
+        for bad in (unresolved, unresolved | {"neutral_profile": None, "effective_profile": None}, {}):
             with self.assertRaises(SystemExit):
-                self.analyze(bad)
-        self.analyze(self.record(resolution_state="unresolved", matched_tuple=None, effective_profile="SramBanked"))
+                self.analyze(self.record(**bad))
+
+    def test_missing_neutral_profile_is_accepted_only_with_the_crash_it_causes(self):
+        stage_d.bind_out(self.out, self.manifest)
+        record = self.record(neutral_profile=None)
+        with self.assertRaises(SystemExit):
+            self.analyze(record)
+        self.analyze(record | {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}})
+
+    def test_resume_checks_old_records_before_it_captures(self):
+        stage_d.bind_out(self.out, self.manifest)
+        self.analyze(self.record())
+        record = self.out / "runs" / self.ROM[:12] / "driven" / "run.json"
+        record.write_text(json.dumps(self.record(matched_tuple=False)))
+        with mock.patch.object(stage_d, "rom_pipeline", side_effect=AssertionError("dispatched")) as pipeline, \
+                mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), self.assertRaises(SystemExit):
+            stage_d.main(["--out", str(self.out), "run", "--save-manifest", str(self.manifest)])
+        pipeline.assert_not_called()
+
+    def test_roles_must_agree_on_the_neutral_profile(self):
+        stage_d.bind_out(self.out, self.manifest)
+        control = self.out / "runs" / self.ROM[:12] / "control"
+        control.mkdir(parents=True)
+        (control / "run.json").write_text(json.dumps(self.record(neutral_profile="FlashRam")))
+        with self.assertRaises(SystemExit):
+            self.analyze(self.record())
 
 
 if __name__ == "__main__":

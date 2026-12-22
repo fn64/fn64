@@ -26,7 +26,7 @@ BUILD = "%(build)s"
 a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 assert not any("title" in v for k, v in a.items() if k != "--rom")
 rom, policy = Path(a["--rom"]).read_bytes(), Path(a["--policy"]).read_bytes()
-script = json.loads(rom[4:])
+script = json.loads(rom[0x40:])
 save = script.get("save", "unresolved") if "--save-manifest" in a else None
 if save == "none":
     print("declared none: title", file=sys.stderr)
@@ -80,9 +80,11 @@ run = {"schema": "fn64.stage-d.run.v1", "cart_id": "title", "rom_sha256": hashli
 if act == "wrong-policy":
     run["policy_sha256"] = "0" * 64
 if save:
+    manifest = Path(a["--save-manifest"]).read_bytes()
     run["save_binding"] = {
-        "manifest_digest": hashlib.sha256(Path(a["--save-manifest"]).read_bytes()).hexdigest(),
-        "input_digest": run["rom_sha256"], "matched_tuple": [[90, 81, 49], 69, 0] if save == "declared" else None,
+        "source_digest": json.loads(manifest)["source_digest"],
+        "manifest_digest": hashlib.sha256(manifest).hexdigest(),
+        "input_digest": run["rom_sha256"], "matched_tuple": [[90, 81, 49], 74, 0] if save == "declared" else None,
         "neutral_profile": "SramBanked", "resolution_state": save,
         "effective_profile": "Eeprom4k" if save == "declared" else "SramBanked"}
 (out / "run.json").write_text(json.dumps(run))
@@ -96,7 +98,9 @@ def sha(data: bytes) -> str:
 
 def rom_image(script: dict, salt: int) -> bytes:
     body = json.dumps(script | {"salt": salt}).encode()
-    return b"\x80\x37\x12\x40" + body + b" " * (-len(body) % 4)
+    # HardwareAxis's manifest lists regions J and N of this code.
+    region = {"declared": b"J", "none": b"N"}.get(script.get("save"), b"U")
+    return b"\x80\x37\x12\x40".ljust(0x3b, b"\0") + b"ZQ1" + region + b"\0" + body + b" " * (-len(body) % 4)
 
 
 class Fixture(unittest.TestCase):
@@ -339,7 +343,9 @@ class HardwareAxis(Fixture):
                                  "candidate": arm | {"save_manifest_id": self.add_save_manifest("a")}}
 
     def add_save_manifest(self, digit: str) -> str:
-        data = json.dumps({"schema": save_manifest.SCHEMA, "source_digest": digit * 64, "rows": []}).encode()
+        rows = [{"code": "ZQ1", "region": ord(region), "revision": 0, "saves": [{"device": device, "bytes": size}]}
+                for region, device, size in (("J", "eeprom", 512), ("N", "none", 0))]
+        data = json.dumps({"schema": save_manifest.SCHEMA, "source_digest": digit * 64, "rows": rows}).encode()
         self.allow["save_manifests"][sha(data)] = self.add_source(f"title-saves-{digit}.json", data)
         return sha(data)
 
@@ -399,16 +405,41 @@ class HardwareAxis(Fixture):
         candidate, control = self.record("candidate", rom), self.record("control", rom)
         declared, neutral = candidate.read_text(), control.read_text()
         binding = json.loads(declared)["save_binding"]
-        for path, value in ((candidate, None), (candidate, binding | {"manifest_digest": "0" * 64}),
-                            (candidate, binding | {"input_digest": "0" * 64}),
-                            (candidate, binding | {"resolution_state": "unresolved"}), (control, binding)):
+        cases = [(candidate, None), (control, binding), (candidate, binding | {"extra": 1}),
+                 (candidate, binding | {"matched_tuple": [[90, 81, 49], 74, 1]}),
+                 (candidate, binding | {"neutral_profile": "FlashRam"}),  # the other roles say SramBanked
+                 (candidate, binding | {"resolution_state": "unresolved", "matched_tuple": None,
+                                        "effective_profile": "SramBanked"}),
+                 # What a loose check let through: declared, a non-null tuple, no profiles.
+                 (candidate, {k: binding[k] for k in ("manifest_digest", "input_digest", "resolution_state")}
+                  | {"matched_tuple": False})]
+        for field in binding:
+            cases += [(candidate, binding | {field: value}) for value in (None, False, "0" * 64)]
+            cases.append((candidate, {k: v for k, v in binding.items() if k != field}))
+        for path, value in cases:
             run = json.loads(path.read_text())
             run.pop("save_binding", None)
             path.write_text(json.dumps(run | ({} if value is None else {"save_binding": value})))
-            self.assert_rejected(paired.Code.CAPTURE_STALE, "analyze")
+            for cmd in ("analyze", "run"):
+                with self.subTest(value=value, cmd=cmd), \
+                        mock.patch.object(stage_d, "capture", side_effect=AssertionError("dispatched")):
+                    self.assert_rejected(paired.Code.CAPTURE_STALE, cmd)
             candidate.write_text(declared)
             control.write_text(neutral)
         self.summary("analyze")
+
+    def test_a_refusal_must_be_the_one_the_manifest_calls_for(self):
+        listed, refused = (self.add_rom("cohort-01", "d2", "x", save=save) for save in ("declared", "none"))
+        self.summary(rc=paired.EXIT_NOT_CONFIRMED)
+        played, refusal = self.record("candidate", listed), self.record("candidate", refused)
+        texts = played.read_text(), refusal.read_text()
+        for path, text in ((played, texts[1]), (refusal, json.dumps(json.loads(texts[0]) | {
+                "rom_sha256": self.allow["roms"][refused]["sha256"]}))):
+            path.write_text(text)
+            self.assert_rejected(paired.Code.CAPTURE_STALE, "analyze")
+            played.write_text(texts[0])
+            refusal.write_text(texts[1])
+        self.summary("analyze", rc=paired.EXIT_NOT_CONFIRMED)
 
     def test_plan_rejections(self):
         self.add_rom("cohort-01", "d2", "d2")
@@ -438,11 +469,13 @@ class HardwareAxis(Fixture):
 
     def test_bad_manifest_content_stops_the_run_before_any_capture(self):
         self.add_rom("cohort-01", "d2", "d2")
-        data = b'{"schema": "v2"}'
-        self.allow["save_manifests"][sha(data)] = self.add_source("title-bad.json", data)
-        self.manifest["arms"]["candidate"]["save_manifest_id"] = sha(data)
-        self.assert_rejected(paired.Code.SAVE_MANIFEST_INVALID, "run")
-        self.assertFalse((self.run_dir / "captures").exists())
+        good = Path(self.allow["save_manifests"][self.manifest["arms"]["candidate"]["save_manifest_id"]]).read_text()
+        for data in (b'{"schema": "v2"}', good.encode("utf-16"), good.encode("utf-16-le"), good.encode("utf-8-sig")):
+            with self.subTest(data=data[:8]):
+                self.allow["save_manifests"][sha(data)] = self.add_source("title-bad.json", data)
+                self.manifest["arms"]["candidate"]["save_manifest_id"] = sha(data)
+                self.assert_rejected(paired.Code.SAVE_MANIFEST_INVALID, "run")
+                self.assertFalse((self.run_dir / "captures").exists())
 
     def test_other_axes_keep_their_summary_and_binding_shape(self):
         self.manifest = self.neutral_manifest
