@@ -573,6 +573,7 @@ dependencies = [
 name = "fn64-session"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "fn64-abi",
  "fn64-audio",
  "fn64-cpu-runtime",
