@@ -1504,7 +1504,10 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   length of the card metadata (timestamp, guest play time, and zlib-compressed
   160×120 RGBA thumbnail), then SHA-256 and zlib payload of the session state,
   replaced atomically by rename so metadata scans never inflate RDRAM. Legacy
-  `fn64stat` files without metadata remain readable and loadable. Another ROM,
+  `fn64stat` files without metadata can also carry the current state format.
+  Format 2 stores FR=0 pairs in the two halves of each even physical FPR
+  (see `FprFile` in `fn64-cpu-runtime`). Both envelopes reject format 1,
+  which split those pairs across adjacent physical registers. Another ROM,
   another format or any damage is a typed error raised before the session
   changes. States do not cross format versions; raise
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.

@@ -289,6 +289,27 @@ fn a_state_file_opens_only_for_its_own_game() {
 }
 
 #[test]
+fn both_envelopes_reject_the_previous_fr_zero_register_layout() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path().join("old.fn64state");
+    for mut file in [
+        encode_file(ROM, b"session"),
+        encode_file_with_meta(ROM, &SlotMeta::default(), b"session"),
+    ] {
+        file[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            decode_file_with_meta(ROM, &file),
+            Err(StateFileError::OtherFormat { found: 1 })
+        ));
+        std::fs::write(&path, &file).unwrap();
+        assert!(matches!(
+            read_file_meta(ROM, &path),
+            Err(StateFileError::OtherFormat { found: 1 })
+        ));
+    }
+}
+
+#[test]
 fn every_truncation_and_flipped_bit_is_refused() {
     let file = encode_file(ROM, &[0x5a; 300]);
     for len in 0..file.len() {

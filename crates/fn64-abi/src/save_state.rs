@@ -30,7 +30,8 @@ use fn64_runtime::{state_struct, MmioSpace};
 use std::collections::HashMap;
 
 /// Raise when the encoding of any saved owner changes.
-pub const FORMAT_VERSION: u32 = 1;
+/// Version 2 stores FR=0 pairs in the two halves of the even physical FPR.
+pub const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
