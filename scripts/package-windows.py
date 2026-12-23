@@ -102,17 +102,24 @@ def check_build_info(executable: Path) -> None:
 
 
 def check_paths(stage: Path) -> None:
-    if desktop.scan_bundle_for_host_paths(stage, home_dir=Path.home(), repo_root=ROOT):
-        raise ValueError("builder host path in Windows staging directory")
+    violations = desktop.scan_bundle_for_host_paths(stage, home_dir=Path.home(), repo_root=ROOT)
+    if violations:
+        # The shared scanner returns only staged names, counts and categories.
+        raise ValueError("narrow host path in " + ", ".join(violations))
     # Also catch wide strings, alternate separators, and other user profiles.
-    roots = [str(p.resolve()).replace("\\", "/") for p in (ROOT, Path.home())]
-    roots.extend(("/users/", "/home/"))
+    roots = [
+        ("repo", str(ROOT.resolve()).replace("\\", "/")),
+        ("home", str(Path.home().resolve()).replace("\\", "/")),
+        ("other user profile", "/users/"),
+        ("other user profile", "/home/"),
+    ]
     for name in FILES:
         data = (stage / name).read_bytes().lower()
         for encoding in ("utf-8", "utf-16le"):
             normalized = data.replace("\\".encode(encoding), "/".encode(encoding))
-            if any(root.encode(encoding).lower() in normalized for root in roots):
-                raise ValueError(f"host path in {name}")
+            for kind, root in roots:
+                if root.encode(encoding).lower() in normalized:
+                    raise ValueError(f"{kind} path in {name} ({encoding})")
 
 
 def package(binary: Path, output: Path, *, ci_preview: bool = False) -> None:

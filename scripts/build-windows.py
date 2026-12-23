@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Build the unlinked Windows preview with remapped Rust and native source paths."""
+
+import os
+from pathlib import Path
+import shlex
+import subprocess
+
+TARGET = "x86_64-pc-windows-msvc"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def release_environment() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in (
+        "RUSTFLAGS", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+        "CFLAGS", "CXXFLAGS", "FN64_AOT_CACHE_REVISION", "FN64_BUILD_SHA",
+        "RECOMPILED_DIR", "RECOMP_H_DIR", "ROM", "FN64_RECOMP",
+        "FN64_APP_TITLE", "FN64_BOOT_CONTEXT",
+    ):
+        env.pop(key, None)
+
+    home = Path.home()
+    roots = [
+        (str(home), "/builder"),
+        (env.get("CARGO_HOME") or str(home / ".cargo"), "/cargo"),
+        (env.get("RUSTUP_HOME") or str(home / ".rustup"), "/rustup"),
+        (str(ROOT), "/src"),
+        (str(ROOT / "target"), "/target"),
+    ]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([
+        "-Ctarget-feature=+crt-static",
+        "-Clink-arg=/PDBALTPATH:%_PDB%",
+        *(f"--remap-path-prefix={root}={dest}" for root, dest in roots),
+    ])
+
+    # aws-lc-sys passes absolute filenames to cc. rustc's remaps cannot reach
+    # __FILE__, and clang-cl matches the source argument's literal separators.
+    flags = shlex.join(
+        f"/clang:-ffile-prefix-map={prefix}={dest}"
+        for root, dest in roots
+        for prefix in (root.replace("/", "\\"), root.replace("\\", "/"))
+    )
+    env["CC_SHELL_ESCAPED_FLAGS"] = "1"
+    env["CC_x86_64_pc_windows_msvc"] = env["CXX_x86_64_pc_windows_msvc"] = "clang-cl"
+    env["CFLAGS_x86_64_pc_windows_msvc"] = env["CXXFLAGS_x86_64_pc_windows_msvc"] = flags
+    return env
+
+
+if __name__ == "__main__":
+    subprocess.run(
+        ["cargo", "build", "--locked", "--release", "--target", TARGET, "-p", "fn64-shell", "--bin", "fn64"],
+        cwd=ROOT, env=release_environment(), check=True,
+    )

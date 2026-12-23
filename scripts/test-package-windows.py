@@ -3,7 +3,10 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shlex
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -39,6 +42,49 @@ def synthetic_pe(dll: bytes = b"KERNEL32.dll", *, delayed: bool = False) -> byte
 
 
 class WindowsWorkflowTests(unittest.TestCase):
+    def test_release_maps_native_and_rust_sources_and_pdb(self):
+        workflow = (pack.ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
+        self.assertIn("run: python scripts/build-windows.py", workflow)
+        build = pack.load_script("build-windows")
+        with patch.dict(os.environ, {"CARGO_HOME": r"C:\Build Root\registry", "FN64_RECOMP": "test"}):
+            env = build.release_environment()
+        self.assertFalse("FN64_RECOMP" in env)
+        self.assertEqual(env["CC_SHELL_ESCAPED_FLAGS"], "1")
+        rust = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertIn("-Ctarget-feature=+crt-static", rust)
+        self.assertIn("-Clink-arg=/PDBALTPATH:%_PDB%", rust)
+        self.assertIn(r"--remap-path-prefix=C:\Build Root\registry=/cargo", rust)
+        for compiler, flags in (("CC", "CFLAGS"), ("CXX", "CXXFLAGS")):
+            self.assertEqual(env[compiler + "_x86_64_pc_windows_msvc"], "clang-cl")
+            native = shlex.split(env[flags + "_x86_64_pc_windows_msvc"])
+            for root in (r"C:\Build Root\registry", "C:/Build Root/registry"):
+                self.assertIn(f"/clang:-ffile-prefix-map={root}=/cargo", native)
+
+    @unittest.skipUnless(shutil.which("clang-cl"), "requires clang-cl")
+    def test_native_file_macro_omits_registry_root(self):
+        build = pack.load_script("build-windows")
+        with tempfile.TemporaryDirectory() as temp:
+            registry = Path(temp).resolve() / "fixture registry"
+            registry.mkdir()
+            source = registry / "probe.c"
+            source.write_text("const char *source_name(void) { return __FILE__; }\n")
+            with patch.dict(os.environ, {"CARGO_HOME": str(registry)}):
+                env = build.release_environment()
+            obj = registry / "probe.obj"
+            compiler = env["CC_x86_64_pc_windows_msvc"]
+            flags = shlex.split(env["CFLAGS_x86_64_pc_windows_msvc"])
+            for options, leaked in (([], True), (flags, False)):
+                cmd = [
+                    compiler, f"--target={build.TARGET}", "/c", "/O2", f"/Fo{obj}",
+                    *options, "--", str(source),
+                ]
+                result = subprocess.run(cmd, capture_output=True)
+                self.assertEqual(result.returncode, 0, "native filename probe failed")
+                data = obj.read_bytes().replace(b"\\", b"/")
+                self.assertEqual(registry.as_posix().encode() in data, leaked)
+                if not leaked:
+                    self.assertTrue(b"/cargo/probe.c" in data)
+
     def test_artifact_upload_requires_explicit_opt_in(self):
         workflow = (pack.ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
         # Pin the dispatch and step shapes without requiring a YAML package on the runner.
@@ -116,11 +162,19 @@ class WindowsPackageTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_narrow_and_wide_paths_fail_without_echoing_the_value(self):
-        for text in [r"C:\Users\privatebuilder\src", "c:/USERS/privatebuilder/", str(pack.ROOT), "/home/privatebuilder/"]:
+        for text, category in [
+            (r"C:\Users\privatebuilder\src", "user profile"),
+            ("c:/USERS/privatebuilder/", "user profile"),
+            (str(pack.ROOT), "repo"),
+            (str(Path.home()), "home"),
+            ("/home/privatebuilder/", "user profile"),
+        ]:
             for encoding in ("utf-8", "utf-16le"):
                 self.binary.write_bytes(synthetic_pe() + b"!" + text.encode(encoding))
                 with self.assertRaises(ValueError) as error:
                     self.package()
+                self.assertIn("fn64.exe", str(error.exception))
+                self.assertIn(category, str(error.exception))
                 self.assertNotIn(text, str(error.exception))
         self.assertFalse(self.output.exists())
 
