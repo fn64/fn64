@@ -1969,6 +1969,40 @@ mod tests {
         }
     }
 
+    /// fn64-discover checks that its builder writes this file's lines.
+    #[test]
+    fn the_builders_own_report_is_understood() {
+        const REPORT: &str = include_str!("../../../docs/samples/aot-build-report.jsonl");
+        let (stages, ends): (Vec<_>, Vec<_>) = REPORT
+            .lines()
+            .partition(|line| line.contains("fn64.aot-probe.stage.v1"));
+        let stages_read: Vec<_> = stages.iter().map(|line| BuildLine::parse(line)).collect();
+        assert_eq!(stages_read, [None, Some(BuildLine::Compiling)]);
+        let failures = [
+            "not supported yet (discovery rejected)",
+            "the system stopped the compiler",
+            "compiler error",
+        ];
+        assert_eq!(ends.len(), 1 + failures.len());
+        for (end, failure) in ends
+            .iter()
+            .zip([None].into_iter().chain(failures.map(Some)))
+        {
+            let status = i32::from(failure.is_some());
+            let bench = Bench::new(&format!("echo native > $OUT\ncat $B/report\nexit {status}"));
+            let report = [&stages[..], &[*end]].concat().join("\n");
+            std::fs::write(bench.dir.path().join("report"), report).unwrap();
+            let rom = bench.rom("a.z64", 1);
+            let manager = bench.manager();
+            manager.request([rom.clone()]);
+            until(end, || match (manager.phase(&rom), failure) {
+                (Some(Phase::Failed(reason)), Some(failure)) => reason.starts_with(failure),
+                (phase, None) => phase == Some(Phase::Ready),
+                _ => false,
+            });
+        }
+    }
+
     #[test]
     fn a_misfiled_native_game_is_started_at_most_once() {
         let bench = Bench::new("");

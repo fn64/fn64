@@ -79,6 +79,10 @@ fn with_identity(mut record: Value, args: &Args, revision: &str, dirty: &str) ->
     record
 }
 
+fn stage_record(name: &str) -> Value {
+    json!({"schema": STAGE_SCHEMA, "stage": name})
+}
+
 fn failure_record(profile: BuildProfile, error: BuildError) -> (Value, String) {
     // Keep paths, compiler diagnostics and ROM-derived messages out of census rows.
     let (status, refusal, message) = match error {
@@ -150,7 +154,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let link = cargo_artifacts::host_link_args(&records, args.host)?;
     let stage = |name: &str| {
         if args.progress {
-            println!("{}", json!({"schema": STAGE_SCHEMA, "stage": name}));
+            println!("{}", stage_record(name));
         }
     };
     stage("discovering");
@@ -280,36 +284,76 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             .map_err(|e| format!("setting private probe permissions: {e}"))?;
     }
     fs::hard_link(binary, &args.out).map_err(|e| format!("publishing field probe: {e}"))?;
-    let (images, gaps) = (plan.image_words(), plan.gap_words());
-    let record = json!({
-        "schema": BUILD_SCHEMA,
-        "status": "built",
-        "refusal": null,
-        "rom_sha256": rom_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-        "shard_flags": flags.shard,
-        "driver_flags": flags.driver,
-        "shards": shards.len(),
-        "units": units.len(),
-        "cache_hits": compiled.hits,
-        "shard_archive_bytes": archive_bytes,
-        "executable_bytes": binary_bytes,
-        "preparation_secs": preparation_secs,
-        "emission_secs": emission_secs,
-        "overlays": {
-            "compiled": plan.images.len(),
-            "staged_words": images.staged,
-            "native_words": images.native,
-            "staged_gap_words": gaps.staged,
-            "native_gap_words": gaps.native,
-            "lost_words": plan.lost,
-            "excluded": plan.excluded,
-        },
-        "driver_cache": cache,
-        "shard_secs": shard_secs,
-        "driver_secs": driver_secs,
-        "build_secs": started.elapsed().as_secs_f64(),
-    });
-    Ok(with_identity(record, args, revision, dirty))
+    let built = Built {
+        rom_digest,
+        plan: &plan,
+        shards: shards.len(),
+        units: units.len(),
+        cache_hits: compiled.hits,
+        shard_archive_bytes: archive_bytes,
+        executable_bytes: binary_bytes,
+        driver_cache: cache,
+        preparation_secs,
+        emission_secs,
+        shard_secs,
+        driver_secs,
+        build_secs: started.elapsed().as_secs_f64(),
+    };
+    Ok(built.record(args, revision, dirty))
+}
+
+/// What a finished build is and measured.
+struct Built<'a> {
+    rom_digest: [u8; 32],
+    plan: &'a OverlayPlan,
+    shards: usize,
+    units: usize,
+    cache_hits: usize,
+    shard_archive_bytes: u64,
+    executable_bytes: u64,
+    driver_cache: Value,
+    preparation_secs: f64,
+    emission_secs: f64,
+    shard_secs: f64,
+    driver_secs: f64,
+    build_secs: f64,
+}
+
+impl Built<'_> {
+    fn record(self, args: &Args, revision: &str, dirty: &str) -> Value {
+        let flags = args.profile.flags();
+        let digest = self.rom_digest.iter().map(|byte| format!("{byte:02x}"));
+        let (images, gaps) = (self.plan.image_words(), self.plan.gap_words());
+        let record = json!({
+            "schema": BUILD_SCHEMA,
+            "status": "built",
+            "refusal": null,
+            "rom_sha256": digest.collect::<String>(),
+            "shard_flags": flags.shard,
+            "driver_flags": flags.driver,
+            "shards": self.shards,
+            "units": self.units,
+            "cache_hits": self.cache_hits,
+            "shard_archive_bytes": self.shard_archive_bytes,
+            "executable_bytes": self.executable_bytes,
+            "preparation_secs": self.preparation_secs,
+            "emission_secs": self.emission_secs,
+            "overlays": {
+                "compiled": self.plan.images.len(),
+                "staged_words": images.staged,
+                "native_words": images.native,
+                "staged_gap_words": gaps.staged,
+                "native_gap_words": gaps.native,
+                "lost_words": self.plan.lost,
+                "excluded": self.plan.excluded,
+            },
+            "driver_cache": self.driver_cache,
+            "shard_secs": self.shard_secs,
+            "driver_secs": self.driver_secs,
+            "build_secs": self.build_secs,
+        });
+        with_identity(record, args, revision, dirty)
+    }
 }
 
 fn resident_bank<'a>(
@@ -577,6 +621,69 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// fn64-shell's `the_builders_own_report_is_understood` reads the same
+    /// file, so a change here that the app cannot read fails there.
+    #[test]
+    fn the_report_matches_the_sample_that_the_shell_reads() {
+        use clap::Parser;
+        const SAMPLE: &str = include_str!("../../../../../docs/samples/aot-build-report.jsonl");
+        const REVISION: &str = "0123abcd";
+        let args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--host=shell",
+            "--progress",
+            "--profile=play-native",
+            "--overlays=dynamic",
+        ]);
+        // The synthetic image that the shell's tests build.
+        let mut image = vec![1; 0x2000];
+        image[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        let plan = OverlayPlan::resident_only(&MaterializedPackedBank {
+            bank: "boot".into(),
+            bank_id: 1,
+            blocks: Vec::new(),
+        });
+        let built = Built {
+            rom_digest: Sha256::digest(image).into(),
+            plan: &plan,
+            shards: 3,
+            units: 2,
+            cache_hits: 1,
+            shard_archive_bytes: 4096,
+            executable_bytes: 8192,
+            driver_cache: Value::Null,
+            preparation_secs: 0.25,
+            emission_secs: 0.5,
+            shard_secs: 1.25,
+            driver_secs: 2.5,
+            build_secs: 4.5,
+        };
+        let failed = |error: BuildError| {
+            let (mut record, _) = failure_record(args.profile, error);
+            // A stamped test binary names its own.
+            record["fn64_sha"] = REVISION.into();
+            record["dirty"] = "false".into();
+            record
+        };
+        let lines = [
+            stage_record("discovering"),
+            stage_record("compiling"),
+            built.record(&args, REVISION, "false"),
+            failed(Refusal::DiscoveryRejected.into()),
+            failed(COMPILER_KILLED.to_owned().into()),
+            failed("private diagnostics".to_owned().into()),
+        ];
+        let text = lines.each_ref().map(Value::to_string).join("\n");
+        let sample: Vec<Value> = SAMPLE
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[..], sample, "the sample would have to be:\n{text}\n");
     }
 
     #[test]
